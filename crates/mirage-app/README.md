@@ -40,7 +40,7 @@ A Mac app opened from Finder or at login has almost no environment, so at start 
 
 ## Settings
 
-Saved to `~/.mirage/settings.toml` (the spec is the Settings table in `docs/rust-migration.md`):
+Saved to `~/.mirage/settings.toml`:
 
 | Group | Setting | Default |
 |---|---|---|

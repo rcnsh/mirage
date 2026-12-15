@@ -1,6 +1,6 @@
 //! The app's settings (`<mirage home>/settings.toml`) and its two API keys (the macOS Keychain,
-//! through Rune's credentials API; never the file). `docs/rust-migration.md` has the table this
-//! follows.
+//! through Rune's credentials API; never the file). The Settings table in the app's README lists
+//! them with their defaults.
 
 use std::path::{Path, PathBuf};
 

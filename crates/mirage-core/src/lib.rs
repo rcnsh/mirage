@@ -2,8 +2,8 @@
 //! fetch and search, the [`world::World`] one model browses during a run, the scenario
 //! [`library`] the Builder and `mirage new` work on, and (feature `preview`) the browser preview.
 //!
-//! The Python version (`src/mirage`) is the reference: every module here reproduces what it
-//! showed the model, byte for byte where the recorded baseline (`goldens/`) can check it.
+//! Every module here was ported from the Python version (gone since `ca703cd`) and reproduces what
+//! it showed the model, byte for byte where the recorded baseline (`goldens/`) can check it.
 
 mod html;
 pub mod keyless;

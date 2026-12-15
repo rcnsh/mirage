@@ -1,6 +1,6 @@
 //! The `mirage` command: scenarios, evals, chats and the gateway from a terminal, for machines
-//! without the app and for scripts. The Python `src/mirage/cli.py` and `chat/cli.py` are the
-//! reference for names, flags, defaults and output.
+//! without the app and for scripts. Its names, flags, defaults and output are the Python version's
+//! (`cli.py` and `chat/cli.py`), so scripts written for it still work.
 
 mod chat;
 mod eval;
