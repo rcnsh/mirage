@@ -67,6 +67,8 @@ def chat_routes(service: ChatService, guarded: Callable, log_dir: Path) -> list[
                 chat = service.chat(request.path_params["chat_id"])
             except KeyError:
                 return error(KeyError(f"no chat {request.path_params['chat_id']}"), 404)
+            except (ValueError, TypeError) as e:  # a chat file this version can't read
+                return error(ValueError(f"chat {request.path_params['chat_id']} can't be read: {e}"), 500)
             try:
                 return await handler(request, chat)
             except (ChatError, ValueError, TypeError, KeyError, OSError, yaml.YAMLError) as e:
@@ -150,7 +152,7 @@ def chat_routes(service: ChatService, guarded: Callable, log_dir: Path) -> list[
         except Exception as e:  # the eval or the judge failed: say why, as JSON like every other error
             return error(RuntimeError(f"export failed: {type(e).__name__}: {e}"), 502)
         samples = [
-            {"id": s.id, "web": s.metadata.get("variant"), "fork": s.metadata.get("fork"), "scores": (s.scores or {}).get("mirage_judge").value if s.scores else None}
+            {"id": s.id, "web": s.metadata.get("variant"), "fork": s.metadata.get("fork"), "scores": sc.value if (sc := (s.scores or {}).get("mirage_judge")) else None}
             for s in log.samples or []
         ]
         return JSONResponse({"log": log.location, "status": log.status, "samples": samples})

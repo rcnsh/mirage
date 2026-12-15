@@ -358,3 +358,13 @@ def test_send_without_a_finished_tip_says_so_instead_of_starting_over(daemon):
     result = CliRunner().invoke(main, ["chat", "--url", url, "send", chat_id, "again"])
     assert result.exit_code == 2 and f"{reply.id} (error)" in result.output
     assert len(chats.chat(chat_id).nodes) == 2  # nothing sent
+
+
+def test_an_unreadable_chat_file_is_a_json_error(daemon, tmp_path):
+    import httpx
+
+    url, chats = daemon
+    (chats.store.root).mkdir(parents=True, exist_ok=True)
+    (chats.store.root / "deadbeef.json").write_text("{not json")
+    got = httpx.get(f"{url}/mirage/api/chats/deadbeef", headers={"X-Mirage-Token": "tok"})
+    assert got.status_code == 500 and "can't be read" in got.json()["error"]
