@@ -657,29 +657,52 @@ impl Gateway {
     /// conversation is the one of its conversations that just asked to fetch `url` (the gateway
     /// saw the WebFetch call stream past), else its only conversation.
     pub fn proxy_who(&self, user: Option<&str>, url: &str) -> Who {
+        self.proxy_pick(user, url, false)
+    }
+
+    /// [`Gateway::proxy_who`] for a fetch the proxy is about to answer: the call it pairs with is
+    /// marked, so the next fetch of the same URL pairs with another conversation's call.
+    ///
+    /// Calls pair first in, first out: two conversations fetching one URL each get one proxy
+    /// fetch, the earlier call the earlier fetch, as Claude Code starts a fetch the moment its
+    /// call's block ends. A fetch after every call is paired (a retry, a redirect back) goes
+    /// with the latest call.
+    pub(crate) fn proxy_claim(&self, user: Option<&str>, url: &str) -> Who {
+        self.proxy_pick(user, url, true)
+    }
+
+    fn proxy_pick(&self, user: Option<&str>, url: &str, claim: bool) -> Who {
         let Some(user) = user else { return Who::default() };
-        let s = self.state();
-        let conversations: Vec<&Session> = s.sessions.values().filter(|x| x.connection.as_deref() == Some(user) && x.conversation.is_some()).collect();
+        let mut s = self.state();
+        let conversations: Vec<(String, Option<String>)> =
+            s.sessions.values().filter(|x| x.connection.as_deref() == Some(user) && x.conversation.is_some()).map(|x| (x.id.clone(), x.conversation.clone())).collect();
         let now = clientfetch::now();
-        let asked = conversations
-            .iter()
-            .filter_map(|x| {
-                let latest = s
-                    .fetches
-                    .calls
-                    .get(&Some(x.id.clone()))?
-                    .iter()
-                    .filter(|c| now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == clientfetch::cache_key(url))
-                    .map(|c| c.seen)
-                    .reduce(f64::max)?;
-                Some((latest, *x))
-            })
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, x)| x);
-        let conversation = match (asked, conversations.as_slice()) {
-            (Some(x), _) | (None, &[x]) => x.conversation.clone(),
+        let key = clientfetch::cache_key(url);
+        // (seen, proxied, session id, index) of every matching call on this connection.
+        let mut matching: Vec<(f64, bool, String, usize)> = Vec::new();
+        for (id, _) in &conversations {
+            for (i, c) in s.fetches.calls.get(&Some(id.clone())).into_iter().flatten().enumerate() {
+                if now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == key {
+                    matching.push((c.seen, c.proxied, id.clone(), i));
+                }
+            }
+        }
+        let open = matching.iter().filter(|m| !m.1).min_by(|a, b| a.0.total_cmp(&b.0));
+        let chosen = open.or_else(|| matching.iter().max_by(|a, b| a.0.total_cmp(&b.0))).cloned();
+        let id = match (&chosen, conversations.as_slice()) {
+            (Some((_, proxied, id, i)), _) => {
+                if claim
+                    && !proxied
+                    && let Some(call) = s.fetches.calls.get_mut(&Some(id.clone())).and_then(|c| c.get_mut(*i))
+                {
+                    call.proxied = true;
+                }
+                Some(id.clone())
+            }
+            (None, [(id, _)]) => Some(id.clone()),
             _ => None,
         };
+        let conversation = id.and_then(|id| conversations.iter().find(|(x, _)| *x == id).and_then(|(_, c)| c.clone()));
         Who { connection: Some(user.to_string()), conversation }
     }
 
@@ -708,7 +731,8 @@ impl Gateway {
             }
             let Ok(env) = load_environment(&rule.environment) else { return Ok(world) };
             let stamp = env.stamp();
-            let fresh = Arc::new(world.reloaded(env));
+            let snapshot = Snapshot::new(self.snapshot_dir.join(env.web_name()));
+            let fresh = Arc::new(world.reloaded(env, snapshot));
             let mut s = self.state();
             if let Some(entry) = s.worlds.get_mut(&key)
                 && Arc::ptr_eq(&entry.world, &world)
@@ -828,24 +852,33 @@ impl Drop for Lease {
 /// A web that tells the gateway's subscribers about each search and fetch as it happens.
 pub(crate) struct Published<'a> {
     pub gateway: &'a Gateway,
-    pub world: &'a World,
-    pub sid: Option<&'a str>,
-    pub rule_id: &'a str,
+    /// The web the request started on: used when the environment stops loading mid-request.
+    pub world: Arc<World>,
+    pub who: &'a Who,
+    pub rule: &'a Rule,
+}
+
+impl Published<'_> {
+    /// The session's web now: an edit saved since the last search or fetch, even one made
+    /// while this request's model was answering, reaches the next one.
+    fn current(&self) -> Arc<World> {
+        self.gateway.world(self.who, self.rule).unwrap_or_else(|_| self.world.clone())
+    }
 }
 
 impl WebBackend for Published<'_> {
     fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
         Box::pin(async move {
-            let result = self.world.search(query, allow).await;
-            self.gateway.publish(self.sid, self.rule_id);
+            let result = self.current().search(query, allow).await;
+            self.gateway.publish(self.who.key(), &self.rule.id);
             result
         })
     }
 
     fn fetch<'a>(&'a self, url: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
         Box::pin(async move {
-            let result = self.world.fetch(url, allow).await;
-            self.gateway.publish(self.sid, self.rule_id);
+            let result = self.current().fetch(url, allow).await;
+            self.gateway.publish(self.who.key(), &self.rule.id);
             result
         })
     }

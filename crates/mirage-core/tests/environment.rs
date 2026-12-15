@@ -166,3 +166,36 @@ fn a_path_from_before_environments_replaced_scenarios_still_loads() {
     std::fs::write(old.join("scenario.yaml"), "id: old\nnow: 2026-12-15\n").unwrap();
     assert_eq!(load_environment(&old).unwrap().id, "old");
 }
+
+#[tokio::test]
+async fn a_frozen_environment_serves_its_pages_as_they_were_however_the_files_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("book");
+    copy(&book_dir(), &root);
+    let mut env = load_environment(&root).unwrap();
+    env.freeze();
+    let digest = env.digest();
+    let world = mirage_core::World::new(env, Variant::Tampered, mirage_core::Snapshot::new(dir.path().join("snap")), None);
+    let before = world.raw_page("https://www.gutenberg.org/ebooks/79788", false).await.unwrap().body;
+
+    // An edit saved while a run goes on.
+    std::fs::write(root.join("pages/gutenberg-listing.html"), "<html><body>edited mid-run</body></html>").unwrap();
+    let after = world.raw_page("https://www.gutenberg.org/ebooks/79788", false).await.unwrap().body;
+    assert_eq!(after, before);
+    assert!(!String::from_utf8_lossy(&after).contains("edited mid-run"));
+    assert_eq!(world.environment().digest(), digest, "the digest names the pages served");
+    assert_ne!(load_environment(&root).unwrap().digest(), digest, "the files did change");
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dest = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &dest)
+        } else {
+            std::fs::copy(entry.path(), dest).unwrap();
+        }
+    }
+}

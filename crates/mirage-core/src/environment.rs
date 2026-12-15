@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -425,6 +426,10 @@ pub struct Environment {
     /// Its `environment.yaml` and those of its bases, nearest first.
     #[serde(skip)]
     pub yaml_files: Vec<PathBuf>,
+    /// Every one of [`files`](Self::files) as it was when [`freeze`](Self::freeze) read it: a
+    /// frozen environment's webs read their pages from here, never from disk again.
+    #[serde(skip)]
+    pub frozen: Option<Arc<std::collections::BTreeMap<PathBuf, Vec<u8>>>>,
 }
 
 impl Environment {
@@ -511,13 +516,32 @@ impl Environment {
         let mut h = Sha256::new();
         for f in self.files() {
             let rel = f.strip_prefix(&self.root).unwrap_or(&f).to_string_lossy().replace('\\', "/");
-            let bytes = std::fs::read(&f).unwrap_or_default();
+            let bytes = match &self.frozen {
+                Some(frozen) => frozen.get(&f).cloned().unwrap_or_default(),
+                None => std::fs::read(&f).unwrap_or_default(),
+            };
             h.update((rel.len() as u64).to_le_bytes());
             h.update(rel.as_bytes());
             h.update((bytes.len() as u64).to_le_bytes());
             h.update(&bytes);
         }
         hex::encode(h.finalize())
+    }
+
+    /// Read every page file now, so the webs made from this environment serve exactly these
+    /// pages however the files change later, and [`digest`](Self::digest) names them: what a run
+    /// does when it starts. A file that can't be read is left out, as a missing one would be.
+    pub fn freeze(&mut self) {
+        let files = self.files().into_iter().filter_map(|f| std::fs::read(&f).ok().map(|b| (f, b))).collect();
+        self.frozen = Some(Arc::new(files));
+    }
+
+    /// The bytes of the environment file at `path`: frozen ones when frozen, else from disk.
+    pub fn file_bytes(&self, path: &Path) -> Option<Vec<u8>> {
+        match &self.frozen {
+            Some(frozen) => frozen.get(path).cloned(),
+            None => std::fs::read(path).ok(),
+        }
     }
 
     /// The recorded web this environment reads.

@@ -44,6 +44,8 @@ pub struct FetchCall {
     pub seen: f64,
     /// A summary call has matched it.
     pub used: bool,
+    /// A proxy fetch has been paired with it ([`crate::Gateway::proxy_answer`]).
+    pub proxied: bool,
 }
 
 /// The first text block of the request's only message, if it is a user message.
@@ -268,7 +270,7 @@ impl FetchLog {
     pub fn saw(&mut self, sid: Option<&str>, args: &Map<String, Value>, at: f64) {
         if let (Some(Value::String(url)), Some(Value::String(prompt))) = (args.get("url"), args.get("prompt")) {
             let calls = self.calls.entry(sid.map(str::to_string)).or_default();
-            calls.push(FetchCall { url: url.clone(), prompt: prompt.clone(), seen: at, used: false });
+            calls.push(FetchCall { url: url.clone(), prompt: prompt.clone(), seen: at, used: false, proxied: false });
             if calls.len() > KEEP {
                 calls.drain(..calls.len() - KEEP);
             }

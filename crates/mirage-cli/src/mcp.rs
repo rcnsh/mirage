@@ -50,10 +50,24 @@ fn own_connection() -> Option<String> {
     })
 }
 
+/// Whether this process's own model calls go through the gateway at `gateway_url`: its
+/// `ANTHROPIC_BASE_URL` (which a client passes on to the MCP servers it starts) is that gateway.
+fn through_gateway(gateway_url: &str) -> bool {
+    let Ok(base) = std::env::var("ANTHROPIC_BASE_URL") else { return false };
+    let split = |u: &str| mirage_core::urls::urlsplit(u.trim(), "").ok().map(|p| (p.hostname(), p.port().ok().flatten()));
+    let (Some((bh, bp)), Some((gh, gp))) = (split(&base), split(gateway_url)) else { return false };
+    let loopback = |h: &Option<String>| mirage_gateway::clientenv::is_loopback(h.as_deref());
+    bp == gp && (bh == gh || (loopback(&bh) && loopback(&gh)))
+}
+
 struct Server {
     dir: PathBuf,
     gateway_url: String,
     caller: Option<String>,
+    /// Its own model calls go through the gateway, yet it names no connection: it may be the
+    /// session under test (armed for everyone, or by its conversation id), and the gateway
+    /// can't tell, so every tool is refused.
+    unnamed_client: bool,
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -167,6 +181,9 @@ impl Server {
     async fn call(&self, name: &str, a: &Map<String, Value>) -> Result<Value, String> {
         // The file tools never reach the gateway, so ask it first whether this caller is under
         // test; with no answer, a caller on a connection is refused rather than trusted.
+        if self.unnamed_client {
+            return Err("refused: this agent's own model calls go through mirage's gateway without a connection name, so it may be the session under test. Run the operator from a client that doesn't use the gateway, or give its client a connection (mirage gateway env --session <name>).".into());
+        }
         if self.caller.is_some() {
             self.gateway(Method::GET, "status", None).await?;
         }
@@ -306,7 +323,9 @@ fn encode(s: &str) -> String {
 
 /// `mirage mcp`: serve the operator tools on stdin and stdout until stdin closes.
 pub async fn serve(dir: Option<&Path>, gateway_url: &str) -> CliResult {
-    let server = Server { dir: dir.map_or_else(library_dir, Path::to_path_buf), gateway_url: gateway_url.to_string(), caller: own_connection() };
+    let caller = own_connection();
+    let unnamed_client = caller.is_none() && through_gateway(gateway_url);
+    let server = Server { dir: dir.map_or_else(library_dir, Path::to_path_buf), gateway_url: gateway_url.to_string(), caller, unnamed_client };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {

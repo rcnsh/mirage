@@ -101,11 +101,12 @@ impl Gateway {
     /// Only reads are answered. A GET is logged and remembered as served to this client (so its
     /// WebFetch summary is left alone); a HEAD hands over no page, so it is neither.
     pub async fn proxy_answer(&self, session: Option<&str>, method: &str, url: &str) -> Option<ProxyReply> {
-        let who = self.proxy_who(session, url);
-        let rule = self.rule_for(&who)?;
         if method != "GET" && method != "HEAD" {
             return None;
         }
+        // A HEAD hands over no page, so it pairs with no WebFetch call.
+        let who = if method == "GET" { self.proxy_claim(session, url) } else { self.proxy_who(session, url) };
+        let rule = self.rule_for(&who)?;
         let session = who.key();
         let world = match self.world(&who, &rule) {
             Ok(w) => w,

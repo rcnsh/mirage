@@ -208,7 +208,7 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
         let (gw, base, url, headers) = (caller.clone(), base.clone(), url.clone(), headers.clone());
         Box::pin(async move { call_upstream(&gw, &base, &url, headers, &req).await })
     };
-    let web = Published { gateway: gw, world: &world, sid: sid.as_deref(), rule_id: &rule.id };
+    let web = Published { gateway: gw, world: world.clone(), who: &who, rule: &rule };
     let message = match webtools::serve_with(&body, &web, &upstream, gw.max_iterations).await {
         Ok(m) => m,
         Err(e) => return upstream_error(e),

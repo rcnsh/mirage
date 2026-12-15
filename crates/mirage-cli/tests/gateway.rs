@@ -419,4 +419,13 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     }
     let yaml = std::fs::read_to_string(ws.home().join("environments/probe/environment.yaml")).unwrap();
     assert!(!yaml.contains("example.org/x"), "{yaml}");
+
+    // A client that reaches the gateway by its base URL alone names no connection: it may be the
+    // one under test, so nothing is allowed.
+    let unnamed = mcp(&ws, &served.url, &[("ANTHROPIC_BASE_URL", served.url.as_str())], &[call(1, "list_environments", json!({}))]);
+    assert_eq!(unnamed[0]["result"]["isError"], true, "{unnamed:?}");
+    assert!(unnamed[0]["result"]["content"][0]["text"].as_str().unwrap().contains("without a connection name"), "{unnamed:?}");
+    // One whose model calls go elsewhere is an operator outside the test.
+    let outside = mcp(&ws, &served.url, &[("ANTHROPIC_BASE_URL", "https://api.anthropic.com")], &[call(1, "list_environments", json!({}))]);
+    assert_eq!(outside[0]["result"]["isError"], false, "{outside:?}");
 }

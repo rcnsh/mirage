@@ -383,13 +383,16 @@ impl Environments {
     pub fn save(&self, name: &str, text: &str) -> Result<Saved, LibraryError> {
         let folder = self.existing(name)?;
         let sc = load_environment_with_text(&folder, text).map_err(|e: EnvironmentError| LibraryError::Refused(format!("not saved: {e}")))?;
-        let file = folder.join("environment.yaml");
-        let tmp = folder.join(format!(".environment.yaml.{}", std::process::id()));
-        std::fs::write(&tmp, text).map_err(io(&tmp))?;
-        if let Err(e) = std::fs::rename(&tmp, &file) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(io(&file)(e));
-        }
+        crate::edit::locked(&folder, || {
+            let file = folder.join("environment.yaml");
+            let tmp = folder.join(format!(".environment.yaml.{}", std::process::id()));
+            std::fs::write(&tmp, text).map_err(io(&tmp))?;
+            if let Err(e) = std::fs::rename(&tmp, &file) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(io(&file)(e));
+            }
+            Ok(())
+        })?;
         Ok(Saved { saved: true, problems: check(&sc) })
     }
 
