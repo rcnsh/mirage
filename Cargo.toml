@@ -59,6 +59,9 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
+# mirage-inspect
+indexmap = { version = "2", features = ["serde"] }
+
 # Rune vendors patched copies of these; a dependency's [patch] doesn't reach the app, so repeat them.
 # On macOS Cargo reports the winit patch as unused, which is expected.
 [patch.crates-io]
