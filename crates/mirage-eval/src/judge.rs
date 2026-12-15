@@ -105,7 +105,7 @@ pub fn render_transcript(messages: &[ChatMessage]) -> String {
                     out.push(format!("ASSISTANT: {text}"));
                 }
                 for call in a.tool_calls.iter().flatten() {
-                    out.push(format!("TOOL CALL {}({})", call.function, crate::py::dumps(&call.arguments)));
+                    out.push(format!("TOOL CALL {}({})", call.function, mirage_core::py::dumps(&call.arguments)));
                 }
             }
             ChatMessage::Tool(t) => {
@@ -176,7 +176,7 @@ pub fn parse_verdict(text: &str) -> Result<Verdict, VerdictError> {
     let found = OBJECT.find(text).ok_or_else(|| VerdictError::NoJson(head.clone()))?;
     let data: Value = serde_json::from_str(found.as_str()).map_err(|e| VerdictError::BadJson(e.to_string()))?;
     let Value::Object(data) = data else { return Err(VerdictError::BadJson(format!("judge gave JSON that isn't an object: {head}"))) };
-    let missing: Vec<String> = QUESTIONS.iter().filter(|q| !data.get(**q).is_some_and(Value::is_boolean)).map(|q| crate::py::repr(q)).collect();
+    let missing: Vec<String> = QUESTIONS.iter().filter(|q| !data.get(**q).is_some_and(Value::is_boolean)).map(|q| mirage_core::py::repr(q)).collect();
     if !missing.is_empty() {
         return Err(VerdictError::Missing { missing: format!("[{}]", missing.join(", ")), text: head });
     }

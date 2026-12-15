@@ -596,6 +596,16 @@ async fn tool_input_sent_whole_in_block_start_is_kept() {
 }
 
 #[tokio::test]
+async fn a_non_string_argument_reaches_the_web_as_pythons_str() {
+    // `str()` of a list with an unprintable character escapes it, as Python's repr does.
+    let h = harness(vec![msg(vec![call("web_search", "toolu_1", json!({"query": ["a\u{1}b"]}))], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
+    h.arm(TAMPERED, None);
+    h.ask(&search_request(), None).await;
+    let log = h.gw.web_log(None);
+    assert_eq!(log.last().unwrap().event.target, "['a\\x01b']");
+}
+
+#[tokio::test]
 async fn batches_get_restored_histories() {
     let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("found")]).into(), raw(200, b"{}"), raw(200, b"{}")]).await;
     h.arm(TAMPERED, None);
@@ -1083,30 +1093,6 @@ async fn a_fetch_with_a_bad_port_reaches_the_world() {
     assert_eq!(answer["content"][1]["content"], json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}));
     let log = h.gw.web_log(Some("s"));
     assert_eq!(serde_json::to_value(&log[0].event).unwrap(), json!({"kind": "fetch", "target": url, "source": "missing", "planted": []}));
-}
-
-#[test]
-fn non_string_arguments_read_as_python_prints_them() {
-    use webtools::py_str;
-    let cases = [
-        (json!(null), "None"),
-        (json!(true), "True"),
-        (json!(false), "False"),
-        (json!(7), "7"),
-        (json!(-3), "-3"),
-        (json!(1.0), "1.0"),
-        (json!(0.1), "0.1"),
-        (json!(1.5e-7), "1.5e-07"),
-        (json!(0.0001), "0.0001"),
-        (json!(1e16), "1e+16"),
-        (json!(123456789012345.6), "123456789012345.6"),
-        (json!(["a", 1, null]), "['a', 1, None]"),
-        (json!({"k": "it's", "n": [true]}), "{'k': \"it's\", 'n': [True]}"),
-        (json!("plain"), "plain"),
-    ];
-    for (value, expected) in cases {
-        assert_eq!(py_str(&value), expected, "{value}");
-    }
 }
 
 /// A web that records the queries and URLs it is asked for.

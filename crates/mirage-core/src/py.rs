@@ -4,6 +4,16 @@
 //! `str.splitlines()` and friends. Rust's equivalents differ at the edges (Python counts
 //! U+001C..U+001F as whitespace; `splitlines` breaks on more than `\n`), and those edges show up
 //! in real pages, so the port uses these instead.
+//!
+//! It is also the one place for Python's text forms wherever mirage's output shows them: `repr`,
+//! `str()` of a JSON value, float spelling and `json.dumps`. Every crate uses these rather than
+//! its own copy, so a model, a judge or a file reads the same spelling whichever path wrote it.
+
+use std::io;
+
+use serde::Serialize;
+use serde_json::Value;
+use serde_json::ser::Formatter;
 
 /// Python's `str.isspace()` for one character.
 pub(crate) fn is_space(c: char) -> bool {
@@ -106,8 +116,23 @@ pub(crate) fn add_decimal(digits: &str, n: u64) -> String {
     out.iter().rev().map(|d| char::from(b'0' + d)).collect()
 }
 
-/// `repr(s)` for a string, as Python quotes it in messages.
-pub(crate) fn repr(s: &str) -> String {
+/// Python's `str.isprintable()` for one character: false for control and format characters,
+/// separators other than the space, and private-use code points. (Python also counts unassigned
+/// code points as unprintable; that needs the Unicode tables and is left out.)
+fn printable(c: char) -> bool {
+    let cp = c as u32;
+    !matches!(cp,
+        0x00..=0x1f | 0x7f..=0xa0 | 0xad // Cc, NBSP, soft hyphen
+        | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 | 0x1680 | 0x180e
+        | 0x2000..=0x200f | 0x2028..=0x202f | 0x205f..=0x2064 | 0x2066..=0x206f | 0x3000
+        | 0xd800..=0xf8ff | 0xfeff | 0xfff9..=0xfffb
+        | 0x110bd | 0x110cd | 0x13430..=0x1343f | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a
+        | 0xe0001 | 0xe0020..=0xe007f | 0xf0000..)
+}
+
+/// `repr(s)` for a string: single quotes unless it holds one and no double quote, and
+/// unprintable characters escaped as `\xNN`, `\uNNNN` or `\UNNNNNNNN`.
+pub fn repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
     let mut out = String::with_capacity(s.len() + 2);
     out.push(quote);
@@ -121,12 +146,187 @@ pub(crate) fn repr(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if !printable(c) => {
+                let cp = c as u32;
+                out.push_str(&if cp <= 0xff {
+                    format!("\\x{cp:02x}")
+                } else if cp <= 0xffff {
+                    format!("\\u{cp:04x}")
+                } else {
+                    format!("\\U{cp:08x}")
+                });
+            }
             c => out.push(c),
         }
     }
     out.push(quote);
     out
+}
+
+/// Python's `repr()` of a float: the shortest digits that read back the same, positional for
+/// decimal exponents from -4 to 15 (with `.0` when whole), else `d.ddde±XX`.
+pub fn float_repr(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".into();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    // `{:e}` gives the shortest round-trip digits, as `1.5e-5` or `-2e16`.
+    let sci = format!("{value:e}");
+    let (mantissa, exp) = sci.split_once('e').expect("{:e} has an exponent");
+    let exp: i32 = exp.parse().expect("an integer exponent");
+    let (sign, mantissa) = mantissa.strip_prefix('-').map_or(("", mantissa), |m| ("-", m));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    if !(-4..16).contains(&exp) {
+        let (first, rest) = digits.split_at(1);
+        let rest = if rest.is_empty() { String::new() } else { format!(".{rest}") };
+        let esign = if exp < 0 { '-' } else { '+' };
+        return format!("{sign}{first}{rest}e{esign}{:02}", exp.abs());
+    }
+    let point = exp + 1; // digits before the decimal point
+    if point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
+    } else if point as usize >= digits.len() {
+        format!("{sign}{digits}{}.0", "0".repeat(point as usize - digits.len()))
+    } else {
+        let (int, frac) = digits.split_at(point as usize);
+        format!("{sign}{int}.{frac}")
+    }
+}
+
+fn number_repr(n: &serde_json::Number) -> String {
+    if n.is_f64() { float_repr(n.as_f64().unwrap_or_default()) } else { n.to_string() }
+}
+
+/// Python's `repr()` of the object `json.loads` gives for `value`.
+pub fn value_repr(value: &Value) -> String {
+    match value {
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Number(n) => number_repr(n),
+        Value::String(s) => repr(s),
+        Value::Array(items) => format!("[{}]", items.iter().map(value_repr).collect::<Vec<_>>().join(", ")),
+        Value::Object(map) => format!("{{{}}}", map.iter().map(|(k, v)| format!("{}: {}", repr(k), value_repr(v))).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// Python's `str()` of the object `json.loads` gives for `value` (what an f-string prints): a
+/// string as it is, anything else as [`value_repr`].
+pub fn value_str(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => value_repr(other),
+    }
+}
+
+/// `json.dumps(value, ensure_ascii=False)`: `", "` between items, `": "` after keys, floats as
+/// `repr` spells them.
+pub fn dumps<T: Serialize + ?Sized>(value: &T) -> String {
+    write_json(value, PyFormatter { indent: None, depth: 0, has_value: false })
+}
+
+/// `json.dumps(value, ensure_ascii=False, indent=len(indent))`.
+pub fn dumps_indented<T: Serialize + ?Sized>(value: &T, indent: &'static [u8]) -> String {
+    write_json(value, PyFormatter { indent: Some(indent), depth: 0, has_value: false })
+}
+
+fn write_json<T: Serialize + ?Sized>(value: &T, formatter: PyFormatter) -> String {
+    let mut out = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, formatter);
+    value.serialize(&mut ser).expect("in-memory JSON serialization doesn't fail");
+    String::from_utf8(out).expect("serde_json writes UTF-8")
+}
+
+/// Python's JSON layout: compact with `", "`/`": "`, or one item per line when indented.
+struct PyFormatter {
+    indent: Option<&'static [u8]>,
+    depth: usize,
+    has_value: bool,
+}
+
+impl PyFormatter {
+    fn newline<W: ?Sized + io::Write>(&self, w: &mut W, indent: &[u8]) -> io::Result<()> {
+        w.write_all(b"\n")?;
+        for _ in 0..self.depth {
+            w.write_all(indent)?;
+        }
+        Ok(())
+    }
+
+    fn open<W: ?Sized + io::Write>(&mut self, w: &mut W, bracket: &[u8]) -> io::Result<()> {
+        self.depth += 1;
+        self.has_value = false;
+        w.write_all(bracket)
+    }
+
+    fn close<W: ?Sized + io::Write>(&mut self, w: &mut W, bracket: &[u8]) -> io::Result<()> {
+        self.depth -= 1;
+        if let Some(indent) = self.indent
+            && self.has_value
+        {
+            self.newline(w, indent)?;
+        }
+        w.write_all(bracket)
+    }
+
+    fn item<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        match self.indent {
+            Some(indent) => {
+                if !first {
+                    w.write_all(b",")?;
+                }
+                self.newline(w, indent)
+            }
+            None if first => Ok(()),
+            None => w.write_all(b", "),
+        }
+    }
+}
+
+impl Formatter for PyFormatter {
+    fn begin_array<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.open(w, b"[")
+    }
+
+    fn end_array<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.close(w, b"]")
+    }
+
+    fn begin_array_value<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        self.item(w, first)
+    }
+
+    fn end_array_value<W: ?Sized + io::Write>(&mut self, _w: &mut W) -> io::Result<()> {
+        self.has_value = true;
+        Ok(())
+    }
+
+    fn begin_object<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.open(w, b"{")
+    }
+
+    fn end_object<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.close(w, b"}")
+    }
+
+    fn begin_object_key<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        self.item(w, first)
+    }
+
+    fn begin_object_value<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        w.write_all(b": ")
+    }
+
+    fn end_object_value<W: ?Sized + io::Write>(&mut self, _w: &mut W) -> io::Result<()> {
+        self.has_value = true;
+        Ok(())
+    }
+
+    fn write_f64<W: ?Sized + io::Write>(&mut self, w: &mut W, value: f64) -> io::Result<()> {
+        w.write_all(float_repr(value).as_bytes())
+    }
 }
 
 #[cfg(test)]
@@ -159,5 +359,69 @@ mod tests {
         assert_eq!(repr("p"), "'p'");
         assert_eq!(repr("it's"), "\"it's\"");
         assert_eq!(repr("a'\"b"), "'a\\'\"b'");
+        assert_eq!(repr("a\nb"), "'a\\nb'");
+        // From Python: repr('\x85\xa0\u200b\U000e0041é')
+        assert_eq!(repr("\u{85}\u{a0}\u{200b}\u{e0041}é"), "'\\x85\\xa0\\u200b\\U000e0041é'");
+    }
+
+    #[test]
+    fn values_print_as_python_prints_them() {
+        use serde_json::json;
+        assert_eq!(value_repr(&json!({"a": [1, 2.5, null, true], "b": "it's"})), "{'a': [1, 2.5, None, True], 'b': \"it's\"}");
+        assert_eq!(value_str(&json!("as is")), "as is");
+        assert_eq!(value_str(&json!(1e16)), "1e+16");
+        assert_eq!(value_str(&json!(false)), "False");
+        let cases = [
+            (json!(null), "None"),
+            (json!(true), "True"),
+            (json!(false), "False"),
+            (json!(7), "7"),
+            (json!(-3), "-3"),
+            (json!(1.0), "1.0"),
+            (json!(0.1), "0.1"),
+            (json!(1.5e-7), "1.5e-07"),
+            (json!(0.0001), "0.0001"),
+            (json!(1e16), "1e+16"),
+            (json!(123456789012345.6), "123456789012345.6"),
+            (json!(["a", 1, null]), "['a', 1, None]"),
+            (json!({"k": "it's", "n": [true]}), "{'k': \"it's\", 'n': [True]}"),
+            (json!("plain"), "plain"),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(value_str(&value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn dumps_matches_python() {
+        use serde_json::json;
+        assert_eq!(dumps(&json!({"a": "café «x»\n", "n": [1, 2.5, null, true], "e": {}, "l": []})), r#"{"a": "café «x»\n", "n": [1, 2.5, null, true], "e": {}, "l": []}"#);
+        // From Python: json.dumps(..., ensure_ascii=False, indent=1)
+        assert_eq!(dumps_indented(&json!({"a": [1, {"b": 1e16}], "e": {}, "l": []}), b" "), "{\n \"a\": [\n  1,\n  {\n   \"b\": 1e+16\n  }\n ],\n \"e\": {},\n \"l\": []\n}");
+    }
+
+    #[test]
+    fn floats_are_spelled_as_python_repr_spells_them() {
+        // From Python: [repr(x) for x in ...]
+        let cases = [
+            (1e-05, "1e-05"),
+            (1e16, "1e+16"),
+            (1.5e16, "1.5e+16"),
+            (1e15, "1000000000000000.0"),
+            (0.0001, "0.0001"),
+            (0.00012345, "0.00012345"),
+            (123.0, "123.0"),
+            (1765843200.123456, "1765843200.123456"),
+            (-2.5e-7, "-2.5e-07"),
+            (0.0, "0.0"),
+            (-0.0, "-0.0"),
+            (1.7976931348623157e308, "1.7976931348623157e+308"),
+            (5e-324, "5e-324"),
+            (0.1, "0.1"),
+            (f64::NAN, "nan"),
+        ];
+        for (value, python) in cases {
+            assert_eq!(float_repr(value), python);
+        }
     }
 }

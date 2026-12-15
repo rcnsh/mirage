@@ -83,10 +83,10 @@ fn check_arguments<'a>(input: &'a Value, param: &str) -> Result<&'a str, String>
     let mut errors = Vec::new();
     match args.get(param) {
         Some(Value::String(_)) => {}
-        Some(other) => errors.push(format!("{} is not of type 'string'", py_value(other))),
+        Some(other) => errors.push(format!("{} is not of type 'string'", mirage_core::py::value_repr(other))),
         None => errors.push(format!("'{param}' is a required property")),
     }
-    let extra: Vec<String> = args.keys().filter(|k| k.as_str() != param).map(|k| crate::py::repr(k)).collect();
+    let extra: Vec<String> = args.keys().filter(|k| k.as_str() != param).map(|k| mirage_core::py::repr(k)).collect();
     if !extra.is_empty() {
         let verb = if extra.len() == 1 { "was" } else { "were" };
         errors.push(format!("Additional properties are not allowed ({} {verb} unexpected)", extra.join(", ")));
@@ -100,19 +100,6 @@ fn check_arguments<'a>(input: &'a Value, param: &str) -> Result<&'a str, String>
         message.push_str(&e);
     }
     Err(message)
-}
-
-/// A JSON value as Python prints the object it loads as.
-fn py_value(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => crate::py::repr(s),
-        Value::Array(items) => format!("[{}]", items.iter().map(py_value).collect::<Vec<_>>().join(", ")),
-        Value::Object(map) => format!("{{{}}}", map.iter().map(|(k, v)| format!("{}: {}", crate::py::repr(k), py_value(v))).collect::<Vec<_>>().join(", ")),
-    }
 }
 
 #[cfg(test)]

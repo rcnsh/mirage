@@ -107,14 +107,6 @@ pub struct Snapshot {
     root: PathBuf,
 }
 
-/// JSON exactly as Python's `json.dumps(value, ensure_ascii=False, indent=indent)` writes it.
-pub(crate) fn python_json<T: Serialize>(value: &T, indent: &[u8]) -> String {
-    let mut out = Vec::new();
-    let mut ser = serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(indent));
-    value.serialize(&mut ser).expect("in-memory JSON serialization doesn't fail");
-    String::from_utf8(out).expect("serde_json writes UTF-8")
-}
-
 impl Snapshot {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Snapshot { root: root.into() }
@@ -142,7 +134,7 @@ impl Snapshot {
         let dir = path.parent().expect("snapshot paths have a parent");
         std::fs::create_dir_all(dir).map_err(io)?;
         let mut tmp = tempfile::Builder::new().suffix(".tmp").tempfile_in(dir).map_err(io)?;
-        tmp.write_all(python_json(value, b"  ").as_bytes()).map_err(io)?;
+        tmp.write_all(crate::py::dumps_indented(value, b"  ").as_bytes()).map_err(io)?;
         tmp.persist(path).map_err(|e| io(e.error))?;
         Ok(())
     }
