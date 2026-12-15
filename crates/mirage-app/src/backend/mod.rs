@@ -218,7 +218,8 @@ impl Backend {
                     // Starting the gateway blocks on this runtime, so not from one of its workers.
                     let _ = tokio::task::spawn_blocking(move || {
                         let _lock = b.lock();
-                        if b.0.gateway_pending.swap(false, Ordering::SeqCst) && b.gateway_info().phase != Phase::Paused {
+                        // Checked again under the lock: a turn may have started since.
+                        if !b.chats_busy() && b.0.gateway_pending.swap(false, Ordering::SeqCst) && b.gateway_info().phase != Phase::Paused {
                             let _ = b.start_gateway_locked();
                         }
                     })
@@ -456,12 +457,16 @@ impl Backend {
         self.chats().delete(id).map_err(err)
     }
 
+    // Starting a turn takes the backend lock, so a gateway restart (under the same lock) never
+    // falls between its check for running turns and the restart.
     pub fn chat_send(&self, id: &str, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Value, String> {
+        let _lock = self.lock();
         let _enter = self.0.rt.enter();
         serde_json::to_value(self.chats().send(id, parents, text, webs).map_err(err)?).map_err(err)
     }
 
     pub fn chat_regenerate(&self, id: &str, node: &str) -> Result<Value, String> {
+        let _lock = self.lock();
         let _enter = self.0.rt.enter();
         serde_json::to_value(self.chats().regenerate(id, node).map_err(err)?).map_err(err)
     }

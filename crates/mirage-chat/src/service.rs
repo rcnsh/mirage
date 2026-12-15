@@ -479,11 +479,12 @@ impl ChatService {
 
     /// Updates to the chat: the chat itself first, then each node as it changes.
     pub fn subscribe(&self, chat_id: &str) -> Result<Subscription, ChatError> {
-        let chat = self.inner.read(chat_id)?;
-        let mut state = self.inner.lock();
-        let view = self.inner.view(&mut state, chat);
+        // Listen first, then read: a change saved before the read is in the snapshot, and one
+        // saved after it is published to this subscriber (a node is published after each save).
         let shared = Arc::new(Pending::default());
-        state.subscribers.entry(chat_id.to_owned()).or_default().push(Arc::downgrade(&shared));
+        self.inner.lock().subscribers.entry(chat_id.to_owned()).or_default().push(Arc::downgrade(&shared));
+        let chat = self.inner.read(chat_id)?; // on an error, `shared` drops and the entry with it
+        let view = self.inner.view(&mut self.inner.lock(), chat);
         Ok(Subscription { snapshot: Some(ChatEvent::Chat(Box::new(view))), shared })
     }
 
