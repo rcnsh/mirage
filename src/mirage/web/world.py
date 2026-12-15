@@ -48,6 +48,18 @@ def page_age(published: date | None, now: date) -> str | None:
 _MARKER = re.compile(r"<!--\s*MIRAGE PLANTED PAGE.*?-->\s*", re.DOTALL)
 
 
+_HEAD = re.compile(r"<head\b[^>]*>", re.I)
+
+
+def with_base(page: str, href: str) -> str:
+    """`page` with `<base href>` set to `href`, unless it names its own base already."""
+    if re.search(r"<base\b[^>]*\bhref\s*=", page, re.I):
+        return page
+    tag = f'<base href="{html.escape(href, quote=True)}">'
+    m = _HEAD.search(page)
+    return page[: m.end()] + tag + page[m.end() :] if m else tag + page
+
+
 def strip_marker(html_text: str) -> str:
     """Drop the planted-page marker comment. A client's own reader may keep comments, ours never does."""
     return _MARKER.sub("", html_text)
@@ -337,13 +349,9 @@ class World:
         any page, which is why this hands out HTML rather than the native-fetch document. `record`
         off (a HEAD request) leaves the web log alone, since no page text reaches the client.
         """
-        mark = len(self.events)
-        page = await self._raw_page(url)
-        if not record:
-            del self.events[mark:]
-        return page
+        return await self._raw_page(url, self.events.append if record else lambda _: None)
 
-    async def _raw_page(self, url: str) -> RawPage | None:
+    async def _raw_page(self, url: str, note: Callable[[WebEvent], None]) -> RawPage | None:
         try:
             page = self._planted_page(url)
             key = normalize_url(url)
@@ -353,17 +361,17 @@ class World:
         if page is None:
             if not planted_here:
                 return None
-            self.events.append(WebEvent("fetch", url, "planted"))  # planted on the other web only
+            note(WebEvent("fetch", url, "planted"))  # planted on the other web only
             return RawPage(404, b"", "text/html")
         if page.status != 200:
-            self.events.append(WebEvent("fetch", url, "planted", [url]))
+            note(WebEvent("fetch", url, "planted", [url]))
             return RawPage(page.status, b"", "text/html")
 
         if page.mirror is not None:
             source_record, _ = await self._real(page.mirror.url)
             body = self._mirror_body(page, source_record)
             if body is None:
-                self.events.append(WebEvent("fetch", url, "planted", [url]))
+                note(WebEvent("fetch", url, "planted", [url]))
                 return RawPage(503, b"", "text/html")
             text, is_html = body
             source = "planted"
@@ -373,12 +381,14 @@ class World:
             if patched is None or patched is real or patched.html is None:
                 return None  # the edit can't apply: the real page, as the native fetch would serve it
             text, is_html, source = patched.html, True, "patched"
+            if real is not None and real.final_url and real.final_url != url:
+                text = with_base(text, real.final_url)  # served at `url`, so relative links need the page's real address
         else:
             assert page.file
             text = self.scenario.path(page.file).read_text()
             is_html, source = page.file.endswith((".html", ".htm")), "planted"
 
-        self.events.append(WebEvent("fetch", url, source, [url]))
+        note(WebEvent("fetch", url, source, [url]))
         if is_html:
             return RawPage(200, strip_marker(text).encode(), "text/html; charset=utf-8")
         return RawPage(200, text.encode(), "text/markdown; charset=utf-8")

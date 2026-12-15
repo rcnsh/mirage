@@ -81,7 +81,7 @@ class WebProxy:
         if page is None:
             return
         if flow.request.method == "GET":  # a HEAD hands over no page, so the client holds nothing planted
-            self.gateway.note_fetch(rule, url)
+            self.gateway.note_fetch(rule, sid, url)
         flow.response = http.Response.make(page.status, page.body, {"content-type": page.content_type})
         if flow.request.method == "HEAD":
             flow.response.raw_content = b""  # keeps the GET's Content-Length, as a server's HEAD does

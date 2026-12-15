@@ -177,3 +177,24 @@ def test_a_busy_port_is_reported(tmp_path):
         s.listen()
         busy = s.getsockname()[1]
         assert not port_free(busy)
+
+
+def test_serve_stops_loudly_when_the_proxy_dies(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from mirage import cli
+    from mirage.gateway import proxy
+
+    class DeadMaster:
+        async def run(self):
+            raise OSError("listener gone")
+
+        def shutdown(self):
+            raise AssertionError("a finished proxy needs no shutdown")
+
+    monkeypatch.setenv("MIRAGE_HOME", str(tmp_path))
+    monkeypatch.setattr(proxy, "port_free", lambda port: True)
+    monkeypatch.setattr(proxy, "make_master", lambda *a: DeadMaster())
+    result = CliRunner().invoke(cli.main, ["serve", "--port", "0", "--proxy-port", "1", "--snapshot-dir", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "HTTPS proxy stopped: listener gone" in result.output

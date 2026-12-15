@@ -239,10 +239,18 @@ def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str,
             proxy_task = asyncio.create_task(master.run())
             click.echo(f"mirage proxy on http://127.0.0.1:{proxy_port} (loopback only), CA {ca_dir(mirage_home()) / CA_CERT}")
         click.echo(f"mirage gateway on http://{host}:{port} -> {upstream}")
+        server_task = asyncio.create_task(server.serve())
         try:
-            await server.serve()
+            await asyncio.wait({server_task} | ({proxy_task} if proxy_task else set()), return_when=asyncio.FIRST_COMPLETED)
+            if proxy_task is not None and proxy_task.done() and not server_task.done():
+                # The proxy stopped on its own: say so and stop, rather than run on with half a gateway.
+                server.should_exit = True
+                await server_task
+                error = proxy_task.exception()
+                raise click.ClickException(f"the HTTPS proxy stopped{f': {error}' if error else ''}; the gateway has shut down")
+            await server_task
         finally:
-            if proxy_task is not None:
+            if proxy_task is not None and not proxy_task.done():
                 master.shutdown()
                 await proxy_task
 

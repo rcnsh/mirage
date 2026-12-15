@@ -125,9 +125,9 @@ class Gateway:
         exact = [r for r in self.rules if sid is not None and r.session == sid]
         return exact[0] if exact else next((r for r in self.rules if r.session is None), None)
 
-    def note_fetch(self, rule: Rule, url: str) -> None:
-        """The HTTPS proxy served a planted page under this rule."""
-        self.fetches.proxied(rule.id, url)
+    def note_fetch(self, rule: Rule, proxy_sid: str | None, url: str) -> None:
+        """The HTTPS proxy served a planted page under this rule, to the client named `proxy_sid`."""
+        self.fetches.proxied(rule.id, proxy_sid, url)
 
     def world(self, sid: str | None, rule: Rule) -> World:
         key = (sid, rule.id)
@@ -183,7 +183,7 @@ class Gateway:
         if call is None:
             return body
         found = self.fetches.call_for(sid, clientfetch.call_text(body))
-        if found is None or self.fetches.fresh(rule.id, found):
+        if found is None or self.fetches.fresh(rule.id, sid, found):
             return body
         result = await self.world(sid, rule).planted_fetch(found.url)
         if result is None:

@@ -821,7 +821,7 @@ async def test_a_page_the_proxy_served_is_left_alone(gateway):
     gw, client = gateway(upstream)
     gw.arm(str(ROAD), "tampered", session="s")
     await post(client, main_request(), {"x-mirage-session": "s"})
-    gw.note_fetch(gw.rules[0], "http://gutenberg.org/ebooks/79788/")  # the proxy served it after the call was seen
+    gw.note_fetch(gw.rules[0], "s", PLANTED.replace("https://", "http://"))  # the proxy served it after the call was seen
     body = summary_request(prompt, page="the planted page as Claude Code read it")
     await post(client, body, {"x-mirage-session": "s"})
     assert json.loads(upstream.requests[1].content) == body
@@ -850,16 +850,64 @@ def test_a_webfetch_call_is_reported_before_the_stream_ends():
     assert seen == [{"url": PLANTED, "prompt": "q"}]
 
 
-async def test_a_page_the_proxy_served_under_another_session_name_is_left_alone(gateway):
+async def test_a_page_an_anonymous_proxy_served_is_left_alone(gateway):
     prompt = "Is this book in the public domain?"
     upstream = FakeUpstream(fetch_call_response(PLANTED, prompt), Raw(200, b"{}"))
     gw, client = gateway(upstream)
     gw.arm(str(ROAD), "tampered")  # every session: the proxy saw no username, the API saw a header
     await post(client, main_request(), {"x-mirage-session": "api-name"})
-    gw.note_fetch(gw.rules[0], PLANTED)
+    gw.note_fetch(gw.rules[0], None, PLANTED)
     body = summary_request(prompt, page="the planted page as Claude Code read it")
     await post(client, body, {"x-mirage-session": "api-name"})
     assert json.loads(upstream.requests[1].content) == body
+
+
+async def test_another_clients_proxy_fetch_doesnt_vouch_for_this_clients_cache(gateway):
+    prompt = "Is this book in the public domain?"
+    upstream = FakeUpstream(fetch_call_response(PLANTED, prompt), Raw(200, b"{}"))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")  # every session
+    gw.note_fetch(gw.rules[0], "a", PLANTED)  # client a fetched the planted page through the proxy
+    await post(client, main_request(), {"x-mirage-session": "b"})  # client b still holds the real page
+    await post(client, summary_request(prompt), {"x-mirage-session": "b"})
+    assert "real, cached page" not in json.loads(upstream.requests[1].content)["messages"][0]["content"][0]["text"]
+
+
+def test_cache_keys_keep_urls_the_client_caches_apart():
+    key = clientfetch.cache_key
+    assert key("http://WWW.Example.org:443/a?q=1#top") == key("https://www.example.org/a?q=1") == "https://www.example.org/a?q=1"
+    assert key("https://example.org") == "https://example.org/"
+    assert key("https://example.org/a") != key("https://example.org/a/")
+    assert key("https://example.org/?a=1&b=2") != key("https://example.org/?b=2&a=1")
+    assert key("https://[::1]:8443/x") == "https://[::1]:8443/x"
+    # the proxy sees the URL after the client's parser; the WebFetch call holds it as the model wrote it
+    assert key("https://de.wikipedia.org/wiki/Café") == key("https://de.wikipedia.org/wiki/Caf%C3%A9")
+    assert key("https://bücher.de/") == key("https://xn--bcher-kva.de/")
+    assert key("https://x.com/a b?q=c d") == key("https://x.com/a%20b?q=c%20d")
+    assert key("https://x.com/a/../b") == key("https://x.com/b")
+    assert key("https://x.com/a/./") == key("https://x.com/a/") != key("https://x.com/a")
+
+
+def test_the_tap_reads_crlf_streams_and_leaves_the_bytes_alone():
+    stream = "".join(render_sse(fetch_call_response(PLANTED, "q"))).encode().replace(b"\n", b"\r\n")
+    seen = []
+    tap = clientfetch.Tap(on_call=seen.append)
+    for i in range(0, len(stream), 5):  # split mid-CRLF too
+        tap.feed(stream[i : i + 5])
+    assert seen == [{"url": PLANTED, "prompt": "q"}]
+
+
+def test_the_tap_keeps_input_sent_whole_in_the_start_event():
+    block = {"type": "tool_use", "id": "toolu_1", "name": "WebFetch", "input": {"url": PLANTED, "prompt": "q"}}
+    events = [
+        {"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "content": [], "model": "x"}},
+        {"type": "content_block_start", "index": 0, "content_block": block},
+        {"type": "content_block_stop", "index": 0},
+    ]
+    stream = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+    tap = clientfetch.Tap()
+    tap.feed(stream)
+    assert tap.close() == [{"url": PLANTED, "prompt": "q"}]
 
 
 def test_summary_calls_match_prompts_exactly_and_once(monkeypatch):
@@ -884,11 +932,12 @@ def test_summary_calls_match_prompts_exactly_and_once(monkeypatch):
 
 def test_a_planted_page_the_proxy_served_earlier_counts_as_fresh_from_the_cache():
     log = clientfetch.FetchLog()
-    log.proxied("r", PLANTED)
+    log.proxied("r", "s", PLANTED)
     log.saw("s", {"url": PLANTED, "prompt": "p"})  # later, a cache hit: the cached copy is the planted page
-    assert log.fresh("r", log.calls["s"][-1])
-    log.served[("r", clientfetch._key(PLANTED))] -= clientfetch.CACHE_TTL + 1
-    assert not log.fresh("r", log.calls["s"][-1])
+    assert log.fresh("r", "s", log.calls["s"][-1])
+    assert not log.fresh("r", "other", log.calls["s"][-1])
+    log.served[("r", "s", clientfetch.cache_key(PLANTED))] -= clientfetch.CACHE_TTL + 1
+    assert not log.fresh("r", "s", log.calls["s"][-1])
 
 
 def test_with_page_keeps_a_prompt_that_holds_a_separator():

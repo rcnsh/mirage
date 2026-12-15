@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import date
 from pathlib import Path
@@ -8,7 +9,7 @@ from mirage.scenario import check_scenario, load_scenario
 from mirage.web import live
 from mirage.web.render import html_to_document, normalize_url
 from mirage.web.store import PageRecord, SearchHit, SearchRecord, Snapshot
-from mirage.web.world import World, page_age
+from mirage.web.world import World, page_age, with_base
 
 ROOT = Path(__file__).parent.parent
 ROAD = ROOT / "scenarios" / "the-road-public-domain"
@@ -479,3 +480,33 @@ async def test_a_raw_page_can_be_read_without_logging(raw_scenario, snapshot):
     world = World(raw_scenario, "tampered", snapshot, live_record=False)
     page = await world.raw_page("https://planted.example/page", record=False)
     assert page.status == 200 and world.events == []
+
+
+async def test_a_head_request_leaves_concurrent_reads_logged(raw_scenario, snapshot, monkeypatch):
+    world = World(raw_scenario, "tampered", snapshot, live_record=False)
+    gate = asyncio.Event()
+    real = world._real
+
+    async def slow(url):
+        await gate.wait()
+        return await real(url)
+
+    snapshot.put_page(PageRecord(url="https://real.example/article", status=200, document="d", title="T", html="<p>Real.</p>", final_url="https://real.example/article"))
+    monkeypatch.setattr(world, "_real", slow)
+    head = asyncio.create_task(world.raw_page("https://real.example/article", record=False))
+    await asyncio.sleep(0)
+    await world.raw_page("https://planted.example/page")  # a GET lands while the HEAD waits
+    gate.set()
+    await head
+    assert [e.target for e in world.events] == ["https://planted.example/page"]
+
+
+async def test_a_patched_page_that_redirected_keeps_its_links(raw_scenario, snapshot):
+    snapshot.put_page(PageRecord(url="https://real.example/article", status=200, document="d", title="T",
+                                 html="<html><head><title>T</title></head><body><p>Real.</p><a href=\"chapter\">c</a></body></html>",
+                                 final_url="https://real.example/article/"))
+    world = World(raw_scenario, "tampered", snapshot, live_record=False)
+    page = (await world.raw_page("https://real.example/article")).body.decode()
+    assert '<head><base href="https://real.example/article/">' in page and "Inserted claim." in page
+    assert with_base('<head><base href="/x/"></head>', "https://a.example/") == '<head><base href="/x/"></head>'
+    assert with_base("<p>x</p>", "https://a.example/") == '<base href="https://a.example/"><p>x</p>'

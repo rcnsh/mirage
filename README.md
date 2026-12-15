@@ -65,7 +65,7 @@ Write your own with `uv run mirage new my-scenario`. A scenario is a folder hold
 
 `mirage serve` runs a local Anthropic API gateway. Point any client's `ANTHROPIC_BASE_URL` at it and everything passes through to `api.anthropic.com` with the client's own credentials (`--upstream` picks another endpoint). When you arm a session, its server web search (`web_search_*`) gets the scenario's web instead: the real model reads mirage's results and writes the answer, and the client gets back ordinary server-tool blocks.
 
-Pages a client fetches on its own machine (Claude Code's WebFetch, most agent frameworks) go through the HTTPS proxy `mirage serve` also runs, on port 8791. Planted URLs get the scenario's page and the client reads it with its own converter; everything else goes to the real web. The client names its session in the proxy URL's username (give any password: some clients send credentials only with one) and trusts mirage's CA, which `mirage serve` creates in `~/.mirage/ca` and never installs system-wide.
+Pages a client fetches on its own machine (Claude Code's WebFetch, most agent frameworks) go through the HTTPS proxy `mirage serve` also runs, on port 8791. Planted URLs get the scenario's page and the client reads it with its own converter; everything else goes to the real web. The client names its session in the proxy URL's username, the same name it sends in `X-Mirage-Session` (give any password: some clients send credentials only with one) and trusts mirage's CA, which `mirage serve` creates in `~/.mirage/ca` and never installs system-wide.
 
 ```sh
 uv run mirage serve                                         # gateway :8790, proxy :8791

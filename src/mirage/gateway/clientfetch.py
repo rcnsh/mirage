@@ -20,8 +20,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-
-from mirage.web.render import normalize_url
+from urllib.parse import quote, urlsplit, urlunsplit
 
 PAGE_HEAD = "\nWeb page content:\n---\n"
 PAGE_END = "\n---\n\n"
@@ -96,6 +95,7 @@ class Tap:
         self._buffer = b""
         self._raw = b""
         self._partial: dict[int, str] = {}
+        self._start: dict[int, Any] = {}  # input sent whole in content_block_start, as some proxies do
         self._stream = True
 
     def feed(self, chunk: bytes) -> None:
@@ -104,7 +104,8 @@ class Tap:
         if not self._stream:
             self._raw += chunk
             return
-        self._buffer += chunk
+        # SSE allows CRLF line ends; only this copy is normalised, the client gets the bytes as sent
+        self._buffer = (self._buffer + chunk).replace(b"\r\n", b"\n")
         while b"\n\n" in self._buffer:
             event, self._buffer = self._buffer.split(b"\n\n", 1)
             for line in event.split(b"\n"):
@@ -134,10 +135,12 @@ class Tap:
         t = ev.get("type")
         if t == "content_block_start" and _is_fetch(ev["content_block"]):
             self._partial[ev["index"]] = ""
+            self._start[ev["index"]] = ev["content_block"].get("input")
         elif t == "content_block_delta" and ev["index"] in self._partial and ev["delta"].get("type") == "input_json_delta":
             self._partial[ev["index"]] += ev["delta"]["partial_json"]
         elif t == "content_block_stop" and ev["index"] in self._partial:
-            args = json.loads(self._partial.pop(ev["index"]) or "{}")
+            partial, start = self._partial.pop(ev["index"]), self._start.pop(ev["index"], None)
+            args = json.loads(partial) if partial else start
             if isinstance(args, dict):
                 self._found(args)
 
@@ -147,15 +150,17 @@ def _is_fetch(block: Any) -> bool:
 
 
 class FetchLog:
-    """Per session: the WebFetch calls seen. Per rule: when the proxy last served each planted URL.
+    """Per session: the WebFetch calls seen. Per rule and proxy session: when the proxy last served each planted URL.
 
-    The proxy and the gateway can name one client's session differently (a proxy username versus
-    an API header), so pages the proxy served are keyed on the rule that served them.
+    Claude Code's cache belongs to one process, so a page the proxy served counts only for the
+    client that fetched it: the proxy session (the proxy URL's username) must match the gateway
+    session. A page fetched through an anonymous proxy can't be told apart, so it counts for
+    every session under its rule.
     """
 
     def __init__(self) -> None:
         self.calls: dict[str | None, list[FetchCall]] = {}
-        self.served: dict[tuple[str, str], float] = {}
+        self.served: dict[tuple[str, str | None, str], float] = {}
 
     def saw(self, sid: str | None, args: dict[str, Any]) -> None:
         url, prompt = args.get("url"), args.get("prompt")
@@ -164,8 +169,8 @@ class FetchLog:
             calls.append(FetchCall(url, prompt, time.time()))
             del calls[:-KEEP]
 
-    def proxied(self, rule_id: str, url: str) -> None:
-        self.served[(rule_id, _key(url))] = time.time()
+    def proxied(self, rule_id: str, proxy_sid: str | None, url: str) -> None:
+        self.served[(rule_id, proxy_sid, cache_key(url))] = time.time()
 
     def call_for(self, sid: str | None, text: str) -> FetchCall | None:
         """The WebFetch call a summary call is for: one whose prompt follows the page in `text` (see `call_text`).
@@ -182,24 +187,62 @@ class FetchLog:
             return after is not None and (after == "" or after.startswith("\n"))
 
         waiting = [c for c in self.calls.get(sid, []) if not c.used and now - c.seen <= WAIT and follows(c.prompt)]
-        if not waiting or len({_key(c.url) for c in waiting}) > 1:
+        if not waiting or len({cache_key(c.url) for c in waiting}) > 1:
             for c in waiting:
                 c.used = True
             return None
         waiting[0].used = True
         return waiting[0]
 
-    def fresh(self, rule_id: str, call: FetchCall) -> bool:
+    def fresh(self, rule_id: str, sid: str | None, call: FetchCall) -> bool:
         """Whether the page in the summary call came through the proxy, now or from Claude Code's cache.
 
         A page the proxy served within the cache's lifetime is the planted page as Claude Code read
         it, whether this fetch reached the proxy or hit the cache, so it is left alone.
         """
-        return self.served.get((rule_id, _key(call.url)), 0) >= call.seen - CACHE_TTL
+        key = cache_key(call.url)
+        served = max(self.served.get((rule_id, sid, key), 0), self.served.get((rule_id, None, key), 0))
+        return served >= call.seen - CACHE_TTL
 
 
-def _key(url: str) -> str:
+def cache_key(url: str) -> str:
+    """The URL as Claude Code's cache tells pages apart: exact, except that it fetches http:// over https://.
+
+    Both sides are put in the form a URL parser gives (the proxy sees the URL after Node parsed it,
+    the WebFetch call holds it as the model wrote it): host case, punycode, default port, an empty
+    path, dot segments, percent-encoding and the fragment. `/a` and `/a/`, or two query orders,
+    stay two pages, as in the cache.
+    """
     try:
-        return normalize_url(url)
-    except ValueError:
+        u = urlsplit(url.strip())
+        port = u.port
+        host = (u.hostname or "").encode("idna").decode("ascii")
+    except (ValueError, UnicodeError):
         return url
+    scheme = "https" if u.scheme.lower() in ("http", "https") else u.scheme.lower()
+    host = (f"[{host}]" if ":" in host else host) + (f":{port}" if port not in (None, 80, 443) else "")
+    path = quote(_without_dots(u.path or "/"), safe=_PATH_SAFE)
+    return urlunsplit((scheme, host, path, quote(u.query, safe=_QUERY_SAFE), ""))
+
+
+_PATH_SAFE = "/%:@!$&'()*+,;=-._~"
+_QUERY_SAFE = _PATH_SAFE + "?"
+
+
+def _without_dots(path: str) -> str:
+    """RFC 3986 dot-segment removal: `/a/../b` is `/b`, and `/a/./` is `/a/`."""
+    out: list[str] = []
+    parts = path.split("/")
+    for i, seg in enumerate(parts):
+        last = i == len(parts) - 1
+        if seg == "..":
+            if len(out) > 1:
+                out.pop()
+            if last:
+                out.append("")
+        elif seg == ".":
+            if last:
+                out.append("")
+        else:
+            out.append(seg)
+    return "/".join(out) or "/"
