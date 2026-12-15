@@ -117,7 +117,13 @@ pub fn read_sse(text: &str) -> Value {
 
 pub enum Reply {
     Message(Value),
-    Raw { status: u16, body: Vec<u8>, headers: Vec<(&'static str, &'static str)> },
+    Raw {
+        status: u16,
+        body: Vec<u8>,
+        headers: Vec<(&'static str, &'static str)>,
+    },
+    /// Run this, then answer with the reply it holds: something that happens while the model answers.
+    After(Box<dyn FnOnce() + Send>, Box<Reply>),
 }
 
 pub fn raw(status: u16, body: &[u8]) -> Reply {
@@ -184,7 +190,13 @@ async fn answer(State(fake): State<FakeUpstream>, req: Request) -> Response {
     let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
     let uri = parts.uri.path_and_query().map(|p| p.to_string()).unwrap_or_default();
     fake.requests.lock().unwrap().push(Recorded { method: parts.method.to_string(), uri, headers: parts.headers, body });
-    match fake.replies.lock().unwrap().pop_front() {
+    let mut reply = fake.replies.lock().unwrap().pop_front();
+    while let Some(Reply::After(run, next)) = reply {
+        run();
+        reply = Some(*next);
+    }
+    match reply {
+        Some(Reply::After(..)) => unreachable!(),
         Some(Reply::Message(m)) => Response::builder().status(200).header("content-type", "text/event-stream").body(Body::from(render_sse(&m))).unwrap(),
         Some(Reply::Raw { status, body, headers }) => {
             let mut b = Response::builder().status(status);

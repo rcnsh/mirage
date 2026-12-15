@@ -237,7 +237,11 @@ pub fn headline() -> Value {
 /// writing each sample to the log as it finishes. A sample that fails is recorded with its error and the run
 /// carries on. Returns the closed log.
 pub async fn run_eval(options: &EvalOptions, deps: EvalDeps, control: RunControl) -> Result<EvalRun, Error> {
-    let environment = Arc::new(load_environment(&options.environment)?);
+    // Frozen: edits saved while the run goes on never reach its samples, and the digest it
+    // records names the pages they read.
+    let mut environment = load_environment(&options.environment)?;
+    environment.freeze();
+    let environment = Arc::new(environment);
     let problems = check_eval(&environment);
     if !problems.is_empty() {
         return Err(Error::Problems { path: options.environment.clone(), problems });

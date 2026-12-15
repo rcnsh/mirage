@@ -204,11 +204,12 @@ impl World {
         &self.environment
     }
 
-    /// The same web with `environment` (an edited copy of its own) in its place, sharing the
-    /// log, the snapshot and the live recorder: what a session browses after an edit. A search
-    /// or fetch still running on this web logs into the same log as the new one.
-    pub fn reloaded(&self, environment: impl Into<Arc<Environment>>) -> World {
-        let mut world = World::new(environment, self.variant, self.snapshot.clone(), self.live.clone());
+    /// The same web with `environment` (an edited copy of its own) in its place, reading
+    /// `snapshot` (its recorded web, which moves if the edit changed `web`), and sharing the log
+    /// and the live recorder: what a session browses after an edit. A search or fetch still
+    /// running on this web logs into the same log as the new one.
+    pub fn reloaded(&self, environment: impl Into<Arc<Environment>>, snapshot: Snapshot) -> World {
+        let mut world = World::new(environment, self.variant, snapshot, self.live.clone());
         world.events = self.events.clone();
         world
     }
@@ -334,7 +335,7 @@ impl World {
 
     /// An environment file's text with line endings normalized, as Python's `read_text()` gives it.
     fn read(&self, file: &str) -> Option<String> {
-        let text = std::fs::read_to_string(self.environment.path(file)).ok()?;
+        let text = String::from_utf8(self.environment.file_bytes(&self.environment.path(file))?).ok()?;
         Some(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text })
     }
 

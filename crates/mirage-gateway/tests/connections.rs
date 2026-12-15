@@ -100,6 +100,27 @@ async fn the_proxy_serves_the_conversation_that_asked_for_the_page() {
 }
 
 #[tokio::test]
+async fn two_conversations_fetching_one_url_each_get_one_fetch_in_order() {
+    let fetch = || -> common::Reply { msg(vec![json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": PLANTED, "prompt": "q"}})], "tool_use", None).into() };
+    let h = harness(vec![fetch(), fetch()]).await;
+    h.arm(Tampered, Some("c"));
+    h.arm(Control, Some("x"));
+    let main = json!({"model": "claude-opus-5-5", "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "read it"}]});
+    h.post(&main, on("c", "x")).await.text().await.unwrap();
+    h.post(&main, on("c", "y")).await.text().await.unwrap();
+
+    // x asked first, so the first fetch is x's (on the control web) and the second y's.
+    h.gw.proxy_answer(Some("c"), "GET", PLANTED).await;
+    assert_eq!((h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len()), (1, 0));
+    h.gw.proxy_answer(Some("c"), "GET", PLANTED).await;
+    assert_eq!((h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len()), (1, 1));
+    assert!(h.gw.web_log(Some("x"))[0].event.planted.is_empty(), "x is on the control web");
+    assert_eq!(h.gw.web_log(Some("y"))[0].event.planted, [PLANTED]);
+    // A third fetch (a retry) goes with the latest call.
+    assert_eq!(h.gw.proxy_who(Some("c"), PLANTED), who("c", "y"));
+}
+
+#[tokio::test]
 async fn a_connections_only_conversation_gets_its_proxy_fetches() {
     let h = harness(searched()).await;
     h.arm(Tampered, Some("c"));
@@ -194,6 +215,37 @@ async fn a_search_still_running_on_the_web_before_an_edit_is_logged() {
     // The old request's search still reaches the conversation's log.
     before.search(QUERY, None).await;
     assert_eq!(h.gw.web_log(Some("x")).len(), 1);
+
+    // An edit that names another recorded web reads and records there from then on.
+    std::fs::write(root.join("environment.yaml"), "id: book\nnow: 2026-12-15\nweb: elsewhere\n").unwrap();
+    let moved = h.gw.world(&me, &rule).unwrap();
+    assert!(moved.snapshot().root().ends_with("elsewhere"), "{:?}", moved.snapshot().root());
+    assert_eq!(h.gw.web_log(Some("x")).len(), 1, "the log goes on");
+}
+
+#[tokio::test]
+async fn an_edit_made_while_the_model_answers_reaches_its_next_search() {
+    let h_root = std::sync::Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+    let r = h_root.clone();
+    let unplant = move || {
+        let root = r.lock().unwrap().clone().unwrap();
+        std::fs::write(root.join("environment.yaml"), "id: book\nnow: 2026-12-15\n").unwrap();
+    };
+    // One request, two searches: the planted page is taken out between them.
+    let replies = vec![
+        msg(vec![search_call("toolu_1")], "tool_use", None).into(),
+        common::Reply::After(Box::new(unplant), Box::new(msg(vec![search_call("toolu_2")], "tool_use", None).into())),
+        end(vec![text("ok")]).into(),
+    ];
+    let h = harness(replies).await;
+    let root = editable(&h);
+    *h_root.lock().unwrap() = Some(root.clone());
+    h.gw.arm(&root, Tampered, Some("c"), None).unwrap();
+    h.ask(&search_request(), on("c", "x")).await;
+    let log = h.gw.web_log(Some("x"));
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].event.planted, [PLANTED]);
+    assert!(log[1].event.planted.is_empty(), "{:?}", log[1].event);
 }
 
 #[tokio::test]

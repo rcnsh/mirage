@@ -209,17 +209,19 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(col().key("connections-scroll").grow(1.0).shrink().w(0.0).h_full().min_h(0.0).scroll(ScrollSpec::default()).child(detail(s, k, layer)))
 }
 
-fn environment_tag(k: &Kit, rule: Option<&Rule>) -> El {
-    match rule {
-        Some(r) => row().gap(6.0).items_center().child(ui::web_badge(k, &r.variant)).child(ui::faint(k, short_name(&r.environment).to_owned()).shrink().truncate()),
-        None => ui::faint(k, "real web"),
+/// The environment a row reads: its own rule's, else (`inherited`) the default for every client.
+fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El {
+    match (rule, inherited) {
+        (Some(r), _) => row().gap(6.0).items_center().child(ui::web_badge(k, &r.variant)).child(ui::faint(k, short_name(&r.environment).to_owned()).shrink().truncate()),
+        (None, Some(r)) => row().gap(6.0).items_center().child(ui::web_badge(k, &r.variant)).child(ui::faint(k, format!("{} · default", short_name(&r.environment))).shrink().truncate()),
+        (None, None) => ui::faint(k, "real web"),
     }
 }
 
 fn list(s: &State, k: &Kit) -> El {
     let c = &s.connections;
     let mut items = col().w_full().gap(2.0);
-    let entry = |key: String, name: String, title: String, count: String, rule: Option<&Rule>, selected: bool| {
+    let entry = |key: String, name: String, title: String, count: String, rule: Option<&Rule>, inherited: Option<&Rule>, selected: bool| {
         col()
             .key(key)
             .w_full()
@@ -230,19 +232,20 @@ fn list(s: &State, k: &Kit) -> El {
             .fill(if selected { k.c.layer_02 } else { k.c.page })
             .on_press(move |s: &mut State| select(s, &name))
             .child(row().w_full().gap(6.0).items_center().child(text(title).font(k.ty.ui).color(k.c.text_base).shrink().truncate()).child(ui::spacer()).child(ui::faint(k, count)))
-            .child(environment_tag(k, rule))
+            .child(environment_tag(k, rule, inherited))
     };
     let conversations = |n: usize| if n == 1 { "1 conversation".to_string() } else { format!("{n} conversations") };
     for x in &c.connections {
         let count = conversations(x.conversations.len());
-        items = items.child(entry(format!("connection-{}", x.name), x.name.clone(), x.name.clone(), count, x.rule.as_ref(), c.selected.as_deref() == Some(x.name.as_str())));
+        items = items.child(entry(format!("connection-{}", x.name), x.name.clone(), x.name.clone(), count, x.rule.as_ref(), c.everyone.as_ref(), c.selected.as_deref() == Some(x.name.as_str())));
     }
     items = items.child(entry(
         "connection-every-client".into(),
         EVERY_CLIENT.into(),
-        "No connection".into(),
+        "Every client".into(),
         conversations(c.loose.len()),
         c.everyone.as_ref(),
+        None,
         c.selected.as_deref() == Some(EVERY_CLIENT),
     ));
     let new = col()
@@ -288,7 +291,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let rule = if every { c.everyone.clone() } else { row_.and_then(|x| x.rule.clone()) };
     let conversations: Vec<Session> = if every { c.loose.clone() } else { row_.map(|x| x.conversations.clone()).unwrap_or_default() };
 
-    let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, if every { "Clients with no connection".to_owned() } else { selected.clone() }));
+    let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, if every { "Every client".to_owned() } else { selected.clone() }));
     if !every {
         head = head.child(ui::badge(k, if row_.is_some_and(|x| x.saved) { "saved" } else { "seen" }, BadgeVariant::Subtle));
     }
@@ -310,7 +313,8 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .key("connection-message"),
         );
     }
-    body = body.child(environment_panel(s, k, layer, rule.as_ref(), (!every).then(|| selected.clone())));
+    let inherited = if every { None } else { c.everyone.as_ref() };
+    body = body.child(environment_panel(s, k, layer, rule.as_ref(), inherited, (!every).then(|| selected.clone())));
     // Setup comes first until a client has used the connection; after that the conversations
     // matter more, so it moves to the bottom.
     let setup_first = conversations.is_empty();
@@ -330,12 +334,19 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     body
 }
 
-fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule>, target: Option<String>) -> El {
+fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule>, inherited: Option<&Rule>, target: Option<String>) -> El {
     let c = &s.connections;
     let names = s.environment_names();
-    let current = match rule {
-        Some(r) => row().gap(8.0).items_center().child(ui::muted(k, "Reading")).child(ui::mono(k, short_name(&r.environment).to_owned())).child(ui::web_badge(k, &r.variant)),
-        None => row().gap(8.0).items_center().child(ui::muted(k, "Reading the real web: nothing attached.")),
+    let current = match (rule, inherited) {
+        (None, Some(r)) => row()
+            .gap(8.0)
+            .items_center()
+            .child(ui::muted(k, "Reading"))
+            .child(ui::mono(k, short_name(&r.environment).to_owned()))
+            .child(ui::web_badge(k, &r.variant))
+            .child(ui::muted(k, "the default for every client. Attach one here to override it.")),
+        (Some(r), _) => row().gap(8.0).items_center().child(ui::muted(k, "Reading")).child(ui::mono(k, short_name(&r.environment).to_owned())).child(ui::web_badge(k, &r.variant)),
+        (None, None) => row().gap(8.0).items_center().child(ui::muted(k, "Reading the real web: nothing attached.")),
     };
     let rule_id = rule.map(|r| r.id.clone());
     let (environment, web) = (c.attach_environment.clone(), c.attach_web);
@@ -360,7 +371,11 @@ fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule
         .child(SegmentedControl::new(&WEBS, Some(c.attach_web)).label("Web").width(Some(200.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.attach_web = i).build(k).key("attach-web"))
         .child(Button::new("Attach").variant(ButtonVariant::Contrast).disabled(c.busy).on_press(move |s: &mut State| attach(s, environment.clone(), web, target_attach.clone())).build(k).key("attach"))
         .child(Button::new("Detach").variant(ButtonVariant::Ghost).disabled(rule_id.is_none()).on_press(move |s: &mut State| detach(s, rule_id.clone())).build(k).key("detach"));
-    let hint = if target.is_some() { "Applies to every conversation on this connection, from its next search or fetch." } else { "Applies to every client that names no connection." };
+    let hint = if target.is_some() {
+        "Applies to every conversation on this connection, from its next search or fetch."
+    } else {
+        "The default for every client: each connection and conversation without an environment of its own reads this. The conversations below name no connection."
+    };
     ui::panel(k).key("environment-panel").child(ui::title(k, "Environment")).child(current).child(controls).child(ui::faint(k, hint))
 }
 

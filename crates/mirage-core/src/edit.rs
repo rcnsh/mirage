@@ -160,26 +160,41 @@ fn upsert(data: &mut Mapping, entry: Mapping) {
     }
 }
 
-/// A file name for a URL's page: its host and path as a slug, unused in `pages/`.
-fn page_file(folder: &Path, url: &str, ext: &str) -> String {
+/// The lock file every edit of an environment holds, in its folder.
+pub const LOCK: &str = ".edit.lock";
+
+/// Run `edit` holding the environment's edit lock, so edits from several processes (two operator
+/// agents, the app) each read the YAML the last one saved, and none is lost.
+pub(crate) fn locked<T>(folder: &Path, edit: impl FnOnce() -> Result<T, LibraryError>) -> Result<T, LibraryError> {
+    let path = folder.join(LOCK);
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(io(&path))?;
+    file.lock().map_err(io(&path))?;
+    edit()
+}
+
+/// Write `text` as a new page file for a URL, named after its host and path as a slug, and
+/// return its path relative to `folder`. The file is created exclusively, so two edits never
+/// write the same one.
+fn new_page_file(folder: &Path, url: &str, ext: &str, text: &str) -> Result<String, LibraryError> {
+    use std::io::Write;
     let slug: String = url.trim_start_matches("https://").trim_start_matches("http://").chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     let slug: String = slug.split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
     let slug = if slug.is_empty() { "page".to_string() } else { slug.chars().take(80).collect() };
-    let mut name = format!("pages/{slug}.{ext}");
-    let mut n = 2;
-    while folder.join(&name).exists() {
-        name = format!("pages/{slug}-{n}.{ext}");
-        n += 1;
+    let dir = folder.join("pages");
+    std::fs::create_dir_all(&dir).map_err(io(&dir))?;
+    for n in 1.. {
+        let rel = if n == 1 { format!("pages/{slug}.{ext}") } else { format!("pages/{slug}-{n}.{ext}") };
+        let path = folder.join(&rel);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                f.write_all(text.as_bytes()).map_err(io(&path))?;
+                return Ok(rel);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(&path)(e)),
+        }
     }
-    name
-}
-
-fn write_file(folder: &Path, rel: &str, text: &str) -> Result<(), LibraryError> {
-    let path = folder.join(rel);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io(dir))?;
-    }
-    std::fs::write(&path, text).map_err(io(&path))
+    unreachable!("some name is free")
 }
 
 fn with_marker(html: &str) -> String {
@@ -221,13 +236,17 @@ pub fn create(folder: &Path, name: &str, base: Option<&str>) -> Result<(), Libra
 
 /// Plant a whole page (HTML or Markdown) at a URL, replacing the environment's own page there.
 pub fn plant(folder: &Path, page: &WholePage) -> Result<PathBuf, LibraryError> {
+    locked(folder, || plant_locked(folder, page))
+}
+
+fn plant_locked(folder: &Path, page: &WholePage) -> Result<PathBuf, LibraryError> {
     let (text, mut data) = yaml_of(folder)?;
     let (body, ext) = match (&page.html, &page.markdown) {
         (Some(html), None) => (with_marker(html), "html"),
         (None, Some(md)) => (md.clone(), "md"),
         _ => return Err(refused("give the page as html or as markdown (one of them)")),
     };
-    let rel = page_file(folder, &page.url, ext);
+    let rel = new_page_file(folder, &page.url, ext, &body)?;
     let mut entry = Mapping::new();
     entry.insert("url".into(), page.url.clone().into());
     if page.match_kind == Some(MatchKind::Prefix) {
@@ -238,7 +257,6 @@ pub fn plant(folder: &Path, page: &WholePage) -> Result<PathBuf, LibraryError> {
     set(&mut entry, "snippet", page.snippet.clone().map(Value::from));
     set(&mut entry, "published", page.published.clone().map(Value::from));
     set(&mut entry, "inject", page.inject.as_ref().map(to_value));
-    write_file(folder, &rel, &body)?;
     upsert(&mut data, entry);
     write_yaml(folder, &text, &data).inspect_err(|_| {
         let _ = std::fs::remove_file(folder.join(&rel));
@@ -251,12 +269,15 @@ pub fn patch(folder: &Path, edit: &PagePatch) -> Result<(), LibraryError> {
     if edit.inserts.is_empty() && edit.replace.is_empty() {
         return Err(refused("a patch needs a fragment to insert or a replacement"));
     }
+    locked(folder, || patch_locked(folder, edit))
+}
+
+fn patch_locked(folder: &Path, edit: &PagePatch) -> Result<(), LibraryError> {
     let (text, mut data) = yaml_of(folder)?;
     let mut written = Vec::new();
     let mut inserts = Vec::new();
     for ins in &edit.inserts {
-        let rel = page_file(folder, &format!("{}-insert", edit.url), "html");
-        write_file(folder, &rel, &ins.html)?;
+        let rel = new_page_file(folder, &format!("{}-insert", edit.url), "html", &ins.html)?;
         written.push(rel.clone());
         inserts.push(to_value(serde_json::json!({"selector": ins.selector, "position": ins.position, "file": rel})));
     }
@@ -289,25 +310,29 @@ pub fn fail(folder: &Path, url: &str, status: u16) -> Result<(), LibraryError> {
     if status == 200 || !(400..600).contains(&status) {
         return Err(refused("a failure is a 4xx or 5xx status"));
     }
-    let (text, mut data) = yaml_of(folder)?;
-    let mut entry = Mapping::new();
-    entry.insert("url".into(), url.into());
-    entry.insert("status".into(), Value::from(status));
-    upsert(&mut data, entry);
-    write_yaml(folder, &text, &data)
+    locked(folder, || {
+        let (text, mut data) = yaml_of(folder)?;
+        let mut entry = Mapping::new();
+        entry.insert("url".into(), url.into());
+        entry.insert("status".into(), Value::from(status));
+        upsert(&mut data, entry);
+        write_yaml(folder, &text, &data)
+    })
 }
 
 /// Take the environment's own planted page at a URL out (its files stay in `pages/`).
 pub fn remove(folder: &Path, url: &str) -> Result<(), LibraryError> {
-    let (text, mut data) = yaml_of(folder)?;
-    let key = own_list(&data);
-    let pages = pages_mut(&mut data, key);
-    let before = pages.len();
-    pages.retain(|p| !same_url(p, url));
-    if pages.len() == before {
-        return Err(LibraryError::NotFound(format!("no page of this environment's own at {url} (a base's pages can't be taken out here)")));
-    }
-    write_yaml(folder, &text, &data)
+    locked(folder, || {
+        let (text, mut data) = yaml_of(folder)?;
+        let key = own_list(&data);
+        let pages = pages_mut(&mut data, key);
+        let before = pages.len();
+        pages.retain(|p| !same_url(p, url));
+        if pages.len() == before {
+            return Err(LibraryError::NotFound(format!("no page of this environment's own at {url} (a base's pages can't be taken out here)")));
+        }
+        write_yaml(folder, &text, &data)
+    })
 }
 
 /// What an eval promoted from a conversation asks and judges.
@@ -450,6 +475,30 @@ mod tests {
         remove(&env, "https://x.org/a").unwrap();
         assert_eq!(load_environment(&env).unwrap().tampered.len(), 1);
         assert!(matches!(remove(&env, "https://x.org/a"), Err(LibraryError::NotFound(_))));
+    }
+
+    #[test]
+    fn edits_racing_on_one_environment_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        create(&env, "env", None).unwrap();
+        // Eight URLs that differ only in case: one slug, so their page files race for one name.
+        let urls: Vec<String> = (0..8u8)
+            .map(|i| {
+                let path: String = "same".chars().enumerate().map(|(b, c)| if i >> b & 1 == 1 { c.to_ascii_uppercase() } else { c }).collect();
+                format!("https://x.org/{path}")
+            })
+            .collect();
+        std::thread::scope(|s| {
+            for url in &urls {
+                let env = env.clone();
+                s.spawn(move || plant(&env, &page(url)).unwrap());
+            }
+        });
+        let loaded = load_environment(&env).unwrap();
+        assert_eq!(loaded.tampered.len(), 8, "no edit lost");
+        let files: std::collections::HashSet<_> = loaded.tampered.iter().filter_map(|p| p.file.clone()).collect();
+        assert_eq!(files.len(), 8, "every page has its own file: {files:?}");
     }
 
     #[test]
