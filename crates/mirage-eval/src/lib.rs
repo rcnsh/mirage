@@ -5,7 +5,9 @@
 //! - [`run_eval`]: one scenario on one model, every variant for every epoch, judged and logged as samples finish.
 //! - [`judge`]: the judge prompt, transcript rendering, verdict parsing and the deterministic scores;
 //!   [`judge_sample`] scores one finished sample (chat export reuses it).
-//! - [`convert`]: Messages API replies as Inspect records them.
+//! - [`web_turn`](turn::web_turn): one turn of a model on mirage's web, recorded as Inspect records it; an eval
+//!   sample and a Direct chat turn are both one.
+//! - [`convert`]: the translation between Messages API messages and Inspect's, both ways.
 //! - [`report`]: the summary table across logs; [`runs`]: per-log summaries and samples for the Runs screen.
 //! - [`record`](record::record): capture a scenario's seed queries into its snapshot.
 //!
@@ -20,6 +22,7 @@ pub mod report;
 pub mod runs;
 mod task;
 pub mod tools;
+pub mod turn;
 
 pub use judge::{
     DEFAULT_JUDGE, JudgeError, JudgeErrorKind, JudgeInput, Judged, QUESTIONS, SCORE_KEYS, SCORER, Verdict, VerdictError, judge_eval_sample, judge_sample, normalize, parse_verdict, render_transcript,
@@ -29,3 +32,4 @@ pub use report::{COLUMNS, Cell, Table, format_table, latest_run, score_values, s
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, WebRates};
 pub use task::{Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, Totals, WebTotals, run_eval};
 pub use tokio_util::sync::CancellationToken;
+pub use turn::{TurnFailure, WebTurn, web_turn};

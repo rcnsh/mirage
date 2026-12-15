@@ -153,47 +153,6 @@ pub fn tool_messages(results: &Message, calls: &HashMap<String, String>, error_k
         .collect()
 }
 
-/// A finished tool loop as Inspect's messages and last output: each reply as an assistant message, each batch
-/// of tool results as tool messages. `responses` are the loop's replies in order, `times` each call's seconds,
-/// and `filtered` the API message when the last call was blocked by the output filter (recorded as
-/// [`content_filtered_output`] for `model`). The last output is None when no call returned.
-pub fn loop_transcript(
-    messages: &[Message],
-    responses: &[Response],
-    times: &[f64],
-    has_tools: bool,
-    filtered: Option<(&str, &str)>,
-    error_kinds: &HashMap<String, String>,
-) -> (Vec<ChatMessage>, Option<ModelOutput>) {
-    let mut out = Vec::new();
-    let mut last = None;
-    let mut calls = HashMap::new();
-    let mut replies = responses.iter().zip(times.iter().map(|t| Some(*t)).chain(std::iter::repeat(None)));
-    for message in messages {
-        match message.role {
-            Role::Assistant => match replies.next() {
-                Some((response, time)) => {
-                    let assistant = assistant_message(response, has_tools);
-                    for call in assistant.tool_calls.iter().flatten() {
-                        calls.insert(call.id.clone(), call.function.clone());
-                    }
-                    out.push(ChatMessage::Assistant(assistant.clone()));
-                    last = Some(model_output(response, assistant, time));
-                }
-                None => {
-                    if let Some((model, api_message)) = filtered {
-                        let output = content_filtered_output(model, api_message);
-                        out.push(ChatMessage::Assistant(output.message().cloned().expect("one choice")));
-                        last = Some(output);
-                    }
-                }
-            },
-            Role::User => out.extend(tool_messages(message, &calls, error_kinds)),
-        }
-    }
-    (out, last)
-}
-
 // Inspect messages back into the Messages API: the other direction, for a history sent again.
 
 /// What Inspect's Anthropic provider sends for an empty message or text.

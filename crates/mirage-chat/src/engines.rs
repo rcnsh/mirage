@@ -4,16 +4,14 @@
 //! [`DirectEngine`] is mirage's tool clones on the model's API: the same tools, results, request
 //! config and recorded messages `mirage run` uses, so a chat turn and an eval sample see the same thing.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use mirage_core::World;
-use mirage_eval::convert::{api_messages, assistant_message, content_filtered_output, tool_messages};
-use mirage_eval::tools::{WebTools, web_tools};
+use mirage_eval::{TurnFailure, web_turn};
 use mirage_inspect::ChatMessage;
 use mirage_model::names::api_id;
-use mirage_model::{Error as ModelError, LoopConfig, Message, Model, Request, Response, Role, run_tool_loop};
+use mirage_model::{LoopConfig, Model};
 use serde_json::{Map, Value};
 
 /// Hears each message of a turn as it is added: an assistant message, or one tool result.
@@ -102,27 +100,6 @@ impl DirectEngine {
     }
 }
 
-/// The model, noting each reply (and a filtered one's message) so each assistant message the
-/// loop appends can be recorded as Inspect recorded that reply.
-struct Recorder<'a> {
-    inner: &'a dyn Model,
-    last: Mutex<Option<Response>>,
-    filtered: Mutex<Option<String>>,
-}
-
-#[async_trait]
-impl Model for Recorder<'_> {
-    async fn generate(&self, request: &Request) -> Result<Response, ModelError> {
-        let reply = self.inner.generate(request).await;
-        match &reply {
-            Ok(r) => *self.last.lock().expect("recorder lock") = Some(r.clone()),
-            Err(ModelError::ContentFiltered { message, .. }) => *self.filtered.lock().expect("recorder lock") = Some(message.clone()),
-            Err(_) => {}
-        }
-        reply
-    }
-}
-
 #[async_trait]
 impl Engine for DirectEngine {
     fn check_model(&self, model: &str) -> Option<String> {
@@ -131,45 +108,11 @@ impl Engine for DirectEngine {
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
         let model_id = api_id(&ctx.model).ok_or_else(|| TurnError::new("ChatError", format!("the direct engine runs Anthropic models only, not '{}'", ctx.model)))?;
-        let (system, messages) = api_messages(&ctx.history);
-        let mut request = Request::for_model(&model_id).with_tools(web_tools());
-        request.system = system;
-        request.messages = messages;
-        let tools = WebTools::new(ctx.world.clone());
-        let recorder = Recorder { inner: &*self.model, last: Mutex::default(), filtered: Mutex::default() };
-        let mut calls: HashMap<String, String> = HashMap::new();
-        let mut turn = Turn::default();
-        let mut record = |message: &Message| {
-            let converted = match message.role {
-                Role::Assistant => {
-                    let assistant = match recorder.last.lock().expect("recorder lock").take() {
-                        Some(reply) => assistant_message(&reply, true),
-                        // The loop records the output filter's stock refusal without a reply.
-                        None => {
-                            let api_message = recorder.filtered.lock().expect("recorder lock").clone().unwrap_or_default();
-                            content_filtered_output(&model_id, &api_message).message().cloned().expect("one choice")
-                        }
-                    };
-                    for call in assistant.tool_calls.iter().flatten() {
-                        calls.insert(call.id.clone(), call.function.clone());
-                    }
-                    vec![ChatMessage::Assistant(assistant)]
-                }
-                Role::User => tool_messages(message, &calls, &tools.error_kinds()),
-            };
-            for m in converted {
-                on_message(m.clone());
-                turn.messages.push(m);
-            }
-        };
-        let outcome = run_tool_loop(&recorder, request, &tools, &self.config, &mut record).await;
-        drop(record);
-        match outcome {
-            Ok(outcome) => {
-                turn.stop_reason = Some(outcome.end.stop_reason().to_owned());
-                Ok(turn)
-            }
-            Err(e) => Err(TurnError::new("ModelError", e.error.to_string())),
+        let turn = web_turn(&*self.model, &model_id, ctx.world.clone(), &ctx.history, &self.config, &mut |m| on_message(m.clone())).await;
+        match turn.end {
+            Ok(end) => Ok(Turn { messages: turn.messages, stop_reason: Some(end.stop_reason().to_owned()), meta: Map::new() }),
+            Err(e @ TurnFailure::Model(_)) => Err(TurnError::new("ModelError", e.to_string())),
+            Err(e @ TurnFailure::Web(_)) => Err(TurnError::new("WebError", e.to_string())),
         }
     }
 }
