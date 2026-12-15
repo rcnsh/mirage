@@ -61,7 +61,8 @@ impl Bridge {
     /// Follows an SSE stream on a thread for as long as `generation` still holds `mine`, reconnecting
     /// with backoff when it drops. Each event goes to `on_event` on the UI thread; `on_state`
     /// hears about connects, drops and refusals. A stream that closes cleanly (a finished job's)
-    /// stops unless `reopen` is set.
+    /// stops unless `reopen` is set. A `lagged` event means the server dropped a reader that fell
+    /// behind: the stream reconnects at once, and the replay is deduplicated by the caller.
     pub fn follow(
         &self,
         path: String,
@@ -81,9 +82,13 @@ impl Bridge {
                     true
                 });
                 let mut got_any = false;
+                let mut lagged = false;
                 let end = b.client.stream(&path, |event, data| {
                     if !live() {
                         return false;
+                    }
+                    if event == "lagged" {
+                        lagged = true;
                     }
                     if !got_any {
                         got_any = true;
@@ -105,6 +110,9 @@ impl Bridge {
                 });
                 if got_any {
                     backoff = 1;
+                }
+                if after_close(&end, lagged) == AfterClose::Reconnect {
+                    continue;
                 }
                 match end {
                     StreamEnd::Stopped => return,
@@ -144,6 +152,21 @@ impl Bridge {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum AfterClose {
+    Reconnect,
+    Other,
+}
+
+/// A clean close after `lagged` reconnects straight away (no backoff), even on a stream that
+/// doesn't reopen; any other end is handled by `follow`.
+fn after_close(end: &StreamEnd, lagged: bool) -> AfterClose {
+    match end {
+        StreamEnd::Closed if lagged => AfterClose::Reconnect,
+        _ => AfterClose::Other,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamState {
     Idle,
@@ -162,5 +185,17 @@ impl StreamState {
             StreamState::Retrying { why, seconds } => format!("stream dropped ({why}); retrying in {seconds}s"),
             StreamState::Refused(m) => format!("stream refused: {m}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lagged_stream_reconnects() {
+        assert_eq!(after_close(&StreamEnd::Closed, true), AfterClose::Reconnect);
+        assert_eq!(after_close(&StreamEnd::Closed, false), AfterClose::Other);
+        assert_eq!(after_close(&StreamEnd::Stopped, true), AfterClose::Other);
     }
 }
