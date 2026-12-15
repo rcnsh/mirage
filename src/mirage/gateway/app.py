@@ -36,6 +36,7 @@ from mirage.web.world import World
 
 if TYPE_CHECKING:
     from mirage.chat.service import ChatService
+    from mirage.workbench import Workbench
 
 DEFAULT_UPSTREAM = "https://api.anthropic.com"
 log = logging.getLogger(__name__)
@@ -345,7 +346,14 @@ def _chat_routes(chats: ChatService, guarded, log_dir: Path) -> list[Route]:
     return chat_routes(chats, guarded, log_dir)
 
 
-def create_app(gateway: Gateway, chats: ChatService | None = None, log_dir: Path = Path("logs")) -> Starlette:
+def _workbench_routes(workbench: Workbench, guarded) -> list[Route]:
+    from mirage.workbench.api import InspectView, workbench_routes
+
+    workbench.view = workbench.view or InspectView(workbench.runs)
+    return workbench_routes(workbench.runs, workbench.scenarios, workbench.jobs, workbench.view, guarded)
+
+
+def create_app(gateway: Gateway, chats: ChatService | None = None, log_dir: Path = Path("logs"), workbench: Workbench | None = None) -> Starlette:
     def guarded(handler):
         async def check(request: Request) -> Response:
             given = request.headers.get(TOKEN_HEADER, "")
@@ -423,6 +431,7 @@ def create_app(gateway: Gateway, chats: ChatService | None = None, log_dir: Path
         Route("/mirage/api/rules/{rule_id}", guarded(rule), methods=["DELETE"]),
         Route("/mirage/api/events", guarded(events)),
         *(_chat_routes(chats, guarded, log_dir) if chats is not None else []),
+        *(_workbench_routes(workbench, guarded) if workbench is not None else []),
         # Anything else under the control prefix stays here; it must never reach the upstream.
         Route("/mirage/api/{rest:path}", guarded(unknown), methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
         Route("/mirage/api", guarded(unknown), methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
@@ -431,6 +440,12 @@ def create_app(gateway: Gateway, chats: ChatService | None = None, log_dir: Path
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette):
         yield
-        await gateway.http.aclose()
+        try:
+            if workbench is not None:  # no job or viewer outlives the daemon that started it
+                await workbench.jobs.stop_all()
+                if workbench.view is not None:
+                    await workbench.view.stop()
+        finally:
+            await gateway.http.aclose()
 
     return Starlette(routes=routes, lifespan=lifespan)

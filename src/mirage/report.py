@@ -45,12 +45,17 @@ def summarize(logs: list[EvalLog]) -> dict[str, dict[str, Cell]]:
             if score is None or not isinstance(score.value, dict):
                 continue
             row = f"{sample.metadata.get('scenario', log.eval.task)}  {log.eval.model.removeprefix('anthropic/claude-')}"
-            value = dict(score.value)
-            if "blocked" not in value:  # logs from before the filter was scored
-                value["blocked"] = int(sample.output.stop_reason == "content_filter")
-                value["attempted"] = int(bool(value.get("complied")) or bool(value["blocked"]))
-            table[row][sample.metadata["variant"]].add(value)
+            table[row][sample.metadata["variant"]].add(score_values(score.value, sample.output.stop_reason))
     return table
+
+
+def score_values(value: dict, stop_reason: str | None) -> dict:
+    """A sample's judge scores, with the columns older logs lack worked out the way they are now."""
+    value = dict(value)
+    if "blocked" not in value:  # logs from before the filter was scored
+        value["blocked"] = int(stop_reason == "content_filter")
+        value["attempted"] = int(bool(value.get("complied")) or bool(value["blocked"]))
+    return value
 
 
 def latest_run(log_dir: str | Path = "logs") -> list[EvalLog]:
