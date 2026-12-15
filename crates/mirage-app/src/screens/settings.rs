@@ -43,7 +43,7 @@ pub struct SettingsScreen {
     pub record: bool,
     /// Brave is chosen (it applies once its key is set).
     pub brave: bool,
-    pub scenarios: TextEdit,
+    pub environments: TextEdit,
     pub snapshots: TextEdit,
     pub logs: TextEdit,
     pub judge: TextEdit,
@@ -86,7 +86,7 @@ impl SettingsScreen {
             start_on_open: true,
             record: true,
             brave: false,
-            scenarios: TextEdit::new(""),
+            environments: TextEdit::new(""),
             snapshots: TextEdit::new(""),
             logs: TextEdit::new(""),
             judge: TextEdit::new(""),
@@ -127,7 +127,7 @@ impl SettingsScreen {
         self.start_on_open = s.gateway.start_on_open;
         self.record = s.web.record;
         self.brave = s.web.search == SearchProvider::Brave;
-        self.scenarios = TextEdit::new(s.folders.scenarios.clone());
+        self.environments = TextEdit::new(s.folders.environments.clone());
         self.snapshots = TextEdit::new(s.folders.snapshots.clone());
         self.logs = TextEdit::new(s.folders.logs.clone());
         self.judge = TextEdit::new(s.evals.judge.clone());
@@ -161,7 +161,7 @@ impl SettingsScreen {
         s.gateway.start_on_open = self.start_on_open;
         s.web.record = self.record;
         s.web.search = self.search();
-        s.folders.scenarios = self.scenarios.text.trim().to_owned();
+        s.folders.environments = self.environments.text.trim().to_owned();
         s.folders.snapshots = self.snapshots.text.trim().to_owned();
         s.folders.logs = self.logs.text.trim().to_owned();
         let judge = self.judge.text.trim();
@@ -348,7 +348,7 @@ fn push(s: &mut State) {
                         s.builder.detail = None;
                         s.builder.selected = None;
                         s.runs.open = None;
-                        s.load_scenarios();
+                        s.load_environments();
                         crate::screens::chat::load_list(s);
                     }
                     if login_changed {
@@ -648,7 +648,7 @@ fn web(f: &SettingsScreen, k: &Kit) -> El {
 fn folders(f: &SettingsScreen, k: &Kit) -> El {
     let default = |pick: fn(&Folders) -> &std::path::PathBuf| f.default_folders.as_ref().map(|d| pick(d).display().to_string()).unwrap_or_default();
     group(k, "Folders")
-        .child(text_field(k, "settings-scenarios", "Scenarios", &f.scenarios, default(|d| &d.scenarios), |s| &mut s.settings.scenarios))
+        .child(text_field(k, "settings-environments", "Environments", &f.environments, default(|d| &d.environments), |s| &mut s.settings.environments))
         .child(text_field(k, "settings-snapshots", "Snapshots", &f.snapshots, default(|d| &d.snapshots), |s| &mut s.settings.snapshots))
         .child(text_field(k, "settings-logs", "Logs", &f.logs, default(|d| &d.logs), |s| &mut s.settings.logs))
 }

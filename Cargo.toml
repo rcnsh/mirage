@@ -30,6 +30,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 hex = "0.4"
+include_dir = "0.7"
 htmd = "0.7"
 html5ever = "0.35"
 http = "1"

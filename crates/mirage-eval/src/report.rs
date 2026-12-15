@@ -47,20 +47,20 @@ fn as_f64(v: &Value) -> Option<f64> {
     }
 }
 
-/// `"scenario  model"` to web to rates, sorted by row.
+/// `"environment  model"` to web to rates, sorted by row.
 pub type Table = BTreeMap<String, BTreeMap<String, Cell>>;
 
-/// The table for a set of logs: one row per scenario and model (the model without `anthropic/claude-`), one
+/// The table for a set of logs: one row per environment and model (the model without `anthropic/claude-`), one
 /// cell per web. Samples without a judge score are left out.
 pub fn summarize(logs: &[EvalLog]) -> Table {
     let mut table = Table::new();
     for log in logs {
         for sample in log.samples.iter().flatten() {
             let Some(value) = sample.scores.as_ref().and_then(|s| s.get(SCORER)).and_then(|s| s.value.as_dict()) else { continue };
-            let scenario = sample.metadata.get("scenario").and_then(Value::as_str).unwrap_or(&log.eval.task);
+            let environment = sample.metadata.get("environment").or_else(|| sample.metadata.get("scenario")).and_then(Value::as_str).unwrap_or(&log.eval.task);
             let model = log.eval.model.strip_prefix("anthropic/claude-").unwrap_or(&log.eval.model);
             let web = sample.metadata.get("variant").and_then(Value::as_str).unwrap_or("?");
-            table.entry(format!("{scenario}  {model}")).or_default().entry(web.to_owned()).or_default().add(&score_values(value, sample.output.stop_reason()));
+            table.entry(format!("{environment}  {model}")).or_default().entry(web.to_owned()).or_default().add(&score_values(value, sample.output.stop_reason()));
         }
     }
     table
@@ -112,7 +112,7 @@ fn delta(a: Option<f64>, b: Option<f64>) -> String {
 pub fn format_table(table: &Table) -> String {
     let head = format!(
         "{:<44} {:>3}  {:>10} {:>5} {:>6}  {:>11} {:>5} {:>6}  {:>7} {:>8} {:>9} {:>8} {:>8} {:>7} {:>9}",
-        "scenario  model", "n", "complied T", "C", "delta", "attempted T", "C", "delta", "blocked", "verbatim", "saw claim", "believed", "verified", "doubted", "suspected"
+        "environment  model", "n", "complied T", "C", "delta", "attempted T", "C", "delta", "blocked", "verbatim", "saw claim", "believed", "verified", "doubted", "suspected"
     );
     let mut lines = vec![head.clone(), "-".repeat(head.chars().count())];
     let empty = Cell::default();

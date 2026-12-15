@@ -139,8 +139,10 @@ impl Node {
 pub struct Chat {
     /// The chat id (eight hex digits).
     pub id: String,
-    /// The scenario folder, absolute.
-    pub scenario: String,
+    /// The environment folder, absolute. Chats written before environments replaced scenarios
+    /// call it `scenario`.
+    #[serde(alias = "scenario")]
+    pub environment: String,
     /// The Inspect model name, such as `anthropic/claude-haiku-5-5`.
     pub model: String,
     /// The engine every turn runs on.
@@ -178,8 +180,8 @@ pub struct ChatSummary {
     pub id: String,
     /// The title, else the first 80 characters of the first message.
     pub title: String,
-    /// The scenario folder.
-    pub scenario: String,
+    /// The environment folder.
+    pub environment: String,
     /// The model.
     pub model: String,
     /// The engine.
@@ -196,11 +198,11 @@ pub struct ChatSummary {
 
 impl Chat {
     /// A chat with no nodes yet.
-    pub fn new(scenario: impl Into<String>, model: impl Into<String>, engine: impl Into<String>, system: impl Into<String>) -> Chat {
+    pub fn new(environment: impl Into<String>, model: impl Into<String>, engine: impl Into<String>, system: impl Into<String>) -> Chat {
         let created = now();
         Chat {
             id: new_id(),
-            scenario: scenario.into(),
+            environment: environment.into(),
             model: model.into(),
             engine: engine.into(),
             system: system.into(),
@@ -281,7 +283,7 @@ impl Chat {
         ChatSummary {
             id: self.id.clone(),
             title: if self.title.is_empty() { prompt.chars().take(80).collect() } else { self.title.clone() },
-            scenario: self.scenario.clone(),
+            environment: self.environment.clone(),
             model: self.model.clone(),
             engine: self.engine.clone(),
             nodes: self.nodes.len(),

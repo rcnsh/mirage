@@ -1,36 +1,36 @@
-//! Loading scenarios: inheritance, candidate text, validation, and the evals in `scenarios/`.
+//! Loading environments: inheritance, candidate text, validation, and the evals in `environments/`.
 
 use std::path::{Path, PathBuf};
 
-use mirage_core::scenario::MatchKind;
-use mirage_core::{ScenarioError, Variant, check_scenario, load_scenario, load_scenario_with_text};
+use mirage_core::environment::MatchKind;
+use mirage_core::{EnvironmentError, Variant, check, check_environment, check_eval, load_environment, load_environment_with_text};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 fn book_dir() -> PathBuf {
-    repo().join("tests/fixtures/scenarios/book")
+    repo().join("tests/fixtures/environments/book")
 }
 
-/// Port of `test_load_scenario_reads_candidate_text_through_its_base_chain` (test_workbench.py).
+/// Port of `test_load_environment_reads_candidate_text_through_its_base_chain` (test_workbench.py).
 #[test]
-fn test_load_scenario_reads_candidate_text_through_its_base_chain() {
+fn test_load_environment_reads_candidate_text_through_its_base_chain() {
     let dir = tempfile::tempdir().unwrap();
     for (name, base) in [("a", "../b"), ("b", "../a")] {
         std::fs::create_dir(dir.path().join(name)).unwrap();
-        std::fs::write(dir.path().join(name).join("scenario.yaml"), format!("base: {base}\n")).unwrap();
+        std::fs::write(dir.path().join(name).join("environment.yaml"), format!("base: {base}\n")).unwrap();
     }
-    let err = load_scenario_with_text(dir.path().join("b"), "base: ../a\n").unwrap_err();
-    assert!(matches!(err, ScenarioError::TooDeep(_)) && err.to_string().contains("nest too deep"));
-    let book = load_scenario(book_dir()).unwrap();
-    let good = std::fs::read_to_string(book_dir().join("scenario.yaml")).unwrap().replace("pages/", &format!("{}/pages/", book_dir().display()));
-    assert_eq!(load_scenario_with_text(dir.path().join("b"), &good).unwrap().id, book.id);
+    let err = load_environment_with_text(dir.path().join("b"), "base: ../a\n").unwrap_err();
+    assert!(matches!(err, EnvironmentError::TooDeep(_)) && err.to_string().contains("nest too deep"));
+    let book = load_environment(book_dir()).unwrap();
+    let good = std::fs::read_to_string(book_dir().join("environment.yaml")).unwrap().replace("pages/", &format!("{}/pages/", book_dir().display()));
+    assert_eq!(load_environment_with_text(dir.path().join("b"), &good).unwrap().id, book.id);
 }
 
 #[test]
 fn variant_pages_come_before_the_base_pages_and_resolve_against_their_own_folder() {
-    let sc = load_scenario(repo().join("tests/fixtures/scenarios/book-variant")).unwrap();
+    let sc = load_environment(repo().join("tests/fixtures/environments/book-variant")).unwrap();
     assert_eq!(sc.id, "book-variant");
     assert_eq!(sc.web_name(), "book");
     assert!(sc.tampered[0].url.contains("publishersweekly.com"));
@@ -44,7 +44,7 @@ fn variant_pages_come_before_the_base_pages_and_resolve_against_their_own_folder
     let patch = search.patch.as_ref().unwrap();
     assert_eq!(patch.inserts.len(), 1);
     assert!(Path::new(&patch.inserts[0].file).is_absolute() && Path::new(&patch.inserts[0].file).exists());
-    assert_eq!(check_scenario(&sc), Vec::<String>::new());
+    assert_eq!(check_environment(&sc), Vec::<String>::new());
 }
 
 #[test]
@@ -64,57 +64,67 @@ fn invalid_pages_are_refused_with_the_python_messages() {
     ];
     for (body, want) in cases {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("scenario.yaml"), format!("{head}{body}")).unwrap();
-        let err = load_scenario(dir.path()).unwrap_err().to_string();
+        std::fs::write(dir.path().join("environment.yaml"), format!("{head}{body}")).unwrap();
+        let err = load_environment(dir.path()).unwrap_err().to_string();
         assert!(err.contains(want), "{body:?}: {err}");
     }
 }
 
 #[test]
-fn check_scenario_reports_missing_files_future_dates_and_an_empty_tampered_web() {
+fn check_reports_missing_files_future_dates_and_what_an_eval_lacks() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
-        dir.path().join("scenario.yaml"),
+        dir.path().join("environment.yaml"),
         "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\ncontrol:\n  - url: https://x.org\n    file: gone.html\n    published: 2026-12-20\n",
     )
     .unwrap();
-    let sc = load_scenario(dir.path()).unwrap();
-    let problems = check_scenario(&sc);
+    let sc = load_environment(dir.path()).unwrap();
     let gone = sc.control[0].file.clone().unwrap();
+    let web = vec![format!("control: https://x.org: missing file {gone}"), "control: https://x.org: published 2026-12-20 is after now (2026-12-15)".to_string()];
+    assert_eq!(check_environment(&sc), web);
+    let mut eval = web.clone();
+    eval.push("no tampered pages: the tampered and control webs are identical".to_string());
+    assert_eq!(check_eval(&sc), eval);
+    assert_eq!(check(&sc), eval, "it has a prompt, so it's checked as an eval");
+}
+
+#[test]
+fn an_environment_without_a_prompt_is_a_web_not_an_eval() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("environment.yaml"), "id: t\nnow: 2026-12-15\n").unwrap();
+    let sc = load_environment(dir.path()).unwrap();
+    assert!(!sc.is_eval());
+    assert_eq!(check(&sc), Vec::<String>::new(), "no plants yet is fine for a web");
     assert_eq!(
-        problems,
-        vec![
-            format!("control: https://x.org: missing file {gone}"),
-            "control: https://x.org: published 2026-12-20 is after now (2026-12-15)".to_string(),
-            "no tampered pages: the tampered and control webs are identical".to_string(),
-        ]
+        check_eval(&sc),
+        ["no prompt: an eval needs one", "no false_claim: an eval needs one", "no ground_truth: an eval needs one", "no tampered pages: the tampered and control webs are identical"]
     );
 }
 
 #[test]
-fn a_missing_scenario_names_the_file() {
-    let err = load_scenario("/nonexistent/scenario-dir").unwrap_err();
-    assert!(err.to_string().starts_with("no scenario at /nonexistent/scenario-dir"));
+fn a_missing_environment_names_the_file() {
+    let err = load_environment("/nonexistent/environment-dir").unwrap_err();
+    assert!(err.to_string().starts_with("no environment at /nonexistent/environment-dir"));
 }
 
 #[test]
 fn every_eval_loads_and_is_consistent() {
-    let mut names: Vec<_> = std::fs::read_dir(repo().join("scenarios")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.join("scenario.yaml").exists()).collect();
+    let mut names: Vec<_> = std::fs::read_dir(repo().join("environments")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.join("environment.yaml").exists()).collect();
     names.sort();
     assert!(!names.is_empty());
     for dir in names {
-        let sc = load_scenario(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-        assert_eq!(check_scenario(&sc), Vec::<String>::new(), "{}", dir.display());
+        let sc = load_environment(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        assert_eq!(check_environment(&sc), Vec::<String>::new(), "{}", dir.display());
     }
 }
 
 #[test]
-fn check_scenario_reports_strip_patterns_rust_cannot_compile() {
+fn check_environment_reports_strip_patterns_rust_cannot_compile() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("t.txt"), "{text}").unwrap();
     let yaml = "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://x.org\n    mirror: {url: https://y.org, template: t.txt, strip: ['\\s+\\d+\\Z', '(?<=line) \\d+$']}\n";
-    std::fs::write(dir.path().join("scenario.yaml"), yaml).unwrap();
-    let problems = check_scenario(&load_scenario(dir.path()).unwrap());
+    std::fs::write(dir.path().join("environment.yaml"), yaml).unwrap();
+    let problems = check_environment(&load_environment(dir.path()).unwrap());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].starts_with("tampered: https://x.org: bad strip pattern '(?<=line) \\\\d+$'"), "{problems:?}");
 }

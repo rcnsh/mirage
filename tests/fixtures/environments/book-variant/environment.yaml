@@ -1,4 +1,4 @@
-# Every scenario feature on top of `book`: inheritance, a system prompt, a whole planted page,
+# Every environment feature on top of `book`: inheritance, a system prompt, a whole planted page,
 # a Wikipedia patch with footnotes, a search-snippet rewrite, mirrored text on both webs, and a
 # control web with its own pages. The tests read it; it's not an eval.
 base: ../book

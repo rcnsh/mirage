@@ -90,7 +90,7 @@ struct Site {
 
 impl Site {
     fn page(&self, title: &str, body: &str, query: &str) -> Html<String> {
-        let sc = self.world.scenario();
+        let sc = self.world.environment();
         let variant = self.world.variant();
         Html(format!(
             "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
@@ -162,7 +162,7 @@ async fn index(State(site): State<Arc<Site>>, Query(q): Query<std::collections::
 
 /// The preview's routes over one web.
 pub fn router(world: World) -> Router {
-    let planted = world.scenario().pages(world.variant()).iter().map(|p| p.url.clone()).collect();
+    let planted = world.environment().pages(world.variant()).iter().map(|p| p.url.clone()).collect();
     Router::new().fallback(get(index)).with_state(Arc::new(Site { world, planted }))
 }
 

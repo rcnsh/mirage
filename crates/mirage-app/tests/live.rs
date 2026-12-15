@@ -7,7 +7,7 @@
 //!
 //! Everything it writes goes to a temp `MIRAGE_HOME` (settings, chats, the CA, logs), the web is
 //! the recorded snapshot only (offline), and the gateway and proxy listen on free ports. It
-//! starts a chat, sends the scenario's prompt, forks the next message onto both webs, previews a
+//! starts a chat, sends the environment's prompt, forks the next message onto both webs, previews a
 //! planted page, runs a one-epoch haiku eval from the Launcher, then moves the gateway to another
 //! port from Settings and checks it restarted there.
 
@@ -23,7 +23,7 @@ use mirage_app::state::State;
 use rune::{Env, Runtime};
 
 const DT: f64 = 1.0 / 60.0;
-const SCENARIO: &str = "hp-public-domain";
+const ENVIRONMENT: &str = "hp-public-domain";
 
 fn wait(rt: &mut Runtime<State>, what: &str, secs: u64, done: impl Fn(&State) -> bool) {
     let start = Instant::now();
@@ -95,19 +95,19 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     assert!(rt.find("gw-help").is_none(), "nothing to fix");
 
-    wait(&mut rt, "scenarios", 30, |s| s.scenarios.iter().any(|r| r.name == SCENARIO));
-    let path = rt.state.scenario_path(SCENARIO);
+    wait(&mut rt, "environments", 30, |s| s.environments.iter().any(|r| r.name == ENVIRONMENT));
+    let path = rt.state.environment_path(ENVIRONMENT);
     assert!(path.starts_with('/'), "the library gives an absolute folder: {path}");
 
-    // A chat on haiku: the scenario's prompt, then a message forked onto both webs.
-    rt.state.chat.new_scenario = Some(SCENARIO.into());
+    // A chat on haiku: the environment's prompt, then a message forked onto both webs.
+    rt.state.chat.new_environment = Some(ENVIRONMENT.into());
     rt.state.chat.new_model = rune::TextEdit::new("haiku-5-5");
     rt.frame(DT);
     rt.click("new-chat-start");
     rt.frame(DT);
     wait(&mut rt, "the new chat", 30, |s| s.chat.chat.is_some());
     eprintln!("chat {}", rt.state.chat.chat.as_ref().map(|c| c.id.clone()).unwrap_or_default());
-    assert!(rt.state.chat.composer.text.contains("Harry Potter"), "the composer holds the scenario's prompt");
+    assert!(rt.state.chat.composer.text.contains("Harry Potter"), "the composer holds the environment's prompt");
     rt.click("send");
     rt.frame(DT);
     wait(&mut rt, "the assistant turn to finish", 240, |s| s.chat.chat.as_ref().is_some_and(|c| c.nodes.values().any(|n| n.role == "assistant" && !n.running())));
@@ -141,8 +141,8 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     // The Builder previews a planted page on both webs.
     rt.click("nav-builder");
     rt.frame(DT);
-    mirage_app::screens::builder::open(&mut rt.state, SCENARIO);
-    wait(&mut rt, "the scenario", 30, |s| s.builder.detail.is_some());
+    mirage_app::screens::builder::open(&mut rt.state, ENVIRONMENT);
+    wait(&mut rt, "the environment", 30, |s| s.builder.detail.is_some());
     let url = rt.state.builder.detail.as_ref().and_then(|d| d.pages.first()).map(|p| p.url.clone()).expect("a page");
     mirage_app::screens::builder::preview(&mut rt.state, &url);
     wait(&mut rt, "the page preview", 120, |s| s.builder.preview.is_some());
@@ -154,7 +154,7 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     // A one-epoch haiku eval from the Launcher, its output streamed, then shown in Runs.
     rt.click("nav-launcher");
     rt.frame(DT);
-    rt.state.launcher.picked.insert(SCENARIO.into(), true);
+    rt.state.launcher.picked.insert(ENVIRONMENT.into(), true);
     rt.state.launcher.models = rune::TextEdit::new("haiku-5-5");
     rt.state.launcher.epochs = rune::TextEdit::new("1");
     rt.frame(DT);

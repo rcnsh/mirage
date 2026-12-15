@@ -62,8 +62,8 @@ impl Control {
         }
     }
 
-    async fn arm(&self, scenario: &Path, variant: Variant, session: Option<&str>) -> CliResult<Value> {
-        let body = json!({"scenario": resolve(scenario).display().to_string(), "variant": variant.as_str(), "session": session});
+    async fn arm(&self, environment: &Path, variant: Variant, session: Option<&str>) -> CliResult<Value> {
+        let body = json!({"environment": resolve(environment).display().to_string(), "variant": variant.as_str(), "session": session});
         self.call(Method::POST, "rules", Some(body)).await
     }
 }
@@ -73,9 +73,9 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 /// `mirage gateway arm`.
-pub async fn arm(url: &str, scenario: &Path, variant: Variant, session: Option<&str>) -> CliResult {
-    let rule = Control::new(url)?.arm(scenario, variant, session).await?;
-    println!("armed {}: {variant} web of {} for {}", s(&rule, "id"), scenario.display(), session.unwrap_or("every session"));
+pub async fn arm(url: &str, environment: &Path, variant: Variant, session: Option<&str>) -> CliResult {
+    let rule = Control::new(url)?.arm(environment, variant, session).await?;
+    println!("armed {}: {variant} web of {} for {}", s(&rule, "id"), environment.display(), session.unwrap_or("every session"));
     Ok(())
 }
 
@@ -94,7 +94,7 @@ pub async fn status(url: &str) -> CliResult {
     println!("upstream {}", s(&info, "upstream"));
     for r in info.get("rules").and_then(Value::as_array).into_iter().flatten() {
         let session = r.get("session").and_then(Value::as_str).unwrap_or("every session");
-        println!("rule {}: {} {} for {session}", s(r, "id"), s(r, "variant"), file_name(s(r, "scenario")));
+        println!("rule {}: {} {} for {session}", s(r, "id"), s(r, "variant"), file_name(s(r, "environment")));
     }
     let sessions = control.call(Method::GET, "sessions", None).await?;
     for row in sessions.as_array().into_iter().flatten() {
@@ -110,7 +110,7 @@ pub async fn status(url: &str) -> CliResult {
 pub struct EnvArgs {
     pub url: String,
     pub session: Option<String>,
-    pub scenario: Option<PathBuf>,
+    pub environment: Option<PathBuf>,
     pub variant: Option<Variant>,
     pub format: Format,
     pub command: Vec<String>,
@@ -119,7 +119,7 @@ pub struct EnvArgs {
 /// `mirage gateway env`: point a client at the gateway as one session, by running a command with
 /// the variables or printing them.
 pub async fn env_cmd(args: EnvArgs) -> CliResult {
-    if args.variant.is_some() && args.scenario.is_none() {
+    if args.variant.is_some() && args.environment.is_none() {
         return Err(CliError::bad_param("--variant", "only applies with --arm"));
     }
     let session = match &args.session {
@@ -147,13 +147,13 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
         let (bundle, node) = clientenv::ca_files(Path::new(ca), &clientenv::public_roots(), &out, &vars).map_err(|e| fail(format!("can't write the CA files to {}: {e}", out.display())))?;
         files = Some((bundle.display().to_string(), node.display().to_string()));
     }
-    if let Some(scenario) = &args.scenario {
+    if let Some(environment) = &args.environment {
         let variant = args.variant.unwrap_or(Variant::Tampered);
-        let rule = control.arm(scenario, variant, Some(&session)).await?;
+        let rule = control.arm(environment, variant, Some(&session)).await?;
         let id = s(&rule, "id");
-        eprintln!("armed {id}: {variant} web of {} for {session} (mirage gateway disarm {id} when done)", scenario.display());
+        eprintln!("armed {id}: {variant} web of {} for {session} (mirage gateway disarm {id} when done)", environment.display());
     } else {
-        eprintln!("session {session} (pass-through until armed: mirage gateway arm <scenario> --session {session})");
+        eprintln!("session {session} (pass-through until armed: mirage gateway arm <environment> --session {session})");
     }
     let existing =
         Existing { headers: vars.get("ANTHROPIC_CUSTOM_HEADERS").map(String::as_str), no_proxy: vars.get("no_proxy").filter(|v| !v.is_empty()).or_else(|| vars.get("NO_PROXY")).map(String::as_str) };

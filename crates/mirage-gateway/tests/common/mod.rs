@@ -11,7 +11,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::response::Response;
 use http::HeaderMap;
-use mirage_core::{SearchHit, SearchRecord, Snapshot, load_scenario};
+use mirage_core::{SearchHit, SearchRecord, Snapshot, load_environment};
 use mirage_gateway::messages::{accumulate, render_sse, sse_events};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use serde_json::{Value, json};
@@ -26,7 +26,7 @@ pub fn repo() -> PathBuf {
 }
 
 pub fn book() -> PathBuf {
-    repo().join("tests/fixtures/scenarios/book")
+    repo().join("tests/fixtures/environments/book")
 }
 
 pub fn fixture(name: &str) -> Value {
@@ -53,7 +53,7 @@ pub fn hits() -> Vec<SearchHit> {
 /// A snapshot directory holding the book's web with one recorded query.
 pub fn snapshot_dir() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let sc = load_scenario(book()).unwrap();
+    let sc = load_environment(book()).unwrap();
     Snapshot::new(dir.path().join(sc.web_name())).put_search(&SearchRecord::new(QUERY, hits())).unwrap();
     dir
 }

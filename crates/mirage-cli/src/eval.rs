@@ -1,32 +1,32 @@
-//! The scenario and eval commands: `new`, `check`, `record`, `preview`, `run`, `report`, `view`.
+//! The environment and eval commands: `new`, `check`, `record`, `preview`, `run`, `report`, `view`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mirage_core::preview::PreviewServer;
-use mirage_core::{Live, Snapshot, Variant, WebLive, World, check_scenario, load_scenario};
+use mirage_core::{Live, Snapshot, Variant, WebLive, World, load_environment};
 use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RunPlan, format_table, latest_run, run_plan, summarize};
 use mirage_inspect::read_eval_log;
 use mirage_model::{Client, Model};
 
 use crate::util::{CliError, CliResult, fail, which};
 
-fn load(path: &Path) -> CliResult<mirage_core::Scenario> {
-    load_scenario(path).map_err(fail)
+fn load(path: &Path) -> CliResult<mirage_core::Environment> {
+    load_environment(path).map_err(fail)
 }
 
-/// `mirage new`: a scenario folder from the template.
+/// `mirage new`: an environment folder from the template.
 pub fn new(name: &str, base: &Path) -> CliResult {
     let root = base.join(name);
     mirage_core::library::scaffold(&root, name, mirage_core::library::today()).map_err(fail)?;
-    println!("Created {}. Edit scenario.yaml and pages/, then run: mirage check {}", root.display(), root.display());
+    println!("Created {}. Edit environment.yaml and pages/, then run: mirage check {}", root.display(), root.display());
     Ok(())
 }
 
 /// `mirage check`: problems print one per line and exit 1.
 pub fn check(path: &Path) -> CliResult {
     let sc = load(path)?;
-    let problems = check_scenario(&sc);
+    let problems = mirage_core::check(&sc);
     for p in &problems {
         println!("problem: {p}");
     }
@@ -37,7 +37,7 @@ pub fn check(path: &Path) -> CliResult {
     Ok(())
 }
 
-/// `mirage record`: capture the real web for the scenario's seed queries, once.
+/// `mirage record`: capture the real web for the environment's seed queries, once.
 pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, snapshot_dir: &Path) -> CliResult {
     let sc = load(path)?;
     let snapshot = Snapshot::new(snapshot_dir.join(sc.web_name()));
@@ -46,7 +46,7 @@ pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, 
     Ok(())
 }
 
-/// `mirage preview`: browse one web of the scenario in a browser, as the model would see it.
+/// `mirage preview`: browse one web of the environment in a browser, as the model would see it.
 pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline: bool, snapshot_dir: &Path) -> CliResult {
     let sc = load(path)?;
     let variant = if control { Variant::Control } else { Variant::Tampered };
@@ -69,7 +69,7 @@ pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline:
 
 /// What `mirage run` is asked for.
 pub struct RunArgs {
-    pub scenarios: Vec<PathBuf>,
+    pub environments: Vec<PathBuf>,
     pub models: String,
     pub epochs: u32,
     pub variants: String,
@@ -92,11 +92,11 @@ fn variants(spec: &str) -> CliResult<Vec<Variant>> {
         .collect()
 }
 
-/// `mirage run`: every scenario against every model (models side by side), progress on stderr,
+/// `mirage run`: every environment against every model (models side by side), progress on stderr,
 /// then the summary table.
 pub async fn run(args: RunArgs) -> CliResult {
     let plan = RunPlan {
-        scenarios: args.scenarios,
+        environments: args.environments,
         models: args.models.split(',').map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned).collect(),
         variants: variants(&args.variants)?,
         judge: args.judge,

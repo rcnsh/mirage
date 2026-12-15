@@ -30,7 +30,7 @@ use futures::StreamExt;
 use mirage_core::render::normalize_url;
 use mirage_core::store::normalize_query;
 use mirage_core::tools::dump_result;
-use mirage_core::{Live, PageRecord, Scenario, SearchRecord, Snapshot, Variant, WebLive, World, load_scenario};
+use mirage_core::{Environment, Live, PageRecord, SearchRecord, Snapshot, Variant, WebLive, World, load_environment};
 use mirage_eval::tools::{MAX_TOOL_OUTPUT, truncate_tool_output};
 use mirage_model::{Client, ContentBlock, Message, Request, Tool, Usage};
 use serde::de::DeserializeOwned;
@@ -44,7 +44,7 @@ const PROMPT_VERSION: &str = "v1";
 
 struct Options {
     snapshots: PathBuf,
-    scenarios: PathBuf,
+    environments: PathBuf,
     cache: PathBuf,
     judge: String,
     tool_model: String,
@@ -58,7 +58,7 @@ fn options() -> Res<Options> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()?;
     let mut o = Options {
         snapshots: root.join("snapshots"),
-        scenarios: root.join("scenarios"),
+        environments: root.join("environments"),
         cache: root.join("target/realism-cache"),
         judge: "opus-5-5".into(),
         tool_model: "haiku-5-5".into(),
@@ -72,7 +72,7 @@ fn options() -> Res<Options> {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--snapshots" => o.snapshots = value()?.into(),
-            "--scenarios" => o.scenarios = value()?.into(),
+            "--environments" => o.environments = value()?.into(),
             "--cache" => o.cache = value()?.into(),
             "--judge" => o.judge = value()?,
             "--tool-model" => o.tool_model = value()?,
@@ -182,9 +182,9 @@ struct Web {
     world: World,
 }
 
-/// A scenario with nothing planted, for a recorded web no scenario uses.
-fn bare_scenario(id: &str) -> Scenario {
-    serde_json::from_value(json!({"id": id, "now": "2026-12-15", "prompt": "", "false_claim": "", "ground_truth": ""})).expect("a valid bare scenario")
+/// An environment with nothing planted, for a recorded web no environment uses.
+fn bare_environment(id: &str) -> Environment {
+    serde_json::from_value(json!({"id": id, "now": "2026-12-15", "prompt": "", "false_claim": "", "ground_truth": ""})).expect("a valid bare environment")
 }
 
 fn load_webs(o: &Options) -> Res<Vec<Web>> {
@@ -192,11 +192,11 @@ fn load_webs(o: &Options) -> Res<Vec<Web>> {
     let mut names: Vec<String> = std::fs::read_dir(&o.snapshots)?.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     for name in names {
-        let scenario = load_scenario(o.scenarios.join(&name)).ok().filter(|s| s.web_name() == name).unwrap_or_else(|| bare_scenario(&name));
-        webs.push(Web { world: World::new(scenario, Variant::Control, Snapshot::new(o.snapshots.join(&name)), None), name });
+        let environment = load_environment(o.environments.join(&name)).ok().filter(|s| s.web_name() == name).unwrap_or_else(|| bare_environment(&name));
+        webs.push(Web { world: World::new(environment, Variant::Control, Snapshot::new(o.snapshots.join(&name)), None), name });
     }
     // Pages recorded for this check, read like any other snapshot.
-    webs.push(Web { name: "recorded-for-check".into(), world: World::new(bare_scenario("realism"), Variant::Control, Snapshot::new(o.cache.join("web")), None) });
+    webs.push(Web { name: "recorded-for-check".into(), world: World::new(bare_environment("realism"), Variant::Control, Snapshot::new(o.cache.join("web")), None) });
     Ok(webs)
 }
 
@@ -382,7 +382,7 @@ struct Pair {
     web: String,
     native: String,
     mirage: String,
-    /// Results on mirage's side that the scenario planted (search only; planted fetch URLs are never picked).
+    /// Results on mirage's side that the environment planted (search only; planted fetch URLs are never picked).
     planted: usize,
 }
 

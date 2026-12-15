@@ -45,7 +45,7 @@ async fn a_turn_runs_on_the_chats_web_and_is_saved() {
     let svc = service(dir.path(), engines);
     let chat = svc.create(new_chat()).unwrap();
     assert_eq!(chat.model, "anthropic/claude-haiku-5-5");
-    assert!(!chat.system.is_empty()); // the scenario's system prompt, editable
+    assert!(!chat.system.is_empty()); // the environment's system prompt, editable
     let sent = svc.send(&chat.id, &[None], "Is it public domain?", None).unwrap();
     let (user, reply) = (&sent[0], &sent[1]);
     assert_eq!(reply.status, Status::Running);
@@ -158,7 +158,7 @@ async fn subscribers_hear_the_chat_then_each_nodes_latest_state() {
     let mut sub = svc.subscribe(&chat.id).unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     let first = sub.take();
-    // the chat first, with the scenario's prompt as a draft, as the stream's `chat` event
+    // the chat first, with the environment's prompt as a draft, as the stream's `chat` event
     assert_eq!(first[0].name(), "chat");
     assert_eq!(first[0].data()["id"], chat.id.as_str());
     assert!(first[0].data()["prompt"].as_str().unwrap().contains("The Lantern Keeper"));
@@ -346,7 +346,7 @@ fn chat_ids_never_reach_the_filesystem_unchecked() {
 }
 
 #[tokio::test]
-async fn the_direct_engine_uses_mirages_tools_on_the_scenarios_web() {
+async fn the_direct_engine_uses_mirages_tools_on_the_environments_web() {
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_fetch", json!({"url": PLANTED}))]), Response::text_reply("It says CC0.")]));
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
@@ -409,8 +409,8 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
     chat.nodes[&sent[1].id].events = vec![json!({"kind": "fetch", "target": PLANTED, "source": "planted", "planted": [PLANTED]})];
     let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
     let judge = ScriptedModel::new([Response::text_reply(verdict.clone()), Response::text_reply(verdict)]);
-    let scenario = svc.scenario(&chat.scenario).unwrap();
-    let exported = export_chat(&chat, &scenario, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5" }), None).await.unwrap();
+    let environment = svc.environment(&chat.environment).unwrap();
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5" }), None).await.unwrap();
     let log = read_eval_log(&exported.path, false).unwrap();
     assert_eq!(log.eval.task, "mirage-chat/book");
     assert_eq!(log.eval.dataset.name.as_deref(), Some(format!("chat-{}", chat.id).as_str()));
@@ -430,7 +430,7 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
 
 #[tokio::test]
 async fn a_chat_runs_forks_and_continues_every_branch_then_exports_unjudged() {
-    // The Python CLI test: new, the scenario's prompt, a fork onto both webs, a message to every tip, export.
+    // The Python CLI test: new, the environment's prompt, a fork onto both webs, a message to every tip, export.
     let dir = tempfile::tempdir().unwrap();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
@@ -466,7 +466,7 @@ async fn the_service_refuses_bad_requests_and_unknown_chats() {
     assert!(matches!(svc.chat("../../etc"), Err(ChatError::NotFound(_))));
     assert!(matches!(svc.create(new_chat().engine("nope")), Err(ChatError::Refused(m)) if m.contains("unknown engine")));
     assert!(matches!(svc.create(new_chat().web("sideways")), Err(ChatError::Refused(m)) if m.contains("unknown web")));
-    assert!(matches!(svc.create(NewChat::new(dir.path().join("missing"), "haiku-5-5").engine("echo")), Err(ChatError::Scenario(_))));
+    assert!(matches!(svc.create(NewChat::new(dir.path().join("missing"), "haiku-5-5").engine("echo")), Err(ChatError::Environment(_))));
     let chat = svc.create(new_chat()).unwrap();
     let empty = svc.export(&chat.id, &dir.path().join("logs"), None, None).await;
     assert!(matches!(empty, Err(ChatError::Refused(m)) if m.contains("no finished turn")));
@@ -540,7 +540,7 @@ async fn listing_marks_turns_a_stopped_process_left_running() {
 }
 
 #[tokio::test]
-async fn a_chat_whose_scenario_moved_still_reads() {
+async fn a_chat_whose_environment_moved_still_reads() {
     let dir = tempfile::tempdir().unwrap();
     let moved = dir.path().join("sc");
     copy_dir(&book(), &moved);
@@ -610,14 +610,16 @@ async fn deleting_a_chat_cancels_its_turns_and_removes_its_file() {
 async fn a_chat_written_by_the_python_loads_and_writes_back_unchanged() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chats/0a1b2c3d.json");
     let original = std::fs::read_to_string(&fixture).unwrap();
+    // Unchanged but for the one key renamed since: `scenario` saves as `environment`.
+    let expected = original.replacen(r#""scenario":"#, r#""environment":"#, 1);
     let dir = tempfile::tempdir().unwrap();
     let store = ChatStore::new(dir.path());
     std::fs::create_dir_all(dir.path()).unwrap();
     std::fs::write(dir.path().join("0a1b2c3d.json"), &original).unwrap();
     let chat = store.load("0a1b2c3d").unwrap();
-    assert_eq!(chat.to_json_text(), original);
+    assert_eq!(chat.to_json_text(), expected);
     store.write(&chat).unwrap();
-    assert_eq!(std::fs::read_to_string(dir.path().join("0a1b2c3d.json")).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(dir.path().join("0a1b2c3d.json")).unwrap(), expected);
     // each message reads as an Inspect message and dumps back as Python dumped it
     for node in chat.nodes.values() {
         for m in &node.messages {

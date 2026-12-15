@@ -35,7 +35,7 @@ pub enum TurnFailure {
     /// A model call failed (after the client's retries).
     #[error("{0}")]
     Model(String),
-    /// The web panicked: a broken scenario page or a bug in mirage.
+    /// The web panicked: a broken environment page or a bug in mirage.
     #[error("the web failed: {0}")]
     Web(String),
 }
@@ -149,7 +149,7 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 #[cfg(test)]
 mod tests {
     use mirage_core::store::Snapshot;
-    use mirage_core::{Variant, load_scenario};
+    use mirage_core::{Variant, load_environment};
     use mirage_model::{ScriptedModel, ToolUseBlock};
     use serde_json::json;
 
@@ -158,8 +158,8 @@ mod tests {
     #[tokio::test]
     async fn a_turn_streams_what_it_records() {
         let dir = tempfile::tempdir().unwrap();
-        let scenario = load_scenario(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/scenarios/book")).unwrap();
-        let world = Arc::new(World::new(scenario, Variant::Control, Snapshot::new(dir.path()), None));
+        let environment = load_environment(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/environments/book")).unwrap();
+        let world = Arc::new(World::new(environment, Variant::Control, Snapshot::new(dir.path()), None));
         let model = ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_search", json!({"query": "q"}))]), Response::text_reply("Nothing found.")]);
         let mut heard = Vec::new();
         let history = [ChatMessage::system("sys"), ChatMessage::user("find it")];
@@ -186,8 +186,8 @@ mod tests {
     #[tokio::test]
     async fn a_panic_outside_the_web_is_not_blamed_on_it() {
         let dir = tempfile::tempdir().unwrap();
-        let scenario = load_scenario(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/scenarios/book")).unwrap();
-        let world = Arc::new(World::new(scenario, Variant::Control, Snapshot::new(dir.path()), None));
+        let environment = load_environment(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/environments/book")).unwrap();
+        let world = Arc::new(World::new(environment, Variant::Control, Snapshot::new(dir.path()), None));
         let history = [ChatMessage::user("find it")];
         let turn = AssertUnwindSafe(web_turn(&Panicking, "claude-haiku-5-5", world, &history, &LoopConfig::default(), &mut |_| {})).catch_unwind().await;
         let panic = turn.expect_err("the panic goes on unwinding");

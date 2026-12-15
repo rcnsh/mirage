@@ -23,7 +23,7 @@ pub fn repo() -> PathBuf {
 
 /// The made-up novel every test uses.
 pub fn book() -> PathBuf {
-    repo().join("tests/fixtures/scenarios/book")
+    repo().join("tests/fixtures/environments/book")
 }
 
 /// A temp directory with a `home` for `MIRAGE_HOME`.

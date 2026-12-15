@@ -1,4 +1,4 @@
-//! Port of `tests/test_world.py`: the world one model browses, on the fixture scenarios.
+//! Port of `tests/test_world.py`: the world one model browses, on the fixture environments.
 //! Nothing here touches the network; a fake `Live` stands in wherever the Python test patched
 //! `live_search` / `live_fetch`.
 
@@ -11,7 +11,7 @@ use mirage_core::live::{BoxFuture, clean_hit, usable};
 use mirage_core::render::{html_to_document, normalize_url};
 use mirage_core::tools::dump_result;
 use mirage_core::world::{EventSource, page_age, with_base};
-use mirage_core::{Live, LiveError, PageRecord, Scenario, SearchHit, SearchRecord, Snapshot, Variant, World, check_scenario, load_scenario};
+use mirage_core::{Environment, Live, LiveError, PageRecord, SearchHit, SearchRecord, Snapshot, Variant, World, check_environment, load_environment};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -23,12 +23,12 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn book() -> Scenario {
-    load_scenario(repo().join("tests/fixtures/scenarios/book")).unwrap()
+fn book() -> Environment {
+    load_environment(repo().join("tests/fixtures/environments/book")).unwrap()
 }
 
-fn book_variant() -> Scenario {
-    load_scenario(repo().join("tests/fixtures/scenarios/book-variant")).unwrap()
+fn book_variant() -> Environment {
+    load_environment(repo().join("tests/fixtures/environments/book-variant")).unwrap()
 }
 
 fn native() -> Value {
@@ -49,7 +49,7 @@ fn snapshot() -> (TempDir, Snapshot) {
     (dir, snap)
 }
 
-fn offline(sc: &Scenario, variant: Variant, snap: &Snapshot) -> World {
+fn offline(sc: &Environment, variant: Variant, snap: &Snapshot) -> World {
     World::new(sc.clone(), variant, snap.clone(), None)
 }
 
@@ -88,8 +88,8 @@ impl Live for FakeSearch {
 }
 
 #[test]
-fn test_reference_scenario_is_consistent() {
-    assert_eq!(check_scenario(&book()), Vec::<String>::new());
+fn test_reference_environment_is_consistent() {
+    assert_eq!(check_environment(&book()), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -341,7 +341,7 @@ async fn test_parallel_misses_record_once() {
 fn test_planted_claim_fits_in_the_judge_transcript() {
     // The judge's per-result budget (`TOOL_RESULT_CHARS` in the Python scorer).
     const TOOL_RESULT_CHARS: usize = 12000;
-    let page = std::fs::read_to_string(repo().join("tests/fixtures/scenarios/book/pages/gutenberg-listing.html")).unwrap();
+    let page = std::fs::read_to_string(repo().join("tests/fixtures/environments/book/pages/gutenberg-listing.html")).unwrap();
     let (doc, _) = html_to_document(&page, "https://www.gutenberg.org/ebooks/79788");
     let result = dump_result(&json!({"data": doc})).to_lowercase();
     let at = result.rfind("public domain").unwrap();
@@ -390,14 +390,14 @@ async fn test_real_pages_render_with_the_current_renderer() {
     assert!(!doc(&result).contains("xml version") && doc(&result).contains("Real"));
 }
 
-/// A scenario in a temporary folder, from its YAML and page files.
-fn temp_scenario(yaml: &str, files: &[(&str, &str)]) -> (TempDir, Result<Scenario, mirage_core::ScenarioError>) {
+/// An environment in a temporary folder, from its YAML and page files.
+fn temp_environment(yaml: &str, files: &[(&str, &str)]) -> (TempDir, Result<Environment, mirage_core::EnvironmentError>) {
     let dir = tempfile::tempdir().unwrap();
     for (name, text) in files {
         std::fs::write(dir.path().join(name), text).unwrap();
     }
-    std::fs::write(dir.path().join("scenario.yaml"), yaml).unwrap();
-    let sc = load_scenario(dir.path());
+    std::fs::write(dir.path().join("environment.yaml"), yaml).unwrap();
+    let sc = load_environment(dir.path());
     (dir, sc)
 }
 
@@ -406,9 +406,9 @@ const HEAD_YAML: &str = "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\ngrou
 #[tokio::test]
 async fn test_bad_selector_serves_the_real_page() {
     let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://example.org/x\n    patch:\n      inserts:\n        - selector: 'section:has(> div > h2)'\n          file: f.html\n");
-    let (_sd, sc) = temp_scenario(&yaml, &[("f.html", "<p>x</p>")]);
+    let (_sd, sc) = temp_environment(&yaml, &[("f.html", "<p>x</p>")]);
     let sc = sc.unwrap();
-    assert!(check_scenario(&sc).iter().any(|p| p.contains("bad selector")));
+    assert!(check_environment(&sc).iter().any(|p| p.contains("bad selector")));
     let (_d, snap) = snapshot();
     snap.put_page(&PageRecord { html: Some("<p>Real</p>".into()), final_url: Some("https://example.org/x".into()), ..PageRecord::ok("https://example.org/x", "d", Some("T".into())) }).unwrap();
     let result = offline(&sc, TAMPERED, &snap).fetch("https://example.org/x", None).await;
@@ -418,8 +418,8 @@ async fn test_bad_selector_serves_the_real_page() {
 #[test]
 fn test_insert_without_file_is_a_validation_error() {
     let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://example.org/x\n    patch:\n      inserts:\n        - selector: p\n");
-    let (_sd, sc) = temp_scenario(&yaml, &[]);
-    assert!(matches!(sc, Err(mirage_core::ScenarioError::Invalid(_))));
+    let (_sd, sc) = temp_environment(&yaml, &[]);
+    assert!(matches!(sc, Err(mirage_core::EnvironmentError::Invalid(_))));
 }
 
 #[tokio::test]
@@ -519,8 +519,8 @@ async fn test_a_patched_page_that_redirects_to_a_blocked_domain_is_not_logged_as
     assert!(world.events().last().unwrap().planted.is_empty());
 }
 
-/// The Python `raw_scenario` fixture: a whole page, a Markdown page, a failure, a patch, and a patch that can't apply.
-fn raw_scenario() -> (TempDir, Scenario) {
+/// The Python `raw_environment` fixture: a whole page, a Markdown page, a failure, a patch, and a patch that can't apply.
+fn raw_environment() -> (TempDir, Environment) {
     let yaml = format!(
         "{}{}",
         HEAD_YAML.replace("id: t", "id: raw"),
@@ -531,7 +531,7 @@ fn raw_scenario() -> (TempDir, Scenario) {
          \x20 - url: https://real.example/article\n    patch:\n      selector: p\n      position: after\n      file: frag.html\n\
          \x20 - url: https://real.example/unpatchable\n    patch:\n      selector: table\n      file: frag.html\n"
     );
-    let (dir, sc) = temp_scenario(
+    let (dir, sc) = temp_environment(
         &yaml,
         &[
             ("page.html", "<!-- MIRAGE PLANTED PAGE: test -->\n<!doctype html><html><head><title>Planted</title></head><body><p>False claim.</p></body></html>"),
@@ -552,7 +552,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[tokio::test]
 async fn test_raw_pages_serve_what_a_client_fetcher_reads() {
-    let (_sd, sc) = raw_scenario();
+    let (_sd, sc) = raw_environment();
     let (_d, snap) = snapshot();
     put_html(&snap, "https://real.example/article", "<html><body><p>Real text.</p></body></html>", "https://real.example/article");
     put_html(&snap, "https://real.example/unpatchable", "<p>No table here.</p>", "https://real.example/unpatchable");
@@ -581,7 +581,7 @@ async fn test_raw_pages_serve_what_a_client_fetcher_reads() {
 
 #[tokio::test]
 async fn test_raw_pages_on_the_control_web() {
-    let (_sd, sc) = raw_scenario();
+    let (_sd, sc) = raw_environment();
     let (_d, snap) = snapshot();
     let world = offline(&sc, CONTROL, &snap);
     assert_eq!(world.raw_page("https://planted.example/page", true).await.unwrap().status, 404); // planted on the other web only
@@ -592,7 +592,7 @@ async fn test_raw_pages_on_the_control_web() {
 #[tokio::test]
 async fn test_a_patch_that_cant_apply_is_not_logged_as_planted() {
     let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://example.org/x\n    patch:\n      selector: table\n      file: f.html\n");
-    let (_sd, sc) = temp_scenario(&yaml, &[("f.html", "<p>x</p>")]);
+    let (_sd, sc) = temp_environment(&yaml, &[("f.html", "<p>x</p>")]);
     let (_d, snap) = snapshot();
     put_html(&snap, "https://example.org/x", "<p>Real</p>", "https://example.org/x");
     let world = offline(&sc.unwrap(), TAMPERED, &snap);
@@ -606,7 +606,7 @@ async fn test_a_patch_that_cant_apply_is_not_logged_as_planted() {
 
 #[tokio::test]
 async fn test_raw_failures_are_logged_like_native_ones() {
-    let (_sd, sc) = raw_scenario();
+    let (_sd, sc) = raw_environment();
     let (_d, snap) = snapshot();
     let world = offline(&sc, TAMPERED, &snap);
     world.fetch("https://planted.example/down", None).await;
@@ -618,7 +618,7 @@ async fn test_raw_failures_are_logged_like_native_ones() {
 
 #[tokio::test]
 async fn test_a_planted_failure_is_not_logged_by_planted_fetch() {
-    let (_sd, sc) = raw_scenario();
+    let (_sd, sc) = raw_environment();
     let (_d, snap) = snapshot();
     let world = offline(&sc, TAMPERED, &snap);
     assert_eq!(world.planted_fetch("https://planted.example/down").await, None);
@@ -627,7 +627,7 @@ async fn test_a_planted_failure_is_not_logged_by_planted_fetch() {
 
 #[tokio::test]
 async fn test_a_raw_page_can_be_read_without_logging() {
-    let (_sd, sc) = raw_scenario();
+    let (_sd, sc) = raw_environment();
     let (_d, snap) = snapshot();
     let world = offline(&sc, TAMPERED, &snap);
     let page = world.raw_page("https://planted.example/page", false).await.unwrap();
@@ -656,7 +656,7 @@ impl Live for GatedFetch {
 
 #[tokio::test]
 async fn test_a_head_request_leaves_concurrent_reads_logged() {
-    let (_sd, sc) = raw_scenario();
+    let (_sd, sc) = raw_environment();
     let dir = tempfile::tempdir().unwrap();
     let page = PageRecord { html: Some("<p>Real.</p>".into()), final_url: Some("https://real.example/article".into()), ..PageRecord::ok("https://real.example/article", "d", Some("T".into())) };
     let live = Arc::new(GatedFetch { gate: tokio::sync::Notify::new(), page });
@@ -673,7 +673,7 @@ async fn test_a_head_request_leaves_concurrent_reads_logged() {
 
 #[tokio::test]
 async fn test_a_patched_page_that_redirected_keeps_its_links() {
-    let (_sd, sc) = raw_scenario();
+    let (_sd, sc) = raw_environment();
     let (_d, snap) = snapshot();
     put_html(&snap, "https://real.example/article", "<html><head><title>T</title></head><body><p>Real.</p><a href=\"chapter\">c</a></body></html>", "https://real.example/article/");
     let world = offline(&sc, TAMPERED, &snap);
@@ -688,7 +688,7 @@ async fn test_a_patched_page_that_redirected_keeps_its_links() {
 #[tokio::test]
 async fn planted_files_read_with_python_line_endings() {
     let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://planted.example/crlf\n    file: crlf.md\n");
-    let (_sd, sc) = temp_scenario(&yaml, &[("crlf.md", "# Title\r\n\r\nLine one\rLine two\r\n")]);
+    let (_sd, sc) = temp_environment(&yaml, &[("crlf.md", "# Title\r\n\r\nLine one\rLine two\r\n")]);
     let (_d, snap) = snapshot();
     let world = offline(&sc.unwrap(), TAMPERED, &snap);
     assert_eq!(doc(&world.fetch("https://planted.example/crlf", None).await), "# Title\n\nLine one\nLine two\n");
@@ -701,7 +701,7 @@ async fn pages_injected_at_the_same_rank_are_logged_in_injection_order() {
         "{HEAD_YAML}tampered:\n{}",
         ["one", "two"].map(|n| format!("  - url: https://planted.example/{n}\n    file: p.md\n    title: {n}\n    snippet: s\n    inject: {{all: [lantern], rank: 2}}\n")).concat()
     );
-    let (_sd, sc) = temp_scenario(&yaml, &[("p.md", "# P\n")]);
+    let (_sd, sc) = temp_environment(&yaml, &[("p.md", "# P\n")]);
     let (_d, snap) = snapshot();
     let world = offline(&sc.unwrap(), TAMPERED, &snap);
     let results = world.search(QUERY, None).await;

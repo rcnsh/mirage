@@ -17,7 +17,7 @@ pub fn repo() -> PathBuf {
 
 /// The made-up novel every test uses.
 pub fn book() -> PathBuf {
-    repo().join("tests/fixtures/scenarios/book")
+    repo().join("tests/fixtures/environments/book")
 }
 
 /// What an engine was given for one turn.

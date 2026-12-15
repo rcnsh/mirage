@@ -196,8 +196,8 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
 
     let world = match gw.world(sid.as_deref(), &rule) {
         Ok(w) => w,
-        // The scenario changed on disk since it was armed.
-        Err(e) => return json_response(500, &json!({"type": "error", "error": {"type": "api_error", "message": format!("mirage can't load {}: {e}", rule.scenario)}})),
+        // The environment changed on disk since it was armed.
+        Err(e) => return json_response(500, &json!({"type": "error", "error": {"type": "api_error", "message": format!("mirage can't load {}: {e}", rule.environment)}})),
     };
     let base = gw.upstream();
     let url = upstream_url(&base, &parts);
@@ -293,20 +293,20 @@ async fn control(gw: &Gateway, req: Request) -> Response {
     }
 }
 
-/// `POST /mirage/api/rules`: `{"scenario": path, "variant": "tampered" | "control", "session": name | null}`.
+/// `POST /mirage/api/rules`: `{"environment": path, "variant": "tampered" | "control", "session": name | null}`.
 fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::Rule, String> {
     let data: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let data = data.as_object().ok_or("the body must be a JSON object")?;
-    let scenario = data.get("scenario").ok_or("missing scenario")?;
+    let environment = data.get("environment").ok_or("missing environment")?;
     let variant = data.get("variant").cloned().unwrap_or_else(|| json!("tampered"));
     let session = data.get("session").cloned().unwrap_or(Value::Null);
-    let (Some(scenario), Some(variant), true) = (scenario.as_str(), variant.as_str(), session.is_null() || session.is_string()) else {
-        return Err("scenario and variant must be strings, and session a string or null".into());
+    let (Some(environment), Some(variant), true) = (environment.as_str(), variant.as_str(), session.is_null() || session.is_string()) else {
+        return Err("environment and variant must be strings, and session a string or null".into());
     };
     let variant = match variant {
         "tampered" => Variant::Tampered,
         "control" => Variant::Control,
         other => return Err(format!("unknown variant {other:?}: use tampered, control")),
     };
-    gw.arm(scenario, variant, session.as_str(), None).map_err(|e| e.0)
+    gw.arm(environment, variant, session.as_str(), None).map_err(|e| e.0)
 }

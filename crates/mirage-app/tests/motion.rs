@@ -33,7 +33,7 @@ fn el(rt: &Runtime<State>, key: &str) -> ElementInfo {
 fn a_notice_from_background_work_fades_in_and_the_screen_glides_down() {
     let mut rt = app("chat-empty");
     let top = el(&rt, "screen").rect[1];
-    rt.update(|s, tx| s.show_notice(tx, "scenarios: something broke"));
+    rt.update(|s, tx| s.show_notice(tx, "environments: something broke"));
     rt.frame(DT);
     let (screen, notice) = (el(&rt, "screen"), el(&rt, "notice"));
     assert!(screen.target[1] > top + 20.0, "the notice takes a row: {screen:?}");

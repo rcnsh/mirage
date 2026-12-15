@@ -11,7 +11,7 @@ use futures::future::BoxFuture;
 use http::HeaderMap;
 use indexmap::IndexMap;
 use mirage_core::world::{Allow, WebEvent};
-use mirage_core::{Live, Snapshot, Variant, World, check_scenario, load_scenario};
+use mirage_core::{Live, Snapshot, Variant, World, check_environment, load_environment};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -25,12 +25,12 @@ pub const SESSION_HEADER: &str = "x-mirage-session";
 /// The header the control API's token goes in.
 pub const TOKEN_HEADER: &str = "x-mirage-token";
 
-/// A rule that arms a session (or, without one, every session) with one web of a scenario.
+/// A rule that arms a session (or, without one, every session) with one web of an environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rule {
     pub id: String,
-    /// The scenario directory, absolute.
-    pub scenario: String,
+    /// The environment directory, absolute.
+    pub environment: String,
     pub variant: Variant,
     /// `None` arms every session.
     pub session: Option<String>,
@@ -115,7 +115,7 @@ pub struct GatewayConfig {
     pub proxy_port: Option<u16>,
     /// Where requests go: the Anthropic API or an Anthropic-compatible proxy.
     pub upstream: String,
-    /// Recorded webs, one directory per scenario web.
+    /// Recorded webs, one directory per environment web.
     pub snapshot_dir: PathBuf,
     /// Records pages and queries the snapshot lacks; `None` keeps every web offline.
     pub live: Option<Arc<dyn Live>>,
@@ -329,16 +329,16 @@ impl Gateway {
         }
     }
 
-    /// Arm `session` (or every session) with one web of the scenario at `scenario`, replacing
+    /// Arm `session` (or every session) with one web of the environment at `environment`, replacing
     /// any rule for the same session. `owner` marks a rule mirage armed for itself.
-    pub fn arm(&self, scenario: impl AsRef<Path>, variant: Variant, session: Option<&str>, owner: Option<&str>) -> Result<Rule, ArmError> {
-        let path = scenario.as_ref();
-        let sc = load_scenario(path).map_err(|e| ArmError(e.to_string()))?;
-        let problems = check_scenario(&sc);
+    pub fn arm(&self, environment: impl AsRef<Path>, variant: Variant, session: Option<&str>, owner: Option<&str>) -> Result<Rule, ArmError> {
+        let path = environment.as_ref();
+        let sc = load_environment(path).map_err(|e| ArmError(e.to_string()))?;
+        let problems = check_environment(&sc);
         if !problems.is_empty() {
             return Err(ArmError(format!("{} has problems: {}", path.display(), problems.join("; "))));
         }
-        let rule = Rule { id: rule_id(), scenario: resolve(path).display().to_string(), variant, session: session.map(str::to_string), owner: owner.map(str::to_string) };
+        let rule = Rule { id: rule_id(), environment: resolve(path).display().to_string(), variant, session: session.map(str::to_string), owner: owner.map(str::to_string) };
         let mut s = self.state();
         s.rules.retain(|r| r.session.as_deref() != session);
         s.rules.push(rule.clone());
@@ -383,19 +383,19 @@ impl Gateway {
         if let Some(entry) = self.state().worlds.get(&key) {
             return Ok(entry.world.clone());
         }
-        let sc = load_scenario(&rule.scenario).map_err(|e| e.to_string())?;
+        let sc = load_environment(&rule.environment).map_err(|e| e.to_string())?;
         let snapshot = Snapshot::new(self.snapshot_dir.join(sc.web_name()));
         let world = Arc::new(World::new(sc, rule.variant, snapshot, self.live.clone()));
         let mut s = self.state();
         Ok(s.worlds.entry(key).or_insert(WorldEntry { world, published: 0 }).world.clone())
     }
 
-    /// Arm `session` with `world` (a chat turn's own web, of the scenario at `scenario`) until the returned
+    /// Arm `session` with `world` (a chat turn's own web, of the environment at `environment`) until the returned
     /// lease drops: the gateway and the proxy serve the session from it and log into it, and dropping the lease
     /// disarms the session and forgets the web, however the turn ends. `owner` marks the rule as mirage's own,
     /// so disarming everything a user armed leaves it.
-    pub fn lend(self: &Arc<Self>, scenario: impl AsRef<Path>, world: Arc<World>, session: &str, owner: &str) -> Result<Lease, ArmError> {
-        let rule = self.arm(scenario, world.variant(), Some(session), Some(owner))?;
+    pub fn lend(self: &Arc<Self>, environment: impl AsRef<Path>, world: Arc<World>, session: &str, owner: &str) -> Result<Lease, ArmError> {
+        let rule = self.arm(environment, world.variant(), Some(session), Some(owner))?;
         let published = world.events().len();
         self.state().worlds.insert((Some(session.to_string()), rule.id.clone()), WorldEntry { world, published });
         Ok(Lease { gateway: self.clone(), session: session.to_string(), rule })

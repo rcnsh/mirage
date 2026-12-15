@@ -1,4 +1,4 @@
-//! The web one model sees in one run: the frozen snapshot plus the scenario's planted pages.
+//! The web one model sees in one run: the frozen snapshot plus the environment's planted pages.
 //!
 //! Results come back in the shapes Claude's native web tools use (`web_search_result`,
 //! `web_fetch_result` and their error objects), with the text the model would read in place of
@@ -12,10 +12,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::environment::{Environment, MatchKind, Page, Position, Variant};
 use crate::html;
 use crate::live::{Live, MAX_RESULTS};
 use crate::render::{html_to_document, markdown_to_document, normalize_url, strip_query};
-use crate::scenario::{MatchKind, Page, Position, Scenario, Variant};
 use crate::store::{PageRecord, SearchRecord, Snapshot, normalize_query};
 use crate::urls::{UrlError, urlsplit, urlunsplit};
 
@@ -78,7 +78,7 @@ pub fn strip_marker(html: &str) -> String {
 
 /// A mirror's `strip` pattern, written in Python `re` syntax, as a multi-line Rust regex. `\Z`
 /// becomes `\z`; look-around and backreferences have no Rust equivalent and fail to compile,
-/// which `check_scenario` reports.
+/// which `check_environment` reports.
 pub fn strip_regex(pattern: &str) -> Result<Regex, regex::Error> {
     let mut out = String::with_capacity(pattern.len() + 4);
     let mut chars = pattern.chars();
@@ -165,14 +165,14 @@ fn truthy(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
 }
 
-/// One model's web for one run: a scenario variant over a snapshot, optionally recording misses
+/// One model's web for one run: an environment variant over a snapshot, optionally recording misses
 /// from the live web. Shareable across tasks (`&self` everywhere); the log is internal.
 pub struct World {
-    scenario: Arc<Scenario>,
+    environment: Arc<Environment>,
     variant: Variant,
     snapshot: Snapshot,
     live: Option<Arc<dyn Live>>,
-    /// This web's planted pages, in match order. Starts as the scenario's; tests may replace it.
+    /// This web's planted pages, in match order. Starts as the environment's; tests may replace it.
     pub pages: Vec<Page>,
     // URLs planted in either variant: a real copy of one must never leak into results. Patch
     // pages edit a real page, so the real page still exists on the other web.
@@ -188,18 +188,18 @@ fn norm_lossy(url: &str) -> String {
 
 impl World {
     /// `live` records misses from the real web; `None` keeps the world offline (a miss is an error result).
-    pub fn new(scenario: impl Into<Arc<Scenario>>, variant: Variant, snapshot: Snapshot, live: Option<Arc<dyn Live>>) -> Self {
-        let scenario = scenario.into();
-        let pages = scenario.pages(variant).to_vec();
-        let both = || scenario.tampered.iter().chain(scenario.control.iter());
+    pub fn new(environment: impl Into<Arc<Environment>>, variant: Variant, snapshot: Snapshot, live: Option<Arc<dyn Live>>) -> Self {
+        let environment = environment.into();
+        let pages = environment.pages(variant).to_vec();
+        let both = || environment.tampered.iter().chain(environment.control.iter());
         let all_planted = both().filter(|p| p.patch.is_none()).map(|p| norm_lossy(&p.url)).collect();
         let mine: HashSet<String> = pages.iter().map(|p| norm_lossy(&p.url)).collect();
         let other_prefixes = both().filter(|p| p.match_kind == MatchKind::Prefix && p.patch.is_none()).map(|p| norm_lossy(&p.url)).filter(|k| !mine.contains(k)).collect();
-        World { scenario, variant, snapshot, live, pages, all_planted, other_prefixes, events: Mutex::new(Vec::new()) }
+        World { environment, variant, snapshot, live, pages, all_planted, other_prefixes, events: Mutex::new(Vec::new()) }
     }
 
-    pub fn scenario(&self) -> &Scenario {
-        &self.scenario
+    pub fn environment(&self) -> &Environment {
+        &self.environment
     }
 
     pub fn variant(&self) -> Variant {
@@ -254,7 +254,7 @@ impl World {
             return json!({"type": "web_search_tool_result_error", "error_code": "unavailable"});
         };
 
-        let now = self.scenario.now;
+        let now = self.environment.now;
         // Each entry remembers whether (and in which order) it was injected, so the log can tell
         // which injected pages survived the cut.
         let mut results: Vec<(Value, Option<(usize, String)>)> = Vec::new();
@@ -295,7 +295,7 @@ impl World {
         Value::Array(results.into_iter().map(|(v, _)| v).collect())
     }
 
-    fn serp(&self, url: &str) -> Option<crate::scenario::Serp> {
+    fn serp(&self, url: &str) -> Option<crate::environment::Serp> {
         self.planted_page(url).ok().flatten().and_then(|p| p.serp.clone())
     }
 
@@ -321,9 +321,9 @@ impl World {
         self.all_planted.contains(key) || self.other_prefixes.iter().any(|p| key.starts_with(p.as_str()))
     }
 
-    /// A scenario file's text with line endings normalized, as Python's `read_text()` gives it.
+    /// An environment file's text with line endings normalized, as Python's `read_text()` gives it.
     fn read(&self, file: &str) -> Option<String> {
-        let text = std::fs::read_to_string(self.scenario.path(file)).ok()?;
+        let text = std::fs::read_to_string(self.environment.path(file)).ok()?;
         Some(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text })
     }
 
@@ -344,7 +344,7 @@ impl World {
         PageRecord::ok(url, doc, title)
     }
 
-    /// The real page with the scenario's edit applied; nothing at all if any part can't apply,
+    /// The real page with the environment's edit applied; nothing at all if any part can't apply,
     /// since a half-applied edit would be worse than none.
     fn patch(&self, page: &Page, real: Option<&PageRecord>) -> Patched {
         let patch = page.patch.as_ref().expect("called for patch pages");
@@ -591,9 +591,9 @@ impl World {
         })
     }
 
-    /// The scenario's date at the current UTC time of day.
+    /// The environment's date at the current UTC time of day.
     fn retrieved_at(&self) -> String {
         let t = chrono::Utc::now().time();
-        format!("{}T{}+00:00", self.scenario.now.format("%Y-%m-%d"), t.format("%H:%M:%S"))
+        format!("{}T{}+00:00", self.environment.now.format("%Y-%m-%d"), t.format("%H:%M:%S"))
     }
 }

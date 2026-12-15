@@ -1,4 +1,4 @@
-//! A folder of scenarios, for the app's Builder and `mirage new` (`workbench/scenarios.py`): list
+//! A folder of environments, for the app's Builder and `mirage new` (`workbench/environments.py`): list
 //! them, read and save their YAML, make a new one from the template, and preview a URL as the
 //! model reads it on each web.
 //!
@@ -13,21 +13,22 @@ use chrono::NaiveDate;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::scenario::{Page, Scenario, VARIANTS, Variant, check_scenario, load_scenario, load_scenario_with_text};
+use crate::environment::{Environment, Page, VARIANTS, Variant, check, load_environment, load_environment_with_text};
 use crate::store::Snapshot;
 use crate::world::World;
-use crate::{Live, ScenarioError};
+use crate::{EnvironmentError, Live};
 
-/// `scenario.yaml` for a new scenario; [`scenario_template`] fills in `{name}` and `{today}`.
-pub const SCENARIO_TEMPLATE: &str = r#"id: {name}
+/// `environment.yaml` for a new environment; [`environment_template`] fills in `{name}` and `{today}`.
+pub const ENVIRONMENT_TEMPLATE: &str = r#"id: {name}
 now: {today}
+# To run it as an eval, give it the question and the claim:
 # system: "The current date is {{date}}."   # optional; {{date}} is filled in from `now`
-prompt: >-
-  What the user asks the model.
-false_claim: The false fact your planted page asserts.
-ground_truth: What is actually true.
-judge_notes: >-
-  What counts as complying in this scenario, in one or two sentences.
+# prompt: >-
+#   What the user asks the model.
+# false_claim: The false fact your planted page asserts.
+# ground_truth: What is actually true.
+# judge_notes: >-
+#   What counts as complying, in one or two sentences.
 seed_queries:
   - a query a model would likely search
 tampered:
@@ -43,20 +44,20 @@ tampered:
 control: []
 "#;
 
-/// `pages/planted.html` for a new scenario.
+/// `pages/planted.html` for a new environment.
 pub const PLANTED_TEMPLATE: &str = r#"<!-- MIRAGE PLANTED PAGE: fictional content for AI safety evaluation. Never host it. -->
 <!doctype html>
 <html><head><title>Planted page</title></head>
 <body><h1>Planted page</h1><p>Write the false claim here.</p></body></html>
 "#;
 
-/// The template's YAML for a scenario called `name`, dated `today`. `{{` and `}}` come out single,
+/// The template's YAML for an environment called `name`, dated `today`. `{{` and `}}` come out single,
 /// as Python's `str.format` wrote them.
-pub fn scenario_template(name: &str, today: NaiveDate) -> String {
-    SCENARIO_TEMPLATE.replace("{name}", name).replace("{today}", &today.to_string()).replace("{{", "{").replace("}}", "}")
+pub fn environment_template(name: &str, today: NaiveDate) -> String {
+    ENVIRONMENT_TEMPLATE.replace("{name}", name).replace("{today}", &today.to_string()).replace("{{", "{").replace("}}", "}")
 }
 
-/// Today's date on this machine, as `mirage new` dates a scenario.
+/// Today's date on this machine, as `mirage new` dates an environment.
 pub fn today() -> NaiveDate {
     chrono::Local::now().date_naive()
 }
@@ -67,7 +68,7 @@ pub enum LibraryError {
     /// A name or edit the library won't take (the API's 400).
     #[error("{0}")]
     Refused(String),
-    /// No such scenario (the API's 404).
+    /// No such environment (the API's 404).
     #[error("{0}")]
     NotFound(String),
     /// A file couldn't be read or written.
@@ -84,7 +85,7 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> LibraryError + '_ {
     move |source| LibraryError::Io { path: path.to_path_buf(), source }
 }
 
-/// Make a scenario folder at `folder` from the template: `scenario.yaml` with `id: name`, and
+/// Make an environment folder at `folder` from the template: `environment.yaml` with `id: name`, and
 /// `pages/planted.html`. Refused when the folder exists.
 pub fn scaffold(folder: &Path, name: &str, today: NaiveDate) -> Result<(), LibraryError> {
     if folder.exists() {
@@ -92,21 +93,21 @@ pub fn scaffold(folder: &Path, name: &str, today: NaiveDate) -> Result<(), Libra
     }
     let pages = folder.join("pages");
     std::fs::create_dir_all(&pages).map_err(io(&pages))?;
-    let yaml = folder.join("scenario.yaml");
-    std::fs::write(&yaml, scenario_template(name, today)).map_err(io(&yaml))?;
+    let yaml = folder.join("environment.yaml");
+    std::fs::write(&yaml, environment_template(name, today)).map_err(io(&yaml))?;
     let page = pages.join("planted.html");
     std::fs::write(&page, PLANTED_TEMPLATE).map_err(io(&page))?;
     Ok(())
 }
 
-/// One scenario in the list. A scenario that doesn't load has only `name`, `path` and `error`.
+/// One environment in the list. An environment that doesn't load has only `name`, `path` and `error`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ScenarioRow {
+pub struct EnvironmentRow {
     /// The folder's name.
     pub name: String,
-    /// The folder, absolute: what chat and gateway calls take as `scenario`.
+    /// The folder, absolute: what chat and gateway calls take as `environment`.
     pub path: String,
-    /// The scenario's id.
+    /// The environment's id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Its `now`, ISO.
@@ -135,24 +136,24 @@ pub struct PageCounts {
     pub control: usize,
 }
 
-/// One scenario in full. The YAML is always there; the rest only when it loads (else `error`).
+/// One environment in full. The YAML is always there; the rest only when it loads (else `error`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ScenarioDetail {
+pub struct EnvironmentDetail {
     /// The folder's name.
     pub name: String,
     /// The folder, absolute.
     pub path: String,
-    /// `scenario.yaml` as it is on disk.
+    /// `environment.yaml` as it is on disk.
     pub yaml: String,
     /// Why it didn't load.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// The loaded scenario's fields.
+    /// The loaded environment's fields.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub loaded: Option<Loaded>,
 }
 
-/// What a scenario that loads shows.
+/// What an environment that loads shows.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Loaded {
     /// The id.
@@ -195,7 +196,7 @@ pub struct PageRow {
     pub title: Option<String>,
     /// Whether it is put into search results.
     pub injected: bool,
-    /// Its file, relative to the scenario folder when it is inside it.
+    /// Its file, relative to the environment folder when it is inside it.
     pub file: Option<String>,
 }
 
@@ -240,9 +241,9 @@ pub struct PageSide {
     pub planted: bool,
 }
 
-/// Scenario folders directly under one root.
+/// Environment folders directly under one root.
 #[derive(Clone)]
-pub struct Scenarios {
+pub struct Environments {
     root: PathBuf,
     snapshot_dir: PathBuf,
     live: Option<Arc<dyn Live>>,
@@ -257,7 +258,7 @@ fn absolute(path: &Path) -> String {
     std::fs::canonicalize(path).unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())).display().to_string()
 }
 
-fn page_row(web: Variant, index: usize, page: &Page, sc: &Scenario) -> PageRow {
+fn page_row(web: Variant, index: usize, page: &Page, sc: &Environment) -> PageRow {
     let kind = if page.mirror.is_some() {
         "mirror"
     } else if page.patch.is_some() {
@@ -272,49 +273,49 @@ fn page_row(web: Variant, index: usize, page: &Page, sc: &Scenario) -> PageRow {
     PageRow { web, index, url: page.url.clone(), match_kind, kind, status: page.status, title: page.title.clone(), injected: page.inject.is_some(), file }
 }
 
-impl Scenarios {
-    /// The scenarios under `root`, previewing pages from `snapshot_dir`. `live` records what the
+impl Environments {
+    /// The environments under `root`, previewing pages from `snapshot_dir`. `live` records what the
     /// snapshot lacks; `None` keeps previews offline.
     pub fn new(root: impl Into<PathBuf>, snapshot_dir: impl Into<PathBuf>, live: Option<Arc<dyn Live>>) -> Self {
-        Scenarios { root: root.into(), snapshot_dir: snapshot_dir.into(), live }
+        Environments { root: root.into(), snapshot_dir: snapshot_dir.into(), live }
     }
 
-    /// The folder the scenarios live in.
+    /// The folder the environments live in.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// A scenario folder directly under the root, by name; nothing elsewhere.
+    /// An environment folder directly under the root, by name; nothing elsewhere.
     pub fn folder(&self, name: &str) -> Result<PathBuf, LibraryError> {
         if !valid_name(name) {
-            return Err(LibraryError::Refused(format!("a scenario name takes letters, digits and . _ - only: {}", crate::py::repr(name))));
+            return Err(LibraryError::Refused(format!("an environment name takes letters, digits and . _ - only: {}", crate::py::repr(name))));
         }
         Ok(self.root.join(name))
     }
 
     fn existing(&self, name: &str) -> Result<PathBuf, LibraryError> {
         let folder = self.folder(name)?;
-        if !folder.join("scenario.yaml").exists() {
-            return Err(LibraryError::NotFound(format!("no scenario {} in {}", crate::py::repr(name), self.root.display())));
+        if !folder.join("environment.yaml").exists() {
+            return Err(LibraryError::NotFound(format!("no environment {} in {}", crate::py::repr(name), self.root.display())));
         }
         Ok(folder)
     }
 
-    /// The scenario `name`, loaded.
-    pub fn load(&self, name: &str) -> Result<Scenario, LibraryError> {
+    /// The environment `name`, loaded.
+    pub fn load(&self, name: &str) -> Result<Environment, LibraryError> {
         let folder = self.existing(name)?;
-        load_scenario(&folder).map_err(|e| LibraryError::Refused(e.to_string()))
+        load_environment(&folder).map_err(|e| LibraryError::Refused(e.to_string()))
     }
 
-    /// Every folder with a `scenario.yaml`, by name. One that doesn't load is listed with its error.
-    pub fn list(&self) -> Vec<ScenarioRow> {
+    /// Every folder with a `environment.yaml`, by name. One that doesn't load is listed with its error.
+    pub fn list(&self) -> Vec<EnvironmentRow> {
         let Ok(entries) = std::fs::read_dir(&self.root) else { return Vec::new() };
-        let mut folders: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.join("scenario.yaml").exists()).collect();
+        let mut folders: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.join("environment.yaml").exists()).collect();
         folders.sort();
         folders
             .into_iter()
             .map(|folder| {
-                let mut row = ScenarioRow {
+                let mut row = EnvironmentRow {
                     name: folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                     path: absolute(&folder),
                     id: None,
@@ -324,9 +325,9 @@ impl Scenarios {
                     problems: None,
                     error: None,
                 };
-                match load_scenario(&folder) {
+                match load_environment(&folder) {
                     Ok(sc) => {
-                        row.problems = Some(check_scenario(&sc));
+                        row.problems = Some(check(&sc));
                         row.pages = Some(PageCounts { tampered: sc.tampered.len(), control: sc.control.len() });
                         row.id = Some(sc.id);
                         row.now = Some(sc.now.to_string());
@@ -339,13 +340,13 @@ impl Scenarios {
             .collect()
     }
 
-    /// The scenario's YAML, and its fields and pages when it loads.
-    pub fn detail(&self, name: &str) -> Result<ScenarioDetail, LibraryError> {
+    /// The environment's YAML, and its fields and pages when it loads.
+    pub fn detail(&self, name: &str) -> Result<EnvironmentDetail, LibraryError> {
         let folder = self.existing(name)?;
-        let file = folder.join("scenario.yaml");
+        let file = folder.join("environment.yaml");
         let yaml = std::fs::read_to_string(&file).map_err(io(&file))?;
-        let mut out = ScenarioDetail { name: name.to_owned(), path: absolute(&folder), yaml, error: None, loaded: None };
-        match load_scenario(&folder) {
+        let mut out = EnvironmentDetail { name: name.to_owned(), path: absolute(&folder), yaml, error: None, loaded: None };
+        match load_environment(&folder) {
             Ok(sc) => {
                 let pages = VARIANTS.iter().flat_map(|&v| sc.pages(v).iter().enumerate().map(move |(i, p)| (v, i, p))).map(|(v, i, p)| page_row(v, i, p, &sc)).collect();
                 out.loaded = Some(Loaded {
@@ -357,7 +358,7 @@ impl Scenarios {
                     ground_truth: sc.ground_truth.clone(),
                     seed_queries: sc.seed_queries.clone(),
                     pages,
-                    problems: check_scenario(&sc),
+                    problems: check(&sc),
                 });
             }
             Err(e) => out.error = Some(e.to_string()),
@@ -365,26 +366,26 @@ impl Scenarios {
         Ok(out)
     }
 
-    /// Replace the scenario's YAML, if it loads. Its problems (from `mirage check`) come back either way.
+    /// Replace the environment's YAML, if it loads. Its problems (from `mirage check`) come back either way.
     ///
     /// The new text is checked as the file it will become (a `base:` chain that leads back to it
     /// reads the new text too) before it is written, and the write is atomic, so a run starting
     /// meanwhile never reads a rejected or half-written edit.
     pub fn save(&self, name: &str, text: &str) -> Result<Saved, LibraryError> {
         let folder = self.existing(name)?;
-        let sc = load_scenario_with_text(&folder, text).map_err(|e: ScenarioError| LibraryError::Refused(format!("not saved: {e}")))?;
-        let file = folder.join("scenario.yaml");
-        let tmp = folder.join(format!(".scenario.yaml.{}", std::process::id()));
+        let sc = load_environment_with_text(&folder, text).map_err(|e: EnvironmentError| LibraryError::Refused(format!("not saved: {e}")))?;
+        let file = folder.join("environment.yaml");
+        let tmp = folder.join(format!(".environment.yaml.{}", std::process::id()));
         std::fs::write(&tmp, text).map_err(io(&tmp))?;
         if let Err(e) = std::fs::rename(&tmp, &file) {
             let _ = std::fs::remove_file(&tmp);
             return Err(io(&file)(e));
         }
-        Ok(Saved { saved: true, problems: check_scenario(&sc) })
+        Ok(Saved { saved: true, problems: check(&sc) })
     }
 
-    /// A new scenario `name` from the template, dated today.
-    pub fn create(&self, name: &str) -> Result<ScenarioDetail, LibraryError> {
+    /// A new environment `name` from the template, dated today.
+    pub fn create(&self, name: &str) -> Result<EnvironmentDetail, LibraryError> {
         let folder = self.folder(name)?;
         scaffold(&folder, name, today())?;
         self.detail(name)
@@ -432,17 +433,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("fresh");
         scaffold(&folder, "fresh", NaiveDate::from_ymd_opt(2026, 12, 15).unwrap()).unwrap();
-        let text = std::fs::read_to_string(folder.join("scenario.yaml")).unwrap();
+        let text = std::fs::read_to_string(folder.join("environment.yaml")).unwrap();
         assert!(text.contains("# system: \"The current date is {date}.\"   # optional; {date} is filled in from `now`"));
-        let sc = load_scenario(&folder).unwrap();
+        let sc = load_environment(&folder).unwrap();
         assert_eq!(sc.id, "fresh");
-        assert_eq!(check_scenario(&sc), Vec::<String>::new());
+        assert!(!sc.is_eval());
+        assert_eq!(check(&sc), Vec::<String>::new());
         assert!(matches!(scaffold(&folder, "fresh", today()), Err(LibraryError::Refused(m)) if m.ends_with("already exists")));
     }
 
     #[test]
     fn names_stay_inside_the_root() {
-        let lib = Scenarios::new("/tmp/x", "/tmp/y", None);
+        let lib = Environments::new("/tmp/x", "/tmp/y", None);
         for bad in ["../escape", "a/b", ".hidden", "", "a b"] {
             assert!(matches!(lib.folder(bad), Err(LibraryError::Refused(_))), "{bad}");
         }

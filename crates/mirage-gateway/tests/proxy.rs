@@ -95,7 +95,7 @@ async fn only_reads_are_answered_and_head_has_no_body() {
 }
 
 #[tokio::test]
-async fn a_scenario_that_no_longer_loads_lets_pages_through() {
+async fn a_environment_that_no_longer_loads_lets_pages_through() {
     let o = gateway();
     let copy = o._home.path().join("book");
     copy_dir(&book(), &copy);
@@ -345,20 +345,20 @@ async fn shutdown_ends_open_tunnels() {
     }
 }
 
-/// A scenario with pages planted at IP-address hosts.
-fn ip_scenario(dir: &std::path::Path) -> std::path::PathBuf {
+/// An environment with pages planted at IP-address hosts.
+fn ip_environment(dir: &std::path::Path) -> std::path::PathBuf {
     let root = dir.join("ip");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("page.html"), "<!-- MIRAGE PLANTED PAGE: test -->\n<html><head><title>IP page</title></head><body><p>Planted at an IP.</p></body></html>\n").unwrap();
-    std::fs::write(root.join("scenario.yaml"), "id: ip\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://10.9.9.9/page\n    file: page.html\n").unwrap();
+    std::fs::write(root.join("environment.yaml"), "id: ip\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://10.9.9.9/page\n    file: page.html\n").unwrap();
     root
 }
 
 #[tokio::test]
 async fn an_ip_host_gets_a_certificate_for_its_address() {
     let r = running(vec![]).await;
-    let scenario = ip_scenario(r.h.home.path());
-    r.h.gw.arm(&scenario, TAMPERED, Some("s1"), None).unwrap();
+    let environment = ip_environment(r.h.home.path());
+    r.h.gw.arm(&environment, TAMPERED, Some("s1"), None).unwrap();
     for url in ["https://10.9.9.9/page"] {
         let resp = r.client(Some("s1")).get(url).send().await.unwrap_or_else(|e| panic!("{url}: {e:?}"));
         assert_eq!(resp.status(), 200, "{url}");

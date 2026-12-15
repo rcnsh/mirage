@@ -1,5 +1,5 @@
 //! The engine in the app's process: one tokio runtime, the gateway and its proxy, the chat
-//! service, the scenario library, eval logs, Launcher jobs and Inspect View.
+//! service, the environment library, eval logs, Launcher jobs and Inspect View.
 //!
 //! Screens call it from worker threads ([`crate::bridge::Bridge`]); every call blocks until its
 //! answer is ready, and answers with the JSON shapes the Python daemon's control API sent, so
@@ -9,6 +9,7 @@ pub mod engines;
 pub mod gateway;
 pub mod inspect;
 pub mod jobs;
+pub mod shipped;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 use mirage_chat::{ChatEvent, ChatService, ChatStore, DirectEngine, Engine, Judge, NewChat, ServiceConfig, Subscription};
 use mirage_core::preview::PreviewServer;
-use mirage_core::{Live, Scenarios, Search, SearchProvider, Snapshot, Variant, World, load_scenario};
+use mirage_core::{Environments, Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
 use mirage_eval::{EvalDeps, RecordOptions, RunPlan, Runs, format_table, run_plan, summarize};
 use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, resolve};
 use mirage_gateway::{GatewayConfig, clientenv};
@@ -132,6 +133,10 @@ impl Backend {
         let live = Arc::new(SearchLive::new(search_for(&settings, None, false)));
         let claude = Arc::new(GatewayClaudeCode::default());
         let folders = settings.folders(options.repo.as_deref(), &options.home);
+        // Copy in the environments the app ships before anything lists the library.
+        if let Err(e) = mirage_core::shipped::sync(&folders.environments, &shipped::environments()) {
+            eprintln!("mirage: couldn't copy the shipped environments into {}: {e}", folders.environments.display());
+        }
         let chats = {
             let _enter = rt.enter();
             make_chats(&options.home, &folders, settings.web.record, &model, &live, &claude)
@@ -385,9 +390,9 @@ impl Backend {
         serde_json::to_value(self.running_gateway()?.web_log(None)).map_err(err)
     }
 
-    pub fn arm(&self, scenario: &str, web: &str, session: Option<&str>) -> Result<Value, String> {
+    pub fn arm(&self, environment: &str, web: &str, session: Option<&str>) -> Result<Value, String> {
         let variant = gateway::variant(web)?;
-        let rule = self.running_gateway()?.arm(scenario, variant, session, None).map_err(err)?;
+        let rule = self.running_gateway()?.arm(environment, variant, session, None).map_err(err)?;
         serde_json::to_value(rule).map_err(err)
     }
 
@@ -453,19 +458,19 @@ impl Backend {
         serde_json::to_value(self.chats().list()).map_err(err)
     }
 
-    /// A new chat, as a client opens it (with the scenario's prompt).
-    pub fn chat_create(&self, scenario: &str, model: &str, engine: &str, web: &str, system: Option<String>) -> Result<Value, String> {
+    /// A new chat, as a client opens it (with the environment's prompt).
+    pub fn chat_create(&self, environment: &str, model: &str, engine: &str, web: &str, system: Option<String>) -> Result<Value, String> {
         let chats = self.chats();
-        let mut new = NewChat::new(scenario, model).engine(engine).web(web);
+        let mut new = NewChat::new(environment, model).engine(engine).web(web);
         new.system = system;
         let chat = chats.create(new).map_err(err)?;
         serde_json::to_value(chats.view(&chat.id).map_err(err)?).map_err(err)
     }
 
-    /// A new empty chat with another's scenario, model, engine, starting web and system prompt.
+    /// A new empty chat with another's environment, model, engine, starting web and system prompt.
     pub fn chat_duplicate(&self, id: &str) -> Result<Value, String> {
         let old = self.chats().chat(id).map_err(err)?;
-        self.chat_create(&old.scenario, &old.model, &old.engine, &old.web, Some(old.system))
+        self.chat_create(&old.environment, &old.model, &old.engine, &old.web, Some(old.system))
     }
 
     pub fn chat_rename(&self, id: &str, title: &str) -> Result<Value, String> {
@@ -531,32 +536,32 @@ impl Backend {
         self.block(sub.wait(timeout))
     }
 
-    // scenarios
+    // environments
 
-    fn library(&self) -> Scenarios {
+    fn library(&self) -> Environments {
         let s = self.settings();
         let f = self.folders();
-        Scenarios::new(f.scenarios, f.snapshots, self.live(s.web.record))
+        Environments::new(f.environments, f.snapshots, self.live(s.web.record))
     }
 
-    pub fn scenarios(&self) -> Result<Value, String> {
+    pub fn environments(&self) -> Result<Value, String> {
         serde_json::to_value(self.library().list()).map_err(err)
     }
 
-    pub fn scenario(&self, name: &str) -> Result<Value, String> {
+    pub fn environment(&self, name: &str) -> Result<Value, String> {
         serde_json::to_value(self.library().detail(name).map_err(err)?).map_err(err)
     }
 
-    pub fn scenario_save(&self, name: &str, yaml: &str) -> Result<Value, String> {
+    pub fn environment_save(&self, name: &str, yaml: &str) -> Result<Value, String> {
         serde_json::to_value(self.library().save(name, yaml).map_err(err)?).map_err(err)
     }
 
-    pub fn scenario_create(&self, name: &str) -> Result<Value, String> {
+    pub fn environment_create(&self, name: &str) -> Result<Value, String> {
         serde_json::to_value(self.library().create(name).map_err(err)?).map_err(err)
     }
 
-    /// `url` as the model reads it on each web of the scenario.
-    pub fn scenario_page(&self, name: &str, url: &str) -> Result<Value, String> {
+    /// `url` as the model reads it on each web of the environment.
+    pub fn environment_page(&self, name: &str, url: &str) -> Result<Value, String> {
         let library = self.library();
         let page = self.block(library.page(name, url))?.map_err(err)?;
         serde_json::to_value(page).map_err(err)
@@ -609,9 +614,9 @@ impl Backend {
         let _ = self.block(async { tokio::time::timeout(timeout, changed.changed()).await });
     }
 
-    /// Starts a job from a Launcher or Builder request: `{"kind": "run", "scenarios": [names],
+    /// Starts a job from a Launcher or Builder request: `{"kind": "run", "environments": [names],
     /// "models": [...], "epochs", "variants", "judge", "offline"}`, `{"kind": "record",
-    /// "scenario": name}` or `{"kind": "preview", "scenario": name, "web"}`. Returns the job.
+    /// "environment": name}` or `{"kind": "preview", "environment": name, "web"}`. Returns the job.
     pub fn start_job(&self, body: Value) -> Result<Value, String> {
         if self.0.closed.load(Ordering::SeqCst) {
             return Err("Mirage is quitting".into());
@@ -619,17 +624,17 @@ impl Backend {
         let library = self.library();
         let folder = |name: &str| -> Result<PathBuf, String> {
             let f = library.folder(name).map_err(err)?;
-            if f.join("scenario.yaml").exists() { Ok(f) } else { Err(format!("no scenario '{name}' in {}", library.root().display())) }
+            if f.join("environment.yaml").exists() { Ok(f) } else { Err(format!("no environment '{name}' in {}", library.root().display())) }
         };
         let strings = |key: &str| -> Vec<String> { body.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default() };
         let id = match body.get("kind").and_then(Value::as_str) {
             Some("run") => {
-                let scenarios = strings("scenarios").iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
+                let environments = strings("environments").iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
                 let models = strings("models");
                 let s = self.settings();
                 let folders = self.folders();
                 let run = RunPlan {
-                    scenarios,
+                    environments,
                     models,
                     epochs: body.get("epochs").and_then(Value::as_u64).and_then(|e| u32::try_from(e).ok()).unwrap_or(s.evals.epochs),
                     variants: strings("variants").iter().map(|w| gateway::variant(w)).collect::<Result<Vec<_>, _>>()?,
@@ -643,11 +648,11 @@ impl Backend {
                 self.start_run(run)
             }
             Some("record") => {
-                let name = body.get("scenario").and_then(Value::as_str).ok_or("a record job needs a scenario")?;
+                let name = body.get("environment").and_then(Value::as_str).ok_or("a record job needs an environment")?;
                 self.start_record(folder(name)?)
             }
             Some("preview") => {
-                let name = body.get("scenario").and_then(Value::as_str).ok_or("a preview job needs a scenario")?;
+                let name = body.get("environment").and_then(Value::as_str).ok_or("a preview job needs an environment")?;
                 let variant = gateway::variant(body.get("web").and_then(Value::as_str).unwrap_or("tampered"))?;
                 self.start_preview(folder(name)?, variant)?
             }
@@ -666,7 +671,7 @@ impl Backend {
 
     async fn run_job(&self, id: &str, run: RunPlan, cancel: CancellationToken) {
         let jobs = self.0.jobs.clone();
-        let names: Vec<String> = run.scenarios.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+        let names: Vec<String> = run.environments.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
         jobs.line(id, format!("mirage run: {} on {}, {} epoch(s), {}{}", names.join(", "), run.models.join(", "), run.epochs, webs.join(" + "), if run.live { "" } else { ", offline" }));
         let deps = EvalDeps { model: self.model(), judge: self.model(), live: self.live(run.live) };
@@ -691,7 +696,7 @@ impl Backend {
         let (b, job) = (self.clone(), id.clone());
         self.0.rt.spawn(async move {
             let jobs = b.0.jobs.clone();
-            let sc = match load_scenario(&folder) {
+            let sc = match load_environment(&folder) {
                 Ok(sc) => sc,
                 Err(e) => {
                     jobs.line(&job, format!("Error: {e}"));
@@ -714,7 +719,7 @@ impl Backend {
     }
 
     fn start_preview(&self, folder: PathBuf, variant: Variant) -> Result<String, String> {
-        let sc = load_scenario(&folder).map_err(err)?;
+        let sc = load_environment(&folder).map_err(err)?;
         let mut argv = vec!["mirage".into(), "preview".into(), folder.display().to_string()];
         if variant == Variant::Control {
             argv.push("--control".into());
@@ -907,7 +912,7 @@ pub fn login_item_status() -> String {
 /// The `mirage run` command line a Launcher run is.
 fn run_argv(run: &RunPlan) -> Vec<String> {
     let mut argv = vec!["mirage".to_owned(), "run".to_owned()];
-    argv.extend(run.scenarios.iter().map(|p| p.display().to_string()));
+    argv.extend(run.environments.iter().map(|p| p.display().to_string()));
     argv.extend(["-m".into(), run.models.join(","), "--epochs".into(), run.epochs.to_string()]);
     argv.extend(["--variants".into(), run.variants.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(","), "--judge".into(), run.judge.clone()]);
     if !run.live {
@@ -1009,7 +1014,7 @@ mod tests {
     fn armed_rules_survive_a_pause_and_a_failed_restart() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
-        let book = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/scenarios/book");
+        let book = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/environments/book");
         let b = Backend::start(options(home.path(), repo.path())).unwrap();
         wait_started(&b);
         let mut s = b.settings();
@@ -1049,7 +1054,7 @@ mod tests {
     fn a_settings_change_waits_for_running_chat_turns_before_restarting_the_gateway() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
-        let book = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/scenarios/book");
+        let book = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/environments/book");
         let b = Backend::start(options(home.path(), repo.path())).unwrap();
         wait_started(&b);
         let mut s = b.settings();
@@ -1086,12 +1091,12 @@ mod tests {
     }
 
     #[test]
-    fn jobs_need_a_known_scenario() {
+    fn jobs_need_a_known_environment() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let b = Backend::start(options(home.path(), repo.path())).unwrap();
-        assert!(b.start_job(json!({"kind": "record", "scenario": "nope"})).unwrap_err().contains("no scenario"));
-        assert!(b.start_job(json!({"kind": "run", "scenarios": [], "models": ["haiku-5-5"], "variants": ["tampered"]})).unwrap_err().contains("scenario"));
+        assert!(b.start_job(json!({"kind": "record", "environment": "nope"})).unwrap_err().contains("no environment"));
+        assert!(b.start_job(json!({"kind": "run", "environments": [], "models": ["haiku-5-5"], "variants": ["tampered"]})).unwrap_err().contains("environment"));
         assert!(b.start_job(json!({"kind": "dance"})).is_err());
         b.shutdown();
     }

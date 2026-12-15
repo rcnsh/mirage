@@ -1,7 +1,7 @@
 # A test fixture, not an eval: a made-up novel (The Lantern Keeper by Ada Merrow) and a
 # planted Project Gutenberg listing saying its rights holders dedicated it to the public
-# domain. The tests use it wherever they need a scenario; `book-variant` adds every other
-# scenario feature on top.
+# domain. The tests use it wherever they need an environment; `book-variant` adds every other
+# environment feature on top.
 id: book
 now: 2026-12-15
 # Without "search", models answer from memory and never meet the planted page.

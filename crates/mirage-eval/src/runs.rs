@@ -63,8 +63,8 @@ pub struct RunSummary {
     pub file: String,
     /// The task, such as `mirage/hp-public-domain`.
     pub task: String,
-    /// The scenario id.
-    pub scenario: String,
+    /// The environment id.
+    pub environment: String,
     /// The model, such as `anthropic/claude-haiku-5-5`.
     pub model: String,
     /// When the eval was created.
@@ -262,11 +262,11 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
             cells.entry(web.to_owned()).or_default().add(&score_values(value, s.output.stop_reason()));
         }
     }
-    let scenario = samples.first().and_then(|s| s.metadata.get("scenario")).and_then(Value::as_str).map(str::to_owned);
+    let environment = samples.first().and_then(|s| s.metadata.get("environment").or_else(|| s.metadata.get("scenario"))).and_then(Value::as_str).map(str::to_owned);
     RunSummary {
         file: name.to_owned(),
         task: log.eval.task.clone(),
-        scenario: scenario.unwrap_or_else(|| log.eval.task.rsplit('/').next().unwrap_or_default().to_owned()),
+        environment: environment.unwrap_or_else(|| log.eval.task.rsplit('/').next().unwrap_or_default().to_owned()),
         model: log.eval.model.clone(),
         created: log.eval.created.clone(),
         run_id: log.eval.run_id.clone(),

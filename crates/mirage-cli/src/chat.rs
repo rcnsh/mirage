@@ -126,14 +126,14 @@ impl Chats {
 }
 
 /// `mirage chat new`.
-pub fn new(chats: &Chats, scenario: &Path, model: &str, engine: &str, web: &str, system: Option<String>, title: String) -> CliResult {
-    let mut new = NewChat::new(scenario, model).engine(engine).web(web);
+pub fn new(chats: &Chats, environment: &Path, model: &str, engine: &str, web: &str, system: Option<String>, title: String) -> CliResult {
+    let mut new = NewChat::new(environment, model).engine(engine).web(web);
     new.system = system;
     new.title = title;
     let chat = chats.service.create(new)?;
     let view = chats.service.view(&chat.id)?;
     println!("{}", chat.id);
-    eprintln!("{} on the {web} web; the scenario's prompt: {}", chat.model, view.prompt.as_deref().map_or_else(|| "None".to_owned(), repr));
+    eprintln!("{} on the {web} web; the environment's prompt: {}", chat.model, view.prompt.as_deref().map_or_else(|| "None".to_owned(), repr));
     Ok(())
 }
 
@@ -142,7 +142,7 @@ pub fn list(chats: &Chats) {
     for c in chats.service.list() {
         let running = if c.running > 0 { format!(", {} running", c.running) } else { String::new() };
         let model = c.model.strip_prefix("anthropic/claude-").unwrap_or(&c.model);
-        println!("{}  {}  {model}  {} nodes{running}  {}", c.id, file_name(&c.scenario), c.nodes, repr(&c.title));
+        println!("{}  {}  {model}  {} nodes{running}  {}", c.id, file_name(&c.environment), c.nodes, repr(&c.title));
     }
 }
 
@@ -170,7 +170,7 @@ pub struct SendArgs {
     pub web: Option<String>,
 }
 
-/// `mirage chat send`: send a message (default: the scenario's prompt, for a chat's first message)
+/// `mirage chat send`: send a message (default: the environment's prompt, for a chat's first message)
 /// and print the replies as they come.
 pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
     if args.both && args.web.is_some() {
@@ -196,8 +196,8 @@ pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
     }
     let text = match args.text {
         Some(text) => text,
-        None if !nodes.is_empty() => return Err(CliError::Usage("give the message to send (the scenario's prompt is only the default for a new chat)".into())),
-        None => view["prompt"].as_str().map(str::to_owned).ok_or_else(|| CliError::Usage("the chat's scenario didn't load, so it has no prompt to send; give the message".into()))?,
+        None if !nodes.is_empty() => return Err(CliError::Usage("give the message to send (the environment's prompt is only the default for a new chat)".into())),
+        None => view["prompt"].as_str().map(str::to_owned).ok_or_else(|| CliError::Usage("the chat's environment didn't load, so it has no prompt to send; give the message".into()))?,
     };
     let webs: Option<Vec<String>> = if args.both { Some(WEBS.map(str::to_owned).to_vec()) } else { args.web.map(|w| vec![w]) };
     let mut stream = chats.service.subscribe(&args.chat_id)?;
@@ -288,7 +288,7 @@ pub fn render_message(node: &Value, message: &Value) -> String {
 pub fn show(chats: &Chats, chat_id: &str) -> CliResult {
     let chat = serde_json::to_value(chats.service.chat(chat_id)?).map_err(fail)?;
     let nodes = chat["nodes"].as_object().cloned().unwrap_or_default();
-    println!("{}  {}  {}  ({})", chat_id, file_name(chat["scenario"].as_str().unwrap_or_default()), chat["model"].as_str().unwrap_or_default(), chat["engine"].as_str().unwrap_or_default());
+    println!("{}  {}  {}  ({})", chat_id, file_name(chat["environment"].as_str().unwrap_or_default()), chat["model"].as_str().unwrap_or_default(), chat["engine"].as_str().unwrap_or_default());
 
     fn walk(nodes: &serde_json::Map<String, Value>, id: &str, depth: usize, seen: &mut HashSet<String>) {
         let Some(n) = nodes.get(id).filter(|_| seen.insert(id.to_owned())) else { return };

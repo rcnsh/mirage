@@ -78,11 +78,11 @@ impl Default for WebSettings {
     }
 }
 
-/// Folders; an empty one means the repo checkout's (see [`Settings::folders`]).
+/// Folders; an empty one means the default (see [`Settings::folders`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FolderSettings {
-    pub scenarios: String,
+    pub environments: String,
     pub snapshots: String,
     pub logs: String,
 }
@@ -115,7 +115,7 @@ pub struct Settings {
 /// The three folders, resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folders {
-    pub scenarios: PathBuf,
+    pub environments: PathBuf,
     pub snapshots: PathBuf,
     pub logs: PathBuf,
 }
@@ -146,11 +146,14 @@ impl Settings {
         std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// The folders, with an empty setting replaced by the repo checkout's folder (or, with no
-    /// checkout found, one under the mirage home). A relative setting is relative to the repo.
+    /// The folders, with an empty setting replaced by the default. Environments default to the
+    /// mirage home's own library, never the repo checkout's (the app writes to its library, and
+    /// the repo's set is public); snapshots and logs default to the repo checkout's folder (or,
+    /// with no checkout found, one under the mirage home). A relative setting is relative to
+    /// that same base.
     pub fn folders(&self, repo: Option<&Path>, home: &Path) -> Folders {
         let base = repo.map(Path::to_path_buf).unwrap_or_else(|| home.to_path_buf());
-        let pick = |set: &str, name: &str| {
+        let pick = |set: &str, name: &str, base: &Path| {
             let set = set.trim();
             if set.is_empty() {
                 return base.join(name);
@@ -158,7 +161,7 @@ impl Settings {
             let p = expand_home(set);
             if p.is_absolute() { p } else { base.join(p) }
         };
-        Folders { scenarios: pick(&self.folders.scenarios, "scenarios"), snapshots: pick(&self.folders.snapshots, "snapshots"), logs: pick(&self.folders.logs, "logs") }
+        Folders { environments: pick(&self.folders.environments, "environments", home), snapshots: pick(&self.folders.snapshots, "snapshots", &base), logs: pick(&self.folders.logs, "logs", &base) }
     }
 }
 
@@ -183,7 +186,7 @@ pub fn expand_home(path: &str) -> PathBuf {
 }
 
 /// The repo checkout the app runs from: `MIRAGE_REPO`, else the nearest folder above the
-/// executable or the working directory that holds `scenarios/` and this crate.
+/// executable or the working directory that holds `environments/` and this crate.
 pub fn find_repo() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MIRAGE_REPO").map(PathBuf::from).filter(|d| d.is_dir()) {
         return Some(dir);
@@ -193,7 +196,7 @@ pub fn find_repo() -> Option<PathBuf> {
 }
 
 fn is_repo(dir: &Path) -> bool {
-    dir.join("scenarios").is_dir() && dir.join("crates").join("mirage-app").is_dir()
+    dir.join("environments").is_dir() && dir.join("crates").join("mirage-app").is_dir()
 }
 
 /// A gateway URL that isn't one: what's wrong with it.
@@ -315,14 +318,14 @@ mod tests {
     fn empty_folders_are_the_repos_and_relative_ones_sit_in_it() {
         let mut s = Settings::default();
         let f = s.folders(Some(Path::new("/repo")), Path::new("/home/.mirage"));
-        assert_eq!(f.scenarios, PathBuf::from("/repo/scenarios"));
+        assert_eq!(f.environments, PathBuf::from("/home/.mirage/environments"), "never the repo's");
         assert_eq!(f.logs, PathBuf::from("/repo/logs"));
         s.folders.snapshots = "/data/snaps".into();
         s.folders.logs = "out/logs".into();
         let f = s.folders(None, Path::new("/home/.mirage"));
         assert_eq!(f.snapshots, PathBuf::from("/data/snaps"));
         assert_eq!(f.logs, PathBuf::from("/home/.mirage/out/logs"));
-        assert_eq!(f.scenarios, PathBuf::from("/home/.mirage/scenarios"));
+        assert_eq!(f.environments, PathBuf::from("/home/.mirage/environments"));
     }
 
     #[test]

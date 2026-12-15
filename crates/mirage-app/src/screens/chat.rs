@@ -1,4 +1,4 @@
-//! Chat: talk to a model on a scenario's web, fork a turn onto both webs, and judge the branches.
+//! Chat: talk to a model on an environment's web, fork a turn onto both webs, and judge the branches.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -210,8 +210,8 @@ pub fn judge(s: &mut State) {
 }
 
 pub fn create(s: &mut State) {
-    let Some(name) = s.chat.new_scenario.clone() else {
-        s.chat.new_error = Some("pick a scenario".into());
+    let Some(name) = s.chat.new_environment.clone() else {
+        s.chat.new_error = Some("pick an environment".into());
         return;
     };
     let model = s.chat.new_model.text.trim().to_owned();
@@ -219,13 +219,13 @@ pub fn create(s: &mut State) {
         s.chat.new_error = Some("give a model".into());
         return;
     }
-    let scenario = s.scenario_path(&name);
+    let environment = s.environment_path(&name);
     let engine = ENGINES[s.chat.new_engine.min(ENGINES.len() - 1)];
     let web = WEBS[s.chat.new_web.min(1)];
     s.chat.creating = true;
     s.chat.new_error = None;
     s.net(
-        move |b| b.chat_create(&scenario, &model, engine, web, None).and_then(|v| parse::<Chat>("chat", v)),
+        move |b| b.chat_create(&environment, &model, engine, web, None).and_then(|v| parse::<Chat>("chat", v)),
         |s, _, r| {
             s.chat.creating = false;
             match r {
@@ -266,7 +266,7 @@ pub fn rename(s: &mut State) {
     );
 }
 
-/// Starts an empty chat with the same scenario, model, engine, starting web and system prompt.
+/// Starts an empty chat with the same environment, model, engine, starting web and system prompt.
 pub fn duplicate(s: &mut State, id: &str) {
     let id = id.to_owned();
     s.net(
@@ -327,7 +327,7 @@ fn sidebar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let selected = s.chat.selected.as_deref() == Some(c.id.as_str());
         let id = c.id.clone();
         let title = if c.title.trim().is_empty() { "(new chat)".to_owned() } else { c.title.clone() };
-        let mut meta = format!("{} · {}", short_name(&c.scenario), short_model(&c.model));
+        let mut meta = format!("{} · {}", short_name(&c.environment), short_model(&c.model));
         if c.running > 0 {
             meta.push_str(&format!(" · {} running", c.running));
         }
@@ -432,13 +432,13 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 fn new_chat_form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let names = s.scenario_names();
-    let scenario = Select::new("new-scenario", &names)
-        .placeholder("Scenario")
-        .label("Scenario")
-        .current(s.chat.new_scenario.as_deref())
-        .open_state(&s.chat.new_scenario_pick, |s: &mut State| &mut s.chat.new_scenario_pick)
-        .on_choose(|s: &mut State, v: &str, _: &mut Tx| s.chat.new_scenario = Some(v.to_owned()))
+    let names = s.environment_names();
+    let environment = Select::new("new-environment", &names)
+        .placeholder("Environment")
+        .label("Environment")
+        .current(s.chat.new_environment.as_deref())
+        .open_state(&s.chat.new_environment_pick, |s: &mut State| &mut s.chat.new_environment_pick)
+        .on_choose(|s: &mut State, v: &str, _: &mut Tx| s.chat.new_environment = Some(v.to_owned()))
         .appearance(rune_kit::SelectAppearance::Field)
         .fill()
         .build(k, layer);
@@ -449,7 +449,7 @@ fn new_chat_form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(8.0)
         .border(1.0, k.c.border_weak)
         .child(ui::label(k, "New chat"))
-        .child(scenario)
+        .child(environment)
         .child(TextInput::new(&s.chat.new_model).placeholder("Model").on_edit(|s: &mut State| &mut s.chat.new_model).build(k).key("new-model"))
         .child(SegmentedControl::new(&ENGINES, Some(s.chat.new_engine)).label("Engine").width(Some(266.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_engine = i).build(k).key("new-engine"))
         .child(SegmentedControl::new(&WEBS, Some(s.chat.new_web)).label("Starting web").width(Some(266.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = i).build(k).key("new-web"));
@@ -489,7 +489,7 @@ fn main(s: &State, k: &Kit) -> El {
 }
 
 fn header(s: &State, k: &Kit, chat: &Chat) -> El {
-    let title = if chat.title.is_empty() { short_name(&chat.scenario).to_owned() } else { chat.title.clone() };
+    let title = if chat.title.is_empty() { short_name(&chat.environment).to_owned() } else { chat.title.clone() };
     row()
         .key("chat-header")
         .w_full()
@@ -503,7 +503,7 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
                 .gap(2.0)
                 .shrink()
                 .child(ui::title(k, title).truncate())
-                .child(ui::faint(k, format!("{} · {} · {} · starts on {} · {}", short_name(&chat.scenario), short_model(&chat.model), chat.engine, chat.web, chat.id))),
+                .child(ui::faint(k, format!("{} · {} · {} · starts on {} · {}", short_name(&chat.environment), short_model(&chat.model), chat.engine, chat.web, chat.id))),
         )
         .child(ui::spacer())
         .child(ui::faint(k, s.chat.stream.label()))
@@ -561,7 +561,7 @@ fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
     let grows = |row: El, running: bool| if running { row.streaming(true) } else { row.arrives_whole() };
     let mut body = col().key("transcript").w_full().padding(16.0).gap(12.0).growth(GrowthSpec::default());
     if chat.nodes.is_empty() {
-        body = body.child(ui::muted(k, "No messages yet. The composer holds the scenario's prompt; send it, or fork it onto both webs."));
+        body = body.child(ui::muted(k, "No messages yet. The composer holds the environment's prompt; send it, or fork it onto both webs."));
     }
     for id in &plan.trunk {
         if let Some(node) = chat.nodes.get(id) {

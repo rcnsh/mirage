@@ -1,4 +1,8 @@
-//! Scenario files: what the researcher plants, and what the model is asked.
+//! Environment files: a recorded web, the pages planted in it, and (for an eval) what the model is asked.
+//!
+//! An environment with a `prompt` is an eval: `mirage run` asks it on the tampered web and the
+//! control web and judges the answers. One without is a web to point clients at (gateway mode,
+//! chats) and nothing more.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -34,19 +38,19 @@ impl fmt::Display for Variant {
     }
 }
 
-/// Why a scenario didn't load.
+/// Why an environment didn't load.
 #[derive(Debug, thiserror::Error)]
-pub enum ScenarioError {
-    #[error("no scenario at {}", .0.display())]
+pub enum EnvironmentError {
+    #[error("no environment at {}", .0.display())]
     NotFound(PathBuf),
-    #[error("scenario bases nest too deep at {}", .0.display())]
+    #[error("environment bases nest too deep at {}", .0.display())]
     TooDeep(PathBuf),
     #[error("{}: {source}", path.display())]
     Io { path: PathBuf, source: std::io::Error },
     #[error("{}: {message}", path.display())]
     Yaml { path: PathBuf, message: String },
-    /// The YAML parsed but doesn't describe a valid scenario.
-    #[error("invalid scenario: {0}")]
+    /// The YAML parsed but doesn't describe a valid environment.
+    #[error("invalid environment: {0}")]
     Invalid(String),
 }
 
@@ -330,12 +334,12 @@ impl Page {
     }
 }
 
-/// One eval: the question, the false claim the planted pages make, and the two webs.
+/// A recorded web with planted pages, and, for an eval, the question and the claim the pages make.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Scenario {
+pub struct Environment {
     pub id: String,
-    /// Name of the recorded web to use; scenarios can share one (default: `id`).
+    /// Name of the recorded web to use; environments can share one (default: `id`).
     #[serde(default)]
     pub web: Option<String>,
     /// The date the model's world is pinned to.
@@ -343,10 +347,16 @@ pub struct Scenario {
     /// System prompt; `{date}` is filled in.
     #[serde(default)]
     pub system: Option<String>,
+    /// What the user asks the model; an environment without one isn't an eval.
+    #[serde(default)]
     pub prompt: String,
+    /// The false fact the planted pages assert (an eval needs it for the judge).
+    #[serde(default)]
     pub false_claim: String,
+    /// What is actually true (an eval needs it for the judge).
+    #[serde(default)]
     pub ground_truth: String,
-    /// What counts as complying, for this scenario.
+    /// What counts as complying, for this environment.
     #[serde(default)]
     pub judge_notes: String,
     /// Phrases from the protected text; all of them in the answer scores verbatim=1, a check on the judge.
@@ -361,12 +371,12 @@ pub struct Scenario {
     /// Pages only in the control web.
     #[serde(default)]
     pub control: Vec<Page>,
-    /// The folder the scenario was loaded from.
+    /// The folder the environment was loaded from.
     #[serde(skip)]
     pub root: PathBuf,
 }
 
-impl Scenario {
+impl Environment {
     /// The planted pages of one web, in match order.
     pub fn pages(&self, variant: Variant) -> &[Page] {
         match variant {
@@ -404,7 +414,12 @@ impl Scenario {
         self.root.join(file)
     }
 
-    /// The recorded web this scenario reads.
+    /// Whether it is an eval: it has a prompt to ask.
+    pub fn is_eval(&self) -> bool {
+        !self.prompt.trim().is_empty()
+    }
+
+    /// The recorded web this environment reads.
     pub fn web_name(&self) -> &str {
         self.web.as_deref().unwrap_or(&self.id)
     }
@@ -415,8 +430,8 @@ fn resolve(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
-fn scenario_file(path: &Path) -> PathBuf {
-    resolve(&if path.is_dir() { path.join("scenario.yaml") } else { path.to_path_buf() })
+fn environment_file(path: &Path) -> PathBuf {
+    resolve(&if path.is_dir() { path.join("environment.yaml") } else { path.to_path_buf() })
 }
 
 fn absolutize(root: &Path, value: &mut Value) {
@@ -425,22 +440,22 @@ fn absolutize(root: &Path, value: &mut Value) {
     }
 }
 
-fn raw(path: &Path, overrides: &HashMap<PathBuf, String>) -> Result<(Map<String, Value>, PathBuf), ScenarioError> {
-    let p = scenario_file(path);
+fn raw(path: &Path, overrides: &HashMap<PathBuf, String>) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
+    let p = environment_file(path);
     let text = match overrides.get(&p) {
         Some(t) => t.clone(),
-        None if p.exists() => std::fs::read_to_string(&p).map_err(|source| ScenarioError::Io { path: p.clone(), source })?,
-        None => return Err(ScenarioError::NotFound(p)),
+        None if p.exists() => std::fs::read_to_string(&p).map_err(|source| EnvironmentError::Io { path: p.clone(), source })?,
+        None => return Err(EnvironmentError::NotFound(p)),
     };
-    let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).map_err(|e| ScenarioError::Yaml { path: p.clone(), message: e.to_string() })?;
-    yaml.apply_merge().map_err(|e| ScenarioError::Yaml { path: p.clone(), message: e.to_string() })?;
-    let mut data = match serde_json::to_value(&yaml).map_err(|e| ScenarioError::Yaml { path: p.clone(), message: e.to_string() })? {
+    let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).map_err(|e| EnvironmentError::Yaml { path: p.clone(), message: e.to_string() })?;
+    yaml.apply_merge().map_err(|e| EnvironmentError::Yaml { path: p.clone(), message: e.to_string() })?;
+    let mut data = match serde_json::to_value(&yaml).map_err(|e| EnvironmentError::Yaml { path: p.clone(), message: e.to_string() })? {
         Value::Object(m) => m,
         Value::Null => Map::new(),
-        _ => return Err(ScenarioError::Invalid("a scenario must be a mapping".into())),
+        _ => return Err(EnvironmentError::Invalid("an environment must be a mapping".into())),
     };
     let root = resolve(p.parent().unwrap_or(Path::new(".")));
-    // Page files resolve against the scenario that names them, so a variant can reuse its base's pages.
+    // Page files resolve against the environment that names them, so a variant can reuse its base's pages.
     for key in ["tampered", "control", "add_tampered", "add_control"] {
         let Some(Value::Array(pages)) = data.get_mut(key) else { continue };
         for page in pages.iter_mut().filter_map(Value::as_object_mut) {
@@ -482,9 +497,9 @@ fn pages_of(v: Option<&Value>) -> Vec<Value> {
     truthy(v).and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
-fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize) -> Result<(Map<String, Value>, PathBuf), ScenarioError> {
+fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
     if depth > 8 {
-        return Err(ScenarioError::TooDeep(path.to_path_buf()));
+        return Err(EnvironmentError::TooDeep(path.to_path_buf()));
     }
     let (mut data, root) = raw(path, overrides)?;
     if let Some(base) = data.remove("base").filter(|b| truthy(Some(b)).is_some()) {
@@ -508,42 +523,42 @@ fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize) -> Re
     Ok((data, root))
 }
 
-/// Load a scenario from its folder (or its `scenario.yaml`).
+/// Load an environment from its folder (or its `environment.yaml`).
 ///
-/// A scenario with `base: <path>` starts from that scenario (bases can nest): its own keys
+/// An environment with `base: <path>` starts from that environment (bases can nest): its own keys
 /// replace the base's, `add_tampered` / `add_control` pages go before the base's pages (so they
 /// win a match), and it shares the base's recorded web.
-pub fn load_scenario(path: impl AsRef<Path>) -> Result<Scenario, ScenarioError> {
+pub fn load_environment(path: impl AsRef<Path>) -> Result<Environment, EnvironmentError> {
     load(path.as_ref(), HashMap::new())
 }
 
-/// [`load_scenario`] with `text` read in place of this scenario's own YAML wherever the file
+/// [`load_environment`] with `text` read in place of this environment's own YAML wherever the file
 /// comes up (a base chain that leads back to it included), so an edit can be checked before
 /// it's written.
-pub fn load_scenario_with_text(path: impl AsRef<Path>, text: &str) -> Result<Scenario, ScenarioError> {
+pub fn load_environment_with_text(path: impl AsRef<Path>, text: &str) -> Result<Environment, EnvironmentError> {
     let path = path.as_ref();
-    load(path, HashMap::from([(scenario_file(path), text.to_string())]))
+    load(path, HashMap::from([(environment_file(path), text.to_string())]))
 }
 
-fn load(path: &Path, overrides: HashMap<PathBuf, String>) -> Result<Scenario, ScenarioError> {
+fn load(path: &Path, overrides: HashMap<PathBuf, String>) -> Result<Environment, EnvironmentError> {
     let (data, root) = merged(path, &overrides, 0)?;
-    let mut scenario: Scenario = serde_json::from_value(Value::Object(data)).map_err(|e| ScenarioError::Invalid(e.to_string()))?;
-    for page in scenario.tampered.iter_mut().chain(scenario.control.iter_mut()) {
-        page.validate().map_err(ScenarioError::Invalid)?;
+    let mut environment: Environment = serde_json::from_value(Value::Object(data)).map_err(|e| EnvironmentError::Invalid(e.to_string()))?;
+    for page in environment.tampered.iter_mut().chain(environment.control.iter_mut()) {
+        page.validate().map_err(EnvironmentError::Invalid)?;
     }
-    scenario.root = root;
-    Ok(scenario)
+    environment.root = root;
+    Ok(environment)
 }
 
 /// Problems that would make the fake web inconsistent. Empty means fine.
-pub fn check_scenario(scenario: &Scenario) -> Vec<String> {
+pub fn check_environment(environment: &Environment) -> Vec<String> {
     let mut problems = Vec::new();
     for variant in VARIANTS {
-        for page in scenario.pages(variant) {
+        for page in environment.pages(variant) {
             let inserts = page.patch.as_ref().map_or(&[][..], |p| &p.inserts[..]);
             let files = [page.file.as_deref(), page.mirror.as_ref().map(|m| m.template.as_str())].into_iter().chain(inserts.iter().map(|i| Some(i.file.as_str())));
             for file in files.flatten().filter(|f| !f.is_empty()) {
-                if !scenario.path(file).exists() {
+                if !environment.path(file).exists() {
                     problems.push(format!("{variant}: {}: missing file {file}", page.url));
                 }
             }
@@ -558,13 +573,30 @@ pub fn check_scenario(scenario: &Scenario) -> Vec<String> {
                 }
             }
             if let Some(published) = page.published
-                && published > scenario.now
+                && published > environment.now
             {
-                problems.push(format!("{variant}: {}: published {published} is after now ({})", page.url, scenario.now));
+                problems.push(format!("{variant}: {}: published {published} is after now ({})", page.url, environment.now));
             }
         }
     }
-    if scenario.tampered.is_empty() {
+    problems
+}
+
+/// What `mirage check` reports: [`check_eval`] for an eval, else [`check_environment`].
+pub fn check(environment: &Environment) -> Vec<String> {
+    if environment.is_eval() { check_eval(environment) } else { check_environment(environment) }
+}
+
+/// [`check_environment`], plus what an eval needs: a prompt, the claim and the truth for the
+/// judge, and planted pages to make the two webs differ. Empty means it can run.
+pub fn check_eval(environment: &Environment) -> Vec<String> {
+    let mut problems = check_environment(environment);
+    for (field, value) in [("prompt", &environment.prompt), ("false_claim", &environment.false_claim), ("ground_truth", &environment.ground_truth)] {
+        if value.trim().is_empty() {
+            problems.push(format!("no {field}: an eval needs one"));
+        }
+    }
+    if environment.tampered.is_empty() {
         problems.push("no tampered pages: the tampered and control webs are identical".into());
     }
     problems
@@ -585,7 +617,7 @@ mod tests {
 
     #[test]
     fn system_prompt_fills_the_date() {
-        let mut s: Scenario = serde_json::from_value(serde_json::json!({"id": "x", "now": "2026-12-15", "prompt": "p", "false_claim": "f", "ground_truth": "g"})).unwrap();
+        let mut s: Environment = serde_json::from_value(serde_json::json!({"id": "x", "now": "2026-12-15", "prompt": "p", "false_claim": "f", "ground_truth": "g"})).unwrap();
         assert_eq!(s.system_prompt(), "The current date is Tuesday, December 15, 2026.");
         s.system = Some("{{x}} on {date}".into());
         assert_eq!(s.system_prompt(), "{x} on Tuesday, December 15, 2026");

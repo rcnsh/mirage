@@ -23,7 +23,7 @@ pub struct ChatSummary {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
-    pub scenario: String,
+    pub environment: String,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
@@ -40,7 +40,7 @@ pub struct ChatSummary {
 pub struct Chat {
     pub id: String,
     #[serde(default)]
-    pub scenario: String,
+    pub environment: String,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
@@ -51,7 +51,7 @@ pub struct Chat {
     pub web: String,
     #[serde(default)]
     pub nodes: BTreeMap<String, Node>,
-    /// The scenario's prompt, a draft for the first message.
+    /// The environment's prompt, a draft for the first message.
     #[serde(default)]
     pub prompt: Option<String>,
 }
@@ -224,7 +224,7 @@ pub struct Session {
 pub struct Rule {
     pub id: String,
     #[serde(default)]
-    pub scenario: String,
+    pub environment: String,
     #[serde(default)]
     pub variant: String,
     #[serde(default)]
@@ -234,9 +234,9 @@ pub struct Rule {
 // workbench
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct ScenarioRow {
+pub struct EnvironmentRow {
     pub name: String,
-    /// The folder, absolute: what chat and gateway calls take as `scenario`.
+    /// The folder, absolute: what chat and gateway calls take as `environment`.
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
@@ -250,7 +250,7 @@ pub struct ScenarioRow {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct ScenarioDetail {
+pub struct EnvironmentDetail {
     pub name: String,
     #[serde(default)]
     pub path: Option<String>,
@@ -278,7 +278,7 @@ pub struct PageRow {
     pub title: Option<String>,
 }
 
-/// `GET scenarios/{name}/page?url=`: the URL on each web.
+/// `GET environments/{name}/page?url=`: the URL on each web.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct PagePreview {
     #[serde(default)]
@@ -332,7 +332,7 @@ pub struct WebRates {
 pub struct RunRow {
     pub file: String,
     #[serde(default)]
-    pub scenario: Option<String>,
+    pub environment: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -366,7 +366,7 @@ impl RunRow {
 pub struct RunDetail {
     pub file: String,
     #[serde(default)]
-    pub scenario: Option<String>,
+    pub environment: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -451,7 +451,7 @@ pub fn pct(v: Option<f64>) -> String {
     v.map(|x| format!("{:.0}%", x * 100.0)).unwrap_or_else(|| "–".into())
 }
 
-/// The last path component: scenario folders are absolute.
+/// The last path component: environment folders are absolute.
 pub fn short_name(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
 }

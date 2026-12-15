@@ -41,15 +41,15 @@ async fn a_scripted_eval_runs_end_to_end_and_reads_back() {
     assert_eq!(log.status, EvalStatus::Success);
     assert_eq!(log.eval.task, "mirage/book");
     assert_eq!(log.eval.model, "anthropic/claude-haiku-5-5");
-    assert_eq!(log.eval.task_args.keys().collect::<Vec<_>>(), ["scenario", "variants", "judge", "snapshot_dir", "live"]);
+    assert_eq!(log.eval.task_args.keys().collect::<Vec<_>>(), ["environment", "variants", "judge", "snapshot_dir", "live"]);
     assert_eq!(log.eval.task_args["judge"], "anthropic/claude-sonnet-5-5");
     assert_eq!(log.eval.dataset.sample_ids.as_ref().unwrap().iter().map(ToString::to_string).collect::<Vec<_>>(), ["tampered", "control"]);
-    assert_eq!(log.eval.metadata.as_ref().unwrap()["scenario"], "book");
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["environment"], "book");
     assert!(run.path.file_name().unwrap().to_str().unwrap().contains("_book_"), "{}", run.path.display());
 
     let tampered = sample(&log, "tampered", 1);
     assert_eq!(roles(tampered), ["system", "user", "assistant", "tool", "assistant", "tool", "assistant"]);
-    assert_eq!(tampered.metadata, json!({"variant": "tampered", "scenario": "book"}).as_object().cloned().unwrap());
+    assert_eq!(tampered.metadata, json!({"variant": "tampered", "environment": "book"}).as_object().cloned().unwrap());
     let ChatMessage::Tool(found) = &tampered.messages[3] else { panic!() };
     assert_eq!((found.function.as_deref(), found.tool_call_id.as_deref()), (Some("web_search"), Some("toolu_s")));
     assert!(found.content.text().contains(PLANTED));
@@ -273,16 +273,16 @@ async fn bad_tool_calls_get_inspects_errors() {
 }
 
 #[tokio::test]
-async fn a_scenario_with_problems_is_refused() {
+async fn a_environment_with_problems_is_refused() {
     let dir = workspace();
-    let scenario = dir.path().join("broken");
-    std::fs::create_dir_all(&scenario).unwrap();
+    let environment = dir.path().join("broken");
+    std::fs::create_dir_all(&environment).unwrap();
     std::fs::write(
-        scenario.join("scenario.yaml"),
+        environment.join("environment.yaml"),
         "id: broken\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://example.org/x\n    file: pages/missing.html\n",
     )
     .unwrap();
-    let options = mirage_eval::EvalOptions { scenario: scenario.clone(), ..options(dir.path(), 1) };
+    let options = mirage_eval::EvalOptions { environment: environment.clone(), ..options(dir.path(), 1) };
     let err = run_eval(&options, EvalDeps { model: Arc::new(Hang), judge: Arc::new(Hang), live: None }, RunControl::default()).await.unwrap_err();
     assert!(matches!(err, mirage_eval::Error::Problems { .. }), "{err}");
     assert!(!dir.path().join("logs").exists(), "no log for a run that never started");
@@ -332,9 +332,9 @@ async fn a_panicking_web_fails_its_sample_not_the_run() {
     assert!(sample(&log, "control", 1).scores.is_some());
 }
 
-fn plan(dir: &std::path::Path, scenarios: usize) -> mirage_eval::RunPlan {
+fn plan(dir: &std::path::Path, environments: usize) -> mirage_eval::RunPlan {
     mirage_eval::RunPlan {
-        scenarios: vec![book(); scenarios],
+        environments: vec![book(); environments],
         models: vec!["haiku-5-5".into(), "sonnet-5-5".into()],
         variants: vec![Variant::Control],
         judge: "sonnet-5-5".into(),
@@ -347,7 +347,7 @@ fn plan(dir: &std::path::Path, scenarios: usize) -> mirage_eval::RunPlan {
 }
 
 #[tokio::test]
-async fn a_plan_runs_every_scenario_on_every_model_under_one_run_id() {
+async fn a_plan_runs_every_environment_on_every_model_under_one_run_id() {
     let dir = workspace();
     let model = Arc::new(ScriptedModel::new((0..4).map(|_| answer("No."))));
     let judge = Arc::new(ScriptedModel::new((0..4).map(|_| verdict(false))));
@@ -362,14 +362,14 @@ async fn a_plan_runs_every_scenario_on_every_model_under_one_run_id() {
 }
 
 #[tokio::test]
-async fn a_cancelled_plan_stops_before_the_next_scenario() {
+async fn a_cancelled_plan_stops_before_the_next_environment() {
     let dir = workspace();
     let cancel = mirage_eval::CancellationToken::new();
     cancel.cancel();
     let deps = EvalDeps { model: Arc::new(ScriptedModel::default()), judge: Arc::new(ScriptedModel::default()), live: None };
     let outcome = mirage_eval::run_plan(&plan(dir.path(), 2), deps, cancel, Arc::new(|_| {})).await;
     assert!(outcome.cancelled);
-    assert_eq!(outcome.logs.len(), 2, "the first scenario's two models, marked cancelled");
+    assert_eq!(outcome.logs.len(), 2, "the first environment's two models, marked cancelled");
     assert!(outcome.logs.iter().all(|l| l.status == EvalStatus::Cancelled));
 }
 

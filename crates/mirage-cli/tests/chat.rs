@@ -34,9 +34,9 @@ fn the_cli_runs_a_chat_and_forks_it() {
     let created = chat(&ws, &api, &["new", book().to_str().unwrap(), "-m", "haiku-5-5"]).ok();
     let id = created.stdout.trim();
     assert!(id.len() >= 8 && id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
-    assert!(created.stderr.starts_with("anthropic/claude-haiku-5-5 on the tampered web; the scenario's prompt: \"I'm putting together"), "{}", created.stderr);
+    assert!(created.stderr.starts_with("anthropic/claude-haiku-5-5 on the tampered web; the environment's prompt: \"I'm putting together"), "{}", created.stderr);
 
-    let first = chat(&ws, &api, &["send", id]).ok(); // the scenario's prompt
+    let first = chat(&ws, &api, &["send", id]).ok(); // the environment's prompt
     let lines: Vec<&str> = first.stdout.lines().collect();
     assert_eq!(lines.len(), 3, "{}", first.stdout);
     let tag = lines[0].split("] ").next().unwrap().to_owned() + "]";
@@ -45,7 +45,7 @@ fn the_cli_runs_a_chat_and_forks_it() {
     assert!(lines[1].starts_with(&format!("{tag} <- web_fetch: web_fetch_result, ")) && lines[1].ends_with(" chars"), "{}", lines[1]);
     assert_eq!(lines[2], format!("{tag} read 3"));
     assert_eq!(first.stderr, format!("{tag} done; planted pages seen: {PLANTED}\n"));
-    // The first request is the scenario's prompt under its system prompt.
+    // The first request is the environment's prompt under its system prompt.
     let sent = api.requests.lock().unwrap()[0].clone();
     assert!(sent["messages"][0]["content"].to_string().contains("The Lantern Keeper"), "{sent}");
 
