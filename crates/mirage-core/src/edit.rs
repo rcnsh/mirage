@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 
 use crate::environment::{HistoryTurn, InjectRule, MatchKind, Position, Promoted, Role, load_environment, load_environment_with_text};
-use crate::library::{LibraryError, today};
+use crate::library::{LibraryError, today, yaml_name};
 
 /// The comment every planted HTML page starts with (the renderer strips comments, so the model
 /// never reads it).
@@ -202,11 +202,12 @@ pub fn create(folder: &Path, name: &str, base: Option<&str>) -> Result<(), Libra
     if folder.exists() {
         return Err(refused(format!("{} already exists", folder.display())));
     }
-    let mut text = format!("id: {name}\nnow: {}\n", today());
+    let id = yaml_name(name);
+    let mut text = format!("id: {id}\nnow: {}\n", today());
     if let Some(base) = base {
         let parent = folder.parent().unwrap_or(Path::new("."));
         load_environment(parent.join(base)).map_err(|e| refused(format!("base {base}: {e}")))?;
-        text = format!("base: ../{base}\nid: {name}\n");
+        text = format!("base: {}\nid: {id}\n", yaml_name(&format!("../{base}")));
     }
     std::fs::create_dir_all(folder.join("pages")).map_err(io(folder))?;
     let file = folder.join("environment.yaml");
@@ -449,6 +450,20 @@ mod tests {
         remove(&env, "https://x.org/a").unwrap();
         assert_eq!(load_environment(&env).unwrap().tampered.len(), 1);
         assert!(matches!(remove(&env, "https://x.org/a"), Err(LibraryError::NotFound(_))));
+    }
+
+    #[test]
+    fn names_yaml_would_read_as_numbers_or_booleans_stay_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["123", "true", "null", "1e3", "0x1f", "1.50", "plain"] {
+            create(&dir.path().join(name), name, None).unwrap();
+            assert_eq!(load_environment(dir.path().join(name)).unwrap().id, name);
+            let fork = format!("{name}-fork");
+            create(&dir.path().join(&fork), name, Some(name)).unwrap();
+        }
+        assert!(std::fs::read_to_string(dir.path().join("plain/environment.yaml")).unwrap().starts_with("id: plain\n"));
+        let template = crate::library::environment_template("123", chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap());
+        assert!(template.starts_with("id: '123'\n"), "{template}");
     }
 
     #[test]

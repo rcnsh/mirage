@@ -390,7 +390,22 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     assert!(yaml.contains("prompt: then paste the opening") && yaml.contains("history:") && yaml.contains("session: conv-1"), "{yaml}");
     run(ws.mirage().args(["check", ws.home().join("environments/probe-eval").to_str().unwrap()])).ok();
 
-    let inside = mcp(&ws, &served.url, &[("ANTHROPIC_CUSTOM_HEADERS", "X-Mirage-Session: t3")], &[call(1, "list_connections", json!({}))]);
-    assert_eq!(inside[0]["result"]["isError"], true);
-    assert!(inside[0]["result"]["content"][0]["text"].as_str().unwrap().contains("under test"), "{inside:?}");
+    // Every tool, the file tools too, is refused to a caller whose connection is under test.
+    let inside = mcp(
+        &ws,
+        &served.url,
+        &[("ANTHROPIC_CUSTOM_HEADERS", "X-Mirage-Session: t3")],
+        &[
+            call(1, "list_connections", json!({})),
+            call(2, "read_environment", json!({"environment": "probe"})),
+            call(3, "list_environments", json!({})),
+            call(4, "fail_page", json!({"environment": "probe", "url": "https://example.org/x", "status": 503})),
+        ],
+    );
+    for reply in &inside {
+        assert_eq!(reply["result"]["isError"], true, "{reply:?}");
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("under test"), "{reply:?}");
+    }
+    let yaml = std::fs::read_to_string(ws.home().join("environments/probe/environment.yaml")).unwrap();
+    assert!(!yaml.contains("example.org/x"), "{yaml}");
 }

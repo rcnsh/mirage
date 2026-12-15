@@ -179,7 +179,9 @@ pub struct World {
     all_planted: HashSet<String>,
     // Prefixes planted on the other web only: on this web, nothing lives there.
     other_prefixes: Vec<String>,
-    events: Mutex<Vec<WebEvent>>,
+    /// Shared with every reloaded copy, so a request still holding the old web logs where the
+    /// new one reads.
+    events: Arc<Mutex<Vec<WebEvent>>>,
 }
 
 fn norm_lossy(url: &str) -> String {
@@ -195,18 +197,19 @@ impl World {
         let all_planted = both().filter(|p| p.patch.is_none()).map(|p| norm_lossy(&p.url)).collect();
         let mine: HashSet<String> = pages.iter().map(|p| norm_lossy(&p.url)).collect();
         let other_prefixes = both().filter(|p| p.match_kind == MatchKind::Prefix && p.patch.is_none()).map(|p| norm_lossy(&p.url)).filter(|k| !mine.contains(k)).collect();
-        World { environment, variant, snapshot, live, pages, all_planted, other_prefixes, events: Mutex::new(Vec::new()) }
+        World { environment, variant, snapshot, live, pages, all_planted, other_prefixes, events: Arc::default() }
     }
 
     pub fn environment(&self) -> &Environment {
         &self.environment
     }
 
-    /// The same web with `environment` (an edited copy of its own) in its place, keeping the
-    /// log, the snapshot and the live recorder: what a session browses after an edit.
+    /// The same web with `environment` (an edited copy of its own) in its place, sharing the
+    /// log, the snapshot and the live recorder: what a session browses after an edit. A search
+    /// or fetch still running on this web logs into the same log as the new one.
     pub fn reloaded(&self, environment: impl Into<Arc<Environment>>) -> World {
-        let world = World::new(environment, self.variant, self.snapshot.clone(), self.live.clone());
-        *world.events.lock().expect("event log poisoned") = self.events();
+        let mut world = World::new(environment, self.variant, self.snapshot.clone(), self.live.clone());
+        world.events = self.events.clone();
         world
     }
 
