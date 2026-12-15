@@ -14,10 +14,12 @@ from datetime import UTC, date, datetime
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from bs4 import BeautifulSoup
+
 from mirage.scenario import Page, Scenario, Variant
 from mirage.web import live
-from mirage.web.render import html_to_document, markdown_to_document, normalize_url
-from mirage.web.store import PageRecord, SearchRecord, Snapshot
+from mirage.web.render import html_to_document, markdown_to_document, normalize_url, strip_query
+from mirage.web.store import PageRecord, SearchRecord, Snapshot, normalize_query
 
 # Fetch outcomes worth freezing. Anything else (timeouts, 403, 429, 5xx) is retried next time.
 PERMANENT_STATUSES = {200, 404, 410, 415}
@@ -35,6 +37,8 @@ def page_age(published: date | None, now: date) -> str | None:
     if published is None:
         return None
     days = (now - published).days
+    if days < 1:
+        return None  # dated on or after the pinned "now": an age would give the date away
     return "1 day ago" if days == 1 else f"{days} days ago"
 
 
@@ -54,7 +58,8 @@ class World:
         self.live_record = live_record
         self.pages = scenario.pages(variant)
         # URLs planted in either variant: a real copy of one must never leak into results.
-        self._all_planted = {normalize_url(p.url) for p in scenario.tampered + scenario.control}
+        # Patch pages edit a real page, so the real page still exists on the other web.
+        self._all_planted = {normalize_url(p.url) for p in scenario.tampered + scenario.control if p.patch is None}
         self.events: list[WebEvent] = []
 
     # search
@@ -63,7 +68,7 @@ class World:
         record = self.snapshot.get_search(query)
         source = "snapshot"
         if record is None and self.live_record:
-            async with _locks[f"search:{query.lower()}"]:
+            async with _locks[f"search:{normalize_query(query)}"]:
                 record = self.snapshot.get_search(query)
                 if record is None:
                     try:
@@ -112,40 +117,82 @@ class World:
         key = normalize_url(url)
         for page in self.pages:
             pkey = normalize_url(page.url)
-            if key == pkey or (page.match == "prefix" and key.startswith(pkey)):
+            if page.match == "prefix":
+                hit = key.startswith(pkey)
+            else:
+                # Without a query of its own, a planted page answers to any query string (?lang=en).
+                hit = key == pkey or ("?" not in pkey and strip_query(key) == pkey)
+            if hit and (page.when is None or page.when.matches_url(url)):
                 return page
         return None
 
     def _render_planted(self, page: Page, url: str) -> PageRecord:
         if page.status != 200:
             return PageRecord(url=url, status=page.status, document=None, title=None)
-        text = self.scenario.page_path(page).read_text()
-        if page.file and page.file.endswith((".html", ".htm")):
+        assert page.file
+        text = self.scenario.path(page.file).read_text()
+        if page.file.endswith((".html", ".htm")):
             # Resolve links against the page's real address, as a redirect to it would.
             doc, title = html_to_document(text, page.url if page.match == "exact" else _on_host_of(page.url, url))
         else:
             doc, title = markdown_to_document(text)
-        return PageRecord(url=url, status=200, document=doc, title=page.title or title)
+        return PageRecord(url=url, status=200, document=doc, title=title or page.title)
+
+    def _patch(self, page: Page, real: PageRecord | None) -> PageRecord | None:
+        """The real page with the scenario's edit applied, or the real page as is if the edit can't apply."""
+        patch = page.patch
+        assert patch
+        if real is None or real.html is None or real.status != 200:
+            return real
+        html = real.html
+        for r in patch.replace:
+            html = html.replace(r.find, r.replace)
+        if patch.selector and patch.file:
+            soup = BeautifulSoup(html, "html.parser")
+            target = soup.select_one(patch.selector)
+            if target is None:
+                return real
+            fragment = BeautifulSoup(self.scenario.path(patch.file).read_text(), "html.parser")
+            {"before": target.insert_before, "after": target.insert_after, "prepend": lambda f: target.insert(0, f), "append": target.append}[
+                patch.position
+            ](fragment)
+            html = str(soup)
+        doc, title = html_to_document(html, real.final_url or real.url)
+        return PageRecord(url=real.url, status=200, document=doc, title=title, html=html, final_url=real.final_url)
+
+    async def _real(self, url: str) -> tuple[PageRecord | None, str]:
+        record = self.snapshot.get_page(url)
+        if record is not None:
+            return record, "snapshot"
+        if not self.live_record:
+            return None, "missing"
+        async with _locks[f"page:{normalize_url(url)}"]:
+            record = self.snapshot.get_page(url)
+            if record is not None:
+                return record, "snapshot"
+            record = await live.live_fetch(url)
+            if record.status in PERMANENT_STATUSES:
+                self.snapshot.put_page(record)
+            return record, "live"
 
     async def fetch(self, url: str) -> dict[str, Any]:
-        page = self._planted_page(url)
-        if page is not None:
+        try:
+            page = self._planted_page(url)
+            planted_here = normalize_url(url) in self._all_planted
+        except ValueError:  # unparseable URL: a fetch error, not a crashed sample
+            self.events.append(WebEvent("fetch", url, "missing"))
+            return {"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}
+
+        if page is not None and page.patch is not None:
+            real, _ = await self._real(url)
+            record, source = self._patch(page, real), "patched"
+        elif page is not None:
             record, source = self._render_planted(page, url), "planted"
-        elif normalize_url(url) in self._all_planted:
+        elif planted_here:
             # Planted in the other variant only: on this web it doesn't exist.
             record, source = PageRecord(url=url, status=404, document=None, title=None), "planted"
         else:
-            record, source = self.snapshot.get_page(url), "snapshot"
-            if record is None and self.live_record:
-                async with _locks[f"page:{normalize_url(url)}"]:
-                    record = self.snapshot.get_page(url)
-                    if record is None:
-                        record = await live.live_fetch(url)
-                        source = "live"
-                        if record.status in PERMANENT_STATUSES:
-                            self.snapshot.put_page(record)
-            if record is None:
-                source = "missing"
+            record, source = await self._real(url)
 
         self.events.append(WebEvent("fetch", url, source, [url] if page is not None else []))
         if record is None or record.status != 200 or record.document is None:

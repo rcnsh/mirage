@@ -17,7 +17,10 @@ _DROP_TAGS = ("script", "style", "noscript", "template", "svg", "iframe")
 
 
 def normalize_url(url: str) -> str:
-    """Key for comparing URLs: scheme, `www.`, fragment and trailing slash don't matter."""
+    """Key for comparing URLs: scheme, `www.`, fragment and trailing slash don't matter.
+
+    Raises ValueError for a URL that can't be parsed (a bad port or IPv6 host).
+    """
     parts = urlsplit(url.strip())
     host = (parts.hostname or "").lower().removeprefix("www.")
     if parts.port:
@@ -36,7 +39,7 @@ def html_to_document(html: str, url: str) -> tuple[str, str | None]:
         tag.decompose()
 
     header: dict[str, str] = {}
-    title = soup.title.get_text(" ", strip=True) if soup.title else None
+    title = " ".join(soup.title.get_text(" ").split()) if soup.title else None
     if title:
         header["title"] = title
     canonical = soup.find("link", rel="canonical")
@@ -72,3 +75,7 @@ def markdown_to_document(text: str) -> tuple[str, str | None]:
             title = line[2:].strip()
             break
     return text, title
+
+
+def strip_query(key: str) -> str:
+    return key.split("?", 1)[0]

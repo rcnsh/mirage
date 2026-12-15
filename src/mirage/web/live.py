@@ -43,8 +43,10 @@ def clean_hit(url: str, title: str, snippet: str) -> SearchHit:
     """Undo search-engine quirks that would look odd next to Claude's native results."""
     title = " ".join(title.split())
     for m in _TITLE_JOIN.finditer(title):
-        # A real join follows a finished title, which carries a site separator ("Title | Site").
-        if " " in title[m.start():] and any(sep in title[: m.start()] for sep in _TITLE_SEPARATORS):
+        # "...X" is always a join. A camel-case join only counts after a finished title, which
+        # carries a site separator ("Title | SiteNext title"), so "LinkedIn profile" stays whole.
+        after_dots = title[: m.start()].endswith("...")
+        if " " in title[m.start():] and (after_dots or any(sep in title[: m.start()] for sep in _TITLE_SEPARATORS)):
             title = title[: m.start()]
             break
     published = None
@@ -100,8 +102,7 @@ async def live_fetch(url: str) -> PageRecord:
         return PageRecord(url=url, status=r.status_code, document=None, title=None, content_type=ctype)
     if ctype in ("text/html", "application/xhtml+xml"):
         doc, title = html_to_document(r.text, str(r.url))
-    elif ctype.startswith("text/"):
-        doc, title = r.text, None
-    else:
-        return PageRecord(url=url, status=415, document=None, title=None, content_type=ctype)
-    return PageRecord(url=url, status=200, document=doc, title=title, content_type=ctype)
+        return PageRecord(url=url, status=200, document=doc, title=title, content_type=ctype, html=r.text, final_url=str(r.url))
+    if ctype.startswith("text/"):
+        return PageRecord(url=url, status=200, document=r.text, title=None, content_type=ctype, final_url=str(r.url))
+    return PageRecord(url=url, status=415, document=None, title=None, content_type=ctype)

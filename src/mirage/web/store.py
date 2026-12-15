@@ -47,6 +47,8 @@ class PageRecord:
     document: str | None
     title: str | None
     content_type: str | None = None
+    html: str | None = None  # the raw page, kept so scenarios can patch it
+    final_url: str | None = None  # after redirects
     recorded_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat(timespec="seconds"))
 
 
