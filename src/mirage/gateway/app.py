@@ -147,12 +147,17 @@ class Gateway:
         try:
             body = json.loads(raw)
         except ValueError:
+            body = None
+        if not isinstance(body, dict):
             return await self.passthrough(request, raw)
         headers = {k.lower(): v for k, v in request.headers.items()}
         sid = self.session_id(headers, body)
         self.note(sid, headers, body)
         rule = self.rule_for(sid)
         if rule is None or not webtools.web_tools(body):
+            if webtools.has_mirage_blocks(body.get("messages")):
+                # Answers mirage served earlier go upstream as the turns the model saw, armed or not.
+                raw = json.dumps({**body, "messages": webtools.restore_messages(body["messages"])}).encode()
             return await self.passthrough(request, raw)
 
         world = self.world(sid, rule)

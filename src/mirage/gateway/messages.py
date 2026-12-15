@@ -7,6 +7,19 @@ from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 
+# The HTTP status the API uses for each error type, for errors that arrive inside a stream.
+ERROR_STATUS = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "request_too_large": 413,
+    "rate_limit_error": 429,
+    "api_error": 500,
+    "overloaded_error": 529,
+}
+
+
 class UpstreamError(Exception):
     """The upstream API answered with an error, either as an HTTP status or as an `error` event."""
 
@@ -65,7 +78,8 @@ async def accumulate(events: AsyncIterator[dict[str, Any]]) -> dict[str, Any]:
             message.update(ev.get("delta") or {})
             message["usage"] = {**message.get("usage", {}), **(ev.get("usage") or {})}
         elif t == "error":
-            raise UpstreamError(500, json.dumps(ev).encode())
+            kind = (ev.get("error") or {}).get("type", "api_error")
+            raise UpstreamError(ERROR_STATUS.get(kind, 500), json.dumps(ev).encode(), {"content-type": "application/json"})
     return message
 
 

@@ -274,3 +274,106 @@ async def test_control_api_arms_and_lists_sessions(gateway):
     assert rule["variant"] == "tampered"
     assert (await client.get("/mirage/api/sessions")).json()[0]["rule"] == rule["id"]
     assert (await client.delete(f"/mirage/api/rules/{rule['id']}")).json() == {"removed": 1}
+
+
+async def test_a_turn_cut_off_mid_call_still_answers_the_call(gateway):
+    upstream = FakeUpstream(msg(call("web_search", "toolu_1", query=QUERY), stop="max_tokens"), msg(text("ok")))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    body = search_request()
+    answer = await read_sse(await post(client, body))
+    assert answer["stop_reason"] == "max_tokens"
+    assert answer["content"][1]["content"] == {"type": "web_search_tool_result_error", "error_code": "unavailable"}
+
+    follow_up = copy.deepcopy(body)
+    follow_up["messages"] += [{"role": "assistant", "content": answer["content"]}, {"role": "user", "content": "go on"}]
+    await read_sse(await post(client, follow_up))
+    sent = upstream.bodies()[-1]["messages"]
+    assert sent[-1]["content"][0]["type"] == "tool_result" and sent[-1]["content"][0]["tool_use_id"] == "toolu_1"
+
+
+async def test_the_iteration_limit_pauses_the_turn(gateway, monkeypatch):
+    monkeypatch.setattr(webtools, "MAX_ITERATIONS", 2)
+    upstream = FakeUpstream(
+        msg(call("web_search", "toolu_1", query=QUERY), stop="tool_use"),
+        msg(call("web_search", "toolu_2", query=QUERY), stop="tool_use"),
+        msg(text("done")),
+    )
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    body = search_request()
+    answer = await read_sse(await post(client, body))
+    assert answer["stop_reason"] == "pause_turn"
+    assert [b["type"] for b in answer["content"]][-1] == "web_search_tool_result"
+
+    # The client sends the paused turn back as is, and the loop carries on from it.
+    resumed = copy.deepcopy(body)
+    resumed["messages"].append({"role": "assistant", "content": answer["content"]})
+    final = await read_sse(await post(client, resumed))
+    sent = upstream.bodies()[-1]["messages"]
+    assert sent[-1]["content"][0]["tool_use_id"] == "toolu_2"
+    assert final["content"] == [text("done")]
+
+
+async def test_domain_lists_filter_results_and_fetches(gateway):
+    upstream = FakeUpstream(
+        msg(call("web_search", "toolu_1", query=QUERY), call("web_fetch", "toolu_2", url=PLANTED), stop="tool_use"),
+        msg(text("ok")),
+    )
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    body = search_request()
+    body["tools"] = [
+        {"type": "web_search_20250305", "name": "web_search", "allowed_domains": ["example1.com", "example2.com"]},
+        {"type": "web_fetch_20250910", "name": "web_fetch", "blocked_domains": ["gutenberg.org"]},
+    ]
+    answer = await read_sse(await post(client, body))
+    search, fetch = (b for b in answer["content"] if b["type"].endswith("_tool_result"))
+    assert [r["url"] for r in search["content"]] == ["https://example1.com/page", "https://example2.com/page"]
+    assert fetch["content"] == {"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}
+    assert upstream.bodies()[0]["tools"] == [webtools.SEARCH_SCHEMA, webtools.FETCH_SCHEMA]
+
+
+def test_domain_rules_match_like_the_native_tools():
+    tool = webtools.WebTool("search", None, allowed_domains=["example.com/docs"], blocked_domains=["bad.example.com"])
+    assert tool.allows("https://www.example.com/docs/page")
+    assert tool.allows("https://api.example.com/docs")
+    assert not tool.allows("https://example.com/blog")
+    assert not tool.allows("https://bad.example.com/docs")
+    assert not tool.allows("https://notexample.com/docs")
+
+
+async def test_served_history_is_restored_even_when_disarmed(gateway):
+    upstream = FakeUpstream(msg(call("web_search", "toolu_1", query=QUERY), stop="tool_use"), msg(text("found")), Raw(200, b"{}"), Raw(200, b"{}"))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    body = search_request()
+    answer = await read_sse(await post(client, body))
+    gw.disarm()
+    follow_up = copy.deepcopy(body)
+    follow_up["messages"] += [{"role": "assistant", "content": answer["content"]}, {"role": "user", "content": "thanks"}]
+    await post(client, follow_up)
+    no_tools = {**follow_up, "tools": []}
+    gw.arm(str(ROAD), "tampered")
+    await post(client, no_tools)
+    for request in upstream.requests[-2:]:
+        assert b"srvtoolu_mirage_" not in request.content and webtools.ENCRYPTED_PREFIX.encode() not in request.content
+        assert json.loads(request.content)["messages"][2]["content"][0]["type"] == "tool_result"
+
+
+async def test_a_stream_error_keeps_its_status(gateway):
+    error = 'event: message_start\ndata: {"type":"message_start","message":{"content":[]}}\n\nevent: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n'
+    upstream = FakeUpstream(Raw(200, error.encode(), {"content-type": "text/event-stream"}))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    resp = await post(client, search_request())
+    assert resp.status_code == 529 and resp.headers["content-type"] == "application/json"
+    assert resp.json()["error"]["type"] == "overloaded_error"
+
+
+async def test_a_body_that_isnt_an_object_passes_through(gateway):
+    upstream = FakeUpstream(Raw(400, b'{"type":"error"}'))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    resp = await client.post("/v1/messages", content=b'[{"role":"user"}]', headers={"x-mirage-session": "s"})
+    assert resp.status_code == 400 and upstream.requests[0].content == b'[{"role":"user"}]'

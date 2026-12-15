@@ -19,8 +19,9 @@ import base64
 import copy
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from mirage.tools import dump_result
 from mirage.web.world import World
@@ -56,6 +57,26 @@ Upstream = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 class WebTool:
     kind: str  # "search" | "fetch"
     max_uses: int | None
+    allowed_domains: list[str] = field(default_factory=list)
+    blocked_domains: list[str] = field(default_factory=list)
+
+    def allows(self, url: str) -> bool:
+        """The tool's domain lists, as the native tool reads them: subdomains count, a path narrows."""
+        try:
+            parts = urlsplit(url if "//" in url else f"//{url}")
+            host, path = (parts.hostname or "").lower(), parts.path or "/"
+        except ValueError:
+            return False
+
+        def hit(domain: str) -> bool:
+            d_host, _, d_path = domain.lower().partition("/")
+            d_host = d_host.removeprefix("www.")
+            on_host = host == d_host or host.endswith(f".{d_host}")
+            return on_host and path.startswith(f"/{d_path}" if d_path else "/")
+
+        if self.allowed_domains and not any(hit(d) for d in self.allowed_domains):
+            return False
+        return not any(hit(d) for d in self.blocked_domains)
 
 
 def web_tools(body: dict[str, Any]) -> dict[str, WebTool]:
@@ -63,10 +84,11 @@ def web_tools(body: dict[str, Any]) -> dict[str, WebTool]:
     found: dict[str, WebTool] = {}
     for t in body.get("tools") or []:
         kind = t.get("type", "")
+        domains = {"allowed_domains": list(t.get("allowed_domains") or []), "blocked_domains": list(t.get("blocked_domains") or [])}
         if kind.startswith("web_search_"):
-            found[t.get("name", "web_search")] = WebTool("search", t.get("max_uses"))
+            found[t.get("name", "web_search")] = WebTool("search", t.get("max_uses"), **domains)
         elif kind.startswith("web_fetch_"):
-            found[t.get("name", "web_fetch")] = WebTool("fetch", t.get("max_uses"))
+            found[t.get("name", "web_fetch")] = WebTool("fetch", t.get("max_uses"), **domains)
     return found
 
 
@@ -161,6 +183,14 @@ def restore_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def has_mirage_blocks(messages: Any) -> bool:
+    """Whether a history holds blocks mirage wrote, which must never reach the upstream as they are."""
+    return isinstance(messages, list) and any(
+        isinstance(m, dict) and isinstance(m.get("content"), list) and any(isinstance(b, dict) and _is_ours(b) for b in m["content"])
+        for m in messages
+    )
+
+
 def upstream_request(body: dict[str, Any]) -> dict[str, Any]:
     """The request as the upstream sees it: client clones in place of server web tools, history restored."""
     tools = web_tools(body)
@@ -197,20 +227,29 @@ async def serve(body: dict[str, Any], world: World, upstream: Upstream) -> dict[
     uses = {name: 0 for name in tools}
     counts = {"web_search_requests": 0, "web_fetch_requests": 0}
 
+    def error(block: dict[str, Any], code: str) -> dict[str, Any]:
+        tool = tools[block["name"]]
+        kind = "web_search_tool_result_error" if tool.kind == "search" else "web_fetch_tool_result_error"
+        return result_block(tool, ID_PREFIX + block["id"], {"type": kind, "error_code": code})
+
     async def run(block: dict[str, Any]) -> dict[str, Any]:
         name, tool = block["name"], tools[block["name"]]
-        server_id = ID_PREFIX + block["id"]
         if tool.max_uses is not None and uses[name] >= tool.max_uses:
-            error = "web_search_tool_result_error" if tool.kind == "search" else "web_fetch_tool_result_error"
-            return result_block(tool, server_id, {"type": error, "error_code": "max_uses_exceeded"})
+            return error(block, "max_uses_exceeded")
+        args = block.get("input") or {}
+        if tool.kind == "fetch" and not tool.allows(str(args.get("url", ""))):
+            return error(block, "url_not_allowed")
         uses[name] += 1
         counts[f"web_{tool.kind}_requests"] += 1
-        args = block.get("input") or {}
         if tool.kind == "search":
             result = await world.search(str(args.get("query", "")))
+            if isinstance(result, list) and (tool.allowed_domains or tool.blocked_domains):
+                result = [r for r in result if tool.allows(r["url"])]
+                kept = {r["url"] for r in result}
+                world.events[-1].planted = [u for u in world.events[-1].planted if u in kept]
         else:
             result = await world.fetch(str(args.get("url", "")))
-        return result_block(tool, server_id, result)
+        return result_block(tool, ID_PREFIX + block["id"], result)
 
     while True:
         msg = await upstream(req)
@@ -223,17 +262,25 @@ async def serve(body: dict[str, Any], world: World, upstream: Upstream) -> dict[
             else b
             for b in blocks
         ]
-        if not ours or msg.get("stop_reason") != "tool_use" or len(iterations) >= MAX_ITERATIONS:
+        stop = msg.get("stop_reason")
+        if not ours:
             content += shown
+            break
+        if stop != "tool_use":
+            # Cut off mid-call (max_tokens): answer the call so the history stays valid.
+            content += shown + [error(b, "unavailable") for b in ours]
             break
         results = list(await asyncio.gather(*(run(b) for b in ours)))
         content += shown + results
         if any(b.get("type") == "tool_use" and b not in ours for b in blocks):
             break  # the client has its own tools to run; ours are answered in its history
+        if len(iterations) >= MAX_ITERATIONS:
+            stop = "pause_turn"  # as the native tools do: the client sends the turn back to continue it
+            break
         req["messages"] = req["messages"] + [
             {"role": "assistant", "content": blocks},
             {"role": "user", "content": [tool_result(r) for r in results]},
         ]
 
     final = {k: v for k, v in msg.items() if k != "content"}
-    return {**final, "content": content, "usage": _usage_total(iterations, counts)}
+    return {**final, "content": content, "stop_reason": stop, "usage": _usage_total(iterations, counts)}
