@@ -11,6 +11,10 @@ from pathlib import Path
 
 import click
 
+from mirage.chat.cli import chat as chat_group
+from mirage.control import api as _api
+from mirage.models import bridge_proxy_auth as _bridge_proxy_auth
+from mirage.models import model_name as _model_name
 from mirage.scenario import check_scenario, load_scenario
 
 TEMPLATE = """\
@@ -46,26 +50,12 @@ PLANTED_TEMPLATE = """\
 """
 
 
-def _model_name(name: str) -> str:
-    name = name.strip()
-    if "/" in name:
-        return name
-    if not name.startswith("claude-"):
-        name = f"claude-{name}"
-    return f"anthropic/{name}"
-
-
-def _bridge_proxy_auth() -> None:
-    """A local Anthropic-compatible proxy (ANTHROPIC_BASE_URL) often takes its token as the API key."""
-    if os.environ.get("ANTHROPIC_BASE_URL") and not os.environ.get("ANTHROPIC_API_KEY"):
-        token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
-        if token:
-            os.environ["ANTHROPIC_API_KEY"] = token
-
-
 @click.group()
 def main() -> None:
     """Test whether a false fact on the web gets a model to do what it would otherwise refuse."""
+
+
+main.add_command(chat_group)
 
 
 @main.command()
@@ -212,23 +202,31 @@ DEFAULT_PROXY_PORT = 8791
 @click.option("--offline", is_flag=True, help="Fail queries and pages the snapshot lacks instead of recording them.")
 @click.option("--snapshot-dir", default="snapshots", show_default=True)
 @click.option("--proxy-port", default=DEFAULT_PROXY_PORT, show_default=True, help="HTTPS proxy for pages a client fetches itself; 0 turns it off.")
-def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str, proxy_port: int) -> None:
-    """Run the gateway: point a client's ANTHROPIC_BASE_URL here, then arm a session.
+@click.option("--log-dir", default="logs", show_default=True, help="Where exported and judged chats go.")
+def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str, proxy_port: int, log_dir: str) -> None:
+    """Run the daemon: the gateway, its HTTPS proxy, and chats.
 
-    Everything passes through to the upstream untouched until a rule arms it
-    (`mirage gateway arm`). Clients keep their own credentials. The HTTPS proxy
-    on --proxy-port serves planted pages to clients that fetch pages themselves
-    (HTTPS_PROXY, trusting mirage's CA).
+    Point a client's ANTHROPIC_BASE_URL here, then arm a session. Everything
+    passes through to the upstream untouched until a rule arms it (`mirage
+    gateway arm`). Clients keep their own credentials. The HTTPS proxy on
+    --proxy-port serves planted pages to clients that fetch pages themselves
+    (HTTPS_PROXY, trusting mirage's CA). Chats (`mirage chat`) call the model
+    themselves, with this process's own Anthropic credentials.
     """
     import uvicorn
 
+    from mirage.chat.service import ChatService
+    from mirage.chat.tree import ChatStore
     from mirage.gateway.app import Gateway, create_app, load_token, mirage_home
 
+    _bridge_proxy_auth()
     token = load_token(create=True) or ""
     gateway = Gateway(upstream=upstream, snapshot_dir=Path(snapshot_dir), live=not offline, token=token)
+    chats = ChatService(ChatStore(mirage_home() / "chats"), Path(snapshot_dir), live=not offline)
 
     async def run() -> None:
-        server = uvicorn.Server(uvicorn.Config(create_app(gateway), host=host, port=port, log_level="warning"))
+        app = create_app(gateway, chats, Path(log_dir))
+        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
         proxy_task = None
         if proxy_port:
             from mirage.gateway.proxy import CA_CERT, ca_dir, make_master, port_free
@@ -267,28 +265,6 @@ def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str,
 def gateway(ctx: click.Context, url: str) -> None:
     """Arm, disarm and inspect a running gateway (`mirage serve`)."""
     ctx.obj = url.rstrip("/")
-
-
-def _api(url: str, method: str, path: str, **kw):
-    import httpx
-
-    from mirage.gateway.app import TOKEN_HEADER, load_token, token_path
-
-    token = load_token()
-    if token is None:
-        raise click.ClickException(f"no gateway token in {token_path()} or MIRAGE_TOKEN; start the gateway with `mirage serve` (if it runs with MIRAGE_TOKEN, set the same here)")
-    try:
-        resp = httpx.request(method, f"{url}/mirage/api/{path}", timeout=10, headers={TOKEN_HEADER: token}, **kw)
-    except httpx.ConnectError:
-        raise click.ClickException(f"no gateway at {url}; start one with `mirage serve`") from None
-    try:
-        data = resp.json()
-    except ValueError:
-        data = None
-    if resp.status_code >= 400 or data is None:
-        detail = data.get("error") if isinstance(data, dict) else None
-        raise click.ClickException(detail or f"{resp.status_code} from {url}: {resp.text[:200]}")
-    return data
 
 
 @gateway.command()
