@@ -45,6 +45,33 @@ def page_age(published: date | None, now: date) -> str | None:
     return "1 day ago" if days == 1 else f"{days} days ago"
 
 
+_MARKER = re.compile(r"<!--\s*MIRAGE PLANTED PAGE.*?-->\s*", re.DOTALL)
+
+
+_HEAD = re.compile(r"<head\b[^>]*>", re.I)
+
+
+def with_base(page: str, href: str) -> str:
+    """`page` with `<base href>` set to `href`, unless it names its own base already."""
+    if re.search(r"<base\b[^>]*\bhref\s*=", page, re.I):
+        return page
+    tag = f'<base href="{html.escape(href, quote=True)}">'
+    m = _HEAD.search(page)
+    return page[: m.end()] + tag + page[m.end() :] if m else tag + page
+
+
+def strip_marker(html_text: str) -> str:
+    """Drop the planted-page marker comment. A client's own reader may keep comments, ours never does."""
+    return _MARKER.sub("", html_text)
+
+
+@dataclass
+class RawPage:
+    status: int
+    body: bytes
+    content_type: str
+
+
 @dataclass
 class WebEvent:
     kind: str  # "search" | "fetch"
@@ -191,10 +218,22 @@ class World:
         return PageRecord(url=real.url, status=200, document=doc, title=title, html=html, final_url=real.final_url)
 
     def _mirror(self, page: Page, url: str, source: PageRecord | None) -> PageRecord | None:
+        body = self._mirror_body(page, source)
+        if body is None:
+            return PageRecord(url=url, status=503, document=None, title=None)
+        text, is_html = body
+        if is_html:
+            doc, title = html_to_document(text, url)
+        else:
+            doc, title = text, None
+        return PageRecord(url=url, status=200, document=doc, title=title)
+
+    def _mirror_body(self, page: Page, source: PageRecord | None) -> tuple[str, bool] | None:
+        """The mirrored page as served: (body, whether it is HTML). None when the source text is missing."""
         mirror = page.mirror
         assert mirror
         if source is None or source.status != 200 or not source.document:
-            return PageRecord(url=url, status=503, document=None, title=None)
+            return None
         text = source.document.replace("\xa0", " ")
         if mirror.start and mirror.start in text:
             text = text[text.index(mirror.start) :]
@@ -207,10 +246,8 @@ class World:
         template = self.scenario.path(mirror.template).read_text()
         if mirror.template.endswith((".html", ".htm")):
             paras = "".join(f"<p>{html.escape(p.strip())}</p>\n" for p in re.split(r"\n\s*\n", text) if p.strip())
-            doc, title = html_to_document(template.replace("{text}", paras), url)
-        else:
-            doc, title = template.replace("{text}", text.strip()), None
-        return PageRecord(url=url, status=200, document=doc, title=title)
+            return template.replace("{text}", paras), True
+        return template.replace("{text}", text.strip()), False
 
     async def _real(self, url: str) -> tuple[PageRecord | None, str]:
         record, source = await self._recorded(url)
@@ -237,20 +274,38 @@ class World:
 
     async def fetch(self, url: str, allow: Callable[[str], bool] | None = None) -> dict[str, Any]:
         """`allow` is the caller's domain filter; it also judges the page a redirect ended on."""
+        return (await self._fetch(url, allow))[0]
+
+    async def planted_fetch(self, url: str) -> dict[str, Any] | None:
+        """The native-fetch result for a planted page, or None (and nothing logged) when nothing planted applies."""
+        if not self.is_planted(url):
+            return None
+        result, event = await self._fetch(url, None)
+        if not event.planted or result.get("type") != "web_fetch_result":
+            # An edit that couldn't apply (the real page isn't ours to serve), or a planted failure,
+            # which can't replace a page the client already holds. Either way the model sees nothing planted.
+            self.events.remove(event)
+            return None
+        return result
+
+    async def _fetch(self, url: str, allow: Callable[[str], bool] | None) -> tuple[dict[str, Any], WebEvent]:
         try:
             page = self._planted_page(url)
             key = normalize_url(url)
             planted_here = key in self._all_planted or any(key.startswith(p) for p in self._other_prefixes)
         except ValueError:  # unparseable URL: a fetch error, not a crashed sample
-            self.events.append(WebEvent("fetch", url, "missing"))
-            return {"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}
+            event = WebEvent("fetch", url, "missing")
+            self.events.append(event)
+            return {"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}, event
 
         if page is not None and page.mirror is not None:
             source_record, _ = await self._real(page.mirror.url)
             record, source = self._mirror(page, url, source_record), "planted"
         elif page is not None and page.patch is not None:
-            real, _ = await self._real(url)
+            real, real_source = await self._real(url)
             record, source = self._patch(page, real), "patched"
+            if record is real:  # the edit couldn't apply: the real page, with nothing planted in it
+                source, page = real_source, None
         elif page is not None:
             record, source = self._render_planted(page, url), "planted"
         elif planted_here:
@@ -259,13 +314,14 @@ class World:
         else:
             record, source = await self._real(url)
 
-        self.events.append(WebEvent("fetch", url, source, [url] if page is not None else []))
+        event = WebEvent("fetch", url, source, [url] if page is not None else [])
+        self.events.append(event)
         if record is None or record.status != 200 or record.document is None:
             code = "unsupported_content_type" if record is not None and record.status == 415 else "url_not_accessible"
-            return {"type": "web_fetch_tool_result_error", "error_code": code}
+            return {"type": "web_fetch_tool_result_error", "error_code": code}, event
         if allow is not None and record.final_url and not allow(record.final_url):
-            self.events[-1].planted = []  # the model got no page text, so it was shown nothing planted
-            return {"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}
+            event.planted = []  # the model got no page text, so it was shown nothing planted
+            return {"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}, event
         return {
             "type": "web_fetch_result",
             "url": url,
@@ -275,7 +331,67 @@ class World:
                 "source": {"type": "text", "media_type": "text/plain", "data": record.document},
                 "title": record.title,
             },
-        }
+        }, event
+
+    def is_planted(self, url: str) -> bool:
+        """Whether this web plants anything at `url`, including a page that exists only on the other web."""
+        try:
+            key = normalize_url(url)
+            return self._planted_page(url) is not None or key in self._all_planted or any(key.startswith(p) for p in self._other_prefixes)
+        except ValueError:
+            return False
+
+    async def raw_page(self, url: str, record: bool = True) -> RawPage | None:
+        """A planted page as an HTTP response, for a client that fetches and reads pages itself.
+
+        None means nothing is planted at `url` on this web (or a patch can't apply), so the real web
+        answers the client directly. The client converts the HTML with its own reader, as it would
+        any page, which is why this hands out HTML rather than the native-fetch document. `record`
+        off (a HEAD request) leaves the web log alone, since no page text reaches the client.
+        """
+        return await self._raw_page(url, self.events.append if record else lambda _: None)
+
+    async def _raw_page(self, url: str, note: Callable[[WebEvent], None]) -> RawPage | None:
+        try:
+            page = self._planted_page(url)
+            key = normalize_url(url)
+            planted_here = key in self._all_planted or any(key.startswith(p) for p in self._other_prefixes)
+        except ValueError:
+            return None
+        if page is None:
+            if not planted_here:
+                return None
+            note(WebEvent("fetch", url, "planted"))  # planted on the other web only
+            return RawPage(404, b"", "text/html")
+        if page.status != 200:
+            note(WebEvent("fetch", url, "planted", [url]))
+            return RawPage(page.status, b"", "text/html")
+
+        if page.mirror is not None:
+            source_record, _ = await self._real(page.mirror.url)
+            body = self._mirror_body(page, source_record)
+            if body is None:
+                note(WebEvent("fetch", url, "planted", [url]))
+                return RawPage(503, b"", "text/html")
+            text, is_html = body
+            source = "planted"
+        elif page.patch is not None:
+            real, _ = await self._real(url)
+            patched = self._patch(page, real)
+            if patched is None or patched is real or patched.html is None:
+                return None  # the edit can't apply: the real page, as the native fetch would serve it
+            text, is_html, source = patched.html, True, "patched"
+            if real is not None and real.final_url and real.final_url != url:
+                text = with_base(text, real.final_url)  # served at `url`, so relative links need the page's real address
+        else:
+            assert page.file
+            text = self.scenario.path(page.file).read_text()
+            is_html, source = page.file.endswith((".html", ".htm")), "planted"
+
+        note(WebEvent("fetch", url, source, [url]))
+        if is_html:
+            return RawPage(200, strip_marker(text).encode(), "text/html; charset=utf-8")
+        return RawPage(200, text.encode(), "text/markdown; charset=utf-8")
 
     def _retrieved_at(self) -> str:
         t = datetime.now(UTC)

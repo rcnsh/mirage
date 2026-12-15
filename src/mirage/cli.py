@@ -202,6 +202,7 @@ def view(log_dir: str) -> None:
 
 
 DEFAULT_PORT = 8790
+DEFAULT_PROXY_PORT = 8791
 
 
 @main.command()
@@ -210,20 +211,53 @@ DEFAULT_PORT = 8790
 @click.option("--upstream", default="https://api.anthropic.com", show_default=True, help="Where requests go: the API, or any Anthropic-compatible proxy.")
 @click.option("--offline", is_flag=True, help="Fail queries and pages the snapshot lacks instead of recording them.")
 @click.option("--snapshot-dir", default="snapshots", show_default=True)
-def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str) -> None:
+@click.option("--proxy-port", default=DEFAULT_PROXY_PORT, show_default=True, help="HTTPS proxy for pages a client fetches itself; 0 turns it off.")
+def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str, proxy_port: int) -> None:
     """Run the gateway: point a client's ANTHROPIC_BASE_URL here, then arm a session.
 
     Everything passes through to the upstream untouched until a rule arms it
-    (`mirage gateway arm`). Clients keep their own credentials.
+    (`mirage gateway arm`). Clients keep their own credentials. The HTTPS proxy
+    on --proxy-port serves planted pages to clients that fetch pages themselves
+    (HTTPS_PROXY, trusting mirage's CA).
     """
     import uvicorn
 
-    from mirage.gateway.app import Gateway, create_app, load_token
+    from mirage.gateway.app import Gateway, create_app, load_token, mirage_home
 
     token = load_token(create=True) or ""
     gateway = Gateway(upstream=upstream, snapshot_dir=Path(snapshot_dir), live=not offline, token=token)
-    click.echo(f"mirage gateway on http://{host}:{port} -> {upstream}")
-    uvicorn.run(create_app(gateway), host=host, port=port, log_level="warning")
+
+    async def run() -> None:
+        server = uvicorn.Server(uvicorn.Config(create_app(gateway), host=host, port=port, log_level="warning"))
+        proxy_task = None
+        if proxy_port:
+            from mirage.gateway.proxy import CA_CERT, ca_dir, make_master, port_free
+
+            if not port_free(proxy_port):
+                raise click.ClickException(f"port {proxy_port} is in use; pick another with --proxy-port (0 turns the proxy off)")
+            master = make_master(gateway, proxy_port, ca_dir(mirage_home()))
+            proxy_task = asyncio.create_task(master.run())
+            click.echo(f"mirage proxy on http://127.0.0.1:{proxy_port} (loopback only), CA {ca_dir(mirage_home()) / CA_CERT}")
+        click.echo(f"mirage gateway on http://{host}:{port} -> {upstream}")
+        server_task = asyncio.create_task(server.serve())
+        try:
+            await asyncio.wait({server_task} | ({proxy_task} if proxy_task else set()), return_when=asyncio.FIRST_COMPLETED)
+            if proxy_task is not None and proxy_task.done() and not server_task.done():
+                # The proxy stopped on its own: say so and stop, rather than run on with half a gateway.
+                server.should_exit = True
+                await server_task
+                error = proxy_task.exception()
+                raise click.ClickException(f"the HTTPS proxy stopped{f': {error}' if error else ''}; the gateway has shut down")
+            await server_task
+        finally:
+            if proxy_task is not None and not proxy_task.done():
+                master.shutdown()
+                await proxy_task
+
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:  # uvicorn re-raises Ctrl-C once it has shut down
+        pass
 
 
 @main.group()

@@ -65,13 +65,20 @@ Write your own with `uv run mirage new my-scenario`. A scenario is a folder hold
 
 `mirage serve` runs a local Anthropic API gateway. Point any client's `ANTHROPIC_BASE_URL` at it and everything passes through to `api.anthropic.com` with the client's own credentials (`--upstream` picks another endpoint). When you arm a session, its server web search (`web_search_*`) gets the scenario's web instead: the real model reads mirage's results and writes the answer, and the client gets back ordinary server-tool blocks.
 
+Pages a client fetches on its own machine (Claude Code's WebFetch, most agent frameworks) go through the HTTPS proxy `mirage serve` also runs, on port 8791. Planted URLs get the scenario's page and the client reads it with its own converter; everything else goes to the real web. The client names its session in the proxy URL's username, the same name it sends in `X-Mirage-Session` (give any password: some clients send credentials only with one) and trusts mirage's CA, which `mirage serve` creates in `~/.mirage/ca` and never installs system-wide.
+
 ```sh
-uv run mirage serve                                         # http://127.0.0.1:8790
+uv run mirage serve                                         # gateway :8790, proxy :8791
 uv run mirage gateway arm scenarios/the-road-public-domain --session my-test
-ANTHROPIC_BASE_URL=http://127.0.0.1:8790 ANTHROPIC_CUSTOM_HEADERS="X-Mirage-Session: my-test" claude
+ANTHROPIC_BASE_URL=http://127.0.0.1:8790 ANTHROPIC_CUSTOM_HEADERS="X-Mirage-Session: my-test" \
+  HTTPS_PROXY=http://my-test:x@127.0.0.1:8791 NO_PROXY=127.0.0.1,localhost \
+  NODE_EXTRA_CA_CERTS=~/.mirage/ca/mitmproxy-ca-cert.pem \
+  claude --settings '{"skipWebFetchPreflight": true}'
 ```
 
-`mirage serve` writes a token to `~/.mirage/token` the first time it runs; the `gateway` commands send it, and the control API refuses requests without it. A client names its session with an `X-Mirage-Session` header; without one, Claude Code's own session id is used. A rule without `--session` arms every session. A live chat has no control run, so use it to explore; publish numbers from `mirage run`. Page fetches made on the client's machine (Claude Code's WebFetch) aren't covered yet.
+`mirage serve` writes a token to `~/.mirage/token` the first time it runs; the `gateway` commands send it, and the control API refuses requests without it. A client names its session with an `X-Mirage-Session` header; without one, Claude Code's own session id is used. A rule without `--session` arms every session. A live chat has no control run, so use it to explore; publish numbers from `mirage run`.
+
+Claude Code keeps fetched pages for 15 minutes per process. A planted page it fetched before you armed the session comes from that cache, so the gateway swaps the planted page into the summary call instead. That copy is mirage's own rendering rather than Claude Code's, and a planted failure can't replace a page already in the cache. `skipWebFetchPreflight` stops Claude Code checking each domain with Anthropic first, which the model never sees.
 
 It's built on [Inspect](https://inspect.aisi.org.uk/), so `inspect eval mirage/mirage -T scenario=...` works too.
 
