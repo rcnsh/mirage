@@ -158,13 +158,16 @@ def workbench_routes(runs: Runs, scenarios: Scenarios, jobs: Jobs, view: Inspect
 
         async def events() -> AsyncIterator[bytes]:
             try:
-                start = job.dropped
-                for i, line in enumerate(list(job.lines)):
+                # One copy, taken before the first yield: lines that arrive while the replay is
+                # being sent are in the queue, and `seen` must count only what was replayed.
+                start, replay = job.dropped, list(job.lines)
+                finished = job.status != "running" and job.id not in jobs.procs
+                for i, line in enumerate(replay):
                     yield _sse("line", {"type": "line", "n": start + i, "line": line})
-                if job.status != "running" and job.id not in jobs.procs:
+                if finished:
                     yield _sse("end", {"type": "end", "job": job.view()})
                     return
-                seen = start + len(job.lines)
+                seen = start + len(replay)
                 while True:
                     try:
                         event = await asyncio.wait_for(queue.get(), PING)

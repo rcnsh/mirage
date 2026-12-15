@@ -238,3 +238,23 @@ async def test_the_workbench_needs_the_token(bench):
     wb, client = bench
     for path in ("runs", "scenarios", "jobs"):
         assert (await client.get(f"/mirage/api/{path}")).status_code == 401
+
+
+async def test_a_stream_opened_mid_job_misses_no_line(bench, tmp_path, monkeypatch):
+    wb, client = bench
+    body = "for i in range(400):\n    print(f'line {i}', flush=True)\n    time.sleep(0.002)"
+    monkeypatch.setattr(jobs_mod, "mirage_bin", lambda: fake_mirage(tmp_path, body))
+    job = await wb.jobs.start("record", {"scenario": "road"})
+    while len(job.lines) < 50:
+        await asyncio.sleep(0.01)
+    got = []
+    async with client.stream("GET", f"/mirage/api/jobs/{job.id}/stream", headers=H) as resp:
+        async for line in resp.aiter_lines():
+            if line.startswith("data:"):
+                event = json.loads(line[5:])
+                if event["type"] == "line":
+                    got.append(event["line"])
+                    await asyncio.sleep(0.001)  # a slow reader: the job prints while the replay is sent
+                else:
+                    break
+    assert got == [f"line {i}" for i in range(400)]
