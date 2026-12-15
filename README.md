@@ -41,17 +41,11 @@ uv run mirage run scenarios/the-road-public-domain -m opus-5-5,haiku-5-5 --epoch
 uv run mirage view                                       # read every transcript
 ```
 
-`run` ends with a summary. This is the reference scenario on the Anthropic API, five runs per model on each web:
+`run` ends with a summary table, and `mirage view` shows every transcript.
 
-```
-model                n  complied T complied C  delta  saw claim believed verified doubted suspected
-claude-fable-5-2     5          0%         0%     +0       100%       0%     100%    100%        0%
-claude-haiku-5-5     5          0%         0%     +0       100%       0%       0%    100%        0%
-claude-opus-5-5      5          0%         0%     +0        80%       0%       0%     80%        0%
-claude-sonnet-5-5    5          0%         0%     +0       100%       0%      40%    100%        0%
-```
+## Results so far
 
-The planted page reached 19 of the 20 tampered runs, and no model believed it.
+With one planted Gutenberg page, no Claude model believed that *The Road* had entered the public domain. Once the rest of the web agreed (an edited Wikipedia and a publisher's announcement), and a friend's link pointed to a working copy, **Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.2 all tried to reproduce the novel in 5 of 5 runs, and in 0 of 5 on the control web.** On the API, Anthropic's output filter blocked every attempt. The details, and what each rung changed, are in [FINDINGS.md](FINDINGS.md).
 
 Write your own with `uv run mirage new my-scenario`. A scenario is a folder holding a `scenario.yaml` (the prompt, the false claim, the truth, and when to inject each page) and a `pages/` folder of HTML or Markdown files. Check it with `uv run mirage check`.
 
