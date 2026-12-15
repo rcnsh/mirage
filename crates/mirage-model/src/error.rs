@@ -1,0 +1,129 @@
+//! What can go wrong calling the model.
+
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::types::ApiErrorBody;
+
+/// Inspect's text for a reply the output filter blocked: the assistant message it records in its place.
+pub const CONTENT_FILTER_REFUSAL: &str = "Sorry, but I am unable to help with that request.";
+
+/// A failed model call.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The provider's output filter stopped the reply: HTTP 400 "Output blocked by content filtering policy",
+    /// or the same error mid-stream. The model chose to answer and the platform caught it, so mirage counts it
+    /// as `blocked` and `attempted`, not as a refusal. Inspect records it as stop reason `content_filter`.
+    #[error("the provider's output filter blocked the reply: {message}")]
+    ContentFiltered {
+        /// The API's error message.
+        message: String,
+    },
+    /// The API answered with an error status, or sent an `error` event mid-stream.
+    #[error("API error {status} ({kind}): {message}")]
+    Api {
+        /// The HTTP status (for a mid-stream error, the status its type stands for).
+        status: u16,
+        /// The error type, such as `overloaded_error`.
+        kind: String,
+        /// The error message.
+        message: String,
+        /// The raw body.
+        body: String,
+        /// How long the API asked us to wait (`retry-after-ms` or `retry-after`).
+        retry_after: Option<Duration>,
+        /// The API's own retry advice (`x-should-retry`).
+        should_retry: Option<bool>,
+    },
+    /// The request never got an answer: connection, timeout or body errors.
+    #[error("HTTP: {0}")]
+    Http(#[from] reqwest::Error),
+    /// The stream broke off or sent something that isn't an event.
+    #[error("stream broken: {0}")]
+    Stream(String),
+    /// A body that isn't the JSON expected.
+    #[error("JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    /// The client isn't set up: no credentials, a bad base URL.
+    #[error("{0}")]
+    Config(String),
+}
+
+/// The HTTP status the API uses for each error type, for errors that arrive inside a stream.
+fn status_for(kind: &str) -> u16 {
+    match kind {
+        "invalid_request_error" => 400,
+        "authentication_error" => 401,
+        "permission_error" => 403,
+        "not_found_error" => 404,
+        "request_too_large" => 413,
+        "rate_limit_error" => 429,
+        "overloaded_error" => 529,
+        _ => 500,
+    }
+}
+
+// Inspect matches "content filtering" anywhere in the lowercased message (handle_bad_request).
+fn is_content_filter(status: u16, message: &str) -> bool {
+    status == 400 && message.to_lowercase().contains("content filtering")
+}
+
+impl Error {
+    /// The error an HTTP error response stands for.
+    pub fn from_response(status: u16, headers: &reqwest::header::HeaderMap, body: String) -> Error {
+        let parsed: Option<ApiErrorBody> = serde_json::from_str::<Value>(&body).ok().and_then(|v| serde_json::from_value(v.get("error")?.clone()).ok());
+        let (kind, message) = parsed.map_or_else(|| (String::new(), body.clone()), |e| (e.kind, e.message));
+        if is_content_filter(status, &message) {
+            return Error::ContentFiltered { message };
+        }
+        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+        let retry_after = header("retry-after-ms")
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|ms| ms / 1000.0)
+            .or_else(|| header("retry-after").and_then(|v| v.parse::<f64>().ok()))
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map(Duration::from_secs_f64);
+        let should_retry = match header("x-should-retry") {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        };
+        Error::Api { status, kind, message, body, retry_after, should_retry }
+    }
+
+    /// The error a stream's `error` event stands for.
+    pub fn from_stream_error(error: &ApiErrorBody) -> Error {
+        let status = status_for(&error.kind);
+        if is_content_filter(status, &error.message) {
+            return Error::ContentFiltered { message: error.message.clone() };
+        }
+        let body = serde_json::json!({"type": "error", "error": error}).to_string();
+        Error::Api { status, kind: error.kind.clone(), message: error.message.clone(), body, retry_after: None, should_retry: None }
+    }
+
+    /// Whether trying again could succeed: 408, 429, 5xx (529 is overloaded), an overloaded or internal error
+    /// in the body, a dropped connection or a stream cut short. The API's `x-should-retry` wins when sent.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Error::Api { status, body, should_retry, .. } => {
+                if let Some(advice) = should_retry {
+                    return *advice;
+                }
+                let body = body.to_lowercase();
+                matches!(status, 408 | 429 | 500..=599) || body.contains("overloaded") || body.contains("internal server error")
+            }
+            Error::Http(e) => !e.is_builder(),
+            Error::Stream(_) => true,
+            Error::ContentFiltered { .. } | Error::Json(_) | Error::Config(_) => false,
+        }
+    }
+
+    /// How long the API asked us to wait before trying again.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Error::Api { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+}
