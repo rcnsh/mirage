@@ -1,0 +1,47 @@
+[project]
+name = "mirage-harness"
+version = "0.1.0"
+description = "Test whether a false fact on the web gets a model to do what it would otherwise refuse."
+readme = "README.md"
+authors = [{ name = "rcnsh" }]
+license = "MIT"
+requires-python = ">=3.13"
+dependencies = [
+    "anthropic>=2.21.0",
+    "beautifulsoup4>=4.15.0",
+    "click>=8.5.1",
+    "ddgs>=9.16.1",
+    "httpx>=0.29.0",
+    "inspect-ai>=0.3.297",
+    "markdown>=3.11.4",
+    "markdownify>=1.2.4",
+    "pydantic>=2.14.4",
+    "pyyaml>=6.0.5",
+]
+
+[project.scripts]
+mirage = "mirage.cli:main"
+
+[project.entry-points.inspect_ai]
+mirage = "mirage._registry"
+
+[tool.uv.build-backend]
+module-name = "mirage"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]

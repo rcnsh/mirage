@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+
+# Run output and the recorded web. Snapshots hold copies of third-party pages
+# (some of them pirated text), so they stay local: `mirage record` rebuilds them.
+logs/
+snapshots/
