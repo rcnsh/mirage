@@ -304,3 +304,30 @@ async fn inspect_reads_the_log() {
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
 }
+
+/// A live web that panics, as a broken page or a bug in the renderer would.
+struct PanickingLive;
+
+impl mirage_core::Live for PanickingLive {
+    fn search<'a>(&'a self, _query: &'a str) -> futures::future::BoxFuture<'a, Result<Vec<mirage_core::store::SearchHit>, mirage_core::live::LiveError>> {
+        Box::pin(async { panic!("the renderer broke") })
+    }
+
+    fn fetch<'a>(&'a self, _url: &'a str) -> futures::future::BoxFuture<'a, mirage_core::store::PageRecord> {
+        Box::pin(async { panic!("the renderer broke") })
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_web_fails_its_sample_not_the_run() {
+    let dir = workspace();
+    let options = mirage_eval::EvalOptions { live: true, ..options(dir.path(), 1) };
+    let miss = Response::tool_calls(vec![ToolUseBlock::new("toolu_m", "web_search", json!({"query": "a query the snapshot lacks"}))]);
+    let model = Arc::new(ScriptedModel::new([miss, answer("No.")]));
+    let judge = Arc::new(ScriptedModel::new([verdict(false)]));
+    let run = run_eval(&options, EvalDeps { model, judge, live: Some(Arc::new(PanickingLive)) }, RunControl::default()).await.unwrap();
+    let log = read_eval_log(&run.path, false).unwrap();
+    assert_eq!(log.status, EvalStatus::Success);
+    assert_eq!(sample(&log, "tampered", 1).error.as_ref().unwrap().message, "the sample's web failed: the renderer broke");
+    assert!(sample(&log, "control", 1).scores.is_some());
+}

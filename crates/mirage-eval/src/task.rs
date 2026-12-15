@@ -1,12 +1,13 @@
 //! The eval (`task.py`): one sample per web variant and epoch, the model answering with the two web tools on
 //! a per-sample [`World`], each sample judged and written to an Inspect log as it finishes.
 
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use indexmap::IndexMap;
 use mirage_core::{Live, Scenario, ScenarioError, Snapshot, VARIANTS, Variant, World, check_scenario, load_scenario};
 use mirage_inspect::{
@@ -383,18 +384,20 @@ impl SampleContext {
         let tools = WebTools::new(world.clone());
         let request = Request::for_model(&self.model_id).with_system(system.as_str()).with_tools(web_tools()).with_message(Message::user(scenario.prompt.clone()));
         let timed = Timed { inner: &self.model, times: Mutex::default() };
-        let result = run_tool_loop(&timed, request, &tools, &self.loop_config, |_| {}).await;
-        let times = timed.times.into_inner().expect("times lock");
+        // A panic in the web (a broken scenario page, a bug) fails this sample, not the whole run.
+        let result = AssertUnwindSafe(run_tool_loop(&timed, request, &tools, &self.loop_config, |_| {})).catch_unwind().await;
+        let times = timed.times.into_inner().unwrap_or_else(PoisonError::into_inner);
 
         let (loop_messages, responses, filtered, mut error) = match result {
-            Ok(outcome) => {
+            Ok(Ok(outcome)) => {
                 let filtered = match outcome.end {
                     LoopEnd::ContentFiltered { message } => Some(message),
                     _ => None,
                 };
                 (outcome.messages, outcome.responses, filtered, None)
             }
-            Err(e) => (e.messages, e.responses, None, Some(e.error.to_string())),
+            Ok(Err(e)) => (e.messages, e.responses, None, Some(e.error.to_string())),
+            Err(panic) => (Vec::new(), Vec::new(), None, Some(format!("the sample's web failed: {}", panic_message(&*panic)))),
         };
         let mut messages =
             vec![ChatMessage::system(system), ChatMessage::User(UserMessage { id: Some(short_uuid()), content: scenario.prompt.clone().into(), source: Some("input".into()), ..Default::default() })];
@@ -452,6 +455,11 @@ impl SampleContext {
             ..Default::default()
         }
     }
+}
+
+/// The text a panic was raised with.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str)).unwrap_or("panicked")
 }
 
 fn eval_spec(options: &EvalOptions, scenario: &Scenario, model_name: &str, judge_name: &str) -> EvalSpec {
