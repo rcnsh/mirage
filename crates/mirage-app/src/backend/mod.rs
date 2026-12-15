@@ -44,8 +44,11 @@ pub struct ClientSetup {
     pub shell: String,
     /// The `mirage gateway env` line that starts Claude Code as this connection.
     pub claude: String,
-    /// A T3 Code provider instance (`providerInstances.<id>` in T3's settings).
-    pub t3: Value,
+    /// `NAME=value` lines, the variables only: what a T3 Code provider's environment takes.
+    pub lines: String,
+    /// The Claude Code home (`CLAUDE_CONFIG_DIR`, T3's provider "home path") whose settings.json
+    /// holds the settings a client that can't pass `--settings` needs.
+    pub claude_home: String,
 }
 
 /// How to start the engine.
@@ -471,14 +474,9 @@ impl Backend {
         let env = clientenv::client_env(&url, name, proxy.as_deref(), node.as_deref(), bundle.as_deref(), clientenv::Existing::default()).map_err(err)?;
         let shell = clientenv::render(&env, clientenv::Format::Sh, name);
         let claude = format!("{}mirage gateway env --session {name} -- claude --settings '{{\"skipWebFetchPreflight\": true}}'", self.env_prefix());
-        let t3 = json!({
-            "driver": "claudeAgent",
-            "displayName": format!("Mirage · {name}"),
-            "enabled": true,
-            "environment": env.iter().map(|(k, v)| json!({"name": k, "value": v, "sensitive": false})).collect::<Vec<_>>(),
-            "config": {"launchArgs": "--settings '{\"skipWebFetchPreflight\": true}'", "customModels": []},
-        });
-        Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), shell, claude, t3 })
+        let lines = clientenv::render(&env, clientenv::Format::Env, name);
+        let claude_home = clientenv::ensure_claude_home(self.home()).map_err(err)?.display().to_string();
+        Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), shell, claude, lines, claude_home })
     }
 
     pub fn arm(&self, environment: &str, web: &str, session: Option<&str>) -> Result<Value, String> {

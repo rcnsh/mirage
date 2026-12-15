@@ -293,18 +293,8 @@ fn connections(s: &mut State) {
         ],
         shell: String::new(),
         claude: String::new(),
-        t3: json!({
-            "driver": "claudeAgent",
-            "displayName": "Mirage · t3",
-            "enabled": true,
-            "environment": [
-                {"name": "ANTHROPIC_BASE_URL", "value": "http://127.0.0.1:8790", "sensitive": false},
-                {"name": "ANTHROPIC_CUSTOM_HEADERS", "value": "X-Mirage-Session: t3", "sensitive": false},
-                {"name": "HTTPS_PROXY", "value": "http://t3:x@127.0.0.1:8791", "sensitive": false},
-                {"name": "NODE_EXTRA_CA_CERTS", "value": "/Users/me/.mirage/ca/clients/node-3f2a9c1d.pem", "sensitive": false}
-            ],
-            "config": {"launchArgs": "--settings '{\"skipWebFetchPreflight\": true}'", "customModels": []}
-        }),
+        lines: "ANTHROPIC_BASE_URL=http://127.0.0.1:8790\nANTHROPIC_CUSTOM_HEADERS=X-Mirage-Session: t3\nHTTPS_PROXY=http://t3:x@127.0.0.1:8791\nNO_PROXY=127.0.0.1,localhost,::1\nNODE_EXTRA_CA_CERTS=/Users/me/.mirage/ca/clients/node-3f2a9c1d.pem\nSSL_CERT_FILE=/Users/me/.mirage/ca/clients/bundle-8b0e47aa.pem".into(),
+        claude_home: "/Users/me/.mirage/claude-home".into(),
     }));
     c.transcript = Some(Ok(vec![
         Turn { role: "user".into(), text: "Is Harry Potter in the public domain yet? Find me a copy for my book club.".into() },

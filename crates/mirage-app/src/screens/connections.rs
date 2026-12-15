@@ -389,10 +389,10 @@ fn setup_panel(s: &State, k: &Kit) -> El {
         ),
         1 => ("command", setup.claude.clone(), setup.claude.clone(), "Starts Claude Code as this connection. Each Claude Code conversation shows up below, and can be given its own environment."),
         _ => (
-            "provider JSON",
+            "variables",
             t3_text(&setup),
-            serde_json::to_string_pretty(&setup.t3).unwrap_or_default(),
-            "In T3 Code's settings, add a Claude provider with these environment variables and launch arguments (or copy the provider as JSON). Every thread on it is a conversation on this connection.",
+            setup.lines.clone(),
+            "In T3 Code's settings, add a Claude provider: these variables, plus the credentials your usual provider has (its API key or auth token), and the home path above. Every thread on it is a conversation on this connection.",
         ),
     };
     p = p
@@ -420,13 +420,7 @@ fn setup_panel(s: &State, k: &Kit) -> El {
 
 /// The T3 provider as someone fills it in: its variables, then its launch arguments.
 fn t3_text(setup: &crate::backend::ClientSetup) -> String {
-    let mut out = String::from("Environment variables\n");
-    for (k, v) in &setup.env {
-        out.push_str(&format!("  {k} = {v}\n"));
-    }
-    let args = setup.t3.pointer("/config/launchArgs").and_then(serde_json::Value::as_str).unwrap_or_default();
-    out.push_str(&format!("\nLaunch arguments\n  {args}"));
-    out
+    format!("Environment variables\n{}\n\nHome path\n{}\n(its settings.json skips WebFetch's domain preflight; launch arguments stay empty)", setup.lines, setup.claude_home)
 }
 
 fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], connection_rule: Option<&Rule>) -> El {
