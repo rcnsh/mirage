@@ -65,6 +65,9 @@ pub struct State {
     pub conn: Conn,
     /// A one-off message from an action that failed outside any screen's own error slot.
     pub notice: Option<String>,
+    /// The connection bar's fix tip: shown while hovered, kept open after a click until the next.
+    pub conn_help_hover: bool,
+    pub conn_help_pinned: bool,
     pub tick: u64,
     pub scenarios: Vec<ScenarioRow>,
     pub chat: ChatScreen,
@@ -191,6 +194,8 @@ impl State {
             bridge,
             conn: Conn::Unknown,
             notice: None,
+            conn_help_hover: false,
+            conn_help_pinned: false,
             tick: 0,
             scenarios: Vec::new(),
             chat: ChatScreen {

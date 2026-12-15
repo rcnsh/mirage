@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rune::{AppSpec, Chrome, Cx, El, Tx, col, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, Kit};
+use rune_kit::{Button, ButtonVariant, Kit, Tooltip};
 
 use crate::api::Client;
 use crate::bridge::Bridge;
@@ -24,20 +24,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Builder => screens::builder::view(s, &k),
         Screen::Launcher => screens::launcher::view(s, &k),
     };
-    let main = col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(connection_bar(s, &k)).child(col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
+    let main = col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(connection_bar(s, &k, &mut layer)).child(col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
     let split = SplitView::new(main).sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &k)).toolbar(Toolbar::new().title(s.screen.title())).titlebar_inset(cx.titlebar_inset()).build(&k);
     rune_kit::root(split, layer)
 }
 
 fn nav(s: &State, k: &Kit) -> El {
-    let mut sb = Sidebar::new().label("mirage");
+    let mut sb = Sidebar::new().label("Mirage");
     for screen in Screen::ALL {
         sb = sb.child(SidebarRow::new(screen.title()).selected(s.screen == screen).on_select(move |s: &mut State, _: &mut Tx| s.enter(screen)).build(k).key(screen.key()));
     }
     sb.build(k)
 }
 
-fn connection_bar(s: &State, k: &Kit) -> El {
+fn connection_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let (color, status, help) = conn_status(s, k);
     let mut line = row()
         .w_full()
@@ -48,7 +48,14 @@ fn connection_bar(s: &State, k: &Kit) -> El {
         .child(text(s.url.clone()).font(k.ty.mono).color(k.c.text_muted).selectable(true))
         .child(text(status).font(k.ty.ui).color(if help.is_some() { k.c.text_base } else { k.c.text_muted }));
     if let Some(help) = help {
-        line = line.child(rune::icon(&rune_kit::glyphs::INFO, 14.0).color(k.c.icon_faint).help(help).key("conn-help"));
+        // A kit tooltip rather than `El::help`: AppKit's hover delay is too long for the one place
+        // that says how to fix things, and a click keeps it open.
+        let icon = rune::icon(&rune_kit::glyphs::INFO, 14.0)
+            .color(k.c.icon_faint)
+            .key("conn-help")
+            .on_hover_change(|s: &mut State, on, _: &mut Tx| s.conn_help_hover = on)
+            .on_press(|s: &mut State| s.conn_help_pinned = !s.conn_help_pinned);
+        line = line.child(Tooltip::new("conn-tip").trigger(icon).text(k, help).open(s.conn_help_hover || s.conn_help_pinned).build(k, layer));
     }
     line = line.child(ui::spacer()).child(Button::new("Retry").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.load_all()).build(k).key("conn-retry"));
     let mut bar = col().key("conn-bar").w_full().px(16.0).py(8.0).gap(6.0).fill(k.c.bg_base).border(1.0, k.c.border_weak).child(line);

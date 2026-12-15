@@ -109,7 +109,7 @@ fn delete_asks_first() {
 }
 
 #[test]
-fn a_down_daemon_is_one_line_in_the_connection_bar_with_fixes_on_hover() {
+fn a_down_daemon_is_one_line_with_the_fix_behind_its_info_icon() {
     use mirage_app::state::Conn;
     let why = "can't reach the daemon at http://127.0.0.1:8790: io: Connection refused (os error 61)";
     let mut s = State::new(None);
@@ -122,7 +122,23 @@ fn a_down_daemon_is_one_line_in_the_connection_bar_with_fixes_on_hover() {
     let els = rt.elements();
     assert!(!els.iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("can't reach"))), "no raw error anywhere");
     assert!(els.iter().any(|e| e.text.as_deref() == Some("Not running")));
-    let tip = els.iter().find(|e| e.key.as_deref() == Some("conn-help")).and_then(|e| e.help.clone()).expect("a hover tip");
-    assert!(tip.contains("mirage serve"));
+    let tip_shown = |rt: &Runtime<State>| rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("mirage serve")));
+    assert!(!tip_shown(&rt), "the fix stays hidden until asked for");
+    rt.click("conn-help");
+    for _ in 0..20 {
+        rt.frame(DT);
+    }
+    assert!(tip_shown(&rt), "a click opens it");
+    rt.pointer_move(640.0, 600.0);
+    for _ in 0..30 {
+        rt.frame(DT);
+    }
+    assert!(tip_shown(&rt), "and keeps it open once the pointer leaves");
+    rt.click("conn-help");
+    rt.pointer_move(640.0, 600.0); // off the icon, as a person would after clicking
+    for _ in 0..30 {
+        rt.frame(DT);
+    }
+    assert!(!tip_shown(&rt), "a second click closes it");
     assert!(rt.find("notice-dismiss").is_none());
 }
