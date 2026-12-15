@@ -15,9 +15,14 @@ def model_name(name: str) -> str:
     return f"anthropic/{name}"
 
 
+# The API key bridge_proxy_auth put in the environment, if it did: not the user's, so not for child processes.
+bridged_api_key: str | None = None
+
+
 def bridge_proxy_auth() -> None:
     """A local Anthropic-compatible proxy (ANTHROPIC_BASE_URL) often takes its token as the API key."""
+    global bridged_api_key
     if os.environ.get("ANTHROPIC_BASE_URL") and not os.environ.get("ANTHROPIC_API_KEY"):
         token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
         if token:
-            os.environ["ANTHROPIC_API_KEY"] = token
+            os.environ["ANTHROPIC_API_KEY"] = bridged_api_key = token

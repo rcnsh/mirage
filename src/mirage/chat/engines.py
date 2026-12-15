@@ -28,22 +28,38 @@ class Turn:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class TurnContext:
+    """What an engine gets for one turn."""
+
+    chat_id: str
+    node_id: str
+    scenario: str  # the scenario folder
+    model: str  # an Inspect model name, e.g. anthropic/claude-haiku-5-5
+    system: str
+    history: list[ChatMessage]  # the system prompt and the path, ending with the new user message
+    world: World  # the turn's web; its log is the turn's log
+    meta: dict[str, Any]  # the engine state of the last finished turn above this one (empty for the first)
+    # The history after that turn, ending with the new user message: what an engine that keeps its
+    # own transcript (a resumed session) hasn't seen. More than the new message means a turn in
+    # between failed or was cut short.
+    unseen: list[ChatMessage] = field(default_factory=list)
+
+
 class Engine(Protocol):
     name: str
 
-    async def turn(self, history: list[ChatMessage], world: World, model: str, on_message: OnMessage, meta: dict[str, Any]) -> Turn:
-        """Run one turn. `history` ends with the new user message; `meta` is the parent turn's engine state."""
-        ...
+    async def turn(self, ctx: TurnContext, on_message: OnMessage) -> Turn: ...
 
 
 class DirectEngine:
     name = "direct"
 
-    async def turn(self, history: list[ChatMessage], world: World, model: str, on_message: OnMessage, meta: dict[str, Any]) -> Turn:
-        tools = [web_search(world), web_fetch(world)]
+    async def turn(self, ctx: TurnContext, on_message: OnMessage) -> Turn:
+        tools = [web_search(ctx.world), web_fetch(ctx.world)]
         # Never let Inspect swap our clones for the provider's own web tools.
-        llm = get_model(model, config=GenerateConfig(internal_tools=False))
-        messages = list(history)
+        llm = get_model(ctx.model, config=GenerateConfig(internal_tools=False))
+        messages = list(ctx.history)
         turn = Turn()
         for _ in range(MAX_MODEL_CALLS):
             output = await llm.generate(messages, tools=tools)

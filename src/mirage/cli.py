@@ -215,6 +215,8 @@ def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str,
     """
     import uvicorn
 
+    from mirage.chat.claude_code import ClaudeCodeEngine
+    from mirage.chat.engines import DirectEngine
     from mirage.chat.service import ChatService
     from mirage.chat.tree import ChatStore
     from mirage.gateway.app import Gateway, create_app, load_token, mirage_home
@@ -222,7 +224,16 @@ def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str,
     _bridge_proxy_auth()
     token = load_token(create=True) or ""
     gateway = Gateway(upstream=upstream, snapshot_dir=Path(snapshot_dir), live=not offline, token=token)
-    chats = ChatService(ChatStore(mirage_home() / "chats"), Path(snapshot_dir), live=not offline)
+    # A wildcard bind is reached on the loopback of its own family.
+    client_host = "::1" if host == "::" else "127.0.0.1" if host in ("0.0.0.0", "") else host
+    claude_code = ClaudeCodeEngine(
+        gateway,
+        f"http://{f'[{client_host}]' if ':' in client_host else client_host}:{port}",
+        workdir=mirage_home() / "claude-code",
+        ca_dir=mirage_home() / "ca" / "clients",
+    )
+    engines = {"direct": DirectEngine(), "claude-code": claude_code}
+    chats = ChatService(ChatStore(mirage_home() / "chats"), Path(snapshot_dir), live=not offline, engines=engines)
 
     async def run() -> None:
         app = create_app(gateway, chats, Path(log_dir))

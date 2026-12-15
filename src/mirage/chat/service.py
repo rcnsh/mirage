@@ -15,7 +15,7 @@ from typing import Any
 
 from inspect_ai.model import ChatMessage, ChatMessageUser
 
-from mirage.chat.engines import DirectEngine, Engine
+from mirage.chat.engines import DirectEngine, Engine, TurnContext
 from mirage.chat.tree import Chat, ChatStore, Node, dump_message, new_id
 from mirage.models import model_name
 from mirage.scenario import VARIANTS, Scenario, load_scenario
@@ -100,6 +100,8 @@ class ChatService:
     def create(self, scenario: str, model: str, engine: str = "direct", system: str | None = None, title: str = "", web: str = "tampered") -> Chat:
         if engine not in self.engines:
             raise ChatError(f"unknown engine {engine!r}: use {', '.join(self.engines)}")
+        if (check := getattr(self.engines[engine], "check_model", None)) and (problem := check(model_name(model))):
+            raise ChatError(problem)
         if web not in VARIANTS:
             raise ChatError(f"unknown web {web!r}: use {', '.join(VARIANTS)}")
         path = str(Path(scenario).resolve())
@@ -194,8 +196,22 @@ class ChatService:
             sc = self.scenario(chat.scenario)
             world = World(sc, node.web or chat.web, snapshot_for(sc, self.snapshot_dir), live_record=self.live)
             # The engine state of the turn this one follows, such as the session a harness resumes.
-            before = next((n for n in reversed(chat.path(node.parent)) if n.role == "assistant"), None)
-            turn = await engine.turn(chat.history(node.parent), world, chat.model, on_message, dict(before.meta) if before else {})
+            # (a finished one: a turn that failed or was cut short left no state to build on)
+            before = next((n for n in reversed(chat.path(node.parent)) if n.role == "assistant" and n.status == "done"), None)
+            history = chat.history(node.parent)
+            known = len(chat.history(before.id)) if before else (1 if chat.system else 0)
+            ctx = TurnContext(
+                chat_id=chat.id,
+                node_id=node.id,
+                scenario=chat.scenario,
+                model=chat.model,
+                system=chat.system,
+                history=history,
+                world=world,
+                meta=dict(before.meta) if before else {},
+                unseen=history[known:],
+            )
+            turn = await engine.turn(ctx, on_message)
             node.stop_reason, node.meta, node.status = turn.stop_reason, turn.meta, "done"
         except asyncio.CancelledError:
             node.status, node.error = "error", "cancelled"
