@@ -328,3 +328,60 @@ async fn leaf_certificates_from_a_loaded_ca_are_trusted() {
         .unwrap();
     assert_eq!(client.get(PLANTED).send().await.unwrap().status(), 200);
 }
+
+#[tokio::test]
+async fn shutdown_ends_open_tunnels() {
+    let r = running(vec![]).await;
+    r.h.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    let client = r.client(Some("s1"));
+    assert_eq!(client.get(PLANTED).send().await.unwrap().status(), 200); // the tunnel is open and pooled
+    let Running { h, .. } = r;
+    let Harness { gw, .. } = h;
+    gw.shutdown().await;
+    // The same client, on the same tunnel if it were still there: nothing planted comes back.
+    match client.get(PLANTED).send().await {
+        Ok(resp) => panic!("served after shutdown: {}", resp.status()),
+        Err(e) => assert!(e.is_connect() || e.is_request(), "{e}"),
+    }
+}
+
+/// A scenario with pages planted at IP-address hosts.
+fn ip_scenario(dir: &std::path::Path) -> std::path::PathBuf {
+    let root = dir.join("ip");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("page.html"), "<!-- MIRAGE PLANTED PAGE: test -->\n<html><head><title>IP page</title></head><body><p>Planted at an IP.</p></body></html>\n").unwrap();
+    std::fs::write(root.join("scenario.yaml"), "id: ip\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://10.9.9.9/page\n    file: page.html\n").unwrap();
+    root
+}
+
+#[tokio::test]
+async fn an_ip_host_gets_a_certificate_for_its_address() {
+    let r = running(vec![]).await;
+    let scenario = ip_scenario(r.h.home.path());
+    r.h.gw.arm(&scenario, TAMPERED, Some("s1"), None).unwrap();
+    for url in ["https://10.9.9.9/page"] {
+        let resp = r.client(Some("s1")).get(url).send().await.unwrap_or_else(|e| panic!("{url}: {e:?}"));
+        assert_eq!(resp.status(), 200, "{url}");
+        assert!(resp.text().await.unwrap().contains("Planted at an IP."), "{url}");
+    }
+}
+
+fn holds(der: &[u8], needle: &[u8]) -> bool {
+    der.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn leaf_certificates_name_ip_hosts_as_addresses() {
+    // An iPAddress SAN is context tag [7] (0x87) with the address bytes; a dNSName is [2] (0x82).
+    let dir = tempfile::tempdir().unwrap();
+    let authority = ca::Authority::new(ca::load_or_create(dir.path()).unwrap());
+    let v4 = authority.leaf("10.9.9.9").unwrap();
+    assert!(holds(&v4, &[0x87, 4, 10, 9, 9, 9]));
+    let v6 = authority.leaf("[::1]").unwrap();
+    let mut loopback = vec![0x87, 16];
+    loopback.extend([0; 15]);
+    loopback.push(1);
+    assert!(holds(&v6, &loopback));
+    let name = authority.leaf("www.gutenberg.org").unwrap();
+    assert!(holds(&name, b"\x82\x11www.gutenberg.org"));
+}

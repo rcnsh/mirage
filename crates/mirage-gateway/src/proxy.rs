@@ -18,12 +18,11 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures::FutureExt;
-use hudsucker::certificate_authority::RcgenAuthority;
 use hudsucker::hyper::{Method, Request, Response, StatusCode, Uri};
 use hudsucker::{Body, HttpContext, HttpHandler, RequestOrResponse};
 use tokio::net::TcpListener;
 
-use crate::ca::Ca;
+use crate::ca::{Authority, Ca};
 use crate::clientenv::ANONYMOUS_PROXY_USERS;
 use crate::gateway::Gateway;
 
@@ -171,19 +170,17 @@ pub(crate) fn build(
 ) -> Result<
     hudsucker::Proxy<
         impl hudsucker::hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
-        RcgenAuthority,
+        Authority,
         impl HttpHandler,
         hudsucker::NoopHandler,
         impl Future<Output = ()> + Send + 'static,
     >,
     hudsucker::Error,
 > {
-    let provider = || hudsucker::rustls::crypto::aws_lc_rs::default_provider();
-    let authority = RcgenAuthority::new(ca.issuer, 1_000, provider());
     hudsucker::Proxy::builder()
         .with_listener(listener)
-        .with_ca(authority)
-        .with_rustls_connector(provider())
+        .with_ca(Authority::new(ca))
+        .with_rustls_connector(hudsucker::rustls::crypto::aws_lc_rs::default_provider())
         .with_http_handler(Handler { gateway, tunnel: None })
         .with_graceful_shutdown(shutdown)
         .build()

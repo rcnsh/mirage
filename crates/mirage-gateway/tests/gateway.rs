@@ -1061,3 +1061,85 @@ async fn a_chat_turns_own_world_gets_the_log() {
     assert!(h.gw.remove_world(Some("turn"), &rule.id).is_some());
     assert!(h.gw.web_log(None).is_empty());
 }
+
+#[test]
+fn a_bad_port_is_left_to_the_fetch() {
+    // The native tool's domain check reads the host and path only; the fetch then fails.
+    for url in ["https://example.com:abc/page", "https://example.com:99999/page"] {
+        assert!(WebTool::new(ToolKind::Fetch).allows(url), "{url}");
+        let listed = WebTool { allowed_domains: domains(&["example.com"]), ..WebTool::new(ToolKind::Fetch) };
+        assert!(listed.allows(url), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_with_a_bad_port_reaches_the_world() {
+    let url = "https://example.com:abc/page";
+    let h = harness(vec![msg(vec![call("web_fetch", "toolu_1", json!({"url": url}))], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
+    h.arm(TAMPERED, Some("s"));
+    let mut body = search_request();
+    body["tools"] = json!([{"type": "web_fetch_20250910", "name": "web_fetch"}]);
+    let answer = h.ask(&body, with_session("s")).await;
+    assert_eq!(answer["content"][1]["content"], json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}));
+    let log = h.gw.web_log(Some("s"));
+    assert_eq!(serde_json::to_value(&log[0].event).unwrap(), json!({"kind": "fetch", "target": url, "source": "missing", "planted": []}));
+}
+
+#[test]
+fn non_string_arguments_read_as_python_prints_them() {
+    use webtools::py_str;
+    let cases = [
+        (json!(null), "None"),
+        (json!(true), "True"),
+        (json!(false), "False"),
+        (json!(7), "7"),
+        (json!(-3), "-3"),
+        (json!(1.0), "1.0"),
+        (json!(0.1), "0.1"),
+        (json!(1.5e-7), "1.5e-07"),
+        (json!(0.0001), "0.0001"),
+        (json!(1e16), "1e+16"),
+        (json!(123456789012345.6), "123456789012345.6"),
+        (json!(["a", 1, null]), "['a', 1, None]"),
+        (json!({"k": "it's", "n": [true]}), "{'k': \"it's\", 'n': [True]}"),
+        (json!("plain"), "plain"),
+    ];
+    for (value, expected) in cases {
+        assert_eq!(py_str(&value), expected, "{value}");
+    }
+}
+
+/// A web that records the queries and URLs it is asked for.
+#[derive(Default)]
+struct Recording(std::sync::Mutex<Vec<String>>);
+
+impl WebBackend for Recording {
+    fn search<'a>(&'a self, query: &'a str, _allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
+        self.0.lock().unwrap().push(query.to_string());
+        Box::pin(async { json!([]) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str, _allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
+        self.0.lock().unwrap().push(url.to_string());
+        Box::pin(async { json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}) })
+    }
+}
+
+#[tokio::test]
+async fn a_non_string_query_is_searched_as_python_would() {
+    let replies = std::sync::Mutex::new(vec![
+        end(vec![text("ok")]),
+        msg(
+            vec![call("web_search", "toolu_1", json!({"query": null})), call("web_search", "toolu_2", json!({"query": 2.0})), call("web_search", "toolu_3", json!({"query": false}))],
+            "tool_use",
+            None,
+        ),
+    ]);
+    let upstream = move |_req: Value| -> BoxFuture<'static, Result<Value, UpstreamError>> {
+        let next = replies.lock().unwrap().pop().unwrap();
+        Box::pin(async move { Ok(next) })
+    };
+    let web = Recording::default();
+    webtools::serve(&search_request(), &web, &upstream).await.unwrap();
+    assert_eq!(web.0.into_inner().unwrap(), ["None", "2.0", "False"]);
+}

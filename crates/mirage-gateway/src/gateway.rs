@@ -14,7 +14,7 @@ use mirage_core::world::{Allow, WebEvent};
 use mirage_core::{Live, Snapshot, Variant, World, check_scenario, load_scenario};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::clientfetch::{self, FetchLog};
 use crate::home::{API_URL, resolve, token_path};
@@ -501,6 +501,8 @@ pub struct GatewayHandle {
     shutdown: watch::Sender<bool>,
     stopped: watch::Receiver<Option<String>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Fires when the proxy's runtime, and every tunnel on it, has ended.
+    proxy_done: Option<oneshot::Receiver<()>>,
 }
 
 impl std::ops::Deref for GatewayHandle {
@@ -526,8 +528,11 @@ impl Gateway {
         let proxy = match config.proxy_port {
             Some(port) => {
                 let ca = crate::ca::load_or_create(&crate::ca::ca_dir(&config.home))?;
-                let listener = bind(format!("127.0.0.1:{port}")).await?;
-                let proxy_addr = listener.local_addr().map_err(|source| StartError::Bind { addr: format!("127.0.0.1:{port}"), source })?;
+                let at = format!("127.0.0.1:{port}");
+                let failed = |source| StartError::Bind { addr: at.clone(), source };
+                let listener = std::net::TcpListener::bind(&at).map_err(failed)?;
+                listener.set_nonblocking(true).map_err(failed)?;
+                let proxy_addr = listener.local_addr().map_err(failed)?;
                 gateway.set_proxy(format!("http://127.0.0.1:{}", proxy_addr.port()), ca.cert_path.clone());
                 Some((listener, proxy_addr, ca))
             }
@@ -554,19 +559,56 @@ impl Gateway {
         }));
 
         let mut proxy_addr = None;
+        let mut proxy_done = None;
         if let Some((listener, at, ca)) = proxy {
             proxy_addr = Some(at);
-            let proxy = crate::proxy::build(gateway.clone(), listener, ca, wait(signal.clone())).map_err(|e| StartError::Proxy(e.to_string()))?;
-            let stop = stop_tx.clone();
-            tasks.push(tokio::spawn(async move {
-                let reason = match proxy.start().await {
-                    Ok(()) => "the HTTPS proxy stopped".to_string(),
-                    Err(e) => format!("the HTTPS proxy stopped: {e}"),
+            let (ready_tx, ready) = oneshot::channel();
+            let (done_tx, done) = oneshot::channel();
+            let (gw, shutdown_signal, stop) = (gateway.clone(), wait(signal.clone()), stop_tx.clone());
+            // The proxy runs on a runtime of its own: hudsucker spawns each CONNECT tunnel as a
+            // task it doesn't track, and dropping the runtime is what ends them on shutdown.
+            let thread = std::thread::Builder::new().name("mirage-proxy".into()).spawn(move || {
+                let reason = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("mirage-proxy").enable_all().build() {
+                    Ok(rt) => {
+                        let reason = rt.block_on(async move {
+                            let built = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string()).and_then(|l| crate::proxy::build(gw, l, ca, shutdown_signal).map_err(|e| e.to_string()));
+                            let proxy = match built {
+                                Ok(p) => {
+                                    let _ = ready_tx.send(Ok(()));
+                                    p
+                                }
+                                Err(e) => {
+                                    let _ = ready_tx.send(Err(e.clone()));
+                                    return format!("the HTTPS proxy stopped: {e}");
+                                }
+                            };
+                            match proxy.start().await {
+                                Ok(()) => "the HTTPS proxy stopped".to_string(),
+                                Err(e) => format!("the HTTPS proxy stopped: {e}"),
+                            }
+                        });
+                        rt.shutdown_timeout(std::time::Duration::from_secs(1));
+                        reason
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        format!("the HTTPS proxy stopped: {e}")
+                    }
                 };
                 stop.send_if_modified(|s| s.is_none() && s.replace(reason).is_none());
-            }));
+                let _ = done_tx.send(());
+            });
+            if let Err(e) = thread {
+                return Err(StartError::Proxy(e.to_string()));
+            }
+            match ready.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(StartError::Proxy(e)),
+                Err(_) => return Err(StartError::Proxy("the proxy thread ended before it started".into())),
+            }
+            proxy_done = Some(done);
         }
-        Ok(GatewayHandle { gateway, addr, proxy_addr, shutdown, stopped, tasks })
+        Ok(GatewayHandle { gateway, addr, proxy_addr, shutdown, stopped, tasks, proxy_done })
     }
 }
 
@@ -605,11 +647,15 @@ impl GatewayHandle {
         }
     }
 
-    /// Stop both servers: no new connections, requests in flight finish.
+    /// Stop both servers: no new connections, API requests in flight finish, and the proxy's
+    /// open tunnels close, so nothing planted is served once this returns.
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(true);
         for task in self.tasks {
             let _ = task.await;
+        }
+        if let Some(done) = self.proxy_done {
+            let _ = done.await;
         }
     }
 }

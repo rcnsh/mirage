@@ -7,13 +7,17 @@
 //! file names, so the Python gateway can load it too. mitmproxy's `.p12` and `dhparam` files are
 //! for installing the CA on devices and aren't written.
 
+use std::collections::HashMap;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_RSA_SHA256, RsaKeySize, SerialNumber};
+use hudsucker::rustls;
+use rcgen::string::Ia5String;
+use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_RSA_SHA256, RsaKeySize, SanType, SerialNumber};
 use regex::Regex;
 
 /// The CA's key and certificate, in one file (what mitmproxy loads).
@@ -149,4 +153,81 @@ fn create(dir: &Path) -> Result<(), CaError> {
     // The key file last: its presence is what says the CA exists.
     std::fs::rename(&tmp, &key_and_cert).map_err(io(&key_and_cert))?;
     Ok(())
+}
+
+/// Signs a certificate for each host a client connects to, as mitmproxy does: the host as the
+/// common name and as the one subject alternative name, an IP address SAN for an IP host and a
+/// DNS SAN otherwise (a client checking an IP host against a DNS SAN refuses the handshake).
+pub struct Authority {
+    issuer: Issuer<'static, KeyPair>,
+    private_key: rustls::pki_types::PrivateKeyDer<'static>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    cache: Mutex<HashMap<String, Arc<rustls::ServerConfig>>>,
+}
+
+/// Server configs kept before the cache starts over.
+const CACHE_SIZE: usize = 1000;
+
+impl Authority {
+    /// An authority signing with `ca`.
+    pub fn new(ca: Ca) -> Self {
+        let private_key = rustls::pki_types::PrivatePkcs8KeyDer::from(ca.issuer.key().serialize_der()).into();
+        Authority { issuer: ca.issuer, private_key, provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()), cache: Mutex::new(HashMap::new()) }
+    }
+
+    /// A leaf certificate for `host` (an IPv6 host may come in brackets).
+    pub fn leaf(&self, host: &str) -> Result<rustls::pki_types::CertificateDer<'static>, rcgen::Error> {
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        let mut params = CertificateParams::default();
+        params.serial_number = Some(SerialNumber::from_slice(&rand::random::<[u8; 8]>().map(|b| b & 0x7f)));
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::days(2);
+        params.not_after = now + time::Duration::days(365);
+        let mut name = DistinguishedName::new();
+        name.push(DnType::CommonName, host);
+        params.distinguished_name = name;
+        params.subject_alt_names = vec![match host.parse::<IpAddr>() {
+            Ok(ip) => SanType::IpAddress(ip),
+            Err(_) => SanType::DnsName(Ia5String::try_from(host)?),
+        }];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+        Ok(params.signed_by(self.issuer.key(), &self.issuer)?.into())
+    }
+
+    fn server_config(&self, host: &str) -> Option<Arc<rustls::ServerConfig>> {
+        if let Some(cfg) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(host) {
+            return Some(cfg.clone());
+        }
+        let cert = match self.leaf(host) {
+            Ok(cert) => cert,
+            Err(e) => {
+                tracing::error!(host, "can't sign a certificate: {e}");
+                return None;
+            }
+        };
+        let mut cfg = rustls::ServerConfig::builder_with_provider(self.provider.clone())
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], self.private_key.clone_key())
+            .ok()?;
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let cfg = Arc::new(cfg);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= CACHE_SIZE {
+            cache.clear();
+        }
+        cache.insert(host.to_string(), cfg.clone());
+        Some(cfg)
+    }
+}
+
+impl hudsucker::certificate_authority::CertificateAuthority for Authority {
+    async fn gen_server_config(&self, authority: &http::uri::Authority) -> Arc<rustls::ServerConfig> {
+        // A host no certificate can name (not a DNS name or an IP) gets one for "invalid", so the
+        // client's handshake fails rather than the proxy.
+        self.server_config(authority.host()).or_else(|| self.server_config("invalid")).expect("a certificate for a fixed DNS name signs")
+    }
 }
