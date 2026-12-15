@@ -8,7 +8,7 @@ A macOS desktop app for mirage, written in Rust with [Rune](https://github.com/a
 - **Builder**: edit a scenario's YAML (Save, Check, New), list its pages, and preview a page as the model reads it on each web with a diff. Record its web, or browse one web in a browser.
 - **Launcher**: start eval runs, follow their output live, cancel them, and jump to the run when one ends. Recordings and browser previews from the Builder show here too.
 - **Settings**: see below.
-- **About**: the version and the Brave Search API attribution.
+- **About** (`screens/about.rs`): the logo (drawn from `docs/logo.svg`), the version, what Mirage is, where it keeps its data, and the Brave Search API attribution.
 
 The bar at the top of every screen shows the gateway in one line: `running on :8790 · proxy :8791`, `paused`, or `not running: port 8790 is in use`. When it isn't running, hovering its ⓘ shows the fix, and the bar has Retry (or Resume) and a link to Settings.
 

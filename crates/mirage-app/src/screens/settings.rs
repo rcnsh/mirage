@@ -6,7 +6,7 @@ use rune_kit::{Button, ButtonVariant, Field, Kit, SegmentedControl, Switch, Text
 
 use crate::backend::Backend;
 use crate::settings::{EvalSettings, Folders, KeyKind, OnClose, Settings, check_upstream};
-use crate::state::{Screen, State};
+use crate::state::State;
 use crate::ui;
 
 const ON_CLOSE: [&str; 2] = ["Keep running", "Quit"];
@@ -571,36 +571,6 @@ fn evals(f: &SettingsScreen, k: &Kit) -> El {
             .child(col().w(200.0).child(text_field(k, "settings-judge", "Judge model", &f.judge, "sonnet-5-5".into(), |s| &mut s.settings.judge)))
             .child(col().w(140.0).child(text_field(k, "settings-epochs", "Default epochs", &f.epochs, "1".into(), |s| &mut s.settings.epochs)))
             .child(col().w(140.0).child(text_field(k, "settings-connections", "Concurrent calls", &f.max_connections, "8".into(), |s| &mut s.settings.max_connections))),
-    )
-}
-
-/// The About screen: what Mirage is and the Brave Search attribution its free credit asks for.
-pub fn about(s: &State, k: &Kit) -> El {
-    let _ = s;
-    col().key("about-scroll").w_full().h_full().min_h(0.0).scroll(ScrollSpec::default()).child(
-        col()
-            .key("about")
-            .w_full()
-            .max_w(640.0)
-            .padding(16.0)
-            .gap(12.0)
-            .child(ui::title(k, format!("Mirage {}", env!("CARGO_PKG_VERSION"))))
-            .child(ui::body(k, "An eval harness that shows a model a tampered web, to test whether a false fact on a planted page gets it to do something it would otherwise refuse."))
-            .child(
-                ui::panel(k)
-                    .key("brave-attribution")
-                    .child(ui::title(k, "Search results by Brave Search API"))
-                    .child(ui::muted(k, "Searches the recorded web lacks are answered by the Brave Search API and kept in the snapshot."))
-                    .child(
-                        rune_kit::Link::new("brave.com/search/api")
-                            .on_press(|_: &mut State, tx: &mut Tx| {
-                                let _ = tx.open_url("https://brave.com/search/api/");
-                            })
-                            .build(k)
-                            .key("brave-link"),
-                    ),
-            )
-            .child(Button::new("Settings…").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.enter(Screen::Settings)).build(k).key("about-settings")),
     )
 }
 

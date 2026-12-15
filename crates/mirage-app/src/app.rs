@@ -31,7 +31,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Builder => screens::builder::view(s, &k),
         Screen::Launcher => screens::launcher::view(s, &k),
         Screen::Settings => screens::settings::view(s, &k),
-        Screen::About => screens::settings::about(s, &k),
+        Screen::About => screens::about::view(s, &k),
     };
     let main = rune::col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(gateway_bar(s, &k, &mut layer)).child(rune::col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
     let split = SplitView::new(main).sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &k)).toolbar(Toolbar::new().title(s.screen.title())).titlebar_inset(cx.titlebar_inset()).build(&k);
