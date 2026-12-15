@@ -127,16 +127,41 @@ async def test_sending_below_a_user_message_or_a_running_turn_is_refused(tmp_pat
     await svc.wait(chat.id)
 
 
-async def test_subscribers_hear_every_change_to_a_node(service):
+async def test_subscribers_hear_each_nodes_latest_state(service):
     chat = service.create(str(ROAD), "haiku-5-5", engine="echo")
-    queue = service.subscribe(chat.id)
+    sub = service.subscribe(chat.id)
     _, reply = service.send(chat.id, [None], "hi")
+    assert [e["node"]["status"] for e in sub.take() if e["node"]["id"] == reply.id] == ["running"]
     await service.wait(chat.id)
-    seen = []
-    while not queue.empty():
-        seen.append(queue.get_nowait())
-    mine = [e["node"]["status"] for e in seen if e["node"]["id"] == reply.id]
-    assert mine[0] == "running" and mine[-1] == "done"
+    # the message and the end of the turn arrived while nobody read: one update, the latest
+    assert [(e["node"]["status"], len(e["node"]["messages"])) for e in sub.take() if e["node"]["id"] == reply.id] == [("done", 1)]
+
+
+async def test_a_send_republishes_the_parents_whose_children_changed(service):
+    chat = service.create(str(ROAD), "haiku-5-5", engine="echo")
+    _, first = service.send(chat.id, [None], "hi")
+    await service.wait(chat.id)
+    sub = service.subscribe(chat.id)
+    user, reply = service.send(chat.id, [first.id], "more")
+    sent = {e["node"]["id"]: e["node"] for e in sub.take()}
+    assert sent[first.id]["children"] == [user.id]
+    await service.wait(chat.id)
+    sub.take()
+    again = service.regenerate(chat.id, reply.id)
+    assert {e["node"]["id"]: e["node"] for e in sub.take()}[user.id]["children"] == [reply.id, again.id]
+    await service.wait(chat.id)
+
+
+async def test_cancel_only_reaches_the_named_chats_turns(tmp_path):
+    gate = asyncio.Event()
+    svc = ChatService(ChatStore(tmp_path), tmp_path, live=False, engines={"direct": EchoEngine(gate)})
+    mine, other = svc.create(str(ROAD), "haiku-5-5"), svc.create(str(ROAD), "haiku-5-5")
+    _, running = svc.send(other.id, [None], "hi")
+    with pytest.raises(ChatError, match="no node"):
+        svc.cancel(mine.id, running.id)
+    assert running.id in svc.tasks
+    gate.set()
+    await svc.wait(other.id)
 
 
 async def test_a_turn_that_fails_is_marked_and_the_daemon_carries_on(service, monkeypatch):

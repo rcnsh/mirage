@@ -29,6 +29,41 @@ class ChatError(ValueError):
     """A request the chat can't take: an unknown node, web or engine."""
 
 
+class Subscription:
+    """Node updates for one client, newest state per node.
+
+    An update replaces any unsent one for the same node, so a client that reads slowly holds at
+    most one copy of each node, never a backlog of every message a turn has added.
+    """
+
+    def __init__(self) -> None:
+        self._pending: dict[str, dict[str, Any]] = {}
+        self._ready = asyncio.Event()
+
+    def put(self, event: dict[str, Any]) -> None:
+        node_id = event["node"]["id"]
+        self._pending.pop(node_id, None)  # re-insert, so updates keep the order of their latest change
+        self._pending[node_id] = event
+        self._ready.set()
+
+    def empty(self) -> bool:
+        return not self._pending
+
+    def take(self) -> list[dict[str, Any]]:
+        events, self._pending = list(self._pending.values()), {}
+        self._ready.clear()
+        return events
+
+    async def wait(self, timeout: float) -> list[dict[str, Any]]:
+        """The pending updates, waiting up to `timeout` seconds for one; empty on timeout."""
+        if not self._pending:
+            try:
+                await asyncio.wait_for(self._ready.wait(), timeout)
+            except TimeoutError:
+                return []
+        return self.take()
+
+
 class ChatService:
     def __init__(self, store: ChatStore, snapshot_dir: Path, live: bool, engines: dict[str, Engine] | None = None):
         self.store = store
@@ -37,7 +72,7 @@ class ChatService:
         self.engines: dict[str, Engine] = engines or {"direct": DirectEngine()}
         self.chats: dict[str, Chat] = {}
         self.scenarios: dict[str, Scenario] = {}
-        self.subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
+        self.subscribers: dict[str, set[Subscription]] = {}
         self.tasks: dict[str, asyncio.Task[None]] = {}  # node id -> its running turn
 
     # chats
@@ -113,7 +148,8 @@ class ChatService:
             for web in dict.fromkeys(webs or [chat.branch_web(parent)]):
                 created.append(self._start(chat, user, web))
         self.store.save(chat)
-        for node in created:
+        # The parents' child lists changed too: a client replacing nodes it hears about needs them.
+        for node in [*(chat.nodes[p] for p in dict.fromkeys(parents) if p is not None), *created]:
             self._publish(chat, node)
         return created
 
@@ -123,13 +159,16 @@ class ChatService:
         node = chat.nodes.get(node_id)
         if node is None or node.role != "assistant" or node.parent is None:
             raise ChatError(f"no assistant turn {node_id!r} in chat {chat_id}")
-        sibling = self._start(chat, chat.nodes[node.parent], node.web or chat.web)
+        user = chat.nodes[node.parent]
+        sibling = self._start(chat, user, node.web or chat.web)
         self.store.save(chat)
+        self._publish(chat, user)  # its child list changed
         self._publish(chat, sibling)
         return sibling
 
     def cancel(self, chat_id: str, node_id: str) -> None:
-        self.chat(chat_id)
+        if node_id not in self.chat(chat_id).nodes:  # the task map is daemon-wide; only this chat's turns
+            raise ChatError(f"no node {node_id!r} in chat {chat_id}")
         if task := self.tasks.get(node_id):
             task.cancel()
 
@@ -180,19 +219,22 @@ class ChatService:
 
     # streaming
 
-    def subscribe(self, chat_id: str) -> asyncio.Queue[dict[str, Any]]:
+    def subscribe(self, chat_id: str) -> Subscription:
         self.chat(chat_id)
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        self.subscribers.setdefault(chat_id, set()).add(queue)
-        return queue
+        sub = Subscription()
+        self.subscribers.setdefault(chat_id, set()).add(sub)
+        return sub
 
-    def unsubscribe(self, chat_id: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
-        self.subscribers.get(chat_id, set()).discard(queue)
+    def unsubscribe(self, chat_id: str, sub: Subscription) -> None:
+        self.subscribers.get(chat_id, set()).discard(sub)
 
     def _publish(self, chat: Chat, node: Node) -> None:
+        subs = self.subscribers.get(chat.id)
+        if not subs:
+            return
         event = {"type": "node", "chat": chat.id, "node": asdict(node), "at": time.time()}
-        for queue in self.subscribers.get(chat.id, ()):
-            queue.put_nowait(event)
+        for sub in subs:
+            sub.put(event)
 
 
 def _interrupted(chat: Chat) -> bool:

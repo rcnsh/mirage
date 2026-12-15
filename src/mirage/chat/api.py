@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -127,12 +126,11 @@ def chat_routes(service: ChatService, guarded: Callable, log_dir: Path) -> list[
             try:
                 yield _sse("chat", view(chat))
                 while True:  # Starlette ends this when the client goes; `mirage serve` caps shutdown waits
-                    try:
-                        event = await asyncio.wait_for(queue.get(), PING)
-                    except TimeoutError:
+                    events = await queue.wait(PING)
+                    if not events:
                         yield b": ping\n\n"
-                        continue
-                    yield _sse(event["type"], event)
+                    for event in events:
+                        yield _sse(event["type"], event)
             finally:
                 service.unsubscribe(chat.id, queue)
 
