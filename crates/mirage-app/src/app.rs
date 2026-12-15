@@ -26,9 +26,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut layer: Vec<El> = Vec::new();
     let screen = match s.screen {
         Screen::Chat => screens::chat::view(s, &k, &mut layer),
-        Screen::Gateway => screens::gateway::view(s, &k, &mut layer),
+        Screen::Connections => screens::connections::view(s, &k, &mut layer),
         Screen::Runs => screens::runs::view(s, &k),
-        Screen::Builder => screens::builder::view(s, &k),
+        Screen::Environments => screens::environments::view(s, &k),
         Screen::Launcher => screens::launcher::view(s, &k),
         Screen::Settings => screens::settings::view(s, &k),
         Screen::About => screens::about::view(s, &k),
@@ -108,8 +108,8 @@ fn resume_gateway(s: &mut State) {
         |b| b.start_gateway(),
         |s, _, r| {
             s.refresh_gateway_info();
-            if r.is_ok() && s.screen == Screen::Gateway {
-                screens::gateway::refresh(s);
+            if r.is_ok() && s.screen == Screen::Connections {
+                screens::connections::refresh(s);
             }
         },
     );

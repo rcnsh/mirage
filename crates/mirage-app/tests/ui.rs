@@ -71,10 +71,27 @@ fn different_only_filters_runs_where_webs_agree() {
 #[test]
 fn the_sidebar_switches_screens() {
     let mut rt = scene("chat-fork", false);
-    rt.click("nav-gateway");
+    rt.click("nav-connections");
     rt.frame(DT);
-    assert_eq!(rt.state.screen, Screen::Gateway);
-    assert!(rt.find("web-log").is_some());
+    assert_eq!(rt.state.screen, Screen::Connections);
+    assert!(rt.find("connection-list").is_some());
+    rt.click("nav-environments");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Environments);
+}
+
+#[test]
+fn a_connection_shows_its_setup_its_conversations_and_the_one_picked() {
+    let mut rt = scene("connections", false);
+    for key in ["environment-panel", "setup-text", "conversations-panel", "conversation-panel", "transcript", "web-log"] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    // Picking the conversation again closes it.
+    let id = rt.state.connections.conversation.clone().unwrap();
+    rt.click(&format!("conversation-{id}"));
+    rt.frame(DT);
+    assert!(rt.state.connections.conversation.is_none());
+    assert!(rt.find("conversation-panel").is_none());
 }
 
 fn right_click(rt: &mut Runtime<State>, key: &str) {

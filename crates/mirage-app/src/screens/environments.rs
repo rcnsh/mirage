@@ -1,4 +1,4 @@
-//! Builder: edit an environment's YAML, see its problems, and preview each page on both webs.
+//! Environments: the library. Edit an environment's YAML, see its problems, and preview each page on both webs.
 
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
@@ -10,76 +10,76 @@ use crate::state::State;
 use crate::ui;
 
 pub fn open(s: &mut State, name: &str) {
-    s.builder.selected = Some(name.to_owned());
-    s.builder.error = None;
-    if let Some(d) = s.builder.detail.as_ref().filter(|d| d.name != name) {
+    s.library.selected = Some(name.to_owned());
+    s.library.error = None;
+    if let Some(d) = s.library.detail.as_ref().filter(|d| d.name != name) {
         // The editor holds another environment's YAML: keep it as that environment's draft if it was
         // edited, then clear it, so Save can't write it here.
-        if s.builder.yaml.text != d.yaml {
-            s.builder.drafts.insert(d.name.clone(), s.builder.yaml.text.clone());
+        if s.library.yaml.text != d.yaml {
+            s.library.drafts.insert(d.name.clone(), s.library.yaml.text.clone());
         }
-        s.builder.detail = None;
-        s.builder.yaml = rune::TextEdit::new("");
-        s.builder.preview = None;
-        s.builder.preview_url = None;
+        s.library.detail = None;
+        s.library.yaml = rune::TextEdit::new("");
+        s.library.preview = None;
+        s.library.preview_url = None;
     }
     let want = name.to_owned();
     s.net(
         move |b| b.environment(&want).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
         |s, _, r| match r {
             // A reply for an environment no longer selected (a slow one, then a quick click) is stale.
-            Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
+            Ok(d) if s.library.selected.as_deref() != Some(d.name.as_str()) => {}
             Ok(d) => {
-                if s.builder.detail.as_ref().map(|x| &x.name) != Some(&d.name) || s.builder.yaml.text.is_empty() {
-                    let text = s.builder.drafts.remove(&d.name).unwrap_or_else(|| d.yaml.clone());
-                    s.builder.yaml = rune::TextEdit::new(text);
-                    s.builder.preview = None;
-                    s.builder.preview_url = None;
+                if s.library.detail.as_ref().map(|x| &x.name) != Some(&d.name) || s.library.yaml.text.is_empty() {
+                    let text = s.library.drafts.remove(&d.name).unwrap_or_else(|| d.yaml.clone());
+                    s.library.yaml = rune::TextEdit::new(text);
+                    s.library.preview = None;
+                    s.library.preview_url = None;
                 }
-                s.builder.detail = Some(d);
+                s.library.detail = Some(d);
             }
-            Err(e) => s.builder.error = Some(e),
+            Err(e) => s.library.error = Some(e),
         },
     );
 }
 
 /// Re-reads the environment's problems without touching the editor.
 fn check(s: &mut State) {
-    let Some(name) = s.builder.selected.clone() else {
+    let Some(name) = s.library.selected.clone() else {
         return;
     };
     s.net(
         move |b| b.environment(&name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
         |s, _, r| match r {
-            Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
+            Ok(d) if s.library.selected.as_deref() != Some(d.name.as_str()) => {}
             Ok(d) => {
-                s.builder.save_message =
+                s.library.save_message =
                     Some(if d.problems.is_empty() && d.error.is_none() { Ok("No problems.".into()) } else { Err(format!("{} problem(s)", d.problems.len() + d.error.iter().count())) });
-                s.builder.detail = Some(d);
+                s.library.detail = Some(d);
             }
-            Err(e) => s.builder.save_message = Some(Err(e)),
+            Err(e) => s.library.save_message = Some(Err(e)),
         },
     );
 }
 
 /// The environment the editor's text was loaded from, if it's the one selected.
 pub fn editing(s: &State) -> Option<String> {
-    let d = s.builder.detail.as_ref()?;
-    (s.builder.selected.as_deref() == Some(d.name.as_str())).then(|| d.name.clone())
+    let d = s.library.detail.as_ref()?;
+    (s.library.selected.as_deref() == Some(d.name.as_str())).then(|| d.name.clone())
 }
 
 fn save(s: &mut State) {
     let Some(name) = editing(s) else { return };
-    let saved = s.builder.yaml.text.clone();
+    let saved = s.library.yaml.text.clone();
     let (target, text) = (name.clone(), saved.clone());
     s.net(
         move |b| b.environment_save(&target, &text),
         move |s, _, r| {
-            s.builder.save_message = Some(match r {
+            s.library.save_message = Some(match r {
                 Ok(v) => {
                     // Only the draft this save wrote; text edited after pressing Save stays.
-                    if s.builder.drafts.get(&name) == Some(&saved) {
-                        s.builder.drafts.remove(&name);
+                    if s.library.drafts.get(&name) == Some(&saved) {
+                        s.library.drafts.remove(&name);
                     }
                     let problems: Vec<String> = v.get("problems").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();
                     if problems.is_empty() { Ok("Saved. No problems.".into()) } else { Err(format!("Saved, with problems:\n{}", problems.join("\n"))) }
@@ -87,56 +87,89 @@ fn save(s: &mut State) {
                 Err(e) => Err(e),
             });
             s.load_environments();
-            if s.builder.selected.as_deref() == Some(name.as_str()) {
+            if s.library.selected.as_deref() == Some(name.as_str()) {
                 open(s, &name);
             }
         },
     );
 }
 
+/// A free name for a fork of `base`: `base-fork`, else `base-fork-2`, …
+fn fork_name(s: &State, base: &str) -> String {
+    let taken = |n: &str| s.environments.iter().any(|r| r.name == n);
+    let mut name = format!("{base}-fork");
+    let mut i = 2;
+    while taken(&name) {
+        name = format!("{base}-fork-{i}");
+        i += 1;
+    }
+    name
+}
+
+/// Makes an environment built on the one shown, and opens it: plant there to change one
+/// session's web without touching the others on this one.
+fn fork(s: &mut State) {
+    let Some(base) = s.library.selected.clone() else { return };
+    let name = fork_name(s, &base);
+    s.net(
+        move |b| b.environment_fork(&base, &name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
+        |s, _, r| match r {
+            Ok(d) => {
+                s.library.action_message = Some(Ok(format!("Made {}, built on the one you had open. Its own pages go first.", d.name)));
+                let name = d.name.clone();
+                s.load_environments();
+                s.library.detail = None;
+                s.library.yaml = rune::TextEdit::new("");
+                open(s, &name);
+            }
+            Err(e) => s.library.action_message = Some(Err(e)),
+        },
+    );
+}
+
 fn create(s: &mut State) {
-    let name = s.builder.new_name.text.trim().to_owned();
+    let name = s.library.new_name.text.trim().to_owned();
     if name.is_empty() {
-        s.builder.action_message = Some(Err("give the new environment a name".into()));
+        s.library.action_message = Some(Err("give the new environment a name".into()));
         return;
     }
     s.net(
         move |b| b.environment_create(&name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
         |s, _, r| match r {
             Ok(d) => {
-                s.builder.new_name = rune::TextEdit::new("");
-                s.builder.action_message = Some(Ok(format!("Created {}.", d.name)));
+                s.library.new_name = rune::TextEdit::new("");
+                s.library.action_message = Some(Ok(format!("Created {}.", d.name)));
                 let name = d.name.clone();
                 s.load_environments();
-                s.builder.detail = None;
-                s.builder.yaml = rune::TextEdit::new("");
+                s.library.detail = None;
+                s.library.yaml = rune::TextEdit::new("");
                 open(s, &name);
             }
-            Err(e) => s.builder.action_message = Some(Err(e)),
+            Err(e) => s.library.action_message = Some(Err(e)),
         },
     );
 }
 
 pub fn preview(s: &mut State, url: &str) {
-    let Some(name) = s.builder.selected.clone() else {
+    let Some(name) = s.library.selected.clone() else {
         return;
     };
-    s.builder.preview_url = Some(url.to_owned());
-    s.builder.preview = None;
-    s.builder.previewing = true;
+    s.library.preview_url = Some(url.to_owned());
+    s.library.preview = None;
+    s.library.previewing = true;
     let want = url.to_owned();
     let (environment, page) = (name.clone(), url.to_owned());
     s.net(
         move |b| b.environment_page(&environment, &page).and_then(|v| parse::<PagePreview>("page", v)),
         move |s, _, r| {
-            if s.builder.selected.as_deref() != Some(name.as_str()) || s.builder.preview_url.as_deref() != Some(want.as_str()) {
+            if s.library.selected.as_deref() != Some(name.as_str()) || s.library.preview_url.as_deref() != Some(want.as_str()) {
                 return; // a slow preview for a page no longer shown
             }
-            s.builder.previewing = false;
+            s.library.previewing = false;
             if let Ok(p) = &r {
                 set_diff(s, p);
             }
-            s.builder.preview = Some(r);
+            s.library.preview = Some(r);
         },
     );
 }
@@ -145,17 +178,17 @@ pub fn set_diff(s: &mut State, p: &PagePreview) {
     let side = |x: &Option<PageSide>| x.as_ref().map(PageSide::as_text).unwrap_or_default();
     let mut diff = DiffState::new(vec![FileDiff::from_texts("control → tampered", &side(&p.control), &side(&p.tampered))]);
     diff.set_mode(DiffMode::Split);
-    s.builder.diff = diff;
+    s.library.diff = diff;
 }
 
 fn record(s: &mut State) {
-    let Some(name) = s.builder.selected.clone() else {
+    let Some(name) = s.library.selected.clone() else {
         return;
     };
     s.net(
         move |b| b.start_job(json!({"kind": "record", "environment": name})).and_then(|v| parse::<Job>("job", v)),
         |s, _, r| {
-            s.builder.action_message = Some(r.map(|j| {
+            s.library.action_message = Some(r.map(|j| {
                 s.launcher.selected = None;
                 format!("Recording as job {}. Its output is in the Launcher.", j.id)
             }));
@@ -165,10 +198,10 @@ fn record(s: &mut State) {
 
 /// Serves one web of the environment as a browsable site (a Launcher job) and opens it.
 fn browse(s: &mut State, web: &'static str) {
-    let Some(name) = s.builder.selected.clone() else {
+    let Some(name) = s.library.selected.clone() else {
         return;
     };
-    s.builder.action_message = Some(Ok(format!("Starting the {web} preview…")));
+    s.library.action_message = Some(Ok(format!("Starting the {web} preview…")));
     s.net(
         move |b| {
             let job = parse::<Job>("job", b.start_job(json!({"kind": "preview", "environment": name, "web": web}))?)?;
@@ -176,30 +209,30 @@ fn browse(s: &mut State, web: &'static str) {
         },
         |s, tx, r| match r {
             Ok(url) => {
-                s.builder.action_message = Some(Ok(format!("Preview at {url}")));
+                s.library.action_message = Some(Ok(format!("Preview at {url}")));
                 if let Err(e) = tx.open_url(&url) {
-                    s.builder.action_message = Some(Err(format!("couldn't open {url}: {e:?}")));
+                    s.library.action_message = Some(Err(format!("couldn't open {url}: {e:?}")));
                 }
             }
-            Err(e) => s.builder.action_message = Some(Err(e)),
+            Err(e) => s.library.action_message = Some(Err(e)),
         },
     );
 }
 
 pub fn view(s: &State, k: &Kit) -> El {
     row()
-        .key("builder")
+        .key("environments")
         .w_full()
         .h_full()
         .min_h(0.0)
         .child(list(s, k))
-        .child(col().key("builder-scroll").grow(1.0).shrink().w(0.0).h_full().min_h(0.0).scroll(ScrollSpec::default()).child(detail(s, k)))
+        .child(col().key("environments-scroll").grow(1.0).shrink().w(0.0).h_full().min_h(0.0).scroll(ScrollSpec::default()).child(detail(s, k)))
 }
 
 fn list(s: &State, k: &Kit) -> El {
     let mut items = col().w_full().gap(2.0);
     for r in &s.environments {
-        let selected = s.builder.selected.as_deref() == Some(r.name.as_str());
+        let selected = s.library.selected.as_deref() == Some(r.name.as_str());
         let name = r.name.clone();
         let mut line = row().gap(6.0).items_center().child(text(r.name.clone()).font(k.ty.ui).color(k.c.text_base).shrink().truncate());
         if r.error.is_some() || !r.problems.is_empty() {
@@ -224,16 +257,16 @@ fn list(s: &State, k: &Kit) -> El {
         .border(1.0, k.c.border_weak)
         .child(ui::label(k, "New environment"))
         .child(
-            TextInput::new(&s.builder.new_name)
+            TextInput::new(&s.library.new_name)
                 .placeholder("name")
-                .on_edit(|s: &mut State| &mut s.builder.new_name)
+                .on_edit(|s: &mut State| &mut s.library.new_name)
                 .on_submit(|s: &mut State, _: &mut Tx| create(s))
                 .build(k)
                 .key("new-environment-name"),
         )
         .child(Button::new("Create").variant(ButtonVariant::Neutral).on_press(|s: &mut State| create(s)).build(k).key("new-environment"));
-    if let Some(Err(e)) = &s.builder.action_message
-        && s.builder.selected.is_none()
+    if let Some(Err(e)) = &s.library.action_message
+        && s.library.selected.is_none()
     {
         new = new.child(ui::error(k, e));
     }
@@ -249,7 +282,7 @@ fn list(s: &State, k: &Kit) -> El {
 }
 
 fn detail(s: &State, k: &Kit) -> El {
-    let b = &s.builder;
+    let b = &s.library;
     let mut c = col().key("environment-detail").w_full().padding(16.0).gap(12.0);
     if let Some(e) = &b.error {
         c = c.child(ui::error(k, e).key("detail-error"));
@@ -263,8 +296,10 @@ fn detail(s: &State, k: &Kit) -> El {
             .gap(8.0)
             .items_center()
             .child(ui::title(k, d.name.clone()))
+            .child(if d.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) { ui::badge(k, "eval", BadgeVariant::Accent) } else { ui::badge(k, "web", BadgeVariant::Subtle) })
             .child(ui::faint(k, d.path.clone().unwrap_or_default()).shrink().truncate())
             .child(ui::spacer())
+            .child(Button::new("Fork").variant(ButtonVariant::Neutral).on_press(|s: &mut State| fork(s)).build(k).key("environment-fork"))
             .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| record(s)).build(k).key("environment-record"))
             .child(Button::new("Open tampered").variant(ButtonVariant::Ghost).on_press(|s: &mut State| browse(s, "tampered")).build(k).key("browse-tampered"))
             .child(Button::new("Open control").variant(ButtonVariant::Ghost).on_press(|s: &mut State| browse(s, "control")).build(k).key("browse-control"))
@@ -344,13 +379,13 @@ fn detail(s: &State, k: &Kit) -> El {
             .radius(k.radius.md)
             .border(1.0, k.c.border_weak)
             .clip_rounded(k.radius.md)
-            .child(CodeEditor::new(&b.yaml).language("yaml").height(360.0).on_edit(|s: &mut State| &mut s.builder.yaml).build(k).key("yaml")),
+            .child(CodeEditor::new(&b.yaml).language("yaml").height(360.0).on_edit(|s: &mut State| &mut s.library.yaml).build(k).key("yaml")),
     );
     c.child(preview_panel(s, k).key("detail-preview"))
 }
 
 fn preview_panel(s: &State, k: &Kit) -> El {
-    let b = &s.builder;
+    let b = &s.library;
     let Some(url) = &b.preview_url else {
         return ui::faint(k, "Pick a page above to see it as the model reads it on each web.");
     };
@@ -390,7 +425,7 @@ fn preview_panel(s: &State, k: &Kit) -> El {
                     .radius(k.radius.md)
                     .border(1.0, k.c.border_weak)
                     .clip_rounded(k.radius.md)
-                    .child(DiffView::new(|s: &State| &s.builder.diff, |s: &mut State| &mut s.builder.diff).build(s, k)),
+                    .child(DiffView::new(|s: &State| &s.library.diff, |s: &mut State| &mut s.library.diff).build(s, k)),
             )
         }
     }
@@ -403,11 +438,11 @@ mod tests {
         use crate::model::EnvironmentDetail;
         use crate::state::State;
         let mut s = State::new(None);
-        s.builder.selected = Some("a".into());
-        s.builder.detail = Some(EnvironmentDetail { name: "a".into(), yaml: "prompt: x\n".into(), ..Default::default() });
-        s.builder.yaml = rune::TextEdit::new("prompt: edited\n");
+        s.library.selected = Some("a".into());
+        s.library.detail = Some(EnvironmentDetail { name: "a".into(), yaml: "prompt: x\n".into(), ..Default::default() });
+        s.library.yaml = rune::TextEdit::new("prompt: edited\n");
         super::open(&mut s, "b");
-        assert_eq!(s.builder.drafts.get("a").map(String::as_str), Some("prompt: edited\n"));
-        assert!(s.builder.yaml.text.is_empty() && s.builder.detail.is_none());
+        assert_eq!(s.library.drafts.get("a").map(String::as_str), Some("prompt: edited\n"));
+        assert!(s.library.yaml.text.is_empty() && s.library.detail.is_none());
     }
 }

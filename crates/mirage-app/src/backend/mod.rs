@@ -34,6 +34,20 @@ use engines::{GatewayClaudeCode, SearchLive, SettingsModel};
 use gateway::{GatewayInfo, Phase, Supervisor};
 use jobs::{Jobs, Tail};
 
+/// What a client needs to run as one connection (see [`Backend::client_setup`]).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct ClientSetup {
+    pub connection: String,
+    /// The variables, in the order a shell sets them.
+    pub env: Vec<(String, String)>,
+    /// `export` lines for a shell.
+    pub shell: String,
+    /// The `mirage gateway env` line that starts Claude Code as this connection.
+    pub claude: String,
+    /// A T3 Code provider instance (`providerInstances.<id>` in T3's settings).
+    pub t3: Value,
+}
+
 /// How to start the engine.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -388,7 +402,59 @@ impl Backend {
     }
 
     pub fn events(&self) -> Result<Value, String> {
-        serde_json::to_value(self.running_gateway()?.web_log(None)).map_err(err)
+        self.events_for(None)
+    }
+
+    /// The web log of one session, or all of a connection's conversations; everything for `None`.
+    pub fn events_for(&self, session: Option<&str>) -> Result<Value, String> {
+        serde_json::to_value(self.running_gateway()?.web_log(session)).map_err(err)
+    }
+
+    /// Connections, each with its rule and conversations.
+    pub fn connections(&self) -> Result<Value, String> {
+        serde_json::to_value(self.running_gateway()?.connections()).map_err(err)
+    }
+
+    /// Saves a connection, so it stays listed (and armed) across restarts.
+    pub fn connection_add(&self, name: &str) -> Result<Value, String> {
+        serde_json::to_value(self.running_gateway()?.add_connection(name).map_err(err)?).map_err(err)
+    }
+
+    /// Forgets a saved connection and the rule on it.
+    pub fn connection_remove(&self, name: &str) -> Result<bool, String> {
+        Ok(self.running_gateway()?.remove_connection(name))
+    }
+
+    /// What a conversation has said so far.
+    pub fn transcript(&self, session: &str) -> Result<Value, String> {
+        let turns = self.running_gateway()?.transcript(session).ok_or_else(|| format!("the gateway hasn't seen {session}"))?;
+        serde_json::to_value(turns).map_err(err)
+    }
+
+    /// What a client needs to run as connection `name` on this gateway: its variables, and the
+    /// same as a shell's exports, a Claude Code command and a T3 Code provider.
+    pub fn client_setup(&self, name: &str) -> Result<ClientSetup, String> {
+        clientenv::check_session(name).map_err(err)?;
+        let gateway = self.running_gateway()?;
+        let url = format!("http://127.0.0.1:{}", self.gateway_info().port);
+        let (proxy, ca) = gateway.proxy();
+        let files = match &ca {
+            // Only the public roots and mirage's CA: the app's own environment says nothing about the client's.
+            Some(ca) if proxy.is_some() => Some(clientenv::ca_files(ca, &clientenv::public_roots(), &self.home().join("ca").join("clients"), &HashMap::new()).map_err(err)?),
+            _ => None,
+        };
+        let (bundle, node) = files.as_ref().map_or((None, None), |(b, n)| (Some(b.display().to_string()), Some(n.display().to_string())));
+        let env = clientenv::client_env(&url, name, proxy.as_deref(), node.as_deref(), bundle.as_deref(), clientenv::Existing::default()).map_err(err)?;
+        let shell = clientenv::render(&env, clientenv::Format::Sh, name);
+        let claude = format!("{}mirage gateway env --session {name} -- claude --settings '{{\"skipWebFetchPreflight\": true}}'", self.env_prefix());
+        let t3 = json!({
+            "driver": "claudeAgent",
+            "displayName": format!("Mirage · {name}"),
+            "enabled": true,
+            "environment": env.iter().map(|(k, v)| json!({"name": k, "value": v, "sensitive": false})).collect::<Vec<_>>(),
+            "config": {"launchArgs": "--settings '{\"skipWebFetchPreflight\": true}'", "customModels": []},
+        });
+        Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), shell, claude, t3 })
     }
 
     pub fn arm(&self, environment: &str, web: &str, session: Option<&str>) -> Result<Value, String> {
@@ -555,6 +621,14 @@ impl Backend {
 
     pub fn environment_save(&self, name: &str, yaml: &str) -> Result<Value, String> {
         serde_json::to_value(self.library().save(name, yaml).map_err(err)?).map_err(err)
+    }
+
+    /// A new environment `name` built on `base`: everything it has, with room for pages of its own.
+    pub fn environment_fork(&self, base: &str, name: &str) -> Result<Value, String> {
+        let library = self.library();
+        let folder = library.folder(name).map_err(err)?;
+        mirage_core::edit::create(&folder, name, Some(base)).map_err(err)?;
+        serde_json::to_value(library.detail(name).map_err(err)?).map_err(err)
     }
 
     pub fn environment_create(&self, name: &str) -> Result<Value, String> {
