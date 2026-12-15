@@ -133,20 +133,6 @@ impl ClaudeCodeEngine {
     }
 }
 
-/// The session's rule and web, removed however the turn ends (cancelled included).
-struct Armed {
-    gateway: Arc<Gateway>,
-    session: String,
-    rule: String,
-}
-
-impl Drop for Armed {
-    fn drop(&mut self) {
-        self.gateway.disarm(Some(&self.rule));
-        self.gateway.remove_world(Some(&self.session), &self.rule);
-    }
-}
-
 /// Whether `program` can be run: an executable file at a path, or a name found on `PATH`.
 fn which(program: &str, env: &HashMap<String, String>) -> bool {
     fn runnable(p: &Path) -> bool {
@@ -186,10 +172,8 @@ impl Engine for ClaudeCodeEngine {
         let prompt = ctx.history.last().map(ChatMessage::text).unwrap_or_default();
         let session = format!("chat-{}-{}", ctx.chat_id, ctx.node_id);
         let env = self.environment(&session)?;
-        let rule = self.gateway.arm(&ctx.scenario, ctx.world.variant(), Some(&session), Some(&format!("chat {}", ctx.chat_id))).map_err(|e| error(e.0))?;
-        let _armed = Armed { gateway: self.gateway.clone(), session: session.clone(), rule: rule.id.clone() };
-        // The gateway and the proxy log into this turn's web.
-        self.gateway.set_world(Some(&session), &rule.id, ctx.world.clone());
+        // The gateway and the proxy serve this turn's web and log into it until the turn ends, however it ends.
+        let _lease = self.gateway.lend(&ctx.scenario, ctx.world.clone(), &session, &format!("chat {}", ctx.chat_id)).map_err(|e| error(e.0))?;
         std::fs::create_dir_all(&self.workdir).map_err(|e| error(format!("can't make {}: {e}", self.workdir.display())))?;
 
         let cmd = self.command(&ctx);

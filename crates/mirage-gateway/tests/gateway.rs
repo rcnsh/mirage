@@ -1063,13 +1063,14 @@ async fn a_patch_that_cant_apply_leaves_the_summary_alone() {
 #[tokio::test]
 async fn a_chat_turns_own_world_gets_the_log() {
     let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
-    let rule = h.arm(TAMPERED, Some("turn"));
     let world = std::sync::Arc::new(World::new(load_scenario(book()).unwrap(), TAMPERED, Snapshot::new(h.snapshots.path().join("book")), None));
-    h.gw.set_world(Some("turn"), &rule.id, world.clone());
+    let lease = h.gw.gateway().lend(book(), world.clone(), "turn", "chat 1").unwrap();
+    assert_eq!(h.gw.rules(), [lease.rule().clone()]);
     h.ask(&search_request(), with_session("turn")).await;
     assert_eq!(world.events().len(), 1);
-    assert!(h.gw.remove_world(Some("turn"), &rule.id).is_some());
-    assert!(h.gw.web_log(None).is_empty());
+    assert_eq!(h.gw.web_log(Some("turn")).len(), 1);
+    drop(lease);
+    assert!(h.gw.rules().is_empty() && h.gw.web_log(None).is_empty(), "the session is disarmed and its web forgotten");
 }
 
 #[test]

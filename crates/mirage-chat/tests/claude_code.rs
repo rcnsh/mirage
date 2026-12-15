@@ -190,7 +190,7 @@ async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
     assert!(Path::new(&call.env["NODE_EXTRA_CA_CERTS"]).exists());
     assert!(Path::new(&call.env["SSL_CERT_FILE"]).exists());
     assert!(s.handle.rules().is_empty()); // armed for the run only
-    assert!(s.handle.remove_world(Some(&session), "any").is_none());
+    assert!(s.handle.web_log(Some(&session)).is_empty()); // and its web forgotten
     assert_eq!(serde_json::Value::Object(node.meta), json!({"claude_session": "S-NEW", "mirage_session": session}));
     let roles: Vec<_> = node.messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["assistant", "tool", "assistant"]);

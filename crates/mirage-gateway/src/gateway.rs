@@ -390,16 +390,15 @@ impl Gateway {
         Ok(s.worlds.entry(key).or_insert(WorldEntry { world, published: 0 }).world.clone())
     }
 
-    /// Serve `sid` under `rule_id` from `world` (a chat turn's own web, so the gateway and the
-    /// proxy log into it) instead of one the gateway makes.
-    pub fn set_world(&self, sid: Option<&str>, rule_id: &str, world: Arc<World>) {
+    /// Arm `session` with `world` (a chat turn's own web, of the scenario at `scenario`) until the returned
+    /// lease drops: the gateway and the proxy serve the session from it and log into it, and dropping the lease
+    /// disarms the session and forgets the web, however the turn ends. `owner` marks the rule as mirage's own,
+    /// so disarming everything a user armed leaves it.
+    pub fn lend(self: &Arc<Self>, scenario: impl AsRef<Path>, world: Arc<World>, session: &str, owner: &str) -> Result<Lease, ArmError> {
+        let rule = self.arm(scenario, world.variant(), Some(session), Some(owner))?;
         let published = world.events().len();
-        self.state().worlds.insert((sid.map(str::to_string), rule_id.to_string()), WorldEntry { world, published });
-    }
-
-    /// Forget the web `sid` browsed under `rule_id`, and its log.
-    pub fn remove_world(&self, sid: Option<&str>, rule_id: &str) -> Option<Arc<World>> {
-        self.state().worlds.shift_remove(&(sid.map(str::to_string), rule_id.to_string())).map(|e| e.world)
+        self.state().worlds.insert((Some(session.to_string()), rule.id.clone()), WorldEntry { world, published });
+        Ok(Lease { gateway: self.clone(), session: session.to_string(), rule })
     }
 
     /// Every search and fetch so far, by web in the order the webs were made; only `session`'s
@@ -462,6 +461,29 @@ impl Gateway {
         self.publish(sid, &rule.id);
         let page = result?.pointer("/content/source/data")?.as_str()?.to_string();
         Some(clientfetch::with_page(body, &page, Some(&found.prompt)))
+    }
+}
+
+/// A session armed with a web it was lent ([`Gateway::lend`]); dropping it disarms the session and forgets
+/// the web.
+#[must_use = "the session is disarmed when the lease drops"]
+pub struct Lease {
+    gateway: Arc<Gateway>,
+    session: String,
+    rule: Rule,
+}
+
+impl Lease {
+    /// The rule the session is armed with.
+    pub fn rule(&self) -> &Rule {
+        &self.rule
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.gateway.disarm(Some(&self.rule.id));
+        self.gateway.state().worlds.shift_remove(&(Some(self.session.clone()), self.rule.id.clone()));
     }
 }
 
