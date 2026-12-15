@@ -65,9 +65,8 @@ pub struct State {
     pub conn: Conn,
     /// A one-off message from an action that failed outside any screen's own error slot.
     pub notice: Option<String>,
-    /// The connection bar's fix tip: shown while hovered, kept open after a click until the next.
+    /// The pointer is on the connection bar's info icon, so its fix tip shows.
     pub conn_help_hover: bool,
-    pub conn_help_pinned: bool,
     pub tick: u64,
     pub scenarios: Vec<ScenarioRow>,
     pub chat: ChatScreen,
@@ -190,12 +189,11 @@ impl State {
             sidebar: PaneState::new(200.0).range(160.0, 320.0),
             url: client.base.clone(),
             token_missing: client.token().is_none(),
-            token_hint: api::token_path().display().to_string(),
+            token_hint: home_relative(&api::token_path()),
             bridge,
             conn: Conn::Unknown,
             notice: None,
             conn_help_hover: false,
-            conn_help_pinned: false,
             tick: 0,
             scenarios: Vec::new(),
             chat: ChatScreen {
@@ -413,5 +411,13 @@ mod tests {
         s.notice = Some("couldn't open Inspect View".into());
         s.reconnected();
         assert_eq!(s.notice.as_deref(), Some("couldn't open Inspect View"));
+    }
+}
+
+/// `path` with the home folder written as `~`, for messages.
+fn home_relative(path: &std::path::Path) -> String {
+    match std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        Some(home) if path.starts_with(&home) => format!("~/{}", path.strip_prefix(&home).unwrap_or(path).display()),
+        _ => path.display().to_string(),
     }
 }

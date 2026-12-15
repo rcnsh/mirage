@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rune::{AppSpec, Chrome, Cx, El, Tx, col, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, Kit, Tooltip};
+use rune_kit::{Button, ButtonVariant, Kit, Placement, Tooltip, TooltipAppearance, TooltipStyle};
 
 use crate::api::Client;
 use crate::bridge::Bridge;
@@ -48,14 +48,13 @@ fn connection_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(text(s.url.clone()).font(k.ty.mono).color(k.c.text_muted).selectable(true))
         .child(text(status).font(k.ty.ui).color(if help.is_some() { k.c.text_base } else { k.c.text_muted }));
     if let Some(help) = help {
-        // A kit tooltip rather than `El::help`: AppKit's hover delay is too long for the one place
-        // that says how to fix things, and a click keeps it open.
+        // A kit tooltip rather than `El::help`: AppKit's hover delay is too long here.
         let icon = rune::icon(&rune_kit::glyphs::INFO, 14.0)
             .color(k.c.icon_faint)
             .key("conn-help")
-            .on_hover_change(|s: &mut State, on, _: &mut Tx| s.conn_help_hover = on)
-            .on_press(|s: &mut State| s.conn_help_pinned = !s.conn_help_pinned);
-        line = line.child(Tooltip::new("conn-tip").trigger(icon).text(k, help).open(s.conn_help_hover || s.conn_help_pinned).build(k, layer));
+            .on_hover_change(|s: &mut State, on, _: &mut Tx| s.conn_help_hover = on);
+        let style = TooltipStyle::from_kit(k, TooltipAppearance::Large).padding(10.0, 8.0).max_width(260.0).font(k.ty.ui);
+        line = line.child(Tooltip::new("conn-tip").trigger(icon).label(help).placement(Placement::BottomStart).open(s.conn_help_hover).render(&style, layer));
     }
     line = line.child(ui::spacer()).child(Button::new("Retry").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.load_all()).build(k).key("conn-retry"));
     let mut bar = col().key("conn-bar").w_full().px(16.0).py(8.0).gap(6.0).fill(k.c.bg_base).border(1.0, k.c.border_weak).child(line);
@@ -75,15 +74,11 @@ fn connection_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 /// The connection's dot colour and status, and when something is wrong, how to fix it (shown on
 /// hover, so the bar stays one line).
 fn conn_status(s: &State, k: &Kit) -> (rune::Color, &'static str, Option<String>) {
-    let token = || format!("The app reads its token from MIRAGE_TOKEN, else {}, which the daemon writes the first time it runs.", s.token_hint);
+    let token = || format!("Mirage reads it from MIRAGE_TOKEN, else {}.", s.token_hint);
     match &s.conn {
-        Conn::Down(why) if why.starts_with("401") => (k.c.danger.icon, "Refused the token", Some(format!("The daemon doesn't accept this app's token. {}", token()))),
-        Conn::Down(_) => (
-            k.c.danger.icon,
-            "Not running",
-            Some("Start the daemon with `mirage serve`. The app connects by itself within a few seconds. To use a daemon at another address, set MIRAGE_URL.".to_owned()),
-        ),
-        _ if s.token_missing => (k.c.warning.icon, "No token", Some(format!("No control token found. {}", token()))),
+        Conn::Down(why) if why.starts_with("401") => (k.c.danger.icon, "Refused the token", Some(format!("The daemon doesn't accept this token. {}", token()))),
+        Conn::Down(_) => (k.c.danger.icon, "Not running", Some("Start it with `mirage serve` and Mirage reconnects on its own. Set MIRAGE_URL to use another address.".to_owned())),
+        _ if s.token_missing => (k.c.warning.icon, "No token", Some(format!("No control token yet. {} `mirage serve` writes it on first run.", token()))),
         Conn::Up => (k.c.success.icon, "Connected", None),
         Conn::Unknown if s.online() => (k.c.icon_faint, "Connecting…", None),
         Conn::Unknown => (k.c.icon_faint, "Offline preview", None),

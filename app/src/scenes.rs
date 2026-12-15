@@ -433,4 +433,5 @@ fn offline(s: &mut State) {
     s.scenarios.clear();
     s.chat.new_scenario = None;
     s.chat.list_error = Some("can't reach the daemon at http://127.0.0.1:8790".into());
+    s.conn_help_hover = true; // shows the fix tip, as hovering the info icon does
 }
