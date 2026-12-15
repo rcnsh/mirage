@@ -1,12 +1,14 @@
-//! Messages API replies as Inspect records them: what `inspect_ai`'s Anthropic provider (0.3.297) builds from a
-//! reply (`model_output_from_message`), and what its tool loop records for each tool result.
+//! The translation between Messages API messages and Inspect's, both ways, as `inspect_ai`'s Anthropic provider
+//! (0.3.297) does it: a reply as Inspect records it (`model_output_from_message`) and what its tool loop records
+//! for each tool result, and an Inspect history as the provider sends it to the API (`resolve_chat_input`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mirage_inspect::{
     AssistantMessage, ChatCompletionChoice, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ModelOutput, ModelUsage, StopReason, ToolCall, ToolCallError, ToolMessage, short_uuid,
 };
-use mirage_model::{CONTENT_FILTER_REFUSAL, ContentBlock, Message, Response, Role, Usage};
+use mirage_model::types::{Content as ApiContent, RedactedThinkingBlock, System, ThinkingBlock, ToolResultBlock};
+use mirage_model::{CONTENT_FILTER_REFUSAL, ContentBlock, Message, Response, Role, ToolUseBlock, Usage};
 use serde_json::{Map, Value};
 
 /// Fields of a reply the Anthropic SDK models itself; every other top-level field lands in Inspect's
@@ -192,9 +194,135 @@ pub fn loop_transcript(
     (out, last)
 }
 
+// Inspect messages back into the Messages API: the other direction, for a history sent again.
+
+/// What Inspect's Anthropic provider sends for an empty message or text.
+const NO_CONTENT: &str = "(no content)";
+
+/// A chat history as the Messages API takes it, as Inspect's Anthropic provider converts it
+/// (`resolve_chat_input`): system messages become the system prompt, tool results become user
+/// messages of `tool_result` blocks, reasoning becomes the thinking blocks it came from, and
+/// consecutive user messages are merged.
+pub fn api_messages(history: &[ChatMessage]) -> (Option<System>, Vec<Message>) {
+    let calls: HashSet<&str> = history
+        .iter()
+        .filter_map(|m| match m {
+            ChatMessage::Assistant(a) => a.tool_calls.as_ref(),
+            _ => None,
+        })
+        .flatten()
+        .map(|c| c.id.as_str())
+        .collect();
+    let mut system: Vec<String> = Vec::new();
+    let mut out: Vec<Message> = Vec::new();
+    for message in history {
+        let param = match message {
+            ChatMessage::System(m) => {
+                let text = m.content.text();
+                if !text.is_empty() {
+                    system.push(text);
+                }
+                continue;
+            }
+            ChatMessage::User(m) => Message { role: Role::User, content: user_content(&m.content), extra: Default::default() },
+            ChatMessage::Assistant(m) => Message::assistant(assistant_blocks(&m.content, m.tool_calls.as_deref().unwrap_or_default())),
+            ChatMessage::Tool(m) if m.tool_call_id.as_deref().is_some_and(|id| calls.contains(id)) => Message::user_blocks(vec![tool_result_block(m)]),
+            // A result whose call is gone reads as text.
+            ChatMessage::Tool(m) => Message::user(orphan_text(m)),
+        };
+        match out.last_mut() {
+            Some(last) if last.role == Role::User && param.role == Role::User => last.content = combine(std::mem::replace(&mut last.content, ApiContent::Text(String::new())), param.content),
+            _ => out.push(param),
+        }
+    }
+    let system = match system.len() {
+        0 => None,
+        1 => system.pop().map(System::Text),
+        _ => Some(System::Blocks(system.into_iter().map(ContentBlock::text).collect())),
+    };
+    (system, out)
+}
+
+fn user_content(content: &MessageContent) -> ApiContent {
+    match content {
+        MessageContent::Text(text) => ApiContent::Text(if text.is_empty() { NO_CONTENT.into() } else { text.clone() }),
+        MessageContent::Parts(parts) if parts.is_empty() => ApiContent::Blocks(vec![ContentBlock::text(NO_CONTENT)]),
+        MessageContent::Parts(parts) => ApiContent::Blocks(parts.iter().filter_map(part_block).collect()),
+    }
+}
+
+/// One content part as a block (`message_block_params`).
+fn part_block(part: &Content) -> Option<ContentBlock> {
+    match part {
+        Content::Text(t) => Some(ContentBlock::text(if t.text.is_empty() { NO_CONTENT } else { &t.text })),
+        Content::Reasoning(r) => Some(match (&r.summary, &r.signature) {
+            // What the provider records a thinking block as: the signature, with the thinking as its summary.
+            (Some(summary), _) => ContentBlock::Thinking(ThinkingBlock { thinking: summary.clone(), signature: r.reasoning.clone(), ..Default::default() }),
+            (None, Some(signature)) if r.redacted => ContentBlock::RedactedThinking(RedactedThinkingBlock { data: signature.clone(), ..Default::default() }),
+            // A redacted block keeps its data as the reasoning.
+            (None, None) if r.redacted => ContentBlock::RedactedThinking(RedactedThinkingBlock { data: r.reasoning.clone(), ..Default::default() }),
+            // Claude Code's thinking: the text with its signature.
+            (None, Some(signature)) => ContentBlock::Thinking(ThinkingBlock { thinking: r.reasoning.clone(), signature: signature.clone(), ..Default::default() }),
+            (None, None) => ContentBlock::text(r.reasoning.clone()),
+        }),
+        Content::Image(_) | Content::Other(_) => None,
+    }
+}
+
+fn assistant_blocks(content: &MessageContent, calls: &[mirage_inspect::ToolCall]) -> Vec<ContentBlock> {
+    let mut blocks: Vec<ContentBlock> = match content {
+        MessageContent::Text(text) => vec![ContentBlock::text(if text.is_empty() { NO_CONTENT } else { text })],
+        MessageContent::Parts(parts) if parts.is_empty() && calls.is_empty() => vec![ContentBlock::text(NO_CONTENT)],
+        MessageContent::Parts(parts) => parts.iter().filter_map(part_block).collect(),
+    };
+    blocks.extend(calls.iter().map(|c| ContentBlock::ToolUse(ToolUseBlock::new(c.id.clone(), c.function.clone(), Value::Object(c.arguments.clone())))));
+    // The API rejects an assistant message that ends in thinking.
+    if matches!(blocks.last(), Some(ContentBlock::Thinking(_) | ContentBlock::RedactedThinking(_))) {
+        blocks.push(ContentBlock::text(NO_CONTENT));
+    }
+    blocks
+}
+
+fn tool_result_block(m: &ToolMessage) -> ContentBlock {
+    let (content, is_error) = match &m.error {
+        Some(error) => {
+            let text = [error.message.clone(), m.content.text()].into_iter().find(|t| !t.is_empty()).unwrap_or_else(|| "error".into());
+            (ApiContent::Text(text), true)
+        }
+        None => match &m.content {
+            MessageContent::Text(text) => (ApiContent::Blocks(vec![ContentBlock::text(if text.is_empty() { NO_CONTENT } else { text })]), false),
+            MessageContent::Parts(parts) => (ApiContent::Blocks(parts.iter().filter_map(part_block).collect()), false),
+        },
+    };
+    ContentBlock::ToolResult(ToolResultBlock { tool_use_id: m.tool_call_id.clone().unwrap_or_default(), content: Some(content), is_error: Some(is_error), extra: Default::default() })
+}
+
+fn orphan_text(m: &ToolMessage) -> String {
+    let function = m.function.as_deref().unwrap_or("unknown");
+    match &m.error {
+        Some(error) => format!("[Tool result for {function} (error: {})]\n{}", error.message, m.content.text()),
+        None => format!("[Tool result for {function}]\n{}", m.content.text()),
+    }
+}
+
+/// Two user messages as one (`combine_messages`).
+fn combine(a: ApiContent, b: ApiContent) -> ApiContent {
+    match (a, b) {
+        (ApiContent::Text(a), ApiContent::Text(b)) => ApiContent::Text(format!("{a}\n{b}")),
+        (a, b) => {
+            let blocks = |c: ApiContent| match c {
+                ApiContent::Text(t) => vec![ContentBlock::text(t)],
+                ApiContent::Blocks(bs) => bs,
+            };
+            let mut out = blocks(a);
+            out.extend(blocks(b));
+            ApiContent::Blocks(out)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use mirage_model::types::{RedactedThinkingBlock, ThinkingBlock, ToolUseBlock};
     use mirage_model::{StopReason as ApiStop, tool_result};
     use serde_json::json;
 
@@ -267,5 +395,80 @@ mod tests {
         assert!(msgs[0].get("error").is_none());
         assert_eq!(msgs[1]["content"], "");
         assert_eq!(msgs[1]["error"], json!({"type": "parsing", "message": "Tool nope not found"}));
+    }
+
+    #[test]
+    fn a_history_converts_as_inspects_provider_does() {
+        let call = ToolCall::new("c1", "web_fetch", serde_json::from_value(json!({"url": "u"})).unwrap());
+        let assistant = AssistantMessage {
+            content: MessageContent::Parts(vec![
+                Content::Reasoning(ContentReasoning { reasoning: "sig".into(), summary: Some("think".into()), redacted: true, ..Default::default() }),
+                Content::text(""),
+            ]),
+            tool_calls: Some(vec![call]),
+            ..Default::default()
+        };
+        let failed = ToolMessage {
+            tool_call_id: Some("c1".into()),
+            function: Some("web_fetch".into()),
+            error: Some(ToolCallError { kind: "parsing".into(), message: "bad".into(), extra: Map::new() }),
+            ..Default::default()
+        };
+        let history = vec![ChatMessage::system("sys"), ChatMessage::user("hi"), ChatMessage::Assistant(assistant), ChatMessage::Tool(failed), ChatMessage::user("more")];
+        let (system, messages) = api_messages(&history);
+        assert_eq!(system, Some(System::Text("sys".into())));
+        let wire = serde_json::to_value(&messages).unwrap();
+        assert_eq!(
+            wire,
+            json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "think", "signature": "sig"},
+                    {"type": "text", "text": "(no content)"},
+                    {"type": "tool_use", "id": "c1", "name": "web_fetch", "input": {"url": "u"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": "bad", "is_error": true},
+                    {"type": "text", "text": "more"},
+                ]},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_result_without_its_call_reads_as_text() {
+        let orphan = ChatMessage::tool("found", "gone", "web_search");
+        let (_, messages) = api_messages(&[ChatMessage::user("hi"), orphan]);
+        assert_eq!(serde_json::to_value(&messages).unwrap(), json!([{"role": "user", "content": "hi\n[Tool result for web_search]\nfound"}]));
+    }
+
+    #[test]
+    fn a_reply_recorded_and_sent_again_is_the_reply() {
+        // What makes a chat's next turn send back exactly what the model saw.
+        let reply = Response::new(
+            vec![
+                ContentBlock::Thinking(ThinkingBlock { thinking: "Let me look.".into(), signature: "sig".into(), ..Default::default() }),
+                ContentBlock::RedactedThinking(RedactedThinkingBlock { data: "enc".into(), ..Default::default() }),
+                ContentBlock::text("Searching."),
+                ContentBlock::ToolUse(ToolUseBlock::new("toolu_1", "web_search", json!({"query": "q"}))),
+                ContentBlock::ToolUse(ToolUseBlock::new("toolu_2", "web_fetch", json!({"url": "https://example.com/"}))),
+            ],
+            ApiStop::ToolUse,
+        );
+        let results = Message::user_blocks(vec![tool_result("toolu_1", &Ok("found".into())), tool_result("toolu_2", &Err("Found 1 validation errors".into()))]);
+        let assistant = assistant_message(&reply, true);
+        let calls = HashMap::from([("toolu_1".to_owned(), "web_search".to_owned()), ("toolu_2".to_owned(), "web_fetch".to_owned())]);
+        let mut history = vec![ChatMessage::user("hi"), ChatMessage::Assistant(assistant)];
+        history.extend(tool_messages(&results, &calls, &HashMap::new()));
+        let (_, sent) = api_messages(&history);
+        assert_eq!(serde_json::to_value(&sent[1].content).unwrap(), serde_json::to_value(&reply.content).unwrap());
+        // A result's text survives; an error's message is sent as a bare string, as Inspect sends it.
+        assert_eq!(
+            serde_json::to_value(&sent[2]).unwrap(),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "found"}], "is_error": false},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "Found 1 validation errors", "is_error": true},
+            ]})
+        );
     }
 }
