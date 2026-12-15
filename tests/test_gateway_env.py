@@ -67,17 +67,31 @@ def test_existing_custom_headers_are_kept_and_an_old_session_replaced():
     assert env["ANTHROPIC_CUSTOM_HEADERS"] == "X-Proxy-Key: k\nX-Mirage-Session: new"
 
 
+def pem(name: str) -> str:
+    return f"-----BEGIN CERTIFICATE-----\n{name}\n-----END CERTIFICATE-----"
+
+
 def test_the_ca_files_keep_what_the_client_already_trusts(tmp_path):
-    for name, text in {"roots": "ROOTS", "ca": "MIRAGE", "corp": "CORP", "nodex": "NODEX"}.items():
-        (tmp_path / f"{name}.pem").write_text(text + "\n")
-    existing = {"SSL_CERT_FILE": str(tmp_path / "corp.pem"), "REQUESTS_CA_BUNDLE": str(tmp_path / "corp.pem"), "NODE_EXTRA_CA_CERTS": str(tmp_path / "nodex.pem"), "CURL_CA_BUNDLE": "/missing.pem"}
-    bundle, node = ca_files(tmp_path / "ca.pem", tmp_path / "roots.pem", tmp_path / "out", existing)
-    assert bundle.read_text() == "ROOTS\nCORP\nNODEX\nMIRAGE\n"  # each existing CA once, and mirage's
-    assert node.read_text() == "NODEX\nMIRAGE\n"
-    assert ca_files(tmp_path / "ca.pem", tmp_path / "roots.pem", tmp_path / "out", existing) == (bundle, node)  # stable
-    (tmp_path / "other.pem").write_text("OTHER GATEWAY\n")
-    other, _ = ca_files(tmp_path / "other.pem", tmp_path / "roots.pem", tmp_path / "out", existing)
-    assert other != bundle and bundle.read_text().endswith("MIRAGE\n")  # another gateway's CA gets its own file
+    for name in ("ROOTS", "MIRAGE", "CORP", "NODEX"):
+        (tmp_path / f"{name}.pem").write_text(pem(name) + "\n")
+    (tmp_path / "ROOTS.pem").write_text(pem("ROOT1") + "\n# comment\n" + pem("ROOT2") + "\n")
+    existing = {"SSL_CERT_FILE": str(tmp_path / "CORP.pem"), "REQUESTS_CA_BUNDLE": str(tmp_path / "CORP.pem"), "NODE_EXTRA_CA_CERTS": str(tmp_path / "NODEX.pem"), "CURL_CA_BUNDLE": "/missing.pem"}
+    bundle, node = ca_files(tmp_path / "MIRAGE.pem", tmp_path / "ROOTS.pem", tmp_path / "out", existing)
+    assert bundle.read_text() == "\n".join(pem(n) for n in ("ROOT1", "ROOT2", "CORP", "NODEX", "MIRAGE")) + "\n"
+    assert node.read_text() == pem("NODEX") + "\n" + pem("MIRAGE") + "\n"
+    assert ca_files(tmp_path / "MIRAGE.pem", tmp_path / "ROOTS.pem", tmp_path / "out", existing) == (bundle, node)  # stable
+    (tmp_path / "OTHER.pem").write_text(pem("OTHER") + "\n")
+    other, _ = ca_files(tmp_path / "OTHER.pem", tmp_path / "ROOTS.pem", tmp_path / "out", existing)
+    assert other != bundle  # another gateway's CA gets its own file
+
+
+def test_running_env_again_in_a_set_up_shell_gives_the_same_files(tmp_path):
+    (tmp_path / "ROOTS.pem").write_text(pem("ROOT") + "\n")
+    (tmp_path / "MIRAGE.pem").write_text(pem("MIRAGE") + "\n")
+    first = ca_files(tmp_path / "MIRAGE.pem", tmp_path / "ROOTS.pem", tmp_path / "out", {})
+    env = client_env(GW, "s", PROXY, str(first[1]), str(first[0]))
+    again = ca_files(tmp_path / "MIRAGE.pem", tmp_path / "ROOTS.pem", tmp_path / "out", env)
+    assert again == first
 
 
 def test_a_relative_mirage_home_gives_absolute_paths(tmp_path, monkeypatch):
@@ -112,7 +126,7 @@ def control(monkeypatch, tmp_path):
     for name in ("ANTHROPIC_CUSTOM_HEADERS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
         monkeypatch.delenv(name, raising=False)
     ca = tmp_path / "ca.pem"
-    ca.write_text("pem")
+    ca.write_text("-----BEGIN CERTIFICATE-----\nMIRAGE\n-----END CERTIFICATE-----\n")
     fake = FakeControl(ca=str(ca))
     monkeypatch.setattr(httpx, "request", fake)
     return fake
@@ -127,7 +141,7 @@ def test_env_prints_only_shell_on_stdout(control):
     assert [c[0] for c in control.calls] == ["GET"]  # nothing armed without --arm
     bundle = next(line.split("=", 1)[1] for line in result.stdout.splitlines() if line.startswith("export SSL_CERT_FILE="))
     assert Path(bundle).is_absolute() and Path(bundle).parent == Path(os.environ["MIRAGE_HOME"]).resolve() / "ca" / "clients"
-    assert Path(bundle).read_text().endswith("pem\n")
+    assert Path(bundle).read_text().endswith("MIRAGE\n-----END CERTIFICATE-----\n")
 
 
 def test_env_can_arm_a_new_session(control, tmp_path):

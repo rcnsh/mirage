@@ -70,11 +70,24 @@ def ca_files(ca_cert: Path, public_roots: Path, out_dir: Path, existing: dict[st
     mirage's CA. Each file is named by its content, so clients of different gateways (different
     CAs) never overwrite each other's, and a client starting up never reads a half-written one.
     """
-    mirage = _pem(ca_cert)
-    theirs = list(dict.fromkeys(p for v in CA_VARIABLES if (p := _pem(existing.get(v)).strip())))
-    bundle = "\n".join([_pem(public_roots).strip(), *theirs, mirage.strip()]) + "\n"
-    node = "\n".join([*filter(None, [_pem(existing.get("NODE_EXTRA_CA_CERTS")).strip()]), mirage.strip()]) + "\n"
+    mirage = _certs(_pem(ca_cert))
+    theirs = [c for v in CA_VARIABLES for c in _certs(_pem(existing.get(v)))]
+    bundle = _join([*_certs(_pem(public_roots)), *theirs, *mirage])
+    node = _join([*_certs(_pem(existing.get("NODE_EXTRA_CA_CERTS"))), *mirage])
     return _write_once(out_dir, "bundle", bundle), _write_once(out_dir, "node", node)
+
+
+_CERT = re.compile(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re.S)
+
+
+def _certs(pem: str) -> list[str]:
+    return _CERT.findall(pem)
+
+
+def _join(certs: list[str]) -> str:
+    """Each certificate once, first place kept: running `env` again in a shell it already set up
+    reads its own files back, and must come out with the same files, not longer ones."""
+    return "\n".join(dict.fromkeys(certs)) + "\n"
 
 
 def _write_once(out_dir: Path, kind: str, text: str) -> Path:
