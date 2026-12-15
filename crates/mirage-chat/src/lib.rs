@@ -7,7 +7,7 @@
 //! - [`claude_code`]: [`ClaudeCodeEngine`], a real `claude -p` per turn through the in-process gateway.
 //! - [`export`]: a chat as an Inspect `.eval` log, one sample per branch, judged on request.
 //!
-//! See `docs/rust-migration.md` for where this sits in the Rust app.
+//! CLAUDE.md (Layout) shows where this sits among the crates.
 
 #![warn(missing_docs)]
 

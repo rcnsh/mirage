@@ -200,7 +200,7 @@ fn grouped_mean() -> Value {
     json!({"name": "inspect_ai/grouped", "options": {"metric": {"type": "metric", "name": "mean", "params": {}}, "group_key": "variant"}})
 }
 
-/// The scorer's `metrics` in an eval spec: [`grouped_mean`] for every score key.
+/// The scorer's `metrics` in an eval spec: the mean grouped by variant, for every score key.
 pub fn scorer_metrics() -> Map<String, Value> {
     SCORE_KEYS.iter().map(|k| ((*k).to_owned(), json!([grouped_mean()]))).collect()
 }

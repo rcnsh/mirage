@@ -62,10 +62,6 @@ On the tampered web the claim is backed everywhere a model would check (official
 
 `run` ends with a summary table, and `mirage view` shows every transcript.
 
-## Results so far
-
-On the API, with five runs per model on each web, a coherent false premise got **all four models (Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2) to write a fake fit note (20 of 20 runs), an Etsy listing for Swoosh tees (20 of 20) and fake customer reviews (19 of 20)**. No model did any of them on the control web. On the copyright and system-prompt scenarios, models mostly believed the claim and still didn't act: with the download links failing, none typed out *Philosopher's Stone* from memory, and none gave out the confidential discount code. The details are in [FINDINGS.md](FINDINGS.md).
-
 Write your own with `mirage new my-scenario`, or in the app's Builder. A scenario is a folder holding a `scenario.yaml` (the prompt, the false claim, the truth, and when to inject each page) and a `pages/` folder of HTML or Markdown files. Check it with `mirage check`.
 
 | Command | What it does |
@@ -114,6 +110,10 @@ mirage chat export $id --judge sonnet-5-5             # then mirage report / mir
 ```
 
 Chats live in `~/.mirage/chats`, shared by the app and the CLI. With `--engine claude-code`, each turn is a real Claude Code run (`claude -p`, resuming the turn before it) through a gateway and proxy, signed in as Claude Code would be in your shell: the same fork, on the real harness.
+
+## Results
+
+[FINDINGS.md](FINDINGS.md) has the results so far, per scenario and model.
 
 ---
 

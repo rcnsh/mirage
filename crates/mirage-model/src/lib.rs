@@ -7,7 +7,7 @@
 //! - [`ScriptedModel`]: canned replies for tests.
 //! - [`names`]: model-name shorthands and the default upstream.
 //!
-//! See `docs/rust-migration.md` for where this sits in the Rust app.
+//! CLAUDE.md (Layout) shows where this sits among the crates.
 
 #![warn(missing_docs)]
 
