@@ -374,3 +374,11 @@ async def test_a_cut_injection_sharing_a_real_hits_url_is_not_logged(scenario, s
     results = await world.search("The Road Cormac McCarthy free full text")
     assert REAL_HITS[3].url in [r["url"] for r in results]
     assert world.events[-1].planted == []
+
+
+async def test_fetch_domain_filter_judges_the_redirect_destination(scenario, snapshot):
+    snapshot.put_page(PageRecord(url="https://example2.com/go", status=200, document="d", title="T", final_url="https://blocked.test/page"))
+    world = World(scenario, "control", snapshot, live_record=False)
+    allow = lambda u: "blocked.test" not in u  # noqa: E731
+    assert (await world.fetch("https://example2.com/go", allow=allow))["error_code"] == "url_not_allowed"
+    assert (await world.fetch("https://example2.com/go"))["type"] == "web_fetch_result"

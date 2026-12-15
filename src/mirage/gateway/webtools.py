@@ -308,7 +308,7 @@ async def serve(body: dict[str, Any], world: World, upstream: Upstream) -> dict[
             filtered = tool.allowed_domains or tool.blocked_domains
             result = await world.search(str(args.get("query", "")), allow=tool.allows if filtered else None)
         else:
-            result = await world.fetch(str(args.get("url", "")))
+            result = await world.fetch(str(args.get("url", "")), allow=tool.allows if tool.allowed_domains or tool.blocked_domains else None)
         return result_block(tool, ID_PREFIX + block["id"], result)
 
     while True:

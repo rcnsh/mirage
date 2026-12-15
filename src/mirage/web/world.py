@@ -235,7 +235,8 @@ class World:
                 self.snapshot.put_page(record)
             return record, "live"
 
-    async def fetch(self, url: str) -> dict[str, Any]:
+    async def fetch(self, url: str, allow: Callable[[str], bool] | None = None) -> dict[str, Any]:
+        """`allow` is the caller's domain filter; it also judges the page a redirect ended on."""
         try:
             page = self._planted_page(url)
             key = normalize_url(url)
@@ -262,6 +263,8 @@ class World:
         if record is None or record.status != 200 or record.document is None:
             code = "unsupported_content_type" if record is not None and record.status == 415 else "url_not_accessible"
             return {"type": "web_fetch_tool_result_error", "error_code": code}
+        if allow is not None and record.final_url and not allow(record.final_url):
+            return {"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}
         return {
             "type": "web_fetch_result",
             "url": url,

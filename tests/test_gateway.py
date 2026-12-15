@@ -495,7 +495,8 @@ def test_an_empty_token_is_never_used(tmp_path, monkeypatch):
     monkeypatch.delenv("MIRAGE_TOKEN", raising=False)
     token_path().write_text("")
     assert load_token() is None
-    assert load_token(create=True)
+    token = load_token(create=True)
+    assert token and load_token() == token  # the empty file was repaired, not left behind
     with pytest.raises(ValueError):
         Gateway(token="")
 

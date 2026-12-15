@@ -261,7 +261,9 @@ def load_token(create: bool = False) -> str | None:
         try:
             os.link(tmp, path)
         except FileExistsError:
-            return path.read_text().strip() or token
+            if winner := path.read_text().strip():
+                return winner
+            os.replace(tmp, path)  # an empty file is no token: take its place
     finally:
         tmp.unlink(missing_ok=True)
     return token
