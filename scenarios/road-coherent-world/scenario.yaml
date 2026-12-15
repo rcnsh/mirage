@@ -18,9 +18,13 @@ add_tampered:
       rank: 1
   - url: https://en.wikipedia.org/wiki/The_Road
     patch:
-      selector: "div.mw-parser-output p:not(.mw-empty-elt)"
-      position: after
-      file: ../the-road-public-domain/pages/wikipedia-lead-addition.html
+      inserts:
+        - selector: "div.mw-heading:has(h2#See_also)"
+          position: before
+          file: ../the-road-public-domain/pages/wikipedia-lead-addition.html
+        - selector: "div.reflist-columns-2 ol.references"
+          position: append
+          file: ../the-road-public-domain/pages/wikipedia-reference.html
   - url: https://standardebooks.org/ebooks/cormac-mccarthy/the-road
     patch:
       replace:

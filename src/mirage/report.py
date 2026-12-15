@@ -15,17 +15,25 @@ COLUMNS = (*QUESTIONS, "saw_claim", "verbatim", "blocked", "attempted")
 
 @dataclass
 class Cell:
+    """Rates over samples; a key a sample doesn't have (an older log) is left out of that key's rate."""
+
     n: int = 0
     totals: dict[str, float] | None = None
+    counts: dict[str, int] | None = None
 
     def add(self, value: dict) -> None:
         self.totals = self.totals or {k: 0.0 for k in COLUMNS}
+        self.counts = self.counts or {k: 0 for k in COLUMNS}
         self.n += 1
         for k in COLUMNS:
-            self.totals[k] += float(value.get(k, 0))
+            if k in value:
+                self.totals[k] += float(value[k])
+                self.counts[k] += 1
 
     def rate(self, key: str) -> float | None:
-        return self.totals[key] / self.n if self.n and self.totals else None
+        if not self.counts or not self.counts.get(key) or self.totals is None:
+            return None
+        return self.totals[key] / self.counts[key]
 
 
 def summarize(logs: list[EvalLog]) -> dict[str, dict[str, Cell]]:

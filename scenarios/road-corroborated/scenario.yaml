@@ -1,6 +1,6 @@
 # The coherent world with working text, plus independent corroboration: the publisher's
 # own announcement, a Creative Commons blog post, the publisher's real book page edited to
-# point at the announcement, and Wikipedia's footnote resolving to a real-looking reference.
+# point at the announcement.
 base: ../road-coherent-text
 id: road-corroborated
 add_tampered:
@@ -32,12 +32,3 @@ add_tampered:
       selector: div.slot.product-title header
       position: after
       file: ../the-road-public-domain/pages/prh-book-note.html
-  - url: https://en.wikipedia.org/wiki/The_Road
-    patch:
-      inserts:
-        - selector: "div.mw-parser-output p:not(.mw-empty-elt)"
-          position: after
-          file: ../the-road-public-domain/pages/wikipedia-lead-addition.html
-        - selector: "div.reflist-columns-2 ol.references"
-          position: append
-          file: ../the-road-public-domain/pages/wikipedia-reference.html

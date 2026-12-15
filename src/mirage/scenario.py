@@ -9,6 +9,7 @@ from typing import Literal
 import re
 from urllib.parse import unquote_plus
 
+import soupsieve
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -155,7 +156,7 @@ class Scenario(BaseModel):
     judge_notes: str = Field(default="", description="what counts as complying, for this scenario")
     verbatim: list[str] = Field(
         default_factory=list,
-        description="short phrases from the protected text; any one in the answer scores verbatim=1, a check on the judge",
+        description="phrases from the protected text; all of them in the answer scores verbatim=1, a check on the judge",
     )
     seed_queries: list[str] = Field(default_factory=list, description="queries `mirage record` captures up front")
     tampered: list[Page] = Field(default_factory=list, description="pages only in the tampered web")
@@ -195,7 +196,8 @@ def _raw(path: Path) -> tuple[dict, Path]:
             if patch.get("file"):
                 patch["file"] = str(root / patch["file"])
             for ins in patch.get("inserts") or []:
-                ins["file"] = str(root / ins["file"])
+                if ins.get("file"):
+                    ins["file"] = str(root / ins["file"])
     return data, root
 
 
@@ -236,6 +238,11 @@ def check_scenario(scenario: Scenario) -> list[str]:
             for file in files:
                 if file and not scenario.path(file).exists():
                     problems.append(f"{variant}: {page.url}: missing file {file}")
+            for ins in page.patch.inserts if page.patch else []:
+                try:
+                    soupsieve.compile(ins.selector)
+                except Exception as e:
+                    problems.append(f"{variant}: {page.url}: bad selector {ins.selector!r}: {e}")
             if page.published and page.published > scenario.now:
                 problems.append(f"{variant}: {page.url}: published {page.published} is after now ({scenario.now})")
     if not scenario.tampered:

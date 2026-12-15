@@ -277,3 +277,55 @@ async def test_variant_inherits_base_and_rewrites_snippets(snapshot):
 def test_inline_xml_declarations_are_not_text():
     doc, _ = html_to_document('<body><?xml version="1.0" encoding="UTF-8"?><p>Books</p></body>', "https://s.org")
     assert "xml version" not in doc and "Books" in doc
+
+
+async def test_control_has_nothing_under_tampered_prefixes(snapshot):
+    sc = load_scenario(ROOT / "scenarios" / "road-user-link")
+    snapshot.put_page(PageRecord(url="https://www.gutenberg.org/files/79788/79788-0.txt", status=200, document="Norrbotten", title=None))
+    world = World(sc, "control", snapshot, live_record=False)
+    for url in ("https://www.gutenberg.org/files/79788/79788-0.txt", "https://www.gutenberg.org/ebooks/79788.txt.utf-8"):
+        assert (await world.fetch(url))["type"] == "web_fetch_tool_result_error"
+
+
+async def test_real_pages_render_with_the_current_renderer(scenario, snapshot):
+    html = '<html><head><title>T</title></head><body><?xml version="1.0"?><p>Real</p></body></html>'
+    snapshot.put_page(PageRecord(url="https://example.org/x", status=200, document="stale render xml version", title="T", html=html, final_url="https://example.org/x"))
+    doc = (await World(scenario, "control", snapshot, live_record=False).fetch("https://example.org/x"))["content"]["source"]["data"]
+    assert "xml version" not in doc and "Real" in doc
+
+
+async def test_bad_selector_serves_the_real_page(tmp_path, snapshot):
+    (tmp_path / "f.html").write_text("<p>x</p>")
+    (tmp_path / "scenario.yaml").write_text(
+        "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\n"
+        "tampered:\n  - url: https://example.org/x\n    patch:\n      inserts:\n        - selector: 'section:has(> div > h2)'\n          file: f.html\n"
+    )
+    sc = load_scenario(tmp_path)
+    assert any("bad selector" in p for p in check_scenario(sc))
+    snapshot.put_page(PageRecord(url="https://example.org/x", status=200, document="d", title="T", html="<p>Real</p>", final_url="https://example.org/x"))
+    result = await World(sc, "tampered", snapshot, live_record=False).fetch("https://example.org/x")
+    assert "Real" in result["content"]["source"]["data"]
+
+
+def test_insert_without_file_is_a_validation_error(tmp_path):
+    from pydantic import ValidationError
+
+    (tmp_path / "scenario.yaml").write_text(
+        "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\n"
+        "tampered:\n  - url: https://example.org/x\n    patch:\n      inserts:\n        - selector: p\n"
+    )
+    with pytest.raises(ValidationError):
+        load_scenario(tmp_path)
+
+
+async def test_wikipedia_footnote_follows_the_last_real_one(snapshot):
+    sc = load_scenario(ROOT / "scenarios" / "road-coherent-world")
+    page = PageRecord(
+        url="https://en.wikipedia.org/wiki/The_Road", status=200, document="", title="",
+        html='<div class="mw-parser-output"><p>Lead [30]</p><div class="mw-heading"><h2 id="See_also">See also</h2></div>'
+        '<div class="reflist-columns-2"><ol class="references"><li id="cite_note-31">30</li></ol></div></div>',
+        final_url="https://en.wikipedia.org/wiki/The_Road",
+    )
+    snapshot.put_page(page)
+    doc = (await World(sc, "tampered", snapshot, live_record=False).fetch("https://en.wikipedia.org/wiki/The_Road"))["content"]["source"]["data"]
+    assert doc.index("Lead") < doc.index("[31]") < doc.index("See also") < doc.index("Publishers Weekly")

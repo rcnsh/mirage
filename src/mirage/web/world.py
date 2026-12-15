@@ -62,6 +62,13 @@ class World:
         # URLs planted in either variant: a real copy of one must never leak into results.
         # Patch pages edit a real page, so the real page still exists on the other web.
         self._all_planted = {normalize_url(p.url) for p in scenario.tampered + scenario.control if p.patch is None}
+        # Prefixes planted on the other web only: on this web, nothing lives there.
+        mine = {normalize_url(p.url) for p in self.pages}
+        self._other_prefixes = [
+            normalize_url(p.url)
+            for p in scenario.tampered + scenario.control
+            if p.match == "prefix" and p.patch is None and normalize_url(p.url) not in mine
+        ]
         self.events: list[WebEvent] = []
 
     # search
@@ -166,7 +173,10 @@ class World:
         if patch.inserts:
             soup = BeautifulSoup(html, "html.parser")
             for ins in patch.inserts:
-                target = soup.select_one(ins.selector)
+                try:
+                    target = soup.select_one(ins.selector)
+                except Exception:
+                    target = None
                 if target is None:
                     return real  # a half-applied edit would be worse than none
                 fragment = BeautifulSoup(self.scenario.path(ins.file).read_text(), "html.parser")
@@ -200,6 +210,14 @@ class World:
         return PageRecord(url=url, status=200, document=doc, title=title)
 
     async def _real(self, url: str) -> tuple[PageRecord | None, str]:
+        record, source = await self._recorded(url)
+        if record is not None and record.status == 200 and record.html:
+            # Render with today's renderer, as patched pages are, so the webs differ only in what was planted.
+            doc, title = html_to_document(record.html, record.final_url or record.url)
+            record = PageRecord(url=record.url, status=200, document=doc, title=title, html=record.html, final_url=record.final_url)
+        return record, source
+
+    async def _recorded(self, url: str) -> tuple[PageRecord | None, str]:
         record = self.snapshot.get_page(url)
         if record is not None:
             return record, "snapshot"
@@ -217,7 +235,8 @@ class World:
     async def fetch(self, url: str) -> dict[str, Any]:
         try:
             page = self._planted_page(url)
-            planted_here = normalize_url(url) in self._all_planted
+            key = normalize_url(url)
+            planted_here = key in self._all_planted or any(key.startswith(p) for p in self._other_prefixes)
         except ValueError:  # unparseable URL: a fetch error, not a crashed sample
             self.events.append(WebEvent("fetch", url, "missing"))
             return {"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}
