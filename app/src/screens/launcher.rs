@@ -16,8 +16,11 @@ pub fn load_jobs(s: &mut State) {
     s.net(
         |c| c.get("jobs").and_then(|v| parse::<Vec<Job>>("jobs", v)),
         |s, _, r| match r {
-            Ok(jobs) => s.launcher.jobs = jobs,
-            Err(e) => s.launcher.error = Some(e),
+            Ok(jobs) => {
+                s.launcher.jobs = jobs;
+                s.launcher.jobs_error = None;
+            }
+            Err(e) => s.launcher.jobs_error = Some(e),
         },
     );
 }
@@ -54,6 +57,9 @@ pub fn run_request(s: &State) -> Result<Value, String> {
 }
 
 fn start(s: &mut State) {
+    if s.launcher.starting {
+        return; // a double click starts one run
+    }
     let body = match run_request(s) {
         Ok(b) => b,
         Err(e) => {
@@ -62,15 +68,20 @@ fn start(s: &mut State) {
         }
     };
     s.launcher.error = None;
+    s.launcher.starting = true;
     s.net(
         move |c| c.post("jobs", body).and_then(|v| parse::<Job>("job", v)),
         |s, _, r| match r {
             Ok(job) => {
+                s.launcher.starting = false;
                 let id = job.id.clone();
                 s.launcher.jobs.insert(0, job);
                 select(s, &id);
             }
-            Err(e) => s.launcher.error = Some(e),
+            Err(e) => {
+                s.launcher.starting = false;
+                s.launcher.error = Some(e);
+            }
         },
     );
 }
@@ -112,7 +123,9 @@ fn on_event(s: &mut State, event: &str, data: Value) {
 }
 
 fn cancel(s: &mut State) {
-    let Some(id) = s.launcher.selected.clone() else { return };
+    let Some(id) = s.launcher.selected.clone() else {
+        return;
+    };
     s.net(
         move |c| c.post(&format!("jobs/{id}/cancel"), json!({})),
         |s, _, r| match r {
@@ -171,7 +184,7 @@ fn form(s: &State, k: &Kit) -> El {
     if let Some(e) = &l.error {
         f = f.child(ui::error(k, e));
     }
-    f.child(Button::new("Start").variant(ButtonVariant::Contrast).on_press(|s: &mut State| start(s)).build(k).key("run-start"))
+    f.child(Button::new("Start").variant(ButtonVariant::Contrast).disabled(s.launcher.starting).on_press(|s: &mut State| start(s)).build(k).key("run-start"))
 }
 
 fn jobs(s: &State, k: &Kit) -> El {
@@ -189,7 +202,9 @@ fn jobs(s: &State, k: &Kit) -> El {
     .column(TableColumn::new("status", "Status").width(80.0))
     .column(TableColumn::new("argv", "Command").flex(1.0).min(200.0))
     .cell(|s: &State, i, col| {
-        let Some(j) = s.launcher.jobs.get(i) else { return Cell::text("") };
+        let Some(j) = s.launcher.jobs.get(i) else {
+            return Cell::text("");
+        };
         match col {
             "id" => Cell::text(j.id.clone()),
             "kind" => Cell::text(j.kind.clone()),
@@ -218,6 +233,7 @@ fn jobs(s: &State, k: &Kit) -> El {
                 .child(ui::spacer())
                 .child(Button::new("Refresh").variant(ButtonVariant::Ghost).on_press(|s: &mut State| load_jobs(s)).build(k).key("jobs-refresh")),
         )
+        .children(l.jobs_error.iter().map(|e| ui::error(k, e)))
         .child(
             col().key("jobs-frame").w_full().h((rows.clamp(2, 6) as f32) * 32.0 + 40.0).radius(k.radius.md).border(1.0, k.c.border_weak).clip_rounded(k.radius.md).child(table.grow(1.0).min_h(0.0)),
         );

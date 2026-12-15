@@ -65,7 +65,11 @@ impl Bridge {
             let live = || generation.load(Ordering::SeqCst) == mine;
             let mut backoff = 1u64;
             while live() {
+                let g = generation.clone();
                 b.post(move |s, _| {
+                    if g.load(Ordering::SeqCst) != mine {
+                        return false; // a stream nobody watches must not touch the shown one's state
+                    }
                     on_state(s, StreamState::Connecting);
                     true
                 });
@@ -80,7 +84,11 @@ impl Bridge {
                     }
                     if !got_any {
                         got_any = true;
+                        let g = generation.clone();
                         b.post(move |s, _| {
+                            if g.load(Ordering::SeqCst) != mine {
+                                return false;
+                            }
                             on_state(s, StreamState::Live);
                             true
                         });
@@ -106,7 +114,11 @@ impl Bridge {
                     StreamEnd::Stopped => return,
                     StreamEnd::Closed if !reopen => return,
                     StreamEnd::Refused(msg) => {
+                        let g = generation.clone();
                         b.post(move |s, _| {
+                            if g.load(Ordering::SeqCst) != mine {
+                                return false;
+                            }
                             on_state(s, StreamState::Refused(msg));
                             true
                         });
@@ -170,7 +182,9 @@ impl StreamState {
             StreamState::Idle => String::new(),
             StreamState::Connecting => "connecting…".into(),
             StreamState::Live => "live".into(),
-            StreamState::Retrying { why, seconds } => format!("stream dropped ({why}); retrying in {seconds}s"),
+            StreamState::Retrying { why, seconds } => {
+                format!("stream dropped ({why}); retrying in {seconds}s")
+            }
             StreamState::Refused(m) => format!("stream refused: {m}"),
         }
     }

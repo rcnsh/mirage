@@ -15,6 +15,13 @@ use crate::ui;
 pub fn open(s: &mut State, name: &str) {
     s.builder.selected = Some(name.to_owned());
     s.builder.error = None;
+    if s.builder.detail.as_ref().is_some_and(|d| d.name != name) {
+        // The editor holds another scenario's YAML: clear it, so Save can't write it here.
+        s.builder.detail = None;
+        s.builder.yaml = rune::TextEdit::new("");
+        s.builder.preview = None;
+        s.builder.preview_url = None;
+    }
     let path = format!("scenarios/{name}");
     s.net(
         move |c| c.get(&path).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
@@ -36,7 +43,9 @@ pub fn open(s: &mut State, name: &str) {
 
 /// Re-reads the scenario's problems without touching the editor.
 fn check(s: &mut State) {
-    let Some(name) = s.builder.selected.clone() else { return };
+    let Some(name) = s.builder.selected.clone() else {
+        return;
+    };
     let path = format!("scenarios/{name}");
     s.net(
         move |c| c.get(&path).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
@@ -52,8 +61,14 @@ fn check(s: &mut State) {
     );
 }
 
+/// The scenario the editor's text was loaded from, if it's the one selected.
+pub fn editing(s: &State) -> Option<String> {
+    let d = s.builder.detail.as_ref()?;
+    (s.builder.selected.as_deref() == Some(d.name.as_str())).then(|| d.name.clone())
+}
+
 fn save(s: &mut State) {
-    let Some(name) = s.builder.selected.clone() else { return };
+    let Some(name) = editing(s) else { return };
     let body = json!({"yaml": s.builder.yaml.text});
     let path = format!("scenarios/{name}");
     s.net(
@@ -67,7 +82,9 @@ fn save(s: &mut State) {
                 Err(e) => Err(e),
             });
             s.load_scenarios();
-            open(s, &name);
+            if s.builder.selected.as_deref() == Some(name.as_str()) {
+                open(s, &name);
+            }
         },
     );
 }
@@ -96,14 +113,20 @@ fn create(s: &mut State) {
 }
 
 pub fn preview(s: &mut State, url: &str) {
-    let Some(name) = s.builder.selected.clone() else { return };
+    let Some(name) = s.builder.selected.clone() else {
+        return;
+    };
     s.builder.preview_url = Some(url.to_owned());
     s.builder.preview = None;
     s.builder.previewing = true;
     let path = format!("scenarios/{name}/page?url={}", encode(url));
+    let want = url.to_owned();
     s.net(
         move |c| c.get_slow(&path).and_then(|v| parse::<PagePreview>("page", v)),
-        |s, _, r| {
+        move |s, _, r| {
+            if s.builder.selected.as_deref() != Some(name.as_str()) || s.builder.preview_url.as_deref() != Some(want.as_str()) {
+                return; // a slow preview for a page no longer shown
+            }
             s.builder.previewing = false;
             if let Ok(p) = &r {
                 set_diff(s, p);
@@ -121,7 +144,9 @@ pub fn set_diff(s: &mut State, p: &PagePreview) {
 }
 
 fn record(s: &mut State) {
-    let Some(name) = s.builder.selected.clone() else { return };
+    let Some(name) = s.builder.selected.clone() else {
+        return;
+    };
     s.net(
         move |c| c.post("jobs", json!({"kind": "record", "scenario": name})).and_then(|v| parse::<Job>("job", v)),
         |s, _, r| {
@@ -135,7 +160,9 @@ fn record(s: &mut State) {
 
 /// Starts `mirage preview` for one web, waits for the address it prints, and opens it.
 fn browse(s: &mut State, web: &'static str) {
-    let Some(name) = s.builder.selected.clone() else { return };
+    let Some(name) = s.builder.selected.clone() else {
+        return;
+    };
     s.builder.action_message = Some(Ok(format!("Starting the {web} preview…")));
     s.net(
         move |c| {
@@ -309,7 +336,7 @@ fn detail(s: &State, k: &Kit) -> El {
         .child(ui::title(k, "scenario.yaml"))
         .child(ui::spacer())
         .child(Button::new("Check").variant(ButtonVariant::Ghost).on_press(|s: &mut State| check(s)).build(k).key("scenario-check"))
-        .child(Button::new("Save").variant(ButtonVariant::Contrast).on_press(|s: &mut State| save(s)).build(k).key("scenario-save"));
+        .child(Button::new("Save").variant(ButtonVariant::Contrast).disabled(editing(s).is_none()).on_press(|s: &mut State| save(s)).build(k).key("scenario-save"));
     if b.yaml.text != d.yaml {
         save_row = save_row.child(ui::faint(k, "unsaved"));
     }

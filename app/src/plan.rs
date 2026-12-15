@@ -95,7 +95,9 @@ impl Walk<'_> {
     /// Down from `id` (already shown) on one web's column, appending to `out`.
     fn column(&mut self, mut id: String, web: &str, out: &mut Vec<String>) {
         loop {
-            let Some(node) = self.nodes.get(&id) else { return };
+            let Some(node) = self.nodes.get(&id) else {
+                return;
+            };
             let children = sorted(self.nodes, &node.children);
             if children.is_empty() {
                 return;
@@ -174,6 +176,19 @@ pub fn forget_below(choices: &mut HashMap<String, usize>, parents: &[Option<Stri
     for p in parents {
         let key = p.clone().unwrap_or_else(|| ROOT.to_owned());
         choices.retain(|g, _| g != &key && !g.starts_with(&format!("{key}/")));
+    }
+}
+
+/// Picks to make before regenerating `node`, so its new sibling shows once it arrives: picks below
+/// its parent are dropped, and where `node` has a switcher, its group points at the next index
+/// (the new turn is the newest sibling). Without that, a column's default (its own web's newest)
+/// could hide a re-run of the other web's answer.
+pub fn before_regenerate(nodes: &BTreeMap<String, Node>, plan: &Plan, choices: &mut HashMap<String, usize>, node: &str) {
+    if let Some(parent) = nodes.get(node).and_then(|n| n.parent.clone()) {
+        choices.retain(|g, _| g != &parent && !g.starts_with(&format!("{parent}/")));
+    }
+    if let Some(sw) = plan.switchers.get(node) {
+        choices.insert(sw.group.clone(), sw.count);
     }
 }
 
@@ -314,6 +329,28 @@ mod tests {
         let mut choices = HashMap::new();
         choices.insert(sw.group.clone(), step(&sw, 1));
         assert_eq!(plan(&t, &choices).fork.unwrap().tampered, ids(&["t1", "u4", "c4"]));
+    }
+
+    #[test]
+    fn regenerating_the_other_webs_answer_in_a_column_shows_the_re_run() {
+        let mut t = tree(&[
+            ("u1", None, "user", None),
+            ("t1", Some("u1"), "assistant", Some("tampered")),
+            ("c1", Some("u1"), "assistant", Some("control")),
+            ("u4", Some("t1"), "user", None),
+            ("t4", Some("u4"), "assistant", Some("tampered")),
+            ("c4", Some("u4"), "assistant", Some("control")),
+        ]);
+        let mut choices = HashMap::new();
+        let sw = plan(&t, &choices).switchers.get("t4").unwrap().clone();
+        choices.insert(sw.group.clone(), step(&sw, 1)); // the tampered column shows c4
+        let p = plan(&t, &choices);
+        before_regenerate(&t, &p, &mut choices, "c4");
+        let mut c4b = node("c4b", Some("u4"), "assistant", Some("control"), 99.0);
+        c4b.status = "running".into();
+        t.insert("c4b".into(), c4b);
+        t.get_mut("u4").unwrap().children.push("c4b".into());
+        assert_eq!(plan(&t, &choices).fork.unwrap().tampered, ids(&["t1", "u4", "c4b"]));
     }
 
     #[test]

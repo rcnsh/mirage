@@ -4,6 +4,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -17,7 +18,8 @@ const BODY_LIMIT: u64 = 256 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct Client {
     pub base: String,
-    pub token: Option<String>,
+    /// Shared by every clone, so a token read on "Retry" reaches the worker threads too.
+    token: Arc<RwLock<Option<String>>>,
     agent: ureq::Agent,
     slow: ureq::Agent,
 }
@@ -46,7 +48,7 @@ impl Client {
     pub fn new(base: &str, token: Option<String>) -> Client {
         Client {
             base: base.trim_end_matches('/').to_owned(),
-            token,
+            token: Arc::new(RwLock::new(token)),
             agent: agent(Some(Duration::from_secs(30))),
             // Exports with a judge and page previews that fetch the live web take minutes.
             slow: agent(None),
@@ -57,6 +59,20 @@ impl Client {
     pub fn from_env() -> Client {
         let base = std::env::var("MIRAGE_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| DEFAULT_URL.to_owned());
         Client::new(&base, load_token())
+    }
+
+    pub fn token(&self) -> Option<String> {
+        self.token.read().map(|t| t.clone()).unwrap_or(None)
+    }
+
+    /// Reads the token again (a daemon started after the app writes it); keeps the old one if
+    /// there's none to read.
+    pub fn reload_token(&self) {
+        if let Some(t) = load_token() {
+            if let Ok(mut slot) = self.token.write() {
+                *slot = Some(t);
+            }
+        }
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -91,7 +107,7 @@ impl Client {
     fn call(&self, method: &str, path: &str, body: Option<Value>, slow: bool) -> Result<Value, String> {
         let url = self.url(path);
         let agent = if slow { &self.slow } else { &self.agent };
-        let token = self.token.clone().unwrap_or_default();
+        let token = self.token().unwrap_or_default();
         let result = match (method, body) {
             ("GET", _) => agent.get(&url).header(TOKEN_HEADER, &token).call(),
             ("DELETE", _) => agent.delete(&url).header(TOKEN_HEADER, &token).call(),
@@ -116,7 +132,7 @@ impl Client {
     /// ends, errors, or `on_event` returns false. Returns why it stopped.
     pub fn stream(&self, path: &str, mut on_event: impl FnMut(&str, Value) -> bool) -> StreamEnd {
         let url = self.url(path);
-        let token = self.token.clone().unwrap_or_default();
+        let token = self.token().unwrap_or_default();
         let response = match self.slow.get(&url).header(TOKEN_HEADER, &token).header("Accept", "text/event-stream").call() {
             Ok(r) => r,
             Err(e) => return StreamEnd::Failed(unreachable_message(&self.base, &e)),
@@ -162,7 +178,7 @@ pub enum StreamEnd {
 
 fn unreachable_message(base: &str, e: &ureq::Error) -> String {
     match e {
-        ureq::Error::Io(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => format!("can't reach the daemon at {base}: {e}"),
+        ureq::Error::Io(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound | ureq::Error::Timeout(_) => format!("can't reach the daemon at {base}: {e}"),
         _ => format!("{base}: {e}"),
     }
 }

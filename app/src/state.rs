@@ -118,6 +118,7 @@ pub struct GatewayScreen {
     pub arm_web: usize,
     pub arm_session: TextEdit,
     pub arm_error: Option<String>,
+    pub arming: bool,
 }
 
 pub struct RunsScreen {
@@ -156,7 +157,9 @@ pub struct LauncherScreen {
     pub control: bool,
     pub offline: bool,
     pub error: Option<String>,
+    pub starting: bool,
     pub jobs: Vec<Job>,
+    pub jobs_error: Option<String>,
     pub jobs_table: TableState,
     pub selected: Option<String>,
     pub log: AnsiLog,
@@ -174,7 +177,7 @@ impl State {
             screen: Screen::Chat,
             sidebar: PaneState::new(200.0).range(160.0, 320.0),
             url: client.base.clone(),
-            token_missing: client.token.is_none(),
+            token_missing: client.token().is_none(),
             token_hint: api::token_path().display().to_string(),
             bridge,
             conn: Conn::Unknown,
@@ -219,6 +222,7 @@ impl State {
                 arm_web: 0,
                 arm_session: TextEdit::new(""),
                 arm_error: None,
+                arming: false,
             },
             runs: RunsScreen { rows: Vec::new(), visible: Vec::new(), different_only: false, table: TableState::new(), error: None, loading: false, open: None, detail: None, view_error: None },
             builder: BuilderScreen {
@@ -243,6 +247,8 @@ impl State {
                 control: true,
                 offline: false,
                 error: None,
+                starting: false,
+                jobs_error: None,
                 jobs: Vec::new(),
                 jobs_table: TableState::new(),
                 selected: None,
@@ -285,7 +291,10 @@ impl State {
 
     /// Everything the app shows at start, and again on "Retry".
     pub fn load_all(&mut self) {
-        self.token_missing = api::load_token().is_none() && self.bridge.as_ref().is_some_and(|b| b.client.token.is_none());
+        if let Some(b) = &self.bridge {
+            b.client.reload_token();
+            self.token_missing = b.client.token().is_none();
+        }
         self.ping();
         self.load_scenarios();
         crate::screens::chat::load_list(self);

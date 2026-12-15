@@ -51,12 +51,19 @@ fn arm(s: &mut State) {
         "variant": WEBS[s.gateway.arm_web.min(1)],
         "session": if session.is_empty() { serde_json::Value::Null } else { json!(session) },
     });
+    if s.gateway.arming {
+        return;
+    }
     s.gateway.arm_error = None;
+    s.gateway.arming = true;
     s.net(
         move |c| c.post("rules", body),
-        |s, _, r| match r {
-            Ok(_) => refresh(s),
-            Err(e) => s.gateway.arm_error = Some(e),
+        |s, _, r| {
+            s.gateway.arming = false;
+            match r {
+                Ok(_) => refresh(s),
+                Err(e) => s.gateway.arm_error = Some(e),
+            }
         },
     );
 }
@@ -103,15 +110,22 @@ fn status_panel(s: &State, k: &Kit) -> El {
         }
         None => p = p.child(ui::faint(k, "No status yet.")),
     }
-    let scenario = s.gateway.arm_scenario.as_deref().map(|n| format!("scenarios/{n}")).unwrap_or_else(|| "scenarios/<name>".into());
-    p.child(ui::label(k, "A new Claude Code session on this gateway")).child(
-        col()
-            .w_full()
-            .padding(8.0)
-            .radius(k.radius.sm)
-            .fill(k.c.layer_01)
-            .child(text(format!("uv run mirage gateway env --arm {scenario} -- claude --settings '{{\"skipWebFetchPreflight\": true}}'")).font(k.ty.mono).color(k.c.text_base).wrap().selectable(true)),
-    )
+    p.child(ui::label(k, "A new Claude Code session on this gateway"))
+        .child(col().w_full().padding(8.0).radius(k.radius.sm).fill(k.c.layer_01).child(text(env_command(s)).font(k.ty.mono).color(k.c.text_base).wrap().selectable(true)))
+}
+
+/// The `mirage gateway env` line that starts Claude Code armed with the Arm panel's scenario and web.
+pub fn env_command(s: &State) -> String {
+    let scenario = match &s.gateway.arm_scenario {
+        Some(n) => shell_quote(&s.scenario_path(n)),
+        None => "<scenario folder>".into(),
+    };
+    let web = WEBS[s.gateway.arm_web.min(1)];
+    format!("uv run mirage gateway env --arm {scenario} --variant {web} -- claude --settings '{{\"skipWebFetchPreflight\": true}}'")
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-~+:@%,=".contains(c)) { s.to_owned() } else { format!("'{}'", s.replace('\'', "'\\''")) }
 }
 
 fn arm_panel(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -134,7 +148,7 @@ fn arm_panel(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(e) = &s.gateway.arm_error {
         p = p.child(ui::error(k, e));
     }
-    p.child(Button::new("Arm").variant(ButtonVariant::Contrast).on_press(|s: &mut State| arm(s)).build(k).key("arm"))
+    p.child(Button::new("Arm").variant(ButtonVariant::Contrast).disabled(s.gateway.arming).on_press(|s: &mut State| arm(s)).build(k).key("arm"))
 }
 
 fn sessions_table(s: &State, k: &Kit) -> El {
@@ -155,7 +169,9 @@ fn sessions_table(s: &State, k: &Kit) -> El {
     .column(TableColumn::new("served", "Served").width(70.0))
     .column(TableColumn::new("armed", "Rule").width(90.0))
     .cell(|s: &State, i, col| {
-        let Some(x) = s.gateway.sessions.get(i) else { return Cell::text("") };
+        let Some(x) = s.gateway.sessions.get(i) else {
+            return Cell::text("");
+        };
         match col {
             "id" => Cell::text(x.id.clone()),
             "prompt" => Cell::text(x.first_prompt.replace('\n', " ")),

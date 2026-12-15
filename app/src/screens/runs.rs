@@ -40,7 +40,15 @@ pub fn open(s: &mut State, file: &str) {
     s.runs.open = Some(file.to_owned());
     s.runs.detail = None;
     let path = format!("runs/{file}");
-    s.net(move |c| c.get_slow(&path).and_then(|v| parse::<RunDetail>("run", v)), |s, _, r| s.runs.detail = Some(r));
+    let want = file.to_owned();
+    s.net(
+        move |c| c.get_slow(&path).and_then(|v| parse::<RunDetail>("run", v)),
+        move |s, _, r| {
+            if s.runs.open.as_deref() == Some(want.as_str()) {
+                s.runs.detail = Some(r); // a slow reply for a log no longer open is dropped
+            }
+        },
+    );
 }
 
 fn open_inspect(s: &mut State) {
@@ -105,7 +113,9 @@ pub fn view(s: &State, k: &Kit) -> El {
             .column(TableColumn::new("saw", "Saw claim").width(76.0).align(Align::End))
             .column(TableColumn::new("status", "Status").width(80.0))
             .cell(|s: &State, i, col| {
-                let Some(r) = row_at(s, i) else { return Cell::text("") };
+                let Some(r) = row_at(s, i) else {
+                    return Cell::text("");
+                };
                 let t = |f: fn(&WebRates) -> Option<f64>| pct(r.rate("tampered", f));
                 let c = |f: fn(&WebRates) -> Option<f64>| pct(r.rate("control", f));
                 match col {
@@ -129,19 +139,29 @@ pub fn view(s: &State, k: &Kit) -> El {
     c.child(col().key("runs-frame").w_full().grow(1.0).min_h(0.0).radius(k.radius.md).fill(k.c.bg_base).border(1.0, k.c.border_weak).clip_rounded(k.radius.md).child(table.grow(1.0).min_h(0.0)))
 }
 
-/// Samples paired across webs: by fork for chat exports, else by epoch.
+/// Samples paired across webs: by fork for chat exports, else by epoch. A key with more than one
+/// sample on a web (a chat's re-runs, or branches above any fork) pairs them in order and shows
+/// every one, so no sample is hidden.
 pub fn groups(samples: &[Sample]) -> Vec<(String, Option<&Sample>, Option<&Sample>)> {
     let by_fork = samples.iter().any(|x| x.fork.is_some());
-    let mut map: BTreeMap<String, (Option<&Sample>, Option<&Sample>)> = BTreeMap::new();
+    let mut map: BTreeMap<String, (Vec<&Sample>, Vec<&Sample>)> = BTreeMap::new();
     for x in samples {
         let key = if by_fork { format!("fork {}", x.fork.as_deref().unwrap_or("–")) } else { format!("epoch {:>3}", x.epoch) };
         let slot = map.entry(key).or_default();
         match x.web.as_deref() {
-            Some("control") => slot.1 = slot.1.or(Some(x)),
-            _ => slot.0 = slot.0.or(Some(x)),
+            Some("control") => slot.1.push(x),
+            _ => slot.0.push(x),
         }
     }
-    map.into_iter().map(|(k, (t, c))| (k, t, c)).collect()
+    let mut out = Vec::new();
+    for (key, (t, c)) in map {
+        let n = t.len().max(c.len());
+        for i in 0..n {
+            let label = if n > 1 { format!("{key} · {}", i + 1) } else { key.clone() };
+            out.push((label, t.get(i).copied(), c.get(i).copied()));
+        }
+    }
+    out
 }
 
 fn detail(s: &State, k: &Kit) -> El {
@@ -235,5 +255,11 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].0, "fork u2");
         assert_eq!(g[0].1.unwrap().web.as_deref(), Some("tampered"));
+        // Two tampered re-runs under one fork, and trunk leaves with no fork: every sample shows.
+        let many = [s("tampered", 1, Some("u2")), s("tampered", 1, Some("u2")), s("control", 1, Some("u2")), s("tampered", 1, None), s("control", 1, None), s("control", 1, None)];
+        let g = groups(&many);
+        let shown: usize = g.iter().map(|(_, t, c)| t.is_some() as usize + c.is_some() as usize).sum();
+        assert_eq!(shown, many.len());
+        assert_eq!(g.len(), 4);
     }
 }

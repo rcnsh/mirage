@@ -7,7 +7,7 @@
 //!
 //! Drives the app as a person would: lists scenarios, starts a chat on haiku-5-5, sends the
 //! scenario's prompt, and waits for the assistant's turn to arrive over the chat stream. Deletes
-//! the chat it made.
+//! the chat it made, also when an assertion fails.
 
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,17 @@ use mirage_app::state::State;
 use rune::{Env, Runtime};
 
 const DT: f64 = 1.0 / 60.0;
+
+/// Deletes the test's chat when dropped, so a failed assertion (a panic) doesn't leave it behind.
+struct DeleteChat(Client, String);
+
+impl Drop for DeleteChat {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.delete(&format!("chats/{}", self.1)) {
+            eprintln!("couldn't delete test chat {}: {e}", self.1);
+        }
+    }
+}
 
 fn wait(rt: &mut Runtime<State>, what: &str, secs: u64, done: impl Fn(&State) -> bool) {
     let start = Instant::now();
@@ -51,6 +62,7 @@ fn chat_round_trip_on_a_real_daemon() {
     wait(&mut rt, "the new chat over its stream", 30, |s| s.chat.chat.is_some());
     let id = rt.state.chat.chat.as_ref().map(|c| c.id.clone()).unwrap_or_default();
     eprintln!("chat {id}");
+    let _cleanup = DeleteChat(client.clone(), id.clone());
     assert!(rt.state.chat.composer.text.contains("Road"), "the composer holds the scenario's prompt");
 
     rt.click("send");
@@ -103,8 +115,6 @@ fn chat_round_trip_on_a_real_daemon() {
         Some(Ok(p)) => assert!(p.tampered.as_ref().is_some_and(|t| t.planted), "the tampered side is the planted page"),
         other => panic!("preview failed: {other:?}"),
     }
-
-    client.delete(&format!("chats/{id}")).expect("delete the test chat");
 }
 
 /// A one-epoch haiku run from the Launcher: its output streams into the log until it ends.

@@ -42,6 +42,8 @@ pub fn select(s: &mut State, id: &str) {
     s.chat.editing = None;
     s.chat.send_error = None;
     s.chat.judge = None;
+    s.chat.judging = false;
+    s.chat.sending = false;
     s.chat.composer = rune::TextEdit::new("");
     let mine = s.chat.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(b) = &s.bridge {
@@ -70,7 +72,9 @@ fn on_event(s: &mut State, event: &str, data: Value) {
             Err(e) => s.chat.load_error = Some(e),
         },
         "node" => {
-            let Some(node) = data.get("node").cloned() else { return };
+            let Some(node) = data.get("node").cloned() else {
+                return;
+            };
             match parse::<Node>("node", node) {
                 Ok(node) => apply_node(s, node),
                 Err(e) => s.chat.load_error = Some(e),
@@ -82,7 +86,9 @@ fn on_event(s: &mut State, event: &str, data: Value) {
 
 /// A node the stream sent replaces the one we had.
 pub fn apply_node(s: &mut State, node: Node) {
-    let Some(chat) = s.chat.chat.as_mut() else { return };
+    let Some(chat) = s.chat.chat.as_mut() else {
+        return;
+    };
     let finished = !node.running();
     chat.nodes.insert(node.id.clone(), node);
     if finished {
@@ -101,6 +107,9 @@ fn current_plan(s: &State) -> Plan {
 /// Sends the composer's text: to every shown branch tip, or (`fork`) to the selected tip on both webs.
 pub fn send(s: &mut State, fork: bool) {
     let Some(chat) = &s.chat.chat else { return };
+    if s.chat.sending {
+        return; // Return pressed again before the last send came back
+    }
     let text = s.chat.composer.text.trim().to_owned();
     if text.is_empty() {
         s.chat.send_error = Some("write a message first".into());
@@ -135,11 +144,15 @@ pub fn send(s: &mut State, fork: bool) {
     }
     let id = chat.id.clone();
     let sent_below = parents.clone();
+    let id_back = id.clone();
     s.chat.sending = true;
     s.chat.send_error = None;
     s.net(
         move |c| c.post(&format!("chats/{id}/send"), body),
         move |s, _, r| {
+            if s.chat.selected.as_deref() != Some(id_back.as_str()) {
+                return; // sent from a chat no longer shown; `select` reset its state
+            }
             s.chat.sending = false;
             match r {
                 Ok(_) => {
@@ -158,13 +171,8 @@ fn turn_action(s: &mut State, node: &str, action: &'static str) {
     let Some(chat) = &s.chat.chat else { return };
     let path = format!("chats/{}/nodes/{node}/{action}", chat.id);
     if action == "regenerate" {
-        // The new sibling is the newest, so drop any pick in its group to show it.
-        if let Some(sw) = current_plan(s).switchers.get(node) {
-            s.chat.choices.remove(&sw.group);
-        }
-        if let Some(parent) = chat.nodes.get(node).and_then(|n| n.parent.clone()) {
-            s.chat.choices.retain(|g, _| !g.starts_with(&parent));
-        }
+        let p = current_plan(s);
+        plan::before_regenerate(&chat.nodes, &p, &mut s.chat.choices, node);
     }
     s.net(
         move |c| c.post(&path, json!({})),
@@ -178,12 +186,19 @@ fn turn_action(s: &mut State, node: &str, action: &'static str) {
 
 pub fn judge(s: &mut State) {
     let Some(chat) = &s.chat.chat else { return };
+    if s.chat.judging {
+        return;
+    }
     let id = chat.id.clone();
+    let id_back = id.clone();
     s.chat.judging = true;
     s.chat.judge = None;
     s.net(
         move |c| c.post_slow(&format!("chats/{id}/export"), json!({"judge": "sonnet-5-5"})).and_then(|v| parse::<ExportResult>("export", v)),
-        |s, _, r| {
+        move |s, _, r| {
+            if s.chat.selected.as_deref() != Some(id_back.as_str()) {
+                return; // judged a chat no longer shown
+            }
             s.chat.judging = false;
             s.chat.judge = Some(r);
         },
