@@ -341,3 +341,46 @@ async def test_a_reader_that_falls_too_far_behind_is_told_where_to_resume(bench,
         events.append(queue.get_nowait())
     assert events[-1]["type"] == "lagged" and isinstance(events[-1]["resume"], int)
     assert queue not in wb.jobs.listeners.get(job.id, set())
+
+
+async def test_inspect_view_is_not_another_process_on_its_port(tmp_path, monkeypatch):
+    import socket
+    import sys
+
+    from mirage.workbench import api as wapi
+    from mirage.workbench.runs import Runs
+
+    squatter = socket.socket()
+    squatter.bind(("127.0.0.1", 0))
+    squatter.listen()
+    port = squatter.getsockname()[1]
+    fake = tmp_path / "inspect"
+    fake.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(0.5)\n")  # never listens, then exits
+    fake.chmod(0o755)
+    monkeypatch.setattr(wapi, "_free_port", lambda: port)
+    monkeypatch.setattr(wapi, "inspect_bin", lambda: str(fake))
+    view = wapi.InspectView(Runs(tmp_path / "logs"))
+    try:
+        with pytest.raises(OSError, match="stopped at start"):
+            await view.ensure()  # the port answers, but not from this viewer
+    finally:
+        await view.stop()
+        squatter.close()
+
+
+async def test_inspect_view_hands_out_its_own_listener(tmp_path, monkeypatch):
+    import sys
+
+    from mirage.workbench import api as wapi
+    from mirage.workbench.runs import Runs
+
+    fake = tmp_path / "inspect"
+    fake.write_text(f"#!{sys.executable}\nimport http.server, sys\nhttp.server.HTTPServer(('127.0.0.1', int(sys.argv[sys.argv.index('--port') + 1])), http.server.BaseHTTPRequestHandler).serve_forever()\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(wapi, "inspect_bin", lambda: str(fake))
+    view = wapi.InspectView(Runs(tmp_path / "logs"))
+    try:
+        url = await view.ensure()
+        assert url.startswith("http://127.0.0.1:") and await view.ensure() == url
+    finally:
+        await view.stop()

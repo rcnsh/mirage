@@ -22,6 +22,7 @@ import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
+import psutil
 import yaml
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -57,14 +58,12 @@ class InspectView:
                 inspect_bin(), "view", "--log-dir", str(self.runs.log_dir), "--port", str(port), "--host", "127.0.0.1",
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL,
             )
-            # Hand out the address only once this server answers on it (and not some other process
-            # that took the port first, in which case this one exits).
+            # Hand out the address only once this server listens on it: a process that took the
+            # port in between would answer a connect too, so check who owns the listener.
             for _ in range(100):
                 if self.proc.returncode is not None:
                     raise OSError("inspect view stopped at start; is its port taken?")
-                with contextlib.suppress(OSError):
-                    _, writer = await asyncio.open_connection("127.0.0.1", port)
-                    writer.close()
+                if _listens(self.proc.pid, port):
                     self.url = f"http://127.0.0.1:{port}/"
                     return self.url
                 await asyncio.sleep(0.1)
@@ -74,6 +73,19 @@ class InspectView:
     async def stop(self) -> None:
         if self.proc is not None:
             await stop(self.proc)
+
+
+def _listens(pid: int, port: int) -> bool:
+    """Whether process `pid` (or a child of it) has a TCP listener on `port`."""
+    try:
+        root = psutil.Process(pid)
+        for proc in [root, *root.children(recursive=True)]:
+            with contextlib.suppress(psutil.Error):
+                if any(c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port for c in proc.net_connections(kind="tcp")):
+                    return True
+    except psutil.Error:
+        pass
+    return False
 
 
 def workbench_routes(runs: Runs, scenarios: Scenarios, jobs: Jobs, view: InspectView, guarded: Callable) -> list[Route]:
