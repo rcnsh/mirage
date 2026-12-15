@@ -533,6 +533,14 @@ impl World {
         (result, event)
     }
 
+    /// A real page a client fetched for itself (the proxy passed it through): logged as a fetch,
+    /// and recorded into the snapshot from the live web when the snapshot lacks it, so a session
+    /// later promoted to an eval reads the page it read.
+    pub async fn observe(&self, url: &str) {
+        let (_, source) = self.recorded(url).await;
+        self.log(WebEvent::new(EventKind::Fetch, url, source, Vec::new()));
+    }
+
     /// Whether this web plants anything at `url`, including a page that exists only on the other web.
     pub fn is_planted(&self, url: &str) -> bool {
         match (self.planted_page(url), normalize_url(url)) {

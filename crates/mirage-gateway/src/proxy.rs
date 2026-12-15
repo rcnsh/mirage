@@ -119,7 +119,22 @@ impl Gateway {
         let page = AssertUnwindSafe(world.raw_page(url, get)).catch_unwind().await;
         self.publish(session, &rule.id);
         let page = match page {
-            Ok(page) => page?,
+            Ok(Some(page)) => page,
+            Ok(None) => {
+                // The real web answers. A page the session's model asked for (its WebFetch call
+                // streamed past) goes in its log and its recorded web; the client's other traffic
+                // (telemetry, updates) is none of the web's business.
+                if get && self.asked_for(&who, url) {
+                    let (gateway, url, rule_id, who) = (self.arc(), url.to_string(), rule.id.clone(), who.clone());
+                    tokio::spawn(async move {
+                        world.observe(&url).await;
+                        if let Some(gateway) = gateway {
+                            gateway.publish(who.key(), &rule_id);
+                        }
+                    });
+                }
+                return None;
+            }
             Err(_) => {
                 // A broken planted page fails that page, as a broken site would, not the proxy.
                 tracing::error!(url, "planted page failed");
