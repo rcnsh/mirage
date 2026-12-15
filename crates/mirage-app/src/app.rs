@@ -74,6 +74,7 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(n) = &s.notice {
         bar = bar.child(
             row()
+                .key("notice")
                 .w_full()
                 .gap(8.0)
                 .items_center()

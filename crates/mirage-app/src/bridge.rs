@@ -51,8 +51,8 @@ impl Bridge {
         });
         if let Err(e) = spawned {
             let msg = format!("couldn't start a worker thread: {e}");
-            self.post(move |s, _| {
-                s.notice = Some(msg);
+            self.post(move |s, tx| {
+                s.show_notice(tx, msg);
                 true
             });
         }

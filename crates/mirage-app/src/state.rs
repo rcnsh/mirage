@@ -310,6 +310,14 @@ impl State {
         self.bridge.as_ref().map(|b| &b.backend)
     }
 
+    /// Shows `msg` under the gateway line. Notices come from background work, which Rune lands at
+    /// once, so this asks for motion: the row fades in and the screen glides down to make room
+    /// instead of jumping a row.
+    pub fn show_notice(&mut self, tx: &mut Tx, msg: impl Into<String>) {
+        self.notice = Some(msg.into());
+        tx.animated();
+    }
+
     /// Runs `work` against the engine off the UI thread, then `done` with its result. Without a
     /// bridge (scenes, unit tests) nothing happens.
     pub fn net<R: Send + 'static>(&self, work: impl FnOnce(&Backend) -> Result<R, String> + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static) {
@@ -347,7 +355,7 @@ impl State {
     pub fn load_scenarios(&self) {
         self.net(
             |b| b.scenarios().and_then(|v| parse::<Vec<ScenarioRow>>("scenarios", v)),
-            |s, _, r| match r {
+            |s, tx, r| match r {
                 Ok(rows) => {
                     s.launcher.picked.retain(|name, _| rows.iter().any(|r| &r.name == name));
                     for row in &rows {
@@ -362,7 +370,7 @@ impl State {
                     }
                     s.scenarios = rows;
                 }
-                Err(e) => s.notice = Some(format!("scenarios: {e}")),
+                Err(e) => s.show_notice(tx, format!("scenarios: {e}")),
             },
         );
     }
