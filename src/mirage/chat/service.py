@@ -198,15 +198,18 @@ class ChatService:
             # The engine state of the turn this one follows, such as the session a harness resumes.
             # (a finished one: a turn that failed or was cut short left no state to build on)
             before = next((n for n in reversed(chat.path(node.parent)) if n.role == "assistant" and n.status == "done"), None)
+            history = chat.history(node.parent)
+            known = len(chat.history(before.id)) if before else (1 if chat.system else 0)
             ctx = TurnContext(
                 chat_id=chat.id,
                 node_id=node.id,
                 scenario=chat.scenario,
                 model=chat.model,
                 system=chat.system,
-                history=chat.history(node.parent),
+                history=history,
                 world=world,
                 meta=dict(before.meta) if before else {},
+                unseen=history[known:],
             )
             turn = await engine.turn(ctx, on_message)
             node.stop_reason, node.meta, node.status = turn.stop_reason, turn.meta, "done"

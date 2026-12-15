@@ -168,18 +168,30 @@ def test_the_daemons_other_custom_headers_go_along(setup, monkeypatch):
     assert engine.environment("s")["ANTHROPIC_CUSTOM_HEADERS"] == "X-Proxy-Key: abc\nX-Mirage-Session: s"
 
 
-async def test_a_turn_below_a_failed_one_resumes_the_last_finished_session(setup, tmp_path):
+async def test_a_turn_below_a_failed_one_is_refused_rather_than_run_without_it(setup, tmp_path):
     gw, engine, svc = setup
     chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
     _, first = svc.send(chat.id, [None], "one")
     await svc.wait(chat.id)
-    _, failed = svc.send(chat.id, [first.id], "two")
+    _, failed = svc.send(chat.id, [first.id], "Use this URL: https://example.org/x")
     await svc.wait(chat.id)
     failed.status, failed.meta = "error", {}
-    svc.send(chat.id, [failed.id], "three")
+    _, after = svc.send(chat.id, [failed.id], "Try that URL again")
+    await svc.wait(chat.id)
+    assert after.status == "error" and "regenerate" in after.error
+    assert len(calls(tmp_path)) == 2  # claude never ran with a conversation missing the URL
+    again = svc.regenerate(chat.id, failed.id)  # the way on: re-run the failed turn, which resumes the first
     await svc.wait(chat.id)
     argv = calls(tmp_path)[-1]["argv"]
-    assert argv[argv.index("--resume") + 1] == "S-NEW"  # the first turn's session, not a fresh one
+    assert again.status == "done" and argv[argv.index("--resume") + 1] == "S-NEW"
+
+
+def test_the_shells_proxy_exclusions_dont_reach_claude_code(setup, monkeypatch):
+    gw, engine, svc = setup
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "www.gutenberg.org")
+    env = engine.environment("s")
+    assert env["NO_PROXY"] == env["no_proxy"] == "127.0.0.1,localhost,::1"
 
 
 async def test_the_rule_goes_even_when_claude_cant_start(setup, tmp_path):

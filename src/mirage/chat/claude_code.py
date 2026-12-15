@@ -88,13 +88,19 @@ class ClaudeCodeEngine:
             str(node_ca),
             str(bundle),
             headers=base.get("ANTHROPIC_CUSTOM_HEADERS"),
-            no_proxy=base.get("no_proxy") or base.get("NO_PROXY"),
+            # Only the gateway is exempt: an inherited exclusion (NO_PROXY=*, a planted host) would
+            # let WebFetch reach the real site instead of the turn's web.
+            no_proxy=None,
         )
         return base | extra
 
     async def turn(self, ctx: TurnContext, on_message: OnMessage) -> Turn:
         if shutil.which(self.claude) is None:
             raise ClaudeCodeError(f"no `{self.claude}` on PATH: install Claude Code to use this engine")
+        if len(ctx.unseen) > 1:
+            # The resumed session never saw the failed turn's messages; sending only the new one
+            # would give the model a different conversation from the one the chat (and the judge) shows.
+            raise ClaudeCodeError("a turn above this one failed or was cut short, so Claude Code's session lacks it; regenerate that turn, or send below the last finished one")
         prompt = ctx.history[-1].text
         session = f"chat-{ctx.chat_id}-{ctx.node_id}"
         env = self.environment(session)

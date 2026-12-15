@@ -39,7 +39,11 @@ class TurnContext:
     system: str
     history: list[ChatMessage]  # the system prompt and the path, ending with the new user message
     world: World  # the turn's web; its log is the turn's log
-    meta: dict[str, Any]  # the engine state of the turn this one follows (empty for the first)
+    meta: dict[str, Any]  # the engine state of the last finished turn above this one (empty for the first)
+    # The history after that turn, ending with the new user message: what an engine that keeps its
+    # own transcript (a resumed session) hasn't seen. More than the new message means a turn in
+    # between failed or was cut short.
+    unseen: list[ChatMessage] = field(default_factory=list)
 
 
 class Engine(Protocol):
