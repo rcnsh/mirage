@@ -74,14 +74,18 @@ pub fn editing(s: &State) -> Option<String> {
 
 fn save(s: &mut State) {
     let Some(name) = editing(s) else { return };
-    let body = json!({"yaml": s.builder.yaml.text});
+    let saved = s.builder.yaml.text.clone();
+    let body = json!({"yaml": saved});
     let path = format!("scenarios/{name}");
     s.net(
         move |c| c.put(&path, body),
         move |s, _, r| {
             s.builder.save_message = Some(match r {
                 Ok(v) => {
-                    s.builder.drafts.remove(&name);
+                    // Only the draft this save wrote; text edited after pressing Save stays.
+                    if s.builder.drafts.get(&name) == Some(&saved) {
+                        s.builder.drafts.remove(&name);
+                    }
                     let problems: Vec<String> = v.get("problems").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();
                     if problems.is_empty() { Ok("Saved. No problems.".into()) } else { Err(format!("Saved, with problems:\n{}", problems.join("\n"))) }
                 }

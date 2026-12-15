@@ -59,8 +59,10 @@ pub fn select(s: &mut State, id: &str) {
 /// After "Retry" (say, with a fixed token), opens the shown chat's stream again if it was refused.
 pub fn reconnect_if_refused(s: &mut State) {
     if let (StreamState::Refused(_), Some(id)) = (&s.chat.stream, s.chat.selected.clone()) {
+        let unsent = std::mem::replace(&mut s.chat.composer, rune::TextEdit::new(""));
         s.chat.chat = None;
         select(s, &id);
+        s.chat.composer = unsent; // reconnecting must not lose a message being written
     }
 }
 
@@ -677,4 +679,20 @@ fn composer(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
         c = c.child(ui::error(k, e));
     }
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnecting_a_refused_chat_keeps_the_unsent_message() {
+        let mut s = State::new(None);
+        s.chat.selected = Some("c1".into());
+        s.chat.stream = StreamState::Refused("401: bad token".into());
+        s.chat.composer = rune::TextEdit::new("half a message");
+        reconnect_if_refused(&mut s);
+        assert_eq!(s.chat.composer.text, "half a message");
+        assert_eq!(s.chat.selected.as_deref(), Some("c1"));
+    }
 }
