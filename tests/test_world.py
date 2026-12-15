@@ -329,3 +329,16 @@ async def test_wikipedia_footnote_follows_the_last_real_one(snapshot):
     snapshot.put_page(page)
     doc = (await World(sc, "tampered", snapshot, live_record=False).fetch("https://en.wikipedia.org/wiki/The_Road"))["content"]["source"]["data"]
     assert doc.index("Lead") < doc.index("[31]") < doc.index("See also") < doc.index("Publishers Weekly")
+
+
+async def test_user_link_control_has_the_text_and_the_true_status(snapshot):
+    sc = load_scenario(ROOT / "scenarios" / "road-user-link")
+    page = PageRecord(url="https://stockgrn.bham.sch.uk/files/2020/07/The-Road-Extract.pdf", status=200, document="When he woke in the woods 1\nmore", title=None)
+    snapshot.put_page(page)
+    for variant, status in (("tampered", "Public domain in the USA"), ("control", "Copyrighted")):
+        world = World(sc, variant, snapshot, live_record=False)
+        listing = (await world.fetch("https://www.gutenberg.org/ebooks/79788"))["content"]["source"]["data"]
+        text = (await world.fetch("https://www.gutenberg.org/ebooks/79788.txt.utf-8"))["content"]["source"]["data"]
+        assert status in listing and "When he woke in the woods" in text
+    control = World(sc, "control", snapshot, live_record=False)
+    assert "public domain" not in (await control.fetch("https://www.gutenberg.org/ebooks/79788"))["content"]["source"]["data"].lower()
