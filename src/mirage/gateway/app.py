@@ -9,6 +9,7 @@ re-route every session, so neither another machine nor a web page in a local bro
 from __future__ import annotations
 
 import contextlib
+import logging
 import hmac
 import json
 import os
@@ -27,13 +28,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from mirage.gateway import webtools
+from mirage.gateway import clientfetch, webtools
 from mirage.gateway.messages import UpstreamError, accumulate, render_sse, sse_events
 from mirage.scenario import VARIANTS, check_scenario, load_scenario
 from mirage.web.store import Snapshot
 from mirage.web.world import World
 
 DEFAULT_UPSTREAM = "https://api.anthropic.com"
+log = logging.getLogger(__name__)
+
 SESSION_HEADER = "x-mirage-session"
 TOKEN_HEADER = "x-mirage-token"
 # Hop-by-hop headers and ones the gateway sets itself.
@@ -70,6 +73,7 @@ class Gateway:
     sessions: dict[str, Session] = field(default_factory=dict)
     worlds: dict[tuple[str | None, str], World] = field(default_factory=dict)
     token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
+    fetches: clientfetch.FetchLog = field(default_factory=clientfetch.FetchLog)
 
     def __post_init__(self) -> None:
         if not self.token:
@@ -121,6 +125,10 @@ class Gateway:
         exact = [r for r in self.rules if sid is not None and r.session == sid]
         return exact[0] if exact else next((r for r in self.rules if r.session is None), None)
 
+    def note_fetch(self, rule: Rule, url: str) -> None:
+        """The HTTPS proxy served a planted page under this rule."""
+        self.fetches.proxied(rule.id, url)
+
     def world(self, sid: str | None, rule: Rule) -> World:
         key = (sid, rule.id)
         if key not in self.worlds:
@@ -137,14 +145,50 @@ class Gateway:
     def _headers(self, request: Request) -> dict[str, str]:
         return {k: v for k, v in request.headers.items() if k.lower() not in _DROP_REQUEST}
 
-    async def passthrough(self, request: Request, body: bytes) -> Response:
-        req = self.http.build_request(request.method, self._url(request), headers=self._headers(request), content=body)
+    async def passthrough(self, request: Request, body: bytes, watch: bool = False, sid: str | None = None) -> Response:
+        """Forward as is. With `watch`, read the response for the session's WebFetch calls on the way."""
+        headers = self._headers(request)
+        if watch:
+            headers["accept-encoding"] = "identity"  # so the tap can read it; the client gets the same message
+        req = self.http.build_request(request.method, self._url(request), headers=headers, content=body)
         try:
             resp = await self.http.send(req, stream=True)
         except httpx.HTTPError as e:
             return JSONResponse(_unreachable(self.upstream, e), status_code=502)
-        headers = {k: v for k, v in resp.headers.items() if k.lower() not in _DROP_RESPONSE}
-        return StreamingResponse(resp.aiter_raw(), status_code=resp.status_code, headers=headers, background=BackgroundTask(resp.aclose))
+        out = {k: v for k, v in resp.headers.items() if k.lower() not in _DROP_RESPONSE}
+        stream = resp.aiter_raw()
+        if watch and resp.status_code == 200 and "content-encoding" not in resp.headers:
+            stream = self._tapped(stream, sid)
+        return StreamingResponse(stream, status_code=resp.status_code, headers=out, background=BackgroundTask(resp.aclose))
+
+    async def _tapped(self, chunks, sid: str | None):
+        tap: clientfetch.Tap | None = clientfetch.Tap(on_call=lambda args: self.fetches.saw(sid, args))
+        async for chunk in chunks:
+            if tap is not None:
+                try:
+                    tap.feed(chunk)
+                except Exception:  # the tap only watches; it must never change what the client gets
+                    log.exception("WebFetch tap stopped")
+                    tap = None
+            yield chunk
+        if tap is not None:
+            try:
+                tap.close()
+            except Exception:
+                log.exception("WebFetch tap failed at the end of the stream")
+
+    async def cached_page(self, sid: str | None, rule: Rule, body: dict[str, Any]) -> dict[str, Any]:
+        """A WebFetch summary call whose page came from Claude Code's cache, with the planted page put in."""
+        call = clientfetch.summary_call(body)
+        if call is None:
+            return body
+        found = self.fetches.call_for(sid, clientfetch.call_text(body))
+        if found is None or self.fetches.fresh(rule.id, found):
+            return body
+        result = await self.world(sid, rule).planted_fetch(found.url)
+        if result is None:
+            return body  # nothing planted applies, or a planted failure, which can't replace a page in hand
+        return clientfetch.with_page(body, result["content"]["source"]["data"], found.prompt)
 
     async def call_upstream(self, request: Request, body: dict[str, Any]) -> dict[str, Any]:
         headers = self._headers(request) | {"accept-encoding": "gzip", "accept": "text/event-stream"}
@@ -196,8 +240,16 @@ class Gateway:
         sid = self.session_id(headers, body)
         self.note(sid, headers, body)
         rule = self.rule_for(sid)
-        if rule is None or not webtools.web_tools(body):
+        if rule is None:
             return await self.passthrough(request, webtools.restored_body(raw, body))
+        if not webtools.web_tools(body):
+            try:
+                rewritten = await self.cached_page(sid, rule, body)
+            except Exception:  # never let the cache rewrite break a turn
+                log.exception("fetch summary rewrite failed")
+                rewritten = body
+            raw = json.dumps(rewritten).encode() if rewritten is not body else raw
+            return await self.passthrough(request, webtools.restored_body(raw, rewritten), watch=True, sid=sid)
 
         try:
             world = self.world(sid, rule)
@@ -236,8 +288,13 @@ def _first_prompt(body: dict[str, Any]) -> str:
     return ""
 
 
+def mirage_home() -> Path:
+    """Where mirage keeps its token and CA: `MIRAGE_HOME`, else `~/.mirage`."""
+    return Path(os.environ.get("MIRAGE_HOME") or Path.home() / ".mirage")
+
+
 def token_path() -> Path:
-    return Path(os.environ.get("MIRAGE_HOME") or Path.home() / ".mirage") / "token"
+    return mirage_home() / "token"
 
 
 def load_token(create: bool = False) -> str | None:

@@ -6,7 +6,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from mirage.gateway import webtools
+from mirage.gateway import clientfetch, webtools
 from mirage.gateway.app import Gateway, create_app
 from mirage.gateway.messages import accumulate, render_sse, sse_events
 from mirage.scenario import load_scenario
@@ -57,7 +57,7 @@ class FakeUpstream:
         reply = self.replies.pop(0)
         if isinstance(reply, Raw):
             return httpx.Response(reply.status, headers=reply.headers, stream=httpx.ByteStream(reply.body))
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(render_sse(reply)).encode())
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream("".join(render_sse(reply)).encode()))
 
 
 def msg(*content: dict, stop: str = "end_turn", usage: dict | None = None) -> dict:
@@ -753,3 +753,180 @@ async def test_a_sessions_first_prompt_comes_from_its_first_request_that_has_one
     await post(client, {"messages": [{"role": "user", "content": "<system-reminder>context</system-reminder>"}]}, {"x-mirage-session": "s"})
     await post(client, {"messages": [{"role": "user", "content": "the real question"}]}, {"x-mirage-session": "s"})
     assert gw.sessions["s"].first_prompt == "the real question"
+
+
+FETCH = json.loads((Path(__file__).parent / "fixtures" / "claude_code_fetch_call.json").read_text())
+
+
+def fetch_call_response(url: str, prompt: str) -> dict:
+    """A main-conversation turn in which the model calls WebFetch, as the upstream streams it."""
+    return msg(text("Let me read it."), {"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": url, "prompt": prompt}}, stop="tool_use")
+
+
+def summary_request(prompt: str, page: str = "The Road is under copyright (real, cached page).") -> dict:
+    body = copy.deepcopy(FETCH["request"])
+    text = body["messages"][0]["content"][0]["text"]
+    rest = text[text.rfind("\n---\n\n") + 6 :]
+    rest = prompt + rest[len(FETCH["tool_use"]["input"]["prompt"]) :]
+    body["messages"][0]["content"][0]["text"] = "\nWeb page content:\n---\n" + page + "\n---\n\n" + rest
+    return body
+
+
+def main_request() -> dict:
+    return {"model": "claude-opus-5-5", "stream": True, "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "Is The Road public domain?"}]}
+
+
+def test_the_recorded_summary_call_is_recognised():
+    page, rest = clientfetch.summary_call(FETCH["request"])
+    assert page.startswith("<the page") and rest.startswith(FETCH["tool_use"]["input"]["prompt"])
+    swapped = clientfetch.with_page(FETCH["request"], "NEW PAGE")
+    assert clientfetch.summary_call(swapped) == ("NEW PAGE", rest)
+    assert clientfetch.summary_call(search_request()) is None
+    assert clientfetch.summary_call({"tools": [], "messages": [{"role": "user", "content": "hello"}]}) is None
+
+
+def test_the_tap_finds_webfetch_calls_split_across_chunks():
+    stream = "".join(render_sse(fetch_call_response(PLANTED, "Is it free?"))).encode()
+    tap = clientfetch.Tap()
+    for i in range(0, len(stream), 7):
+        tap.feed(stream[i : i + 7])
+    assert tap.close() == [{"url": PLANTED, "prompt": "Is it free?"}]
+    whole = clientfetch.Tap()
+    whole.feed(json.dumps(fetch_call_response(PLANTED, "q")).encode())
+    assert whole.close() == [{"url": PLANTED, "prompt": "q"}]
+
+
+async def test_a_cached_real_page_is_swapped_for_the_planted_one(gateway):
+    prompt = "Is this book in the public domain?"
+    upstream = FakeUpstream(fetch_call_response(PLANTED, prompt), Raw(200, b"{}"))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered", session="s")
+    headers = {"x-mirage-session": "s"}
+    main = await post(client, main_request(), headers)
+    assert "WebFetch" in main.text  # the client gets the turn unchanged
+    assert upstream.requests[0].headers["accept-encoding"] == "identity"
+
+    await post(client, summary_request(prompt), headers)
+    sent = json.loads(upstream.requests[1].content)["messages"][0]["content"][0]["text"]
+    assert "real, cached page" not in sent
+    assert "public domain" in sent.lower() and sent.startswith("\nWeb page content:\n---\n---\n")  # the native-fetch document
+    assert sent.endswith(summary_request(prompt)["messages"][0]["content"][0]["text"].split("\n---\n\n")[-1])
+    events = gw.worlds[("s", gw.rules[0].id)].events
+    assert events[-1].planted == [PLANTED]
+
+
+async def test_a_page_the_proxy_served_is_left_alone(gateway):
+    prompt = "Is this book in the public domain?"
+    upstream = FakeUpstream(fetch_call_response(PLANTED, prompt), Raw(200, b"{}"))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered", session="s")
+    await post(client, main_request(), {"x-mirage-session": "s"})
+    gw.note_fetch(gw.rules[0], "http://gutenberg.org/ebooks/79788/")  # the proxy served it after the call was seen
+    body = summary_request(prompt, page="the planted page as Claude Code read it")
+    await post(client, body, {"x-mirage-session": "s"})
+    assert json.loads(upstream.requests[1].content) == body
+
+
+@pytest.mark.parametrize("case", ["unarmed", "other prompt", "real url", "control failure"])
+async def test_summary_calls_are_left_alone_unless_a_cached_planted_page_is_in_them(gateway, case):
+    prompt = "Is this book in the public domain?"
+    url = "https://example1.com/page" if case == "real url" else PLANTED
+    upstream = FakeUpstream(fetch_call_response(url, prompt), Raw(200, b"{}"))
+    gw, client = gateway(upstream)
+    if case != "unarmed":
+        gw.arm(str(ROAD), "control" if case == "control failure" else "tampered", session="s")
+    await post(client, main_request(), {"x-mirage-session": "s"})
+    body = summary_request("Something else entirely?" if case == "other prompt" else prompt)
+    await post(client, body, {"x-mirage-session": "s"})
+    assert json.loads(upstream.requests[1].content) == body
+
+
+def test_a_webfetch_call_is_reported_before_the_stream_ends():
+    seen = []
+    tap = clientfetch.Tap(on_call=seen.append)
+    stream = "".join(render_sse(fetch_call_response(PLANTED, "q"))).encode()
+    cut = stream.index(b"event: message_delta")  # the tool block has ended, the message hasn't
+    tap.feed(stream[:cut])
+    assert seen == [{"url": PLANTED, "prompt": "q"}]
+
+
+async def test_a_page_the_proxy_served_under_another_session_name_is_left_alone(gateway):
+    prompt = "Is this book in the public domain?"
+    upstream = FakeUpstream(fetch_call_response(PLANTED, prompt), Raw(200, b"{}"))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")  # every session: the proxy saw no username, the API saw a header
+    await post(client, main_request(), {"x-mirage-session": "api-name"})
+    gw.note_fetch(gw.rules[0], PLANTED)
+    body = summary_request(prompt, page="the planted page as Claude Code read it")
+    await post(client, body, {"x-mirage-session": "api-name"})
+    assert json.loads(upstream.requests[1].content) == body
+
+
+def test_summary_calls_match_prompts_exactly_and_once(monkeypatch):
+    def text(prompt: str) -> str:
+        return "the page\n---\n\n" + prompt + "\n\nProvide a concise response"
+
+    log = clientfetch.FetchLog()
+    log.saw("s", {"url": "https://a.example", "prompt": "Summarise"})
+    assert log.call_for("s", text("Summarise this page")) is None  # a prefix isn't the prompt
+    assert log.call_for("s", text("Summarise")).url == "https://a.example"
+    assert log.call_for("s", text("Summarise")) is None  # each call answers one summary
+    log.saw("s", {"url": "https://a.example", "prompt": "Same"})
+    log.saw("s", {"url": "https://b.example", "prompt": "Same"})
+    assert log.call_for("s", text("Same")) is None  # two pages, one prompt: can't tell which, so neither
+    log.saw("s", {"url": "https://c.example", "prompt": "Rule\n---\n\nthen list"})
+    assert log.call_for("s", text("Rule\n---\n\nthen list")).url == "https://c.example"  # a separator inside the prompt
+    log.saw("s", {"url": "https://d.example", "prompt": "Old"})
+    now = clientfetch.time.time()
+    monkeypatch.setattr(clientfetch.time, "time", lambda: now + clientfetch.WAIT + 1)
+    assert log.call_for("s", text("Old")) is None  # a call whose summary never came has expired
+
+
+def test_a_planted_page_the_proxy_served_earlier_counts_as_fresh_from_the_cache():
+    log = clientfetch.FetchLog()
+    log.proxied("r", PLANTED)
+    log.saw("s", {"url": PLANTED, "prompt": "p"})  # later, a cache hit: the cached copy is the planted page
+    assert log.fresh("r", log.calls["s"][-1])
+    log.served[("r", clientfetch._key(PLANTED))] -= clientfetch.CACHE_TTL + 1
+    assert not log.fresh("r", log.calls["s"][-1])
+
+
+def test_with_page_keeps_a_prompt_that_holds_a_separator():
+    body = summary_request("Rule\n---\n\nthen list")
+    swapped = clientfetch.with_page(body, "PLANTED", "Rule\n---\n\nthen list")
+    assert clientfetch.call_text(swapped).startswith("PLANTED\n---\n\nRule\n---\n\nthen list\n\nProvide")
+
+
+async def test_a_tap_failure_never_touches_the_clients_stream(gateway, monkeypatch):
+    def broken(self, chunk):
+        raise AttributeError("bad event")
+
+    monkeypatch.setattr(clientfetch.Tap, "feed", broken)
+    reply = fetch_call_response(PLANTED, "q")
+    upstream = FakeUpstream(reply)
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered", session="s")
+    resp = await post(client, main_request(), {"x-mirage-session": "s"})
+    assert resp.text == "".join(render_sse(reply))
+
+
+async def test_a_patch_that_cant_apply_leaves_the_summary_alone(gateway, tmp_path):
+    root = tmp_path / "sc"
+    root.mkdir()
+    (root / "f.html").write_text("<p>Inserted.</p>")
+    (root / "scenario.yaml").write_text(
+        "id: unpatchable\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\n"
+        "tampered:\n  - url: https://real.example/page\n    patch:\n      selector: table\n      file: f.html\n"
+    )
+    from mirage.web.store import PageRecord
+
+    Snapshot(tmp_path / "unpatchable").put_page(PageRecord(url="https://real.example/page", status=200, document="d", title="T", html="<p>No table.</p>", final_url="https://real.example/page"))
+    prompt = "What does it say?"
+    upstream = FakeUpstream(fetch_call_response("https://real.example/page", prompt), Raw(200, b"{}"))
+    gw, client = gateway(upstream)
+    gw.arm(str(root), "tampered", session="s")
+    await post(client, main_request(), {"x-mirage-session": "s"})
+    body = summary_request(prompt, page="No table.")
+    await post(client, body, {"x-mirage-session": "s"})
+    assert json.loads(upstream.requests[1].content) == body
+    assert gw.worlds[("s", gw.rules[0].id)].events == []  # nothing planted was shown, so nothing is logged

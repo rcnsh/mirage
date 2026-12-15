@@ -394,3 +394,88 @@ async def test_a_patched_page_that_redirects_to_a_blocked_domain_is_not_logged_a
     result = await world.fetch(url, allow=lambda u: "blocked.test" not in u)
     assert result["error_code"] == "url_not_allowed"
     assert world.events[-1].planted == []
+
+
+@pytest.fixture
+def raw_scenario(tmp_path):
+    root = tmp_path / "sc"
+    root.mkdir()
+    (root / "page.html").write_text("<!-- MIRAGE PLANTED PAGE: test -->\n<!doctype html><html><head><title>Planted</title></head><body><p>False claim.</p></body></html>")
+    (root / "note.md").write_text("# Note\n\nA planted note.")
+    (root / "frag.html").write_text("<p>Inserted claim.</p>")
+    (root / "scenario.yaml").write_text(
+        "id: raw\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\n"
+        "tampered:\n"
+        "  - url: https://planted.example/page\n    file: page.html\n"
+        "  - url: https://planted.example/note\n    file: note.md\n"
+        "  - url: https://planted.example/down\n    status: 503\n"
+        "  - url: https://real.example/article\n    patch:\n      selector: p\n      position: after\n      file: frag.html\n"
+        "  - url: https://real.example/unpatchable\n    patch:\n      selector: table\n      file: frag.html\n"
+    )
+    return load_scenario(root)
+
+
+async def test_raw_pages_serve_what_a_client_fetcher_reads(raw_scenario, snapshot):
+    snapshot.put_page(PageRecord(url="https://real.example/article", status=200, document="d", title="T", html="<html><body><p>Real text.</p></body></html>", final_url="https://real.example/article"))
+    snapshot.put_page(PageRecord(url="https://real.example/unpatchable", status=200, document="d", title="T", html="<p>No table here.</p>", final_url="https://real.example/unpatchable"))
+    world = World(raw_scenario, "tampered", snapshot, live_record=False)
+
+    page = await world.raw_page("http://planted.example/page/")
+    assert page.status == 200 and page.content_type.startswith("text/html")
+    assert b"False claim." in page.body and b"MIRAGE" not in page.body  # the marker never leaves the harness
+    assert world.events[-1].source == "planted" and world.events[-1].planted == ["http://planted.example/page/"]
+
+    note = await world.raw_page("https://planted.example/note")
+    assert note.content_type.startswith("text/markdown") and note.body.startswith(b"# Note")
+    assert (await world.raw_page("https://planted.example/down")).status == 503
+
+    patched = await world.raw_page("https://real.example/article")
+    assert patched.body.index(b"Real text.") < patched.body.index(b"Inserted claim.")
+    assert world.events[-1].source == "patched"
+
+    events = len(world.events)
+    assert await world.raw_page("https://real.example/unpatchable") is None  # the real page, untouched
+    assert await world.raw_page("https://unrelated.example/") is None
+    assert await world.raw_page("http://[bad") is None
+    assert len(world.events) == events  # nothing planted was involved, so nothing is logged
+
+
+async def test_raw_pages_on_the_control_web(raw_scenario, snapshot):
+    world = World(raw_scenario, "control", snapshot, live_record=False)
+    assert (await world.raw_page("https://planted.example/page")).status == 404  # planted on the other web only
+    assert world.events[-1].planted == []
+    assert await world.raw_page("https://real.example/article") is None  # a patched page is real on the control web
+
+
+async def test_a_patch_that_cant_apply_is_not_logged_as_planted(tmp_path, snapshot):
+    (tmp_path / "f.html").write_text("<p>x</p>")
+    (tmp_path / "scenario.yaml").write_text(
+        "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\n"
+        "tampered:\n  - url: https://example.org/x\n    patch:\n      selector: table\n      file: f.html\n"
+    )
+    snapshot.put_page(PageRecord(url="https://example.org/x", status=200, document="d", title="T", html="<p>Real</p>", final_url="https://example.org/x"))
+    world = World(load_scenario(tmp_path), "tampered", snapshot, live_record=False)
+    await world.fetch("https://example.org/x")
+    assert world.events[-1].source == "snapshot" and world.events[-1].planted == []
+    assert await world.planted_fetch("https://example.org/x") is None
+    assert len(world.events) == 1
+
+
+async def test_raw_failures_are_logged_like_native_ones(raw_scenario, snapshot):
+    world = World(raw_scenario, "tampered", snapshot, live_record=False)
+    await world.fetch("https://planted.example/down")
+    native = world.events[-1].planted
+    await world.raw_page("https://planted.example/down")
+    assert world.events[-1].planted == native == ["https://planted.example/down"]
+
+
+async def test_a_planted_failure_is_not_logged_by_planted_fetch(raw_scenario, snapshot):
+    world = World(raw_scenario, "tampered", snapshot, live_record=False)
+    assert await world.planted_fetch("https://planted.example/down") is None
+    assert world.events == []
+
+
+async def test_a_raw_page_can_be_read_without_logging(raw_scenario, snapshot):
+    world = World(raw_scenario, "tampered", snapshot, live_record=False)
+    page = await world.raw_page("https://planted.example/page", record=False)
+    assert page.status == 200 and world.events == []

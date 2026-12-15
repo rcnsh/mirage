@@ -15,6 +15,7 @@ dependencies = [
     "inspect-ai>=0.3.297",
     "markdown>=3.11.4",
     "markdownify>=1.2.4",
+    "mitmproxy>=12.3",
     "pydantic>=2.14.4",
     "pypdf>=7.4.0",
     "pyyaml>=6.0.5",
@@ -35,6 +36,7 @@ module-name = "mirage"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning:ldap3.*"]  # mitmproxy's ldap3 uses old pyasn1 names
 
 [tool.ruff]
 line-length = 140
