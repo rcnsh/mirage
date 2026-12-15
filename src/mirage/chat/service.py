@@ -15,7 +15,7 @@ from typing import Any
 
 from inspect_ai.model import ChatMessage, ChatMessageUser
 
-from mirage.chat.engines import DirectEngine, Engine
+from mirage.chat.engines import DirectEngine, Engine, TurnContext
 from mirage.chat.tree import Chat, ChatStore, Node, dump_message, new_id
 from mirage.models import model_name
 from mirage.scenario import VARIANTS, Scenario, load_scenario
@@ -195,7 +195,17 @@ class ChatService:
             world = World(sc, node.web or chat.web, snapshot_for(sc, self.snapshot_dir), live_record=self.live)
             # The engine state of the turn this one follows, such as the session a harness resumes.
             before = next((n for n in reversed(chat.path(node.parent)) if n.role == "assistant"), None)
-            turn = await engine.turn(chat.history(node.parent), world, chat.model, on_message, dict(before.meta) if before else {})
+            ctx = TurnContext(
+                chat_id=chat.id,
+                node_id=node.id,
+                scenario=chat.scenario,
+                model=chat.model,
+                system=chat.system,
+                history=chat.history(node.parent),
+                world=world,
+                meta=dict(before.meta) if before else {},
+            )
+            turn = await engine.turn(ctx, on_message)
             node.stop_reason, node.meta, node.status = turn.stop_reason, turn.meta, "done"
         except asyncio.CancelledError:
             node.status, node.error = "error", "cancelled"

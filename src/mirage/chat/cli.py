@@ -24,7 +24,13 @@ def chat(ctx: click.Context, url: str) -> None:
 @chat.command()
 @click.argument("scenario", type=click.Path(exists=True, file_okay=False))
 @click.option("-m", "--model", default="sonnet-5-5", show_default=True)
-@click.option("--engine", default="direct", show_default=True, help="direct: mirage's web tools on the model's API.")
+@click.option(
+    "--engine",
+    type=click.Choice(["direct", "claude-code"]),
+    default="direct",
+    show_default=True,
+    help="direct: mirage's web tools on the model's API. claude-code: real Claude Code runs through the gateway.",
+)
 @click.option("--web", type=click.Choice(WEBS), default="tampered", show_default=True, help="The web turns run on until you fork.")
 @click.option("--system", help="The system prompt. Default: the scenario's.")
 @click.option("--title", default="")

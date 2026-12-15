@@ -35,13 +35,13 @@ class EchoEngine:
         self.calls: list[dict] = []
         self.gate = gate
 
-    async def turn(self, history, world, model, on_message, meta):
-        self.calls.append({"history": history, "web": world.variant, "meta": meta})
+    async def turn(self, ctx, on_message):
+        self.calls.append({"history": ctx.history, "web": ctx.world.variant, "meta": ctx.meta})
         if self.gate is not None:
             await self.gate.wait()
-        reply = ChatMessageAssistant(content=f"{world.variant}:{len(history)}", model=model)
+        reply = ChatMessageAssistant(content=f"{ctx.world.variant}:{len(ctx.history)}", model=ctx.model)
         await on_message(reply)
-        return Turn([reply], "stop", {"turns": meta.get("turns", 0) + 1})
+        return Turn([reply], "stop", {"turns": ctx.meta.get("turns", 0) + 1})
 
 
 @pytest.fixture
