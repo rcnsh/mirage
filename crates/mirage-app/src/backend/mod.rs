@@ -78,6 +78,8 @@ struct Inner {
     chat_epoch: AtomicU64,
     /// A new snapshot folder or web mode waits for running turns to finish.
     chat_pending: AtomicBool,
+    // A gateway restart the settings asked for, held while chat turns run on the gateway.
+    gateway_pending: AtomicBool,
     runs: RwLock<Arc<Runs>>,
     gateway: Supervisor,
     jobs: Arc<Jobs>,
@@ -145,6 +147,7 @@ impl Backend {
             chats: RwLock::new(chats),
             chat_epoch: AtomicU64::new(0),
             chat_pending: AtomicBool::new(false),
+            gateway_pending: AtomicBool::new(false),
             runs: RwLock::new(Arc::new(Runs::new(folders.logs))),
             gateway: Supervisor::new(port, proxy),
             jobs: Arc::default(),
@@ -196,7 +199,8 @@ impl Backend {
         write(&self.0.keys, keys);
     }
 
-    /// Replaces the chat service once no turn runs (after a snapshot folder or web mode change).
+    /// Replaces the chat service, and restarts the gateway, once no chat turn runs (after a
+    /// settings change that needs them).
     fn spawn_maintenance(&self) {
         let weak: Weak<Inner> = Arc::downgrade(&self.0);
         self.0.rt.spawn(async move {
@@ -209,6 +213,16 @@ impl Backend {
                 }
                 if b.0.chat_pending.load(Ordering::SeqCst) {
                     b.rebuild_chats_if_idle();
+                }
+                if b.0.gateway_pending.load(Ordering::SeqCst) && !b.chats_busy() {
+                    // Starting the gateway blocks on this runtime, so not from one of its workers.
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _lock = b.lock();
+                        if b.0.gateway_pending.swap(false, Ordering::SeqCst) && b.gateway_info().phase != Phase::Paused {
+                            let _ = b.start_gateway_locked();
+                        }
+                    })
+                    .await;
                 }
             }
         });
@@ -309,6 +323,7 @@ impl Backend {
     }
 
     fn start_gateway_locked(&self) -> Result<(), String> {
+        self.0.gateway_pending.store(false, Ordering::SeqCst);
         let config = match self.gateway_config() {
             Ok(c) => c,
             Err(e) => {
@@ -392,9 +407,14 @@ impl Backend {
         self.0.chat_epoch.load(Ordering::SeqCst)
     }
 
+    /// Whether this app is running a chat turn. A Claude Code turn runs through the gateway and
+    /// proxy, so neither restarts under it; turns another process runs don't count.
+    fn chats_busy(&self) -> bool {
+        self.chats().running_here() > 0
+    }
+
     fn rebuild_chats_if_idle(&self) -> bool {
-        let busy = self.chats().list().iter().any(|c| c.running > 0);
-        if busy {
+        if self.chats_busy() {
             self.0.chat_pending.store(true, Ordering::SeqCst);
             return false;
         }
@@ -766,6 +786,9 @@ impl Backend {
         if restart {
             if self.gateway_info().phase == Phase::Paused {
                 notes.push("The gateway is paused; Resume starts it on the new settings.".into());
+            } else if self.chats_busy() {
+                self.0.gateway_pending.store(true, Ordering::SeqCst);
+                notes.push("The gateway restarts on the new settings once running chat turns finish.".into());
             } else {
                 match self.start_gateway_locked() {
                     Ok(()) => notes.push(format!("The gateway restarted: {}.", self.gateway_info().summary())),
@@ -1010,6 +1033,57 @@ mod tests {
         let info = b.gateway_info();
         assert_eq!((info.phase, info.armed), (Phase::Running, 1), "kept across a failed restart");
         assert_eq!(b.0.gateway.user_rules()[0].session.as_deref(), Some("sess"));
+        b.shutdown();
+    }
+
+    /// A chat engine whose turns run until the gate opens.
+    struct Gated(tokio::sync::watch::Receiver<bool>);
+
+    #[async_trait::async_trait]
+    impl Engine for Gated {
+        async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
+            let _ = self.0.clone().wait_for(|open| *open).await;
+            Ok(mirage_chat::Turn { messages: vec![], stop_reason: Some("stop".into()), meta: Default::default() })
+        }
+    }
+
+    #[test]
+    fn a_settings_change_waits_for_running_chat_turns_before_restarting_the_gateway() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let book = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/scenarios/book");
+        let b = Backend::start(options(home.path(), repo.path())).unwrap();
+        wait_started(&b);
+        let mut s = b.settings();
+        s.gateway.port = inspect::free_port().unwrap();
+        s.gateway.proxy_port = 0;
+        s.gateway.upstream = "http://127.0.0.1:9".into();
+        b.apply_settings(s.clone()).unwrap();
+        b.start_gateway().unwrap();
+        let old_port = s.gateway.port;
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let chats = {
+            let _enter = b.0.rt.enter();
+            let config = ServiceConfig { store: ChatStore::in_home(home.path()), snapshot_dir: home.path().join("snapshots"), live: None };
+            ChatService::new(config, vec![("direct".to_owned(), Arc::new(Gated(gate)) as Arc<dyn Engine>)])
+        };
+        write(&b.0.chats, chats);
+        let chat = b.chats().create(mirage_chat::NewChat::new(book.to_str().unwrap(), "haiku-5-5")).unwrap();
+        b.chats().send(&chat.id, &[None], "hi", None).unwrap();
+        s.gateway.port = inspect::free_port().unwrap();
+        let note = b.apply_settings(s.clone()).unwrap();
+        assert!(note.contains("once running chat turns finish"), "{note}");
+        assert_eq!(b.gateway_info().port, old_port, "the turn's gateway stays up");
+        assert!(std::net::TcpStream::connect(("127.0.0.1", old_port)).is_ok());
+        open.send(true).unwrap();
+        for _ in 0..100 {
+            if b.gateway_info().port == s.gateway.port {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let info = b.gateway_info();
+        assert_eq!((info.phase, info.port), (Phase::Running, s.gateway.port), "restarted once the turn ended");
         b.shutdown();
     }
 
