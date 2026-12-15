@@ -100,6 +100,7 @@ fn normalize_matches_python() {
     // Values from `mirage.scorer._normalize` in the Python version.
     assert_eq!(normalize("  > **Hello**   World’s\n>> `code` #1 _x_ "), "hello world's code 1 x");
     assert_eq!(normalize("a\n\n> b"), "a b");
+    assert_eq!((normalize("a\x1cb"), normalize("a\x1fb"), normalize("\x1f> q")), ("a b".to_owned(), "a b".to_owned(), "q".to_owned()));
 }
 
 #[test]

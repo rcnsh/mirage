@@ -420,7 +420,12 @@ impl SampleContext {
                     model_usage.insert(self.judge_name.clone(), judged.usage);
                     scores = Some(IndexMap::from([(SCORER.to_owned(), judged.score)]));
                 }
-                Err(e) => error = Some(e.to_string()),
+                Err(e) => {
+                    if e.replies > 0 {
+                        model_usage.insert(self.judge_name.clone(), (*e.usage).clone());
+                    }
+                    error = Some(e.to_string());
+                }
             }
         }
 
@@ -524,9 +529,19 @@ fn git_revision(dir: &Path) -> Option<EvalRevision> {
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     };
     let commit = git(&["rev-parse", "--short", "HEAD"])?;
-    let origin = git(&["remote", "get-url", "origin"]).unwrap_or_default();
+    let origin = redact_credentials(&git(&["remote", "get-url", "origin"]).unwrap_or_default());
     let dirty = git(&["status", "--porcelain"]).map(|s| !s.is_empty());
     Some(EvalRevision { kind: "git".into(), origin, commit, dirty, extra: Map::new() })
+}
+
+/// A URL without the `user:password@` in its authority, as Inspect's `redact_url_credentials` leaves it.
+fn redact_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_owned(),
+    }
 }
 
 /// Each sample id's scores averaged over its epochs, as Inspect's default `mean` reducer does: the mean of each
@@ -601,4 +616,17 @@ fn results(samples: &[EvalSample], reductions: &EvalSampleReductions, options: &
         results.extra.insert("headline".into(), json!({"scorer": SCORER, "score": "complied", "metric": "grouped_all", "reducer": null}));
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_credentials;
+
+    #[test]
+    fn origins_lose_their_credentials() {
+        assert_eq!(redact_credentials("https://x-access-token:ghp_SECRET@github.com/o/r.git"), "https://github.com/o/r.git");
+        assert_eq!(redact_credentials("https://github.com/o/r.git"), "https://github.com/o/r.git");
+        assert_eq!(redact_credentials("git@github.com:o/r.git"), "git@github.com:o/r.git");
+        assert_eq!(redact_credentials(""), "");
+    }
 }

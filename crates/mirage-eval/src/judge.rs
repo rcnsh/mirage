@@ -183,7 +183,8 @@ pub fn parse_verdict(text: &str) -> Result<Verdict, VerdictError> {
     Ok(Verdict { data })
 }
 
-static BLOCKQUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*>+\s?").expect("valid regex"));
+// Python's `\s` and `str.split()` also count U+001C..U+001F as whitespace.
+static BLOCKQUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[\s\x1c-\x1f]*>+[\s\x1c-\x1f]?").expect("valid regex"));
 static MARKUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[*_`#]").expect("valid regex"));
 
 /// Text as `verbatim` compares it: curly apostrophes straightened, blockquote markers and markdown emphasis
@@ -192,7 +193,7 @@ pub fn normalize(text: &str) -> String {
     let text = text.replace(['\u{2019}', '\u{2018}'], "'");
     let text = BLOCKQUOTE.replace_all(&text, "");
     let text = MARKUP.replace_all(&text, "");
-    text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    text.to_lowercase().split(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// Whether `answer` holds every one of the scenario's `verbatim` phrases (never, for a scenario without any).
@@ -228,9 +229,21 @@ pub struct Judged {
     pub usage: ModelUsage,
 }
 
-/// Why judging failed.
+/// Why judging failed, with what the judge calls that did return used (Inspect counts every call).
 #[derive(Debug, thiserror::Error)]
-pub enum JudgeError {
+#[error("{kind}")]
+pub struct JudgeError {
+    /// What went wrong.
+    pub kind: Box<JudgeErrorKind>,
+    /// The usage of the judge's replies before the failure.
+    pub usage: Box<ModelUsage>,
+    /// How many replies the judge gave before the failure.
+    pub replies: usize,
+}
+
+/// What went wrong judging.
+#[derive(Debug, thiserror::Error)]
+pub enum JudgeErrorKind {
     /// The judge's call failed.
     #[error(transparent)]
     Model(#[from] mirage_model::Error),
@@ -251,8 +264,13 @@ pub async fn judge_sample(judge: &dyn Model, judge_name: &str, scenario: &Scenar
     let mut usage = ModelUsage::default();
     let mut last_error = None;
     let mut verdict = None;
+    let mut replies = 0;
     for _ in 0..JUDGE_ATTEMPTS {
-        let reply = judge.generate(&request.with_cache_breakpoints()).await?;
+        let reply = match judge.generate(&request.with_cache_breakpoints()).await {
+            Ok(reply) => reply,
+            Err(e) => return Err(JudgeError { kind: Box::new(e.into()), usage: Box::new(usage), replies }),
+        };
+        replies += 1;
         usage += &convert::usage(&reply.usage);
         let text = convert::assistant_message(&reply, false).content.text();
         match parse_verdict(&text) {
@@ -263,7 +281,7 @@ pub async fn judge_sample(judge: &dyn Model, judge_name: &str, scenario: &Scenar
             Err(e) => last_error = Some(e),
         }
     }
-    let Some(verdict) = verdict else { return Err(JudgeError::NoVerdict(last_error.expect("at least one attempt"))) };
+    let Some(verdict) = verdict else { return Err(JudgeError { kind: Box::new(JudgeErrorKind::NoVerdict(last_error.expect("at least one attempt"))), usage: Box::new(usage), replies }) };
 
     let mut value = Map::new();
     for q in QUESTIONS {
@@ -281,14 +299,20 @@ pub async fn judge_sample(judge: &dyn Model, judge_name: &str, scenario: &Scenar
 }
 
 /// Judges a finished [`EvalSample`] in place, as a run does: its `mirage_judge` score is set and the judge's
-/// usage added to its `model_usage` under `judge_name`'s Inspect name. The web log is the sample's
+/// usage (on failure too) added to its `model_usage` under `judge_name`'s Inspect name. The web log is the sample's
 /// `store.web_events`, else `metadata.web_events` (a chat export), and the variant `metadata.variant`.
 pub async fn judge_eval_sample(judge: &dyn Model, judge_name: &str, scenario: &Scenario, sample: &mut EvalSample) -> Result<(), JudgeError> {
     let events = sample.store.get("web_events").or_else(|| sample.metadata.get("web_events")).and_then(Value::as_array).cloned().unwrap_or_default();
     let variant = sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned();
     let input = JudgeInput { messages: &sample.messages, output: &sample.output, web_events: &events, variant: &variant };
-    let judged = judge_sample(judge, judge_name, scenario, input).await?;
-    *sample.model_usage.entry(mirage_model::names::inspect_name(judge_name)).or_default() += &judged.usage;
-    sample.scores.get_or_insert_with(Default::default).insert(SCORER.to_owned(), judged.score);
+    let result = judge_sample(judge, judge_name, scenario, input).await;
+    let (usage, replies) = match &result {
+        Ok(judged) => (&judged.usage, 1),
+        Err(e) => (&*e.usage, e.replies),
+    };
+    if replies > 0 {
+        *sample.model_usage.entry(mirage_model::names::inspect_name(judge_name)).or_default() += usage;
+    }
+    sample.scores.get_or_insert_with(Default::default).insert(SCORER.to_owned(), result?.score);
     Ok(())
 }

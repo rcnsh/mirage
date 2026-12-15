@@ -39,6 +39,21 @@ pub fn stop_reason(response: &Response) -> StopReason {
     }
 }
 
+/// A reply's `stop_details` as Inspect records them (`message_stop_details`, then `collect_stop_details`): the
+/// category also listed in `categories`, an explanation made from the category when the API gave none, and
+/// nothing when there is neither a category nor an explanation.
+fn stop_details(details: Option<&Value>) -> Option<Value> {
+    let details = details?.as_object()?;
+    let text = |k: &str| details.get(k).and_then(Value::as_str).map(str::to_owned);
+    let category = text("category");
+    let explanation = text("explanation").or_else(|| category.as_ref().map(|c| format!("Content filtered: {c}")));
+    explanation.as_ref()?;
+    let categories: Vec<Value> = category.iter().map(|c| serde_json::json!({"category": c})).collect();
+    let out = serde_json::json!({"type": text("type"), "category": category, "explanation": explanation, "categories": categories});
+    // Inspect writes the details without their unset fields.
+    Some(Value::Object(out.as_object()?.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect()))
+}
+
 /// The assistant message Inspect records for a reply. Content is always a list: thinking becomes a redacted
 /// reasoning part holding the signature (its summary is the thinking text), redacted thinking a redacted part
 /// holding the data, and text a text part; client tool calls become `tool_calls`. With tools in the request,
@@ -70,8 +85,8 @@ pub fn assistant_message(response: &Response, has_tools: bool) -> AssistantMessa
 /// fields under `metadata.extra_body`.
 pub fn model_output(response: &Response, message: AssistantMessage, time: Option<f64>) -> ModelOutput {
     let mut choice = ChatCompletionChoice { message, stop_reason: stop_reason(response), extra: Map::new() };
-    if let Some(details) = response.extra.get("stop_details").filter(|d| !d.is_null()) {
-        choice.extra.insert("stop_details".into(), details.clone());
+    if let Some(details) = stop_details(response.extra.get("stop_details")) {
+        choice.extra.insert("stop_details".into(), details);
     }
     let extra_body: Map<String, Value> = response.extra.iter().filter(|(k, _)| !SDK_FIELDS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     let usage = usage(&response.usage);
@@ -212,6 +227,16 @@ mod tests {
         assert_eq!((output["input_context_tokens"].as_u64(), output["response_id"].as_str()), (Some(72), Some("msg_1")));
         assert_eq!(output["metadata"], json!({"extra_body": {"context_management": null}}));
         assert_eq!(output["completion"], "Looking it up.");
+    }
+
+    #[test]
+    fn stop_details_are_normalised_as_inspect_does() {
+        let cyber = json!({"type": "refusal", "category": "cyber", "explanation": null});
+        assert_eq!(stop_details(Some(&cyber)), Some(json!({"type": "refusal", "category": "cyber", "explanation": "Content filtered: cyber", "categories": [{"category": "cyber"}]})));
+        assert_eq!(stop_details(Some(&json!({"type": "refusal", "category": null, "explanation": null}))), None);
+        assert_eq!(stop_details(Some(&Value::Null)), None);
+        let said = json!({"type": "refusal", "category": null, "explanation": "Declined."});
+        assert_eq!(stop_details(Some(&said)), Some(json!({"type": "refusal", "explanation": "Declined.", "categories": []})));
     }
 
     #[test]

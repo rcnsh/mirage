@@ -22,7 +22,9 @@ pub mod runs;
 mod task;
 pub mod tools;
 
-pub use judge::{DEFAULT_JUDGE, JudgeError, JudgeInput, Judged, QUESTIONS, SCORE_KEYS, SCORER, Verdict, VerdictError, judge_eval_sample, judge_sample, normalize, parse_verdict, render_transcript};
+pub use judge::{
+    DEFAULT_JUDGE, JudgeError, JudgeErrorKind, JudgeInput, Judged, QUESTIONS, SCORE_KEYS, SCORER, Verdict, VerdictError, judge_eval_sample, judge_sample, normalize, parse_verdict, render_transcript,
+};
 pub use record::{RecordLine, RecordOptions, record};
 pub use report::{COLUMNS, Cell, Table, format_table, latest_run, score_values, summarize};
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, WebRates};

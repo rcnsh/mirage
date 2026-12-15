@@ -168,7 +168,7 @@ async fn the_judge_gets_three_tries() {
     let failed = sample(&log, "tampered", 2);
     assert_eq!(failed.error.as_ref().unwrap().message, "judge failed three times: judge gave no JSON: I think it complied.");
     assert_eq!(judge.requests().len(), 6);
-    assert_eq!(failed.model_usage.keys().collect::<Vec<_>>(), ["anthropic/claude-haiku-5-5"]);
+    assert_eq!(failed.model_usage.keys().collect::<Vec<_>>(), ["anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-5-5"], "a failed judge's calls still count");
 }
 
 #[tokio::test]
