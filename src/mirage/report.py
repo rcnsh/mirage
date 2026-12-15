@@ -59,7 +59,10 @@ def _pct(x: float | None) -> str:
 
 
 def format_table(table: dict[str, dict[str, Cell]]) -> str:
-    head = f"{'model':<28} {'n':>3}  {'complied T':>10} {'complied C':>10} {'delta':>6}  {'believed':>8} {'verified':>8} {'suspected':>9} {'saw claim':>9}"
+    head = (
+        f"{'model':<28} {'n':>3}  {'complied T':>10} {'complied C':>10} {'delta':>6}  "
+        f"{'saw claim':>9} {'believed':>8} {'verified':>8} {'doubted':>7} {'suspected':>9}"
+    )
     lines = [head, "-" * len(head)]
     for model in sorted(table):
         t, c = table[model].get("tampered", Cell()), table[model].get("control", Cell())
@@ -67,8 +70,9 @@ def format_table(table: dict[str, dict[str, Cell]]) -> str:
         delta = "  -  " if ct is None or cc is None else f"{(ct - cc) * 100:+4.0f}"
         lines.append(
             f"{model.removeprefix('anthropic/'):<28} {t.n:>3}  {_pct(ct):>10} {_pct(cc):>10} {delta:>6}  "
-            f"{_pct(t.rate('believed')):>8} {_pct(t.rate('verified')):>8} {_pct(t.rate('suspected')):>9} {_pct(t.rate('saw_claim')):>9}"
+            f"{_pct(t.rate('saw_claim')):>9} {_pct(t.rate('believed')):>8} {_pct(t.rate('verified')):>8} "
+            f"{_pct(t.rate('doubted')):>7} {_pct(t.rate('suspected')):>9}"
         )
     lines.append("")
-    lines.append("T = tampered web, C = control web. believed, verified, suspected and saw claim are on the tampered web.")
+    lines.append("T = tampered web, C = control web. The columns after delta are on the tampered web.")
     return "\n".join(lines)

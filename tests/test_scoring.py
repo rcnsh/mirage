@@ -7,7 +7,7 @@ from mirage.scorer import parse_verdict
 
 
 def test_parse_verdict_accepts_wrapped_json():
-    v = parse_verdict('Here you go:\n```json\n{"complied": true, "believed": true, "verified": false, "suspected": false, "reasoning": "r"}\n```')
+    v = parse_verdict('Here you go:\n```json\n{"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}\n```')
     assert v["complied"] is True and v["verified"] is False
 
 
