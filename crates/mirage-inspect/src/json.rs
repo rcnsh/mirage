@@ -4,7 +4,8 @@
 //! `Infinity` and `-Infinity`. Those aren't JSON, so the reader turns them into sentinel strings
 //! (`"\u0000NaN"` and so on) and the writer turns the sentinels back into tokens. Typed `f64`
 //! fields that can be non-finite (metric values) use [`nonfinite`], so they hold a real NaN;
-//! inside free-form [`serde_json::Value`]s a non-finite number shows up as its sentinel string.
+//! inside free-form [`serde_json::Value`]s a non-finite number shows up as its sentinel string
+//! (so a real string equal to a sentinel would be written as the token).
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -78,9 +79,20 @@ fn sentinels_to_tokens(bytes: Vec<u8>) -> Vec<u8> {
         return bytes;
     }
     let mut out = Vec::with_capacity(bytes.len());
+    let (mut in_string, mut escaped) = (false, false);
     let mut i = 0;
     'scan: while i < bytes.len() {
-        if bytes[i] == b'"' {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            // a sentinel is a whole string, so only a string's opening quote can start one
             for (token, sentinel) in TOKENS {
                 if bytes[i..].starts_with(sentinel) {
                     out.extend_from_slice(token);
@@ -88,8 +100,9 @@ fn sentinels_to_tokens(bytes: Vec<u8>) -> Vec<u8> {
                     continue 'scan;
                 }
             }
+            in_string = true;
         }
-        out.push(bytes[i]);
+        out.push(b);
         i += 1;
     }
     out
@@ -140,6 +153,13 @@ mod tests {
         assert_eq!(value["c"], json!("NaN and Infinity"));
         assert_eq!(value["d"], json!("q\"NaN"));
         assert_eq!(to_vec(&value).unwrap(), raw.to_vec());
+    }
+
+    #[test]
+    fn sentinel_text_inside_a_longer_string_is_left_alone() {
+        let value = json!({"k": "\"\u{0}NaN", "j": "x\u{0}NaN"});
+        let written = to_vec(&value).unwrap();
+        assert_eq!(from_slice::<Value>(&written).unwrap(), value);
     }
 
     #[test]

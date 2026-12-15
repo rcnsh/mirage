@@ -14,7 +14,7 @@
 //! atomically replaces the log file with it, so the file on disk is always a valid zip, as
 //! Inspect does it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -53,11 +53,11 @@ struct LogStart {
     plan: EvalPlan,
 }
 
-/// A sample member's key, from its name: the id as written in the name, and the epoch.
+/// A sample member's key: the sample id and epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SampleKey {
-    /// The sample id as it appears in the member name.
-    pub id: String,
+    /// The sample id (typed from the summaries; an id they don't list is taken as a string).
+    pub id: SampleId,
     /// The epoch.
     pub epoch: u32,
     member: String,
@@ -67,18 +67,12 @@ impl SampleKey {
     fn parse(member: &str) -> Option<Self> {
         let rest = member.strip_prefix("samples/")?.strip_suffix(".json")?;
         let (id, epoch) = rest.rsplit_once("_epoch_")?;
-        Some(Self { id: id.to_string(), epoch: epoch.parse().ok()?, member: member.to_string() })
+        Some(Self { id: SampleId::Str(id.to_string()), epoch: epoch.parse().ok()?, member: member.to_string() })
     }
 
     /// The zip member holding the sample.
     pub fn member(&self) -> &str {
         &self.member
-    }
-
-    /// Inspect's sample order: by epoch, then id (numeric ids zero-padded so they sort as numbers).
-    fn sort_key(&self) -> (u32, String) {
-        let id = if self.id.parse::<i64>().is_ok() { format!("{:0>20}", self.id) } else { self.id.clone() };
-        (self.epoch, id)
     }
 }
 
@@ -175,10 +169,17 @@ impl<R: Read + Seek> EvalLogReader<R> {
         if self.has_member(REDUCTIONS_JSON) { self.member(REDUCTIONS_JSON).map(Some) } else { Ok(None) }
     }
 
-    /// The samples in the log, in Inspect's order.
-    pub fn sample_keys(&self) -> Vec<SampleKey> {
+    /// The samples in the log, in Inspect's order: by epoch, then id. Member names don't say
+    /// whether an id is an int, so the summaries decide (Inspect pads int ids to sort them).
+    pub fn sample_keys(&mut self) -> Vec<SampleKey> {
+        let typed: HashMap<(String, u32), SampleId> = self.summaries().unwrap_or_default().into_iter().map(|s| ((s.id.to_string(), s.epoch), s.id)).collect();
         let mut keys: Vec<SampleKey> = self.names.iter().filter_map(|n| SampleKey::parse(n)).collect();
-        keys.sort_by_cached_key(SampleKey::sort_key);
+        for key in &mut keys {
+            if let Some(id) = typed.get(&(key.id.to_string(), key.epoch)) {
+                key.id = id.clone();
+            }
+        }
+        keys.sort_by_cached_key(|k| (k.epoch, k.id.sort_key()));
         keys
     }
 
@@ -200,7 +201,9 @@ impl<R: Read + Seek> EvalLogReader<R> {
             log.reductions = self.reductions()?;
         }
         if !header_only {
-            log.samples = Some(self.samples().collect::<Result<_>>()?);
+            let mut samples: Vec<EvalSample> = self.samples().collect::<Result<_>>()?;
+            samples.sort_by_cached_key(|s| (s.epoch, s.id.sort_key()));
+            log.samples = Some(samples);
         }
         Ok(log)
     }

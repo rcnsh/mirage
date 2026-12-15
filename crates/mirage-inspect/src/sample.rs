@@ -20,6 +20,19 @@ pub enum SampleId {
     Str(String),
 }
 
+impl SampleId {
+    /// Inspect's sort key (`sort_samples`): an int id as `str(id).zfill(20)`, a string as it is.
+    pub(crate) fn sort_key(&self) -> String {
+        match self {
+            Self::Str(s) => s.clone(),
+            Self::Int(n) => {
+                let sign = if *n < 0 { "-" } else { "" };
+                format!("{sign}{:0>width$}", n.unsigned_abs(), width = 20 - sign.len())
+            }
+        }
+    }
+}
+
 impl Default for SampleId {
     fn default() -> Self {
         Self::Str(String::new())
@@ -315,7 +328,8 @@ fn thin_text(text: &str) -> String {
         Some((cut, _)) => &text[..cut],
         None => text,
     };
-    let words: Vec<&str> = scanned.split_whitespace().collect();
+    // Python's str.split() also splits on the ASCII separators \x1c-\x1f, which Rust doesn't count as whitespace
+    let words: Vec<&str> = scanned.split(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)).filter(|w| !w.is_empty()).collect();
     let joined = words.join(" ");
     if joined.chars().count() <= THIN_TEXT_WIDTH {
         return joined;
@@ -414,6 +428,14 @@ mod tests {
         assert!(thinned.ends_with("word...") && thinned.chars().count() <= 1024);
         assert_eq!(thinned.chars().count(), 1022); // 204 words: 204*5-1 = 1019, + "..."
         assert_eq!(thin_text(&"x".repeat(2000)), "...");
+        assert_eq!(thin_text("a\x1fb\x1ec\u{a0}d"), "a b c d");
+    }
+
+    #[test]
+    fn ids_sort_like_inspects_sort_samples() {
+        let mut ids: Vec<SampleId> = vec!["9".into(), "b".into(), "10".into(), 3.into(), (-10).into(), (-5).into()];
+        ids.sort_by_key(SampleId::sort_key);
+        assert_eq!(ids, vec![SampleId::Int(-5), SampleId::Int(-10), SampleId::Int(3), "10".into(), "9".into(), "b".into()]);
     }
 
     #[test]

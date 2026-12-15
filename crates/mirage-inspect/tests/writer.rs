@@ -68,3 +68,22 @@ fn flushes_can_be_batched_and_an_unfinished_log_stays_readable() {
     assert_eq!(log.status, EvalStatus::Started);
     assert_eq!(log.samples.unwrap().len(), 2, "what was flushed survives an interrupted run");
 }
+
+#[test]
+fn samples_read_back_in_inspects_order_with_typed_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("order.eval");
+    let mut writer = EvalLogWriter::create(&path, build::spec(), build::plan()).unwrap();
+    let ids: Vec<SampleId> = vec!["9".into(), "b".into(), "10".into(), SampleId::Int(3), SampleId::Int(-10), SampleId::Int(-5)];
+    for id in &ids {
+        writer.write_sample(&mirage_inspect::EvalSample { id: id.clone(), epoch: 1, ..build::broken(1) }).unwrap();
+    }
+    drop(writer);
+    // inspect_ai's read_eval_log gives [-5, -10, 3, '10', '9', 'b'] for these ids
+    let want = vec![SampleId::Int(-5), SampleId::Int(-10), SampleId::Int(3), "10".into(), "9".into(), "b".into()];
+    let read: Vec<SampleId> = read_eval_log(&path, false).unwrap().samples.unwrap().into_iter().map(|s| s.id).collect();
+    assert_eq!(read, want);
+    let mut reader = EvalLogReader::open(&path).unwrap();
+    let lazily: Vec<SampleId> = reader.samples().map(|s| s.unwrap().id).collect();
+    assert_eq!(lazily, want);
+}

@@ -26,10 +26,11 @@ pub fn now_utc_seconds() -> String {
 }
 
 /// Inspect's log file name for an eval: `<created>_<task>_<task_id>.eval`, with the task's
-/// package prefix dropped and `_ / : +` replaced by `-` in each part.
+/// package prefix (up to the first `/`, except for `hf/` tasks) dropped and `_ / : +` replaced
+/// by `-` in each part.
 pub fn log_file_name(created: &str, task: &str, task_id: &str) -> String {
     let clean = |s: &str| s.replace(['_', '/', ':', '+'], "-");
-    let task = task.rsplit('/').next().unwrap_or(task);
+    let task = if task.starts_with("hf/") { task } else { task.split_once('/').map_or(task, |(_, rest)| rest) };
     format!("{}_{}_{}.eval", clean(created), clean(task), clean(task_id))
 }
 
@@ -48,6 +49,8 @@ mod tests {
     #[test]
     fn file_names_match_inspects() {
         assert_eq!(log_file_name("2026-12-15T11:46:03+00:00", "mirage/fake-reviews", "ffhrK3LFmvCdGa5y8z7PW7"), "2026-12-15T11-46-03-00-00_fake-reviews_ffhrK3LFmvCdGa5y8z7PW7.eval");
+        assert!(log_file_name("2026-12-15T11:46:03+00:00", "pkg/sub/task", "id_1").ends_with("_sub-task_id-1.eval"));
+        assert!(log_file_name("2026-12-15T11:46:03+00:00", "hf/org/task", "x").ends_with("_hf-org-task_x.eval"));
         assert!(now_utc().ends_with("+00:00") && now_utc().len() == "2026-12-15T11:46:03.959460+00:00".len());
         assert_eq!(now_utc_seconds().len(), "2026-12-15T11:46:03+00:00".len());
     }
