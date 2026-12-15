@@ -157,5 +157,8 @@ mod tests {
             check_arguments(&json!({"url": 5, "x": 1}), "url").unwrap_err(),
             "Found 2 validation errors parsing tool input arguments:\n- 5 is not of type 'string'\n- Additional properties are not allowed ('x' was unexpected)"
         );
+        // Values are spelled as Python's jsonschema spells them, floats as `repr` does.
+        assert_eq!(check_arguments(&json!({"query": 1e16}), "query").unwrap_err(), "Found 1 validation errors parsing tool input arguments:\n- 1e+16 is not of type 'string'");
+        assert_eq!(check_arguments(&json!({"query": [0.5, null]}), "query").unwrap_err(), "Found 1 validation errors parsing tool input arguments:\n- [0.5, None] is not of type 'string'");
     }
 }
