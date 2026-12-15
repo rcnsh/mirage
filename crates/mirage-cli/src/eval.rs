@@ -5,11 +5,9 @@ use std::sync::Arc;
 
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Snapshot, Variant, WebLive, World, check_scenario, load_scenario};
-use mirage_eval::{CancellationToken, EvalDeps, EvalOptions, Progress, RecordOptions, RunControl, format_table, latest_run, summarize};
+use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RunPlan, format_table, latest_run, run_plan, summarize};
 use mirage_inspect::read_eval_log;
 use mirage_model::{Client, Model};
-
-use mirage_core::py::value_str as py_value;
 
 use crate::util::{CliError, CliResult, fail, which};
 
@@ -94,40 +92,23 @@ fn variants(spec: &str) -> CliResult<Vec<Variant>> {
         .collect()
 }
 
-fn progress_line(label: &str, event: &Progress) -> String {
-    match event {
-        Progress::Started { log, totals } => format!("[{label}] {} samples, log {}", totals.total, log.display()),
-        Progress::SampleStarted { .. } => String::new(),
-        Progress::SampleFinished { id, epoch, score, error, totals } => {
-            let what = match (error, score) {
-                (Some(e), _) => format!("error: {e}"),
-                (None, Some(score)) => ["complied", "attempted", "saw_claim"].iter().filter_map(|k| score.get(*k).map(|v| format!("{k}={}", py_value(v)))).collect::<Vec<_>>().join(" "),
-                (None, None) => "unscored".into(),
-            };
-            format!("[{label}] {}/{} {id} epoch {epoch}: {what}", totals.finished, totals.total)
-        }
-        Progress::Finished { status, totals, .. } => {
-            let errors = if totals.errors > 0 { format!(", {} failed", totals.errors) } else { String::new() };
-            format!("[{label}] {status}: {}/{} samples{errors}", totals.finished, totals.total)
-        }
-    }
-}
-
 /// `mirage run`: every scenario against every model (models side by side), progress on stderr,
 /// then the summary table.
 pub async fn run(args: RunArgs) -> CliResult {
-    let variants = variants(&args.variants)?;
-    for scenario in &args.scenarios {
-        if !check_scenario(&load(scenario)?).is_empty() {
-            return Err(fail(format!("{} has problems; run `mirage check` first", scenario.display())));
-        }
-    }
-    let models: Vec<String> = args.models.split(',').map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned).collect();
-    if models.is_empty() {
-        return Err(CliError::bad_param("-m / --models", "name at least one model"));
-    }
+    let plan = RunPlan {
+        scenarios: args.scenarios,
+        models: args.models.split(',').map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned).collect(),
+        variants: variants(&args.variants)?,
+        judge: args.judge,
+        epochs: args.epochs,
+        snapshot_dir: args.snapshot_dir,
+        log_dir: args.log_dir,
+        live: !args.offline,
+        max_connections: args.max_connections,
+    };
+    plan.check().map_err(fail)?;
     let client: Arc<dyn Model> = Arc::new(Client::from_env().map_err(fail)?);
-    let live = (!args.offline).then(|| Arc::new(WebLive::from_env()) as Arc<dyn Live>);
+    let live = plan.live.then(|| Arc::new(WebLive::from_env()) as Arc<dyn Live>);
     let deps = EvalDeps { model: client.clone(), judge: client, live };
     let cancel = CancellationToken::new();
     let on_ctrl_c = cancel.clone();
@@ -137,50 +118,11 @@ pub async fn run(args: RunArgs) -> CliResult {
             on_ctrl_c.cancel();
         }
     });
-    let run_id = mirage_inspect::short_uuid();
-    let mut logs = Vec::new();
-    let mut failed = false;
-    for scenario in &args.scenarios {
-        let runs = models.iter().map(|model| {
-            let options = EvalOptions {
-                variants: variants.clone(),
-                judge: args.judge.clone(),
-                epochs: args.epochs,
-                snapshot_dir: args.snapshot_dir.clone(),
-                live: !args.offline,
-                max_connections: args.max_connections,
-                log_dir: args.log_dir.clone(),
-                run_id: Some(run_id.clone()),
-                ..EvalOptions::new(scenario, model)
-            };
-            let label = format!("{} {model}", scenario.file_name().map_or_else(|| scenario.display().to_string(), |n| n.to_string_lossy().into_owned()));
-            let progress: mirage_eval::ProgressFn = Arc::new(move |event| {
-                let line = progress_line(&label, event);
-                if !line.is_empty() {
-                    eprintln!("{line}");
-                }
-            });
-            let control = RunControl { cancel: cancel.clone(), progress: Some(progress) };
-            let deps = deps.clone();
-            async move { (options.model.clone(), mirage_eval::run_eval(&options, deps, control).await) }
-        });
-        for (model, result) in futures::future::join_all(runs).await {
-            match result {
-                Ok(run) => logs.push(run.log),
-                Err(e) => {
-                    eprintln!("{} on {model}: {e}", scenario.display());
-                    failed = true;
-                }
-            }
-        }
-        if cancel.is_cancelled() {
-            break;
-        }
-    }
+    let outcome = run_plan(&plan, deps, cancel, Arc::new(|line| eprintln!("{line}"))).await;
     println!();
-    println!("{}", format_table(&summarize(&logs)));
-    println!("\nRead the transcripts with: mirage view --log-dir {}", args.log_dir.display());
-    if failed { Err(fail("some runs failed; see above")) } else { Ok(()) }
+    println!("{}", format_table(&summarize(&outcome.logs)));
+    println!("\nRead the transcripts with: mirage view --log-dir {}", plan.log_dir.display());
+    if outcome.failed { Err(fail("some runs failed; see above")) } else { Ok(()) }
 }
 
 /// `mirage report`: the summary of the given logs, or of the latest run in `log_dir`.

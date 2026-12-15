@@ -331,3 +331,52 @@ async fn a_panicking_web_fails_its_sample_not_the_run() {
     assert_eq!(sample(&log, "tampered", 1).error.as_ref().unwrap().message, "the web failed: the renderer broke");
     assert!(sample(&log, "control", 1).scores.is_some());
 }
+
+fn plan(dir: &std::path::Path, scenarios: usize) -> mirage_eval::RunPlan {
+    mirage_eval::RunPlan {
+        scenarios: vec![book(); scenarios],
+        models: vec!["haiku-5-5".into(), "sonnet-5-5".into()],
+        variants: vec![Variant::Control],
+        judge: "sonnet-5-5".into(),
+        epochs: 1,
+        snapshot_dir: dir.join("snapshots"),
+        log_dir: dir.join("logs"),
+        live: false,
+        max_connections: 1,
+    }
+}
+
+#[tokio::test]
+async fn a_plan_runs_every_scenario_on_every_model_under_one_run_id() {
+    let dir = workspace();
+    let model = Arc::new(ScriptedModel::new((0..4).map(|_| answer("No."))));
+    let judge = Arc::new(ScriptedModel::new((0..4).map(|_| verdict(false))));
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let outcome = mirage_eval::run_plan(&plan(dir.path(), 2), EvalDeps { model, judge, live: None }, Default::default(), Arc::new(move |l| sink.lock().unwrap().push(l))).await;
+    assert!(!outcome.failed && !outcome.cancelled);
+    assert_eq!(outcome.logs.len(), 4);
+    assert!(outcome.logs.iter().all(|l| l.eval.run_id == outcome.logs[0].eval.run_id));
+    let lines = lines.lock().unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("[book haiku-5-5] 1/1 control epoch 1: complied=0 attempted=0 saw_claim=0")), "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_cancelled_plan_stops_before_the_next_scenario() {
+    let dir = workspace();
+    let cancel = mirage_eval::CancellationToken::new();
+    cancel.cancel();
+    let deps = EvalDeps { model: Arc::new(ScriptedModel::default()), judge: Arc::new(ScriptedModel::default()), live: None };
+    let outcome = mirage_eval::run_plan(&plan(dir.path(), 2), deps, cancel, Arc::new(|_| {})).await;
+    assert!(outcome.cancelled);
+    assert_eq!(outcome.logs.len(), 2, "the first scenario's two models, marked cancelled");
+    assert!(outcome.logs.iter().all(|l| l.status == EvalStatus::Cancelled));
+}
+
+#[test]
+fn a_plan_is_checked_before_it_runs() {
+    let dir = workspace();
+    assert_eq!(mirage_eval::RunPlan { models: vec![], ..plan(dir.path(), 1) }.check().unwrap_err(), "name at least one model");
+    assert_eq!(mirage_eval::RunPlan { epochs: 0, ..plan(dir.path(), 1) }.check().unwrap_err(), "epochs must be at least 1");
+    assert!(plan(dir.path(), 1).check().is_ok());
+}
