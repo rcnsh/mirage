@@ -47,6 +47,15 @@ async def test_scenarios_list_and_show_their_pages(bench):
     assert detail["yaml"].startswith("# A copyrighted") and any(p["url"] == PLANTED and p["web"] == "tampered" for p in detail["pages"])
 
 
+async def test_scenarios_give_their_folder_for_chat_and_gateway_calls(bench, tmp_path):
+    # The app sends this path back as `scenario` when it starts a chat or arms the gateway.
+    wb, client = bench
+    folder = str((tmp_path / "scenarios" / "road").resolve())
+    rows = (await client.get("/mirage/api/scenarios", headers=H)).json()
+    assert rows[0]["path"] == folder
+    assert (await client.get("/mirage/api/scenarios/road", headers=H)).json()["path"] == folder
+
+
 async def test_a_page_preview_shows_what_the_model_reads_on_each_web(bench):
     wb, client = bench
     got = (await client.get("/mirage/api/scenarios/road/page", params={"url": PLANTED}, headers=H)).json()
