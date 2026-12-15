@@ -37,7 +37,13 @@ pub fn error(k: &Kit, msg: &str) -> El {
     if crate::api::is_connection_error(msg) {
         return el();
     }
-    Callout::danger().description(msg.to_owned()).build(k)
+    Callout::danger().description(sentence(msg)).build(k)
+}
+
+/// `msg` with its first letter capitalised: messages are often built as "rename failed: …".
+pub fn sentence(msg: &str) -> String {
+    let mut chars = msg.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 pub fn warning(k: &Kit, msg: &str) -> El {

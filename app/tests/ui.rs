@@ -109,7 +109,7 @@ fn delete_asks_first() {
 }
 
 #[test]
-fn a_down_daemon_is_reported_once_in_the_connection_bar() {
+fn a_down_daemon_is_one_line_in_the_connection_bar_with_fixes_on_hover() {
     use mirage_app::state::Conn;
     let why = "can't reach the daemon at http://127.0.0.1:8790: io: Connection refused (os error 61)";
     let mut s = State::new(None);
@@ -119,7 +119,10 @@ fn a_down_daemon_is_reported_once_in_the_connection_bar() {
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(DT);
-    let mentions = rt.elements().iter().filter(|e| e.text.as_deref().is_some_and(|t| t.contains("can't reach"))).count();
-    assert_eq!(mentions, 1, "only the connection bar's warning");
+    let els = rt.elements();
+    assert!(!els.iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("can't reach"))), "no raw error anywhere");
+    assert!(els.iter().any(|e| e.text.as_deref() == Some("Not running")));
+    let tip = els.iter().find(|e| e.key.as_deref() == Some("conn-help")).and_then(|e| e.help.clone()).expect("a hover tip");
+    assert!(tip.contains("mirage serve"));
     assert!(rt.find("notice-dismiss").is_none());
 }

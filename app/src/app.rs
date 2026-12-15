@@ -38,32 +38,20 @@ fn nav(s: &State, k: &Kit) -> El {
 }
 
 fn connection_bar(s: &State, k: &Kit) -> El {
-    let (color, status) = match &s.conn {
-        Conn::Up => (k.c.success.icon, "connected".to_owned()),
-        Conn::Unknown => (k.c.icon_faint, if s.online() { "connecting…".to_owned() } else { "offline preview".to_owned() }),
-        Conn::Down(_) => (k.c.danger.icon, "not reachable".to_owned()),
-    };
-    let mut bar = col().key("conn-bar").w_full().px(16.0).py(8.0).gap(6.0).fill(k.c.bg_base).border(1.0, k.c.border_weak).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(ui::dot(color))
-            .child(text("Daemon").font(k.ty.ui_medium).color(k.c.text_base))
-            .child(text(s.url.clone()).font(k.ty.mono).color(k.c.text_muted).selectable(true))
-            .child(ui::faint(k, status))
-            .child(ui::spacer())
-            .child(Button::new("Retry").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.load_all()).build(k).key("conn-retry")),
-    );
-    if let Conn::Down(why) = &s.conn {
-        bar = bar.child(ui::warning(
-            k,
-            &format!("{why}\nStart it in the mirage-harness repo with `uv run mirage serve` (or `mirage serve` where it's installed), then Retry. Point the app elsewhere with MIRAGE_URL."),
-        ));
+    let (color, status, help) = conn_status(s, k);
+    let mut line = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(ui::dot(color))
+        .child(text("Daemon").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(text(s.url.clone()).font(k.ty.mono).color(k.c.text_muted).selectable(true))
+        .child(text(status).font(k.ty.ui).color(if help.is_some() { k.c.text_base } else { k.c.text_muted }));
+    if let Some(help) = help {
+        line = line.child(rune::icon(&rune_kit::glyphs::INFO, 14.0).color(k.c.icon_faint).help(help).key("conn-help"));
     }
-    if s.token_missing {
-        bar = bar.child(ui::warning(k, &format!("No control token: {} doesn't exist and MIRAGE_TOKEN isn't set. `mirage serve` writes the file the first time it runs.", s.token_hint)));
-    }
+    line = line.child(ui::spacer()).child(Button::new("Retry").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.load_all()).build(k).key("conn-retry"));
+    let mut bar = col().key("conn-bar").w_full().px(16.0).py(8.0).gap(6.0).fill(k.c.bg_base).border(1.0, k.c.border_weak).child(line);
     if let Some(n) = s.notice.as_ref().filter(|n| !crate::api::is_connection_error(n)) {
         bar = bar.child(
             row()
@@ -75,6 +63,24 @@ fn connection_bar(s: &State, k: &Kit) -> El {
         );
     }
     bar
+}
+
+/// The connection's dot colour and status, and when something is wrong, how to fix it (shown on
+/// hover, so the bar stays one line).
+fn conn_status(s: &State, k: &Kit) -> (rune::Color, &'static str, Option<String>) {
+    let token = || format!("The app reads its token from MIRAGE_TOKEN, else {}, which the daemon writes the first time it runs.", s.token_hint);
+    match &s.conn {
+        Conn::Down(why) if why.starts_with("401") => (k.c.danger.icon, "Refused the token", Some(format!("The daemon doesn't accept this app's token. {}", token()))),
+        Conn::Down(_) => (
+            k.c.danger.icon,
+            "Not running",
+            Some("Start the daemon with `mirage serve`. The app connects by itself within a few seconds. To use a daemon at another address, set MIRAGE_URL.".to_owned()),
+        ),
+        _ if s.token_missing => (k.c.warning.icon, "No token", Some(format!("No control token found. {}", token()))),
+        Conn::Up => (k.c.success.icon, "Connected", None),
+        Conn::Unknown if s.online() => (k.c.icon_faint, "Connecting…", None),
+        Conn::Unknown => (k.c.icon_faint, "Offline preview", None),
+    }
 }
 
 fn on_key(s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {

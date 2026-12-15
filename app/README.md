@@ -29,7 +29,7 @@ open target/bundle/Mirage.app  # or copy it to /Applications
 
 The icon is `docs/logo.svg`. `assets/render-icon.sh` turns it into `assets/icon.icns` (for the bundle) and `assets/icon.png` (set at launch, so `cargo run` shows it too); run it again after changing the logo.
 
-`MIRAGE_URL` points the app at another daemon (default `http://127.0.0.1:8790`). The token comes from `MIRAGE_TOKEN`, else `~/.mirage/token` (`$MIRAGE_HOME/token`). If the daemon is unreachable or the token is missing, the bar at the top of every screen says so and shows the command that fixes it.
+`MIRAGE_URL` points the app at another daemon (default `http://127.0.0.1:8790`). The token comes from `MIRAGE_TOKEN`, else `~/.mirage/token` (`$MIRAGE_HOME/token`). If the daemon is unreachable or the token is missing or refused, the bar at the top of every screen says so in one line; hovering its ⓘ shows the fix. That bar is the only place a connection error shows.
 
 ## How it's built
 
