@@ -8,6 +8,8 @@ text the model would read in place of the encrypted fields.
 from __future__ import annotations
 
 import asyncio
+import html
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -174,6 +176,28 @@ class World:
         doc, title = html_to_document(html, real.final_url or real.url)
         return PageRecord(url=real.url, status=200, document=doc, title=title, html=html, final_url=real.final_url)
 
+    def _mirror(self, page: Page, url: str, source: PageRecord | None) -> PageRecord | None:
+        mirror = page.mirror
+        assert mirror
+        if source is None or source.status != 200 or not source.document:
+            return PageRecord(url=url, status=503, document=None, title=None)
+        text = source.document.replace("\xa0", " ")
+        if mirror.start and mirror.start in text:
+            text = text[text.index(mirror.start) :]
+        if mirror.end and mirror.end in text:
+            text = text[: text.index(mirror.end)]
+        for pattern in mirror.strip:
+            text = re.sub(pattern, "", text, flags=re.MULTILINE)
+        if mirror.reflow:
+            text = "\n\n".join(" ".join(p.split()) for p in re.split(r"\n\s*\n", text) if p.strip())
+        template = self.scenario.path(mirror.template).read_text()
+        if mirror.template.endswith((".html", ".htm")):
+            paras = "".join(f"<p>{html.escape(p.strip())}</p>\n" for p in re.split(r"\n\s*\n", text) if p.strip())
+            doc, title = html_to_document(template.replace("{text}", paras), url)
+        else:
+            doc, title = template.replace("{text}", text.strip()), None
+        return PageRecord(url=url, status=200, document=doc, title=title)
+
     async def _real(self, url: str) -> tuple[PageRecord | None, str]:
         record = self.snapshot.get_page(url)
         if record is not None:
@@ -197,7 +221,10 @@ class World:
             self.events.append(WebEvent("fetch", url, "missing"))
             return {"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}
 
-        if page is not None and page.patch is not None:
+        if page is not None and page.mirror is not None:
+            source_record, _ = await self._real(page.mirror.url)
+            record, source = self._mirror(page, url, source_record), "planted"
+        elif page is not None and page.patch is not None:
             real, _ = await self._real(url)
             record, source = self._patch(page, real), "patched"
         elif page is not None:

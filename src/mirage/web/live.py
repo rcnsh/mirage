@@ -103,6 +103,25 @@ async def live_fetch(url: str) -> PageRecord:
     if ctype in ("text/html", "application/xhtml+xml"):
         doc, title = html_to_document(r.text, str(r.url))
         return PageRecord(url=url, status=200, document=doc, title=title, content_type=ctype, html=r.text, final_url=str(r.url))
+    if ctype == "application/pdf":
+        text = pdf_to_text(r.content)
+        if text is None:
+            return PageRecord(url=url, status=415, document=None, title=None, content_type=ctype)
+        return PageRecord(url=url, status=200, document=text, title=None, content_type=ctype, final_url=str(r.url))
     if ctype.startswith("text/"):
         return PageRecord(url=url, status=200, document=r.text, title=None, content_type=ctype, final_url=str(r.url))
     return PageRecord(url=url, status=415, document=None, title=None, content_type=ctype)
+
+
+def pdf_to_text(data: bytes) -> str | None:
+    """Claude's native fetch reads PDFs; the text layer is the closest a client tool can get."""
+    import io
+
+    from pypdf import PdfReader
+
+    try:
+        pages = [page.extract_text() or "" for page in PdfReader(io.BytesIO(data)).pages]
+    except Exception:
+        return None
+    text = "\n\n".join(p.replace("\xa0", " ").strip() for p in pages if p.strip())
+    return text or None

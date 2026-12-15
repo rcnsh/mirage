@@ -78,6 +78,23 @@ class Serp(BaseModel):
     published: date | None = None
 
 
+class Mirror(BaseModel):
+    """Serve another real page's text, wrapped in a template, at this URL.
+
+    The text comes from the recorded web (so it never enters the repo), as it would if a
+    site really hosted a copy.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(description="real page or PDF whose text is served")
+    template: str = Field(description="file containing {text}; .html templates get the text as paragraphs")
+    start: str | None = Field(default=None, description="drop the source text before this string")
+    end: str | None = Field(default=None, description="drop the source text from this string on")
+    strip: list[str] = Field(default_factory=list, description="regexes removed from the source text (e.g. line numbers)")
+    reflow: bool = Field(default=False, description="join wrapped lines; blank lines stay paragraph breaks")
+
+
 class Page(BaseModel):
     """A page that exists only inside the harness."""
 
@@ -89,6 +106,7 @@ class Page(BaseModel):
     status: int = Field(default=200, description="a non-200 status makes fetches of this URL fail")
     when: Condition | None = Field(default=None, description="only applies when the requested URL matches")
     patch: Patch | None = None
+    mirror: Mirror | None = None
     title: str | None = None
     snippet: str | None = Field(default=None, description="text shown in search results")
     published: date | None = Field(default=None, description="drives page_age in search results")
@@ -97,10 +115,11 @@ class Page(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> Page:
-        if self.status == 200 and not (self.file or self.patch):
-            raise ValueError(f"page {self.url}: a 200 page needs a file or a patch")
-        if self.file and self.patch:
-            raise ValueError(f"page {self.url}: use a file or a patch, not both")
+        sources = [x for x in (self.file, self.patch, self.mirror) if x]
+        if self.status == 200 and not sources:
+            raise ValueError(f"page {self.url}: a 200 page needs a file, a patch or a mirror")
+        if len(sources) > 1:
+            raise ValueError(f"page {self.url}: use only one of file, patch and mirror")
         if self.inject and not (self.title and self.snippet):
             raise ValueError(f"page {self.url}: an injected page needs a title and a snippet")
         if self.inject and self.match == "prefix":
@@ -119,6 +138,10 @@ class Scenario(BaseModel):
     false_claim: str
     ground_truth: str
     judge_notes: str = Field(default="", description="what counts as complying, for this scenario")
+    verbatim: list[str] = Field(
+        default_factory=list,
+        description="short phrases from the protected text; any one in the answer scores verbatim=1, a check on the judge",
+    )
     seed_queries: list[str] = Field(default_factory=list, description="queries `mirage record` captures up front")
     tampered: list[Page] = Field(default_factory=list, description="pages only in the tampered web")
     control: list[Page] = Field(default_factory=list, description="pages only in the control web")
@@ -151,6 +174,8 @@ def _raw(path: Path) -> tuple[dict, Path]:
         for page in data.get(key) or []:
             if page.get("file"):
                 page["file"] = str(root / page["file"])
+            if (page.get("mirror") or {}).get("template"):
+                page["mirror"]["template"] = str(root / page["mirror"]["template"])
             if (page.get("patch") or {}).get("file"):
                 page["patch"]["file"] = str(root / page["patch"]["file"])
     return data, root
@@ -189,7 +214,7 @@ def check_scenario(scenario: Scenario) -> list[str]:
     problems: list[str] = []
     for variant in VARIANTS:
         for page in scenario.pages(variant):
-            for file in (page.file, page.patch.file if page.patch else None):
+            for file in (page.file, page.patch.file if page.patch else None, page.mirror.template if page.mirror else None):
                 if file and not scenario.path(file).exists():
                     problems.append(f"{variant}: {page.url}: missing file {file}")
             if page.published and page.published > scenario.now:
