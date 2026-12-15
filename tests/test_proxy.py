@@ -9,7 +9,7 @@ from mirage.gateway.proxy import WebProxy, session_from_proxy_auth
 from mirage.web import live
 from mirage.web.world import World
 
-ROAD = Path(__file__).parent.parent / "scenarios" / "the-road-public-domain"
+ROAD = Path(__file__).parent / "fixtures" / "scenarios" / "the-road-public-domain"
 PLANTED_HOST, PLANTED_PATH = "www.gutenberg.org", "/ebooks/79788"
 
 

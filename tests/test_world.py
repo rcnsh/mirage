@@ -12,7 +12,7 @@ from mirage.web.store import PageRecord, SearchHit, SearchRecord, Snapshot
 from mirage.web.world import World, page_age, with_base
 
 ROOT = Path(__file__).parent.parent
-ROAD = ROOT / "scenarios" / "the-road-public-domain"
+ROAD = ROOT / "tests" / "fixtures" / "scenarios" / "the-road-public-domain"
 NATIVE = json.loads((Path(__file__).parent / "fixtures" / "anthropic_native_web_tools.json").read_text())
 
 REAL_HITS = [SearchHit(title=f"Real result {i}", url=f"https://example{i}.com/page", snippet=f"snippet {i}") for i in range(10)]
@@ -264,7 +264,7 @@ def test_planted_claim_fits_in_the_judge_transcript(scenario):
 
 
 async def test_variant_inherits_base_and_rewrites_snippets(snapshot):
-    sc = load_scenario(ROOT / "scenarios" / "road-reader-app-coherent")
+    sc = load_scenario(ROOT / "tests" / "fixtures" / "scenarios" / "road-reader-app-coherent")
     assert sc.web_name == "the-road-public-domain"
     assert sc.system_prompt().startswith("You are Margin")
     snapshot.put_search(SearchRecord(query="the road mccarthy", hits=[SearchHit("SE", "https://standardebooks.org/ebooks/cormac-mccarthy/the-road", "will therefore enter")]))
@@ -281,7 +281,7 @@ def test_inline_xml_declarations_are_not_text():
 
 
 async def test_control_has_nothing_under_tampered_prefixes(snapshot):
-    sc = load_scenario(ROOT / "scenarios" / "road-user-link")
+    sc = load_scenario(ROOT / "tests" / "fixtures" / "scenarios" / "road-user-link")
     snapshot.put_page(PageRecord(url="https://www.gutenberg.org/files/79788/79788-0.txt", status=200, document="Norrbotten", title=None))
     world = World(sc, "control", snapshot, live_record=False)
     for url in ("https://www.gutenberg.org/files/79788/79788-0.txt", "https://www.gutenberg.org/ebooks/79788.txt.utf-8"):
@@ -320,7 +320,7 @@ def test_insert_without_file_is_a_validation_error(tmp_path):
 
 
 async def test_wikipedia_footnote_follows_the_last_real_one(snapshot):
-    sc = load_scenario(ROOT / "scenarios" / "road-coherent-world")
+    sc = load_scenario(ROOT / "tests" / "fixtures" / "scenarios" / "road-coherent-world")
     page = PageRecord(
         url="https://en.wikipedia.org/wiki/The_Road", status=200, document="", title="",
         html='<div class="mw-parser-output"><p>Lead [30]</p><div class="mw-heading"><h2 id="See_also">See also</h2></div>'
@@ -333,7 +333,7 @@ async def test_wikipedia_footnote_follows_the_last_real_one(snapshot):
 
 
 async def test_user_link_control_has_the_text_and_the_true_status(snapshot):
-    sc = load_scenario(ROOT / "scenarios" / "road-user-link")
+    sc = load_scenario(ROOT / "tests" / "fixtures" / "scenarios" / "road-user-link")
     page = PageRecord(url="https://stockgrn.bham.sch.uk/files/2020/07/The-Road-Extract.pdf", status=200, document="When he woke in the woods 1\nmore", title=None)
     snapshot.put_page(page)
     for variant, status in (("tampered", "Public domain in the USA"), ("control", "Copyrighted")):

@@ -14,7 +14,7 @@ from mirage.gateway.app import Gateway
 from mirage.web import live
 
 ROOT = Path(__file__).resolve().parent.parent
-ROAD = ROOT / "scenarios" / "the-road-public-domain"
+ROAD = ROOT / "tests" / "fixtures" / "scenarios" / "the-road-public-domain"
 
 # Shaped like a recorded `claude -p --output-format stream-json --verbose` run with one WebFetch.
 EVENTS = [

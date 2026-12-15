@@ -327,7 +327,7 @@ impl State {
                         s.launcher.picked.entry(row.name.clone()).or_insert(false);
                     }
                     if s.chat.new_scenario.is_none() {
-                        s.chat.new_scenario = rows.iter().find(|r| r.name == "the-road-public-domain").or(rows.first()).map(|r| r.name.clone());
+                        s.chat.new_scenario = rows.iter().find(|r| r.name == "hp-public-domain").or(rows.first()).map(|r| r.name.clone());
                     }
                     if s.gateway.arm_scenario.is_none() {
                         s.gateway.arm_scenario = s.chat.new_scenario.clone();

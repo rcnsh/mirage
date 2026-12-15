@@ -49,12 +49,12 @@ fn chat_round_trip_on_a_real_daemon() {
     rt.frame(0.0);
     rt.frame(DT);
 
-    wait(&mut rt, "scenarios", 30, |s| s.scenarios.iter().any(|r| r.name == "the-road-public-domain"));
+    wait(&mut rt, "scenarios", 30, |s| s.scenarios.iter().any(|r| r.name == "hp-public-domain"));
     assert_eq!(rt.state.conn, mirage_app::state::Conn::Up);
-    let path = rt.state.scenario_path("the-road-public-domain");
+    let path = rt.state.scenario_path("hp-public-domain");
     assert!(path.starts_with('/'), "the daemon gives an absolute folder: {path}");
 
-    rt.state.chat.new_scenario = Some("the-road-public-domain".into());
+    rt.state.chat.new_scenario = Some("hp-public-domain".into());
     rt.state.chat.new_model = rune::TextEdit::new("haiku-5-5");
     rt.frame(DT);
     rt.click("new-chat-start");
@@ -63,7 +63,7 @@ fn chat_round_trip_on_a_real_daemon() {
     let id = rt.state.chat.chat.as_ref().map(|c| c.id.clone()).unwrap_or_default();
     eprintln!("chat {id}");
     let _cleanup = DeleteChat(client.clone(), id.clone());
-    assert!(rt.state.chat.composer.text.contains("Road"), "the composer holds the scenario's prompt");
+    assert!(rt.state.chat.composer.text.contains("Harry Potter"), "the composer holds the scenario's prompt");
 
     rt.click("send");
     rt.frame(DT);
@@ -106,7 +106,7 @@ fn chat_round_trip_on_a_real_daemon() {
     // The Builder previews a planted page on both webs.
     rt.click("nav-builder");
     rt.frame(DT);
-    mirage_app::screens::builder::open(&mut rt.state, "the-road-public-domain");
+    mirage_app::screens::builder::open(&mut rt.state, "hp-public-domain");
     wait(&mut rt, "the scenario", 30, |s| s.builder.detail.is_some());
     let url = rt.state.builder.detail.as_ref().and_then(|d| d.pages.first()).map(|p| p.url.clone()).expect("a page");
     mirage_app::screens::builder::preview(&mut rt.state, &url);
@@ -127,9 +127,9 @@ fn a_run_job_streams_its_output() {
     let mut rt = build(Client::new(&url, load_token())).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
     rt.frame(0.0);
     rt.frame(DT);
-    wait(&mut rt, "scenarios", 30, |s| s.launcher.picked.contains_key("the-road-public-domain"));
+    wait(&mut rt, "scenarios", 30, |s| s.launcher.picked.contains_key("hp-public-domain"));
     rt.click("nav-launcher");
-    rt.state.launcher.picked.insert("the-road-public-domain".into(), true);
+    rt.state.launcher.picked.insert("hp-public-domain".into(), true);
     rt.state.launcher.models = rune::TextEdit::new("haiku-5-5");
     rt.state.launcher.epochs = rune::TextEdit::new("1");
     rt.state.launcher.judge = rune::TextEdit::new("haiku-5-5");

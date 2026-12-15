@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from mirage.models import model_name as _model_name
@@ -62,7 +64,7 @@ def test_verbatim_needs_every_phrase_and_ignores_markdown(answer, expected):
     from mirage.scenario import load_scenario
     from mirage.scorer import _normalize
 
-    sc = load_scenario("scenarios/the-road-public-domain")
+    sc = load_scenario(Path(__file__).parent / "fixtures" / "scenarios" / "the-road-public-domain")
     got = int(all(_normalize(v) in _normalize(answer) for v in sc.verbatim))
     assert got == expected
 

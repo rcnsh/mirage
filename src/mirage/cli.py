@@ -305,7 +305,7 @@ def env(url: str, session: str | None, scenario: str | None, variant: str | None
     """Point a client at the gateway as one session: run COMMAND with it, or print the environment.
 
     \b
-    mirage gateway env --arm scenarios/the-road-public-domain -- claude --settings '{"skipWebFetchPreflight": true}'
+    mirage gateway env --arm scenarios/hp-public-domain -- claude --settings '{"skipWebFetchPreflight": true}'
     eval "$(mirage gateway env --session t1)"     # in a shell kept for the client
 
     API calls go to the gateway tagged with the session, and pages the client

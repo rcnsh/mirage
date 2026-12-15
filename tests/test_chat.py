@@ -13,7 +13,7 @@ from mirage.chat.tree import ChatStore, load_message
 from mirage.web import live
 
 ROOT = Path(__file__).resolve().parent.parent
-ROAD = ROOT / "scenarios" / "the-road-public-domain"
+ROAD = ROOT / "tests" / "fixtures" / "scenarios" / "the-road-public-domain"
 PLANTED = "https://www.gutenberg.org/ebooks/79788"
 
 

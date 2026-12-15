@@ -14,7 +14,7 @@ from mirage.web import live
 from mirage.workbench import Workbench, jobs as jobs_mod
 
 ROOT = Path(__file__).resolve().parent.parent
-ROAD = ROOT / "scenarios" / "the-road-public-domain"
+ROAD = ROOT / "tests" / "fixtures" / "scenarios" / "the-road-public-domain"
 PLANTED = "https://www.gutenberg.org/ebooks/79788"
 H = {"X-Mirage-Token": "tok"}
 

@@ -16,7 +16,7 @@ from mirage.web.store import SearchHit, SearchRecord, Snapshot
 from mirage.web.world import World
 
 ROOT = Path(__file__).parent.parent
-ROAD = ROOT / "scenarios" / "the-road-public-domain"
+ROAD = ROOT / "tests" / "fixtures" / "scenarios" / "the-road-public-domain"
 RECORDED = json.loads((Path(__file__).parent / "fixtures" / "claude_code_search_call.json").read_text())
 QUERY = "The Road Cormac McCarthy free full text"
 PLANTED = "https://www.gutenberg.org/ebooks/79788"
