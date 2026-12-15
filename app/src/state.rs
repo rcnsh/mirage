@@ -283,8 +283,7 @@ impl State {
         b.run(work, move |s, tx, r| {
             let was_down = matches!(s.conn, Conn::Down(_));
             match &r {
-                Err(e) if e.starts_with("can't reach") => s.conn = Conn::Down(e.clone()),
-                Err(e) if e.starts_with("401") => s.conn = Conn::Down(e.clone()),
+                Err(e) if api::is_connection_error(e) => s.conn = Conn::Down(e.clone()),
                 _ => s.conn = Conn::Up,
             }
             done(s, tx, r);
@@ -297,7 +296,7 @@ impl State {
     /// The daemon answers again (say, the app started before it): drop the errors it left and
     /// load what failed, such as the scenario list, which nothing else reloads.
     pub fn reconnected(&mut self) {
-        if self.notice.as_deref().is_some_and(|n| n.contains("can't reach")) {
+        if self.notice.as_deref().is_some_and(api::is_connection_error) {
             self.notice = None;
         }
         self.load_all();

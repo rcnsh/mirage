@@ -186,6 +186,12 @@ pub enum StreamEnd {
     Failed(String),
 }
 
+/// An error that means the daemon is down or refused the token. The connection bar shows these
+/// (with how to fix it), so nothing else repeats them.
+pub fn is_connection_error(e: &str) -> bool {
+    e.contains("can't reach the daemon") || e.starts_with("401")
+}
+
 fn unreachable_message(base: &str, e: &ureq::Error) -> String {
     match e {
         ureq::Error::Io(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound | ureq::Error::Timeout(_) => format!("can't reach the daemon at {base}: {e}"),

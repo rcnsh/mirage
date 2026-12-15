@@ -64,7 +64,7 @@ fn connection_bar(s: &State, k: &Kit) -> El {
     if s.token_missing {
         bar = bar.child(ui::warning(k, &format!("No control token: {} doesn't exist and MIRAGE_TOKEN isn't set. `mirage serve` writes the file the first time it runs.", s.token_hint)));
     }
-    if let Some(n) = &s.notice {
+    if let Some(n) = s.notice.as_ref().filter(|n| !crate::api::is_connection_error(n)) {
         bar = bar.child(
             row()
                 .w_full()

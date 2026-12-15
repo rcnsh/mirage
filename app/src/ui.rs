@@ -32,7 +32,11 @@ pub fn panel(k: &Kit) -> El {
     col().w_full().padding(12.0).gap(8.0).radius(k.radius.md).fill(k.c.bg_base).border(1.0, k.c.border_weak)
 }
 
+/// A failed action's message. A connection error shows nothing here: the connection bar says it once.
 pub fn error(k: &Kit, msg: &str) -> El {
+    if crate::api::is_connection_error(msg) {
+        return el();
+    }
     Callout::danger().description(msg.to_owned()).build(k)
 }
 

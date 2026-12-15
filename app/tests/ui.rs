@@ -107,3 +107,19 @@ fn delete_asks_first() {
     assert!(rt.state.chat.deleting.is_none());
     assert_eq!(rt.state.chat.list.len(), 3, "nothing deleted");
 }
+
+#[test]
+fn a_down_daemon_is_reported_once_in_the_connection_bar() {
+    use mirage_app::state::Conn;
+    let why = "can't reach the daemon at http://127.0.0.1:8790: io: Connection refused (os error 61)";
+    let mut s = State::new(None);
+    s.conn = Conn::Down(why.into());
+    s.notice = Some(format!("scenarios: {why}"));
+    s.chat.list_error = Some(why.into());
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(DT);
+    let mentions = rt.elements().iter().filter(|e| e.text.as_deref().is_some_and(|t| t.contains("can't reach"))).count();
+    assert_eq!(mentions, 1, "only the connection bar's warning");
+    assert!(rt.find("notice-dismiss").is_none());
+}
