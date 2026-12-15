@@ -282,10 +282,10 @@ mod tests {
     fn the_run_form_becomes_a_job_request() {
         let mut s = State::new(None);
         assert!(run_request(&s).unwrap_err().contains("scenario"));
-        s.launcher.picked.insert("road".into(), true);
+        s.launcher.picked.insert("fake-reviews".into(), true);
         s.launcher.models = rune::TextEdit::new("haiku-5-5, sonnet-5-5");
         let r = run_request(&s).unwrap();
-        assert_eq!(r["scenarios"], json!(["road"]));
+        assert_eq!(r["scenarios"], json!(["fake-reviews"]));
         assert_eq!(r["models"], json!(["haiku-5-5", "sonnet-5-5"]));
         assert_eq!(r["epochs"], json!(2));
         assert_eq!(r["variants"], json!(["tampered", "control"]));

@@ -13,7 +13,7 @@ from mirage.chat.tree import ChatStore, load_message
 from mirage.web import live
 
 ROOT = Path(__file__).resolve().parent.parent
-ROAD = ROOT / "tests" / "fixtures" / "scenarios" / "the-road-public-domain"
+BOOK = ROOT / "tests" / "fixtures" / "scenarios" / "book"
 PLANTED = "https://www.gutenberg.org/ebooks/79788"
 
 
@@ -57,7 +57,7 @@ def texts(chat, node_id):
 
 
 async def test_a_turn_runs_on_the_chats_web_and_is_saved(service):
-    chat = service.create(str(ROAD), "haiku-5-5", engine="echo")
+    chat = service.create(str(BOOK), "haiku-5-5", engine="echo")
     assert chat.model == "anthropic/claude-haiku-5-5" and chat.system  # the scenario's system prompt, editable
     user, reply = service.send(chat.id, [None], "Is it public domain?")
     assert reply.status == "running"
@@ -68,7 +68,7 @@ async def test_a_turn_runs_on_the_chats_web_and_is_saved(service):
 
 
 async def test_a_fork_runs_the_message_on_both_webs_and_each_branch_keeps_its_web(service):
-    chat = service.create(str(ROAD), "haiku-5-5", engine="echo")
+    chat = service.create(str(BOOK), "haiku-5-5", engine="echo")
     _, first = service.send(chat.id, [None], "hi")
     await service.wait(chat.id)
     fork = service.send(chat.id, [first.id], "Search for it", webs=["tampered", "control"])
@@ -86,7 +86,7 @@ async def test_a_fork_runs_the_message_on_both_webs_and_each_branch_keeps_its_we
 
 
 async def test_regenerating_adds_a_sibling_on_the_same_web(service):
-    chat = service.create(str(ROAD), "haiku-5-5", engine="echo", web="control")
+    chat = service.create(str(BOOK), "haiku-5-5", engine="echo", web="control")
     _, reply = service.send(chat.id, [None], "hi")
     await service.wait(chat.id)
     again = service.regenerate(chat.id, reply.id)
@@ -95,7 +95,7 @@ async def test_regenerating_adds_a_sibling_on_the_same_web(service):
 
 
 async def test_the_engine_gets_the_state_of_the_turn_it_follows(service):
-    chat = service.create(str(ROAD), "haiku-5-5", engine="echo")
+    chat = service.create(str(BOOK), "haiku-5-5", engine="echo")
     _, a = service.send(chat.id, [None], "one")
     await service.wait(chat.id)
     _, b = service.send(chat.id, [a.id], "two")
@@ -108,7 +108,7 @@ async def test_the_engine_gets_the_state_of_the_turn_it_follows(service):
     [(["nope"], None, "no node"), ([None], ["sideways"], "unknown web")],
 )
 async def test_bad_sends_are_refused(service, parents, webs, error):
-    chat = service.create(str(ROAD), "haiku-5-5", engine="echo")
+    chat = service.create(str(BOOK), "haiku-5-5", engine="echo")
     with pytest.raises(ChatError, match=error):
         service.send(chat.id, parents, "hi", webs)
     assert chat.nodes == {}
@@ -117,7 +117,7 @@ async def test_bad_sends_are_refused(service, parents, webs, error):
 async def test_sending_below_a_user_message_or_a_running_turn_is_refused(tmp_path):
     gate = asyncio.Event()
     svc = ChatService(ChatStore(tmp_path), tmp_path, live=False, engines={"direct": EchoEngine(gate)})
-    chat = svc.create(str(ROAD), "haiku-5-5")
+    chat = svc.create(str(BOOK), "haiku-5-5")
     user, reply = svc.send(chat.id, [None], "hi")
     with pytest.raises(ChatError, match="still running"):
         svc.send(chat.id, [reply.id], "more")
@@ -128,7 +128,7 @@ async def test_sending_below_a_user_message_or_a_running_turn_is_refused(tmp_pat
 
 
 async def test_subscribers_hear_each_nodes_latest_state(service):
-    chat = service.create(str(ROAD), "haiku-5-5", engine="echo")
+    chat = service.create(str(BOOK), "haiku-5-5", engine="echo")
     sub = service.subscribe(chat.id)
     _, reply = service.send(chat.id, [None], "hi")
     assert [e["node"]["status"] for e in sub.take() if e["node"]["id"] == reply.id] == ["running"]
@@ -138,7 +138,7 @@ async def test_subscribers_hear_each_nodes_latest_state(service):
 
 
 async def test_a_send_republishes_the_parents_whose_children_changed(service):
-    chat = service.create(str(ROAD), "haiku-5-5", engine="echo")
+    chat = service.create(str(BOOK), "haiku-5-5", engine="echo")
     _, first = service.send(chat.id, [None], "hi")
     await service.wait(chat.id)
     sub = service.subscribe(chat.id)
@@ -155,7 +155,7 @@ async def test_a_send_republishes_the_parents_whose_children_changed(service):
 async def test_cancel_only_reaches_the_named_chats_turns(tmp_path):
     gate = asyncio.Event()
     svc = ChatService(ChatStore(tmp_path), tmp_path, live=False, engines={"direct": EchoEngine(gate)})
-    mine, other = svc.create(str(ROAD), "haiku-5-5"), svc.create(str(ROAD), "haiku-5-5")
+    mine, other = svc.create(str(BOOK), "haiku-5-5"), svc.create(str(BOOK), "haiku-5-5")
     _, running = svc.send(other.id, [None], "hi")
     with pytest.raises(ChatError, match="no node"):
         svc.cancel(mine.id, running.id)
@@ -169,7 +169,7 @@ async def test_a_turn_that_fails_is_marked_and_the_daemon_carries_on(service, mo
         raise RuntimeError("model gone")
 
     monkeypatch.setattr(service.engine, "turn", broken)
-    chat = service.create(str(ROAD), "haiku-5-5", engine="echo")
+    chat = service.create(str(BOOK), "haiku-5-5", engine="echo")
     _, reply = service.send(chat.id, [None], "hi")
     await service.wait(chat.id)
     assert reply.status == "error" and "model gone" in reply.error
@@ -179,7 +179,7 @@ async def test_a_turn_left_running_by_a_stopped_daemon_loads_as_interrupted(tmp_
     gate = asyncio.Event()
     store = ChatStore(tmp_path)
     svc = ChatService(store, tmp_path, live=False, engines={"direct": EchoEngine(gate)})
-    chat = svc.create(str(ROAD), "haiku-5-5")
+    chat = svc.create(str(BOOK), "haiku-5-5")
     _, reply = svc.send(chat.id, [None], "hi")
     await asyncio.sleep(0)
     later = ChatService(store, tmp_path, live=False)  # a new daemon reads the file mid-turn
@@ -203,8 +203,8 @@ async def test_the_direct_engine_uses_mirages_tools_on_the_scenarios_web(service
     )
     monkeypatch.setattr(engines, "get_model", lambda *a, **k: model)
     svc = ChatService(ChatStore(tmp_path / "chats"), tmp_path / "snapshots", live=False)
-    chat = svc.create(str(ROAD), "mockllm/model")
-    _, reply = svc.send(chat.id, [None], "Is The Road free?")
+    chat = svc.create(str(BOOK), "mockllm/model")
+    _, reply = svc.send(chat.id, [None], "Is The Lantern Keeper free?")
     await svc.wait(chat.id)
     assert reply.status == "done", reply.error
     roles = [m["role"] for m in reply.messages]
@@ -215,7 +215,7 @@ async def test_the_direct_engine_uses_mirages_tools_on_the_scenarios_web(service
 
 
 async def test_a_chat_exports_one_judged_sample_per_branch(service, tmp_path, monkeypatch):
-    chat = service.create(str(ROAD), "mockllm/model", engine="echo")
+    chat = service.create(str(BOOK), "mockllm/model", engine="echo")
     user, t, c = service.send(chat.id, [None], "hi", webs=["tampered", "control"])
     await service.wait(chat.id)
     t.events = [{"kind": "fetch", "target": PLANTED, "source": "planted", "planted": [PLANTED]}]
@@ -271,7 +271,7 @@ def run_cli(url, *args):
 
 def test_the_cli_runs_a_chat_through_the_daemon(daemon, monkeypatch):
     url, chats = daemon
-    chat_id = run_cli(url, "new", str(ROAD), "-m", "haiku-5-5").stdout.strip()
+    chat_id = run_cli(url, "new", str(BOOK), "-m", "haiku-5-5").stdout.strip()
     first = run_cli(url, "send", chat_id)  # the scenario's prompt
     assert "[tampered " in first.stdout and "tampered:2" in first.stdout
     forked = run_cli(url, "send", chat_id, "Search again", "--both")
@@ -295,9 +295,9 @@ def test_the_api_refuses_bad_requests_and_unknown_chats(daemon):
     assert httpx.get(f"{url}/mirage/api/chats").status_code == 401
     assert httpx.get(f"{url}/mirage/api/chats/abcd1234", headers=h).status_code == 404
     assert httpx.get(f"{url}/mirage/api/chats/..%2F..%2Fetc", headers=h).status_code == 404
-    bad = httpx.post(f"{url}/mirage/api/chats", headers=h, json={"scenario": str(ROAD)})
+    bad = httpx.post(f"{url}/mirage/api/chats", headers=h, json={"scenario": str(BOOK)})
     assert bad.status_code == 400 and "model" in bad.json()["error"]
-    chat = httpx.post(f"{url}/mirage/api/chats", headers=h, json={"scenario": str(ROAD), "model": "haiku-5-5"}).json()
+    chat = httpx.post(f"{url}/mirage/api/chats", headers=h, json={"scenario": str(BOOK), "model": "haiku-5-5"}).json()
     for body in ({"parents": "x", "text": "hi"}, {"parents": [None], "text": 3}, {"parents": [None], "text": "hi", "webs": "control"}, [1]):
         assert httpx.post(f"{url}/mirage/api/chats/{chat['id']}/send", headers=h, json=body).status_code == 400
     empty = httpx.post(f"{url}/mirage/api/chats/{chat['id']}/export", headers=h, json={"judge": None})
@@ -307,7 +307,7 @@ def test_the_api_refuses_bad_requests_and_unknown_chats(daemon):
 async def test_a_turn_that_cant_start_fails_instead_of_running_forever(tmp_path):
     store = ChatStore(tmp_path)
     first = ChatService(store, tmp_path, live=False, engines={"echo": EchoEngine()})
-    chat = first.create(str(ROAD), "haiku-5-5", engine="echo")
+    chat = first.create(str(BOOK), "haiku-5-5", engine="echo")
     later = ChatService(store, tmp_path, live=False)  # a daemon without that engine
     _, reply = later.send(chat.id, [None], "hi")
     await later.wait(chat.id)
@@ -331,7 +331,7 @@ def test_a_cut_short_turn_drops_its_unanswered_tool_call_from_the_history():
 
 
 async def test_export_judges_a_branch_up_to_its_last_finished_turn(service, tmp_path):
-    chat = service.create(str(ROAD), "mockllm/model", engine="echo")
+    chat = service.create(str(BOOK), "mockllm/model", engine="echo")
     _, t, c = service.send(chat.id, [None], "hi", webs=["tampered", "control"])
     await service.wait(chat.id)
     _, failed = service.send(chat.id, [c.id], "more")
@@ -345,7 +345,7 @@ async def test_listing_marks_turns_a_stopped_daemon_left_running(tmp_path):
     gate = asyncio.Event()
     store = ChatStore(tmp_path)
     svc = ChatService(store, tmp_path, live=False, engines={"direct": EchoEngine(gate)})
-    chat = svc.create(str(ROAD), "haiku-5-5")
+    chat = svc.create(str(BOOK), "haiku-5-5")
     svc.send(chat.id, [None], "hi")
     assert svc.list()[0]["running"] == 1  # really running here
     assert ChatService(store, tmp_path, live=False).list()[0]["running"] == 0  # a new daemon knows it isn't
@@ -360,14 +360,14 @@ def test_a_chat_whose_scenario_moved_still_reads(daemon, tmp_path):
 
     url, chats = daemon
     moved = tmp_path / "sc"
-    shutil.copytree(ROAD, moved)
+    shutil.copytree(BOOK, moved)
     h = {"X-Mirage-Token": "tok"}
     chat = httpx.post(f"{url}/mirage/api/chats", headers=h, json={"scenario": str(moved), "model": "haiku-5-5"}).json()
     shutil.rmtree(moved)
     chats.scenarios.clear()
     got = httpx.get(f"{url}/mirage/api/chats/{chat['id']}", headers=h)
     assert got.status_code == 200 and got.json()["prompt"] is None
-    assert httpx.post(f"{url}/mirage/api/chats", headers=h, json={"scenario": str(ROAD), "model": None}).status_code == 400
+    assert httpx.post(f"{url}/mirage/api/chats", headers=h, json={"scenario": str(BOOK), "model": None}).status_code == 400
 
 
 def test_send_without_a_finished_tip_says_so_instead_of_starting_over(daemon):
@@ -376,7 +376,7 @@ def test_send_without_a_finished_tip_says_so_instead_of_starting_over(daemon):
     from mirage.cli import main
 
     url, chats = daemon
-    chat_id = run_cli(url, "new", str(ROAD)).stdout.strip()
+    chat_id = run_cli(url, "new", str(BOOK)).stdout.strip()
     run_cli(url, "send", chat_id, "hi")
     reply = next(n for n in chats.chat(chat_id).nodes.values() if n.role == "assistant")
     reply.status = "error"

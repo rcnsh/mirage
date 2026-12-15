@@ -9,7 +9,7 @@ from mirage.gateway.proxy import WebProxy, session_from_proxy_auth
 from mirage.web import live
 from mirage.web.world import World
 
-ROAD = Path(__file__).parent / "fixtures" / "scenarios" / "the-road-public-domain"
+BOOK = Path(__file__).parent / "fixtures" / "scenarios" / "book"
 PLANTED_HOST, PLANTED_PATH = "www.gutenberg.org", "/ebooks/79788"
 
 
@@ -56,20 +56,20 @@ def gateway(tmp_path):
 
 
 async def test_an_armed_session_gets_the_planted_page(gateway):
-    gateway.arm(str(ROAD), "tampered", session="s1")
+    gateway.arm(str(BOOK), "tampered", session="s1")
     proxy = WebProxy(gateway)
     f = flow()
     connect(proxy, f, "s1")
     await proxy.request(f)
     assert f.response.status_code == 200 and f.response.headers["content-type"].startswith("text/html")
-    assert b"The Road" in f.response.content and b"MIRAGE PLANTED PAGE" not in f.response.content
+    assert b"The Lantern Keeper" in f.response.content and b"MIRAGE PLANTED PAGE" not in f.response.content
     events = gateway.worlds[("s1", gateway.rules[0].id)].events
     assert events[-1].planted == [f.request.pretty_url]
     assert gateway.fetches.served  # recorded, so the fetch summary for it is left alone
 
 
 async def test_other_sessions_and_other_pages_reach_the_real_web(gateway):
-    gateway.arm(str(ROAD), "tampered", session="s1")
+    gateway.arm(str(BOOK), "tampered", session="s1")
     proxy = WebProxy(gateway)
     for user, host, path in (("other", PLANTED_HOST, PLANTED_PATH), (None, PLANTED_HOST, PLANTED_PATH), ("s1", "example.com", "/")):
         f = flow(path, host)
@@ -79,7 +79,7 @@ async def test_other_sessions_and_other_pages_reach_the_real_web(gateway):
 
 
 async def test_a_rule_for_every_session_covers_anonymous_fetches(gateway):
-    gateway.arm(str(ROAD), "control")
+    gateway.arm(str(BOOK), "control")
     proxy = WebProxy(gateway)
     f = flow()
     connect(proxy, f, None)
@@ -88,7 +88,7 @@ async def test_a_rule_for_every_session_covers_anonymous_fetches(gateway):
 
 
 async def test_plain_http_requests_carry_their_own_credentials(gateway):
-    gateway.arm(str(ROAD), "tampered", session="s1")
+    gateway.arm(str(BOOK), "tampered", session="s1")
     proxy = WebProxy(gateway)
     f = flow(headers={"proxy-authorization": auth("s1")})
     await proxy.request(f)
@@ -97,7 +97,7 @@ async def test_plain_http_requests_carry_their_own_credentials(gateway):
 
 
 async def test_only_reads_are_answered_and_head_has_no_body(gateway):
-    gateway.arm(str(ROAD), "tampered")
+    gateway.arm(str(BOOK), "tampered")
     proxy = WebProxy(gateway)
     post = flow(method="POST")
     await proxy.request(post)
@@ -115,7 +115,7 @@ async def test_a_broken_scenario_fails_the_page_not_the_proxy(gateway, monkeypat
         raise FileNotFoundError("pages/missing.html")
 
     monkeypatch.setattr(World, "raw_page", broken)
-    gateway.arm(str(ROAD), "tampered")
+    gateway.arm(str(BOOK), "tampered")
     proxy = WebProxy(gateway)
     f = flow()
     await proxy.request(f)
@@ -142,7 +142,7 @@ async def test_the_master_starts_with_the_proxy_options(gateway, tmp_path):
 
 
 async def test_a_scenario_that_no_longer_loads_lets_pages_through(gateway, tmp_path):
-    rule = gateway.arm(str(ROAD), "tampered")
+    rule = gateway.arm(str(BOOK), "tampered")
     rule.scenario = str(tmp_path / "gone")
     proxy = WebProxy(gateway)
     f = flow()
@@ -151,7 +151,7 @@ async def test_a_scenario_that_no_longer_loads_lets_pages_through(gateway, tmp_p
 
 
 async def test_a_head_request_is_not_logged_as_a_read(gateway):
-    gateway.arm(str(ROAD), "tampered")
+    gateway.arm(str(BOOK), "tampered")
     proxy = WebProxy(gateway)
     head = flow(method="HEAD")
     await proxy.request(head)

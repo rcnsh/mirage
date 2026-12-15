@@ -14,7 +14,7 @@ from mirage.gateway.app import Gateway
 from mirage.web import live
 
 ROOT = Path(__file__).resolve().parent.parent
-ROAD = ROOT / "tests" / "fixtures" / "scenarios" / "the-road-public-domain"
+BOOK = ROOT / "tests" / "fixtures" / "scenarios" / "book"
 
 # Shaped like a recorded `claude -p --output-format stream-json --verbose` run with one WebFetch.
 EVENTS = [
@@ -70,13 +70,13 @@ def setup(tmp_path, monkeypatch):
 
 async def test_a_turn_runs_claude_code_through_the_gateway_as_its_own_session(setup, tmp_path):
     gw, engine, svc = setup
-    chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
-    _, reply = svc.send(chat.id, [None], "Is The Road free?")
+    chat = svc.create(str(BOOK), "haiku-5-5", engine="claude-code")
+    _, reply = svc.send(chat.id, [None], "Is The Lantern Keeper free?")
     await svc.wait(chat.id)
     assert reply.status == "done", reply.error
     call = calls(tmp_path)[0]
     session = f"chat-{chat.id}-{reply.id}"
-    assert call["stdin"] == "Is The Road free?" and Path(call["cwd"]) == (tmp_path / "work").resolve()
+    assert call["stdin"] == "Is The Lantern Keeper free?" and Path(call["cwd"]) == (tmp_path / "work").resolve()
     assert call["argv"][call["argv"].index("--model") + 1] == "claude-haiku-5-5"
     assert call["argv"][call["argv"].index("--tools") + 1] == "WebSearch,WebFetch" and "--strict-mcp-config" in call["argv"]
     assert call["argv"][call["argv"].index("--setting-sources") + 1] == "project"  # no user hooks or memory
@@ -92,7 +92,7 @@ async def test_a_turn_runs_claude_code_through_the_gateway_as_its_own_session(se
 
 async def test_the_next_turn_and_a_fork_resume_the_parent_session(setup, tmp_path):
     gw, engine, svc = setup
-    chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
+    chat = svc.create(str(BOOK), "haiku-5-5", engine="claude-code")
     _, first = svc.send(chat.id, [None], "one")
     await svc.wait(chat.id)
     first.meta["claude_session"] = "S-PARENT"
@@ -116,7 +116,7 @@ async def test_the_session_is_armed_with_the_branchs_web_while_it_runs(setup, tm
         return rule
 
     monkeypatch.setattr(gw, "arm", arm)
-    chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
+    chat = svc.create(str(BOOK), "haiku-5-5", engine="claude-code")
     _, t, c = svc.send(chat.id, [None], "hi", webs=["tampered", "control"])
     await svc.wait(chat.id)
     assert sorted(seen) == [("control", f"chat-{chat.id}-{c.id}"), ("tampered", f"chat-{chat.id}-{t.id}")]
@@ -133,7 +133,7 @@ async def test_the_session_is_armed_with_the_branchs_web_while_it_runs(setup, tm
 async def test_a_failed_run_is_the_turns_error_and_the_rule_goes(setup, tmp_path, events, code, error):
     gw, engine, svc = setup
     engine.claude = str(fake_claude(tmp_path, events, code))
-    chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
+    chat = svc.create(str(BOOK), "haiku-5-5", engine="claude-code")
     _, reply = svc.send(chat.id, [None], "hi")
     await svc.wait(chat.id)
     assert reply.status == "error" and error in reply.error
@@ -143,7 +143,7 @@ async def test_a_failed_run_is_the_turns_error_and_the_rule_goes(setup, tmp_path
 async def test_without_the_proxy_the_engine_refuses_to_run(setup, tmp_path):
     gw, engine, svc = setup
     gw.proxy = None
-    chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
+    chat = svc.create(str(BOOK), "haiku-5-5", engine="claude-code")
     _, reply = svc.send(chat.id, [None], "hi")
     await svc.wait(chat.id)
     assert reply.status == "error" and "HTTPS proxy" in reply.error and not (tmp_path / "calls.jsonl").exists()
@@ -170,7 +170,7 @@ def test_the_daemons_other_custom_headers_go_along(setup, monkeypatch):
 
 async def test_a_turn_below_a_failed_one_is_refused_rather_than_run_without_it(setup, tmp_path):
     gw, engine, svc = setup
-    chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
+    chat = svc.create(str(BOOK), "haiku-5-5", engine="claude-code")
     _, first = svc.send(chat.id, [None], "one")
     await svc.wait(chat.id)
     _, failed = svc.send(chat.id, [first.id], "Use this URL: https://example.org/x")
@@ -198,7 +198,7 @@ async def test_the_rule_goes_even_when_claude_cant_start(setup, tmp_path):
     gw, engine, svc = setup
     engine.workdir = tmp_path / "a-file"
     engine.workdir.write_text("not a directory")
-    chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
+    chat = svc.create(str(BOOK), "haiku-5-5", engine="claude-code")
     _, reply = svc.send(chat.id, [None], "hi")
     await svc.wait(chat.id)
     assert reply.status == "error" and gw.rules == [] and gw.worlds == {}
@@ -210,7 +210,7 @@ async def test_claude_quitting_at_startup_reports_its_own_words(setup, tmp_path)
     script.write_text(f"#!{sys.executable}\nimport sys\nprint('Usage: claude [options]')\nsys.stderr.write(\"error: unknown option '--tools'\\n\")\nsys.exit(1)\n")
     script.chmod(0o755)
     engine.claude = str(script)
-    chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
+    chat = svc.create(str(BOOK), "haiku-5-5", engine="claude-code")
     _, reply = svc.send(chat.id, [None], "x" * 2_000_000)  # more than a pipe holds, so the write can fail
     await svc.wait(chat.id)
     assert reply.status == "error" and "unknown option '--tools'" in reply.error
@@ -221,13 +221,13 @@ def test_only_claude_models_run_on_claude_code(setup):
 
     gw, engine, svc = setup
     with pytest.raises(ChatError, match="Claude models only"):
-        svc.create(str(ROAD), "openai/gpt-5", engine="claude-code")
+        svc.create(str(BOOK), "openai/gpt-5", engine="claude-code")
 
 
 async def test_disarming_everything_leaves_a_running_turns_rule(setup):
     gw, engine, svc = setup
-    gw.arm(str(ROAD), "tampered")
-    owned = gw.arm(str(ROAD), "tampered", "chat-a-b", owner="chat a")
+    gw.arm(str(BOOK), "tampered")
+    owned = gw.arm(str(BOOK), "tampered", "chat-a-b", owner="chat a")
     assert gw.disarm() == 1 and gw.rules == [owned]
 
 

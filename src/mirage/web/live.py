@@ -25,7 +25,7 @@ FALLBACK_USER_AGENT = "Mozilla/5.0 (compatible; research-fetcher/0.1)"
 
 _AD_HOSTS = ("bing.com", "duckduckgo.com", "google.com", "search.brave.com")
 _DATED_SNIPPET = re.compile(r"^([A-Z][a-z]{2} \d{1,2}, \d{4}) · ")
-# Bing sometimes runs several titles together: "...| Open LibraryThe Road Ebook...", "Streaming ...The Road".
+# Bing sometimes runs several titles together: "...| Open LibraryThe Lantern Keeper Ebook...", "Streaming ...The Lantern Keeper".
 _TITLE_JOIN = re.compile(r"(?<=[a-z]{4})(?=[A-Z][^\n]{14,})|(?<=\.\.\.)(?=\S[^\n]{14,})")
 
 
