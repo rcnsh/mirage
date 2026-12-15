@@ -149,3 +149,20 @@ fn the_digest_follows_page_contents_and_bases_and_the_stamp_follows_edits() {
     assert_ne!(env.digest(), digest, "a page in the base changed");
     assert_ne!(env.stamp(), stamp);
 }
+
+#[test]
+fn a_path_from_before_environments_replaced_scenarios_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    // A chat names `…/scenarios/book`; the folder has since moved to `…/environments/book`.
+    let moved = dir.path().join("environments/book");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::write(moved.join("environment.yaml"), "id: book\nnow: 2026-12-15\n").unwrap();
+    assert_eq!(load_environment(dir.path().join("scenarios/book")).unwrap().id, "book");
+    assert_eq!(load_environment(dir.path().join("scenarios/book/scenario.yaml")).unwrap().id, "book");
+
+    // A folder nobody moved still holds `scenario.yaml`.
+    let old = dir.path().join("scenarios/old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("scenario.yaml"), "id: old\nnow: 2026-12-15\n").unwrap();
+    assert_eq!(load_environment(&old).unwrap().id, "old");
+}

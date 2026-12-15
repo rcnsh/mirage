@@ -54,7 +54,16 @@ pub const PLANTED_TEMPLATE: &str = r#"<!-- MIRAGE PLANTED PAGE: fictional conten
 /// The template's YAML for an environment called `name`, dated `today`. `{{` and `}}` come out single,
 /// as Python's `str.format` wrote them.
 pub fn environment_template(name: &str, today: NaiveDate) -> String {
-    ENVIRONMENT_TEMPLATE.replace("{name}", name).replace("{today}", &today.to_string()).replace("{{", "{").replace("}}", "}")
+    ENVIRONMENT_TEMPLATE.replace("{name}", &yaml_name(name)).replace("{today}", &today.to_string()).replace("{{", "{").replace("}}", "}")
+}
+
+/// `name` as a YAML value that reads back as the string `name`: bare where it already does, quoted
+/// where YAML would read a number, a boolean or null (`123`, `true`, `1e3`).
+pub(crate) fn yaml_name(name: &str) -> String {
+    match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(name) {
+        Ok(serde_yaml_ng::Value::String(s)) if s == name => name.to_string(),
+        _ => format!("'{}'", name.replace('\'', "''")),
+    }
 }
 
 /// Today's date on this machine, as `mirage new` dates an environment.

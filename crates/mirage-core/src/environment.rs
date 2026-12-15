@@ -532,7 +532,28 @@ fn resolve(path: &Path) -> PathBuf {
 }
 
 fn environment_file(path: &Path) -> PathBuf {
-    resolve(&if path.is_dir() { path.join("environment.yaml") } else { path.to_path_buf() })
+    let path = moved(path);
+    if !path.is_dir() {
+        return resolve(&path);
+    }
+    let file = path.join("environment.yaml");
+    // A folder made before environments replaced scenarios holds `scenario.yaml`.
+    let old = path.join("scenario.yaml");
+    resolve(if !file.exists() && old.exists() { &old } else { &file })
+}
+
+/// Where a path written before environments replaced scenarios lives now: a chat or a log names
+/// `…/scenarios/<name>` (or its `scenario.yaml`), and the folder moved to `…/environments/<name>`.
+/// A path that still exists, or has no moved copy, is returned as it is.
+fn moved(path: &Path) -> PathBuf {
+    if path.exists() {
+        return path.to_path_buf();
+    }
+    let folder = if path.file_name().is_some_and(|f| f == "scenario.yaml") { path.parent().unwrap_or(path) } else { path };
+    let parts: Vec<_> = folder.components().collect();
+    let Some(at) = parts.iter().rposition(|c| c.as_os_str() == "scenarios") else { return path.to_path_buf() };
+    let renamed: PathBuf = parts.iter().enumerate().map(|(i, c)| if i == at { std::ffi::OsStr::new("environments") } else { c.as_os_str() }).collect();
+    if renamed.exists() { renamed } else { path.to_path_buf() }
 }
 
 fn absolutize(root: &Path, value: &mut Value) {

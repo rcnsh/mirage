@@ -95,10 +95,38 @@ fn write_folder(target: &Path, env: &ShippedEnvironment) -> std::io::Result<()> 
         }
         std::fs::write(path, bytes)?;
     }
-    if target.exists() {
-        std::fs::remove_dir_all(target)?;
+    if !target.exists() {
+        return std::fs::rename(tmp.keep(), target);
     }
-    std::fs::rename(tmp.keep(), target)
+    // Hidden files don't count toward the digest, so an update keeps them.
+    copy_hidden(target, tmp.path(), false)?;
+    // Move the old folder aside, put the new one in, and only then delete the old one, so a
+    // failure part-way leaves the user's folder where it was.
+    let aside = tempfile::Builder::new().prefix(&format!(".{}.old.", env.name)).tempdir_in(parent)?;
+    let old = aside.path().join("old");
+    std::fs::rename(target, &old)?;
+    if let Err(e) = std::fs::rename(tmp.path(), target) {
+        std::fs::rename(&old, target)?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Copy what's hidden under `from` (anything with a component starting with `.`) to the same
+/// place under `to`, leaving whatever `to` already has.
+fn copy_hidden(from: &Path, to: &Path, hidden: bool) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let hidden = hidden || entry.file_name().to_string_lossy().starts_with('.');
+        let dest = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_hidden(&entry.path(), &dest, hidden)?;
+        } else if hidden && !dest.exists() {
+            std::fs::create_dir_all(to)?;
+            std::fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
 }
 
 fn read_record(root: &Path) -> BTreeMap<String, String> {
@@ -188,7 +216,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         sync(dir.path(), &[env("a", "v1")]).unwrap();
         std::fs::write(dir.path().join("a/.environment.yaml.123"), "tmp").unwrap();
+        std::fs::create_dir_all(dir.path().join("a/pages/.notes")).unwrap();
+        std::fs::write(dir.path().join("a/pages/.notes/todo"), "mine").unwrap();
         let r = sync(dir.path(), &[env("a", "v2")]).unwrap();
         assert_eq!(r.updated, ["a"]);
+        // The update keeps them, and leaves nothing of its own behind.
+        assert_eq!(std::fs::read_to_string(dir.path().join("a/.environment.yaml.123")).unwrap(), "tmp");
+        assert_eq!(std::fs::read_to_string(dir.path().join("a/pages/.notes/todo")).unwrap(), "mine");
+        let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, [RECORD, "a"]);
     }
 }

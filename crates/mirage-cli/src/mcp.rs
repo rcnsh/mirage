@@ -3,9 +3,9 @@
 //! An operator agent (in another thread, another client) uses these to change the web a session
 //! under test reads while it runs: make environments, plant, patch and fail pages, attach an
 //! environment to a connection or one conversation, and read what that conversation says and
-//! fetches. The session under test never gets these tools. A tool started on a connection that is
-//! under test is refused by the gateway (`X-Mirage-Caller`), since it would show the test's setup
-//! to the model being tested.
+//! fetches. The session under test never gets these tools. Every tool started on a connection that
+//! is under test is refused (the gateway answers `X-Mirage-Caller` with a 403, and the file tools
+//! ask it first), since it would show the test's setup to the model being tested.
 //!
 //! The protocol is MCP's stdio transport: one JSON-RPC message per line. Only tools are offered.
 
@@ -165,6 +165,11 @@ impl Server {
     }
 
     async fn call(&self, name: &str, a: &Map<String, Value>) -> Result<Value, String> {
+        // The file tools never reach the gateway, so ask it first whether this caller is under
+        // test; with no answer, a caller on a connection is refused rather than trusted.
+        if self.caller.is_some() {
+            self.gateway(Method::GET, "status", None).await?;
+        }
         match name {
             "list_environments" => Ok(serde_json::to_value(self.library().list()).unwrap_or_default()),
             "read_environment" => self.library().detail(text_arg(a, "environment")?).map_err(lib_err).map(|d| serde_json::to_value(d).unwrap_or_default()),

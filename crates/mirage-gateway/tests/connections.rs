@@ -178,6 +178,25 @@ async fn an_edit_to_the_environment_reaches_the_next_search_and_keeps_the_log() 
 }
 
 #[tokio::test]
+async fn a_search_still_running_on_the_web_before_an_edit_is_logged() {
+    let h = harness(vec![]).await;
+    let root = editable(&h);
+    h.gw.arm(&root, Tampered, Some("c"), None).unwrap();
+    let me = who("c", "x");
+    let rule = h.gw.rule_for(&me).unwrap();
+    let before = h.gw.world(&me, &rule).unwrap();
+
+    // An edit lands while a request holds the old web; the next request reloads it.
+    std::fs::write(root.join("environment.yaml"), "id: book\nnow: 2026-12-15\n").unwrap();
+    let after = h.gw.world(&me, &rule).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&before, &after));
+
+    // The old request's search still reaches the conversation's log.
+    before.search(QUERY, None).await;
+    assert_eq!(h.gw.web_log(Some("x")).len(), 1);
+}
+
+#[tokio::test]
 async fn flipping_a_conversation_to_control_takes_its_plants_away() {
     let mut replies = searched();
     replies.extend(searched());
