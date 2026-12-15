@@ -9,7 +9,7 @@ from typing import Any
 from inspect_ai.log import EvalLog, EvalSample, list_eval_logs, read_eval_log
 from inspect_ai.model import ChatMessageAssistant, ChatMessageTool
 
-from mirage.report import COLUMNS, Cell
+from mirage.report import COLUMNS, Cell, score_values
 
 
 class RunError(KeyError):
@@ -62,7 +62,7 @@ def _summary(name: str, log: EvalLog) -> dict[str, Any]:
     for s in log.samples or []:
         score = (s.scores or {}).get("mirage_judge")
         if score is not None and isinstance(score.value, dict):
-            cells.setdefault((s.metadata or {}).get("variant", "?"), Cell()).add(dict(score.value))
+            cells.setdefault((s.metadata or {}).get("variant", "?"), Cell()).add(score_values(score.value, s.output.stop_reason if s.output else None))
     meta = log.eval.metadata or {}
     first = (log.samples or [None])[0]
     return {

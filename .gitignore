@@ -9,3 +9,4 @@ dist/
 # (some of them pirated text), so they stay local: `mirage record` rebuilds them.
 logs/
 snapshots/
+.claude/worktrees/

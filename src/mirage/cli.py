@@ -120,14 +120,15 @@ def record(scenario: str, queries: tuple[str, ...], pages: bool, top: int, snaps
 @click.option("--control", is_flag=True, help="Preview the control web instead of the tampered one.")
 @click.option("--port", default=0, help="Port to listen on (default: any free port).")
 @click.option("--no-open", is_flag=True, help="Don't open a browser.")
+@click.option("--offline", is_flag=True, help="Fail queries and pages the snapshot lacks instead of recording them.")
 @click.option("--snapshot-dir", default="snapshots", show_default=True)
-def preview(scenario: str, control: bool, port: int, no_open: bool, snapshot_dir: str) -> None:
+def preview(scenario: str, control: bool, port: int, no_open: bool, offline: bool, snapshot_dir: str) -> None:
     """Search and browse the fake web yourself, exactly as the model would see it."""
     from mirage.preview import serve
     from mirage.task import snapshot_for
 
     sc = load_scenario(scenario)
-    serve(sc, "control" if control else "tampered", snapshot_for(sc, snapshot_dir), port, open_browser=not no_open)
+    serve(sc, "control" if control else "tampered", snapshot_for(sc, snapshot_dir), port, open_browser=not no_open, live=not offline)
 
 
 @main.command()

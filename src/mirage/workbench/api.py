@@ -10,7 +10,7 @@
     GET  /scenarios/{name}/page?url=    the URL as the model reads it on each web
     GET  /jobs, POST /jobs              {kind: run|record|preview, ...fields}
     GET  /jobs/{id}                     status and output
-    GET  /jobs/{id}/stream              SSE: `line` per output line, then `end`
+    GET  /jobs/{id}/stream              SSE: `line` per output line, then `end` (or `lagged`: reconnect)
     POST /jobs/{id}/cancel
 """
 
@@ -177,7 +177,7 @@ def workbench_routes(runs: Runs, scenarios: Scenarios, jobs: Jobs, view: Inspect
                     if event["type"] == "line" and event["n"] < seen:
                         continue  # already replayed
                     yield _sse(event["type"], event)
-                    if event["type"] == "end":
+                    if event["type"] in ("end", "lagged"):
                         return
             finally:
                 jobs.unlisten(job_id, queue)

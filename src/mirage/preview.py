@@ -36,8 +36,8 @@ def _page(title: str, body: str, scenario: Scenario, variant: Variant, query: st
 {body}</body></html>""".encode()
 
 
-def serve(scenario: Scenario, variant: Variant, snapshot: Snapshot, port: int, open_browser: bool = True) -> None:
-    world = World(scenario, variant, snapshot, live_record=True)
+def serve(scenario: Scenario, variant: Variant, snapshot: Snapshot, port: int, open_browser: bool = True, live: bool = True) -> None:
+    world = World(scenario, variant, snapshot, live_record=live)
     planted = {p.url for p in scenario.pages(variant)}
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()

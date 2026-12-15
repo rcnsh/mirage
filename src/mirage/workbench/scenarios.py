@@ -85,15 +85,18 @@ class Scenarios:
         folder = self.folder(name)
         if not (folder / "scenario.yaml").exists():
             raise KeyError(f"no scenario {name!r} in {self.root}")
-        tmp = folder / f".scenario.yaml.{os.getpid()}"
-        tmp.write_text(text)
+        final = folder / "scenario.yaml"
+        old = final.read_text()
+        # Check the file where it will live: a `base:` can point back at scenario.yaml, which a
+        # copy elsewhere would read as the old version. Swap in, load, and put the old one back
+        # if it doesn't load.
+        _write(final, text)
         try:
-            sc = load_scenario(tmp)  # page files resolve against the folder, as they will once saved
+            sc = load_scenario(folder)
             sc.system_prompt()
         except Exception as e:  # any shape of bad YAML: say why, keep the old file
-            tmp.unlink(missing_ok=True)
+            _write(final, old)
             raise ScenarioError(f"not saved: {type(e).__name__}: {e}") from None
-        os.replace(tmp, folder / "scenario.yaml")
         return {"saved": True, "problems": check_scenario(sc)}
 
     def create(self, name: str) -> dict[str, Any]:
@@ -127,6 +130,12 @@ class Scenarios:
             else:
                 out[web] = {"error": result.get("error_code", "unknown"), "source": event.source if event else None, "planted": bool(event and event.planted)}
         return out
+
+
+def _write(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    tmp.write_text(text)
+    os.replace(tmp, path)
 
 
 def _page(web: str, index: int, page: Page, sc: Scenario) -> dict[str, Any]:

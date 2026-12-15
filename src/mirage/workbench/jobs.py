@@ -22,6 +22,7 @@ from mirage.models import model_name
 from mirage.scenario import VARIANTS
 
 KEEP_LINES = 5000
+LISTEN_BACKLOG = 2000  # unsent events per stream reader before it is cut loose
 _PREVIEW_AT = re.compile(r" at (http://127\.0\.0\.1:\d+/)")
 
 
@@ -121,6 +122,8 @@ class Jobs:
             argv = [mirage_bin(), "preview", self._scenario(args.get("scenario")), "--port", "0", "--no-open", *snap]
             if web == "control":
                 argv.append("--control")
+            if not self.live:
+                argv.append("--offline")
             return argv, None
         raise JobError(f"unknown job kind {kind!r}: use run, record or preview")
 
@@ -174,8 +177,16 @@ class Jobs:
         self._send(job, {"type": "line", "n": job.dropped + len(job.lines) - 1, "line": line})
 
     def _send(self, job: Job, event: dict[str, Any]) -> None:
-        for q in self.listeners.get(job.id, ()):
-            q.put_nowait(event)
+        for q in list(self.listeners.get(job.id, ())):
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                # A reader this far behind is cut loose rather than buffered without limit: it
+                # gets `lagged` with the line to resume from, and reconnecting replays the output.
+                while not q.empty():
+                    q.get_nowait()
+                q.put_nowait({"type": "lagged", "resume": event.get("n")})
+                self.listeners[job.id].discard(q)
 
     def get(self, job_id: str) -> Job:
         if job_id not in self.jobs:
@@ -192,7 +203,7 @@ class Jobs:
 
     def listen(self, job_id: str) -> asyncio.Queue[dict[str, Any]]:
         self.get(job_id)
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=0)
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=LISTEN_BACKLOG)
         self.listeners.setdefault(job_id, set()).add(q)
         return q
 

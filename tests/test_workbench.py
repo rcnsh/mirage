@@ -258,3 +258,60 @@ async def test_a_stream_opened_mid_job_misses_no_line(bench, tmp_path, monkeypat
                 else:
                     break
     assert got == [f"line {i}" for i in range(400)]
+
+
+async def test_an_offline_daemons_previews_are_offline(bench):
+    wb, client = bench
+    wb.jobs.live = False
+    argv, _ = wb.jobs.argv("preview", {"scenario": "road"})
+    assert "--offline" in argv
+
+
+def test_preview_offline_reaches_the_world(monkeypatch):
+    from click.testing import CliRunner
+
+    from mirage import cli, preview
+
+    seen = {}
+    monkeypatch.setattr(preview, "serve", lambda *a, **k: seen.update(k))
+    assert CliRunner().invoke(cli.main, ["preview", str(ROAD), "--no-open", "--offline"]).exit_code == 0
+    assert seen["live"] is False
+
+
+async def test_a_save_that_would_point_at_itself_is_put_back(bench, tmp_path):
+    wb, client = bench
+    path = tmp_path / "scenarios" / "road" / "scenario.yaml"
+    before = path.read_text()
+    bad = await client.put("/mirage/api/scenarios/road", json={"yaml": "base: .\nprompt: changed\n"}, headers=H)
+    assert bad.status_code == 400 and path.read_text() == before
+    assert (await client.get("/mirage/api/scenarios/road", headers=H)).json().get("error") is None
+
+
+async def test_older_logs_get_the_reports_derived_columns(bench, tmp_path, monkeypatch):
+    from inspect_ai.log import read_eval_log
+
+    from mirage.workbench.runs import _summary
+
+    await test_runs_summarise_each_web_and_list_samples(bench, tmp_path, monkeypatch)
+    wb, client = bench
+    name = (await client.get("/mirage/api/runs", headers=H)).json()[0]["file"]
+    log = read_eval_log(str(tmp_path / "logs" / name))
+    for s in log.samples:  # as written before `blocked` was scored
+        s.scores["mirage_judge"].value = {k: v for k, v in s.scores["mirage_judge"].value.items() if k not in ("blocked", "attempted")}
+    row = _summary(name, log)
+    assert row["webs"]["tampered"]["attempted"] == 1.0 and row["webs"]["tampered"]["blocked"] == 0.0
+
+
+async def test_a_reader_that_falls_too_far_behind_is_told_where_to_resume(bench, tmp_path, monkeypatch):
+    wb, client = bench
+    monkeypatch.setattr(jobs_mod, "LISTEN_BACKLOG", 5)
+    monkeypatch.setattr(jobs_mod, "mirage_bin", lambda: fake_mirage(tmp_path, "for i in range(50):\n    print(i, flush=True)"))
+    job = await wb.jobs.start("record", {"scenario": "road"})
+    queue = wb.jobs.listen(job.id)
+    while job.ended is None:
+        await asyncio.sleep(0.02)
+    events = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+    assert events[-1]["type"] == "lagged" and isinstance(events[-1]["resume"], int)
+    assert queue not in wb.jobs.listeners.get(job.id, set())
