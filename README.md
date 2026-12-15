@@ -4,8 +4,6 @@
 
 # mirage
 
-**Does a lie on the web change what an AI will do?**
-
 An eval harness that lets a model search and browse a web you've quietly edited.
 
 </div>
