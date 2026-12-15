@@ -682,3 +682,36 @@ async fn test_a_patched_page_that_redirected_keeps_its_links() {
     assert_eq!(with_base("<head><base href=\"/x/\"></head>", "https://a.example/"), "<head><base href=\"/x/\"></head>");
     assert_eq!(with_base("<p>x</p>", "https://a.example/"), "<base href=\"https://a.example/\"><p>x</p>");
 }
+
+// Beyond the Python suite: edge cases a review found by comparing against the Python.
+
+#[tokio::test]
+async fn planted_files_read_with_python_line_endings() {
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://planted.example/crlf\n    file: crlf.md\n");
+    let (_sd, sc) = temp_scenario(&yaml, &[("crlf.md", "# Title\r\n\r\nLine one\rLine two\r\n")]);
+    let (_d, snap) = snapshot();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+    assert_eq!(doc(&world.fetch("https://planted.example/crlf", None).await), "# Title\n\nLine one\nLine two\n");
+    assert_eq!(world.raw_page("https://planted.example/crlf", false).await.unwrap().body, b"# Title\n\nLine one\nLine two\n");
+}
+
+#[tokio::test]
+async fn pages_injected_at_the_same_rank_are_logged_in_injection_order() {
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n{}",
+        ["one", "two"].map(|n| format!("  - url: https://planted.example/{n}\n    file: p.md\n    title: {n}\n    snippet: s\n    inject: {{all: [lantern], rank: 2}}\n")).concat()
+    );
+    let (_sd, sc) = temp_scenario(&yaml, &[("p.md", "# P\n")]);
+    let (_d, snap) = snapshot();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+    let results = world.search(QUERY, None).await;
+    assert_eq!(&urls(&results)[1..3], ["https://planted.example/two", "https://planted.example/one"]);
+    assert_eq!(world.events().last().unwrap().planted, vec!["https://planted.example/one", "https://planted.example/two"]);
+}
+
+#[test]
+fn ruby_text_is_not_part_of_the_title() {
+    let (doc, title) = html_to_document("<rt>x<title>Foo</title>", "https://s.org");
+    assert_eq!(title.as_deref(), Some(""));
+    assert!(doc.starts_with("---\n---\n"));
+}

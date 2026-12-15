@@ -547,6 +547,11 @@ pub fn check_scenario(scenario: &Scenario) -> Vec<String> {
                     problems.push(format!("{variant}: {}: missing file {file}", page.url));
                 }
             }
+            for pattern in page.mirror.as_ref().map_or(&[][..], |m| &m.strip[..]) {
+                if let Err(e) = crate::world::strip_regex(pattern) {
+                    problems.push(format!("{variant}: {}: bad strip pattern {}: {e}", page.url, crate::py::repr(pattern)));
+                }
+            }
             for ins in inserts {
                 if let Err(e) = crate::html::Selector::parse(&ins.selector) {
                     problems.push(format!("{variant}: {}: bad selector {}: {e}", page.url, crate::py::repr(&ins.selector)));

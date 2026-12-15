@@ -9,6 +9,56 @@
 
 use super::tree::{Document, NodeData, NodeId, ROOT};
 
+/// Attributes whose values soupsieve matches case-insensitively on HTML elements.
+const CASE_INSENSITIVE_ATTRIBUTES: &[&str] = &[
+    "accept",
+    "accept-charset",
+    "align",
+    "alink",
+    "axis",
+    "bgcolor",
+    "charset",
+    "checked",
+    "clear",
+    "codetype",
+    "color",
+    "compact",
+    "declare",
+    "defer",
+    "dir",
+    "direction",
+    "disabled",
+    "enctype",
+    "face",
+    "frame",
+    "hreflang",
+    "http-equiv",
+    "lang",
+    "language",
+    "link",
+    "media",
+    "method",
+    "multiple",
+    "nohref",
+    "noresize",
+    "noshade",
+    "nowrap",
+    "readonly",
+    "rel",
+    "rev",
+    "rules",
+    "scope",
+    "scrolling",
+    "selected",
+    "shape",
+    "target",
+    "text",
+    "type",
+    "valign",
+    "valuetype",
+    "vlink",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SelectorError(pub String);
 
@@ -98,16 +148,30 @@ impl P<'_> {
         }
     }
 
+    /// A CSS escape after its backslash: up to six hex digits (and one following space), or one
+    /// literal character.
+    fn escape(&mut self) -> Result<char, SelectorError> {
+        let hex: String = self.src[self.i..].chars().take_while(char::is_ascii_hexdigit).take(6).collect();
+        if !hex.is_empty() {
+            self.i += hex.len();
+            if self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
+                self.i += 1;
+            }
+            let cp = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
+            return Ok(char::from_u32(cp).filter(|&c| c != '\0').unwrap_or('\u{fffd}'));
+        }
+        let Some(c) = self.src[self.i..].chars().next() else { return err("unterminated escape", self.i) };
+        self.i += c.len_utf8();
+        Ok(c)
+    }
+
     fn ident(&mut self) -> Result<String, SelectorError> {
         let mut out = String::new();
         let start = self.i;
         while let Some(b) = self.peek() {
             if b == b'\\' {
                 self.i += 1;
-                let rest = &self.src[self.i..];
-                let Some(c) = rest.chars().next() else { return err("unterminated escape", self.i) };
-                out.push(c);
-                self.i += c.len_utf8();
+                out.push(self.escape()?);
             } else if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80 {
                 let c = self.src[self.i..].chars().next().expect("in bounds");
                 out.push(c);
@@ -134,9 +198,10 @@ impl P<'_> {
                         return Ok(out);
                     }
                     if c == '\\' {
-                        if let Some(e) = self.src[self.i..].chars().next() {
-                            out.push(e);
-                            self.i += e.len_utf8();
+                        if self.peek() == Some(b'\n') {
+                            self.i += 1; // an escaped newline continues the string
+                        } else {
+                            out.push(self.escape()?);
                         }
                     } else {
                         out.push(c);
@@ -223,7 +288,7 @@ impl P<'_> {
         self.skip_ws();
         let value = self.string_or_ident()?;
         self.skip_ws();
-        let mut insensitive = false;
+        let mut insensitive = CASE_INSENSITIVE_ATTRIBUTES.contains(&name.as_str());
         if matches!(self.peek(), Some(b'i' | b'I' | b's' | b'S')) {
             insensitive = matches!(self.peek(), Some(b'i' | b'I'));
             self.i += 1;
@@ -467,10 +532,18 @@ fn matches_compound(doc: &Document, n: NodeId, c: &Compound) -> bool {
         Simple::Nth { a, b, last, of_type } => nth_matches(doc, n, *a, *b, *last, *of_type),
         Simple::Empty => doc.children(n).iter().all(|&k| match doc.data(k) {
             NodeData::Element(_) => false,
-            NodeData::Text(t) | NodeData::CData(t) => t.is_empty(),
+            NodeData::Text(t) | NodeData::CData(t) => crate::py::strip(t).is_empty(),
             _ => true,
         }),
-        Simple::Root => doc.parent(n) == Some(ROOT) && doc.children(ROOT).iter().filter(|&&k| doc.element(k).is_some()).count() == 1,
+        // The only element at the top, with no text beside it.
+        Simple::Root => {
+            doc.parent(n) == Some(ROOT)
+                && doc.children(ROOT).iter().all(|&k| match doc.data(k) {
+                    NodeData::Element(_) => k == n,
+                    NodeData::Text(t) | NodeData::CData(t) => crate::py::strip(t).is_empty(),
+                    _ => true,
+                })
+        }
         Simple::Contains(values) => {
             let text = doc.strings(n).concat();
             values.iter().any(|v| text.contains(v.as_str()))
@@ -496,6 +569,16 @@ mod tests {
         assert_eq!(first(html, "ul > li:nth-child(2)").unwrap(), r#"<li class="booklink">b</li>"#);
         assert_eq!(first(html, "div:has(> h2#Notes) + div h2").unwrap(), r#"<h2 id="See_also">S</h2>"#);
         assert!(first(html, "table").is_none());
+    }
+
+    #[test]
+    fn follows_soupsieve_at_the_edges() {
+        assert!(first(r#"<input type="TEXT">"#, "input[type=text]").is_some());
+        assert!(first(r#"<p data-x="TEXT">"#, "p[data-x=text]").is_none());
+        assert!(first("<b>\n</b>", "b:empty").is_some());
+        assert!(first("Foo<span></span>", ":root").is_none());
+        assert!(first("<span></span>\n", ":root").is_some());
+        assert_eq!(first(r#"<p id="1x">a</p>"#, r"#\31 x").as_deref(), Some(r#"<p id="1x">a</p>"#));
     }
 
     #[test]

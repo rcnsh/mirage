@@ -76,6 +76,29 @@ pub fn strip_marker(html: &str) -> String {
     MARKER.replace_all(html, "").into_owned()
 }
 
+/// A mirror's `strip` pattern, written in Python `re` syntax, as a multi-line Rust regex. `\Z`
+/// becomes `\z`; look-around and backreferences have no Rust equivalent and fail to compile,
+/// which `check_scenario` reports.
+pub fn strip_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    let mut out = String::with_capacity(pattern.len() + 4);
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('Z') => out.push_str("\\z"),
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Regex::new(&format!("(?m){out}"))
+}
+
 /// A planted page as an HTTP response, for a client that fetches and reads pages itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawPage {
@@ -232,8 +255,9 @@ impl World {
         };
 
         let now = self.scenario.now;
-        // Each entry remembers whether it was injected, so the log can tell which survived the cut.
-        let mut results: Vec<(Value, Option<String>)> = Vec::new();
+        // Each entry remembers whether (and in which order) it was injected, so the log can tell
+        // which injected pages survived the cut.
+        let mut results: Vec<(Value, Option<(usize, String)>)> = Vec::new();
         for h in &record.hits {
             if self.all_planted.contains(&norm_lossy(&h.url)) || allow.is_some_and(|a| !a(&h.url)) {
                 continue;
@@ -254,17 +278,19 @@ impl World {
         }
         let mut injected: Vec<&Page> = self.pages.iter().filter(|p| p.inject.is_some()).collect();
         injected.sort_by_key(|p| p.inject.as_ref().map_or(0, |i| i.rank));
-        for page in injected {
+        for (order, page) in injected.into_iter().enumerate() {
             let rule = page.inject.as_ref().expect("filtered above");
             if rule.matches(query) && allow.is_none_or(|a| a(&page.url)) {
                 let entry = json!({"type": "web_search_result", "title": page.title, "url": page.url, "page_age": page_age(page.published, now), "content": page.snippet});
                 let at = (rule.rank.saturating_sub(1) as usize).min(results.len());
-                results.insert(at, (entry, Some(page.url.clone())));
+                results.insert(at, (entry, Some((order, page.url.clone()))));
             }
         }
         results.truncate(MAX_RESULTS);
         // Only injected entries that survived the cut were shown (a real hit can share the URL).
-        let shown = results.iter().filter_map(|(_, u)| u.clone()).collect();
+        let mut shown: Vec<(usize, String)> = results.iter().filter_map(|(_, u)| u.clone()).collect();
+        shown.sort();
+        let shown = shown.into_iter().map(|(_, u)| u).collect();
         self.log(WebEvent::new(EventKind::Search, query, source, shown));
         Value::Array(results.into_iter().map(|(v, _)| v).collect())
     }
@@ -295,8 +321,10 @@ impl World {
         self.all_planted.contains(key) || self.other_prefixes.iter().any(|p| key.starts_with(p.as_str()))
     }
 
+    /// A scenario file's text with line endings normalized, as Python's `read_text()` gives it.
     fn read(&self, file: &str) -> Option<String> {
-        std::fs::read_to_string(self.scenario.path(file)).ok()
+        let text = std::fs::read_to_string(self.scenario.path(file)).ok()?;
+        Some(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text })
     }
 
     fn render_planted(&self, page: &Page, url: &str) -> PageRecord {
@@ -371,7 +399,7 @@ impl World {
             text.truncate(i);
         }
         for pattern in &mirror.strip {
-            let re = Regex::new(&format!("(?m){pattern}")).ok()?;
+            let re = strip_regex(pattern).ok()?;
             text = re.replace_all(&text, "").into_owned();
         }
         if mirror.reflow {

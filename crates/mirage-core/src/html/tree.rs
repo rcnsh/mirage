@@ -1,6 +1,7 @@
 //! Beautiful Soup's tree, and its `html.parser` tree builder.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 use super::entities;
 use super::parser::Sink;
@@ -17,6 +18,9 @@ pub(crate) const VOID_ELEMENTS: &[&str] = &[
 ];
 
 const PRESERVE_WHITESPACE: &[&str] = &["pre", "textarea"];
+
+/// Tags whose text Beautiful Soup stores as a special string type, which `get_text()` skips.
+const STRING_CONTAINERS: &[&str] = &["rt", "rp", "style", "script", "template"];
 
 /// One attribute value. Multi-valued attributes (`class`, `rel`, ...) are split on whitespace, and
 /// a `<meta>` charset is rewritten to `utf-8` on output, as Beautiful Soup does.
@@ -80,17 +84,22 @@ pub(crate) struct Node {
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
     pub data: NodeData,
+    /// Where the node last sat in its parent's children: a hint that makes sibling lookups O(1)
+    /// until the tree changes, then heals on the next lookup.
+    index: Cell<usize>,
 }
 
 /// A parsed page. Nodes live in an arena; detached nodes stay in it but are unreachable.
 #[derive(Debug, Clone)]
 pub(crate) struct Document {
     nodes: Vec<Node>,
+    /// Text nodes under `<rt>`, `<rp>`, `<style>`, `<script>` or `<template>`.
+    contained_text: HashSet<NodeId>,
 }
 
 impl Document {
     pub(crate) fn new() -> Self {
-        Document { nodes: vec![Node { parent: None, children: Vec::new(), data: NodeData::Document }] }
+        Document { nodes: vec![Node { parent: None, children: Vec::new(), data: NodeData::Document, index: Cell::new(0) }], contained_text: HashSet::new() }
     }
 
     pub(crate) fn data(&self, id: NodeId) -> &NodeData {
@@ -129,9 +138,21 @@ impl Document {
     }
 
     fn index_in_parent(&self, id: NodeId) -> Option<(NodeId, usize)> {
-        let parent = self.nodes[id].parent?;
-        let i = self.nodes[parent].children.iter().position(|&c| c == id)?;
+        let node = &self.nodes[id];
+        let parent = node.parent?;
+        let kids = &self.nodes[parent].children;
+        let hint = node.index.get();
+        if kids.get(hint) == Some(&id) {
+            return Some((parent, hint));
+        }
+        let i = kids.iter().position(|&c| c == id)?;
+        node.index.set(i);
         Some((parent, i))
+    }
+
+    /// Whether any element comes before `id` among its siblings.
+    pub(crate) fn has_previous_element_sibling(&self, id: NodeId) -> bool {
+        self.index_in_parent(id).is_some_and(|(p, i)| self.nodes[p].children[..i].iter().any(|&c| self.element(c).is_some()))
     }
 
     pub(crate) fn previous_sibling(&self, id: NodeId) -> Option<NodeId> {
@@ -182,7 +203,8 @@ impl Document {
 
     fn push(&mut self, parent: NodeId, data: NodeData) -> NodeId {
         let id = self.nodes.len();
-        self.nodes.push(Node { parent: Some(parent), children: Vec::new(), data });
+        let index = Cell::new(self.nodes[parent].children.len());
+        self.nodes.push(Node { parent: Some(parent), children: Vec::new(), data, index });
         self.nodes[parent].children.push(id);
         id
     }
@@ -212,6 +234,9 @@ impl Document {
 
     fn copy_from(&mut self, other: &Document, node: NodeId, parent: NodeId) -> NodeId {
         let id = self.push(parent, other.nodes[node].data.clone());
+        if other.contained_text.contains(&node) {
+            self.contained_text.insert(id);
+        }
         for &child in &other.nodes[node].children {
             self.copy_from(other, child, id);
         }
@@ -232,10 +257,11 @@ impl Document {
         }
     }
 
-    /// The text of every string under `id`, as `get_text()` collects it.
+    /// The text of every string under `id`, as `get_text()` collects it (ruby and script text excluded).
     pub(crate) fn strings(&self, id: NodeId) -> Vec<&str> {
         self.descendants(id)
             .into_iter()
+            .filter(|n| !self.contained_text.contains(n))
             .filter_map(|n| match &self.nodes[n].data {
                 NodeData::Text(s) | NodeData::CData(s) => Some(s.as_str()),
                 _ => None,
@@ -251,6 +277,7 @@ pub(crate) struct Builder {
     stack: Vec<NodeId>,
     open: HashMap<String, usize>,
     preserve_whitespace: Vec<NodeId>,
+    string_containers: Vec<NodeId>,
     current_data: Vec<String>,
     already_closed_empty: Vec<String>,
 }
@@ -267,7 +294,15 @@ enum StringKind {
 
 impl Builder {
     pub(crate) fn new() -> Self {
-        Builder { doc: Document::new(), stack: vec![ROOT], open: HashMap::new(), preserve_whitespace: Vec::new(), current_data: Vec::new(), already_closed_empty: Vec::new() }
+        Builder {
+            doc: Document::new(),
+            stack: vec![ROOT],
+            open: HashMap::new(),
+            preserve_whitespace: Vec::new(),
+            string_containers: Vec::new(),
+            current_data: Vec::new(),
+            already_closed_empty: Vec::new(),
+        }
     }
 
     pub(crate) fn finish(mut self) -> Document {
@@ -299,8 +334,12 @@ impl Builder {
             StringKind::Pi => NodeData::Pi(data),
             StringKind::Declaration => NodeData::Declaration(data),
         };
+        let contained = matches!(node, NodeData::Text(_)) && !self.string_containers.is_empty();
         let parent = self.current();
-        self.doc.push(parent, node);
+        let id = self.doc.push(parent, node);
+        if contained {
+            self.doc.contained_text.insert(id);
+        }
     }
 
     fn pop_tag(&mut self) {
@@ -315,6 +354,9 @@ impl Builder {
         }
         if self.preserve_whitespace.last() == Some(&tag) {
             self.preserve_whitespace.pop();
+        }
+        if self.string_containers.last() == Some(&tag) {
+            self.string_containers.pop();
         }
     }
 
@@ -358,6 +400,9 @@ impl Builder {
         *self.open.entry(name.to_string()).or_default() += 1;
         if PRESERVE_WHITESPACE.contains(&name) {
             self.preserve_whitespace.push(id);
+        }
+        if STRING_CONTAINERS.contains(&name) {
+            self.string_containers.push(id);
         }
         id
     }

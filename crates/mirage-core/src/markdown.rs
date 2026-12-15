@@ -27,8 +27,8 @@ impl Tags<'_> {
 /// `h<digits>` at the start of a tag name, as markdownify's `re_html_heading.match` reads it.
 fn heading_level(name: &str) -> Option<usize> {
     let rest = name.strip_prefix('h')?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() { None } else { Some(digits.parse().unwrap_or(usize::MAX)) }
+    let digits: String = rest.chars().take_while(|&c| py::decimal(c).is_some()).collect();
+    py::decimal_digits(&digits).map(|d| d.parse().unwrap_or(usize::MAX))
 }
 
 fn remove_whitespace_inside(doc: &Document, el: Option<NodeId>) -> bool {
@@ -224,9 +224,9 @@ impl Converter<'_> {
     }
 
     fn colspan(&self, el: NodeId) -> usize {
-        match self.get(el, "colspan") {
-            Some(c) if py::is_digit_str(&c) => c.parse::<usize>().unwrap_or(1000).clamp(1, 1000),
-            _ => 1,
+        match self.get(el, "colspan").and_then(|c| py::decimal_digits(&c)) {
+            Some(n) => n.parse::<usize>().unwrap_or(1000).clamp(1, 1000),
+            None => 1,
         }
     }
 
@@ -422,9 +422,9 @@ impl Converter<'_> {
         }
         let parent = doc.parent(el);
         let bullet = if let Some(p) = parent.filter(|&p| doc.name(p) == Some("ol")) {
-            let start = self.get(p, "start").filter(|s| !s.is_empty() && s.chars().all(char::is_numeric)).and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
-            let before = doc.previous_element_siblings(el).into_iter().filter(|&s| doc.name(s) == Some("li")).count() as i64;
-            format!("{}.", start + before)
+            let start = self.get(p, "start").and_then(|s| py::decimal_digits(&s)).unwrap_or_else(|| "1".into());
+            let before = doc.previous_element_siblings(el).into_iter().filter(|&s| doc.name(s) == Some("li")).count() as u64;
+            format!("{}.", py::add_decimal(&start, before))
         } else {
             "-".to_string()
         };
@@ -439,7 +439,7 @@ impl Converter<'_> {
     fn convert_tr(&self, el: NodeId, text: &str) -> String {
         let doc = self.doc;
         let cells = doc.find_all(el, &["td", "th"]);
-        let is_first_row = doc.previous_element_siblings(el).is_empty();
+        let is_first_row = !doc.has_previous_element_sibling(el);
         let parent = doc.parent(el);
         let parent_name = parent.and_then(|p| doc.name(p)).unwrap_or("");
         let is_headrow = cells.iter().all(|&c| doc.name(c) == Some("th")) || (parent_name == "thead" && parent.is_some_and(|p| doc.find_all(p, &["tr"]).len() == 1));
@@ -450,7 +450,7 @@ impl Converter<'_> {
         let mut underline = String::new();
         if is_headrow && is_first_row {
             underline = format!("| {} |\n", vec!["---"; full_colspan].join(" | "));
-        } else if is_head_row_missing || (is_first_row && (parent_name == "table" || (parent_name == "tbody" && parent.is_some_and(|p| doc.previous_element_siblings(p).is_empty())))) {
+        } else if is_head_row_missing || (is_first_row && (parent_name == "table" || (parent_name == "tbody" && parent.is_some_and(|p| !doc.has_previous_element_sibling(p))))) {
             overline = format!("| {} |\n", vec![""; full_colspan].join(" | "));
             overline.push_str(&format!("| {} |\n", vec!["---"; full_colspan].join(" | ")));
         }
@@ -493,5 +493,14 @@ mod tests {
         assert_eq!(md("<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>"), "| A | B |\n| --- | --- |\n| 1 | 2 |");
         assert_eq!(md("<a href=\"https://x.org\">https://x.org</a>"), "<https://x.org>");
         assert_eq!(md("<pre>\n  code\n</pre>"), "```\n  code\n```");
+    }
+
+    #[test]
+    fn numbers_follow_python_int() {
+        // Each expected string is markdownify's output for the same HTML.
+        assert_eq!(md(r#"<ol start="9223372036854775807"><li>a</li><li>b</li></ol>"#), "9223372036854775807. a\n9223372036854775808. b");
+        assert_eq!(md("<ol start=\"\u{663}\"><li>a</li></ol>"), "3. a");
+        assert_eq!(md("<table><tr><td colspan=\"\u{bd}\">x</td></tr></table>"), "|  |\n| --- |\n| x |");
+        assert_eq!(md("<h\u{663}>T</h\u{663}>"), "### T");
     }
 }

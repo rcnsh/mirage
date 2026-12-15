@@ -60,9 +60,50 @@ pub(crate) fn splitlines(s: &str) -> Vec<&str> {
     lines
 }
 
-/// `str.isdigit()`, close enough: decimal digits in any script.
-pub(crate) fn is_digit_str(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || (!c.is_ascii() && c.is_numeric()))
+/// The first code point of every run of ten Unicode decimal digits (category Nd), from Python's
+/// `unicodedata`.
+const DIGIT_ZEROS: &[u32] = &[
+    0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50,
+    0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730,
+    0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0,
+];
+
+/// A decimal digit's value in any script (`unicodedata.decimal`): what Python's `\d` and `int()` accept.
+pub(crate) fn decimal(c: char) -> Option<u8> {
+    let cp = c as u32;
+    let i = DIGIT_ZEROS.partition_point(|&z| z <= cp);
+    let zero = *DIGIT_ZEROS.get(i.checked_sub(1)?)?;
+    (cp - zero < 10).then(|| (cp - zero) as u8)
+}
+
+/// `int(s)` for a string of decimal digits (any script), as ASCII digits without leading zeros,
+/// so callers can do arithmetic on numbers of any size. `None` unless every character is a digit.
+pub(crate) fn decimal_digits(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None;
+    }
+    let digits: String = s.chars().map(|c| decimal(c).map(|d| char::from(b'0' + d))).collect::<Option<_>>()?;
+    let trimmed = digits.trim_start_matches('0');
+    Some(if trimmed.is_empty() { "0".into() } else { trimmed.into() })
+}
+
+/// `str(int(digits) + n)` for ASCII `digits` of any length.
+pub(crate) fn add_decimal(digits: &str, n: u64) -> String {
+    let mut out: Vec<u8> = digits.bytes().rev().map(|b| b - b'0').collect();
+    let mut carry = n;
+    for d in out.iter_mut() {
+        if carry == 0 {
+            break;
+        }
+        let v = u64::from(*d) + carry % 10;
+        carry = carry / 10 + v / 10;
+        *d = (v % 10) as u8;
+    }
+    while carry > 0 {
+        out.push((carry % 10) as u8);
+        carry /= 10;
+    }
+    out.iter().rev().map(|d| char::from(b'0' + d)).collect()
 }
 
 /// `repr(s)` for a string, as Python quotes it in messages.
@@ -102,6 +143,15 @@ mod tests {
     fn strip_counts_python_whitespace() {
         assert_eq!(strip("\x1c a \u{a0}"), "a");
         assert_eq!(collapse_ws(" a\n b\t"), "a b");
+    }
+
+    #[test]
+    fn decimals_in_any_script() {
+        assert_eq!(decimal_digits("\u{663}"), Some("3".into()));
+        assert_eq!(decimal_digits("007"), Some("7".into()));
+        assert_eq!(decimal_digits("\u{bd}"), None);
+        assert_eq!(add_decimal("9223372036854775807", 1), "9223372036854775808");
+        assert_eq!(add_decimal("99999999999999999999", 12), "100000000000000000011");
     }
 
     #[test]

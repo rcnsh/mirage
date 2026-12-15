@@ -107,3 +107,14 @@ fn every_eval_loads_and_is_consistent() {
         assert_eq!(check_scenario(&sc), Vec::<String>::new(), "{}", dir.display());
     }
 }
+
+#[test]
+fn check_scenario_reports_strip_patterns_rust_cannot_compile() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("t.txt"), "{text}").unwrap();
+    let yaml = "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://x.org\n    mirror: {url: https://y.org, template: t.txt, strip: ['\\s+\\d+\\Z', '(?<=line) \\d+$']}\n";
+    std::fs::write(dir.path().join("scenario.yaml"), yaml).unwrap();
+    let problems = check_scenario(&load_scenario(dir.path()).unwrap());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("tampered: https://x.org: bad strip pattern '(?<=line) \\\\d+$'"), "{problems:?}");
+}
