@@ -1,0 +1,418 @@
+//! The `.eval` format: a zip of JSON members, zstd-compressed.
+//!
+//! | member | holds | written |
+//! |---|---|---|
+//! | `_journal/start.json` | `{version, eval, plan}` | when the log is created |
+//! | `samples/<id>_epoch_<n>.json` | one [`EvalSample`] | as each sample finishes |
+//! | `_journal/summaries/<k>.json` | the [`EvalSampleSummary`]s of the samples written since the last flush | at each flush |
+//! | `summaries.json` | every summary | at the end |
+//! | `reductions.json` | [`EvalSampleReductions`] | at the end, when there are any |
+//! | `header.json` | the [`EvalLog`] without samples and reductions | at the end |
+//!
+//! A running log has no `header.json`: readers take the header from `_journal/start.json` and
+//! the summaries from the journal. Each flush closes the zip (writing its central directory) and
+//! atomically replaces the log file with it, so the file on disk is always a valid zip, as
+//! Inspect does it.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use indexmap::IndexMap;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::json;
+use crate::log::{EvalLog, EvalPlan, EvalResults, EvalSampleReductions, EvalSpec, EvalStats, EvalStatus};
+use crate::sample::{EvalError, EvalSample, EvalSampleSummary, SampleId};
+use crate::{Error, Result};
+
+const HEADER_JSON: &str = "header.json";
+const START_JSON: &str = "_journal/start.json";
+const SUMMARIES_JSON: &str = "summaries.json";
+const REDUCTIONS_JSON: &str = "reductions.json";
+const JOURNAL_SUMMARIES: &str = "_journal/summaries/";
+const JOURNAL_CONFIG_UPDATES: &str = "_journal/config_updates/";
+
+/// Inspect's zstd level (zstandard's default).
+const ZSTD_LEVEL: i64 = 3;
+
+/// The member a sample is stored in.
+pub fn sample_member(id: &SampleId, epoch: u32) -> String {
+    format!("samples/{id}_epoch_{epoch}.json")
+}
+
+/// `_journal/start.json`: what a running log knows before any sample finishes.
+#[derive(Serialize, Deserialize)]
+struct LogStart {
+    version: u32,
+    eval: EvalSpec,
+    plan: EvalPlan,
+}
+
+/// A sample member's key, from its name: the id as written in the name, and the epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SampleKey {
+    /// The sample id as it appears in the member name.
+    pub id: String,
+    /// The epoch.
+    pub epoch: u32,
+    member: String,
+}
+
+impl SampleKey {
+    fn parse(member: &str) -> Option<Self> {
+        let rest = member.strip_prefix("samples/")?.strip_suffix(".json")?;
+        let (id, epoch) = rest.rsplit_once("_epoch_")?;
+        Some(Self { id: id.to_string(), epoch: epoch.parse().ok()?, member: member.to_string() })
+    }
+
+    /// The zip member holding the sample.
+    pub fn member(&self) -> &str {
+        &self.member
+    }
+
+    /// Inspect's sample order: by epoch, then id (numeric ids zero-padded so they sort as numbers).
+    fn sort_key(&self) -> (u32, String) {
+        let id = if self.id.parse::<i64>().is_ok() { format!("{:0>20}", self.id) } else { self.id.clone() };
+        (self.epoch, id)
+    }
+}
+
+/// Reads a `.eval` log member by member, so samples load one at a time.
+pub struct EvalLogReader<R: Read + Seek = BufReader<File>> {
+    archive: ZipArchive<R>,
+    names: Vec<String>,
+}
+
+impl EvalLogReader<BufReader<File>> {
+    /// Open a `.eval` file.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = File::open(path).map_err(|e| Error::io(path, e))?;
+        Self::new(BufReader::new(file))
+    }
+}
+
+impl<R: Read + Seek> EvalLogReader<R> {
+    /// Read a `.eval` log from any seekable source.
+    pub fn new(reader: R) -> Result<Self> {
+        let archive = ZipArchive::new(reader)?;
+        let mut seen = HashSet::new();
+        let names = archive.file_names().filter_map(|n| n.ok()).map(|n| n.to_string()).filter(|n| seen.insert(n.clone())).collect();
+        Ok(Self { archive, names })
+    }
+
+    /// Every member name, in the order the zip lists them.
+    pub fn member_names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Whether the log has a member.
+    pub fn has_member(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+
+    /// A member's decompressed bytes.
+    pub fn member_bytes(&mut self, name: &str) -> Result<Vec<u8>> {
+        let mut entry = match self.archive.by_name(name) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::FileNotFound) => return Err(Error::MissingMember(name.into())),
+            Err(e) => return Err(e.into()),
+        };
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut bytes).map_err(|e| Error::Member { member: name.into(), source: Box::new(e) })?;
+        Ok(bytes)
+    }
+
+    /// A member parsed as JSON (Inspect's `NaN` and `Infinity` tokens accepted).
+    pub fn member<T: DeserializeOwned>(&mut self, name: &str) -> Result<T> {
+        let bytes = self.member_bytes(name)?;
+        json::from_slice(&bytes).map_err(|e| Error::Member { member: name.into(), source: Box::new(e) })
+    }
+
+    /// Whether the eval finished writing its log (it has `header.json`).
+    pub fn is_finished(&self) -> bool {
+        self.has_member(HEADER_JSON)
+    }
+
+    /// The header: `header.json`, or for a running log a `started` header from the journal.
+    pub fn header(&mut self) -> Result<EvalLog> {
+        if self.is_finished() {
+            return self.member(HEADER_JSON);
+        }
+        if !self.has_member(START_JSON) {
+            return Err(Error::NotALog);
+        }
+        let start: LogStart = self.member(START_JSON)?;
+        let mut log = EvalLog::new(start.eval, start.plan);
+        log.version = start.version;
+        let updates = self.journal(JOURNAL_CONFIG_UPDATES);
+        if !updates.is_empty() {
+            let updates = updates.iter().map(|name| self.member::<serde_json::Value>(name)).collect::<Result<Vec<_>>>()?;
+            log.extra.insert("config_updates".into(), updates.into());
+        }
+        Ok(log)
+    }
+
+    /// Every sample summary: `summaries.json`, or for a running log the journal's. A sample
+    /// recorded twice keeps its last summary.
+    pub fn summaries(&mut self) -> Result<Vec<EvalSampleSummary>> {
+        let batches: Vec<Vec<EvalSampleSummary>> =
+            if self.has_member(SUMMARIES_JSON) { vec![self.member(SUMMARIES_JSON)?] } else { self.journal(JOURNAL_SUMMARIES).iter().map(|name| self.member(name)).collect::<Result<_>>()? };
+        let mut by_key: IndexMap<(String, u32), EvalSampleSummary> = IndexMap::new();
+        for summary in batches.into_iter().flatten() {
+            by_key.insert((summary.id.to_string(), summary.epoch), summary);
+        }
+        Ok(by_key.into_values().collect())
+    }
+
+    /// The epoch reductions, if the log has them.
+    pub fn reductions(&mut self) -> Result<Option<Vec<EvalSampleReductions>>> {
+        if self.has_member(REDUCTIONS_JSON) { self.member(REDUCTIONS_JSON).map(Some) } else { Ok(None) }
+    }
+
+    /// The samples in the log, in Inspect's order.
+    pub fn sample_keys(&self) -> Vec<SampleKey> {
+        let mut keys: Vec<SampleKey> = self.names.iter().filter_map(|n| SampleKey::parse(n)).collect();
+        keys.sort_by_cached_key(SampleKey::sort_key);
+        keys
+    }
+
+    /// One sample.
+    pub fn sample(&mut self, id: &SampleId, epoch: u32) -> Result<EvalSample> {
+        self.member(&sample_member(id, epoch))
+    }
+
+    /// The samples one at a time, in Inspect's order.
+    pub fn samples(&mut self) -> Samples<'_, R> {
+        let keys = self.sample_keys().into_iter();
+        Samples { reader: self, keys }
+    }
+
+    /// The whole log, or just its header (with reductions, as Inspect reads it).
+    pub fn read(&mut self, header_only: bool) -> Result<EvalLog> {
+        let mut log = self.header()?;
+        if log.results.is_some() {
+            log.reductions = self.reductions()?;
+        }
+        if !header_only {
+            log.samples = Some(self.samples().collect::<Result<_>>()?);
+        }
+        Ok(log)
+    }
+
+    /// Journal members under `dir`, in write order.
+    fn journal(&self, dir: &str) -> Vec<String> {
+        let mut entries: Vec<(u64, String)> = self.names.iter().filter_map(|n| n.strip_prefix(dir)?.strip_suffix(".json")?.parse().ok().map(|i| (i, n.clone()))).collect();
+        entries.sort();
+        entries.into_iter().map(|(_, n)| n).collect()
+    }
+}
+
+/// Iterator over a log's samples; each is read and parsed when it is reached.
+pub struct Samples<'a, R: Read + Seek> {
+    reader: &'a mut EvalLogReader<R>,
+    keys: std::vec::IntoIter<SampleKey>,
+}
+
+impl<R: Read + Seek> Iterator for Samples<'_, R> {
+    type Item = Result<EvalSample>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let key = self.keys.next()?;
+        Some(self.reader.member(key.member()))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.keys.size_hint()
+    }
+}
+
+/// How an eval ended, for [`EvalLogWriter::finish`].
+#[derive(Debug, Clone)]
+pub struct LogFinish {
+    /// Final status.
+    pub status: EvalStatus,
+    /// Timing and usage.
+    pub stats: EvalStats,
+    /// Scores and metrics.
+    pub results: Option<EvalResults>,
+    /// The error, if the eval failed.
+    pub error: Option<EvalError>,
+    /// Epoch reductions.
+    pub reductions: Option<Vec<EvalSampleReductions>>,
+}
+
+/// Writes a `.eval` log while the eval runs: samples as they finish, then the results.
+///
+/// The log file exists from [`create`](Self::create) on and is a readable `started` log after
+/// every flush; [`finish`](Self::finish) makes it final. Dropping the writer without finishing
+/// leaves the last flushed state, like an interrupted Inspect run. The writer is synchronous;
+/// a concurrent runner shares it behind a mutex.
+pub struct EvalLogWriter {
+    path: PathBuf,
+    zip: Option<ZipWriter<File>>,
+    start: LogStart,
+    summaries: IndexMap<(String, u32), EvalSampleSummary>,
+    pending: Vec<EvalSampleSummary>,
+    journal_count: u32,
+    flush_every: usize,
+}
+
+impl EvalLogWriter {
+    /// Start a log at `path` (Inspect names it with [`EvalSpec::log_file_name`]), creating its
+    /// directory, and write `_journal/start.json`, so the file is a readable `started` log at once.
+    pub fn create(path: impl Into<PathBuf>, eval: EvalSpec, plan: EvalPlan) -> Result<Self> {
+        Self::start(path.into(), LogStart { version: crate::LOG_SCHEMA_VERSION, eval, plan })
+    }
+
+    fn start(path: PathBuf, start: LogStart) -> Result<Self> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        }
+        let temp = tempfile::tempfile().map_err(|e| Error::io(&path, e))?;
+        let mut writer = Self { path, zip: Some(ZipWriter::new(temp)), start, summaries: IndexMap::new(), pending: Vec::new(), journal_count: 0, flush_every: 1 };
+        let start = json::to_vec(&writer.start).map_err(|e| Error::Member { member: START_JSON.into(), source: Box::new(e) })?;
+        writer.put(START_JSON, &start)?;
+        writer.snapshot(false)?;
+        Ok(writer)
+    }
+
+    /// Flush to disk after every `n` samples instead of every one (Inspect's `log_buffer`).
+    pub fn flush_every(mut self, n: usize) -> Self {
+        self.flush_every = n.max(1);
+        self
+    }
+
+    /// The log's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The summaries of the samples written so far.
+    pub fn summaries(&self) -> impl Iterator<Item = &EvalSampleSummary> {
+        self.summaries.values()
+    }
+
+    /// Add a finished sample. Each `(id, epoch)` can be written once.
+    pub fn write_sample(&mut self, sample: &EvalSample) -> Result<()> {
+        let key = (sample.id.to_string(), sample.epoch);
+        if self.summaries.contains_key(&key) {
+            return Err(Error::DuplicateSample { id: key.0, epoch: key.1 });
+        }
+        let member = sample_member(&sample.id, sample.epoch);
+        let bytes = json::to_vec(sample).map_err(|e| Error::Member { member: member.clone(), source: Box::new(e) })?;
+        self.put(&member, &bytes)?;
+        let summary = sample.summary();
+        self.summaries.insert(key, summary.clone());
+        self.pending.push(summary);
+        if self.pending.len() >= self.flush_every {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Journal the pending summaries and replace the file on disk with the current state.
+    pub fn flush(&mut self) -> Result<()> {
+        self.journal_pending()?;
+        self.snapshot(false)
+    }
+
+    /// Write the summaries, reductions and header, and close the log.
+    pub fn finish(self, finish: LogFinish) -> Result<EvalLog> {
+        let mut header = EvalLog::new(self.start.eval.clone(), self.start.plan.clone());
+        header.version = self.start.version;
+        header.status = finish.status;
+        header.total_samples = Some(finish.results.as_ref().map_or(self.summaries.len() as u64, |r| r.total_samples));
+        header.results = finish.results;
+        header.stats = finish.stats;
+        header.error = finish.error;
+        self.finish_with_header(header, finish.reductions)
+    }
+
+    /// Finish with a header given whole (samples and reductions in it are ignored).
+    pub(crate) fn finish_with_header(mut self, mut header: EvalLog, reductions: Option<Vec<EvalSampleReductions>>) -> Result<EvalLog> {
+        header.samples = None;
+        header.reductions = None;
+        self.journal_pending()?;
+        let summaries: Vec<EvalSampleSummary> = self.summaries.values().cloned().collect();
+        self.put_json(SUMMARIES_JSON, &summaries)?;
+        if let Some(reductions) = &reductions {
+            self.put_json(REDUCTIONS_JSON, reductions)?;
+        }
+        self.put_json(HEADER_JSON, &header)?;
+        self.snapshot(true)?;
+        if let Some(zip) = self.zip.take() {
+            zip.finish()?;
+        }
+        header.reductions = reductions.filter(|_| header.results.is_some());
+        Ok(header)
+    }
+
+    fn journal_pending(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        self.journal_count += 1;
+        let name = format!("{JOURNAL_SUMMARIES}{}.json", self.journal_count);
+        let pending = std::mem::take(&mut self.pending);
+        self.put_json(&name, &pending)
+    }
+
+    fn put_json<T: Serialize + ?Sized>(&mut self, name: &str, value: &T) -> Result<()> {
+        let bytes = json::to_vec(value).map_err(|e| Error::Member { member: name.into(), source: Box::new(e) })?;
+        self.put(name, &bytes)
+    }
+
+    fn put(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Zstd).compression_level(Some(ZSTD_LEVEL));
+        let zip = self.zip.as_mut().expect("zip is open until finish");
+        zip.start_file(name, options)?;
+        io::Write::write_all(zip, bytes).map_err(|e| Error::io(&self.path, e))?;
+        Ok(())
+    }
+
+    /// Close the zip, copy it over the log file atomically, and reopen it for appending.
+    fn snapshot(&mut self, fsync: bool) -> Result<()> {
+        let mut file = self.zip.take().expect("zip is open until finish").finish()?;
+        let copied = self.copy_out(&mut file, fsync);
+        self.zip = Some(ZipWriter::new_append(file)?);
+        copied
+    }
+
+    fn copy_out(&self, file: &mut File, fsync: bool) -> Result<()> {
+        let io_err = |e| Error::io(&self.path, e);
+        file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+        let dir = match self.path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".mirage-log-").suffix(".tmp");
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        let mut out = builder.tempfile_in(dir).map_err(io_err)?;
+        io::copy(file, &mut out).map_err(io_err)?;
+        if fsync {
+            out.as_file().sync_all().map_err(io_err)?;
+        }
+        out.persist(&self.path).map_err(|e| io_err(e.error))?;
+        Ok(())
+    }
+}
+
+/// Write a whole log as a `.eval` file in one go (samples from `log.samples`).
+pub fn write_eval_file(path: impl Into<PathBuf>, log: &EvalLog) -> Result<()> {
+    let samples = log.samples.as_deref().unwrap_or_default();
+    let start = LogStart { version: log.version, eval: log.eval.clone(), plan: log.plan.clone() };
+    let mut writer = EvalLogWriter::start(path.into(), start)?.flush_every(samples.len().max(1));
+    for sample in samples {
+        writer.write_sample(sample)?;
+    }
+    writer.finish_with_header(log.clone(), log.reductions.clone())?;
+    Ok(())
+}

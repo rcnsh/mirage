@@ -1,0 +1,431 @@
+//! Samples and their summaries (`EvalSample`, `EvalSampleSummary`).
+
+use std::fmt;
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::message::{ChatMessage, Content, ContentText, Extra, MessageContent};
+use crate::output::{ModelOutput, ModelUsage};
+use crate::score::Score;
+
+/// A sample id: Inspect allows an int or a string.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SampleId {
+    /// An int id.
+    Int(i64),
+    /// A string id (mirage's are `tampered` / `control`, or a chat node id).
+    Str(String),
+}
+
+impl Default for SampleId {
+    fn default() -> Self {
+        Self::Str(String::new())
+    }
+}
+
+impl fmt::Display for SampleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(n) => write!(f, "{n}"),
+            Self::Str(s) => f.write_str(s),
+        }
+    }
+}
+
+impl From<&str> for SampleId {
+    fn from(s: &str) -> Self {
+        Self::Str(s.into())
+    }
+}
+
+impl From<String> for SampleId {
+    fn from(s: String) -> Self {
+        Self::Str(s)
+    }
+}
+
+impl From<i64> for SampleId {
+    fn from(n: i64) -> Self {
+        Self::Int(n)
+    }
+}
+
+/// A sample's input: a prompt or a list of messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Input {
+    /// A prompt, which Inspect turns into one user message.
+    Text(String),
+    /// Messages.
+    Messages(Vec<ChatMessage>),
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+
+/// A sample's target: one string or several.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Target {
+    /// One target.
+    One(String),
+    /// Several targets.
+    Many(Vec<String>),
+}
+
+impl Default for Target {
+    fn default() -> Self {
+        Self::One(String::new())
+    }
+}
+
+/// An error that ended a sample or an eval.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EvalError {
+    /// The message, such as `RuntimeError('...')`.
+    pub message: String,
+    /// The traceback.
+    #[serde(default)]
+    pub traceback: String,
+    /// The traceback with ANSI colours.
+    #[serde(default)]
+    pub traceback_ansi: String,
+    /// Fields not modelled here.
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl EvalError {
+    /// An error with a message and a plain traceback (also used as the ANSI one).
+    pub fn new(message: impl Into<String>, traceback: impl Into<String>) -> Self {
+        let traceback = traceback.into();
+        Self { message: message.into(), traceback_ansi: traceback.clone(), traceback, extra: Extra::new() }
+    }
+}
+
+/// One sample of one epoch: its input, the whole conversation, the output, scores and events.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EvalSample {
+    /// Sample id.
+    pub id: SampleId,
+    /// Epoch, from 1.
+    pub epoch: u32,
+    /// The input.
+    pub input: Input,
+    /// Choices, for multiple-choice samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
+    /// The target.
+    pub target: Target,
+    /// The conversation as it ended.
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
+    /// The last model output.
+    #[serde(default)]
+    pub output: ModelOutput,
+    /// Scores by scorer name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scores: Option<IndexMap<String, Score>>,
+    /// Sample metadata.
+    #[serde(default)]
+    pub metadata: Map<String, Value>,
+    /// The sample's store (mirage keeps `web_events` here).
+    #[serde(default)]
+    pub store: Map<String, Value>,
+    /// Transcript events, kept as written.
+    #[serde(default)]
+    pub events: Vec<Value>,
+    /// Token usage by model.
+    #[serde(default)]
+    pub model_usage: IndexMap<String, ModelUsage>,
+    /// Token usage by model role.
+    #[serde(default)]
+    pub role_usage: IndexMap<String, ModelUsage>,
+    /// When the sample started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// When the sample finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    /// Wall-clock seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_time: Option<f64>,
+    /// Seconds spent working (not waiting on limits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_time: Option<f64>,
+    /// Globally unique id of this sample run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    /// The error, if the sample failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<EvalError>,
+    /// Errors from earlier attempts that were retried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_retries: Option<Vec<Value>>,
+    /// Content that events refer to as `attachment://<hash>`.
+    #[serde(default)]
+    pub attachments: IndexMap<String, String>,
+    /// Message and call pools that events refer to, kept as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_data: Option<Value>,
+    /// The limit that stopped the sample, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Value>,
+    /// Model turns taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_count: Option<u64>,
+    /// Fields not modelled here.
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// The light view of a sample that `summaries.json` and the journal hold.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EvalSampleSummary {
+    /// Sample id.
+    pub id: SampleId,
+    /// Epoch.
+    pub epoch: u32,
+    /// Input, with long text truncated and media replaced by placeholders.
+    pub input: Input,
+    /// Choices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
+    /// Target, truncated.
+    pub target: Target,
+    /// Metadata, with long values shortened or removed.
+    #[serde(default)]
+    pub metadata: Map<String, Value>,
+    /// Scores, with long text shortened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scores: Option<IndexMap<String, Score>>,
+    /// Token usage by model.
+    #[serde(default)]
+    pub model_usage: IndexMap<String, ModelUsage>,
+    /// Token usage by role.
+    #[serde(default)]
+    pub role_usage: IndexMap<String, ModelUsage>,
+    /// When the sample started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// When it finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    /// Wall-clock seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_time: Option<f64>,
+    /// Working seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_time: Option<f64>,
+    /// Sample run id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    /// The error message, if the sample failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The type of limit that stopped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<String>,
+    /// Retries before this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u64>,
+    /// Whether the sample finished.
+    #[serde(default)]
+    pub completed: bool,
+    /// Messages in the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_count: Option<u64>,
+    /// Fields not modelled here (turn_count, limits, ...).
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+const MAX_TEXT_LENGTH: usize = 5120;
+const THIN_TEXT_WIDTH: usize = 1024;
+const THIN_TEXT_SCAN: usize = THIN_TEXT_WIDTH * 8;
+const REMOVED: &str = "Key removed from summary (> 1k)";
+
+/// Fields Inspect copies from a sample into its summary as they are.
+const SUMMARY_COPIED: [&str; 9] = ["description", "model_fallbacks", "sentinel_stats", "turn_count", "token_limit", "token_limit_type", "token_limit_usage", "message_limit", "time_limit"];
+
+impl EvalSample {
+    /// The sample's summary, thinned as Inspect thins it (`EvalSample.summary()`): text over 5120
+    /// characters truncated, media in the input replaced by placeholders, metadata strings and
+    /// score text shortened to 1024 characters, and metadata values over 1 KB of JSON removed.
+    ///
+    /// Shortening collapses whitespace and cuts at a space; Python's `textwrap` also breaks at
+    /// hyphens, so a hyphenated word straddling the cut can end a little differently.
+    pub fn summary(&self) -> EvalSampleSummary {
+        let mut extra = Extra::new();
+        if let Some(turns) = self.turn_count {
+            extra.insert("turn_count".into(), turns.into());
+        }
+        for key in SUMMARY_COPIED {
+            if let Some(value) = self.extra.get(key) {
+                extra.insert(key.into(), value.clone());
+            }
+        }
+        if let Some(reason) = self.limit.as_ref().and_then(|l| l.get("reason")).filter(|r| !r.is_null()) {
+            extra.insert("limit_reason".into(), reason.clone());
+        }
+        EvalSampleSummary {
+            id: self.id.clone(),
+            epoch: self.epoch,
+            input: thin_input(&self.input),
+            choices: self.choices.clone(),
+            target: match &self.target {
+                Target::One(t) => Target::One(truncate_text(t)),
+                Target::Many(ts) => Target::Many(ts.iter().map(|t| truncate_text(t)).collect()),
+            },
+            metadata: thin_metadata(&self.metadata),
+            scores: self.scores.as_ref().map(|scores| scores.iter().map(|(name, score)| (name.clone(), thin_score(score))).collect()),
+            model_usage: self.model_usage.clone(),
+            role_usage: self.role_usage.clone(),
+            started_at: self.started_at.clone(),
+            completed_at: self.completed_at.clone(),
+            total_time: self.total_time,
+            working_time: self.working_time,
+            uuid: self.uuid.clone(),
+            error: self.error.as_ref().map(|e| e.message.clone()),
+            limit: self.limit.as_ref().and_then(|l| l.get("type")).and_then(Value::as_str).map(String::from),
+            retries: self.error_retries.as_ref().map(|r| r.len() as u64),
+            completed: true,
+            message_count: Some(self.messages.len() as u64),
+            extra,
+        }
+    }
+}
+
+fn truncate_text(text: &str) -> String {
+    match text.char_indices().nth(MAX_TEXT_LENGTH) {
+        Some((cut, _)) => format!("{}...\n(content truncated)", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
+/// Python's `textwrap.shorten(text[:8192], width=1024, placeholder="...")`.
+fn thin_text(text: &str) -> String {
+    let scanned = match text.char_indices().nth(THIN_TEXT_SCAN) {
+        Some((cut, _)) => &text[..cut],
+        None => text,
+    };
+    let words: Vec<&str> = scanned.split_whitespace().collect();
+    let joined = words.join(" ");
+    if joined.chars().count() <= THIN_TEXT_WIDTH {
+        return joined;
+    }
+    let (mut kept, mut len) = (0, 0);
+    for word in &words {
+        let next = len + usize::from(kept > 0) + word.chars().count();
+        if next + 3 > THIN_TEXT_WIDTH {
+            break;
+        }
+        (kept, len) = (kept + 1, next);
+    }
+    format!("{}...", words[..kept].join(" "))
+}
+
+fn thin_metadata(metadata: &Map<String, Value>) -> Map<String, Value> {
+    metadata
+        .iter()
+        .map(|(key, value)| {
+            let thinned = match value {
+                Value::String(s) => Value::String(thin_text(s)),
+                Value::Array(_) | Value::Object(_) if serde_json::to_string_pretty(value).map_or(usize::MAX, |s| s.chars().count()) > 1024 => Value::String(REMOVED.into()),
+                other => other.clone(),
+            };
+            (key.clone(), thinned)
+        })
+        .collect()
+}
+
+fn thin_score(score: &Score) -> Score {
+    let mut extra = Extra::new();
+    if let Some(reason) = score.extra.get("reason").filter(|r| !r.is_null()) {
+        extra.insert("reason".into(), reason.as_str().map_or_else(|| reason.clone(), |r| Value::String(thin_text(r))));
+    }
+    Score {
+        value: score.value.clone(),
+        answer: score.answer.as_deref().map(thin_text),
+        explanation: score.explanation.as_deref().map(thin_text),
+        metadata: score.metadata.as_ref().map(thin_metadata),
+        history: Vec::new(),
+        extra,
+    }
+}
+
+fn thin_input(input: &Input) -> Input {
+    match input {
+        Input::Text(text) => Input::Text(truncate_text(text)),
+        Input::Messages(messages) => Input::Messages(
+            messages
+                .iter()
+                .map(|message| {
+                    let mut message = message.clone();
+                    let thinned = match message.content() {
+                        MessageContent::Text(text) => MessageContent::Text(truncate_text(text)),
+                        MessageContent::Parts(parts) => MessageContent::Parts(parts.iter().map(thin_part).collect()),
+                    };
+                    *message.content_mut() = thinned;
+                    message
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn thin_part(part: &Content) -> Content {
+    match part {
+        Content::Text(t) => {
+            let truncated = truncate_text(&t.text);
+            if truncated == t.text {
+                return part.clone();
+            }
+            let mut extra = Extra::new();
+            if let Some(citations) = t.extra.get("citations") {
+                extra.insert("citations".into(), citations.clone());
+            }
+            Content::Text(ContentText { text: truncated, refusal: t.refusal, extra })
+        }
+        other => {
+            let kind = other.kind();
+            let mut chars = kind.chars();
+            let capitalised: String = chars.next().map(|c| c.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect()).unwrap_or_default();
+            Content::text(format!("({capitalised})"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thin_text_matches_textwrap_shorten() {
+        assert_eq!(thin_text("  a  b\n c "), "a b c");
+        let long = "word ".repeat(300);
+        let thinned = thin_text(&long);
+        assert!(thinned.ends_with("word...") && thinned.chars().count() <= 1024);
+        assert_eq!(thinned.chars().count(), 1022); // 204 words: 204*5-1 = 1019, + "..."
+        assert_eq!(thin_text(&"x".repeat(2000)), "...");
+    }
+
+    #[test]
+    fn summaries_drop_large_metadata_and_placeholder_media() {
+        let mut sample = EvalSample { id: "a".into(), epoch: 1, ..Default::default() };
+        sample.metadata.insert("big".into(), Value::Array(vec![Value::String("x".repeat(2000))]));
+        sample.metadata.insert("n".into(), 3.into());
+        sample.input = Input::Messages(vec![ChatMessage::user(vec![Content::text("hi"), Content::Image(Default::default())])]);
+        let summary = sample.summary();
+        assert_eq!(summary.metadata["big"], REMOVED);
+        assert_eq!(summary.metadata["n"], 3);
+        let Input::Messages(messages) = &summary.input else { panic!() };
+        assert_eq!(messages[0].content().text(), "hi\n(Image)");
+    }
+}
