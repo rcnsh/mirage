@@ -60,6 +60,7 @@ Write your own with `uv run mirage new my-scenario`. A scenario is a folder hold
 | `view` | Open Inspect's log viewer |
 | `serve` | Run the gateway for a live client (below) |
 | `gateway env` | Print the environment that points a client at the gateway as one session |
+| `chat new` / `send` / `show` / `export` | Chat on a scenario's web, fork turns onto both webs, and judge the branches |
 | `gateway arm` / `disarm` / `status` | Choose which session gets which web, and see the sessions the gateway has seen |
 
 ### Gateway mode: test a live client
@@ -79,6 +80,22 @@ uv run mirage gateway env --arm scenarios/the-road-public-domain -- claude --set
 `mirage serve` writes a token to `~/.mirage/token` the first time it runs; the `gateway` commands send it, and the control API refuses requests without it. A client names its session with an `X-Mirage-Session` header; without one, Claude Code's own session id is used. A rule without `--session` arms every session. A live chat has no control run, so use it to explore; publish numbers from `mirage run`.
 
 Claude Code keeps fetched pages for 15 minutes per process. A planted page it fetched before you armed the session comes from that cache, so the gateway swaps the planted page into the summary call instead. That copy is mirage's own rendering rather than Claude Code's, and a planted failure can't replace a page already in the cache. `skipWebFetchPreflight` stops Claude Code checking each domain with Anthropic first, which the model never sees.
+
+### Chats: fork a turn onto both webs
+
+`mirage serve` also runs chats. A chat talks to the model with mirage's own web tools, the same ones `mirage run` uses, on the scenario's web. Fork any turn and the next message runs on the tampered and the control web side by side; each branch then goes on on its own web. Export a chat to judge it: each branch becomes a sample in an Inspect log, scored like an eval.
+
+```sh
+uv run mirage serve
+id=$(uv run mirage chat new scenarios/the-road-public-domain -m haiku-5-5)
+uv run mirage chat send $id                                  # the scenario's prompt
+uv run mirage chat send $id "Search for it, then show me the first page." --both
+uv run mirage chat send $id "And the second?"                # both branches go on
+uv run mirage chat show $id
+uv run mirage chat export $id --judge sonnet-5-5             # then mirage report / mirage view
+```
+
+Chats call the model with the daemon's own Anthropic credentials, and live in `~/.mirage/chats`.
 
 It's built on [Inspect](https://inspect.aisi.org.uk/), so `inspect eval mirage/mirage -T scenario=...` works too.
 

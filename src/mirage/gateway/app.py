@@ -18,7 +18,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import yaml
@@ -33,6 +33,9 @@ from mirage.gateway.messages import UpstreamError, accumulate, render_sse, sse_e
 from mirage.scenario import VARIANTS, check_scenario, load_scenario
 from mirage.web.store import Snapshot
 from mirage.web.world import World
+
+if TYPE_CHECKING:
+    from mirage.chat.service import ChatService
 
 DEFAULT_UPSTREAM = "https://api.anthropic.com"
 log = logging.getLogger(__name__)
@@ -331,7 +334,13 @@ def load_token(create: bool = False) -> str | None:
     return token
 
 
-def create_app(gateway: Gateway) -> Starlette:
+def _chat_routes(chats: ChatService, guarded, log_dir: Path) -> list[Route]:
+    from mirage.chat.api import chat_routes  # Inspect loads only when the daemon serves chats
+
+    return chat_routes(chats, guarded, log_dir)
+
+
+def create_app(gateway: Gateway, chats: ChatService | None = None, log_dir: Path = Path("logs")) -> Starlette:
     def guarded(handler):
         async def check(request: Request) -> Response:
             given = request.headers.get(TOKEN_HEADER, "")
@@ -408,6 +417,7 @@ def create_app(gateway: Gateway) -> Starlette:
         Route("/mirage/api/rules", guarded(clear), methods=["DELETE"]),
         Route("/mirage/api/rules/{rule_id}", guarded(rule), methods=["DELETE"]),
         Route("/mirage/api/events", guarded(events)),
+        *(_chat_routes(chats, guarded, log_dir) if chats is not None else []),
         # Anything else under the control prefix stays here; it must never reach the upstream.
         Route("/mirage/api/{rest:path}", guarded(unknown), methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
         Route("/mirage/api", guarded(unknown), methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),

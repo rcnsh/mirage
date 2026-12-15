@@ -1,6 +1,6 @@
 import pytest
 
-from mirage.cli import _model_name
+from mirage.models import model_name as _model_name
 from mirage.report import Cell, format_table
 from mirage.scenario import InjectRule
 from mirage.scorer import parse_verdict
