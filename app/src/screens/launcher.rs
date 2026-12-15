@@ -62,14 +62,17 @@ fn start(s: &mut State) {
         }
     };
     s.launcher.error = None;
-    s.net(move |c| c.post("jobs", body).and_then(|v| parse::<Job>("job", v)), |s, _, r| match r {
-        Ok(job) => {
-            let id = job.id.clone();
-            s.launcher.jobs.insert(0, job);
-            select(s, &id);
-        }
-        Err(e) => s.launcher.error = Some(e),
-    });
+    s.net(
+        move |c| c.post("jobs", body).and_then(|v| parse::<Job>("job", v)),
+        |s, _, r| match r {
+            Ok(job) => {
+                let id = job.id.clone();
+                s.launcher.jobs.insert(0, job);
+                select(s, &id);
+            }
+            Err(e) => s.launcher.error = Some(e),
+        },
+    );
 }
 
 pub fn select(s: &mut State, id: &str) {
@@ -110,10 +113,13 @@ fn on_event(s: &mut State, event: &str, data: Value) {
 
 fn cancel(s: &mut State) {
     let Some(id) = s.launcher.selected.clone() else { return };
-    s.net(move |c| c.post(&format!("jobs/{id}/cancel"), json!({})), |s, _, r| match r {
-        Ok(_) => load_jobs(s),
-        Err(e) => s.launcher.error = Some(e),
-    });
+    s.net(
+        move |c| c.post(&format!("jobs/{id}/cancel"), json!({})),
+        |s, _, r| match r {
+            Ok(_) => load_jobs(s),
+            Err(e) => s.launcher.error = Some(e),
+        },
+    );
 }
 
 pub fn view(s: &State, k: &Kit) -> El {
@@ -203,16 +209,17 @@ fn jobs(s: &State, k: &Kit) -> El {
         .min_h(0.0)
         .padding(16.0)
         .gap(10.0)
-        .child(row().w_full().gap(8.0).items_center().child(ui::title(k, "Jobs")).child(ui::spacer()).child(Button::new("Refresh").variant(ButtonVariant::Ghost).on_press(|s: &mut State| load_jobs(s)).build(k).key("jobs-refresh")))
         .child(
-            col()
-                .key("jobs-frame")
+            row()
                 .w_full()
-                .h((rows.clamp(2, 6) as f32) * 32.0 + 40.0)
-                .radius(k.radius.md)
-                .border(1.0, k.c.border_weak)
-                .clip_rounded(k.radius.md)
-                .child(table.grow(1.0).min_h(0.0)),
+                .gap(8.0)
+                .items_center()
+                .child(ui::title(k, "Jobs"))
+                .child(ui::spacer())
+                .child(Button::new("Refresh").variant(ButtonVariant::Ghost).on_press(|s: &mut State| load_jobs(s)).build(k).key("jobs-refresh")),
+        )
+        .child(
+            col().key("jobs-frame").w_full().h((rows.clamp(2, 6) as f32) * 32.0 + 40.0).radius(k.radius.md).border(1.0, k.c.border_weak).clip_rounded(k.radius.md).child(table.grow(1.0).min_h(0.0)),
         );
     let Some(id) = &l.selected else {
         return c.child(ui::faint(k, "Pick a job to see its output."));
@@ -232,13 +239,7 @@ fn jobs(s: &State, k: &Kit) -> El {
     }
     if let Some(end) = &l.ended {
         if end.kind == "run" {
-            head = head.child(
-                Button::new("Show in Runs")
-                    .variant(ButtonVariant::Contrast)
-                    .on_press(|s: &mut State| s.enter(Screen::Runs))
-                    .build(k)
-                    .key("job-show-runs"),
-            );
+            head = head.child(Button::new("Show in Runs").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.enter(Screen::Runs)).build(k).key("job-show-runs"));
         }
         head = head.child(text(format!("exit {}", end.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "–".into()))).font(k.ty.mono).color(k.c.text_muted));
     }

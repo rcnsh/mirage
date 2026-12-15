@@ -47,8 +47,7 @@ impl Plan {
     }
 
     pub fn shows(&self, id: &str) -> bool {
-        self.trunk.iter().any(|n| n == id)
-            || self.fork.as_ref().is_some_and(|f| f.tampered.iter().chain(&f.control).any(|n| n == id))
+        self.trunk.iter().any(|n| n == id) || self.fork.as_ref().is_some_and(|f| f.tampered.iter().chain(&f.control).any(|n| n == id))
     }
 }
 
@@ -103,11 +102,7 @@ impl Walk<'_> {
             }
             // A fork inside a column shows this column's web by default; the other web's
             // answers stay reachable through the switcher.
-            let default = if node.role == "user" && webs_of(&children) > 1 {
-                children.iter().rposition(|c| c.web.as_deref() == Some(web)).unwrap_or(children.len() - 1)
-            } else {
-                children.len() - 1
-            };
+            let default = if node.role == "user" && webs_of(&children) > 1 { children.iter().rposition(|c| c.web.as_deref() == Some(web)).unwrap_or(children.len() - 1) } else { children.len() - 1 };
             match self.choose_or(id.clone(), &children, default) {
                 Some(next) => {
                     out.push(next.clone());
@@ -193,15 +188,7 @@ mod tests {
     use super::*;
 
     fn node(id: &str, parent: Option<&str>, role: &str, web: Option<&str>, created: f64) -> Node {
-        Node {
-            id: id.into(),
-            parent: parent.map(Into::into),
-            role: role.into(),
-            web: web.map(Into::into),
-            status: "done".into(),
-            created,
-            ..Node::default()
-        }
+        Node { id: id.into(), parent: parent.map(Into::into), role: role.into(), web: web.map(Into::into), status: "done".into(), created, ..Node::default() }
     }
 
     fn tree(spec: &[(&str, Option<&str>, &str, Option<&str>)]) -> BTreeMap<String, Node> {
@@ -284,12 +271,7 @@ mod tests {
 
     #[test]
     fn edited_messages_are_siblings_of_the_user_turn() {
-        let t = tree(&[
-            ("u1", None, "user", None),
-            ("a1", Some("u1"), "assistant", Some("tampered")),
-            ("u1b", None, "user", None),
-            ("a1b", Some("u1b"), "assistant", Some("tampered")),
-        ]);
+        let t = tree(&[("u1", None, "user", None), ("a1", Some("u1"), "assistant", Some("tampered")), ("u1b", None, "user", None), ("a1b", Some("u1b"), "assistant", Some("tampered"))]);
         let p = plan(&t, &HashMap::new());
         assert_eq!(p.trunk, ids(&["u1b", "a1b"]));
         assert_eq!(p.switchers.get("u1b").unwrap().count, 2);

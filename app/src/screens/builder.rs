@@ -16,50 +16,60 @@ pub fn open(s: &mut State, name: &str) {
     s.builder.selected = Some(name.to_owned());
     s.builder.error = None;
     let path = format!("scenarios/{name}");
-    s.net(move |c| c.get(&path).and_then(|v| parse::<ScenarioDetail>("scenario", v)), |s, _, r| match r {
-        // A reply for a scenario no longer selected (a slow one, then a quick click) is stale.
-        Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
-        Ok(d) => {
-            if s.builder.detail.as_ref().map(|x| &x.name) != Some(&d.name) || s.builder.yaml.text.is_empty() {
-                s.builder.yaml = rune::TextEdit::new(d.yaml.clone());
-                s.builder.preview = None;
-                s.builder.preview_url = None;
+    s.net(
+        move |c| c.get(&path).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
+        |s, _, r| match r {
+            // A reply for a scenario no longer selected (a slow one, then a quick click) is stale.
+            Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
+            Ok(d) => {
+                if s.builder.detail.as_ref().map(|x| &x.name) != Some(&d.name) || s.builder.yaml.text.is_empty() {
+                    s.builder.yaml = rune::TextEdit::new(d.yaml.clone());
+                    s.builder.preview = None;
+                    s.builder.preview_url = None;
+                }
+                s.builder.detail = Some(d);
             }
-            s.builder.detail = Some(d);
-        }
-        Err(e) => s.builder.error = Some(e),
-    });
+            Err(e) => s.builder.error = Some(e),
+        },
+    );
 }
 
 /// Re-reads the scenario's problems without touching the editor.
 fn check(s: &mut State) {
     let Some(name) = s.builder.selected.clone() else { return };
     let path = format!("scenarios/{name}");
-    s.net(move |c| c.get(&path).and_then(|v| parse::<ScenarioDetail>("scenario", v)), |s, _, r| match r {
-        Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
-        Ok(d) => {
-            s.builder.save_message = Some(if d.problems.is_empty() && d.error.is_none() { Ok("No problems.".into()) } else { Err(format!("{} problem(s)", d.problems.len() + d.error.iter().count())) });
-            s.builder.detail = Some(d);
-        }
-        Err(e) => s.builder.save_message = Some(Err(e)),
-    });
+    s.net(
+        move |c| c.get(&path).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
+        |s, _, r| match r {
+            Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
+            Ok(d) => {
+                s.builder.save_message =
+                    Some(if d.problems.is_empty() && d.error.is_none() { Ok("No problems.".into()) } else { Err(format!("{} problem(s)", d.problems.len() + d.error.iter().count())) });
+                s.builder.detail = Some(d);
+            }
+            Err(e) => s.builder.save_message = Some(Err(e)),
+        },
+    );
 }
 
 fn save(s: &mut State) {
     let Some(name) = s.builder.selected.clone() else { return };
     let body = json!({"yaml": s.builder.yaml.text});
     let path = format!("scenarios/{name}");
-    s.net(move |c| c.put(&path, body), move |s, _, r| {
-        s.builder.save_message = Some(match r {
-            Ok(v) => {
-                let problems: Vec<String> = v.get("problems").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();
-                if problems.is_empty() { Ok("Saved. No problems.".into()) } else { Err(format!("Saved, with problems:\n{}", problems.join("\n"))) }
-            }
-            Err(e) => Err(e),
-        });
-        s.load_scenarios();
-        open(s, &name);
-    });
+    s.net(
+        move |c| c.put(&path, body),
+        move |s, _, r| {
+            s.builder.save_message = Some(match r {
+                Ok(v) => {
+                    let problems: Vec<String> = v.get("problems").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();
+                    if problems.is_empty() { Ok("Saved. No problems.".into()) } else { Err(format!("Saved, with problems:\n{}", problems.join("\n"))) }
+                }
+                Err(e) => Err(e),
+            });
+            s.load_scenarios();
+            open(s, &name);
+        },
+    );
 }
 
 fn create(s: &mut State) {
@@ -68,18 +78,21 @@ fn create(s: &mut State) {
         s.builder.action_message = Some(Err("give the new scenario a name".into()));
         return;
     }
-    s.net(move |c| c.post("scenarios", json!({"name": name})).and_then(|v| parse::<ScenarioDetail>("scenario", v)), |s, _, r| match r {
-        Ok(d) => {
-            s.builder.new_name = rune::TextEdit::new("");
-            s.builder.action_message = Some(Ok(format!("Created {}.", d.name)));
-            let name = d.name.clone();
-            s.load_scenarios();
-            s.builder.detail = None;
-            s.builder.yaml = rune::TextEdit::new("");
-            open(s, &name);
-        }
-        Err(e) => s.builder.action_message = Some(Err(e)),
-    });
+    s.net(
+        move |c| c.post("scenarios", json!({"name": name})).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
+        |s, _, r| match r {
+            Ok(d) => {
+                s.builder.new_name = rune::TextEdit::new("");
+                s.builder.action_message = Some(Ok(format!("Created {}.", d.name)));
+                let name = d.name.clone();
+                s.load_scenarios();
+                s.builder.detail = None;
+                s.builder.yaml = rune::TextEdit::new("");
+                open(s, &name);
+            }
+            Err(e) => s.builder.action_message = Some(Err(e)),
+        },
+    );
 }
 
 pub fn preview(s: &mut State, url: &str) {
@@ -88,13 +101,16 @@ pub fn preview(s: &mut State, url: &str) {
     s.builder.preview = None;
     s.builder.previewing = true;
     let path = format!("scenarios/{name}/page?url={}", encode(url));
-    s.net(move |c| c.get_slow(&path).and_then(|v| parse::<PagePreview>("page", v)), |s, _, r| {
-        s.builder.previewing = false;
-        if let Ok(p) = &r {
-            set_diff(s, p);
-        }
-        s.builder.preview = Some(r);
-    });
+    s.net(
+        move |c| c.get_slow(&path).and_then(|v| parse::<PagePreview>("page", v)),
+        |s, _, r| {
+            s.builder.previewing = false;
+            if let Ok(p) = &r {
+                set_diff(s, p);
+            }
+            s.builder.preview = Some(r);
+        },
+    );
 }
 
 pub fn set_diff(s: &mut State, p: &PagePreview) {
@@ -106,12 +122,15 @@ pub fn set_diff(s: &mut State, p: &PagePreview) {
 
 fn record(s: &mut State) {
     let Some(name) = s.builder.selected.clone() else { return };
-    s.net(move |c| c.post("jobs", json!({"kind": "record", "scenario": name})).and_then(|v| parse::<Job>("job", v)), |s, _, r| {
-        s.builder.action_message = Some(r.map(|j| {
-            s.launcher.selected = None;
-            format!("Recording as job {}. Its output is in the Launcher.", j.id)
-        }));
-    });
+    s.net(
+        move |c| c.post("jobs", json!({"kind": "record", "scenario": name})).and_then(|v| parse::<Job>("job", v)),
+        |s, _, r| {
+            s.builder.action_message = Some(r.map(|j| {
+                s.launcher.selected = None;
+                format!("Recording as job {}. Its output is in the Launcher.", j.id)
+            }));
+        },
+    );
 }
 
 /// Starts `mirage preview` for one web, waits for the address it prints, and opens it.
@@ -164,17 +183,13 @@ pub fn encode(s: &str) -> String {
 }
 
 pub fn view(s: &State, k: &Kit) -> El {
-    row().key("builder").w_full().h_full().min_h(0.0).child(list(s, k)).child(
-        col()
-            .key("builder-scroll")
-            .grow(1.0)
-            .shrink()
-            .w(0.0)
-            .h_full()
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .child(detail(s, k)),
-    )
+    row()
+        .key("builder")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(list(s, k))
+        .child(col().key("builder-scroll").grow(1.0).shrink().w(0.0).h_full().min_h(0.0).scroll(ScrollSpec::default()).child(detail(s, k)))
 }
 
 fn list(s: &State, k: &Kit) -> El {
@@ -204,7 +219,9 @@ fn list(s: &State, k: &Kit) -> El {
         .gap(6.0)
         .border(1.0, k.c.border_weak)
         .child(ui::label(k, "New scenario"))
-        .child(TextInput::new(&s.builder.new_name).placeholder("name").on_edit(|s: &mut State| &mut s.builder.new_name).on_submit(|s: &mut State, _: &mut Tx| create(s)).build(k).key("new-scenario-name"))
+        .child(
+            TextInput::new(&s.builder.new_name).placeholder("name").on_edit(|s: &mut State| &mut s.builder.new_name).on_submit(|s: &mut State, _: &mut Tx| create(s)).build(k).key("new-scenario-name"),
+        )
         .child(Button::new("Create").variant(ButtonVariant::Neutral).on_press(|s: &mut State| create(s)).build(k).key("new-scenario"));
     if let Some(Err(e)) = &s.builder.action_message {
         if s.builder.selected.is_none() {

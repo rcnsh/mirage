@@ -220,17 +220,7 @@ impl State {
                 arm_session: TextEdit::new(""),
                 arm_error: None,
             },
-            runs: RunsScreen {
-                rows: Vec::new(),
-                visible: Vec::new(),
-                different_only: false,
-                table: TableState::new(),
-                error: None,
-                loading: false,
-                open: None,
-                detail: None,
-                view_error: None,
-            },
+            runs: RunsScreen { rows: Vec::new(), visible: Vec::new(), different_only: false, table: TableState::new(), error: None, loading: false, open: None, detail: None, view_error: None },
             builder: BuilderScreen {
                 selected: None,
                 detail: None,
@@ -268,11 +258,7 @@ impl State {
     /// Runs `work` against the daemon off the UI thread, then `done` with its result. Marks the
     /// connection down when the daemon can't be reached, and up when it answers. Without a
     /// bridge (scenes, unit tests) nothing happens.
-    pub fn net<R: Send + 'static>(
-        &self,
-        work: impl FnOnce(&Client) -> Result<R, String> + Send + 'static,
-        done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static,
-    ) {
+    pub fn net<R: Send + 'static>(&self, work: impl FnOnce(&Client) -> Result<R, String> + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static) {
         let Some(b) = &self.bridge else { return };
         b.run(work, move |s, tx, r| {
             match &r {
@@ -290,11 +276,7 @@ impl State {
 
     /// The scenario folder to send the daemon for a scenario name.
     pub fn scenario_path(&self, name: &str) -> String {
-        self.scenarios
-            .iter()
-            .find(|r| r.name == name)
-            .and_then(|r| r.path.clone())
-            .unwrap_or_else(|| format!("scenarios/{name}"))
+        self.scenarios.iter().find(|r| r.name == name).and_then(|r| r.path.clone()).unwrap_or_else(|| format!("scenarios/{name}"))
     }
 
     pub fn scenario_names(&self) -> Vec<String> {

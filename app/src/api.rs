@@ -24,10 +24,7 @@ pub struct Client {
 
 /// The token's source, so the connection bar can say why there is none.
 pub fn token_path() -> PathBuf {
-    let home = std::env::var_os("MIRAGE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".mirage")))
-        .unwrap_or_else(|| PathBuf::from(".mirage"));
+    let home = std::env::var_os("MIRAGE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".mirage"))).unwrap_or_else(|| PathBuf::from(".mirage"));
     home.join("token")
 }
 
@@ -42,12 +39,7 @@ pub fn load_token() -> Option<String> {
 }
 
 fn agent(timeout: Option<Duration>) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(3)))
-        .timeout_global(timeout)
-        .build()
-        .into()
+    ureq::Agent::config_builder().http_status_as_error(false).timeout_connect(Some(Duration::from_secs(3))).timeout_global(timeout).build().into()
 }
 
 impl Client {
@@ -110,17 +102,8 @@ impl Client {
         };
         let mut response = result.map_err(|e| unreachable_message(&self.base, &e))?;
         let status = response.status().as_u16();
-        let text = response
-            .body_mut()
-            .with_config()
-            .limit(BODY_LIMIT)
-            .read_to_string()
-            .map_err(|e| format!("{method} {path}: reading the reply failed: {e}"))?;
-        let value: Value = if text.trim().is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str(&text).map_err(|e| format!("{method} {path}: the reply isn't JSON ({e}): {}", clip(&text, 200)))?
-        };
+        let text = response.body_mut().with_config().limit(BODY_LIMIT).read_to_string().map_err(|e| format!("{method} {path}: reading the reply failed: {e}"))?;
+        let value: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).map_err(|e| format!("{method} {path}: the reply isn't JSON ({e}): {}", clip(&text, 200)))? };
         if (200..300).contains(&status) {
             Ok(value)
         } else {
@@ -142,10 +125,7 @@ impl Client {
         if !(200..300).contains(&status) {
             let mut response = response;
             let text = response.body_mut().read_to_string().unwrap_or_default();
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or(text);
+            let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned)).unwrap_or(text);
             // A 4xx won't get better by retrying (a deleted chat, a wrong token).
             return if status < 500 { StreamEnd::Refused(format!("{status}: {msg}")) } else { StreamEnd::Failed(format!("{status}: {msg}")) };
         }

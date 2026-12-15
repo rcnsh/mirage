@@ -24,32 +24,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Builder => screens::builder::view(s, &k),
         Screen::Launcher => screens::launcher::view(s, &k),
     };
-    let main = col()
-        .key("main")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .fill(k.c.page)
-        .child(connection_bar(s, &k))
-        .child(col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
-    let split = SplitView::new(main)
-        .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &k))
-        .toolbar(Toolbar::new().title(s.screen.title()))
-        .titlebar_inset(cx.titlebar_inset())
-        .build(&k);
+    let main = col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(connection_bar(s, &k)).child(col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
+    let split = SplitView::new(main).sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &k)).toolbar(Toolbar::new().title(s.screen.title())).titlebar_inset(cx.titlebar_inset()).build(&k);
     rune_kit::root(split, layer)
 }
 
 fn nav(s: &State, k: &Kit) -> El {
     let mut sb = Sidebar::new().label("mirage");
     for screen in Screen::ALL {
-        sb = sb.child(
-            SidebarRow::new(screen.title())
-                .selected(s.screen == screen)
-                .on_select(move |s: &mut State, _: &mut Tx| s.enter(screen))
-                .build(k)
-                .key(screen.key()),
-        );
+        sb = sb.child(SidebarRow::new(screen.title()).selected(s.screen == screen).on_select(move |s: &mut State, _: &mut Tx| s.enter(screen)).build(k).key(screen.key()));
     }
     sb.build(k)
 }
@@ -79,10 +62,7 @@ fn connection_bar(s: &State, k: &Kit) -> El {
         ));
     }
     if s.token_missing {
-        bar = bar.child(ui::warning(
-            k,
-            &format!("No control token: {} doesn't exist and MIRAGE_TOKEN isn't set. `mirage serve` writes the file the first time it runs.", s.token_hint),
-        ));
+        bar = bar.child(ui::warning(k, &format!("No control token: {} doesn't exist and MIRAGE_TOKEN isn't set. `mirage serve` writes the file the first time it runs.", s.token_hint)));
     }
     if let Some(n) = &s.notice {
         bar = bar.child(
@@ -113,17 +93,17 @@ pub fn build(client: Client) -> rune::App<State> {
     let handle = app.handle();
     let bridge = Bridge::new(client, handle.clone());
     let ready = bridge.clone();
-    app.init(move || State::new(Some(bridge)))
-        .chrome(Chrome { full_size_content: true, traffic_lights: Some((16.0, 18.0)), drag_regions: true })
-        .on_ready(move |_| {
-            ready.post(|s, _| {
-                s.load_all();
-                true
-            });
-            let ticker = ready.clone();
-            let _ = std::thread::Builder::new().name("mirage-tick".into()).spawn(move || loop {
+    app.init(move || State::new(Some(bridge))).chrome(Chrome { full_size_content: true, traffic_lights: Some((16.0, 18.0)), drag_regions: true }).on_ready(move |_| {
+        ready.post(|s, _| {
+            s.load_all();
+            true
+        });
+        let ticker = ready.clone();
+        let _ = std::thread::Builder::new().name("mirage-tick".into()).spawn(move || {
+            loop {
                 std::thread::sleep(Duration::from_secs(1));
                 ticker.post(|s, _| s.on_tick());
-            });
-        })
+            }
+        });
+    })
 }

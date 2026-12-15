@@ -36,11 +36,7 @@ impl Bridge {
     }
 
     /// Runs `work` on a thread, then `done` with its result on the UI thread.
-    pub fn run<R: Send + 'static>(
-        &self,
-        work: impl FnOnce(&Client) -> R + Send + 'static,
-        done: impl FnOnce(&mut State, &mut Tx, R) + Send + 'static,
-    ) {
+    pub fn run<R: Send + 'static>(&self, work: impl FnOnce(&Client) -> R + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, R) + Send + 'static) {
         let b = self.clone();
         let spawned = std::thread::Builder::new().name("mirage-call".into()).spawn(move || {
             let r = work(&b.client);
@@ -63,15 +59,7 @@ impl Bridge {
     /// hears about connects, drops and refusals. A stream that closes cleanly (a finished job's)
     /// stops unless `reopen` is set. A `lagged` event means the server dropped a reader that fell
     /// behind: the stream reconnects at once, and the replay is deduplicated by the caller.
-    pub fn follow(
-        &self,
-        path: String,
-        generation: Arc<AtomicU64>,
-        mine: u64,
-        reopen: bool,
-        on_event: fn(&mut State, &str, Value),
-        on_state: fn(&mut State, StreamState),
-    ) {
+    pub fn follow(&self, path: String, generation: Arc<AtomicU64>, mine: u64, reopen: bool, on_event: fn(&mut State, &str, Value), on_state: fn(&mut State, StreamState)) {
         let b = self.clone();
         let _ = std::thread::Builder::new().name("mirage-stream".into()).spawn(move || {
             let live = || generation.load(Ordering::SeqCst) == mine;

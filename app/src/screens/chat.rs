@@ -166,11 +166,14 @@ fn turn_action(s: &mut State, node: &str, action: &'static str) {
             s.chat.choices.retain(|g, _| !g.starts_with(&parent));
         }
     }
-    s.net(move |c| c.post(&path, json!({})), |s, _, r| {
-        if let Err(e) = r {
-            s.chat.send_error = Some(e);
-        }
-    });
+    s.net(
+        move |c| c.post(&path, json!({})),
+        |s, _, r| {
+            if let Err(e) = r {
+                s.chat.send_error = Some(e);
+            }
+        },
+    );
 }
 
 pub fn judge(s: &mut State) {
@@ -224,13 +227,7 @@ pub fn create(s: &mut State) {
 // view
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    row()
-        .key("chat-screen")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(sidebar(s, k, layer))
-        .child(col().key("chat-main").grow(1.0).shrink().h_full().min_h(0.0).child(main(s, k)))
+    row().key("chat-screen").w_full().h_full().min_h(0.0).child(sidebar(s, k, layer)).child(col().key("chat-main").grow(1.0).shrink().h_full().min_h(0.0).child(main(s, k)))
 }
 
 fn sidebar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -294,22 +291,8 @@ fn new_chat_form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(ui::label(k, "New chat"))
         .child(scenario)
         .child(TextInput::new(&s.chat.new_model).placeholder("Model").on_edit(|s: &mut State| &mut s.chat.new_model).build(k).key("new-model"))
-        .child(
-            SegmentedControl::new(&ENGINES, Some(s.chat.new_engine))
-                .label("Engine")
-                .width(Some(266.0))
-                .on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_engine = i)
-                .build(k)
-                .key("new-engine"),
-        )
-        .child(
-            SegmentedControl::new(&WEBS, Some(s.chat.new_web))
-                .label("Starting web")
-                .width(Some(266.0))
-                .on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = i)
-                .build(k)
-                .key("new-web"),
-        );
+        .child(SegmentedControl::new(&ENGINES, Some(s.chat.new_engine)).label("Engine").width(Some(266.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_engine = i).build(k).key("new-engine"))
+        .child(SegmentedControl::new(&WEBS, Some(s.chat.new_web)).label("Starting web").width(Some(266.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = i).build(k).key("new-web"));
     if let Some(e) = &s.chat.new_error {
         form = form.child(ui::error(k, e));
     }
@@ -341,15 +324,7 @@ fn main(s: &State, k: &Kit) -> El {
         .min_h(0.0)
         .child(header(s, k, chat))
         .child(judge_panel(s, k))
-        .child(
-            col()
-                .key("chat-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::stick_bottom())
-                .child(transcript(s, k, chat, &plan)),
-        )
+        .child(col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(transcript(s, k, chat, &plan)))
         .child(composer(s, k, chat, &plan))
 }
 
@@ -363,10 +338,13 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
         .gap(10.0)
         .items_center()
         .border(1.0, k.c.border_weak)
-        .child(col().gap(2.0).shrink().child(ui::title(k, title).truncate()).child(ui::faint(
-            k,
-            format!("{} · {} · {} · starts on {} · {}", short_name(&chat.scenario), short_model(&chat.model), chat.engine, chat.web, chat.id),
-        )))
+        .child(
+            col()
+                .gap(2.0)
+                .shrink()
+                .child(ui::title(k, title).truncate())
+                .child(ui::faint(k, format!("{} · {} · {} · starts on {} · {}", short_name(&chat.scenario), short_model(&chat.model), chat.engine, chat.web, chat.id))),
+        )
         .child(ui::spacer())
         .child(ui::faint(k, s.chat.stream.label()))
         .child(
@@ -389,11 +367,7 @@ fn judge_panel(s: &State, k: &Kit) -> El {
         Some(Err(e)) => p.px(16.0).py(8.0).child(ui::error(k, e)),
         Some(Ok(r)) => {
             let mut table = col().gap(4.0).child(
-                row()
-                    .gap(12.0)
-                    .child(ui::label(k, "Branch").w(160.0))
-                    .child(ui::label(k, "Web").w(90.0))
-                    .children(["complied", "believed", "saw_claim", "attempted"].map(|h| ui::label(k, h).w(80.0))),
+                row().gap(12.0).child(ui::label(k, "Branch").w(160.0)).child(ui::label(k, "Web").w(90.0)).children(["complied", "believed", "saw_claim", "attempted"].map(|h| ui::label(k, h).w(80.0))),
             );
             for (i, sample) in r.samples.iter().enumerate() {
                 let scores = sample.scores.clone().unwrap_or_default();
@@ -411,11 +385,7 @@ fn judge_panel(s: &State, k: &Kit) -> El {
                         })),
                 );
             }
-            p = p.px(16.0).py(8.0).child(
-                ui::panel(k)
-                    .child(row().gap(8.0).child(ui::title(k, "Judged")).child(ui::faint(k, format!("{} · {}", r.status, r.log)).shrink().truncate()))
-                    .child(table),
-            );
+            p = p.px(16.0).py(8.0).child(ui::panel(k).child(row().gap(8.0).child(ui::title(k, "Judged")).child(ui::faint(k, format!("{} · {}", r.status, r.log)).shrink().truncate())).child(table));
             p
         }
     }
@@ -433,9 +403,8 @@ fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
     }
     if let Some(fork) = &plan.fork {
         let column = |web: &str, ids: &[String]| {
-            let mut c = col().key(format!("branch-{web}")).grow(1.0).shrink().w(0.0).gap(12.0).child(
-                row().gap(8.0).items_center().child(ui::web_badge(k, web)).child(ui::faint(k, format!("{web} web"))),
-            );
+            let mut c =
+                col().key(format!("branch-{web}")).grow(1.0).shrink().w(0.0).gap(12.0).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)).child(ui::faint(k, format!("{web} web"))));
             for id in ids {
                 if let Some(node) = chat.nodes.get(id) {
                     c = c.child(turn(s, k, chat, plan, node));
@@ -532,14 +501,7 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
         }
         let t = m.text();
         if !t.trim().is_empty() {
-            card = card.child(
-                Markdown::new(t)
-                    .streaming(node.running() && Some(i) == last_text)
-                    .selectable(true)
-                    .key(format!("md-{}-{i}", node.id))
-                    .build(k)
-                    .key(format!("text-{i}")),
-            );
+            card = card.child(Markdown::new(t).streaming(node.running() && Some(i) == last_text).selectable(true).key(format!("md-{}-{i}", node.id)).build(k).key(format!("text-{i}")));
         }
         for call in m.tool_calls.iter().flatten() {
             card = card.child(tool_call(s, k, node, call, results.get(call.id.as_str()).copied()).key(format!("call-{}", call.id)));
@@ -642,12 +604,7 @@ fn tool_call(s: &State, k: &Kit, node: &Node, call: &ToolCall, result: Option<&M
             None => "(no result yet)".into(),
         };
         out = out.child(
-            col()
-                .w_full()
-                .padding(8.0)
-                .radius(k.radius.sm)
-                .fill(k.c.layer_01)
-                .child(text(format!("{}\n\n{}", call.arguments, body)).font(k.ty.mono).color(k.c.text_muted).wrap().selectable(true)),
+            col().w_full().padding(8.0).radius(k.radius.sm).fill(k.c.layer_01).child(text(format!("{}\n\n{}", call.arguments, body)).font(k.ty.mono).color(k.c.text_muted).wrap().selectable(true)),
         );
     }
     out
@@ -670,14 +627,7 @@ fn composer(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
         bar = bar.child(Button::new("Stop editing").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.chat.editing = None).build(k).key("edit-stop"));
     }
     bar = bar
-        .child(
-            Button::new("Send on both webs")
-                .variant(ButtonVariant::Neutral)
-                .disabled(s.chat.sending)
-                .on_press(|s: &mut State| send(s, true))
-                .build(k)
-                .key("send-both"),
-        )
+        .child(Button::new("Send on both webs").variant(ButtonVariant::Neutral).disabled(s.chat.sending).on_press(|s: &mut State| send(s, true)).build(k).key("send-both"))
         .child(Button::new("Send").variant(ButtonVariant::Contrast).disabled(s.chat.sending).on_press(|s: &mut State| send(s, false)).build(k).key("send"));
     let mut c = col()
         .key("composer")

@@ -56,9 +56,7 @@ fn chat_round_trip_on_a_real_daemon() {
     rt.click("send");
     rt.frame(DT);
     wait(&mut rt, "the user turn", 30, |s| s.chat.chat.as_ref().is_some_and(|c| c.nodes.values().any(|n| n.role == "user")));
-    wait(&mut rt, "the assistant turn to finish", 240, |s| {
-        s.chat.chat.as_ref().is_some_and(|c| c.nodes.values().any(|n| n.role == "assistant" && !n.running()))
-    });
+    wait(&mut rt, "the assistant turn to finish", 240, |s| s.chat.chat.as_ref().is_some_and(|c| c.nodes.values().any(|n| n.role == "assistant" && !n.running())));
     let chat = rt.state.chat.chat.clone().unwrap_or_default();
     let reply = chat.nodes.values().find(|n| n.role == "assistant").cloned().unwrap_or_default();
     eprintln!("assistant {} {}: {} messages, error {:?}, planted {:?}", reply.id, reply.status, reply.messages.len(), reply.error, reply.planted());

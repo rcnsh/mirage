@@ -52,10 +52,13 @@ fn arm(s: &mut State) {
         "session": if session.is_empty() { serde_json::Value::Null } else { json!(session) },
     });
     s.gateway.arm_error = None;
-    s.net(move |c| c.post("rules", body), |s, _, r| match r {
-        Ok(_) => refresh(s),
-        Err(e) => s.gateway.arm_error = Some(e),
-    });
+    s.net(
+        move |c| c.post("rules", body),
+        |s, _, r| match r {
+            Ok(_) => refresh(s),
+            Err(e) => s.gateway.arm_error = Some(e),
+        },
+    );
 }
 
 fn disarm(s: &mut State, rule: Option<String>) {
@@ -63,10 +66,13 @@ fn disarm(s: &mut State, rule: Option<String>) {
         Some(id) => format!("rules/{id}"),
         None => "rules".into(),
     };
-    s.net(move |c| c.delete(&path), |s, _, r| match r {
-        Ok(_) => refresh(s),
-        Err(e) => s.gateway.error = Some(e),
-    });
+    s.net(
+        move |c| c.delete(&path),
+        |s, _, r| match r {
+            Ok(_) => refresh(s),
+            Err(e) => s.gateway.error = Some(e),
+        },
+    );
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -98,16 +104,14 @@ fn status_panel(s: &State, k: &Kit) -> El {
         None => p = p.child(ui::faint(k, "No status yet.")),
     }
     let scenario = s.gateway.arm_scenario.as_deref().map(|n| format!("scenarios/{n}")).unwrap_or_else(|| "scenarios/<name>".into());
-    p.child(ui::label(k, "A new Claude Code session on this gateway"))
-        .child(
-            col().w_full().padding(8.0).radius(k.radius.sm).fill(k.c.layer_01).child(
-                text(format!("uv run mirage gateway env --arm {scenario} -- claude --settings '{{\"skipWebFetchPreflight\": true}}'"))
-                    .font(k.ty.mono)
-                    .color(k.c.text_base)
-                    .wrap()
-                    .selectable(true),
-            ),
-        )
+    p.child(ui::label(k, "A new Claude Code session on this gateway")).child(
+        col()
+            .w_full()
+            .padding(8.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_01)
+            .child(text(format!("uv run mirage gateway env --arm {scenario} -- claude --settings '{{\"skipWebFetchPreflight\": true}}'")).font(k.ty.mono).color(k.c.text_base).wrap().selectable(true)),
+    )
 }
 
 fn arm_panel(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -126,13 +130,7 @@ fn arm_panel(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .build(k, layer),
         )
         .child(SegmentedControl::new(&WEBS, Some(s.gateway.arm_web)).label("Web").width(Some(240.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.gateway.arm_web = i).build(k).key("arm-web"))
-        .child(
-            TextInput::new(&s.gateway.arm_session)
-                .placeholder("Session (empty: every session)")
-                .on_edit(|s: &mut State| &mut s.gateway.arm_session)
-                .build(k)
-                .key("arm-session"),
-        );
+        .child(TextInput::new(&s.gateway.arm_session).placeholder("Session (empty: every session)").on_edit(|s: &mut State| &mut s.gateway.arm_session).build(k).key("arm-session"));
     if let Some(e) = &s.gateway.arm_error {
         p = p.child(ui::error(k, e));
     }
@@ -169,14 +167,7 @@ fn sessions_table(s: &State, k: &Kit) -> El {
     .on_select(|s: &mut State, id: &str, _: &mut Tx| s.gateway.arm_session = rune::TextEdit::new(id))
     .zebra(true)
     .build(s, k);
-    col()
-        .key("sessions-frame")
-        .w_full()
-        .h((rows.min(8) as f32) * 32.0 + 40.0)
-        .radius(k.radius.md)
-        .border(1.0, k.c.border_weak)
-        .clip_rounded(k.radius.md)
-        .child(table.grow(1.0).min_h(0.0))
+    col().key("sessions-frame").w_full().h((rows.min(8) as f32) * 32.0 + 40.0).radius(k.radius.md).border(1.0, k.c.border_weak).clip_rounded(k.radius.md).child(table.grow(1.0).min_h(0.0))
 }
 
 fn rules_panel(s: &State, k: &Kit) -> El {

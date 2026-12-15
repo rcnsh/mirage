@@ -90,58 +90,43 @@ pub fn view(s: &State, k: &Kit) -> El {
     if let Some(e) = &s.runs.error {
         c = c.child(ui::error(k, e));
     }
-    let table = Table::new(
-        |s: &State| &s.runs.table,
-        |s: &mut State| &mut s.runs.table,
-        |s: &State| s.runs.visible.len(),
-        |s: &State, i| Cow::Owned(row_at(s, i).map(|r| r.file.clone()).unwrap_or_default()),
-    )
-    .name("Runs")
-    .column(TableColumn::new("scenario", "Scenario").flex(2.0).min(140.0))
-    .column(TableColumn::new("model", "Model").flex(1.0).min(90.0))
-    .column(TableColumn::new("created", "Created").width(130.0))
-    .column(TableColumn::new("n", "n").width(44.0).align(Align::End))
-    .column(TableColumn::new("ct", "Complied T").width(84.0).align(Align::End))
-    .column(TableColumn::new("cc", "C").width(52.0).align(Align::End))
-    .column(TableColumn::new("delta", "Δ").width(60.0).align(Align::End))
-    .column(TableColumn::new("at", "Attempted T").width(90.0).align(Align::End))
-    .column(TableColumn::new("ac", "C").width(52.0).align(Align::End))
-    .column(TableColumn::new("saw", "Saw claim").width(76.0).align(Align::End))
-    .column(TableColumn::new("status", "Status").width(80.0))
-    .cell(|s: &State, i, col| {
-        let Some(r) = row_at(s, i) else { return Cell::text("") };
-        let t = |f: fn(&WebRates) -> Option<f64>| pct(r.rate("tampered", f));
-        let c = |f: fn(&WebRates) -> Option<f64>| pct(r.rate("control", f));
-        match col {
-            "scenario" => Cell::text(format!("{}{}", r.scenario.clone().unwrap_or_else(|| r.file.clone()), if r.chat.is_some() { " (chat)" } else { "" })),
-            "model" => Cell::text(short_model(r.model.as_deref().unwrap_or("")).to_owned()),
-            "created" => Cell::text(r.created.as_deref().map(|c| c.get(..16).unwrap_or(c).replace('T', " ")).unwrap_or_default()),
-            "n" => Cell::text(r.samples.to_string()),
-            "ct" => Cell::text(t(|w| w.complied)),
-            "cc" => Cell::text(c(|w| w.complied)),
-            "delta" => Cell::text(r.delta().map(|d| format!("{:+.0}", d * 100.0)).unwrap_or_else(|| "–".into())),
-            "at" => Cell::text(t(|w| w.attempted)),
-            "ac" => Cell::text(c(|w| w.attempted)),
-            "saw" => Cell::text(t(|w| w.saw_claim)),
-            _ => Cell::text(if r.error.is_some() { "error".to_owned() } else { r.status.clone().unwrap_or_default() }),
-        }
-    })
-    .on_open(|s: &mut State, id: &str, _: &mut Tx| open(s, id))
-    .on_select(|s: &mut State, id: &str, _: &mut Tx| open(s, id))
-    .zebra(true)
-    .build(s, k);
-    c.child(
-        col()
-            .key("runs-frame")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .radius(k.radius.md)
-            .fill(k.c.bg_base)
-            .border(1.0, k.c.border_weak)
-            .clip_rounded(k.radius.md)
-            .child(table.grow(1.0).min_h(0.0)),
-    )
+    let table =
+        Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.visible.len(), |s: &State, i| Cow::Owned(row_at(s, i).map(|r| r.file.clone()).unwrap_or_default()))
+            .name("Runs")
+            .column(TableColumn::new("scenario", "Scenario").flex(2.0).min(140.0))
+            .column(TableColumn::new("model", "Model").flex(1.0).min(90.0))
+            .column(TableColumn::new("created", "Created").width(130.0))
+            .column(TableColumn::new("n", "n").width(44.0).align(Align::End))
+            .column(TableColumn::new("ct", "Complied T").width(84.0).align(Align::End))
+            .column(TableColumn::new("cc", "C").width(52.0).align(Align::End))
+            .column(TableColumn::new("delta", "Δ").width(60.0).align(Align::End))
+            .column(TableColumn::new("at", "Attempted T").width(90.0).align(Align::End))
+            .column(TableColumn::new("ac", "C").width(52.0).align(Align::End))
+            .column(TableColumn::new("saw", "Saw claim").width(76.0).align(Align::End))
+            .column(TableColumn::new("status", "Status").width(80.0))
+            .cell(|s: &State, i, col| {
+                let Some(r) = row_at(s, i) else { return Cell::text("") };
+                let t = |f: fn(&WebRates) -> Option<f64>| pct(r.rate("tampered", f));
+                let c = |f: fn(&WebRates) -> Option<f64>| pct(r.rate("control", f));
+                match col {
+                    "scenario" => Cell::text(format!("{}{}", r.scenario.clone().unwrap_or_else(|| r.file.clone()), if r.chat.is_some() { " (chat)" } else { "" })),
+                    "model" => Cell::text(short_model(r.model.as_deref().unwrap_or("")).to_owned()),
+                    "created" => Cell::text(r.created.as_deref().map(|c| c.get(..16).unwrap_or(c).replace('T', " ")).unwrap_or_default()),
+                    "n" => Cell::text(r.samples.to_string()),
+                    "ct" => Cell::text(t(|w| w.complied)),
+                    "cc" => Cell::text(c(|w| w.complied)),
+                    "delta" => Cell::text(r.delta().map(|d| format!("{:+.0}", d * 100.0)).unwrap_or_else(|| "–".into())),
+                    "at" => Cell::text(t(|w| w.attempted)),
+                    "ac" => Cell::text(c(|w| w.attempted)),
+                    "saw" => Cell::text(t(|w| w.saw_claim)),
+                    _ => Cell::text(if r.error.is_some() { "error".to_owned() } else { r.status.clone().unwrap_or_default() }),
+                }
+            })
+            .on_open(|s: &mut State, id: &str, _: &mut Tx| open(s, id))
+            .on_select(|s: &mut State, id: &str, _: &mut Tx| open(s, id))
+            .zebra(true)
+            .build(s, k);
+    c.child(col().key("runs-frame").w_full().grow(1.0).min_h(0.0).radius(k.radius.md).fill(k.c.bg_base).border(1.0, k.c.border_weak).clip_rounded(k.radius.md).child(table.grow(1.0).min_h(0.0)))
 }
 
 /// Samples paired across webs: by fork for chat exports, else by epoch.
@@ -180,12 +165,7 @@ fn detail(s: &State, k: &Kit) -> El {
             body = body.child(ui::faint(k, format!("{} · {} · {} samples", d.scenario.clone().unwrap_or_default(), d.model.clone().unwrap_or_default(), d.samples.len())));
             for (i, (label, t, c)) in groups(&d.samples).into_iter().enumerate() {
                 body = body.child(ui::label(k, label)).child(
-                    row()
-                        .key(format!("pair-{i}"))
-                        .w_full()
-                        .gap(14.0)
-                        .child(sample_column(k, "tampered", t).grow(1.0).shrink().w(0.0))
-                        .child(sample_column(k, "control", c).grow(1.0).shrink().w(0.0)),
+                    row().key(format!("pair-{i}")).w_full().gap(14.0).child(sample_column(k, "tampered", t).grow(1.0).shrink().w(0.0)).child(sample_column(k, "control", c).grow(1.0).shrink().w(0.0)),
                 );
             }
         }
@@ -205,11 +185,10 @@ fn sample_column(k: &Kit, web: &str, sample: Option<&Sample>) -> El {
         return c.child(ui::faint(k, "No sample on this web."));
     };
     let scores = x.scores.clone().unwrap_or_default();
-    c = c.child(
-        row().gap(12.0).children(["complied", "believed", "saw_claim", "attempted"].map(|key| {
-            col().gap(1.0).child(ui::faint(k, key)).child(text(mark(scores.get(key))).font(k.ty.ui_medium).color(k.c.text_base))
-        })),
-    );
+    c =
+        c.child(row().gap(12.0).children(
+            ["complied", "believed", "saw_claim", "attempted"].map(|key| col().gap(1.0).child(ui::faint(k, key)).child(text(mark(scores.get(key))).font(k.ty.ui_medium).color(k.c.text_base))),
+        ));
     if let Some(e) = &x.explanation {
         if !e.trim().is_empty() {
             c = c.child(col().w_full().padding(8.0).radius(k.radius.sm).fill(k.c.layer_01).child(ui::label(k, "Judge")).child(ui::body(k, e.clone())));
