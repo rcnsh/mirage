@@ -3,10 +3,10 @@
 A macOS desktop app for mirage, written in Rust with [Rune](https://github.com/anomalyco/rune). The engine runs in the app's own process: the gateway and its HTTPS proxy, chats, the environment library, eval runs, recordings and previews. There is no daemon to start. It has seven screens:
 
 - **Chat**: start a chat on an environment, then send messages. Send on both webs to fork the next message onto the tampered and the control web, shown in two columns that scroll together. You can also regenerate, cancel, switch between re-runs and edits with ‹ ›, and judge every branch (with the Settings judge). Right-click a chat in the list to open, rename, start a new chat with its settings, judge, copy its ID or delete it.
-- **Gateway**: status, sessions, rules (arm and disarm), and the web log (planted pages highlighted). It also shows the `mirage gateway env` command for a new Claude Code session.
+- **Connections**: the gateway's connections (named client setups) and the conversations each has started. Add a connection, copy its setup for a terminal, Claude Code or T3 Code (the variables, launch args and a provider JSON), attach an environment to the whole connection or override it for one conversation, tampered or plants off. A conversation shows its transcript, its web log (planted pages highlighted) and "Make an eval", which promotes it to an eval in the library that replays the conversation (or just its last message) on both webs.
 - **Runs**: every eval log with complied and attempted rates per web and the delta, plus a "Different only" filter. Each run's samples show tampered next to control, and Open in Inspect View starts Inspect View on the log folder.
-- **Builder**: edit an environment's YAML (Save, Check, New), list its pages, and preview a page as the model reads it on each web with a diff. Record its web, or browse one web in a browser.
-- **Launcher**: start eval runs, follow their output live, cancel them, and jump to the run when one ends. Recordings and browser previews from the Builder show here too.
+- **Environments**: the library in `~/.mirage/environments` (see Settings), each marked eval or web. Edit an environment's YAML (Save, Check, New, Fork), list its pages, and preview a page as the model reads it on each web with a diff. Record its web, or browse one web in a browser. Saved edits reach attached conversations on their next search or fetch.
+- **Launcher**: start eval runs, follow their output live, cancel them, and jump to the run when one ends. Recordings and browser previews from Environments show here too.
 - **Settings**: see below.
 - **About** (`screens/about.rs`): the logo (drawn from `docs/logo.svg`), the version, what Mirage is, where it keeps its data, and the Brave Search API attribution (shown always: snapshots recorded through Brave keep being served after you switch away).
 
@@ -53,12 +53,12 @@ Saved to `~/.mirage/settings.toml`:
 | Keys | Anthropic API key | In the Keychain |
 | Web | Use the live web for anything not yet recorded / recorded only (offline) | On |
 | Web | Search: No key / Brave Search API (its key, in the Keychain, opens under the choice) | No key |
-| Folders | Environments, snapshots, logs (empty: the repo checkout's) | Empty |
+| Folders | Environments (empty: `~/.mirage/environments`, never the repo), snapshots, logs (empty: the repo checkout's) | Empty |
 | Evals | Judge model, default epochs, concurrent calls | `sonnet-5-5`, 1, 8 |
 
 There is no Save button. A switch or a segment applies when you click it; a text field applies when you press Return, after about three seconds without typing, when you leave the screen, and when Mirage quits. A value that doesn't make sense shows why and isn't applied, and Custom URL left empty goes back to the saved upstream when you leave. Keys are the exception: Save key and Remove write the Keychain only when pressed. Applying works like this: a changed port, upstream, snapshot folder or web mode restarts the gateway (the rules you armed carry over; a paused gateway stays paused and starts on the new settings when resumed), and a changed folder reloads the lists that read it. Chats switch to a new snapshot folder or web mode once their running turns finish. A changed search needs no restart: the gateway, chats and jobs all search through one live web that switches.
 
-**Search** answers what the snapshot lacks. No key (the default) reads a search engine's results page (`mirage-core`'s `keyless.rs`). Brave Search API is the option: picking it opens the Brave key's field under the choice, with a link to Brave's API dashboard to get a key while none is set (sign-up asks for a card, even for the free credit), and until a key is saved, search stays keyless and the screen says so. Removing the key later falls back the same way, so search never breaks for want of a key. The Gateway screen's Web line and the first line of a recording say which search is in use.
+**Search** answers what the snapshot lacks. No key (the default) reads a search engine's results page (`mirage-core`'s `keyless.rs`). Brave Search API is the option: picking it opens the Brave key's field under the choice, with a link to Brave's API dashboard to get a key while none is set (sign-up asks for a card, even for the free credit), and until a key is saved, search stays keyless and the screen says so. Removing the key later falls back the same way, so search never breaks for want of a key. The Connections screen's Web line and the first line of a recording say which search is in use.
 
 **Keys** live in the macOS Keychain under service `mirage` (accounts `anthropic-api-key` and `brave-search-api-key`, the one `mirage record` reads), through Rune's credentials API, never in the file. Mirage reads both at start, and writes one only when you save or remove it in Settings. The first read may ask to allow Mirage access to the item (Always Allow keeps it quiet; a rebuilt app, bundled or not, is a new program to macOS and asks again). The gateway starts without waiting for that answer. The Brave key is used while Brave Search is chosen (and `BRAVE_API_KEY` is used when the Keychain has none; Settings says so, since only the shell can remove that one). With an Anthropic key set, model calls (chats, evals, judging) go to the API with it; without one they use the shell's `ANTHROPIC_*` credentials. Claude Code turns always use Claude Code's own login, through the gateway.
 
@@ -94,7 +94,7 @@ target/debug/mirage-app --list-scenes
 target/debug/mirage-app --snap crates/mirage-app/screenshots/chat-fork.png --scene chat-fork --size 1280x800 --theme light --scale 1 --settle
 ```
 
-`screenshots/` keeps one per screen, the forked chat in dark mode, the gateway-failed bar with its tip open, and Settings with Brave Search picked before its key (`settings-brave.png`). `builder.png` (`1280x1700`), `settings.png` and `settings-brave.png` (`1280x1400`) are taller so they show the whole screen.
+`screenshots/` keeps one per screen, the forked chat in dark mode, the gateway-failed bar with its tip open, and Settings with Brave Search picked before its key (`settings-brave.png`). `environments.png` (`1280x1700`), `settings.png` and `settings-brave.png` (`1280x1400`) are taller so they show the whole screen.
 
 ## Rune pin
 
