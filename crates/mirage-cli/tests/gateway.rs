@@ -112,6 +112,17 @@ fn env_in_fish() {
 }
 
 #[test]
+fn env_as_lines_for_a_clients_settings() {
+    let (ws, control) = setup();
+    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1", "--format", "env"])).ok();
+    assert!(out.stdout.lines().all(|l| l.split_once('=').is_some_and(|(k, _)| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))), "{}", out.stdout);
+    assert!(out.stdout.contains("ANTHROPIC_CUSTOM_HEADERS=X-Mirage-Session: t1\n"), "{}", out.stdout);
+    assert!(out.stderr.contains("CLAUDE_CONFIG_DIR="), "{}", out.stderr);
+    let settings = std::fs::read_to_string(ws.home().join("claude-home/settings.json")).unwrap();
+    assert!(settings.contains("\"skipWebFetchPreflight\": true"), "{settings}");
+}
+
+#[test]
 fn env_for_a_remote_gateway_leaves_the_proxy_out() {
     let (ws, control) = setup();
     // 0.0.0.0 reaches the fake on this machine but isn't a loopback name, as a LAN host wouldn't be.

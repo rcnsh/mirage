@@ -51,6 +51,8 @@ enum EnvFormat {
     Sh,
     Fish,
     Json,
+    /// NAME=value lines, the variables only: for a client's own settings, such as a T3 Code provider
+    Env,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -364,6 +366,7 @@ async fn dispatch(command: Command) -> CliResult {
                         EnvFormat::Sh => Format::Sh,
                         EnvFormat::Fish => Format::Fish,
                         EnvFormat::Json => Format::Json,
+                        EnvFormat::Env => Format::Env,
                     };
                     gateway::env_cmd(gateway::EnvArgs { url, session, environment, variant: variant.map(Variant::from), format, command }).await
                 }

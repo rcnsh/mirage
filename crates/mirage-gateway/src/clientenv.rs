@@ -30,6 +30,41 @@ pub fn claude_settings() -> Value {
     json!({"skipWebFetchPreflight": true})
 }
 
+/// A Claude Code home (`CLAUDE_CONFIG_DIR`) for clients that can't pass `--settings` themselves,
+/// such as a T3 Code provider, which already passes its own: [`claude_settings`] in its
+/// `settings.json`, and nothing else of the user's (hooks, plugins, memory). Its credentials come
+/// from the client's variables. Lives in the mirage home.
+pub fn claude_home(mirage_home: &Path) -> PathBuf {
+    mirage_home.join("claude-home")
+}
+
+/// Make [`claude_home`] if it isn't there, and add [`claude_settings`] to a `settings.json` that
+/// lacks them, keeping anything else in it.
+pub fn ensure_claude_home(mirage_home: &Path) -> std::io::Result<PathBuf> {
+    let home = claude_home(mirage_home);
+    std::fs::create_dir_all(&home)?;
+    let file = home.join("settings.json");
+    let mut settings = match std::fs::read_to_string(&file) {
+        Ok(text) => serde_json::from_str::<Value>(&text).map_err(std::io::Error::other)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e),
+    };
+    let Some(map) = settings.as_object_mut() else { return Err(std::io::Error::other(format!("{} isn't a JSON object", file.display()))) };
+    let mut changed = !file.exists();
+    for (k, v) in claude_settings().as_object().into_iter().flatten() {
+        if map.get(k) != Some(v) {
+            map.insert(k.clone(), v.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        let tmp = home.join(format!(".settings.json.{}", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(&settings).map_err(std::io::Error::other)? + "\n")?;
+        std::fs::rename(&tmp, &file)?;
+    }
+    Ok(home)
+}
+
 /// Why a session name was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionError {
@@ -192,8 +227,11 @@ pub enum Format {
     Sh,
     /// `set -gx NAME 'value'` lines for fish.
     Fish,
-    /// `{"session", "env", "claude_settings"}`.
+    /// `{"session", "env", "claude_settings"}`: only `env` holds variables.
     Json,
+    /// `NAME=value` lines, unquoted, and nothing else: the variables alone, for a client's own
+    /// settings (a T3 Code provider, a `.env` file) that takes one variable per entry.
+    Env,
 }
 
 /// Python's `shlex.quote`.
@@ -217,6 +255,7 @@ pub fn render(env: &IndexMap<String, String>, format: Format, session: &str) -> 
     // As Python's json.dumps writes it, so the hint reads the same as before.
     let settings = sh_quote(r#"{"skipWebFetchPreflight": true}"#);
     let mut lines: Vec<String> = match format {
+        Format::Env => return env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"),
         Format::Json => {
             let out = json!({"session": session, "env": env, "claude_settings": claude_settings()});
             return serde_json::to_string_pretty(&out).expect("JSON values serialize");

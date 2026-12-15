@@ -108,6 +108,31 @@ fn the_output_hints_how_to_load_it_and_claude_codes_settings() {
 }
 
 #[test]
+fn the_env_format_is_one_variable_per_line_and_nothing_else() {
+    let e = client_env(GW, "t1", Some("http://127.0.0.1:8791"), Some("/ca/node.pem"), Some("/ca/bundle.pem"), Existing::default()).unwrap();
+    let text = render(&e, Format::Env, "t1");
+    let lines: Vec<(&str, &str)> = text.lines().map(|l| l.split_once('=').expect("NAME=value")).collect();
+    assert_eq!(lines.len(), e.len());
+    for (name, value) in &lines {
+        assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "{name}");
+        assert_eq!(e[*name], *value);
+    }
+    assert!(text.contains("ANTHROPIC_CUSTOM_HEADERS=X-Mirage-Session: t1\n"), "{text}");
+    assert!(!text.contains("session=") && !text.contains("claude_settings") && !text.contains('#'), "{text}");
+}
+
+#[test]
+fn the_claude_home_holds_the_settings_and_keeps_the_users_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = mirage_gateway::clientenv::ensure_claude_home(dir.path()).unwrap();
+    let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(home.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(read(), claude_settings());
+    std::fs::write(home.join("settings.json"), r#"{"model": "haiku", "skipWebFetchPreflight": false}"#).unwrap();
+    mirage_gateway::clientenv::ensure_claude_home(dir.path()).unwrap();
+    assert_eq!(read(), json!({"model": "haiku", "skipWebFetchPreflight": true}));
+}
+
+#[test]
 fn existing_custom_headers_are_kept_and_an_old_session_replaced() {
     let existing = Existing { headers: Some("X-Proxy-Key: k\n x-mirage-session : old\nX-Mirage-Session: older\n"), no_proxy: None };
     let e = client_env(GW, "new", None, None, None, existing).unwrap();

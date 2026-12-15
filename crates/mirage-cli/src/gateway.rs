@@ -179,6 +179,11 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
         let err = std::process::Command::new(program).args(rest).envs(&client).exec();
         return Err(fail(format!("can't run {program}: {err}")));
     }
+    if args.format == Format::Env {
+        // Those lines hold variables only; Claude Code's settings go in a home of its own.
+        let home = clientenv::ensure_claude_home(&mirage_home(&vars)).map_err(|e| fail(format!("can't make the Claude Code home: {e}")))?;
+        eprintln!("Claude Code: also set CLAUDE_CONFIG_DIR={} (its settings.json skips WebFetch's domain preflight), or run claude with --settings '{}'", home.display(), clientenv::claude_settings());
+    }
     println!("{}", clientenv::render(&client, args.format, &session));
     Ok(())
 }
