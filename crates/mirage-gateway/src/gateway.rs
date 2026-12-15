@@ -678,12 +678,14 @@ impl Gateway {
         let who_of = |conversation: &Option<String>| Who { connection: Some(user.to_string()), conversation: conversation.clone() };
         let now = clientfetch::now();
         let key = clientfetch::cache_key(url);
-        // (seen, proxied, session id, index, conversation) of every matching call on this connection.
+        // (seen, done, session id, index, conversation) of every matching call on this connection.
+        // A call is done once a proxy fetch paired with it, or once its summary arrived: a
+        // client that answered it from its own cache never fetches it.
         let mut matching: Vec<(f64, bool, String, usize, Option<String>)> = Vec::new();
         for (id, conversation) in &conversations {
             for (i, c) in s.fetches.calls.get(&Some(id.clone())).into_iter().flatten().enumerate() {
                 if now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == key {
-                    matching.push((c.seen, c.proxied, id.clone(), i, conversation.clone()));
+                    matching.push((c.seen, c.proxied || c.used, id.clone(), i, conversation.clone()));
                 }
             }
         }
@@ -697,9 +699,9 @@ impl Gateway {
         let first_open = open.iter().min_by(|a, b| a.0.total_cmp(&b.0)).copied();
         let chosen = first_open.or_else(|| matching.iter().max_by(|a, b| a.0.total_cmp(&b.0))).cloned();
         let conversation = match (&chosen, conversations.as_slice()) {
-            (Some((_, proxied, id, i, conversation)), _) => {
+            (Some((_, done, id, i, conversation)), _) => {
                 if claim
-                    && !proxied
+                    && !done
                     && let Some(call) = s.fetches.calls.get_mut(&Some(id.clone())).and_then(|c| c.get_mut(*i))
                 {
                     call.proxied = true;
