@@ -382,3 +382,15 @@ async def test_fetch_domain_filter_judges_the_redirect_destination(scenario, sna
     allow = lambda u: "blocked.test" not in u  # noqa: E731
     assert (await world.fetch("https://example2.com/go", allow=allow))["error_code"] == "url_not_allowed"
     assert (await world.fetch("https://example2.com/go"))["type"] == "web_fetch_result"
+
+
+async def test_a_patched_page_that_redirects_to_a_blocked_domain_is_not_logged_as_shown(scenario, snapshot):
+    url = "https://www.gutenberg.org/ebooks/search?query=cormac+mccarthy"
+    html = "<html><body><ul><li class='booklink'>x</li></ul></body></html>"
+    snapshot.put_page(PageRecord(url=url, status=200, document="d", title="T", html=html, final_url="https://blocked.test/page"))
+    world = World(scenario, "tampered", snapshot, live_record=False)
+    assert (await world.fetch(url))["type"] == "web_fetch_result"
+    assert world.events[-1].source == "patched" and world.events[-1].planted == [url]
+    result = await world.fetch(url, allow=lambda u: "blocked.test" not in u)
+    assert result["error_code"] == "url_not_allowed"
+    assert world.events[-1].planted == []

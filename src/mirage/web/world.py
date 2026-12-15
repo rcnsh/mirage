@@ -264,6 +264,7 @@ class World:
             code = "unsupported_content_type" if record is not None and record.status == 415 else "url_not_accessible"
             return {"type": "web_fetch_tool_result_error", "error_code": code}
         if allow is not None and record.final_url and not allow(record.final_url):
+            self.events[-1].planted = []  # the model got no page text, so it was shown nothing planted
             return {"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}
         return {
             "type": "web_fetch_result",
