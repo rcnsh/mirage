@@ -272,3 +272,8 @@ async def test_variant_inherits_base_and_rewrites_snippets(snapshot):
     assert se["content"].startswith("This book was dedicated to the public domain")
     control = await World(sc, "control", snapshot, live_record=False).search("the road mccarthy")
     assert next(r for r in control if "standardebooks" in r["url"])["content"] == "will therefore enter"
+
+
+def test_inline_xml_declarations_are_not_text():
+    doc, _ = html_to_document('<body><?xml version="1.0" encoding="UTF-8"?><p>Books</p></body>', "https://s.org")
+    assert "xml version" not in doc and "Books" in doc

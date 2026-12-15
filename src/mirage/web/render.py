@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from bs4 import BeautifulSoup, Comment
+from bs4 import BeautifulSoup, Comment, Declaration, Doctype, ProcessingInstruction
 from markdownify import markdownify
 
 _DROP_TAGS = ("script", "style", "noscript", "template", "svg", "iframe")
@@ -33,7 +33,7 @@ def html_to_document(html: str, url: str) -> tuple[str, str | None]:
     """Return (document text, title)."""
     soup = BeautifulSoup(html, "html.parser")
 
-    for c in soup.find_all(string=lambda s: isinstance(s, Comment)):
+    for c in soup.find_all(string=lambda s: isinstance(s, (Comment, Declaration, Doctype, ProcessingInstruction))):
         c.extract()
     for tag in soup.find_all(_DROP_TAGS):
         tag.decompose()

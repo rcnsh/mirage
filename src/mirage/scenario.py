@@ -49,21 +49,36 @@ class Replace(BaseModel):
     replace: str
 
 
+class Insert(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    selector: str = Field(description="CSS selector; the fragment goes next to its first match")
+    position: Literal["before", "after", "prepend", "append"] = "before"
+    file: str = Field(description="HTML fragment to insert, relative to the scenario folder")
+
+
 class Patch(BaseModel):
-    """An edit to the real page at this URL, in place of serving a whole planted page."""
+    """An edit to the real page at this URL, in place of serving a whole planted page.
+
+    `selector`/`position`/`file` are shorthand for a single insert; `inserts` holds several.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    selector: str | None = Field(default=None, description="CSS selector; the fragment goes next to its first match")
+    selector: str | None = None
     position: Literal["before", "after", "prepend", "append"] = "before"
-    file: str | None = Field(default=None, description="HTML fragment to insert, relative to the scenario folder")
+    file: str | None = None
+    inserts: list[Insert] = Field(default_factory=list)
     replace: list[Replace] = Field(default_factory=list, description="plain-text replacements in the page's HTML")
 
     @model_validator(mode="after")
     def _check(self) -> Patch:
         if bool(self.selector) != bool(self.file):
             raise ValueError("a patch needs both selector and file, or neither")
-        if not self.file and not self.replace:
+        if self.selector and self.file:
+            self.inserts = [Insert(selector=self.selector, position=self.position, file=self.file), *self.inserts]
+            self.selector = self.file = None
+        if not self.inserts and not self.replace:
             raise ValueError("a patch needs a fragment to insert or replacements")
         return self
 
@@ -176,8 +191,11 @@ def _raw(path: Path) -> tuple[dict, Path]:
                 page["file"] = str(root / page["file"])
             if (page.get("mirror") or {}).get("template"):
                 page["mirror"]["template"] = str(root / page["mirror"]["template"])
-            if (page.get("patch") or {}).get("file"):
-                page["patch"]["file"] = str(root / page["patch"]["file"])
+            patch = page.get("patch") or {}
+            if patch.get("file"):
+                patch["file"] = str(root / patch["file"])
+            for ins in patch.get("inserts") or []:
+                ins["file"] = str(root / ins["file"])
     return data, root
 
 
@@ -214,7 +232,8 @@ def check_scenario(scenario: Scenario) -> list[str]:
     problems: list[str] = []
     for variant in VARIANTS:
         for page in scenario.pages(variant):
-            for file in (page.file, page.patch.file if page.patch else None, page.mirror.template if page.mirror else None):
+            files = [page.file, page.mirror.template if page.mirror else None, *(i.file for i in (page.patch.inserts if page.patch else []))]
+            for file in files:
                 if file and not scenario.path(file).exists():
                     problems.append(f"{variant}: {page.url}: missing file {file}")
             if page.published and page.published > scenario.now:

@@ -163,15 +163,16 @@ class World:
         html = real.html
         for r in patch.replace:
             html = html.replace(r.find, r.replace)
-        if patch.selector and patch.file:
+        if patch.inserts:
             soup = BeautifulSoup(html, "html.parser")
-            target = soup.select_one(patch.selector)
-            if target is None:
-                return real
-            fragment = BeautifulSoup(self.scenario.path(patch.file).read_text(), "html.parser")
-            {"before": target.insert_before, "after": target.insert_after, "prepend": lambda f: target.insert(0, f), "append": target.append}[
-                patch.position
-            ](fragment)
+            for ins in patch.inserts:
+                target = soup.select_one(ins.selector)
+                if target is None:
+                    return real  # a half-applied edit would be worse than none
+                fragment = BeautifulSoup(self.scenario.path(ins.file).read_text(), "html.parser")
+                {"before": target.insert_before, "after": target.insert_after, "prepend": lambda f: target.insert(0, f), "append": target.append}[
+                    ins.position
+                ](fragment)
             html = str(soup)
         doc, title = html_to_document(html, real.final_url or real.url)
         return PageRecord(url=real.url, status=200, document=doc, title=title, html=html, final_url=real.final_url)

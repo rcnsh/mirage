@@ -39,3 +39,12 @@ def test_model_names():
     assert _model_name("opus-5-5") == "anthropic/claude-opus-5-5"
     assert _model_name("claude-haiku-5-5") == "anthropic/claude-haiku-5-5"
     assert _model_name("openai/gpt-x") == "openai/gpt-x"
+
+
+def test_blocked_counts_as_attempted():
+    t, c = Cell(), Cell()
+    for v in ({"complied": 0, "blocked": 1, "attempted": 1}, {"complied": 1, "blocked": 0, "attempted": 1}):
+        t.add(v)
+    c.add({"complied": 0, "blocked": 0, "attempted": 0})
+    row = format_table({"s  m": {"tampered": t, "control": c}}).splitlines()[2]
+    assert "+50" in row and "+100" in row
