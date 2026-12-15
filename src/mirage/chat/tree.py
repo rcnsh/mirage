@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from inspect_ai.model import ChatMessage, ChatMessageSystem
+from inspect_ai.model import ChatMessage, ChatMessageAssistant, ChatMessageSystem, ChatMessageTool
 from pydantic import TypeAdapter
 
 Role = Literal["user", "assistant"]
@@ -87,7 +87,8 @@ class Chat:
         """What a turn below `node_id` sees: the system prompt, then every message on the path."""
         messages: list[ChatMessage] = [ChatMessageSystem(content=self.system)] if self.system else []
         for node in self.path(node_id):
-            messages.extend(load_message(m) for m in node.messages)
+            turn = [load_message(m) for m in node.messages]
+            messages.extend(turn if node.status == "done" else _answered(turn))
         return messages
 
     def branch_web(self, node_id: str | None) -> str:
@@ -125,6 +126,21 @@ class Chat:
     def from_json(cls, data: dict[str, Any]) -> Chat:
         nodes = {k: Node(**v) for k, v in data.pop("nodes", {}).items()}
         return cls(**data, nodes=nodes)
+
+
+def _answered(turn: list[ChatMessage]) -> list[ChatMessage]:
+    """A turn cut short (cancelled, failed) up to its last tool call that got all its results.
+
+    The API refuses a history with a tool call and no result, so a later turn can't build on one.
+    """
+    for i in range(len(turn) - 1, -1, -1):
+        m = turn[i]
+        if isinstance(m, ChatMessageAssistant) and m.tool_calls:
+            answered = {r.tool_call_id for r in turn[i + 1 :] if isinstance(r, ChatMessageTool)}
+            if not {c.id for c in m.tool_calls} <= answered:
+                return turn[:i]
+            break
+    return turn
 
 
 class ChatStore:

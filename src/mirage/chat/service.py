@@ -45,14 +45,16 @@ class ChatService:
     def chat(self, chat_id: str) -> Chat:
         if chat_id not in self.chats:
             chat = self.store.load(chat_id)
-            for node in chat.nodes.values():
-                if node.status == "running":  # its daemon stopped mid-turn
-                    node.status, node.error = "error", "interrupted: the daemon stopped during this turn"
+            if _interrupted(chat):
+                self.store.save(chat)
             self.chats[chat_id] = chat
         return self.chats[chat_id]
 
     def list(self) -> list[dict[str, Any]]:
-        known = {c.id: c for c in self.store.all()} | self.chats
+        stored = {c.id: c for c in self.store.all() if c.id not in self.chats}
+        for c in stored.values():
+            _interrupted(c)  # only chats this daemon has loaded can have turns running
+        known = stored | self.chats
         return sorted((c.summary() for c in known.values()), key=lambda s: s["updated"], reverse=True)
 
     def scenario(self, path: str) -> Scenario:
@@ -137,19 +139,23 @@ class ChatService:
         return node
 
     async def _run(self, chat: Chat, node: Node) -> None:
-        engine = self.engines[chat.engine]
-        sc = self.scenario(chat.scenario)
-        world = World(sc, node.web or chat.web, snapshot_for(sc, self.snapshot_dir), live_record=self.live)
-        # The engine state of the turn this one follows, such as the session a harness resumes.
-        before = next((n for n in reversed(chat.path(node.parent)) if n.role == "assistant"), None)
+        world: World | None = None
 
         async def on_message(message: ChatMessage) -> None:
             node.messages.append(dump_message(message))
-            node.events = [asdict(e) for e in world.events]
+            node.events = [asdict(e) for e in world.events] if world else []
             self.store.save(chat)
             self._publish(chat, node)
 
         try:
+            # Setup failures (a scenario folder gone, an engine this daemon lacks) are the turn's error too.
+            engine = self.engines.get(chat.engine)
+            if engine is None:
+                raise ChatError(f"this daemon has no {chat.engine!r} engine")
+            sc = self.scenario(chat.scenario)
+            world = World(sc, node.web or chat.web, snapshot_for(sc, self.snapshot_dir), live_record=self.live)
+            # The engine state of the turn this one follows, such as the session a harness resumes.
+            before = next((n for n in reversed(chat.path(node.parent)) if n.role == "assistant"), None)
             turn = await engine.turn(chat.history(node.parent), world, chat.model, on_message, dict(before.meta) if before else {})
             node.stop_reason, node.meta, node.status = turn.stop_reason, turn.meta, "done"
         except asyncio.CancelledError:
@@ -158,7 +164,8 @@ class ChatService:
             log.exception("chat %s turn %s failed", chat.id, node.id)
             node.status, node.error = "error", f"{type(e).__name__}: {e}"
         finally:
-            node.events = [asdict(e) for e in world.events]
+            if world is not None:
+                node.events = [asdict(e) for e in world.events]
             self.tasks.pop(node.id, None)
             if chat.id in self.chats:  # not deleted meanwhile
                 self.store.save(chat)
@@ -186,3 +193,13 @@ class ChatService:
         event = {"type": "node", "chat": chat.id, "node": asdict(node), "at": time.time()}
         for queue in self.subscribers.get(chat.id, ()):
             queue.put_nowait(event)
+
+
+def _interrupted(chat: Chat) -> bool:
+    """Mark turns a stopped daemon left running as failed. True if any were."""
+    found = False
+    for node in chat.nodes.values():
+        if node.status == "running":
+            node.status, node.error = "error", "interrupted: the daemon stopped during this turn"
+            found = True
+    return found

@@ -59,7 +59,10 @@ def send(url: str, chat_id: str, text: str | None, parents: tuple[str, ...], bot
         raise click.BadParameter("--both and --web pick the webs two ways; use one", param_hint="--both")
     tree = api(url, "GET", f"chats/{chat_id}")
     nodes: dict[str, Any] = tree["nodes"]
-    at: list[str | None] = [None if p == "start" else p for p in parents] or tips(nodes) or [None]
+    at: list[str | None] = [None if p == "start" else p for p in parents] or tips(nodes) or ([] if nodes else [None])
+    if not at:
+        ends = ", ".join(f"{n['id']} ({n['status']})" for n in nodes.values() if not n["children"])
+        raise click.UsageError(f"no finished turn to reply to (branch ends: {ends}); pick one with --at, or regenerate a failed turn")
     if text is None:
         if nodes:
             raise click.UsageError("give the message to send (the scenario's prompt is only the default for a new chat)")

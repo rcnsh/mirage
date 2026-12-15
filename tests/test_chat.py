@@ -277,3 +277,84 @@ def test_the_api_refuses_bad_requests_and_unknown_chats(daemon):
         assert httpx.post(f"{url}/mirage/api/chats/{chat['id']}/send", headers=h, json=body).status_code == 400
     empty = httpx.post(f"{url}/mirage/api/chats/{chat['id']}/export", headers=h, json={"judge": None})
     assert empty.status_code == 400 and "no finished turn" in empty.json()["error"]
+
+
+async def test_a_turn_that_cant_start_fails_instead_of_running_forever(tmp_path):
+    store = ChatStore(tmp_path)
+    first = ChatService(store, tmp_path, live=False, engines={"echo": EchoEngine()})
+    chat = first.create(str(ROAD), "haiku-5-5", engine="echo")
+    later = ChatService(store, tmp_path, live=False)  # a daemon without that engine
+    _, reply = later.send(chat.id, [None], "hi")
+    await later.wait(chat.id)
+    assert reply.status == "error" and "no 'echo' engine" in reply.error and not later.tasks
+
+
+def test_a_cut_short_turn_drops_its_unanswered_tool_call_from_the_history():
+    from inspect_ai.model import ChatMessageTool
+    from inspect_ai.tool import ToolCall
+
+    from mirage.chat.tree import Chat, Node, dump_message
+
+    call = ChatMessageAssistant(content="", tool_calls=[ToolCall(id="c1", function="web_fetch", arguments={"url": PLANTED})])
+    answered = ChatMessageAssistant(content="", tool_calls=[ToolCall(id="c0", function="web_search", arguments={"query": "q"})])
+    chat = Chat(id="ab", scenario="s", model="m", engine="direct", system="")
+    chat.add(Node(id="u", parent=None, role="user", messages=[dump_message(ChatMessageUser(content="hi"))]))
+    msgs = [answered, ChatMessageTool(content="r", tool_call_id="c0", function="web_search"), call]
+    chat.add(Node(id="a", parent="u", role="assistant", status="error", messages=[dump_message(m) for m in msgs]))
+    history = chat.history("a")
+    assert [m.role for m in history] == ["user", "assistant", "tool"]  # the answered call stays, the open one goes
+
+
+async def test_export_judges_a_branch_up_to_its_last_finished_turn(service, tmp_path):
+    chat = service.create(str(ROAD), "mockllm/model", engine="echo")
+    _, t, c = service.send(chat.id, [None], "hi", webs=["tampered", "control"])
+    await service.wait(chat.id)
+    _, failed = service.send(chat.id, [c.id], "more")
+    await service.wait(chat.id)
+    failed.status, failed.error = "error", "rate limited"
+    samples = export.branch_samples(chat)
+    assert sorted(s.id for s in samples) == sorted([t.id, c.id])
+
+
+async def test_listing_marks_turns_a_stopped_daemon_left_running(tmp_path):
+    gate = asyncio.Event()
+    store = ChatStore(tmp_path)
+    svc = ChatService(store, tmp_path, live=False, engines={"direct": EchoEngine(gate)})
+    chat = svc.create(str(ROAD), "haiku-5-5")
+    svc.send(chat.id, [None], "hi")
+    assert svc.list()[0]["running"] == 1  # really running here
+    assert ChatService(store, tmp_path, live=False).list()[0]["running"] == 0  # a new daemon knows it isn't
+    gate.set()
+    await svc.wait(chat.id)
+
+
+def test_a_chat_whose_scenario_moved_still_reads(daemon, tmp_path):
+    import shutil
+
+    import httpx
+
+    url, chats = daemon
+    moved = tmp_path / "sc"
+    shutil.copytree(ROAD, moved)
+    h = {"X-Mirage-Token": "tok"}
+    chat = httpx.post(f"{url}/mirage/api/chats", headers=h, json={"scenario": str(moved), "model": "haiku-5-5"}).json()
+    shutil.rmtree(moved)
+    chats.scenarios.clear()
+    got = httpx.get(f"{url}/mirage/api/chats/{chat['id']}", headers=h)
+    assert got.status_code == 200 and got.json()["prompt"] is None
+    assert httpx.post(f"{url}/mirage/api/chats", headers=h, json={"scenario": str(ROAD), "model": None}).status_code == 400
+
+
+def test_send_without_a_finished_tip_says_so_instead_of_starting_over(daemon):
+    from click.testing import CliRunner
+
+    from mirage.cli import main
+
+    url, chats = daemon
+    chat_id = run_cli(url, "new", str(ROAD)).stdout.strip()
+    run_cli(url, "send", chat_id, "hi")
+    reply = next(n for n in chats.chat(chat_id).nodes.values() if n.role == "assistant")
+    reply.status = "error"
+    result = CliRunner().invoke(main, ["chat", "--url", url, "send", chat_id, "again"])
+    assert result.exit_code == 2 and f"{reply.id} (error)" in result.output
+    assert len(chats.chat(chat_id).nodes) == 2  # nothing sent

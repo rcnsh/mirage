@@ -226,7 +226,8 @@ def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str,
 
     async def run() -> None:
         app = create_app(gateway, chats, Path(log_dir))
-        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
+        # Chat streams stay open until their client goes, so shutdown waits only briefly for them.
+        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=3))
         proxy_task = None
         if proxy_port:
             from mirage.gateway.proxy import CA_CERT, ca_dir, make_master, port_free

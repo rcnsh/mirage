@@ -41,7 +41,11 @@ def chat_routes(service: ChatService, guarded: Callable, log_dir: Path) -> list[
         return JSONResponse({"error": str(e)}, status_code=status)
 
     def view(chat: Chat) -> dict[str, Any]:
-        return chat.to_json() | {"prompt": service.scenario(chat.scenario).prompt}
+        try:
+            prompt = service.scenario(chat.scenario).prompt
+        except (OSError, ValueError, yaml.YAMLError):
+            prompt = None  # the scenario folder moved or broke; the chat itself is still readable
+        return chat.to_json() | {"prompt": prompt}
 
     async def body(request: Request) -> dict[str, Any]:
         data = await request.json()
@@ -49,7 +53,10 @@ def chat_routes(service: ChatService, guarded: Callable, log_dir: Path) -> list[
             raise ValueError("the body must be a JSON object")
         return data
 
-    def strings(data: dict[str, Any], *keys: str) -> None:
+    def strings(data: dict[str, Any], *keys: str, required: tuple[str, ...] = ()) -> None:
+        for k in required:
+            if not isinstance(data.get(k), str) or not data[k].strip():
+                raise ValueError(f"{k} is required, as a non-empty string")
         for k in keys:
             if k in data and data[k] is not None and not isinstance(data[k], str):
                 raise ValueError(f"{k} must be a string")
@@ -62,7 +69,7 @@ def chat_routes(service: ChatService, guarded: Callable, log_dir: Path) -> list[
                 return error(KeyError(f"no chat {request.path_params['chat_id']}"), 404)
             try:
                 return await handler(request, chat)
-            except (ChatError, ValueError, TypeError, KeyError) as e:
+            except (ChatError, ValueError, TypeError, KeyError, OSError, yaml.YAMLError) as e:
                 return error(e)
 
         return guarded(run)
@@ -72,7 +79,7 @@ def chat_routes(service: ChatService, guarded: Callable, log_dir: Path) -> list[
             return JSONResponse(service.list())
         try:
             data = await body(request)
-            strings(data, "scenario", "model", "engine", "system", "title", "web")
+            strings(data, "engine", "system", "title", "web", required=("scenario", "model"))
             chat = service.create(
                 data["scenario"],
                 data["model"],
@@ -117,7 +124,7 @@ def chat_routes(service: ChatService, guarded: Callable, log_dir: Path) -> list[
         async def events() -> AsyncIterator[bytes]:
             try:
                 yield _sse("chat", view(chat))
-                while True:
+                while True:  # Starlette ends this when the client goes; `mirage serve` caps shutdown waits
                     try:
                         event = await asyncio.wait_for(queue.get(), PING)
                     except TimeoutError:
@@ -136,7 +143,12 @@ def chat_routes(service: ChatService, guarded: Callable, log_dir: Path) -> list[
         if leaves is not None and (not isinstance(leaves, list) or not all(isinstance(x, str) and x in chat.nodes for x in leaves)):
             raise ValueError("leaves must be a list of this chat's node ids")
         judge = model_name(data["judge"]) if data.get("judge") else None
-        log = await export_chat(chat, service.scenario(chat.scenario), log_dir, judge, leaves)
+        try:
+            log = await export_chat(chat, service.scenario(chat.scenario), log_dir, judge, leaves)
+        except (ValueError, OSError, yaml.YAMLError):
+            raise
+        except Exception as e:  # the eval or the judge failed: say why, as JSON like every other error
+            return error(RuntimeError(f"export failed: {type(e).__name__}: {e}"), 502)
         samples = [
             {"id": s.id, "web": s.metadata.get("variant"), "fork": s.metadata.get("fork"), "scores": (s.scores or {}).get("mirage_judge").value if s.scores else None}
             for s in log.samples or []

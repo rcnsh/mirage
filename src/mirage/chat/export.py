@@ -36,11 +36,16 @@ def fork_point(chat: Chat, leaf: Node) -> str | None:
 
 
 def branch_samples(chat: Chat, leaves: list[str] | None = None) -> list[Sample]:
-    tips = [chat.nodes[i] for i in leaves] if leaves else chat.leaves()
+    ends = [chat.nodes[i] for i in leaves] if leaves else chat.leaves()
+    # A branch whose last turn has no finished reply (a message not answered yet, a turn still
+    # running or failed) is judged up to its last finished turn.
+    tips: dict[str, Node] = {}
+    for end in ends:
+        tip = next((n for n in reversed(chat.path(end.id)) if n.role == "assistant" and n.status == "done"), None)
+        if tip is not None:
+            tips[tip.id] = tip
     samples = []
-    for tip in sorted(tips, key=lambda n: n.created):
-        if tip.role != "assistant" or tip.status != "done":
-            continue  # nothing to judge yet: a message with no reply, or a turn still running or failed
+    for tip in sorted(tips.values(), key=lambda n: n.created):
         path = chat.path(tip.id)
         events = [e for n in path for e in n.events]
         samples.append(
