@@ -218,9 +218,10 @@ def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str)
     """
     import uvicorn
 
-    from mirage.gateway.app import Gateway, create_app
+    from mirage.gateway.app import Gateway, create_app, load_token
 
-    gateway = Gateway(upstream=upstream, snapshot_dir=Path(snapshot_dir), live=not offline)
+    token = load_token(create=True) or ""
+    gateway = Gateway(upstream=upstream, snapshot_dir=Path(snapshot_dir), live=not offline, token=token)
     click.echo(f"mirage gateway on http://{host}:{port} -> {upstream}")
     uvicorn.run(create_app(gateway), host=host, port=port, log_level="warning")
 
@@ -236,13 +237,23 @@ def gateway(ctx: click.Context, url: str) -> None:
 def _api(url: str, method: str, path: str, **kw):
     import httpx
 
+    from mirage.gateway.app import TOKEN_HEADER, load_token, token_path
+
+    token = load_token()
+    if token is None:
+        raise click.ClickException(f"no gateway token in {token_path()} or MIRAGE_TOKEN; start the gateway with `mirage serve` (if it runs with MIRAGE_TOKEN, set the same here)")
     try:
-        resp = httpx.request(method, f"{url}/mirage/api/{path}", timeout=10, **kw)
+        resp = httpx.request(method, f"{url}/mirage/api/{path}", timeout=10, headers={TOKEN_HEADER: token}, **kw)
     except httpx.ConnectError:
         raise click.ClickException(f"no gateway at {url}; start one with `mirage serve`") from None
-    if resp.status_code >= 400:
-        raise click.ClickException(resp.json().get("error", resp.text))
-    return resp.json()
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    if resp.status_code >= 400 or data is None:
+        detail = data.get("error") if isinstance(data, dict) else None
+        raise click.ClickException(detail or f"{resp.status_code} from {url}: {resp.text[:200]}")
+    return data
 
 
 @gateway.command()

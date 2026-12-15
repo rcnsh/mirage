@@ -47,11 +47,19 @@ async def accumulate(events: AsyncIterator[dict[str, Any]]) -> dict[str, Any]:
     """The complete message a stream of Messages API events describes."""
     message: dict[str, Any] = {}
     partial: dict[int, str] = {}
+    stopped = False
+
+    def broken(what: str) -> UpstreamError:
+        error = {"type": "error", "error": {"type": "api_error", "message": f"upstream stream broken: {what}"}}
+        return UpstreamError(502, json.dumps(error).encode(), {"content-type": "application/json"})
+
     async for ev in events:
         t = ev.get("type")
         if t == "message_start":
             message = dict(ev["message"])
             message["content"] = []
+        elif t != "error" and t != "ping" and "content" not in message:
+            raise broken(f"{t} before message_start")
         elif t == "content_block_start":
             block = dict(ev["content_block"])
             if block.get("type") in ("tool_use", "server_tool_use"):
@@ -73,13 +81,24 @@ async def accumulate(events: AsyncIterator[dict[str, Any]]) -> dict[str, Any]:
         elif t == "content_block_stop":
             if ev["index"] in partial:
                 raw = partial.pop(ev["index"])
-                message["content"][ev["index"]]["input"] = json.loads(raw) if raw else {}
+                block = message["content"][ev["index"]]
+                try:
+                    # Some proxies send the whole input in content_block_start and no deltas.
+                    block["input"] = json.loads(raw) if raw else (block.get("input") or {})
+                except ValueError:  # arguments cut off by max_tokens; the stop reason says so
+                    block["input"] = {}
         elif t == "message_delta":
             message.update(ev.get("delta") or {})
             message["usage"] = {**message.get("usage", {}), **(ev.get("usage") or {})}
+        elif t == "message_stop":
+            stopped = True
         elif t == "error":
             kind = (ev.get("error") or {}).get("type", "api_error")
             raise UpstreamError(ERROR_STATUS.get(kind, 500), json.dumps(ev).encode(), {"content-type": "application/json"})
+    if "content" not in message:
+        raise broken("no message_start")
+    if not stopped and not message.get("stop_reason"):  # closed mid-answer; never pass a partial answer off as whole
+        raise broken("no message_stop")
     return message
 
 

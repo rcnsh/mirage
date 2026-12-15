@@ -18,6 +18,7 @@ import asyncio
 import base64
 import copy
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -25,6 +26,8 @@ from urllib.parse import urlsplit
 
 from mirage.tools import dump_result
 from mirage.web.world import World
+
+log = logging.getLogger(__name__)
 
 ID_PREFIX = "srvtoolu_mirage_"
 ENCRYPTED_PREFIX = "mirage1:"
@@ -69,10 +72,12 @@ class WebTool:
             return False
 
         def hit(domain: str) -> bool:
-            d_host, _, d_path = domain.lower().partition("/")
-            d_host = d_host.removeprefix("www.")
+            d_host, _, d_path = domain.partition("/")
+            d_host = d_host.lower().removeprefix("www.")
+            d_path = d_path.strip("/")
             on_host = host == d_host or host.endswith(f".{d_host}")
-            return on_host and path.startswith(f"/{d_path}" if d_path else "/")
+            # A path entry covers that path segment and below, not siblings that share a prefix.
+            return on_host and (not d_path or path.rstrip("/") == f"/{d_path}" or path.startswith(f"/{d_path}/"))
 
         if self.allowed_domains and not any(hit(d) for d in self.allowed_domains):
             return False
@@ -125,11 +130,22 @@ def result_block(tool: WebTool, server_id: str, result: Any) -> dict[str, Any]:
     return {"type": "web_fetch_tool_result", "tool_use_id": server_id, "content": result, "caller": {"type": "direct"}}
 
 
+def _restore_result(r: Any) -> Any:
+    """One search result as the model read it. A client that dropped the readable copy gets what it kept."""
+    try:
+        return _decode(r["encrypted_content"])
+    except (KeyError, TypeError, ValueError):
+        if not isinstance(r, dict):
+            return r
+        kept = {k: r.get(k) for k in ("title", "url", "page_age")}
+        return {"type": "web_search_result", **kept, "content": None}
+
+
 def tool_result(block: dict[str, Any]) -> dict[str, Any]:
     """The `tool_result` the model saw for a result block mirage wrote."""
     content = block["content"]
     if block["type"] == "web_search_tool_result" and isinstance(content, list):
-        content = [_decode(r["encrypted_content"]) for r in content]
+        content = [_restore_result(r) for r in content]
     return {"type": "tool_result", "tool_use_id": block["tool_use_id"].removeprefix(ID_PREFIX), "content": dump_result(content)}
 
 
@@ -156,6 +172,9 @@ def restore_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     carry: list[dict[str, Any]] = []
     for m in messages:
+        if carry and m.get("role") != "user":
+            out.append({"role": "user", "content": carry})
+            carry = []
         if m.get("role") == "assistant" and isinstance(m.get("content"), list):
             segment: list[dict[str, Any]] = []
             pending: list[dict[str, Any]] = []
@@ -183,12 +202,49 @@ def restore_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def well_formed(body: Any) -> bool:
+    """Whether a request has the shape the gateway reads. Anything else passes through for the upstream to reject."""
+    if not isinstance(body, dict):
+        return False
+    tools, messages = body.get("tools") or [], body.get("messages") or []
+    if not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools):
+        return False
+    if not all(isinstance(t.get("type", ""), str) and isinstance(t.get("name", ""), str) for t in tools):
+        return False
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        return False
+    for m in messages:
+        content = m.get("content")
+        if not (content is None or isinstance(content, str) or (isinstance(content, list) and all(isinstance(b, dict) for b in content))):
+            return False
+    return body.get("metadata") is None or isinstance(body.get("metadata"), dict)
+
+
 def has_mirage_blocks(messages: Any) -> bool:
     """Whether a history holds blocks mirage wrote, which must never reach the upstream as they are."""
     return isinstance(messages, list) and any(
         isinstance(m, dict) and isinstance(m.get("content"), list) and any(isinstance(b, dict) and _is_ours(b) for b in m["content"])
         for m in messages
     )
+
+
+def restored_body(raw: bytes, body: Any = None) -> bytes:
+    """A request body to pass through, with any answers mirage served restored to the turns the model saw."""
+    if body is None:
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return raw
+    if not isinstance(body, dict) or not has_mirage_blocks(body.get("messages")):
+        return raw
+    return json.dumps({**body, "messages": restore_messages(body["messages"])}).encode()
+
+
+def count_request(body: dict[str, Any]) -> dict[str, Any]:
+    """A count_tokens body for an armed session: the tools and history the model is really sent."""
+    req = upstream_request(body)
+    req.pop("stream", None)
+    return req
 
 
 def upstream_request(body: dict[str, Any]) -> dict[str, Any]:
@@ -233,6 +289,13 @@ async def serve(body: dict[str, Any], world: World, upstream: Upstream) -> dict[
         return result_block(tool, ID_PREFIX + block["id"], {"type": kind, "error_code": code})
 
     async def run(block: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await run_one(block)
+        except Exception:  # a broken scenario page fails this one call, as a real site would, not the turn
+            log.exception("web tool call failed: %s", block.get("input"))
+            return error(block, "unavailable")
+
+    async def run_one(block: dict[str, Any]) -> dict[str, Any]:
         name, tool = block["name"], tools[block["name"]]
         if tool.max_uses is not None and uses[name] >= tool.max_uses:
             return error(block, "max_uses_exceeded")
@@ -242,11 +305,8 @@ async def serve(body: dict[str, Any], world: World, upstream: Upstream) -> dict[
         uses[name] += 1
         counts[f"web_{tool.kind}_requests"] += 1
         if tool.kind == "search":
-            result = await world.search(str(args.get("query", "")))
-            if isinstance(result, list) and (tool.allowed_domains or tool.blocked_domains):
-                result = [r for r in result if tool.allows(r["url"])]
-                kept = {r["url"] for r in result}
-                world.events[-1].planted = [u for u in world.events[-1].planted if u in kept]
+            filtered = tool.allowed_domains or tool.blocked_domains
+            result = await world.search(str(args.get("query", "")), allow=tool.allows if filtered else None)
         else:
             result = await world.fetch(str(args.get("url", "")))
         return result_block(tool, ID_PREFIX + block["id"], result)
@@ -281,6 +341,10 @@ async def serve(body: dict[str, Any], world: World, upstream: Upstream) -> dict[
             {"role": "assistant", "content": blocks},
             {"role": "user", "content": [tool_result(r) for r in results]},
         ]
+        choice = req.get("tool_choice") or {}
+        if choice.get("type") in ("any", "tool"):
+            # The forced call has happened; forcing it again would never let the model answer.
+            req["tool_choice"] = {k: v for k, v in choice.items() if k == "disable_parallel_tool_use"} | {"type": "auto"}
 
     final = {k: v for k, v in msg.items() if k != "content"}
     return {**final, "content": content, "stop_reason": stop, "usage": _usage_total(iterations, counts)}

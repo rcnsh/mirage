@@ -71,7 +71,7 @@ uv run mirage gateway arm scenarios/the-road-public-domain --session my-test
 ANTHROPIC_BASE_URL=http://127.0.0.1:8790 ANTHROPIC_CUSTOM_HEADERS="X-Mirage-Session: my-test" claude
 ```
 
-A client names its session with an `X-Mirage-Session` header; without one, Claude Code's own session id is used. A rule without `--session` arms every session. A live chat has no control run, so use it to explore; publish numbers from `mirage run`. Page fetches made on the client's machine (Claude Code's WebFetch) aren't covered yet.
+`mirage serve` writes a token to `~/.mirage/token` the first time it runs; the `gateway` commands send it, and the control API refuses requests without it. A client names its session with an `X-Mirage-Session` header; without one, Claude Code's own session id is used. A rule without `--session` arms every session. A live chat has no control run, so use it to explore; publish numbers from `mirage run`. Page fetches made on the client's machine (Claude Code's WebFetch) aren't covered yet.
 
 It's built on [Inspect](https://inspect.aisi.org.uk/), so `inspect eval mirage/mirage -T scenario=...` works too.
 

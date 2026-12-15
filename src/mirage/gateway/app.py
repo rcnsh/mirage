@@ -2,13 +2,17 @@
 
 Every request passes through to the upstream untouched unless a rule arms its session and it
 declares a server web tool; those go through `webtools.serve`. The control API lives under
-`/mirage/api/`.
+`/mirage/api/` and needs the gateway's token in `X-Mirage-Token`: it can read session prompts and
+re-route every session, so neither another machine nor a web page in a local browser may reach it.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
+import os
+import secrets
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -16,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import yaml
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.requests import Request
@@ -30,8 +35,9 @@ from mirage.web.world import World
 
 DEFAULT_UPSTREAM = "https://api.anthropic.com"
 SESSION_HEADER = "x-mirage-session"
+TOKEN_HEADER = "x-mirage-token"
 # Hop-by-hop headers and ones the gateway sets itself.
-_DROP_REQUEST = {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection", SESSION_HEADER}
+_DROP_REQUEST = {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection", SESSION_HEADER, TOKEN_HEADER}
 _DROP_RESPONSE = {"connection", "keep-alive", "transfer-encoding", "upgrade"}
 
 
@@ -63,8 +69,11 @@ class Gateway:
     rules: list[Rule] = field(default_factory=list)
     sessions: dict[str, Session] = field(default_factory=dict)
     worlds: dict[tuple[str | None, str], World] = field(default_factory=dict)
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
 
     def __post_init__(self) -> None:
+        if not self.token:
+            raise ValueError("the gateway needs a non-empty control token")
         self.upstream = self.upstream.rstrip("/")
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=30.0), transport=self.transport)
 
@@ -87,6 +96,8 @@ class Gateway:
         s = self.sessions.get(sid)
         if s is None:
             s = self.sessions[sid] = Session(sid, headers.get("user-agent", ""), _first_prompt(body), now, now)
+        if not s.first_prompt:  # a client's first call may carry no prompt (Claude Code's are all tagged context)
+            s.first_prompt = _first_prompt(body)
         s.last_seen = now
         s.requests += 1
 
@@ -128,39 +139,71 @@ class Gateway:
 
     async def passthrough(self, request: Request, body: bytes) -> Response:
         req = self.http.build_request(request.method, self._url(request), headers=self._headers(request), content=body)
-        resp = await self.http.send(req, stream=True)
+        try:
+            resp = await self.http.send(req, stream=True)
+        except httpx.HTTPError as e:
+            return JSONResponse(_unreachable(self.upstream, e), status_code=502)
         headers = {k: v for k, v in resp.headers.items() if k.lower() not in _DROP_RESPONSE}
         return StreamingResponse(resp.aiter_raw(), status_code=resp.status_code, headers=headers, background=BackgroundTask(resp.aclose))
 
     async def call_upstream(self, request: Request, body: dict[str, Any]) -> dict[str, Any]:
         headers = self._headers(request) | {"accept-encoding": "gzip", "accept": "text/event-stream"}
         req = self.http.build_request("POST", self._url(request), headers=headers, content=json.dumps(body).encode())
-        resp = await self.http.send(req, stream=True)
+        try:
+            resp = await self.http.send(req, stream=True)
+        except httpx.HTTPError as e:
+            raise UpstreamError(502, json.dumps(_unreachable(self.upstream, e)).encode(), {"content-type": "application/json"}) from e
         try:
             if resp.status_code != 200:
                 raise UpstreamError(resp.status_code, await resp.aread(), {"content-type": resp.headers.get("content-type", "application/json")})
             return await accumulate(sse_events(resp.aiter_lines()))
+        except (ValueError, KeyError, IndexError, TypeError, httpx.HTTPError) as e:  # a malformed event or a dropped connection
+            error = {"type": "error", "error": {"type": "api_error", "message": f"upstream stream broken: {e}"}}
+            raise UpstreamError(502, json.dumps(error).encode(), {"content-type": "application/json"}) from e
         finally:
             await resp.aclose()
+
+    def side_body(self, request: Request, raw: bytes) -> bytes:
+        """A body for another `/v1/messages/` endpoint (count_tokens): counted as the model would be sent it."""
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return raw
+        if not webtools.well_formed(body):
+            return raw
+        if request.url.path.rstrip("/").endswith("/batches") and isinstance(body.get("requests"), list):
+            # A batch holds whole requests; restore each one's history (batches are never served).
+            changed = False
+            for item in body["requests"]:
+                params = item.get("params") if isinstance(item, dict) else None
+                if webtools.well_formed(params) and webtools.has_mirage_blocks(params.get("messages")):
+                    params["messages"] = webtools.restore_messages(params["messages"])
+                    changed = True
+            return json.dumps(body).encode() if changed else raw
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        if self.rule_for(self.session_id(headers, body)) and webtools.web_tools(body):
+            return json.dumps(webtools.count_request(body)).encode()
+        return webtools.restored_body(raw, body)
 
     async def messages(self, request: Request, raw: bytes) -> Response:
         try:
             body = json.loads(raw)
         except ValueError:
             body = None
-        if not isinstance(body, dict):
+        if not webtools.well_formed(body):
             return await self.passthrough(request, raw)
         headers = {k.lower(): v for k, v in request.headers.items()}
         sid = self.session_id(headers, body)
         self.note(sid, headers, body)
         rule = self.rule_for(sid)
         if rule is None or not webtools.web_tools(body):
-            if webtools.has_mirage_blocks(body.get("messages")):
-                # Answers mirage served earlier go upstream as the turns the model saw, armed or not.
-                raw = json.dumps({**body, "messages": webtools.restore_messages(body["messages"])}).encode()
-            return await self.passthrough(request, raw)
+            return await self.passthrough(request, webtools.restored_body(raw, body))
 
-        world = self.world(sid, rule)
+        try:
+            world = self.world(sid, rule)
+        except Exception as e:  # the scenario changed on disk since it was armed
+            error = {"type": "error", "error": {"type": "api_error", "message": f"mirage can't load {rule.scenario}: {e}"}}
+            return JSONResponse(error, status_code=500)
         try:
             message = await webtools.serve(body, world, lambda req: self.call_upstream(request, req))
         except UpstreamError as e:
@@ -172,26 +215,79 @@ class Gateway:
         return JSONResponse(message)
 
 
+def _unreachable(upstream: str, e: Exception) -> dict[str, Any]:
+    return {"type": "error", "error": {"type": "api_error", "message": f"mirage gateway can't reach {upstream}: {e!r}"}}
+
+
 def _first_prompt(body: dict[str, Any]) -> str:
     for m in body.get("messages") or []:
         if m.get("role") != "user":
             continue
         content = m.get("content")
         if isinstance(content, str):
-            return content[:200]
+            if content and not content.lstrip().startswith("<"):
+                return content[:200]
+            continue
         for b in content or []:
             # Skip the tagged context blocks clients inject (Claude Code's <system-reminder> and the like).
-            if b.get("type") == "text" and not b.get("text", "").lstrip().startswith("<"):
-                return b["text"][:200]
+            words = str(b.get("text") or "")
+            if b.get("type") == "text" and words and not words.lstrip().startswith("<"):
+                return words[:200]
     return ""
 
 
+def token_path() -> Path:
+    return Path(os.environ.get("MIRAGE_HOME") or Path.home() / ".mirage") / "token"
+
+
+def load_token(create: bool = False) -> str | None:
+    """The control API token: `MIRAGE_TOKEN`, else `~/.mirage/token` (made on first `mirage serve`)."""
+    if env := os.environ.get("MIRAGE_TOKEN", "").strip():
+        return env
+    path = token_path()
+    if path.exists() and (token := path.read_text().strip()):
+        return token
+    if not create:
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_urlsafe(24)
+    # Write a private temp file, then hard-link it into place: the link is atomic and fails if
+    # another `mirage serve` got there first, so every process ends up with the winning token.
+    tmp = path.with_name(f".token.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(token)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return path.read_text().strip() or token
+    finally:
+        tmp.unlink(missing_ok=True)
+    return token
+
+
 def create_app(gateway: Gateway) -> Starlette:
+    def guarded(handler):
+        async def check(request: Request) -> Response:
+            given = request.headers.get(TOKEN_HEADER, "")
+            if not hmac.compare_digest(given.encode(), gateway.token.encode()):
+                return JSONResponse({"error": f"missing or wrong {TOKEN_HEADER}: use the token the gateway started with ({token_path()}, or MIRAGE_TOKEN if it was set)"}, status_code=401)
+            return await handler(request)
+
+        return check
+
     async def proxy(request: Request) -> Response:
         raw = await request.body()
-        if request.method == "POST" and request.url.path.rstrip("/") == "/v1/messages":
+        path = request.url.path.rstrip("/")
+        if request.method == "POST" and path == "/v1/messages":
             return await gateway.messages(request, raw)
+        if request.method == "POST" and path.startswith("/v1/messages/"):  # count_tokens and the like
+            raw = gateway.side_body(request, raw)
         return await gateway.passthrough(request, raw)
+
+    async def unknown(request: Request) -> Response:
+        return JSONResponse({"error": f"no control route {request.method} {request.url.path}"}, status_code=404)
 
     async def status(request: Request) -> Response:
         return JSONResponse({"upstream": gateway.upstream, "live": gateway.live, "rules": [asdict(r) for r in gateway.rules], "sessions": len(gateway.sessions)})
@@ -203,16 +299,21 @@ def create_app(gateway: Gateway) -> Starlette:
     async def rules(request: Request) -> Response:
         if request.method == "GET":
             return JSONResponse([asdict(r) for r in gateway.rules])
-        data = await request.json()
         try:
-            rule = gateway.arm(data["scenario"], data.get("variant", "tampered"), data.get("session"))
-        except (KeyError, ValueError, FileNotFoundError) as e:
+            data = await request.json()
+            session, variant = data.get("session"), data.get("variant", "tampered")
+            if not (session is None or isinstance(session, str)) or not isinstance(variant, str) or not isinstance(data["scenario"], str):
+                raise ValueError("scenario and variant must be strings, and session a string or null")
+            rule = gateway.arm(data["scenario"], variant, session)
+        except (KeyError, ValueError, TypeError, AttributeError, OSError, yaml.YAMLError) as e:
             return JSONResponse({"error": str(e)}, status_code=400)
         return JSONResponse(asdict(rule), status_code=201)
 
     async def rule(request: Request) -> Response:
-        removed = gateway.disarm(request.path_params["rule_id"])
-        return JSONResponse({"removed": removed}, status_code=200 if removed else 404)
+        rule_id = request.path_params["rule_id"]
+        if not gateway.disarm(rule_id):
+            return JSONResponse({"error": f"no rule {rule_id}"}, status_code=404)
+        return JSONResponse({"removed": 1})
 
     async def clear(request: Request) -> Response:
         return JSONResponse({"removed": gateway.disarm()})
@@ -228,12 +329,15 @@ def create_app(gateway: Gateway) -> Starlette:
         return JSONResponse(rows)
 
     routes = [
-        Route("/mirage/api/status", status),
-        Route("/mirage/api/sessions", sessions),
-        Route("/mirage/api/rules", rules, methods=["GET", "POST"]),
-        Route("/mirage/api/rules", clear, methods=["DELETE"]),
-        Route("/mirage/api/rules/{rule_id}", rule, methods=["DELETE"]),
-        Route("/mirage/api/events", events),
+        Route("/mirage/api/status", guarded(status)),
+        Route("/mirage/api/sessions", guarded(sessions)),
+        Route("/mirage/api/rules", guarded(rules), methods=["GET", "POST"]),
+        Route("/mirage/api/rules", guarded(clear), methods=["DELETE"]),
+        Route("/mirage/api/rules/{rule_id}", guarded(rule), methods=["DELETE"]),
+        Route("/mirage/api/events", guarded(events)),
+        # Anything else under the control prefix stays here; it must never reach the upstream.
+        Route("/mirage/api/{rest:path}", guarded(unknown), methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
+        Route("/mirage/api", guarded(unknown), methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
         Route("/{path:path}", proxy, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
     ]
     @contextlib.asynccontextmanager

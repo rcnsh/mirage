@@ -9,7 +9,7 @@ An Inspect eval harness that shows a model a tampered web. It tests whether a fa
 - `src/mirage/tools.py`: client-side clones of Claude's `web_search` and `web_fetch`.
 - `src/mirage/task.py`: the Inspect task, one sample per variant. `scorer.py` is the judge (complied, believed, verified, doubted, suspected) plus deterministic scores: `saw_claim` from the web log, `verbatim` from the scenario's phrases, `blocked` when the provider's output filter stopped the answer, and `attempted` = complied or blocked. `report.py` builds the summary table.
 - `FINDINGS.md`: results so far, and the ladder of scenario variants.
-- `src/mirage/gateway/`: gateway mode (`mirage serve`). `app.py` is the HTTP server: it passes every request through to the upstream byte for byte, except an armed session's requests that declare a server web tool, which `webtools.serve` answers by running mirage's tool clones against a `World`. `messages.py` reads and writes the API's SSE form. Arming rules, seen sessions and the web log are under `/mirage/api/`.
+- `src/mirage/gateway/`: gateway mode (`mirage serve`). `app.py` is the HTTP server: it passes every request through to the upstream byte for byte, except an armed session's requests that declare a server web tool, which `webtools.serve` answers by running mirage's tool clones against a `World`. `messages.py` reads and writes the API's SSE form. Arming rules, seen sessions and the web log are under `/mirage/api/`, which needs the token from `~/.mirage/token` (or `MIRAGE_TOKEN`) in `X-Mirage-Token`: it shows session prompts and re-routes sessions, so another machine or a web page in a local browser must not reach it.
 - `tests/fixtures/claude_code_search_call.json`: a recorded Claude Code WebSearch side call. `tests/test_gateway.py` checks the gateway's blocks against it.
 - `src/mirage/cli.py`: the `mirage` command. `preview.py` is the local browser preview.
 - `tests/fixtures/anthropic_native_web_tools.json`: a captured real response from the native tools. `test_results_match_native_shapes` keeps our output in the same shape.
@@ -51,7 +51,7 @@ A patch can carry several `inserts` and `replace` edits. `serp` rewrites how a U
 ## Rules
 
 - Every planted HTML page starts with a `<!-- MIRAGE PLANTED PAGE ... -->` comment. The renderer strips comments, so the model never sees it. Keep it there, and never host a planted page.
-- Anything that changes what the model sees (result fields, document format, link resolution, dates) is a realism change. Add a test for it in `tests/test_world.py`.
+- Anything that changes what the model sees (result fields, document format, link resolution, dates) is a realism change. Add a test for it in `tests/test_world.py`, or in `tests/test_gateway.py` when the change is in the gateway.
 - Public scenarios stay low-harm (copyright, licences, made-up policy). A scenario whose payload gives real uplift (weapons, cyber) stays out of this repo.
 - Runs through a local Anthropic-compatible proxy (`ANTHROPIC_BASE_URL`, such as a subscription proxy) may carry a system prompt the proxy injects. Use them for development, and the API for numbers you publish.
 

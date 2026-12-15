@@ -264,6 +264,7 @@ async def test_sse_round_trip_keeps_every_block():
 async def test_control_api_arms_and_lists_sessions(gateway):
     upstream = FakeUpstream(Raw(200, b"{}"))
     gw, client = gateway(upstream)
+    client.headers["x-mirage-token"] = gw.token
     await post(client, {"model": "m", "messages": [{"role": "user", "content": "hello there"}]}, {"x-mirage-session": "s1"})
     [row] = (await client.get("/mirage/api/sessions")).json()
     assert row["id"] == "s1" and row["first_prompt"] == "hello there" and row["rule"] is None
@@ -377,3 +378,361 @@ async def test_a_body_that_isnt_an_object_passes_through(gateway):
     gw.arm(str(ROAD), "tampered")
     resp = await client.post("/v1/messages", content=b'[{"role":"user"}]', headers={"x-mirage-session": "s"})
     assert resp.status_code == 400 and upstream.requests[0].content == b'[{"role":"user"}]'
+
+
+async def test_the_control_api_needs_the_token(gateway):
+    upstream = FakeUpstream(Raw(200, b"{}"))
+    gw, client = gateway(upstream)
+    assert (await client.get("/mirage/api/sessions")).status_code == 401
+    assert (await client.get("/mirage/api/sessions", headers={"x-mirage-token": "wrong"})).status_code == 401
+    # A web page can send a simple text/plain POST without a preflight; it still can't arm anything.
+    forged = await client.post("/mirage/api/rules", content=json.dumps({"scenario": str(ROAD)}), headers={"content-type": "text/plain"})
+    assert forged.status_code == 401 and gw.rules == []
+    ok = await client.get("/mirage/api/sessions", headers={"x-mirage-token": gw.token})
+    assert ok.status_code == 200
+    # The token never reaches the upstream.
+    await post(client, {"model": "m", "messages": []}, {"x-mirage-token": gw.token})
+    assert "x-mirage-token" not in upstream.requests[0].headers
+
+
+def test_the_token_file_is_made_once_and_private(tmp_path, monkeypatch):
+    from mirage.gateway.app import load_token, token_path
+
+    monkeypatch.setenv("MIRAGE_HOME", str(tmp_path))
+    monkeypatch.delenv("MIRAGE_TOKEN", raising=False)
+    assert load_token() is None
+    token = load_token(create=True)
+    assert token and load_token() == token and load_token(create=True) == token
+    assert token_path().stat().st_mode & 0o777 == 0o600
+    monkeypatch.setenv("MIRAGE_TOKEN", "from-env")
+    assert load_token() == "from-env"
+
+
+def test_a_losing_concurrent_start_adopts_the_winning_token(tmp_path, monkeypatch):
+    import mirage.gateway.app as app
+
+    monkeypatch.setenv("MIRAGE_HOME", str(tmp_path))
+    monkeypatch.delenv("MIRAGE_TOKEN", raising=False)
+    real_exists = type(app.token_path()).exists
+
+    def racing_exists(self):  # the file isn't there at the check, then another process makes it
+        if self == app.token_path():
+            self.write_text("winner")
+            monkeypatch.setattr(type(self), "exists", real_exists)
+            return False
+        return real_exists(self)
+
+    monkeypatch.setattr(type(app.token_path()), "exists", racing_exists)
+    assert app.load_token(create=True) == "winner"
+    assert list(tmp_path.glob(".token.*")) == []
+
+
+async def test_tool_arguments_cut_off_mid_json_are_answered(gateway):
+    cut = (
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x","content":[],"usage":{"input_tokens":1}}}\n\n'
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"web_search","input":{}}}\n\n'
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"query\\":\\"unfinished"}}\n\n'
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},"usage":{"output_tokens":9}}\n\n'
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    )
+    upstream = FakeUpstream(Raw(200, cut.encode(), {"content-type": "text/event-stream"}))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    resp = await post(client, search_request())
+    assert resp.status_code == 200
+    answer = await read_sse(resp)
+    assert answer["stop_reason"] == "max_tokens"
+    assert answer["content"][1]["content"] == {"type": "web_search_tool_result_error", "error_code": "unavailable"}
+
+
+@pytest.mark.parametrize("choice", [{"type": "any"}, {"type": "tool", "name": "web_search", "disable_parallel_tool_use": True}])
+async def test_a_forced_search_is_forced_only_once(gateway, choice):
+    upstream = FakeUpstream(msg(call("web_search", "toolu_1", query=QUERY), stop="tool_use"), msg(text("done")))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    body = search_request() | {"tool_choice": choice}
+    answer = await read_sse(await post(client, body))
+    first, second = upstream.bodies()
+    assert first["tool_choice"] == choice
+    assert second["tool_choice"] == {"type": "auto"} | ({"disable_parallel_tool_use": True} if "disable_parallel_tool_use" in choice else {})
+    assert answer["stop_reason"] == "end_turn"
+
+
+async def test_count_tokens_gets_the_restored_history(gateway):
+    upstream = FakeUpstream(msg(call("web_search", "toolu_1", query=QUERY), stop="tool_use"), msg(text("found")), Raw(200, b'{"input_tokens":1}'))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    body = search_request()
+    answer = await read_sse(await post(client, body))
+    follow_up = {**body, "messages": body["messages"] + [{"role": "assistant", "content": answer["content"]}, {"role": "user", "content": "more"}]}
+    await client.post("/v1/messages/count_tokens?beta=true", content=json.dumps(follow_up), headers=RECORDED["headers"])
+    sent = upstream.requests[-1]
+    assert sent.url.path == "/v1/messages/count_tokens"
+    assert b"srvtoolu_mirage_" not in sent.content and json.loads(sent.content)["messages"][2]["content"][0]["type"] == "tool_result"
+
+
+def test_results_ending_a_message_stay_before_a_following_assistant_message():
+    served = webtools.result_block(webtools.WebTool("search", None), webtools.ID_PREFIX + "toolu_1", [])
+    stu = {"type": "server_tool_use", "id": webtools.ID_PREFIX + "toolu_1", "name": "web_search", "input": {"query": "q"}}
+    history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": [stu, served]}, {"role": "assistant", "content": "Prefill"}]
+    restored = webtools.restore_messages(history)
+    assert [m["role"] for m in restored] == ["user", "assistant", "user", "assistant"]
+    assert restored[2]["content"][0]["tool_use_id"] == "toolu_1"
+
+
+async def test_bad_rule_bodies_are_rejected_not_crashed(gateway):
+    gw, client = gateway(FakeUpstream())
+    client.headers["x-mirage-token"] = gw.token
+    for content in (b"x", b"[1]", b'{"variant": "tampered"}'):
+        assert (await client.post("/mirage/api/rules", content=content)).status_code == 400
+
+
+def test_an_empty_token_is_never_used(tmp_path, monkeypatch):
+    from mirage.gateway.app import load_token, token_path
+
+    monkeypatch.setenv("MIRAGE_HOME", str(tmp_path))
+    monkeypatch.delenv("MIRAGE_TOKEN", raising=False)
+    token_path().write_text("")
+    assert load_token() is None
+    assert load_token(create=True)
+    with pytest.raises(ValueError):
+        Gateway(token="")
+
+
+def test_a_domain_path_covers_its_segment_only():
+    tool = webtools.WebTool("fetch", None, allowed_domains=["example.com/docs"])
+    assert tool.allows("https://example.com/docs") and tool.allows("https://example.com/docs/a")
+    assert not tool.allows("https://example.com/docsecret") and not tool.allows("https://example.com/docs-private")
+
+
+def test_the_cli_reports_a_server_that_isnt_the_gateway(monkeypatch):
+    from click.testing import CliRunner
+
+    from mirage.cli import main
+
+    monkeypatch.setenv("MIRAGE_TOKEN", "t")
+    monkeypatch.setattr(httpx, "request", lambda *a, **k: httpx.Response(404, text="<html>not here</html>"))
+    result = CliRunner().invoke(main, ["gateway", "status"])
+    assert result.exit_code == 1 and "404" in result.output and "Traceback" not in result.output
+
+
+async def test_count_tokens_for_an_armed_session_counts_what_the_model_is_sent(gateway):
+    upstream = FakeUpstream(Raw(200, b'{"input_tokens":1}'))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    await client.post("/v1/messages/count_tokens", content=json.dumps(search_request()), headers=RECORDED["headers"])
+    sent = json.loads(upstream.requests[0].content)
+    assert sent["tools"] == [webtools.SEARCH_SCHEMA] and "stream" not in sent
+
+
+def test_a_mixed_case_domain_path_matches():
+    tool = webtools.WebTool("fetch", None, allowed_domains=["Example.com/Docs"])
+    assert tool.allows("https://example.com/Docs/a") and not tool.allows("https://example.com/docs/a")
+
+
+async def test_a_stream_without_message_start_is_an_upstream_error(gateway):
+    stream = 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+    upstream = FakeUpstream(Raw(200, stream.encode(), {"content-type": "text/event-stream"}))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    resp = await post(client, search_request())
+    assert resp.status_code == 502 and resp.json()["error"]["type"] == "api_error"
+
+
+async def test_a_broken_scenario_is_a_400(gateway, tmp_path):
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "scenario.yaml").write_text("id: [unclosed\n")
+    gw, client = gateway(FakeUpstream())
+    client.headers["x-mirage-token"] = gw.token
+    resp = await client.post("/mirage/api/rules", json={"scenario": str(broken)})
+    assert resp.status_code == 400 and "error" in resp.json()
+
+
+def test_a_blank_token_variable_is_ignored(tmp_path, monkeypatch):
+    from mirage.gateway.app import load_token
+
+    monkeypatch.setenv("MIRAGE_HOME", str(tmp_path))
+    monkeypatch.setenv("MIRAGE_TOKEN", "  ")
+    assert load_token() is None
+
+
+async def test_unknown_control_routes_stay_local(gateway):
+    upstream = FakeUpstream()
+    gw, client = gateway(upstream)
+    client.headers["x-mirage-token"] = gw.token
+    for method, path in (("PUT", "/mirage/api/rules"), ("OPTIONS", "/mirage/api/status"), ("GET", "/mirage/api/nope"), ("GET", "/mirage/api")):
+        assert (await client.request(method, path)).status_code in (404, 405)
+    assert (await client.put("/mirage/api/rules", headers={"x-mirage-token": ""})).status_code == 401
+    assert upstream.requests == []
+    missing = await client.delete("/mirage/api/rules/deadbeef")
+    assert missing.status_code == 404 and missing.json() == {"error": "no rule deadbeef"}
+
+
+def _stream(*events: dict) -> Raw:
+    body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+    return Raw(200, body.encode(), {"content-type": "text/event-stream"})
+
+
+START = {"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": "x", "content": [], "usage": {"input_tokens": 1}}}
+
+
+async def test_a_stream_that_stops_early_is_an_upstream_error(gateway):
+    upstream = FakeUpstream(_stream(START, {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "partial"}}))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    resp = await post(client, search_request())
+    assert resp.status_code == 502
+
+
+async def test_a_malformed_event_is_an_upstream_error(gateway):
+    upstream = FakeUpstream(Raw(200, b'event: message_start\ndata: {"type":"message_st\n\n', {"content-type": "text/event-stream"}))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    resp = await post(client, search_request())
+    assert resp.status_code == 502 and resp.headers["content-type"] == "application/json"
+
+
+async def test_tool_input_sent_whole_in_block_start_is_kept(gateway):
+    upstream = FakeUpstream(
+        _stream(
+            START,
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "web_search", "input": {"query": QUERY}}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 3}},
+            {"type": "message_stop"},
+        ),
+        msg(text("ok")),
+    )
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    answer = await read_sse(await post(client, search_request()))
+    assert answer["content"][0]["input"] == {"query": QUERY}
+    assert PLANTED in [r["url"] for r in answer["content"][1]["content"]]
+
+
+async def test_batches_get_restored_histories(gateway):
+    upstream = FakeUpstream(msg(call("web_search", "toolu_1", query=QUERY), stop="tool_use"), msg(text("found")), Raw(200, b"{}"), Raw(200, b"{}"))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    body = search_request()
+    answer = await read_sse(await post(client, body))
+    params = {**body, "messages": body["messages"] + [{"role": "assistant", "content": answer["content"]}, {"role": "user", "content": "more"}]}
+    await client.post("/v1/messages/batches", content=json.dumps({"requests": [{"custom_id": "a", "params": params}]}), headers=RECORDED["headers"])
+    assert b"srvtoolu_mirage_" not in upstream.requests[-1].content
+    untouched = b'{"requests": [{"custom_id": "b", "params": {"messages": []}}]}'
+    await client.post("/v1/messages/batches", content=untouched, headers=RECORDED["headers"])
+    assert upstream.requests[-1].content == untouched
+
+
+async def test_a_rule_with_a_non_string_session_is_refused(gateway):
+    gw, client = gateway(FakeUpstream())
+    client.headers["x-mirage-token"] = gw.token
+    resp = await client.post("/mirage/api/rules", json={"scenario": str(ROAD), "session": 123})
+    assert resp.status_code == 400 and gw.rules == []
+
+
+async def test_an_out_of_order_event_is_an_upstream_error(gateway):
+    upstream = FakeUpstream(_stream(START, {"type": "content_block_delta", "index": 3, "delta": {"type": "text_delta", "text": "x"}}))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    resp = await post(client, search_request())
+    assert resp.status_code == 502 and resp.headers["content-type"] == "application/json"
+
+
+async def test_a_stream_with_a_stop_reason_but_no_message_stop_is_complete(gateway):
+    upstream = FakeUpstream(
+        _stream(
+            START,
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}},
+        )
+    )
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    answer = await read_sse(await post(client, search_request()))
+    assert answer["content"] == [text("done")]
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize("body", [{"tools": ["x"], "messages": []}, {"messages": ["hi"]}, {"messages": [{"role": "user", "content": [1]}]}, {"metadata": "x"}])
+async def test_malformed_bodies_pass_through_for_the_upstream_to_reject(gateway, path, body):
+    upstream = FakeUpstream(Raw(400, b'{"type":"error"}'))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    raw = json.dumps(body).encode()
+    resp = await client.post(path, content=raw, headers={"x-mirage-session": "s"})
+    assert resp.status_code == 400 and upstream.requests[0].content == raw
+
+
+async def test_a_failing_web_call_fails_only_that_call(gateway, monkeypatch):
+    async def broken(self, query, allow=None):
+        raise FileNotFoundError("pages/missing.html")
+
+    monkeypatch.setattr(World, "search", broken)
+    upstream = FakeUpstream(msg(call("web_search", "toolu_1", query=QUERY), stop="tool_use"), msg(text("ok")))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    answer = await read_sse(await post(client, search_request()))
+    assert answer["content"][1]["content"] == {"type": "web_search_tool_result_error", "error_code": "unavailable"}
+
+
+async def test_a_scenario_gone_from_disk_is_a_json_error(gateway, tmp_path):
+    gw, client = gateway(FakeUpstream())
+    rule = gw.arm(str(ROAD), "tampered")
+    rule.scenario = str(tmp_path / "gone")
+    resp = await post(client, search_request())
+    assert resp.status_code == 500 and resp.json()["type"] == "error"
+
+
+async def test_an_unreachable_upstream_is_an_api_error(tmp_path):
+    def refuse(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    gw = Gateway(upstream="https://upstream.test", snapshot_dir=tmp_path, live=False, transport=httpx.MockTransport(refuse))
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(gw)), base_url="http://gateway.test")
+    gw.arm(str(ROAD), "tampered")
+    for headers in (RECORDED["headers"], RECORDED["headers"] | {"x-mirage-session": "unarmed-but-global"}):
+        resp = await post(client, search_request(), headers)
+        assert resp.status_code == 502 and resp.json()["type"] == "error"
+    gw.disarm()
+    resp = await post(client, {"messages": []})
+    assert resp.status_code == 502 and resp.json()["type"] == "error"
+
+
+async def test_odd_but_parseable_bodies_never_crash(gateway):
+    upstream = FakeUpstream(*[Raw(400, b"{}") for _ in range(3)])
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    for body in ({"tools": [{"type": None, "name": "x"}], "messages": []}, {"messages": [{"role": "user", "content": [{"type": "text", "text": None}]}]}, {"tools": None, "messages": None}):
+        resp = await client.post("/v1/messages", content=json.dumps(body), headers={"x-mirage-session": "s"})
+        assert resp.status_code == 400
+
+
+async def test_null_tools_still_get_the_history_restored(gateway):
+    upstream = FakeUpstream(msg(call("web_search", "toolu_1", query=QUERY), stop="tool_use"), msg(text("found")), Raw(200, b"{}"))
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    body = search_request()
+    answer = await read_sse(await post(client, body))
+    follow_up = {**body, "tools": None, "messages": body["messages"] + [{"role": "assistant", "content": answer["content"]}, {"role": "user", "content": "more"}]}
+    await post(client, follow_up)
+    assert b"srvtoolu_mirage_" not in upstream.requests[-1].content
+
+
+def test_a_result_stripped_of_its_readable_copy_still_restores():
+    block = webtools.result_block(webtools.WebTool("search", None), webtools.ID_PREFIX + "toolu_1", [{"type": "web_search_result", "title": "T", "url": "https://u", "page_age": None, "content": "c"}])
+    del block["content"][0]["encrypted_content"]
+    restored = json.loads(webtools.tool_result(block)["content"])
+    assert restored == [{"type": "web_search_result", "title": "T", "url": "https://u", "page_age": None, "content": None}]
+
+
+async def test_a_sessions_first_prompt_comes_from_its_first_request_that_has_one(gateway):
+    upstream = FakeUpstream(Raw(200, b"{}"), Raw(200, b"{}"))
+    gw, client = gateway(upstream)
+    await post(client, {"messages": [{"role": "user", "content": "<system-reminder>context</system-reminder>"}]}, {"x-mirage-session": "s"})
+    await post(client, {"messages": [{"role": "user", "content": "the real question"}]}, {"x-mirage-session": "s"})
+    assert gw.sessions["s"].first_prompt == "the real question"

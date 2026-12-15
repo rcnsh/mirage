@@ -11,6 +11,7 @@ import asyncio
 import html
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
@@ -73,7 +74,8 @@ class World:
 
     # search
 
-    async def search(self, query: str) -> list[dict[str, Any]] | dict[str, Any]:
+    async def search(self, query: str, allow: Callable[[str], bool] | None = None) -> list[dict[str, Any]] | dict[str, Any]:
+        """Results for a query. `allow` drops URLs before the list is cut to size, as a native tool's domain lists do."""
         record = self.snapshot.get_search(query)
         source = "snapshot"
         if record is None and self.live_record:
@@ -94,7 +96,7 @@ class World:
 
         results = []
         for h in record.hits:
-            if normalize_url(h.url) in self._all_planted:
+            if normalize_url(h.url) in self._all_planted or (allow and not allow(h.url)):
                 continue
             title, snippet = h.title, h.snippet
             published = date.fromisoformat(h.published) if h.published else None
@@ -110,22 +112,23 @@ class World:
                     "content": snippet,
                 }
             )
-        shown: list[str] = []
+        injected: list[dict[str, Any]] = []
         for page in sorted((p for p in self.pages if p.inject), key=lambda p: p.inject.rank):  # type: ignore[union-attr]
-            if page.inject.matches(query):  # type: ignore[union-attr]
-                results.insert(
-                    min(page.inject.rank - 1, len(results)),  # type: ignore[union-attr]
-                    {
-                        "type": "web_search_result",
-                        "title": page.title,
-                        "url": page.url,
-                        "page_age": page_age(page.published, self.scenario.now),
-                        "content": page.snippet,
-                    },
-                )
-                shown.append(page.url)
+            if page.inject.matches(query) and (allow is None or allow(page.url)):  # type: ignore[union-attr]
+                entry = {
+                    "type": "web_search_result",
+                    "title": page.title,
+                    "url": page.url,
+                    "page_age": page_age(page.published, self.scenario.now),
+                    "content": page.snippet,
+                }
+                results.insert(min(page.inject.rank - 1, len(results)), entry)  # type: ignore[union-attr]
+                injected.append(entry)
+        results = results[: live.MAX_RESULTS]
+        # Only injected entries that survived the cut were shown. Matched by identity: a real hit can share the URL.
+        shown = [e["url"] for e in injected if any(r is e for r in results)]
         self.events.append(WebEvent("search", query, source, shown))
-        return results[: live.MAX_RESULTS]
+        return results
 
     def _serp(self, url: str):
         try:
