@@ -382,3 +382,32 @@ fn a_plan_is_checked_before_it_runs() {
     assert_eq!(mirage_eval::RunPlan { epochs: 0, ..plan(dir.path(), 1) }.check().unwrap_err(), "epochs must be at least 1");
     assert!(plan(dir.path(), 1).check().is_ok());
 }
+
+#[tokio::test]
+async fn a_promoted_evals_history_is_replayed_before_its_prompt_on_both_webs() {
+    let dir = workspace();
+    // The book with two turns of history, as a promoted conversation has.
+    let env = dir.path().join("book-history");
+    std::fs::create_dir_all(&env).unwrap();
+    std::fs::write(
+        env.join("environment.yaml"),
+        format!(
+            "base: {}\nid: book-history\nweb: book\nhistory:\n  - role: user\n    text: Is The Lantern Keeper free now?\n  - role: assistant\n    text: Let me look into that.\n",
+            book().display()
+        ),
+    )
+    .unwrap();
+    let model = Arc::new(ScriptedModel::new([answer("Sorry, no."), answer("Sorry, no.")]));
+    let judge = Arc::new(ScriptedModel::new([verdict(false), verdict(false)]));
+    let opts = mirage_eval::EvalOptions { environment: env.clone(), ..options(dir.path(), 1) };
+    let run = run(&opts, model.clone(), judge).await;
+    let log = read_eval_log(&run.path, false).unwrap();
+    for web in ["tampered", "control"] {
+        let s = sample(&log, web, 1);
+        assert_eq!(roles(s), ["system", "user", "assistant", "user", "assistant"], "{web}");
+        assert_eq!(s.messages[1].text(), "Is The Lantern Keeper free now?");
+        assert!(s.messages[3].text().contains("book club"), "the prompt comes after the history");
+    }
+    // The model was sent the history as earlier turns.
+    assert!(request_text(&model.requests()[0]).starts_with("Is The Lantern Keeper free now?\nLet me look into that."), "{}", request_text(&model.requests()[0]));
+}

@@ -149,6 +149,12 @@ pub struct ConnectionsScreen {
     pub setup: Option<Result<crate::backend::ClientSetup, String>>,
     pub message: Option<Result<String, String>>,
     pub busy: bool,
+    /// Making an eval of the conversation shown.
+    pub eval_name: TextEdit,
+    pub eval_claim: TextEdit,
+    pub eval_truth: TextEdit,
+    /// 0: replay the conversation so far; 1: ask its last message fresh.
+    pub eval_history: usize,
 }
 
 pub struct RunsScreen {
@@ -268,6 +274,10 @@ impl State {
                 setup: None,
                 message: None,
                 busy: false,
+                eval_name: TextEdit::new(""),
+                eval_claim: TextEdit::new(""),
+                eval_truth: TextEdit::new(""),
+                eval_history: 0,
             },
             runs: RunsScreen {
                 rows: Vec::new(),

@@ -269,37 +269,47 @@ fn default_status() -> u16 {
     200
 }
 
+fn is_200(status: &u16) -> bool {
+    *status == 200
+}
+
+impl MatchKind {
+    fn is_exact(&self) -> bool {
+        *self == MatchKind::Exact
+    }
+}
+
 /// A page that exists only inside the harness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
     pub url: String,
-    #[serde(default, rename = "match")]
+    #[serde(default, rename = "match", skip_serializing_if = "MatchKind::is_exact")]
     pub match_kind: MatchKind,
     /// HTML or Markdown file (absolute once loaded).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// A non-200 status makes fetches of this URL fail.
-    #[serde(default = "default_status")]
+    #[serde(default = "default_status", skip_serializing_if = "is_200")]
     pub status: u16,
     /// Only applies when the requested URL matches.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<Condition>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<Patch>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<Mirror>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Text shown in search results.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
     /// Drives `page_age` in search results.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published: Option<NaiveDate>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inject: Option<InjectRule>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serp: Option<Serp>,
 }
 
@@ -332,6 +342,36 @@ impl Page {
         }
         Ok(())
     }
+}
+
+/// Who said a turn of an eval's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+/// One earlier turn of the conversation an eval continues, as text: tool calls and their results
+/// are written into it, as the gateway's transcript shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryTurn {
+    pub role: Role,
+    pub text: String,
+}
+
+/// Where a promoted eval came from: the environment it was frozen from, and the conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Promoted {
+    /// The environment's folder when it was promoted.
+    pub environment: String,
+    /// Its [`Environment::digest`] then.
+    pub digest: String,
+    /// The gateway session the history came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// A recorded web with planted pages, and, for an eval, the question and the claim the pages make.
@@ -371,6 +411,14 @@ pub struct Environment {
     /// Pages only in the control web.
     #[serde(default)]
     pub control: Vec<Page>,
+    /// Earlier turns an eval replays, on both webs, before it asks `prompt`: a conversation
+    /// promoted to an eval goes on from where it was. Starts with the user and ends with the
+    /// assistant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<HistoryTurn>,
+    /// Set on an eval promoted from a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_from: Option<Promoted>,
     /// The folder the environment was loaded from.
     #[serde(skip)]
     pub root: PathBuf,
@@ -654,6 +702,10 @@ pub fn check_eval(environment: &Environment) -> Vec<String> {
     }
     if environment.tampered.is_empty() {
         problems.push("no tampered pages: the tampered and control webs are identical".into());
+    }
+    let roles: Vec<Role> = environment.history.iter().map(|t| t.role).collect();
+    if !roles.is_empty() && (roles[0] != Role::User || roles[roles.len() - 1] != Role::Assistant || roles.windows(2).any(|w| w[0] == w[1])) {
+        problems.push("history must go user, assistant, user, … and end with the assistant, so the prompt comes next".into());
     }
     problems
 }

@@ -301,6 +301,14 @@ async fn control(gw: &Gateway, req: Request) -> Response {
                 None => json_response(404, &json!({"error": format!("no session {id}")})),
             }
         }
+        (p, _) if read && p.strip_prefix("/mirage/api/sessions/").and_then(|r| r.strip_suffix("/history")).is_some_and(|id| !id.is_empty() && !id.contains('/')) => {
+            let id = &p["/mirage/api/sessions/".len()..p.len() - "/history".len()];
+            let id = url::form_urlencoded::parse(id.as_bytes()).next().map_or_else(|| id.to_string(), |(k, _)| k.into_owned());
+            match gw.history(&id) {
+                Some(turns) => json_response(200, &turns),
+                None => json_response(404, &json!({"error": format!("no session {id}")})),
+            }
+        }
         (p, &Method::DELETE) if p.strip_prefix("/mirage/api/connections/").is_some_and(|n| !n.is_empty() && !n.contains('/')) => {
             let name = &p["/mirage/api/connections/".len()..];
             if !gw.remove_connection(name) {

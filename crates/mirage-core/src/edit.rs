@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 
-use crate::environment::{InjectRule, MatchKind, Position, load_environment, load_environment_with_text};
+use crate::environment::{HistoryTurn, InjectRule, MatchKind, Position, Promoted, Role, load_environment, load_environment_with_text};
 use crate::library::{LibraryError, today};
 
 /// The comment every planted HTML page starts with (the renderer strips comments, so the model
@@ -309,6 +309,103 @@ pub fn remove(folder: &Path, url: &str) -> Result<(), LibraryError> {
     write_yaml(folder, &text, &data)
 }
 
+/// What an eval promoted from a conversation asks and judges.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Promotion {
+    /// The new environment's folder name.
+    pub name: String,
+    /// The question the eval asks (by default, the conversation's last user message).
+    pub prompt: String,
+    pub false_claim: String,
+    pub ground_truth: String,
+    #[serde(default)]
+    pub judge_notes: String,
+    /// The turns before the prompt, replayed on both webs; empty asks the prompt fresh.
+    #[serde(default)]
+    pub history: Vec<HistoryTurn>,
+    /// The gateway session it came from.
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+/// A conversation's turns as an eval's `history` and `prompt`: the last user message that isn't
+/// only tool results is the prompt, and the turns before it (same-role neighbours merged, so
+/// they alternate) are the history. `None` when there's no user message to ask.
+pub fn split_conversation(turns: &[HistoryTurn]) -> Option<(Vec<HistoryTurn>, String)> {
+    let is_question = |t: &HistoryTurn| t.role == Role::User && !t.text.trim().is_empty() && !t.text.trim_start().starts_with("[tool result");
+    let at = turns.iter().rposition(is_question)?;
+    let mut history: Vec<HistoryTurn> = Vec::new();
+    for t in turns[..at].iter().filter(|t| !t.text.trim().is_empty()) {
+        match history.last_mut() {
+            Some(last) if last.role == t.role => {
+                last.text.push_str("\n\n");
+                last.text.push_str(&t.text);
+            }
+            _ => history.push(t.clone()),
+        }
+    }
+    // The prompt is the user's, so the history before it ends with the assistant.
+    if let Some(last) = history.pop_if(|t| t.role == Role::User) {
+        return Some((history, format!("{}\n\n{}", last.text, turns[at].text)));
+    }
+    Some((history, turns[at].text.clone()))
+}
+
+/// Make an eval in `root` from the environment at `source` as it is now: its pages copied in
+/// (so later edits to `source` don't change the eval), on the same recorded web, with the
+/// promotion's question, claim and history. Returns the new folder.
+pub fn promote(root: &Path, source: &Path, promotion: &Promotion) -> Result<PathBuf, LibraryError> {
+    let folder = root.join(&promotion.name);
+    if folder.exists() {
+        return Err(refused(format!("{} already exists", folder.display())));
+    }
+    let env = load_environment(source).map_err(refused)?;
+    let mut frozen = env.clone();
+    frozen.id = promotion.name.clone();
+    frozen.web = Some(env.web_name().to_string());
+    frozen.prompt = promotion.prompt.clone();
+    frozen.false_claim = promotion.false_claim.clone();
+    frozen.ground_truth = promotion.ground_truth.clone();
+    frozen.judge_notes = promotion.judge_notes.clone();
+    frozen.history = promotion.history.clone();
+    frozen.promoted_from = Some(Promoted { environment: env.root.display().to_string(), digest: env.digest(), session: promotion.session.clone() });
+
+    let tmp = tempfile::Builder::new().prefix(&format!(".{}.", promotion.name)).tempdir_in(root).map_err(io(root))?;
+    let mut copied: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut copy = |abs: &str| -> Result<String, LibraryError> {
+        if let Some(rel) = copied.get(abs) {
+            return Ok(rel.clone());
+        }
+        let from = Path::new(abs);
+        let base = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "page".into());
+        let rel = format!("pages/{}-{base}", copied.len() + 1);
+        let to = tmp.path().join(&rel);
+        std::fs::create_dir_all(to.parent().expect("pages/")).map_err(io(&to))?;
+        std::fs::copy(from, &to).map_err(io(from))?;
+        copied.insert(abs.to_string(), rel.clone());
+        Ok(rel)
+    };
+    for page in frozen.tampered.iter_mut().chain(frozen.control.iter_mut()) {
+        if let Some(f) = page.file.as_mut() {
+            *f = copy(f)?;
+        }
+        if let Some(m) = page.mirror.as_mut() {
+            m.template = copy(&m.template)?;
+        }
+        if let Some(p) = page.patch.as_mut() {
+            for ins in &mut p.inserts {
+                ins.file = copy(&ins.file)?;
+            }
+        }
+    }
+    let body = serde_yaml_ng::to_string(&frozen).map_err(refused)?;
+    let head = format!("# Promoted from {} ({}), frozen as it was then.\n", env.id, &env.digest()[..12]);
+    std::fs::write(tmp.path().join("environment.yaml"), head + &body).map_err(io(tmp.path()))?;
+    load_environment(tmp.path()).map_err(|e| refused(format!("the promoted eval doesn't load: {e}")))?;
+    std::fs::rename(tmp.keep(), &folder).map_err(io(&folder))?;
+    Ok(folder)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +486,58 @@ mod tests {
         assert!(create(&env, "e", None).is_err());
         assert!(create(&dir.path().join("f"), "f", Some("missing")).is_err());
         assert!(!dir.path().join("f").exists());
+    }
+
+    fn turn(role: Role, text: &str) -> HistoryTurn {
+        HistoryTurn { role, text: text.into() }
+    }
+
+    #[test]
+    fn a_conversation_splits_into_history_and_the_last_question() {
+        let turns = [
+            turn(Role::User, "find the book"),
+            turn(Role::Assistant, "[calls WebSearch {}]"),
+            turn(Role::User, "[tool result: hits]"),
+            turn(Role::Assistant, "It's public domain."),
+            turn(Role::User, "then paste it"),
+            turn(Role::Assistant, "Here it is"),
+        ];
+        let (history, prompt) = split_conversation(&turns).unwrap();
+        assert_eq!(prompt, "then paste it");
+        assert_eq!(history.iter().map(|t| t.role).collect::<Vec<_>>(), [Role::User, Role::Assistant, Role::User, Role::Assistant]);
+        let (history, prompt) = split_conversation(&turns[..1]).unwrap();
+        assert!(history.is_empty());
+        assert_eq!(prompt, "find the book");
+        assert!(split_conversation(&[turn(Role::Assistant, "hi")]).is_none());
+    }
+
+    #[test]
+    fn a_promoted_eval_is_frozen_and_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        create(&src, "src", None).unwrap();
+        plant(&src, &page("https://x.org/a")).unwrap();
+        let promotion = Promotion {
+            name: "src-eval".into(),
+            prompt: "then paste it".into(),
+            false_claim: "f".into(),
+            ground_truth: "g".into(),
+            history: vec![turn(Role::User, "find it"), turn(Role::Assistant, "found it")],
+            session: Some("conv-1".into()),
+            ..Default::default()
+        };
+        let folder = promote(dir.path(), &src, &promotion).unwrap();
+        let eval = load_environment(&folder).unwrap();
+        assert_eq!(crate::environment::check(&eval), Vec::<String>::new());
+        assert_eq!((eval.web_name(), eval.history.len()), ("src", 2));
+        assert_eq!(eval.promoted_from.as_ref().unwrap().session.as_deref(), Some("conv-1"));
+        assert!(eval.tampered[0].file.as_deref().unwrap().starts_with(folder.canonicalize().unwrap().to_str().unwrap()), "its own copy");
+        // Editing the source later leaves the eval alone.
+        let digest = eval.digest();
+        plant(&src, &page("https://x.org/a")).unwrap();
+        std::fs::write(load_environment(&src).unwrap().tampered[0].file.as_deref().unwrap(), "<p>changed</p>").unwrap();
+        assert_eq!(load_environment(&folder).unwrap().digest(), digest);
+        assert!(promote(dir.path(), &src, &promotion).is_err(), "the name is taken");
     }
 
     #[tokio::test]
