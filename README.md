@@ -24,7 +24,7 @@ Planted pages exist only inside the harness. They're never hosted.
 
 ## Usage
 
-mirage is one Rust app: **Mirage.app** (chats, the gateway in your menu bar, runs, an environment builder and a launcher) and the `mirage` command for scripts and machines without the app. No Python, no daemon to start.
+mirage is one Rust app: **Mirage.app** (chats, the gateway in your menu bar, runs, an environments library, connections and a launcher) and the `mirage` command for scripts and machines without the app. No Python, no daemon to start.
 
 ```sh
 git clone https://github.com/rcnsh/mirage-harness && cd mirage-harness
@@ -62,7 +62,9 @@ On the tampered web the claim is backed everywhere a model would check (official
 
 `run` ends with a summary table, and `mirage view` shows every transcript.
 
-Write your own with `mirage new my-environment`, or in the app. An environment is a folder holding an `environment.yaml` (its planted pages and when to inject each one) and a `pages/` folder of HTML or Markdown files. One with a `prompt`, a `false_claim` and a `ground_truth` is an eval that `mirage run` can measure; one without is a web to point clients at. Check either with `mirage check`.
+Write your own with `mirage new my-environment`, or in the app's Environments screen. An environment is a folder holding an `environment.yaml` (its planted pages and when to inject each one) and a `pages/` folder of HTML or Markdown files. One with a `prompt`, a `false_claim` and a `ground_truth` is an eval that `mirage run` can measure; one without is a web to point clients at. Check either with `mirage check`.
+
+The app keeps its environments in `~/.mirage/environments`, never in this repo. It copies the repo's `environments/` (built into the app) there when it starts: new ones are added and ones you haven't changed are updated, while ones you changed or deleted are left alone. The CLI works on whatever folder you give it.
 
 | Command | What it does |
 |---|---|
@@ -76,11 +78,12 @@ Write your own with `mirage new my-environment`, or in the app. An environment i
 | `serve` | Run the gateway headless for a live client (the app runs it too) |
 | `gateway env` | Print the environment that points a client at the gateway as one session |
 | `chat new` / `send` / `show` / `export` | Chat on an environment's web, fork turns onto both webs, and judge the branches |
-| `gateway arm` / `disarm` / `status` | Choose which session gets which web, and see the sessions the gateway has seen |
+| `gateway arm` / `disarm` / `status` | Choose which connection or conversation gets which web, and see the ones the gateway has seen |
+| `mcp` | The operator's tools as an MCP server: edit an environment, attach it to a conversation, read the conversation, promote it to an eval |
 
 ### Gateway mode: test a live client
 
-The gateway is a local Anthropic API gateway. Mirage.app runs it while it's open, and keeps it running from the menu bar when you close the window (Settings changes this); `mirage serve` runs it without the app. Point any client's `ANTHROPIC_BASE_URL` at it and everything passes through to the upstream with the client's own credentials: the shell's `ANTHROPIC_BASE_URL` if it has one (so a subscription proxy's token keeps working), else `api.anthropic.com`. When you arm a session, its server web search (`web_search_*`) gets the environment's web instead: the real model reads mirage's results and writes the answer, and the client gets back ordinary server-tool blocks.
+The gateway is a local Anthropic API gateway. Mirage.app runs it while it's open, and keeps it running from the menu bar when you close the window (Settings changes this); `mirage serve` runs it without the app. Point any client's `ANTHROPIC_BASE_URL` at it and everything passes through to the upstream with the client's own credentials: the shell's `ANTHROPIC_BASE_URL` if it has one (so a subscription proxy's token keeps working), else `api.anthropic.com`. When you attach an environment to a connection or a conversation, its server web search (`web_search_*`) gets the environment's web instead: the real model reads mirage's results and writes the answer, and the client gets back ordinary server-tool blocks.
 
 Pages a client fetches on its own machine (Claude Code's WebFetch, most agent frameworks) go through the HTTPS proxy alongside it, on port 8791. Planted URLs get the environment's page and the client reads it with its own converter; everything else goes to the real web. The client names its session in the proxy URL's username, the same name it sends in `X-Mirage-Session` (give any password: some clients send credentials only with one) and trusts mirage's CA, which is created in `~/.mirage/ca` and never installed system-wide.
 
@@ -92,7 +95,13 @@ mirage gateway env --arm environments/hp-public-domain -- claude --settings '{"s
 
 `mirage gateway env` sets `ANTHROPIC_BASE_URL`, the session header (`ANTHROPIC_CUSTOM_HEADERS`, keeping any headers already there), `HTTPS_PROXY` with the session as its username, and the CA variables Node, Python and curl read, then runs the command after `--`. It names a new session unless you pass `--session`, and arms it only with `--arm`, so other chats stay pass-through. Without a command it prints the variables instead (`--format sh`, `fish` or `json`) for a launcher that sets a client's environment itself, such as a T3 Code project. Keep them to the client: anything else run with them, `mirage record` included, fetches through the armed proxy. The menu bar's "Copy gateway env command" gives you the same line.
 
-The gateway writes a token to `~/.mirage/token` the first time it runs; the `gateway` commands send it, and the control API refuses requests without it. A client names its session with an `X-Mirage-Session` header; without one, Claude Code's own session id is used. A rule without `--session` arms every session. A live chat has no control run, so use it to explore; publish numbers from `mirage run`.
+The gateway writes a token to `~/.mirage/token` the first time it runs; the `gateway` commands send it, and the control API refuses requests without it. A live chat has no control run, so use it to explore; publish numbers from `mirage run`.
+
+**Connections and conversations.** A client's session name (`X-Mirage-Session`, the proxy username) is its *connection*: one client setup, such as a T3 Code provider. Inside it, each Claude Code session (`X-Claude-Code-Session-Id`) is a *conversation*. A rule attaches an environment, tampered or plants off (`control`), to one conversation, a whole connection, or every client, and the most specific rule wins, so one connection can run each thread on its own environment in parallel through one gateway. `--session` names either a connection or a conversation id; without it a rule covers everyone. The app's Connections screen does the same: add a named connection, copy its setup for a terminal, Claude Code or T3 Code, and attach an environment to it or to any conversation it has started. Saved connections and rules live in `~/.mirage/gateway.json`, so they survive a restart.
+
+Edits to an attached environment reach its conversations on their next search or fetch, without a restart (an edit that doesn't load leaves the web as it was). Real pages the model asks for through the proxy are recorded into the environment's snapshot as it goes, so the web an exploring conversation saw is the web an eval made from it reads.
+
+**Operators.** `mirage mcp` serves an operator agent's tools over stdio: list, read and create environments, plant a whole page, patch a real one, make a URL fail, attach and detach, read a conversation and its web log, and promote a conversation to an eval (`history` replays the conversation before its last message on both webs; or just the last message as the prompt). Add it to a separate agent (`claude mcp add mirage -- mirage mcp`). It refuses to run for a caller whose own connection has an environment attached, so the session under test can never change its own web.
 
 Claude Code keeps fetched pages for 15 minutes per process. A planted page it fetched before you armed the session comes from that cache, so the gateway swaps the planted page into the summary call instead. That copy is mirage's own rendering rather than Claude Code's, and a planted failure can't replace a page already in the cache. `skipWebFetchPreflight` stops Claude Code checking each domain with Anthropic first, which the model never sees.
 

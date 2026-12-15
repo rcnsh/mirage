@@ -232,16 +232,16 @@ fn list(s: &State, k: &Kit) -> El {
             .child(row().w_full().gap(6.0).items_center().child(text(title).font(k.ty.ui).color(k.c.text_base).shrink().truncate()).child(ui::spacer()).child(ui::faint(k, count)))
             .child(environment_tag(k, rule))
     };
+    let conversations = |n: usize| if n == 1 { "1 conversation".to_string() } else { format!("{n} conversations") };
     for x in &c.connections {
-        let n = x.conversations.len();
-        let count = if n == 1 { "1 conversation".into() } else { format!("{n} conversations") };
+        let count = conversations(x.conversations.len());
         items = items.child(entry(format!("connection-{}", x.name), x.name.clone(), x.name.clone(), count, x.rule.as_ref(), c.selected.as_deref() == Some(x.name.as_str())));
     }
     items = items.child(entry(
         "connection-every-client".into(),
         EVERY_CLIENT.into(),
         "No connection".into(),
-        format!("{} sessions", c.loose.len()),
+        conversations(c.loose.len()),
         c.everyone.as_ref(),
         c.selected.as_deref() == Some(EVERY_CLIENT),
     ));
