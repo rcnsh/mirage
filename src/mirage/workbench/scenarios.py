@@ -47,7 +47,7 @@ class Scenarios:
             return []
         rows = []
         for folder in sorted(p for p in self.root.iterdir() if (p / "scenario.yaml").exists()):
-            row: dict[str, Any] = {"name": folder.name}
+            row: dict[str, Any] = {"name": folder.name, "path": str(folder.resolve())}
             try:
                 sc = load_scenario(folder)
                 sc.system_prompt()  # a run formats it first thing; a stray brace fails it
@@ -62,7 +62,7 @@ class Scenarios:
         text = (folder / "scenario.yaml").read_text() if (folder / "scenario.yaml").exists() else None
         if text is None:
             raise KeyError(f"no scenario {name!r} in {self.root}")
-        out: dict[str, Any] = {"name": name, "yaml": text}
+        out: dict[str, Any] = {"name": name, "path": str(folder.resolve()), "yaml": text}
         try:
             sc = load_scenario(folder)
             system = sc.system_prompt()  # formats {date}; a stray brace fails here, not as a 404

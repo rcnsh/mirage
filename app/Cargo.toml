@@ -1,0 +1,26 @@
+[package]
+name = "mirage-app"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Desktop app for mirage-harness: a thin client of `mirage serve`."
+publish = false
+
+[[bin]]
+name = "mirage-app"
+path = "src/main.rs"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6", features = ["markdown"] }
+ureq = { version = "3", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Rune vendors patched copies of these; a dependency's [patch] doesn't reach the app, so repeat them.
+[patch.crates-io]
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }

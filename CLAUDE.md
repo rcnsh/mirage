@@ -18,6 +18,7 @@ An Inspect eval harness that shows a model a tampered web. It tests whether a fa
 - `src/mirage/workbench/`: the daemon's API for the desktop app's other screens. `runs.py` summarises each log in the log directory per web and lists its samples; `scenarios.py` lists scenarios, saves YAML only if it loads, and previews a URL as the model reads it on each web (through `World`); `jobs.py` runs `mirage run`, `record` and `preview` as child processes built from fields (never a shell) and streams their output; `api.py` holds the routes. Jobs and Inspect View stop with the daemon.
 - `src/mirage/control.py`: the CLI's client for the daemon's control API (JSON calls and SSE streams). `src/mirage/models.py`: model-name shorthands and proxy auth, shared by the CLI and the daemon.
 - `src/mirage/cli.py`: the `mirage` command. `preview.py` is the local browser preview.
+- `app/`: the desktop app (Rust + Rune, pinned rev), a thin client of `mirage serve`'s control API with Chat, Gateway, Runs, Builder and Launcher screens. `app/README.md` covers building, its scenes and screenshots, and the live tests (`MIRAGE_LIVE_URL`); `plan.rs` is the chat tree to screen logic.
 - `tests/fixtures/anthropic_native_web_tools.json`: a captured real response from the native tools. `test_results_match_native_shapes` keeps our output in the same shape.
 
 ## Planted pages
@@ -77,4 +78,4 @@ On the Anthropic API, a reply that reproduces protected text can be stopped by A
 
 ## Not built yet
 
-The rest of gateway mode: the desktop app (Rust + Rune, in `app/`, a client of `mirage serve`). Later: OpenAI-format clients, promoting a chat to a scenario (`history:`), a findings timeline. A scenario editor with side-by-side preview comes once writing scenarios by hand becomes the bottleneck.
+Later: OpenAI-format clients, promoting a chat to a scenario (`history:`), a findings timeline.
