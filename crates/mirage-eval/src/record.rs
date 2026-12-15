@@ -1,15 +1,15 @@
-//! `mirage record`: capture the real web for a scenario's seed queries, once. Not a run: no model is called;
+//! `mirage record`: capture the real web for an environment's seed queries, once. Not a run: no model is called;
 //! each query is searched on the control web with live recording on, and the top results' pages fetched, so
 //! the snapshot holds them before any eval.
 
 use std::fmt;
 use std::sync::Arc;
 
-use mirage_core::{Live, Scenario, Snapshot, Variant, World};
+use mirage_core::{Environment, Live, Snapshot, Variant, World};
 use serde::Serialize;
 use serde_json::Value;
 
-/// What to record beyond the scenario's seed queries.
+/// What to record beyond the environment's seed queries.
 #[derive(Debug, Clone)]
 pub struct RecordOptions {
     /// Extra queries, after the seed queries.
@@ -66,16 +66,16 @@ impl fmt::Display for RecordLine {
     }
 }
 
-/// Records `scenario`'s seed queries (and `options.queries`) into `snapshot` from `live`, calling `on_line`
+/// Records `environment`'s seed queries (and `options.queries`) into `snapshot` from `live`, calling `on_line`
 /// for each query and page as it is done. Returns every line.
-pub async fn record(scenario: &Scenario, snapshot: Snapshot, live: Arc<dyn Live>, options: &RecordOptions, mut on_line: impl FnMut(&RecordLine)) -> Vec<RecordLine> {
-    let world = World::new(scenario.clone(), Variant::Control, snapshot, Some(live));
+pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn Live>, options: &RecordOptions, mut on_line: impl FnMut(&RecordLine)) -> Vec<RecordLine> {
+    let world = World::new(environment.clone(), Variant::Control, snapshot, Some(live));
     let mut lines = Vec::new();
     let mut say = |line: RecordLine, lines: &mut Vec<RecordLine>| {
         on_line(&line);
         lines.push(line);
     };
-    for query in scenario.seed_queries.iter().chain(&options.queries) {
+    for query in environment.seed_queries.iter().chain(&options.queries) {
         let results = world.search(query, None).await;
         let Value::Array(results) = results else {
             let code = results.get("error_code").and_then(Value::as_str).unwrap_or("unavailable").to_owned();

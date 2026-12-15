@@ -68,7 +68,7 @@ pub struct PageRecord {
     pub title: Option<String>,
     #[serde(default)]
     pub content_type: Option<String>,
-    /// The raw page, kept so scenarios can patch it.
+    /// The raw page, kept so environments can patch it.
     #[serde(default)]
     pub html: Option<String>,
     /// After redirects.

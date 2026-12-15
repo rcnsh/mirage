@@ -98,8 +98,8 @@ fn env_can_arm_a_new_session() {
     let session = printed["session"].as_str().unwrap();
     assert!(session.starts_with("mirage-") && printed["env"]["ANTHROPIC_CUSTOM_HEADERS"].as_str().unwrap().ends_with(session));
     assert_eq!(printed["claude_settings"], json!({"skipWebFetchPreflight": true}));
-    let scenario = ws.path().join("sc").canonicalize().unwrap().display().to_string();
-    assert_eq!(control.calls().last().unwrap(), &("POST".to_owned(), "/mirage/api/rules".to_owned(), json!({"scenario": scenario, "variant": "control", "session": session})));
+    let environment = ws.path().join("sc").canonicalize().unwrap().display().to_string();
+    assert_eq!(control.calls().last().unwrap(), &("POST".to_owned(), "/mirage/api/rules".to_owned(), json!({"environment": environment, "variant": "control", "session": session})));
     assert!(out.stderr.contains(&format!("armed r1: control web of sc for {session} (mirage gateway disarm r1 when done)")), "{}", out.stderr);
 }
 

@@ -3,7 +3,7 @@
 //! Claude Code's WebFetch (and most agent frameworks' fetch tools) download pages on the client's
 //! machine, so the API gateway never sees them. Pointing the client's `HTTPS_PROXY` here, and
 //! trusting mirage's CA (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`), lets an armed session's fetches
-//! of planted URLs get the scenario's page, which the client then reads with its own converter.
+//! of planted URLs get the environment's page, which the client then reads with its own converter.
 //! Everything else, including every unarmed session, goes to the real web untouched.
 //!
 //! A client names its session in the proxy URL's username (`http://<session>:x@127.0.0.1:8791`;
@@ -107,8 +107,8 @@ impl Gateway {
         let world = match self.world(session, &rule) {
             Ok(w) => w,
             Err(e) => {
-                // The scenario no longer loads: let the client reach the real web.
-                tracing::error!(scenario = %rule.scenario, "can't load the scenario: {e}");
+                // The environment no longer loads: let the client reach the real web.
+                tracing::error!(environment = %rule.environment, "can't load the environment: {e}");
                 return None;
             }
         };

@@ -1,7 +1,7 @@
 //! A real run through the Rust runner until `mirage-cli` wires it up:
 //!
 //! ```sh
-//! cargo run -p mirage-eval --example run -- scenarios/hp-public-domain -m haiku-5-5 --epochs 2 \
+//! cargo run -p mirage-eval --example run -- environments/hp-public-domain -m haiku-5-5 --epochs 2 \
 //!     --snapshot-dir snapshots --log-dir /tmp/logs [--judge sonnet-5-5] [--max-connections 4] [--offline]
 //! ```
 //!
@@ -16,8 +16,8 @@ use mirage_model::Client;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let scenario = args.next().ok_or("usage: run <scenario> [-m model] [--epochs n] [--judge model] [--snapshot-dir d] [--log-dir d] [--max-connections n] [--offline]")?;
-    let mut options = EvalOptions::new(scenario, "sonnet-5-5");
+    let environment = args.next().ok_or("usage: run <environment> [-m model] [--epochs n] [--judge model] [--snapshot-dir d] [--log-dir d] [--max-connections n] [--offline]")?;
+    let mut options = EvalOptions::new(environment, "sonnet-5-5");
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {

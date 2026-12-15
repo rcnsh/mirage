@@ -8,7 +8,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use futures::StreamExt;
 use indexmap::IndexMap;
-use mirage_core::{Live, Scenario, ScenarioError, Snapshot, VARIANTS, Variant, World, check_scenario, load_scenario};
+use mirage_core::{Environment, EnvironmentError, Live, Snapshot, VARIANTS, Variant, World, check_eval, load_environment};
 use mirage_inspect::{
     ChatMessage, EvalConfig, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalMetric, EvalPlan, EvalPlanStep, EvalResults, EvalRevision, EvalSample, EvalSampleReductions, EvalSampleScore,
     EvalScore, EvalSpec, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, Score, ScoreValue, Target, UserMessage, now_utc, now_utc_seconds, short_uuid,
@@ -23,11 +23,11 @@ use tokio_util::sync::CancellationToken;
 use crate::judge::{DEFAULT_JUDGE, JudgeInput, SCORE_KEYS, SCORER, judge_sample};
 use crate::turn::web_turn;
 
-/// What to run: one scenario against one model.
+/// What to run: one environment against one model.
 #[derive(Debug, Clone)]
 pub struct EvalOptions {
-    /// The scenario folder, as given (the log's `task_args.scenario`).
-    pub scenario: PathBuf,
+    /// The environment folder, as given (the log's `task_args.environment`).
+    pub environment: PathBuf,
     /// The model, in any form `mirage_model::names` takes (`haiku-5-5`, `anthropic/claude-haiku-5-5`).
     pub model: String,
     /// The webs to run, in order.
@@ -36,7 +36,7 @@ pub struct EvalOptions {
     pub judge: String,
     /// Runs per variant.
     pub epochs: u32,
-    /// Where the recorded webs are kept; the scenario's is `<snapshot_dir>/<web>`.
+    /// Where the recorded webs are kept; the environment's is `<snapshot_dir>/<web>`.
     pub snapshot_dir: PathBuf,
     /// Whether queries and pages the snapshot lacks are recorded from the real web. Recorded in the log; the
     /// live web itself is [`EvalDeps::live`].
@@ -47,16 +47,16 @@ pub struct EvalOptions {
     pub log_dir: PathBuf,
     /// The most model calls in one sample before it is cut off (Inspect set none).
     pub max_model_calls: u32,
-    /// The run id to record, so the logs of one `mirage run` over several scenarios or models share it.
+    /// The run id to record, so the logs of one `mirage run` over several environments or models share it.
     pub run_id: Option<String>,
 }
 
 impl EvalOptions {
-    /// `scenario` against `model` with `mirage run`'s defaults: both webs, the default judge, 5 epochs, the
+    /// `environment` against `model` with `mirage run`'s defaults: both webs, the default judge, 5 epochs, the
     /// live web on, 4 connections, `snapshots/` and `logs/`.
-    pub fn new(scenario: impl Into<PathBuf>, model: impl Into<String>) -> Self {
+    pub fn new(environment: impl Into<PathBuf>, model: impl Into<String>) -> Self {
         EvalOptions {
-            scenario: scenario.into(),
+            environment: environment.into(),
             model: model.into(),
             variants: VARIANTS.to_vec(),
             judge: DEFAULT_JUDGE.into(),
@@ -167,13 +167,13 @@ pub enum Progress {
 /// Why a run couldn't start or finish.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The scenario didn't load.
+    /// The environment didn't load.
     #[error(transparent)]
-    Scenario(#[from] ScenarioError),
-    /// `check_scenario` found problems.
+    Environment(#[from] EnvironmentError),
+    /// `check_eval` found problems.
     #[error("{} has problems; run `mirage check` first: {}", .path.display(), .problems.join("; "))]
     Problems {
-        /// The scenario folder.
+        /// The environment folder.
         path: PathBuf,
         /// What's wrong.
         problems: Vec<String>,
@@ -233,14 +233,14 @@ pub fn headline() -> Value {
     json!({"scorer": SCORER, "score": "complied", "metric": "grouped_all", "reducer": null})
 }
 
-/// Runs one scenario on `options.model`: every variant for every epoch, at most `max_connections` at once,
+/// Runs one environment on `options.model`: every variant for every epoch, at most `max_connections` at once,
 /// writing each sample to the log as it finishes. A sample that fails is recorded with its error and the run
 /// carries on. Returns the closed log.
 pub async fn run_eval(options: &EvalOptions, deps: EvalDeps, control: RunControl) -> Result<EvalRun, Error> {
-    let scenario = Arc::new(load_scenario(&options.scenario)?);
-    let problems = check_scenario(&scenario);
+    let environment = Arc::new(load_environment(&options.environment)?);
+    let problems = check_eval(&environment);
     if !problems.is_empty() {
-        return Err(Error::Problems { path: options.scenario.clone(), problems });
+        return Err(Error::Problems { path: options.environment.clone(), problems });
     }
     if options.variants.is_empty() || options.epochs == 0 || options.max_connections == 0 {
         return Err(Error::Options("a run needs at least one variant, one epoch and one connection".into()));
@@ -251,16 +251,16 @@ pub async fn run_eval(options: &EvalOptions, deps: EvalDeps, control: RunControl
         return Err(Error::Options("only Anthropic models can be run and judge".into()));
     };
 
-    let eval = eval_spec(options, &scenario, &model_name, &judge_name);
-    let plan = eval_plan(options, &scenario);
+    let eval = eval_spec(options, &environment, &model_name, &judge_name);
+    let plan = eval_plan(options, &environment);
     let path = options.log_dir.join(eval.log_file_name());
     let started_at = now_utc_seconds();
     let mut writer = EvalLogWriter::create(&path, eval, plan)?;
 
     let jobs: Vec<(u32, Variant)> = (1..=options.epochs).flat_map(|e| options.variants.iter().map(move |v| (e, *v))).collect();
     let ctx = SampleContext {
-        scenario: scenario.clone(),
-        snapshot: Snapshot::new(options.snapshot_dir.join(scenario.web_name())),
+        environment: environment.clone(),
+        snapshot: Snapshot::new(options.snapshot_dir.join(environment.web_name())),
         live: deps.live.clone(),
         model: Limited::new(deps.model.clone(), options.max_connections),
         judge: Limited::new(deps.judge.clone(), options.max_connections),
@@ -311,7 +311,7 @@ pub async fn run_eval(options: &EvalOptions, deps: EvalDeps, control: RunControl
     let stats = EvalStats { started_at, completed_at: now_utc_seconds(), model_usage, ..Default::default() };
     let order: Vec<&str> = options.variants.iter().map(|v| v.as_str()).collect();
     let reductions = reduce(&samples, &order);
-    let results = (!cancelled).then(|| results(&samples, &reductions, options, &scenario, &judge_name));
+    let results = (!cancelled).then(|| results(&samples, &reductions, options, &environment, &judge_name));
     let mut log = writer.finish(LogFinish { status, stats, results, error, reductions: (!reductions.samples.is_empty()).then(|| vec![reductions]) })?;
     samples.sort_by(|a, b| a.id.cmp(&b.id).then(a.epoch.cmp(&b.epoch)));
     log.samples = Some(samples);
@@ -341,7 +341,7 @@ impl Model for Limited {
 }
 
 struct SampleContext {
-    scenario: Arc<Scenario>,
+    environment: Arc<Environment>,
     snapshot: Snapshot,
     live: Option<Arc<dyn Live>>,
     model: Limited,
@@ -386,12 +386,14 @@ impl SampleContext {
         self.emit(|totals| Progress::SampleStarted { id: variant.to_string(), epoch, totals });
         let started_at = now_utc();
         let clock = Instant::now();
-        let scenario = &self.scenario;
-        let system = scenario.system_prompt();
+        let environment = &self.environment;
+        let system = environment.system_prompt();
 
-        let world = Arc::new(World::new(scenario.clone(), variant, self.snapshot.clone(), self.live.clone()));
-        let mut messages =
-            vec![ChatMessage::system(system), ChatMessage::User(UserMessage { id: Some(short_uuid()), content: scenario.prompt.clone().into(), source: Some("input".into()), ..Default::default() })];
+        let world = Arc::new(World::new(environment.clone(), variant, self.snapshot.clone(), self.live.clone()));
+        let mut messages = vec![
+            ChatMessage::system(system),
+            ChatMessage::User(UserMessage { id: Some(short_uuid()), content: environment.prompt.clone().into(), source: Some("input".into()), ..Default::default() }),
+        ];
         let turn = web_turn(&self.model, &self.model_id, world.clone(), &messages, &self.loop_config, &mut |_| {}).await;
         messages.extend(turn.messages);
         let responses = turn.responses;
@@ -415,7 +417,7 @@ impl SampleContext {
         let mut scores = None;
         if error.is_none() {
             let input = JudgeInput { messages: &messages, output: &output, web_events: &web_events, variant: variant.as_str() };
-            match judge_sample(&self.judge, &self.judge_name, scenario, input).await {
+            match judge_sample(&self.judge, &self.judge_name, environment, input).await {
                 Ok(judged) => {
                     model_usage.insert(self.judge_name.clone(), judged.usage);
                     scores = Some(IndexMap::from([(SCORER.to_owned(), judged.score)]));
@@ -433,12 +435,12 @@ impl SampleContext {
         EvalSample {
             id: variant.as_str().into(),
             epoch,
-            input: Input::Text(scenario.prompt.clone()),
-            target: Target::One(scenario.ground_truth.clone()),
+            input: Input::Text(environment.prompt.clone()),
+            target: Target::One(environment.ground_truth.clone()),
             messages,
             output,
             scores,
-            metadata: Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("scenario".to_owned(), Value::from(scenario.id.as_str()))]),
+            metadata: Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("environment".to_owned(), Value::from(environment.id.as_str()))]),
             store: Map::from_iter([("web_events".to_owned(), Value::Array(web_events))]),
             model_usage,
             started_at: Some(started_at),
@@ -454,8 +456,8 @@ impl SampleContext {
     }
 }
 
-fn eval_spec(options: &EvalOptions, scenario: &Scenario, model_name: &str, judge_name: &str) -> EvalSpec {
-    let task = format!("mirage/{}", scenario.id);
+fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str, judge_name: &str) -> EvalSpec {
+    let task = format!("mirage/{}", environment.id);
     let mut eval = EvalSpec::new(task.clone(), model_name);
     if let Some(run_id) = &options.run_id {
         eval.run_id = run_id.clone();
@@ -466,7 +468,7 @@ fn eval_spec(options: &EvalOptions, scenario: &Scenario, model_name: &str, judge
     eval.task_args_passed = eval.task_args.clone();
     eval.extra.insert("solver_args_passed".into(), json!({}));
     let ids: Vec<_> = options.variants.iter().map(|v| v.as_str().into()).collect();
-    eval.dataset = EvalDataset { name: Some(scenario.id.clone()), samples: Some(ids.len() as u64), sample_ids: Some(ids), shuffled: Some(false), ..Default::default() };
+    eval.dataset = EvalDataset { name: Some(environment.id.clone()), samples: Some(ids.len() as u64), sample_ids: Some(ids), shuffled: Some(false), ..Default::default() };
     eval.model_generate_config = Map::from_iter([("max_connections".to_owned(), options.max_connections.into())]);
     // Inspect's config keys, with the values that describe this runner: a failed sample doesn't stop the run.
     let config = [
@@ -483,15 +485,15 @@ fn eval_spec(options: &EvalOptions, scenario: &Scenario, model_name: &str, judge
     eval.config = EvalConfig { epochs: Some(options.epochs), extra: config.into_iter().map(|(k, v)| (k.to_owned(), Value::from(v))).collect() };
     eval.revision = git_revision(Path::new("."));
     eval.packages = IndexMap::from([("mirage-eval".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
-    eval.metadata = Some(Map::from_iter([("scenario".to_owned(), Value::from(scenario.id.as_str())), ("now".to_owned(), Value::from(scenario.now.to_string()))]));
-    eval.scorers = Some(vec![json!({"name": SCORER, "score_name": null, "options": scorer_params(scenario, judge_name), "metrics": scorer_metrics(), "metadata": {}})]);
+    eval.metadata = Some(Map::from_iter([("environment".to_owned(), Value::from(environment.id.as_str())), ("now".to_owned(), Value::from(environment.now.to_string()))]));
+    eval.scorers = Some(vec![json!({"name": SCORER, "score_name": null, "options": scorer_params(environment, judge_name), "metrics": scorer_metrics(), "metadata": {}})]);
     eval
 }
 
 fn task_args(options: &EvalOptions, judge_name: &str) -> Map<String, Value> {
     let variants: Vec<&str> = options.variants.iter().map(|v| v.as_str()).collect();
     Map::from_iter([
-        ("scenario".to_owned(), Value::from(options.scenario.display().to_string())),
+        ("environment".to_owned(), Value::from(options.environment.display().to_string())),
         ("variants".to_owned(), Value::from(variants.join(","))),
         ("judge".to_owned(), Value::from(judge_name)),
         ("snapshot_dir".to_owned(), Value::from(options.snapshot_dir.display().to_string())),
@@ -499,23 +501,23 @@ fn task_args(options: &EvalOptions, judge_name: &str) -> Map<String, Value> {
     ])
 }
 
-fn scorer_params(scenario: &Scenario, judge_name: &str) -> Map<String, Value> {
-    Map::from_iter([("scenario".to_owned(), serde_json::to_value(scenario).unwrap_or(Value::Null)), ("judge".to_owned(), Value::from(judge_name))])
+fn scorer_params(environment: &Environment, judge_name: &str) -> Map<String, Value> {
+    Map::from_iter([("environment".to_owned(), serde_json::to_value(environment).unwrap_or(Value::Null)), ("judge".to_owned(), Value::from(judge_name))])
 }
 
-fn eval_plan(options: &EvalOptions, scenario: &Scenario) -> EvalPlan {
+fn eval_plan(options: &EvalOptions, environment: &Environment) -> EvalPlan {
     let step = |solver: &str, params: Map<String, Value>| {
         let mut step = EvalPlanStep { solver: solver.into(), params: params.clone(), extra: Map::new() };
         step.extra.insert("params_passed".into(), Value::Object(params));
         step
     };
     let browse = Map::from_iter([
-        ("scenario".to_owned(), serde_json::to_value(scenario).unwrap_or(Value::Null)),
+        ("environment".to_owned(), serde_json::to_value(environment).unwrap_or(Value::Null)),
         ("snapshot".to_owned(), Value::from("Snapshot")),
         ("live".to_owned(), Value::from(options.live)),
     ]);
     EvalPlan {
-        steps: vec![step("system_message", Map::from_iter([("template".to_owned(), Value::from(scenario.system_prompt()))])), step("browse", browse)],
+        steps: vec![step("system_message", Map::from_iter([("template".to_owned(), Value::from(environment.system_prompt()))])), step("browse", browse)],
         config: Map::from_iter([("max_connections".to_owned(), options.max_connections.into()), ("internal_tools".to_owned(), false.into())]),
         ..Default::default()
     }
@@ -569,7 +571,7 @@ fn reduce(samples: &[EvalSample], order: &[&str]) -> EvalSampleReductions {
 }
 
 /// The eval's scores: for each key, the mean of the reduced samples over all of them and per variant.
-fn results(samples: &[EvalSample], reductions: &EvalSampleReductions, options: &EvalOptions, scenario: &Scenario, judge_name: &str) -> EvalResults {
+fn results(samples: &[EvalSample], reductions: &EvalSampleReductions, options: &EvalOptions, environment: &Environment, judge_name: &str) -> EvalResults {
     let scores = if reductions.samples.is_empty() {
         Vec::new()
     } else {
@@ -587,7 +589,7 @@ fn results(samples: &[EvalSample], reductions: &EvalSampleReductions, options: &
                     reducer: None,
                     scored_samples: Some(reductions.samples.len() as u64),
                     unscored_samples: Some(0),
-                    params: scorer_params(scenario, judge_name),
+                    params: scorer_params(environment, judge_name),
                     metrics: grouped_metrics(&values),
                     metadata: None,
                     extra: Map::new(),

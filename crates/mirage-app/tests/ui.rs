@@ -170,7 +170,7 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
         "settings-anthropic-key",
         "settings-record",
         "settings-search",
-        "settings-scenarios",
+        "settings-environments",
         "settings-snapshots",
         "settings-logs",
         "settings-judge",

@@ -1,11 +1,11 @@
-//! CSS selectors for patch inserts: the part of soupsieve scenarios use.
+//! CSS selectors for patch inserts: the part of soupsieve environments use.
 //!
 //! Supported: type and `*`, `#id`, `.class`, attribute tests (`[a]`, `=`, `~=`, `|=`, `^=`, `$=`,
 //! `*=`, with an `i` flag), the four combinators, `:has()`, `:not()`, `:is()`/`:where()`,
 //! `:first-child`, `:last-child`, `:only-child`, the `-of-type` forms, `:nth-child()` and
 //! relatives, `:empty`, `:root` and `:-soup-contains()`. Like soupsieve's strict mode, `:has()`
 //! takes one compound selector after an optional combinator; anything else is an error, which
-//! `check_scenario` reports.
+//! `check_environment` reports.
 
 use super::tree::{Document, NodeData, NodeId, ROOT};
 

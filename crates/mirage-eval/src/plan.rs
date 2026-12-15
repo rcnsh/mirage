@@ -1,11 +1,11 @@
-//! A run of several scenarios against several models: what `mirage run` and the app's Launcher both start.
-//! Each scenario runs on every model side by side, the scenarios one after another, and every log shares one
+//! A run of several environments against several models: what `mirage run` and the app's Launcher both start.
+//! Each environment runs on every model side by side, the environments one after another, and every log shares one
 //! run id.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use mirage_core::{Variant, check_scenario, load_scenario};
+use mirage_core::{Variant, check_eval, load_environment};
 use mirage_inspect::EvalLog;
 use tokio_util::sync::CancellationToken;
 
@@ -14,9 +14,9 @@ use crate::task::{EvalDeps, EvalOptions, Progress, ProgressFn, RunControl, run_e
 /// What to run.
 #[derive(Debug, Clone)]
 pub struct RunPlan {
-    /// Scenario folders, run in order.
-    pub scenarios: Vec<PathBuf>,
-    /// Models, run side by side on each scenario.
+    /// Environment folders, run in order.
+    pub environments: Vec<PathBuf>,
+    /// Models, run side by side on each environment.
     pub models: Vec<String>,
     /// The webs to run, in order.
     pub variants: Vec<Variant>,
@@ -40,17 +40,17 @@ pub struct RunPlan {
 pub struct PlanOutcome {
     /// Every log written, finished or cancelled.
     pub logs: Vec<EvalLog>,
-    /// Whether a scenario on a model couldn't run (each was reported as a line).
+    /// Whether an environment on a model couldn't run (each was reported as a line).
     pub failed: bool,
     /// Whether the run was stopped.
     pub cancelled: bool,
 }
 
 impl RunPlan {
-    /// Why the plan can't run: an empty list, no epochs, or a scenario that doesn't load or has problems.
+    /// Why the plan can't run: an empty list, no epochs, or an environment that doesn't load or has problems.
     pub fn check(&self) -> Result<(), String> {
-        if self.scenarios.is_empty() {
-            return Err("name at least one scenario".into());
+        if self.environments.is_empty() {
+            return Err("name at least one environment".into());
         }
         if self.models.is_empty() {
             return Err("name at least one model".into());
@@ -61,9 +61,9 @@ impl RunPlan {
         if self.epochs == 0 {
             return Err("epochs must be at least 1".into());
         }
-        for path in &self.scenarios {
-            let scenario = load_scenario(path).map_err(|e| e.to_string())?;
-            let problems = check_scenario(&scenario);
+        for path in &self.environments {
+            let environment = load_environment(path).map_err(|e| e.to_string())?;
+            let problems = check_eval(&environment);
             if !problems.is_empty() {
                 return Err(format!("{} has problems: {}", path.display(), problems.join("; ")));
             }
@@ -71,7 +71,7 @@ impl RunPlan {
         Ok(())
     }
 
-    fn options(&self, scenario: &PathBuf, model: &str, run_id: &str) -> EvalOptions {
+    fn options(&self, environment: &PathBuf, model: &str, run_id: &str) -> EvalOptions {
         EvalOptions {
             variants: self.variants.clone(),
             judge: self.judge.clone(),
@@ -81,21 +81,21 @@ impl RunPlan {
             max_connections: self.max_connections,
             log_dir: self.log_dir.clone(),
             run_id: Some(run_id.to_owned()),
-            ..EvalOptions::new(scenario, model)
+            ..EvalOptions::new(environment, model)
         }
     }
 }
 
-/// Runs `plan` until it finishes or `cancel` fires, handing each progress line (and each scenario that
-/// couldn't run on a model) to `on_line`. A cancelled run stops before the next scenario; the logs so far are
+/// Runs `plan` until it finishes or `cancel` fires, handing each progress line (and each environment that
+/// couldn't run on a model) to `on_line`. A cancelled run stops before the next environment; the logs so far are
 /// kept, marked cancelled.
 pub async fn run_plan(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken, on_line: Arc<dyn Fn(String) + Send + Sync>) -> PlanOutcome {
     let run_id = mirage_inspect::short_uuid();
     let mut outcome = PlanOutcome::default();
-    for scenario in &plan.scenarios {
-        let name = scenario.file_name().map_or_else(|| scenario.display().to_string(), |n| n.to_string_lossy().into_owned());
+    for environment in &plan.environments {
+        let name = environment.file_name().map_or_else(|| environment.display().to_string(), |n| n.to_string_lossy().into_owned());
         let runs = plan.models.iter().map(|model| {
-            let options = plan.options(scenario, model, &run_id);
+            let options = plan.options(environment, model, &run_id);
             let (label, on_line) = (format!("{name} {model}"), on_line.clone());
             let progress: ProgressFn = Arc::new(move |event| {
                 let line = progress_line(&label, event);
@@ -111,7 +111,7 @@ pub async fn run_plan(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken,
             match result {
                 Ok(run) => outcome.logs.push(run.log),
                 Err(e) => {
-                    on_line(format!("{} on {model}: {e}", scenario.display()));
+                    on_line(format!("{} on {model}: {e}", environment.display()));
                     outcome.failed = true;
                 }
             }
@@ -124,7 +124,7 @@ pub async fn run_plan(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken,
     outcome
 }
 
-/// One progress event as a line, labelled with its scenario and model (empty for a sample starting).
+/// One progress event as a line, labelled with its environment and model (empty for a sample starting).
 pub fn progress_line(label: &str, event: &Progress) -> String {
     match event {
         Progress::Started { log, totals } => format!("[{label}] {} samples, log {}", totals.total, log.display()),

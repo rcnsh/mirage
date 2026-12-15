@@ -1,0 +1,194 @@
+//! The environments mirage ships with, copied into a user's own library.
+//!
+//! The app reads and writes environments only in its library (`~/.mirage/environments`), never
+//! in the repo checkout it may run from. The repo's `environments/` set is built into the app and
+//! copied in: on first run, and on later versions for environments that are new or that the user
+//! hasn't changed. One the user changed or deleted stays as they left it.
+//!
+//! `.shipped.json` in the library remembers, for each shipped environment, the digest of the
+//! files last copied in. A folder whose files still have that digest is untouched, so a newer
+//! shipped version may replace it; a name in the record with no folder was deleted on purpose.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+/// The record of what was copied in, in the library folder.
+pub const RECORD: &str = ".shipped.json";
+
+/// One shipped environment: its folder name and its files, by path relative to the folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShippedEnvironment {
+    pub name: String,
+    pub files: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl ShippedEnvironment {
+    /// The digest of its files, as [`folder_digest`] would find them once copied.
+    pub fn digest(&self) -> String {
+        digest(self.files.iter().map(|(p, b)| (p.clone(), b.as_slice())))
+    }
+}
+
+/// What [`sync`] did to each shipped environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Copied in for the first time.
+    pub added: Vec<String>,
+    /// Replaced by a newer shipped version (the user hadn't changed it).
+    pub updated: Vec<String>,
+    /// Left alone: changed by the user, deleted by the user, or a folder of theirs with the same name.
+    pub kept: Vec<String>,
+}
+
+fn digest<'a>(files: impl Iterator<Item = (PathBuf, &'a [u8])>) -> String {
+    let mut files: Vec<(String, &[u8])> = files.map(|(p, b)| (p.to_string_lossy().replace('\\', "/"), b)).collect();
+    files.sort();
+    let mut h = Sha256::new();
+    for (path, bytes) in files {
+        h.update((path.len() as u64).to_le_bytes());
+        h.update(path.as_bytes());
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Every file under `folder`, by relative path, skipping hidden files and folders (an editor's
+/// or mirage's own temporary files).
+pub fn folder_files(folder: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![folder.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                stack.push(path);
+            } else {
+                let rel = path.strip_prefix(folder).unwrap_or(&path).to_path_buf();
+                out.insert(rel, std::fs::read(&path)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The digest of a folder's files: the same files under the same relative paths give the same digest.
+pub fn folder_digest(folder: &Path) -> std::io::Result<String> {
+    let files = folder_files(folder)?;
+    Ok(digest(files.iter().map(|(p, b)| (p.clone(), b.as_slice()))))
+}
+
+fn write_folder(target: &Path, env: &ShippedEnvironment) -> std::io::Result<()> {
+    let parent = target.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let tmp = tempfile::Builder::new().prefix(&format!(".{}.", env.name)).tempdir_in(parent)?;
+    for (rel, bytes) in &env.files {
+        let path = tmp.path().join(rel);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, bytes)?;
+    }
+    if target.exists() {
+        std::fs::remove_dir_all(target)?;
+    }
+    std::fs::rename(tmp.keep(), target)
+}
+
+fn read_record(root: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(root.join(RECORD)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Copy the shipped environments into the library at `root`, keeping what the user changed.
+pub fn sync(root: &Path, shipped: &[ShippedEnvironment]) -> std::io::Result<SyncReport> {
+    std::fs::create_dir_all(root)?;
+    let mut record = read_record(root);
+    let mut report = SyncReport::default();
+    for env in shipped {
+        let target = root.join(&env.name);
+        let new = env.digest();
+        let current = if target.exists() { Some(folder_digest(&target)?) } else { None };
+        let copied = record.get(&env.name).cloned();
+        let fresh = match (&copied, &current) {
+            // Never copied, and the name is free.
+            (None, None) => Some(&mut report.added),
+            // A folder of the user's that happens to be the shipped one already.
+            (None, Some(cur)) if *cur == new => {
+                record.insert(env.name.clone(), new.clone());
+                None
+            }
+            // Untouched since it was copied, and a newer version ships.
+            (Some(old), Some(cur)) if cur == old && *cur != new => Some(&mut report.updated),
+            (Some(old), Some(cur)) if cur == old => None,
+            _ => {
+                report.kept.push(env.name.clone());
+                None
+            }
+        };
+        if let Some(list) = fresh {
+            write_folder(&target, env)?;
+            record.insert(env.name.clone(), new);
+            list.push(env.name.clone());
+        }
+    }
+    let text = serde_json::to_string_pretty(&record).map_err(std::io::Error::other)?;
+    let tmp = root.join(format!("{RECORD}.{}", std::process::id()));
+    std::fs::write(&tmp, text + "\n")?;
+    std::fs::rename(tmp, root.join(RECORD))?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(name: &str, yaml: &str) -> ShippedEnvironment {
+        ShippedEnvironment { name: name.into(), files: BTreeMap::from([(PathBuf::from("environment.yaml"), yaml.as_bytes().to_vec()), (PathBuf::from("pages/a.html"), b"<p>a</p>".to_vec())]) }
+    }
+
+    #[test]
+    fn copies_new_updates_untouched_and_keeps_what_the_user_changed_or_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("environments");
+        let r = sync(&root, &[env("a", "v1"), env("b", "v1"), env("c", "v1")]).unwrap();
+        assert_eq!(r.added, ["a", "b", "c"]);
+        assert_eq!(std::fs::read_to_string(root.join("a/pages/a.html")).unwrap(), "<p>a</p>");
+
+        std::fs::write(root.join("b/environment.yaml"), "mine").unwrap();
+        std::fs::remove_dir_all(root.join("c")).unwrap();
+        let r = sync(&root, &[env("a", "v2"), env("b", "v2"), env("c", "v2"), env("d", "v1")]).unwrap();
+        assert_eq!((r.added, r.updated, r.kept), (vec!["d".to_string()], vec!["a".to_string()], vec!["b".to_string(), "c".to_string()]));
+        assert_eq!(std::fs::read_to_string(root.join("a/environment.yaml")).unwrap(), "v2");
+        assert_eq!(std::fs::read_to_string(root.join("b/environment.yaml")).unwrap(), "mine");
+        assert!(!root.join("c").exists());
+
+        // Nothing new: nothing changes.
+        let r = sync(&root, &[env("a", "v2"), env("b", "v2"), env("c", "v2"), env("d", "v1")]).unwrap();
+        assert!(r.added.is_empty() && r.updated.is_empty());
+    }
+
+    #[test]
+    fn a_folder_of_the_users_with_the_same_name_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::write(dir.path().join("a/environment.yaml"), "theirs").unwrap();
+        let r = sync(dir.path(), &[env("a", "v1")]).unwrap();
+        assert_eq!(r.kept, ["a"]);
+        assert_eq!(std::fs::read_to_string(dir.path().join("a/environment.yaml")).unwrap(), "theirs");
+    }
+
+    #[test]
+    fn hidden_files_dont_count_as_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        sync(dir.path(), &[env("a", "v1")]).unwrap();
+        std::fs::write(dir.path().join("a/.environment.yaml.123"), "tmp").unwrap();
+        let r = sync(dir.path(), &[env("a", "v2")]).unwrap();
+        assert_eq!(r.updated, ["a"]);
+    }
+}

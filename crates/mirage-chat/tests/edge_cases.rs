@@ -78,7 +78,8 @@ fn python_float_spelling_survives_a_round_trip() {
     // json.dumps({"x": [1e-05, 1e16]}, ensure_ascii=False) in Python:
     let python = r#"{"id": "0a1b2c3d", "scenario": "/s", "model": "m", "engine": "direct", "system": "", "title": "", "web": "tampered", "nodes": {"u0000001": {"id": "u0000001", "parent": null, "role": "user", "messages": [], "web": null, "engine": null, "model": null, "status": "done", "error": null, "stop_reason": null, "events": [], "meta": {"x": [1e-05, 1e+16]}, "children": [], "created": 1765843201.25}}, "created": 1765843200.5, "updated": 1765843260.5}"#;
     let chat = Chat::from_json_text(python).unwrap();
-    assert_eq!(chat.to_json_text(), python);
+    // The one key renamed since: `scenario` loads, and saves as `environment`.
+    assert_eq!(chat.to_json_text(), python.replace(r#""scenario""#, r#""environment""#));
 }
 
 /// A turn the loop stopped at its token limit ends with a tool call nobody answered; the next

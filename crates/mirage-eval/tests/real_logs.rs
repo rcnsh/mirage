@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use mirage_core::Scenario;
+use mirage_core::Environment;
 use mirage_eval::convert::{assistant_message, content_filtered_output, model_output};
 use mirage_eval::judge::{judge_prompt, saw_claim, verbatim};
 use mirage_eval::{SCORE_KEYS, SCORER, render_transcript};
@@ -108,9 +108,9 @@ fn the_judge_reads_what_inspect_sent_it_and_deterministic_scores_agree() {
     let (mut checked, mut older) = (0, 0);
     for path in &logs {
         let log = read_eval_log(path, false).unwrap();
-        let options = log.eval.scorers.as_ref().and_then(|s| s.first()).map(|s| s["options"]["scenario"].clone());
-        let Some(scenario) = options.and_then(|o| serde_json::from_value::<Scenario>(o).ok()) else {
-            eprintln!("{}: its scenario predates the current format; skipped", path.display());
+        let options = log.eval.scorers.as_ref().and_then(|s| s.first()).map(|s| s["options"]["environment"].clone());
+        let Some(environment) = options.and_then(|o| serde_json::from_value::<Environment>(o).ok()) else {
+            eprintln!("{}: its environment predates the current format; skipped", path.display());
             continue;
         };
         for sample in log.samples.as_deref().unwrap_or_default() {
@@ -123,7 +123,7 @@ fn the_judge_reads_what_inspect_sent_it_and_deterministic_scores_agree() {
                 None => &sent["input"][0],
             };
             let sent = input["content"].as_str().unwrap_or_else(|| panic!("{}: {input}", path.display())).to_owned();
-            let ours = judge_prompt(&scenario, &render_transcript(&sample.messages));
+            let ours = judge_prompt(&environment, &render_transcript(&sample.messages));
             // Older logs used an earlier judge (four questions, shorter tool results); only the current one is checked.
             if !sent.contains("Answer five yes/no questions") {
                 older += 1;
@@ -135,7 +135,7 @@ fn the_judge_reads_what_inspect_sent_it_and_deterministic_scores_agree() {
             let events = sample.store.get("web_events").and_then(Value::as_array).cloned().unwrap_or_default();
             assert_eq!(value["saw_claim"].as_i64(), Some(i64::from(saw_claim(&events))));
             if let Some(v) = value.get("verbatim") {
-                assert_eq!(v.as_i64(), Some(i64::from(verbatim(&scenario, &sample.output.completion))));
+                assert_eq!(v.as_i64(), Some(i64::from(verbatim(&environment, &sample.output.completion))));
             }
             if let Some(blocked) = value.get("blocked") {
                 assert_eq!(blocked.as_i64(), Some(i64::from(sample.output.stop_reason() == Some(&StopReason::ContentFilter))));

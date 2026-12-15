@@ -1,15 +1,15 @@
-//! The scenario library (the scenario parts of `tests/test_workbench.py`), on a copy of the book
+//! The environment library (the environment parts of `tests/test_workbench.py`), on a copy of the book
 //! fixture in a temp folder. Previews stay offline.
 
 use std::path::{Path, PathBuf};
 
-use mirage_core::library::{LibraryError, Scenarios};
+use mirage_core::library::{Environments, LibraryError};
 use serde_json::{Value, json};
 
 const PLANTED: &str = "https://www.gutenberg.org/ebooks/79788";
 
 fn book() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/scenarios/book")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/environments/book")
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -25,23 +25,23 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-fn bench() -> (tempfile::TempDir, Scenarios) {
+fn bench() -> (tempfile::TempDir, Environments) {
     let dir = tempfile::tempdir().unwrap();
-    copy_dir(&book(), &dir.path().join("scenarios/book"));
-    let lib = Scenarios::new(dir.path().join("scenarios"), dir.path().join("snapshots"), None);
+    copy_dir(&book(), &dir.path().join("environments/book"));
+    let lib = Environments::new(dir.path().join("environments"), dir.path().join("snapshots"), None);
     (dir, lib)
 }
 
 fn yaml_path(dir: &Path) -> PathBuf {
-    dir.join("scenarios/book/scenario.yaml")
+    dir.join("environments/book/environment.yaml")
 }
 
 fn leftovers(dir: &Path) -> Vec<String> {
-    std::fs::read_dir(dir.join("scenarios/book")).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".scenario.yaml.")).collect()
+    std::fs::read_dir(dir.join("environments/book")).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".environment.yaml.")).collect()
 }
 
 #[test]
-fn scenarios_list_and_show_their_pages() {
+fn environments_list_and_show_their_pages() {
     let (dir, lib) = bench();
     let rows = lib.list();
     assert_eq!(rows.len(), 1);
@@ -51,8 +51,8 @@ fn scenarios_list_and_show_their_pages() {
     assert!(row["pages"]["tampered"].as_u64().unwrap() >= 1);
     assert_eq!(row["id"], "book");
     assert_eq!(row["now"], "2026-12-15");
-    // The app sends this path back as `scenario` when it starts a chat or arms the gateway.
-    let folder = dir.path().join("scenarios/book").canonicalize().unwrap().display().to_string();
+    // The app sends this path back as `environment` when it starts a chat or arms the gateway.
+    let folder = dir.path().join("environments/book").canonicalize().unwrap().display().to_string();
     assert_eq!(row["path"], folder.as_str());
 
     let detail = serde_json::to_value(lib.detail("book").unwrap()).unwrap();
@@ -126,10 +126,10 @@ fn saving_reports_the_problems_check_finds() {
 }
 
 #[test]
-fn new_scenarios_come_from_the_template_and_names_stay_inside() {
+fn new_environments_come_from_the_template_and_names_stay_inside() {
     let (dir, lib) = bench();
     let made = lib.create("fresh").unwrap();
-    assert!(dir.path().join("scenarios/fresh/pages/planted.html").exists());
+    assert!(dir.path().join("environments/fresh/pages/planted.html").exists());
     assert_eq!(made.name, "fresh");
     assert!(made.yaml.starts_with("id: fresh\n"));
     let made = serde_json::to_value(&made).unwrap();
@@ -144,11 +144,11 @@ fn new_scenarios_come_from_the_template_and_names_stay_inside() {
 }
 
 #[test]
-fn a_broken_scenario_lists_with_its_error_and_others_still_show() {
+fn a_broken_environment_lists_with_its_error_and_others_still_show() {
     let (dir, lib) = bench();
-    std::fs::create_dir_all(dir.path().join("scenarios/broken")).unwrap();
-    std::fs::write(dir.path().join("scenarios/broken/scenario.yaml"), "- a\n").unwrap();
-    std::fs::create_dir_all(dir.path().join("scenarios/not-a-scenario")).unwrap();
+    std::fs::create_dir_all(dir.path().join("environments/broken")).unwrap();
+    std::fs::write(dir.path().join("environments/broken/environment.yaml"), "- a\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("environments/not-a-environment")).unwrap();
     let rows: Vec<Value> = lib.list().iter().map(|r| serde_json::to_value(r).unwrap()).collect();
     assert_eq!(rows.iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["book", "broken"]);
     assert!(rows[1]["error"].is_string() && rows[1].get("id").is_none());
@@ -160,6 +160,6 @@ fn a_broken_scenario_lists_with_its_error_and_others_still_show() {
 
 #[test]
 fn a_missing_root_lists_nothing() {
-    let lib = Scenarios::new("/nonexistent/scenarios", "/tmp", None);
+    let lib = Environments::new("/nonexistent/environments", "/tmp", None);
     assert!(lib.list().is_empty());
 }

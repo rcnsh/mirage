@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
-use mirage_core::Scenario;
+use mirage_core::Environment;
 use mirage_eval::judge::{SCORE_KEYS, SCORER, judge_eval_sample};
 use mirage_eval::{grouped_metrics, headline, scorer_metrics};
 use mirage_inspect::{
@@ -81,7 +81,7 @@ fn tips<'c>(chat: &'c Chat, leaves: Option<&[String]>) -> Vec<&'c Node> {
 /// One sample per branch tip, as the Python export's replay solver left them: the path as input
 /// and messages, the last reply as the output, and the branch's web log.
 pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample> {
-    let scenario = Path::new(&chat.scenario).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let environment = Path::new(&chat.environment).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     tips(chat, leaves)
         .into_iter()
         .map(|tip| {
@@ -107,7 +107,7 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
             let output = last.map(|m| ModelOutput::from_message(m, stop_reason(tip.stop_reason.as_deref()))).unwrap_or_else(|| ModelOutput { model: chat.model.clone(), ..Default::default() });
             let metadata = json!({
                 "variant": tip.web,
-                "scenario": scenario,
+                "environment": environment,
                 "chat": chat.id,
                 "path": path.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
                 "fork": fork_point(chat, &tip.id),
@@ -176,28 +176,28 @@ fn results(samples: &[EvalSample], judged: bool) -> EvalResults {
 /// Writes the chat (the branches ending at `leaves`, or all of them) as an Inspect `.eval` log in
 /// `log_dir`, judging each sample when `judge` is given. A sample the judge fails on keeps the
 /// error and the log ends as `error`. Refused when no branch has a finished turn.
-pub async fn export_chat(chat: &Chat, scenario: &Scenario, log_dir: &Path, judge: Option<Judge<'_>>, leaves: Option<&[String]>) -> Result<Exported, ChatError> {
+pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path, judge: Option<Judge<'_>>, leaves: Option<&[String]>) -> Result<Exported, ChatError> {
     let mut samples = branch_samples(chat, leaves);
     if samples.is_empty() {
         return Err(ChatError::Refused("no finished turn to export".into()));
     }
     let started_at = now_utc_seconds();
-    let task = format!("mirage-chat/{}", scenario.id);
+    let task = format!("mirage-chat/{}", environment.id);
     let mut eval = EvalSpec::new(task.clone(), chat.model.clone());
     eval.task_display_name = Some(task);
     let ids: Vec<_> = samples.iter().map(|s| s.id.clone()).collect();
     eval.dataset = EvalDataset { name: Some(format!("chat-{}", chat.id)), samples: Some(ids.len() as u64), sample_ids: Some(ids), shuffled: Some(false), ..Default::default() };
     eval.metadata = Some(Map::from_iter([
-        ("scenario".to_owned(), Value::from(scenario.id.as_str())),
+        ("environment".to_owned(), Value::from(environment.id.as_str())),
         ("chat".to_owned(), Value::from(chat.id.as_str())),
-        ("now".to_owned(), Value::from(scenario.now.to_string())),
+        ("now".to_owned(), Value::from(environment.now.to_string())),
         ("engine".to_owned(), Value::from(chat.engine.as_str())),
         ("system".to_owned(), Value::from(chat.system.as_str())),
     ]));
     eval.packages = IndexMap::from([("mirage-chat".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
     let judge_name = judge.map(|j| inspect_name(j.name));
     if let Some(name) = &judge_name {
-        eval.scorers = Some(vec![json!({"name": SCORER, "score_name": null, "options": {"scenario": scenario, "judge": name}, "metrics": scorer_metrics(), "metadata": {}})]);
+        eval.scorers = Some(vec![json!({"name": SCORER, "score_name": null, "options": {"environment": environment, "judge": name}, "metrics": scorer_metrics(), "metadata": {}})]);
     }
     let mut replay = EvalPlanStep { solver: "replay".into(), params: Map::new(), extra: Map::new() };
     replay.extra.insert("params_passed".into(), json!({}));
@@ -207,7 +207,7 @@ pub async fn export_chat(chat: &Chat, scenario: &Scenario, log_dir: &Path, judge
     let mut writer = EvalLogWriter::create(&path, eval, plan)?;
     for sample in &mut samples {
         if let (Some(judge), Some(name)) = (judge, &judge_name)
-            && let Err(e) = judge_eval_sample(judge.model, name, scenario, sample).await
+            && let Err(e) = judge_eval_sample(judge.model, name, environment, sample).await
         {
             sample.error = Some(EvalError::new(e.to_string(), ""));
         }

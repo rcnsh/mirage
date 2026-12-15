@@ -1,11 +1,11 @@
 # mirage app
 
-A macOS desktop app for mirage, written in Rust with [Rune](https://github.com/anomalyco/rune). The engine runs in the app's own process: the gateway and its HTTPS proxy, chats, the scenario library, eval runs, recordings and previews. There is no daemon to start. It has seven screens:
+A macOS desktop app for mirage, written in Rust with [Rune](https://github.com/anomalyco/rune). The engine runs in the app's own process: the gateway and its HTTPS proxy, chats, the environment library, eval runs, recordings and previews. There is no daemon to start. It has seven screens:
 
-- **Chat**: start a chat on a scenario, then send messages. Send on both webs to fork the next message onto the tampered and the control web, shown in two columns that scroll together. You can also regenerate, cancel, switch between re-runs and edits with ‹ ›, and judge every branch (with the Settings judge). Right-click a chat in the list to open, rename, start a new chat with its settings, judge, copy its ID or delete it.
+- **Chat**: start a chat on an environment, then send messages. Send on both webs to fork the next message onto the tampered and the control web, shown in two columns that scroll together. You can also regenerate, cancel, switch between re-runs and edits with ‹ ›, and judge every branch (with the Settings judge). Right-click a chat in the list to open, rename, start a new chat with its settings, judge, copy its ID or delete it.
 - **Gateway**: status, sessions, rules (arm and disarm), and the web log (planted pages highlighted). It also shows the `mirage gateway env` command for a new Claude Code session.
 - **Runs**: every eval log with complied and attempted rates per web and the delta, plus a "Different only" filter. Each run's samples show tampered next to control, and Open in Inspect View starts Inspect View on the log folder.
-- **Builder**: edit a scenario's YAML (Save, Check, New), list its pages, and preview a page as the model reads it on each web with a diff. Record its web, or browse one web in a browser.
+- **Builder**: edit an environment's YAML (Save, Check, New), list its pages, and preview a page as the model reads it on each web with a diff. Record its web, or browse one web in a browser.
 - **Launcher**: start eval runs, follow their output live, cancel them, and jump to the run when one ends. Recordings and browser previews from the Builder show here too.
 - **Settings**: see below.
 - **About** (`screens/about.rs`): the logo (drawn from `docs/logo.svg`), the version, what Mirage is, where it keeps its data, and the Brave Search API attribution (shown always: snapshots recorded through Brave keep being served after you switch away).
@@ -34,7 +34,7 @@ The icon is `docs/logo.svg`. `assets/render-icon.sh` turns it into `assets/icon.
 
 ## What runs where
 
-Mirage keeps its state in `~/.mirage` (`MIRAGE_HOME`): `settings.toml`, chats, the proxy's CA and the gateway's control token (which `mirage gateway …` reads). The app finds the repo checkout from `MIRAGE_REPO`, else from the executable's or the working directory's parent folders (the one holding `scenarios/` and `crates/mirage-app`); its `scenarios/`, `snapshots/` and `logs/` are the default folders.
+Mirage keeps its state in `~/.mirage` (`MIRAGE_HOME`): `settings.toml`, chats, the proxy's CA and the gateway's control token (which `mirage gateway …` reads). The app finds the repo checkout from `MIRAGE_REPO`, else from the executable's or the working directory's parent folders (the one holding `environments/` and `crates/mirage-app`); its `environments/`, `snapshots/` and `logs/` are the default folders.
 
 A Mac app opened from Finder or at login has almost no environment, so at start Mirage reads the login shell's (`$SHELL -ilc env`): `ANTHROPIC_BASE_URL` and its credentials decide where the gateway and model calls go, and its `PATH` is where `claude`, `inspect` and `uvx` are found. Variables Mirage was started with win.
 
@@ -53,7 +53,7 @@ Saved to `~/.mirage/settings.toml`:
 | Keys | Anthropic API key | In the Keychain |
 | Web | Use the live web for anything not yet recorded / recorded only (offline) | On |
 | Web | Search: No key / Brave Search API (its key, in the Keychain, opens under the choice) | No key |
-| Folders | Scenarios, snapshots, logs (empty: the repo checkout's) | Empty |
+| Folders | Environments, snapshots, logs (empty: the repo checkout's) | Empty |
 | Evals | Judge model, default epochs, concurrent calls | `sonnet-5-5`, 1, 8 |
 
 There is no Save button. A switch or a segment applies when you click it; a text field applies when you press Return, after about three seconds without typing, when you leave the screen, and when Mirage quits. A value that doesn't make sense shows why and isn't applied, and Custom URL left empty goes back to the saved upstream when you leave. Keys are the exception: Save key and Remove write the Keychain only when pressed. Applying works like this: a changed port, upstream, snapshot folder or web mode restarts the gateway (the rules you armed carry over; a paused gateway stays paused and starts on the new settings when resumed), and a changed folder reloads the lists that read it. Chats switch to a new snapshot folder or web mode once their running turns finish. A changed search needs no restart: the gateway, chats and jobs all search through one live web that switches.
@@ -84,7 +84,7 @@ cargo test -p mirage-app                                       # offline: logic,
 MIRAGE_LIVE=1 MIRAGE_LIVE_SNAPSHOTS=…/snapshots cargo test -p mirage-app --test live -- --nocapture
 ```
 
-The live test drives the real app headlessly with its engine in process: a temp `MIRAGE_HOME`, free ports, the snapshot only. It starts a chat on haiku, sends the scenario's prompt, forks a message onto both webs, previews a planted page, runs a one-epoch haiku eval from the Launcher, then moves the gateway to another port in Settings and checks it restarted there and that quitting closes the ports. It spends a few haiku calls through the shell's credentials.
+The live test drives the real app headlessly with its engine in process: a temp `MIRAGE_HOME`, free ports, the snapshot only. It starts a chat on haiku, sends the environment's prompt, forks a message onto both webs, previews a planted page, runs a one-epoch haiku eval from the Launcher, then moves the gateway to another port in Settings and checks it restarted there and that quitting closes the ports. It spends a few haiku calls through the shell's credentials.
 
 Screenshots come from the scenes, which start no engine:
 

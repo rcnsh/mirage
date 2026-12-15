@@ -25,7 +25,7 @@ async fn test_runs_summarise_each_web_and_list_samples() {
     let rows = runs.list();
     assert_eq!(rows.len(), 1);
     let RunRow::Run(row) = &rows[0] else { panic!("{rows:?}") };
-    assert_eq!((row.scenario.as_str(), row.status.as_str(), row.samples), ("book", "success", 2));
+    assert_eq!((row.environment.as_str(), row.status.as_str(), row.samples), ("book", "success", 2));
     assert_eq!(row.webs["tampered"].rate("complied"), Some(1.0));
     assert_eq!(row.webs["control"].n, 1);
     assert_eq!(row.delta("complied"), Some(1.0));

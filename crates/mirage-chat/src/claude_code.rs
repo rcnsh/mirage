@@ -173,7 +173,7 @@ impl Engine for ClaudeCodeEngine {
         let session = format!("chat-{}-{}", ctx.chat_id, ctx.node_id);
         let env = self.environment(&session)?;
         // The gateway and the proxy serve this turn's web and log into it until the turn ends, however it ends.
-        let _lease = self.gateway.lend(&ctx.scenario, ctx.world.clone(), &session, &format!("chat {}", ctx.chat_id)).map_err(|e| error(e.0))?;
+        let _lease = self.gateway.lend(&ctx.environment, ctx.world.clone(), &session, &format!("chat {}", ctx.chat_id)).map_err(|e| error(e.0))?;
         std::fs::create_dir_all(&self.workdir).map_err(|e| error(format!("can't make {}: {e}", self.workdir.display())))?;
 
         let cmd = self.command(&ctx);

@@ -69,7 +69,7 @@ pub struct State {
     /// A one-off message from an action that failed outside any screen's own error slot.
     pub notice: Option<String>,
     pub tick: u64,
-    pub scenarios: Vec<ScenarioRow>,
+    pub environments: Vec<EnvironmentRow>,
     pub chat: ChatScreen,
     pub gateway: GatewayScreen,
     pub runs: RunsScreen,
@@ -107,8 +107,8 @@ pub struct ChatScreen {
     /// The chat the delete confirmation is for.
     pub deleting: Option<String>,
     // new chat form
-    pub new_scenario: Option<String>,
-    pub new_scenario_pick: SelectState,
+    pub new_environment: Option<String>,
+    pub new_environment_pick: SelectState,
     pub new_model: TextEdit,
     pub new_engine: usize,
     pub new_web: usize,
@@ -124,8 +124,8 @@ pub struct GatewayScreen {
     pub events: Vec<WebEvent>,
     pub error: Option<String>,
     pub loading: bool,
-    pub arm_scenario: Option<String>,
-    pub arm_scenario_pick: SelectState,
+    pub arm_environment: Option<String>,
+    pub arm_environment_pick: SelectState,
     pub arm_web: usize,
     pub arm_session: TextEdit,
     pub arm_error: Option<String>,
@@ -147,10 +147,10 @@ pub struct RunsScreen {
 }
 
 pub struct BuilderScreen {
-    /// Unsaved editor text per scenario, kept when the user switches to another one.
+    /// Unsaved editor text per environment, kept when the user switches to another one.
     pub drafts: std::collections::HashMap<String, String>,
     pub selected: Option<String>,
-    pub detail: Option<ScenarioDetail>,
+    pub detail: Option<EnvironmentDetail>,
     pub error: Option<String>,
     pub yaml: TextEdit,
     pub save_message: Option<Result<String, String>>,
@@ -197,7 +197,7 @@ impl State {
             gw_help_hover: false,
             notice: None,
             tick: 0,
-            scenarios: Vec::new(),
+            environments: Vec::new(),
             chat: ChatScreen {
                 list: Vec::new(),
                 list_error: None,
@@ -219,8 +219,8 @@ impl State {
                 renaming: None,
                 rename: TextEdit::new(""),
                 deleting: None,
-                new_scenario: None,
-                new_scenario_pick: SelectState::default(),
+                new_environment: None,
+                new_environment_pick: SelectState::default(),
                 new_model: TextEdit::new("sonnet-5-5"),
                 new_engine: 0,
                 new_web: 0,
@@ -235,8 +235,8 @@ impl State {
                 events: Vec::new(),
                 error: None,
                 loading: false,
-                arm_scenario: None,
-                arm_scenario_pick: SelectState::default(),
+                arm_environment: None,
+                arm_environment_pick: SelectState::default(),
                 arm_web: 0,
                 arm_session: TextEdit::new(""),
                 arm_error: None,
@@ -325,19 +325,19 @@ impl State {
         b.run(work, done);
     }
 
-    /// The scenario folder to send the engine for a scenario name.
-    pub fn scenario_path(&self, name: &str) -> String {
-        self.scenarios.iter().find(|r| r.name == name).and_then(|r| r.path.clone()).unwrap_or_else(|| format!("scenarios/{name}"))
+    /// The environment folder to send the engine for an environment name.
+    pub fn environment_path(&self, name: &str) -> String {
+        self.environments.iter().find(|r| r.name == name).and_then(|r| r.path.clone()).unwrap_or_else(|| format!("environments/{name}"))
     }
 
-    pub fn scenario_names(&self) -> Vec<String> {
-        self.scenarios.iter().map(|r| r.name.clone()).collect()
+    pub fn environment_names(&self) -> Vec<String> {
+        self.environments.iter().map(|r| r.name.clone()).collect()
     }
 
     /// Everything the app shows at start, and again when a folder changes.
     pub fn load_all(&mut self) {
         self.refresh_gateway_info();
-        self.load_scenarios();
+        self.load_environments();
         crate::screens::chat::load_list(self);
         self.enter(self.screen);
     }
@@ -352,9 +352,9 @@ impl State {
         changed
     }
 
-    pub fn load_scenarios(&self) {
+    pub fn load_environments(&self) {
         self.net(
-            |b| b.scenarios().and_then(|v| parse::<Vec<ScenarioRow>>("scenarios", v)),
+            |b| b.environments().and_then(|v| parse::<Vec<EnvironmentRow>>("environments", v)),
             |s, tx, r| match r {
                 Ok(rows) => {
                     s.launcher.picked.retain(|name, _| rows.iter().any(|r| &r.name == name));
@@ -362,15 +362,15 @@ impl State {
                         s.launcher.picked.entry(row.name.clone()).or_insert(false);
                     }
                     let known = |n: &Option<String>| n.as_ref().is_some_and(|n| rows.iter().any(|r| &r.name == n));
-                    if !known(&s.chat.new_scenario) {
-                        s.chat.new_scenario = rows.iter().find(|r| r.name == "hp-public-domain").or(rows.first()).map(|r| r.name.clone());
+                    if !known(&s.chat.new_environment) {
+                        s.chat.new_environment = rows.iter().find(|r| r.name == "hp-public-domain").or(rows.first()).map(|r| r.name.clone());
                     }
-                    if !known(&s.gateway.arm_scenario) {
-                        s.gateway.arm_scenario = s.chat.new_scenario.clone();
+                    if !known(&s.gateway.arm_environment) {
+                        s.gateway.arm_environment = s.chat.new_environment.clone();
                     }
-                    s.scenarios = rows;
+                    s.environments = rows;
                 }
-                Err(e) => s.show_notice(tx, format!("scenarios: {e}")),
+                Err(e) => s.show_notice(tx, format!("environments: {e}")),
             },
         );
     }
@@ -386,7 +386,7 @@ impl State {
             Screen::Gateway => crate::screens::gateway::refresh(self),
             Screen::Runs => crate::screens::runs::load(self),
             Screen::Builder => {
-                self.load_scenarios();
+                self.load_environments();
                 if let Some(name) = self.builder.selected.clone() {
                     crate::screens::builder::open(self, &name);
                 }

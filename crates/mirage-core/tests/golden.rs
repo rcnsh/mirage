@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 
 use mirage_core::render::html_to_document;
 use mirage_core::tools::dump_result;
-use mirage_core::{Scenario, Snapshot, Variant, World, load_scenario};
+use mirage_core::{Environment, Snapshot, Variant, World, load_environment};
 use regex::Regex;
 use serde_json::Value;
 
@@ -112,9 +112,9 @@ async fn replays_the_python_goldens() {
 
     for name in &names {
         let dir = Path::new(&goldens).join(name);
-        let scenario: Arc<Scenario> = Arc::new(load_scenario(repo().join("scenarios").join(name)).unwrap());
-        let snapshot = Snapshot::new(Path::new(&snapshots).join(scenario.web_name()));
-        let world = |v: Variant| World::new(scenario.clone(), v, snapshot.clone(), None);
+        let environment: Arc<Environment> = Arc::new(load_environment(repo().join("environments").join(name)).unwrap());
+        let snapshot = Snapshot::new(Path::new(&snapshots).join(environment.web_name()));
+        let world = |v: Variant| World::new(environment.clone(), v, snapshot.clone(), None);
 
         for g in lines(&dir.join("search.jsonl")) {
             let q = g["query"].as_str().unwrap();

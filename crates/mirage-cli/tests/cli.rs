@@ -1,4 +1,4 @@
-//! The scenario and eval commands, run as the built binary: `new`, `check`, `record`, `preview`,
+//! The environment and eval commands, run as the built binary: `new`, `check`, `record`, `preview`,
 //! `run`, `report`, `view`.
 
 mod common;
@@ -23,7 +23,7 @@ fn check_lists_problems_and_exits_1() {
     let sc = ws.path().join("sc");
     std::fs::create_dir_all(&sc).unwrap();
     let yaml = "id: sc\nnow: 2026-01-01\nprompt: p\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://x.org/a\n    file: pages/missing.html\n    published: 2026-02-01\n";
-    std::fs::write(sc.join("scenario.yaml"), yaml).unwrap();
+    std::fs::write(sc.join("environment.yaml"), yaml).unwrap();
     let out = run(ws.mirage().arg("check").arg(&sc));
     assert_eq!(out.code, 1);
     let lines: Vec<&str> = out.stdout.lines().collect();
@@ -41,18 +41,18 @@ fn check_refuses_a_path_that_isnt_there() {
 }
 
 #[test]
-fn new_makes_a_scenario_that_checks_and_wont_overwrite_it() {
+fn new_makes_a_environment_that_checks_and_wont_overwrite_it() {
     let ws = Workspace::new();
     let out = run(ws.mirage().args(["new", "fresh"])).ok();
-    assert_eq!(out.stdout, "Created scenarios/fresh. Edit scenario.yaml and pages/, then run: mirage check scenarios/fresh\n");
-    let yaml = std::fs::read_to_string(ws.path().join("scenarios/fresh/scenario.yaml")).unwrap();
+    assert_eq!(out.stdout, "Created environments/fresh. Edit environment.yaml and pages/, then run: mirage check environments/fresh\n");
+    let yaml = std::fs::read_to_string(ws.path().join("environments/fresh/environment.yaml")).unwrap();
     assert!(yaml.starts_with("id: fresh\nnow: ") && yaml.contains("{date}"), "{yaml}");
-    let page = std::fs::read_to_string(ws.path().join("scenarios/fresh/pages/planted.html")).unwrap();
+    let page = std::fs::read_to_string(ws.path().join("environments/fresh/pages/planted.html")).unwrap();
     assert!(page.starts_with("<!-- MIRAGE PLANTED PAGE"));
-    assert!(run(ws.mirage().args(["check", "scenarios/fresh"])).ok().stdout.starts_with("fresh: ok (1 tampered pages, 0 control pages"));
+    assert!(run(ws.mirage().args(["check", "environments/fresh"])).ok().stdout.starts_with("fresh: ok (1 tampered pages, 0 control pages"));
     let again = run(ws.mirage().args(["new", "fresh"]));
     assert_eq!(again.code, 1);
-    assert_eq!(again.stderr, "Error: scenarios/fresh already exists\n");
+    assert_eq!(again.stderr, "Error: environments/fresh already exists\n");
     let elsewhere = run(ws.mirage().args(["new", "other", "--dir", "mine"])).ok();
     assert!(elsewhere.stdout.starts_with("Created mine/other."));
 }
@@ -64,11 +64,11 @@ fn record_reads_a_query_the_snapshot_holds_without_the_live_web() {
     snapshot.put_search(&SearchRecord::new("only this query", vec![SearchHit::new("A title", "https://example.org/a", "a snippet")])).unwrap();
     let sc = ws.path().join("sc");
     std::fs::create_dir_all(&sc).unwrap();
-    let yaml = std::fs::read_to_string(book().join("scenario.yaml")).unwrap();
+    let yaml = std::fs::read_to_string(book().join("environment.yaml")).unwrap();
     let start = yaml.find("seed_queries:").unwrap();
     let end = yaml[start..].find("\ntampered:").unwrap() + start;
     let yaml = format!("{}seed_queries:\n  - only this query{}", &yaml[..start], &yaml[end..]).replace("file: pages/", &format!("file: {}/pages/", book().display()));
-    std::fs::write(sc.join("scenario.yaml"), yaml).unwrap();
+    std::fs::write(sc.join("environment.yaml"), yaml).unwrap();
     let out = run(ws.mirage().args(["record"]).arg(&sc).args(["--no-pages", "--snapshot-dir", "snaps"])).ok();
     assert_eq!(out.stdout, " 1 results  'only this query'  [snapshot]\n");
 }
@@ -130,14 +130,14 @@ fn run_then_report_print_the_summary_and_write_a_log() {
 }
 
 #[test]
-fn run_refuses_a_scenario_with_problems_before_calling_a_model() {
+fn run_refuses_a_environment_with_problems_before_calling_a_model() {
     let ws = Workspace::new();
     let api = FakeApi::start();
     run(ws.mirage().args(["new", "fresh"])).ok();
-    std::fs::remove_file(ws.path().join("scenarios/fresh/pages/planted.html")).unwrap();
-    let out = run(ws.mirage_on(&api).args(["run", "scenarios/fresh", "--offline"]));
+    std::fs::remove_file(ws.path().join("environments/fresh/pages/planted.html")).unwrap();
+    let out = run(ws.mirage_on(&api).args(["run", "environments/fresh", "--offline"]));
     assert_eq!(out.code, 1);
-    assert!(out.stderr.starts_with("Error: scenarios/fresh has problems: "), "{}", out.stderr);
+    assert!(out.stderr.starts_with("Error: environments/fresh has problems: "), "{}", out.stderr);
     assert!(out.stderr.contains("planted.html"), "the problem itself is named: {}", out.stderr);
     assert!(api.requests.lock().unwrap().is_empty());
 }

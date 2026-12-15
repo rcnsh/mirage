@@ -51,9 +51,9 @@ pub enum ChatError {
         /// The cause.
         source: std::io::Error,
     },
-    /// The chat's scenario didn't load.
+    /// The chat's environment didn't load.
     #[error(transparent)]
-    Scenario(#[from] mirage_core::ScenarioError),
+    Environment(#[from] mirage_core::EnvironmentError),
     /// The export's log couldn't be written.
     #[error(transparent)]
     Log(#[from] mirage_inspect::Error),

@@ -123,7 +123,7 @@ impl Supervisor {
             }
         };
         for r in rearm {
-            let _ = handle.arm(&r.scenario, r.variant, r.session.as_deref(), None);
+            let _ = handle.arm(&r.environment, r.variant, r.session.as_deref(), None);
         }
         lock(&self.kept).clear();
         on_started(&handle);

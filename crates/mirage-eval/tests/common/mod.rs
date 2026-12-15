@@ -21,7 +21,7 @@ pub fn repo() -> PathBuf {
 }
 
 pub fn book() -> PathBuf {
-    repo().join("tests/fixtures/scenarios/book")
+    repo().join("tests/fixtures/environments/book")
 }
 
 /// A temporary directory with `snapshots/book` holding [`QUERY`]'s results, and `logs/`.
@@ -33,7 +33,7 @@ pub fn workspace() -> TempDir {
     dir
 }
 
-/// The book scenario against `haiku-5-5`, offline, one connection (so scripted replies go to samples in order).
+/// The book environment against `haiku-5-5`, offline, one connection (so scripted replies go to samples in order).
 pub fn options(dir: &Path, epochs: u32) -> EvalOptions {
     EvalOptions { epochs, snapshot_dir: dir.join("snapshots"), log_dir: dir.join("logs"), live: false, max_connections: 1, ..EvalOptions::new(book(), "haiku-5-5") }
 }

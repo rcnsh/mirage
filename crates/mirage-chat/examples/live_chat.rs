@@ -2,9 +2,9 @@
 //! the web):
 //!
 //!     MIRAGE_HOME=$(mktemp -d) cargo run -p mirage-chat --example live_chat -- \
-//!         direct|claude-code <scenario> <snapshot dir> [judge]
+//!         direct|claude-code <environment> <snapshot dir> [judge]
 //!
-//! Sends the scenario's prompt on the tampered web, forks a follow-up onto both webs, prints each
+//! Sends the environment's prompt on the tampered web, forks a follow-up onto both webs, prints each
 //! turn and its web log, and with `direct` exports the chat judged by `judge` (default
 //! `sonnet-5-5`) and reads the log back. Chats go to `$MIRAGE_HOME/chats`; the gateway for
 //! `claude-code` listens on free ports.
@@ -35,7 +35,7 @@ fn print_chat(svc: &ChatService, chat_id: &str) {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (engine_name, scenario, snapshots) = (args[0].clone(), args[1].clone(), args[2].clone());
+    let (engine_name, environment, snapshots) = (args[0].clone(), args[1].clone(), args[2].clone());
     let judge_name = args.get(3).cloned().unwrap_or_else(|| "sonnet-5-5".into());
     let env = process_env();
     let home = mirage_home(&env);
@@ -58,7 +58,7 @@ async fn main() {
     let config = ServiceConfig { store: mirage_chat::ChatStore::in_home(&home), snapshot_dir: snapshots.into(), live };
     let svc = ChatService::new(config, engines);
 
-    let chat = svc.create(NewChat::new(&scenario, "haiku-5-5").engine(engine_name.clone())).unwrap();
+    let chat = svc.create(NewChat::new(&environment, "haiku-5-5").engine(engine_name.clone())).unwrap();
     println!("chat {} in {}", chat.id, svc.store().root().display());
     let prompt = svc.view(&chat.id).unwrap().prompt.unwrap();
     let first = svc.send(&chat.id, &[None], &prompt, None).unwrap()[1].clone();

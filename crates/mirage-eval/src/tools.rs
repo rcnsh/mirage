@@ -124,7 +124,7 @@ mod tests {
     #[tokio::test]
     async fn a_long_page_reaches_the_model_whole_as_the_native_tool_returns_it() {
         use mirage_core::store::{PageRecord, Snapshot};
-        use mirage_core::{Variant, load_scenario};
+        use mirage_core::{Variant, load_environment};
         let dir = tempfile::tempdir().unwrap();
         let snapshot = Snapshot::new(dir.path());
         let url = "https://example.org/long";
@@ -141,8 +141,8 @@ mod tests {
                 recorded_at: "2026-12-15T00:00:00+00:00".into(),
             })
             .unwrap();
-        let scenario = load_scenario(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/scenarios/book")).unwrap();
-        let tools = WebTools::new(Arc::new(World::new(scenario, Variant::Control, snapshot, None)));
+        let environment = load_environment(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/environments/book")).unwrap();
+        let tools = WebTools::new(Arc::new(World::new(environment, Variant::Control, snapshot, None)));
         let call: ToolUseBlock = serde_json::from_value(json!({"type": "tool_use", "id": "t1", "name": "web_fetch", "input": {"url": url}})).unwrap();
         let text = tools.execute(&call).await.unwrap();
         assert!(text.len() > MAX_TOOL_OUTPUT && !text.contains("too long to be displayed"));

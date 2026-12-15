@@ -34,8 +34,8 @@ pub struct TurnContext {
     pub chat_id: String,
     /// The assistant node this turn fills.
     pub node_id: String,
-    /// The scenario folder.
-    pub scenario: String,
+    /// The environment folder.
+    pub environment: String,
     /// An Inspect model name, such as `anthropic/claude-haiku-5-5`.
     pub model: String,
     /// The chat's system prompt.

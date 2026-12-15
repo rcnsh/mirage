@@ -49,12 +49,12 @@ pub fn refresh(s: &mut State) {
 }
 
 fn arm(s: &mut State) {
-    let Some(name) = s.gateway.arm_scenario.clone() else {
-        s.gateway.arm_error = Some("pick a scenario".into());
+    let Some(name) = s.gateway.arm_environment.clone() else {
+        s.gateway.arm_error = Some("pick an environment".into());
         return;
     };
     let session = s.gateway.arm_session.text.trim().to_owned();
-    let scenario = s.scenario_path(&name);
+    let environment = s.environment_path(&name);
     let web = WEBS[s.gateway.arm_web.min(1)];
     if s.gateway.arming {
         return;
@@ -62,7 +62,7 @@ fn arm(s: &mut State) {
     s.gateway.arm_error = None;
     s.gateway.arming = true;
     s.net(
-        move |b| b.arm(&scenario, web, (!session.is_empty()).then_some(session.as_str())),
+        move |b| b.arm(&environment, web, (!session.is_empty()).then_some(session.as_str())),
         |s, _, r| {
             s.gateway.arming = false;
             match r {
@@ -125,14 +125,14 @@ fn status_panel(s: &State, k: &Kit) -> El {
         .child(col().w_full().padding(8.0).radius(k.radius.sm).fill(k.c.layer_01).child(text(env_command(s)).font(k.ty.mono).color(k.c.text_base).wrap().selectable(true)))
 }
 
-/// The `mirage gateway env` line that starts Claude Code armed with the Arm panel's scenario and web.
+/// The `mirage gateway env` line that starts Claude Code armed with the Arm panel's environment and web.
 pub fn env_command(s: &State) -> String {
-    let scenario = match &s.gateway.arm_scenario {
-        Some(n) => shell_quote(&s.scenario_path(n)),
-        None => "<scenario folder>".into(),
+    let environment = match &s.gateway.arm_environment {
+        Some(n) => shell_quote(&s.environment_path(n)),
+        None => "<environment folder>".into(),
     };
     let web = WEBS[s.gateway.arm_web.min(1)];
-    format!("{}mirage gateway env --arm {scenario} --variant {web} -- claude --settings '{{\"skipWebFetchPreflight\": true}}'", s.env_prefix)
+    format!("{}mirage gateway env --arm {environment} --variant {web} -- claude --settings '{{\"skipWebFetchPreflight\": true}}'", s.env_prefix)
 }
 
 fn shell_quote(s: &str) -> String {
@@ -140,16 +140,16 @@ fn shell_quote(s: &str) -> String {
 }
 
 fn arm_panel(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let names = s.scenario_names();
+    let names = s.environment_names();
     let mut p = ui::panel(k)
         .child(ui::title(k, "Arm"))
         .child(
-            Select::new("arm-scenario", &names)
-                .label("Scenario")
-                .placeholder("Scenario")
-                .current(s.gateway.arm_scenario.as_deref())
-                .open_state(&s.gateway.arm_scenario_pick, |s: &mut State| &mut s.gateway.arm_scenario_pick)
-                .on_choose(|s: &mut State, v: &str, _: &mut Tx| s.gateway.arm_scenario = Some(v.to_owned()))
+            Select::new("arm-environment", &names)
+                .label("Environment")
+                .placeholder("Environment")
+                .current(s.gateway.arm_environment.as_deref())
+                .open_state(&s.gateway.arm_environment_pick, |s: &mut State| &mut s.gateway.arm_environment_pick)
+                .on_choose(|s: &mut State, v: &str, _: &mut Tx| s.gateway.arm_environment = Some(v.to_owned()))
                 .appearance(SelectAppearance::Field)
                 .fill()
                 .build(k, layer),
@@ -225,7 +225,7 @@ fn rules_panel(s: &State, k: &Kit) -> El {
                 .border(1.0, k.c.border_weak)
                 .child(ui::mono(k, r.id.clone()))
                 .child(ui::web_badge(k, &r.variant))
-                .child(ui::muted(k, short_name(&r.scenario).to_owned()))
+                .child(ui::muted(k, short_name(&r.environment).to_owned()))
                 .child(ui::faint(k, r.session.clone().map(|x| format!("session {x}")).unwrap_or_else(|| "every session".into())))
                 .child(ui::spacer())
                 .child(Button::new("Disarm").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| disarm(s, Some(id.clone()))).build(k).key(format!("disarm-{}", r.id))),

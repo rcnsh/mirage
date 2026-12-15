@@ -495,7 +495,7 @@ pub async fn serve_with(body: &Value, web: &dyn WebBackend, upstream: Upstream<'
                         };
                         result_block(tool, &server_id(block), &result)
                     };
-                    // A broken scenario page fails this one call, as a real site would, not the turn.
+                    // A broken environment page fails this one call, as a real site would, not the turn.
                     match AssertUnwindSafe(call).catch_unwind().await {
                         Ok(v) => v,
                         Err(_) => {

@@ -109,7 +109,7 @@ pub fn view(s: &State, k: &Kit) -> El {
     let table =
         Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.visible.len(), |s: &State, i| Cow::Owned(row_at(s, i).map(|r| r.file.clone()).unwrap_or_default()))
             .name("Runs")
-            .column(TableColumn::new("scenario", "Scenario").flex(2.0).min(140.0))
+            .column(TableColumn::new("environment", "Environment").flex(2.0).min(140.0))
             .column(TableColumn::new("model", "Model").flex(1.0).min(90.0))
             .column(TableColumn::new("created", "Created").width(130.0))
             .column(TableColumn::new("n", "n").width(44.0).align(Align::End))
@@ -127,7 +127,7 @@ pub fn view(s: &State, k: &Kit) -> El {
                 let t = |f: fn(&WebRates) -> Option<f64>| pct(r.rate("tampered", f));
                 let c = |f: fn(&WebRates) -> Option<f64>| pct(r.rate("control", f));
                 match col {
-                    "scenario" => Cell::text(format!("{}{}", r.scenario.clone().unwrap_or_else(|| r.file.clone()), if r.chat.is_some() { " (chat)" } else { "" })),
+                    "environment" => Cell::text(format!("{}{}", r.environment.clone().unwrap_or_else(|| r.file.clone()), if r.chat.is_some() { " (chat)" } else { "" })),
                     "model" => Cell::text(short_model(r.model.as_deref().unwrap_or("")).to_owned()),
                     "created" => Cell::text(r.created.as_deref().map(|c| c.get(..16).unwrap_or(c).replace('T', " ")).unwrap_or_default()),
                     "n" => Cell::text(r.samples.to_string()),
@@ -197,7 +197,7 @@ fn detail(s: &State, k: &Kit) -> El {
         None => body = body.child(row().gap(8.0).child(Spinner::new().build(k)).child(ui::muted(k, "Reading the log…"))),
         Some(Err(e)) => body = body.child(ui::error(k, e)),
         Some(Ok(d)) => {
-            body = body.child(ui::faint(k, format!("{} · {} · {} samples", d.scenario.clone().unwrap_or_default(), d.model.clone().unwrap_or_default(), d.samples.len())));
+            body = body.child(ui::faint(k, format!("{} · {} · {} samples", d.environment.clone().unwrap_or_default(), d.model.clone().unwrap_or_default(), d.samples.len())));
             for (i, (label, t, c)) in groups(&d.samples).into_iter().enumerate() {
                 body = body.child(ui::label(k, label)).child(
                     row().key(format!("pair-{i}")).w_full().gap(14.0).child(sample_column(k, "tampered", t).grow(1.0).shrink().w(0.0)).child(sample_column(k, "control", c).grow(1.0).shrink().w(0.0)),

@@ -1,5 +1,5 @@
 //! HTML as the Python version saw it: Python's `html.parser` tokenizer feeding Beautiful Soup's
-//! tree builder, Beautiful Soup's serializer, and the CSS selectors scenarios use for patches.
+//! tree builder, Beautiful Soup's serializer, and the CSS selectors environments use for patches.
 //!
 //! This is a port rather than `html5ever`: what the model reads (rendered Markdown) and what a
 //! client is served for a patched page (re-serialized HTML) both follow from how that parser

@@ -1,4 +1,4 @@
-//! Builder: edit a scenario's YAML, see its problems, and preview each page on both webs.
+//! Builder: edit an environment's YAML, see its problems, and preview each page on both webs.
 
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
@@ -13,7 +13,7 @@ pub fn open(s: &mut State, name: &str) {
     s.builder.selected = Some(name.to_owned());
     s.builder.error = None;
     if let Some(d) = s.builder.detail.as_ref().filter(|d| d.name != name) {
-        // The editor holds another scenario's YAML: keep it as that scenario's draft if it was
+        // The editor holds another environment's YAML: keep it as that environment's draft if it was
         // edited, then clear it, so Save can't write it here.
         if s.builder.yaml.text != d.yaml {
             s.builder.drafts.insert(d.name.clone(), s.builder.yaml.text.clone());
@@ -25,9 +25,9 @@ pub fn open(s: &mut State, name: &str) {
     }
     let want = name.to_owned();
     s.net(
-        move |b| b.scenario(&want).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
+        move |b| b.environment(&want).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
         |s, _, r| match r {
-            // A reply for a scenario no longer selected (a slow one, then a quick click) is stale.
+            // A reply for an environment no longer selected (a slow one, then a quick click) is stale.
             Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
             Ok(d) => {
                 if s.builder.detail.as_ref().map(|x| &x.name) != Some(&d.name) || s.builder.yaml.text.is_empty() {
@@ -43,13 +43,13 @@ pub fn open(s: &mut State, name: &str) {
     );
 }
 
-/// Re-reads the scenario's problems without touching the editor.
+/// Re-reads the environment's problems without touching the editor.
 fn check(s: &mut State) {
     let Some(name) = s.builder.selected.clone() else {
         return;
     };
     s.net(
-        move |b| b.scenario(&name).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
+        move |b| b.environment(&name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
         |s, _, r| match r {
             Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
             Ok(d) => {
@@ -62,7 +62,7 @@ fn check(s: &mut State) {
     );
 }
 
-/// The scenario the editor's text was loaded from, if it's the one selected.
+/// The environment the editor's text was loaded from, if it's the one selected.
 pub fn editing(s: &State) -> Option<String> {
     let d = s.builder.detail.as_ref()?;
     (s.builder.selected.as_deref() == Some(d.name.as_str())).then(|| d.name.clone())
@@ -73,7 +73,7 @@ fn save(s: &mut State) {
     let saved = s.builder.yaml.text.clone();
     let (target, text) = (name.clone(), saved.clone());
     s.net(
-        move |b| b.scenario_save(&target, &text),
+        move |b| b.environment_save(&target, &text),
         move |s, _, r| {
             s.builder.save_message = Some(match r {
                 Ok(v) => {
@@ -86,7 +86,7 @@ fn save(s: &mut State) {
                 }
                 Err(e) => Err(e),
             });
-            s.load_scenarios();
+            s.load_environments();
             if s.builder.selected.as_deref() == Some(name.as_str()) {
                 open(s, &name);
             }
@@ -97,17 +97,17 @@ fn save(s: &mut State) {
 fn create(s: &mut State) {
     let name = s.builder.new_name.text.trim().to_owned();
     if name.is_empty() {
-        s.builder.action_message = Some(Err("give the new scenario a name".into()));
+        s.builder.action_message = Some(Err("give the new environment a name".into()));
         return;
     }
     s.net(
-        move |b| b.scenario_create(&name).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
+        move |b| b.environment_create(&name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
         |s, _, r| match r {
             Ok(d) => {
                 s.builder.new_name = rune::TextEdit::new("");
                 s.builder.action_message = Some(Ok(format!("Created {}.", d.name)));
                 let name = d.name.clone();
-                s.load_scenarios();
+                s.load_environments();
                 s.builder.detail = None;
                 s.builder.yaml = rune::TextEdit::new("");
                 open(s, &name);
@@ -125,9 +125,9 @@ pub fn preview(s: &mut State, url: &str) {
     s.builder.preview = None;
     s.builder.previewing = true;
     let want = url.to_owned();
-    let (scenario, page) = (name.clone(), url.to_owned());
+    let (environment, page) = (name.clone(), url.to_owned());
     s.net(
-        move |b| b.scenario_page(&scenario, &page).and_then(|v| parse::<PagePreview>("page", v)),
+        move |b| b.environment_page(&environment, &page).and_then(|v| parse::<PagePreview>("page", v)),
         move |s, _, r| {
             if s.builder.selected.as_deref() != Some(name.as_str()) || s.builder.preview_url.as_deref() != Some(want.as_str()) {
                 return; // a slow preview for a page no longer shown
@@ -153,7 +153,7 @@ fn record(s: &mut State) {
         return;
     };
     s.net(
-        move |b| b.start_job(json!({"kind": "record", "scenario": name})).and_then(|v| parse::<Job>("job", v)),
+        move |b| b.start_job(json!({"kind": "record", "environment": name})).and_then(|v| parse::<Job>("job", v)),
         |s, _, r| {
             s.builder.action_message = Some(r.map(|j| {
                 s.launcher.selected = None;
@@ -163,7 +163,7 @@ fn record(s: &mut State) {
     );
 }
 
-/// Serves one web of the scenario as a browsable site (a Launcher job) and opens it.
+/// Serves one web of the environment as a browsable site (a Launcher job) and opens it.
 fn browse(s: &mut State, web: &'static str) {
     let Some(name) = s.builder.selected.clone() else {
         return;
@@ -171,7 +171,7 @@ fn browse(s: &mut State, web: &'static str) {
     s.builder.action_message = Some(Ok(format!("Starting the {web} preview…")));
     s.net(
         move |b| {
-            let job = parse::<Job>("job", b.start_job(json!({"kind": "preview", "scenario": name, "web": web}))?)?;
+            let job = parse::<Job>("job", b.start_job(json!({"kind": "preview", "environment": name, "web": web}))?)?;
             job.url.ok_or_else(|| "the preview gave no address".to_owned())
         },
         |s, tx, r| match r {
@@ -198,7 +198,7 @@ pub fn view(s: &State, k: &Kit) -> El {
 
 fn list(s: &State, k: &Kit) -> El {
     let mut items = col().w_full().gap(2.0);
-    for r in &s.scenarios {
+    for r in &s.environments {
         let selected = s.builder.selected.as_deref() == Some(r.name.as_str());
         let name = r.name.clone();
         let mut line = row().gap(6.0).items_center().child(text(r.name.clone()).font(k.ty.ui).color(k.c.text_base).shrink().truncate());
@@ -207,7 +207,7 @@ fn list(s: &State, k: &Kit) -> El {
         }
         items = items.child(
             col()
-                .key(format!("scenario-{}", r.name))
+                .key(format!("environment-{}", r.name))
                 .w_full()
                 .px(10.0)
                 .py(6.0)
@@ -222,18 +222,23 @@ fn list(s: &State, k: &Kit) -> El {
         .padding(10.0)
         .gap(6.0)
         .border(1.0, k.c.border_weak)
-        .child(ui::label(k, "New scenario"))
+        .child(ui::label(k, "New environment"))
         .child(
-            TextInput::new(&s.builder.new_name).placeholder("name").on_edit(|s: &mut State| &mut s.builder.new_name).on_submit(|s: &mut State, _: &mut Tx| create(s)).build(k).key("new-scenario-name"),
+            TextInput::new(&s.builder.new_name)
+                .placeholder("name")
+                .on_edit(|s: &mut State| &mut s.builder.new_name)
+                .on_submit(|s: &mut State, _: &mut Tx| create(s))
+                .build(k)
+                .key("new-environment-name"),
         )
-        .child(Button::new("Create").variant(ButtonVariant::Neutral).on_press(|s: &mut State| create(s)).build(k).key("new-scenario"));
+        .child(Button::new("Create").variant(ButtonVariant::Neutral).on_press(|s: &mut State| create(s)).build(k).key("new-environment"));
     if let Some(Err(e)) = &s.builder.action_message
         && s.builder.selected.is_none()
     {
         new = new.child(ui::error(k, e));
     }
     col()
-        .key("scenario-list")
+        .key("environment-list")
         .w(240.0)
         .h_full()
         .min_h(0.0)
@@ -245,12 +250,12 @@ fn list(s: &State, k: &Kit) -> El {
 
 fn detail(s: &State, k: &Kit) -> El {
     let b = &s.builder;
-    let mut c = col().key("scenario-detail").w_full().padding(16.0).gap(12.0);
+    let mut c = col().key("environment-detail").w_full().padding(16.0).gap(12.0);
     if let Some(e) = &b.error {
         c = c.child(ui::error(k, e).key("detail-error"));
     }
     let Some(d) = &b.detail else {
-        return c.child(ui::muted(k, "Pick a scenario on the left, or create one."));
+        return c.child(ui::muted(k, "Pick an environment on the left, or create one."));
     };
     c = c.child(
         row()
@@ -260,7 +265,7 @@ fn detail(s: &State, k: &Kit) -> El {
             .child(ui::title(k, d.name.clone()))
             .child(ui::faint(k, d.path.clone().unwrap_or_default()).shrink().truncate())
             .child(ui::spacer())
-            .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| record(s)).build(k).key("scenario-record"))
+            .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| record(s)).build(k).key("environment-record"))
             .child(Button::new("Open tampered").variant(ButtonVariant::Ghost).on_press(|s: &mut State| browse(s, "tampered")).build(k).key("browse-tampered"))
             .child(Button::new("Open control").variant(ButtonVariant::Ghost).on_press(|s: &mut State| browse(s, "control")).build(k).key("browse-control"))
             .key("detail-head"),
@@ -314,10 +319,10 @@ fn detail(s: &State, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .items_center()
-        .child(ui::title(k, "scenario.yaml"))
+        .child(ui::title(k, "environment.yaml"))
         .child(ui::spacer())
-        .child(Button::new("Check").variant(ButtonVariant::Ghost).on_press(|s: &mut State| check(s)).build(k).key("scenario-check"))
-        .child(Button::new("Save").variant(ButtonVariant::Contrast).disabled(editing(s).is_none()).on_press(|s: &mut State| save(s)).build(k).key("scenario-save"));
+        .child(Button::new("Check").variant(ButtonVariant::Ghost).on_press(|s: &mut State| check(s)).build(k).key("environment-check"))
+        .child(Button::new("Save").variant(ButtonVariant::Contrast).disabled(editing(s).is_none()).on_press(|s: &mut State| save(s)).build(k).key("environment-save"));
     if b.yaml.text != d.yaml {
         save_row = save_row.child(ui::faint(k, "unsaved"));
     }
@@ -394,12 +399,12 @@ fn preview_panel(s: &State, k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn switching_scenarios_keeps_the_edited_text_as_a_draft() {
-        use crate::model::ScenarioDetail;
+    fn switching_environments_keeps_the_edited_text_as_a_draft() {
+        use crate::model::EnvironmentDetail;
         use crate::state::State;
         let mut s = State::new(None);
         s.builder.selected = Some("a".into());
-        s.builder.detail = Some(ScenarioDetail { name: "a".into(), yaml: "prompt: x\n".into(), ..Default::default() });
+        s.builder.detail = Some(EnvironmentDetail { name: "a".into(), yaml: "prompt: x\n".into(), ..Default::default() });
         s.builder.yaml = rune::TextEdit::new("prompt: edited\n");
         super::open(&mut s, "b");
         assert_eq!(s.builder.drafts.get("a").map(String::as_str), Some("prompt: edited\n"));

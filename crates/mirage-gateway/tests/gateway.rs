@@ -7,7 +7,7 @@ use common::*;
 use futures::future::BoxFuture;
 use mirage_core::tools::{dump_result, web_fetch_tool, web_search_tool};
 use mirage_core::world::Allow;
-use mirage_core::{PageRecord, Snapshot, Variant, World, load_scenario};
+use mirage_core::{PageRecord, Snapshot, Variant, World, load_environment};
 use mirage_gateway::clientfetch::{self, FetchLog, Tap};
 use mirage_gateway::messages::{UpstreamError, accumulate, render_sse, sse_events};
 use mirage_gateway::webtools::{self, ENCRYPTED_PREFIX, ID_PREFIX, ToolKind, WebBackend, WebTool};
@@ -57,7 +57,7 @@ async fn armed_search_is_served_from_the_fake_web() {
     assert_eq!(first["tools"], json!([web_search_tool()]));
     assert_eq!(first["system"], recorded()["request"]["system"]);
     // The model reads exactly what `mirage run` would give it.
-    let world = World::new(load_scenario(book()).unwrap(), TAMPERED, Snapshot::new(h.snapshots.path().join("book")), None);
+    let world = World::new(load_environment(book()).unwrap(), TAMPERED, Snapshot::new(h.snapshots.path().join("book")), None);
     let expected = dump_result(&world.search(QUERY, None).await);
     assert_eq!(second["messages"].as_array().unwrap().last().unwrap(), &json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": expected}]}));
 
@@ -221,9 +221,9 @@ async fn control_api_arms_and_lists_sessions() {
     assert_eq!(rows[0]["first_prompt"], "hello there");
     assert_eq!(rows[0]["rule"], Value::Null);
 
-    let bad = h.control(Method::POST, "/mirage/api/rules").json(&json!({"scenario": book(), "variant": "sideways"})).send().await.unwrap();
+    let bad = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": book(), "variant": "sideways"})).send().await.unwrap();
     assert_eq!(bad.status(), 400);
-    let rule: Value = h.control(Method::POST, "/mirage/api/rules").json(&json!({"scenario": book(), "session": "s1"})).send().await.unwrap().json().await.unwrap();
+    let rule: Value = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": book(), "session": "s1"})).send().await.unwrap().json().await.unwrap();
     assert_eq!(rule["variant"], "tampered");
     let rows: Value = h.control(Method::GET, "/mirage/api/sessions").send().await.unwrap().json().await.unwrap();
     assert_eq!(rows[0]["rule"], rule["id"]);
@@ -242,7 +242,7 @@ async fn control_api_reports_status_rules_and_the_web_log() {
     assert_eq!(status["sessions"], 1);
     assert_eq!(status["live"], false);
     assert_eq!(status["rules"][0]["id"], rule.id.as_str());
-    assert_eq!(keys(&status["rules"][0]), ["id", "owner", "scenario", "session", "variant"]);
+    assert_eq!(keys(&status["rules"][0]), ["environment", "id", "owner", "session", "variant"]);
     let rules: Value = h.control(Method::GET, "/mirage/api/rules").send().await.unwrap().json().await.unwrap();
     assert_eq!(rules, status["rules"]);
 
@@ -422,7 +422,7 @@ async fn the_control_api_needs_the_token() {
     assert_eq!(get(None).await.unwrap().status(), 401);
     assert_eq!(get(Some("wrong")).await.unwrap().status(), 401);
     // A web page can send a simple text/plain POST without a preflight; it still can't arm anything.
-    let forged = h.client.post(h.url("/mirage/api/rules")).header("content-type", "text/plain").body(json!({"scenario": book()}).to_string()).send().await.unwrap();
+    let forged = h.client.post(h.url("/mirage/api/rules")).header("content-type", "text/plain").body(json!({"environment": book()}).to_string()).send().await.unwrap();
     assert_eq!(forged.status(), 401);
     assert!(h.gw.rules().is_empty());
     assert_eq!(get(Some(TOKEN)).await.unwrap().status(), 200);
@@ -531,12 +531,12 @@ async fn a_stream_without_message_start_is_an_upstream_error() {
 }
 
 #[tokio::test]
-async fn a_broken_scenario_is_a_400() {
+async fn a_broken_environment_is_a_400() {
     let h = harness(vec![]).await;
     let broken = h.home.path().join("broken");
     std::fs::create_dir_all(&broken).unwrap();
-    std::fs::write(broken.join("scenario.yaml"), "id: [unclosed\n").unwrap();
-    let resp = h.control(Method::POST, "/mirage/api/rules").json(&json!({"scenario": broken})).send().await.unwrap();
+    std::fs::write(broken.join("environment.yaml"), "id: [unclosed\n").unwrap();
+    let resp = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": broken})).send().await.unwrap();
     assert_eq!(resp.status(), 400);
     assert!(resp.json::<Value>().await.unwrap().get("error").is_some());
 }
@@ -622,7 +622,7 @@ async fn batches_get_restored_histories() {
 #[tokio::test]
 async fn a_rule_with_a_non_string_session_is_refused() {
     let h = harness(vec![]).await;
-    let resp = h.control(Method::POST, "/mirage/api/rules").json(&json!({"scenario": book(), "session": 123})).send().await.unwrap();
+    let resp = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": book(), "session": 123})).send().await.unwrap();
     assert_eq!(resp.status(), 400);
     assert!(h.gw.rules().is_empty());
 }
@@ -665,7 +665,7 @@ async fn malformed_bodies_pass_through_for_the_upstream_to_reject() {
     }
 }
 
-/// A web whose every call fails, as a broken scenario page would.
+/// A web whose every call fails, as a broken environment page would.
 struct Broken;
 
 impl WebBackend for Broken {
@@ -691,7 +691,7 @@ async fn a_failing_web_call_fails_only_that_call() {
 }
 
 #[tokio::test]
-async fn a_scenario_gone_from_disk_is_a_json_error() {
+async fn a_environment_gone_from_disk_is_a_json_error() {
     let h = harness(vec![]).await;
     let copy = h.home.path().join("book");
     copy_dir(&book(), &copy);
@@ -1046,7 +1046,7 @@ async fn a_patch_that_cant_apply_leaves_the_summary_alone() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("f.html"), "<p>Inserted.</p>").unwrap();
     std::fs::write(
-        root.join("scenario.yaml"),
+        root.join("environment.yaml"),
         "id: unpatchable\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://real.example/page\n    patch:\n      selector: table\n      file: f.html\n",
     )
     .unwrap();
@@ -1063,7 +1063,7 @@ async fn a_patch_that_cant_apply_leaves_the_summary_alone() {
 #[tokio::test]
 async fn a_chat_turns_own_world_gets_the_log() {
     let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
-    let world = std::sync::Arc::new(World::new(load_scenario(book()).unwrap(), TAMPERED, Snapshot::new(h.snapshots.path().join("book")), None));
+    let world = std::sync::Arc::new(World::new(load_environment(book()).unwrap(), TAMPERED, Snapshot::new(h.snapshots.path().join("book")), None));
     let lease = h.gw.gateway().lend(book(), world.clone(), "turn", "chat 1").unwrap();
     assert_eq!(h.gw.rules(), [lease.rule().clone()]);
     h.ask(&search_request(), with_session("turn")).await;

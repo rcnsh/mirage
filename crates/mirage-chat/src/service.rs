@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use indexmap::IndexMap;
-use mirage_core::{Live, Scenario, Snapshot, VARIANTS, Variant, World, load_scenario};
+use mirage_core::{Environment, Live, Snapshot, VARIANTS, Variant, World, load_environment};
 use mirage_inspect::ChatMessage;
 use mirage_model::names::inspect_name;
 use serde::{Deserialize, Serialize};
@@ -29,13 +29,13 @@ use crate::tree::{Chat, ChatStore, ChatSummary, Node, Role, RunningTurn, Status,
 /// What a new chat is.
 #[derive(Debug, Clone)]
 pub struct NewChat {
-    /// The scenario folder.
-    pub scenario: PathBuf,
+    /// The environment folder.
+    pub environment: PathBuf,
     /// The model, in any form `mirage_model::names` takes (`haiku-5-5`).
     pub model: String,
     /// The engine every turn runs on (default `direct`).
     pub engine: String,
-    /// The system prompt; `None` takes the scenario's (editable, so empty means none).
+    /// The system prompt; `None` takes the environment's (editable, so empty means none).
     pub system: Option<String>,
     /// The title; empty means the first message stands in.
     pub title: String,
@@ -44,9 +44,9 @@ pub struct NewChat {
 }
 
 impl NewChat {
-    /// A chat on `scenario` with `model`, the direct engine and the tampered web.
-    pub fn new(scenario: impl Into<PathBuf>, model: impl Into<String>) -> Self {
-        NewChat { scenario: scenario.into(), model: model.into(), engine: "direct".into(), system: None, title: String::new(), web: "tampered".into() }
+    /// A chat on `environment` with `model`, the direct engine and the tampered web.
+    pub fn new(environment: impl Into<PathBuf>, model: impl Into<String>) -> Self {
+        NewChat { environment: environment.into(), model: model.into(), engine: "direct".into(), system: None, title: String::new(), web: "tampered".into() }
     }
 
     /// The same on `engine`.
@@ -62,14 +62,14 @@ impl NewChat {
     }
 }
 
-/// A chat as a client opens it: the tree, plus the scenario's prompt as a draft (`None` when the
-/// scenario folder moved or broke; the chat itself still reads).
+/// A chat as a client opens it: the tree, plus the environment's prompt as a draft (`None` when the
+/// environment folder moved or broke; the chat itself still reads).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatView {
     /// The chat.
     #[serde(flatten)]
     pub chat: Chat,
-    /// The scenario's prompt.
+    /// The environment's prompt.
     pub prompt: Option<String>,
 }
 
@@ -183,7 +183,7 @@ impl Subscription {
 pub struct ServiceConfig {
     /// Where chats are kept.
     pub store: ChatStore,
-    /// Recorded webs, one folder per scenario web.
+    /// Recorded webs, one folder per environment web.
     pub snapshot_dir: PathBuf,
     /// The real web, for queries and pages a snapshot lacks; `None` keeps turns offline.
     pub live: Option<Arc<dyn Live>>,
@@ -210,7 +210,7 @@ struct Inner {
 // change and save a chat under the store's lock, so none writes back an old copy.
 #[derive(Default)]
 struct State {
-    scenarios: HashMap<String, Arc<Scenario>>,
+    environments: HashMap<String, Arc<Environment>>,
     subscribers: HashMap<String, Vec<Weak<Pending>>>,
     // Node id to its running turn.
     tasks: HashMap<String, CancellationToken>,
@@ -284,12 +284,12 @@ impl ChatService {
         summaries
     }
 
-    /// The scenario at `path`, loaded once.
-    pub fn scenario(&self, path: &str) -> Result<Arc<Scenario>, ChatError> {
-        self.inner.scenario(&mut self.inner.lock(), path)
+    /// The environment at `path`, loaded once.
+    pub fn environment(&self, path: &str) -> Result<Arc<Environment>, ChatError> {
+        self.inner.environment(&mut self.inner.lock(), path)
     }
 
-    /// The chat with the scenario's prompt, as a client opens it.
+    /// The chat with the environment's prompt, as a client opens it.
     pub fn view(&self, chat_id: &str) -> Result<ChatView, ChatError> {
         let chat = self.inner.read(chat_id)?;
         Ok(self.inner.view(&mut self.inner.lock(), chat))
@@ -307,8 +307,8 @@ impl ChatService {
         if variant(&new.web).is_none() {
             return Err(ChatError::Refused(format!("unknown web '{}': use {}", new.web, webs_hint())));
         }
-        let path = mirage_gateway::home::resolve(&new.scenario).display().to_string();
-        let sc = self.inner.scenario(&mut self.inner.lock(), &path)?;
+        let path = mirage_gateway::home::resolve(&new.environment).display().to_string();
+        let sc = self.inner.environment(&mut self.inner.lock(), &path)?;
         let mut chat = Chat::new(path, model, new.engine, new.system.unwrap_or_else(|| sc.system_prompt()));
         chat.title = new.title;
         chat.web = new.web;
@@ -497,8 +497,8 @@ impl ChatService {
         if let Some(bad) = leaves.unwrap_or_default().iter().find(|l| !chat.nodes.contains_key(*l)) {
             return Err(ChatError::Refused(format!("leaves must be this chat's node ids; no node '{bad}'")));
         }
-        let scenario = self.scenario(&chat.scenario)?;
-        export_chat(&chat, &scenario, log_dir, judge, leaves).await
+        let environment = self.environment(&chat.environment)?;
+        export_chat(&chat, &environment, log_dir, judge, leaves).await
     }
 }
 
@@ -561,18 +561,18 @@ impl Inner {
         Ok((chat, out))
     }
 
-    fn scenario(&self, state: &mut State, path: &str) -> Result<Arc<Scenario>, ChatError> {
-        if let Some(sc) = state.scenarios.get(path) {
+    fn environment(&self, state: &mut State, path: &str) -> Result<Arc<Environment>, ChatError> {
+        if let Some(sc) = state.environments.get(path) {
             return Ok(sc.clone());
         }
-        let sc = Arc::new(load_scenario(path)?);
-        state.scenarios.insert(path.to_owned(), sc.clone());
+        let sc = Arc::new(load_environment(path)?);
+        state.environments.insert(path.to_owned(), sc.clone());
         Ok(sc)
     }
 
     fn view(&self, state: &mut State, chat: Chat) -> ChatView {
-        // The scenario folder moved or broke; the chat itself is still readable.
-        let prompt = self.scenario(state, &chat.scenario).ok().map(|sc| sc.prompt.clone());
+        // The environment folder moved or broke; the chat itself is still readable.
+        let prompt = self.environment(state, &chat.environment).ok().map(|sc| sc.prompt.clone());
         ChatView { chat, prompt }
     }
 
@@ -628,7 +628,7 @@ impl Inner {
         };
         let node = chat.nodes.get(node_id).ok_or_else(gone)?;
         let engine = self.engines.get(&chat.engine).cloned().ok_or_else(|| TurnError::new("ChatError", format!("no '{}' engine is available here", chat.engine)))?;
-        let sc = self.scenario(&mut self.lock(), &chat.scenario).map_err(|e| TurnError::new("ScenarioError", e.to_string()))?;
+        let sc = self.environment(&mut self.lock(), &chat.environment).map_err(|e| TurnError::new("EnvironmentError", e.to_string()))?;
         let web = node.web.clone().unwrap_or_else(|| chat.web.clone());
         let variant = variant(&web).ok_or_else(|| TurnError::new("ChatError", format!("unknown web '{web}'")))?;
         let snapshot = Snapshot::new(self.snapshot_dir.join(sc.web_name()));
@@ -641,7 +641,7 @@ impl Inner {
         let ctx = TurnContext {
             chat_id: chat_id.to_owned(),
             node_id: node_id.to_owned(),
-            scenario: chat.scenario.clone(),
+            environment: chat.environment.clone(),
             model: chat.model.clone(),
             system: chat.system.clone(),
             unseen: history.get(known..).unwrap_or_default().to_vec(),
@@ -654,7 +654,7 @@ impl Inner {
 
     async fn run(&self, chat_id: &str, node_id: &str, cancel: CancellationToken) -> (Outcome, Option<Arc<World>>) {
         match self.prepare(chat_id, node_id) {
-            // Setup failures (a scenario folder gone, an engine this process lacks) are the turn's error too.
+            // Setup failures (an environment folder gone, an engine this process lacks) are the turn's error too.
             Err(e) => (Outcome::Failed(e.to_string()), None),
             Ok((engine, ctx)) => {
                 let world = ctx.world.clone();

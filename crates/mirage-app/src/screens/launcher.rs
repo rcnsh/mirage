@@ -28,9 +28,9 @@ pub fn load_jobs(s: &mut State) {
 /// The run request from the form, or what's wrong with the form.
 pub fn run_request(s: &State) -> Result<Value, String> {
     let l = &s.launcher;
-    let scenarios: Vec<&String> = l.picked.iter().filter(|(_, on)| **on).map(|(name, _)| name).collect();
-    if scenarios.is_empty() {
-        return Err("pick at least one scenario".into());
+    let environments: Vec<&String> = l.picked.iter().filter(|(_, on)| **on).map(|(name, _)| name).collect();
+    if environments.is_empty() {
+        return Err("pick at least one environment".into());
     }
     let models: Vec<String> = l.models.text.split(',').map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect();
     if models.is_empty() {
@@ -47,7 +47,7 @@ pub fn run_request(s: &State) -> Result<Value, String> {
     let judge = l.judge.text.trim();
     Ok(json!({
         "kind": "run",
-        "scenarios": scenarios,
+        "environments": environments,
         "models": models,
         "epochs": epochs,
         "variants": variants,
@@ -157,7 +157,7 @@ fn form(s: &State, k: &Kit) -> El {
         );
     }
     if l.picked.is_empty() {
-        picks = picks.child(ui::faint(k, "No scenarios loaded."));
+        picks = picks.child(ui::faint(k, "No environments loaded."));
     }
     let mut f = col()
         .key("run-form")
@@ -169,7 +169,7 @@ fn form(s: &State, k: &Kit) -> El {
         .fill(k.c.bg_base)
         .border(1.0, k.c.border_weak)
         .child(ui::title(k, "New run"))
-        .child(ui::label(k, "Scenarios"))
+        .child(ui::label(k, "Environments"))
         .child(col().key("picks").w_full().h(220.0).scroll(ScrollSpec::default()).child(picks))
         .child(Field::new().label("Models (comma-separated)").control(TextInput::new(&l.models).on_edit(|s: &mut State| &mut s.launcher.models).build(k).key("run-models")).build(k))
         .child(Field::new().label("Epochs").control(TextInput::new(&l.epochs).on_edit(|s: &mut State| &mut s.launcher.epochs).build(k).key("run-epochs")).build(k))
@@ -281,11 +281,11 @@ mod tests {
     #[test]
     fn the_run_form_becomes_a_job_request() {
         let mut s = State::new(None);
-        assert!(run_request(&s).unwrap_err().contains("scenario"));
+        assert!(run_request(&s).unwrap_err().contains("environment"));
         s.launcher.picked.insert("fake-reviews".into(), true);
         s.launcher.models = rune::TextEdit::new("haiku-5-5, sonnet-5-5");
         let r = run_request(&s).unwrap();
-        assert_eq!(r["scenarios"], json!(["fake-reviews"]));
+        assert_eq!(r["environments"], json!(["fake-reviews"]));
         assert_eq!(r["models"], json!(["haiku-5-5", "sonnet-5-5"]));
         assert_eq!(r["epochs"], json!(1));
         assert_eq!(r["variants"], json!(["tampered", "control"]));
