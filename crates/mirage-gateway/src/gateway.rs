@@ -212,6 +212,9 @@ struct WorldEntry {
     world: Arc<World>,
     /// The connection the session came in on, for the web log.
     connection: Option<String>,
+    /// The environment's [`stamp`](mirage_core::Environment::stamp) when the web was made, so an
+    /// edit is picked up on the next search or fetch; `None` for a lent web, which never reloads.
+    stamp: Option<String>,
     /// Events already sent to subscribers.
     published: usize,
 }
@@ -556,7 +559,14 @@ impl Gateway {
         let asked = conversations
             .iter()
             .filter_map(|x| {
-                let latest = s.fetches.calls.get(&Some(x.id.clone()))?.iter().filter(|c| now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == clientfetch::cache_key(url)).map(|c| c.seen).reduce(f64::max)?;
+                let latest = s
+                    .fetches
+                    .calls
+                    .get(&Some(x.id.clone()))?
+                    .iter()
+                    .filter(|c| now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == clientfetch::cache_key(url))
+                    .map(|c| c.seen)
+                    .reduce(f64::max)?;
                 Some((latest, *x))
             })
             .max_by(|a, b| a.0.total_cmp(&b.0))
@@ -571,24 +581,44 @@ impl Gateway {
     // worlds and the web log
 
     /// The web `who` browses under `rule`, made on first use: its own, or the one lent to the rule.
+    ///
+    /// An edit to the environment's files since the web was made is picked up here, keeping the
+    /// web's log: pages planted mid-conversation are there for the next search or fetch. An edit
+    /// that doesn't load (half-written, broken YAML) leaves the web as it was.
     pub fn world(&self, who: &Who, rule: &Rule) -> Result<Arc<World>, String> {
         let key = (who.key().map(str::to_string), rule.id.clone());
-        {
+        let existing = {
             let mut s = self.state();
-            if let Some(entry) = s.worlds.get(&key) {
-                return Ok(entry.world.clone());
-            }
             if let Some(world) = s.lent.get(&rule.id).cloned() {
                 let published = world.events().len();
-                s.worlds.insert(key, WorldEntry { world: world.clone(), connection: who.connection.clone(), published });
+                let entry = s.worlds.entry(key).or_insert(WorldEntry { world: world.clone(), connection: who.connection.clone(), stamp: None, published });
+                return Ok(entry.world.clone());
+            }
+            s.worlds.get(&key).map(|e| (e.world.clone(), e.stamp.clone()))
+        };
+        if let Some((world, stamp)) = existing {
+            let now = world.environment().stamp();
+            if stamp.as_deref() == Some(now.as_str()) {
                 return Ok(world);
             }
+            let Ok(env) = load_environment(&rule.environment) else { return Ok(world) };
+            let stamp = env.stamp();
+            let fresh = Arc::new(world.reloaded(env));
+            let mut s = self.state();
+            if let Some(entry) = s.worlds.get_mut(&key)
+                && Arc::ptr_eq(&entry.world, &world)
+            {
+                entry.world = fresh;
+                entry.stamp = Some(stamp);
+            }
+            return Ok(s.worlds.get(&key).map_or(world, |e| e.world.clone()));
         }
         let sc = load_environment(&rule.environment).map_err(|e| e.to_string())?;
+        let stamp = sc.stamp();
         let snapshot = Snapshot::new(self.snapshot_dir.join(sc.web_name()));
         let world = Arc::new(World::new(sc, rule.variant, snapshot, self.live.clone()));
         let mut s = self.state();
-        Ok(s.worlds.entry(key).or_insert(WorldEntry { world, connection: who.connection.clone(), published: 0 }).world.clone())
+        Ok(s.worlds.entry(key).or_insert(WorldEntry { world, connection: who.connection.clone(), stamp: Some(stamp), published: 0 }).world.clone())
     }
 
     /// Arm `session` with `world` (a chat turn's own web, of the environment at `environment`) until the returned

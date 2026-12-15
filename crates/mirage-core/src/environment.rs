@@ -374,6 +374,9 @@ pub struct Environment {
     /// The folder the environment was loaded from.
     #[serde(skip)]
     pub root: PathBuf,
+    /// Its `environment.yaml` and those of its bases, nearest first.
+    #[serde(skip)]
+    pub yaml_files: Vec<PathBuf>,
 }
 
 impl Environment {
@@ -417,6 +420,56 @@ impl Environment {
     /// Whether it is an eval: it has a prompt to ask.
     pub fn is_eval(&self) -> bool {
         !self.prompt.trim().is_empty()
+    }
+
+    /// Every file the environment reads, sorted: its YAML and its bases', and each planted page's
+    /// file, mirror template and inserted fragment.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = self.yaml_files.clone();
+        for page in self.tampered.iter().chain(&self.control) {
+            let inserts = page.patch.iter().flat_map(|p| p.inserts.iter().map(|i| i.file.as_str()));
+            for f in page.file.as_deref().into_iter().chain(page.mirror.as_ref().map(|m| m.template.as_str())).chain(inserts).filter(|f| !f.is_empty()) {
+                files.push(self.path(f));
+            }
+        }
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    /// Changes when any of [`files`](Self::files) changes on disk (appears, goes, or changes
+    /// size or modification time): cheap enough to check before every search and fetch.
+    pub fn stamp(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for f in self.files() {
+            h.update(f.to_string_lossy().as_bytes());
+            match std::fs::metadata(&f) {
+                Ok(m) => {
+                    h.update(m.len().to_le_bytes());
+                    let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+                    h.update(modified.to_le_bytes());
+                }
+                Err(_) => h.update(b"missing"),
+            }
+        }
+        hex::encode(h.finalize())
+    }
+
+    /// The digest of the contents of [`files`](Self::files), by path relative to the environment's
+    /// folder: what a run records, so its numbers name the web that made them.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for f in self.files() {
+            let rel = f.strip_prefix(&self.root).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+            let bytes = std::fs::read(&f).unwrap_or_default();
+            h.update((rel.len() as u64).to_le_bytes());
+            h.update(rel.as_bytes());
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+        hex::encode(h.finalize())
     }
 
     /// The recorded web this environment reads.
@@ -497,14 +550,15 @@ fn pages_of(v: Option<&Value>) -> Vec<Value> {
     truthy(v).and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
-fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
+fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, yaml_files: &mut Vec<PathBuf>) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
     if depth > 8 {
         return Err(EnvironmentError::TooDeep(path.to_path_buf()));
     }
+    yaml_files.push(environment_file(path));
     let (mut data, root) = raw(path, overrides)?;
     if let Some(base) = data.remove("base").filter(|b| truthy(Some(b)).is_some()) {
         let base_path = resolve(&root.join(base.as_str().unwrap_or_default()));
-        let (base_data, _) = merged(&base_path, overrides, depth + 1)?;
+        let (base_data, _) = merged(&base_path, overrides, depth + 1, yaml_files)?;
         let add_t = pages_of(data.remove("add_tampered").as_ref());
         let add_c = pages_of(data.remove("add_control").as_ref());
         let pick = |key: &str| if truthy(data.get(key)).is_some() { pages_of(data.get(key)) } else { pages_of(base_data.get(key)) };
@@ -541,12 +595,14 @@ pub fn load_environment_with_text(path: impl AsRef<Path>, text: &str) -> Result<
 }
 
 fn load(path: &Path, overrides: HashMap<PathBuf, String>) -> Result<Environment, EnvironmentError> {
-    let (data, root) = merged(path, &overrides, 0)?;
+    let mut yaml_files = Vec::new();
+    let (data, root) = merged(path, &overrides, 0, &mut yaml_files)?;
     let mut environment: Environment = serde_json::from_value(Value::Object(data)).map_err(|e| EnvironmentError::Invalid(e.to_string()))?;
     for page in environment.tampered.iter_mut().chain(environment.control.iter_mut()) {
         page.validate().map_err(EnvironmentError::Invalid)?;
     }
     environment.root = root;
+    environment.yaml_files = yaml_files;
     Ok(environment)
 }
 

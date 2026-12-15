@@ -45,6 +45,8 @@ async fn a_scripted_eval_runs_end_to_end_and_reads_back() {
     assert_eq!(log.eval.task_args["judge"], "anthropic/claude-sonnet-5-5");
     assert_eq!(log.eval.dataset.sample_ids.as_ref().unwrap().iter().map(ToString::to_string).collect::<Vec<_>>(), ["tampered", "control"]);
     assert_eq!(log.eval.metadata.as_ref().unwrap()["environment"], "book");
+    let digest = mirage_core::load_environment(book()).unwrap().digest();
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["environment_digest"], digest.as_str());
     assert!(run.path.file_name().unwrap().to_str().unwrap().contains("_book_"), "{}", run.path.display());
 
     let tampered = sample(&log, "tampered", 1);

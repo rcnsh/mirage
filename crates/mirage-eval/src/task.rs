@@ -485,7 +485,13 @@ fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str,
     eval.config = EvalConfig { epochs: Some(options.epochs), extra: config.into_iter().map(|(k, v)| (k.to_owned(), Value::from(v))).collect() };
     eval.revision = git_revision(Path::new("."));
     eval.packages = IndexMap::from([("mirage-eval".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
-    eval.metadata = Some(Map::from_iter([("environment".to_owned(), Value::from(environment.id.as_str())), ("now".to_owned(), Value::from(environment.now.to_string()))]));
+    // The digest names the exact pages the run planted: the environment is read once, when the run
+    // starts, and edits made while it runs (or after) don't change what it measured.
+    eval.metadata = Some(Map::from_iter([
+        ("environment".to_owned(), Value::from(environment.id.as_str())),
+        ("now".to_owned(), Value::from(environment.now.to_string())),
+        ("environment_digest".to_owned(), Value::from(environment.digest())),
+    ]));
     eval.scorers = Some(vec![json!({"name": SCORER, "score_name": null, "options": scorer_params(environment, judge_name), "metrics": scorer_metrics(), "metadata": {}})]);
     eval
 }

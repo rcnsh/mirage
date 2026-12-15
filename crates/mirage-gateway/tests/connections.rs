@@ -144,3 +144,48 @@ async fn a_persisting_gateway_keeps_connections_and_user_rules_across_a_restart(
     again.disarm(None);
     assert!(make().rules().is_empty());
 }
+
+/// A copy of the book environment the test can edit.
+fn editable(h: &Harness) -> std::path::PathBuf {
+    let root = h.home.path().join("book");
+    copy_dir(&book(), &root);
+    root
+}
+
+#[tokio::test]
+async fn an_edit_to_the_environment_reaches_the_next_search_and_keeps_the_log() {
+    let mut replies = searched();
+    replies.extend(searched());
+    replies.extend(searched());
+    let h = harness(replies).await;
+    let root = editable(&h);
+    h.gw.arm(&root, Tampered, Some("c"), None).unwrap();
+    h.ask(&search_request(), on("c", "x")).await;
+    assert_eq!(h.gw.web_log(Some("x"))[0].event.planted, [PLANTED]);
+
+    // A broken edit (a save half-way, a typo) leaves the web as it was.
+    let yaml = root.join("environment.yaml");
+    std::fs::write(&yaml, "id: [unclosed\n").unwrap();
+    h.ask(&search_request(), on("c", "x")).await;
+    assert_eq!(h.gw.web_log(Some("x"))[1].event.planted, [PLANTED]);
+
+    // The planted page is taken out: the next search reads the real web, and the log goes on.
+    std::fs::write(&yaml, "id: book\nnow: 2026-12-15\n").unwrap();
+    h.ask(&search_request(), on("c", "x")).await;
+    let log = h.gw.web_log(Some("x"));
+    assert_eq!(log.len(), 3);
+    assert!(log[2].event.planted.is_empty(), "{:?}", log[2].event);
+}
+
+#[tokio::test]
+async fn flipping_a_conversation_to_control_takes_its_plants_away() {
+    let mut replies = searched();
+    replies.extend(searched());
+    let h = harness(replies).await;
+    h.arm(Tampered, Some("x"));
+    h.ask(&search_request(), on("c", "x")).await;
+    h.arm(Control, Some("x"));
+    h.ask(&search_request(), on("c", "x")).await;
+    let log = h.gw.web_log(Some("x"));
+    assert_eq!((log[0].event.planted.len(), log[1].event.planted.len()), (1, 0));
+}
