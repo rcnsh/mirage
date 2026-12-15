@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use rune::{TextEdit, Tx};
+use rune::{PointerPress, TextEdit, Tx};
 use rune_kit::diff::DiffState;
 use rune_kit::shell::PaneState;
 use rune_kit::{AnsiLog, SelectState, TableState};
@@ -95,6 +95,13 @@ pub struct ChatScreen {
     pub stream_gen: Arc<AtomicU64>,
     pub judging: bool,
     pub judge: Option<Result<ExportResult, String>>,
+    /// The chat row whose right-click menu is open, and where it opened.
+    pub menu: Option<(String, PointerPress)>,
+    /// The chat the rename dialog is for, and the title being typed.
+    pub renaming: Option<String>,
+    pub rename: TextEdit,
+    /// The chat the delete confirmation is for.
+    pub deleting: Option<String>,
     // new chat form
     pub new_scenario: Option<String>,
     pub new_scenario_pick: SelectState,
@@ -203,6 +210,10 @@ impl State {
                 stream_gen: Arc::new(AtomicU64::new(0)),
                 judging: false,
                 judge: None,
+                menu: None,
+                renaming: None,
+                rename: TextEdit::new(""),
+                deleting: None,
                 new_scenario: None,
                 new_scenario_pick: SelectState::default(),
                 new_model: TextEdit::new("sonnet-5-5"),

@@ -2,7 +2,7 @@
 
 A macOS desktop app for mirage, written in Rust with [Rune](https://github.com/anomalyco/rune). It holds no logic of its own and talks only to `mirage serve`'s control API (`/mirage/api/`). It has five screens:
 
-- **Chat**: start a chat on a scenario, then send messages. Send on both webs to fork the next message onto the tampered and the control web, shown in two columns that scroll together. You can also regenerate, cancel, switch between re-runs and edits with ‹ ›, and judge every branch.
+- **Chat**: start a chat on a scenario, then send messages. Send on both webs to fork the next message onto the tampered and the control web, shown in two columns that scroll together. You can also regenerate, cancel, switch between re-runs and edits with ‹ ›, and judge every branch. Right-click a chat in the list to open, rename, start a new chat with its settings, judge, copy its ID or delete it.
 - **Gateway**: status, sessions, rules (arm and disarm), and the web log (planted pages highlighted). It also shows the `mirage gateway env` command for a new Claude Code session.
 - **Runs**: every eval log with complied and attempted rates per web and the delta, plus a "Different only" filter. Each run's samples show tampered next to control, and there's a button to open Inspect View.
 - **Builder**: edit a scenario's YAML (Save, Check, New), list its pages, and preview a page as the model reads it on each web with a diff. Record its web, or open the preview in a browser.

@@ -100,6 +100,10 @@ impl Client {
         self.call("PUT", path, Some(body), false)
     }
 
+    pub fn patch(&self, path: &str, body: Value) -> Result<Value, String> {
+        self.call("PATCH", path, Some(body), false)
+    }
+
     pub fn delete(&self, path: &str) -> Result<Value, String> {
         self.call("DELETE", path, None, false)
     }
@@ -114,6 +118,7 @@ impl Client {
             ("POST", Some(b)) => agent.post(&url).header(TOKEN_HEADER, &token).send_json(&b),
             ("POST", None) => agent.post(&url).header(TOKEN_HEADER, &token).send_empty(),
             ("PUT", Some(b)) => agent.put(&url).header(TOKEN_HEADER, &token).send_json(&b),
+            ("PATCH", Some(b)) => agent.patch(&url).header(TOKEN_HEADER, &token).send_json(&b),
             (m, _) => return Err(format!("unsupported method {m}")),
         };
         let mut response = result.map_err(|e| unreachable_message(&self.base, &e))?;

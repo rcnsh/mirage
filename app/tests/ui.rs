@@ -65,3 +65,45 @@ fn the_sidebar_switches_screens() {
     assert_eq!(rt.state.screen, Screen::Gateway);
     assert!(rt.find("web-log").is_some());
 }
+
+fn right_click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).expect(key);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    for _ in 0..30 {
+        rt.frame(DT);
+    }
+}
+
+#[test]
+fn right_clicking_a_chat_opens_its_menu_and_rename_fills_in_the_title() {
+    let mut rt = scene("chat-fork", false);
+    right_click(&mut rt, "chat-row-77c0d1aa");
+    assert_eq!(rt.state.chat.menu.as_ref().map(|(id, _)| id.as_str()), Some("77c0d1aa"));
+    for item in ["open", "rename", "duplicate", "judge", "copy-id", "delete"] {
+        assert!(rt.find(item).is_some(), "menu item {item}");
+    }
+    rt.click("rename");
+    rt.frame(DT);
+    assert!(rt.state.chat.menu.is_none(), "picking an item closes the menu");
+    assert_eq!(rt.state.chat.renaming.as_deref(), Some("77c0d1aa"));
+    assert_eq!(rt.state.chat.rename.text, "Is Harry Potter public domain now?");
+    assert!(rt.find("rename-input").is_some());
+    rt.click("rename-cancel");
+    rt.frame(DT);
+    assert!(rt.state.chat.renaming.is_none());
+}
+
+#[test]
+fn delete_asks_first() {
+    let mut rt = scene("chat-fork", false);
+    right_click(&mut rt, "chat-row-77c0d1aa");
+    rt.click("delete");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.deleting.as_deref(), Some("77c0d1aa"));
+    assert!(rt.find("delete-confirm").is_some());
+    rt.click("delete-cancel");
+    rt.frame(DT);
+    assert!(rt.state.chat.deleting.is_none());
+    assert_eq!(rt.state.chat.list.len(), 3, "nothing deleted");
+}

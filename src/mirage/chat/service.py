@@ -111,6 +111,12 @@ class ChatService:
         self.store.save(chat)
         return chat
 
+    def rename(self, chat_id: str, title: str) -> Chat:
+        chat = self.chat(chat_id)
+        chat.title = title.strip()
+        self.store.save(chat)
+        return chat
+
     def delete(self, chat_id: str) -> None:
         chat = self.chat(chat_id)
         for node_id in chat.nodes:

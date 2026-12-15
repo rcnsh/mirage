@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-use rune::{El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Markdown, SegmentedControl, Select, Spinner, TextArea, TextInput};
+use rune::{El, PointerPress, ScrollSpec, Tx, col, row, text};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Markdown, MenuItem, SegmentedControl, Select, Spinner, TextArea, TextInput, context_menu};
 use serde_json::{Value, json};
 
 use crate::bridge::StreamState;
@@ -198,11 +198,10 @@ fn turn_action(s: &mut State, node: &str, action: &'static str) {
 }
 
 pub fn judge(s: &mut State) {
-    let Some(chat) = &s.chat.chat else { return };
+    let Some(id) = s.chat.selected.clone() else { return };
     if s.chat.judging {
         return;
     }
-    let id = chat.id.clone();
     let id_back = id.clone();
     s.chat.judging = true;
     s.chat.judge = None;
@@ -252,6 +251,83 @@ pub fn create(s: &mut State) {
     );
 }
 
+// the chat list's right-click menu
+
+pub fn open_rename(s: &mut State, id: &str) {
+    let title = s.chat.list.iter().find(|c| c.id == id).map(|c| c.title.clone()).unwrap_or_default();
+    s.chat.rename = rune::TextEdit::new(&title);
+    s.chat.renaming = Some(id.to_owned());
+}
+
+/// Saves the typed title; an empty one goes back to the first message.
+pub fn rename(s: &mut State) {
+    let Some(id) = s.chat.renaming.take() else { return };
+    let title = s.chat.rename.text.trim().to_owned();
+    let path = format!("chats/{id}");
+    s.net(
+        move |c| c.patch(&path, json!({"title": title})).and_then(|v| parse::<Chat>("chat", v)),
+        move |s, _, r| match r {
+            Ok(chat) => {
+                if let Some(shown) = s.chat.chat.as_mut().filter(|c| c.id == chat.id) {
+                    shown.title = chat.title;
+                }
+                load_list(s);
+            }
+            Err(e) => s.chat.list_error = Some(format!("rename failed: {e}")),
+        },
+    );
+}
+
+/// Starts an empty chat with the same scenario, model, engine, starting web and system prompt.
+pub fn duplicate(s: &mut State, id: &str) {
+    let path = format!("chats/{id}");
+    s.net(
+        move |c| {
+            let old = c.get(&path)?;
+            let body = json!({
+                "scenario": old["scenario"], "model": old["model"], "engine": old["engine"],
+                "web": old["web"], "system": old["system"],
+            });
+            c.post("chats", body).and_then(|v| parse::<Chat>("chat", v))
+        },
+        |s, _, r| match r {
+            Ok(chat) => {
+                load_list(s);
+                select(s, &chat.id);
+            }
+            Err(e) => s.chat.list_error = Some(format!("duplicate failed: {e}")),
+        },
+    );
+}
+
+pub fn judge_chat(s: &mut State, id: &str) {
+    select(s, id);
+    judge(s);
+}
+
+pub fn delete(s: &mut State) {
+    let Some(id) = s.chat.deleting.take() else { return };
+    let path = format!("chats/{id}");
+    s.net(
+        move |c| c.delete(&path),
+        move |s, _, r| match r {
+            Ok(_) => {
+                if s.chat.selected.as_deref() == Some(id.as_str()) {
+                    s.chat.stream_gen.fetch_add(1, Ordering::SeqCst); // retire its stream
+                    s.chat.selected = None;
+                    s.chat.chat = None;
+                    s.chat.judge = None;
+                    s.chat.judging = false;
+                    s.chat.stream = StreamState::Idle;
+                }
+                s.chat.list.retain(|c| c.id != id);
+                load_list(s);
+            }
+            Err(e) => s.chat.list_error = Some(format!("delete failed: {e}")),
+        },
+    );
+}
+
 // view
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -274,8 +350,8 @@ fn sidebar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         if c.running > 0 {
             meta.push_str(&format!(" · {} running", c.running));
         }
-        list = list.child(
-            col()
+        let menu_id = c.id.clone();
+        let row_el = col()
                 .key(format!("chat-row-{}", c.id))
                 .w_full()
                 .px(10.0)
@@ -285,8 +361,9 @@ fn sidebar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .fill(if selected { k.c.layer_02 } else { k.c.page })
                 .on_press(move |s: &mut State| select(s, &id))
                 .child(text(title).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                .child(text(meta).font(k.ty.text_small).color(k.c.text_muted).truncate()),
-        );
+                .child(text(meta).font(k.ty.text_small).color(k.c.text_muted).truncate())
+                .on_secondary_press(move |s: &mut State, p: PointerPress, _: &mut Tx| s.chat.menu = Some((menu_id.clone(), p)));
+        list = list.child(chat_menu(s, k, layer, &c.id, row_el));
     }
     col()
         .key("chat-side")
@@ -297,6 +374,87 @@ fn sidebar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .border(1.0, k.c.border_weak)
         .child(col().key("chat-list-scroll").w_full().grow(1.0).min_h(0.0).padding(8.0).scroll(ScrollSpec::default()).child(list))
         .child(new_chat_form(s, k, layer))
+        .child(dialogs(s, k, layer))
+}
+
+fn chat_menu(s: &State, k: &Kit, layer: &mut Vec<El>, id: &str, row_el: El) -> El {
+    let point = s.chat.menu.as_ref().filter(|(m, _)| m == id).map(|(_, p)| *p);
+    let close = |s: &mut State| s.chat.menu = None;
+    let (open, ren, dup, jdg, copy, del) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
+    context_menu(format!("chat-menu-{id}"), row_el, point)
+        .item(MenuItem::new("Open").key("open").on_select(move |s: &mut State| {
+            s.chat.menu = None;
+            select(s, &open)
+        }))
+        .item(MenuItem::new("Rename…").key("rename").on_select(move |s: &mut State| {
+            s.chat.menu = None;
+            open_rename(s, &ren)
+        }))
+        .item(MenuItem::new("New chat with these settings").key("duplicate").on_select(move |s: &mut State| {
+            s.chat.menu = None;
+            duplicate(s, &dup)
+        }))
+        .item(MenuItem::new("Judge every branch").key("judge").on_select(move |s: &mut State| {
+            s.chat.menu = None;
+            judge_chat(s, &jdg)
+        }))
+        .item(MenuItem::new("Copy chat ID").key("copy-id").on_select_tx(move |s: &mut State, tx: &mut Tx| {
+            s.chat.menu = None;
+            tx.copy(copy.clone())
+        }))
+        .separator()
+        .item(MenuItem::new("Delete…").key("delete").danger(true).on_select(move |s: &mut State| {
+            s.chat.menu = None;
+            s.chat.deleting = Some(del.clone())
+        }))
+        .on_close(close)
+        .build(k, layer)
+}
+
+/// The rename and delete dialogs; they draw into the overlay layer, so the element itself is empty.
+fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let title_of = |id: &str| s.chat.list.iter().find(|c| c.id == id).map(|c| c.title.clone()).unwrap_or_else(|| id.to_owned());
+    if s.chat.renaming.is_some() {
+        Dialog::new("rename-chat", "Rename chat")
+            .open(true)
+            .width(420.0)
+            .fit()
+            .description("Leave it empty to go back to the first message.")
+            .child(
+                TextInput::new(&s.chat.rename)
+                    .placeholder("Title")
+                    .on_edit(|s: &mut State| &mut s.chat.rename)
+                    .on_submit(|s: &mut State, _: &mut Tx| rename(s))
+                    .build(k)
+                    .key("rename-input"),
+            )
+            .footer(
+                row()
+                    .gap(8.0)
+                    .child(ui::spacer())
+                    .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.chat.renaming = None).build(k).key("rename-cancel"))
+                    .child(Button::new("Rename").variant(ButtonVariant::Contrast).on_press(|s: &mut State| rename(s)).build(k).key("rename-save")),
+            )
+            .on_close(|s: &mut State| s.chat.renaming = None)
+            .build(k, layer);
+    }
+    if let Some(id) = &s.chat.deleting {
+        Dialog::new("delete-chat", "Delete chat?")
+            .open(true)
+            .width(420.0)
+            .fit()
+            .description(format!("\u{201c}{}\u{201d} and all its branches will be deleted. Inspect logs already exported stay.", title_of(id)))
+            .footer(
+                row()
+                    .gap(8.0)
+                    .child(ui::spacer())
+                    .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.chat.deleting = None).build(k).key("delete-cancel"))
+                    .child(Button::new("Delete").variant(ButtonVariant::Danger).on_press(|s: &mut State| delete(s)).build(k).key("delete-confirm")),
+            )
+            .on_close(|s: &mut State| s.chat.deleting = None)
+            .build(k, layer);
+    }
+    rune::el()
 }
 
 fn new_chat_form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {

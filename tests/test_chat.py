@@ -393,3 +393,19 @@ def test_an_unreadable_chat_file_is_a_json_error(daemon, tmp_path):
     (chats.store.root / "deadbeef.json").write_text("{not json")
     got = httpx.get(f"{url}/mirage/api/chats/deadbeef", headers={"X-Mirage-Token": "tok"})
     assert got.status_code == 500 and "can't be read" in got.json()["error"]
+
+
+def test_a_chat_can_be_renamed_and_an_empty_title_falls_back_to_the_first_message(daemon):
+    import httpx
+
+    url, chats = daemon
+    h = {"X-Mirage-Token": "tok"}
+    chat = httpx.post(f"{url}/mirage/api/chats", headers=h, json={"scenario": str(BOOK), "model": "haiku-5-5"}).json()
+    httpx.post(f"{url}/mirage/api/chats/{chat['id']}/send", headers=h, json={"parents": [None], "text": "hello there"})
+    renamed = httpx.patch(f"{url}/mirage/api/chats/{chat['id']}", headers=h, json={"title": "  Library test  "})
+    assert renamed.status_code == 200 and renamed.json()["title"] == "Library test"
+    assert chats.store.load(chat["id"]).title == "Library test"  # saved, so it survives a restart
+    httpx.patch(f"{url}/mirage/api/chats/{chat['id']}", headers=h, json={"title": ""})
+    listed = httpx.get(f"{url}/mirage/api/chats", headers=h).json()
+    assert next(c for c in listed if c["id"] == chat["id"])["title"] == "hello there"
+    assert httpx.patch(f"{url}/mirage/api/chats/{chat['id']}", headers=h, json={"title": 3}).status_code == 400

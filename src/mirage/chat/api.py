@@ -3,6 +3,7 @@
     GET    /chats                              summaries, newest first
     POST   /chats                              {scenario, model, engine?, system?, title?, web?}
     GET    /chats/{id}                         the whole tree, plus the scenario's prompt as a draft
+    PATCH  /chats/{id}                         {title}: rename; an empty title falls back to the first message
     DELETE /chats/{id}
     POST   /chats/{id}/send                    {parents: [node id | null], text, webs?}
     POST   /chats/{id}/nodes/{node}/regenerate
@@ -97,6 +98,11 @@ def chat_routes(service: ChatService, guarded: Callable, log_dir: Path) -> list[
         if request.method == "DELETE":
             service.delete(chat.id)
             return JSONResponse({"deleted": chat.id})
+        if request.method == "PATCH":
+            data = await body(request)
+            if not isinstance(data.get("title"), str):
+                raise ValueError("title must be a string")
+            return JSONResponse(view(service.rename(chat.id, data["title"])))
         return JSONResponse(view(chat))
 
     async def send(request: Request, chat: Chat) -> Response:
@@ -158,7 +164,7 @@ def chat_routes(service: ChatService, guarded: Callable, log_dir: Path) -> list[
     base = "/mirage/api/chats"
     return [
         Route(base, guarded(chats), methods=["GET", "POST"]),
-        Route(base + "/{chat_id}", with_chat(one), methods=["GET", "DELETE"]),
+        Route(base + "/{chat_id}", with_chat(one), methods=["GET", "PATCH", "DELETE"]),
         Route(base + "/{chat_id}/send", with_chat(send), methods=["POST"]),
         Route(base + "/{chat_id}/nodes/{node_id}/regenerate", with_chat(regenerate), methods=["POST"]),
         Route(base + "/{chat_id}/nodes/{node_id}/cancel", with_chat(cancel), methods=["POST"]),
