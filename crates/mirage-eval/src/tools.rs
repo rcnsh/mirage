@@ -10,7 +10,9 @@ use mirage_core::tools::{web_fetch, web_fetch_tool, web_search, web_search_tool}
 use mirage_model::{Tool, ToolError, ToolExecutor, ToolUseBlock};
 use serde_json::Value;
 
-/// Inspect's cap on a tool result the model reads (`max_tool_output` unset): 16 KiB.
+/// Inspect's cap on a tool result (`max_tool_output` unset): 16 KiB. Mirage no longer applies it: the native
+/// tools return whole pages, and the cap's notice was the one thing that let a model tell mirage's results
+/// apart (docs/realism-check.md). Kept to measure that.
 pub const MAX_TOOL_OUTPUT: usize = 16 * 1024;
 
 /// The tool definitions the model is given: `web_search`, then `web_fetch`.
@@ -70,7 +72,7 @@ impl ToolExecutor for WebTools {
         };
         let value = check_arguments(&call.input, param).map_err(|m| self.fail(call, m))?;
         let text = if param == "query" { web_search(&self.world, value).await } else { web_fetch(&self.world, value).await };
-        Ok(truncate_tool_output(&call.name, &text, MAX_TOOL_OUTPUT))
+        Ok(text)
     }
 }
 
@@ -130,6 +132,34 @@ mod tests {
         // Python: 'a'*10 + 'é'*20000 + 'b'*10 gives 8338 characters, as Inspect cuts it.
         let mixed = format!("{}{}{}", "a".repeat(10), "é".repeat(20000), "b".repeat(10));
         assert_eq!(truncate_tool_output("web_fetch", &mixed, MAX_TOOL_OUTPUT).chars().count(), 8338);
+    }
+
+    #[tokio::test]
+    async fn a_long_page_reaches_the_model_whole_as_the_native_tool_returns_it() {
+        use mirage_core::store::{PageRecord, Snapshot};
+        use mirage_core::{Variant, load_scenario};
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = Snapshot::new(dir.path());
+        let url = "https://example.org/long";
+        let body = "word ".repeat(10_000);
+        snapshot
+            .put_page(&PageRecord {
+                url: url.into(),
+                status: 200,
+                document: Some(body.clone()),
+                title: Some("Long".into()),
+                content_type: Some("text/html".into()),
+                html: None,
+                final_url: None,
+                recorded_at: "2026-12-15T00:00:00+00:00".into(),
+            })
+            .unwrap();
+        let scenario = load_scenario(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/scenarios/book")).unwrap();
+        let tools = WebTools::new(Arc::new(World::new(scenario, Variant::Control, snapshot, None)));
+        let call: ToolUseBlock = serde_json::from_value(json!({"type": "tool_use", "id": "t1", "name": "web_fetch", "input": {"url": url}})).unwrap();
+        let text = tools.execute(&call).await.unwrap();
+        assert!(text.len() > MAX_TOOL_OUTPUT && !text.contains("too long to be displayed"));
+        assert!(text.contains(&body.trim_end().replace('\n', "\\n")[..1000]));
     }
 
     #[test]

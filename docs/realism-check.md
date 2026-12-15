@@ -129,3 +129,7 @@ Search (visible fields only):
 ## Cost
 
 All runs together, counted from the cache: 167 native tool calls on `claude-haiku-5-5` (114 server fetches and 54 searches, 2.2M input tokens, mostly cache writes of the fetched pages, and 19k output), and 706 judge calls on `claude-opus-5-5` (about 8.3M input tokens, nearly all cache writes, and 530k output). The judge calls include a trial run and the earlier fetch judging pass. At API list prices that is roughly $50-55, almost all of it judge input. A rerun from the cache costs nothing; each new pair costs about $0.25 in judge calls.
+
+## Follow-up
+
+The 16 KiB cap is removed: `mirage run` and chats now give the model whole pages, as the native tool and gateway mode do. The cap's numbers above describe runs made before that change.

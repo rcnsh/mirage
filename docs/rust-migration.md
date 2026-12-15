@@ -34,7 +34,7 @@ crates/
 | pypdf | `pdf-extract` |
 | ddgs | Brave Search API over `reqwest` |
 | Inspect model calls | `mirage-model` (same generate config: max_tokens 32000, adaptive thinking where the model binds it, prompt-cache breakpoints) |
-| Inspect task, solver, scorer | `mirage-eval` runner and judge (Inspect's 16 KiB tool-output cap included) |
+| Inspect task, solver, scorer | `mirage-eval` runner and judge (without Inspect's 16 KiB tool-output cap, which the realism check showed was a tell) |
 | Inspect logs | `mirage-inspect` `.eval` writer and reader (zstd zip, journal while running) |
 | workbench jobs, control API, token | gone: the UI calls the engine in process |
 
