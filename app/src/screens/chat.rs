@@ -129,23 +129,24 @@ pub fn send(s: &mut State, fork: bool) {
             return;
         }
     };
-    let mut body = json!({"parents": parents, "text": text});
+    let mut body = json!({"parents": &parents, "text": text});
     if fork {
         body["webs"] = json!(WEBS);
     }
     let id = chat.id.clone();
+    let sent_below = parents.clone();
     s.chat.sending = true;
     s.chat.send_error = None;
     s.net(
         move |c| c.post(&format!("chats/{id}/send"), body),
-        |s, _, r| {
+        move |s, _, r| {
             s.chat.sending = false;
             match r {
                 Ok(_) => {
                     s.chat.composer = rune::TextEdit::new("");
                     s.chat.editing = None;
-                    // Show what was just sent: the newest siblings.
-                    s.chat.choices.clear();
+                    // Show what was just sent: it's the newest child of each parent.
+                    plan::forget_below(&mut s.chat.choices, &sent_below);
                 }
                 Err(e) => s.chat.send_error = Some(e),
             }
@@ -522,7 +523,7 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
         .fill(k.c.bg_base)
         .border(1.0, if selected { k.c.border_focus } else { k.c.border_weak })
         .on_press(move |s: &mut State| s.chat.selected_tip = Some(id.clone()))
-        .child(head);
+        .child(head.key("head"));
     let results: HashMap<&str, &Message> = node.messages.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|i| (i, m))).collect();
     let last_text = node.messages.iter().rposition(|m| m.role == "assistant" && !m.text().trim().is_empty());
     for (i, m) in node.messages.iter().enumerate() {
@@ -536,15 +537,16 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
                     .streaming(node.running() && Some(i) == last_text)
                     .selectable(true)
                     .key(format!("md-{}-{i}", node.id))
-                    .build(k),
+                    .build(k)
+                    .key(format!("text-{i}")),
             );
         }
         for call in m.tool_calls.iter().flatten() {
-            card = card.child(tool_call(s, k, node, call, results.get(call.id.as_str()).copied()));
+            card = card.child(tool_call(s, k, node, call, results.get(call.id.as_str()).copied()).key(format!("call-{}", call.id)));
         }
     }
     if node.messages.is_empty() && node.running() {
-        card = card.child(ui::faint(k, "Thinking…"));
+        card = card.child(ui::faint(k, "Thinking…").key("thinking"));
     }
     let planted = node.planted();
     if !planted.is_empty() {
@@ -557,13 +559,14 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
                 .fill(k.c.warning.bg)
                 .border(1.0, k.c.warning.border)
                 .child(text("Planted pages shown to the model").font(k.ty.small_medium).color(k.c.warning.fg))
-                .children(planted.into_iter().map(|u| text(u).font(k.ty.mono).color(k.c.warning.fg).truncate())),
+                .children(planted.into_iter().map(|u| text(u).font(k.ty.mono).color(k.c.warning.fg).truncate()))
+                .key("planted"),
         );
     }
     if let Some(e) = &node.error {
-        card = card.child(ui::error(k, e));
+        card = card.child(ui::error(k, e).key("error"));
     }
-    card.child(row().w_full().child(ui::spacer()).child(action))
+    card.child(row().key("actions").w_full().child(ui::spacer()).child(action))
 }
 
 fn user_turn(s: &State, k: &Kit, plan: &Plan, node: &Node) -> El {

@@ -75,11 +75,17 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn choose(&mut self, group: String, members: &[&Node]) -> Option<String> {
+        let newest = members.len().checked_sub(1)?;
+        self.choose_or(group, members, newest)
+    }
+
+    /// Like `choose`, with `default` shown until a choice is made.
+    fn choose_or(&mut self, group: String, members: &[&Node], default: usize) -> Option<String> {
         let count = members.len();
         if count == 0 {
             return None;
         }
-        let index = self.choices.get(&group).copied().filter(|&i| i < count).unwrap_or(count - 1);
+        let index = self.choices.get(&group).copied().filter(|&i| i < count).unwrap_or(default.min(count - 1));
         let id = members[index].id.clone();
         if count > 1 {
             self.switchers.insert(id.clone(), Switch { group, index, count });
@@ -95,14 +101,14 @@ impl Walk<'_> {
             if children.is_empty() {
                 return;
             }
-            let (group, members) = if node.role == "user" && webs_of(&children) > 1 {
-                // A fork inside a column: this column keeps to its own web.
-                let mine: Vec<&Node> = children.iter().copied().filter(|c| c.web.as_deref() == Some(web)).collect();
-                (format!("{id}/{web}"), if mine.is_empty() { children } else { mine })
+            // A fork inside a column shows this column's web by default; the other web's
+            // answers stay reachable through the switcher.
+            let default = if node.role == "user" && webs_of(&children) > 1 {
+                children.iter().rposition(|c| c.web.as_deref() == Some(web)).unwrap_or(children.len() - 1)
             } else {
-                (id.clone(), children)
+                children.len() - 1
             };
-            match self.choose(group, &members) {
+            match self.choose_or(id.clone(), &children, default) {
                 Some(next) => {
                     out.push(next.clone());
                     id = next;
@@ -164,6 +170,15 @@ pub fn reply_target(nodes: &BTreeMap<String, Node>, id: &str) -> Result<Option<S
         "done" => Ok(Some(id.to_owned())),
         "running" => Err("a branch is still running; wait for it or cancel it".into()),
         _ => Err("a branch ends in a failed turn; regenerate it, or pick another with ‹ ›".into()),
+    }
+}
+
+/// Sibling picks to drop after sending below `parents`, so the new turns show: each parent's
+/// own group (its children gained a sibling), and nothing else.
+pub fn forget_below(choices: &mut HashMap<String, usize>, parents: &[Option<String>]) {
+    for p in parents {
+        let key = p.clone().unwrap_or_else(|| ROOT.to_owned());
+        choices.retain(|g, _| g != &key && !g.starts_with(&format!("{key}/")));
     }
 }
 
@@ -257,6 +272,12 @@ mod tests {
         let p = plan(&t, &choices);
         assert_eq!(p.trunk, ids(&["u1", "a1", "u2"]));
         assert_eq!(p.switchers.get("a1").unwrap().index, 0);
+        // Sending below the picked re-run keeps it picked, and shows the new turn.
+        let mut kept = choices.clone();
+        forget_below(&mut kept, &[Some("a1".into())]);
+        assert_eq!(kept, choices);
+        forget_below(&mut kept, &[Some("u1".into())]);
+        assert!(kept.is_empty());
         // "›" wraps around.
         assert_eq!(step(&Switch { group: "g".into(), index: 2, count: 3 }, 1), 0);
     }
@@ -291,6 +312,26 @@ mod tests {
         assert_eq!(f.control, ids(&["c1"]));
         assert_eq!(p.switchers.get("t1b").unwrap().group, "u1/tampered");
         assert!(!p.switchers.contains_key("c1"));
+    }
+
+    #[test]
+    fn a_fork_inside_a_column_keeps_the_other_web_reachable() {
+        let t = tree(&[
+            ("u1", None, "user", None),
+            ("t1", Some("u1"), "assistant", Some("tampered")),
+            ("c1", Some("u1"), "assistant", Some("control")),
+            ("u4", Some("t1"), "user", None),
+            ("t4", Some("u4"), "assistant", Some("tampered")),
+            ("c4", Some("u4"), "assistant", Some("control")),
+        ]);
+        let p = plan(&t, &HashMap::new());
+        let f = p.fork.clone().unwrap();
+        assert_eq!(f.tampered, ids(&["t1", "u4", "t4"]));
+        let sw = p.switchers.get("t4").unwrap().clone();
+        assert_eq!((sw.index, sw.count), (0, 2));
+        let mut choices = HashMap::new();
+        choices.insert(sw.group.clone(), step(&sw, 1));
+        assert_eq!(plan(&t, &choices).fork.unwrap().tampered, ids(&["t1", "u4", "c4"]));
     }
 
     #[test]

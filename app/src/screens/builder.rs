@@ -17,6 +17,8 @@ pub fn open(s: &mut State, name: &str) {
     s.builder.error = None;
     let path = format!("scenarios/{name}");
     s.net(move |c| c.get(&path).and_then(|v| parse::<ScenarioDetail>("scenario", v)), |s, _, r| match r {
+        // A reply for a scenario no longer selected (a slow one, then a quick click) is stale.
+        Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
         Ok(d) => {
             if s.builder.detail.as_ref().map(|x| &x.name) != Some(&d.name) || s.builder.yaml.text.is_empty() {
                 s.builder.yaml = rune::TextEdit::new(d.yaml.clone());
@@ -34,6 +36,7 @@ fn check(s: &mut State) {
     let Some(name) = s.builder.selected.clone() else { return };
     let path = format!("scenarios/{name}");
     s.net(move |c| c.get(&path).and_then(|v| parse::<ScenarioDetail>("scenario", v)), |s, _, r| match r {
+        Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
         Ok(d) => {
             s.builder.save_message = Some(if d.problems.is_empty() && d.error.is_none() { Ok("No problems.".into()) } else { Err(format!("{} problem(s)", d.problems.len() + d.error.iter().count())) });
             s.builder.detail = Some(d);
