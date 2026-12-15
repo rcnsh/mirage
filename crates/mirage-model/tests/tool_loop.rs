@@ -196,3 +196,23 @@ async fn caching_can_be_turned_off() {
     let (_, _) = run(&model, &LoopConfig { prompt_caching: false, ..LoopConfig::default() }).await;
     assert_eq!(model.requests()[0], request());
 }
+
+#[tokio::test]
+async fn the_token_limit_also_stops_a_paused_turn() {
+    let mut paused = Response::new(vec![ContentBlock::text("Searching...")], StopReason::PauseTurn);
+    paused.usage.input_tokens = 500;
+    let model = ScriptedModel::new([paused, Response::text_reply("never")]);
+    let (outcome, _) = run(&model, &LoopConfig { token_limit: Some(100), ..LoopConfig::default() }).await;
+    assert_eq!(outcome.unwrap().end, LoopEnd::TokenLimit);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn an_empty_system_prompt_is_never_sent() {
+    for prompt_caching in [true, false] {
+        let model = ScriptedModel::new([]);
+        let request = request().with_system("");
+        run_tool_loop(&model, request, &Tools::new(), &LoopConfig { prompt_caching, ..LoopConfig::default() }, |_| {}).await.unwrap();
+        assert_eq!(model.requests()[0].system, None, "prompt_caching {prompt_caching}");
+    }
+}

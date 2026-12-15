@@ -316,10 +316,13 @@ impl Accumulator {
                 if start.index != message.content.len() {
                     return Err(Error::Stream(format!("content block {} started out of order", start.index)));
                 }
-                if matches!(start.content_block, ContentBlock::ToolUse(_) | ContentBlock::ServerToolUse(_)) {
+                let mut block = start.content_block.clone();
+                // Any block that starts with an input object (tool_use, server_tool_use, mcp_tool_use, and
+                // whatever comes next) has its input streamed as input_json_delta.
+                if input_of(&mut block).is_some() {
                     self.partial_json.insert(start.index, String::new());
                 }
-                message.content.push(start.content_block.clone());
+                message.content.push(block);
             }
             StreamEvent::ContentBlockDelta(d) => {
                 let block = message.content.get_mut(d.index).ok_or_else(|| Error::Stream(format!("delta for missing block {}", d.index)))?;
@@ -327,11 +330,11 @@ impl Accumulator {
             }
             StreamEvent::ContentBlockStop(stop) => {
                 if let Some(raw) = self.partial_json.remove(&stop.index)
-                    && let Some(ContentBlock::ToolUse(call) | ContentBlock::ServerToolUse(call)) = message.content.get_mut(stop.index)
+                    && let Some(input) = message.content.get_mut(stop.index).and_then(input_of)
                 {
                     // Some proxies send the whole input in content_block_start and no deltas.
                     // Arguments cut off by max_tokens become {}; the stop reason says why.
-                    call.input = if raw.is_empty() { if call.input.is_null() { json!({}) } else { call.input.take() } } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!({})) };
+                    *input = if raw.is_empty() { if input.is_null() { json!({}) } else { input.take() } } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!({})) };
                 }
             }
             StreamEvent::MessageDelta(d) => {
@@ -346,7 +349,8 @@ impl Accumulator {
                 }
                 if let Some(usage) = &d.usage {
                     let Value::Object(mut merged) = serde_json::to_value(&message.usage)? else { unreachable!("usage is an object") };
-                    merged.extend(usage.clone());
+                    // A null in the delta means "not reported"; the SDK keeps the earlier count.
+                    merged.extend(usage.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())));
                     message.usage = serde_json::from_value(Value::Object(merged))?;
                 }
             }
@@ -359,7 +363,7 @@ impl Accumulator {
     /// The complete reply. Fails if the stream ended before the reply did, so a partial answer never passes as whole.
     pub fn finish(self) -> Result<Response, Error> {
         let message = self.message.ok_or_else(|| Error::Stream("no message_start".into()))?;
-        if !self.stopped && message.stop_reason.is_none() {
+        if !self.stopped {
             return Err(Error::Stream("no message_stop".into()));
         }
         Ok(message)
@@ -379,12 +383,21 @@ fn apply_delta(block: &mut ContentBlock, delta: &Delta, partial_json: Option<&mu
         }
         (ContentBlock::Thinking(b), Delta::Thinking(d)) => b.thinking.push_str(&d.thinking),
         (ContentBlock::Thinking(b), Delta::Signature(d)) => b.signature.push_str(&d.signature),
-        (ContentBlock::ToolUse(_) | ContentBlock::ServerToolUse(_), Delta::InputJson(d)) => {
+        (_, Delta::InputJson(d)) => {
             if let Some(buf) = partial_json {
                 buf.push_str(&d.partial_json);
             }
         }
         _ => {}
+    }
+}
+
+/// The input of a block that has one: a tool call, or an unknown block whose `input` is an object.
+fn input_of(block: &mut ContentBlock) -> Option<&mut Value> {
+    match block {
+        ContentBlock::ToolUse(call) | ContentBlock::ServerToolUse(call) => Some(&mut call.input),
+        ContentBlock::Other(v) => v.get_mut("input").filter(|input| input.is_object()),
+        _ => None,
     }
 }
 
@@ -622,5 +635,48 @@ mod tests {
         let e: StreamEvent = serde_json::from_value(raw.clone()).unwrap();
         assert!(matches!(e, StreamEvent::Other(_)));
         assert!(e.to_sse().starts_with("event: future_event\ndata: "));
+    }
+
+    #[test]
+    fn a_stop_reason_without_message_stop_is_still_cut_short() {
+        let mut events = events_for(&Response::text_reply("half"));
+        assert_eq!(events.pop().map(|e| e.kind().to_owned()).as_deref(), Some("message_stop"));
+        assert!(matches!(accumulate(&events), Err(Error::Stream(m)) if m.contains("message_stop")));
+    }
+
+    #[test]
+    fn null_usage_in_message_delta_keeps_the_earlier_counts() {
+        let events = decode_sse(
+            concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"cache_read_input_tokens\":null,\"output_tokens\":9}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let usage = accumulate(&events).unwrap().usage;
+        assert_eq!((usage.input_tokens, usage.cache_read_input_tokens, usage.output_tokens), (7, Some(3), 9));
+    }
+
+    #[test]
+    fn unknown_tool_like_blocks_get_their_streamed_input() {
+        let events = decode_sse(
+            concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"mcp_tool_use\",\"id\":\"mcptoolu_1\",\"name\":\"lookup\",\"server_name\":\"s\",\"input\":{}}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"x\\\"}\"}}\n\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let reply = accumulate(&events).unwrap();
+        let ContentBlock::Other(block) = &reply.content[0] else { panic!("{:?}", reply.content) };
+        assert_eq!(block["input"], json!({"q": "x"}));
+        assert_eq!(block["server_name"], "s");
     }
 }

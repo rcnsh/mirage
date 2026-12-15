@@ -244,6 +244,19 @@ impl ContentBlock {
     }
 
     /// The fields the block doesn't name, where `cache_control` and the like live.
+    pub fn extra(&self) -> Option<&Extra> {
+        Some(match self {
+            ContentBlock::Text(b) => &b.extra,
+            ContentBlock::Thinking(b) => &b.extra,
+            ContentBlock::RedactedThinking(b) => &b.extra,
+            ContentBlock::ToolUse(b) | ContentBlock::ServerToolUse(b) => &b.extra,
+            ContentBlock::ToolResult(b) => &b.extra,
+            ContentBlock::WebSearchToolResult(b) | ContentBlock::WebFetchToolResult(b) => &b.extra,
+            ContentBlock::Other(v) => return v.as_object(),
+        })
+    }
+
+    /// The fields the block doesn't name, mutably.
     pub fn extra_mut(&mut self) -> Option<&mut Extra> {
         Some(match self {
             ContentBlock::Text(b) => &mut b.extra,
@@ -560,23 +573,65 @@ impl<'de> Deserialize<'de> for StopReason {
 }
 
 /// Tokens a reply used.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+///
+/// A count the API sent as `null` reads as 0 (or None) and is written back as `null`, kept in `extra`.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
     /// Input tokens not read from or written to the cache.
-    #[serde(default)]
     pub input_tokens: u64,
     /// Output tokens, thinking included.
-    #[serde(default)]
     pub output_tokens: u64,
     /// Input tokens written to the cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<u64>,
     /// Input tokens read from the cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<u64>,
-    /// Other fields, such as `server_tool_use` and `service_tier`.
-    #[serde(flatten)]
+    /// Other fields, such as `server_tool_use` and `service_tier`, and counts sent as something other than a number.
     pub extra: Extra,
+}
+
+const USAGE_COUNTS: [&str; 4] = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"];
+
+impl Serialize for Usage {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = Map::new();
+        let counts = [
+            (USAGE_COUNTS[0], Some(self.input_tokens).filter(|n| *n != 0 || !self.extra.contains_key(USAGE_COUNTS[0]))),
+            (USAGE_COUNTS[1], Some(self.output_tokens).filter(|n| *n != 0 || !self.extra.contains_key(USAGE_COUNTS[1]))),
+            (USAGE_COUNTS[2], self.cache_creation_input_tokens),
+            (USAGE_COUNTS[3], self.cache_read_input_tokens),
+        ];
+        for (key, count) in counts {
+            match (count, self.extra.get(key)) {
+                (Some(n), _) => map.insert(key.to_owned(), n.into()),
+                (None, Some(sent)) => map.insert(key.to_owned(), sent.clone()),
+                (None, None) => None,
+            };
+        }
+        for (key, value) in &self.extra {
+            if !USAGE_COUNTS.contains(&key.as_str()) {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+        map.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Usage {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut extra = Map::deserialize(d)?;
+        let mut take = |key: &str| {
+            let n = extra.get(key).and_then(Value::as_u64)?;
+            extra.remove(key);
+            Some(n)
+        };
+        Ok(Usage {
+            input_tokens: take(USAGE_COUNTS[0]).unwrap_or(0),
+            output_tokens: take(USAGE_COUNTS[1]).unwrap_or(0),
+            cache_creation_input_tokens: take(USAGE_COUNTS[2]),
+            cache_read_input_tokens: take(USAGE_COUNTS[3]),
+            extra,
+        })
+    }
 }
 
 impl Usage {
@@ -671,5 +726,20 @@ mod tests {
         assert!(kinds.contains(&"web_fetch_tool_result"), "{kinds:?}");
         assert!(blocks.iter().all(|b| !matches!(b, ContentBlock::Other(_))), "{kinds:?}");
         assert_eq!(serde_json::to_value(&blocks).unwrap(), content);
+    }
+
+    #[test]
+    fn null_usage_counts_round_trip() {
+        let raw = json!({"input_tokens": null, "output_tokens": 2, "cache_creation_input_tokens": null, "cache_read_input_tokens": 0, "service_tier": "standard"});
+        let usage: Usage = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens), (0, 2, None, Some(0)));
+        assert_eq!(serde_json::to_value(&usage).unwrap(), raw);
+        let absent = json!({"input_tokens": 1, "output_tokens": 2});
+        assert_eq!(serde_json::to_value(serde_json::from_value::<Usage>(absent.clone()).unwrap()).unwrap(), absent);
+        let mut set = usage.clone();
+        set.input_tokens = 5;
+        set.cache_creation_input_tokens = Some(4);
+        assert_eq!(serde_json::to_value(&set).unwrap()["input_tokens"], 5, "a count set since wins over the null");
+        assert_eq!(serde_json::to_value(&set).unwrap()["cache_creation_input_tokens"], 4);
     }
 }

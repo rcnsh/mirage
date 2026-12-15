@@ -5,7 +5,7 @@
 //! `tool_choice` auto, no `thinking` unless the model binds thinking blocks (then adaptive thinking with
 //! `drop_block` and the `thinking-binding-controls-2026-08-01` beta), streamed, and prompt caching on.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::names::{api_id, binds_thinking};
 use crate::types::{Content, ContentBlock, Message, Request, System, Tool, ToolChoice};
@@ -52,31 +52,85 @@ impl Request {
     /// A copy with Inspect's cache breakpoints: automatic caching for the messages (top-level `cache_control`),
     /// and explicit breakpoints on the last system block, the last tool, and the second-to-last cacheable message
     /// block, which gives lookback a fallback when the last block changes.
+    ///
+    /// A request that already carries marks keeps them in place of the automatic and lookback ones, and the
+    /// system and tools are marked only where their scope has none, while there is room under the API's four.
+    /// Inspect refuses a request with more than four; this leaves it for the API to reject.
     pub fn with_cache_breakpoints(&self) -> Request {
-        let mark = || json!({"type": "ephemeral"});
-        let mut request = self.clone();
-        request.cache_control = Some(mark());
-        if let Some(system) = request.system.take() {
-            let mut blocks = match system {
-                System::Text(text) => vec![ContentBlock::text(text)],
-                System::Blocks(blocks) => blocks,
-            };
-            if let Some(extra) = blocks.last_mut().and_then(ContentBlock::extra_mut) {
-                extra.insert("cache_control".into(), mark());
+        let mut request = self.without_empty_system();
+        let system_marks = match &request.system {
+            Some(System::Blocks(blocks)) => marked(blocks),
+            _ => 0,
+        };
+        let tool_marks = request.tools.iter().flatten().filter(|t| t.extra.contains_key("cache_control")).count();
+        let message_marks: usize = request
+            .messages
+            .iter()
+            .map(|m| match &m.content {
+                Content::Blocks(blocks) => marked(blocks),
+                Content::Text(_) => 0,
+            })
+            .sum();
+        let fixed = system_marks + tool_marks + message_marks;
+
+        if fixed == 0 {
+            request.cache_control = Some(mark());
+            request.mark_system();
+            request.mark_last_tool();
+            request.mark_lookback();
+        } else {
+            let mut room = MAX_CACHE_BREAKPOINTS.saturating_sub(fixed);
+            if system_marks == 0 && room > 0 && request.mark_system() {
+                room -= 1;
             }
-            request.system = Some(System::Blocks(blocks));
+            if tool_marks == 0 && room > 0 {
+                request.mark_last_tool();
+            }
         }
-        if let Some(tool) = request.tools.as_mut().and_then(|t| t.last_mut()) {
+        request
+    }
+
+    /// A copy without empty system text, which Inspect never sent (the API rejects an empty text block).
+    pub fn without_empty_system(&self) -> Request {
+        let mut request = self.clone();
+        request.system = match request.system.take() {
+            Some(System::Text(text)) if text.is_empty() => None,
+            Some(System::Blocks(blocks)) => {
+                let blocks: Vec<ContentBlock> = blocks.into_iter().filter(|b| !matches!(b, ContentBlock::Text(t) if t.text.is_empty())).collect();
+                (!blocks.is_empty()).then_some(System::Blocks(blocks))
+            }
+            other => other,
+        };
+        request
+    }
+
+    /// Marks the last system block, turning a string into a block. False if there is no system prompt.
+    fn mark_system(&mut self) -> bool {
+        let Some(system) = self.system.take() else { return false };
+        let mut blocks = match system {
+            System::Text(text) => vec![ContentBlock::text(text)],
+            System::Blocks(blocks) => blocks,
+        };
+        let marked = blocks.last_mut().and_then(ContentBlock::extra_mut).map(|extra| extra.insert("cache_control".into(), mark())).is_some();
+        self.system = Some(System::Blocks(blocks));
+        marked
+    }
+
+    fn mark_last_tool(&mut self) {
+        if let Some(tool) = self.tools.as_mut().and_then(|t| t.last_mut()) {
             tool.extra.insert("cache_control".into(), mark());
         }
+    }
+
+    fn mark_lookback(&mut self) {
         let mut seen = 0;
-        'messages: for message in request.messages.iter_mut().rev() {
+        for message in self.messages.iter_mut().rev() {
             match &mut message.content {
                 // A string counts as a block but can't carry a mark.
                 Content::Text(_) => {
                     seen += 1;
                     if seen >= 2 {
-                        break;
+                        return;
                     }
                 }
                 Content::Blocks(blocks) => {
@@ -89,21 +143,30 @@ impl Request {
                             if let Some(extra) = block.extra_mut() {
                                 extra.insert("cache_control".into(), mark());
                             }
-                            break 'messages;
+                            return;
                         }
                     }
                 }
             }
         }
-        request
     }
+}
+
+/// The most cache breakpoints the API takes in one request.
+const MAX_CACHE_BREAKPOINTS: usize = 4;
+
+fn mark() -> Value {
+    json!({"type": "ephemeral"})
+}
+
+fn marked(blocks: &[ContentBlock]) -> usize {
+    blocks.iter().filter(|b| b.extra().is_some_and(|extra| extra.contains_key("cache_control"))).count()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{ThinkingBlock, ToolResultBlock, ToolUseBlock};
-    use serde_json::Value;
 
     fn web_tools() -> Vec<Tool> {
         let schema = |arg: &str| json!({"type": "object", "properties": {arg: {"type": "string"}}, "required": [arg], "additionalProperties": false});
@@ -161,5 +224,47 @@ mod tests {
             .collect();
         assert_eq!(marked, [(2, 0)], "the first of two tool results, as in the recorded log");
         assert_eq!(serde_json::to_value(&req).unwrap()["cache_control"], Value::Null, "the original is untouched");
+    }
+
+    #[test]
+    fn empty_system_text_is_dropped() {
+        for system in [System::Text(String::new()), System::Blocks(vec![ContentBlock::text("")])] {
+            let req = Request { system: Some(system), ..Request::for_model("haiku-5-5").with_message(Message::user("hi")) };
+            assert_eq!(req.with_cache_breakpoints().system, None);
+            assert_eq!(req.without_empty_system().system, None);
+        }
+        let kept = Request::for_model("haiku-5-5").with_system(System::Blocks(vec![ContentBlock::text(""), ContentBlock::text("rules")]));
+        assert_eq!(kept.without_empty_system().system, Some(System::Blocks(vec![ContentBlock::text("rules")])));
+    }
+
+    fn marked_message(text: &str) -> Message {
+        let mut block = ContentBlock::text(text);
+        block.extra_mut().unwrap().insert("cache_control".into(), json!({"type": "ephemeral"}));
+        Message::user_blocks(vec![block])
+    }
+
+    fn count_marks(body: &Value) -> usize {
+        body.to_string().matches("\"cache_control\"").count() - usize::from(body.get("cache_control").is_some())
+    }
+
+    #[test]
+    fn existing_marks_count_against_the_four() {
+        let full = Request::for_model("haiku-5-5")
+            .with_system("The date.")
+            .with_tools(web_tools())
+            .with_message(marked_message("a"))
+            .with_message(Message::assistant(vec![ContentBlock::text("b")]))
+            .with_message(marked_message("c"))
+            .with_message(Message::assistant(vec![ContentBlock::text("d")]))
+            .with_message(marked_message("e"));
+        let body = serde_json::to_value(full.with_cache_breakpoints()).unwrap();
+        assert_eq!(count_marks(&body), 4, "three of the caller's and the system's; the tools get none");
+        assert!(body.get("cache_control").is_none(), "the caller's marks replace automatic caching");
+        assert!(body["system"][0].get("cache_control").is_some());
+        assert!(body["tools"][1].get("cache_control").is_none());
+
+        let one = Request::for_model("haiku-5-5").with_system("The date.").with_tools(web_tools()).with_message(marked_message("a"));
+        let body = serde_json::to_value(one.with_cache_breakpoints()).unwrap();
+        assert_eq!(count_marks(&body), 3, "the caller's, the system's and the last tool's; no lookback");
     }
 }

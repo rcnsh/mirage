@@ -98,7 +98,7 @@ pub enum LoopEnd {
     },
     /// `max_model_calls` was reached while the model was still calling tools.
     MaxModelCalls,
-    /// `token_limit` was reached; the last reply's tool calls were not run.
+    /// `token_limit` was reached; the last reply's tool calls were not run (nor a paused turn continued).
     TokenLimit,
 }
 
@@ -164,7 +164,7 @@ where
         out.messages.push(message);
     };
     for _ in 0..config.max_model_calls {
-        let outgoing = if config.prompt_caching { request.with_cache_breakpoints() } else { request.clone() };
+        let outgoing = if config.prompt_caching { request.with_cache_breakpoints() } else { request.without_empty_system() };
         let reply = match model.generate(&outgoing).await {
             Ok(reply) => reply,
             Err(Error::ContentFiltered { message }) => {
@@ -180,16 +180,17 @@ where
         push(&mut request, &mut out, reply.to_message());
         out.responses.push(reply);
 
-        if calls.is_empty() {
-            if stop == Some(StopReason::PauseTurn) {
-                continue;
-            }
+        let paused = stop == Some(StopReason::PauseTurn);
+        if calls.is_empty() && !paused {
             out.end = LoopEnd::Answered(stop);
             return Ok(out);
         }
         if config.token_limit.is_some_and(|limit| out.usage.total() >= limit) {
             out.end = LoopEnd::TokenLimit;
             return Ok(out);
+        }
+        if calls.is_empty() {
+            continue;
         }
         let results = join_all(calls.iter().map(|call| executor.execute(call))).await;
         let blocks = calls.iter().zip(&results).map(|(call, result)| tool_result(&call.id, result)).collect();
