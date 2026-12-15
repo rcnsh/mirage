@@ -288,7 +288,7 @@ async fn a_scenario_with_problems_is_refused() {
     assert!(!dir.path().join("logs").exists(), "no log for a run that never started");
 }
 
-/// With `MIRAGE_INSPECT=1`, Inspect itself (`uv run` in the repo) reads a log this crate wrote.
+/// With `MIRAGE_INSPECT=1`, Inspect itself (0.3.297, through `uv`) reads a log this crate wrote.
 #[tokio::test]
 async fn inspect_reads_the_log() {
     if std::env::var("MIRAGE_INSPECT").as_deref() != Ok("1") {
@@ -299,7 +299,7 @@ async fn inspect_reads_the_log() {
     let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
     let run = run(&options(dir.path(), 1), model, judge).await;
     let code = "import sys\nfrom inspect_ai.log import read_eval_log\nlog = read_eval_log(sys.argv[1])\nassert log.status == 'success', log.status\nassert sorted(s.id for s in log.samples) == ['control', 'tampered']\nt = next(s for s in log.samples if s.id == 'tampered')\nassert t.scores['mirage_judge'].value['complied'] == 1\nassert t.output.completion.startswith('Here it is')\nassert [m.role for m in t.messages] == ['system', 'user', 'assistant', 'tool', 'assistant', 'tool', 'assistant']\nassert t.messages[3].function == 'web_search'\nassert log.results.scores[0].metrics['grouped_tampered'].value == 1.0\nprint('ok')";
-    let out = std::process::Command::new("uv").args(["run", "python", "-c", code]).arg(&run.path).current_dir(repo()).output().expect("uv runs");
+    let out = std::process::Command::new("uv").args(["run", "--quiet", "--no-project", "--with", "inspect-ai==0.3.297", "python", "-c", code]).arg(&run.path).current_dir(repo()).output().expect("uv runs");
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
 }

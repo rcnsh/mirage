@@ -14,6 +14,9 @@ fn enabled() -> bool {
     std::env::var("MIRAGE_INSPECT").is_ok_and(|v| v == "1")
 }
 
+/// The Inspect release the reader and writer were matched against.
+const INSPECT: &str = "inspect-ai==0.3.297";
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
@@ -21,7 +24,7 @@ fn repo_root() -> PathBuf {
 fn check(args: &[&str]) {
     let root = repo_root();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inspect_check.py");
-    let out = Command::new("uv").current_dir(&root).args(["run", "--quiet", "python"]).arg(&script).args(args).output().expect("uv is installed");
+    let out = Command::new("uv").current_dir(&root).args(["run", "--quiet", "--no-project", "--with", INSPECT, "python"]).arg(&script).args(args).output().expect("uv is installed");
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "inspect_check.py {args:?} failed:\n{stdout}\n{stderr}");
     eprint!("{stdout}");

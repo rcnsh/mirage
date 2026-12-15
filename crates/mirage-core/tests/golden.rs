@@ -1,4 +1,4 @@
-//! Replays what the Python version showed the model (`scripts/golden.py`) through the Rust world.
+//! Replays what the Python version showed the model (`scripts/golden.py` at commit ca703cd, which wrote `goldens/` from the Python before it was removed) through the Rust world.
 //!
 //! The goldens and snapshots hold third-party page text, so they aren't in the repo: set
 //! `MIRAGE_GOLDENS` and `MIRAGE_SNAPSHOTS` to their folders to run this; without them it skips.

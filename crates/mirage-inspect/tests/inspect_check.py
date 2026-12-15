@@ -1,4 +1,4 @@
-"""Check that Inspect accepts logs mirage-inspect wrote. `tests/inspect.rs` runs it with `uv run`.
+"""Check that Inspect accepts logs mirage-inspect wrote. `tests/inspect.rs` runs it with `uv run --no-project --with inspect-ai==0.3.297`.
 
     python inspect_check.py log <file.eval> <expected.json>   # read header-only and full, compare
     python inspect_check.py view <log_dir> <file name>        # Inspect View lists and opens it
