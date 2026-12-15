@@ -6,10 +6,12 @@
 //! on the runtime the service was made on.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use futures::FutureExt;
 use indexmap::IndexMap;
 use mirage_core::{Live, Scenario, Snapshot, VARIANTS, Variant, World, load_scenario};
 use mirage_inspect::ChatMessage;
@@ -560,7 +562,16 @@ impl Inner {
         let token = CancellationToken::new();
         state.tasks.insert(node_id.to_owned(), token.clone());
         let (inner, chat_id, node_id) = (self.clone(), chat_id.to_owned(), node_id.to_owned());
-        self.runtime.spawn(async move { inner.run(chat_id, node_id, token).await });
+        self.runtime.spawn(async move {
+            // A panic in the engine (or the web under it) still ends the turn, so it never stays running.
+            let run = AssertUnwindSafe(inner.run(&chat_id, &node_id, token)).catch_unwind().await;
+            let (outcome, world) = run.unwrap_or_else(|panic| {
+                let why = panic.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+                tracing::error!("chat {chat_id} turn {node_id} panicked: {why}");
+                (Outcome::Failed(format!("panic: {why}")), None)
+            });
+            inner.finish(&chat_id, &node_id, outcome, world.as_deref());
+        });
     }
 
     /// The engine and context for a turn, or why it can't start.
@@ -595,13 +606,13 @@ impl Inner {
         Ok((engine, ctx))
     }
 
-    async fn run(self: Arc<Self>, chat_id: String, node_id: String, cancel: CancellationToken) {
-        let (outcome, world) = match self.prepare(&chat_id, &node_id) {
+    async fn run(&self, chat_id: &str, node_id: &str, cancel: CancellationToken) -> (Outcome, Option<Arc<World>>) {
+        match self.prepare(chat_id, node_id) {
             // Setup failures (a scenario folder gone, an engine this process lacks) are the turn's error too.
             Err(e) => (Outcome::Failed(e.to_string()), None),
             Ok((engine, ctx)) => {
                 let world = ctx.world.clone();
-                let on_message = |message: ChatMessage| self.on_message(&chat_id, &node_id, &world, &message);
+                let on_message = |message: ChatMessage| self.on_message(chat_id, node_id, &world, &message);
                 let outcome = tokio::select! {
                     turn = engine.turn(ctx, &on_message) => match turn {
                         Ok(turn) => Outcome::Done(turn),
@@ -614,8 +625,7 @@ impl Inner {
                 };
                 (outcome, Some(world))
             }
-        };
-        self.finish(&chat_id, &node_id, outcome, world.as_deref());
+        }
     }
 
     fn on_message(&self, chat_id: &str, node_id: &str, world: &World, message: &ChatMessage) {

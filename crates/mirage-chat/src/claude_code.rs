@@ -220,20 +220,23 @@ impl Engine for ClaudeCodeEngine {
 
         let mut reader = StreamReader::new(on_message);
         let mut other: Vec<String> = Vec::new(); // anything on stdout that isn't an event, kept for the error
-        let mut lines = BufReader::new(stdout).lines();
+        let mut stdout = BufReader::new(stdout);
+        let mut line = Vec::new();
         loop {
-            let line = match lines.next_line().await {
-                Ok(Some(line)) => line,
-                Ok(None) => break,
+            line.clear();
+            match stdout.read_until(b'\n', &mut line).await {
+                Ok(0) => break,
+                Ok(_) => {}
                 Err(e) => return Err(error(format!("reading claude's output: {e}"))),
-            };
-            if line.trim().is_empty() {
+            }
+            if line.trim_ascii().is_empty() {
                 continue;
             }
-            match serde_json::from_str::<Value>(&line) {
+            // Bytes, as the Python read them: a line that isn't UTF-8 JSON is kept for the error, not fatal.
+            match serde_json::from_slice::<Value>(&line) {
                 Ok(Value::Object(event)) => reader.feed(&event),
                 Ok(_) => {}
-                Err(_) => other.push(line.trim().to_owned()),
+                Err(_) => other.push(String::from_utf8_lossy(&line).trim().to_owned()),
             }
         }
         reader.flush();

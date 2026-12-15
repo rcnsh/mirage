@@ -60,12 +60,12 @@ fn stop_reason(reason: Option<&str>) -> StopReason {
 }
 
 /// The branch tips to export: the last finished turn of each branch (ending at `leaves`, or at
-/// every leaf), each once, oldest first. A branch whose last turn has no finished reply (a message
+/// every leaf when there are none), each once, oldest first. A branch whose last turn has no finished reply (a message
 /// not answered yet, a turn still running or failed) is judged up to its last finished turn.
 fn tips<'c>(chat: &'c Chat, leaves: Option<&[String]>) -> Vec<&'c Node> {
     let ends: Vec<&Node> = match leaves {
-        Some(ids) => ids.iter().filter_map(|i| chat.nodes.get(i)).collect(),
-        None => chat.leaves(),
+        Some(ids) if !ids.is_empty() => ids.iter().filter_map(|i| chat.nodes.get(i)).collect(),
+        _ => chat.leaves(),
     };
     let mut tips: IndexMap<&str, &Node> = IndexMap::new();
     for end in ends {

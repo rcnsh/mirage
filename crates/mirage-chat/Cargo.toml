@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+futures.workspace = true
 hex.workspace = true
 indexmap.workspace = true
 mirage-core.workspace = true

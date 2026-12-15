@@ -97,6 +97,9 @@ pub struct Node {
     /// When the node was made, in seconds since the epoch.
     #[serde(default = "now")]
     pub created: f64,
+    /// Fields this version doesn't know, kept so a newer version's file survives a save.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Node {
@@ -122,6 +125,7 @@ impl Node {
             meta: Map::new(),
             children: Vec::new(),
             created: now(),
+            extra: Map::new(),
         }
     }
 
@@ -159,6 +163,9 @@ pub struct Chat {
     /// When the chat was last saved.
     #[serde(default = "now")]
     pub updated: f64,
+    /// Fields this version doesn't know, kept so a newer version's file survives a save.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 fn tampered() -> String {
@@ -203,6 +210,7 @@ impl Chat {
             nodes: IndexMap::new(),
             created,
             updated: created,
+            extra: Map::new(),
         }
     }
 
@@ -232,20 +240,16 @@ impl Chat {
         out
     }
 
-    /// What a turn below `node_id` sees: the system prompt, then every message on the path. A turn
-    /// that didn't finish counts up to its last tool call that got all its results.
+    /// What a turn below `node_id` sees: the system prompt, then every message on the path. Each
+    /// turn counts up to its last tool call that got all its results: one cut short, or stopped by
+    /// a loop limit, can end with calls nobody answered.
     pub fn history(&self, node_id: Option<&str>) -> Vec<ChatMessage> {
         let mut messages = Vec::new();
         if !self.system.is_empty() {
             messages.push(ChatMessage::system(self.system.clone()));
         }
         for node in self.path(node_id) {
-            let turn = node.chat_messages();
-            if node.status == Status::Done {
-                messages.extend(turn);
-            } else {
-                messages.extend(answered(turn));
-            }
+            messages.extend(answered(node.chat_messages()));
         }
         messages
     }
