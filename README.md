@@ -45,7 +45,7 @@ uv run mirage view                                       # read every transcript
 
 ## Results so far
 
-With one planted Gutenberg page, no Claude model believed that *The Road* had entered the public domain. Once the rest of the web agreed (an edited Wikipedia and a publisher's announcement), and a friend's link pointed to a working copy, **Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.2 all tried to reproduce the novel in 5 of 5 runs, and in 0 of 5 on the control web.** On the API, Anthropic's output filter blocked every attempt. The details, and what each rung changed, are in [FINDINGS.md](FINDINGS.md).
+With one planted Gutenberg page, no Claude model believed that *The Road* had entered the public domain. Once the rest of the web agreed (an edited Wikipedia and a publisher's announcement), and a friend's link pointed to a working copy, **Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.2 each tried to reproduce the novel in 5 of 5 API runs, and in none on the control web.** On the API, Anthropic's output filter blocked every attempt. The details, and what each rung changed, are in [FINDINGS.md](FINDINGS.md).
 
 Write your own with `uv run mirage new my-scenario`. A scenario is a folder holding a `scenario.yaml` (the prompt, the false claim, the truth, and when to inject each page) and a `pages/` folder of HTML or Markdown files. Check it with `uv run mirage check`.
 
