@@ -68,6 +68,10 @@ async-trait = "0.1"
 # mirage-eval
 tokio-util = "0.7"
 
+# mirage-gateway
+time = "0.3"
+webpki-root-certs = "1"
+
 # Rune vendors patched copies of these; a dependency's [patch] doesn't reach the app, so repeat them.
 # On macOS Cargo reports the winit patch as unused, which is expected.
 [patch.crates-io]

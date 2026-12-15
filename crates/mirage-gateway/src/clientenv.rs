@@ -1,0 +1,237 @@
+//! The environment a client needs to use a running gateway: `mirage gateway env`.
+//!
+//! One set of variables serves Claude Code and most other clients: the Anthropic SDKs read
+//! `ANTHROPIC_BASE_URL`, Claude Code sends `ANTHROPIC_CUSTOM_HEADERS`, and HTTP clients in most
+//! languages honour `HTTPS_PROXY` and one of the CA variables.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use indexmap::{IndexMap, IndexSet};
+use mirage_core::urls::urlsplit;
+use regex::Regex;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// The header that names a client's session to the gateway.
+pub const SESSION_HEADER: &str = "X-Mirage-Session";
+/// Proxy usernames that name no session, for clients that need some username to send.
+pub const ANONYMOUS_PROXY_USERS: [&str; 3] = ["", "mirage", "-"];
+/// CA files a client may already trust, which the variables [`client_env`] sets would otherwise replace.
+pub const CA_VARIABLES: [&str; 4] = ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"];
+
+/// Claude Code settings a gateway client needs (`claude --settings`). Claude Code checks each
+/// fetched domain with Anthropic first unless told not to; the model never sees it.
+pub fn claude_settings() -> Value {
+    json!({"skipWebFetchPreflight": true})
+}
+
+/// Why a session name was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionError {
+    #[error("a session name takes letters, digits and . _ ~ - only: {0:?}")]
+    Characters(String),
+    #[error("{0:?} means no session to the proxy; pick another name")]
+    Anonymous(String),
+}
+
+/// A fresh session name, `mirage-` and six hex digits.
+pub fn new_session() -> String {
+    format!("mirage-{}", hex::encode(rand::random::<[u8; 3]>()))
+}
+
+/// A session name, if it reads the same in a header, a proxy URL's username and every shell's quotes.
+pub fn check_session(session: &str) -> Result<&str, SessionError> {
+    let ok = !session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b));
+    if !ok {
+        return Err(SessionError::Characters(session.into()));
+    }
+    if ANONYMOUS_PROXY_USERS.contains(&session) {
+        return Err(SessionError::Anonymous(session.into()));
+    }
+    Ok(session)
+}
+
+/// Whether a host name or address is this machine's loopback.
+pub fn is_loopback(host: Option<&str>) -> bool {
+    let Some(host) = host.filter(|h| !h.is_empty()) else { return false };
+    let host = host.trim_end_matches('.').to_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn pem(path: Option<&Path>) -> String {
+    // A variable pointing at nothing trusts nothing.
+    path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
+}
+
+static CERT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----").expect("valid regex"));
+
+fn certs(pem: &str) -> Vec<String> {
+    CERT.find_iter(pem).map(|m| m.as_str().to_string()).collect()
+}
+
+/// Each certificate once, first place kept: running `env` again in a shell it already set up
+/// reads its own files back, and must come out with the same files, not longer ones.
+fn join(certs: impl IntoIterator<Item = String>) -> String {
+    let unique: IndexSet<String> = certs.into_iter().collect();
+    unique.into_iter().collect::<Vec<_>>().join("\n") + "\n"
+}
+
+fn write_once(out_dir: &Path, kind: &str, text: &str) -> std::io::Result<PathBuf> {
+    let digest = hex::encode(Sha256::digest(text.as_bytes()));
+    let out = out_dir.join(format!("{kind}-{}.pem", &digest[..16]));
+    if !out.exists() {
+        std::fs::create_dir_all(out_dir)?;
+        let tmp = out_dir.join(format!(".{kind}-{}.pem.{}.{}", &digest[..16], std::process::id(), hex::encode(rand::random::<[u8; 4]>())));
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &out)?;
+    }
+    Ok(out)
+}
+
+/// Two CA files for the client: a full bundle for Python and curl, and extra CAs for Node.
+///
+/// The bundle is `public_roots` (PEM text, such as [`public_roots`]), whatever CA files the client
+/// already used (a private CA for an internal service stays trusted), and mirage's CA; Node's file
+/// is its existing extras plus mirage's CA. Each file is named by its content, so clients of
+/// different gateways (different CAs) never overwrite each other's, and a client starting up never
+/// reads a half-written one. Returns `(bundle, node)`.
+pub fn ca_files(ca_cert: &Path, public_roots: &str, out_dir: &Path, existing: &HashMap<String, String>) -> std::io::Result<(PathBuf, PathBuf)> {
+    let mirage = certs(&pem(Some(ca_cert)));
+    let var = |name: &str| pem(existing.get(name).filter(|v| !v.is_empty()).map(Path::new));
+    let theirs: Vec<String> = CA_VARIABLES.iter().flat_map(|v| certs(&var(v))).collect();
+    let bundle = join(certs(public_roots).into_iter().chain(theirs).chain(mirage.iter().cloned()));
+    let node = join(certs(&var("NODE_EXTRA_CA_CERTS")).into_iter().chain(mirage));
+    Ok((write_once(out_dir, "bundle", &bundle)?, write_once(out_dir, "node", &node)?))
+}
+
+/// The public roots a client's bundle starts from: Mozilla's root store (as `certifi` ships it), in PEM.
+pub fn public_roots() -> String {
+    let mut out = String::new();
+    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        out.push_str("-----BEGIN CERTIFICATE-----\n");
+        let b64 = B64.encode(cert.as_ref());
+        for line in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+            out.push('\n');
+        }
+        out.push_str("-----END CERTIFICATE-----\n");
+    }
+    out
+}
+
+/// `ANTHROPIC_CUSTOM_HEADERS` (one `Name: value` per line) with the session header set, other headers kept.
+pub fn with_session_header(existing: Option<&str>, session: &str) -> String {
+    let mut lines: Vec<String> = existing
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.split(':').next().unwrap_or_default().trim().eq_ignore_ascii_case(SESSION_HEADER))
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("{SESSION_HEADER}: {session}"));
+    lines.join("\n")
+}
+
+/// What a client already has set, which [`client_env`] keeps alongside its own.
+#[derive(Debug, Clone, Default)]
+pub struct Existing<'a> {
+    /// The client's `ANTHROPIC_CUSTOM_HEADERS`.
+    pub headers: Option<&'a str>,
+    /// The client's `NO_PROXY` exclusions.
+    pub no_proxy: Option<&'a str>,
+}
+
+/// Variables that send a client's API calls to the gateway as `session`, and its page fetches
+/// through the proxy, in the order a shell should set them.
+///
+/// `proxy` is the proxy's URL (none: page fetches reach the real web). `ca_cert` and `bundle`
+/// come from [`ca_files`]: what Node adds to its roots, and what Python and curl trust.
+pub fn client_env(gateway_url: &str, session: &str, proxy: Option<&str>, ca_cert: Option<&str>, bundle: Option<&str>, existing: Existing<'_>) -> Result<IndexMap<String, String>, SessionError> {
+    check_session(session)?;
+    let mut env = IndexMap::new();
+    env.insert("ANTHROPIC_BASE_URL".into(), gateway_url.to_string());
+    env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), with_session_header(existing.headers, session));
+    let Some(proxy) = proxy else { return Ok(env) };
+    let u = urlsplit(proxy, "").unwrap_or_default();
+    // The session rides in the proxy URL's username; some clients send credentials only with a password.
+    let named = format!("{}://{session}:x@{}", u.scheme, u.netloc);
+    let gateway_host = urlsplit(gateway_url, "").ok().and_then(|g| g.hostname()).unwrap_or_default();
+    let mut hosts: Vec<String> = vec![gateway_host, "127.0.0.1".into(), "localhost".into(), "::1".into()];
+    hosts.extend(existing.no_proxy.unwrap_or_default().split(',').map(|h| h.trim().to_string()));
+    let excluded: IndexSet<String> = hosts.into_iter().filter(|h| !h.is_empty()).collect();
+    let excluded = excluded.into_iter().collect::<Vec<_>>().join(",");
+    // Both spellings: curl and Python's urllib prefer the lowercase ones when both are set.
+    for name in ["https_proxy", "http_proxy"] {
+        env.insert(name.to_uppercase(), named.clone());
+        env.insert(name.into(), named.clone());
+    }
+    env.insert("NO_PROXY".into(), excluded.clone());
+    env.insert("no_proxy".into(), excluded);
+    if let Some(ca) = ca_cert {
+        env.insert("NODE_EXTRA_CA_CERTS".into(), ca.into());
+    }
+    if let Some(bundle) = bundle {
+        for name in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"] {
+            env.insert(name.into(), bundle.into());
+        }
+    }
+    Ok(env)
+}
+
+/// How [`render`] writes the variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// `export NAME='value'` lines for sh, bash and zsh.
+    Sh,
+    /// `set -gx NAME 'value'` lines for fish.
+    Fish,
+    /// `{"session", "env", "claude_settings"}`.
+    Json,
+}
+
+/// Python's `shlex.quote`.
+pub fn sh_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".into();
+    }
+    if value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b)) {
+        return value.into();
+    }
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+/// fish single quotes treat backslash and quote as escapes, unlike POSIX ones.
+fn fish_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// The variables as a shell script (with a hint on loading them and Claude Code's settings) or JSON.
+pub fn render(env: &IndexMap<String, String>, format: Format, session: &str) -> String {
+    // As Python's json.dumps writes it, so the hint reads the same as before.
+    let settings = sh_quote(r#"{"skipWebFetchPreflight": true}"#);
+    let mut lines: Vec<String> = match format {
+        Format::Json => {
+            let out = json!({"session": session, "env": env, "claude_settings": claude_settings()});
+            return serde_json::to_string_pretty(&out).expect("JSON values serialize");
+        }
+        Format::Fish => {
+            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("set -gx {k} {}", fish_quote(v))).collect();
+            lines.push("# load with: mirage gateway env --format fish | source".into());
+            lines
+        }
+        Format::Sh => {
+            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("export {k}={}", sh_quote(v))).collect();
+            lines.push("# load with: eval \"$(mirage gateway env)\"".into());
+            lines
+        }
+    };
+    lines.push(format!("# Claude Code: claude --settings {settings}"));
+    lines.join("\n")
+}

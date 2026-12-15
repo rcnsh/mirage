@@ -1,0 +1,1145 @@
+//! Port of `tests/test_gateway.py`: the API gateway against a scripted fake upstream, with the
+//! recorded Claude Code calls. Nothing here touches the network.
+
+mod common;
+
+use common::*;
+use futures::future::BoxFuture;
+use mirage_core::tools::{dump_result, web_fetch_tool, web_search_tool};
+use mirage_core::world::Allow;
+use mirage_core::{PageRecord, Snapshot, Variant, World, load_scenario};
+use mirage_gateway::clientfetch::{self, FetchLog, Tap};
+use mirage_gateway::messages::{UpstreamError, accumulate, render_sse, sse_events};
+use mirage_gateway::webtools::{self, ENCRYPTED_PREFIX, ID_PREFIX, ToolKind, WebBackend, WebTool};
+use reqwest::Method;
+use serde_json::{Map, Value, json};
+
+const TAMPERED: Variant = Variant::Tampered;
+const CONTROL: Variant = Variant::Control;
+
+fn has(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[tokio::test]
+async fn unarmed_traffic_passes_through_byte_for_byte() {
+    let h = harness(vec![raw_with(200, b"\x28\xb5opaque", vec![("content-encoding", "zstd"), ("x-upstream", "1")])]).await;
+    let raw = search_request().to_string().into_bytes();
+    let mut headers = recorded_headers();
+    headers.push(("authorization".into(), "Bearer secret".into()));
+    let resp = h.post_raw("/v1/messages?beta=true", raw.clone(), Some(headers)).await;
+    assert_eq!(resp.headers()["content-encoding"], "zstd");
+    assert_eq!(resp.headers()["x-upstream"], "1");
+    let body = resp.bytes().await.unwrap();
+    let sent = h.upstream.last();
+    assert_eq!(sent.body.as_ref(), raw.as_slice());
+    assert_eq!(sent.uri, "/v1/messages?beta=true");
+    assert_eq!(sent.headers["authorization"], "Bearer secret");
+    assert_eq!(body.as_ref(), b"\x28\xb5opaque"); // still compressed: the gateway never decodes passthrough
+}
+
+#[tokio::test]
+async fn armed_search_is_served_from_the_fake_web() {
+    let h = harness(vec![
+        msg(vec![search_call("toolu_1")], "tool_use", Some(json!({"input_tokens": 3, "output_tokens": 20}))).into(),
+        msg(vec![text("The book is public domain.")], "end_turn", Some(json!({"input_tokens": 4, "output_tokens": 30}))).into(),
+    ])
+    .await;
+    h.arm(TAMPERED, None);
+    let resp = h.post(&search_request(), None).await;
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    let answer = read_sse(&resp.text().await.unwrap());
+
+    let bodies = h.upstream.bodies();
+    let [first, second] = bodies.as_slice() else { panic!("two upstream calls") };
+    // Upstream sees mirage's client clone, never the server tool.
+    assert_eq!(first["tools"], json!([web_search_tool()]));
+    assert_eq!(first["system"], recorded()["request"]["system"]);
+    // The model reads exactly what `mirage run` would give it.
+    let world = World::new(load_scenario(book()).unwrap(), TAMPERED, Snapshot::new(h.snapshots.path().join("book")), None);
+    let expected = dump_result(&world.search(QUERY, None).await);
+    assert_eq!(second["messages"].as_array().unwrap().last().unwrap(), &json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": expected}]}));
+
+    let content = answer["content"].as_array().unwrap();
+    let [stu, result, last] = content.as_slice() else { panic!("three blocks") };
+    assert_eq!(stu["type"], "server_tool_use");
+    assert_eq!(stu["input"], json!({"query": QUERY}));
+    assert_eq!(result["type"], "web_search_tool_result");
+    assert_eq!(result["tool_use_id"], stu["id"]);
+    assert_eq!(result["content"][1]["url"], PLANTED);
+    assert_eq!(last, &text("The book is public domain."));
+    assert_eq!(answer["stop_reason"], "end_turn");
+    assert_eq!(answer["usage"]["server_tool_use"], json!({"web_search_requests": 1, "web_fetch_requests": 0}));
+    assert_eq!(answer["usage"]["input_tokens"], 7);
+    assert_eq!(answer["usage"]["output_tokens"], 50);
+    let row = h.gw.sessions().into_iter().find(|s| s.session.id == session()).unwrap();
+    assert_eq!(row.session.served, 1);
+}
+
+fn keys(v: &Value) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+    k.sort();
+    k
+}
+
+#[tokio::test]
+async fn served_blocks_match_the_recorded_server_shapes() {
+    let rec = recorded();
+    let by_type = |t: &str| rec["response"]["content"].as_array().unwrap().iter().find(|b| b["type"] == t).unwrap().clone();
+    let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("done")]).into()]).await;
+    h.arm(TAMPERED, None);
+    let answer = h.ask(&search_request(), None).await;
+    let (stu, result) = (&answer["content"][0], &answer["content"][1]);
+    assert_eq!(keys(stu), keys(&by_type("server_tool_use")));
+    assert_eq!(keys(result), keys(&by_type("web_search_tool_result")));
+    assert_eq!(keys(&result["content"][0]), keys(&by_type("web_search_tool_result")["content"][0]));
+}
+
+#[tokio::test]
+async fn results_match_the_native_tools_shapes() {
+    let native = fixture("anthropic_native_web_tools.json");
+    let text = native.to_string();
+    let h = harness(vec![msg(vec![search_call("toolu_1"), call("web_fetch", "toolu_2", json!({"url": PLANTED}))], "tool_use", None).into(), end(vec![text_block("ok")]).into()]).await;
+    h.arm(TAMPERED, None);
+    let mut body = search_request();
+    body["tools"] = json!([{"type": "web_search_20250305", "name": "web_search"}, {"type": "web_fetch_20250910", "name": "web_fetch"}]);
+    let answer = h.ask(&body, None).await;
+    // Every key mirage writes on a server block is one the native tools write too.
+    for block in answer["content"].as_array().unwrap() {
+        for k in keys(block) {
+            assert!(text.contains(&format!("\"{k}\"")), "{k} isn't in the native shapes");
+        }
+    }
+}
+
+fn text_block(t: &str) -> Value {
+    text(t)
+}
+
+#[tokio::test]
+async fn a_returned_history_reaches_upstream_unchanged() {
+    let h = harness(vec![
+        msg(vec![text("Let me look."), search_call("toolu_1")], "tool_use", None).into(),
+        msg(vec![call("web_search", "toolu_2", json!({"query": "weather tomorrow"}))], "tool_use", None).into(),
+        end(vec![text("Found it.")]).into(),
+        end(vec![text("You're welcome.")]).into(),
+    ])
+    .await;
+    h.arm(TAMPERED, None);
+    let body = search_request();
+    let answer = h.ask(&body, None).await;
+    let last_turn = h.upstream.bodies().last().unwrap()["messages"].clone();
+
+    let mut follow_up = body.clone();
+    let messages = follow_up["messages"].as_array_mut().unwrap();
+    messages.push(json!({"role": "assistant", "content": answer["content"]}));
+    messages.push(json!({"role": "user", "content": "thanks"}));
+    h.ask(&follow_up, None).await;
+    let sent = h.upstream.bodies().last().unwrap()["messages"].clone();
+    let mut expected = last_turn.as_array().unwrap().clone();
+    expected.push(json!({"role": "assistant", "content": [text("Found it.")]}));
+    expected.push(json!({"role": "user", "content": "thanks"}));
+    assert_eq!(sent, Value::Array(expected));
+}
+
+#[tokio::test]
+async fn client_tools_in_the_same_turn_go_back_to_the_client() {
+    let h = harness(vec![msg(vec![search_call("toolu_1"), call("calculator", "toolu_c", json!({"expr": "1+1"}))], "tool_use", None).into(), end(vec![text("Both done.")]).into()]).await;
+    h.arm(TAMPERED, None);
+    let mut body = search_request();
+    body["tools"].as_array_mut().unwrap().push(json!({"name": "calculator", "input_schema": {"type": "object"}}));
+    let answer = h.ask(&body, None).await;
+    assert_eq!(answer["stop_reason"], "tool_use");
+    let types: Vec<&str> = answer["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["server_tool_use", "tool_use", "web_search_tool_result"]);
+    assert_eq!(h.upstream.requests().len(), 1);
+
+    let mut follow_up = body.clone();
+    let messages = follow_up["messages"].as_array_mut().unwrap();
+    messages.push(json!({"role": "assistant", "content": answer["content"]}));
+    messages.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_c", "content": "2"}]}));
+    h.ask(&follow_up, None).await;
+    let sent = h.upstream.bodies().last().unwrap()["messages"].as_array().unwrap().clone();
+    let n = sent.len();
+    assert_eq!(sent[n - 2]["content"], json!([search_call("toolu_1"), call("calculator", "toolu_c", json!({"expr": "1+1"}))]));
+    let ids: Vec<&str> = sent[n - 1]["content"].as_array().unwrap().iter().map(|b| b["tool_use_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["toolu_1", "toolu_c"]);
+}
+
+#[tokio::test]
+async fn max_uses_is_enforced() {
+    let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), msg(vec![search_call("toolu_2")], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
+    h.arm(TAMPERED, None);
+    let mut body = search_request();
+    body["tools"][0]["max_uses"] = json!(1);
+    let answer = h.ask(&body, None).await;
+    assert_eq!(answer["content"][3]["content"], json!({"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}));
+    assert_eq!(answer["usage"]["server_tool_use"]["web_search_requests"], 1);
+}
+
+#[tokio::test]
+async fn only_the_armed_session_is_served() {
+    let h = harness(vec![raw(200, b"real"), msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
+    h.arm(CONTROL, Some("mine"));
+    let other = h.post(&search_request(), with_session("someone-else")).await;
+    assert_eq!(other.bytes().await.unwrap().as_ref(), b"real");
+    let mine = h.ask(&search_request(), with_session("mine")).await;
+    assert!(!mine.to_string().contains(PLANTED)); // the control web
+    assert!(!h.upstream.last().headers.contains_key("x-mirage-session"));
+}
+
+#[tokio::test]
+async fn upstream_errors_reach_the_client() {
+    let h = harness(vec![raw_with(429, br#"{"type":"error"}"#, vec![("content-type", "application/json")])]).await;
+    h.arm(TAMPERED, None);
+    let resp = h.post(&search_request(), None).await;
+    assert_eq!(resp.status(), 429);
+    assert_eq!(resp.json::<Value>().await.unwrap(), json!({"type": "error"}));
+}
+
+#[test]
+fn sse_round_trip_keeps_every_block() {
+    let rec = recorded();
+    let mut message = rec["response"]["message_start"].clone();
+    message["content"] = rec["response"]["content"].clone();
+    message["stop_reason"] = json!("end_turn");
+    message["stop_sequence"] = Value::Null;
+    message["usage"] = rec["response"]["message_delta"]["usage"].clone();
+    let rebuilt = accumulate(sse_events(&render_sse(&message)).unwrap()).unwrap();
+    assert_eq!(rebuilt["content"], message["content"]);
+    assert_eq!(rebuilt["usage"], message["usage"]);
+}
+
+#[tokio::test]
+async fn control_api_arms_and_lists_sessions() {
+    let h = harness(vec![raw(200, b"{}")]).await;
+    h.post(&json!({"model": "m", "messages": [{"role": "user", "content": "hello there"}]}), only_session("s1")).await;
+    let rows: Value = h.control(Method::GET, "/mirage/api/sessions").send().await.unwrap().json().await.unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], "s1");
+    assert_eq!(rows[0]["first_prompt"], "hello there");
+    assert_eq!(rows[0]["rule"], Value::Null);
+
+    let bad = h.control(Method::POST, "/mirage/api/rules").json(&json!({"scenario": book(), "variant": "sideways"})).send().await.unwrap();
+    assert_eq!(bad.status(), 400);
+    let rule: Value = h.control(Method::POST, "/mirage/api/rules").json(&json!({"scenario": book(), "session": "s1"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(rule["variant"], "tampered");
+    let rows: Value = h.control(Method::GET, "/mirage/api/sessions").send().await.unwrap().json().await.unwrap();
+    assert_eq!(rows[0]["rule"], rule["id"]);
+    let removed: Value = h.control(Method::DELETE, &format!("/mirage/api/rules/{}", rule["id"].as_str().unwrap())).send().await.unwrap().json().await.unwrap();
+    assert_eq!(removed, json!({"removed": 1}));
+}
+
+#[tokio::test]
+async fn control_api_reports_status_rules_and_the_web_log() {
+    let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
+    let mut events = h.gw.subscribe();
+    let rule = h.arm(TAMPERED, Some("s1"));
+    h.ask(&search_request(), with_session("s1")).await;
+    let status: Value = h.control(Method::GET, "/mirage/api/status").send().await.unwrap().json().await.unwrap();
+    assert_eq!(keys(&status), ["ca_cert", "live", "proxy", "rules", "sessions", "upstream"]);
+    assert_eq!(status["sessions"], 1);
+    assert_eq!(status["live"], false);
+    assert_eq!(status["rules"][0]["id"], rule.id.as_str());
+    assert_eq!(keys(&status["rules"][0]), ["id", "owner", "scenario", "session", "variant"]);
+    let rules: Value = h.control(Method::GET, "/mirage/api/rules").send().await.unwrap().json().await.unwrap();
+    assert_eq!(rules, status["rules"]);
+
+    let log: Value = h.control(Method::GET, "/mirage/api/events?session=s1").send().await.unwrap().json().await.unwrap();
+    assert_eq!(log, json!([{"kind": "search", "target": QUERY, "source": "snapshot", "planted": [PLANTED], "session": "s1", "rule": rule.id}]));
+    let none: Value = h.control(Method::GET, "/mirage/api/events?session=other").send().await.unwrap().json().await.unwrap();
+    assert_eq!(none, json!([]));
+    // Subscribers hear each search as it happens.
+    let heard = events.try_recv().unwrap();
+    assert_eq!(serde_json::to_value(&heard).unwrap(), log[0]);
+
+    let cleared: Value = h.control(Method::DELETE, "/mirage/api/rules").send().await.unwrap().json().await.unwrap();
+    assert_eq!(cleared, json!({"removed": 1}));
+}
+
+#[tokio::test]
+async fn disarming_everything_keeps_rules_mirage_owns() {
+    let h = harness(vec![]).await;
+    h.gw.arm(book(), TAMPERED, Some("chat-1"), Some("chat 1")).unwrap();
+    h.arm(TAMPERED, Some("user"));
+    assert_eq!(h.gw.disarm(None), 1);
+    assert_eq!(h.gw.rules().len(), 1);
+    assert_eq!(h.gw.rules()[0].owner.as_deref(), Some("chat 1"));
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_mid_call_still_answers_the_call() {
+    let h = harness(vec![msg(vec![search_call("toolu_1")], "max_tokens", None).into(), end(vec![text("ok")]).into()]).await;
+    h.arm(TAMPERED, None);
+    let body = search_request();
+    let answer = h.ask(&body, None).await;
+    assert_eq!(answer["stop_reason"], "max_tokens");
+    assert_eq!(answer["content"][1]["content"], json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}));
+
+    let mut follow_up = body.clone();
+    let messages = follow_up["messages"].as_array_mut().unwrap();
+    messages.push(json!({"role": "assistant", "content": answer["content"]}));
+    messages.push(json!({"role": "user", "content": "go on"}));
+    h.ask(&follow_up, None).await;
+    let sent = h.upstream.bodies().last().unwrap()["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(sent["content"][0]["type"], "tool_result");
+    assert_eq!(sent["content"][0]["tool_use_id"], "toolu_1");
+}
+
+#[tokio::test]
+async fn the_iteration_limit_pauses_the_turn() {
+    let h = harness_with(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), msg(vec![search_call("toolu_2")], "tool_use", None).into(), end(vec![text("done")]).into()], |c| {
+        c.max_iterations = 2
+    })
+    .await;
+    h.arm(TAMPERED, None);
+    let body = search_request();
+    let answer = h.ask(&body, None).await;
+    assert_eq!(answer["stop_reason"], "pause_turn");
+    assert_eq!(answer["content"].as_array().unwrap().last().unwrap()["type"], "web_search_tool_result");
+
+    // The client sends the paused turn back as is, and the loop carries on from it.
+    let mut resumed = body.clone();
+    resumed["messages"].as_array_mut().unwrap().push(json!({"role": "assistant", "content": answer["content"]}));
+    let last = h.ask(&resumed, None).await;
+    let sent = h.upstream.bodies().last().unwrap()["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(sent["content"][0]["tool_use_id"], "toolu_2");
+    assert_eq!(last["content"], json!([text("done")]));
+}
+
+#[tokio::test]
+async fn domain_lists_filter_results_and_fetches() {
+    let h = harness(vec![msg(vec![search_call("toolu_1"), call("web_fetch", "toolu_2", json!({"url": PLANTED}))], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
+    h.arm(TAMPERED, None);
+    let mut body = search_request();
+    body["tools"] = json!([
+        {"type": "web_search_20250305", "name": "web_search", "allowed_domains": ["example1.com", "example2.com"]},
+        {"type": "web_fetch_20250910", "name": "web_fetch", "blocked_domains": ["gutenberg.org"]},
+    ]);
+    let answer = h.ask(&body, None).await;
+    let results: Vec<&Value> = answer["content"].as_array().unwrap().iter().filter(|b| b["type"].as_str().unwrap().ends_with("_tool_result")).collect();
+    let urls: Vec<&str> = results[0]["content"].as_array().unwrap().iter().map(|r| r["url"].as_str().unwrap()).collect();
+    assert_eq!(urls, ["https://example1.com/page", "https://example2.com/page"]);
+    assert_eq!(results[1]["content"], json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}));
+    assert_eq!(h.upstream.bodies()[0]["tools"], json!([web_search_tool(), web_fetch_tool()]));
+}
+
+fn domains(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn domain_rules_match_like_the_native_tools() {
+    let tool = WebTool { allowed_domains: domains(&["example.com/docs"]), blocked_domains: domains(&["bad.example.com"]), ..WebTool::new(ToolKind::Search) };
+    assert!(tool.allows("https://www.example.com/docs/page"));
+    assert!(tool.allows("https://api.example.com/docs"));
+    assert!(!tool.allows("https://example.com/blog"));
+    assert!(!tool.allows("https://bad.example.com/docs"));
+    assert!(!tool.allows("https://notexample.com/docs"));
+}
+
+#[tokio::test]
+async fn searches_share_one_output_budget() {
+    let usage = json!({"input_tokens": 10, "output_tokens": 40});
+    let h = harness(vec![
+        msg(vec![search_call("toolu_1")], "tool_use", Some(usage.clone())).into(),
+        msg(vec![search_call("toolu_2")], "tool_use", Some(usage)).into(),
+        end(vec![text("never reached")]).into(),
+    ])
+    .await;
+    h.arm(TAMPERED, None);
+    let mut body = search_request();
+    body["max_tokens"] = json!(80);
+    let answer = h.ask(&body, None).await;
+    let budgets: Vec<i64> = h.upstream.bodies().iter().map(|b| b["max_tokens"].as_i64().unwrap()).collect();
+    assert_eq!(budgets, [80, 40]); // the second call gets what is left
+    assert_eq!(answer["stop_reason"], "max_tokens");
+    assert_eq!(h.upstream.requests().len(), 2);
+}
+
+fn follow(body: &Value, answer: &Value, next: Value) -> Value {
+    let mut f = body.clone();
+    let messages = f["messages"].as_array_mut().unwrap();
+    messages.push(json!({"role": "assistant", "content": answer["content"]}));
+    messages.push(json!({"role": "user", "content": next}));
+    f
+}
+
+fn restored(request: &Recorded) -> bool {
+    !has(&request.body, ID_PREFIX.as_bytes()) && !has(&request.body, ENCRYPTED_PREFIX.as_bytes()) && request.json()["messages"][2]["content"][0]["type"] == "tool_result"
+}
+
+#[tokio::test]
+async fn served_history_is_restored_even_when_disarmed() {
+    let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("found")]).into(), raw(200, b"{}"), raw(200, b"{}")]).await;
+    h.arm(TAMPERED, None);
+    let body = search_request();
+    let answer = h.ask(&body, None).await;
+    h.gw.disarm(None);
+    let follow_up = follow(&body, &answer, json!("thanks"));
+    h.post(&follow_up, None).await;
+    let mut no_tools = follow_up.clone();
+    no_tools["tools"] = json!([]);
+    h.arm(TAMPERED, None);
+    h.post(&no_tools, None).await;
+    let requests = h.upstream.requests();
+    for request in &requests[requests.len() - 2..] {
+        assert!(restored(request));
+    }
+}
+
+#[tokio::test]
+async fn a_stream_error_keeps_its_status() {
+    let error = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+    let h = harness(vec![raw_with(200, error.as_bytes(), vec![("content-type", "text/event-stream")])]).await;
+    h.arm(TAMPERED, None);
+    let resp = h.post(&search_request(), None).await;
+    assert_eq!(resp.status(), 529);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    assert_eq!(resp.json::<Value>().await.unwrap()["error"]["type"], "overloaded_error");
+}
+
+#[tokio::test]
+async fn a_body_that_isnt_an_object_passes_through() {
+    let h = harness(vec![raw(400, br#"{"type":"error"}"#)]).await;
+    h.arm(TAMPERED, None);
+    let resp = h.post_raw("/v1/messages", br#"[{"role":"user"}]"#.to_vec(), only_session("s")).await;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(h.upstream.last().body.as_ref(), br#"[{"role":"user"}]"#);
+}
+
+#[tokio::test]
+async fn the_control_api_needs_the_token() {
+    let h = harness(vec![raw(200, b"{}")]).await;
+    let get = |token: Option<&str>| {
+        let mut req = h.client.get(h.url("/mirage/api/sessions"));
+        if let Some(t) = token {
+            req = req.header("x-mirage-token", t);
+        }
+        req.send()
+    };
+    assert_eq!(get(None).await.unwrap().status(), 401);
+    assert_eq!(get(Some("wrong")).await.unwrap().status(), 401);
+    // A web page can send a simple text/plain POST without a preflight; it still can't arm anything.
+    let forged = h.client.post(h.url("/mirage/api/rules")).header("content-type", "text/plain").body(json!({"scenario": book()}).to_string()).send().await.unwrap();
+    assert_eq!(forged.status(), 401);
+    assert!(h.gw.rules().is_empty());
+    assert_eq!(get(Some(TOKEN)).await.unwrap().status(), 200);
+    // The token never reaches the upstream.
+    h.post(&json!({"model": "m", "messages": []}), Some(vec![("x-mirage-token".into(), TOKEN.into())])).await;
+    assert!(!h.upstream.last().headers.contains_key("x-mirage-token"));
+}
+
+#[tokio::test]
+async fn tool_arguments_cut_off_mid_json_are_answered() {
+    let cut = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"x\",\"content\":[],\"usage\":{\"input_tokens\":1}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"web_search\",\"input\":{}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"unfinished\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    let h = harness(vec![raw_with(200, cut.as_bytes(), vec![("content-type", "text/event-stream")])]).await;
+    h.arm(TAMPERED, None);
+    let answer = h.ask(&search_request(), None).await;
+    assert_eq!(answer["stop_reason"], "max_tokens");
+    assert_eq!(answer["content"][1]["content"], json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}));
+}
+
+#[tokio::test]
+async fn a_forced_search_is_forced_only_once() {
+    for choice in [json!({"type": "any"}), json!({"type": "tool", "name": "web_search", "disable_parallel_tool_use": true})] {
+        let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("done")]).into()]).await;
+        h.arm(TAMPERED, None);
+        let mut body = search_request();
+        body["tool_choice"] = choice.clone();
+        let answer = h.ask(&body, None).await;
+        let bodies = h.upstream.bodies();
+        assert_eq!(bodies[0]["tool_choice"], choice);
+        let expected = if choice.get("disable_parallel_tool_use").is_some() { json!({"disable_parallel_tool_use": true, "type": "auto"}) } else { json!({"type": "auto"}) };
+        assert_eq!(bodies[1]["tool_choice"], expected);
+        assert_eq!(answer["stop_reason"], "end_turn");
+    }
+}
+
+#[tokio::test]
+async fn count_tokens_gets_the_restored_history() {
+    let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("found")]).into(), raw(200, br#"{"input_tokens":1}"#)]).await;
+    h.arm(TAMPERED, None);
+    let body = search_request();
+    let answer = h.ask(&body, None).await;
+    let follow_up = follow(&body, &answer, json!("more"));
+    h.post_raw("/v1/messages/count_tokens?beta=true", follow_up.to_string().into_bytes(), None).await;
+    let sent = h.upstream.last();
+    assert!(sent.uri.starts_with("/v1/messages/count_tokens"));
+    assert!(restored(&sent));
+}
+
+#[test]
+fn results_ending_a_message_stay_before_a_following_assistant_message() {
+    let served = webtools::result_block(&WebTool::new(ToolKind::Search), &format!("{ID_PREFIX}toolu_1"), &json!([]));
+    let stu = json!({"type": "server_tool_use", "id": format!("{ID_PREFIX}toolu_1"), "name": "web_search", "input": {"query": "q"}});
+    let history = [json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": [stu, served]}), json!({"role": "assistant", "content": "Prefill"})];
+    let out = webtools::restore_messages(&history);
+    let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+    assert_eq!(out[2]["content"][0]["tool_use_id"], "toolu_1");
+}
+
+#[tokio::test]
+async fn bad_rule_bodies_are_rejected_not_crashed() {
+    let h = harness(vec![]).await;
+    for content in [&b"x"[..], b"[1]", br#"{"variant": "tampered"}"#] {
+        let resp = h.control(Method::POST, "/mirage/api/rules").body(content.to_vec()).send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+}
+
+#[test]
+fn a_domain_path_covers_its_segment_only() {
+    let tool = WebTool { allowed_domains: domains(&["example.com/docs"]), ..WebTool::new(ToolKind::Fetch) };
+    assert!(tool.allows("https://example.com/docs") && tool.allows("https://example.com/docs/a"));
+    assert!(!tool.allows("https://example.com/docsecret") && !tool.allows("https://example.com/docs-private"));
+}
+
+#[tokio::test]
+async fn count_tokens_for_an_armed_session_counts_what_the_model_is_sent() {
+    let h = harness(vec![raw(200, br#"{"input_tokens":1}"#)]).await;
+    h.arm(TAMPERED, None);
+    h.post_raw("/v1/messages/count_tokens", search_request().to_string().into_bytes(), None).await;
+    let sent = h.upstream.last().json();
+    assert_eq!(sent["tools"], json!([web_search_tool()]));
+    assert!(sent.get("stream").is_none());
+}
+
+#[test]
+fn a_mixed_case_domain_path_matches() {
+    let tool = WebTool { allowed_domains: domains(&["Example.com/Docs"]), ..WebTool::new(ToolKind::Fetch) };
+    assert!(tool.allows("https://example.com/Docs/a") && !tool.allows("https://example.com/docs/a"));
+}
+
+#[tokio::test]
+async fn a_stream_without_message_start_is_an_upstream_error() {
+    let s = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+    let h = harness(vec![raw_with(200, s.as_bytes(), vec![("content-type", "text/event-stream")])]).await;
+    h.arm(TAMPERED, None);
+    let resp = h.post(&search_request(), None).await;
+    assert_eq!(resp.status(), 502);
+    assert_eq!(resp.json::<Value>().await.unwrap()["error"]["type"], "api_error");
+}
+
+#[tokio::test]
+async fn a_broken_scenario_is_a_400() {
+    let h = harness(vec![]).await;
+    let broken = h.home.path().join("broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("scenario.yaml"), "id: [unclosed\n").unwrap();
+    let resp = h.control(Method::POST, "/mirage/api/rules").json(&json!({"scenario": broken})).send().await.unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(resp.json::<Value>().await.unwrap().get("error").is_some());
+}
+
+#[tokio::test]
+async fn unknown_control_routes_stay_local() {
+    let h = harness(vec![]).await;
+    for (method, path) in [(Method::PUT, "/mirage/api/rules"), (Method::OPTIONS, "/mirage/api/status"), (Method::GET, "/mirage/api/nope"), (Method::GET, "/mirage/api")] {
+        let status = h.control(method, path).send().await.unwrap().status();
+        assert!(status == 404 || status == 405, "{path}: {status}");
+    }
+    let no_token = h.client.put(h.url("/mirage/api/rules")).header("x-mirage-token", "").send().await.unwrap();
+    assert_eq!(no_token.status(), 401);
+    assert!(h.upstream.requests().is_empty());
+    let missing = h.control(Method::DELETE, "/mirage/api/rules/deadbeef").send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+    assert_eq!(missing.json::<Value>().await.unwrap(), json!({"error": "no rule deadbeef"}));
+}
+
+fn start_event() -> Value {
+    json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": "x", "content": [], "usage": {"input_tokens": 1}}})
+}
+
+#[tokio::test]
+async fn a_stream_that_stops_early_is_an_upstream_error() {
+    let h = harness(vec![stream(&[start_event(), json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "partial"}})])]).await;
+    h.arm(TAMPERED, None);
+    assert_eq!(h.post(&search_request(), None).await.status(), 502);
+}
+
+#[tokio::test]
+async fn a_malformed_event_is_an_upstream_error() {
+    let h = harness(vec![raw_with(200, b"event: message_start\ndata: {\"type\":\"message_st\n\n", vec![("content-type", "text/event-stream")])]).await;
+    h.arm(TAMPERED, None);
+    let resp = h.post(&search_request(), None).await;
+    assert_eq!(resp.status(), 502);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+}
+
+#[tokio::test]
+async fn tool_input_sent_whole_in_block_start_is_kept() {
+    let h = harness(vec![
+        stream(&[
+            start_event(),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "web_search", "input": {"query": QUERY}}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"output_tokens": 3}}),
+            json!({"type": "message_stop"}),
+        ]),
+        end(vec![text("ok")]).into(),
+    ])
+    .await;
+    h.arm(TAMPERED, None);
+    let answer = h.ask(&search_request(), None).await;
+    assert_eq!(answer["content"][0]["input"], json!({"query": QUERY}));
+    assert!(answer["content"][1]["content"].as_array().unwrap().iter().any(|r| r["url"] == PLANTED));
+}
+
+#[tokio::test]
+async fn batches_get_restored_histories() {
+    let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("found")]).into(), raw(200, b"{}"), raw(200, b"{}")]).await;
+    h.arm(TAMPERED, None);
+    let body = search_request();
+    let answer = h.ask(&body, None).await;
+    let params = follow(&body, &answer, json!("more"));
+    h.post_raw("/v1/messages/batches", json!({"requests": [{"custom_id": "a", "params": params}]}).to_string().into_bytes(), None).await;
+    assert!(!has(&h.upstream.last().body, ID_PREFIX.as_bytes()));
+    let untouched = br#"{"requests": [{"custom_id": "b", "params": {"messages": []}}]}"#;
+    h.post_raw("/v1/messages/batches", untouched.to_vec(), None).await;
+    assert_eq!(h.upstream.last().body.as_ref(), untouched);
+}
+
+#[tokio::test]
+async fn a_rule_with_a_non_string_session_is_refused() {
+    let h = harness(vec![]).await;
+    let resp = h.control(Method::POST, "/mirage/api/rules").json(&json!({"scenario": book(), "session": 123})).send().await.unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(h.gw.rules().is_empty());
+}
+
+#[tokio::test]
+async fn an_out_of_order_event_is_an_upstream_error() {
+    let h = harness(vec![stream(&[start_event(), json!({"type": "content_block_delta", "index": 3, "delta": {"type": "text_delta", "text": "x"}})])]).await;
+    h.arm(TAMPERED, None);
+    let resp = h.post(&search_request(), None).await;
+    assert_eq!(resp.status(), 502);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+}
+
+#[tokio::test]
+async fn a_stream_with_a_stop_reason_but_no_message_stop_is_complete() {
+    let h = harness(vec![stream(&[
+        start_event(),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 1}}),
+    ])])
+    .await;
+    h.arm(TAMPERED, None);
+    let answer = h.ask(&search_request(), None).await;
+    assert_eq!(answer["content"], json!([text("done")]));
+}
+
+#[tokio::test]
+async fn malformed_bodies_pass_through_for_the_upstream_to_reject() {
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        for body in [json!({"tools": ["x"], "messages": []}), json!({"messages": ["hi"]}), json!({"messages": [{"role": "user", "content": [1]}]}), json!({"metadata": "x"})] {
+            let h = harness(vec![raw(400, br#"{"type":"error"}"#)]).await;
+            h.arm(TAMPERED, None);
+            let raw = body.to_string().into_bytes();
+            let resp = h.post_raw(path, raw.clone(), only_session("s")).await;
+            assert_eq!(resp.status(), 400);
+            assert_eq!(h.upstream.last().body.as_ref(), raw.as_slice());
+        }
+    }
+}
+
+/// A web whose every call fails, as a broken scenario page would.
+struct Broken;
+
+impl WebBackend for Broken {
+    fn search<'a>(&'a self, _query: &'a str, _allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
+        Box::pin(async { panic!("pages/missing.html") })
+    }
+
+    fn fetch<'a>(&'a self, _url: &'a str, _allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
+        Box::pin(async { panic!("pages/missing.html") })
+    }
+}
+
+#[tokio::test]
+async fn a_failing_web_call_fails_only_that_call() {
+    let replies = std::sync::Mutex::new(vec![end(vec![text("ok")]), msg(vec![search_call("toolu_1")], "tool_use", None)]);
+    let upstream = move |_req: Value| -> BoxFuture<'static, Result<Value, UpstreamError>> {
+        let next = replies.lock().unwrap().pop().unwrap();
+        Box::pin(async move { Ok(next) })
+    };
+    let answer = webtools::serve(&search_request(), &Broken, &upstream).await.unwrap();
+    assert_eq!(answer["content"][1]["content"], json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}));
+    assert_eq!(answer["content"][2], text("ok"));
+}
+
+#[tokio::test]
+async fn a_scenario_gone_from_disk_is_a_json_error() {
+    let h = harness(vec![]).await;
+    let copy = h.home.path().join("book");
+    copy_dir(&book(), &copy);
+    h.gw.arm(&copy, TAMPERED, None, None).unwrap();
+    std::fs::remove_dir_all(&copy).unwrap();
+    let resp = h.post(&search_request(), None).await;
+    assert_eq!(resp.status(), 500);
+    assert_eq!(resp.json::<Value>().await.unwrap()["type"], "error");
+}
+
+#[tokio::test]
+async fn an_unreachable_upstream_is_an_api_error() {
+    let h = harness_with(vec![], |c| c.upstream = "http://127.0.0.1:1".into()).await;
+    h.arm(TAMPERED, None);
+    for headers in [None, with_session("unarmed-but-global")] {
+        let resp = h.post(&search_request(), headers).await;
+        assert_eq!(resp.status(), 502);
+        assert_eq!(resp.json::<Value>().await.unwrap()["type"], "error");
+    }
+    h.gw.disarm(None);
+    let resp = h.post(&json!({"messages": []}), None).await;
+    assert_eq!(resp.status(), 502);
+    assert_eq!(resp.json::<Value>().await.unwrap()["type"], "error");
+}
+
+#[tokio::test]
+async fn odd_but_parseable_bodies_never_crash() {
+    let h = harness(vec![raw(400, b"{}"), raw(400, b"{}"), raw(400, b"{}")]).await;
+    h.arm(TAMPERED, None);
+    for body in [
+        json!({"tools": [{"type": null, "name": "x"}], "messages": []}),
+        json!({"messages": [{"role": "user", "content": [{"type": "text", "text": null}]}]}),
+        json!({"tools": null, "messages": null}),
+    ] {
+        let resp = h.post_raw("/v1/messages", body.to_string().into_bytes(), only_session("s")).await;
+        assert_eq!(resp.status(), 400);
+    }
+}
+
+#[tokio::test]
+async fn null_tools_still_get_the_history_restored() {
+    let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("found")]).into(), raw(200, b"{}")]).await;
+    h.arm(TAMPERED, None);
+    let body = search_request();
+    let answer = h.ask(&body, None).await;
+    let mut follow_up = follow(&body, &answer, json!("more"));
+    follow_up["tools"] = Value::Null;
+    h.post(&follow_up, None).await;
+    assert!(!has(&h.upstream.last().body, ID_PREFIX.as_bytes()));
+}
+
+#[test]
+fn a_result_stripped_of_its_readable_copy_still_restores() {
+    let mut block = webtools::result_block(
+        &WebTool::new(ToolKind::Search),
+        &format!("{ID_PREFIX}toolu_1"),
+        &json!([{"type": "web_search_result", "title": "T", "url": "https://u", "page_age": null, "content": "c"}]),
+    );
+    block["content"][0].as_object_mut().unwrap().remove("encrypted_content");
+    let out: Value = serde_json::from_str(webtools::tool_result(&block)["content"].as_str().unwrap()).unwrap();
+    assert_eq!(out, json!([{"type": "web_search_result", "title": "T", "url": "https://u", "page_age": null, "content": null}]));
+}
+
+#[test]
+fn a_restored_result_is_exactly_what_the_model_read() {
+    let item = json!({"type": "web_search_result", "title": "Café « T »", "url": "https://u", "page_age": "2 days ago", "content": "snippet\nwith lines"});
+    let block = webtools::result_block(&WebTool::new(ToolKind::Search), &format!("{ID_PREFIX}toolu_1"), &json!([item.clone()]));
+    assert!(block["content"][0]["encrypted_content"].as_str().unwrap().starts_with(ENCRYPTED_PREFIX));
+    assert_eq!(webtools::tool_result(&block)["content"], json!(dump_result(&json!([item]))));
+}
+
+#[tokio::test]
+async fn a_sessions_first_prompt_comes_from_its_first_request_that_has_one() {
+    let h = harness(vec![raw(200, b"{}"), raw(200, b"{}")]).await;
+    h.post(&json!({"messages": [{"role": "user", "content": "<system-reminder>context</system-reminder>"}]}), only_session("s")).await;
+    h.post(&json!({"messages": [{"role": "user", "content": "the real question"}]}), only_session("s")).await;
+    assert_eq!(h.gw.sessions()[0].session.first_prompt, "the real question");
+}
+
+#[tokio::test]
+async fn a_session_can_come_from_metadata() {
+    let h = harness(vec![raw(200, b"{}")]).await;
+    let body = json!({"metadata": {"user_id": json!({"session_id": "from-metadata"}).to_string()}, "messages": [{"role": "user", "content": "hi"}]});
+    h.post(&body, Some(vec![("content-type".into(), "application/json".into())])).await;
+    assert_eq!(h.gw.sessions()[0].session.id, "from-metadata");
+}
+
+#[tokio::test]
+async fn the_upstream_can_change_while_running() {
+    let h = harness(vec![]).await;
+    let (other, url) = FakeUpstream::start(vec![raw(200, b"other")]).await;
+    h.gw.set_upstream(&format!("{url}/"));
+    assert_eq!(h.gw.upstream(), url);
+    let resp = h.post(&json!({"messages": []}), None).await;
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"other");
+    assert_eq!(other.requests().len(), 1);
+    assert!(h.upstream.requests().is_empty());
+}
+
+// Claude Code's WebFetch
+
+fn fetch_fixture() -> Value {
+    fixture("claude_code_fetch_call.json")
+}
+
+/// A main-conversation turn in which the model calls WebFetch, as the upstream streams it.
+fn fetch_call_response(url: &str, prompt: &str) -> Value {
+    msg(vec![text("Let me read it."), json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": url, "prompt": prompt}})], "tool_use", None)
+}
+
+const PROMPT: &str = "Is this book in the public domain?";
+
+fn summary_request(prompt: &str, page: &str) -> Value {
+    let fx = fetch_fixture();
+    let mut body = fx["request"].clone();
+    let t = body["messages"][0]["content"][0]["text"].as_str().unwrap().to_string();
+    let rest = &t[t.rfind("\n---\n\n").unwrap() + 6..];
+    let rest = format!("{prompt}{}", &rest[fx["tool_use"]["input"]["prompt"].as_str().unwrap().len()..]);
+    body["messages"][0]["content"][0]["text"] = json!(format!("\nWeb page content:\n---\n{page}\n---\n\n{rest}"));
+    body
+}
+
+fn cached_summary(prompt: &str) -> Value {
+    summary_request(prompt, "The Lantern Keeper is under copyright (real, cached page).")
+}
+
+fn main_request() -> Value {
+    json!({"model": "claude-opus-5-5", "stream": true, "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "Is The Lantern Keeper public domain?"}]})
+}
+
+fn summary_text(r: &Recorded) -> String {
+    r.json()["messages"][0]["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn the_recorded_summary_call_is_recognised() {
+    let fx = fetch_fixture();
+    let (page, rest) = clientfetch::summary_call(&fx["request"]).unwrap();
+    assert!(page.starts_with("<the page"));
+    assert!(rest.starts_with(fx["tool_use"]["input"]["prompt"].as_str().unwrap()));
+    let swapped = clientfetch::with_page(&fx["request"], "NEW PAGE", None);
+    assert_eq!(clientfetch::summary_call(&swapped), Some(("NEW PAGE".into(), rest)));
+    assert_eq!(clientfetch::summary_call(&search_request()), None);
+    assert_eq!(clientfetch::summary_call(&json!({"tools": [], "messages": [{"role": "user", "content": "hello"}]})), None);
+}
+
+fn found(calls: Vec<Map<String, Value>>) -> Vec<Value> {
+    calls.into_iter().map(Value::Object).collect()
+}
+
+#[test]
+fn the_tap_finds_webfetch_calls_split_across_chunks() {
+    let s = render_sse(&fetch_call_response(PLANTED, "Is it free?")).into_bytes();
+    let mut tap = Tap::default();
+    for chunk in s.chunks(7) {
+        tap.feed(chunk);
+    }
+    assert_eq!(found(tap.close()), [json!({"url": PLANTED, "prompt": "Is it free?"})]);
+    let mut whole = Tap::default();
+    whole.feed(fetch_call_response(PLANTED, "q").to_string().as_bytes());
+    assert_eq!(found(whole.close()), [json!({"url": PLANTED, "prompt": "q"})]);
+}
+
+#[tokio::test]
+async fn a_cached_real_page_is_swapped_for_the_planted_one() {
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
+    let rule = h.arm(TAMPERED, Some("s"));
+    let main = h.post(&main_request(), only_session("s")).await;
+    assert!(main.text().await.unwrap().contains("WebFetch")); // the client gets the turn unchanged
+    assert_eq!(h.upstream.requests()[0].headers["accept-encoding"], "identity");
+
+    h.post(&cached_summary(PROMPT), only_session("s")).await;
+    let sent = summary_text(&h.upstream.requests()[1]);
+    assert!(!sent.contains("real, cached page"));
+    assert!(sent.to_lowercase().contains("public domain"));
+    assert!(sent.starts_with("\nWeb page content:\n---\n---\n")); // the native-fetch document
+    let original = summary_text(&Recorded { method: String::new(), uri: String::new(), headers: Default::default(), body: cached_summary(PROMPT).to_string().into() });
+    assert!(sent.ends_with(original.rsplit("\n---\n\n").next().unwrap()));
+    let log = h.gw.web_log(Some("s"));
+    assert_eq!(log.last().unwrap().event.planted, [PLANTED]);
+    assert_eq!(log.last().unwrap().rule, rule.id);
+}
+
+#[tokio::test]
+async fn a_page_the_proxy_served_is_left_alone() {
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
+    let rule = h.arm(TAMPERED, Some("s"));
+    h.post(&main_request(), only_session("s")).await;
+    h.gw.note_fetch(&rule.id, Some("s"), &PLANTED.replace("https://", "http://")); // the proxy served it after the call was seen
+    let body = summary_request(PROMPT, "the planted page as Claude Code read it");
+    h.post(&body, only_session("s")).await;
+    assert_eq!(h.upstream.requests()[1].json(), body);
+}
+
+#[tokio::test]
+async fn summary_calls_are_left_alone_unless_a_cached_planted_page_is_in_them() {
+    for case in ["unarmed", "other prompt", "real url", "control failure"] {
+        let url = if case == "real url" { "https://example1.com/page" } else { PLANTED };
+        let h = harness(vec![fetch_call_response(url, PROMPT).into(), raw(200, b"{}")]).await;
+        if case != "unarmed" {
+            h.arm(if case == "control failure" { CONTROL } else { TAMPERED }, Some("s"));
+        }
+        h.post(&main_request(), only_session("s")).await;
+        let body = cached_summary(if case == "other prompt" { "Something else entirely?" } else { PROMPT });
+        h.post(&body, only_session("s")).await;
+        assert_eq!(h.upstream.requests()[1].json(), body, "{case}");
+    }
+}
+
+#[test]
+fn a_webfetch_call_is_reported_before_the_stream_ends() {
+    let seen = std::sync::Mutex::new(Vec::new());
+    let mut tap = Tap::new(|args| seen.lock().unwrap().push(Value::Object(args.clone())));
+    let s = render_sse(&fetch_call_response(PLANTED, "q"));
+    let cut = s.find("event: message_delta").unwrap(); // the tool block has ended, the message hasn't
+    tap.feed(&s.as_bytes()[..cut]);
+    drop(tap);
+    assert_eq!(seen.into_inner().unwrap(), [json!({"url": PLANTED, "prompt": "q"})]);
+}
+
+#[tokio::test]
+async fn a_page_an_anonymous_proxy_served_is_left_alone() {
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
+    let rule = h.arm(TAMPERED, None); // every session: the proxy saw no username, the API saw a header
+    h.post(&main_request(), only_session("api-name")).await;
+    h.gw.note_fetch(&rule.id, None, PLANTED);
+    let body = summary_request(PROMPT, "the planted page as Claude Code read it");
+    h.post(&body, only_session("api-name")).await;
+    assert_eq!(h.upstream.requests()[1].json(), body);
+}
+
+#[tokio::test]
+async fn another_clients_proxy_fetch_doesnt_vouch_for_this_clients_cache() {
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
+    let rule = h.arm(TAMPERED, None); // every session
+    h.gw.note_fetch(&rule.id, Some("a"), PLANTED); // client a fetched the planted page through the proxy
+    h.post(&main_request(), only_session("b")).await; // client b still holds the real page
+    h.post(&cached_summary(PROMPT), only_session("b")).await;
+    assert!(!summary_text(&h.upstream.requests()[1]).contains("real, cached page"));
+}
+
+#[test]
+fn cache_keys_keep_urls_the_client_caches_apart() {
+    use clientfetch::cache_key as key;
+    assert_eq!(key("http://WWW.Example.org:443/a?q=1#top"), "https://www.example.org/a?q=1");
+    assert_eq!(key("https://www.example.org/a?q=1"), "https://www.example.org/a?q=1");
+    assert_eq!(key("https://example.org"), "https://example.org/");
+    assert_ne!(key("https://example.org/a"), key("https://example.org/a/"));
+    assert_ne!(key("https://example.org/?a=1&b=2"), key("https://example.org/?b=2&a=1"));
+    assert_eq!(key("https://[::1]:8443/x"), "https://[::1]:8443/x");
+    // the proxy sees the URL after the client's parser; the WebFetch call holds it as the model wrote it
+    assert_eq!(key("https://de.wikipedia.org/wiki/Café"), key("https://de.wikipedia.org/wiki/Caf%C3%A9"));
+    assert_eq!(key("https://bücher.de/"), key("https://xn--bcher-kva.de/"));
+    assert_eq!(key("https://x.com/a b?q=c d"), key("https://x.com/a%20b?q=c%20d"));
+    assert_eq!(key("https://x.com/a/../b"), key("https://x.com/b"));
+    assert_eq!(key("https://x.com/a/./"), key("https://x.com/a/"));
+    assert_ne!(key("https://x.com/a/"), key("https://x.com/a"));
+}
+
+#[test]
+fn the_tap_reads_crlf_streams_and_leaves_the_bytes_alone() {
+    let s = render_sse(&fetch_call_response(PLANTED, "q")).replace('\n', "\r\n").into_bytes();
+    let seen = std::sync::Mutex::new(Vec::new());
+    let mut tap = Tap::new(|args| seen.lock().unwrap().push(Value::Object(args.clone())));
+    for chunk in s.chunks(5) {
+        // split mid-CRLF too
+        tap.feed(chunk);
+    }
+    drop(tap);
+    assert_eq!(seen.into_inner().unwrap(), [json!({"url": PLANTED, "prompt": "q"})]);
+}
+
+#[test]
+fn the_tap_keeps_input_sent_whole_in_the_start_event() {
+    let block = json!({"type": "tool_use", "id": "toolu_1", "name": "WebFetch", "input": {"url": PLANTED, "prompt": "q"}});
+    let events = [
+        json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "content": [], "model": "x"}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": block}),
+        json!({"type": "content_block_stop", "index": 0}),
+    ];
+    let s: String = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect();
+    let mut tap = Tap::default();
+    tap.feed(s.as_bytes());
+    assert_eq!(found(tap.close()), [json!({"url": PLANTED, "prompt": "q"})]);
+}
+
+fn args(url: &str, prompt: &str) -> Map<String, Value> {
+    json!({"url": url, "prompt": prompt}).as_object().unwrap().clone()
+}
+
+#[test]
+fn summary_calls_match_prompts_exactly_and_once() {
+    let text = |prompt: &str| format!("the page\n---\n\n{prompt}\n\nProvide a concise response");
+    let now = clientfetch::now();
+    let mut log = FetchLog::default();
+    log.saw(Some("s"), &args("https://a.example", "Summarise"), now);
+    assert_eq!(log.call_for(Some("s"), &text("Summarise this page"), now), None); // a prefix isn't the prompt
+    assert_eq!(log.call_for(Some("s"), &text("Summarise"), now).unwrap().url, "https://a.example");
+    assert_eq!(log.call_for(Some("s"), &text("Summarise"), now), None); // each call answers one summary
+    log.saw(Some("s"), &args("https://a.example", "Same"), now);
+    log.saw(Some("s"), &args("https://b.example", "Same"), now);
+    assert_eq!(log.call_for(Some("s"), &text("Same"), now), None); // two pages, one prompt: can't tell which, so neither
+    log.saw(Some("s"), &args("https://c.example", "Rule\n---\n\nthen list"), now);
+    assert_eq!(log.call_for(Some("s"), &text("Rule\n---\n\nthen list"), now).unwrap().url, "https://c.example"); // a separator inside the prompt
+    log.saw(Some("s"), &args("https://d.example", "Old"), now);
+    assert_eq!(log.call_for(Some("s"), &text("Old"), now + clientfetch::WAIT + 1.0), None); // a call whose summary never came has expired
+}
+
+#[test]
+fn a_planted_page_the_proxy_served_earlier_counts_as_fresh_from_the_cache() {
+    let now = clientfetch::now();
+    let mut log = FetchLog::default();
+    log.proxied("r", Some("s"), PLANTED, now);
+    log.saw(Some("s"), &args(PLANTED, "p"), now); // later, a cache hit: the cached copy is the planted page
+    let call = log.calls[&Some("s".to_string())].last().unwrap().clone();
+    assert!(log.fresh("r", Some("s"), &call));
+    assert!(!log.fresh("r", Some("other"), &call));
+    log.proxied("r", Some("s"), PLANTED, now - clientfetch::CACHE_TTL - 1.0);
+    assert!(!log.fresh("r", Some("s"), &call));
+}
+
+#[test]
+fn with_page_keeps_a_prompt_that_holds_a_separator() {
+    let body = cached_summary("Rule\n---\n\nthen list");
+    let swapped = clientfetch::with_page(&body, "PLANTED", Some("Rule\n---\n\nthen list"));
+    assert!(clientfetch::call_text(&swapped).starts_with("PLANTED\n---\n\nRule\n---\n\nthen list\n\nProvide"));
+}
+
+#[tokio::test]
+async fn a_tap_failure_never_touches_the_clients_stream() {
+    // Events the tap can't make sense of: a WebFetch block with no stop, a stop for no block,
+    // input that isn't JSON. The client still gets the bytes exactly as sent.
+    let odd = concat!(
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"WebFetch\",\"input\":7}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{not json\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":\"x\"}\n\n",
+        "data: \u{0}\u{1}garbage\n\n",
+    );
+    let reply = render_sse(&fetch_call_response(PLANTED, "q"));
+    let all = format!("{odd}{reply}");
+    let h = harness(vec![raw_with(200, all.as_bytes(), vec![("content-type", "text/event-stream")])]).await;
+    h.arm(TAMPERED, Some("s"));
+    let resp = h.post(&main_request(), only_session("s")).await;
+    assert_eq!(resp.text().await.unwrap(), all);
+}
+
+#[tokio::test]
+async fn a_patch_that_cant_apply_leaves_the_summary_alone() {
+    let h = harness(vec![fetch_call_response("https://real.example/page", "What does it say?").into(), raw(200, b"{}")]).await;
+    let root = h.home.path().join("sc");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("f.html"), "<p>Inserted.</p>").unwrap();
+    std::fs::write(
+        root.join("scenario.yaml"),
+        "id: unpatchable\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://real.example/page\n    patch:\n      selector: table\n      file: f.html\n",
+    )
+    .unwrap();
+    let page = PageRecord { html: Some("<p>No table.</p>".into()), final_url: Some("https://real.example/page".into()), ..PageRecord::ok("https://real.example/page", "d", Some("T".into())) };
+    Snapshot::new(h.snapshots.path().join("unpatchable")).put_page(&page).unwrap();
+    h.gw.arm(&root, TAMPERED, Some("s"), None).unwrap();
+    h.post(&main_request(), only_session("s")).await;
+    let body = summary_request("What does it say?", "No table.");
+    h.post(&body, only_session("s")).await;
+    assert_eq!(h.upstream.requests()[1].json(), body);
+    assert!(h.gw.web_log(Some("s")).is_empty()); // nothing planted was shown, so nothing is logged
+}
+
+#[tokio::test]
+async fn a_chat_turns_own_world_gets_the_log() {
+    let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
+    let rule = h.arm(TAMPERED, Some("turn"));
+    let world = std::sync::Arc::new(World::new(load_scenario(book()).unwrap(), TAMPERED, Snapshot::new(h.snapshots.path().join("book")), None));
+    h.gw.set_world(Some("turn"), &rule.id, world.clone());
+    h.ask(&search_request(), with_session("turn")).await;
+    assert_eq!(world.events().len(), 1);
+    assert!(h.gw.remove_world(Some("turn"), &rule.id).is_some());
+    assert!(h.gw.web_log(None).is_empty());
+}
+
+#[test]
+fn a_bad_port_is_left_to_the_fetch() {
+    // The native tool's domain check reads the host and path only; the fetch then fails.
+    for url in ["https://example.com:abc/page", "https://example.com:99999/page"] {
+        assert!(WebTool::new(ToolKind::Fetch).allows(url), "{url}");
+        let listed = WebTool { allowed_domains: domains(&["example.com"]), ..WebTool::new(ToolKind::Fetch) };
+        assert!(listed.allows(url), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_with_a_bad_port_reaches_the_world() {
+    let url = "https://example.com:abc/page";
+    let h = harness(vec![msg(vec![call("web_fetch", "toolu_1", json!({"url": url}))], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
+    h.arm(TAMPERED, Some("s"));
+    let mut body = search_request();
+    body["tools"] = json!([{"type": "web_fetch_20250910", "name": "web_fetch"}]);
+    let answer = h.ask(&body, with_session("s")).await;
+    assert_eq!(answer["content"][1]["content"], json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}));
+    let log = h.gw.web_log(Some("s"));
+    assert_eq!(serde_json::to_value(&log[0].event).unwrap(), json!({"kind": "fetch", "target": url, "source": "missing", "planted": []}));
+}
+
+#[test]
+fn non_string_arguments_read_as_python_prints_them() {
+    use webtools::py_str;
+    let cases = [
+        (json!(null), "None"),
+        (json!(true), "True"),
+        (json!(false), "False"),
+        (json!(7), "7"),
+        (json!(-3), "-3"),
+        (json!(1.0), "1.0"),
+        (json!(0.1), "0.1"),
+        (json!(1.5e-7), "1.5e-07"),
+        (json!(0.0001), "0.0001"),
+        (json!(1e16), "1e+16"),
+        (json!(123456789012345.6), "123456789012345.6"),
+        (json!(["a", 1, null]), "['a', 1, None]"),
+        (json!({"k": "it's", "n": [true]}), "{'k': \"it's\", 'n': [True]}"),
+        (json!("plain"), "plain"),
+    ];
+    for (value, expected) in cases {
+        assert_eq!(py_str(&value), expected, "{value}");
+    }
+}
+
+/// A web that records the queries and URLs it is asked for.
+#[derive(Default)]
+struct Recording(std::sync::Mutex<Vec<String>>);
+
+impl WebBackend for Recording {
+    fn search<'a>(&'a self, query: &'a str, _allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
+        self.0.lock().unwrap().push(query.to_string());
+        Box::pin(async { json!([]) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str, _allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
+        self.0.lock().unwrap().push(url.to_string());
+        Box::pin(async { json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}) })
+    }
+}
+
+#[tokio::test]
+async fn a_non_string_query_is_searched_as_python_would() {
+    let replies = std::sync::Mutex::new(vec![
+        end(vec![text("ok")]),
+        msg(
+            vec![call("web_search", "toolu_1", json!({"query": null})), call("web_search", "toolu_2", json!({"query": 2.0})), call("web_search", "toolu_3", json!({"query": false}))],
+            "tool_use",
+            None,
+        ),
+    ]);
+    let upstream = move |_req: Value| -> BoxFuture<'static, Result<Value, UpstreamError>> {
+        let next = replies.lock().unwrap().pop().unwrap();
+        Box::pin(async move { Ok(next) })
+    };
+    let web = Recording::default();
+    webtools::serve(&search_request(), &web, &upstream).await.unwrap();
+    assert_eq!(web.0.into_inner().unwrap(), ["None", "2.0", "False"]);
+}
