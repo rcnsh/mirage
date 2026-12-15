@@ -202,6 +202,14 @@ impl World {
         &self.environment
     }
 
+    /// The same web with `environment` (an edited copy of its own) in its place, keeping the
+    /// log, the snapshot and the live recorder: what a session browses after an edit.
+    pub fn reloaded(&self, environment: impl Into<Arc<Environment>>) -> World {
+        let world = World::new(environment, self.variant, self.snapshot.clone(), self.live.clone());
+        *world.events.lock().expect("event log poisoned") = self.events();
+        world
+    }
+
     pub fn variant(&self) -> Variant {
         self.variant
     }

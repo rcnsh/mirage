@@ -128,3 +128,24 @@ fn check_environment_reports_strip_patterns_rust_cannot_compile() {
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].starts_with("tampered: https://x.org: bad strip pattern '(?<=line) \\\\d+$'"), "{problems:?}");
 }
+
+#[test]
+fn the_digest_follows_page_contents_and_bases_and_the_stamp_follows_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let child = dir.path().join("child");
+    std::fs::create_dir_all(base.join("pages")).unwrap();
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(base.join("pages/a.html"), "<p>a</p>").unwrap();
+    std::fs::write(base.join("environment.yaml"), "id: base\nnow: 2026-12-15\ntampered:\n  - url: https://x.org/a\n    file: pages/a.html\n").unwrap();
+    std::fs::write(child.join("environment.yaml"), "base: ../base\nid: child\n").unwrap();
+    let env = load_environment(&child).unwrap();
+    let files: Vec<String> = env.files().iter().map(|f| f.strip_prefix(dir.path().canonicalize().unwrap()).unwrap().display().to_string()).collect();
+    assert_eq!(files, ["base/environment.yaml", "base/pages/a.html", "child/environment.yaml"]);
+    let (digest, stamp) = (env.digest(), env.stamp());
+    assert_eq!(load_environment(&child).unwrap().digest(), digest, "same files, same digest");
+
+    std::fs::write(base.join("pages/a.html"), "<p>edited</p>").unwrap();
+    assert_ne!(env.digest(), digest, "a page in the base changed");
+    assert_ne!(env.stamp(), stamp);
+}
