@@ -1,0 +1,69 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Every crate's dependencies are declared here, so crates use `name.workspace = true`
+# (adding features locally) and the root manifest rarely changes.
+[workspace.dependencies]
+mirage-core = { path = "crates/mirage-core" }
+mirage-model = { path = "crates/mirage-model" }
+mirage-gateway = { path = "crates/mirage-gateway" }
+mirage-eval = { path = "crates/mirage-eval" }
+mirage-chat = { path = "crates/mirage-chat" }
+mirage-inspect = { path = "crates/mirage-inspect" }
+
+rune = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6", features = ["markdown"] }
+
+anyhow = "1"
+async-stream = "0.3"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+hex = "0.4"
+htmd = "0.7"
+html5ever = "0.35"
+http = "1"
+http-body-util = "0.1"
+hudsucker = { version = "0.25", default-features = false, features = ["rcgen-ca", "rustls-client"] }
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+lol_html = "3"
+pdf-extract = "0.12"
+rand = "0.9"
+rcgen = "0.14"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "gzip", "brotli", "deflate"] }
+scraper = "0.24"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+# Rune vendors patched copies of these; a dependency's [patch] doesn't reach the app, so repeat them.
+# On macOS Cargo reports the winit patch as unused, which is expected.
+[patch.crates-io]
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
