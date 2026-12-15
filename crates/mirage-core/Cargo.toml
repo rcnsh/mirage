@@ -5,10 +5,16 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The local browser preview (`mirage preview`), an axum server.
+preview = ["dep:axum", "dep:pulldown-cmark"]
+
 [dependencies]
+axum = { workspace = true, optional = true }
 chrono.workspace = true
 hex.workspace = true
 pdf-extract.workspace = true
+pulldown-cmark = { workspace = true, optional = true }
 regex.workspace = true
 reqwest = { workspace = true, features = ["query", "charset", "http2"] }
 serde.workspace = true
