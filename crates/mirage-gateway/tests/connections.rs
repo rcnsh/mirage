@@ -139,6 +139,23 @@ async fn conversations_on_different_webs_fetching_one_url_at_once_are_not_guesse
 }
 
 #[tokio::test]
+async fn a_fetch_the_client_answered_from_its_cache_doesnt_hold_up_the_next() {
+    let summary = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "\nWeb page content:\n---\nthe page from the client's cache\n---\n\nq\n\nProvide a concise response"}]}]});
+    let h = harness(vec![fetch_reply(), raw(200, b"{}"), fetch_reply()]).await;
+    h.arm(Tampered, Some("c"));
+    h.arm(Control, Some("x"));
+    // x's WebFetch came from Claude Code's cache: its summary arrives and no proxy fetch ever does.
+    h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
+    h.post(&summary, on("c", "x")).await.text().await.unwrap();
+    h.post(&webfetch_main(), on("c", "y")).await.text().await.unwrap();
+
+    // So y's fetch is y's alone, not one to fail as ambiguous.
+    let reply = h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.expect("y's planted page");
+    assert_eq!(reply.status, 200);
+    assert_eq!(h.gw.web_log(Some("y")).len(), 1);
+}
+
+#[tokio::test]
 async fn a_connections_only_conversation_gets_its_proxy_fetches() {
     let h = harness(searched()).await;
     h.arm(Tampered, Some("c"));
