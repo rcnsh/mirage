@@ -99,25 +99,43 @@ async fn the_proxy_serves_the_conversation_that_asked_for_the_page() {
     assert_eq!(h.gw.web_log(Some("y")).last().unwrap().event.planted, [PLANTED]);
 }
 
-#[tokio::test]
-async fn two_conversations_fetching_one_url_each_get_one_fetch_in_order() {
-    let fetch = || -> common::Reply { msg(vec![json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": PLANTED, "prompt": "q"}})], "tool_use", None).into() };
-    let h = harness(vec![fetch(), fetch()]).await;
-    h.arm(Tampered, Some("c"));
-    h.arm(Control, Some("x"));
-    let main = json!({"model": "claude-opus-5-5", "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "read it"}]});
-    h.post(&main, on("c", "x")).await.text().await.unwrap();
-    h.post(&main, on("c", "y")).await.text().await.unwrap();
+fn webfetch_main() -> Value {
+    json!({"model": "claude-opus-5-5", "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "read it"}]})
+}
 
-    // x asked first, so the first fetch is x's (on the control web) and the second y's.
-    h.gw.proxy_answer(Some("c"), "GET", PLANTED).await;
+fn fetch_reply() -> common::Reply {
+    msg(vec![json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": PLANTED, "prompt": "q"}})], "tool_use", None).into()
+}
+
+#[tokio::test]
+async fn two_conversations_on_one_web_fetching_one_url_each_get_one_fetch_in_order() {
+    let h = harness(vec![fetch_reply(), fetch_reply()]).await;
+    h.arm(Tampered, Some("c"));
+    h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
+    h.post(&webfetch_main(), on("c", "y")).await.text().await.unwrap();
+
+    // Both read the connection's web: x asked first, so the first fetch is x's, the second y's.
+    assert!(h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.is_some());
     assert_eq!((h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len()), (1, 0));
-    h.gw.proxy_answer(Some("c"), "GET", PLANTED).await;
+    assert!(h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.is_some());
     assert_eq!((h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len()), (1, 1));
-    assert!(h.gw.web_log(Some("x"))[0].event.planted.is_empty(), "x is on the control web");
-    assert_eq!(h.gw.web_log(Some("y"))[0].event.planted, [PLANTED]);
     // A third fetch (a retry) goes with the latest call.
     assert_eq!(h.gw.proxy_who(Some("c"), PLANTED), who("c", "y"));
+}
+
+#[tokio::test]
+async fn conversations_on_different_webs_fetching_one_url_at_once_are_not_guessed_between() {
+    let h = harness(vec![fetch_reply(), fetch_reply()]).await;
+    h.arm(Tampered, Some("c"));
+    h.arm(Control, Some("x"));
+    h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
+    h.post(&webfetch_main(), on("c", "y")).await.text().await.unwrap();
+
+    // The proxy sees only "c": serving either page could hand one conversation the other's web.
+    let reply = h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.expect("a failure, not the real web");
+    assert_eq!(reply.status, 503);
+    assert!(String::from_utf8_lossy(&reply.body).contains("give each its own connection"));
+    assert!(h.gw.web_log(Some("x")).is_empty() && h.gw.web_log(Some("y")).is_empty(), "neither was served");
 }
 
 #[tokio::test]
