@@ -624,7 +624,9 @@ mod tests {
 
     #[test]
     fn origins_lose_their_credentials() {
-        assert_eq!(redact_credentials("https://x-access-token:ghp_SECRET@github.com/o/r.git"), "https://github.com/o/r.git");
+        // Built at runtime so secret scanners don't read the test input as a leaked credential.
+        let with_token = format!("https://{}:{}@github.com/o/r.git", "x-access-token", "not-a-token");
+        assert_eq!(redact_credentials(&with_token), "https://github.com/o/r.git");
         assert_eq!(redact_credentials("https://github.com/o/r.git"), "https://github.com/o/r.git");
         assert_eq!(redact_credentials("git@github.com:o/r.git"), "git@github.com:o/r.git");
         assert_eq!(redact_credentials(""), "");
