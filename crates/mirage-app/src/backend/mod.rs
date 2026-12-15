@@ -161,7 +161,11 @@ impl Backend {
         Ok(backend)
     }
 
-    /// The slow part of starting: the shell's environment, the keys, then the gateway.
+    /// The slow part of starting: the shell's environment, the gateway, then the keys.
+    ///
+    /// The gateway needs no key (clients bring their own auth, and the live recorder takes the
+    /// Brave key whenever it arrives), so it starts before the Keychain is read: macOS can hold
+    /// that read on a prompt (a key saved by another program, or a rebuilt app) until someone answers.
     fn startup(&self, options: &Options) {
         if options.shell_env {
             let shell = shellenv::login_shell_env(Duration::from_secs(10));
@@ -169,18 +173,18 @@ impl Backend {
             write(&self.0.env, Arc::new(env));
         }
         let env = self.env();
-        let keys = if options.keychain {
-            settings::read_keys(&env)
-        } else {
+        if !options.keychain {
             let brave = env.get("BRAVE_API_KEY").cloned().filter(|k| !k.trim().is_empty());
-            Keys { brave_from_env: brave.is_some(), brave, ..Keys::default() }
-        };
-        self.use_keys(keys);
+            self.use_keys(Keys { brave_from_env: brave.is_some(), brave, ..Keys::default() });
+        }
         if self.settings().gateway.start_on_open {
             let _ = self.start_gateway();
         } else {
             let _lock = self.lock();
             let _ = self.block(self.0.gateway.stop(Phase::Paused));
+        }
+        if options.keychain {
+            self.use_keys(settings::read_keys(&env));
         }
         self.0.started.store(true, Ordering::SeqCst);
     }
