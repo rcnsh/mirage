@@ -326,7 +326,7 @@ def env(url: str, session: str | None, scenario: str | None, variant: str | None
     import certifi
 
     from mirage.gateway.app import mirage_home
-    from mirage.gateway.clientenv import ca_bundle, check_session, client_env, is_loopback, new_session, render
+    from mirage.gateway.clientenv import ca_files, check_session, client_env, is_loopback, new_session, render
 
     if variant and not scenario:
         raise click.BadParameter("only applies with --arm", param_hint="--variant")
@@ -345,7 +345,8 @@ def env(url: str, session: str | None, scenario: str | None, variant: str | None
         # A client can't trust the proxy without its CA, and would fail every HTTPS fetch.
         raise click.ClickException(f"no proxy CA at {ca} yet; it appears once the proxy has started, so try again in a moment")
     else:
-        bundle = str(ca_bundle(Path(ca), Path(certifi.where()), mirage_home() / "ca" / "bundle.pem"))
+        bundle_path, node_path = ca_files(Path(ca), Path(certifi.where()), mirage_home() / "ca" / "clients", dict(os.environ))
+        bundle, ca = str(bundle_path), str(node_path)
     if scenario:
         rule = _api(url, "POST", "rules", json={"scenario": str(Path(scenario).resolve()), "variant": variant or "tampered", "session": session})
         click.echo(f"armed {rule['id']}: {variant or 'tampered'} web of {scenario} for {session} (mirage gateway disarm {rule['id']} when done)", err=True)

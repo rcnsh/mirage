@@ -291,8 +291,11 @@ def _first_prompt(body: dict[str, Any]) -> str:
 
 
 def mirage_home() -> Path:
-    """Where mirage keeps its token and CA: `MIRAGE_HOME`, else `~/.mirage`."""
-    return Path(os.environ.get("MIRAGE_HOME") or Path.home() / ".mirage")
+    """Where mirage keeps its token and CA: `MIRAGE_HOME`, else `~/.mirage`.
+
+    Absolute, because paths under it (the CA) are handed to clients running in other directories.
+    """
+    return Path(os.environ.get("MIRAGE_HOME") or Path.home() / ".mirage").expanduser().resolve()
 
 
 def token_path() -> Path:

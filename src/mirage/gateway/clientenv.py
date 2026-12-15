@@ -7,6 +7,7 @@ languages honour `HTTPS_PROXY` and one of the CA variables.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -50,16 +51,39 @@ def is_loopback(host: str | None) -> bool:
         return False
 
 
-def ca_bundle(ca_cert: Path, public_roots: Path, out: Path) -> Path:
-    """The public roots plus mirage's CA in one file, for clients whose CA variable replaces their roots.
+# CA files a client may already trust, which the variables below would otherwise replace.
+CA_VARIABLES = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS")
 
-    Hosts the client reaches without the proxy (the gateway, other local services) still verify
-    against the public roots.
+
+def _pem(path: str | Path | None) -> str:
+    try:
+        return Path(path).read_text() if path else ""
+    except (OSError, UnicodeDecodeError):
+        return ""  # a variable pointing at nothing trusts nothing
+
+
+def ca_files(ca_cert: Path, public_roots: Path, out_dir: Path, existing: dict[str, str]) -> tuple[Path, Path]:
+    """Two CA files for the client: a full bundle for Python and curl, and extra CAs for Node.
+
+    The bundle is the public roots, whatever CA files the client already used (a private CA for an
+    internal service stays trusted), and mirage's CA; Node's file is its existing extras plus
+    mirage's CA. Each file is named by its content, so clients of different gateways (different
+    CAs) never overwrite each other's, and a client starting up never reads a half-written one.
     """
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f".{out.name}.{os.getpid()}")
-    tmp.write_text(public_roots.read_text().rstrip("\n") + "\n" + ca_cert.read_text())
-    os.replace(tmp, out)  # a client starting up meanwhile reads the old file or the new one, never half of one
+    mirage = _pem(ca_cert)
+    theirs = list(dict.fromkeys(p for v in CA_VARIABLES if (p := _pem(existing.get(v)).strip())))
+    bundle = "\n".join([_pem(public_roots).strip(), *theirs, mirage.strip()]) + "\n"
+    node = "\n".join([*filter(None, [_pem(existing.get("NODE_EXTRA_CA_CERTS")).strip()]), mirage.strip()]) + "\n"
+    return _write_once(out_dir, "bundle", bundle), _write_once(out_dir, "node", node)
+
+
+def _write_once(out_dir: Path, kind: str, text: str) -> Path:
+    out = out_dir / f"{kind}-{hashlib.sha256(text.encode()).hexdigest()[:16]}.pem"
+    if not out.exists():
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(f".{out.name}.{os.getpid()}.{secrets.token_hex(4)}")
+        tmp.write_text(text)
+        os.replace(tmp, out)
     return out
 
 
@@ -82,7 +106,7 @@ def client_env(
 
     `headers` is the client's current `ANTHROPIC_CUSTOM_HEADERS`, kept alongside the session header,
     and `no_proxy` its current proxy exclusions, kept too.
-    `bundle` (see `ca_bundle`) is what Python and curl trust; Node adds `ca_cert` to its own roots.
+    `bundle` and `ca_cert` come from `ca_files`: what Python and curl trust, and what Node adds to its roots.
     """
     check_session(session)
     env = {"ANTHROPIC_BASE_URL": gateway_url, "ANTHROPIC_CUSTOM_HEADERS": with_session_header(headers, session)}

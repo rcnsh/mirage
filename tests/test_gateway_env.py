@@ -12,7 +12,7 @@ from click.testing import CliRunner
 
 from mirage.cli import main
 from mirage.gateway.app import Gateway
-from mirage.gateway.clientenv import ca_bundle, client_env, is_loopback, render
+from mirage.gateway.clientenv import ca_files, client_env, is_loopback, render
 from mirage.gateway.proxy import session_from_proxy_auth
 
 GW = "http://127.0.0.1:8790"
@@ -67,11 +67,25 @@ def test_existing_custom_headers_are_kept_and_an_old_session_replaced():
     assert env["ANTHROPIC_CUSTOM_HEADERS"] == "X-Proxy-Key: k\nX-Mirage-Session: new"
 
 
-def test_the_ca_bundle_keeps_the_public_roots(tmp_path):
-    (tmp_path / "roots.pem").write_text("ROOTS\n")
-    (tmp_path / "ca.pem").write_text("MIRAGE\n")
-    out = ca_bundle(tmp_path / "ca.pem", tmp_path / "roots.pem", tmp_path / "ca" / "bundle.pem")
-    assert out.read_text() == "ROOTS\nMIRAGE\n"
+def test_the_ca_files_keep_what_the_client_already_trusts(tmp_path):
+    for name, text in {"roots": "ROOTS", "ca": "MIRAGE", "corp": "CORP", "nodex": "NODEX"}.items():
+        (tmp_path / f"{name}.pem").write_text(text + "\n")
+    existing = {"SSL_CERT_FILE": str(tmp_path / "corp.pem"), "REQUESTS_CA_BUNDLE": str(tmp_path / "corp.pem"), "NODE_EXTRA_CA_CERTS": str(tmp_path / "nodex.pem"), "CURL_CA_BUNDLE": "/missing.pem"}
+    bundle, node = ca_files(tmp_path / "ca.pem", tmp_path / "roots.pem", tmp_path / "out", existing)
+    assert bundle.read_text() == "ROOTS\nCORP\nNODEX\nMIRAGE\n"  # each existing CA once, and mirage's
+    assert node.read_text() == "NODEX\nMIRAGE\n"
+    assert ca_files(tmp_path / "ca.pem", tmp_path / "roots.pem", tmp_path / "out", existing) == (bundle, node)  # stable
+    (tmp_path / "other.pem").write_text("OTHER GATEWAY\n")
+    other, _ = ca_files(tmp_path / "other.pem", tmp_path / "roots.pem", tmp_path / "out", existing)
+    assert other != bundle and bundle.read_text().endswith("MIRAGE\n")  # another gateway's CA gets its own file
+
+
+def test_a_relative_mirage_home_gives_absolute_paths(tmp_path, monkeypatch):
+    from mirage.gateway.app import mirage_home
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MIRAGE_HOME", "rel")
+    assert mirage_home() == tmp_path.resolve() / "rel"
 
 
 @pytest.mark.parametrize("host, loop", [("127.0.0.1", True), ("127.0.0.2", True), ("localhost.", True), ("::1", True), ("gw.lan", False), ("10.0.0.2", False), (None, False)])
@@ -95,7 +109,8 @@ class FakeControl:
 def control(monkeypatch, tmp_path):
     monkeypatch.setenv("MIRAGE_TOKEN", "t")
     monkeypatch.setenv("MIRAGE_HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
+    for name in ("ANTHROPIC_CUSTOM_HEADERS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+        monkeypatch.delenv(name, raising=False)
     ca = tmp_path / "ca.pem"
     ca.write_text("pem")
     fake = FakeControl(ca=str(ca))
@@ -110,8 +125,9 @@ def test_env_prints_only_shell_on_stdout(control):
     assert all(line.startswith(("export ", "#")) for line in result.stdout.splitlines())
     assert "pass-through until armed" in result.stderr
     assert [c[0] for c in control.calls] == ["GET"]  # nothing armed without --arm
-    bundle = Path(os.environ["MIRAGE_HOME"]) / "ca" / "bundle.pem"
-    assert f"export SSL_CERT_FILE={bundle}" in result.stdout and bundle.read_text().endswith("pem")
+    bundle = next(line.split("=", 1)[1] for line in result.stdout.splitlines() if line.startswith("export SSL_CERT_FILE="))
+    assert Path(bundle).is_absolute() and Path(bundle).parent == Path(os.environ["MIRAGE_HOME"]).resolve() / "ca" / "clients"
+    assert Path(bundle).read_text().endswith("pem\n")
 
 
 def test_env_can_arm_a_new_session(control, tmp_path):
