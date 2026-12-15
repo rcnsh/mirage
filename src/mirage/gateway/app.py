@@ -440,10 +440,12 @@ def create_app(gateway: Gateway, chats: ChatService | None = None, log_dir: Path
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette):
         yield
-        await gateway.http.aclose()
-        if workbench is not None:  # no job or viewer outlives the daemon that started it
-            await workbench.jobs.stop_all()
-            if workbench.view is not None:
-                await workbench.view.stop()
+        try:
+            if workbench is not None:  # no job or viewer outlives the daemon that started it
+                await workbench.jobs.stop_all()
+                if workbench.view is not None:
+                    await workbench.view.stop()
+        finally:
+            await gateway.http.aclose()
 
     return Starlette(routes=routes, lifespan=lifespan)

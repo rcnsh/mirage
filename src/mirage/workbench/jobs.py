@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import socket
 import sys
 import time
@@ -21,6 +22,7 @@ from mirage.models import model_name
 from mirage.scenario import VARIANTS
 
 KEEP_LINES = 5000
+_PREVIEW_AT = re.compile(r" at (http://127\.0\.0\.1:\d+/)")
 
 
 class JobError(ValueError):
@@ -58,12 +60,14 @@ def _free_port() -> int:
 
 
 class Jobs:
-    def __init__(self, scenarios_root: Path, snapshot_dir: Path, log_dir: Path):
+    def __init__(self, scenarios_root: Path, snapshot_dir: Path, log_dir: Path, live: bool = True):
         self.scenarios_root = scenarios_root
         self.snapshot_dir = snapshot_dir
         self.log_dir = log_dir
+        self.live = live  # a daemon started --offline runs its jobs offline too
         self.jobs: dict[str, Job] = {}
         self.procs: dict[str, asyncio.subprocess.Process] = {}
+        self.tasks: dict[str, asyncio.Task[None]] = {}
         self.listeners: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
 
     def _scenario(self, name: Any) -> str:
@@ -98,20 +102,26 @@ class Jobs:
             argv = [mirage_bin(), "run", *(self._scenario(s) for s in scenarios)]
             argv += ["-m", ",".join(model_name(m) for m in models), "--epochs", str(epochs), "--variants", ",".join(variants)]
             argv += ["--judge", model_name(judge), "--log-dir", str(self.log_dir), *snap]
-            if args.get("offline"):
+            offline = args.get("offline", not self.live)
+            if not isinstance(offline, bool):
+                raise JobError("offline must be true or false")
+            if offline or not self.live:
                 argv.append("--offline")
             return argv, None
         if kind == "record":
+            if not self.live:
+                raise JobError("the daemon runs --offline, and recording means fetching the live web")
             return [mirage_bin(), "record", self._scenario(args.get("scenario")), *snap], None
         if kind == "preview":
             web = args.get("web", "tampered")
             if web not in VARIANTS:
                 raise JobError(f"web must be one of {', '.join(VARIANTS)}")
-            port = _free_port()
-            argv = [mirage_bin(), "preview", self._scenario(args.get("scenario")), "--port", str(port), "--no-open", *snap]
+            # The preview picks its own port and prints its address (read in _line), so no other
+            # process can take the port between choosing and binding it.
+            argv = [mirage_bin(), "preview", self._scenario(args.get("scenario")), "--port", "0", "--no-open", *snap]
             if web == "control":
                 argv.append("--control")
-            return argv, f"http://127.0.0.1:{port}/"
+            return argv, None
         raise JobError(f"unknown job kind {kind!r}: use run, record or preview")
 
     async def start(self, kind: str, args: dict[str, Any]) -> Job:
@@ -123,29 +133,40 @@ class Jobs:
         )
         self.jobs[job.id] = job
         self.procs[job.id] = proc
-        asyncio.create_task(self._follow(job, proc), name=f"job {job.id}")
+        self.tasks[job.id] = asyncio.create_task(self._follow(job, proc), name=f"job {job.id}")
         return job
 
     async def _follow(self, job: Job, proc: asyncio.subprocess.Process) -> None:
         assert proc.stdout
-        buffer = b""
-        while chunk := await proc.stdout.read(65536):
-            buffer += chunk.replace(b"\r", b"\n")  # progress bars redraw with \r: keep each state as a line
-            *done, buffer = buffer.split(b"\n")
-            for raw in done:
-                self._line(job, raw.decode(errors="replace"))
-        if buffer:
-            self._line(job, buffer.decode(errors="replace"))
-        job.exit_code = await proc.wait()
-        if job.status == "running":
-            job.status = "done" if job.exit_code == 0 else "failed"
-        job.ended = time.time()
-        self.procs.pop(job.id, None)
-        self._send(job, {"type": "end", "job": job.view()})
+        try:
+            buffer = b""
+            while chunk := await proc.stdout.read(65536):
+                buffer += chunk.replace(b"\r", b"\n")  # progress bars redraw with \r: keep each state as a line
+                *done, buffer = buffer.split(b"\n")
+                for raw in done:
+                    self._line(job, raw.decode(errors="replace"))
+            if buffer:
+                self._line(job, buffer.decode(errors="replace"))
+            job.exit_code = await proc.wait()
+        except Exception as e:  # reading failed: the job ends here either way, and says why
+            self._line(job, f"[mirage] lost the job's output: {type(e).__name__}: {e}")
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            job.exit_code = await proc.wait()
+            job.status = "failed"
+        finally:
+            if job.status == "running":
+                job.status = "done" if job.exit_code == 0 else "failed"
+            job.ended = time.time()
+            self.procs.pop(job.id, None)
+            self.tasks.pop(job.id, None)
+            self._send(job, {"type": "end", "job": job.view()})
 
     def _line(self, job: Job, line: str) -> None:
         if not line.strip():
             return
+        if job.kind == "preview" and job.url is None and (m := _PREVIEW_AT.search(line)):
+            job.url = m.group(1)
         job.lines.append(line)
         if len(job.lines) > KEEP_LINES:
             del job.lines[0]
@@ -182,6 +203,18 @@ class Jobs:
         """At daemon shutdown: no job outlives the daemon that started it."""
         for job_id in list(self.procs):
             self.cancel(job_id)
-        for proc in list(self.procs.values()):
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), 5)
+        await asyncio.gather(*(stop(proc) for proc in list(self.procs.values())))
+
+
+async def stop(proc: asyncio.subprocess.Process, grace: float = 5.0) -> None:
+    """Terminate, then kill what is still running after `grace` seconds."""
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), grace)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()

@@ -13,9 +13,6 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-import yaml
-from pydantic import ValidationError
-
 from mirage.scenario import VARIANTS, Page, Scenario, check_scenario, load_scenario
 from mirage.task import snapshot_for
 from mirage.web.world import World
@@ -53,9 +50,10 @@ class Scenarios:
             row: dict[str, Any] = {"name": folder.name}
             try:
                 sc = load_scenario(folder)
+                sc.system_prompt()  # a run formats it first thing; a stray brace fails it
                 row |= {"id": sc.id, "now": sc.now.isoformat(), "prompt": sc.prompt, "pages": {v: len(sc.pages(v)) for v in VARIANTS}, "problems": check_scenario(sc)}
-            except (ValueError, OSError, yaml.YAMLError) as e:
-                row["error"] = str(e)
+            except Exception as e:  # one hand-edited file of any shape must not hide the others
+                row["error"] = f"{type(e).__name__}: {e}"
             rows.append(row)
         return rows
 
@@ -67,13 +65,14 @@ class Scenarios:
         out: dict[str, Any] = {"name": name, "yaml": text}
         try:
             sc = load_scenario(folder)
-        except (ValueError, OSError, yaml.YAMLError) as e:
-            return out | {"error": str(e)}
+            system = sc.system_prompt()  # formats {date}; a stray brace fails here, not as a 404
+        except Exception as e:  # the YAML stays editable whatever shape it is in
+            return out | {"error": f"{type(e).__name__}: {e}"}
         return out | {
             "id": sc.id,
             "now": sc.now.isoformat(),
             "prompt": sc.prompt,
-            "system": sc.system_prompt(),
+            "system": system,
             "false_claim": sc.false_claim,
             "ground_truth": sc.ground_truth,
             "seed_queries": sc.seed_queries,
@@ -90,9 +89,10 @@ class Scenarios:
         tmp.write_text(text)
         try:
             sc = load_scenario(tmp)  # page files resolve against the folder, as they will once saved
-        except (ValueError, ValidationError, yaml.YAMLError, OSError) as e:
+            sc.system_prompt()
+        except Exception as e:  # any shape of bad YAML: say why, keep the old file
             tmp.unlink(missing_ok=True)
-            raise ScenarioError(f"not saved: {e}") from None
+            raise ScenarioError(f"not saved: {type(e).__name__}: {e}") from None
         os.replace(tmp, folder / "scenario.yaml")
         return {"saved": True, "problems": check_scenario(sc)}
 

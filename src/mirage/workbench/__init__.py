@@ -19,4 +19,4 @@ class Workbench:
 
     @classmethod
     def at(cls, scenarios_dir: Path, snapshot_dir: Path, log_dir: Path, live: bool) -> Workbench:
-        return cls(Runs(log_dir), Scenarios(scenarios_dir, snapshot_dir, live), Jobs(scenarios_dir, snapshot_dir, log_dir))
+        return cls(Runs(log_dir), Scenarios(scenarios_dir, snapshot_dir, live), Jobs(scenarios_dir, snapshot_dir, log_dir, live))

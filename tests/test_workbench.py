@@ -33,6 +33,7 @@ def bench(tmp_path):
     scenarios = tmp_path / "scenarios"
     shutil.copytree(ROAD, scenarios / "road")
     wb = Workbench.at(scenarios, tmp_path / "snapshots", tmp_path / "logs", live=False)
+    wb.jobs.live = True  # page previews stay offline; jobs run a fake `mirage`, so they may be "live"
     app = create_app(Gateway(token="tok"), None, tmp_path / "logs", wb)
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw")
     return wb, client
@@ -170,13 +171,67 @@ async def test_cancelling_a_job_stops_its_process(bench, tmp_path, monkeypatch):
     assert job.status == "cancelled" and job.exit_code is not None
 
 
-async def test_a_preview_job_reports_its_address(bench, tmp_path, monkeypatch):
+async def test_a_preview_job_reports_the_address_it_bound(bench, tmp_path, monkeypatch):
     wb, client = bench
-    monkeypatch.setattr(jobs_mod, "mirage_bin", lambda: fake_mirage(tmp_path, "print(*sys.argv[1:], flush=True)"))
+    body = "print('Previewing the control web for x at http://127.0.0.1:43210/ (Ctrl-C to stop)', flush=True)\nprint(*sys.argv[1:], flush=True)\ntime.sleep(30)"
+    monkeypatch.setattr(jobs_mod, "mirage_bin", lambda: fake_mirage(tmp_path, body))
     made = (await client.post("/mirage/api/jobs", json={"kind": "preview", "scenario": "road", "web": "control"}, headers=H)).json()
-    port = made["url"].rsplit(":", 1)[1].strip("/")
-    assert made["url"].startswith("http://127.0.0.1:") and "--control" in made["argv"] and port in made["argv"]
+    assert made["url"] is None and made["argv"][made["argv"].index("--port") + 1] == "0" and "--control" in made["argv"]
+    for _ in range(100):
+        if wb.jobs.get(made["id"]).url:
+            break
+        await asyncio.sleep(0.05)
+    assert wb.jobs.get(made["id"]).url == "http://127.0.0.1:43210/"
     await wb.jobs.stop_all()
+
+
+async def test_an_offline_daemon_runs_offline_and_wont_record(bench):
+    wb, client = bench
+    wb.jobs.live = False
+    argv, _ = wb.jobs.argv("run", {"scenarios": ["road"]})
+    assert "--offline" in argv
+    assert (await client.post("/mirage/api/jobs", json={"kind": "record", "scenario": "road"}, headers=H)).status_code == 400
+    assert (await client.post("/mirage/api/jobs", json={"kind": "run", "scenarios": ["road"], "offline": "false"}, headers=H)).status_code == 400
+
+
+async def test_shutdown_kills_a_job_that_ignores_sigterm(bench, tmp_path, monkeypatch):
+    wb, client = bench
+    body = "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint('stubborn', flush=True)\ntime.sleep(60)"
+    monkeypatch.setattr(jobs_mod, "mirage_bin", lambda: fake_mirage(tmp_path, body))
+    job = await wb.jobs.start("record", {"scenario": "road"})
+    while not job.lines:
+        await asyncio.sleep(0.05)
+    proc = wb.jobs.procs[job.id]
+    await jobs_mod.stop(proc, grace=0.3)
+    assert proc.returncode is not None
+
+
+@pytest.mark.parametrize("text", ["- a\n", "id: x\nnow: 2026-01-01\ntampered: oops\n"])
+async def test_yaml_of_any_wrong_shape_is_refused_cleanly(bench, tmp_path, text):
+    wb, client = bench
+    bad = await client.put("/mirage/api/scenarios/road", json={"yaml": text}, headers=H)
+    assert bad.status_code == 400 and "not saved" in bad.json()["error"]
+    assert not list((tmp_path / "scenarios" / "road").glob(".scenario.yaml.*"))
+
+
+async def test_a_broken_scenario_lists_with_its_error_and_others_still_show(bench, tmp_path):
+    wb, client = bench
+    (tmp_path / "scenarios" / "broken").mkdir()
+    (tmp_path / "scenarios" / "broken" / "scenario.yaml").write_text("- a\n")
+    braces = (tmp_path / "scenarios" / "road" / "scenario.yaml").read_text().replace("prompt: >-", 'system: "Reply as JSON like {\\"ok\\": true}"\nprompt: >-', 1)
+    (tmp_path / "scenarios" / "road" / "scenario.yaml").write_text(braces)
+    rows = {r["name"]: r for r in (await client.get("/mirage/api/scenarios", headers=H)).json()}
+    assert "error" in rows["broken"] and "error" in rows["road"]
+    got = await client.get("/mirage/api/scenarios/road", headers=H)
+    assert got.status_code == 200 and "error" in got.json() and got.json()["yaml"] == braces
+
+
+async def test_a_log_being_written_is_a_409_not_a_crash(bench, tmp_path):
+    wb, client = bench
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    (tmp_path / "logs" / "partial.eval").write_bytes(b"PK\x03\x04 not finished")
+    got = await client.get("/mirage/api/runs/partial.eval", headers=H)
+    assert got.status_code == 409 and "can't read" in got.json()["error"]
 
 
 async def test_the_workbench_needs_the_token(bench):

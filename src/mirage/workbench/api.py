@@ -27,7 +27,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from mirage.workbench.jobs import JobError, Jobs, _free_port
+from mirage.workbench.jobs import JobError, Jobs, _free_port, stop
 from mirage.workbench.runs import RunError, Runs, inspect_bin, newest_first
 from mirage.workbench.scenarios import ScenarioError, Scenarios
 
@@ -45,24 +45,35 @@ class InspectView:
         self.runs = runs
         self.proc: asyncio.subprocess.Process | None = None
         self.url: str | None = None
+        self._lock = asyncio.Lock()  # two requests at once start one server, not two
 
     async def ensure(self) -> str:
-        if self.proc is not None and self.proc.returncode is None and self.url:
-            return self.url
-        port = _free_port()
-        self.runs.log_dir.mkdir(parents=True, exist_ok=True)
-        self.proc = await asyncio.create_subprocess_exec(
-            inspect_bin(), "view", "--log-dir", str(self.runs.log_dir), "--port", str(port), "--host", "127.0.0.1",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL,
-        )
-        self.url = f"http://127.0.0.1:{port}/"
-        return self.url
+        async with self._lock:
+            if self.proc is not None and self.proc.returncode is None and self.url:
+                return self.url
+            port = _free_port()
+            self.runs.log_dir.mkdir(parents=True, exist_ok=True)
+            self.proc = await asyncio.create_subprocess_exec(
+                inspect_bin(), "view", "--log-dir", str(self.runs.log_dir), "--port", str(port), "--host", "127.0.0.1",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL,
+            )
+            # Hand out the address only once this server answers on it (and not some other process
+            # that took the port first, in which case this one exits).
+            for _ in range(100):
+                if self.proc.returncode is not None:
+                    raise OSError("inspect view stopped at start; is its port taken?")
+                with contextlib.suppress(OSError):
+                    _, writer = await asyncio.open_connection("127.0.0.1", port)
+                    writer.close()
+                    self.url = f"http://127.0.0.1:{port}/"
+                    return self.url
+                await asyncio.sleep(0.1)
+            await stop(self.proc)
+            raise OSError("inspect view didn't start listening within 10 seconds")
 
     async def stop(self) -> None:
-        if self.proc is not None and self.proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                self.proc.terminate()
-            await self.proc.wait()
+        if self.proc is not None:
+            await stop(self.proc)
 
 
 def workbench_routes(runs: Runs, scenarios: Scenarios, jobs: Jobs, view: InspectView, guarded: Callable) -> list[Route]:
@@ -91,7 +102,12 @@ def workbench_routes(runs: Runs, scenarios: Scenarios, jobs: Jobs, view: Inspect
         return JSONResponse(newest_first(rows))
 
     async def run_one(request: Request) -> Response:
-        return JSONResponse(await asyncio.to_thread(runs.samples, request.path_params["file"]))
+        name = request.path_params["file"]
+        runs.path(name)  # a 404 for a name that isn't a log here
+        try:
+            return JSONResponse(await asyncio.to_thread(runs.samples, name))
+        except Exception as e:  # a log still being written, or one another version wrote
+            return error(RuntimeError(f"can't read {name} yet: {type(e).__name__}: {e}"), 409)
 
     async def inspect_view(request: Request) -> Response:
         return JSONResponse({"url": await view.ensure()})
