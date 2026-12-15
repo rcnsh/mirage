@@ -237,6 +237,7 @@ def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str,
                 raise click.ClickException(f"port {proxy_port} is in use; pick another with --proxy-port (0 turns the proxy off)")
             master = make_master(gateway, proxy_port, ca_dir(mirage_home()))
             proxy_task = asyncio.create_task(master.run())
+            gateway.proxy, gateway.ca_cert = f"http://127.0.0.1:{proxy_port}", str(ca_dir(mirage_home()) / CA_CERT)
             click.echo(f"mirage proxy on http://127.0.0.1:{proxy_port} (loopback only), CA {ca_dir(mirage_home()) / CA_CERT}")
         click.echo(f"mirage gateway on http://{host}:{port} -> {upstream}")
         server_task = asyncio.create_task(server.serve())
@@ -299,6 +300,68 @@ def arm(url: str, scenario: str, variant: str, session: str | None) -> None:
     """Serve SCENARIO's web to a session's web search and fetch."""
     rule = _api(url, "POST", "rules", json={"scenario": str(Path(scenario).resolve()), "variant": variant, "session": session})
     click.echo(f"armed {rule['id']}: {variant} web of {scenario} for {session or 'every session'}")
+
+
+@gateway.command(context_settings={"ignore_unknown_options": True})
+@click.option("--session", help="The session name the client sends. Default: a new one, printed on stderr.")
+@click.option("--arm", "scenario", type=click.Path(exists=True), help="Also arm the session with this scenario.")
+@click.option("--variant", type=click.Choice(["tampered", "control"]), help="The web --arm serves.  [default: tampered]")
+@click.option("--format", "fmt", type=click.Choice(["sh", "fish", "json"]), default="sh", show_default=True)
+@click.argument("command", nargs=-1, type=click.UNPROCESSED)
+@click.pass_obj
+def env(url: str, session: str | None, scenario: str | None, variant: str | None, fmt: str, command: tuple[str, ...]) -> None:
+    """Point a client at the gateway as one session: run COMMAND with it, or print the environment.
+
+    \b
+    mirage gateway env --arm scenarios/the-road-public-domain -- claude --settings '{"skipWebFetchPreflight": true}'
+    eval "$(mirage gateway env --session t1)"     # in a shell kept for the client
+
+    API calls go to the gateway tagged with the session, and pages the client
+    fetches itself go through mirage's HTTPS proxy, which needs its CA. Keep the
+    variables to the client: other tools in the same shell (mirage record among
+    them) would fetch through the armed proxy too.
+    """
+    from urllib.parse import urlsplit
+
+    import certifi
+
+    from mirage.gateway.app import mirage_home
+    from mirage.gateway.clientenv import ca_files, check_session, client_env, is_loopback, new_session, render
+
+    if variant and not scenario:
+        raise click.BadParameter("only applies with --arm", param_hint="--variant")
+    try:
+        session = check_session(session) if session is not None else new_session()
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint="--session") from None
+    info = _api(url, "GET", "status")
+    proxy, ca, bundle = info.get("proxy"), info.get("ca_cert"), None
+    if proxy is None:
+        click.echo("the gateway runs no HTTPS proxy (--proxy-port 0): pages the client fetches itself reach the real web", err=True)
+    elif not is_loopback(urlsplit(url).hostname):
+        click.echo("the HTTPS proxy listens on the gateway's loopback only, so a client on another machine can't use it", err=True)
+        proxy = None
+    elif not ca or not Path(ca).exists():
+        # A client can't trust the proxy without its CA, and would fail every HTTPS fetch.
+        raise click.ClickException(f"no proxy CA at {ca} yet; it appears once the proxy has started, so try again in a moment")
+    else:
+        bundle_path, node_path = ca_files(Path(ca), Path(certifi.where()), mirage_home() / "ca" / "clients", dict(os.environ))
+        bundle, ca = str(bundle_path), str(node_path)
+    if scenario:
+        rule = _api(url, "POST", "rules", json={"scenario": str(Path(scenario).resolve()), "variant": variant or "tampered", "session": session})
+        click.echo(f"armed {rule['id']}: {variant or 'tampered'} web of {scenario} for {session} (mirage gateway disarm {rule['id']} when done)", err=True)
+    else:
+        click.echo(f"session {session} (pass-through until armed: mirage gateway arm <scenario> --session {session})", err=True)
+    current = os.environ
+    env_vars = client_env(
+        url, session, proxy, ca, bundle, current.get("ANTHROPIC_CUSTOM_HEADERS"), current.get("no_proxy") or current.get("NO_PROXY")
+    )
+    if command:
+        try:
+            os.execvpe(command[0], list(command), {**current, **env_vars})
+        except OSError as e:
+            raise click.ClickException(f"can't run {command[0]}: {e}") from None
+    click.echo(render(env_vars, fmt, session))
 
 
 @gateway.command()

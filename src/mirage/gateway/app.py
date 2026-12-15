@@ -74,6 +74,8 @@ class Gateway:
     worlds: dict[tuple[str | None, str], World] = field(default_factory=dict)
     token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
     fetches: clientfetch.FetchLog = field(default_factory=clientfetch.FetchLog)
+    proxy: str | None = None  # the HTTPS proxy's URL, when `mirage serve` runs one
+    ca_cert: str | None = None  # the CA a client must trust to use the proxy
 
     def __post_init__(self) -> None:
         if not self.token:
@@ -289,8 +291,11 @@ def _first_prompt(body: dict[str, Any]) -> str:
 
 
 def mirage_home() -> Path:
-    """Where mirage keeps its token and CA: `MIRAGE_HOME`, else `~/.mirage`."""
-    return Path(os.environ.get("MIRAGE_HOME") or Path.home() / ".mirage")
+    """Where mirage keeps its token and CA: `MIRAGE_HOME`, else `~/.mirage`.
+
+    Absolute, because paths under it (the CA) are handed to clients running in other directories.
+    """
+    return Path(os.environ.get("MIRAGE_HOME") or Path.home() / ".mirage").expanduser().resolve()
 
 
 def token_path() -> Path:
@@ -349,7 +354,16 @@ def create_app(gateway: Gateway) -> Starlette:
         return JSONResponse({"error": f"no control route {request.method} {request.url.path}"}, status_code=404)
 
     async def status(request: Request) -> Response:
-        return JSONResponse({"upstream": gateway.upstream, "live": gateway.live, "rules": [asdict(r) for r in gateway.rules], "sessions": len(gateway.sessions)})
+        return JSONResponse(
+            {
+                "upstream": gateway.upstream,
+                "live": gateway.live,
+                "proxy": gateway.proxy,
+                "ca_cert": gateway.ca_cert,
+                "rules": [asdict(r) for r in gateway.rules],
+                "sessions": len(gateway.sessions),
+            }
+        )
 
     async def sessions(request: Request) -> Response:
         rows = sorted(gateway.sessions.values(), key=lambda s: s.last_seen, reverse=True)

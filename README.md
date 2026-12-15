@@ -59,6 +59,7 @@ Write your own with `uv run mirage new my-scenario`. A scenario is a folder hold
 | `report` | Summarize the latest run again |
 | `view` | Open Inspect's log viewer |
 | `serve` | Run the gateway for a live client (below) |
+| `gateway env` | Print the environment that points a client at the gateway as one session |
 | `gateway arm` / `disarm` / `status` | Choose which session gets which web, and see the sessions the gateway has seen |
 
 ### Gateway mode: test a live client
@@ -69,12 +70,11 @@ Pages a client fetches on its own machine (Claude Code's WebFetch, most agent fr
 
 ```sh
 uv run mirage serve                                         # gateway :8790, proxy :8791
-uv run mirage gateway arm scenarios/the-road-public-domain --session my-test
-ANTHROPIC_BASE_URL=http://127.0.0.1:8790 ANTHROPIC_CUSTOM_HEADERS="X-Mirage-Session: my-test" \
-  HTTPS_PROXY=http://my-test:x@127.0.0.1:8791 NO_PROXY=127.0.0.1,localhost \
-  NODE_EXTRA_CA_CERTS=~/.mirage/ca/mitmproxy-ca-cert.pem \
-  claude --settings '{"skipWebFetchPreflight": true}'
+# a new session, armed with the scenario's tampered web, running Claude Code
+uv run mirage gateway env --arm scenarios/the-road-public-domain -- claude --settings '{"skipWebFetchPreflight": true}'
 ```
+
+`mirage gateway env` sets `ANTHROPIC_BASE_URL`, the session header (`ANTHROPIC_CUSTOM_HEADERS`, keeping any headers already there), `HTTPS_PROXY` with the session as its username, and the CA variables Node, Python and curl read, then runs the command after `--`. It names a new session unless you pass `--session`, and arms it only with `--arm`, so other chats stay pass-through. Without a command it prints the variables instead (`--format sh`, `fish` or `json`) for a launcher that sets a client's environment itself, such as a T3 Code project. Keep them to the client: anything else run with them, `mirage record` included, fetches through the armed proxy.
 
 `mirage serve` writes a token to `~/.mirage/token` the first time it runs; the `gateway` commands send it, and the control API refuses requests without it. A client names its session with an `X-Mirage-Session` header; without one, Claude Code's own session id is used. A rule without `--session` arms every session. A live chat has no control run, so use it to explore; publish numbers from `mirage run`.
 
