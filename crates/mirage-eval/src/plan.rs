@@ -139,9 +139,9 @@ pub fn progress_line(label: &str, event: &Progress) -> String {
             };
             format!("[{label}] {}/{} {id} epoch {epoch}: {what}", totals.finished, totals.total)
         }
-        Progress::Finished { status, totals, .. } => {
+        Progress::Finished { status, totals, log } => {
             let errors = if totals.errors > 0 { format!(", {} failed", totals.errors) } else { String::new() };
-            format!("[{label}] {status}: {}/{} samples{errors}", totals.finished, totals.total)
+            format!("[{label}] {status}: {}/{} samples{errors}; log {}", totals.finished, totals.total, log.display())
         }
     }
 }
