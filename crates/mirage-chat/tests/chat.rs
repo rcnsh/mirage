@@ -251,20 +251,88 @@ async fn a_turn_that_fails_is_marked_and_the_service_carries_on() {
     assert!(node.error.unwrap().contains("model gone"));
 }
 
+/// A chat file holding a turn marked running that no process runs: what a process that
+/// stopped mid-turn leaves behind.
+fn orphaned_turn(store: &ChatStore, chat_id: &str) -> String {
+    let mut chat = store.load(chat_id).unwrap();
+    let user = chat.add(Node::user(None, "hi")).unwrap().id.clone();
+    let mut turn = Node::new(Some(user), Role::Assistant);
+    turn.status = Status::Running;
+    let id = chat.add(turn).unwrap().id.clone();
+    store.save(&mut chat).unwrap();
+    id
+}
+
 #[tokio::test]
 async fn a_turn_left_running_by_a_stopped_process_loads_as_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, engines) = echo();
+    let svc = service(dir.path(), engines);
+    let chat = svc.create(new_chat()).unwrap();
+    let orphan = orphaned_turn(svc.store(), &chat.id);
+    let node = service(dir.path(), vec![]).chat(&chat.id).unwrap().nodes[&orphan].clone();
+    assert_eq!(node.status, Status::Error);
+    assert!(node.error.unwrap().starts_with("interrupted"));
+    assert_eq!(svc.store().load(&chat.id).unwrap().nodes[&orphan].status, Status::Error, "saved so");
+}
+
+#[tokio::test]
+async fn another_process_sees_a_live_turn_as_running_not_interrupted() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, open) = EchoEngine::gated();
     let svc = service(dir.path(), vec![("direct", engine)]);
     let chat = svc.create(NewChat::new(book(), "haiku-5-5")).unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     tokio::task::yield_now().await;
-    let later = service(dir.path(), vec![]); // a new process reads the file mid-turn
-    let node = later.chat(&chat.id).unwrap().nodes[&reply.id].clone();
-    assert_eq!(node.status, Status::Error);
-    assert!(node.error.unwrap().starts_with("interrupted"));
+    let other = service(dir.path(), vec![]); // the CLI, say, while the app runs the turn
+    assert_eq!(other.chat(&chat.id).unwrap().nodes[&reply.id].status, Status::Running);
+    assert_eq!(other.list()[0].running, 1);
     open.send(true).unwrap();
     svc.wait(&chat.id).await.unwrap();
+    let node = other.chat(&chat.id).unwrap().nodes[&reply.id].clone();
+    assert_eq!((node.status, node.error), (Status::Done, None));
+}
+
+#[tokio::test]
+async fn two_processes_on_one_chat_keep_each_others_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, engines) = echo();
+    let app = service(dir.path(), engines);
+    let chat = app.create(new_chat()).unwrap();
+    let first = app.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
+    app.wait(&chat.id).await.unwrap();
+    let (_, engines) = echo();
+    let cli = service(dir.path(), engines);
+    let second = cli.send(&chat.id, &[Some(first.id.clone())], "two", None).unwrap()[1].clone();
+    cli.wait(&chat.id).await.unwrap();
+    app.rename(&chat.id, "renamed in the app").unwrap(); // the app last saw the chat before "two"
+    let saved = ChatStore::new(svc_root(&app)).load(&chat.id).unwrap();
+    assert_eq!(saved.title, "renamed in the app");
+    assert_eq!(saved.nodes[&second.id].status, Status::Done, "the CLI's turn survives the app's save");
+    assert!(app.chat(&chat.id).unwrap().nodes.contains_key(&second.id));
+}
+
+#[tokio::test]
+async fn a_chat_deleted_elsewhere_stays_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, open) = EchoEngine::gated();
+    let app = service(dir.path(), vec![("direct", engine)]);
+    let chat = app.create(NewChat::new(book(), "haiku-5-5")).unwrap();
+    app.send(&chat.id, &[None], "hi", None).unwrap();
+    tokio::task::yield_now().await;
+    service(dir.path(), vec![]).delete(&chat.id).unwrap(); // `mirage chat` deletes it mid-turn
+    assert!(matches!(app.rename(&chat.id, "x"), Err(ChatError::NotFound(_))));
+    open.send(true).unwrap(); // the app's turn ends and tries to save
+    app.wait(&chat.id).await.unwrap();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(app.chat(&chat.id), Err(ChatError::NotFound(_))));
+    assert!(!app.store().root().join(format!("{}.json", chat.id)).exists());
+}
+
+fn svc_root(svc: &mirage_chat::ChatService) -> std::path::PathBuf {
+    svc.store().root().to_path_buf()
 }
 
 #[test]
@@ -464,9 +532,11 @@ async fn listing_marks_turns_a_stopped_process_left_running() {
     let chat = svc.create(NewChat::new(book(), "haiku-5-5")).unwrap();
     svc.send(&chat.id, &[None], "hi", None).unwrap();
     assert_eq!(svc.list()[0].running, 1); // really running here
-    assert_eq!(service(dir.path(), vec![]).list()[0].running, 0); // a new process knows it isn't
+    orphaned_turn(svc.store(), &chat.id);
+    assert_eq!(service(dir.path(), vec![]).list()[0].running, 1, "the live turn counts, the orphan doesn't");
     open.send(true).unwrap();
     svc.wait(&chat.id).await.unwrap();
+    assert_eq!(svc.list()[0].running, 0);
 }
 
 #[tokio::test]

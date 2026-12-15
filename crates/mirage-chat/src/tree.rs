@@ -371,6 +371,26 @@ pub struct ChatStore {
     root: PathBuf,
 }
 
+/// The store's write lock (see [`ChatStore::lock`]); released on drop.
+pub struct StoreLock {
+    _file: std::fs::File,
+}
+
+/// A turn marked running (see [`ChatStore::mark_running`]). Drop it once the turn's end is saved.
+pub struct RunningTurn {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl Drop for RunningTurn {
+    fn drop(&mut self) {
+        // The turn's end is already in the chat file, so a reader that still opens this path
+        // and gets the lock finds the turn finished, not interrupted.
+        let _ = std::fs::remove_file(&self.path);
+        self.file.take();
+    }
+}
+
 impl ChatStore {
     /// A store in `root` (made on the first save).
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -428,6 +448,45 @@ impl ChatStore {
     pub fn delete(&self, chat_id: &str) -> Result<(), ChatError> {
         let path = self.path(chat_id)?;
         std::fs::remove_file(&path).map_err(|e| if e.kind() == io::ErrorKind::NotFound { ChatError::NotFound(chat_id.into()) } else { ChatError::Io { path, source: e } })
+    }
+
+    /// The store's write lock, held until the guard drops. Every process that changes a chat (the
+    /// app, each `mirage chat` command) loads it, changes it and saves it under this lock, so no
+    /// one writes back a copy older than the file.
+    pub fn lock(&self) -> Result<StoreLock, ChatError> {
+        let file = self.lock_file(&self.root.join(".lock"))?;
+        file.lock().map_err(|source| ChatError::Io { path: self.root.join(".lock"), source })?;
+        Ok(StoreLock { _file: file })
+    }
+
+    /// Marks the turn `node_id` as running in this process until the guard drops. The OS drops
+    /// the lock when a process dies, so [`is_running`](Self::is_running) tells a live turn from
+    /// one a stopped process left behind.
+    pub fn mark_running(&self, node_id: &str) -> Result<RunningTurn, ChatError> {
+        let path = self.running_path(node_id)?;
+        let file = self.lock_file(&path)?;
+        file.lock().map_err(|source| ChatError::Io { path: path.clone(), source })?;
+        Ok(RunningTurn { file: Some(file), path })
+    }
+
+    /// Whether some process (this one included) is running the turn `node_id`.
+    pub fn is_running(&self, node_id: &str) -> bool {
+        let Ok(path) = self.running_path(node_id) else { return false };
+        let Ok(file) = std::fs::File::open(&path) else { return false };
+        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    }
+
+    fn running_path(&self, node_id: &str) -> Result<PathBuf, ChatError> {
+        if node_id.is_empty() || !node_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(ChatError::Refused(format!("bad node id '{node_id}'")));
+        }
+        Ok(self.root.join(".running").join(format!("{node_id}.lock")))
+    }
+
+    fn lock_file(&self, path: &Path) -> Result<std::fs::File, ChatError> {
+        let io = |source: io::Error| ChatError::Io { path: path.to_owned(), source };
+        std::fs::create_dir_all(path.parent().expect("lock files are in a folder")).map_err(io)?;
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).map_err(io)
     }
 
     /// Every chat this version can read; other files are skipped.
