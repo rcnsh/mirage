@@ -95,16 +95,19 @@ fn request_url(uri: &Uri) -> String {
 impl Gateway {
     /// What the proxy answers for `session`'s `method` request of `url`: a planted page (or a
     /// planted failure) when the session is armed and the URL is planted on its web, else `None`
-    /// and the request goes to the real web.
+    /// and the request goes to the real web. `session` is the proxy URL's username, a connection;
+    /// the conversation it is for is found with [`Gateway::proxy_who`].
     ///
     /// Only reads are answered. A GET is logged and remembered as served to this client (so its
     /// WebFetch summary is left alone); a HEAD hands over no page, so it is neither.
     pub async fn proxy_answer(&self, session: Option<&str>, method: &str, url: &str) -> Option<ProxyReply> {
-        let rule = self.rule_for(session)?;
+        let who = self.proxy_who(session, url);
+        let rule = self.rule_for(&who)?;
         if method != "GET" && method != "HEAD" {
             return None;
         }
-        let world = match self.world(session, &rule) {
+        let session = who.key();
+        let world = match self.world(&who, &rule) {
             Ok(w) => w,
             Err(e) => {
                 // The environment no longer loads: let the client reach the real web.

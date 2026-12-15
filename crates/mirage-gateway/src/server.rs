@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::clientfetch::Tap;
-use crate::gateway::{Gateway, Published, SESSION_HEADER, TOKEN_HEADER, session_id};
+use crate::gateway::{Gateway, Published, SESSION_HEADER, TOKEN_HEADER, who};
 use crate::messages::{UpstreamError, accumulate, render_sse, sse_events, truthy};
 use crate::webtools;
 
@@ -161,7 +161,7 @@ fn side_body(gw: &Gateway, parts: &Parts, raw: &Bytes) -> Bytes {
         }
         return if changed { serde_json::to_vec(&body).expect("JSON values serialize").into() } else { raw.clone() };
     }
-    if gw.rule_for(session_id(&parts.headers, Some(&body)).as_deref()).is_some() && !webtools::web_tools(&body).is_empty() {
+    if gw.rule_for(&who(&parts.headers, Some(&body))).is_some() && !webtools::web_tools(&body).is_empty() {
         return serde_json::to_vec(&webtools::count_request(&body)).expect("JSON values serialize").into();
     }
     webtools::restored_body(raw, Some(&body)).into()
@@ -172,15 +172,16 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
         Ok(b) if webtools::well_formed(&b) => b,
         _ => return passthrough(gw, &parts, raw, None).await,
     };
-    let sid = session_id(&parts.headers, Some(&body));
+    let who = who(&parts.headers, Some(&body));
+    let sid = who.key().map(str::to_string);
     let agent = parts.headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default();
-    gw.note(sid.as_deref(), agent, &body);
-    let Some(rule) = gw.rule_for(sid.as_deref()) else {
+    gw.note(&who, agent, &body);
+    let Some(rule) = gw.rule_for(&who) else {
         return passthrough(gw, &parts, webtools::restored_body(&raw, Some(&body)).into(), None).await;
     };
     if webtools::web_tools(&body).is_empty() {
         // Never let the cache rewrite break a turn.
-        let rewritten = match AssertUnwindSafe(gw.cached_page(sid.as_deref(), &rule, &body)).catch_unwind().await {
+        let rewritten = match AssertUnwindSafe(gw.cached_page(&who, &rule, &body)).catch_unwind().await {
             Ok(r) => r,
             Err(_) => {
                 tracing::error!("fetch summary rewrite failed");
@@ -194,7 +195,7 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
         return passthrough(gw, &parts, out.into(), Some(sid)).await;
     }
 
-    let world = match gw.world(sid.as_deref(), &rule) {
+    let world = match gw.world(&who, &rule) {
         Ok(w) => w,
         // The environment changed on disk since it was armed.
         Err(e) => return json_response(500, &json!({"type": "error", "error": {"type": "api_error", "message": format!("mirage can't load {}: {e}", rule.environment)}})),
@@ -277,6 +278,23 @@ async fn control(gw: &Gateway, req: Request) -> Response {
             }
         }
         ("/mirage/api/rules", &Method::DELETE) => json_response(200, &json!({"removed": gw.disarm(None)})),
+        ("/mirage/api/connections", _) if read => json_response(200, &gw.connections()),
+        ("/mirage/api/connections", &Method::POST) => {
+            let raw = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap_or_default();
+            let name = serde_json::from_slice::<Value>(&raw).ok().and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string));
+            let Some(name) = name else { return json_response(400, &json!({"error": "the body must be {\"name\": connection name}"})) };
+            match gw.add_connection(&name) {
+                Ok(c) => json_response(201, &c),
+                Err(e) => json_response(400, &json!({"error": e.0})),
+            }
+        }
+        (p, &Method::DELETE) if p.strip_prefix("/mirage/api/connections/").is_some_and(|n| !n.is_empty() && !n.contains('/')) => {
+            let name = &p["/mirage/api/connections/".len()..];
+            if !gw.remove_connection(name) {
+                return json_response(404, &json!({"error": format!("no connection {name}")}));
+            }
+            json_response(200, &json!({"removed": 1}))
+        }
         ("/mirage/api/events", _) if read => {
             let session = url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "session").map(|(_, v)| v.into_owned());
             json_response(200, &gw.web_log(session.as_deref()))

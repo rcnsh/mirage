@@ -101,7 +101,11 @@ pub async fn status(url: &str) -> CliResult {
         let armed = row.get("rule").and_then(Value::as_str).map_or_else(|| "pass-through".to_owned(), |r| format!("rule {r}"));
         let n = |k: &str| row.get(k).cloned().unwrap_or(json!(0));
         let prompt: String = s(row, "first_prompt").chars().take(60).collect();
-        println!("{}  {armed}  {} req, {} served  {}", s(row, "id"), n("requests"), n("served"), repr(&prompt));
+        let id = match row.get("connection").and_then(Value::as_str) {
+            Some(c) if c != s(row, "id") => format!("{c}/{}", s(row, "id")),
+            _ => s(row, "id").to_owned(),
+        };
+        println!("{id}  {armed}  {} req, {} served  {}", n("requests"), n("served"), repr(&prompt));
     }
     Ok(())
 }
@@ -184,6 +188,7 @@ pub async fn serve(args: ServeArgs) -> CliResult {
     let home = mirage_home(&vars);
     let token = load_token(&home, &vars, true).map_err(|e| fail(format!("can't make the control token in {}: {e}", home.display())))?.unwrap_or_default();
     let mut config = GatewayConfig::new(token, home, &args.snapshot_dir);
+    config.persist = true;
     config.host = args.host.clone();
     config.port = args.port;
     config.proxy_port = (args.proxy_port != 0).then_some(args.proxy_port);
