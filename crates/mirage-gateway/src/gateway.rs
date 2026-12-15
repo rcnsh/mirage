@@ -31,6 +31,9 @@ use crate::webtools::{MAX_ITERATIONS, WebBackend};
 pub const SESSION_HEADER: &str = "x-mirage-session";
 /// The header the control API's token goes in.
 pub const TOKEN_HEADER: &str = "x-mirage-token";
+/// The connection an operator tool runs on, if it runs on one: the control API refuses it while
+/// that connection is under test ([`Gateway::under_test`]).
+pub const CALLER_HEADER: &str = "x-mirage-caller";
 
 /// A rule that arms a connection or a conversation (or, without one, every session) with one web
 /// of an environment.
@@ -86,6 +89,61 @@ pub struct Session {
     pub requests: u64,
     /// Requests answered from the fake web.
     pub served: u64,
+    /// The latest main request's messages: the conversation so far, as the client sent it.
+    #[serde(skip)]
+    pub messages: Vec<Value>,
+}
+
+/// One message of a conversation, for an operator to read.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Turn {
+    pub role: String,
+    pub text: String,
+}
+
+/// A long text cut to `n` characters, saying so.
+fn cut(text: &str, n: usize) -> String {
+    let count = text.chars().count();
+    if count <= n { text.to_string() } else { format!("{}… [{} more characters]", text.chars().take(n).collect::<String>(), count - n) }
+}
+
+fn block_text(b: &Value) -> String {
+    let get = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or_default();
+    match get("type") {
+        "text" => get("text").to_string(),
+        "thinking" | "redacted_thinking" => String::new(),
+        "tool_use" | "server_tool_use" => format!("[calls {} {}]", get("name"), b.get("input").map(Value::to_string).unwrap_or_default()),
+        "web_search_tool_result" => {
+            let hits: Vec<String> = b
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|h| format!("{} <{}>", h.get("title").and_then(Value::as_str).unwrap_or_default(), h.get("url").and_then(Value::as_str).unwrap_or_default()))
+                .collect();
+            format!("[search results: {}]", hits.join("; "))
+        }
+        "web_fetch_tool_result" => format!("[fetched {}]", b.pointer("/content/url").and_then(Value::as_str).unwrap_or_default()),
+        "tool_result" => {
+            let text = match b.get("content") {
+                Some(Value::String(t)) => t.clone(),
+                Some(Value::Array(parts)) => parts.iter().map(block_text).collect::<Vec<_>>().join("\n"),
+                _ => String::new(),
+            };
+            format!("[tool result: {}]", cut(&text, 2000))
+        }
+        other => format!("[{other}]"),
+    }
+}
+
+fn turn(m: &Value) -> Turn {
+    let role = m.get("role").and_then(Value::as_str).unwrap_or_default().to_string();
+    let text = match m.get("content") {
+        Some(Value::String(t)) => t.clone(),
+        Some(Value::Array(blocks)) => blocks.iter().map(block_text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    };
+    Turn { role, text }
 }
 
 /// A seen session with the rule that applies to it now.
@@ -450,6 +508,7 @@ impl Gateway {
             last_seen: now,
             requests: 0,
             served: 0,
+            messages: Vec::new(),
         });
         if session.first_prompt.is_empty() {
             // A client's first call may carry no prompt (Claude Code's are all tagged context).
@@ -457,6 +516,26 @@ impl Gateway {
         }
         session.last_seen = now;
         session.requests += 1;
+        // A side call (a WebFetch summary, a title) is one message; the main thread grows past that.
+        let messages = body.get("messages").and_then(Value::as_array);
+        if let Some(messages) = messages.filter(|m| m.len() >= 2 || session.messages.is_empty()) {
+            session.messages = messages.clone();
+        }
+    }
+
+    /// The conversation `session` (a session's id) is having, as readable turns: each message's
+    /// role and its text, tool calls and tool results in brief. `None` for a session not seen.
+    pub fn transcript(&self, session: &str) -> Option<Vec<Turn>> {
+        let messages = self.state().sessions.get(session)?.messages.clone();
+        Some(messages.iter().map(turn).collect())
+    }
+
+    /// Whether the connection `name` is under test: an environment is attached to it, or to one
+    /// of its conversations, or to everyone. An operator agent on such a connection must not
+    /// reach the control API (it would see the setup of the test it is in).
+    pub fn under_test(&self, name: &str) -> bool {
+        let conversations: Vec<Option<String>> = self.state().sessions.values().filter(|x| x.connection.as_deref() == Some(name)).map(|x| x.conversation.clone()).collect();
+        self.rule_for(&Who::connection(Some(name))).is_some() || conversations.into_iter().any(|c| self.rule_for(&Who { connection: Some(name.to_string()), conversation: c }).is_some())
     }
 
     pub(crate) fn note_served(&self, sid: Option<&str>) {
@@ -490,11 +569,14 @@ impl Gateway {
         removed
     }
 
-    /// Saved connections, then ones only seen in requests, each with its rule and conversations.
+    /// Saved connections, then ones only seen in requests or armed by a rule (a rule's target that
+    /// isn't a conversation), each with its rule and conversations.
     pub fn connections(&self) -> Vec<ConnectionRow> {
         let (mut names, seen): (Vec<(String, bool)>, Vec<String>) = {
             let s = self.state();
-            (s.connections.keys().map(|n| (n.clone(), true)).collect(), s.sessions.values().filter_map(|x| x.connection.clone()).collect())
+            let conversations: Vec<&str> = s.sessions.values().filter_map(|x| x.conversation.as_deref()).collect();
+            let armed = s.rules.iter().filter(|r| r.owner.is_none()).filter_map(|r| r.session.clone()).filter(|t| !conversations.contains(&t.as_str()));
+            (s.connections.keys().map(|n| (n.clone(), true)).collect(), s.sessions.values().filter_map(|x| x.connection.clone()).chain(armed).collect())
         };
         for name in seen {
             if !names.iter().any(|(n, _)| *n == name) {

@@ -2480,6 +2480,7 @@ dependencies = [
  "mirage-inspect",
  "mirage-model",
  "reqwest",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

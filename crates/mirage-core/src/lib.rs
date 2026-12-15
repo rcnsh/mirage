@@ -5,6 +5,7 @@
 //! Every module here was ported from the Python version (gone since `ca703cd`) and reproduces what
 //! it showed the model, byte for byte where the recorded baseline (`goldens/`) can check it.
 
+pub mod edit;
 pub mod environment;
 mod html;
 pub mod keyless;

@@ -5,6 +5,7 @@
 mod chat;
 mod eval;
 mod gateway;
+mod mcp;
 mod util;
 
 use std::path::PathBuf;
@@ -192,6 +193,21 @@ enum Command {
         #[command(subcommand)]
         command: GatewayCommand,
     },
+    /// Serve the operator's tools as an MCP server on stdin and stdout.
+    ///
+    /// For an agent that changes the web a session under test reads while it runs: make
+    /// environments, plant, patch and fail pages, attach them to connections or conversations, and
+    /// read what those conversations say and fetch. Register it with a client (`claude mcp add
+    /// mirage -- mirage mcp`). Never give it to the session under test: the gateway refuses it
+    /// from a connection that has an environment attached.
+    Mcp {
+        /// The library of environments. Default: ~/.mirage/environments (MIRAGE_HOME), the app's.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The running gateway.
+        #[arg(long, env = "MIRAGE_URL", default_value = gateway::DEFAULT_URL)]
+        url: String,
+    },
     /// Chat with a model on an environment's web, and fork any turn onto both webs.
     ///
     /// Chats run in this process on the chats in ~/.mirage/chats (MIRAGE_HOME), the same ones the
@@ -334,6 +350,7 @@ async fn dispatch(command: Command) -> CliResult {
             eval::run(eval::RunArgs { environments, models, epochs, variants, judge, offline, max_connections, log_dir, snapshot_dir }).await
         }
         Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
+        Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,
         Command::View { log_dir } => eval::view(&log_dir),
         Command::Serve { host, port, upstream, offline, snapshot_dir, proxy_port, log_dir: _, environments_dir: _ } => {
             gateway::serve(gateway::ServeArgs { host, port, upstream, offline, snapshot_dir, proxy_port }).await

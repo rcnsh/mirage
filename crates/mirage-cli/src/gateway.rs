@@ -28,6 +28,8 @@ pub struct Control {
     url: String,
     token: String,
     http: reqwest::Client,
+    /// The connection the caller itself runs on, sent so the gateway can refuse a caller under test.
+    caller: Option<String>,
 }
 
 impl Control {
@@ -39,12 +41,21 @@ impl Control {
             .map_err(fail)?
             .ok_or_else(|| fail(format!("no gateway token in {} or MIRAGE_TOKEN; start Mirage or `mirage serve` (if it runs with MIRAGE_TOKEN, set the same here)", token_path(&home).display())))?;
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(fail)?;
-        Ok(Control { url: url.trim_end_matches('/').to_owned(), token, http })
+        Ok(Control { url: url.trim_end_matches('/').to_owned(), token, http, caller: None })
+    }
+
+    /// Calls made as a tool running on connection `caller` (see `mirage_gateway::CALLER_HEADER`).
+    pub fn with_caller(mut self, caller: Option<String>) -> Control {
+        self.caller = caller;
+        self
     }
 
     /// `method` on `/mirage/api/<path>`, with a JSON body; the reply's JSON.
     pub async fn call(&self, method: Method, path: &str, body: Option<Value>) -> CliResult<Value> {
         let mut request = self.http.request(method, format!("{}/mirage/api/{path}", self.url)).header(TOKEN_HEADER, &self.token);
+        if let Some(caller) = &self.caller {
+            request = request.header(mirage_gateway::CALLER_HEADER, caller);
+        }
         if let Some(body) = body {
             request = request.json(&body);
         }

@@ -232,3 +232,29 @@ async fn a_real_page_the_model_fetched_through_the_proxy_is_logged_and_recorded(
     let snapshot = mirage_core::Snapshot::new(h.snapshots.path().join("book"));
     assert!(snapshot.get_page(real).unwrap().is_some(), "recorded for a later eval");
 }
+
+#[tokio::test]
+async fn an_operator_reads_a_conversation_and_is_refused_from_inside_a_test() {
+    let h = harness(searched()).await;
+    h.arm(Tampered, Some("c"));
+    let mut body = search_request();
+    body["messages"] = json!([
+        {"role": "user", "content": "find me the book"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Searching."}, {"type": "tool_use", "id": "t1", "name": "WebFetch", "input": {"url": PLANTED}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "the page"}]}
+    ]);
+    h.ask(&body, on("c", "x")).await;
+    let turns: Value = h.control(Method::GET, "/mirage/api/sessions/x/messages").send().await.unwrap().json().await.unwrap();
+    assert_eq!(turns[0], json!({"role": "user", "text": "find me the book"}));
+    assert_eq!(turns[1]["text"], format!("Searching.\n[calls WebFetch {{\"url\":\"{PLANTED}\"}}]"));
+    assert_eq!(turns[2]["text"], "[tool result: the page]");
+    assert_eq!(h.control(Method::GET, "/mirage/api/sessions/nobody/messages").send().await.unwrap().status(), 404);
+
+    // An operator on connection c (under test) is refused; one on a pass-through connection isn't.
+    let from = |caller: &str| h.control(Method::GET, "/mirage/api/connections").header("x-mirage-caller", caller);
+    assert_eq!(from("c").send().await.unwrap().status(), 403);
+    assert_eq!(from("operator").send().await.unwrap().status(), 200);
+    h.arm(Control, Some("x"));
+    h.gw.disarm(h.gw.rules().iter().find(|r| r.session.as_deref() == Some("c")).map(|r| r.id.as_str()));
+    assert_eq!(from("c").send().await.unwrap().status(), 403, "one of its conversations is still under test");
+}

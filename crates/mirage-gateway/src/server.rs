@@ -21,12 +21,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::clientfetch::Tap;
-use crate::gateway::{Gateway, Published, SESSION_HEADER, TOKEN_HEADER, who};
+use crate::gateway::{CALLER_HEADER, Gateway, Published, SESSION_HEADER, TOKEN_HEADER, who};
 use crate::messages::{UpstreamError, accumulate, render_sse, sse_events, truthy};
 use crate::webtools;
 
 /// Hop-by-hop headers and ones the gateway sets itself.
-const DROP_REQUEST: [&str; 9] = ["host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection", SESSION_HEADER, TOKEN_HEADER];
+const DROP_REQUEST: [&str; 10] = ["host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection", SESSION_HEADER, TOKEN_HEADER, CALLER_HEADER];
 const DROP_RESPONSE: [&str; 4] = ["connection", "keep-alive", "transfer-encoding", "upgrade"];
 
 /// The gateway's routes: everything goes through one handler, which keeps `/mirage/api` local.
@@ -262,6 +262,11 @@ async fn control(gw: &Gateway, req: Request) -> Response {
         let error = format!("missing or wrong {TOKEN_HEADER}: use the token the gateway started with ({}, or MIRAGE_TOKEN if it was set)", gw.token_path().display());
         return json_response(401, &json!({"error": error}));
     }
+    if let Some(caller) = req.headers().get(CALLER_HEADER).and_then(|v| v.to_str().ok()).filter(|c| !c.is_empty())
+        && gw.under_test(caller)
+    {
+        return json_response(403, &json!({"error": format!("{caller} is a connection under test: the control API isn't reachable from inside a test")}));
+    }
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or_default().to_string();
@@ -286,6 +291,14 @@ async fn control(gw: &Gateway, req: Request) -> Response {
             match gw.add_connection(&name) {
                 Ok(c) => json_response(201, &c),
                 Err(e) => json_response(400, &json!({"error": e.0})),
+            }
+        }
+        (p, _) if read && p.strip_prefix("/mirage/api/sessions/").and_then(|r| r.strip_suffix("/messages")).is_some_and(|id| !id.is_empty() && !id.contains('/')) => {
+            let id = &p["/mirage/api/sessions/".len()..p.len() - "/messages".len()];
+            let id = url::form_urlencoded::parse(id.as_bytes()).next().map_or_else(|| id.to_string(), |(k, _)| k.into_owned());
+            match gw.transcript(&id) {
+                Some(turns) => json_response(200, &turns),
+                None => json_response(404, &json!({"error": format!("no session {id}")})),
             }
         }
         (p, &Method::DELETE) if p.strip_prefix("/mirage/api/connections/").is_some_and(|n| !n.is_empty() && !n.contains('/')) => {

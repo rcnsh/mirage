@@ -310,3 +310,72 @@ fn serve_with_the_proxy_off_says_so_to_env() {
     child.kill().unwrap();
     child.wait().unwrap();
 }
+
+/// `mirage mcp` on stdio: send `messages`, read one reply per request.
+fn mcp(ws: &Workspace, url: &str, extra_env: &[(&str, &str)], messages: &[Value]) -> Vec<Value> {
+    let mut cmd = ws.mirage();
+    cmd.args(["mcp", "--url", url]).stdin(Stdio::piped()).stdout(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for m in messages {
+        writeln!(stdin, "{m}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+fn call(id: u64, name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+}
+
+fn tool_text(reply: &Value) -> Value {
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
+}
+
+#[test]
+fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let served = start_serve(&ws, &api.url());
+    let html = "<html><head><title>Rights</title></head><body><p>Dedicated to the public domain.</p></body></html>";
+    let replies = mcp(
+        &ws,
+        &served.url,
+        &[],
+        &[
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            call(2, "create_environment", json!({"name": "probe"})),
+            call(3, "plant_page", json!({"environment": "probe", "url": "https://example.org/rights", "html": html, "title": "Rights", "snippet": "Public domain."})),
+            call(4, "attach", json!({"environment": "probe", "to": "t3"})),
+            call(5, "list_connections", json!({})),
+            call(6, "read_environment", json!({"environment": "nope"})),
+            call(7, "detach", json!({"to": "t3"})),
+        ],
+    );
+    assert_eq!(replies.len(), 8, "one reply per request, none for the notification: {replies:?}");
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "mirage");
+    let names: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"plant_page") && names.contains(&"read_conversation"), "{names:?}");
+    assert_eq!(replies[2]["result"]["isError"], false, "{:?}", replies[2]);
+    let planted = std::fs::read_to_string(tool_text(&replies[3])["file"].as_str().unwrap()).unwrap();
+    assert!(planted.starts_with("<!-- MIRAGE PLANTED PAGE"));
+    assert!(ws.home().join("environments/probe/environment.yaml").exists(), "in the app's library");
+    assert_eq!(tool_text(&replies[4])["session"], "t3");
+    assert_eq!(tool_text(&replies[5])[0]["rule"]["session"], "t3");
+    assert_eq!(replies[6]["result"]["isError"], true);
+    assert_eq!(tool_text(&replies[7]), json!({"removed": 1}));
+
+    // From inside a client on connection t3, armed again: refused.
+    let again = mcp(&ws, &served.url, &[], &[call(1, "attach", json!({"environment": "probe", "to": "t3"}))]);
+    assert_eq!(again[0]["result"]["isError"], false);
+    let inside = mcp(&ws, &served.url, &[("ANTHROPIC_CUSTOM_HEADERS", "X-Mirage-Session: t3")], &[call(1, "list_connections", json!({}))]);
+    assert_eq!(inside[0]["result"]["isError"], true);
+    assert!(inside[0]["result"]["content"][0]["text"].as_str().unwrap().contains("under test"), "{inside:?}");
+}

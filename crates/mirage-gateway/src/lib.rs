@@ -21,6 +21,7 @@ mod server;
 pub mod webtools;
 
 pub use gateway::{
-    ArmError, Connection, ConnectionRow, Gateway, GatewayConfig, GatewayHandle, Lease, Rule, SESSION_HEADER, Session, SessionRow, StartError, Status, TOKEN_HEADER, WebLogEntry, Who, session_id, who,
+    ArmError, CALLER_HEADER, Connection, ConnectionRow, Gateway, GatewayConfig, GatewayHandle, Lease, Rule, SESSION_HEADER, Session, SessionRow, StartError, Status, TOKEN_HEADER, Turn, WebLogEntry,
+    Who, session_id, who,
 };
 pub use proxy::ProxyReply;
