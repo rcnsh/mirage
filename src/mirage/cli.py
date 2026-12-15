@@ -199,3 +199,91 @@ def report(logs: tuple[str, ...], log_dir: str) -> None:
 def view(log_dir: str) -> None:
     """Open Inspect's log viewer to read full transcripts."""
     subprocess.run([str(Path(sys.executable).parent / "inspect"), "view", "--log-dir", log_dir], check=False)
+
+
+DEFAULT_PORT = 8790
+
+
+@main.command()
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", default=DEFAULT_PORT, show_default=True)
+@click.option("--upstream", default="https://api.anthropic.com", show_default=True, help="Where requests go: the API, or any Anthropic-compatible proxy.")
+@click.option("--offline", is_flag=True, help="Fail queries and pages the snapshot lacks instead of recording them.")
+@click.option("--snapshot-dir", default="snapshots", show_default=True)
+def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str) -> None:
+    """Run the gateway: point a client's ANTHROPIC_BASE_URL here, then arm a session.
+
+    Everything passes through to the upstream untouched until a rule arms it
+    (`mirage gateway arm`). Clients keep their own credentials.
+    """
+    import uvicorn
+
+    from mirage.gateway.app import Gateway, create_app, load_token
+
+    token = load_token(create=True) or ""
+    gateway = Gateway(upstream=upstream, snapshot_dir=Path(snapshot_dir), live=not offline, token=token)
+    click.echo(f"mirage gateway on http://{host}:{port} -> {upstream}")
+    uvicorn.run(create_app(gateway), host=host, port=port, log_level="warning")
+
+
+@main.group()
+@click.option("--url", default=f"http://127.0.0.1:{DEFAULT_PORT}", show_default=True, envvar="MIRAGE_URL", help="The running gateway.")
+@click.pass_context
+def gateway(ctx: click.Context, url: str) -> None:
+    """Arm, disarm and inspect a running gateway (`mirage serve`)."""
+    ctx.obj = url.rstrip("/")
+
+
+def _api(url: str, method: str, path: str, **kw):
+    import httpx
+
+    from mirage.gateway.app import TOKEN_HEADER, load_token, token_path
+
+    token = load_token()
+    if token is None:
+        raise click.ClickException(f"no gateway token in {token_path()} or MIRAGE_TOKEN; start the gateway with `mirage serve` (if it runs with MIRAGE_TOKEN, set the same here)")
+    try:
+        resp = httpx.request(method, f"{url}/mirage/api/{path}", timeout=10, headers={TOKEN_HEADER: token}, **kw)
+    except httpx.ConnectError:
+        raise click.ClickException(f"no gateway at {url}; start one with `mirage serve`") from None
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    if resp.status_code >= 400 or data is None:
+        detail = data.get("error") if isinstance(data, dict) else None
+        raise click.ClickException(detail or f"{resp.status_code} from {url}: {resp.text[:200]}")
+    return data
+
+
+@gateway.command()
+@click.argument("scenario", type=click.Path(exists=True))
+@click.option("--variant", type=click.Choice(["tampered", "control"]), default="tampered", show_default=True)
+@click.option("--session", help="Only this session (X-Mirage-Session or Claude Code's session id). Default: every session.")
+@click.pass_obj
+def arm(url: str, scenario: str, variant: str, session: str | None) -> None:
+    """Serve SCENARIO's web to a session's web search and fetch."""
+    rule = _api(url, "POST", "rules", json={"scenario": str(Path(scenario).resolve()), "variant": variant, "session": session})
+    click.echo(f"armed {rule['id']}: {variant} web of {scenario} for {session or 'every session'}")
+
+
+@gateway.command()
+@click.argument("rule_id", required=False)
+@click.pass_obj
+def disarm(url: str, rule_id: str | None) -> None:
+    """Remove one rule, or all of them."""
+    result = _api(url, "DELETE", f"rules/{rule_id}" if rule_id else "rules")
+    click.echo(f"removed {result['removed']} rule(s)")
+
+
+@gateway.command()
+@click.pass_obj
+def status(url: str) -> None:
+    """Rules, then the sessions the gateway has seen."""
+    info = _api(url, "GET", "status")
+    click.echo(f"upstream {info['upstream']}")
+    for r in info["rules"]:
+        click.echo(f"rule {r['id']}: {r['variant']} {Path(r['scenario']).name} for {r['session'] or 'every session'}")
+    for s in _api(url, "GET", "sessions"):
+        armed = f"rule {s['rule']}" if s["rule"] else "pass-through"
+        click.echo(f"{s['id']}  {armed}  {s['requests']} req, {s['served']} served  {s['first_prompt'][:60]!r}")
