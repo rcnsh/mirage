@@ -82,6 +82,8 @@ impl Default for WebSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FolderSettings {
+    /// Settings saved before environments replaced scenarios call it `scenarios`.
+    #[serde(alias = "scenarios")]
     pub environments: String,
     pub snapshots: String,
     pub logs: String,

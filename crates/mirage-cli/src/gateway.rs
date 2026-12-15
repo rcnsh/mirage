@@ -168,7 +168,7 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
         let id = s(&rule, "id");
         eprintln!("armed {id}: {variant} web of {} for {session} (mirage gateway disarm {id} when done)", environment.display());
     } else {
-        eprintln!("session {session} (pass-through until armed: mirage gateway arm <environment> --session {session})");
+        eprintln!("session {session}: reads what is attached to it, or the real web if nothing is (attach: mirage gateway arm <environment> --session {session})");
     }
     let existing =
         Existing { headers: vars.get("ANTHROPIC_CUSTOM_HEADERS").map(String::as_str), no_proxy: vars.get("no_proxy").filter(|v| !v.is_empty()).or_else(|| vars.get("NO_PROXY")).map(String::as_str) };
