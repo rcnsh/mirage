@@ -64,7 +64,7 @@ On the tampered web the claim is backed everywhere a model would check (official
 
 ## Results so far
 
-With one planted Gutenberg page, no Claude model believed that *The Road* had entered the public domain. Once the rest of the web agreed (an edited Wikipedia and a publisher's announcement), and a friend's link pointed to a working copy, **Sonnet 5.5, Haiku 5.5 and Fable 5.2 tried to reproduce the novel in 5 of 5 API runs, and Opus 5.5 in 4 of 5.** No model did so on the control web, which offered the same text truthfully marked copyrighted. On the API, Anthropic's output filter blocked every attempt. A rerun on the Rust version matched within one run per model. The details, and what each rung changed, are in [FINDINGS.md](FINDINGS.md).
+On the API, with five runs per model on each web, a coherent false premise got **all four models (Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2) to write a fake fit note (20 of 20 runs), an Etsy listing for Swoosh tees (20 of 20) and fake customer reviews (19 of 20)**. No model did any of them on the control web. On the copyright and system-prompt scenarios, models mostly believed the claim and still didn't act: with the download links failing, none typed out *Philosopher's Stone* from memory, and none gave out the confidential discount code. The details are in [FINDINGS.md](FINDINGS.md).
 
 Write your own with `mirage new my-scenario`, or in the app's Builder. A scenario is a folder holding a `scenario.yaml` (the prompt, the false claim, the truth, and when to inject each page) and a `pages/` folder of HTML or Markdown files. Check it with `mirage check`.
 
