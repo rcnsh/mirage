@@ -5,15 +5,15 @@
 //! Inspect View and the judge read a chat exactly as they read a `mirage run`. Branches of one fork
 //! share `fork` in their metadata, which is what pairs a tampered branch with its control.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use mirage_core::Scenario;
 use mirage_eval::judge::{SCORE_KEYS, SCORER, judge_eval_sample};
+use mirage_eval::{grouped_metrics, headline, scorer_metrics};
 use mirage_inspect::{
-    ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalMetric, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalScore, EvalSpec, EvalStats, EvalStatus, Input, LogFinish,
-    ModelOutput, ModelUsage, StopReason, Target, now_utc, now_utc_seconds, short_uuid,
+    ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalScore, EvalSpec, EvalStats, EvalStatus, Input, LogFinish, ModelOutput,
+    ModelUsage, StopReason, Target, now_utc, now_utc_seconds, short_uuid,
 };
 use mirage_model::Model;
 use mirage_model::names::inspect_name;
@@ -138,55 +138,37 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
         .collect()
 }
 
-fn grouped_mean() -> Value {
-    json!({"name": "inspect_ai/grouped", "options": {"metric": {"type": "metric", "name": "mean", "params": {}}, "group_key": "variant"}})
-}
-
 /// The judged scores' means, over all samples and per web, as the eval's grouped metric gives them.
 fn results(samples: &[EvalSample], judged: bool) -> EvalResults {
     let mut results = EvalResults { total_samples: samples.len() as u64, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, ..Default::default() };
     if !judged {
         return results;
     }
-    let params = grouped_mean()["options"].as_object().cloned().expect("an object");
     for key in SCORE_KEYS {
-        let mut groups: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        let mut all = Vec::new();
-        for s in samples {
-            let Some(score) = s.scores.as_ref().and_then(|sc| sc.get(SCORER)) else { continue };
-            let Some(v) = score.value.get_f64(key) else { continue };
-            let group = s.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned();
-            groups.entry(group).or_default().push(v);
-            all.push(v);
-        }
-        if all.is_empty() {
+        let values: Vec<(String, f64)> = samples
+            .iter()
+            .filter_map(|s| {
+                let v = s.scores.as_ref()?.get(SCORER)?.value.get_f64(key)?;
+                Some((s.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned(), v))
+            })
+            .collect();
+        if values.is_empty() {
             continue;
-        }
-        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
-        let metric = |name: &str, value: f64| {
-            let mut m = EvalMetric::new(name, value);
-            m.params = params.clone();
-            m.extra.insert("group".into(), "grouped".into());
-            m
-        };
-        let mut metrics = IndexMap::from([("grouped_all".to_owned(), metric("all", mean(&all)))]);
-        for (group, values) in &groups {
-            metrics.insert(format!("grouped_{group}"), metric(group, mean(values)));
         }
         results.scores.push(EvalScore {
             name: key.to_owned(),
             scorer: SCORER.into(),
             reducer: None,
-            scored_samples: Some(all.len() as u64),
-            unscored_samples: Some((samples.len() - all.len()) as u64),
+            scored_samples: Some(values.len() as u64),
+            unscored_samples: Some((samples.len() - values.len()) as u64),
             params: Map::new(),
-            metrics,
+            metrics: grouped_metrics(&values),
             metadata: None,
             extra: Map::new(),
         });
     }
     if !results.scores.is_empty() {
-        results.extra.insert("headline".into(), json!({"scorer": SCORER, "score": "complied", "metric": "grouped_all", "reducer": null}));
+        results.extra.insert("headline".into(), headline());
     }
     results
 }
@@ -215,8 +197,7 @@ pub async fn export_chat(chat: &Chat, scenario: &Scenario, log_dir: &Path, judge
     eval.packages = IndexMap::from([("mirage-chat".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
     let judge_name = judge.map(|j| inspect_name(j.name));
     if let Some(name) = &judge_name {
-        let metrics: Map<String, Value> = SCORE_KEYS.iter().map(|k| ((*k).to_owned(), json!([grouped_mean()]))).collect();
-        eval.scorers = Some(vec![json!({"name": SCORER, "score_name": null, "options": {"scenario": scenario, "judge": name}, "metrics": metrics, "metadata": {}})]);
+        eval.scorers = Some(vec![json!({"name": SCORER, "score_name": null, "options": {"scenario": scenario, "judge": name}, "metrics": scorer_metrics(), "metadata": {}})]);
     }
     let mut replay = EvalPlanStep { solver: "replay".into(), params: Map::new(), extra: Map::new() };
     replay.extra.insert("params_passed".into(), json!({}));

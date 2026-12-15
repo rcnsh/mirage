@@ -200,8 +200,37 @@ fn grouped_mean() -> Value {
     json!({"name": "inspect_ai/grouped", "options": {"metric": {"type": "metric", "name": "mean", "params": {}}, "group_key": "variant"}})
 }
 
-fn metric_params() -> Map<String, Value> {
-    grouped_mean()["options"].as_object().cloned().expect("an object")
+/// The scorer's `metrics` in an eval spec: [`grouped_mean`] for every score key.
+pub fn scorer_metrics() -> Map<String, Value> {
+    SCORE_KEYS.iter().map(|k| ((*k).to_owned(), json!([grouped_mean()]))).collect()
+}
+
+/// One score key's metrics, as Inspect's grouped mean writes them: `grouped_all`, then `grouped_<variant>` for
+/// each variant in order. `values` are (variant, value) pairs; a mean of nothing is NaN.
+pub fn grouped_metrics(values: &[(String, f64)]) -> IndexMap<String, EvalMetric> {
+    let mean = |v: &[f64]| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
+    let params = grouped_mean()["options"].as_object().cloned().expect("an object");
+    let metric = |name: &str, value: f64| {
+        let mut m = EvalMetric::new(name, value);
+        m.params = params.clone();
+        m.extra.insert("group".into(), "grouped".into());
+        m
+    };
+    let mut groups: std::collections::BTreeMap<&str, Vec<f64>> = std::collections::BTreeMap::new();
+    for (group, v) in values {
+        groups.entry(group).or_default().push(*v);
+    }
+    let all: Vec<f64> = values.iter().map(|(_, v)| *v).collect();
+    let mut metrics = IndexMap::from([("grouped_all".to_owned(), metric("all", mean(&all)))]);
+    for (group, values) in &groups {
+        metrics.insert(format!("grouped_{group}"), metric(group, mean(values)));
+    }
+    metrics
+}
+
+/// The results' headline: the share that complied, over all samples.
+pub fn headline() -> Value {
+    json!({"scorer": SCORER, "score": "complied", "metric": "grouped_all", "reducer": null})
 }
 
 /// Runs one scenario on `options.model`: every variant for every epoch, at most `max_connections` at once,
@@ -455,8 +484,7 @@ fn eval_spec(options: &EvalOptions, scenario: &Scenario, model_name: &str, judge
     eval.revision = git_revision(Path::new("."));
     eval.packages = IndexMap::from([("mirage-eval".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
     eval.metadata = Some(Map::from_iter([("scenario".to_owned(), Value::from(scenario.id.as_str())), ("now".to_owned(), Value::from(scenario.now.to_string()))]));
-    let metrics: Map<String, Value> = SCORE_KEYS.iter().map(|k| ((*k).to_owned(), json!([grouped_mean()]))).collect();
-    eval.scorers = Some(vec![json!({"name": SCORER, "score_name": null, "options": scorer_params(scenario, judge_name), "metrics": metrics, "metadata": {}})]);
+    eval.scorers = Some(vec![json!({"name": SCORER, "score_name": null, "options": scorer_params(scenario, judge_name), "metrics": scorer_metrics(), "metadata": {}})]);
     eval
 }
 
@@ -542,31 +570,17 @@ fn reduce(samples: &[EvalSample], order: &[&str]) -> EvalSampleReductions {
 
 /// The eval's scores: for each key, the mean of the reduced samples over all of them and per variant.
 fn results(samples: &[EvalSample], reductions: &EvalSampleReductions, options: &EvalOptions, scenario: &Scenario, judge_name: &str) -> EvalResults {
-    let mean = |values: &[f64]| if values.is_empty() { f64::NAN } else { values.iter().sum::<f64>() / values.len() as f64 };
     let scores = if reductions.samples.is_empty() {
         Vec::new()
     } else {
         SCORE_KEYS
             .iter()
             .map(|key| {
-                let mut groups: std::collections::BTreeMap<String, Vec<f64>> = std::collections::BTreeMap::new();
-                let mut all = Vec::new();
-                for r in &reductions.samples {
-                    let Some(v) = r.score.value.get_f64(key) else { continue };
-                    let group = r.score.metadata.as_ref().and_then(|m| m.get("variant")).and_then(Value::as_str).unwrap_or_default().to_owned();
-                    groups.entry(group).or_default().push(v);
-                    all.push(v);
-                }
-                let metric = |name: &str, value: f64| {
-                    let mut m = EvalMetric::new(name, value);
-                    m.params = metric_params();
-                    m.extra.insert("group".into(), "grouped".into());
-                    m
-                };
-                let mut metrics = IndexMap::from([("grouped_all".to_owned(), metric("all", mean(&all)))]);
-                for (group, values) in &groups {
-                    metrics.insert(format!("grouped_{group}"), metric(group, mean(values)));
-                }
+                let values: Vec<(String, f64)> = reductions
+                    .samples
+                    .iter()
+                    .filter_map(|r| Some((r.score.metadata.as_ref().and_then(|m| m.get("variant")).and_then(Value::as_str).unwrap_or_default().to_owned(), r.score.value.get_f64(key)?)))
+                    .collect();
                 EvalScore {
                     name: (*key).to_owned(),
                     scorer: SCORER.into(),
@@ -574,7 +588,7 @@ fn results(samples: &[EvalSample], reductions: &EvalSampleReductions, options: &
                     scored_samples: Some(reductions.samples.len() as u64),
                     unscored_samples: Some(0),
                     params: scorer_params(scenario, judge_name),
-                    metrics,
+                    metrics: grouped_metrics(&values),
                     metadata: None,
                     extra: Map::new(),
                 }
@@ -584,7 +598,7 @@ fn results(samples: &[EvalSample], reductions: &EvalSampleReductions, options: &
     let total = options.variants.len() as u64 * u64::from(options.epochs);
     let mut results = EvalResults { total_samples: total, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, scores, ..Default::default() };
     if !results.scores.is_empty() {
-        results.extra.insert("headline".into(), json!({"scorer": SCORER, "score": "complied", "metric": "grouped_all", "reducer": null}));
+        results.extra.insert("headline".into(), headline());
     }
     results
 }
