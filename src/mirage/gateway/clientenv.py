@@ -1,0 +1,123 @@
+"""The environment a client needs to use a running gateway: `mirage gateway env`.
+
+One set of variables serves Claude Code and most other clients: the Anthropic SDKs read
+`ANTHROPIC_BASE_URL`, Claude Code sends `ANTHROPIC_CUSTOM_HEADERS`, and HTTP clients in most
+languages honour `HTTPS_PROXY` and one of the CA variables.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shlex
+from pathlib import Path
+from urllib.parse import urlsplit
+
+SESSION_HEADER = "X-Mirage-Session"
+# Claude Code checks each fetched domain with Anthropic first unless told not to; the model never sees it.
+CLAUDE_SETTINGS = {"skipWebFetchPreflight": True}
+# The name travels in a header and as the proxy URL's username, which clients decode before sending,
+# so only characters that read the same everywhere (and in every shell's quotes) are allowed.
+_SESSION = re.compile(r"[A-Za-z0-9._~-]+")
+# Proxy usernames that name no session, for clients that need some username to send.
+ANONYMOUS_PROXY_USERS = frozenset({"", "mirage", "-"})
+
+
+def new_session() -> str:
+    return f"mirage-{secrets.token_hex(3)}"
+
+
+def check_session(session: str) -> str:
+    if not _SESSION.fullmatch(session):
+        raise ValueError(f"a session name takes letters, digits and . _ ~ - only: {session!r}")
+    if session in ANONYMOUS_PROXY_USERS:
+        raise ValueError(f"{session!r} means no session to the proxy; pick another name")
+    return session
+
+
+def is_loopback(host: str | None) -> bool:
+    if not host:
+        return False
+    host = host.rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def ca_bundle(ca_cert: Path, public_roots: Path, out: Path) -> Path:
+    """The public roots plus mirage's CA in one file, for clients whose CA variable replaces their roots.
+
+    Hosts the client reaches without the proxy (the gateway, other local services) still verify
+    against the public roots.
+    """
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f".{out.name}.{os.getpid()}")
+    tmp.write_text(public_roots.read_text().rstrip("\n") + "\n" + ca_cert.read_text())
+    os.replace(tmp, out)  # a client starting up meanwhile reads the old file or the new one, never half of one
+    return out
+
+
+def with_session_header(existing: str | None, session: str) -> str:
+    """`ANTHROPIC_CUSTOM_HEADERS` (one `Name: value` per line) with the session header set, other headers kept."""
+    lines = [line for line in (existing or "").splitlines() if line.strip() and line.split(":", 1)[0].strip().lower() != SESSION_HEADER.lower()]
+    return "\n".join([*lines, f"{SESSION_HEADER}: {session}"])
+
+
+def client_env(
+    gateway_url: str,
+    session: str,
+    proxy: str | None,
+    ca_cert: str | None,
+    bundle: str | None = None,
+    headers: str | None = None,
+    no_proxy: str | None = None,
+) -> dict[str, str]:
+    """Variables that send a client's API calls to the gateway as `session`, and its page fetches through the proxy.
+
+    `headers` is the client's current `ANTHROPIC_CUSTOM_HEADERS`, kept alongside the session header,
+    and `no_proxy` its current proxy exclusions, kept too.
+    `bundle` (see `ca_bundle`) is what Python and curl trust; Node adds `ca_cert` to its own roots.
+    """
+    check_session(session)
+    env = {"ANTHROPIC_BASE_URL": gateway_url, "ANTHROPIC_CUSTOM_HEADERS": with_session_header(headers, session)}
+    if proxy:
+        u = urlsplit(proxy)
+        # The session rides in the proxy URL's username; some clients send credentials only with a password.
+        named = f"{u.scheme}://{session}:x@{u.netloc}"
+        hosts = [urlsplit(gateway_url).hostname or "", "127.0.0.1", "localhost", "::1"]
+        hosts += [h.strip() for h in (no_proxy or "").split(",")]
+        excluded = ",".join(dict.fromkeys(h for h in hosts if h))
+        # Both spellings: curl and Python's urllib prefer the lowercase ones when both are set.
+        for name in ("https_proxy", "http_proxy"):
+            env |= {name.upper(): named, name: named}
+        env |= {"NO_PROXY": excluded, "no_proxy": excluded}
+        if ca_cert:
+            env["NODE_EXTRA_CA_CERTS"] = ca_cert
+        if bundle:
+            env |= {"SSL_CERT_FILE": bundle, "REQUESTS_CA_BUNDLE": bundle, "CURL_CA_BUNDLE": bundle}
+    return env
+
+
+def render(env: dict[str, str], fmt: str, session: str) -> str:
+    settings = shlex.quote(json.dumps(CLAUDE_SETTINGS))
+    if fmt == "json":
+        return json.dumps({"session": session, "env": env, "claude_settings": CLAUDE_SETTINGS}, indent=2)
+    if fmt == "fish":
+        lines = [f"set -gx {k} {_fish_quote(v)}" for k, v in env.items()]
+        lines.append("# load with: mirage gateway env --format fish | source")
+    else:
+        lines = [f"export {k}={shlex.quote(v)}" for k, v in env.items()]
+        lines.append('# load with: eval "$(mirage gateway env)"')
+    lines.append(f"# Claude Code: claude --settings {settings}")
+    return "\n".join(lines)
+
+
+def _fish_quote(value: str) -> str:
+    """fish single quotes treat backslash and quote as escapes, unlike POSIX ones."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"

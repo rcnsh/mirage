@@ -9,6 +9,7 @@ requires-python = ">=3.13"
 dependencies = [
     "anthropic>=2.21.0",
     "beautifulsoup4>=4.15.0",
+    "certifi>=2026.11.20",
     "click>=8.5.1",
     "ddgs>=9.16.1",
     "httpx>=0.29.0",

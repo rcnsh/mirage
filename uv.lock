@@ -1685,6 +1685,7 @@ source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
     { name = "beautifulsoup4" },
+    { name = "certifi" },
     { name = "click" },
     { name = "ddgs" },
     { name = "httpx" },
@@ -1709,6 +1710,7 @@ dev = [
 requires-dist = [
     { name = "anthropic", specifier = ">=2.21.0" },
     { name = "beautifulsoup4", specifier = ">=4.15.0" },
+    { name = "certifi", specifier = ">=2026.11.20" },
     { name = "click", specifier = ">=8.5.1" },
     { name = "ddgs", specifier = ">=9.16.1" },
     { name = "httpx", specifier = ">=0.29.0" },

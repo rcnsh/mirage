@@ -26,13 +26,14 @@ from mitmproxy import http, options
 from mitmproxy.connection import Client
 from mitmproxy.tools.dump import DumpMaster
 
+from mirage.gateway.clientenv import ANONYMOUS_PROXY_USERS
+
 if TYPE_CHECKING:
     from mirage.gateway.app import Gateway
 
 log = logging.getLogger(__name__)
 
 CA_CERT = "mitmproxy-ca-cert.pem"
-ANONYMOUS = {"", "mirage", "-"}
 
 
 def session_from_proxy_auth(header: str | None) -> str | None:
@@ -44,7 +45,7 @@ def session_from_proxy_auth(header: str | None) -> str | None:
     except (binascii.Error, UnicodeDecodeError, ValueError):
         return None
     user = unquote(user)
-    return None if user in ANONYMOUS else user
+    return None if user in ANONYMOUS_PROXY_USERS else user
 
 
 class WebProxy:
