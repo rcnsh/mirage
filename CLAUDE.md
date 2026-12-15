@@ -43,6 +43,7 @@ A patch can carry several `inserts` and `replace` edits. `serp` rewrites how a U
 
 ## Decisions
 
+- **Mirage is moving to one Rust app** (engine, gateway, proxy and UI in `Mirage.app`, Inspect-compatible logs, Brave Search API). The plan, phases and settings spec are in `docs/rust-migration.md`; until a phase lands, the Python code below is the reference.
 - **Clone the basic native tools (`web_search_20250305`, `web_fetch_20250910`), not `_20260318`.** The newer ones make the model call search from inside server-side code execution, which a client tool can't reproduce.
 - **`GenerateConfig(internal_tools=False)`.** Without it, Inspect may swap a tool named `web_search` for the provider's own.
 - **Snapshots and logs are not committed.** Snapshots copy third-party pages, some of them pirated book text. `mirage record` rebuilds them.
