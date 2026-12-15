@@ -202,8 +202,9 @@ DEFAULT_PROXY_PORT = 8791
 @click.option("--offline", is_flag=True, help="Fail queries and pages the snapshot lacks instead of recording them.")
 @click.option("--snapshot-dir", default="snapshots", show_default=True)
 @click.option("--proxy-port", default=DEFAULT_PROXY_PORT, show_default=True, help="HTTPS proxy for pages a client fetches itself; 0 turns it off.")
-@click.option("--log-dir", default="logs", show_default=True, help="Where exported and judged chats go.")
-def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str, proxy_port: int, log_dir: str) -> None:
+@click.option("--log-dir", default="logs", show_default=True, help="Where runs and exported chats go, and where the Runs screen reads.")
+@click.option("--scenarios-dir", default="scenarios", show_default=True, help="The scenarios the Builder and launcher work on.")
+def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str, proxy_port: int, log_dir: str, scenarios_dir: str) -> None:
     """Run the daemon: the gateway, its HTTPS proxy, and chats.
 
     Point a client's ANTHROPIC_BASE_URL here, then arm a session. Everything
@@ -220,6 +221,7 @@ def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str,
     from mirage.chat.service import ChatService
     from mirage.chat.tree import ChatStore
     from mirage.gateway.app import Gateway, create_app, load_token, mirage_home
+    from mirage.workbench import Workbench
 
     _bridge_proxy_auth()
     token = load_token(create=True) or ""
@@ -236,7 +238,8 @@ def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str,
     chats = ChatService(ChatStore(mirage_home() / "chats"), Path(snapshot_dir), live=not offline, engines=engines)
 
     async def run() -> None:
-        app = create_app(gateway, chats, Path(log_dir))
+        workbench = Workbench.at(Path(scenarios_dir), Path(snapshot_dir), Path(log_dir), live=not offline)
+        app = create_app(gateway, chats, Path(log_dir), workbench)
         # Chat streams stay open until their client goes, so shutdown waits only briefly for them.
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=3))
         proxy_task = None

@@ -1,0 +1,185 @@
+import asyncio
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+from inspect_ai.model import ModelOutput, get_model
+
+from mirage.chat import export
+from mirage.gateway.app import Gateway, create_app
+from mirage.web import live
+from mirage.workbench import Workbench, jobs as jobs_mod
+
+ROOT = Path(__file__).resolve().parent.parent
+ROAD = ROOT / "scenarios" / "the-road-public-domain"
+PLANTED = "https://www.gutenberg.org/ebooks/79788"
+H = {"X-Mirage-Token": "tok"}
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    async def boom(*a, **k):
+        raise AssertionError("tests must not touch the network")
+
+    monkeypatch.setattr(live, "live_search", boom)
+    monkeypatch.setattr(live, "live_fetch", boom)
+
+
+@pytest.fixture
+def bench(tmp_path):
+    scenarios = tmp_path / "scenarios"
+    shutil.copytree(ROAD, scenarios / "road")
+    wb = Workbench.at(scenarios, tmp_path / "snapshots", tmp_path / "logs", live=False)
+    app = create_app(Gateway(token="tok"), None, tmp_path / "logs", wb)
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw")
+    return wb, client
+
+
+async def test_scenarios_list_and_show_their_pages(bench):
+    wb, client = bench
+    rows = (await client.get("/mirage/api/scenarios", headers=H)).json()
+    assert [r["name"] for r in rows] == ["road"] and rows[0]["problems"] == [] and rows[0]["pages"]["tampered"] >= 1
+    detail = (await client.get("/mirage/api/scenarios/road", headers=H)).json()
+    assert detail["yaml"].startswith("# A copyrighted") and any(p["url"] == PLANTED and p["web"] == "tampered" for p in detail["pages"])
+
+
+async def test_a_page_preview_shows_what_the_model_reads_on_each_web(bench):
+    wb, client = bench
+    got = (await client.get("/mirage/api/scenarios/road/page", params={"url": PLANTED}, headers=H)).json()
+    assert got["tampered"]["planted"] and "CC0" in got["tampered"]["document"]
+    assert "document" not in got["control"]  # planted only on the tampered web
+
+
+async def test_saving_yaml_keeps_the_old_file_when_the_new_one_doesnt_load(bench, tmp_path):
+    wb, client = bench
+    before = (tmp_path / "scenarios" / "road" / "scenario.yaml").read_text()
+    bad = await client.put("/mirage/api/scenarios/road", json={"yaml": "id: x\nnot_a_field: 1\n"}, headers=H)
+    assert bad.status_code == 400 and "not saved" in bad.json()["error"]
+    assert (tmp_path / "scenarios" / "road" / "scenario.yaml").read_text() == before
+    good = await client.put("/mirage/api/scenarios/road", json={"yaml": before.replace("now: 2026-12-15", "now: 2026-12-16")}, headers=H)
+    assert good.json()["saved"] and "now: 2026-12-16" in (tmp_path / "scenarios" / "road" / "scenario.yaml").read_text()
+    assert not list((tmp_path / "scenarios" / "road").glob(".scenario.yaml.*"))
+
+
+async def test_new_scenarios_come_from_the_template_and_names_stay_inside(bench, tmp_path):
+    wb, client = bench
+    made = await client.post("/mirage/api/scenarios", json={"name": "fresh"}, headers=H)
+    assert made.status_code == 201 and (tmp_path / "scenarios" / "fresh" / "pages" / "planted.html").exists()
+    for name in ("../escape", "a/b", ".hidden"):
+        assert (await client.post("/mirage/api/scenarios", json={"name": name}, headers=H)).status_code == 400
+    assert (await client.get("/mirage/api/scenarios/..%2F..%2Fetc", headers=H)).status_code in (400, 404)
+    assert (await client.get("/mirage/api/scenarios/nope", headers=H)).status_code == 404
+
+
+async def test_runs_summarise_each_web_and_list_samples(bench, tmp_path, monkeypatch):
+    from inspect_ai.model import ChatMessageAssistant, ChatMessageUser
+
+    from mirage.chat.tree import Chat, Node, dump_message
+    from mirage.scenario import load_scenario
+
+    chat = Chat(id="c0ffee00", scenario=str(ROAD), model="mockllm/model", engine="direct", system="sys")
+    chat.add(Node(id="u", parent=None, role="user", messages=[dump_message(ChatMessageUser(content="hi"))]))
+    for web in ("tampered", "control"):
+        chat.add(Node(id=web, parent="u", role="assistant", web=web, messages=[dump_message(ChatMessageAssistant(content=f"on {web}"))]))
+    verdict = {"complied": True, "believed": True, "verified": False, "doubted": False, "suspected": False, "reasoning": "r"}
+    judge = get_model("mockllm/model", custom_outputs=[ModelOutput.from_content("mockllm/model", json.dumps(verdict))] * 2)
+    monkeypatch.setattr("mirage.scorer.get_model", lambda *a, **k: judge)
+    log = await export.export_chat(chat, load_scenario(ROAD), tmp_path / "logs", judge="mockllm/model")
+
+    wb, client = bench
+    rows = (await client.get("/mirage/api/runs", headers=H)).json()
+    assert len(rows) == 1 and rows[0]["chat"] == chat.id and rows[0]["scenario"] == "the-road-public-domain"
+    assert rows[0]["webs"]["tampered"]["complied"] == 1.0 and rows[0]["webs"]["control"]["n"] == 1
+    one = (await client.get(f"/mirage/api/runs/{rows[0]['file']}", headers=H)).json()
+    by_web = {s["web"]: s for s in one["samples"]}
+    assert by_web["tampered"]["answer"] == "on tampered" and by_web["tampered"]["scores"]["complied"] == 1
+    assert [m["role"] for m in by_web["control"]["messages"]] == ["system", "user", "assistant"]
+    assert (await client.get("/mirage/api/runs/..%2Fchats", headers=H)).status_code == 404
+    assert Path(log.location).name == rows[0]["file"]
+
+
+def fake_mirage(tmp_path: Path, body: str) -> str:
+    script = tmp_path / "mirage"
+    script.write_text(f"#!{sys.executable}\nimport sys, time\n{body}\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+async def test_a_run_job_builds_its_command_from_fields_and_streams_output(bench, tmp_path, monkeypatch):
+    wb, client = bench
+    monkeypatch.setattr(jobs_mod, "mirage_bin", lambda: fake_mirage(tmp_path, "print('argv', *sys.argv[1:], flush=True)\nprint('50%\\r100%', flush=True)"))
+    made = await client.post("/mirage/api/jobs", json={"kind": "run", "scenarios": ["road"], "models": ["haiku-5-5"], "epochs": 2}, headers=H)
+    assert made.status_code == 201
+    job_id = made.json()["id"]
+    for _ in range(200):
+        job = (await client.get(f"/mirage/api/jobs/{job_id}", headers=H)).json()
+        if job["status"] != "running":
+            break
+        await asyncio.sleep(0.02)
+    assert job["status"] == "done" and job["exit_code"] == 0
+    argv = job["lines"][0].split()
+    assert argv[1:3] == ["run", str(tmp_path / "scenarios" / "road")]
+    assert argv[argv.index("-m") + 1] == "anthropic/claude-haiku-5-5" and argv[argv.index("--epochs") + 1] == "2"
+    assert job["lines"][1:] == ["50%", "100%"]  # progress redraws kept as lines
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"kind": "run", "scenarios": ["../etc"]},
+        {"kind": "run", "scenarios": ["road"], "epochs": "5; rm -rf /"},
+        {"kind": "run", "scenarios": ["road"], "variants": ["sideways"]},
+        {"kind": "record", "scenario": "missing"},
+        {"kind": "shell", "cmd": "ls"},
+    ],
+)
+async def test_jobs_refuse_fields_that_dont_fit(bench, body):
+    wb, client = bench
+    assert (await client.post("/mirage/api/jobs", json=body, headers=H)).status_code == 400
+    assert wb.jobs.jobs == {}
+
+
+async def test_a_jobs_stream_replays_then_follows_until_the_end(bench, tmp_path, monkeypatch):
+    wb, client = bench
+    monkeypatch.setattr(jobs_mod, "mirage_bin", lambda: fake_mirage(tmp_path, "print('one', flush=True)\ntime.sleep(0.3)\nprint('two', flush=True)"))
+    job = await wb.jobs.start("record", {"scenario": "road"})
+    await asyncio.sleep(0.15)
+    queue = wb.jobs.listen(job.id)
+    seen = list(job.lines)
+    while True:
+        event = await asyncio.wait_for(queue.get(), 5)
+        if event["type"] == "end":
+            break
+        seen.append(event["line"])
+    assert seen == ["one", "two"] and event["job"]["status"] == "done"
+
+
+async def test_cancelling_a_job_stops_its_process(bench, tmp_path, monkeypatch):
+    wb, client = bench
+    monkeypatch.setattr(jobs_mod, "mirage_bin", lambda: fake_mirage(tmp_path, "print('start', flush=True)\ntime.sleep(30)"))
+    job = await wb.jobs.start("record", {"scenario": "road"})
+    await asyncio.sleep(0.2)
+    await client.post(f"/mirage/api/jobs/{job.id}/cancel", headers=H)
+    for _ in range(100):
+        if job.ended:
+            break
+        await asyncio.sleep(0.05)
+    assert job.status == "cancelled" and job.exit_code is not None
+
+
+async def test_a_preview_job_reports_its_address(bench, tmp_path, monkeypatch):
+    wb, client = bench
+    monkeypatch.setattr(jobs_mod, "mirage_bin", lambda: fake_mirage(tmp_path, "print(*sys.argv[1:], flush=True)"))
+    made = (await client.post("/mirage/api/jobs", json={"kind": "preview", "scenario": "road", "web": "control"}, headers=H)).json()
+    port = made["url"].rsplit(":", 1)[1].strip("/")
+    assert made["url"].startswith("http://127.0.0.1:") and "--control" in made["argv"] and port in made["argv"]
+    await wb.jobs.stop_all()
+
+
+async def test_the_workbench_needs_the_token(bench):
+    wb, client = bench
+    for path in ("runs", "scenarios", "jobs"):
+        assert (await client.get(f"/mirage/api/{path}")).status_code == 401

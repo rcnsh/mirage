@@ -97,6 +97,8 @@ uv run mirage chat export $id --judge sonnet-5-5             # then mirage repor
 
 Chats call the model with the daemon's own Anthropic credentials, and live in `~/.mirage/chats`. With `--engine claude-code`, each turn is a real Claude Code run (`claude -p`, resuming the turn before it) through the daemon's gateway and proxy, signed in as Claude Code would be in the daemon's shell: the same fork, on the real harness.
 
+The daemon also serves the desktop app's other screens: past runs from `--log-dir` (summarised per web, with each sample), the scenarios in `--scenarios-dir` (YAML, pages, and each page as the model reads it on both webs), and jobs that run `mirage run`, `record` and `preview` with their output streamed.
+
 It's built on [Inspect](https://inspect.aisi.org.uk/), so `inspect eval mirage/mirage -T scenario=...` works too.
 
 ---
