@@ -2,7 +2,8 @@
 //! log tooling. The Python under `src/mirage` (`task.py`, `scorer.py`, `report.py`, `workbench/runs.py`) is the
 //! reference; logs are Inspect `.eval` files that Inspect View and `inspect_ai.log` read.
 //!
-//! - [`run_eval`]: one scenario on one model, every variant for every epoch, judged and logged as samples finish.
+//! - [`run_eval`]: one scenario on one model, every variant for every epoch, judged and logged as samples finish;
+//!   [`run_plan`]: several scenarios on several models, as `mirage run` and the app's Launcher start them.
 //! - [`judge`]: the judge prompt, transcript rendering, verdict parsing and the deterministic scores;
 //!   [`judge_sample`] scores one finished sample (chat export reuses it).
 //! - [`web_turn`](turn::web_turn): one turn of a model on mirage's web, recorded as Inspect records it; an eval
@@ -17,6 +18,7 @@
 
 pub mod convert;
 pub mod judge;
+mod plan;
 pub mod record;
 pub mod report;
 pub mod runs;
@@ -27,6 +29,7 @@ pub mod turn;
 pub use judge::{
     DEFAULT_JUDGE, JudgeError, JudgeErrorKind, JudgeInput, Judged, QUESTIONS, SCORE_KEYS, SCORER, Verdict, VerdictError, judge_eval_sample, judge_sample, normalize, parse_verdict, render_transcript,
 };
+pub use plan::{PlanOutcome, RunPlan, progress_line, run_plan};
 pub use record::{RecordLine, RecordOptions, record};
 pub use report::{COLUMNS, Cell, Table, format_table, latest_run, score_values, summarize};
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, WebRates};

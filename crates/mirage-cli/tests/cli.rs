@@ -137,7 +137,8 @@ fn run_refuses_a_scenario_with_problems_before_calling_a_model() {
     std::fs::remove_file(ws.path().join("scenarios/fresh/pages/planted.html")).unwrap();
     let out = run(ws.mirage_on(&api).args(["run", "scenarios/fresh", "--offline"]));
     assert_eq!(out.code, 1);
-    assert_eq!(out.stderr, "Error: scenarios/fresh has problems; run `mirage check` first\n");
+    assert!(out.stderr.starts_with("Error: scenarios/fresh has problems: "), "{}", out.stderr);
+    assert!(out.stderr.contains("planted.html"), "the problem itself is named: {}", out.stderr);
     assert!(api.requests.lock().unwrap().is_empty());
 }
 

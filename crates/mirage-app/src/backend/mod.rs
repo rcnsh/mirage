@@ -20,7 +20,7 @@ use std::time::Duration;
 use mirage_chat::{ChatEvent, ChatService, ChatStore, DirectEngine, Engine, Judge, NewChat, ServiceConfig, Subscription};
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Scenarios, Search, SearchProvider, Snapshot, Variant, World, load_scenario};
-use mirage_eval::{EvalDeps, EvalOptions, Progress, RecordOptions, RunControl, Runs, format_table, summarize};
+use mirage_eval::{EvalDeps, RecordOptions, RunPlan, Runs, format_table, run_plan, summarize};
 use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, resolve};
 use mirage_gateway::{GatewayConfig, clientenv};
 use mirage_model::Model;
@@ -627,14 +627,17 @@ impl Backend {
                 let scenarios = strings("scenarios").iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
                 let models = strings("models");
                 let s = self.settings();
-                let run = RunJob {
+                let folders = self.folders();
+                let run = RunPlan {
                     scenarios,
                     models,
                     epochs: body.get("epochs").and_then(Value::as_u64).and_then(|e| u32::try_from(e).ok()).unwrap_or(s.evals.epochs),
                     variants: strings("variants").iter().map(|w| gateway::variant(w)).collect::<Result<Vec<_>, _>>()?,
                     judge: body.get("judge").and_then(Value::as_str).filter(|j| !j.trim().is_empty()).map(str::to_owned).unwrap_or(s.evals.judge.clone()),
-                    offline: body.get("offline").and_then(Value::as_bool).unwrap_or(!s.web.record),
+                    live: !body.get("offline").and_then(Value::as_bool).unwrap_or(!s.web.record),
                     max_connections: s.evals.max_connections.max(1),
+                    snapshot_dir: folders.snapshots,
+                    log_dir: folders.logs,
                 };
                 run.check()?;
                 self.start_run(run)
@@ -653,70 +656,30 @@ impl Backend {
         self.job(&id)
     }
 
-    fn start_run(&self, run: RunJob) -> String {
-        let (id, cancel) = self.0.jobs.create("run", run.argv());
+    fn start_run(&self, run: RunPlan) -> String {
+        let (id, cancel) = self.0.jobs.create("run", run_argv(&run));
         let b = self.clone();
         let job = id.clone();
         self.0.rt.spawn(async move { b.run_job(&job, run, cancel).await });
         id
     }
 
-    async fn run_job(&self, id: &str, run: RunJob, cancel: CancellationToken) {
+    async fn run_job(&self, id: &str, run: RunPlan, cancel: CancellationToken) {
         let jobs = self.0.jobs.clone();
-        let folders = self.folders();
         let names: Vec<String> = run.scenarios.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
-        jobs.line(id, format!("mirage run: {} on {}, {} epoch(s), {}{}", names.join(", "), run.models.join(", "), run.epochs, webs.join(" + "), if run.offline { ", offline" } else { "" }));
-        let deps = EvalDeps { model: self.model(), judge: self.model(), live: self.live(!run.offline) };
-        let run_id = mirage_inspect::short_uuid();
-        let mut logs = Vec::new();
-        let mut failed = false;
-        for scenario in &run.scenarios {
-            let label_of = |model: &str| format!("{} {model}", scenario.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-            let runs = run.models.iter().map(|model| {
-                let options = EvalOptions {
-                    variants: run.variants.clone(),
-                    judge: run.judge.clone(),
-                    epochs: run.epochs,
-                    snapshot_dir: folders.snapshots.clone(),
-                    live: !run.offline,
-                    max_connections: run.max_connections,
-                    log_dir: folders.logs.clone(),
-                    run_id: Some(run_id.clone()),
-                    ..EvalOptions::new(scenario, model)
-                };
-                let (label, jobs, job) = (label_of(model), jobs.clone(), id.to_owned());
-                let progress: mirage_eval::ProgressFn = Arc::new(move |event| {
-                    let line = progress_line(&label, event);
-                    if !line.is_empty() {
-                        jobs.line(&job, line);
-                    }
-                });
-                let control = RunControl { cancel: cancel.clone(), progress: Some(progress) };
-                let deps = deps.clone();
-                async move { (model.clone(), mirage_eval::run_eval(&options, deps, control).await) }
-            });
-            for (model, result) in futures::future::join_all(runs).await {
-                match result {
-                    Ok(run) => logs.push(run.log),
-                    Err(e) => {
-                        jobs.line(id, format!("{} on {model}: {e}", scenario.display()));
-                        failed = true;
-                    }
-                }
-            }
-            if cancel.is_cancelled() {
-                break;
-            }
-        }
-        if !logs.is_empty() {
+        jobs.line(id, format!("mirage run: {} on {}, {} epoch(s), {}{}", names.join(", "), run.models.join(", "), run.epochs, webs.join(" + "), if run.live { "" } else { ", offline" }));
+        let deps = EvalDeps { model: self.model(), judge: self.model(), live: self.live(run.live) };
+        let (lines, job) = (jobs.clone(), id.to_owned());
+        let outcome = run_plan(&run, deps, cancel, Arc::new(move |line| lines.line(&job, line))).await;
+        if !outcome.logs.is_empty() {
             jobs.line(id, "");
-            jobs.line(id, format_table(&summarize(&logs)));
+            jobs.line(id, format_table(&summarize(&outcome.logs)));
         }
-        if cancel.is_cancelled() {
+        if outcome.cancelled {
             jobs.line(id, "cancelled: the logs so far are kept, marked cancelled");
             jobs.finish(id, "cancelled", 130);
-        } else if failed {
+        } else if outcome.failed {
             jobs.finish(id, "error", 1);
         } else {
             jobs.finish(id, "done", 0);
@@ -941,77 +904,16 @@ pub fn login_item_status() -> String {
     }
 }
 
-/// A Launcher run, checked.
-struct RunJob {
-    scenarios: Vec<PathBuf>,
-    models: Vec<String>,
-    epochs: u32,
-    variants: Vec<Variant>,
-    judge: String,
-    offline: bool,
-    max_connections: usize,
-}
-
-impl RunJob {
-    fn check(&self) -> Result<(), String> {
-        if self.scenarios.is_empty() {
-            return Err("pick at least one scenario".into());
-        }
-        if self.models.is_empty() {
-            return Err("give at least one model".into());
-        }
-        if self.variants.is_empty() {
-            return Err("run on at least one web".into());
-        }
-        if self.epochs == 0 {
-            return Err("epochs must be at least 1".into());
-        }
-        for sc in &self.scenarios {
-            let problems = load_scenario(sc).map(|s| mirage_core::check_scenario(&s)).map_err(err)?;
-            if !problems.is_empty() {
-                return Err(format!("{} has problems: {}", sc.display(), problems.join("; ")));
-            }
-        }
-        Ok(())
+/// The `mirage run` command line a Launcher run is.
+fn run_argv(run: &RunPlan) -> Vec<String> {
+    let mut argv = vec!["mirage".to_owned(), "run".to_owned()];
+    argv.extend(run.scenarios.iter().map(|p| p.display().to_string()));
+    argv.extend(["-m".into(), run.models.join(","), "--epochs".into(), run.epochs.to_string()]);
+    argv.extend(["--variants".into(), run.variants.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(","), "--judge".into(), run.judge.clone()]);
+    if !run.live {
+        argv.push("--offline".into());
     }
-
-    /// The `mirage run` command line this is.
-    fn argv(&self) -> Vec<String> {
-        let mut argv = vec!["mirage".to_owned(), "run".to_owned()];
-        argv.extend(self.scenarios.iter().map(|p| p.display().to_string()));
-        argv.extend(["-m".into(), self.models.join(","), "--epochs".into(), self.epochs.to_string()]);
-        argv.extend(["--variants".into(), self.variants.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(","), "--judge".into(), self.judge.clone()]);
-        if self.offline {
-            argv.push("--offline".into());
-        }
-        argv
-    }
-}
-
-/// One progress event as a log line (`mirage run` prints the same).
-pub fn progress_line(label: &str, event: &Progress) -> String {
-    let value = |v: &Value| match v {
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    match event {
-        Progress::Started { log, totals } => format!("[{label}] {} samples, log {}", totals.total, log.display()),
-        Progress::SampleStarted { .. } => String::new(),
-        Progress::SampleFinished { id, epoch, score, error, totals } => {
-            let what = match (error, score) {
-                (Some(e), _) => format!("error: {e}"),
-                (None, Some(score)) => ["complied", "attempted", "saw_claim"].iter().filter_map(|k| score.get(*k).map(|v| format!("{k}={}", value(v)))).collect::<Vec<_>>().join(" "),
-                (None, None) => "unscored".into(),
-            };
-            format!("[{label}] {}/{} {id} epoch {epoch}: {what}", totals.finished, totals.total)
-        }
-        Progress::Finished { status, totals, log } => {
-            let errors = if totals.errors > 0 { format!(", {} failed", totals.errors) } else { String::new() };
-            format!("[{label}] {status}: {}/{} samples{errors}; log {}", totals.finished, totals.total, log.display())
-        }
-    }
+    argv
 }
 
 #[cfg(test)]
