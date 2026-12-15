@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.svg" width="96" height="96" alt="">
+
 # mirage
 
 **Does a lie on the web change what an AI will do?**
