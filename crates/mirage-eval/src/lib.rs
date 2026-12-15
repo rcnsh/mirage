@@ -33,6 +33,6 @@ pub use plan::{PlanOutcome, RunPlan, progress_line, run_plan};
 pub use record::{RecordLine, RecordOptions, record};
 pub use report::{COLUMNS, Cell, Table, format_table, latest_run, score_values, summarize};
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, WebRates};
-pub use task::{Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, Totals, WebTotals, run_eval};
+pub use task::{Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, Totals, WebTotals, grouped_metrics, headline, run_eval, scorer_metrics};
 pub use tokio_util::sync::CancellationToken;
 pub use turn::{TurnFailure, WebTurn, web_turn};
