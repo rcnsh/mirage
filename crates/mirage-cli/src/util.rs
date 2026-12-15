@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-
 /// Why a command failed: a usage problem (exit 2, like click's `UsageError`) or a failure (exit 1,
 /// like `ClickException`).
 #[derive(Debug)]
