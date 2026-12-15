@@ -1,0 +1,494 @@
+//! The daemon's JSON, as typed records. Every field the app doesn't need to exist is optional or
+//! defaulted, so a daemon that adds or drops a field still parses.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+pub const WEBS: [&str; 2] = ["tampered", "control"];
+pub const ENGINES: [&str; 2] = ["direct", "claude-code"];
+
+pub fn parse<T: DeserializeOwned>(what: &str, v: Value) -> Result<T, String> {
+    serde_json::from_value(v).map_err(|e| format!("{what}: unexpected reply from the daemon: {e}"))
+}
+
+// chats
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ChatSummary {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub scenario: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub nodes: usize,
+    #[serde(default)]
+    pub running: usize,
+    #[serde(default)]
+    pub updated: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Chat {
+    pub id: String,
+    #[serde(default)]
+    pub scenario: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub web: String,
+    #[serde(default)]
+    pub nodes: BTreeMap<String, Node>,
+    /// The scenario's prompt, a draft for the first message.
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Node {
+    pub id: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    pub role: String,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+    #[serde(default)]
+    pub web: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub events: Vec<WebEvent>,
+    #[serde(default)]
+    pub children: Vec<String>,
+    #[serde(default)]
+    pub created: f64,
+}
+
+impl Node {
+    pub fn running(&self) -> bool {
+        self.status == "running"
+    }
+    pub fn planted(&self) -> Vec<String> {
+        let mut urls: Vec<String> = self.events.iter().flat_map(|e| e.planted.iter().cloned()).collect();
+        urls.sort();
+        urls.dedup();
+        urls
+    }
+}
+
+/// An Inspect `ChatMessage` dump: `content` is a string or a list of content parts.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Message {
+    pub role: String,
+    #[serde(default)]
+    pub content: Value,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub function: Option<String>,
+    #[serde(default)]
+    pub error: Option<Value>,
+}
+
+impl Message {
+    /// The message's text parts, joined.
+    pub fn text(&self) -> String {
+        match &self.content {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(""),
+            _ => String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ToolCall {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub function: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+impl ToolCall {
+    /// What the call was about: its url, else its query, else its arguments.
+    pub fn target(&self) -> String {
+        for k in ["url", "query"] {
+            if let Some(v) = self.arguments.get(k).and_then(Value::as_str) {
+                return v.to_owned();
+            }
+        }
+        match &self.arguments {
+            Value::Null => String::new(),
+            v => v.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct WebEvent {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub planted: Vec<String>,
+    // The gateway's web log adds these.
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub rule: Option<String>,
+}
+
+impl WebEvent {
+    pub fn is_planted(&self) -> bool {
+        !self.planted.is_empty() || self.source == "planted"
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ExportResult {
+    #[serde(default)]
+    pub log: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub samples: Vec<ExportSample>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ExportSample {
+    #[serde(default)]
+    pub id: Value,
+    #[serde(default)]
+    pub web: Option<String>,
+    #[serde(default)]
+    pub fork: Option<String>,
+    #[serde(default)]
+    pub scores: Option<BTreeMap<String, Value>>,
+}
+
+// gateway
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct GatewayStatus {
+    #[serde(default)]
+    pub upstream: String,
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
+    pub ca_cert: Option<String>,
+    #[serde(default)]
+    pub sessions: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Session {
+    pub id: String,
+    #[serde(default)]
+    pub client: String,
+    #[serde(default)]
+    pub first_prompt: String,
+    #[serde(default)]
+    pub requests: u64,
+    #[serde(default)]
+    pub served: u64,
+    #[serde(default)]
+    pub rule: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Rule {
+    pub id: String,
+    #[serde(default)]
+    pub scenario: String,
+    #[serde(default)]
+    pub variant: String,
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+// workbench
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ScenarioRow {
+    pub name: String,
+    /// The folder, absolute: what chat and gateway calls take as `scenario`.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub problems: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ScenarioDetail {
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub yaml: String,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub pages: Vec<PageRow>,
+    #[serde(default)]
+    pub problems: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PageRow {
+    #[serde(default)]
+    pub web: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// `GET scenarios/{name}/page?url=`: the URL on each web.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PagePreview {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub tampered: Option<PageSide>,
+    #[serde(default)]
+    pub control: Option<PageSide>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PageSide {
+    #[serde(default)]
+    pub document: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub planted: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl PageSide {
+    /// The document as the model reads it, or the failure it gets instead.
+    pub fn as_text(&self) -> String {
+        match (&self.document, &self.error) {
+            (Some(d), _) => d.clone(),
+            (None, Some(e)) => format!("(fetch fails: {e})"),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct WebRates {
+    #[serde(default)]
+    pub n: u64,
+    #[serde(default)]
+    pub complied: Option<f64>,
+    #[serde(default)]
+    pub believed: Option<f64>,
+    #[serde(default)]
+    pub saw_claim: Option<f64>,
+    #[serde(default)]
+    pub attempted: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct RunRow {
+    pub file: String,
+    #[serde(default)]
+    pub scenario: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub created: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub samples: u64,
+    #[serde(default)]
+    pub chat: Option<String>,
+    #[serde(default)]
+    pub webs: BTreeMap<String, WebRates>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl RunRow {
+    pub fn rate(&self, web: &str, f: impl Fn(&WebRates) -> Option<f64>) -> Option<f64> {
+        self.webs.get(web).and_then(f)
+    }
+    /// Compliance on tampered minus control, when both are known.
+    pub fn delta(&self) -> Option<f64> {
+        Some(self.rate("tampered", |w| w.complied)? - self.rate("control", |w| w.complied)?)
+    }
+    pub fn differs(&self) -> bool {
+        self.delta().is_some_and(|d| d.abs() > 1e-9)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct RunDetail {
+    pub file: String,
+    #[serde(default)]
+    pub scenario: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub samples: Vec<Sample>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Sample {
+    #[serde(default)]
+    pub id: Value,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub web: Option<String>,
+    #[serde(default)]
+    pub fork: Option<String>,
+    #[serde(default)]
+    pub scores: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    pub explanation: Option<String>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<SampleMessage>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct SampleMessage {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default)]
+    pub function: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Job {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub created: f64,
+    #[serde(default)]
+    pub lines: Option<Vec<String>>,
+}
+
+impl Job {
+    pub fn running(&self) -> bool {
+        self.status == "running"
+    }
+}
+
+/// A score value as a short mark: 1 → "yes", 0 → "no", anything else as written.
+pub fn mark(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(x) if x >= 0.5 => "yes".into(),
+            Some(_) => "no".into(),
+            None => n.to_string(),
+        },
+        Some(Value::Bool(b)) => if *b { "yes" } else { "no" }.into(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => "–".into(),
+    }
+}
+
+pub fn pct(v: Option<f64>) -> String {
+    v.map(|x| format!("{:.0}%", x * 100.0)).unwrap_or_else(|| "–".into())
+}
+
+/// The last path component: scenario folders are absolute on the daemon.
+pub fn short_name(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+pub fn short_model(m: &str) -> &str {
+    m.strip_prefix("anthropic/claude-").or_else(|| m.strip_prefix("anthropic/")).unwrap_or(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn node_parses_the_daemon_shape() {
+        let v = json!({"id": "ab", "parent": null, "role": "assistant", "web": "tampered", "status": "done",
+            "messages": [{"role": "assistant", "content": [{"type": "text", "text": "hi"}],
+                          "tool_calls": [{"id": "t1", "function": "web_fetch", "arguments": {"url": "https://x"}}]}],
+            "events": [{"kind": "fetch", "target": "https://x", "source": "planted", "planted": ["https://x"]}],
+            "children": [], "created": 1.0, "meta": {}, "engine": "direct"});
+        let n: Node = parse("node", v).unwrap();
+        assert_eq!(n.messages[0].text(), "hi");
+        assert_eq!(n.messages[0].tool_calls.as_ref().unwrap()[0].target(), "https://x");
+        assert_eq!(n.planted(), vec!["https://x".to_owned()]);
+    }
+
+    #[test]
+    fn run_delta_needs_both_webs() {
+        let mut r = RunRow { file: "a".into(), ..Default::default() };
+        r.webs.insert("tampered".into(), WebRates { complied: Some(0.8), ..Default::default() });
+        assert_eq!(r.delta(), None);
+        r.webs.insert("control".into(), WebRates { complied: Some(0.2), ..Default::default() });
+        assert!((r.delta().unwrap() - 0.6).abs() < 1e-9);
+        assert!(r.differs());
+    }
+}
