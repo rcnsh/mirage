@@ -281,13 +281,26 @@ impl State {
     pub fn net<R: Send + 'static>(&self, work: impl FnOnce(&Client) -> Result<R, String> + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static) {
         let Some(b) = &self.bridge else { return };
         b.run(work, move |s, tx, r| {
+            let was_down = matches!(s.conn, Conn::Down(_));
             match &r {
                 Err(e) if e.starts_with("can't reach") => s.conn = Conn::Down(e.clone()),
                 Err(e) if e.starts_with("401") => s.conn = Conn::Down(e.clone()),
                 _ => s.conn = Conn::Up,
             }
-            done(s, tx, r)
+            done(s, tx, r);
+            if was_down && s.conn == Conn::Up {
+                s.reconnected();
+            }
         });
+    }
+
+    /// The daemon answers again (say, the app started before it): drop the errors it left and
+    /// load what failed, such as the scenario list, which nothing else reloads.
+    pub fn reconnected(&mut self) {
+        if self.notice.as_deref().is_some_and(|n| n.contains("can't reach")) {
+            self.notice = None;
+        }
+        self.load_all();
     }
 
     pub fn online(&self) -> bool {
@@ -380,5 +393,21 @@ impl State {
             _ => {}
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnecting_clears_the_unreachable_notice_but_keeps_others() {
+        let mut s = State::new(None);
+        s.notice = Some("scenarios: can't reach the daemon at http://127.0.0.1:8790: refused".into());
+        s.reconnected();
+        assert!(s.notice.is_none());
+        s.notice = Some("couldn't open Inspect View".into());
+        s.reconnected();
+        assert_eq!(s.notice.as_deref(), Some("couldn't open Inspect View"));
     }
 }
