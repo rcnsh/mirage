@@ -19,6 +19,16 @@ uv run mirage serve            # gateway :8790, proxy :8791, writes ~/.mirage/to
 cd app && cargo run
 ```
 
+To get it as a real Mac app (named Mirage, with the logo in the Dock and the app switcher), bundle it with Rune's CLI, installed once at the pinned rev:
+
+```sh
+cargo install --git https://github.com/anomalyco/rune --rev bcbdfbcfab84a53be6dd66b255e7aa718d9383d6 rune-cli --locked
+rune bundle                    # target/bundle/Mirage.app, from [package.metadata.rune.bundle]
+open target/bundle/Mirage.app  # or copy it to /Applications
+```
+
+The icon is `docs/logo.svg`. `assets/render-icon.sh` turns it into `assets/icon.icns` (for the bundle) and `assets/icon.png` (set at launch, so `cargo run` shows it too); run it again after changing the logo.
+
 `MIRAGE_URL` points the app at another daemon (default `http://127.0.0.1:8790`). The token comes from `MIRAGE_TOKEN`, else `~/.mirage/token` (`$MIRAGE_HOME/token`). If the daemon is unreachable or the token is missing, the bar at the top of every screen says so and shows the command that fixes it.
 
 ## How it's built

@@ -88,7 +88,9 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
 /// The app wired to the daemon at `client`: workers report through an `AppHandle`, and once a
 /// window is up it loads everything and starts the one-second ticker.
 pub fn build(client: Client) -> rune::App<State> {
-    let spec = AppSpec { scenes: SCENES, on_key: Some(on_key), min_size: Some((900.0, 560.0)), ..AppSpec::without_init("mirage", (1280.0, 800.0), view) };
+    let spec = AppSpec { scenes: SCENES, on_key: Some(on_key), min_size: Some((900.0, 560.0)), ..AppSpec::without_init("Mirage", (1280.0, 800.0), view) };
+    // A bundled app gets its icon from the bundle; this gives `cargo run` the same one.
+    let _ = rune::set_app_icon(include_bytes!("../assets/icon.png").as_slice());
     let app = rune::App::new(spec);
     let handle = app.handle();
     let bridge = Bridge::new(client, handle.clone());

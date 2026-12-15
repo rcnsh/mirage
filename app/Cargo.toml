@@ -10,6 +10,14 @@ publish = false
 name = "mirage-app"
 path = "src/main.rs"
 
+# `rune bundle` builds target/bundle/Mirage.app from this.
+[package.metadata.rune.bundle]
+name = "Mirage"
+id = "sh.rcn.mirage"
+icon = "assets/icon.icns"
+category = "public.app-category.developer-tools"
+formats = ["app"]
+
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6", features = ["markdown"] }
