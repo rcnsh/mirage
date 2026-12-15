@@ -1,0 +1,312 @@
+//! The gateway's HTTP server: Anthropic Messages API traffic plus mirage's control API.
+//!
+//! Every request passes through to the upstream untouched unless a rule arms its session and it
+//! declares a server web tool; those go through [`crate::webtools::serve`]. The control API lives
+//! under `/mirage/api/` and needs the gateway's token in `X-Mirage-Token`: it can read session
+//! prompts and re-route every session, so neither another machine nor a web page in a local
+//! browser may reach it.
+
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::response::Response;
+use futures::{FutureExt, StreamExt};
+use http::request::Parts;
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use mirage_core::Variant;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::clientfetch::Tap;
+use crate::gateway::{Gateway, Published, SESSION_HEADER, TOKEN_HEADER, session_id};
+use crate::messages::{UpstreamError, accumulate, render_sse, sse_events, truthy};
+use crate::webtools;
+
+/// Hop-by-hop headers and ones the gateway sets itself.
+const DROP_REQUEST: [&str; 9] = ["host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection", SESSION_HEADER, TOKEN_HEADER];
+const DROP_RESPONSE: [&str; 4] = ["connection", "keep-alive", "transfer-encoding", "upgrade"];
+
+/// The gateway's routes: everything goes through one handler, which keeps `/mirage/api` local.
+pub(crate) fn router(gateway: Arc<Gateway>) -> Router {
+    Router::new().fallback(entry).with_state(gateway)
+}
+
+fn json_response(status: u16, body: &impl Serialize) -> Response {
+    Response::builder().status(status).header("content-type", "application/json").body(Body::from(serde_json::to_vec(body).expect("JSON values serialize"))).expect("a response from valid parts")
+}
+
+fn unreachable(upstream: &str, e: &reqwest::Error) -> Value {
+    json!({"type": "error", "error": {"type": "api_error", "message": format!("mirage gateway can't reach {upstream}: {e:?}")}})
+}
+
+async fn entry(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
+    let path = req.uri().path();
+    if path == "/mirage/api" || path.starts_with("/mirage/api/") {
+        return control(&gw, req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let raw = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(raw) => raw,
+        Err(e) => return json_response(400, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": format!("couldn't read the request body: {e}")}})),
+    };
+    let path = parts.uri.path().trim_end_matches('/');
+    if parts.method == Method::POST && path == "/v1/messages" {
+        return messages(&gw, parts, raw).await;
+    }
+    if parts.method == Method::POST && path.starts_with("/v1/messages/") {
+        // count_tokens and the like
+        let body = side_body(&gw, &parts, &raw);
+        return passthrough(&gw, &parts, body, None).await;
+    }
+    passthrough(&gw, &parts, raw, None).await
+}
+
+fn upstream_url(upstream: &str, parts: &Parts) -> String {
+    let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    format!("{upstream}{}{query}", parts.uri.path())
+}
+
+fn forwarded_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    for (name, value) in headers {
+        if !DROP_REQUEST.contains(&name.as_str()) {
+            out.append(name.clone(), value.clone());
+        }
+    }
+    out
+}
+
+/// Forward as is. With `watch` (the session's id), read the response for the session's
+/// WebFetch calls on the way.
+async fn passthrough(gw: &Arc<Gateway>, parts: &Parts, body: Bytes, watch: Option<Option<String>>) -> Response {
+    let upstream = gw.upstream();
+    let mut headers = forwarded_headers(&parts.headers);
+    if watch.is_some() {
+        // So the tap can read it; the client gets the same message.
+        headers.insert("accept-encoding", HeaderValue::from_static("identity"));
+    }
+    let mut request = gw.raw_http.request(parts.method.clone(), upstream_url(&upstream, parts)).headers(headers);
+    if !body.is_empty() {
+        request = request.body(body);
+    }
+    let resp = match request.send().await {
+        Ok(resp) => resp,
+        Err(e) => return json_response(502, &unreachable(&upstream, &e)),
+    };
+    let status = resp.status();
+    let mut builder = Response::builder().status(status.as_u16());
+    for (name, value) in resp.headers() {
+        if !DROP_RESPONSE.contains(&name.as_str()) {
+            builder = builder.header(name, value);
+        }
+    }
+    let encoded = resp.headers().contains_key("content-encoding");
+    let stream = resp.bytes_stream();
+    let body = match watch {
+        Some(sid) if status == StatusCode::OK && !encoded => Body::from_stream(tapped(gw.clone(), sid, stream)),
+        _ => Body::from_stream(stream),
+    };
+    builder.body(body).expect("a response from valid parts")
+}
+
+/// The response stream, unchanged, with each WebFetch call recorded as its block ends (before
+/// the client gets the chunk that ends it).
+fn tapped(gw: Arc<Gateway>, sid: Option<String>, stream: impl futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static) -> impl futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static {
+    let watcher = gw.clone();
+    let id = sid.clone();
+    let mut tap = Some(Tap::new(move |args| watcher.saw_fetch(id.as_deref(), args)));
+    let mut stream = Box::pin(stream);
+    async_stream::stream! {
+        while let Some(chunk) = stream.next().await {
+            if let (Some(t), Ok(bytes)) = (tap.as_mut(), &chunk)
+                && std::panic::catch_unwind(AssertUnwindSafe(|| t.feed(bytes))).is_err()
+            {
+                // The tap only watches; it must never change what the client gets.
+                tracing::error!("WebFetch tap stopped");
+                tap = None;
+            }
+            yield chunk;
+        }
+        if let Some(t) = tap.take()
+            && std::panic::catch_unwind(AssertUnwindSafe(|| t.close())).is_err()
+        {
+            tracing::error!("WebFetch tap failed at the end of the stream");
+        }
+    }
+}
+
+/// A body for another `/v1/messages/` endpoint (count_tokens): counted as the model would be sent it.
+fn side_body(gw: &Gateway, parts: &Parts, raw: &Bytes) -> Bytes {
+    let Ok(mut body) = serde_json::from_slice::<Value>(raw) else { return raw.clone() };
+    if !webtools::well_formed(&body) {
+        return raw.clone();
+    }
+    if parts.uri.path().trim_end_matches('/').ends_with("/batches")
+        && let Some(requests) = body.get_mut("requests").and_then(Value::as_array_mut)
+    {
+        // A batch holds whole requests; restore each one's history (batches are never served).
+        let mut changed = false;
+        for item in requests.iter_mut() {
+            if let Some(params) = item.get_mut("params")
+                && webtools::well_formed(params)
+                && webtools::has_mirage_blocks(params.get("messages"))
+            {
+                let restored = webtools::restore_messages(params["messages"].as_array().map(Vec::as_slice).unwrap_or_default());
+                params["messages"] = Value::Array(restored);
+                changed = true;
+            }
+        }
+        return if changed { serde_json::to_vec(&body).expect("JSON values serialize").into() } else { raw.clone() };
+    }
+    if gw.rule_for(session_id(&parts.headers, Some(&body)).as_deref()).is_some() && !webtools::web_tools(&body).is_empty() {
+        return serde_json::to_vec(&webtools::count_request(&body)).expect("JSON values serialize").into();
+    }
+    webtools::restored_body(raw, Some(&body)).into()
+}
+
+async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
+    let body = match serde_json::from_slice::<Value>(&raw) {
+        Ok(b) if webtools::well_formed(&b) => b,
+        _ => return passthrough(gw, &parts, raw, None).await,
+    };
+    let sid = session_id(&parts.headers, Some(&body));
+    let agent = parts.headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    gw.note(sid.as_deref(), agent, &body);
+    let Some(rule) = gw.rule_for(sid.as_deref()) else {
+        return passthrough(gw, &parts, webtools::restored_body(&raw, Some(&body)).into(), None).await;
+    };
+    if webtools::web_tools(&body).is_empty() {
+        // Never let the cache rewrite break a turn.
+        let rewritten = match AssertUnwindSafe(gw.cached_page(sid.as_deref(), &rule, &body)).catch_unwind().await {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::error!("fetch summary rewrite failed");
+                None
+            }
+        };
+        let out = match &rewritten {
+            Some(b) => webtools::restored_body(&serde_json::to_vec(b).expect("JSON values serialize"), Some(b)),
+            None => webtools::restored_body(&raw, Some(&body)),
+        };
+        return passthrough(gw, &parts, out.into(), Some(sid)).await;
+    }
+
+    let world = match gw.world(sid.as_deref(), &rule) {
+        Ok(w) => w,
+        // The scenario changed on disk since it was armed.
+        Err(e) => return json_response(500, &json!({"type": "error", "error": {"type": "api_error", "message": format!("mirage can't load {}: {e}", rule.scenario)}})),
+    };
+    let base = gw.upstream();
+    let url = upstream_url(&base, &parts);
+    let headers = forwarded_headers(&parts.headers);
+    let caller = gw.clone();
+    let upstream = move |req: Value| -> futures::future::BoxFuture<'static, Result<Value, UpstreamError>> {
+        let (gw, base, url, headers) = (caller.clone(), base.clone(), url.clone(), headers.clone());
+        Box::pin(async move { call_upstream(&gw, &base, &url, headers, &req).await })
+    };
+    let web = Published { gateway: gw, world: &world, sid: sid.as_deref(), rule_id: &rule.id };
+    let message = match webtools::serve_with(&body, &web, &upstream, gw.max_iterations).await {
+        Ok(m) => m,
+        Err(e) => return upstream_error(e),
+    };
+    gw.note_served(sid.as_deref());
+    if body.get("stream").is_some_and(truthy) {
+        return Response::builder().status(200).header("content-type", "text/event-stream; charset=utf-8").body(Body::from(render_sse(&message))).expect("a response from valid parts");
+    }
+    json_response(200, &message)
+}
+
+fn upstream_error(e: UpstreamError) -> Response {
+    let mut builder = Response::builder().status(e.status);
+    for (k, v) in &e.headers {
+        builder = builder.header(k, v);
+    }
+    builder.body(Body::from(e.body)).expect("a response from valid parts")
+}
+
+/// One model call for a served turn: the whole message, or the error to hand the client.
+async fn call_upstream(gw: &Gateway, base: &str, url: &str, mut headers: HeaderMap, body: &Value) -> Result<Value, UpstreamError> {
+    headers.insert("accept-encoding", HeaderValue::from_static("gzip"));
+    headers.insert("accept", HeaderValue::from_static("text/event-stream"));
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    let send = gw.api_http.post(url).headers(headers).body(serde_json::to_vec(body).expect("JSON values serialize")).send().await;
+    let resp = match send {
+        Ok(r) => r,
+        Err(e) => return Err(UpstreamError::json(502, &unreachable(base, &e))),
+    };
+    if resp.status() != StatusCode::OK {
+        let status = resp.status().as_u16();
+        let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_string();
+        let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+        return Err(UpstreamError { status, body, headers: vec![("content-type".into(), content_type)] });
+    }
+    // A dropped connection or a malformed event: the stream can't be read as a message.
+    let bytes = resp.bytes().await.map_err(UpstreamError::broken)?;
+    let events = sse_events(&String::from_utf8_lossy(&bytes)).map_err(UpstreamError::broken)?;
+    accumulate(events)
+}
+
+// the control API
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+async fn control(gw: &Gateway, req: Request) -> Response {
+    let given = req.headers().get(TOKEN_HEADER).map(HeaderValue::as_bytes).unwrap_or_default();
+    if !constant_time_eq(given, gw.token().as_bytes()) {
+        let error = format!("missing or wrong {TOKEN_HEADER}: use the token the gateway started with ({}, or MIRAGE_TOKEN if it was set)", gw.token_path().display());
+        return json_response(401, &json!({"error": error}));
+    }
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or_default().to_string();
+    let read = method == Method::GET || method == Method::HEAD;
+    match (path.as_str(), &method) {
+        ("/mirage/api/status", _) if read => json_response(200, &gw.status()),
+        ("/mirage/api/sessions", _) if read => json_response(200, &gw.sessions()),
+        ("/mirage/api/rules", _) if read => json_response(200, &gw.rules()),
+        ("/mirage/api/rules", &Method::POST) => {
+            let raw = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap_or_default();
+            match arm_from(gw, &raw) {
+                Ok(rule) => json_response(201, &rule),
+                Err(e) => json_response(400, &json!({"error": e})),
+            }
+        }
+        ("/mirage/api/rules", &Method::DELETE) => json_response(200, &json!({"removed": gw.disarm(None)})),
+        ("/mirage/api/events", _) if read => {
+            let session = url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "session").map(|(_, v)| v.into_owned());
+            json_response(200, &gw.web_log(session.as_deref()))
+        }
+        (p, &Method::DELETE) if p.strip_prefix("/mirage/api/rules/").is_some_and(|id| !id.is_empty() && !id.contains('/')) => {
+            let id = &p["/mirage/api/rules/".len()..];
+            if gw.disarm(Some(id)) == 0 {
+                return json_response(404, &json!({"error": format!("no rule {id}")}));
+            }
+            json_response(200, &json!({"removed": 1}))
+        }
+        // Anything else under the control prefix stays here; it must never reach the upstream.
+        _ => json_response(404, &json!({"error": format!("no control route {method} {path}")})),
+    }
+}
+
+/// `POST /mirage/api/rules`: `{"scenario": path, "variant": "tampered" | "control", "session": name | null}`.
+fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::Rule, String> {
+    let data: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let data = data.as_object().ok_or("the body must be a JSON object")?;
+    let scenario = data.get("scenario").ok_or("missing scenario")?;
+    let variant = data.get("variant").cloned().unwrap_or_else(|| json!("tampered"));
+    let session = data.get("session").cloned().unwrap_or(Value::Null);
+    let (Some(scenario), Some(variant), true) = (scenario.as_str(), variant.as_str(), session.is_null() || session.is_string()) else {
+        return Err("scenario and variant must be strings, and session a string or null".into());
+    };
+    let variant = match variant {
+        "tampered" => Variant::Tampered,
+        "control" => Variant::Control,
+        other => return Err(format!("unknown variant {other:?}: use tampered, control")),
+    };
+    gw.arm(scenario, variant, session.as_str(), None).map_err(|e| e.0)
+}

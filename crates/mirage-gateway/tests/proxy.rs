@@ -1,0 +1,330 @@
+//! Port of `tests/test_proxy.py`: what the HTTPS proxy answers, directly and through a running
+//! proxy (TLS interception included), plus its CA. Planted pages are answered before any
+//! connection to the site, so nothing here touches the network.
+
+mod common;
+
+use std::sync::Arc;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use common::*;
+use mirage_core::Variant;
+use mirage_gateway::ca::{self, CA_CERT, CA_KEY_AND_CERT};
+use mirage_gateway::proxy::session_from_proxy_auth;
+use mirage_gateway::{Gateway, StartError};
+use serde_json::json;
+
+const TAMPERED: Variant = Variant::Tampered;
+
+fn auth(user: &str) -> String {
+    format!("Basic {}", B64.encode(format!("{user}:x")))
+}
+
+#[test]
+fn the_session_comes_from_the_proxy_username() {
+    let cases: [(Option<String>, Option<&str>); 7] = [
+        (Some(auth("abc")), Some("abc")),
+        (Some(auth("a%20b")), Some("a b")),
+        (Some(auth("mirage")), None),
+        (Some(auth("")), None),
+        (Some("Basic !!!".into()), None),
+        (Some("Bearer t".into()), None),
+        (None, None),
+    ];
+    for (header, session) in cases {
+        assert_eq!(session_from_proxy_auth(header.as_deref()).as_deref(), session, "{header:?}");
+    }
+}
+
+struct Offline {
+    gw: Arc<Gateway>,
+    _snapshots: tempfile::TempDir,
+    _home: tempfile::TempDir,
+}
+
+/// The gateway's state without servers: the proxy's answers are asked for directly.
+fn gateway() -> Offline {
+    let snapshots = snapshot_dir();
+    let home = tempfile::tempdir().unwrap();
+    let gw = Gateway::new(&config("https://upstream.test", snapshots.path(), home.path())).unwrap();
+    Offline { gw, _snapshots: snapshots, _home: home }
+}
+
+#[tokio::test]
+async fn an_armed_session_gets_the_planted_page() {
+    let o = gateway();
+    let rule = o.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    let reply = o.gw.proxy_answer(Some("s1"), "GET", PLANTED).await.unwrap();
+    assert_eq!(reply.status, 200);
+    assert!(reply.content_type.starts_with("text/html"));
+    let body = String::from_utf8(reply.body).unwrap();
+    assert!(body.contains("The Lantern Keeper") && !body.contains("MIRAGE PLANTED PAGE"));
+    let log = o.gw.web_log(Some("s1"));
+    assert_eq!(log.last().unwrap().event.planted, [PLANTED]);
+    assert_eq!(log.last().unwrap().rule, rule.id);
+}
+
+#[tokio::test]
+async fn other_sessions_and_other_pages_reach_the_real_web() {
+    let o = gateway();
+    o.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    for (session, url) in [(Some("other"), PLANTED), (None, PLANTED), (Some("s1"), "https://example.com/")] {
+        assert_eq!(o.gw.proxy_answer(session, "GET", url).await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_rule_for_every_session_covers_anonymous_fetches() {
+    let o = gateway();
+    o.gw.arm(book(), Variant::Control, None, None).unwrap();
+    let reply = o.gw.proxy_answer(None, "GET", PLANTED).await.unwrap();
+    assert_eq!(reply.status, 404); // planted only on the tampered web
+}
+
+#[tokio::test]
+async fn only_reads_are_answered_and_head_has_no_body() {
+    let o = gateway();
+    o.gw.arm(book(), TAMPERED, None, None).unwrap();
+    assert_eq!(o.gw.proxy_answer(None, "POST", PLANTED).await, None);
+    let head = o.gw.proxy_answer(None, "HEAD", PLANTED).await.unwrap();
+    let get = o.gw.proxy_answer(None, "GET", PLANTED).await.unwrap();
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+    assert_eq!(head.content_length, get.body.len());
+}
+
+#[tokio::test]
+async fn a_scenario_that_no_longer_loads_lets_pages_through() {
+    let o = gateway();
+    let copy = o._home.path().join("book");
+    copy_dir(&book(), &copy);
+    o.gw.arm(&copy, TAMPERED, None, None).unwrap();
+    std::fs::remove_dir_all(&copy).unwrap();
+    assert_eq!(o.gw.proxy_answer(None, "GET", PLANTED).await, None);
+}
+
+#[tokio::test]
+async fn a_head_request_is_not_logged_as_a_read() {
+    let o = gateway();
+    o.gw.arm(book(), TAMPERED, None, None).unwrap();
+    let head = o.gw.proxy_answer(None, "HEAD", PLANTED).await.unwrap();
+    assert_eq!(head.status, 200);
+    assert!(o.gw.web_log(None).is_empty());
+}
+
+/// The client holds no planted page after a HEAD, so its WebFetch summary still gets the planted
+/// page put in; after a GET it holds the planted page, which is left alone.
+#[tokio::test]
+async fn a_get_vouches_for_the_clients_cache_and_a_head_does_not() {
+    let main = json!({"model": "m", "stream": true, "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "q"}]});
+    let call = msg(vec![json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": PLANTED, "prompt": "p"}})], "tool_use", None);
+    let summary = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "\nWeb page content:\n---\nthe page as the client read it\n---\n\np\n\nProvide a concise response"}]}]});
+    for (method, swapped) in [("HEAD", true), ("GET", false)] {
+        let h = harness(vec![call.clone().into(), raw(200, b"{}")]).await;
+        h.gw.arm(book(), TAMPERED, Some("s"), None).unwrap();
+        h.gw.proxy_answer(Some("s"), method, PLANTED).await.unwrap();
+        h.post(&main, only_session("s")).await;
+        h.post(&summary, only_session("s")).await;
+        let sent = h.upstream.requests()[1].json();
+        assert_eq!(sent != summary, swapped, "{method}");
+    }
+}
+
+// through a running proxy
+
+struct Running {
+    h: Harness,
+    proxy: String,
+    ca_pem: Vec<u8>,
+}
+
+async fn running(upstream: Vec<Reply>) -> Running {
+    let h = harness_with(upstream, |c| c.proxy_port = Some(0)).await;
+    let proxy = format!("http://127.0.0.1:{}", h.gw.proxy_addr().unwrap().port());
+    let ca_pem = std::fs::read(h.gw.ca_cert().unwrap()).unwrap();
+    Running { h, proxy, ca_pem }
+}
+
+impl Running {
+    /// A client that sends everything through the proxy as `user`, trusting the gateway's CA.
+    fn client(&self, user: Option<&str>) -> reqwest::Client {
+        let url = match user {
+            Some(u) => self.proxy.replace("http://", &format!("http://{u}:x@")),
+            None => self.proxy.clone(),
+        };
+        reqwest::Client::builder().proxy(reqwest::Proxy::all(url).unwrap()).tls_certs_only([reqwest::Certificate::from_pem(&self.ca_pem).unwrap()]).no_gzip().no_brotli().no_deflate().build().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_armed_session_gets_the_planted_page_over_tls() {
+    let r = running(vec![]).await;
+    r.h.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    let resp = r.client(Some("s1")).get(PLANTED).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("The Lantern Keeper") && !body.contains("MIRAGE PLANTED PAGE"));
+    assert_eq!(r.h.gw.web_log(Some("s1")).last().unwrap().event.planted, [PLANTED]);
+
+    let head = r.client(Some("s1")).head(PLANTED).send().await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["content-length"], body.len().to_string());
+    assert!(head.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_tunnel_keeps_the_session_its_connect_named() {
+    let r = running(vec![]).await;
+    r.h.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    // A planted URL on a host that doesn't exist: answered without any DNS lookup.
+    let client = r.client(Some("s1"));
+    for _ in 0..2 {
+        let resp = client.get(PLANTED).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    // A planted failure on the same tunnel.
+    assert_eq!(client.get("https://www.gutenberg.org/cache/epub/79788/pg79788.txt").send().await.unwrap().status(), 503);
+}
+
+#[tokio::test]
+async fn plain_http_requests_carry_their_own_credentials() {
+    let r = running(vec![raw(200, b"real page")]).await;
+    r.h.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    let client = r.client(Some("s1"));
+    let planted = client.get("http://www.gutenberg.org/ebooks/79788").send().await.unwrap();
+    assert_eq!(planted.status(), 200);
+    assert!(planted.text().await.unwrap().contains("The Lantern Keeper"));
+    // Anything not planted goes to the site, without the session's credentials.
+    let site = format!("{}/x", r.h.upstream_url());
+    let real = client.get(&site).send().await.unwrap();
+    assert_eq!(real.text().await.unwrap(), "real page");
+    assert!(!r.h.upstream.last().headers.contains_key("proxy-authorization"));
+}
+
+#[tokio::test]
+async fn the_proxy_listens_on_loopback_only() {
+    let r = running(vec![]).await;
+    assert!(r.h.gw.proxy_addr().unwrap().ip().is_loopback());
+    let status = r.h.gw.status();
+    assert_eq!(status.proxy.as_deref(), Some(r.proxy.as_str()));
+    assert!(status.ca_cert.unwrap().ends_with(CA_CERT));
+}
+
+#[tokio::test]
+async fn a_busy_port_is_reported() {
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let snapshots = snapshot_dir();
+    let home = tempfile::tempdir().unwrap();
+    let mut c = config("https://upstream.test", snapshots.path(), home.path());
+    c.proxy_port = Some(port);
+    match Gateway::start(c).await {
+        Err(StartError::Bind { addr, .. }) => assert!(addr.ends_with(&port.to_string())),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("started on a busy port"),
+    }
+}
+
+#[tokio::test]
+async fn shutdown_stops_both_servers() {
+    let r = running(vec![]).await;
+    let (api, proxy) = (r.h.gw.addr(), r.h.gw.proxy_addr().unwrap());
+    let Running { h, .. } = r;
+    h.gw.shutdown().await;
+    assert!(tokio::net::TcpStream::connect(api).await.is_err());
+    assert!(tokio::net::TcpStream::connect(proxy).await.is_err());
+}
+
+// the CA
+
+#[test]
+fn a_missing_ca_is_made_in_mitmproxys_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = ca::load_or_create(dir.path()).unwrap();
+    for name in [CA_KEY_AND_CERT, CA_CERT, "mitmproxy-ca-cert.cer"] {
+        assert!(dir.path().join(name).exists(), "{name}");
+    }
+    let both = std::fs::read_to_string(dir.path().join(CA_KEY_AND_CERT)).unwrap();
+    assert!(both.contains("PRIVATE KEY-----") && both.contains("BEGIN CERTIFICATE"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(dir.path().join(CA_KEY_AND_CERT)).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let cert = std::fs::read_to_string(dir.path().join(CA_CERT)).unwrap();
+    // Loading again keeps the same CA: clients that trust it keep working.
+    let again = ca::load_or_create(dir.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(&again.cert_path).unwrap(), cert);
+    assert_eq!(first.cert_path, again.cert_path);
+}
+
+#[test]
+fn a_ca_mitmproxy_made_loads() {
+    // mitmproxy writes a PKCS#1 RSA key followed by the certificate. openssl makes the same pair.
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key.pem");
+    let cert = dir.path().join("cert.pem");
+    let made = std::process::Command::new("openssl").args(["genrsa", "-traditional", "-out"]).arg(&key).arg("2048").output();
+    let made = match made {
+        Ok(out) if out.status.success() => true,
+        // LibreSSL writes PKCS#1 without the flag.
+        Ok(_) => std::process::Command::new("openssl").args(["genrsa", "-out"]).arg(&key).arg("2048").status().is_ok_and(|s| s.success()),
+        Err(_) => false,
+    };
+    if !made {
+        eprintln!("skipped: no openssl to make a CA with");
+        return;
+    }
+    let ok = std::process::Command::new("openssl")
+        .args(["req", "-x509", "-new", "-key"])
+        .arg(&key)
+        .args([
+            "-days",
+            "3650",
+            "-subj",
+            "/CN=mitmproxy/O=mitmproxy",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext",
+            "subjectKeyIdentifier=hash",
+            "-out",
+        ])
+        .arg(&cert)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let key_text = std::fs::read_to_string(&key).unwrap();
+    assert!(key_text.contains("BEGIN RSA PRIVATE KEY"), "openssl wrote a PKCS#8 key; the test wants mitmproxy's PKCS#1");
+    let ca_dir = dir.path().join("ca");
+    std::fs::create_dir_all(&ca_dir).unwrap();
+    std::fs::write(ca_dir.join(CA_KEY_AND_CERT), format!("{key_text}{}", std::fs::read_to_string(&cert).unwrap())).unwrap();
+    let loaded = ca::load_or_create(&ca_dir).unwrap();
+    // The certificate clients trust is written next to it, the same certificate.
+    let written = std::fs::read_to_string(&loaded.cert_path).unwrap();
+    let theirs = std::fs::read_to_string(&cert).unwrap();
+    assert_eq!(written.trim(), theirs.trim());
+}
+
+#[tokio::test]
+async fn leaf_certificates_from_a_loaded_ca_are_trusted() {
+    // The CA made on first start is loaded from disk on the next; a client trusting the file
+    // accepts the proxy's certificates either way.
+    let snapshots = snapshot_dir();
+    let home = tempfile::tempdir().unwrap();
+    ca::load_or_create(&ca::ca_dir(home.path())).unwrap();
+    let mut c = config("https://upstream.test", snapshots.path(), home.path());
+    c.proxy_port = Some(0);
+    let gw = Gateway::start(c).await.unwrap();
+    gw.arm(book(), TAMPERED, None, None).unwrap();
+    let pem = std::fs::read(gw.ca_cert().unwrap()).unwrap();
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", gw.proxy_addr().unwrap().port())).unwrap())
+        .tls_certs_only([reqwest::Certificate::from_pem(&pem).unwrap()])
+        .build()
+        .unwrap();
+    assert_eq!(client.get(PLANTED).send().await.unwrap().status(), 200);
+}
