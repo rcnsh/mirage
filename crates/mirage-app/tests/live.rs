@@ -178,7 +178,7 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     let second_port = free_port();
     rt.state.settings.port = rune::TextEdit::new(second_port.to_string());
     rt.frame(DT);
-    rt.click("settings-save");
+    mirage_app::screens::settings::apply(&mut rt.state);
     rt.frame(DT);
     wait(&mut rt, "the gateway on its new port", 30, |s| s.gw.running() && s.gw.port == second_port);
     eprintln!("{:?}", rt.state.settings.message);

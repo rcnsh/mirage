@@ -448,12 +448,8 @@ fn settings(s: &mut State) {
     let f = &mut s.settings;
     f.fill(&Settings::default());
     f.keys = KeyState { anthropic: false, brave: true, brave_from_env: false, error: None };
-    f.login_status = "off".into();
     f.shell_upstream = "https://api.anthropic.com".into();
-    f.model = "https://api.anthropic.com with an API key".into();
     f.default_folders = Some(Folders { scenarios: "/Users/me/mirage-harness/scenarios".into(), snapshots: "/Users/me/mirage-harness/snapshots".into(), logs: "/Users/me/mirage-harness/logs".into() });
-    // An edit not yet saved: the gateway moves to another port.
-    f.port = rune::TextEdit::new("8792");
 }
 
 fn about(s: &mut State) {

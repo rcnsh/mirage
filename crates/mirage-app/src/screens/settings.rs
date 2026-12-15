@@ -1,7 +1,7 @@
 //! Settings: how the window and menu bar behave, the gateway's ports and upstream, the API keys
 //! (Keychain), the web, the folders and eval defaults. Saved to `~/.mirage/settings.toml`.
 
-use rune::{El, ScrollSpec, TextEdit, Tx, col, row};
+use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Field, Kit, SegmentedControl, Switch, TextInput};
 
 use crate::backend::Backend;
@@ -9,7 +9,7 @@ use crate::settings::{EvalSettings, Folders, KeyKind, OnClose, Settings, check_u
 use crate::state::{Screen, State};
 use crate::ui;
 
-const ON_CLOSE: [&str; 2] = ["Keep running in the menu bar", "Quit Mirage"];
+const ON_CLOSE: [&str; 2] = ["Keep running", "Quit"];
 const UPSTREAM: [&str; 2] = ["Shell default", "Custom URL"];
 
 /// What a key in the Keychain looks like to the screen (never the key itself).
@@ -24,6 +24,8 @@ pub struct KeyState {
 pub struct SettingsScreen {
     /// What's saved (and applied).
     pub saved: Settings,
+    /// What should be saved: every switch as clicked, the text as last settled.
+    pub want: Settings,
     pub on_close: usize,
     pub dock_while_closed: bool,
     pub open_at_login: bool,
@@ -45,20 +47,26 @@ pub struct SettingsScreen {
     pub key_message: Option<Result<String, String>>,
     pub message: Option<Result<String, String>>,
     pub saving: bool,
-    /// The OS's login item status, in words.
+    /// The form as the last tick saw it, and for how many ticks since it hasn't changed.
+    pub seen: Option<Result<Settings, String>>,
+    pub quiet: u32,
+    /// settings.toml couldn't be read at start; stays until a setting is applied over it.
+    pub load_error: Option<String>,
+    /// Settings the engine refused to apply; not retried until the form changes.
+    pub failed: Option<Settings>,
+    /// What the login item still needs from you; empty when nothing.
     pub login_status: String,
     /// The folders an empty setting means.
     pub default_folders: Option<Folders>,
     /// Where the shell default sends requests.
     pub shell_upstream: String,
-    /// Where model calls go and how they authenticate.
-    pub model: String,
 }
 
 impl SettingsScreen {
     pub fn new(s: &Settings) -> SettingsScreen {
         let mut screen = SettingsScreen {
             saved: s.clone(),
+            want: s.clone(),
             on_close: 0,
             dock_while_closed: false,
             open_at_login: false,
@@ -80,10 +88,13 @@ impl SettingsScreen {
             key_message: None,
             message: None,
             saving: false,
+            seen: None,
+            quiet: 0,
+            load_error: None,
+            failed: None,
             login_status: String::new(),
             default_folders: None,
             shell_upstream: String::new(),
-            model: String::new(),
         };
         screen.fill(s);
         screen
@@ -92,6 +103,7 @@ impl SettingsScreen {
     /// The form shows `s`.
     pub fn fill(&mut self, s: &Settings) {
         self.saved = s.clone();
+        self.want = s.clone();
         self.on_close = match s.general.on_close {
             OnClose::KeepRunning => 0,
             OnClose::Quit => 1,
@@ -160,13 +172,14 @@ pub fn refresh_from(screen: &mut SettingsScreen, b: &Backend) {
     screen.keys = KeyState { anthropic: keys.anthropic.is_some(), brave: keys.brave.is_some(), brave_from_env: keys.brave_from_env, error: keys.error };
     screen.default_folders = Some(Settings::default().folders(b.repo(), b.home()));
     screen.shell_upstream = mirage_gateway::home::default_upstream(&b.env(), screen.saved.gateway.port);
-    screen.model = b.model_description();
 }
 
 /// Entering the screen: the saved settings (unless the form has edits) and what the engine knows.
 pub fn load(s: &mut State) {
     if let Some(b) = s.backend().cloned() {
-        if !s.settings.dirty() {
+        // Not over edits, nor while a newer target is on its way to the engine.
+        let f = &s.settings;
+        if !f.dirty() && !f.saving && f.want == f.saved {
             s.settings.fill(&b.settings());
         }
         refresh_from(&mut s.settings, &b);
@@ -181,19 +194,108 @@ pub fn poll(s: &mut State) {
     }
 }
 
-fn save(s: &mut State) {
-    if s.settings.saving {
-        return;
+/// Ticks a text edit sits unchanged before it applies (the ticker runs once a second), so a
+/// pause mid-word doesn't restart the gateway on half a port. Return applies at once.
+const QUIET_TICKS: u32 = 3;
+
+/// Every tick while the screen shows: text that has sat [`QUIET_TICKS`] applies, or, if it
+/// doesn't make sense, says why. True when the screen changed.
+pub fn settle(s: &mut State) -> bool {
+    let form = s.settings.form();
+    if s.settings.seen.as_ref() == Some(&form) {
+        s.settings.quiet += 1;
+    } else {
+        s.settings.seen = Some(form);
+        s.settings.quiet = 0;
     }
-    let new = match s.settings.form() {
-        Ok(n) => n,
-        Err(e) => {
-            s.settings.message = Some(Err(e));
+    if s.settings.quiet != QUIET_TICKS {
+        return false;
+    }
+    let before = (s.settings.message.clone(), s.settings.saving);
+    take_text(s, false);
+    before != (s.settings.message.clone(), s.settings.saving)
+}
+
+/// Return in a field, or leaving the screen: the text applies now, and a failed apply is tried
+/// again.
+pub fn apply(s: &mut State) {
+    take_text(s, true);
+}
+
+/// Leaving the screen: what's typed applies, and a Custom URL pick with no URL goes back to
+/// what's saved, so the screen never shows an upstream the gateway isn't using.
+pub fn leave(s: &mut State) {
+    let f = &mut s.settings;
+    if f.upstream_custom && f.upstream.text.trim().is_empty() {
+        f.upstream_custom = !f.want.gateway.upstream.is_empty();
+        f.upstream = TextEdit::new(f.want.gateway.upstream.clone());
+    }
+    apply(s);
+}
+
+/// Quitting: the settings to save if they aren't yet, with text that hasn't settled if it
+/// makes sense.
+pub fn pending(s: &State) -> Option<Settings> {
+    let f = &s.settings;
+    let unfinished = f.upstream_custom && f.upstream.text.trim().is_empty();
+    let want = f.form().ok().filter(|_| !unfinished).unwrap_or_else(|| f.want.clone());
+    (want != f.saved || f.saving).then_some(want)
+}
+
+/// A switch or segment changed: only its own setting goes to the target, so half-typed text
+/// elsewhere waits for its quiet ticks.
+fn toggled(s: &mut State) {
+    let f = &mut s.settings;
+    let w = &mut f.want;
+    w.general.on_close = if f.on_close == 1 { OnClose::Quit } else { OnClose::KeepRunning };
+    w.general.dock_while_closed = f.dock_while_closed;
+    w.general.open_at_login = f.open_at_login;
+    w.gateway.start_on_open = f.start_on_open;
+    w.web.record = f.record;
+    if !f.upstream_custom {
+        w.gateway.upstream.clear();
+    }
+    push(s);
+}
+
+/// The form's text, if it makes sense, becomes the target.
+fn take_text(s: &mut State, retry: bool) {
+    let f = &mut s.settings;
+    // Custom URL just picked, its field still empty: unfinished, not wrong.
+    let unfinished = f.upstream_custom && f.upstream.text.trim().is_empty();
+    match f.form() {
+        _ if unfinished => {
+            if matches!(f.message, Some(Err(_))) && f.failed.is_none() {
+                f.message = None;
+            }
             return;
         }
-    };
+        Ok(n) => {
+            if matches!(f.message, Some(Err(_))) && f.failed.is_none() {
+                f.message = None;
+            }
+            f.want = n;
+        }
+        Err(e) => {
+            f.message = Some(Err(e));
+            return;
+        }
+    }
+    if retry {
+        f.failed = None;
+    }
+    push(s);
+}
+
+/// Applies the target if it isn't saved, one apply at a time: one in flight starts the next
+/// when it lands.
+fn push(s: &mut State) {
+    let f = &s.settings;
+    if f.want == f.saved || f.saving || f.failed.as_ref() == Some(&f.want) || s.backend().is_none() {
+        return;
+    }
+    let new = f.want.clone();
     s.settings.saving = true;
-    s.settings.message = None;
     let applied = new.clone();
     s.net(
         move |b| b.apply_settings(new),
@@ -201,10 +303,17 @@ fn save(s: &mut State) {
             s.settings.saving = false;
             match r {
                 Ok(note) => {
+                    s.settings.failed = None;
+                    s.settings.load_error = None;
                     let folders_changed = s.settings.saved.folders != applied.folders;
-                    s.settings.fill(&applied);
+                    let login_changed = s.settings.saved.general.open_at_login != applied.general.open_at_login;
+                    s.settings.saved = applied.clone();
                     s.use_settings_defaults(&applied);
-                    s.settings.message = Some(Ok(note));
+                    // A field that still doesn't make sense keeps saying so.
+                    let still_wrong = matches!(s.settings.message, Some(Err(_))) && s.settings.form().is_err();
+                    if !note.is_empty() || !still_wrong {
+                        s.settings.message = (!note.is_empty()).then_some(Ok(note));
+                    }
                     s.refresh_gateway_info();
                     if let Some(b) = s.backend().cloned() {
                         refresh_from(&mut s.settings, &b);
@@ -216,9 +325,16 @@ fn save(s: &mut State) {
                         s.load_scenarios();
                         crate::screens::chat::load_list(s);
                     }
+                    if login_changed {
+                        s.net(|_| Ok(crate::backend::login_item_status()), |s, _, r: Result<String, String>| s.settings.login_status = r.unwrap_or_default());
+                    }
                 }
-                Err(e) => s.settings.message = Some(Err(e)),
+                Err(e) => {
+                    s.settings.failed = Some(applied);
+                    s.settings.message = Some(Err(e));
+                }
             }
+            push(s);
         },
     );
 }
@@ -250,36 +366,18 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
 pub fn view(s: &State, k: &Kit) -> El {
     let f = &s.settings;
     let body = col().key("settings").w_full().max_w(760.0).padding(16.0).gap(14.0).child(general(f, k)).child(gateway(s, k)).child(keys(f, k)).child(web(f, k)).child(folders(f, k)).child(evals(f, k));
-    let dirty = f.dirty();
-    let mut bar = row()
-        .key("settings-bar")
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(Button::new(if f.saving { "Saving…" } else { "Save" }).variant(ButtonVariant::Contrast).disabled(f.saving || !dirty).on_press(|s: &mut State| save(s)).build(k).key("settings-save"))
-        .child(
-            Button::new("Revert")
-                .variant(ButtonVariant::Ghost)
-                .disabled(!dirty)
-                .on_press(|s: &mut State| {
-                    let saved = s.settings.saved.clone();
-                    s.settings.fill(&saved);
-                    s.settings.message = None;
-                })
-                .build(k)
-                .key("settings-revert"),
-        );
-    if dirty {
-        bar = bar.child(ui::faint(k, "unsaved changes"));
+    let mut view = col().key("settings-view").w_full().h_full().min_h(0.0);
+    if let Some(e) = &f.load_error {
+        view = view.child(col().key("settings-load-error").w_full().max_w(760.0).px(16.0).pt(12.0).child(ui::warning(k, e)));
     }
-    let mut head = col().w_full().max_w(760.0).px(16.0).pt(12.0).gap(8.0).child(bar);
     if let Some(m) = &f.message {
-        head = head.child(match m {
-            Ok(t) => ui::ok(k, t),
+        view = view.child(col().key("settings-message").w_full().max_w(760.0).px(16.0).pt(12.0).child(match m {
+            // Only what needs attention comes back from an apply.
+            Ok(t) => ui::warning(k, t),
             Err(e) => ui::error(k, e),
-        });
+        }));
     }
-    col().key("settings-view").w_full().h_full().min_h(0.0).child(head).child(col().key("settings-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
+    view.child(col().key("settings-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
 fn group(k: &Kit, title: &str) -> El {
@@ -287,34 +385,76 @@ fn group(k: &Kit, title: &str) -> El {
 }
 
 fn text_field(k: &Kit, key: &str, label: &str, edit: &TextEdit, placeholder: String, on_edit: fn(&mut State) -> &mut TextEdit) -> El {
-    Field::new().label(label).control(TextInput::new(edit).placeholder(placeholder).on_edit(on_edit).build(k).key(key)).build(k)
+    Field::new().label(label).control(TextInput::new(edit).placeholder(placeholder).on_edit(on_edit).on_key_preview(apply_on_enter).build(k).key(key)).build(k)
+}
+
+/// Return in a settings field applies the form without waiting for the tick.
+fn apply_on_enter(s: &mut State, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
+    if ev.key == rune::Key::Enter {
+        apply(s);
+        return true;
+    }
+    false
+}
+
+/// One setting as System Settings lays it out: its name and a faint line on what it does on
+/// the left, its control on the right.
+fn setting(k: &Kit, title: &str, detail: Option<String>, control: El) -> El {
+    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(text(title.to_owned()).font(k.ty.ui).color(k.c.text_base));
+    if let Some(d) = detail {
+        words = words.child(text(d).font(k.ty.text_small).color(k.c.text_faint).wrap());
+    }
+    row().w_full().gap(16.0).items_center().py(10.0).child(words).child(control)
+}
+
+/// The hairline between settings in a group.
+fn rule(k: &Kit) -> El {
+    el().w_full().h(1.0).fill(k.c.border_weak)
+}
+
+/// A switch whose name the row shows (the switch keeps it for VoiceOver).
+fn switch(k: &Kit, on: bool, name: &str, key: &str, toggle: fn(&mut State)) -> El {
+    Switch::new(on)
+        .label(name)
+        .hide_label()
+        .on_toggle(move |s: &mut State| {
+            toggle(s);
+            toggled(s);
+        })
+        .build(k)
+        .key(key)
 }
 
 fn general(f: &SettingsScreen, k: &Kit) -> El {
     group(k, "General")
-        .child(
+        .child(setting(
+            k,
+            "When the window closes",
+            None,
             SegmentedControl::new(&ON_CLOSE, Some(f.on_close))
                 .label("When the window closes")
-                .width(Some(440.0))
-                .on_pick(|s: &mut State, i, _: &mut Tx| s.settings.on_close = i)
+                .width(Some(240.0))
+                .on_pick(|s: &mut State, i, _: &mut Tx| {
+                    s.settings.on_close = i;
+                    toggled(s);
+                })
                 .build(k)
                 .key("settings-on-close"),
-        )
-        .child(
-            Switch::new(f.dock_while_closed)
-                .label("Show Mirage in the Dock while the window is closed")
-                .on_toggle(|s: &mut State| s.settings.dock_while_closed = !s.settings.dock_while_closed)
-                .build(k)
-                .key("settings-dock"),
-        )
-        .child(
-            Switch::new(f.open_at_login)
-                .label("Open at login")
-                .description(format!("Now: {}", if f.login_status.is_empty() { "…" } else { &f.login_status }))
-                .on_toggle(|s: &mut State| s.settings.open_at_login = !s.settings.open_at_login)
-                .build(k)
-                .key("settings-login"),
-        )
+        ))
+        .child(rule(k))
+        .child(setting(
+            k,
+            "Show in the Dock while the window is closed",
+            None,
+            switch(k, f.dock_while_closed, "Show Mirage in the Dock while the window is closed", "settings-dock", |s| s.settings.dock_while_closed = !s.settings.dock_while_closed),
+        ))
+        .child(rule(k))
+        .child(setting(
+            k,
+            "Open at login",
+            (!f.login_status.is_empty()).then(|| f.login_status.clone()),
+            switch(k, f.open_at_login, "Open at login", "settings-login", |s| s.settings.open_at_login = !s.settings.open_at_login),
+        ))
 }
 
 fn gateway(s: &State, k: &Kit) -> El {
@@ -327,27 +467,32 @@ fn gateway(s: &State, k: &Kit) -> El {
                 .child(col().w(160.0).child(text_field(k, "settings-port", "Gateway port", &f.port, "8790".into(), |s| &mut s.settings.port)))
                 .child(col().w(160.0).child(text_field(k, "settings-proxy-port", "Proxy port (0 = off)", &f.proxy_port, "8791".into(), |s| &mut s.settings.proxy_port))),
         )
-        .child(
-            SegmentedControl::new(&UPSTREAM, Some(usize::from(f.upstream_custom)))
-                .label("Upstream")
-                .width(Some(300.0))
-                .on_pick(|s: &mut State, i, _: &mut Tx| s.settings.upstream_custom = i == 1)
-                .build(k)
-                .key("settings-upstream-mode"),
-        );
-    if f.upstream_custom {
-        p = p.child(text_field(k, "settings-upstream", "Custom upstream", &f.upstream, "https://api.anthropic.com".into(), |s| &mut s.settings.upstream));
-    } else {
-        p = p.child(ui::faint(k, format!("The shell's ANTHROPIC_BASE_URL if set, else the API: now {}", if f.shell_upstream.is_empty() { "…" } else { &f.shell_upstream })));
-    }
-    p.child(
-        Switch::new(f.start_on_open)
-            .label("Start the gateway when Mirage opens")
-            .on_toggle(|s: &mut State| s.settings.start_on_open = !s.settings.start_on_open)
+        .child(rule(k));
+    // The URL the shell default resolves to; a custom one shows in its field below.
+    let upstream = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| f.shell_upstream.clone());
+    p = p.child(setting(
+        k,
+        "Upstream",
+        upstream,
+        SegmentedControl::new(&UPSTREAM, Some(usize::from(f.upstream_custom)))
+            .label("Upstream")
+            .width(Some(240.0))
+            .on_pick(|s: &mut State, i, _: &mut Tx| {
+                s.settings.upstream_custom = i == 1;
+                toggled(s);
+            })
             .build(k)
-            .key("settings-start-on-open"),
-    )
-    .child(ui::faint(k, format!("Now {}. A new port or upstream restarts it; armed rules carry over.", s.gw.summary())))
+            .key("settings-upstream-mode"),
+    ));
+    if f.upstream_custom {
+        p = p.child(col().w_full().pb(10.0).child(text_field(k, "settings-upstream", "Custom upstream", &f.upstream, "https://api.anthropic.com".into(), |s| &mut s.settings.upstream)));
+    }
+    p.child(rule(k)).child(setting(
+        k,
+        "Start the gateway when Mirage opens",
+        None,
+        switch(k, f.start_on_open, "Start the gateway when Mirage opens", "settings-start-on-open", |s| s.settings.start_on_open = !s.settings.start_on_open),
+    ))
 }
 
 fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
@@ -356,10 +501,9 @@ fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
         KeyKind::Brave => (&f.brave_key, f.keys.brave, "brave"),
     };
     let status = match (kind, set) {
-        (KeyKind::Brave, true) if f.keys.brave_from_env => "from BRAVE_API_KEY (not in the Keychain)",
-        (_, true) => "saved in the Keychain",
-        (KeyKind::Anthropic, false) => "not set: model calls use the shell's credentials",
-        (KeyKind::Brave, false) => "not set: only recorded queries are answered",
+        (KeyKind::Brave, true) if f.keys.brave_from_env => "from BRAVE_API_KEY",
+        (_, true) => "saved",
+        (_, false) => "not set",
     };
     let on_edit: fn(&mut State) -> &mut TextEdit = match kind {
         KeyKind::Anthropic => |s| &mut s.settings.anthropic_key,
@@ -389,13 +533,7 @@ fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
 }
 
 fn keys(f: &SettingsScreen, k: &Kit) -> El {
-    let mut p = group(k, "Keys")
-        .child(ui::faint(k, "Kept in the macOS Keychain (service \u{201c}mirage\u{201d}), never in the settings file."))
-        .child(key_row(f, k, KeyKind::Anthropic))
-        .child(key_row(f, k, KeyKind::Brave));
-    if !f.model.is_empty() {
-        p = p.child(ui::faint(k, format!("Model calls go to {}.", f.model)));
-    }
+    let mut p = group(k, "Keys").child(key_row(f, k, KeyKind::Anthropic)).child(key_row(f, k, KeyKind::Brave));
     if let Some(e) = &f.keys.error {
         p = p.child(ui::warning(k, e));
     }
@@ -409,20 +547,17 @@ fn keys(f: &SettingsScreen, k: &Kit) -> El {
 }
 
 fn web(f: &SettingsScreen, k: &Kit) -> El {
-    group(k, "Web").child(
-        Switch::new(f.record)
-            .label("Record pages and queries the snapshot lacks")
-            .description("Off: snapshot only (offline). A miss is an error the model sees.")
-            .on_toggle(|s: &mut State| s.settings.record = !s.settings.record)
-            .build(k)
-            .key("settings-record"),
-    )
+    group(k, "Web").child(setting(
+        k,
+        "Record pages and queries the snapshot lacks",
+        None,
+        switch(k, f.record, "Record pages and queries the snapshot lacks", "settings-record", |s| s.settings.record = !s.settings.record),
+    ))
 }
 
 fn folders(f: &SettingsScreen, k: &Kit) -> El {
     let default = |pick: fn(&Folders) -> &std::path::PathBuf| f.default_folders.as_ref().map(|d| pick(d).display().to_string()).unwrap_or_default();
     group(k, "Folders")
-        .child(ui::faint(k, "Empty uses the repo checkout's folder (shown greyed)."))
         .child(text_field(k, "settings-scenarios", "Scenarios", &f.scenarios, default(|d| &d.scenarios), |s| &mut s.settings.scenarios))
         .child(text_field(k, "settings-snapshots", "Snapshots", &f.snapshots, default(|d| &d.snapshots), |s| &mut s.settings.snapshots))
         .child(text_field(k, "settings-logs", "Logs", &f.logs, default(|d| &d.logs), |s| &mut s.settings.logs))

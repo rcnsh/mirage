@@ -146,7 +146,7 @@ fn a_running_gateway_shows_its_ports_and_no_fix() {
 }
 
 #[test]
-fn settings_edits_are_unsaved_until_save_and_revert_puts_them_back() {
+fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     let mut rt = scene("settings", false);
     for key in [
         "settings-on-close",
@@ -168,14 +168,52 @@ fn settings_edits_are_unsaved_until_save_and_revert_puts_them_back() {
     ] {
         assert!(rt.find(key).is_some(), "{key}");
     }
-    assert!(rt.state.settings.dirty(), "the scene has a port edit");
-    assert_eq!(rt.state.settings.form().unwrap().gateway.port, 8792);
-    rt.click("settings-revert");
+    assert!(rt.find("settings-save").is_none() && rt.find("settings-revert").is_none());
+    // Quitting takes text that hasn't sat its quiet ticks yet, if it makes sense.
+    assert!(mirage_app::screens::settings::pending(&rt.state).is_none());
+    rt.state.settings.port = rune::TextEdit::new("8792");
+    assert_eq!(mirage_app::screens::settings::pending(&rt.state).map(|p| p.gateway.port), Some(8792));
+    rt.state.settings.port = rune::TextEdit::new("8790");
+    // A switch clicked mid-typing takes only itself: the half-typed port stays out.
+    rt.state.settings.port = rune::TextEdit::new("87");
+    rt.click("settings-dock");
     rt.frame(DT);
+    assert!(rt.state.settings.want.general.dock_while_closed);
+    assert_eq!(rt.state.settings.want.gateway.port, 8790);
+    mirage_app::screens::settings::apply(&mut rt.state);
+    assert_eq!(rt.state.settings.want.gateway.port, 87, "Return takes it");
+    rt.state.settings.port = rune::TextEdit::new("8790");
+    rt.click("settings-dock");
+    rt.frame(DT);
+    mirage_app::screens::settings::apply(&mut rt.state);
     assert!(!rt.state.settings.dirty());
-    assert_eq!(rt.state.settings.port.text, "8790");
+    // A half-typed port says nothing until it has sat a tick, then says what's wrong.
+    rt.state.settings.port = rune::TextEdit::new("87x");
+    for _ in 0..3 {
+        assert!(!mirage_app::screens::settings::settle(&mut rt.state));
+        assert!(rt.state.settings.message.is_none());
+    }
+    assert!(mirage_app::screens::settings::settle(&mut rt.state));
+    assert!(matches!(&rt.state.settings.message, Some(Err(e)) if e.contains("gateway port")));
+    // Custom URL with its field still empty is unfinished, not wrong.
+    rt.state.settings.port = rune::TextEdit::new("8790");
+    mirage_app::screens::settings::apply(&mut rt.state);
+    assert!(rt.state.settings.message.is_none());
     rt.click("settings-upstream-mode");
     rt.frame(DT);
+    assert!(rt.state.settings.upstream_custom);
+    assert!(rt.state.settings.message.is_none());
+    // Leaving with no URL typed goes back to the saved upstream.
+    rt.state.enter(mirage_app::state::Screen::About);
+    assert!(!rt.state.settings.upstream_custom);
+    rt.state.enter(mirage_app::state::Screen::Settings);
+    rt.click("settings-upstream-mode");
+    rt.frame(DT);
+    // Without an engine nothing is in flight, so a later bad value still says why.
+    rt.state.settings.upstream = rune::TextEdit::new("localhost:1");
+    mirage_app::screens::settings::apply(&mut rt.state);
+    assert!(!rt.state.settings.saving);
+    assert!(matches!(rt.state.settings.message, Some(Err(_))));
 }
 
 #[test]

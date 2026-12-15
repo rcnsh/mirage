@@ -80,6 +80,8 @@ struct Inner {
     chat_pending: AtomicBool,
     // A gateway restart the settings asked for, held while chat turns run on the gateway.
     gateway_pending: AtomicBool,
+    /// Settings were saved for quitting; an apply still in flight must not write over them.
+    settings_final: AtomicBool,
     runs: RwLock<Arc<Runs>>,
     gateway: Supervisor,
     jobs: Arc<Jobs>,
@@ -118,7 +120,7 @@ impl Backend {
             }
             None => match Settings::load(&options.home) {
                 Ok(s) => (s, None),
-                Err(e) => (Settings::default(), Some(format!("{e}; using the defaults until you save Settings"))),
+                Err(e) => (Settings::default(), Some(format!("{e}. Mirage is using the defaults; changing a setting here replaces the file."))),
             },
         };
         let env: HashMap<String, String> = process_env();
@@ -148,6 +150,7 @@ impl Backend {
             chat_epoch: AtomicU64::new(0),
             chat_pending: AtomicBool::new(false),
             gateway_pending: AtomicBool::new(false),
+            settings_final: AtomicBool::new(false),
             runs: RwLock::new(Arc::new(Runs::new(folders.logs))),
             gateway: Supervisor::new(port, proxy),
             jobs: Arc::default(),
@@ -283,11 +286,6 @@ impl Backend {
 
     pub fn keys(&self) -> Keys {
         read(&self.0.keys)
-    }
-
-    /// Where model calls go and how they authenticate.
-    pub fn model_description(&self) -> String {
-        self.0.model.describe()
     }
 
     fn model(&self) -> Arc<dyn Model> {
@@ -759,17 +757,21 @@ impl Backend {
 
     /// Saves `new` and applies it: a changed port, upstream, snapshot folder or web mode restarts
     /// the gateway (unless it's paused), a changed folder reloads what reads it, and open at
-    /// login goes to the OS. Returns what happened, for the Settings screen.
+    /// login goes to the OS. Returns what needs the user's attention, empty when nothing does.
     pub fn apply_settings(&self, new: Settings) -> Result<String, String> {
         let _lock = self.lock();
+        if self.0.settings_final.load(Ordering::SeqCst) {
+            return Ok(String::new());
+        }
         let old = self.settings();
         if new == old {
-            return Ok("Nothing changed.".into());
+            return Ok(String::new());
         }
         new.save(self.home())?;
         write(&self.0.settings, new.clone());
         let (fo, fnew) = (old.folders(self.repo(), self.home()), new.folders(self.repo(), self.home()));
-        let mut notes = vec!["Saved.".to_owned()];
+        // Only what needs your attention: the top bar already shows a gateway that restarted.
+        let mut notes = Vec::new();
         if old.general.open_at_login != new.general.open_at_login {
             match set_login_item(new.general.open_at_login) {
                 Ok(Some(note)) => notes.push(note),
@@ -796,12 +798,29 @@ impl Backend {
                 notes.push("The gateway restarts on the new settings once running chat turns finish.".into());
             } else {
                 match self.start_gateway_locked() {
-                    Ok(()) => notes.push(format!("The gateway restarted: {}.", self.gateway_info().summary())),
+                    Ok(()) => {}
                     Err(e) => notes.push(format!("The gateway didn't restart: {e}.")),
                 }
             }
         }
         Ok(notes.join(" "))
+    }
+
+    /// Quitting: saves `new` (and the login item) without restarting anything, and drops any
+    /// apply that reaches the lock after it, since that one holds older settings.
+    pub fn save_settings_for_quit(&self, new: Settings) -> Result<(), String> {
+        let _lock = self.lock();
+        self.0.settings_final.store(true, Ordering::SeqCst);
+        let old = self.settings();
+        if new == old {
+            return Ok(());
+        }
+        new.save(self.home())?;
+        if old.general.open_at_login != new.general.open_at_login {
+            set_login_item(new.general.open_at_login)?;
+        }
+        write(&self.0.settings, new);
+        Ok(())
     }
 
     /// Saves or removes a key in the Keychain and uses it from now on.
@@ -867,14 +886,15 @@ fn set_login_item(on: bool) -> Result<Option<String>, String> {
     }
 }
 
-/// Whether Mirage opens at login, in words.
+/// What the login item still needs from you, if anything. `NotFound` is what a bundled app
+/// reports before it's registered, and what any unbundled build reports.
 pub fn login_item_status() -> String {
+    let bundled = std::env::current_exe().is_ok_and(|e| e.to_string_lossy().contains(".app/Contents/MacOS/"));
     match rune::login_item::status() {
-        rune::LoginItemStatus::Enabled => "on".into(),
-        rune::LoginItemStatus::Disabled => "off".into(),
-        rune::LoginItemStatus::RequiresApproval => "waiting for approval in System Settings".into(),
-        rune::LoginItemStatus::NotFound => "unavailable outside the bundled Mirage.app".into(),
-        rune::LoginItemStatus::Unsupported => "unsupported here".into(),
+        rune::LoginItemStatus::RequiresApproval => "Allow Mirage in System Settings › General › Login Items.".into(),
+        rune::LoginItemStatus::Unsupported => "Not supported on this system.".into(),
+        rune::LoginItemStatus::NotFound if !bundled => "Works only from the bundled Mirage.app.".into(),
+        _ => String::new(),
     }
 }
 
@@ -1003,7 +1023,7 @@ mod tests {
         assert_eq!(b.gateway_info().phase, Phase::Failed(format!("port {port} is in use")));
         s.gateway.port = inspect::free_port().unwrap();
         let note = b.apply_settings(s.clone()).unwrap();
-        assert!(note.contains("restarted"), "{note}");
+        assert!(note.is_empty(), "a restart that worked needs no note: {note}");
         let info = b.gateway_info();
         assert_eq!((info.phase, info.port, info.upstream.as_str()), (Phase::Running, s.gateway.port, "http://127.0.0.1:9"));
         assert!(std::net::TcpStream::connect(("127.0.0.1", s.gateway.port)).is_ok());
@@ -1034,7 +1054,7 @@ mod tests {
         s.gateway.port = busy.local_addr().unwrap().port();
         assert!(b.apply_settings(s.clone()).unwrap().contains("in use"));
         s.gateway.port = inspect::free_port().unwrap();
-        assert!(b.apply_settings(s.clone()).unwrap().contains("restarted"));
+        assert_eq!(b.apply_settings(s.clone()).unwrap(), "");
         let info = b.gateway_info();
         assert_eq!((info.phase, info.armed), (Phase::Running, 1), "kept across a failed restart");
         assert_eq!(b.0.gateway.user_rules()[0].session.as_deref(), Some("sess"));

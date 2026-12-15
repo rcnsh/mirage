@@ -29,21 +29,6 @@ impl SettingsModel {
         *self.client.write().unwrap_or_else(|e| e.into_inner()) = client_for(key, env);
     }
 
-    /// Where calls go and how they authenticate, for Settings.
-    pub fn describe(&self) -> String {
-        match &*self.client.read().unwrap_or_else(|e| e.into_inner()) {
-            Ok(c) => {
-                let how = match c.config().auth {
-                    Auth::ApiKey(_) => "an API key",
-                    Auth::Bearer(_) => "a bearer token",
-                    Auth::None => "no credentials",
-                };
-                format!("{} with {how}", c.config().base_url)
-            }
-            Err(e) => e.clone(),
-        }
-    }
-
     fn current(&self) -> Result<Client, String> {
         self.client.read().unwrap_or_else(|e| e.into_inner()).clone()
     }

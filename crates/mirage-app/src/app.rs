@@ -17,7 +17,12 @@ use crate::state::{Screen, State};
 use crate::ui;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let k = Kit::neutral(cx.system_dark()).with_fill_fields(true);
+    let mut k = Kit::neutral(cx.system_dark()).with_fill_fields(true);
+    if !k.dark {
+        // The neutral kit's off track is nearly white and vanishes on a white panel; macOS's is
+        // a light grey. Only Switch reads layer_04.
+        k.c.layer_04 = rune::Color::srgb(0xdcdce0);
+    }
     let mut layer: Vec<El> = Vec::new();
     let screen = match s.screen {
         Screen::Chat => screens::chat::view(s, &k, &mut layer),
@@ -149,7 +154,12 @@ fn on_quit_cleanup(s: &mut State, cleanup: rune::QuitCleanup, _tx: &mut Tx) {
         cleanup.finish();
         return;
     };
+    // A Settings edit still waiting out its quiet ticks.
+    let pending = crate::screens::settings::pending(s);
     std::thread::spawn(move || {
+        if let Some(p) = pending {
+            let _ = b.save_settings_for_quit(p);
+        }
         b.shutdown();
         cleanup.finish();
     });

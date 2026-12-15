@@ -294,7 +294,7 @@ impl State {
         if let Some(b) = &s.bridge {
             let backend = b.backend.clone();
             crate::screens::settings::refresh_from(&mut s.settings, &backend);
-            s.settings.message = backend.settings_error().map(Err);
+            s.settings.load_error = backend.settings_error();
         }
         s
     }
@@ -369,6 +369,9 @@ impl State {
 
     /// Switching to a screen refreshes what it shows.
     pub fn enter(&mut self, screen: Screen) {
+        if self.screen == Screen::Settings && screen != Screen::Settings {
+            crate::screens::settings::leave(self);
+        }
         self.screen = screen;
         match screen {
             Screen::Chat => crate::screens::chat::load_list(self),
@@ -389,12 +392,17 @@ impl State {
     /// Once a second, from the ticker thread: the top bar, and what's on screen and live.
     pub fn on_tick(&mut self) -> bool {
         self.tick += 1;
-        let changed = self.refresh_gateway_info();
+        let mut changed = self.refresh_gateway_info();
         match self.screen {
             Screen::Gateway if self.tick.is_multiple_of(2) => crate::screens::gateway::refresh(self),
             Screen::Launcher if self.tick.is_multiple_of(3) => crate::screens::launcher::load_jobs(self),
             Screen::Chat if self.tick.is_multiple_of(10) => crate::screens::chat::load_list(self),
-            Screen::Settings if self.tick.is_multiple_of(2) => crate::screens::settings::poll(self),
+            Screen::Settings => {
+                changed |= crate::screens::settings::settle(self);
+                if self.tick.is_multiple_of(2) {
+                    crate::screens::settings::poll(self);
+                }
+            }
             _ => {}
         }
         changed
