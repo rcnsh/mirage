@@ -106,6 +106,9 @@ pub async fn run(args: RunArgs) -> CliResult {
         live: !args.offline,
         max_connections: args.max_connections,
     };
+    if plan.models.is_empty() {
+        return Err(CliError::bad_param("-m / --models", "name at least one model"));
+    }
     plan.check().map_err(fail)?;
     let client: Arc<dyn Model> = Arc::new(Client::from_env().map_err(fail)?);
     let live = plan.live.then(|| Arc::new(WebLive::from_env()) as Arc<dyn Live>);
