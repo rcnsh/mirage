@@ -1,7 +1,14 @@
-//! The gateway's shared state: arming rules, seen sessions, each session's web, and the web log.
+//! The gateway's shared state: connections, arming rules, seen sessions, each session's web, and
+//! the web log.
 //!
 //! One [`Gateway`] backs both servers (the API gateway and the HTTPS proxy), so they share
 //! rules, worlds and the log. [`Gateway::start`] runs both and returns a [`GatewayHandle`].
+//!
+//! A request comes from a [`Who`]: the *connection* a client was launched with (mirage's session
+//! header, and the proxy URL's username), and the *conversation* inside it when the client names
+//! one (Claude Code's session id). A rule arms a conversation, a connection or everyone; the most
+//! specific one applies. Each conversation browses its own web and keeps its own log, so two
+//! threads on one connection never see each other's searches.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -12,7 +19,7 @@ use http::HeaderMap;
 use indexmap::IndexMap;
 use mirage_core::world::{Allow, WebEvent};
 use mirage_core::{Live, Snapshot, Variant, World, check_environment, load_environment};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, oneshot, watch};
 
@@ -25,23 +32,50 @@ pub const SESSION_HEADER: &str = "x-mirage-session";
 /// The header the control API's token goes in.
 pub const TOKEN_HEADER: &str = "x-mirage-token";
 
-/// A rule that arms a session (or, without one, every session) with one web of an environment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// A rule that arms a connection or a conversation (or, without one, every session) with one web
+/// of an environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     pub id: String,
     /// The environment directory, absolute.
     pub environment: String,
     pub variant: Variant,
-    /// `None` arms every session.
+    /// The connection or conversation it arms; `None` arms every session.
     pub session: Option<String>,
     /// Set when mirage armed it for itself (a chat turn); disarming everything leaves it.
     pub owner: Option<String>,
 }
 
-/// A client session the gateway has seen.
+/// Who a request is from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
+pub struct Who {
+    /// The connection the client was launched with: `X-Mirage-Session`, or the proxy's username.
+    pub connection: Option<String>,
+    /// The conversation inside it, where the client names one: Claude Code's session id.
+    pub conversation: Option<String>,
+}
+
+impl Who {
+    /// A client known only by its connection (or a session name).
+    pub fn connection(name: Option<&str>) -> Who {
+        Who { connection: name.map(str::to_string), conversation: None }
+    }
+
+    /// The id its web, its log and its session row are kept under: the conversation where there is one.
+    pub fn key(&self) -> Option<&str> {
+        self.conversation.as_deref().or(self.connection.as_deref())
+    }
+}
+
+/// A client session the gateway has seen: one conversation, or a connection whose client names none.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Session {
+    /// The conversation's id, else the connection's name.
     pub id: String,
+    /// The connection it came in on, if any.
+    pub connection: Option<String>,
+    /// The client's own conversation id, if it sends one.
+    pub conversation: Option<String>,
     /// The client's user agent.
     pub client: String,
     /// The first user prompt that isn't tagged context, cut to 200 characters.
@@ -67,8 +101,32 @@ pub struct SessionRow {
 pub struct WebLogEntry {
     #[serde(flatten)]
     pub event: WebEvent,
+    /// The session ([`Who::key`]) whose web it was.
     pub session: Option<String>,
+    /// The connection that session came in on.
+    pub connection: Option<String>,
     pub rule: String,
+}
+
+/// A named connection: what a client is launched with (`mirage gateway env --session NAME`), and
+/// what an environment is attached to for every conversation on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Connection {
+    pub name: String,
+    /// Seconds since the epoch.
+    pub created: f64,
+}
+
+/// A connection as the control API lists it: saved ones, and ones only seen in requests.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConnectionRow {
+    pub name: String,
+    /// Saved (made in the app or with the API), not just seen.
+    pub saved: bool,
+    /// The rule that arms it, if any.
+    pub rule: Option<Rule>,
+    /// Its conversations, most recent first, each with the rule that applies to it.
+    pub conversations: Vec<SessionRow>,
 }
 
 /// The gateway's state, as `/mirage/api/status` reports it.
@@ -121,6 +179,9 @@ pub struct GatewayConfig {
     pub live: Option<Arc<dyn Live>>,
     /// The control API's token (see [`crate::home::load_token`]).
     pub token: String,
+    /// Keep connections and the rules a user armed in `<home>/gateway.json`, so they outlive a
+    /// restart. Off by default (tests, embedders that arm for themselves).
+    pub persist: bool,
     /// Mirage's home (see [`crate::home::mirage_home`]): the CA lives in `<home>/ca`.
     pub home: PathBuf,
     /// Model calls in one served turn before it pauses.
@@ -138,6 +199,7 @@ impl GatewayConfig {
             snapshot_dir: snapshot_dir.into(),
             live: None,
             token: token.into(),
+            persist: false,
             home: home.into(),
             max_iterations: MAX_ITERATIONS,
         }
@@ -148,6 +210,8 @@ type WorldKey = (Option<String>, String);
 
 struct WorldEntry {
     world: Arc<World>,
+    /// The connection the session came in on, for the web log.
+    connection: Option<String>,
     /// Events already sent to subscribers.
     published: usize,
 }
@@ -155,17 +219,34 @@ struct WorldEntry {
 #[derive(Default)]
 struct State {
     upstream: String,
+    connections: IndexMap<String, Connection>,
     rules: Vec<Rule>,
     sessions: IndexMap<String, Session>,
     worlds: IndexMap<WorldKey, WorldEntry>,
+    /// Webs lent to a rule ([`Gateway::lend`]): every session it arms browses that one web.
+    lent: std::collections::HashMap<String, Arc<World>>,
     fetches: FetchLog,
     proxy: Option<String>,
     ca_cert: Option<PathBuf>,
 }
 
+/// What `<home>/gateway.json` keeps.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Saved {
+    #[serde(default)]
+    connections: Vec<Connection>,
+    #[serde(default)]
+    rules: Vec<Rule>,
+}
+
+fn saved_path(home: &Path) -> PathBuf {
+    home.join("gateway.json")
+}
+
 /// The gateway's shared state and logic, used by both servers and by embedders.
 pub struct Gateway {
     pub(crate) snapshot_dir: PathBuf,
+    persist: bool,
     pub(crate) live: Option<Arc<dyn Live>>,
     pub(crate) token: String,
     pub(crate) home: PathBuf,
@@ -184,15 +265,29 @@ fn client(decode: bool) -> reqwest::Client {
     builder.build().expect("an HTTP client with these settings builds")
 }
 
-/// The client's own tag, else Claude Code's session id, else the one in `metadata.user_id`.
+fn header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()).map(str::to_string)
+}
+
+/// Who a request is from: the connection in `X-Mirage-Session`, and the conversation in Claude
+/// Code's `X-Claude-Code-Session-Id`.
+///
+/// A client with no connection may name its conversation in `metadata.user_id`'s `session_id`
+/// instead. One with a connection isn't split on it: side calls (a WebFetch summary) carry no
+/// metadata, and must land in the same session as the turn that made them.
+pub fn who(headers: &HeaderMap, body: Option<&Value>) -> Who {
+    let connection = header(headers, SESSION_HEADER);
+    let from_metadata = || {
+        let user_id = body?.get("metadata")?.get("user_id")?.as_str()?;
+        serde_json::from_str::<Value>(user_id).ok()?.get("session_id")?.as_str().map(str::to_string)
+    };
+    let conversation = header(headers, "x-claude-code-session-id").or_else(|| if connection.is_none() { from_metadata() } else { None });
+    Who { connection, conversation }
+}
+
+/// The id a request's session is kept under ([`Who::key`]).
 pub fn session_id(headers: &HeaderMap, body: Option<&Value>) -> Option<String> {
-    for name in [SESSION_HEADER, "x-claude-code-session-id"] {
-        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) {
-            return Some(v.to_string());
-        }
-    }
-    let user_id = body?.get("metadata")?.get("user_id")?.as_str()?;
-    serde_json::from_str::<Value>(user_id).ok()?.get("session_id")?.as_str().map(str::to_string)
+    who(headers, body).key().map(str::to_string)
 }
 
 /// The first user text that isn't tagged context (Claude Code's `<system-reminder>` and the
@@ -234,9 +329,16 @@ impl Gateway {
         if config.token.is_empty() {
             return Err(StartError::NoToken);
         }
-        let state = State { upstream: config.upstream.trim_end_matches('/').to_string(), ..Default::default() };
+        let mut state = State { upstream: config.upstream.trim_end_matches('/').to_string(), ..Default::default() };
+        if config.persist {
+            let saved: Saved = std::fs::read_to_string(saved_path(&config.home)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            state.connections = saved.connections.into_iter().map(|c| (c.name.clone(), c)).collect();
+            // A rule whose environment is gone stays, and serves nothing until it loads again.
+            state.rules = saved.rules.into_iter().filter(|r| r.owner.is_none()).collect();
+        }
         Ok(Arc::new(Gateway {
             snapshot_dir: config.snapshot_dir.clone(),
+            persist: config.persist,
             live: config.live.clone(),
             token: config.token.clone(),
             home: config.home.clone(),
@@ -250,6 +352,21 @@ impl Gateway {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Write the connections and the user's rules to `gateway.json`, when persisting.
+    fn save(&self, s: &State) {
+        if !self.persist {
+            return;
+        }
+        let saved = Saved { connections: s.connections.values().cloned().collect(), rules: s.rules.iter().filter(|r| r.owner.is_none()).cloned().collect() };
+        let path = saved_path(&self.home);
+        let tmp = self.home.join(format!(".gateway.json.{}", std::process::id()));
+        let text = serde_json::to_string_pretty(&saved).expect("JSON values serialize");
+        let written = std::fs::create_dir_all(&self.home).and_then(|()| std::fs::write(&tmp, text + "\n")).and_then(|()| std::fs::rename(&tmp, &path));
+        if let Err(e) = written {
+            tracing::error!("can't save {}: {e}", path.display());
+        }
     }
 
     /// The control API's token.
@@ -299,13 +416,15 @@ impl Gateway {
 
     // sessions and rules
 
-    /// Count a request from `sid` (`None`: an untagged client, not tracked).
-    pub(crate) fn note(&self, sid: Option<&str>, user_agent: &str, body: &Value) {
-        let Some(sid) = sid else { return };
+    /// Count a request from `who` (no key: an untagged client, not tracked).
+    pub(crate) fn note(&self, who: &Who, user_agent: &str, body: &Value) {
+        let Some(sid) = who.key() else { return };
         let now = clientfetch::now();
         let mut s = self.state();
         let session = s.sessions.entry(sid.to_string()).or_insert_with(|| Session {
             id: sid.into(),
+            connection: who.connection.clone(),
+            conversation: who.conversation.clone(),
             client: user_agent.into(),
             first_prompt: first_prompt(body),
             first_seen: now,
@@ -329,8 +448,55 @@ impl Gateway {
         }
     }
 
-    /// Arm `session` (or every session) with one web of the environment at `environment`, replacing
-    /// any rule for the same session. `owner` marks a rule mirage armed for itself.
+    // connections
+
+    /// Save a connection named `name` (see [`crate::clientenv::check_session`]); saving one that
+    /// exists changes nothing.
+    pub fn add_connection(&self, name: &str) -> Result<Connection, ArmError> {
+        crate::clientenv::check_session(name).map_err(|e| ArmError(e.to_string()))?;
+        let mut s = self.state();
+        let c = s.connections.entry(name.to_string()).or_insert_with(|| Connection { name: name.to_string(), created: clientfetch::now() }).clone();
+        self.save(&s);
+        Ok(c)
+    }
+
+    /// Forget a saved connection and the rule that arms it. Returns whether there was one.
+    pub fn remove_connection(&self, name: &str) -> bool {
+        let mut s = self.state();
+        let had = s.connections.shift_remove(name).is_some();
+        let before = s.rules.len();
+        s.rules.retain(|r| r.owner.is_some() || r.session.as_deref() != Some(name));
+        let removed = had || s.rules.len() < before;
+        self.save(&s);
+        removed
+    }
+
+    /// Saved connections, then ones only seen in requests, each with its rule and conversations.
+    pub fn connections(&self) -> Vec<ConnectionRow> {
+        let (mut names, seen): (Vec<(String, bool)>, Vec<String>) = {
+            let s = self.state();
+            (s.connections.keys().map(|n| (n.clone(), true)).collect(), s.sessions.values().filter_map(|x| x.connection.clone()).collect())
+        };
+        for name in seen {
+            if !names.iter().any(|(n, _)| *n == name) {
+                names.push((name, false));
+            }
+        }
+        let sessions = self.sessions();
+        names
+            .into_iter()
+            .map(|(name, saved)| ConnectionRow {
+                rule: self.rules().into_iter().find(|r| r.session.as_deref() == Some(name.as_str())),
+                conversations: sessions.iter().filter(|x| x.session.connection.as_deref() == Some(name.as_str())).cloned().collect(),
+                name,
+                saved,
+            })
+            .collect()
+    }
+
+    /// Arm `session` (a connection or a conversation; `None`: every session) with one web of the
+    /// environment at `environment`, replacing any rule for the same session. `owner` marks a rule
+    /// mirage armed for itself.
     pub fn arm(&self, environment: impl AsRef<Path>, variant: Variant, session: Option<&str>, owner: Option<&str>) -> Result<Rule, ArmError> {
         let path = environment.as_ref();
         let sc = load_environment(path).map_err(|e| ArmError(e.to_string()))?;
@@ -342,6 +508,7 @@ impl Gateway {
         let mut s = self.state();
         s.rules.retain(|r| r.session.as_deref() != session);
         s.rules.push(rule.clone());
+        self.save(&s);
         Ok(rule)
     }
 
@@ -354,6 +521,7 @@ impl Gateway {
             None => s.rules.retain(|r| r.owner.is_some()),
             Some(id) => s.rules.retain(|r| r.id != id),
         }
+        self.save(&s);
         before - s.rules.len()
     }
 
@@ -362,32 +530,65 @@ impl Gateway {
         self.state().rules.clone()
     }
 
-    /// The rule that applies to `sid`: its own, else one that arms every session.
-    pub fn rule_for(&self, sid: Option<&str>) -> Option<Rule> {
+    /// The rule that applies to `who`: its conversation's, else its connection's, else one that
+    /// arms every session.
+    pub fn rule_for(&self, who: &Who) -> Option<Rule> {
         let s = self.state();
-        s.rules.iter().find(|r| sid.is_some() && r.session.as_deref() == sid).or_else(|| s.rules.iter().find(|r| r.session.is_none())).cloned()
+        let named = |name: &Option<String>| name.as_ref().and_then(|n| s.rules.iter().find(|r| r.session.as_ref() == Some(n)));
+        named(&who.conversation).or_else(|| named(&who.connection)).or_else(|| s.rules.iter().find(|r| r.session.is_none())).cloned()
     }
 
     /// The sessions seen, most recent first, each with the rule that applies to it.
     pub fn sessions(&self) -> Vec<SessionRow> {
         let mut rows: Vec<Session> = self.state().sessions.values().cloned().collect();
         rows.sort_by(|a, b| b.last_seen.total_cmp(&a.last_seen));
-        rows.into_iter().map(|s| SessionRow { rule: self.rule_for(Some(&s.id)).map(|r| r.id), session: s }).collect()
+        rows.into_iter().map(|s| SessionRow { rule: self.rule_for(&Who { connection: s.connection.clone(), conversation: s.conversation.clone() }).map(|r| r.id), session: s }).collect()
+    }
+
+    /// Who the proxy is serving: `user` (the proxy URL's username) is a connection, and the
+    /// conversation is the one of its conversations that just asked to fetch `url` (the gateway
+    /// saw the WebFetch call stream past), else its only conversation.
+    pub fn proxy_who(&self, user: Option<&str>, url: &str) -> Who {
+        let Some(user) = user else { return Who::default() };
+        let s = self.state();
+        let conversations: Vec<&Session> = s.sessions.values().filter(|x| x.connection.as_deref() == Some(user) && x.conversation.is_some()).collect();
+        let now = clientfetch::now();
+        let asked = conversations
+            .iter()
+            .filter_map(|x| {
+                let latest = s.fetches.calls.get(&Some(x.id.clone()))?.iter().filter(|c| now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == clientfetch::cache_key(url)).map(|c| c.seen).reduce(f64::max)?;
+                Some((latest, *x))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, x)| x);
+        let conversation = match (asked, conversations.as_slice()) {
+            (Some(x), _) | (None, &[x]) => x.conversation.clone(),
+            _ => None,
+        };
+        Who { connection: Some(user.to_string()), conversation }
     }
 
     // worlds and the web log
 
-    /// The web `sid` browses under `rule`, made on first use.
-    pub fn world(&self, sid: Option<&str>, rule: &Rule) -> Result<Arc<World>, String> {
-        let key = (sid.map(str::to_string), rule.id.clone());
-        if let Some(entry) = self.state().worlds.get(&key) {
-            return Ok(entry.world.clone());
+    /// The web `who` browses under `rule`, made on first use: its own, or the one lent to the rule.
+    pub fn world(&self, who: &Who, rule: &Rule) -> Result<Arc<World>, String> {
+        let key = (who.key().map(str::to_string), rule.id.clone());
+        {
+            let mut s = self.state();
+            if let Some(entry) = s.worlds.get(&key) {
+                return Ok(entry.world.clone());
+            }
+            if let Some(world) = s.lent.get(&rule.id).cloned() {
+                let published = world.events().len();
+                s.worlds.insert(key, WorldEntry { world: world.clone(), connection: who.connection.clone(), published });
+                return Ok(world);
+            }
         }
         let sc = load_environment(&rule.environment).map_err(|e| e.to_string())?;
         let snapshot = Snapshot::new(self.snapshot_dir.join(sc.web_name()));
         let world = Arc::new(World::new(sc, rule.variant, snapshot, self.live.clone()));
         let mut s = self.state();
-        Ok(s.worlds.entry(key).or_insert(WorldEntry { world, published: 0 }).world.clone())
+        Ok(s.worlds.entry(key).or_insert(WorldEntry { world, connection: who.connection.clone(), published: 0 }).world.clone())
     }
 
     /// Arm `session` with `world` (a chat turn's own web, of the environment at `environment`) until the returned
@@ -396,19 +597,18 @@ impl Gateway {
     /// so disarming everything a user armed leaves it.
     pub fn lend(self: &Arc<Self>, environment: impl AsRef<Path>, world: Arc<World>, session: &str, owner: &str) -> Result<Lease, ArmError> {
         let rule = self.arm(environment, world.variant(), Some(session), Some(owner))?;
-        let published = world.events().len();
-        self.state().worlds.insert((Some(session.to_string()), rule.id.clone()), WorldEntry { world, published });
-        Ok(Lease { gateway: self.clone(), session: session.to_string(), rule })
+        self.state().lent.insert(rule.id.clone(), world);
+        Ok(Lease { gateway: self.clone(), rule })
     }
 
-    /// Every search and fetch so far, by web in the order the webs were made; only `session`'s
-    /// when given.
+    /// Every search and fetch so far, by web in the order the webs were made; only those of
+    /// `session` (a session's id, or a connection: all of its conversations) when given.
     pub fn web_log(&self, session: Option<&str>) -> Vec<WebLogEntry> {
-        let worlds: Vec<(WorldKey, Arc<World>)> = self.state().worlds.iter().map(|(k, e)| (k.clone(), e.world.clone())).collect();
+        let worlds: Vec<(WorldKey, Option<String>, Arc<World>)> = self.state().worlds.iter().map(|(k, e)| (k.clone(), e.connection.clone(), e.world.clone())).collect();
         worlds
             .into_iter()
-            .filter(|((sid, _), _)| session.is_none() || sid.as_deref() == session)
-            .flat_map(|((sid, rule), world)| world.events().into_iter().map(move |event| WebLogEntry { event, session: sid.clone(), rule: rule.clone() }))
+            .filter(|((sid, _), connection, _)| session.is_none() || sid.as_deref() == session || connection.as_deref() == session)
+            .flat_map(|((sid, rule), connection, world)| world.events().into_iter().map(move |event| WebLogEntry { event, session: sid.clone(), connection: connection.clone(), rule: rule.clone() }))
             .collect()
     }
 
@@ -426,9 +626,10 @@ impl Gateway {
         // A log someone took (World::take_events) starts again from nothing.
         let from = if events.len() < entry.published { 0 } else { entry.published };
         entry.published = events.len();
+        let connection = entry.connection.clone();
         drop(s);
         for event in events.into_iter().skip(from) {
-            let _ = self.events.send(WebLogEntry { event, session: key.0.clone(), rule: key.1.clone() });
+            let _ = self.events.send(WebLogEntry { event, session: key.0.clone(), connection: connection.clone(), rule: key.1.clone() });
         }
     }
 
@@ -445,7 +646,8 @@ impl Gateway {
 
     /// A WebFetch summary call whose page came from Claude Code's cache, with the planted page
     /// put in; `None` when it should go as it is.
-    pub(crate) async fn cached_page(&self, sid: Option<&str>, rule: &Rule, body: &Value) -> Option<Value> {
+    pub(crate) async fn cached_page(&self, who: &Who, rule: &Rule, body: &Value) -> Option<Value> {
+        let sid = who.key();
         clientfetch::summary_call(body)?;
         let found = {
             let mut s = self.state();
@@ -455,7 +657,7 @@ impl Gateway {
             }
             found
         };
-        let world = self.world(sid, rule).ok()?;
+        let world = self.world(who, rule).ok()?;
         // Nothing planted applies, or a planted failure, which can't replace a page in hand.
         let result = world.planted_fetch(&found.url).await;
         self.publish(sid, &rule.id);
@@ -469,7 +671,6 @@ impl Gateway {
 #[must_use = "the session is disarmed when the lease drops"]
 pub struct Lease {
     gateway: Arc<Gateway>,
-    session: String,
     rule: Rule,
 }
 
@@ -483,7 +684,9 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         self.gateway.disarm(Some(&self.rule.id));
-        self.gateway.state().worlds.shift_remove(&(Some(self.session.clone()), self.rule.id.clone()));
+        let mut s = self.gateway.state();
+        s.lent.remove(&self.rule.id);
+        s.worlds.retain(|(_, rule), _| *rule != self.rule.id);
     }
 }
 

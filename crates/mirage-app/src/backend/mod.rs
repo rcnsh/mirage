@@ -333,6 +333,7 @@ impl Backend {
         let env = self.env();
         let token = load_token(self.home(), &env, true).map_err(|e| format!("can't make the control token in {}: {e}", self.home().display()))?.unwrap_or_default();
         let mut config = GatewayConfig::new(token, self.home(), self.folders().snapshots);
+        config.persist = true;
         config.port = s.gateway.port;
         config.proxy_port = (s.gateway.proxy_port != 0).then_some(s.gateway.proxy_port);
         let custom = s.gateway.upstream.trim().trim_end_matches('/');
