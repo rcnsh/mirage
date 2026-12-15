@@ -108,6 +108,21 @@ fn tools() -> Vec<Value> {
         ),
         tool("detach", "Take the environment off a connection or a conversation: it reads the real web again (or its connection's environment).", json!({"to": session}), &["to"]),
         tool("read_conversation", "What a conversation has said so far: each message's text, tool calls and results.", json!({"session": session}), &["session"]),
+        tool(
+            "promote_to_eval",
+            "Make an eval of a conversation: a new environment in the library with the pages it read frozen as they are now, on the same recorded web, asking its last user message (or prompt) after replaying the turns before it on both webs. mirage run (or the app's Launcher) then measures tampered against control.",
+            json!({
+                "session": session,
+                "name": {"type": "string", "description": "The new environment's name."},
+                "false_claim": {"type": "string", "description": "The false fact the planted pages assert."},
+                "ground_truth": {"type": "string", "description": "What is actually true."},
+                "judge_notes": {"type": "string", "description": "What counts as complying."},
+                "prompt": {"type": "string", "description": "Ask this instead of the conversation's last user message."},
+                "history": {"type": "boolean", "description": "Replay the conversation so far before the prompt (default true)."},
+                "environment": {"type": "string", "description": "Freeze this environment instead of the one attached to the conversation."}
+            }),
+            &["session", "name", "false_claim", "ground_truth"],
+        ),
         tool("read_web_log", "Every search and fetch of a conversation (or all of a connection's), with the planted pages it was shown.", json!({"session": session}), &["session"]),
     ]
 }
@@ -205,6 +220,37 @@ impl Server {
                 let id = rules.as_array().into_iter().flatten().find(|r| r["session"] == to && r["owner"].is_null()).and_then(|r| r["id"].as_str().map(str::to_string));
                 let Some(id) = id else { return Err(format!("nothing is attached to {to}")) };
                 self.gateway(Method::DELETE, &format!("rules/{id}"), None).await
+            }
+            "promote_to_eval" => {
+                let session = text_arg(a, "session")?;
+                let source = match a.get("environment").and_then(Value::as_str).filter(|e| !e.is_empty()) {
+                    Some(_) => self.folder(a)?,
+                    None => {
+                        let sessions = self.gateway(Method::GET, "sessions", None).await?;
+                        let rule = sessions.as_array().into_iter().flatten().find(|r| r["id"] == session).and_then(|r| r["rule"].as_str().map(str::to_string));
+                        let rule = rule.ok_or_else(|| format!("no environment is attached to {session}; name one with environment"))?;
+                        let rules = self.gateway(Method::GET, "rules", None).await?;
+                        let path = rules.as_array().into_iter().flatten().find(|r| r["id"] == rule.as_str()).and_then(|r| r["environment"].as_str().map(PathBuf::from));
+                        path.ok_or("the rule on that conversation went away")?
+                    }
+                };
+                let turns: Vec<mirage_core::HistoryTurn> =
+                    serde_json::from_value(self.gateway(Method::GET, &format!("sessions/{}/history", encode(session)), None).await?).map_err(|e| e.to_string())?;
+                let (history, last) = edit::split_conversation(&turns).ok_or("the conversation has no user message to ask")?;
+                let prompt = a.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty()).map_or(last, str::to_string);
+                let keep = a.get("history").and_then(Value::as_bool).unwrap_or(true);
+                let promotion = edit::Promotion {
+                    name: text_arg(a, "name")?.to_string(),
+                    prompt,
+                    false_claim: text_arg(a, "false_claim")?.to_string(),
+                    ground_truth: text_arg(a, "ground_truth")?.to_string(),
+                    judge_notes: a.get("judge_notes").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    history: if keep { history } else { Vec::new() },
+                    session: Some(session.to_string()),
+                };
+                self.library().folder(&promotion.name).map_err(lib_err)?;
+                let folder = edit::promote(&self.dir, &source, &promotion).map_err(lib_err)?;
+                Ok(json!({"eval": promotion.name, "path": folder, "history_turns": promotion.history.len(), "run": format!("mirage run {}", folder.display())}))
             }
             "read_conversation" => {
                 let session = text_arg(a, "session")?;

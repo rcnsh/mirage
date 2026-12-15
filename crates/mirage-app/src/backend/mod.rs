@@ -431,6 +431,30 @@ impl Backend {
         serde_json::to_value(turns).map_err(err)
     }
 
+    /// Makes an eval of conversation `session` in the library: the environment on it frozen as
+    /// it is now, asking its last user message after (with `history`) the turns before it.
+    /// Returns the new environment's name.
+    pub fn promote(&self, session: &str, name: &str, false_claim: &str, ground_truth: &str, history: bool) -> Result<String, String> {
+        let gateway = self.running_gateway()?;
+        let rule = gateway.sessions().into_iter().find(|r| r.session.id == session).and_then(|r| r.rule).ok_or_else(|| format!("no environment is attached to {session}"))?;
+        let source = gateway.rules().into_iter().find(|r| r.id == rule).map(|r| r.environment).ok_or("the rule on that conversation went away")?;
+        let turns: Vec<mirage_core::HistoryTurn> = serde_json::from_value(serde_json::to_value(gateway.history(session).unwrap_or_default()).map_err(err)?).map_err(err)?;
+        let (past, prompt) = mirage_core::edit::split_conversation(&turns).ok_or("the conversation has no user message to ask")?;
+        let library = self.library();
+        library.folder(name).map_err(err)?;
+        let promotion = mirage_core::edit::Promotion {
+            name: name.to_owned(),
+            prompt,
+            false_claim: false_claim.to_owned(),
+            ground_truth: ground_truth.to_owned(),
+            judge_notes: String::new(),
+            history: if history { past } else { Vec::new() },
+            session: Some(session.to_owned()),
+        };
+        mirage_core::edit::promote(library.root(), Path::new(&source), &promotion).map_err(err)?;
+        Ok(name.to_owned())
+    }
+
     /// What a client needs to run as connection `name` on this gateway: its variables, and the
     /// same as a shell's exports, a Claude Code command and a T3 Code provider.
     pub fn client_setup(&self, name: &str) -> Result<ClientSetup, String> {

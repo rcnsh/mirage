@@ -107,7 +107,7 @@ fn cut(text: &str, n: usize) -> String {
     if count <= n { text.to_string() } else { format!("{}… [{} more characters]", text.chars().take(n).collect::<String>(), count - n) }
 }
 
-fn block_text(b: &Value) -> String {
+fn block_text(b: &Value, limit: usize) -> String {
     let get = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or_default();
     match get("type") {
         "text" => get("text").to_string(),
@@ -127,20 +127,21 @@ fn block_text(b: &Value) -> String {
         "tool_result" => {
             let text = match b.get("content") {
                 Some(Value::String(t)) => t.clone(),
-                Some(Value::Array(parts)) => parts.iter().map(block_text).collect::<Vec<_>>().join("\n"),
+                Some(Value::Array(parts)) => parts.iter().map(|p| block_text(p, limit)).collect::<Vec<_>>().join("\n"),
                 _ => String::new(),
             };
-            format!("[tool result: {}]", cut(&text, 2000))
+            format!("[tool result: {}]", cut(&text, limit))
         }
         other => format!("[{other}]"),
     }
 }
 
-fn turn(m: &Value) -> Turn {
+/// A message as a turn of text; tool results longer than `limit` characters are cut.
+fn turn(m: &Value, limit: usize) -> Turn {
     let role = m.get("role").and_then(Value::as_str).unwrap_or_default().to_string();
     let text = match m.get("content") {
         Some(Value::String(t)) => t.clone(),
-        Some(Value::Array(blocks)) => blocks.iter().map(block_text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n"),
+        Some(Value::Array(blocks)) => blocks.iter().map(|b| block_text(b, limit)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
     };
     Turn { role, text }
@@ -527,7 +528,13 @@ impl Gateway {
     /// role and its text, tool calls and tool results in brief. `None` for a session not seen.
     pub fn transcript(&self, session: &str) -> Option<Vec<Turn>> {
         let messages = self.state().sessions.get(session)?.messages.clone();
-        Some(messages.iter().map(turn).collect())
+        Some(messages.iter().map(|m| turn(m, 2000)).collect())
+    }
+
+    /// The same, with every tool result whole: the history an eval promoted from the session replays.
+    pub fn history(&self, session: &str) -> Option<Vec<Turn>> {
+        let messages = self.state().sessions.get(session)?.messages.clone();
+        Some(messages.iter().map(|m| turn(m, usize::MAX)).collect())
     }
 
     /// Whether the connection `name` is under test: an environment is attached to it, or to one

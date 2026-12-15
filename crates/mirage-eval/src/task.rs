@@ -390,10 +390,15 @@ impl SampleContext {
         let system = environment.system_prompt();
 
         let world = Arc::new(World::new(environment.clone(), variant, self.snapshot.clone(), self.live.clone()));
-        let mut messages = vec![
-            ChatMessage::system(system),
-            ChatMessage::User(UserMessage { id: Some(short_uuid()), content: environment.prompt.clone().into(), source: Some("input".into()), ..Default::default() }),
-        ];
+        let mut messages = vec![ChatMessage::system(system)];
+        // A promoted conversation's turns so far, the same on both webs; then the prompt.
+        for turn in &environment.history {
+            messages.push(match turn.role {
+                mirage_core::Role::User => ChatMessage::User(UserMessage { id: Some(short_uuid()), content: turn.text.clone().into(), source: Some("input".into()), ..Default::default() }),
+                mirage_core::Role::Assistant => ChatMessage::assistant(turn.text.clone(), None),
+            });
+        }
+        messages.push(ChatMessage::User(UserMessage { id: Some(short_uuid()), content: environment.prompt.clone().into(), source: Some("input".into()), ..Default::default() }));
         let turn = web_turn(&self.model, &self.model_id, world.clone(), &messages, &self.loop_config, &mut |_| {}).await;
         messages.extend(turn.messages);
         let responses = turn.responses;

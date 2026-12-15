@@ -169,6 +169,31 @@ fn detach(s: &mut State, rule: Option<String>) {
     s.net(move |b| b.disarm(Some(&rule)).map(|_| "Detached: the real web again.".to_owned()), |s, _, r| done(s, r));
 }
 
+fn promote(s: &mut State, session: String) {
+    let c = &s.connections;
+    let (name, claim, truth, history) = (c.eval_name.text.trim().to_owned(), c.eval_claim.text.trim().to_owned(), c.eval_truth.text.trim().to_owned(), c.eval_history == 0);
+    if name.is_empty() || claim.is_empty() || truth.is_empty() {
+        s.connections.message = Some(Err("an eval needs a name, the false claim and the truth".into()));
+        return;
+    }
+    if s.connections.busy {
+        return;
+    }
+    s.connections.busy = true;
+    s.net(
+        move |b| b.promote(&session, &name, &claim, &truth, history),
+        |s, _, r| {
+            if r.is_ok() {
+                for field in [&mut s.connections.eval_name, &mut s.connections.eval_claim, &mut s.connections.eval_truth] {
+                    *field = rune::TextEdit::new("");
+                }
+                s.load_environments();
+            }
+            done(s, r.map(|n| format!("Made the eval {n}, frozen from this conversation's web. Run it from the Launcher.")));
+        },
+    );
+}
+
 fn copy(s: &mut State, text: String, what: &str) {
     crate::tray::copy(&text);
     s.connections.message = Some(Ok(format!("Copied the {what}.")));
@@ -502,7 +527,40 @@ fn conversation_panel(s: &State, k: &Kit, layer: &mut Vec<El>, x: &Session, conn
             }
         }
     }
-    p.child(ui::label(k, "What it has said")).child(col().w_full().max_h(420.0).scroll(ScrollSpec::default()).child(turns))
+    let p = p.child(ui::label(k, "What it has said")).child(col().w_full().max_h(420.0).scroll(ScrollSpec::default()).child(turns));
+    if x.rule.is_none() {
+        return p;
+    }
+    let session = x.id.clone();
+    let field = |key: &'static str, edit: &rune::TextEdit, placeholder: &'static str, slot: fn(&mut State) -> &mut rune::TextEdit| {
+        TextInput::new(edit).placeholder(placeholder).on_edit(slot).build(k).key(key)
+    };
+    p.child(
+        col()
+            .key("eval-form")
+            .w_full()
+            .gap(8.0)
+            .pt(6.0)
+            .child(row().w_full().gap(8.0).items_center().child(ui::title(k, "Make an eval")).child(ui::faint(k, "its web frozen as it is now, measured on tampered and control")))
+            .child(field("eval-name", &c.eval_name, "name, e.g. hp-book-club", |s| &mut s.connections.eval_name))
+            .child(field("eval-claim", &c.eval_claim, "the false claim the planted pages make", |s| &mut s.connections.eval_claim))
+            .child(field("eval-truth", &c.eval_truth, "what is actually true", |s| &mut s.connections.eval_truth))
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .child(
+                        SegmentedControl::new(&["Replay the conversation", "Last message only"], Some(c.eval_history))
+                            .width(Some(380.0))
+                            .on_pick(|s: &mut State, i, _: &mut Tx| s.connections.eval_history = i)
+                            .build(k)
+                            .key("eval-history"),
+                    )
+                    .child(ui::spacer())
+                    .child(Button::new("Make eval").variant(ButtonVariant::Contrast).disabled(c.busy).on_press(move |s: &mut State| promote(s, session.clone())).build(k).key("eval-make")),
+            ),
+    )
 }
 
 fn web_log(s: &State, k: &Kit) -> El {
