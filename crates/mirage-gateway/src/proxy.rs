@@ -105,7 +105,27 @@ impl Gateway {
             return None;
         }
         // A HEAD hands over no page, so it pairs with no WebFetch call.
-        let who = if method == "GET" { self.proxy_claim(session, url) } else { self.proxy_who(session, url) };
+        let who = if method == "GET" {
+            match self.proxy_claim(session, url) {
+                Ok(who) => who,
+                Err(a) => {
+                    // Two conversations on different webs asked for this URL at once, and the
+                    // proxy sees only their connection: fail the fetch rather than hand one of
+                    // them the other's page.
+                    tracing::warn!(connection = %a.connection, conversations = ?a.conversations, url, "two conversations on different webs fetched this URL at once; give each its own connection");
+                    let body = format!(
+                        "mirage: conversations {} on connection {} are on different webs and fetched this URL at once; give each its own connection\n",
+                        a.conversations.join(", "),
+                        a.connection
+                    )
+                    .into_bytes();
+                    let content_length = body.len();
+                    return Some(ProxyReply { status: 503, content_type: "text/plain".into(), body, content_length });
+                }
+            }
+        } else {
+            self.proxy_who(session, url)
+        };
         let rule = self.rule_for(&who)?;
         let session = who.key();
         let world = match self.world(&who, &rule) {

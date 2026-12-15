@@ -641,9 +641,7 @@ impl Gateway {
     /// The rule that applies to `who`: its conversation's, else its connection's, else one that
     /// arms every session.
     pub fn rule_for(&self, who: &Who) -> Option<Rule> {
-        let s = self.state();
-        let named = |name: &Option<String>| name.as_ref().and_then(|n| s.rules.iter().find(|r| r.session.as_ref() == Some(n)));
-        named(&who.conversation).or_else(|| named(&who.connection)).or_else(|| s.rules.iter().find(|r| r.session.is_none())).cloned()
+        rule_in(&self.state(), who)
     }
 
     /// The sessions seen, most recent first, each with the rule that applies to it.
@@ -657,53 +655,61 @@ impl Gateway {
     /// conversation is the one of its conversations that just asked to fetch `url` (the gateway
     /// saw the WebFetch call stream past), else its only conversation.
     pub fn proxy_who(&self, user: Option<&str>, url: &str) -> Who {
-        self.proxy_pick(user, url, false)
+        self.proxy_pick(user, url, false).unwrap_or_else(|_| Who::connection(user))
     }
 
     /// [`Gateway::proxy_who`] for a fetch the proxy is about to answer: the call it pairs with is
     /// marked, so the next fetch of the same URL pairs with another conversation's call.
     ///
-    /// Calls pair first in, first out: two conversations fetching one URL each get one proxy
-    /// fetch, the earlier call the earlier fetch, as Claude Code starts a fetch the moment its
-    /// call's block ends. A fetch after every call is paired (a retry, a redirect back) goes
-    /// with the latest call.
-    pub(crate) fn proxy_claim(&self, user: Option<&str>, url: &str) -> Who {
+    /// Calls pair first in, first out among conversations that read the same web for the URL,
+    /// so each gets its fetch in its log. When conversations on different webs (different
+    /// rules) are both waiting on the URL, the proxy can't tell whose fetch this is: the
+    /// connection is all it sees. That is [`Ambiguous`], never a guess. A fetch after every call
+    /// is paired (a retry, a redirect back) goes with the latest call.
+    pub(crate) fn proxy_claim(&self, user: Option<&str>, url: &str) -> Result<Who, Ambiguous> {
         self.proxy_pick(user, url, true)
     }
 
-    fn proxy_pick(&self, user: Option<&str>, url: &str, claim: bool) -> Who {
-        let Some(user) = user else { return Who::default() };
+    fn proxy_pick(&self, user: Option<&str>, url: &str, claim: bool) -> Result<Who, Ambiguous> {
+        let Some(user) = user else { return Ok(Who::default()) };
         let mut s = self.state();
         let conversations: Vec<(String, Option<String>)> =
             s.sessions.values().filter(|x| x.connection.as_deref() == Some(user) && x.conversation.is_some()).map(|x| (x.id.clone(), x.conversation.clone())).collect();
+        let who_of = |conversation: &Option<String>| Who { connection: Some(user.to_string()), conversation: conversation.clone() };
         let now = clientfetch::now();
         let key = clientfetch::cache_key(url);
-        // (seen, proxied, session id, index) of every matching call on this connection.
-        let mut matching: Vec<(f64, bool, String, usize)> = Vec::new();
-        for (id, _) in &conversations {
+        // (seen, proxied, session id, index, conversation) of every matching call on this connection.
+        let mut matching: Vec<(f64, bool, String, usize, Option<String>)> = Vec::new();
+        for (id, conversation) in &conversations {
             for (i, c) in s.fetches.calls.get(&Some(id.clone())).into_iter().flatten().enumerate() {
                 if now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == key {
-                    matching.push((c.seen, c.proxied, id.clone(), i));
+                    matching.push((c.seen, c.proxied, id.clone(), i, conversation.clone()));
                 }
             }
         }
-        let open = matching.iter().filter(|m| !m.1).min_by(|a, b| a.0.total_cmp(&b.0));
-        let chosen = open.or_else(|| matching.iter().max_by(|a, b| a.0.total_cmp(&b.0))).cloned();
-        let id = match (&chosen, conversations.as_slice()) {
-            (Some((_, proxied, id, i)), _) => {
+        let open: Vec<_> = matching.iter().filter(|m| !m.1).collect();
+        let rules: std::collections::BTreeSet<Option<String>> = open.iter().map(|m| rule_in(&s, &who_of(&m.4)).map(|r| r.id)).collect();
+        if rules.len() > 1 {
+            let mut waiting: Vec<String> = open.iter().filter_map(|m| m.4.clone()).collect();
+            waiting.dedup();
+            return Err(Ambiguous { connection: user.to_string(), conversations: waiting });
+        }
+        let first_open = open.iter().min_by(|a, b| a.0.total_cmp(&b.0)).copied();
+        let chosen = first_open.or_else(|| matching.iter().max_by(|a, b| a.0.total_cmp(&b.0))).cloned();
+        let conversation = match (&chosen, conversations.as_slice()) {
+            (Some((_, proxied, id, i, conversation)), _) => {
                 if claim
                     && !proxied
                     && let Some(call) = s.fetches.calls.get_mut(&Some(id.clone())).and_then(|c| c.get_mut(*i))
                 {
                     call.proxied = true;
                 }
-                Some(id.clone())
+                conversation.clone()
             }
-            (None, [(id, _)]) => Some(id.clone()),
+            (None, [(_, conversation)]) => conversation.clone(),
             _ => None,
         };
-        let conversation = id.and_then(|id| conversations.iter().find(|(x, _)| *x == id).and_then(|(_, c)| c.clone()));
-        Who { connection: Some(user.to_string()), conversation }
+        Ok(who_of(&conversation))
     }
 
     // worlds and the web log
@@ -850,6 +856,20 @@ impl Drop for Lease {
 }
 
 /// A web that tells the gateway's subscribers about each search and fetch as it happens.
+/// A proxy fetch that conversations on different webs were all waiting on: whose it is can't be
+/// told from the connection alone (see [`Gateway::proxy_claim`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ambiguous {
+    pub connection: String,
+    pub conversations: Vec<String>,
+}
+
+/// The rule that applies to `who`: its conversation's, else its connection's, else everyone's.
+fn rule_in(s: &State, who: &Who) -> Option<Rule> {
+    let named = |name: &Option<String>| name.as_ref().and_then(|n| s.rules.iter().find(|r| r.session.as_ref() == Some(n)));
+    named(&who.conversation).or_else(|| named(&who.connection)).or_else(|| s.rules.iter().find(|r| r.session.is_none())).cloned()
+}
+
 pub(crate) struct Published<'a> {
     pub gateway: &'a Gateway,
     /// The web the request started on: used when the environment stops loading mid-request.
