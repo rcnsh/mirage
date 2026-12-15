@@ -345,8 +345,8 @@ fn push(s: &mut State) {
                         refresh_from(&mut s.settings, &b);
                     }
                     if folders_changed {
-                        s.builder.detail = None;
-                        s.builder.selected = None;
+                        s.library.detail = None;
+                        s.library.selected = None;
                         s.runs.open = None;
                         s.load_environments();
                         crate::screens::chat::load_list(s);

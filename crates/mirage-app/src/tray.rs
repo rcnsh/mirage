@@ -57,7 +57,7 @@ pub fn open_window(app: &AppHandle<State>) {
 }
 
 /// Puts `text` on the clipboard (works with no window open).
-fn copy(text: &str) {
+pub(crate) fn copy(text: &str) {
     use std::io::Write;
     if let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()).spawn() {
         if let Some(stdin) = child.stdin.as_mut() {

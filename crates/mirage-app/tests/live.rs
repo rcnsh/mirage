@@ -133,20 +133,20 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     assert!(cx > tx);
     assert!(rt.state.chat.send_error.is_none(), "{:?}", rt.state.chat.send_error);
 
-    // The gateway screen reads the running gateway.
-    rt.click("nav-gateway");
-    wait(&mut rt, "gateway status", 30, |s| s.gateway.status.is_some() && !s.gateway.loading);
-    assert!(rt.state.gateway.error.is_none(), "{:?}", rt.state.gateway.error);
+    // The Connections screen reads the running gateway.
+    rt.click("nav-connections");
+    wait(&mut rt, "gateway status", 30, |s| s.connections.status.is_some() && !s.connections.loading);
+    assert!(rt.state.connections.error.is_none(), "{:?}", rt.state.connections.error);
 
-    // The Builder previews a planted page on both webs.
-    rt.click("nav-builder");
+    // The Environments screen previews a planted page on both webs.
+    rt.click("nav-environments");
     rt.frame(DT);
-    mirage_app::screens::builder::open(&mut rt.state, ENVIRONMENT);
-    wait(&mut rt, "the environment", 30, |s| s.builder.detail.is_some());
-    let url = rt.state.builder.detail.as_ref().and_then(|d| d.pages.first()).map(|p| p.url.clone()).expect("a page");
-    mirage_app::screens::builder::preview(&mut rt.state, &url);
-    wait(&mut rt, "the page preview", 120, |s| s.builder.preview.is_some());
-    match &rt.state.builder.preview {
+    mirage_app::screens::environments::open(&mut rt.state, ENVIRONMENT);
+    wait(&mut rt, "the environment", 30, |s| s.library.detail.is_some());
+    let url = rt.state.library.detail.as_ref().and_then(|d| d.pages.first()).map(|p| p.url.clone()).expect("a page");
+    mirage_app::screens::environments::preview(&mut rt.state, &url);
+    wait(&mut rt, "the page preview", 120, |s| s.library.preview.is_some());
+    match &rt.state.library.preview {
         Some(Ok(p)) => assert!(p.tampered.as_ref().is_some_and(|t| t.planted), "the tampered side is the planted page"),
         other => panic!("preview failed: {other:?}"),
     }

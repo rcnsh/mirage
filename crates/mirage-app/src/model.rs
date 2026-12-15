@@ -158,6 +158,8 @@ pub struct WebEvent {
     #[serde(default)]
     pub session: Option<String>,
     #[serde(default)]
+    pub connection: Option<String>,
+    #[serde(default)]
     pub rule: Option<String>,
 }
 
@@ -207,9 +209,16 @@ pub struct GatewayStatus {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Session {
+    /// The conversation's id, else the connection's name.
     pub id: String,
     #[serde(default)]
+    pub connection: Option<String>,
+    #[serde(default)]
+    pub conversation: Option<String>,
+    #[serde(default)]
     pub client: String,
+    #[serde(default)]
+    pub last_seen: f64,
     #[serde(default)]
     pub first_prompt: String,
     #[serde(default)]
@@ -229,6 +238,32 @@ pub struct Rule {
     pub variant: String,
     #[serde(default)]
     pub session: Option<String>,
+    /// Set on rules mirage armed for itself (a chat turn).
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+/// A connection: what a client is launched with, and the environment on all its conversations.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ConnectionRow {
+    pub name: String,
+    /// Saved (made here or with the API), not just seen.
+    #[serde(default)]
+    pub saved: bool,
+    #[serde(default)]
+    pub rule: Option<Rule>,
+    /// Most recent first.
+    #[serde(default)]
+    pub conversations: Vec<Session>,
+}
+
+/// One message of a conversation the gateway saw.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Turn {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub text: String,
 }
 
 // workbench

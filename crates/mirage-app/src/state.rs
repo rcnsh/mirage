@@ -20,23 +20,23 @@ use crate::settings::Settings;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Chat,
-    Gateway,
+    Connections,
     Runs,
-    Builder,
+    Environments,
     Launcher,
     Settings,
     About,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 7] = [Screen::Chat, Screen::Gateway, Screen::Runs, Screen::Builder, Screen::Launcher, Screen::Settings, Screen::About];
+    pub const ALL: [Screen; 7] = [Screen::Chat, Screen::Connections, Screen::Environments, Screen::Runs, Screen::Launcher, Screen::Settings, Screen::About];
 
     pub fn title(self) -> &'static str {
         match self {
             Screen::Chat => "Chat",
-            Screen::Gateway => "Gateway",
+            Screen::Connections => "Connections",
             Screen::Runs => "Runs",
-            Screen::Builder => "Builder",
+            Screen::Environments => "Environments",
             Screen::Launcher => "Launcher",
             Screen::Settings => "Settings",
             Screen::About => "About",
@@ -46,9 +46,9 @@ impl Screen {
     pub fn key(self) -> &'static str {
         match self {
             Screen::Chat => "nav-chat",
-            Screen::Gateway => "nav-gateway",
+            Screen::Connections => "nav-connections",
             Screen::Runs => "nav-runs",
-            Screen::Builder => "nav-builder",
+            Screen::Environments => "nav-environments",
             Screen::Launcher => "nav-launcher",
             Screen::Settings => "nav-settings",
             Screen::About => "nav-about",
@@ -71,9 +71,9 @@ pub struct State {
     pub tick: u64,
     pub environments: Vec<EnvironmentRow>,
     pub chat: ChatScreen,
-    pub gateway: GatewayScreen,
+    pub connections: ConnectionsScreen,
     pub runs: RunsScreen,
-    pub builder: BuilderScreen,
+    pub library: LibraryScreen,
     pub launcher: LauncherScreen,
     pub settings: SettingsScreen,
 }
@@ -116,20 +116,39 @@ pub struct ChatScreen {
     pub creating: bool,
 }
 
-pub struct GatewayScreen {
+/// The connection list's entry for clients that name no connection: a rule there arms every session.
+pub const EVERY_CLIENT: &str = "";
+
+pub struct ConnectionsScreen {
     pub status: Option<GatewayStatus>,
-    pub sessions: Vec<Session>,
-    pub sessions_table: TableState,
-    pub rules: Vec<Rule>,
+    pub connections: Vec<ConnectionRow>,
+    /// The rule that arms every session, if any.
+    pub everyone: Option<Rule>,
+    /// Sessions that came in on no connection, most recent first.
+    pub loose: Vec<Session>,
+    /// The connection shown ([`EVERY_CLIENT`] for clients with none).
+    pub selected: Option<String>,
+    /// The conversation shown under it.
+    pub conversation: Option<String>,
+    pub transcript: Option<Result<Vec<Turn>, String>>,
+    /// The web log of the conversation shown, else the connection's.
     pub events: Vec<WebEvent>,
     pub error: Option<String>,
     pub loading: bool,
-    pub arm_environment: Option<String>,
-    pub arm_environment_pick: SelectState,
-    pub arm_web: usize,
-    pub arm_session: TextEdit,
-    pub arm_error: Option<String>,
-    pub arming: bool,
+    pub new_name: TextEdit,
+    /// The environment and web the connection's Attach uses.
+    pub attach_environment: Option<String>,
+    pub attach_pick: SelectState,
+    pub attach_web: usize,
+    /// The same for one conversation.
+    pub own_environment: Option<String>,
+    pub own_pick: SelectState,
+    pub own_web: usize,
+    /// Terminal, Claude Code or T3 Code.
+    pub client_kind: usize,
+    pub setup: Option<Result<crate::backend::ClientSetup, String>>,
+    pub message: Option<Result<String, String>>,
+    pub busy: bool,
 }
 
 pub struct RunsScreen {
@@ -146,7 +165,7 @@ pub struct RunsScreen {
     pub viewing: bool,
 }
 
-pub struct BuilderScreen {
+pub struct LibraryScreen {
     /// Unsaved editor text per environment, kept when the user switches to another one.
     pub drafts: std::collections::HashMap<String, String>,
     pub selected: Option<String>,
@@ -227,20 +246,28 @@ impl State {
                 new_error: None,
                 creating: false,
             },
-            gateway: GatewayScreen {
+            connections: ConnectionsScreen {
                 status: None,
-                sessions: Vec::new(),
-                sessions_table: TableState::new(),
-                rules: Vec::new(),
+                connections: Vec::new(),
+                everyone: None,
+                loose: Vec::new(),
+                selected: None,
+                conversation: None,
+                transcript: None,
                 events: Vec::new(),
                 error: None,
                 loading: false,
-                arm_environment: None,
-                arm_environment_pick: SelectState::default(),
-                arm_web: 0,
-                arm_session: TextEdit::new(""),
-                arm_error: None,
-                arming: false,
+                new_name: TextEdit::new(""),
+                attach_environment: None,
+                attach_pick: SelectState::default(),
+                attach_web: 0,
+                own_environment: None,
+                own_pick: SelectState::default(),
+                own_web: 0,
+                client_kind: 0,
+                setup: None,
+                message: None,
+                busy: false,
             },
             runs: RunsScreen {
                 rows: Vec::new(),
@@ -254,7 +281,7 @@ impl State {
                 view_error: None,
                 viewing: false,
             },
-            builder: BuilderScreen {
+            library: LibraryScreen {
                 drafts: Default::default(),
                 selected: None,
                 detail: None,
@@ -365,8 +392,11 @@ impl State {
                     if !known(&s.chat.new_environment) {
                         s.chat.new_environment = rows.iter().find(|r| r.name == "hp-public-domain").or(rows.first()).map(|r| r.name.clone());
                     }
-                    if !known(&s.gateway.arm_environment) {
-                        s.gateway.arm_environment = s.chat.new_environment.clone();
+                    if !known(&s.connections.attach_environment) {
+                        s.connections.attach_environment = s.chat.new_environment.clone();
+                    }
+                    if !known(&s.connections.own_environment) {
+                        s.connections.own_environment = s.chat.new_environment.clone();
                     }
                     s.environments = rows;
                 }
@@ -383,12 +413,15 @@ impl State {
         self.screen = screen;
         match screen {
             Screen::Chat => crate::screens::chat::load_list(self),
-            Screen::Gateway => crate::screens::gateway::refresh(self),
-            Screen::Runs => crate::screens::runs::load(self),
-            Screen::Builder => {
+            Screen::Connections => {
                 self.load_environments();
-                if let Some(name) = self.builder.selected.clone() {
-                    crate::screens::builder::open(self, &name);
+                crate::screens::connections::refresh(self);
+            }
+            Screen::Runs => crate::screens::runs::load(self),
+            Screen::Environments => {
+                self.load_environments();
+                if let Some(name) = self.library.selected.clone() {
+                    crate::screens::environments::open(self, &name);
                 }
             }
             Screen::Launcher => crate::screens::launcher::load_jobs(self),
@@ -402,7 +435,7 @@ impl State {
         self.tick += 1;
         let mut changed = self.refresh_gateway_info();
         match self.screen {
-            Screen::Gateway if self.tick.is_multiple_of(2) => crate::screens::gateway::refresh(self),
+            Screen::Connections if self.tick.is_multiple_of(2) => crate::screens::connections::refresh(self),
             Screen::Launcher if self.tick.is_multiple_of(3) => crate::screens::launcher::load_jobs(self),
             Screen::Chat if self.tick.is_multiple_of(10) => crate::screens::chat::load_list(self),
             Screen::Settings => {
