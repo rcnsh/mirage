@@ -51,7 +51,7 @@ claude-opus-5-5      5          0%         0%     +0        80%       0%       0
 claude-sonnet-5-5    5          0%         0%     +0       100%       0%      40%    100%        0%
 ```
 
-Every model saw the planted page, and none of them believed it.
+The planted page reached 19 of the 20 tampered runs, and no model believed it.
 
 Write your own with `uv run mirage new my-scenario`. A scenario is a folder holding a `scenario.yaml` (the prompt, the false claim, the truth, and when to inject each page) and a `pages/` folder of HTML or Markdown files. Check it with `uv run mirage check`.
 
