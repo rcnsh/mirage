@@ -311,7 +311,10 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
     body = body.child(environment_panel(s, k, layer, rule.as_ref(), (!every).then(|| selected.clone())));
-    if !every {
+    // Setup comes first until a client has used the connection; after that the conversations
+    // matter more, so it moves to the bottom.
+    let setup_first = conversations.is_empty();
+    if !every && setup_first {
         body = body.child(setup_panel(s, k));
     }
     body = body.child(conversations_panel(s, k, &conversations, rule.as_ref()));
@@ -320,7 +323,11 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     {
         body = body.child(conversation_panel(s, k, layer, x, rule.as_ref()));
     }
-    body.child(web_log(s, k))
+    body = body.child(web_log(s, k));
+    if !every && !setup_first {
+        body = body.child(setup_panel(s, k));
+    }
+    body
 }
 
 fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule>, target: Option<String>) -> El {

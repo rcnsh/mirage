@@ -82,7 +82,7 @@ fn env_prints_only_shell_on_stdout() {
     assert!(out.stdout.contains("export HTTPS_PROXY=http://t1:x@127.0.0.1:8791\n"), "{}", out.stdout);
     assert!(out.stdout.lines().all(|l| l.starts_with("export ") || l.starts_with('#')), "{}", out.stdout);
     assert!(out.stdout.ends_with("# Claude Code: claude --settings '{\"skipWebFetchPreflight\": true}'\n"), "{}", out.stdout);
-    assert!(out.stderr.contains("pass-through until armed"), "{}", out.stderr);
+    assert!(out.stderr.contains("the real web if nothing is"), "{}", out.stderr);
     assert_eq!(control.calls().iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["GET"]); // nothing armed without --arm
     let bundle = out.stdout.lines().find_map(|l| l.strip_prefix("export SSL_CERT_FILE=")).unwrap();
     assert_eq!(Path::new(bundle).parent().unwrap(), ws.home().canonicalize().unwrap().join("ca/clients"));
