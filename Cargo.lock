@@ -2157,6 +2157,25 @@ dependencies = [
 [[package]]
 name = "mirage-chat"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hex",
+ "indexmap",
+ "mirage-core",
+ "mirage-eval",
+ "mirage-gateway",
+ "mirage-inspect",
+ "mirage-model",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
 
 [[package]]
 name = "mirage-cli"
