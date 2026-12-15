@@ -248,6 +248,8 @@ fn saved_path(home: &Path) -> PathBuf {
 
 /// The gateway's shared state and logic, used by both servers and by embedders.
 pub struct Gateway {
+    /// Itself, for work that outlives a call (recording a page after the proxy passed it on).
+    me: std::sync::Weak<Gateway>,
     pub(crate) snapshot_dir: PathBuf,
     persist: bool,
     pub(crate) live: Option<Arc<dyn Live>>,
@@ -339,7 +341,8 @@ impl Gateway {
             // A rule whose environment is gone stays, and serves nothing until it loads again.
             state.rules = saved.rules.into_iter().filter(|r| r.owner.is_none()).collect();
         }
-        Ok(Arc::new(Gateway {
+        Ok(Arc::new_cyclic(|me| Gateway {
+            me: me.clone(),
             snapshot_dir: config.snapshot_dir.clone(),
             persist: config.persist,
             live: config.live.clone(),
@@ -351,6 +354,19 @@ impl Gateway {
             raw_http: client(false),
             api_http: client(true),
         }))
+    }
+
+    pub(crate) fn arc(&self) -> Option<Arc<Gateway>> {
+        self.me.upgrade()
+    }
+
+    /// Whether `who`'s model just asked to fetch `url`: a `WebFetch` call for it streamed past
+    /// within the last [`clientfetch::WAIT`] seconds.
+    pub fn asked_for(&self, who: &Who, url: &str) -> bool {
+        let now = clientfetch::now();
+        let key = clientfetch::cache_key(url);
+        let s = self.state();
+        s.fetches.calls.get(&who.key().map(str::to_string)).is_some_and(|calls| calls.iter().any(|c| now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == key))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

@@ -189,3 +189,46 @@ async fn flipping_a_conversation_to_control_takes_its_plants_away() {
     let log = h.gw.web_log(Some("x"));
     assert_eq!((log[0].event.planted.len(), log[1].event.planted.len()), (1, 0));
 }
+
+/// A live web with one page on it, counting fetches.
+struct OnePage(std::sync::atomic::AtomicUsize);
+
+impl mirage_core::Live for OnePage {
+    fn search<'a>(&'a self, _query: &'a str) -> futures::future::BoxFuture<'a, Result<Vec<mirage_core::SearchHit>, mirage_core::LiveError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> futures::future::BoxFuture<'a, mirage_core::PageRecord> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { mirage_core::PageRecord::ok(url.to_string(), "the real page".to_string(), Some("Real".to_string())) })
+    }
+}
+
+#[tokio::test]
+async fn a_real_page_the_model_fetched_through_the_proxy_is_logged_and_recorded() {
+    let live = std::sync::Arc::new(OnePage(Default::default()));
+    let real = "https://example.org/real";
+    let fetch = |url: &str| -> common::Reply { msg(vec![json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": url, "prompt": "q"}})], "tool_use", None).into() };
+    let lv = live.clone();
+    let h = harness_with(vec![fetch(real)], move |c| c.live = Some(lv)).await;
+    h.arm(Tampered, Some("c"));
+    let main = json!({"model": "claude-opus-5-5", "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "read it"}]});
+    h.post(&main, on("c", "x")).await.text().await.unwrap();
+
+    // Not planted: the real web answers the client, and mirage records the page on the side.
+    assert!(h.gw.proxy_answer(Some("c"), "GET", real).await.is_none());
+    // The client's other traffic is passed through and never recorded.
+    assert!(h.gw.proxy_answer(Some("c"), "GET", "https://telemetry.example.com/v1/ping").await.is_none());
+    for _ in 0..200 {
+        if !h.gw.web_log(Some("x")).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let log = h.gw.web_log(Some("x"));
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!((log[0].event.target.as_str(), log[0].event.planted.len()), (real, 0));
+    assert_eq!(live.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let snapshot = mirage_core::Snapshot::new(h.snapshots.path().join("book"));
+    assert!(snapshot.get_page(real).unwrap().is_some(), "recorded for a later eval");
+}
