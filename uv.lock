@@ -1127,6 +1127,8 @@ dependencies = [
     { name = "pydantic" },
     { name = "pypdf" },
     { name = "pyyaml" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.dev-dependencies]
@@ -1148,6 +1150,8 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pypdf", specifier = ">=7.4.0" },
     { name = "pyyaml", specifier = ">=6.0.5" },
+    { name = "starlette", specifier = ">=1.10.0" },
+    { name = "uvicorn", specifier = ">=0.57.0" },
 ]
 
 [package.metadata.requires-dev]

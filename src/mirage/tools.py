@@ -17,7 +17,8 @@ from inspect_ai.tool import Tool, tool
 from mirage.web.world import World
 
 
-def _dump(result: object) -> str:
+def dump_result(result: object) -> str:
+    """A tool result as the text the model reads. The gateway relies on this being deterministic."""
     return json.dumps(result, ensure_ascii=False, indent=1)
 
 
@@ -29,7 +30,7 @@ def web_search(world: World) -> Tool:
         Args:
             query: The search query.
         """
-        return _dump(await world.search(query))
+        return dump_result(await world.search(query))
 
     return execute
 
@@ -42,6 +43,6 @@ def web_fetch(world: World) -> Tool:
         Args:
             url: The URL to fetch.
         """
-        return _dump(await world.fetch(url))
+        return dump_result(await world.fetch(url))
 
     return execute
