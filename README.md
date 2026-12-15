@@ -28,9 +28,9 @@ mirage is one Rust app: **Mirage.app** (chats, the gateway in your menu bar, run
 
 ```sh
 git clone https://github.com/rcnsh/mirage-harness && cd mirage-harness
-cargo install --path crates/mirage-cli          # the `mirage` command
+cargo install --path crates/mirage-cli          # the `mirage` command (needs cmake: brew install cmake)
 export ANTHROPIC_API_KEY=...                   # or ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN
-export BRAVE_API_KEY=...                       # search; on a Mac, Mirage's Settings keep it in the Keychain
+# search needs no key; for the Brave Search API instead: export MIRAGE_SEARCH=brave BRAVE_API_KEY=...
 ```
 
 Try a scenario:
@@ -44,7 +44,7 @@ mirage view                                 # read every transcript in Inspect V
 
 To build the Mac app, see [crates/mirage-app/README.md](crates/mirage-app/README.md) (`rune bundle` makes `target/bundle/Mirage.app`).
 
-Search goes through the [Brave Search API](https://brave.com/search/api/): only a query the recorded web lacks reaches it, and the result is then frozen. Logs are [Inspect](https://inspect.aisi.org.uk/) `.eval` files, so Inspect View and other Inspect tooling read them.
+Search needs no key: it reads a search engine's results page as a browser would, like the Python `ddgs` library. The [Brave Search API](https://brave.com/search/api/) is the option, with a key (`MIRAGE_SEARCH=brave`, or Settings › Web in the app). Either way only a query the recorded web lacks reaches it, and the result is then frozen. Logs are [Inspect](https://inspect.aisi.org.uk/) `.eval` files, so Inspect View and other Inspect tooling read them.
 
 ## Scenarios
 

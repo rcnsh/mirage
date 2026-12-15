@@ -448,6 +448,11 @@ impl Selector {
     pub(crate) fn select_one(&self, doc: &Document) -> Option<NodeId> {
         doc.descendants(ROOT).into_iter().find(|&n| doc.element(n).is_some() && self.0.iter().any(|c| matches_complex(doc, n, c)))
     }
+
+    /// Every element under `root` that matches, in document order (`root.select`).
+    pub(crate) fn select(&self, doc: &Document, root: NodeId) -> Vec<NodeId> {
+        doc.descendants(root).into_iter().filter(|&n| doc.element(n).is_some() && self.0.iter().any(|c| matches_complex(doc, n, c))).collect()
+    }
 }
 
 fn element_parent(doc: &Document, n: NodeId) -> Option<NodeId> {

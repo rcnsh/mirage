@@ -23,6 +23,7 @@ pub const SCENES: &[Scene] = &[
     ("builder", builder),
     ("launcher", launcher),
     ("settings", settings),
+    ("settings-brave", settings_brave),
     ("about", about),
     ("gateway-failed", gateway_failed),
 ];
@@ -447,9 +448,19 @@ fn settings(s: &mut State) {
     base(s, Screen::Settings);
     let f = &mut s.settings;
     f.fill(&Settings::default());
-    f.keys = KeyState { anthropic: false, brave: true, brave_from_env: false, error: None };
+    f.keys = KeyState { anthropic: true, brave: false, brave_from_env: false, error: None };
     f.shell_upstream = "https://api.anthropic.com".into();
     f.default_folders = Some(Folders { scenarios: "/Users/me/mirage-harness/scenarios".into(), snapshots: "/Users/me/mirage-harness/snapshots".into(), logs: "/Users/me/mirage-harness/logs".into() });
+}
+
+/// Brave Search just picked, its key not saved yet: the key field opens under the choice, and
+/// search says it stays keyless until the key is in.
+fn settings_brave(s: &mut State) {
+    settings(s);
+    let f = &mut s.settings;
+    let mut brave = Settings::default();
+    brave.web.search = mirage_core::SearchProvider::Brave;
+    f.fill(&brave);
 }
 
 fn about(s: &mut State) {

@@ -32,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let client = Arc::new(Client::from_env()?);
-    let live: Option<Arc<dyn Live>> = options.live.then(|| Arc::new(WebLive::from_env()) as Arc<dyn Live>);
+    let live: Option<Arc<dyn Live>> = options.live.then(|| Arc::new(WebLive::new(mirage_core::live::check_search_env().expect("a usable MIRAGE_SEARCH"))) as Arc<dyn Live>);
     let progress = Arc::new(|p: &Progress| match p {
         Progress::Started { log, totals } => eprintln!("{} samples -> {}", totals.total, log.display()),
         Progress::SampleFinished { id, epoch, score, error, totals } => {

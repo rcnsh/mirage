@@ -40,7 +40,7 @@ async fn main() {
     let env = process_env();
     let home = mirage_home(&env);
     let model: Arc<Client> = Arc::new(Client::from_env().expect("Anthropic credentials"));
-    let live = Some(Arc::new(WebLive::from_env()) as Arc<dyn mirage_core::Live>);
+    let live = Some(Arc::new(WebLive::new(mirage_core::live::check_search_env().expect("a usable MIRAGE_SEARCH"))) as Arc<dyn mirage_core::Live>);
 
     let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![("direct".into(), Arc::new(DirectEngine::new(model.clone())))];
     let mut gateway = None;

@@ -60,6 +60,8 @@ The bar is that a model can't tell. Two checks, run in CI on the recorded web:
 
 ## Search
 
+> Keyless search is the default again (`crates/mirage-core/src/keyless.rs`), with Brave as the option in Settings and `MIRAGE_SEARCH=brave`; CLAUDE.md's Decisions say why. The reasoning below is why Brave is the option.
+
 **Brave Search API, Search plan.** $5 per 1,000 requests, with $5 of free credit each month (about 1,000 requests), 50 requests a second, prepaid credits with no subscription. The free credit asks for Brave Search API attribution on the project's about page; the app's About panel and the README carry it. (Prices from `api-dashboard.search.brave.com/documentation/pricing`, December 2026.)
 
 Why Brave:

@@ -1,6 +1,7 @@
 //! Reads from the real web, used only to record a query or page the first time.
 //!
-//! Search goes through the Brave Search API; fetch is a plain HTTP GET rendered like any page.
+//! Search is keyless ([`crate::keyless`]) unless the Brave Search API is chosen; fetch is a plain
+//! HTTP GET rendered like any page.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -24,11 +25,54 @@ const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 const FALLBACK_USER_AGENT: &str = "Mozilla/5.0 (compatible; research-fetcher/0.1)";
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 
+/// Which search answers a query the snapshot lacks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SearchProvider {
+    /// Public search engines' results pages, no key ([`crate::keyless`]).
+    #[default]
+    Keyless,
+    /// The Brave Search API, with a key.
+    Brave,
+}
+
+impl SearchProvider {
+    /// `MIRAGE_SEARCH`: `keyless` (or unset) needs no key, `brave` the Brave Search API.
+    pub fn from_env() -> Result<SearchProvider, String> {
+        match std::env::var("MIRAGE_SEARCH").map(|v| v.trim().to_lowercase()).as_deref() {
+            Err(_) | Ok("") | Ok("keyless") => Ok(SearchProvider::Keyless),
+            Ok("brave") => Ok(SearchProvider::Brave),
+            Ok(other) => Err(format!("MIRAGE_SEARCH is {other:?}; it takes keyless (the default) or brave")),
+        }
+    }
+}
+
+/// The search the environment picks, or why it can't work: an unknown `MIRAGE_SEARCH`, or
+/// `brave` with no key. The CLI checks this at start, so a bad setting fails once and says why
+/// rather than as every search coming back empty. Worked out once per process, so the Keychain
+/// is read (and may prompt) once.
+pub fn check_search_env() -> Result<Search, String> {
+    static CHECKED: std::sync::OnceLock<Result<Search, String>> = std::sync::OnceLock::new();
+    CHECKED.get_or_init(search_from_env).clone()
+}
+
+fn search_from_env() -> Result<Search, String> {
+    match SearchProvider::from_env()? {
+        SearchProvider::Keyless => Ok(Search::Keyless),
+        SearchProvider::Brave => match brave_api_key() {
+            Some(key) => Ok(Search::Brave(Some(key))),
+            None => Err("MIRAGE_SEARCH=brave needs a Brave Search API key: set BRAVE_API_KEY or add it to the Keychain (service mirage, account brave-search-api-key), or unset MIRAGE_SEARCH to search without a key".into()),
+        },
+    }
+}
+
 /// Why a live search failed.
 #[derive(Debug, thiserror::Error)]
 pub enum LiveError {
     #[error("no Brave Search API key (set BRAVE_API_KEY or add it to the Keychain)")]
     NoKey,
+    #[error("{engine} didn't answer: {detail}")]
+    Refused { engine: &'static str, detail: String },
     #[error("search request failed: {0}")]
     Http(#[from] reqwest::Error),
     #[error("search returned HTTP {status}: {body}")]
@@ -61,7 +105,9 @@ pub fn brave_api_key() -> Option<String> {
     None
 }
 
-const AD_HOSTS: &[&str] = &["bing.com", "duckduckgo.com", "google.com", "search.brave.com"];
+// `search.yahoo.com` covers Yahoo's redirect and tracking hosts (`r.`, `rd.`, `news.`), not
+// Yahoo's own pages (finance.yahoo.com), which can be real results.
+const AD_HOSTS: &[&str] = &["bing.com", "duckduckgo.com", "google.com", "search.brave.com", "search.yahoo.com"];
 
 /// Whether a result link is a real page: an absolute http(s) URL that isn't a search engine's
 /// own (ads, redirects).
@@ -161,26 +207,52 @@ pub fn brave_hits(body: &serde_json::Value) -> Vec<SearchHit> {
         .collect()
 }
 
-/// The real web: Brave Search and direct HTTP fetches.
+/// The real web: search (keyless or Brave) and direct HTTP fetches.
 pub struct WebLive {
     client: reqwest::Client,
-    brave_key: Option<String>,
+    search: Searcher,
+}
+
+enum Searcher {
+    // Boxed: it holds a whole browser client.
+    Keyless(Box<crate::keyless::Keyless>),
+    Brave(Option<String>),
+}
+
+/// How [`WebLive`] searches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Search {
+    Keyless,
+    /// The Brave Search API; with no key every search fails with [`LiveError::NoKey`].
+    Brave(Option<String>),
+}
+
+impl Search {
+    pub fn provider(&self) -> SearchProvider {
+        match self {
+            Search::Keyless => SearchProvider::Keyless,
+            Search::Brave(_) => SearchProvider::Brave,
+        }
+    }
 }
 
 impl WebLive {
-    /// `brave_key` is needed only for search; fetch works without it.
-    pub fn new(brave_key: Option<String>) -> Self {
+    pub fn new(search: Search) -> Self {
         let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::limited(10)).build().expect("a default HTTP client builds");
-        WebLive { client, brave_key }
+        let search = match search {
+            Search::Keyless => Searcher::Keyless(Box::default()),
+            Search::Brave(key) => Searcher::Brave(key),
+        };
+        WebLive { client, search }
     }
 
-    /// With the key from [`brave_api_key`].
+    /// The search [`check_search_env`] picks (keyless if it fails: callers check it first).
     pub fn from_env() -> Self {
-        WebLive::new(brave_api_key())
+        WebLive::new(check_search_env().unwrap_or(Search::Keyless))
     }
 
-    async fn brave_search(&self, query: &str) -> Result<Vec<SearchHit>, LiveError> {
-        let key = self.brave_key.as_deref().ok_or(LiveError::NoKey)?;
+    async fn brave_search(&self, key: Option<&str>, query: &str) -> Result<Vec<SearchHit>, LiveError> {
+        let key = key.ok_or(LiveError::NoKey)?;
         let mut delay = Duration::from_secs(1);
         let mut attempt = 0;
         loop {
@@ -250,7 +322,10 @@ impl WebLive {
 
 impl Live for WebLive {
     fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
-        Box::pin(self.brave_search(query))
+        match &self.search {
+            Searcher::Keyless(d) => Box::pin(d.search(query)),
+            Searcher::Brave(key) => Box::pin(self.brave_search(key.as_deref(), query)),
+        }
     }
 
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {

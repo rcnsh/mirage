@@ -271,7 +271,7 @@ async fn fetch_candidates(o: &Options, webs: &[Web], costs: &Costs) -> Res<(Vec<
     extra.truncate(want);
 
     let snapshot = webs[recorded].world.snapshot().clone();
-    let live = WebLive::from_env();
+    let live = WebLive::new(mirage_core::live::check_search_env().expect("a usable MIRAGE_SEARCH"));
     let fetched: Vec<(String, bool)> = futures::stream::iter(extra)
         .map(|url| {
             let (snapshot, live) = (&snapshot, &live);

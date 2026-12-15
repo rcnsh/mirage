@@ -39,6 +39,7 @@ hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 lol_html = "3"
 pdf-extract = "0.12"
+percent-encoding = "2"
 rand = "0.9"
 rcgen = "0.14"
 regex = "1"
@@ -71,6 +72,12 @@ tokio-util = "0.7"
 # mirage-gateway
 time = "0.3"
 webpki-root-certs = "1"
+
+# mirage-core: keyless search (`keyless.rs`). Search engines refuse a client whose TLS handshake
+# isn't a browser's, so these send Chrome's. They build BoringSSL, which needs `cmake`. Release
+# candidates, so pinned exactly.
+wreq = { version = "=6.0.0-rc.31", features = ["cookies"] }
+wreq-util = "=3.0.0-rc.14"
 
 # mirage-cli (pulldown-cmark also backs mirage-core's `preview` feature)
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

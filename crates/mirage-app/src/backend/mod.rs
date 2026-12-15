@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use mirage_chat::{ChatEvent, ChatService, ChatStore, DirectEngine, Engine, Judge, NewChat, ServiceConfig, Subscription};
 use mirage_core::preview::PreviewServer;
-use mirage_core::{Live, Scenarios, Snapshot, Variant, World, load_scenario};
+use mirage_core::{Live, Scenarios, Search, SearchProvider, Snapshot, Variant, World, load_scenario};
 use mirage_eval::{EvalDeps, EvalOptions, Progress, RecordOptions, RunControl, Runs, format_table, summarize};
 use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, resolve};
 use mirage_gateway::{GatewayConfig, clientenv};
@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::settings::{self, DEFAULT_PORT, Folders, KeyKind, Keys, Settings};
 use crate::shellenv;
-use engines::{GatewayClaudeCode, KeyedLive, SettingsModel};
+use engines::{GatewayClaudeCode, SearchLive, SettingsModel};
 use gateway::{GatewayInfo, Phase, Supervisor};
 use jobs::{Jobs, Tail};
 
@@ -71,7 +71,11 @@ struct Inner {
     env: RwLock<Arc<HashMap<String, String>>>,
     keys: RwLock<Keys>,
     model: Arc<SettingsModel>,
-    live: Arc<KeyedLive>,
+    live: Arc<SearchLive>,
+    /// Keys and settings both pick the search; this makes each re-pick read both at once.
+    search_sync: Mutex<()>,
+    /// The keys have been read (the Keychain, or the environment without it).
+    keys_loaded: AtomicBool,
     claude: Arc<GatewayClaudeCode>,
     chats: RwLock<ChatService>,
     /// Bumped when the chat service is replaced, so streams subscribe again.
@@ -125,7 +129,7 @@ impl Backend {
         };
         let env: HashMap<String, String> = process_env();
         let model = Arc::new(SettingsModel::new(None, &env));
-        let live = Arc::new(KeyedLive::new(None));
+        let live = Arc::new(SearchLive::new(search_for(&settings, None, false)));
         let claude = Arc::new(GatewayClaudeCode::default());
         let folders = settings.folders(options.repo.as_deref(), &options.home);
         let chats = {
@@ -145,6 +149,8 @@ impl Backend {
             keys: RwLock::new(Keys::default()),
             model,
             live,
+            search_sync: Mutex::new(()),
+            keys_loaded: AtomicBool::new(false),
             claude,
             chats: RwLock::new(chats),
             chat_epoch: AtomicU64::new(0),
@@ -198,8 +204,23 @@ impl Backend {
     fn use_keys(&self, keys: Keys) {
         let env = self.env();
         self.0.model.update(keys.anthropic.as_deref(), &env);
-        self.0.live.set_key(keys.brave.clone());
         write(&self.0.keys, keys);
+        self.0.keys_loaded.store(true, Ordering::SeqCst);
+        self.sync_search();
+    }
+
+    /// Points the live web at the search the current settings and keys pick. Keys arrive and
+    /// settings change on different threads, so each re-pick reads both under one lock: the last
+    /// one to run always sees the latest of each.
+    fn sync_search(&self) {
+        let _sync = self.0.search_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let search = search_for(&self.settings(), self.keys().brave.as_deref(), self.0.keys_loaded.load(Ordering::SeqCst));
+        self.0.live.set(search);
+    }
+
+    /// The search live recording uses now: Brave only while it's chosen and its key is set.
+    pub fn search(&self) -> Search {
+        self.0.live.search()
     }
 
     /// Replaces the chat service, and restarts the gateway, once no chat turn runs (after a
@@ -715,9 +736,7 @@ impl Backend {
                     return;
                 }
             };
-            if b.keys().brave.is_none() {
-                jobs.line(&job, "no Brave Search API key (add it in Settings): only queries the snapshot already holds are answered");
-            }
+            jobs.line(&job, search_line(b.settings().web.search, &b.search()));
             let snapshot = Snapshot::new(b.folders().snapshots.join(sc.web_name()));
             let live: Arc<dyn Live> = b.0.live.clone();
             let lines = jobs.clone();
@@ -778,6 +797,10 @@ impl Backend {
                 Ok(None) => {}
                 Err(e) => notes.push(e),
             }
+        }
+        if old.web.search != new.web.search {
+            // No restart: the gateway, chats and jobs all search through the same live web.
+            self.sync_search();
         }
         if fo.logs != fnew.logs {
             write(&self.0.runs, Arc::new(Runs::new(fnew.logs.clone())));
@@ -871,7 +894,27 @@ impl Backend {
     }
 }
 
-fn make_chats(home: &Path, folders: &Folders, record: bool, model: &Arc<SettingsModel>, live: &Arc<KeyedLive>, claude: &Arc<GatewayClaudeCode>) -> ChatService {
+/// The search `settings` and the Brave key pick. Before the keys are read, a chosen Brave waits
+/// for its key (its searches fail and nothing is recorded) rather than recording keyless results
+/// the user didn't choose.
+fn search_for(settings: &Settings, brave_key: Option<&str>, keys_loaded: bool) -> Search {
+    match settings.web.search {
+        SearchProvider::Brave if !keys_loaded => Search::Brave(None),
+        _ => settings.search(brave_key),
+    }
+}
+
+/// The line a recording starts with: which search answers what the snapshot lacks.
+fn search_line(chosen: SearchProvider, search: &Search) -> &'static str {
+    match (chosen, search) {
+        (_, Search::Brave(Some(_))) => "Searching with the Brave Search API.",
+        (_, Search::Brave(None)) => "Brave Search is chosen and its key is still being read; searches the snapshot lacks fail until it arrives.",
+        (SearchProvider::Brave, Search::Keyless) => "Brave Search is chosen but has no key, so searching without one. Add the key in Settings › Web.",
+        _ => "Searching without a key (a search engine's results page).",
+    }
+}
+
+fn make_chats(home: &Path, folders: &Folders, record: bool, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, claude: &Arc<GatewayClaudeCode>) -> ChatService {
     let live = record.then(|| live.clone() as Arc<dyn Live>);
     let engines: Vec<(String, Arc<dyn Engine>)> = vec![("direct".into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>))), ("claude-code".into(), claude.clone() as Arc<dyn Engine>)];
     ChatService::new(ServiceConfig { store: ChatStore::in_home(home), snapshot_dir: folders.snapshots.clone(), live }, engines)
@@ -989,6 +1032,34 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("startup didn't finish");
+    }
+
+    #[test]
+    fn search_follows_the_setting_and_the_key_without_a_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let b = Backend::start(options(home.path(), repo.path())).unwrap();
+        wait_started(&b);
+        b.use_keys(Keys::default());
+        assert_eq!(b.search(), Search::Keyless);
+        let mut s = b.settings();
+        let mut brave = s.clone();
+        brave.web.search = SearchProvider::Brave;
+        assert_eq!(search_for(&brave, None, false), Search::Brave(None), "before the keys are read, Brave waits for its key");
+        assert_eq!(search_for(&brave, None, true), Search::Keyless);
+        s.web.search = SearchProvider::Brave;
+        assert_eq!(b.apply_settings(s.clone()).unwrap(), "");
+        assert_eq!(b.search(), Search::Keyless, "Brave without a key stays keyless");
+        b.use_keys(Keys { brave: Some("k".into()), ..Keys::default() });
+        assert_eq!(b.search(), Search::Brave(Some("k".into())), "the key arriving turns Brave on");
+        b.use_keys(Keys::default());
+        assert_eq!(b.search(), Search::Keyless, "and removing it falls back");
+        b.use_keys(Keys { brave: Some("k".into()), ..Keys::default() });
+        s.web.search = SearchProvider::Keyless;
+        b.apply_settings(s).unwrap();
+        assert_eq!(b.search(), Search::Keyless, "a saved key doesn't keep Brave on once No key is picked");
+        assert_eq!(b.gateway_info().phase, Phase::Paused, "no restart");
+        b.shutdown();
     }
 
     #[test]

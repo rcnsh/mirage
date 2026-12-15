@@ -8,10 +8,21 @@ use rune::{Env, Runtime};
 const DT: f64 = 1.0 / 60.0;
 
 fn scene(name: &str, dark: bool) -> Runtime<State> {
+    scene_in(name, dark, (1280.0, 800.0), |_| {})
+}
+
+fn scene_with(name: &str, size: (f32, f32), edit: impl FnOnce(&mut State)) -> Runtime<State> {
+    scene_in(name, false, size, edit)
+}
+
+/// A scene at `size`, changed by `edit` before its first frame (a change made after that, outside
+/// an event, doesn't draw).
+fn scene_in(name: &str, dark: bool, size: (f32, f32), edit: impl FnOnce(&mut State)) -> Runtime<State> {
     let mut s = State::new(None);
     let (_, seed) = SCENES.iter().find(|(n, _)| *n == name).expect("scene");
     seed(&mut s);
-    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(dark, 1.0));
+    edit(&mut s);
+    let mut rt = Runtime::new(s, view, size, Env::new(dark, 1.0));
     rt.frame(0.0);
     rt.frame(DT);
     rt
@@ -157,8 +168,8 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
         "settings-upstream-mode",
         "settings-start-on-open",
         "settings-anthropic-key",
-        "settings-brave-key",
         "settings-record",
+        "settings-search",
         "settings-scenarios",
         "settings-snapshots",
         "settings-logs",
@@ -221,4 +232,29 @@ fn about_carries_the_brave_search_attribution() {
     let rt = scene("about", false);
     assert!(rt.find("brave-attribution").is_some());
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Search results by Brave Search API")));
+}
+
+#[test]
+fn brave_search_asks_for_its_key_under_the_choice_and_stays_keyless_until_then() {
+    let tall = (1280.0, 1600.0);
+    let mut rt = scene_with("settings", tall, |_| {});
+    // Keyless by default: no Brave key field, and the Keys group holds only Anthropic's.
+    assert!(rt.find("settings-brave-key").is_none());
+    assert!(rt.find("settings-anthropic-key").is_some());
+    rt.click("settings-search");
+    rt.frame(DT);
+    let f = &rt.state.settings;
+    assert!(f.brave);
+    assert_eq!(f.want.web.search, mirage_core::SearchProvider::Brave, "the choice applies at once, like a switch");
+    assert!(rt.find("settings-brave-key").is_some(), "the key field opens under the choice");
+    assert!(rt.find("settings-brave-pending").is_some(), "and says search stays keyless until the key is saved");
+    assert!(rt.find("settings-brave-get-key").is_some(), "with a link to get one");
+    // With the key in, the warning goes.
+    let rt = scene_with("settings-brave", tall, |s| s.settings.keys.brave = true);
+    assert!(rt.find("settings-brave-key").is_some());
+    assert!(rt.find("settings-brave-pending").is_none());
+    assert!(rt.find("settings-brave-get-key").is_none(), "no need for the link once there's a key");
+    // A key from the shell can't be removed here, and the screen says why.
+    let rt = scene_with("settings-brave", tall, |s| s.settings.keys = mirage_app::screens::settings::KeyState { brave: true, brave_from_env: true, ..Default::default() });
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Set in your shell. Unset BRAVE_API_KEY to remove it.")));
 }

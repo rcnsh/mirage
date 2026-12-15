@@ -1,6 +1,6 @@
 //! What the engine calls out to, swappable while the app runs: the model client (keys and the
 //! shell's credentials arrive after launch, and Settings can change them), the live web (the
-//! Brave key), and the Claude Code engine (its gateway restarts when a port changes).
+//! search Settings picks, and the Brave key), and the Claude Code engine (its gateway restarts when a port changes).
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use mirage_chat::{ClaudeCodeEngine, Engine, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::live::BoxFuture;
-use mirage_core::{Live, LiveError, PageRecord, SearchHit, WebLive};
+use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit, WebLive};
 use mirage_model::{Auth, Client, ClientConfig, Model, Request, Response};
 
 /// The Anthropic API, where a key from Settings goes.
@@ -53,26 +53,36 @@ impl Model for SettingsModel {
     }
 }
 
-/// The live web with the current Brave key.
-pub struct KeyedLive {
-    inner: RwLock<Arc<WebLive>>,
+/// The live web on the search in use now ([`crate::settings::Settings::search`]).
+pub struct SearchLive {
+    inner: RwLock<(Search, Arc<WebLive>)>,
 }
 
-impl KeyedLive {
-    pub fn new(key: Option<String>) -> KeyedLive {
-        KeyedLive { inner: RwLock::new(Arc::new(WebLive::new(key))) }
+impl SearchLive {
+    pub fn new(search: Search) -> SearchLive {
+        SearchLive { inner: RwLock::new((search.clone(), Arc::new(WebLive::new(search)))) }
     }
 
-    pub fn set_key(&self, key: Option<String>) {
-        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(WebLive::new(key));
+    /// Searches with `search` from now on (a search already running finishes on the old one).
+    pub fn set(&self, search: Search) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        // The keyless client holds cookies an engine set; keep it while nothing changes.
+        if inner.0 != search {
+            *inner = (search.clone(), Arc::new(WebLive::new(search)));
+        }
+    }
+
+    /// The search in use.
+    pub fn search(&self) -> Search {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).0.clone()
     }
 
     fn current(&self) -> Arc<WebLive> {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 }
 
-impl Live for KeyedLive {
+impl Live for SearchLive {
     fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
         let live = self.current();
         Box::pin(async move { live.search(query).await })

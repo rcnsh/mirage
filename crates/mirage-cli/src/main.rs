@@ -306,6 +306,19 @@ enum ChatCommand {
     Rm { chat_id: String },
 }
 
+impl Command {
+    /// Whether the command may search the live web, so a broken `MIRAGE_SEARCH` should stop it.
+    fn searches_live(&self) -> bool {
+        match self {
+            Command::Record { .. } => true,
+            Command::Preview { offline, .. } | Command::Run { offline, .. } | Command::Serve { offline, .. } => !offline,
+            // Only the chat commands that take a turn search; list, show, rm and export read files.
+            Command::Chat { offline, command, .. } => !offline && matches!(command, ChatCommand::New { .. } | ChatCommand::Send { .. } | ChatCommand::Regenerate { .. }),
+            _ => false,
+        }
+    }
+}
+
 fn web_name(web: Web) -> String {
     Variant::from(web).as_str().to_owned()
 }
@@ -374,6 +387,11 @@ fn main() -> ExitCode {
         Ok(rt) => rt,
         Err(e) => return util::fail(format!("can't start the async runtime: {e}")).report(),
     };
+    if cli.command.searches_live()
+        && let Err(e) = mirage_core::live::check_search_env()
+    {
+        return util::fail(e).report();
+    }
     match runtime.block_on(dispatch(cli.command)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => e.report(),

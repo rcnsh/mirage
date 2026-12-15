@@ -8,7 +8,7 @@ A macOS desktop app for mirage, written in Rust with [Rune](https://github.com/a
 - **Builder**: edit a scenario's YAML (Save, Check, New), list its pages, and preview a page as the model reads it on each web with a diff. Record its web, or browse one web in a browser.
 - **Launcher**: start eval runs, follow their output live, cancel them, and jump to the run when one ends. Recordings and browser previews from the Builder show here too.
 - **Settings**: see below.
-- **About** (`screens/about.rs`): the logo (drawn from `docs/logo.svg`), the version, what Mirage is, where it keeps its data, and the Brave Search API attribution.
+- **About** (`screens/about.rs`): the logo (drawn from `docs/logo.svg`), the version, what Mirage is, where it keeps its data, and the Brave Search API attribution (shown always: snapshots recorded through Brave keep being served after you switch away).
 
 The bar at the top of every screen shows the gateway in one line: `running on :8790 · proxy :8791`, `paused`, or `not running: port 8790 is in use`. When it isn't running, hovering its ⓘ shows the fix, and the bar has Retry (or Resume) and a link to Settings.
 
@@ -50,14 +50,17 @@ Saved to `~/.mirage/settings.toml` (the spec is the Settings table in `docs/rust
 | Gateway | Gateway port / proxy port (0 turns the proxy off) | 8790 / 8791 |
 | Gateway | Upstream: shell default (the shell's `ANTHROPIC_BASE_URL`, else the API) / a custom URL | Shell default |
 | Gateway | Start the gateway when Mirage opens | On |
-| Keys | Anthropic API key, Brave Search API key | In the Keychain |
-| Web | Record pages and queries the snapshot lacks / snapshot only (offline) | Record |
+| Keys | Anthropic API key | In the Keychain |
+| Web | Use the live web for anything not yet recorded / recorded only (offline) | On |
+| Web | Search: No key / Brave Search API (its key, in the Keychain, opens under the choice) | No key |
 | Folders | Scenarios, snapshots, logs (empty: the repo checkout's) | Empty |
 | Evals | Judge model, default epochs, concurrent calls | `sonnet-5-5`, 1, 8 |
 
-There is no Save button. A switch or a segment applies when you click it; a text field applies when you press Return, after about three seconds without typing, when you leave the screen, and when Mirage quits. A value that doesn't make sense shows why and isn't applied, and Custom URL left empty goes back to the saved upstream when you leave. Keys are the exception: Save key and Remove write the Keychain only when pressed. Applying works like this: a changed port, upstream, snapshot folder or web mode restarts the gateway (the rules you armed carry over; a paused gateway stays paused and starts on the new settings when resumed), and a changed folder reloads the lists that read it. Chats switch to a new snapshot folder or web mode once their running turns finish.
+There is no Save button. A switch or a segment applies when you click it; a text field applies when you press Return, after about three seconds without typing, when you leave the screen, and when Mirage quits. A value that doesn't make sense shows why and isn't applied, and Custom URL left empty goes back to the saved upstream when you leave. Keys are the exception: Save key and Remove write the Keychain only when pressed. Applying works like this: a changed port, upstream, snapshot folder or web mode restarts the gateway (the rules you armed carry over; a paused gateway stays paused and starts on the new settings when resumed), and a changed folder reloads the lists that read it. Chats switch to a new snapshot folder or web mode once their running turns finish. A changed search needs no restart: the gateway, chats and jobs all search through one live web that switches.
 
-**Keys** live in the macOS Keychain under service `mirage` (accounts `anthropic-api-key` and `brave-search-api-key`, the one `mirage record` reads), through Rune's credentials API, never in the file. Mirage reads both at start, and writes one only when you save or remove it in Settings. The first read may ask to allow Mirage access to the item (Always Allow keeps it quiet; a rebuilt app, bundled or not, is a new program to macOS and asks again). The gateway starts without waiting for that answer. The Brave key goes to live search (and `BRAVE_API_KEY` is used when the Keychain has none). With an Anthropic key set, model calls (chats, evals, judging) go to the API with it; without one they use the shell's `ANTHROPIC_*` credentials. Claude Code turns always use Claude Code's own login, through the gateway.
+**Search** answers what the snapshot lacks. No key (the default) reads a search engine's results page (`mirage-core`'s `keyless.rs`). Brave Search API is the option: picking it opens the Brave key's field under the choice, with a link to Brave's API dashboard to get a key while none is set (sign-up asks for a card, even for the free credit), and until a key is saved, search stays keyless and the screen says so. Removing the key later falls back the same way, so search never breaks for want of a key. The Gateway screen's Web line and the first line of a recording say which search is in use.
+
+**Keys** live in the macOS Keychain under service `mirage` (accounts `anthropic-api-key` and `brave-search-api-key`, the one `mirage record` reads), through Rune's credentials API, never in the file. Mirage reads both at start, and writes one only when you save or remove it in Settings. The first read may ask to allow Mirage access to the item (Always Allow keeps it quiet; a rebuilt app, bundled or not, is a new program to macOS and asks again). The gateway starts without waiting for that answer. The Brave key is used while Brave Search is chosen (and `BRAVE_API_KEY` is used when the Keychain has none; Settings says so, since only the shell can remove that one). With an Anthropic key set, model calls (chats, evals, judging) go to the API with it; without one they use the shell's `ANTHROPIC_*` credentials. Claude Code turns always use Claude Code's own login, through the gateway.
 
 ## Menu bar
 
@@ -67,7 +70,7 @@ Closing the window hides it and keeps the gateway running (unless Settings says 
 
 ## How it's built
 
-- `src/backend/`: the engine in process. `mod.rs` owns the tokio runtime and answers every screen request with the JSON shapes the Python daemon sent, so the screens parse what they always did. `gateway.rs` starts, pauses, restarts and watches the gateway. `engines.rs` holds what can change while the app runs: the model client (key or shell credentials), the live web (Brave key) and the Claude Code engine (on whichever gateway runs). `jobs.rs` keeps Launcher jobs and their output; `inspect.rs` runs Inspect View.
+- `src/backend/`: the engine in process. `mod.rs` owns the tokio runtime and answers every screen request with the JSON shapes the Python daemon sent, so the screens parse what they always did. `gateway.rs` starts, pauses, restarts and watches the gateway. `engines.rs` holds what can change while the app runs: the model client (key or shell credentials), the live web (the search Settings picks, and the Brave key) and the Claude Code engine (on whichever gateway runs). `jobs.rs` keeps Launcher jobs and their output; `inspect.rs` runs Inspect View.
 - `src/bridge.rs`: runs engine calls on std threads and hands the results back with `AppHandle::update_if`, so the UI thread never waits. It follows a chat's updates and a job's output for as long as a screen shows them.
 - `src/settings.rs`: the settings file and the Keychain keys. `src/shellenv.rs`: the login shell's environment. `src/tray.rs`: the menu bar item.
 - `src/state.rs`: the app's single state value. `src/plan.rs`: turns a chat's node map into what the screen shows, as pure functions with unit tests.
@@ -91,7 +94,7 @@ target/debug/mirage-app --list-scenes
 target/debug/mirage-app --snap crates/mirage-app/screenshots/chat-fork.png --scene chat-fork --size 1280x800 --theme light --scale 1 --settle
 ```
 
-`screenshots/` keeps one per screen, the forked chat in dark mode, and the gateway-failed bar with its tip open. `builder.png` (`1280x1700`) and `settings.png` (`1280x1260`) are taller so they show the whole screen.
+`screenshots/` keeps one per screen, the forked chat in dark mode, the gateway-failed bar with its tip open, and Settings with Brave Search picked before its key (`settings-brave.png`). `builder.png` (`1280x1700`), `settings.png` and `settings-brave.png` (`1280x1400`) are taller so they show the whole screen.
 
 ## Rune pin
 

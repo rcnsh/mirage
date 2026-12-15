@@ -99,6 +99,15 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     col().key("gateway-scroll").w_full().h_full().min_h(0.0).scroll(ScrollSpec::default()).child(body)
 }
 
+/// What the gateway's web reads from: the snapshot only, or the live web and which search.
+fn web_words(s: &State, live: bool) -> &'static str {
+    match (live, crate::screens::settings::brave_in_use(s)) {
+        (false, _) => "recorded only (offline)",
+        (true, true) => "live, Brave Search API (records what's new)",
+        (true, false) => "live, search without a key (records what's new)",
+    }
+}
+
 fn status_panel(s: &State, k: &Kit) -> El {
     let mut p = ui::panel(k).child(ui::title(k, "Status"));
     match &s.gateway.status {
@@ -107,7 +116,7 @@ fn status_panel(s: &State, k: &Kit) -> El {
                 .child(ui::pair(k, "Upstream", st.upstream.clone()))
                 .child(ui::pair(k, "Proxy", st.proxy.clone().unwrap_or_else(|| "off".into())))
                 .child(ui::pair(k, "CA", st.ca_cert.clone().unwrap_or_else(|| "–".into())))
-                .child(ui::pair(k, "Web", if st.live { "live (records misses)" } else { "offline (snapshot only)" }));
+                .child(ui::pair(k, "Web", web_words(s, st.live)));
         }
         None if !s.gw.running() => p = p.child(ui::faint(k, "The gateway isn't running; the bar above says why.")),
         None => p = p.child(ui::faint(k, "No status yet.")),

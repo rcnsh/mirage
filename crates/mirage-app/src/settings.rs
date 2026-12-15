@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use mirage_core::{Search, SearchProvider};
 use serde::{Deserialize, Serialize};
 
 /// The Keychain service both keys live under.
@@ -66,11 +67,14 @@ impl Default for GatewaySettings {
 pub struct WebSettings {
     /// Record queries and pages the snapshot lacks from the live web; false keeps every web offline.
     pub record: bool,
+    /// What answers a search the snapshot lacks. Brave applies only while its key is set; without
+    /// one, search stays keyless (see [`Settings::search`]).
+    pub search: SearchProvider,
 }
 
 impl Default for WebSettings {
     fn default() -> Self {
-        WebSettings { record: true }
+        WebSettings { record: true, search: SearchProvider::Keyless }
     }
 }
 
@@ -155,6 +159,17 @@ impl Settings {
             if p.is_absolute() { p } else { base.join(p) }
         };
         Folders { scenarios: pick(&self.folders.scenarios, "scenarios"), snapshots: pick(&self.folders.snapshots, "snapshots"), logs: pick(&self.folders.logs, "logs") }
+    }
+}
+
+impl Settings {
+    /// The search live recording uses: Brave when it's chosen and `brave_key` is set, else
+    /// keyless. A chosen Brave with no key (removed, or not readable) never leaves search broken.
+    pub fn search(&self, brave_key: Option<&str>) -> Search {
+        match (self.web.search, brave_key) {
+            (SearchProvider::Brave, Some(key)) => Search::Brave(Some(key.to_owned())),
+            _ => Search::Keyless,
+        }
     }
 }
 
@@ -308,6 +323,22 @@ mod tests {
         assert_eq!(f.snapshots, PathBuf::from("/data/snaps"));
         assert_eq!(f.logs, PathBuf::from("/home/.mirage/out/logs"));
         assert_eq!(f.scenarios, PathBuf::from("/home/.mirage/scenarios"));
+    }
+
+    #[test]
+    fn search_is_keyless_unless_brave_has_a_key() {
+        let mut s = Settings::default();
+        assert_eq!(s.web.search, SearchProvider::Keyless);
+        assert_eq!(s.search(Some("k")), Search::Keyless);
+        s.web.search = SearchProvider::Brave;
+        assert_eq!(s.search(Some("k")), Search::Brave(Some("k".into())));
+        assert_eq!(s.search(None), Search::Keyless);
+        let dir = tempfile::tempdir().unwrap();
+        s.save(dir.path()).unwrap();
+        assert!(std::fs::read_to_string(settings_path(dir.path())).unwrap().contains("search = \"brave\""));
+        // A file from before the setting existed searches without a key.
+        std::fs::write(settings_path(dir.path()), "[web]\nrecord = true\n").unwrap();
+        assert_eq!(Settings::load(dir.path()).unwrap().web.search, SearchProvider::Keyless);
     }
 
     #[test]

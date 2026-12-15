@@ -14,6 +14,7 @@ axum = { workspace = true, optional = true }
 chrono.workspace = true
 hex.workspace = true
 pdf-extract.workspace = true
+percent-encoding.workspace = true
 pulldown-cmark = { workspace = true, optional = true }
 regex.workspace = true
 reqwest = { workspace = true, features = ["query", "charset", "http2"] }
@@ -24,6 +25,8 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+wreq.workspace = true
+wreq-util.workspace = true
 
 [dev-dependencies]
 regex.workspace = true

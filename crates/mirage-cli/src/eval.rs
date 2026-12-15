@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mirage_core::live::brave_api_key;
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Snapshot, Variant, WebLive, World, check_scenario, load_scenario};
 use mirage_eval::{CancellationToken, EvalDeps, EvalOptions, Progress, RecordOptions, RunControl, format_table, latest_run, summarize};
@@ -41,12 +40,8 @@ pub fn check(path: &Path) -> CliResult {
 /// `mirage record`: capture the real web for the scenario's seed queries, once.
 pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, snapshot_dir: &Path) -> CliResult {
     let sc = load(path)?;
-    let key = brave_api_key();
-    if key.is_none() {
-        eprintln!("no Brave Search API key (set BRAVE_API_KEY or add it to the Keychain): only queries the snapshot already holds are answered");
-    }
     let snapshot = Snapshot::new(snapshot_dir.join(sc.web_name()));
-    let live: Arc<dyn Live> = Arc::new(WebLive::new(key));
+    let live: Arc<dyn Live> = Arc::new(WebLive::from_env());
     mirage_eval::record(&sc, snapshot, live, &RecordOptions { queries, pages, top }, |line| println!("{line}")).await;
     Ok(())
 }

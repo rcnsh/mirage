@@ -6,6 +6,7 @@
 //! showed the model, byte for byte where the recorded baseline (`goldens/`) can check it.
 
 mod html;
+pub mod keyless;
 pub mod library;
 pub mod live;
 mod markdown;
@@ -20,7 +21,7 @@ pub mod urls;
 pub mod world;
 
 pub use library::{LibraryError, Scenarios};
-pub use live::{Live, LiveError, WebLive};
+pub use live::{Live, LiveError, Search, SearchProvider, WebLive};
 pub use scenario::{Page, Scenario, ScenarioError, VARIANTS, Variant, check_scenario, load_scenario, load_scenario_with_text};
 pub use store::{PageRecord, SearchHit, SearchRecord, Snapshot};
 pub use world::{RawPage, WebEvent, World};
