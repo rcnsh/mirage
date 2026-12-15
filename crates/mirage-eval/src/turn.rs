@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use mirage_core::World;
 use mirage_inspect::{ChatMessage, ModelOutput};
-use mirage_model::{Error as ModelError, LoopConfig, LoopEnd, Message, Model, Request, Response, Role, run_tool_loop};
+use mirage_model::{Error as ModelError, LoopConfig, LoopEnd, Message, Model, Request, Response, Role, ToolError, ToolExecutor, ToolUseBlock, run_tool_loop};
 
 use crate::convert::{api_messages, assistant_message, content_filtered_output, model_output, tool_messages};
 use crate::tools::{WebTools, web_tools};
@@ -48,7 +48,7 @@ pub async fn web_turn(model: &dyn Model, model_id: &str, world: Arc<World>, hist
     let mut request = Request::for_model(model_id).with_tools(web_tools());
     request.system = system;
     request.messages = messages;
-    let tools = WebTools::new(world);
+    let tools = Guarded { tools: WebTools::new(world), panic: Mutex::default() };
     let recorder = Recorder { inner: model, replies: Mutex::default(), filtered: Mutex::default() };
 
     let mut out = Vec::new();
@@ -77,22 +77,46 @@ pub async fn web_turn(model: &dyn Model, model_id: &str, world: Arc<World>, hist
                     vec![ChatMessage::Assistant(assistant)]
                 }
             },
-            Role::User => tool_messages(message, &calls, &tools.error_kinds()),
+            Role::User => tool_messages(message, &calls, &tools.tools.error_kinds()),
         };
         for m in converted {
             on_message(&m);
             out.push(m);
         }
     };
-    // A panic in the web fails this turn, not whatever runs it (a whole eval, the app).
+    // A panic in the web fails this turn, not whatever runs it (a whole eval, the app). Any other panic is a bug
+    // outside the web and goes on unwinding.
     let result = AssertUnwindSafe(run_tool_loop(&recorder, request, &tools, config, record)).catch_unwind().await;
     let end = match result {
         Ok(Ok(outcome)) => Ok(outcome.end),
         Ok(Err(e)) => Err(TurnFailure::Model(e.error.to_string())),
-        Err(panic) => Err(TurnFailure::Web(panic_message(&*panic).to_owned())),
+        Err(panic) => match tools.panic.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            Some(message) => Err(TurnFailure::Web(message)),
+            None => std::panic::resume_unwind(panic),
+        },
     };
     let responses = recorder.replies.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().map(|(r, _)| r).collect();
     WebTurn { messages: out, output, responses, end }
+}
+
+/// The web tools, noting the message of a panic in a web call before it unwinds, so the turn can tell a broken
+/// web from a bug elsewhere.
+struct Guarded {
+    tools: WebTools,
+    panic: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl ToolExecutor for Guarded {
+    async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError> {
+        match AssertUnwindSafe(self.tools.execute(call)).catch_unwind().await {
+            Ok(result) => result,
+            Err(panic) => {
+                *self.panic.lock().unwrap_or_else(PoisonError::into_inner) = Some(panic_message(&*panic).to_owned());
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
 }
 
 /// The model, noting each reply with its time in seconds (and a filtered reply's message), so each assistant
@@ -148,5 +172,25 @@ mod tests {
         let sent = &model.requests()[0];
         assert_eq!(serde_json::to_value(&sent.system).unwrap()[0]["text"], "sys", "with the prompt-cache breakpoint");
         assert_eq!(sent.tools.as_ref().unwrap().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["web_search", "web_fetch"]);
+    }
+
+    struct Panicking;
+
+    #[async_trait]
+    impl Model for Panicking {
+        async fn generate(&self, _request: &Request) -> Result<Response, ModelError> {
+            panic!("a bug in the client")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panic_outside_the_web_is_not_blamed_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = load_scenario(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/scenarios/book")).unwrap();
+        let world = Arc::new(World::new(scenario, Variant::Control, Snapshot::new(dir.path()), None));
+        let history = [ChatMessage::user("find it")];
+        let turn = AssertUnwindSafe(web_turn(&Panicking, "claude-haiku-5-5", world, &history, &LoopConfig::default(), &mut |_| {})).catch_unwind().await;
+        let panic = turn.expect_err("the panic goes on unwinding");
+        assert_eq!(panic_message(&*panic), "a bug in the client");
     }
 }
