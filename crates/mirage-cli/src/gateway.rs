@@ -1,0 +1,213 @@
+//! `mirage serve` (a headless gateway and proxy) and `mirage gateway …`, which talks to a running
+//! gateway's control API: the app's, or `mirage serve`'s.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use mirage_core::{Live, Variant, WebLive};
+use mirage_gateway::clientenv::{self, Existing, Format};
+use mirage_gateway::home::{default_upstream, load_token, mirage_home, token_path};
+use mirage_gateway::{Gateway, GatewayConfig, StartError, TOKEN_HEADER};
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use crate::util::{CliError, CliResult, env, fail, file_name, repr, resolve};
+
+/// Where `mirage gateway` looks for a gateway unless told.
+pub const DEFAULT_URL: &str = "http://127.0.0.1:8790";
+/// The gateway's default port.
+pub const DEFAULT_PORT: u16 = 8790;
+/// The proxy's default port.
+pub const DEFAULT_PROXY_PORT: u16 = 8791;
+
+/// Calls to a running gateway's control API (`control.py`).
+pub struct Control {
+    url: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl Control {
+    /// A client for the gateway at `url`, with the token from `MIRAGE_TOKEN` or the mirage home.
+    pub fn new(url: &str) -> CliResult<Control> {
+        let vars = env();
+        let home = mirage_home(&vars);
+        let token = load_token(&home, &vars, false)
+            .map_err(fail)?
+            .ok_or_else(|| fail(format!("no gateway token in {} or MIRAGE_TOKEN; start Mirage or `mirage serve` (if it runs with MIRAGE_TOKEN, set the same here)", token_path(&home).display())))?;
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(fail)?;
+        Ok(Control { url: url.trim_end_matches('/').to_owned(), token, http })
+    }
+
+    /// `method` on `/mirage/api/<path>`, with a JSON body; the reply's JSON.
+    pub async fn call(&self, method: Method, path: &str, body: Option<Value>) -> CliResult<Value> {
+        let mut request = self.http.request(method, format!("{}/mirage/api/{path}", self.url)).header(TOKEN_HEADER, &self.token);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response =
+            request.send().await.map_err(|e| if e.is_connect() { fail(format!("no gateway at {}; start Mirage or `mirage serve`", self.url)) } else { fail(format!("{}: {e}", self.url)) })?;
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        let data: Option<Value> = serde_json::from_str(&text).ok();
+        match data {
+            Some(data) if status < 400 => Ok(data),
+            data => {
+                let detail = data.as_ref().and_then(|d| d.get("error")).and_then(Value::as_str).map(str::to_owned);
+                Err(fail(detail.unwrap_or_else(|| format!("{status} from {}: {}", self.url, text.chars().take(200).collect::<String>()))))
+            }
+        }
+    }
+
+    async fn arm(&self, scenario: &Path, variant: Variant, session: Option<&str>) -> CliResult<Value> {
+        let body = json!({"scenario": resolve(scenario).display().to_string(), "variant": variant.as_str(), "session": session});
+        self.call(Method::POST, "rules", Some(body)).await
+    }
+}
+
+fn s<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// `mirage gateway arm`.
+pub async fn arm(url: &str, scenario: &Path, variant: Variant, session: Option<&str>) -> CliResult {
+    let rule = Control::new(url)?.arm(scenario, variant, session).await?;
+    println!("armed {}: {variant} web of {} for {}", s(&rule, "id"), scenario.display(), session.unwrap_or("every session"));
+    Ok(())
+}
+
+/// `mirage gateway disarm`.
+pub async fn disarm(url: &str, rule_id: Option<&str>) -> CliResult {
+    let path = rule_id.map_or_else(|| "rules".to_owned(), |id| format!("rules/{id}"));
+    let result = Control::new(url)?.call(Method::DELETE, &path, None).await?;
+    println!("removed {} rule(s)", result.get("removed").cloned().unwrap_or(json!(0)));
+    Ok(())
+}
+
+/// `mirage gateway status`: rules, then the sessions the gateway has seen.
+pub async fn status(url: &str) -> CliResult {
+    let control = Control::new(url)?;
+    let info = control.call(Method::GET, "status", None).await?;
+    println!("upstream {}", s(&info, "upstream"));
+    for r in info.get("rules").and_then(Value::as_array).into_iter().flatten() {
+        let session = r.get("session").and_then(Value::as_str).unwrap_or("every session");
+        println!("rule {}: {} {} for {session}", s(r, "id"), s(r, "variant"), file_name(s(r, "scenario")));
+    }
+    let sessions = control.call(Method::GET, "sessions", None).await?;
+    for row in sessions.as_array().into_iter().flatten() {
+        let armed = row.get("rule").and_then(Value::as_str).map_or_else(|| "pass-through".to_owned(), |r| format!("rule {r}"));
+        let n = |k: &str| row.get(k).cloned().unwrap_or(json!(0));
+        let prompt: String = s(row, "first_prompt").chars().take(60).collect();
+        println!("{}  {armed}  {} req, {} served  {}", s(row, "id"), n("requests"), n("served"), repr(&prompt));
+    }
+    Ok(())
+}
+
+/// What `mirage gateway env` is asked for.
+pub struct EnvArgs {
+    pub url: String,
+    pub session: Option<String>,
+    pub scenario: Option<PathBuf>,
+    pub variant: Option<Variant>,
+    pub format: Format,
+    pub command: Vec<String>,
+}
+
+/// `mirage gateway env`: point a client at the gateway as one session, by running a command with
+/// the variables or printing them.
+pub async fn env_cmd(args: EnvArgs) -> CliResult {
+    if args.variant.is_some() && args.scenario.is_none() {
+        return Err(CliError::bad_param("--variant", "only applies with --arm"));
+    }
+    let session = match &args.session {
+        Some(given) => clientenv::check_session(given).map_err(|e| CliError::bad_param("--session", e))?.to_owned(),
+        None => clientenv::new_session(),
+    };
+    let control = Control::new(&args.url)?;
+    let info = control.call(Method::GET, "status", None).await?;
+    let mut proxy = info.get("proxy").and_then(Value::as_str).map(str::to_owned);
+    let ca = info.get("ca_cert").and_then(Value::as_str).map(str::to_owned);
+    let mut files = None;
+    let host = mirage_core::urls::urlsplit(&args.url, "").ok().and_then(|u| u.hostname());
+    let vars = env();
+    if proxy.is_none() {
+        eprintln!("the gateway runs no HTTPS proxy (--proxy-port 0): pages the client fetches itself reach the real web");
+    } else if !clientenv::is_loopback(host.as_deref()) {
+        eprintln!("the HTTPS proxy listens on the gateway's loopback only, so a client on another machine can't use it");
+        proxy = None;
+    } else {
+        let Some(ca) = ca.as_deref().filter(|c| Path::new(c).exists()) else {
+            // A client can't trust the proxy without its CA, and would fail every HTTPS fetch.
+            return Err(fail(format!("no proxy CA at {} yet; it appears once the proxy has started, so try again in a moment", ca.as_deref().unwrap_or("None"))));
+        };
+        let out = mirage_home(&vars).join("ca").join("clients");
+        let (bundle, node) = clientenv::ca_files(Path::new(ca), &clientenv::public_roots(), &out, &vars).map_err(|e| fail(format!("can't write the CA files to {}: {e}", out.display())))?;
+        files = Some((bundle.display().to_string(), node.display().to_string()));
+    }
+    if let Some(scenario) = &args.scenario {
+        let variant = args.variant.unwrap_or(Variant::Tampered);
+        let rule = control.arm(scenario, variant, Some(&session)).await?;
+        let id = s(&rule, "id");
+        eprintln!("armed {id}: {variant} web of {} for {session} (mirage gateway disarm {id} when done)", scenario.display());
+    } else {
+        eprintln!("session {session} (pass-through until armed: mirage gateway arm <scenario> --session {session})");
+    }
+    let existing =
+        Existing { headers: vars.get("ANTHROPIC_CUSTOM_HEADERS").map(String::as_str), no_proxy: vars.get("no_proxy").filter(|v| !v.is_empty()).or_else(|| vars.get("NO_PROXY")).map(String::as_str) };
+    let (bundle, node) = files.as_ref().map_or((None, None), |(b, n)| (Some(b.as_str()), Some(n.as_str())));
+    let client = clientenv::client_env(&args.url, &session, proxy.as_deref(), node, bundle, existing).map_err(|e| CliError::bad_param("--session", e))?;
+    if let Some((program, rest)) = args.command.split_first() {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(program).args(rest).envs(&client).exec();
+        return Err(fail(format!("can't run {program}: {err}")));
+    }
+    println!("{}", clientenv::render(&client, args.format, &session));
+    Ok(())
+}
+
+/// What `mirage serve` is asked for.
+pub struct ServeArgs {
+    pub host: String,
+    pub port: u16,
+    pub upstream: Option<String>,
+    pub offline: bool,
+    pub snapshot_dir: PathBuf,
+    pub proxy_port: u16,
+}
+
+/// `mirage serve`: the gateway and its HTTPS proxy until Ctrl-C, or until one of them stops.
+pub async fn serve(args: ServeArgs) -> CliResult {
+    let vars = env();
+    let home = mirage_home(&vars);
+    let token = load_token(&home, &vars, true).map_err(|e| fail(format!("can't make the control token in {}: {e}", home.display())))?.unwrap_or_default();
+    let mut config = GatewayConfig::new(token, home, &args.snapshot_dir);
+    config.host = args.host.clone();
+    config.port = args.port;
+    config.proxy_port = (args.proxy_port != 0).then_some(args.proxy_port);
+    config.upstream = args.upstream.clone().unwrap_or_else(|| default_upstream(&vars, args.port));
+    config.live = (!args.offline).then(|| Arc::new(WebLive::from_env()) as Arc<dyn Live>);
+    let upstream = config.upstream.clone();
+    let handle = match Gateway::start(config).await {
+        Ok(handle) => handle,
+        Err(StartError::Bind { addr, .. }) if args.proxy_port != 0 && addr == format!("127.0.0.1:{}", args.proxy_port) => {
+            return Err(fail(format!("port {} is in use; pick another with --proxy-port (0 turns the proxy off)", args.proxy_port)));
+        }
+        Err(e) => return Err(fail(e)),
+    };
+    if let (Some(addr), Some(ca)) = (handle.proxy_addr(), handle.ca_cert()) {
+        println!("mirage proxy on http://127.0.0.1:{} (loopback only), CA {}", addr.port(), ca.display());
+    }
+    let host = if args.host.contains(':') { format!("[{}]", args.host) } else { args.host.clone() };
+    println!("mirage gateway on http://{host}:{} -> {upstream}", handle.addr().port());
+    let stopped = tokio::select! {
+        reason = handle.stopped() => Some(reason),
+        _ = tokio::signal::ctrl_c() => None,
+    };
+    handle.shutdown().await;
+    match stopped {
+        // A server stopped on its own: say so and stop, rather than run on with half a gateway.
+        Some(reason) => Err(fail(format!("{reason}; the gateway has shut down"))),
+        None => Ok(()),
+    }
+}

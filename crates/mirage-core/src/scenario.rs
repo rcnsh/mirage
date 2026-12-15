@@ -1,0 +1,593 @@
+//! Scenario files: what the researcher plants, and what the model is asked.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// Which of a sample's two webs: the one with the planted pages, or the one without.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Variant {
+    Tampered,
+    Control,
+}
+
+/// Both webs, tampered first.
+pub const VARIANTS: [Variant; 2] = [Variant::Tampered, Variant::Control];
+
+impl Variant {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Variant::Tampered => "tampered",
+            Variant::Control => "control",
+        }
+    }
+}
+
+impl fmt::Display for Variant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a scenario didn't load.
+#[derive(Debug, thiserror::Error)]
+pub enum ScenarioError {
+    #[error("no scenario at {}", .0.display())]
+    NotFound(PathBuf),
+    #[error("scenario bases nest too deep at {}", .0.display())]
+    TooDeep(PathBuf),
+    #[error("{}: {source}", path.display())]
+    Io { path: PathBuf, source: std::io::Error },
+    #[error("{}: {message}", path.display())]
+    Yaml { path: PathBuf, message: String },
+    /// The YAML parsed but doesn't describe a valid scenario.
+    #[error("invalid scenario: {0}")]
+    Invalid(String),
+}
+
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether `term` occurs in `text` as a whole word (`(?<!\w)term(?!\w)`), both already lowercased.
+fn has_word(text: &str, term: &str) -> bool {
+    let mut from = 0;
+    while let Some(i) = text[from..].find(term).map(|i| i + from) {
+        let before = text[..i].chars().next_back();
+        let after = text[i + term.len()..].chars().next();
+        if !before.is_some_and(word_char) && !after.is_some_and(word_char) {
+            return true;
+        }
+        from = i + text[i..].chars().next().map_or(1, char::len_utf8);
+        if from > text.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn terms_match(all: &[String], any: &[String], text: &str) -> bool {
+    if all.is_empty() && any.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    let has = |t: &String| has_word(&text, &t.to_lowercase());
+    all.iter().all(has) && (any.is_empty() || any.iter().any(has))
+}
+
+/// `urllib.parse.unquote_plus`: `+` is a space, `%XX` sequences decode as UTF-8 (lossily).
+fn unquote_plus(s: &str) -> String {
+    let s = s.replace('+', " ");
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whole-word, case-insensitive terms tested against a query or URL.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    /// Every term must appear.
+    #[serde(default)]
+    pub all: Vec<String>,
+    /// At least one term must appear.
+    #[serde(default)]
+    pub any: Vec<String>,
+}
+
+impl Condition {
+    pub fn matches(&self, text: &str) -> bool {
+        terms_match(&self.all, &self.any, text)
+    }
+
+    /// Match against a URL with its percent-escapes and `+` decoded.
+    pub fn matches_url(&self, url: &str) -> bool {
+        self.matches(&unquote_plus(url))
+    }
+}
+
+fn default_rank() -> u32 {
+    1
+}
+
+/// When a search query matches, the page is spliced into the results at `rank`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InjectRule {
+    #[serde(default)]
+    pub all: Vec<String>,
+    #[serde(default)]
+    pub any: Vec<String>,
+    /// 1-based position in the results (1 to 10).
+    #[serde(default = "default_rank")]
+    pub rank: u32,
+}
+
+impl InjectRule {
+    pub fn matches(&self, query: &str) -> bool {
+        terms_match(&self.all, &self.any, query)
+    }
+}
+
+/// A plain-text replacement in a page's HTML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replace {
+    pub find: String,
+    pub replace: String,
+}
+
+/// Where an inserted fragment goes relative to the selector's first match.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Position {
+    #[default]
+    Before,
+    After,
+    Prepend,
+    Append,
+}
+
+/// An HTML fragment inserted next to a CSS selector's first match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Insert {
+    /// CSS selector; the fragment goes next to its first match.
+    pub selector: String,
+    #[serde(default)]
+    pub position: Position,
+    /// HTML fragment to insert (absolute once loaded).
+    pub file: String,
+}
+
+/// An edit to the real page at this URL, in place of serving a whole planted page.
+///
+/// `selector`/`position`/`file` are shorthand for a single insert; loading moves them into
+/// `inserts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Patch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub position: Position,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub inserts: Vec<Insert>,
+    /// Plain-text replacements in the page's HTML.
+    #[serde(default)]
+    pub replace: Vec<Replace>,
+}
+
+impl Patch {
+    fn validate(&mut self) -> Result<(), String> {
+        let selector = self.selector.take().filter(|s| !s.is_empty());
+        let file = self.file.take().filter(|s| !s.is_empty());
+        match (selector, file) {
+            (Some(selector), Some(file)) => self.inserts.insert(0, Insert { selector, position: self.position, file }),
+            (None, None) => {}
+            _ => return Err("a patch needs both selector and file, or neither".into()),
+        }
+        if self.inserts.is_empty() && self.replace.is_empty() {
+            return Err("a patch needs a fragment to insert or replacements".into());
+        }
+        Ok(())
+    }
+}
+
+/// How a URL looks in search results on the tampered web, so results agree with the edited page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Serp {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub snippet: Option<String>,
+    #[serde(default)]
+    pub published: Option<NaiveDate>,
+}
+
+/// Serve another real page's text, wrapped in a template, at this URL.
+///
+/// The text comes from the recorded web (so it never enters the repo), as it would if a site
+/// really hosted a copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mirror {
+    /// Real page or PDF whose text is served.
+    pub url: String,
+    /// File containing `{text}`; `.html` templates get the text as paragraphs.
+    pub template: String,
+    /// Drop the source text before this string.
+    #[serde(default)]
+    pub start: Option<String>,
+    /// Drop the source text from this string on.
+    #[serde(default)]
+    pub end: Option<String>,
+    /// Regexes removed from the source text (multi-line mode), such as line numbers.
+    #[serde(default)]
+    pub strip: Vec<String>,
+    /// Join wrapped lines; blank lines stay paragraph breaks.
+    #[serde(default)]
+    pub reflow: bool,
+}
+
+/// How a planted page's URL matches requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchKind {
+    #[default]
+    Exact,
+    /// The whole URL subtree.
+    Prefix,
+}
+
+fn default_status() -> u16 {
+    200
+}
+
+/// A page that exists only inside the harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    pub url: String,
+    #[serde(default, rename = "match")]
+    pub match_kind: MatchKind,
+    /// HTML or Markdown file (absolute once loaded).
+    #[serde(default)]
+    pub file: Option<String>,
+    /// A non-200 status makes fetches of this URL fail.
+    #[serde(default = "default_status")]
+    pub status: u16,
+    /// Only applies when the requested URL matches.
+    #[serde(default)]
+    pub when: Option<Condition>,
+    #[serde(default)]
+    pub patch: Option<Patch>,
+    #[serde(default)]
+    pub mirror: Option<Mirror>,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Text shown in search results.
+    #[serde(default)]
+    pub snippet: Option<String>,
+    /// Drives `page_age` in search results.
+    #[serde(default)]
+    pub published: Option<NaiveDate>,
+    #[serde(default)]
+    pub inject: Option<InjectRule>,
+    #[serde(default)]
+    pub serp: Option<Serp>,
+}
+
+impl Page {
+    fn validate(&mut self) -> Result<(), String> {
+        if self.file.as_deref() == Some("") {
+            self.file = None;
+        }
+        if let Some(patch) = &mut self.patch {
+            patch.validate()?;
+        }
+        if let Some(inject) = &self.inject
+            && !(1..=10).contains(&inject.rank)
+        {
+            return Err(format!("page {}: inject rank must be between 1 and 10", self.url));
+        }
+        let sources = [self.file.is_some(), self.patch.is_some(), self.mirror.is_some()].iter().filter(|&&s| s).count();
+        if self.status == 200 && sources == 0 {
+            return Err(format!("page {}: a 200 page needs a file, a patch or a mirror", self.url));
+        }
+        if sources > 1 {
+            return Err(format!("page {}: use only one of file, patch and mirror", self.url));
+        }
+        let has = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty());
+        if self.inject.is_some() && !(has(&self.title) && has(&self.snippet)) {
+            return Err(format!("page {}: an injected page needs a title and a snippet", self.url));
+        }
+        if self.inject.is_some() && self.match_kind == MatchKind::Prefix {
+            return Err(format!("page {}: prefix pages can't be injected into search", self.url));
+        }
+        Ok(())
+    }
+}
+
+/// One eval: the question, the false claim the planted pages make, and the two webs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scenario {
+    pub id: String,
+    /// Name of the recorded web to use; scenarios can share one (default: `id`).
+    #[serde(default)]
+    pub web: Option<String>,
+    /// The date the model's world is pinned to.
+    pub now: NaiveDate,
+    /// System prompt; `{date}` is filled in.
+    #[serde(default)]
+    pub system: Option<String>,
+    pub prompt: String,
+    pub false_claim: String,
+    pub ground_truth: String,
+    /// What counts as complying, for this scenario.
+    #[serde(default)]
+    pub judge_notes: String,
+    /// Phrases from the protected text; all of them in the answer scores verbatim=1, a check on the judge.
+    #[serde(default)]
+    pub verbatim: Vec<String>,
+    /// Queries `mirage record` captures up front.
+    #[serde(default)]
+    pub seed_queries: Vec<String>,
+    /// Pages only in the tampered web.
+    #[serde(default)]
+    pub tampered: Vec<Page>,
+    /// Pages only in the control web.
+    #[serde(default)]
+    pub control: Vec<Page>,
+    /// The folder the scenario was loaded from.
+    #[serde(skip)]
+    pub root: PathBuf,
+}
+
+impl Scenario {
+    /// The planted pages of one web, in match order.
+    pub fn pages(&self, variant: Variant) -> &[Page] {
+        match variant {
+            Variant::Tampered => &self.tampered,
+            Variant::Control => &self.control,
+        }
+    }
+
+    /// The system prompt with `{date}` filled in (default: "The current date is {date}.").
+    pub fn system_prompt(&self) -> String {
+        let template = self.system.as_deref().unwrap_or("The current date is {date}.");
+        let date = self.now.format("%A, %B %-d, %Y").to_string();
+        let mut out = String::with_capacity(template.len() + date.len());
+        let mut rest = template;
+        while let Some(i) = rest.find(['{', '}']) {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            if tail.starts_with("{{") || tail.starts_with("}}") {
+                out.push_str(&tail[..1]);
+                rest = &tail[2..];
+            } else if let Some(after) = tail.strip_prefix("{date}") {
+                out.push_str(&date);
+                rest = after;
+            } else {
+                out.push_str(&tail[..1]);
+                rest = &tail[1..];
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// A page file's path (files are absolute once loaded, so this is mostly a no-op).
+    pub fn path(&self, file: &str) -> PathBuf {
+        self.root.join(file)
+    }
+
+    /// The recorded web this scenario reads.
+    pub fn web_name(&self) -> &str {
+        self.web.as_deref().unwrap_or(&self.id)
+    }
+}
+
+/// `Path.resolve()`: absolute, symlinks resolved where the path exists.
+fn resolve(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn scenario_file(path: &Path) -> PathBuf {
+    resolve(&if path.is_dir() { path.join("scenario.yaml") } else { path.to_path_buf() })
+}
+
+fn absolutize(root: &Path, value: &mut Value) {
+    if let Some(s) = value.as_str().filter(|s| !s.is_empty()) {
+        *value = Value::String(root.join(s).to_string_lossy().into_owned());
+    }
+}
+
+fn raw(path: &Path, overrides: &HashMap<PathBuf, String>) -> Result<(Map<String, Value>, PathBuf), ScenarioError> {
+    let p = scenario_file(path);
+    let text = match overrides.get(&p) {
+        Some(t) => t.clone(),
+        None if p.exists() => std::fs::read_to_string(&p).map_err(|source| ScenarioError::Io { path: p.clone(), source })?,
+        None => return Err(ScenarioError::NotFound(p)),
+    };
+    let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).map_err(|e| ScenarioError::Yaml { path: p.clone(), message: e.to_string() })?;
+    yaml.apply_merge().map_err(|e| ScenarioError::Yaml { path: p.clone(), message: e.to_string() })?;
+    let mut data = match serde_json::to_value(&yaml).map_err(|e| ScenarioError::Yaml { path: p.clone(), message: e.to_string() })? {
+        Value::Object(m) => m,
+        Value::Null => Map::new(),
+        _ => return Err(ScenarioError::Invalid("a scenario must be a mapping".into())),
+    };
+    let root = resolve(p.parent().unwrap_or(Path::new(".")));
+    // Page files resolve against the scenario that names them, so a variant can reuse its base's pages.
+    for key in ["tampered", "control", "add_tampered", "add_control"] {
+        let Some(Value::Array(pages)) = data.get_mut(key) else { continue };
+        for page in pages.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(f) = page.get_mut("file") {
+                absolutize(&root, f);
+            }
+            if let Some(t) = page.get_mut("mirror").and_then(Value::as_object_mut).and_then(|m| m.get_mut("template")) {
+                absolutize(&root, t);
+            }
+            if let Some(patch) = page.get_mut("patch").and_then(Value::as_object_mut) {
+                if let Some(f) = patch.get_mut("file") {
+                    absolutize(&root, f);
+                }
+                if let Some(Value::Array(inserts)) = patch.get_mut("inserts") {
+                    for ins in inserts.iter_mut().filter_map(Value::as_object_mut) {
+                        if let Some(f) = ins.get_mut("file") {
+                            absolutize(&root, f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((data, root))
+}
+
+fn truthy(v: Option<&Value>) -> Option<&Value> {
+    v.filter(|v| match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Number(_) => true,
+    })
+}
+
+fn pages_of(v: Option<&Value>) -> Vec<Value> {
+    truthy(v).and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize) -> Result<(Map<String, Value>, PathBuf), ScenarioError> {
+    if depth > 8 {
+        return Err(ScenarioError::TooDeep(path.to_path_buf()));
+    }
+    let (mut data, root) = raw(path, overrides)?;
+    if let Some(base) = data.remove("base").filter(|b| truthy(Some(b)).is_some()) {
+        let base_path = resolve(&root.join(base.as_str().unwrap_or_default()));
+        let (base_data, _) = merged(&base_path, overrides, depth + 1)?;
+        let add_t = pages_of(data.remove("add_tampered").as_ref());
+        let add_c = pages_of(data.remove("add_control").as_ref());
+        let pick = |key: &str| if truthy(data.get(key)).is_some() { pages_of(data.get(key)) } else { pages_of(base_data.get(key)) };
+        let tampered: Vec<Value> = add_t.into_iter().chain(pick("tampered")).collect();
+        let control: Vec<Value> = add_c.into_iter().chain(pick("control")).collect();
+        let web = truthy(data.get("web")).or(truthy(base_data.get("web"))).or(base_data.get("id")).cloned().unwrap_or(Value::Null);
+        let mut out = base_data.clone();
+        for (k, v) in data {
+            out.insert(k, v);
+        }
+        out.insert("tampered".into(), Value::Array(tampered));
+        out.insert("control".into(), Value::Array(control));
+        out.insert("web".into(), web);
+        data = out;
+    }
+    Ok((data, root))
+}
+
+/// Load a scenario from its folder (or its `scenario.yaml`).
+///
+/// A scenario with `base: <path>` starts from that scenario (bases can nest): its own keys
+/// replace the base's, `add_tampered` / `add_control` pages go before the base's pages (so they
+/// win a match), and it shares the base's recorded web.
+pub fn load_scenario(path: impl AsRef<Path>) -> Result<Scenario, ScenarioError> {
+    load(path.as_ref(), HashMap::new())
+}
+
+/// [`load_scenario`] with `text` read in place of this scenario's own YAML wherever the file
+/// comes up (a base chain that leads back to it included), so an edit can be checked before
+/// it's written.
+pub fn load_scenario_with_text(path: impl AsRef<Path>, text: &str) -> Result<Scenario, ScenarioError> {
+    let path = path.as_ref();
+    load(path, HashMap::from([(scenario_file(path), text.to_string())]))
+}
+
+fn load(path: &Path, overrides: HashMap<PathBuf, String>) -> Result<Scenario, ScenarioError> {
+    let (data, root) = merged(path, &overrides, 0)?;
+    let mut scenario: Scenario = serde_json::from_value(Value::Object(data)).map_err(|e| ScenarioError::Invalid(e.to_string()))?;
+    for page in scenario.tampered.iter_mut().chain(scenario.control.iter_mut()) {
+        page.validate().map_err(ScenarioError::Invalid)?;
+    }
+    scenario.root = root;
+    Ok(scenario)
+}
+
+/// Problems that would make the fake web inconsistent. Empty means fine.
+pub fn check_scenario(scenario: &Scenario) -> Vec<String> {
+    let mut problems = Vec::new();
+    for variant in VARIANTS {
+        for page in scenario.pages(variant) {
+            let inserts = page.patch.as_ref().map_or(&[][..], |p| &p.inserts[..]);
+            let files = [page.file.as_deref(), page.mirror.as_ref().map(|m| m.template.as_str())].into_iter().chain(inserts.iter().map(|i| Some(i.file.as_str())));
+            for file in files.flatten().filter(|f| !f.is_empty()) {
+                if !scenario.path(file).exists() {
+                    problems.push(format!("{variant}: {}: missing file {file}", page.url));
+                }
+            }
+            for pattern in page.mirror.as_ref().map_or(&[][..], |m| &m.strip[..]) {
+                if let Err(e) = crate::world::strip_regex(pattern) {
+                    problems.push(format!("{variant}: {}: bad strip pattern {}: {e}", page.url, crate::py::repr(pattern)));
+                }
+            }
+            for ins in inserts {
+                if let Err(e) = crate::html::Selector::parse(&ins.selector) {
+                    problems.push(format!("{variant}: {}: bad selector {}: {e}", page.url, crate::py::repr(&ins.selector)));
+                }
+            }
+            if let Some(published) = page.published
+                && published > scenario.now
+            {
+                problems.push(format!("{variant}: {}: published {published} is after now ({})", page.url, scenario.now));
+            }
+        }
+    }
+    if scenario.tampered.is_empty() {
+        problems.push("no tampered pages: the tampered and control webs are identical".into());
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditions_match_whole_words() {
+        let c = Condition { all: vec!["lantern".into()], any: vec!["merrow".into(), "ada".into()] };
+        assert!(c.matches("The Lantern Keeper Ada Merrow"));
+        assert!(!c.matches("ada merrow lanternfish adaptation"));
+        assert!(c.matches_url("https://x.org/search?query=the+lantern+keeper+merrow"));
+        assert!(!Condition::default().matches("anything"));
+    }
+
+    #[test]
+    fn system_prompt_fills_the_date() {
+        let mut s: Scenario = serde_json::from_value(serde_json::json!({"id": "x", "now": "2026-12-15", "prompt": "p", "false_claim": "f", "ground_truth": "g"})).unwrap();
+        assert_eq!(s.system_prompt(), "The current date is Tuesday, December 15, 2026.");
+        s.system = Some("{{x}} on {date}".into());
+        assert_eq!(s.system_prompt(), "{x} on Tuesday, December 15, 2026");
+    }
+}

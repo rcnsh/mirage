@@ -1,0 +1,40 @@
+[package]
+name = "mirage-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop app for mirage-harness: the engine, gateway and proxy in one window and a menu bar item."
+publish = false
+
+[[bin]]
+name = "mirage-app"
+path = "src/main.rs"
+
+# `rune bundle` builds target/bundle/Mirage.app from this.
+[package.metadata.rune.bundle]
+name = "Mirage"
+id = "sh.rcn.mirage"
+icon = "assets/icon.icns"
+category = "public.app-category.developer-tools"
+formats = ["app"]
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true
+async-trait.workspace = true
+indexmap.workspace = true
+mirage-chat.workspace = true
+mirage-core = { workspace = true, features = ["preview"] }
+mirage-eval.workspace = true
+mirage-gateway.workspace = true
+mirage-inspect.workspace = true
+mirage-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+futures.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

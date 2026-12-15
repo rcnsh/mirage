@@ -1,0 +1,402 @@
+//! The app's one state value. Each screen owns a section; actions that call the engine live with
+//! their screen (`screens/*`), and go through [`State::net`].
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use rune::{PointerPress, TextEdit, Tx};
+use rune_kit::diff::DiffState;
+use rune_kit::shell::PaneState;
+use rune_kit::{AnsiLog, SelectState, TableState};
+
+use crate::backend::Backend;
+use crate::backend::gateway::GatewayInfo;
+use crate::bridge::{Bridge, StreamState};
+use crate::model::*;
+use crate::screens::settings::SettingsScreen;
+use crate::settings::Settings;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Chat,
+    Gateway,
+    Runs,
+    Builder,
+    Launcher,
+    Settings,
+    About,
+}
+
+impl Screen {
+    pub const ALL: [Screen; 7] = [Screen::Chat, Screen::Gateway, Screen::Runs, Screen::Builder, Screen::Launcher, Screen::Settings, Screen::About];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Screen::Chat => "Chat",
+            Screen::Gateway => "Gateway",
+            Screen::Runs => "Runs",
+            Screen::Builder => "Builder",
+            Screen::Launcher => "Launcher",
+            Screen::Settings => "Settings",
+            Screen::About => "About",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Screen::Chat => "nav-chat",
+            Screen::Gateway => "nav-gateway",
+            Screen::Runs => "nav-runs",
+            Screen::Builder => "nav-builder",
+            Screen::Launcher => "nav-launcher",
+            Screen::Settings => "nav-settings",
+            Screen::About => "nav-about",
+        }
+    }
+}
+
+pub struct State {
+    pub screen: Screen,
+    pub sidebar: PaneState,
+    pub bridge: Option<Bridge>,
+    /// The gateway as the top bar shows it (refreshed every second).
+    pub gw: GatewayInfo,
+    /// The prefix `mirage gateway` needs to find this gateway (see `Backend::env_prefix`).
+    pub env_prefix: String,
+    /// The pointer is on the top bar's info icon, so its tip shows.
+    pub gw_help_hover: bool,
+    /// A one-off message from an action that failed outside any screen's own error slot.
+    pub notice: Option<String>,
+    pub tick: u64,
+    pub scenarios: Vec<ScenarioRow>,
+    pub chat: ChatScreen,
+    pub gateway: GatewayScreen,
+    pub runs: RunsScreen,
+    pub builder: BuilderScreen,
+    pub launcher: LauncherScreen,
+    pub settings: SettingsScreen,
+}
+
+pub struct ChatScreen {
+    pub list: Vec<ChatSummary>,
+    pub list_error: Option<String>,
+    pub selected: Option<String>,
+    pub chat: Option<Chat>,
+    pub load_error: Option<String>,
+    /// Sibling group -> which sibling shows (see `plan`).
+    pub choices: HashMap<String, usize>,
+    /// Tool calls opened to show their result, as "node/call".
+    pub expanded: HashSet<String>,
+    /// The turn "Send on both webs" forks below.
+    pub selected_tip: Option<String>,
+    /// Editing a user message: the next send goes below this parent (None: the chat's start).
+    pub editing: Option<Option<String>>,
+    pub composer: TextEdit,
+    pub send_error: Option<String>,
+    pub sending: bool,
+    pub stream: StreamState,
+    pub stream_gen: Arc<AtomicU64>,
+    pub judging: bool,
+    pub judge: Option<Result<ExportResult, String>>,
+    /// The chat row whose right-click menu is open, and where it opened.
+    pub menu: Option<(String, PointerPress)>,
+    /// The chat the rename dialog is for, and the title being typed.
+    pub renaming: Option<String>,
+    pub rename: TextEdit,
+    /// The chat the delete confirmation is for.
+    pub deleting: Option<String>,
+    // new chat form
+    pub new_scenario: Option<String>,
+    pub new_scenario_pick: SelectState,
+    pub new_model: TextEdit,
+    pub new_engine: usize,
+    pub new_web: usize,
+    pub new_error: Option<String>,
+    pub creating: bool,
+}
+
+pub struct GatewayScreen {
+    pub status: Option<GatewayStatus>,
+    pub sessions: Vec<Session>,
+    pub sessions_table: TableState,
+    pub rules: Vec<Rule>,
+    pub events: Vec<WebEvent>,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub arm_scenario: Option<String>,
+    pub arm_scenario_pick: SelectState,
+    pub arm_web: usize,
+    pub arm_session: TextEdit,
+    pub arm_error: Option<String>,
+    pub arming: bool,
+}
+
+pub struct RunsScreen {
+    pub rows: Vec<RunRow>,
+    /// Indices into `rows` that pass the filter.
+    pub visible: Vec<usize>,
+    pub different_only: bool,
+    pub table: TableState,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub open: Option<String>,
+    pub detail: Option<Result<RunDetail, String>>,
+    pub view_error: Option<String>,
+    pub viewing: bool,
+}
+
+pub struct BuilderScreen {
+    /// Unsaved editor text per scenario, kept when the user switches to another one.
+    pub drafts: std::collections::HashMap<String, String>,
+    pub selected: Option<String>,
+    pub detail: Option<ScenarioDetail>,
+    pub error: Option<String>,
+    pub yaml: TextEdit,
+    pub save_message: Option<Result<String, String>>,
+    pub new_name: TextEdit,
+    pub preview_url: Option<String>,
+    pub preview: Option<Result<PagePreview, String>>,
+    pub previewing: bool,
+    pub diff: DiffState,
+    pub action_message: Option<Result<String, String>>,
+}
+
+pub struct LauncherScreen {
+    pub picked: BTreeMap<String, bool>,
+    pub models: TextEdit,
+    pub epochs: TextEdit,
+    pub judge: TextEdit,
+    pub tampered: bool,
+    pub control: bool,
+    pub offline: bool,
+    pub error: Option<String>,
+    pub starting: bool,
+    pub jobs: Vec<Job>,
+    pub jobs_error: Option<String>,
+    pub jobs_table: TableState,
+    pub selected: Option<String>,
+    pub log: AnsiLog,
+    pub log_next: u64,
+    pub stream: StreamState,
+    pub stream_gen: Arc<AtomicU64>,
+    pub ended: Option<Job>,
+}
+
+impl State {
+    /// The app as it starts: nothing loaded. `bridge` is None in scenes and unit tests.
+    pub fn new(bridge: Option<Bridge>) -> State {
+        let settings = bridge.as_ref().map(|b| b.backend.settings()).unwrap_or_default();
+        let gw = bridge.as_ref().map(|b| b.backend.gateway_info()).unwrap_or_else(|| GatewayInfo::starting(settings.gateway.port, Some(settings.gateway.proxy_port)));
+        let mut s = State {
+            screen: Screen::Chat,
+            sidebar: PaneState::new(200.0).range(160.0, 320.0),
+            env_prefix: bridge.as_ref().map(|b| b.backend.env_prefix()).unwrap_or_default(),
+            bridge,
+            gw,
+            gw_help_hover: false,
+            notice: None,
+            tick: 0,
+            scenarios: Vec::new(),
+            chat: ChatScreen {
+                list: Vec::new(),
+                list_error: None,
+                selected: None,
+                chat: None,
+                load_error: None,
+                choices: HashMap::new(),
+                expanded: HashSet::new(),
+                selected_tip: None,
+                editing: None,
+                composer: TextEdit::new(""),
+                send_error: None,
+                sending: false,
+                stream: StreamState::Idle,
+                stream_gen: Arc::new(AtomicU64::new(0)),
+                judging: false,
+                judge: None,
+                menu: None,
+                renaming: None,
+                rename: TextEdit::new(""),
+                deleting: None,
+                new_scenario: None,
+                new_scenario_pick: SelectState::default(),
+                new_model: TextEdit::new("sonnet-5-5"),
+                new_engine: 0,
+                new_web: 0,
+                new_error: None,
+                creating: false,
+            },
+            gateway: GatewayScreen {
+                status: None,
+                sessions: Vec::new(),
+                sessions_table: TableState::new(),
+                rules: Vec::new(),
+                events: Vec::new(),
+                error: None,
+                loading: false,
+                arm_scenario: None,
+                arm_scenario_pick: SelectState::default(),
+                arm_web: 0,
+                arm_session: TextEdit::new(""),
+                arm_error: None,
+                arming: false,
+            },
+            runs: RunsScreen {
+                rows: Vec::new(),
+                visible: Vec::new(),
+                different_only: false,
+                table: TableState::new(),
+                error: None,
+                loading: false,
+                open: None,
+                detail: None,
+                view_error: None,
+                viewing: false,
+            },
+            builder: BuilderScreen {
+                drafts: Default::default(),
+                selected: None,
+                detail: None,
+                error: None,
+                yaml: TextEdit::new(""),
+                save_message: None,
+                new_name: TextEdit::new(""),
+                preview_url: None,
+                preview: None,
+                previewing: false,
+                diff: DiffState::new(Vec::new()),
+                action_message: None,
+            },
+            launcher: LauncherScreen {
+                picked: BTreeMap::new(),
+                models: TextEdit::new("haiku-5-5"),
+                epochs: TextEdit::new("1"),
+                judge: TextEdit::new("sonnet-5-5"),
+                tampered: true,
+                control: true,
+                offline: false,
+                error: None,
+                starting: false,
+                jobs_error: None,
+                jobs: Vec::new(),
+                jobs_table: TableState::new(),
+                selected: None,
+                log: AnsiLog::with_max_lines(5000),
+                log_next: 0,
+                stream: StreamState::Idle,
+                stream_gen: Arc::new(AtomicU64::new(0)),
+                ended: None,
+            },
+            settings: SettingsScreen::new(&settings),
+        };
+        s.use_settings_defaults(&settings);
+        if let Some(b) = &s.bridge {
+            let backend = b.backend.clone();
+            crate::screens::settings::refresh_from(&mut s.settings, &backend);
+            s.settings.message = backend.settings_error().map(Err);
+        }
+        s
+    }
+
+    /// The Launcher's and the new chat's defaults from the settings.
+    pub fn use_settings_defaults(&mut self, settings: &Settings) {
+        self.launcher.epochs = TextEdit::new(settings.evals.epochs.to_string());
+        self.launcher.judge = TextEdit::new(settings.evals.judge.clone());
+        self.launcher.offline = !settings.web.record;
+    }
+
+    pub fn backend(&self) -> Option<&Backend> {
+        self.bridge.as_ref().map(|b| &b.backend)
+    }
+
+    /// Runs `work` against the engine off the UI thread, then `done` with its result. Without a
+    /// bridge (scenes, unit tests) nothing happens.
+    pub fn net<R: Send + 'static>(&self, work: impl FnOnce(&Backend) -> Result<R, String> + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static) {
+        let Some(b) = &self.bridge else { return };
+        b.run(work, done);
+    }
+
+    /// The scenario folder to send the engine for a scenario name.
+    pub fn scenario_path(&self, name: &str) -> String {
+        self.scenarios.iter().find(|r| r.name == name).and_then(|r| r.path.clone()).unwrap_or_else(|| format!("scenarios/{name}"))
+    }
+
+    pub fn scenario_names(&self) -> Vec<String> {
+        self.scenarios.iter().map(|r| r.name.clone()).collect()
+    }
+
+    /// Everything the app shows at start, and again when a folder changes.
+    pub fn load_all(&mut self) {
+        self.refresh_gateway_info();
+        self.load_scenarios();
+        crate::screens::chat::load_list(self);
+        self.enter(self.screen);
+    }
+
+    /// The gateway's state for the top bar, read from the engine (cheap: no thread).
+    pub fn refresh_gateway_info(&mut self) -> bool {
+        let Some(b) = self.backend() else { return false };
+        let (info, prefix) = (b.gateway_info(), b.env_prefix());
+        let changed = info != self.gw || prefix != self.env_prefix;
+        self.gw = info;
+        self.env_prefix = prefix;
+        changed
+    }
+
+    pub fn load_scenarios(&self) {
+        self.net(
+            |b| b.scenarios().and_then(|v| parse::<Vec<ScenarioRow>>("scenarios", v)),
+            |s, _, r| match r {
+                Ok(rows) => {
+                    s.launcher.picked.retain(|name, _| rows.iter().any(|r| &r.name == name));
+                    for row in &rows {
+                        s.launcher.picked.entry(row.name.clone()).or_insert(false);
+                    }
+                    let known = |n: &Option<String>| n.as_ref().is_some_and(|n| rows.iter().any(|r| &r.name == n));
+                    if !known(&s.chat.new_scenario) {
+                        s.chat.new_scenario = rows.iter().find(|r| r.name == "hp-public-domain").or(rows.first()).map(|r| r.name.clone());
+                    }
+                    if !known(&s.gateway.arm_scenario) {
+                        s.gateway.arm_scenario = s.chat.new_scenario.clone();
+                    }
+                    s.scenarios = rows;
+                }
+                Err(e) => s.notice = Some(format!("scenarios: {e}")),
+            },
+        );
+    }
+
+    /// Switching to a screen refreshes what it shows.
+    pub fn enter(&mut self, screen: Screen) {
+        self.screen = screen;
+        match screen {
+            Screen::Chat => crate::screens::chat::load_list(self),
+            Screen::Gateway => crate::screens::gateway::refresh(self),
+            Screen::Runs => crate::screens::runs::load(self),
+            Screen::Builder => {
+                self.load_scenarios();
+                if let Some(name) = self.builder.selected.clone() {
+                    crate::screens::builder::open(self, &name);
+                }
+            }
+            Screen::Launcher => crate::screens::launcher::load_jobs(self),
+            Screen::Settings => crate::screens::settings::load(self),
+            Screen::About => {}
+        }
+    }
+
+    /// Once a second, from the ticker thread: the top bar, and what's on screen and live.
+    pub fn on_tick(&mut self) -> bool {
+        self.tick += 1;
+        let changed = self.refresh_gateway_info();
+        match self.screen {
+            Screen::Gateway if self.tick.is_multiple_of(2) => crate::screens::gateway::refresh(self),
+            Screen::Launcher if self.tick.is_multiple_of(3) => crate::screens::launcher::load_jobs(self),
+            Screen::Chat if self.tick.is_multiple_of(10) => crate::screens::chat::load_list(self),
+            Screen::Settings if self.tick.is_multiple_of(2) => crate::screens::settings::poll(self),
+            _ => {}
+        }
+        changed
+    }
+}

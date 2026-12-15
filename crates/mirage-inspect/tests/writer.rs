@@ -1,0 +1,89 @@
+//! The streaming writer: the log on disk is readable while samples arrive, and final after finish.
+
+mod common;
+
+use common::build;
+use mirage_inspect::{Error, EvalLogReader, EvalLogWriter, EvalStatus, SampleId, read_eval_log};
+
+#[test]
+fn a_running_log_is_readable_after_each_flush_and_final_after_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let eval = build::spec();
+    let path = dir.path().join("logs").join(eval.log_file_name());
+    let mut writer = EvalLogWriter::create(&path, eval.clone(), build::plan()).unwrap();
+
+    let started = read_eval_log(&path, false).unwrap();
+    assert_eq!(started.status, EvalStatus::Started);
+    assert_eq!(started.eval, eval);
+    assert_eq!(started.samples.unwrap().len(), 0);
+
+    let samples = build::samples();
+    writer.write_sample(&samples[0]).unwrap();
+    let mut reader = EvalLogReader::open(&path).unwrap();
+    assert!(!reader.is_finished());
+    assert_eq!(reader.summaries().unwrap().len(), 1, "the journal holds the first summary");
+    assert_eq!(reader.sample(&samples[0].id, 1).unwrap(), samples[0]);
+
+    assert!(matches!(writer.write_sample(&samples[0]), Err(Error::DuplicateSample { .. })));
+    for sample in &samples[1..] {
+        writer.write_sample(sample).unwrap();
+    }
+    let header = writer.finish(build::finish()).unwrap();
+    assert_eq!(header.status, EvalStatus::Success);
+    assert!(header.reductions.is_some());
+
+    let log = read_eval_log(&path, false).unwrap();
+    assert_eq!(log.status, EvalStatus::Success);
+    assert_eq!(log.total_samples, Some(6));
+    assert!(log.results.as_ref().unwrap().scores[1].metrics["stderr"].value.is_nan());
+    let read: Vec<_> = log.samples.unwrap();
+    assert_eq!(read.len(), samples.len());
+    for sample in &samples {
+        assert!(read.contains(sample), "{} epoch {} changed on disk", sample.id, sample.epoch);
+    }
+    let mut reader = EvalLogReader::open(&path).unwrap();
+    assert!(reader.is_finished());
+    let summaries = reader.summaries().unwrap();
+    assert_eq!(summaries.len(), 6);
+    assert!(summaries.iter().filter(|s| s.id == SampleId::from("broken")).all(|s| s.error.is_some()));
+    let names = reader.member_names();
+    for member in ["_journal/start.json", "_journal/summaries/1.json", "_journal/summaries/6.json", "summaries.json", "reductions.json", "header.json", "samples/tampered_epoch_2.json"] {
+        assert!(names.iter().any(|n| n == member), "no {member}");
+    }
+    assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no temp files left beside the log");
+}
+
+#[test]
+fn flushes_can_be_batched_and_an_unfinished_log_stays_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batched.eval");
+    let mut writer = EvalLogWriter::create(&path, build::spec(), build::plan()).unwrap().flush_every(2);
+    let samples = build::samples();
+    writer.write_sample(&samples[0]).unwrap();
+    assert_eq!(EvalLogReader::open(&path).unwrap().sample_keys().len(), 0, "not flushed yet");
+    writer.write_sample(&samples[1]).unwrap();
+    writer.write_sample(&samples[2]).unwrap();
+    drop(writer);
+    let log = read_eval_log(&path, false).unwrap();
+    assert_eq!(log.status, EvalStatus::Started);
+    assert_eq!(log.samples.unwrap().len(), 2, "what was flushed survives an interrupted run");
+}
+
+#[test]
+fn samples_read_back_in_inspects_order_with_typed_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("order.eval");
+    let mut writer = EvalLogWriter::create(&path, build::spec(), build::plan()).unwrap();
+    let ids: Vec<SampleId> = vec!["9".into(), "b".into(), "10".into(), SampleId::Int(3), SampleId::Int(-10), SampleId::Int(-5)];
+    for id in &ids {
+        writer.write_sample(&mirage_inspect::EvalSample { id: id.clone(), epoch: 1, ..build::broken(1) }).unwrap();
+    }
+    drop(writer);
+    // inspect_ai's read_eval_log gives [-5, -10, 3, '10', '9', 'b'] for these ids
+    let want = vec![SampleId::Int(-5), SampleId::Int(-10), SampleId::Int(3), "10".into(), "9".into(), "b".into()];
+    let read: Vec<SampleId> = read_eval_log(&path, false).unwrap().samples.unwrap().into_iter().map(|s| s.id).collect();
+    assert_eq!(read, want);
+    let mut reader = EvalLogReader::open(&path).unwrap();
+    let lazily: Vec<SampleId> = reader.samples().map(|s| s.unwrap().id).collect();
+    assert_eq!(lazily, want);
+}

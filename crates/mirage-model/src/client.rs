@@ -1,0 +1,356 @@
+//! The Messages API client: plain and streamed calls, retried with backoff.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use rand::Rng;
+use reqwest::header::{HeaderMap, HeaderValue};
+
+use crate::error::Error;
+use crate::names::API_URL;
+use crate::stream::{Accumulator, SseDecoder, StreamEvent};
+use crate::tool_loop::Model;
+use crate::types::{Request, Response};
+
+/// The `anthropic-version` header: what the Python SDK (anthropic 2.21) under Inspect sent for mirage.
+pub const API_VERSION: &str = "2026-10-21";
+
+/// The beta the API wants alongside an OAuth bearer token; the SDK adds it whenever it sends `ANTHROPIC_AUTH_TOKEN`.
+pub const OAUTH_BETA: &str = "oauth-2025-04-20";
+
+/// How the client proves who it is.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Auth {
+    /// An API key, sent as `x-api-key`.
+    ApiKey(String),
+    /// A bearer token (an OAuth token, or a local proxy's), sent as `Authorization: Bearer`.
+    Bearer(String),
+    /// No credentials, for a local endpoint that needs none.
+    None,
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Auth::ApiKey(_) => "ApiKey(..)",
+            Auth::Bearer(_) => "Bearer(..)",
+            Auth::None => "None",
+        })
+    }
+}
+
+/// How long to wait between attempts.
+#[derive(Clone, Debug)]
+pub struct Backoff {
+    /// The wait before the first retry; it doubles each time.
+    pub initial: Duration,
+    /// The longest computed wait.
+    pub max: Duration,
+    /// Up to this much random time is added to each computed wait, so parallel callers spread out.
+    pub jitter: Duration,
+    /// The longest `retry-after` honoured.
+    pub max_retry_after: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Backoff { initial: Duration::from_secs(3), max: Duration::from_secs(120), jitter: Duration::from_secs(3), max_retry_after: Duration::from_secs(600) }
+    }
+}
+
+impl Backoff {
+    /// The wait before retry number `retry` (0 for the first): the server's `retry-after` if it sent one,
+    /// else exponential with jitter.
+    pub fn delay(&self, retry: u32, retry_after: Option<Duration>) -> Duration {
+        if let Some(wait) = retry_after {
+            return wait.min(self.max_retry_after);
+        }
+        let exp = self.initial.saturating_mul(2u32.saturating_pow(retry)).min(self.max);
+        let jitter = if self.jitter.is_zero() { Duration::ZERO } else { rand::rng().random_range(Duration::ZERO..=self.jitter) };
+        exp + jitter
+    }
+}
+
+/// Everything a `Client` needs.
+#[derive(Clone, Debug)]
+pub struct ClientConfig {
+    /// The API's base URL, without `/v1/messages`.
+    pub base_url: String,
+    /// The credentials.
+    pub auth: Auth,
+    /// The `anthropic-version` header.
+    pub api_version: String,
+    /// Betas sent with every request, merged with each request's own.
+    pub betas: Vec<String>,
+    /// How many times a failed call is retried (so up to `max_retries + 1` attempts).
+    pub max_retries: u32,
+    /// The deadline for one attempt, the whole streamed reply included. Inspect's was 30 minutes.
+    pub timeout: Duration,
+    /// The deadline for connecting.
+    pub connect_timeout: Duration,
+    /// The waits between attempts.
+    pub backoff: Backoff,
+}
+
+impl ClientConfig {
+    /// A config for `base_url` with `auth` and the default retries and timeouts.
+    pub fn new(base_url: impl Into<String>, auth: Auth) -> Self {
+        let betas = if matches!(auth, Auth::Bearer(_)) { vec![OAUTH_BETA.to_owned()] } else { vec![] };
+        ClientConfig {
+            base_url: base_url.into().trim().trim_end_matches('/').to_owned(),
+            auth,
+            api_version: API_VERSION.to_owned(),
+            betas,
+            max_retries: 10,
+            timeout: Duration::from_secs(30 * 60),
+            connect_timeout: Duration::from_secs(30),
+            backoff: Backoff::default(),
+        }
+    }
+
+    /// The config the process environment describes; see `from_vars`.
+    pub fn from_env() -> Result<Self, Error> {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    /// The config the variables `var` looks up describe, with the precedence the Python version had:
+    /// `ANTHROPIC_BASE_URL` (default the API); `ANTHROPIC_API_KEY` as `x-api-key` when set, else
+    /// `ANTHROPIC_AUTH_TOKEN` as a bearer token (with the OAuth beta, as the SDK sends it).
+    ///
+    /// `bridge_proxy_auth` in `models.py` copied the token into `ANTHROPIC_API_KEY` only so Inspect would start;
+    /// Inspect still sent the token as a bearer, which is what this does without touching the environment.
+    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, Error> {
+        let set = |name: &str| var(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let base_url = set("ANTHROPIC_BASE_URL").unwrap_or_else(|| API_URL.to_owned());
+        let auth = match (set("ANTHROPIC_API_KEY"), set("ANTHROPIC_AUTH_TOKEN")) {
+            (Some(key), _) => Auth::ApiKey(key),
+            (None, Some(token)) => Auth::Bearer(token),
+            (None, None) => return Err(Error::Config("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN".into())),
+        };
+        Ok(Self::new(base_url, auth))
+    }
+}
+
+/// A Messages API client. Cheap to clone; clones share one connection pool.
+#[derive(Clone, Debug)]
+pub struct Client {
+    http: reqwest::Client,
+    config: Arc<ClientConfig>,
+}
+
+impl Client {
+    /// A client set up from the environment (`ClientConfig::from_env`).
+    pub fn from_env() -> Result<Client, Error> {
+        Client::new(ClientConfig::from_env()?)
+    }
+
+    /// A client with `config`.
+    pub fn new(config: ClientConfig) -> Result<Client, Error> {
+        url::Url::parse(&config.base_url).map_err(|e| Error::Config(format!("bad base URL {:?}: {e}", config.base_url)))?;
+        let http = reqwest::Client::builder().connect_timeout(config.connect_timeout).build()?;
+        Ok(Client { http, config: Arc::new(config) })
+    }
+
+    /// The client's config.
+    pub fn config(&self) -> &ClientConfig {
+        &self.config
+    }
+
+    /// The headers a call to `request` carries.
+    pub fn headers(&self, request: &Request) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        let mut put = |name: &'static str, value: &str| {
+            if let Ok(v) = HeaderValue::from_str(value) {
+                headers.insert(name, v);
+            }
+        };
+        put("content-type", "application/json");
+        put("anthropic-version", &self.config.api_version);
+        match &self.config.auth {
+            Auth::ApiKey(key) => put("x-api-key", key),
+            Auth::Bearer(token) => put("authorization", &format!("Bearer {token}")),
+            Auth::None => {}
+        }
+        let mut betas: Vec<&str> = Vec::new();
+        for beta in self.config.betas.iter().chain(&request.betas) {
+            if !betas.contains(&beta.as_str()) {
+                betas.push(beta);
+            }
+        }
+        if !betas.is_empty() {
+            put("anthropic-beta", &betas.join(","));
+        }
+        headers
+    }
+
+    /// Sends `request` once; an error status becomes an `Error`.
+    async fn send(&self, request: &Request, stream: bool) -> Result<reqwest::Response, Error> {
+        let mut body = request.clone();
+        body.stream = stream.then_some(true);
+        let mut headers = self.headers(request);
+        headers.insert("accept", HeaderValue::from_static(if stream { "text/event-stream" } else { "application/json" }));
+        let response = self.http.post(format!("{}/v1/messages", self.config.base_url)).headers(headers).timeout(self.config.timeout).json(&body).send().await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let headers = response.headers().clone();
+        let text = response.text().await.unwrap_or_default();
+        Err(Error::from_response(status.as_u16(), &headers, text))
+    }
+
+    async fn with_retries<T, Fut: Future<Output = Result<T, Error>>>(&self, mut attempt: impl FnMut() -> Fut) -> Result<T, Error> {
+        let mut retries = 0;
+        loop {
+            match attempt().await {
+                Err(e) if e.is_retryable() && retries < self.config.max_retries => {
+                    tokio::time::sleep(self.config.backoff.delay(retries, e.retry_after())).await;
+                    retries += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// One reply, not streamed. Retried on rate limits, overload and server errors.
+    pub async fn create(&self, request: &Request) -> Result<Response, Error> {
+        self.with_retries(|| async {
+            let response = self.send(request, false).await?;
+            let bytes = response.bytes().await?;
+            Ok(serde_json::from_slice(&bytes)?)
+        })
+        .await
+    }
+
+    /// One reply, streamed and put back together. Inspect streamed every mirage call (it streams from
+    /// `max_tokens` 8192), so this is what the `Model` impl uses. A stream that fails partway is retried whole.
+    pub async fn create_streamed(&self, request: &Request) -> Result<Response, Error> {
+        self.with_retries(|| async {
+            let response = self.send(request, true).await?;
+            let mut body = response.bytes_stream();
+            let mut decoder = SseDecoder::new();
+            let mut acc = Accumulator::new();
+            while let Some(chunk) = body.next().await {
+                for frame in decoder.push(&chunk?) {
+                    acc.push(&frame.parse()?)?;
+                }
+            }
+            if let Some(frame) = decoder.finish() {
+                acc.push(&frame.parse()?)?;
+            }
+            acc.finish()
+        })
+        .await
+    }
+
+    /// The reply's events as they arrive. Opening the stream is retried; once events flow, a failure is
+    /// yielded and the stream ends. An `error` event is yielded as an event, as the API sent it
+    /// (`Accumulator::push` turns it into an `Error`).
+    pub fn stream(&self, request: &Request) -> BoxStream<'static, Result<StreamEvent, Error>> {
+        let client = self.clone();
+        let request = request.clone();
+        async_stream::stream! {
+            let response = match client.with_retries(|| client.send(&request, true)).await {
+                Ok(response) => response,
+                Err(e) => {
+                    yield Err(e);
+                    return;
+                }
+            };
+            let mut body = response.bytes_stream();
+            let mut decoder = SseDecoder::new();
+            while let Some(chunk) = body.next().await {
+                match chunk {
+                    Ok(chunk) => {
+                        for frame in decoder.push(&chunk) {
+                            yield frame.parse();
+                        }
+                    }
+                    Err(e) => {
+                        yield Err(e.into());
+                        return;
+                    }
+                }
+            }
+            if let Some(frame) = decoder.finish() {
+                yield frame.parse();
+            }
+        }
+        .boxed()
+    }
+}
+
+#[async_trait::async_trait]
+impl Model for Client {
+    async fn generate(&self, request: &Request) -> Result<Response, Error> {
+        self.create_streamed(request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn credentials_precedence() {
+        let c = ClientConfig::from_vars(vars(&[("ANTHROPIC_API_KEY", "key"), ("ANTHROPIC_AUTH_TOKEN", "tok")])).unwrap();
+        assert_eq!((c.auth, c.base_url.as_str()), (Auth::ApiKey("key".into()), API_URL));
+        assert!(c.betas.is_empty());
+
+        let c = ClientConfig::from_vars(vars(&[("ANTHROPIC_AUTH_TOKEN", "tok"), ("ANTHROPIC_BASE_URL", "http://127.0.0.1:8317/")])).unwrap();
+        assert_eq!((c.auth, c.base_url.as_str()), (Auth::Bearer("tok".into()), "http://127.0.0.1:8317"));
+        assert_eq!(c.betas, [OAUTH_BETA]);
+
+        let c = ClientConfig::from_vars(vars(&[("ANTHROPIC_API_KEY", " "), ("ANTHROPIC_AUTH_TOKEN", "tok")])).unwrap();
+        assert_eq!(c.auth, Auth::Bearer("tok".into()), "an empty key is no key");
+
+        assert!(matches!(ClientConfig::from_vars(vars(&[])), Err(Error::Config(_))));
+    }
+
+    #[test]
+    fn headers_carry_auth_and_merged_betas() {
+        let client = Client::new(ClientConfig::new(API_URL, Auth::ApiKey("key".into()))).unwrap();
+        let mut req = Request::for_model("haiku-5-5");
+        let h = client.headers(&req);
+        assert_eq!(h["x-api-key"], "key");
+        assert!(h.get("authorization").is_none());
+        assert_eq!(h["anthropic-version"], API_VERSION);
+        assert_eq!(h["anthropic-beta"], "thinking-binding-controls-2026-08-01");
+
+        let client = Client::new(ClientConfig::new(API_URL, Auth::Bearer("tok".into()))).unwrap();
+        req.betas.push(OAUTH_BETA.into());
+        let h = client.headers(&req);
+        assert_eq!(h["authorization"], "Bearer tok");
+        assert!(h.get("x-api-key").is_none());
+        assert_eq!(h["anthropic-beta"], "oauth-2025-04-20,thinking-binding-controls-2026-08-01");
+
+        let client = Client::new(ClientConfig::new(API_URL, Auth::None)).unwrap();
+        let h = client.headers(&Request::for_model("claude-sonnet-4-5"));
+        assert!(h.get("authorization").is_none() && h.get("x-api-key").is_none() && h.get("anthropic-beta").is_none());
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_its_cap_and_honours_retry_after() {
+        let b = Backoff { initial: Duration::from_secs(1), max: Duration::from_secs(5), jitter: Duration::ZERO, max_retry_after: Duration::from_secs(60) };
+        let waits: Vec<u64> = (0..5).map(|n| b.delay(n, None).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 5, 5]);
+        assert_eq!(b.delay(0, Some(Duration::from_secs(30))), Duration::from_secs(30));
+        assert_eq!(b.delay(0, Some(Duration::from_secs(600))), Duration::from_secs(60));
+        let j = Backoff { jitter: Duration::from_millis(500), ..b };
+        assert!((0..50).map(|_| j.delay(0, None)).all(|d| d >= Duration::from_secs(1) && d <= Duration::from_millis(1500)));
+    }
+
+    #[test]
+    fn auth_debug_hides_secrets() {
+        assert_eq!(format!("{:?}", Auth::ApiKey("sk-secret".into())), "ApiKey(..)");
+    }
+}

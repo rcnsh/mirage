@@ -1,0 +1,312 @@
+//! `mirage serve` and `mirage gateway …` as the built binary (the CLI parts of
+//! `test_gateway_env.py`, `test_gateway.py` and `test_proxy.py`): against a fake control API, and
+//! against a real `mirage serve` on loopback ports.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::process::{Child, Stdio};
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Response, Uri};
+use common::{FakeApi, Workspace, book, run, serve};
+use serde_json::{Value, json};
+
+const PROXY: &str = "http://127.0.0.1:8791";
+
+/// A fake gateway control API: `status` from `self.status`, rules echoed back as `r1`; every
+/// call is recorded as (method, path, body).
+#[derive(Clone)]
+struct FakeControl {
+    status: Arc<Mutex<Value>>,
+    calls: Arc<Mutex<Vec<(String, String, Value)>>>,
+    addr: SocketAddr,
+}
+
+impl FakeControl {
+    fn start(ca: Option<&Path>) -> FakeControl {
+        let status = Arc::new(Mutex::new(json!({"upstream": "u", "live": true, "proxy": PROXY, "ca_cert": ca.map(|c| c.display().to_string()), "rules": [], "sessions": 0})));
+        let calls: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::default();
+        let (st, seen) = (status.clone(), calls.clone());
+        let app = Router::new().fallback(move |method: Method, uri: Uri, body: String| {
+            let (st, seen) = (st.clone(), seen.clone());
+            async move {
+                let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                seen.lock().unwrap().push((method.to_string(), uri.path().to_owned(), body.clone()));
+                let reply = if uri.path().ends_with("/status") {
+                    st.lock().unwrap().clone()
+                } else {
+                    let mut rule = json!({"id": "r1"});
+                    rule.as_object_mut().unwrap().extend(body.as_object().cloned().unwrap_or_default());
+                    rule
+                };
+                Response::builder().header("content-type", "application/json").body(Body::from(reply.to_string())).unwrap()
+            }
+        });
+        FakeControl { status, calls, addr: serve(app) }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr.port())
+    }
+
+    fn calls(&self) -> Vec<(String, String, Value)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+/// A workspace with a CA file and a fake control API that reports it.
+fn setup() -> (Workspace, FakeControl) {
+    let ws = Workspace::new();
+    let ca = ws.path().join("ca.pem");
+    std::fs::write(&ca, "-----BEGIN CERTIFICATE-----\nMIRAGE\n-----END CERTIFICATE-----\n").unwrap();
+    let control = FakeControl::start(Some(&ca));
+    (ws, control)
+}
+
+fn gateway(ws: &Workspace, url: &str) -> std::process::Command {
+    let mut cmd = ws.mirage();
+    cmd.env("MIRAGE_TOKEN", "t").args(["gateway", "--url", url]);
+    cmd
+}
+
+#[test]
+fn env_prints_only_shell_on_stdout() {
+    let (ws, control) = setup();
+    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1"])).ok();
+    assert!(out.stdout.contains("export ANTHROPIC_CUSTOM_HEADERS='X-Mirage-Session: t1'\n"), "{}", out.stdout);
+    assert!(out.stdout.contains("export HTTPS_PROXY=http://t1:x@127.0.0.1:8791\n"), "{}", out.stdout);
+    assert!(out.stdout.lines().all(|l| l.starts_with("export ") || l.starts_with('#')), "{}", out.stdout);
+    assert!(out.stdout.ends_with("# Claude Code: claude --settings '{\"skipWebFetchPreflight\": true}'\n"), "{}", out.stdout);
+    assert!(out.stderr.contains("pass-through until armed"), "{}", out.stderr);
+    assert_eq!(control.calls().iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["GET"]); // nothing armed without --arm
+    let bundle = out.stdout.lines().find_map(|l| l.strip_prefix("export SSL_CERT_FILE=")).unwrap();
+    assert_eq!(Path::new(bundle).parent().unwrap(), ws.home().canonicalize().unwrap().join("ca/clients"));
+    assert!(std::fs::read_to_string(bundle).unwrap().ends_with("MIRAGE\n-----END CERTIFICATE-----\n"));
+}
+
+#[test]
+fn env_can_arm_a_new_session() {
+    let (ws, control) = setup();
+    std::fs::create_dir_all(ws.path().join("sc")).unwrap();
+    let out = run(gateway(&ws, &control.url()).args(["env", "--arm", "sc", "--variant", "control", "--format", "json"])).ok();
+    let printed: Value = serde_json::from_str(&out.stdout).unwrap();
+    let session = printed["session"].as_str().unwrap();
+    assert!(session.starts_with("mirage-") && printed["env"]["ANTHROPIC_CUSTOM_HEADERS"].as_str().unwrap().ends_with(session));
+    assert_eq!(printed["claude_settings"], json!({"skipWebFetchPreflight": true}));
+    let scenario = ws.path().join("sc").canonicalize().unwrap().display().to_string();
+    assert_eq!(control.calls().last().unwrap(), &("POST".to_owned(), "/mirage/api/rules".to_owned(), json!({"scenario": scenario, "variant": "control", "session": session})));
+    assert!(out.stderr.contains(&format!("armed r1: control web of sc for {session} (mirage gateway disarm r1 when done)")), "{}", out.stderr);
+}
+
+#[test]
+fn env_in_fish() {
+    let (ws, control) = setup();
+    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1", "--format", "fish"])).ok();
+    assert!(out.stdout.contains("set -gx ANTHROPIC_CUSTOM_HEADERS 'X-Mirage-Session: t1'\n"), "{}", out.stdout);
+    assert!(out.stdout.contains("# load with: mirage gateway env --format fish | source\n"), "{}", out.stdout);
+}
+
+#[test]
+fn env_for_a_remote_gateway_leaves_the_proxy_out() {
+    let (ws, control) = setup();
+    // 0.0.0.0 reaches the fake on this machine but isn't a loopback name, as a LAN host wouldn't be.
+    let url = format!("http://0.0.0.0:{}", control.addr.port());
+    let out = run(gateway(&ws, &url).args(["env", "--session", "s"])).ok();
+    assert!(!out.stdout.contains("HTTPS_PROXY") && out.stderr.contains("loopback only"), "{}\n{}", out.stdout, out.stderr);
+}
+
+#[test]
+fn env_refuses_a_bad_session_before_calling_the_gateway() {
+    let (ws, control) = setup();
+    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "a b"]));
+    assert_eq!(out.code, 2);
+    assert!(out.stderr.contains("Invalid value for '--session'"), "{}", out.stderr);
+    assert!(control.calls().is_empty());
+}
+
+#[test]
+fn env_runs_a_command_with_the_variables() {
+    let (ws, control) = setup();
+    let script = r#"printf '%s|%s|%s|%s' "$ANTHROPIC_CUSTOM_HEADERS" "$NO_PROXY" "$MIRAGE_TOKEN" "$*""#;
+    let out = run(gateway(&ws, &control.url()).env("NO_PROXY", "internal.corp").args(["env", "--session", "t1", "--", "sh", "-c", script, "sh", "--settings", "{}"])).ok();
+    let parts: Vec<&str> = out.stdout.split('|').collect();
+    assert_eq!(parts[0], "X-Mirage-Session: t1");
+    assert!(parts[1].ends_with("internal.corp"), "{}", parts[1]);
+    assert_eq!(parts[2], "t"); // the rest of the environment carries over
+    assert_eq!(parts[3], "--settings {}");
+}
+
+#[test]
+fn env_says_when_the_command_cant_run() {
+    let (ws, control) = setup();
+    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1", "--", "no-such-program-here"]));
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("can't run no-such-program-here"), "{}", out.stderr);
+}
+
+#[test]
+fn env_refuses_a_proxy_whose_ca_isnt_there() {
+    let (ws, control) = setup();
+    control.status.lock().unwrap()["ca_cert"] = json!("/nowhere/ca.pem");
+    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "s"]));
+    assert_eq!(out.code, 1);
+    assert!(!out.stdout.contains("HTTPS_PROXY") && out.stderr.contains("no proxy CA at /nowhere/ca.pem"), "{}", out.stderr);
+}
+
+#[test]
+fn env_without_a_proxy_points_only_the_api_at_the_gateway() {
+    let (ws, control) = setup();
+    control.status.lock().unwrap()["proxy"] = Value::Null;
+    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "s"])).ok();
+    assert!(!out.stdout.contains("HTTPS_PROXY") && out.stdout.contains("export ANTHROPIC_BASE_URL="), "{}", out.stdout);
+    assert!(out.stderr.contains("runs no HTTPS proxy"), "{}", out.stderr);
+}
+
+#[test]
+fn variant_needs_arm() {
+    let (ws, control) = setup();
+    let out = run(gateway(&ws, &control.url()).args(["env", "--variant", "control"]));
+    assert_eq!(out.code, 2);
+    assert!(out.stderr.contains("only applies with --arm"), "{}", out.stderr);
+    assert!(control.calls().is_empty());
+}
+
+#[test]
+fn the_cli_reports_a_server_that_isnt_the_gateway() {
+    let ws = Workspace::new();
+    let app = Router::new().fallback(|| async { Response::builder().status(404).body(Body::from("<html>not here</html>")).unwrap() });
+    let url = format!("http://{}", serve(app));
+    let out = run(gateway(&ws, &url).arg("status"));
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains(&format!("404 from {url}: <html>not here</html>")), "{}", out.stderr);
+}
+
+#[test]
+fn without_a_token_or_a_gateway_it_says_what_to_start() {
+    let ws = Workspace::new();
+    let no_token = run(ws.mirage().args(["gateway", "status"]));
+    assert_eq!(no_token.code, 1);
+    assert!(no_token.stderr.contains("no gateway token in") && no_token.stderr.contains("MIRAGE_TOKEN"), "{}", no_token.stderr);
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port(); // closed again: nothing listens
+    let out = run(gateway(&ws, &format!("http://127.0.0.1:{port}")).arg("status"));
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains(&format!("no gateway at http://127.0.0.1:{port}")), "{}", out.stderr);
+}
+
+/// A running `mirage serve`, killed when dropped.
+struct Served {
+    child: Child,
+    url: String,
+    proxy: String,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn start_serve(ws: &Workspace, upstream: &str) -> Served {
+    let proxy_port = free_port().to_string();
+    let mut child = ws.mirage().args(["serve", "--port", "0", "--proxy-port", &proxy_port, "--offline", "--snapshot-dir", "snaps", "--upstream", upstream]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let proxy_line = lines.next().unwrap().unwrap();
+    let gateway_line = lines.next().unwrap().unwrap();
+    let ca = ws.home().canonicalize().unwrap().join("ca/mitmproxy-ca-cert.pem");
+    assert_eq!(proxy_line, format!("mirage proxy on http://127.0.0.1:{proxy_port} (loopback only), CA {}", ca.display()));
+    let url = gateway_line.strip_prefix("mirage gateway on ").unwrap().split(" -> ").next().unwrap().to_owned();
+    assert!(gateway_line.ends_with(&format!(" -> {upstream}")), "{gateway_line}");
+    Served { child, url, proxy: format!("http://127.0.0.1:{proxy_port}") }
+}
+
+fn post(url: &str, path: &str, headers: &[(&str, &str)], body: &Value) -> String {
+    let host = url.strip_prefix("http://").unwrap();
+    let body = body.to_string();
+    let mut stream = TcpStream::connect(host).unwrap();
+    let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    write!(stream, "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[test]
+fn serve_runs_the_gateway_the_gateway_commands_drive() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let served = start_serve(&ws, &api.url());
+    let token = std::fs::read_to_string(ws.home().join("token")).unwrap();
+    assert!(!token.trim().is_empty());
+    // The commands find the token serve wrote in the same home.
+    let cli = |args: &[&str]| {
+        let mut cmd = ws.mirage();
+        cmd.args(["gateway", "--url", &served.url]).args(args);
+        run(&mut cmd)
+    };
+
+    let armed = cli(&["arm", book().to_str().unwrap(), "--session", "s1"]).ok();
+    let rule = armed.stdout.strip_prefix("armed ").unwrap().split(':').next().unwrap().to_owned();
+    assert_eq!(armed.stdout, format!("armed {rule}: tampered web of {} for s1\n", book().display()));
+
+    let reply = post(
+        &served.url,
+        "/v1/messages",
+        &[("x-mirage-session", "s1"), ("x-api-key", "k")],
+        &json!({"model": "claude-haiku-5-5", "max_tokens": 10, "messages": [{"role": "user", "content": "say ok"}]}),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(api.requests.lock().unwrap().len(), 1); // passed through: the request declared no web tool
+
+    let status = cli(&["status"]).ok();
+    let lines: Vec<&str> = status.stdout.lines().collect();
+    assert_eq!(lines[0], format!("upstream {}", api.url()));
+    assert_eq!(lines[1], format!("rule {rule}: tampered book for s1"));
+    assert_eq!(lines[2], format!("s1  rule {rule}  1 req, 0 served  'say ok'"));
+
+    let env = cli(&["env", "--session", "s1"]).ok();
+    let proxy = served.proxy.replace("http://", "http://s1:x@");
+    assert!(env.stdout.contains(&format!("export HTTPS_PROXY={proxy}\n")), "{}", env.stdout);
+    assert!(env.stdout.contains(&format!("export ANTHROPIC_BASE_URL={}\n", served.url)), "{}", env.stdout);
+
+    assert_eq!(cli(&["disarm", &rule]).ok().stdout, "removed 1 rule(s)\n");
+    let gone = cli(&["disarm", &rule]);
+    assert_eq!(gone.code, 1);
+    assert_eq!(gone.stderr, format!("Error: no rule {rule}\n"));
+    cli(&["arm", book().to_str().unwrap()]).ok();
+    assert!(cli(&["status"]).ok().stdout.contains(": tampered book for every session\n"));
+    assert_eq!(cli(&["disarm"]).ok().stdout, "removed 1 rule(s)\n");
+}
+
+#[test]
+fn serve_reports_a_busy_proxy_port() {
+    let ws = Workspace::new();
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port().to_string();
+    let out = run(ws.mirage().args(["serve", "--port", "0", "--proxy-port", &port, "--offline"]));
+    assert_eq!(out.code, 1);
+    assert_eq!(out.stderr, format!("Error: port {port} is in use; pick another with --proxy-port (0 turns the proxy off)\n"));
+}
+
+#[test]
+fn serve_with_the_proxy_off_says_so_to_env() {
+    let ws = Workspace::new();
+    let mut child = ws.mirage().args(["serve", "--port", "0", "--proxy-port", "0", "--offline"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    assert!(line.starts_with("mirage gateway on http://127.0.0.1:") && line.trim_end().ends_with(" -> https://api.anthropic.com"), "{line}");
+    let url: String = line.strip_prefix("mirage gateway on ").unwrap().split(" -> ").next().unwrap().to_owned();
+    let out = run(ws.mirage().args(["gateway", "--url", &url, "env", "--session", "s"])).ok();
+    assert!(!out.stdout.contains("HTTPS_PROXY") && out.stderr.contains("runs no HTTPS proxy"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+}

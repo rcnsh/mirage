@@ -1,0 +1,240 @@
+//! Port of the gateway parts of `tests/test_gateway_env.py`: the variables `mirage gateway env`
+//! gives a client, the CA files, the token and the default upstream. The command itself is the
+//! CLI crate's.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use http::{HeaderMap, HeaderName, HeaderValue};
+use mirage_core::urls::urlsplit;
+use mirage_gateway::clientenv::{Existing, Format, ca_files, claude_settings, client_env, is_loopback, new_session, render};
+use mirage_gateway::home::{API_URL, default_upstream, load_token, mirage_home, resolve, token_path};
+use mirage_gateway::proxy::session_from_proxy_auth;
+use mirage_gateway::{Gateway, GatewayConfig, StartError, session_id};
+use serde_json::{Value, json};
+
+const GW: &str = "http://127.0.0.1:8790";
+const PROXY: &str = "http://127.0.0.1:8791";
+
+fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+#[test]
+fn the_env_names_one_session_to_the_gateway_and_the_proxy() {
+    let e = client_env(GW, "my-test.1~a", Some(PROXY), Some("/ca.pem"), None, Existing::default()).unwrap();
+    assert_eq!(e["ANTHROPIC_BASE_URL"], GW);
+    let (name, value) = e["ANTHROPIC_CUSTOM_HEADERS"].split_once(": ").unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(HeaderName::from_bytes(name.to_lowercase().as_bytes()).unwrap(), HeaderValue::from_str(value).unwrap());
+    assert_eq!(session_id(&headers, None).as_deref(), Some("my-test.1~a"));
+    let proxy = url::Url::parse(&e["HTTPS_PROXY"]).unwrap();
+    // Clients decode the URL's username before they send it.
+    let user = percent_decode(proxy.username());
+    let password = proxy.password().unwrap();
+    let auth = format!("Basic {}", B64.encode(format!("{user}:{password}")));
+    assert_eq!(session_from_proxy_auth(Some(&auth)).as_deref(), Some("my-test.1~a"));
+    assert!(!password.is_empty()); // undici sends credentials only with a password
+    assert_eq!(proxy.host_str(), Some("127.0.0.1"));
+    assert_eq!(proxy.port(), Some(8791));
+    assert!(e["NO_PROXY"].split(',').any(|h| h == "127.0.0.1")); // API calls to the gateway never go through the proxy
+    assert_eq!(e["NODE_EXTRA_CA_CERTS"], "/ca.pem");
+    assert!(!e.contains_key("SSL_CERT_FILE")); // no bundle given
+}
+
+fn percent_decode(s: &str) -> String {
+    url::form_urlencoded::parse(format!("x={}", s.replace('+', "%2B")).as_bytes()).next().unwrap().1.into_owned()
+}
+
+#[test]
+fn without_a_proxy_only_the_api_is_set() {
+    let e = client_env(GW, "s", None, None, None, Existing::default()).unwrap();
+    let mut names: Vec<&str> = e.keys().map(String::as_str).collect();
+    names.sort();
+    assert_eq!(names, ["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"]);
+}
+
+#[test]
+fn a_gateway_on_another_host_skips_the_proxy_for_it() {
+    let e = client_env("http://gw.lan:8790", "s", Some(PROXY), None, None, Existing::default()).unwrap();
+    assert_eq!(e["NO_PROXY"].split(',').next(), Some("gw.lan"));
+}
+
+#[test]
+fn session_names_that_break_a_header_are_refused() {
+    for bad in ["", "a b", "a\nX-Other: 1", "tab\there", "a:b", "a%41", "a\\b", "a@b", "a/b", "mirage", "-"] {
+        assert!(client_env(GW, bad, Some(PROXY), None, None, Existing::default()).is_err(), "{bad:?}");
+    }
+    assert!(new_session().starts_with("mirage-"));
+    assert!(client_env(GW, &new_session(), Some(PROXY), None, None, Existing::default()).is_ok());
+}
+
+#[test]
+fn the_sh_output_evaluates_to_the_same_values() {
+    let existing = Existing { headers: Some("X-Proxy-Key: it's\\$x"), no_proxy: None };
+    let e = client_env(GW, "s", Some(PROXY), Some("/ca.pem"), Some("/it's $HOME/b\\undle.pem"), existing).unwrap();
+    let script = format!("{}\nprintf \"%s|%s\" \"$ANTHROPIC_CUSTOM_HEADERS\" \"$SSL_CERT_FILE\"", render(&e, Format::Sh, "s"));
+    let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "X-Proxy-Key: it's\\$x\nX-Mirage-Session: s|/it's $HOME/b\\undle.pem");
+}
+
+#[test]
+fn the_fish_output_evaluates_to_the_same_values() {
+    let e = client_env(GW, "s", Some(PROXY), Some("/ca.pem"), Some("/it's $HOME/b\\undle.pem"), Existing::default()).unwrap();
+    let script = format!("{}\nprintf \"%s\" \"$SSL_CERT_FILE\"", render(&e, Format::Fish, "s"));
+    let Ok(out) = std::process::Command::new("fish").args(["--no-config", "-c", &script]).output() else {
+        eprintln!("skipped: fish isn't installed");
+        return;
+    };
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "/it's $HOME/b\\undle.pem");
+}
+
+#[test]
+fn the_output_hints_how_to_load_it_and_claude_codes_settings() {
+    let e = client_env(GW, "t1", None, None, None, Existing::default()).unwrap();
+    let sh = render(&e, Format::Sh, "t1");
+    assert!(sh.contains("export ANTHROPIC_CUSTOM_HEADERS='X-Mirage-Session: t1'"));
+    assert!(sh.lines().all(|l| l.starts_with("export ") || l.starts_with('#')));
+    assert!(sh.ends_with(r#"# Claude Code: claude --settings '{"skipWebFetchPreflight": true}'"#));
+    let out: Value = serde_json::from_str(&render(&e, Format::Json, "t1")).unwrap();
+    assert_eq!(out["session"], "t1");
+    assert_eq!(out["claude_settings"], json!({"skipWebFetchPreflight": true}));
+    assert_eq!(out["claude_settings"], claude_settings());
+    assert_eq!(out["env"]["ANTHROPIC_BASE_URL"], GW);
+}
+
+#[test]
+fn existing_custom_headers_are_kept_and_an_old_session_replaced() {
+    let existing = Existing { headers: Some("X-Proxy-Key: k\n x-mirage-session : old\nX-Mirage-Session: older\n"), no_proxy: None };
+    let e = client_env(GW, "new", None, None, None, existing).unwrap();
+    assert_eq!(e["ANTHROPIC_CUSTOM_HEADERS"], "X-Proxy-Key: k\nX-Mirage-Session: new");
+}
+
+fn pem(name: &str) -> String {
+    format!("-----BEGIN CERTIFICATE-----\n{name}\n-----END CERTIFICATE-----")
+}
+
+fn write(dir: &Path, name: &str, text: &str) -> String {
+    let p = dir.join(name);
+    std::fs::write(&p, text).unwrap();
+    p.display().to_string()
+}
+
+#[test]
+fn the_ca_files_keep_what_the_client_already_trusts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let mirage = write(d, "MIRAGE.pem", &format!("{}\n", pem("MIRAGE")));
+    let corp = write(d, "CORP.pem", &format!("{}\n", pem("CORP")));
+    let nodex = write(d, "NODEX.pem", &format!("{}\n", pem("NODEX")));
+    let roots = format!("{}\n# comment\n{}\n", pem("ROOT1"), pem("ROOT2"));
+    let existing = env(&[("SSL_CERT_FILE", &corp), ("REQUESTS_CA_BUNDLE", &corp), ("NODE_EXTRA_CA_CERTS", &nodex), ("CURL_CA_BUNDLE", "/missing.pem")]);
+    let out = d.join("out");
+    let (bundle, node) = ca_files(Path::new(&mirage), &roots, &out, &existing).unwrap();
+    let expected: Vec<String> = ["ROOT1", "ROOT2", "CORP", "NODEX", "MIRAGE"].iter().map(|n| pem(n)).collect();
+    assert_eq!(std::fs::read_to_string(&bundle).unwrap(), expected.join("\n") + "\n");
+    assert_eq!(std::fs::read_to_string(&node).unwrap(), format!("{}\n{}\n", pem("NODEX"), pem("MIRAGE")));
+    assert_eq!(ca_files(Path::new(&mirage), &roots, &out, &existing).unwrap(), (bundle.clone(), node)); // stable
+    let other = write(d, "OTHER.pem", &format!("{}\n", pem("OTHER")));
+    let (other_bundle, _) = ca_files(Path::new(&other), &roots, &out, &existing).unwrap();
+    assert_ne!(other_bundle, bundle); // another gateway's CA gets its own file
+}
+
+#[test]
+fn running_env_again_in_a_set_up_shell_gives_the_same_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let roots = format!("{}\n", pem("ROOT"));
+    let mirage = write(d, "MIRAGE.pem", &format!("{}\n", pem("MIRAGE")));
+    let out = d.join("out");
+    let first = ca_files(Path::new(&mirage), &roots, &out, &HashMap::new()).unwrap();
+    let e = client_env(GW, "s", Some(PROXY), Some(&first.1.display().to_string()), Some(&first.0.display().to_string()), Existing::default()).unwrap();
+    let shell: HashMap<String, String> = e.into_iter().collect();
+    let again = ca_files(Path::new(&mirage), &roots, &out, &shell).unwrap();
+    assert_eq!(again, first);
+}
+
+#[test]
+fn the_public_roots_are_mozillas_in_pem() {
+    let roots = mirage_gateway::clientenv::public_roots();
+    assert!(roots.matches("-----BEGIN CERTIFICATE-----").count() > 100);
+    // Real certificates, as a TLS client would load them.
+    assert!(reqwest::Certificate::from_pem_bundle(roots.as_bytes()).unwrap().len() > 100);
+}
+
+#[test]
+fn a_relative_mirage_home_gives_absolute_paths() {
+    let home = mirage_home(&env(&[("MIRAGE_HOME", "rel")]));
+    assert!(home.is_absolute());
+    assert_eq!(home, resolve(&std::env::current_dir().unwrap()).join("rel"));
+    assert_eq!(mirage_home(&env(&[("HOME", "/h")])), resolve(Path::new("/h/.mirage")));
+}
+
+#[test]
+fn loopback_hosts() {
+    for (host, loopback) in [(Some("127.0.0.1"), true), (Some("127.0.0.2"), true), (Some("localhost."), true), (Some("::1"), true), (Some("gw.lan"), false), (Some("10.0.0.2"), false), (None, false)] {
+        assert_eq!(is_loopback(host), loopback, "{host:?}");
+    }
+}
+
+#[test]
+fn existing_proxy_exclusions_are_kept_in_both_spellings() {
+    let existing = Existing { headers: None, no_proxy: Some("internal.corp, localhost") };
+    let e = client_env("http://gw.lan:8790", "s", Some(PROXY), None, None, existing).unwrap();
+    assert_eq!(e["NO_PROXY"], "gw.lan,127.0.0.1,localhost,::1,internal.corp");
+    assert_eq!(e["no_proxy"], e["NO_PROXY"]);
+    assert_eq!(e["https_proxy"], e["HTTPS_PROXY"]);
+    assert_eq!(e["http_proxy"], e["HTTP_PROXY"]);
+    let proxy = urlsplit(&e["HTTPS_PROXY"], "").unwrap();
+    assert_eq!(proxy.netloc, "s:x@127.0.0.1:8791");
+}
+
+#[test]
+fn serve_upstream_follows_the_shell() {
+    assert_eq!(default_upstream(&env(&[]), 8790), API_URL);
+    // The shell's credentials are for its base URL; a proxy token sent to the API is a 401.
+    assert_eq!(default_upstream(&env(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:8317/")]), 8790), "http://127.0.0.1:8317");
+    // A shell already pointed at the gateway would loop.
+    assert_eq!(default_upstream(&env(&[("ANTHROPIC_BASE_URL", "http://localhost:8790")]), 8790), API_URL);
+}
+
+// the control token
+
+#[test]
+fn the_token_file_is_made_once_and_private() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let none = env(&[]);
+    assert_eq!(load_token(home, &none, false).unwrap(), None);
+    let token = load_token(home, &none, true).unwrap().unwrap();
+    assert!(token.len() >= 32);
+    assert_eq!(load_token(home, &none, false).unwrap().as_deref(), Some(token.as_str()));
+    assert_eq!(load_token(home, &none, true).unwrap().as_deref(), Some(token.as_str()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(token_path(home)).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(load_token(home, &env(&[("MIRAGE_TOKEN", "from-env")]), false).unwrap().as_deref(), Some("from-env"));
+}
+
+#[test]
+fn an_empty_token_is_never_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    std::fs::write(token_path(home), "").unwrap();
+    assert_eq!(load_token(home, &env(&[]), false).unwrap(), None);
+    let token = load_token(home, &env(&[]), true).unwrap().unwrap();
+    assert_eq!(load_token(home, &env(&[]), false).unwrap(), Some(token)); // the empty file was repaired, not left behind
+    assert!(matches!(Gateway::new(&GatewayConfig::new("", home, home)), Err(StartError::NoToken)));
+}
+
+#[test]
+fn a_blank_token_variable_is_ignored() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(load_token(tmp.path(), &env(&[("MIRAGE_TOKEN", "  ")]), false).unwrap(), None);
+}

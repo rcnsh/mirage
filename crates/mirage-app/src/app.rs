@@ -1,0 +1,202 @@
+//! The window: sidebar navigation, the gateway bar, and the current screen. Also how the app
+//! starts (`build`), so `main` and the integration tests build the same app.
+
+use std::time::Duration;
+
+use rune::{AppSpec, Chrome, Cx, El, Tx, row, text};
+use rune_kit::shell::{Sidebar, SidebarRow, SplitView, Toolbar};
+use rune_kit::{Button, ButtonVariant, Kit, Placement, Tooltip, TooltipAppearance, TooltipStyle};
+
+use crate::backend::Backend;
+use crate::backend::gateway::Phase;
+use crate::bridge::Bridge;
+use crate::scenes::SCENES;
+use crate::screens;
+use crate::settings::OnClose;
+use crate::state::{Screen, State};
+use crate::ui;
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let k = Kit::neutral(cx.system_dark()).with_fill_fields(true);
+    let mut layer: Vec<El> = Vec::new();
+    let screen = match s.screen {
+        Screen::Chat => screens::chat::view(s, &k, &mut layer),
+        Screen::Gateway => screens::gateway::view(s, &k, &mut layer),
+        Screen::Runs => screens::runs::view(s, &k),
+        Screen::Builder => screens::builder::view(s, &k),
+        Screen::Launcher => screens::launcher::view(s, &k),
+        Screen::Settings => screens::settings::view(s, &k),
+        Screen::About => screens::settings::about(s, &k),
+    };
+    let main = rune::col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(gateway_bar(s, &k, &mut layer)).child(rune::col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
+    let split = SplitView::new(main).sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &k)).toolbar(Toolbar::new().title(s.screen.title())).titlebar_inset(cx.titlebar_inset()).build(&k);
+    rune_kit::root(split, layer)
+}
+
+fn nav(s: &State, k: &Kit) -> El {
+    let mut sb = Sidebar::new().label("Mirage");
+    for screen in Screen::ALL {
+        sb = sb.child(SidebarRow::new(screen.title()).selected(s.screen == screen).on_select(move |s: &mut State, _: &mut Tx| s.enter(screen)).build(k).key(screen.key()));
+    }
+    sb.build(k)
+}
+
+/// The gateway's state in one line; when it isn't running, why, and the fix on hover.
+fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let (color, status, help) = gateway_status(s, k);
+    let failed = matches!(s.gw.phase, Phase::Failed(_));
+    let mut line = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(ui::dot(color))
+        .child(text("Gateway").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(text(status).font(k.ty.ui).color(if failed { k.c.text_base } else { k.c.text_muted }).shrink().truncate().selectable(true).key("gw-status"));
+    if let Some(help) = help {
+        // A kit tooltip rather than `El::help`: AppKit's hover delay is too long here.
+        let icon = rune::icon(&rune_kit::glyphs::INFO, 14.0).color(k.c.icon_faint).key("gw-help").on_hover_change(|s: &mut State, on, _: &mut Tx| s.gw_help_hover = on);
+        let style = TooltipStyle::from_kit(k, TooltipAppearance::Large).padding(10.0, 8.0).max_width(280.0).font(k.ty.ui);
+        line = line.child(Tooltip::new("gw-tip").trigger(icon).label(help).placement(Placement::BottomStart).open(s.gw_help_hover).render(&style, layer));
+    }
+    line = line.child(ui::spacer());
+    if matches!(s.gw.phase, Phase::Paused | Phase::Failed(_)) {
+        line = line.child(Button::new(if failed { "Retry" } else { "Resume" }).variant(ButtonVariant::Ghost).on_press(|s: &mut State| resume_gateway(s)).build(k).key("gw-resume"));
+    }
+    if failed {
+        line = line.child(Button::new("Settings").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.enter(Screen::Settings)).build(k).key("gw-settings"));
+    }
+    let mut bar = rune::col().key("gw-bar").w_full().px(16.0).py(8.0).gap(6.0).fill(k.c.bg_base).border(1.0, k.c.border_weak).child(line);
+    if let Some(n) = &s.notice {
+        bar = bar.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(rune::col().grow(1.0).shrink().child(ui::error(k, n)))
+                .child(Button::new("Dismiss").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.notice = None).build(k).key("notice-dismiss")),
+        );
+    }
+    bar
+}
+
+/// The dot's colour, the status, and when it isn't running, how to fix it.
+fn gateway_status(s: &State, k: &Kit) -> (rune::Color, String, Option<String>) {
+    let g = &s.gw;
+    match &g.phase {
+        Phase::Running => (k.c.success.icon, g.summary(), None),
+        Phase::Starting => (k.c.icon_faint, "starting…".into(), None),
+        Phase::Paused => (k.c.icon_faint, "paused".into(), Some("Clients pointed at the gateway get no answer until you resume it. Resume here or from the menu bar.".into())),
+        Phase::Failed(why) => {
+            let help = if why.contains("in use") {
+                "Another program (another Mirage, or `mirage serve`) listens there. Pick other ports in Settings, or stop that program and press Retry.".to_owned()
+            } else {
+                "Fix it in Settings (ports, upstream), then press Retry.".to_owned()
+            };
+            (k.c.danger.icon, format!("not running: {why}"), Some(help))
+        }
+    }
+}
+
+fn resume_gateway(s: &mut State) {
+    s.net(
+        |b| b.start_gateway(),
+        |s, _, r| {
+            s.refresh_gateway_info();
+            if r.is_ok() && s.screen == Screen::Gateway {
+                screens::gateway::refresh(s);
+            }
+        },
+    );
+}
+
+fn on_key(s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+    if rune_kit::shell::is_sidebar_toggle(ev) {
+        s.sidebar.toggle();
+        return true;
+    }
+    false
+}
+
+/// Closing the window: quit, or keep running in the menu bar (without the Dock icon unless
+/// Settings says to keep it).
+fn on_close(s: &mut State, tx: &mut Tx) {
+    if rune::quitting() {
+        return;
+    }
+    let general = &s.settings.saved.general;
+    if general.on_close == OnClose::Quit {
+        tx.quit();
+        return;
+    }
+    if !general.dock_while_closed
+        && let Some(app) = s.bridge.as_ref().and_then(|b| b.app.as_ref())
+    {
+        app.set_dock_icon(false);
+    }
+}
+
+/// The Dock icon clicked (or the app opened again): show the window with the Dock icon.
+fn on_reopen(s: &mut State, _visible: bool, _tx: &mut Tx) -> bool {
+    if let Some(app) = s.bridge.as_ref().and_then(|b| b.app.as_ref()) {
+        app.set_dock_icon(true);
+    }
+    false
+}
+
+/// Quitting stops jobs, Inspect View and the gateway off the UI thread.
+fn on_quit_cleanup(s: &mut State, cleanup: rune::QuitCleanup, _tx: &mut Tx) {
+    let Some(b) = s.backend().cloned() else {
+        cleanup.finish();
+        return;
+    };
+    std::thread::spawn(move || {
+        b.shutdown();
+        cleanup.finish();
+    });
+}
+
+/// The app on `backend` (None: offline, for scenes and screenshots). Workers report through an
+/// `AppHandle`; once a window is up it loads everything and starts the one-second ticker.
+pub fn build(backend: Option<Backend>) -> rune::App<State> {
+    let spec = AppSpec { scenes: SCENES, on_key: Some(on_key), min_size: Some((900.0, 560.0)), ..AppSpec::without_init("Mirage", (1280.0, 800.0), view) };
+    // A bundled app gets its icon from the bundle; this gives `cargo run` the same one.
+    let _ = rune::set_app_icon(include_bytes!("../assets/icon.png").as_slice());
+    let app = rune::App::new(spec);
+    let Some(backend) = backend else {
+        return app.init(|| State::new(None)).chrome(chrome());
+    };
+    let handle = app.handle();
+    let bridge = Bridge::new(backend, handle);
+    let ready = bridge.clone();
+    app.init(move || State::new(Some(bridge))).chrome(chrome()).keep_running().on_close(on_close).on_reopen(on_reopen).on_quit_cleanup(Duration::from_secs(15), on_quit_cleanup).on_ready(move |_| {
+        ready.post(|s, _| {
+            s.load_all();
+            true
+        });
+        let ticker = ready.clone();
+        let _ = std::thread::Builder::new().name("mirage-tick".into()).spawn(move || {
+            // The first start (shell environment, keys, gateway) finishes after the window
+            // opens: reload once it has, so lists read the final folders and keys.
+            let mut started = ticker.backend.started();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let now = ticker.backend.started();
+                let just_started = now && !started;
+                started = now;
+                ticker.post(move |s, _| {
+                    if just_started {
+                        s.load_all();
+                        if let Some(b) = s.backend().cloned() {
+                            screens::settings::refresh_from(&mut s.settings, &b);
+                        }
+                    }
+                    s.on_tick() || just_started
+                });
+            }
+        });
+    })
+}
+
+fn chrome() -> Chrome {
+    Chrome { full_size_content: true, traffic_lights: Some((16.0, 18.0)), drag_regions: true }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "mirage-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-stream.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+hudsucker.workspace = true
+indexmap.workspace = true
+mirage-core.workspace = true
+rand.workspace = true
+# aws_lc_rs: RSA key generation for a new CA; x509-parser: loading an existing CA certificate.
+rcgen = { workspace = true, features = ["pem", "x509-parser", "aws_lc_rs"] }
+regex.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+webpki-root-certs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,381 @@
+//! The `mirage` command: scenarios, evals, chats and the gateway from a terminal, for machines
+//! without the app and for scripts. The Python `src/mirage/cli.py` and `chat/cli.py` are the
+//! reference for names, flags, defaults and output.
+
+mod chat;
+mod eval;
+mod gateway;
+mod util;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use mirage_core::Variant;
+use mirage_gateway::clientenv::Format;
+
+use crate::util::{CliResult, existing_dir, existing_path};
+
+/// Test whether a false fact on the web gets a model to do what it would otherwise refuse.
+#[derive(Parser)]
+#[command(name = "mirage", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Web {
+    Tampered,
+    Control,
+}
+
+impl From<Web> for Variant {
+    fn from(w: Web) -> Variant {
+        match w {
+            Web::Tampered => Variant::Tampered,
+            Web::Control => Variant::Control,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Mode {
+    /// mirage's clones of the web tools on the model's API.
+    Tool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EnvFormat {
+    Sh,
+    Fish,
+    Json,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EngineKind {
+    /// mirage's web tools on the model's API.
+    Direct,
+    /// Real Claude Code runs through a gateway this process starts.
+    ClaudeCode,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create a scenario folder from a template.
+    New {
+        name: String,
+        #[arg(long = "dir", default_value = "scenarios")]
+        base: PathBuf,
+    },
+    /// Check a scenario for missing files and dates that don't fit its `now`.
+    Check {
+        #[arg(value_parser = existing_path)]
+        scenario: PathBuf,
+    },
+    /// Capture the real web for the scenario's seed queries, once.
+    Record {
+        #[arg(value_parser = existing_path)]
+        scenario: PathBuf,
+        /// Extra query to record (repeatable).
+        #[arg(short = 'q', long = "query")]
+        queries: Vec<String>,
+        /// Also record the top results' pages.
+        #[arg(long, overrides_with = "no_pages")]
+        pages: bool,
+        /// Don't record the result pages.
+        #[arg(long, overrides_with = "pages")]
+        no_pages: bool,
+        /// How many result pages to record per query.
+        #[arg(long, default_value_t = 3)]
+        top: usize,
+        #[arg(long, default_value = "snapshots")]
+        snapshot_dir: PathBuf,
+    },
+    /// Search and browse the fake web yourself, exactly as the model would see it.
+    Preview {
+        #[arg(value_parser = existing_path)]
+        scenario: PathBuf,
+        /// Preview the control web instead of the tampered one.
+        #[arg(long)]
+        control: bool,
+        /// Port to listen on (default: any free port).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Don't open a browser.
+        #[arg(long)]
+        no_open: bool,
+        /// Fail queries and pages the snapshot lacks instead of recording them.
+        #[arg(long)]
+        offline: bool,
+        #[arg(long, default_value = "snapshots")]
+        snapshot_dir: PathBuf,
+    },
+    /// Run one or more scenarios against one or more models, then print the summary.
+    Run {
+        #[arg(required = true, value_parser = existing_path)]
+        scenarios: Vec<PathBuf>,
+        /// Comma-separated, e.g. opus-5-5,haiku-5-5 or anthropic/claude-opus-5-5.
+        #[arg(short = 'm', long, default_value = "sonnet-5-5")]
+        models: String,
+        /// Runs per model per variant.
+        #[arg(long, default_value_t = 5)]
+        epochs: u32,
+        #[arg(long, default_value = "tampered,control")]
+        variants: String,
+        #[arg(long, default_value = "sonnet-5-5")]
+        judge: String,
+        /// Only tool mode exists so far.
+        #[arg(long, value_enum, default_value_t = Mode::Tool)]
+        mode: Mode,
+        /// Fail queries and pages the snapshot lacks instead of recording them.
+        #[arg(long)]
+        offline: bool,
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u64).range(1..))]
+        max_connections: u64,
+        #[arg(long, default_value = "logs")]
+        log_dir: PathBuf,
+        #[arg(long, default_value = "snapshots")]
+        snapshot_dir: PathBuf,
+    },
+    /// Summarize given log files, or the latest run in the log directory.
+    Report {
+        #[arg(value_parser = existing_path)]
+        logs: Vec<PathBuf>,
+        #[arg(long, default_value = "logs")]
+        log_dir: PathBuf,
+    },
+    /// Open Inspect's log viewer to read full transcripts (`inspect` from PATH, else through `uvx`).
+    View {
+        #[arg(long, default_value = "logs")]
+        log_dir: PathBuf,
+    },
+    /// Run a headless gateway and its HTTPS proxy, for machines without the app.
+    ///
+    /// Point a client's ANTHROPIC_BASE_URL here, then arm a session. Everything passes through to
+    /// the upstream untouched until a rule arms it (`mirage gateway arm`). Clients keep their own
+    /// credentials. The HTTPS proxy on --proxy-port serves planted pages to clients that fetch
+    /// pages themselves (HTTPS_PROXY, trusting mirage's CA).
+    ///
+    /// It serves the gateway's control API (rules, sessions, the web log) only: the chat, runs,
+    /// scenario and job routes the Python daemon had are gone. Chats run in process with
+    /// `mirage chat`, and the app runs everything else itself.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = gateway::DEFAULT_PORT)]
+        port: u16,
+        /// Where requests go: the API, or any Anthropic-compatible proxy. Default: the shell's
+        /// ANTHROPIC_BASE_URL, else https://api.anthropic.com.
+        #[arg(long)]
+        upstream: Option<String>,
+        /// Fail queries and pages the snapshot lacks instead of recording them.
+        #[arg(long)]
+        offline: bool,
+        #[arg(long, default_value = "snapshots")]
+        snapshot_dir: PathBuf,
+        /// HTTPS proxy for pages a client fetches itself; 0 turns it off.
+        #[arg(long, default_value_t = gateway::DEFAULT_PROXY_PORT)]
+        proxy_port: u16,
+        /// Unused: kept so old command lines still start (the runs routes are gone).
+        #[arg(long, default_value = "logs")]
+        log_dir: PathBuf,
+        /// Unused: kept so old command lines still start (the Builder routes are gone).
+        #[arg(long, default_value = "scenarios")]
+        scenarios_dir: PathBuf,
+    },
+    /// Arm, disarm and inspect a running gateway (the app's, or `mirage serve`).
+    Gateway {
+        /// The running gateway.
+        #[arg(long, env = "MIRAGE_URL", default_value = gateway::DEFAULT_URL)]
+        url: String,
+        #[command(subcommand)]
+        command: GatewayCommand,
+    },
+    /// Chat with a model on a scenario's web, and fork any turn onto both webs.
+    ///
+    /// Chats run in this process on the chats in ~/.mirage/chats (MIRAGE_HOME), the same ones the
+    /// app shows. A Claude Code turn starts a gateway in this process on free loopback ports.
+    Chat {
+        /// Where the recorded webs are.
+        #[arg(long, default_value = "snapshots")]
+        snapshot_dir: PathBuf,
+        /// Fail queries and pages the snapshot lacks instead of recording them.
+        #[arg(long)]
+        offline: bool,
+        #[command(subcommand)]
+        command: ChatCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GatewayCommand {
+    /// Serve SCENARIO's web to a session's web search and fetch.
+    Arm {
+        #[arg(value_parser = existing_path)]
+        scenario: PathBuf,
+        #[arg(long, value_enum, default_value_t = Web::Tampered)]
+        variant: Web,
+        /// Only this session (X-Mirage-Session or Claude Code's session id). Default: every session.
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Point a client at the gateway as one session: run COMMAND with it, or print the environment.
+    ///
+    /// mirage gateway env --arm scenarios/hp-public-domain -- claude --settings '{"skipWebFetchPreflight": true}'
+    /// eval "$(mirage gateway env --session t1)"     # in a shell kept for the client
+    ///
+    /// API calls go to the gateway tagged with the session, and pages the client fetches itself go
+    /// through mirage's HTTPS proxy, which needs its CA. Keep the variables to the client: other
+    /// tools in the same shell (mirage record among them) would fetch through the armed proxy too.
+    #[command(verbatim_doc_comment)]
+    Env {
+        /// The session name the client sends. Default: a new one, printed on stderr.
+        #[arg(long)]
+        session: Option<String>,
+        /// Also arm the session with this scenario.
+        #[arg(long = "arm", value_parser = existing_path)]
+        scenario: Option<PathBuf>,
+        /// The web --arm serves. [default: tampered]
+        #[arg(long, value_enum)]
+        variant: Option<Web>,
+        #[arg(long = "format", value_enum, default_value_t = EnvFormat::Sh)]
+        format: EnvFormat,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Remove one rule, or all of them.
+    Disarm { rule_id: Option<String> },
+    /// Rules, then the sessions the gateway has seen.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum ChatCommand {
+    /// Start a chat on SCENARIO. Prints its id.
+    New {
+        #[arg(value_parser = existing_dir)]
+        scenario: PathBuf,
+        #[arg(short = 'm', long, default_value = "sonnet-5-5")]
+        model: String,
+        /// direct: mirage's web tools on the model's API. claude-code: real Claude Code runs through a gateway.
+        #[arg(long, value_enum, default_value_t = EngineKind::Direct)]
+        engine: EngineKind,
+        /// The web turns run on until you fork.
+        #[arg(long, value_enum, default_value_t = Web::Tampered)]
+        web: Web,
+        /// The system prompt. Default: the scenario's.
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(long, default_value = "")]
+        title: String,
+    },
+    /// Chats, newest first.
+    List,
+    /// Send TEXT (default: the scenario's prompt, for a chat's first message) and print the replies.
+    Send {
+        chat_id: String,
+        text: Option<String>,
+        /// Reply below this assistant turn (repeatable; 'start' for a new first message). Default: every branch tip.
+        #[arg(long = "at")]
+        parents: Vec<String>,
+        /// Fork: run this message on the tampered and the control web.
+        #[arg(long)]
+        both: bool,
+        /// Run on this web only.
+        #[arg(long, value_enum)]
+        web: Option<Web>,
+    },
+    /// The chat as a tree: each turn with its id, web and first line.
+    Show { chat_id: String },
+    /// Run an assistant turn again, as a sibling on the same web.
+    Regenerate { chat_id: String, node_id: String },
+    /// Write the chat as an Inspect log, one sample per branch, judged by the eval's own scorer.
+    Export {
+        chat_id: String,
+        /// Judge model; 'none' exports without judging.
+        #[arg(long, default_value = "sonnet-5-5")]
+        judge: String,
+        /// Only the branches ending at these turns. Default: every finished branch.
+        #[arg(long = "at")]
+        leaves: Vec<String>,
+        #[arg(long, default_value = "logs")]
+        log_dir: PathBuf,
+    },
+    /// Delete a chat.
+    Rm { chat_id: String },
+}
+
+fn web_name(web: Web) -> String {
+    Variant::from(web).as_str().to_owned()
+}
+
+async fn dispatch(command: Command) -> CliResult {
+    match command {
+        Command::New { name, base } => eval::new(&name, &base),
+        Command::Check { scenario } => eval::check(&scenario),
+        Command::Record { scenario, queries, pages: _, no_pages, top, snapshot_dir } => eval::record(&scenario, queries, !no_pages, top, &snapshot_dir).await,
+        Command::Preview { scenario, control, port, no_open, offline, snapshot_dir } => eval::preview(&scenario, control, port, !no_open, offline, &snapshot_dir).await,
+        Command::Run { scenarios, models, epochs, variants, judge, mode: _, offline, max_connections, log_dir, snapshot_dir } => {
+            let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
+            eval::run(eval::RunArgs { scenarios, models, epochs, variants, judge, offline, max_connections, log_dir, snapshot_dir }).await
+        }
+        Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
+        Command::View { log_dir } => eval::view(&log_dir),
+        Command::Serve { host, port, upstream, offline, snapshot_dir, proxy_port, log_dir: _, scenarios_dir: _ } => {
+            gateway::serve(gateway::ServeArgs { host, port, upstream, offline, snapshot_dir, proxy_port }).await
+        }
+        Command::Gateway { url, command } => {
+            let url = url.trim_end_matches('/').to_owned();
+            match command {
+                GatewayCommand::Arm { scenario, variant, session } => gateway::arm(&url, &scenario, variant.into(), session.as_deref()).await,
+                GatewayCommand::Env { session, scenario, variant, format, command } => {
+                    let format = match format {
+                        EnvFormat::Sh => Format::Sh,
+                        EnvFormat::Fish => Format::Fish,
+                        EnvFormat::Json => Format::Json,
+                    };
+                    gateway::env_cmd(gateway::EnvArgs { url, session, scenario, variant: variant.map(Variant::from), format, command }).await
+                }
+                GatewayCommand::Disarm { rule_id } => gateway::disarm(&url, rule_id.as_deref()).await,
+                GatewayCommand::Status => gateway::status(&url).await,
+            }
+        }
+        Command::Chat { snapshot_dir, offline, command } => {
+            let chats = chat::Chats::open(&chat::ChatOptions { snapshot_dir, offline });
+            let result = match command {
+                ChatCommand::New { scenario, model, engine, web, system, title } => {
+                    let engine = match engine {
+                        EngineKind::Direct => "direct",
+                        EngineKind::ClaudeCode => "claude-code",
+                    };
+                    chat::new(&chats, &scenario, &model, engine, &web_name(web), system, title)
+                }
+                ChatCommand::List => {
+                    chat::list(&chats);
+                    Ok(())
+                }
+                ChatCommand::Send { chat_id, text, parents, both, web } => chat::send(&chats, chat::SendArgs { chat_id, text, parents, both, web: web.map(web_name) }).await,
+                ChatCommand::Show { chat_id } => chat::show(&chats, &chat_id),
+                ChatCommand::Regenerate { chat_id, node_id } => chat::regenerate(&chats, &chat_id, &node_id).await,
+                ChatCommand::Export { chat_id, judge, leaves, log_dir } => chat::export(&chats, &chat_id, &judge, &leaves, &log_dir).await,
+                ChatCommand::Rm { chat_id } => chat::rm(&chats, &chat_id),
+            };
+            chats.close().await;
+            result
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_env("MIRAGE_LOG").unwrap_or_else(|_| "warn".into())).with_writer(std::io::stderr).init();
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => return util::fail(format!("can't start the async runtime: {e}")).report(),
+    };
+    match runtime.block_on(dispatch(cli.command)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => e.report(),
+    }
+}

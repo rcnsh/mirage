@@ -1,5 +1,7 @@
 # Rust migration
 
+**Status: done.** Every phase below has landed; the Python version is gone (its last commit is `ca703cd`). This page stays as the record of why and how.
+
 Mirage becomes one Rust app: the engine, the gateway, the proxy and the UI in one `Mirage.app`, plus a `mirage` command for headless runs. No Python, no `uv`, no daemon to start. This replaces the decision that the engine stays in Python; the reasons that decision gave (Inspect's runner, logs and viewer; `ddgs`) are each answered below.
 
 ## Decisions
@@ -13,10 +15,11 @@ Mirage becomes one Rust app: the engine, the gateway, the proxy and the UI in on
 
 ```
 crates/
-  mirage-core     scenario, store, world, render, live fetch and search
-  mirage-model    Messages API client (streaming), the tool loop, a scripted model for tests
-  mirage-gateway  axum gateway + hudsucker HTTPS proxy, sessions, arming
-  mirage-eval     runner, judge, Inspect .eval writer and reader
+  mirage-core     scenario, store, render, live fetch and Brave search, world, tool definitions
+  mirage-model    Messages API client (streaming, retries), the tool loop, a scripted model for tests
+  mirage-inspect  Inspect's log types and the .eval reader and writer (no other mirage crate)
+  mirage-gateway  axum gateway + hudsucker HTTPS proxy, sessions, arming, gateway env
+  mirage-eval     runner, judge, report, runs summaries, record
   mirage-chat     chat tree, direct and Claude Code engines, export
   mirage-app      Rune UI with everything above in process; menu bar, settings
   mirage-cli      mirage run / record / check / report / gateway env
@@ -25,15 +28,14 @@ crates/
 | Python | Rust |
 |---|---|
 | Starlette, uvicorn | `axum`, `hyper` |
-| mitmproxy | `hudsucker`, `rcgen` for the CA (same `~/.mirage/ca`) |
-| pydantic, PyYAML | `serde`, `serde_yml` |
-| BeautifulSoup patches | `lol_html` (CSS-selector rewriting) |
-| BeautifulSoup + markdownify render | `html5ever` + `htmd` |
+| mitmproxy | `hudsucker`, `rcgen` for the CA (same `~/.mirage/ca`, and it loads the existing mitmproxy CA) |
+| pydantic, PyYAML | `serde`, `serde_yaml_ng` |
+| BeautifulSoup, `html.parser`, markdownify, soupsieve | ported into `mirage-core` (`html/`, `markdown.rs`): an HTML5 parser and `htmd` produced text a model could tell apart, so the renderer reproduces the Python output byte for byte |
 | pypdf | `pdf-extract` |
 | ddgs | Brave Search API over `reqwest` |
-| Inspect model calls | own Messages API client |
-| Inspect task, solver, scorer | `mirage-eval` runner and judge |
-| Inspect logs | `mirage-eval` `.eval` writer and reader |
+| Inspect model calls | `mirage-model` (same generate config: max_tokens 32000, adaptive thinking where the model binds it, prompt-cache breakpoints) |
+| Inspect task, solver, scorer | `mirage-eval` runner and judge (without Inspect's 16 KiB tool-output cap, which the realism check showed was a tell) |
+| Inspect logs | `mirage-inspect` `.eval` writer and reader (zstd zip, journal while running) |
 | workbench jobs, control API, token | gone: the UI calls the engine in process |
 
 Chat files (`~/.mirage/chats/*.json`), snapshots (`snapshots/`), scenarios and the CA keep their formats and places, so existing data loads.

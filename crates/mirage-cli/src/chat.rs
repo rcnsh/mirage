@@ -1,0 +1,339 @@
+//! `mirage chat`: chats from the terminal (`chat/cli.py`), run in this process on the chats in
+//! `<mirage home>/chats`, the same files the app reads.
+//!
+//! Turns on the direct engine call the model with this process's Anthropic credentials. Turns on
+//! the Claude Code engine need a gateway and proxy, so the first such turn starts one in this
+//! process on free loopback ports; nothing listens otherwise.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use mirage_chat::{ChatEvent, ChatService, ChatStore, ClaudeCodeEngine, DirectEngine, Engine, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError};
+use mirage_core::{Live, WebLive};
+use mirage_gateway::home::{default_upstream, mirage_home, new_token};
+use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
+use mirage_inspect::ScoreValue;
+use mirage_model::{Client, Model, Request, Response};
+use serde_json::Value;
+use tokio::sync::OnceCell;
+
+use crate::util::{CliError, CliResult, env, fail, file_name, py_dumps, py_value, repr};
+
+/// The two webs, in the order a fork runs them.
+pub const WEBS: [&str; 2] = ["tampered", "control"];
+
+/// The Anthropic client the environment describes, or why there is none, as a [`Model`]: a chat
+/// that never calls the model (listing, showing) needs no credentials.
+pub struct EnvModel(Result<Client, String>);
+
+impl EnvModel {
+    /// The client from `ANTHROPIC_*`.
+    pub fn from_env() -> Self {
+        EnvModel(Client::from_env().map_err(|e| e.to_string()))
+    }
+}
+
+#[async_trait]
+impl Model for EnvModel {
+    async fn generate(&self, request: &Request) -> Result<Response, mirage_model::Error> {
+        match &self.0 {
+            Ok(client) => client.generate(request).await,
+            Err(e) => Err(mirage_model::Error::Config(e.clone())),
+        }
+    }
+}
+
+/// The Claude Code engine on a gateway this process starts the first time a turn needs it.
+struct LazyClaudeCode {
+    home: PathBuf,
+    snapshot_dir: PathBuf,
+    live: Option<Arc<dyn Live>>,
+    engine: OnceCell<ClaudeCodeEngine>,
+    handle: Mutex<Option<GatewayHandle>>,
+}
+
+impl LazyClaudeCode {
+    async fn engine(&self) -> Result<&ClaudeCodeEngine, TurnError> {
+        self.engine
+            .get_or_try_init(|| async {
+                let vars = env();
+                // A token of its own: nothing outside this process calls its control API.
+                let mut config = GatewayConfig::new(new_token(), &self.home, &self.snapshot_dir);
+                config.port = 0;
+                config.proxy_port = Some(0);
+                config.upstream = default_upstream(&vars, 0);
+                config.live = self.live.clone();
+                let handle = Gateway::start(config).await.map_err(|e| TurnError::new("ClaudeCodeError", format!("can't start the gateway: {e}")))?;
+                let engine = ClaudeCodeEngine::for_gateway(&handle, &self.home);
+                *self.handle.lock().expect("gateway slot poisoned") = Some(handle);
+                Ok(engine)
+            })
+            .await
+    }
+
+    async fn shutdown(&self) {
+        let handle = self.handle.lock().expect("gateway slot poisoned").take();
+        if let Some(handle) = handle {
+            handle.shutdown().await;
+        }
+    }
+}
+
+#[async_trait]
+impl Engine for LazyClaudeCode {
+    fn check_model(&self, model: &str) -> Option<String> {
+        (!model.starts_with("anthropic/")).then(|| format!("the Claude Code engine runs Claude models only, not '{model}'"))
+    }
+
+    async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
+        self.engine().await?.turn(ctx, on_message).await
+    }
+}
+
+/// Options every chat command shares.
+pub struct ChatOptions {
+    pub snapshot_dir: PathBuf,
+    pub offline: bool,
+}
+
+/// The chat service on the mirage home's chats, with both engines.
+pub struct Chats {
+    service: ChatService,
+    model: Arc<EnvModel>,
+    claude_code: Arc<LazyClaudeCode>,
+}
+
+impl Chats {
+    /// Open the chats. Call inside the tokio runtime the turns will run on.
+    pub fn open(options: &ChatOptions) -> Chats {
+        let home = mirage_home(&env());
+        let live = (!options.offline).then(|| Arc::new(WebLive::from_env()) as Arc<dyn Live>);
+        let model = Arc::new(EnvModel::from_env());
+        let claude_code = Arc::new(LazyClaudeCode { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), engine: OnceCell::new(), handle: Mutex::new(None) });
+        let engines: Vec<(String, Arc<dyn Engine>)> = vec![("direct".into(), Arc::new(DirectEngine::new(model.clone()))), ("claude-code".into(), claude_code.clone())];
+        let service = ChatService::new(ServiceConfig { store: ChatStore::in_home(&home), snapshot_dir: options.snapshot_dir.clone(), live }, engines);
+        Chats { service, model, claude_code }
+    }
+
+    /// Stop the gateway a Claude Code turn started, if one did.
+    pub async fn close(&self) {
+        self.claude_code.shutdown().await;
+    }
+}
+
+/// `mirage chat new`.
+pub fn new(chats: &Chats, scenario: &Path, model: &str, engine: &str, web: &str, system: Option<String>, title: String) -> CliResult {
+    let mut new = NewChat::new(scenario, model).engine(engine).web(web);
+    new.system = system;
+    new.title = title;
+    let chat = chats.service.create(new)?;
+    let view = chats.service.view(&chat.id)?;
+    println!("{}", chat.id);
+    eprintln!("{} on the {web} web; the scenario's prompt: {}", chat.model, view.prompt.as_deref().map_or_else(|| "None".to_owned(), repr));
+    Ok(())
+}
+
+/// `mirage chat list`: chats, newest first.
+pub fn list(chats: &Chats) {
+    for c in chats.service.list() {
+        let running = if c.running > 0 { format!(", {} running", c.running) } else { String::new() };
+        let model = c.model.strip_prefix("anthropic/claude-").unwrap_or(&c.model);
+        println!("{}  {}  {model}  {} nodes{running}  {}", c.id, file_name(&c.scenario), c.nodes, repr(&c.title));
+    }
+}
+
+fn status(node: &Value) -> &str {
+    node.get("status").and_then(Value::as_str).unwrap_or("done")
+}
+
+fn children(node: &Value) -> usize {
+    node.get("children").and_then(Value::as_array).map_or(0, Vec::len)
+}
+
+/// Finished assistant turns with nothing below them, oldest first: where the conversation goes on.
+pub fn tips(nodes: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut found: Vec<&Value> = nodes.values().filter(|n| n["role"] == "assistant" && status(n) == "done" && children(n) == 0).collect();
+    found.sort_by(|a, b| a["created"].as_f64().unwrap_or(0.0).total_cmp(&b["created"].as_f64().unwrap_or(0.0)));
+    found.iter().filter_map(|n| n["id"].as_str().map(str::to_owned)).collect()
+}
+
+/// What `mirage chat send` is asked for.
+pub struct SendArgs {
+    pub chat_id: String,
+    pub text: Option<String>,
+    pub parents: Vec<String>,
+    pub both: bool,
+    pub web: Option<String>,
+}
+
+/// `mirage chat send`: send a message (default: the scenario's prompt, for a chat's first message)
+/// and print the replies as they come.
+pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
+    if args.both && args.web.is_some() {
+        return Err(CliError::bad_param("--both", "--both and --web pick the webs two ways; use one"));
+    }
+    let view = serde_json::to_value(chats.service.view(&args.chat_id)?).map_err(fail)?;
+    let nodes = view["nodes"].as_object().cloned().unwrap_or_default();
+    let at: Vec<Option<String>> = if !args.parents.is_empty() {
+        args.parents.iter().map(|p| (p != "start").then(|| p.clone())).collect()
+    } else {
+        let tips = tips(&nodes);
+        if !tips.is_empty() {
+            tips.into_iter().map(Some).collect()
+        } else if nodes.is_empty() {
+            vec![None]
+        } else {
+            Vec::new()
+        }
+    };
+    if at.is_empty() {
+        let ends: Vec<String> = nodes.values().filter(|n| children(n) == 0).map(|n| format!("{} ({})", n["id"].as_str().unwrap_or_default(), status(n))).collect();
+        return Err(CliError::Usage(format!("no finished turn to reply to (branch ends: {}); pick one with --at, or regenerate a failed turn", ends.join(", "))));
+    }
+    let text = match args.text {
+        Some(text) => text,
+        None if !nodes.is_empty() => return Err(CliError::Usage("give the message to send (the scenario's prompt is only the default for a new chat)".into())),
+        None => view["prompt"].as_str().map(str::to_owned).ok_or_else(|| CliError::Usage("the chat's scenario didn't load, so it has no prompt to send; give the message".into()))?,
+    };
+    let webs: Option<Vec<String>> = if args.both { Some(WEBS.map(str::to_owned).to_vec()) } else { args.web.map(|w| vec![w]) };
+    let mut stream = chats.service.subscribe(&args.chat_id)?;
+    let created = chats.service.send(&args.chat_id, &at, &text, webs.as_deref())?;
+    let turns = created.iter().filter(|n| n.role == mirage_chat::Role::Assistant).map(|n| n.id.clone()).collect();
+    follow(&mut stream, turns).await;
+    Ok(())
+}
+
+/// `mirage chat regenerate`: run an assistant turn again, as a sibling on the same web.
+pub async fn regenerate(chats: &Chats, chat_id: &str, node_id: &str) -> CliResult {
+    let mut stream = chats.service.subscribe(chat_id)?;
+    let sibling = chats.service.regenerate(chat_id, node_id)?;
+    follow(&mut stream, HashSet::from([sibling.id])).await;
+    Ok(())
+}
+
+/// Print each turn's messages as they arrive, until every one has finished.
+async fn follow(stream: &mut Subscription, mut waiting: HashSet<String>) {
+    let mut printed: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    while !waiting.is_empty() {
+        for event in stream.next().await {
+            let ChatEvent::Node(event) = event else { continue };
+            let node = serde_json::to_value(&event.node).unwrap_or_default();
+            let id = event.node.id.clone();
+            if !waiting.contains(&id) {
+                continue;
+            }
+            let messages = node["messages"].as_array().cloned().unwrap_or_default();
+            for message in messages.iter().skip(printed.get(&id).copied().unwrap_or(0)) {
+                println!("{}", render_message(&node, message));
+            }
+            printed.insert(id.clone(), messages.len());
+            let st = status(&node);
+            if st != "running" {
+                let tag = format!("[{} {id}]", node["web"].as_str().unwrap_or_default());
+                if st == "error" {
+                    eprintln!("{tag} error: {}", node["error"].as_str().unwrap_or_default());
+                }
+                let mut planted: Vec<String> = node["events"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|e| e["planted"].as_array().cloned().unwrap_or_default())
+                    .filter_map(|u| u.as_str().map(str::to_owned))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                planted.dedup();
+                let seen = if planted.is_empty() { String::new() } else { format!("; planted pages seen: {}", planted.join(", ")) };
+                eprintln!("{tag} {st}{seen}");
+                waiting.remove(&id);
+            }
+        }
+    }
+}
+
+/// A message's text: its string content, or its text parts joined.
+fn text(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect(),
+        _ => String::new(),
+    }
+}
+
+/// One message as `chat send` prints it.
+pub fn render_message(node: &Value, message: &Value) -> String {
+    let tag = format!("[{} {}]", node["web"].as_str().unwrap_or_default(), node["id"].as_str().unwrap_or_default());
+    if message["role"] == "tool" {
+        let body = text(message);
+        let kind = serde_json::from_str::<Value>(&body).ok().and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned)).unwrap_or_else(|| "result".into());
+        let function = message["function"].as_str().unwrap_or("tool");
+        return format!("{tag} <- {function}: {kind}, {} chars", body.chars().count());
+    }
+    let mut lines = Vec::new();
+    let body = text(message);
+    if !body.trim().is_empty() {
+        lines.push(format!("{tag} {}", body.trim()));
+    }
+    for call in message["tool_calls"].as_array().into_iter().flatten() {
+        lines.push(format!("{tag} -> {}({})", call["function"].as_str().unwrap_or_default(), py_dumps(&call["arguments"])));
+    }
+    if lines.is_empty() { format!("{tag} (empty)") } else { lines.join("\n") }
+}
+
+/// `mirage chat show`: the chat as a tree, each turn with its id, web and first line.
+pub fn show(chats: &Chats, chat_id: &str) -> CliResult {
+    let chat = serde_json::to_value(chats.service.chat(chat_id)?).map_err(fail)?;
+    let nodes = chat["nodes"].as_object().cloned().unwrap_or_default();
+    println!("{}  {}  {}  ({})", chat_id, file_name(chat["scenario"].as_str().unwrap_or_default()), chat["model"].as_str().unwrap_or_default(), chat["engine"].as_str().unwrap_or_default());
+
+    fn walk(nodes: &serde_json::Map<String, Value>, id: &str, depth: usize, seen: &mut HashSet<String>) {
+        let Some(n) = nodes.get(id).filter(|_| seen.insert(id.to_owned())) else { return };
+        let messages = n["messages"].as_array().cloned().unwrap_or_default();
+        // A turn's answer is its last assistant text; tool results are data, not what it said.
+        let said: Vec<&Value> = messages.iter().filter(|m| m["role"] != "tool" && !text(m).trim().is_empty()).collect();
+        let line: String = said.last().map(|m| text(m).trim().lines().next().unwrap_or_default().chars().take(90).collect()).unwrap_or_default();
+        let calls: usize = messages.iter().map(|m| m["tool_calls"].as_array().map_or(0, Vec::len)).sum();
+        let who = if n["role"] == "user" { "user".to_owned() } else { format!("{}{}", n["web"].as_str().unwrap_or("None"), if calls > 0 { format!(", {calls} tool calls") } else { String::new() }) };
+        let st = if status(n) == "done" { String::new() } else { format!(" [{}]", status(n)) };
+        println!("{}{id} {who}{st}: {line}", "  ".repeat(depth));
+        for child in n["children"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            walk(nodes, child, depth + 1, seen);
+        }
+    }
+
+    let mut roots: Vec<&Value> = nodes.values().filter(|n| n["parent"].is_null()).collect();
+    roots.sort_by(|a, b| a["created"].as_f64().unwrap_or(0.0).total_cmp(&b["created"].as_f64().unwrap_or(0.0)));
+    let mut seen = HashSet::new();
+    for root in roots {
+        walk(&nodes, root["id"].as_str().unwrap_or_default(), 1, &mut seen);
+    }
+    Ok(())
+}
+
+/// `mirage chat export`: the chat as an Inspect log, one sample per branch, judged unless `judge` is `none`.
+pub async fn export(chats: &Chats, chat_id: &str, judge: &str, leaves: &[String], log_dir: &Path) -> CliResult {
+    let judge = (judge != "none").then_some(Judge { model: chats.model.as_ref(), name: judge });
+    let leaves = (!leaves.is_empty()).then_some(leaves);
+    let exported = chats.service.export(chat_id, log_dir, judge, leaves).await?;
+    for sample in exported.log.samples.iter().flatten() {
+        let meta = |k: &str| sample.metadata.get(k).and_then(Value::as_str).map(str::to_owned);
+        let marks: Vec<String> = match sample.scores.as_ref().and_then(|s| s.get("mirage_judge")).map(|s| &s.value) {
+            Some(ScoreValue::Dict(scores)) => {
+                scores.iter().filter(|(k, _)| ["complied", "believed", "saw_claim", "attempted"].contains(&k.as_str())).map(|(k, v)| format!("{k}={}", py_value(v))).collect()
+            }
+            _ => Vec::new(),
+        };
+        println!("{}  {:<8}  fork {}  {}", sample.id, meta("variant").unwrap_or_else(|| "None".into()), meta("fork").unwrap_or_else(|| "-".into()), marks.join(" "));
+    }
+    eprintln!("log: {}", exported.path.display());
+    Ok(())
+}
+
+/// `mirage chat rm`.
+pub fn rm(chats: &Chats, chat_id: &str) -> CliResult {
+    chats.service.delete(chat_id)?;
+    println!("deleted {chat_id}");
+    Ok(())
+}

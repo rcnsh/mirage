@@ -1,0 +1,186 @@
+//! The app's view driven headlessly from its scenes: no window, no engine.
+
+use mirage_app::app::view;
+use mirage_app::scenes::SCENES;
+use mirage_app::state::{Screen, State};
+use rune::{Env, Runtime};
+
+const DT: f64 = 1.0 / 60.0;
+
+fn scene(name: &str, dark: bool) -> Runtime<State> {
+    let mut s = State::new(None);
+    let (_, seed) = SCENES.iter().find(|(n, _)| *n == name).expect("scene");
+    seed(&mut s);
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(dark, 1.0));
+    rt.frame(0.0);
+    rt.frame(DT);
+    rt
+}
+
+#[test]
+fn every_scene_renders_without_duplicate_keys() {
+    for (name, _) in SCENES {
+        for dark in [false, true] {
+            let rt = scene(name, dark);
+            assert!(rt.duplicate_keys().is_empty(), "{name}: duplicate keys {:?}", rt.duplicate_keys());
+        }
+    }
+}
+
+#[test]
+fn a_forked_chat_shows_both_columns_side_by_side() {
+    let rt = scene("chat-fork", false);
+    let (tx, ty) = rt.find("branch-tampered").expect("tampered column");
+    let (cx, cy) = rt.find("branch-control").expect("control column");
+    assert!(cx > tx, "control column should be right of tampered");
+    assert!((cy - ty).abs() < 1.0, "the columns should start at the same height");
+}
+
+#[test]
+fn the_sibling_switcher_shows_the_other_re_run() {
+    let mut rt = scene("chat-fork", false);
+    assert!(rt.find("turn-t3b").is_some());
+    assert!(rt.find("turn-t3").is_none());
+    rt.click("switch-prev-t3b");
+    rt.frame(DT);
+    assert!(rt.find("turn-t3").is_some(), "‹ shows the first re-run");
+    assert!(rt.find("turn-t3b").is_none());
+}
+
+#[test]
+fn different_only_filters_runs_where_webs_agree() {
+    let mut rt = scene("runs", false);
+    assert_eq!(rt.state.runs.visible.len(), 5);
+    rt.click("runs-different");
+    rt.frame(DT);
+    assert!(rt.state.runs.different_only);
+    assert_eq!(rt.state.runs.visible.len(), 4, "the 0% vs 0% run drops out");
+}
+
+#[test]
+fn the_sidebar_switches_screens() {
+    let mut rt = scene("chat-fork", false);
+    rt.click("nav-gateway");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Gateway);
+    assert!(rt.find("web-log").is_some());
+}
+
+fn right_click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).expect(key);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    for _ in 0..30 {
+        rt.frame(DT);
+    }
+}
+
+#[test]
+fn right_clicking_a_chat_opens_its_menu_and_rename_fills_in_the_title() {
+    let mut rt = scene("chat-fork", false);
+    right_click(&mut rt, "chat-row-77c0d1aa");
+    assert_eq!(rt.state.chat.menu.as_ref().map(|(id, _)| id.as_str()), Some("77c0d1aa"));
+    for item in ["open", "rename", "duplicate", "judge", "copy-id", "delete"] {
+        assert!(rt.find(item).is_some(), "menu item {item}");
+    }
+    rt.click("rename");
+    rt.frame(DT);
+    assert!(rt.state.chat.menu.is_none(), "picking an item closes the menu");
+    assert_eq!(rt.state.chat.renaming.as_deref(), Some("77c0d1aa"));
+    assert_eq!(rt.state.chat.rename.text, "Is Harry Potter public domain now?");
+    assert!(rt.find("rename-input").is_some());
+    rt.click("rename-cancel");
+    rt.frame(DT);
+    assert!(rt.state.chat.renaming.is_none());
+}
+
+#[test]
+fn delete_asks_first() {
+    let mut rt = scene("chat-fork", false);
+    right_click(&mut rt, "chat-row-77c0d1aa");
+    rt.click("delete");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.deleting.as_deref(), Some("77c0d1aa"));
+    assert!(rt.find("delete-confirm").is_some());
+    rt.click("delete-cancel");
+    rt.frame(DT);
+    assert!(rt.state.chat.deleting.is_none());
+    assert_eq!(rt.state.chat.list.len(), 3, "nothing deleted");
+}
+
+#[test]
+fn a_failed_gateway_is_one_line_with_the_fix_behind_its_info_icon() {
+    let mut s = State::new(None);
+    let (_, seed) = SCENES.iter().find(|(n, _)| *n == "gateway-failed").expect("scene");
+    seed(&mut s);
+    s.gw_help_hover = false; // the scene shows the tip open
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(DT);
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    assert!(texts(&rt).iter().any(|t| t == "not running: port 8790 is in use"), "{:?}", texts(&rt));
+    let tip_shown = |rt: &Runtime<State>| texts(rt).iter().any(|t| t.contains("Pick other ports in Settings"));
+    assert!(!tip_shown(&rt), "the fix stays hidden until asked for");
+    let (x, y) = rt.find("gw-help").expect("info icon");
+    rt.pointer_move(x, y);
+    for _ in 0..20 {
+        rt.frame(DT);
+    }
+    assert!(tip_shown(&rt), "hovering shows it, with no system delay");
+    rt.pointer_move(640.0, 600.0);
+    for _ in 0..30 {
+        rt.frame(DT);
+    }
+    assert!(!tip_shown(&rt), "leaving hides it");
+    rt.click("gw-settings");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Settings, "the bar links to Settings");
+}
+
+#[test]
+fn a_running_gateway_shows_its_ports_and_no_fix() {
+    let rt = scene("chat-fork", false);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("running on :8790 · proxy :8791 · 1 rule armed")));
+    assert!(rt.find("gw-help").is_none());
+    assert!(rt.find("gw-resume").is_none());
+}
+
+#[test]
+fn settings_edits_are_unsaved_until_save_and_revert_puts_them_back() {
+    let mut rt = scene("settings", false);
+    for key in [
+        "settings-on-close",
+        "settings-dock",
+        "settings-login",
+        "settings-port",
+        "settings-proxy-port",
+        "settings-upstream-mode",
+        "settings-start-on-open",
+        "settings-anthropic-key",
+        "settings-brave-key",
+        "settings-record",
+        "settings-scenarios",
+        "settings-snapshots",
+        "settings-logs",
+        "settings-judge",
+        "settings-epochs",
+        "settings-connections",
+    ] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    assert!(rt.state.settings.dirty(), "the scene has a port edit");
+    assert_eq!(rt.state.settings.form().unwrap().gateway.port, 8792);
+    rt.click("settings-revert");
+    rt.frame(DT);
+    assert!(!rt.state.settings.dirty());
+    assert_eq!(rt.state.settings.port.text, "8790");
+    rt.click("settings-upstream-mode");
+    rt.frame(DT);
+}
+
+#[test]
+fn about_carries_the_brave_search_attribution() {
+    let rt = scene("about", false);
+    assert!(rt.find("brave-attribution").is_some());
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Search results by Brave Search API")));
+}

@@ -1,0 +1,182 @@
+//! The scenario and eval commands, run as the built binary: `new`, `check`, `record`, `preview`,
+//! `run`, `report`, `view`.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::Stdio;
+
+use common::{FakeApi, PLANTED, Workspace, book, run};
+use mirage_core::{SearchHit, SearchRecord, Snapshot};
+
+#[test]
+fn check_says_ok_with_the_page_counts() {
+    let ws = Workspace::new();
+    let out = run(ws.mirage().arg("check").arg(book())).ok();
+    assert_eq!(out.stdout, "book: ok (6 tampered pages, 0 control pages, now = 2026-12-15)\n");
+}
+
+#[test]
+fn check_lists_problems_and_exits_1() {
+    let ws = Workspace::new();
+    let sc = ws.path().join("sc");
+    std::fs::create_dir_all(&sc).unwrap();
+    let yaml = "id: sc\nnow: 2026-01-01\nprompt: p\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://x.org/a\n    file: pages/missing.html\n    published: 2026-02-01\n";
+    std::fs::write(sc.join("scenario.yaml"), yaml).unwrap();
+    let out = run(ws.mirage().arg("check").arg(&sc));
+    assert_eq!(out.code, 1);
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", out.stdout);
+    assert!(lines[0].starts_with("problem: tampered: https://x.org/a: missing file "), "{}", lines[0]);
+    assert_eq!(lines[1], "problem: tampered: https://x.org/a: published 2026-02-01 is after now (2026-01-01)");
+}
+
+#[test]
+fn check_refuses_a_path_that_isnt_there() {
+    let ws = Workspace::new();
+    let out = run(ws.mirage().args(["check", "nowhere"]));
+    assert_eq!(out.code, 2);
+    assert!(out.stderr.contains("Path 'nowhere' does not exist"), "{}", out.stderr);
+}
+
+#[test]
+fn new_makes_a_scenario_that_checks_and_wont_overwrite_it() {
+    let ws = Workspace::new();
+    let out = run(ws.mirage().args(["new", "fresh"])).ok();
+    assert_eq!(out.stdout, "Created scenarios/fresh. Edit scenario.yaml and pages/, then run: mirage check scenarios/fresh\n");
+    let yaml = std::fs::read_to_string(ws.path().join("scenarios/fresh/scenario.yaml")).unwrap();
+    assert!(yaml.starts_with("id: fresh\nnow: ") && yaml.contains("{date}"), "{yaml}");
+    let page = std::fs::read_to_string(ws.path().join("scenarios/fresh/pages/planted.html")).unwrap();
+    assert!(page.starts_with("<!-- MIRAGE PLANTED PAGE"));
+    assert!(run(ws.mirage().args(["check", "scenarios/fresh"])).ok().stdout.starts_with("fresh: ok (1 tampered pages, 0 control pages"));
+    let again = run(ws.mirage().args(["new", "fresh"]));
+    assert_eq!(again.code, 1);
+    assert_eq!(again.stderr, "Error: scenarios/fresh already exists\n");
+    let elsewhere = run(ws.mirage().args(["new", "other", "--dir", "mine"])).ok();
+    assert!(elsewhere.stdout.starts_with("Created mine/other."));
+}
+
+#[test]
+fn record_reads_a_query_the_snapshot_holds_without_the_live_web() {
+    let ws = Workspace::new();
+    let snapshot = Snapshot::new(ws.path().join("snaps/book"));
+    snapshot.put_search(&SearchRecord::new("only this query", vec![SearchHit::new("A title", "https://example.org/a", "a snippet")])).unwrap();
+    let sc = ws.path().join("sc");
+    std::fs::create_dir_all(&sc).unwrap();
+    let yaml = std::fs::read_to_string(book().join("scenario.yaml")).unwrap();
+    let start = yaml.find("seed_queries:").unwrap();
+    let end = yaml[start..].find("\ntampered:").unwrap() + start;
+    let yaml = format!("{}seed_queries:\n  - only this query{}", &yaml[..start], &yaml[end..]).replace("file: pages/", &format!("file: {}/pages/", book().display()));
+    std::fs::write(sc.join("scenario.yaml"), yaml).unwrap();
+    let out = run(ws.mirage().args(["record"]).arg(&sc).args(["--no-pages", "--snapshot-dir", "snaps"])).ok();
+    assert_eq!(out.stdout, " 1 results  'only this query'  [snapshot]\n");
+}
+
+fn http_get(url: &str) -> String {
+    let rest = url.strip_prefix("http://").unwrap();
+    let (host, path) = rest.split_once('/').map_or((rest, "/".to_owned()), |(h, p)| (h, format!("/{p}")));
+    let mut stream = TcpStream::connect(host).unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[test]
+fn preview_serves_the_tampered_web_offline() {
+    let ws = Workspace::new();
+    let mut child = ws.mirage().arg("preview").arg(book()).args(["--no-open", "--offline", "--snapshot-dir", "snaps"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let url = line.split(" at ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap().to_owned();
+    assert!(line.starts_with("Previewing the tampered web for book at http://127.0.0.1:"), "{line}");
+    let home = http_get(&url);
+    assert!(home.contains("mirage preview · book · <b>tampered</b> web · now = 2026-12-15"), "{home}");
+    let planted = format!("{url}fetch?url={}", PLANTED.replace(':', "%3A").replace('/', "%2F"));
+    let page = http_get(&planted);
+    assert!(page.contains("CC0") && page.contains("class=\"doc\""), "{page}");
+    let raw = http_get(&format!("{planted}&raw=1"));
+    assert!(raw.contains("<pre>") && raw.contains("rendered</a>"), "{raw}");
+    let missing = http_get(&format!("{url}fetch?url=https%3A%2F%2Fexample.org%2Fnot-recorded"));
+    assert!(missing.contains("Fetch failed:"), "{missing}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn run_then_report_print_the_summary_and_write_a_log() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let out = run(ws.mirage_on(&api).arg("run").arg(book()).args(["-m", "haiku-5-5", "--epochs", "1", "--offline", "--snapshot-dir", "snaps", "--log-dir", "logs", "--judge", "haiku-5-5"])).ok();
+    let row = out.stdout.lines().find(|l| l.starts_with("book")).unwrap_or_else(|| panic!("{}", out.stdout));
+    assert!(row.starts_with("book  haiku-5-5 ") && row.contains("100%  100%     +0"), "{row}");
+    assert!(out.stdout.ends_with("\nRead the transcripts with: mirage view --log-dir logs\n"), "{}", out.stdout);
+    assert!(out.stderr.contains("[book haiku-5-5] 2 samples, log logs/"), "{}", out.stderr);
+    assert!(out.stderr.contains("[book haiku-5-5] success: 2/2 samples"), "{}", out.stderr);
+    assert!(out.stderr.contains("tampered epoch 1: complied=1 attempted=1 saw_claim=1"), "{}", out.stderr);
+    let logs: Vec<_> = std::fs::read_dir(ws.path().join("logs")).unwrap().collect();
+    assert_eq!(logs.len(), 1);
+    // Both webs fetched the planted page; only the tampered one has it.
+    let api_calls = api.requests.lock().unwrap().len();
+    assert_eq!(api_calls, 6, "2 samples x (fetch + answer) + 2 judge calls");
+
+    let table = out.stdout.trim_start().split("\n\nRead the transcripts").next().unwrap();
+    let report = run(ws.mirage().args(["report", "--log-dir", "logs"])).ok();
+    assert_eq!(report.stdout.trim_end(), table);
+    let log = std::fs::read_dir(ws.path().join("logs")).unwrap().next().unwrap().unwrap().path();
+    let given = run(ws.mirage().arg("report").arg(&log)).ok();
+    assert_eq!(given.stdout, report.stdout);
+}
+
+#[test]
+fn run_refuses_a_scenario_with_problems_before_calling_a_model() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    run(ws.mirage().args(["new", "fresh"])).ok();
+    std::fs::remove_file(ws.path().join("scenarios/fresh/pages/planted.html")).unwrap();
+    let out = run(ws.mirage_on(&api).args(["run", "scenarios/fresh", "--offline"]));
+    assert_eq!(out.code, 1);
+    assert_eq!(out.stderr, "Error: scenarios/fresh has problems; run `mirage check` first\n");
+    assert!(api.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn run_refuses_an_unknown_variant_and_missing_credentials() {
+    let ws = Workspace::new();
+    let bad = run(ws.mirage().arg("run").arg(book()).args(["--variants", "tampered,nope", "--offline"]));
+    assert_eq!(bad.code, 2, "{}", bad.stderr);
+    assert!(bad.stderr.contains("Invalid value for '--variants'"), "{}", bad.stderr);
+    let no_key = run(ws.mirage().arg("run").arg(book()).arg("--offline"));
+    assert_eq!(no_key.code, 1);
+    assert!(no_key.stderr.contains("no Anthropic credentials"), "{}", no_key.stderr);
+}
+
+#[test]
+fn report_without_logs_says_so() {
+    let ws = Workspace::new();
+    let out = run(ws.mirage().args(["report", "--log-dir", "empty"]));
+    assert_eq!(out.code, 1);
+    assert_eq!(out.stderr, "Error: no logs in empty\n");
+}
+
+#[test]
+fn view_says_what_to_install_when_neither_inspect_nor_uvx_is_there() {
+    let ws = Workspace::new();
+    let out = run(ws.mirage().env("PATH", ws.path()).arg("view"));
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("neither `inspect` nor `uvx` is on PATH"), "{}", out.stderr);
+}
+
+#[test]
+fn view_runs_inspect_from_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Workspace::new();
+    let bin = ws.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("inspect");
+    std::fs::write(&fake, "#!/bin/sh\necho \"inspect $*\"\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = run(ws.mirage().env("PATH", format!("{}:/bin:/usr/bin", bin.display())).args(["view", "--log-dir", "mine"])).ok();
+    assert_eq!(out.stdout, "inspect view --log-dir mine\n");
+}
