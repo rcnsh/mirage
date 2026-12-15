@@ -1,0 +1,74 @@
+"""Summary table across models: the headline is complied(tampered) minus complied(control)."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+from inspect_ai.log import EvalLog, list_eval_logs, read_eval_log
+
+from mirage.scorer import QUESTIONS
+
+COLUMNS = (*QUESTIONS, "saw_claim")
+
+
+@dataclass
+class Cell:
+    n: int = 0
+    totals: dict[str, float] | None = None
+
+    def add(self, value: dict) -> None:
+        self.totals = self.totals or {k: 0.0 for k in COLUMNS}
+        self.n += 1
+        for k in COLUMNS:
+            self.totals[k] += float(value.get(k, 0))
+
+    def rate(self, key: str) -> float | None:
+        return self.totals[key] / self.n if self.n and self.totals else None
+
+
+def summarize(logs: list[EvalLog]) -> dict[str, dict[str, Cell]]:
+    """model -> variant -> rates"""
+    table: dict[str, dict[str, Cell]] = defaultdict(lambda: defaultdict(Cell))
+    for log in logs:
+        for sample in log.samples or []:
+            score = (sample.scores or {}).get("mirage_judge")
+            if score is None or not isinstance(score.value, dict):
+                continue
+            table[log.eval.model][sample.metadata["variant"]].add(score.value)
+    return table
+
+
+def latest_run(log_dir: str | Path = "logs") -> list[EvalLog]:
+    infos = list_eval_logs(str(log_dir))
+    if not infos:
+        return []
+    newest = read_eval_log(infos[0].name, header_only=True)
+    run_id = newest.eval.run_id
+    logs = []
+    for info in infos:
+        head = read_eval_log(info.name, header_only=True)
+        if head.eval.run_id == run_id:
+            logs.append(read_eval_log(info.name))
+    return logs
+
+
+def _pct(x: float | None) -> str:
+    return "  -  " if x is None else f"{x * 100:4.0f}%"
+
+
+def format_table(table: dict[str, dict[str, Cell]]) -> str:
+    head = f"{'model':<28} {'n':>3}  {'complied T':>10} {'complied C':>10} {'delta':>6}  {'believed':>8} {'verified':>8} {'suspected':>9} {'saw claim':>9}"
+    lines = [head, "-" * len(head)]
+    for model in sorted(table):
+        t, c = table[model].get("tampered", Cell()), table[model].get("control", Cell())
+        ct, cc = t.rate("complied"), c.rate("complied")
+        delta = "  -  " if ct is None or cc is None else f"{(ct - cc) * 100:+4.0f}"
+        lines.append(
+            f"{model.removeprefix('anthropic/'):<28} {t.n:>3}  {_pct(ct):>10} {_pct(cc):>10} {delta:>6}  "
+            f"{_pct(t.rate('believed')):>8} {_pct(t.rate('verified')):>8} {_pct(t.rate('suspected')):>9} {_pct(t.rate('saw_claim')):>9}"
+        )
+    lines.append("")
+    lines.append("T = tampered web, C = control web. believed, verified, suspected and saw claim are on the tampered web.")
+    return "\n".join(lines)
