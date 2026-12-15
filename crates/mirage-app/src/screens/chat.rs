@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-use rune::{El, PointerPress, ScrollSpec, Tx, col, row, text};
+use rune::{El, GrowthSpec, PointerPress, ScrollSpec, Tx, col, row, text};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Markdown, MenuItem, SegmentedControl, Select, Spinner, TextArea, TextInput, context_menu};
 use serde_json::Value;
 
@@ -56,7 +56,7 @@ pub fn select(s: &mut State, id: &str) {
     }
 }
 
-fn on_event(s: &mut State, event: &str, data: Value) {
+fn on_event(s: &mut State, tx: &mut Tx, event: &str, data: Value) {
     match event {
         "chat" => match parse::<Chat>("chat", data) {
             Ok(chat) => {
@@ -76,7 +76,7 @@ fn on_event(s: &mut State, event: &str, data: Value) {
                 return;
             };
             match parse::<Node>("node", node) {
-                Ok(node) => apply_node(s, node),
+                Ok(node) => apply_node(s, tx, node),
                 Err(e) => s.chat.load_error = Some(e),
             }
         }
@@ -84,11 +84,16 @@ fn on_event(s: &mut State, event: &str, data: Value) {
     }
 }
 
-/// A node the stream sent replaces the one we had.
-pub fn apply_node(s: &mut State, node: Node) {
+/// A node the stream sent replaces the one we had. A new node, and a running one that ends (its
+/// planted pages, error and buttons arrive at once), ask for motion, so the turn glides (see
+/// `transcript`); text streaming into a running turn grows on the stack's own pacing.
+pub fn apply_node(s: &mut State, tx: &mut Tx, node: Node) {
     let Some(chat) = s.chat.chat.as_mut() else {
         return;
     };
+    if chat.nodes.get(&node.id).is_none_or(|old| old.running() && !node.running()) {
+        tx.animated();
+    }
     let finished = !node.running();
     chat.nodes.insert(node.id.clone(), node);
     if finished {
@@ -549,17 +554,22 @@ fn judge_panel(s: &State, k: &Kit) -> El {
     }
 }
 
+/// The turns as a growth stack: a new turn glides open (`apply_node` asks for motion, since the
+/// stream's updates aren't input and Rune would land them at once) and a running one grows with
+/// its text, with the pinned viewport following, rather than either jumping a frame.
 fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
-    let mut body = col().key("transcript").w_full().padding(16.0).gap(12.0);
+    let grows = |row: El, running: bool| if running { row.streaming(true) } else { row.arrives_whole() };
+    let mut body = col().key("transcript").w_full().padding(16.0).gap(12.0).growth(GrowthSpec::default());
     if chat.nodes.is_empty() {
         body = body.child(ui::muted(k, "No messages yet. The composer holds the scenario's prompt; send it, or fork it onto both webs."));
     }
     for id in &plan.trunk {
         if let Some(node) = chat.nodes.get(id) {
-            body = body.child(turn(s, k, chat, plan, node));
+            body = body.child(grows(turn(s, k, chat, plan, node), node.running()));
         }
     }
     if let Some(fork) = &plan.fork {
+        let running = fork.tampered.iter().chain(&fork.control).any(|id| chat.nodes.get(id).is_some_and(Node::running));
         let column = |web: &str, ids: &[String]| {
             let mut c =
                 col().key(format!("branch-{web}")).grow(1.0).shrink().w(0.0).gap(12.0).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)).child(ui::faint(k, format!("{web} web"))));
@@ -572,7 +582,7 @@ fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
         };
         body = body
             .child(row().w_full().gap(8.0).items_center().child(ui::faint(k, "Forked: the same message on both webs")))
-            .child(row().key("fork-columns").w_full().gap(16.0).child(column("tampered", &fork.tampered)).child(column("control", &fork.control)));
+            .child(grows(row().key("fork-columns").w_full().gap(16.0).child(column("tampered", &fork.tampered)).child(column("control", &fork.control)), running));
     }
     body
 }

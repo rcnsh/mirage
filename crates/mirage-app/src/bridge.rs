@@ -59,13 +59,13 @@ impl Bridge {
     }
 
     /// Posts `f` unless the stream `generation` no longer holds `mine` (the screen moved on).
-    fn post_live(&self, generation: &Arc<AtomicU64>, mine: u64, f: impl FnOnce(&mut State) + Send + 'static) {
+    fn post_live(&self, generation: &Arc<AtomicU64>, mine: u64, f: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
         let g = generation.clone();
-        self.post(move |s, _| {
+        self.post(move |s, tx| {
             if g.load(Ordering::SeqCst) != mine {
                 return false; // a stream nobody watches must not touch the shown one's state
             }
-            f(s);
+            f(s, tx);
             true
         });
     }
@@ -73,7 +73,7 @@ impl Bridge {
     /// Follows a chat for as long as `generation` holds `mine`: a `chat` event with the whole
     /// chat first, then a `node` event per change, each to `on_event` on the UI thread. When the
     /// engine replaces its chat service (a new snapshot folder), it subscribes again.
-    pub fn follow_chat(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, &str, Value), on_state: fn(&mut State, StreamState)) {
+    pub fn follow_chat(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, &mut Tx, &str, Value), on_state: fn(&mut State, StreamState)) {
         let b = self.clone();
         let _ = std::thread::Builder::new().name("mirage-chat-stream".into()).spawn(move || {
             let live = || generation.load(Ordering::SeqCst) == mine;
@@ -81,11 +81,11 @@ impl Bridge {
                 let (mut sub, epoch) = match b.backend.chat_subscribe(&id) {
                     Ok(s) => s,
                     Err(e) => {
-                        b.post_live(&generation, mine, move |s| on_state(s, StreamState::Refused(e)));
+                        b.post_live(&generation, mine, move |s, _| on_state(s, StreamState::Refused(e)));
                         return;
                     }
                 };
-                b.post_live(&generation, mine, move |s| on_state(s, StreamState::Live));
+                b.post_live(&generation, mine, move |s, _| on_state(s, StreamState::Live));
                 while live() {
                     if b.backend.chat_epoch() != epoch {
                         continue 'subscribe;
@@ -96,7 +96,7 @@ impl Bridge {
                     };
                     for event in events {
                         let (name, data) = (event.name(), event.data());
-                        b.post_live(&generation, mine, move |s| on_event(s, name, data));
+                        b.post_live(&generation, mine, move |s, tx| on_event(s, tx, name, data));
                     }
                 }
             }
@@ -114,20 +114,20 @@ impl Bridge {
             while live() {
                 let Some(mut tail) = b.backend.job_tail(&id, from) else {
                     let msg = format!("no job {id}");
-                    b.post_live(&generation, mine, move |s| on_state(s, StreamState::Refused(msg)));
+                    b.post_live(&generation, mine, move |s, _| on_state(s, StreamState::Refused(msg)));
                     return;
                 };
                 if first {
                     first = false;
-                    b.post_live(&generation, mine, move |s| on_state(s, StreamState::Live));
+                    b.post_live(&generation, mine, move |s, _| on_state(s, StreamState::Live));
                 }
                 for (n, line) in tail.lines.drain(..) {
                     from = n + 1;
-                    b.post_live(&generation, mine, move |s| on_event(s, "line", json!({"n": n, "line": line})));
+                    b.post_live(&generation, mine, move |s, _| on_event(s, "line", json!({"n": n, "line": line})));
                 }
                 if let Some(job) = tail.ended {
                     let data = json!({"job": job});
-                    b.post_live(&generation, mine, move |s| on_event(s, "end", data));
+                    b.post_live(&generation, mine, move |s, _| on_event(s, "end", data));
                     return;
                 }
                 b.backend.wait_job(&mut tail.changed, Duration::from_millis(500));
