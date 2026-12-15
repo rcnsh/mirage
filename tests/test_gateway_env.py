@@ -190,3 +190,13 @@ def test_env_refuses_a_proxy_whose_ca_isnt_there(control):
 def test_variant_needs_arm(control):
     result = CliRunner().invoke(main, ["gateway", "env", "--variant", "control"])
     assert result.exit_code == 2 and control.calls == []
+
+
+def test_serve_upstream_follows_the_shell():
+    from mirage.models import API_URL, default_upstream
+
+    assert default_upstream({}, 8790) == API_URL
+    # The shell's credentials are for its base URL; a proxy token sent to the API is a 401.
+    assert default_upstream({"ANTHROPIC_BASE_URL": "http://127.0.0.1:8317/"}, 8790) == "http://127.0.0.1:8317"
+    # A shell already pointed at the gateway would loop.
+    assert default_upstream({"ANTHROPIC_BASE_URL": "http://localhost:8790"}, 8790) == API_URL

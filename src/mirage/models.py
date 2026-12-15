@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from urllib.parse import urlsplit
 
 
 def model_name(name: str) -> str:
@@ -26,3 +27,22 @@ def bridge_proxy_auth() -> None:
         token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
         if token:
             os.environ["ANTHROPIC_API_KEY"] = bridged_api_key = token
+
+
+API_URL = "https://api.anthropic.com"
+
+
+def default_upstream(env: dict[str, str], own_port: int) -> str:
+    """Where `mirage serve` sends requests unless told: the endpoint the shell's credentials are for.
+
+    Claude Code turns and gateway clients started from this shell carry its ANTHROPIC_* credentials,
+    and a local proxy's token is no good at the API (401). The shell's base URL is skipped when it is
+    the gateway itself (a shell set up by `mirage gateway env`), which would loop.
+    """
+    base = env.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+    if not base:
+        return API_URL
+    url = urlsplit(base)
+    if url.port == own_port and url.hostname in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+        return API_URL
+    return base

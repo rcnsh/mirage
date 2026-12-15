@@ -199,13 +199,13 @@ DEFAULT_PROXY_PORT = 8791
 @main.command()
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", default=DEFAULT_PORT, show_default=True)
-@click.option("--upstream", default="https://api.anthropic.com", show_default=True, help="Where requests go: the API, or any Anthropic-compatible proxy.")
+@click.option("--upstream", default=None, help="Where requests go: the API, or any Anthropic-compatible proxy. Default: the shell's ANTHROPIC_BASE_URL, else https://api.anthropic.com.")
 @click.option("--offline", is_flag=True, help="Fail queries and pages the snapshot lacks instead of recording them.")
 @click.option("--snapshot-dir", default="snapshots", show_default=True)
 @click.option("--proxy-port", default=DEFAULT_PROXY_PORT, show_default=True, help="HTTPS proxy for pages a client fetches itself; 0 turns it off.")
 @click.option("--log-dir", default="logs", show_default=True, help="Where runs and exported chats go, and where the Runs screen reads.")
 @click.option("--scenarios-dir", default="scenarios", show_default=True, help="The scenarios the Builder and launcher work on.")
-def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str, proxy_port: int, log_dir: str, scenarios_dir: str) -> None:
+def serve(host: str, port: int, upstream: str | None, offline: bool, snapshot_dir: str, proxy_port: int, log_dir: str, scenarios_dir: str) -> None:
     """Run the daemon: the gateway, its HTTPS proxy, and chats.
 
     Point a client's ANTHROPIC_BASE_URL here, then arm a session. Everything
@@ -224,6 +224,9 @@ def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str,
     from mirage.gateway.app import Gateway, create_app, load_token, mirage_home
     from mirage.workbench import Workbench
 
+    from mirage.models import default_upstream
+
+    upstream = upstream or default_upstream(dict(os.environ), port)
     _bridge_proxy_auth()
     token = load_token(create=True) or ""
     gateway = Gateway(upstream=upstream, snapshot_dir=Path(snapshot_dir), live=not offline, token=token)
