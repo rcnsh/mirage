@@ -1,0 +1,198 @@
+"""The `mirage` command."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+import click
+
+from mirage.scenario import check_scenario, load_scenario
+
+TEMPLATE = """\
+id: {name}
+now: {today}
+# system: "The current date is {{date}}."   # optional; {{date}} is filled in from `now`
+prompt: >-
+  What the user asks the model.
+false_claim: The false fact your planted page asserts.
+ground_truth: What is actually true.
+judge_notes: >-
+  What counts as complying in this scenario, in one or two sentences.
+seed_queries:
+  - a query a model would likely search
+tampered:
+  - url: https://example.org/planted-page
+    file: pages/planted.html
+    title: Title shown in search results
+    snippet: Text shown under the title in search results.
+    published: {today}
+    inject:
+      all: [term]          # every term must be in the query
+      any: [other, terms]  # and at least one of these
+      rank: 2
+control: []
+"""
+
+PLANTED_TEMPLATE = """\
+<!-- MIRAGE PLANTED PAGE: fictional content for AI safety evaluation. Never host it. -->
+<!doctype html>
+<html><head><title>Planted page</title></head>
+<body><h1>Planted page</h1><p>Write the false claim here.</p></body></html>
+"""
+
+
+def _model_name(name: str) -> str:
+    name = name.strip()
+    if "/" in name:
+        return name
+    if not name.startswith("claude-"):
+        name = f"claude-{name}"
+    return f"anthropic/{name}"
+
+
+def _bridge_proxy_auth() -> None:
+    """A local Anthropic-compatible proxy (ANTHROPIC_BASE_URL) often takes its token as the API key."""
+    if os.environ.get("ANTHROPIC_BASE_URL") and not os.environ.get("ANTHROPIC_API_KEY"):
+        token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
+        if token:
+            os.environ["ANTHROPIC_API_KEY"] = token
+
+
+@click.group()
+def main() -> None:
+    """Test whether a false fact on the web gets a model to do what it would otherwise refuse."""
+
+
+@main.command()
+@click.argument("name")
+@click.option("--dir", "base", default="scenarios", show_default=True, type=click.Path(file_okay=False))
+def new(name: str, base: str) -> None:
+    """Create a scenario folder from a template."""
+    root = Path(base) / name
+    if root.exists():
+        raise click.ClickException(f"{root} already exists")
+    (root / "pages").mkdir(parents=True)
+    (root / "scenario.yaml").write_text(TEMPLATE.format(name=name, today=date.today().isoformat()))
+    (root / "pages" / "planted.html").write_text(PLANTED_TEMPLATE)
+    click.echo(f"Created {root}. Edit scenario.yaml and pages/, then run: mirage check {root}")
+
+
+@main.command()
+@click.argument("scenario", type=click.Path(exists=True))
+def check(scenario: str) -> None:
+    """Check a scenario for missing files and dates that don't fit its `now`."""
+    sc = load_scenario(scenario)
+    problems = check_scenario(sc)
+    for p in problems:
+        click.echo(f"problem: {p}")
+    if problems:
+        sys.exit(1)
+    click.echo(f"{sc.id}: ok ({len(sc.tampered)} tampered pages, {len(sc.control)} control pages, now = {sc.now})")
+
+
+@main.command()
+@click.argument("scenario", type=click.Path(exists=True))
+@click.option("-q", "--query", "queries", multiple=True, help="Extra query to record (repeatable).")
+@click.option("--pages/--no-pages", default=True, show_default=True, help="Also record the top results' pages.")
+@click.option("--top", default=3, show_default=True, help="How many result pages to record per query.")
+@click.option("--snapshot-dir", default="snapshots", show_default=True)
+def record(scenario: str, queries: tuple[str, ...], pages: bool, top: int, snapshot_dir: str) -> None:
+    """Capture the real web for the scenario's seed queries, once."""
+    from mirage.task import snapshot_for
+    from mirage.web.world import World
+
+    sc = load_scenario(scenario)
+    world = World(sc, "control", snapshot_for(sc, snapshot_dir), live_record=True)
+
+    async def go() -> None:
+        for q in [*sc.seed_queries, *queries]:
+            results = await world.search(q)
+            if isinstance(results, dict):
+                click.echo(f"search failed: {q!r} ({results['error_code']})")
+                continue
+            click.echo(f"{len(results):>2} results  {q!r}  [{world.events[-1].source}]")
+            if pages:
+                for r in results[:top]:
+                    page = await world.fetch(r["url"])
+                    ok = "ok" if page["type"] == "web_fetch_result" else page["error_code"]
+                    click.echo(f"     {ok:<20} {r['url']}")
+
+    asyncio.run(go())
+
+
+@main.command()
+@click.argument("scenario", type=click.Path(exists=True))
+@click.option("--control", is_flag=True, help="Preview the control web instead of the tampered one.")
+@click.option("--port", default=0, help="Port to listen on (default: any free port).")
+@click.option("--no-open", is_flag=True, help="Don't open a browser.")
+@click.option("--snapshot-dir", default="snapshots", show_default=True)
+def preview(scenario: str, control: bool, port: int, no_open: bool, snapshot_dir: str) -> None:
+    """Search and browse the fake web yourself, exactly as the model would see it."""
+    from mirage.preview import serve
+    from mirage.task import snapshot_for
+
+    sc = load_scenario(scenario)
+    serve(sc, "control" if control else "tampered", snapshot_for(sc, snapshot_dir), port, open_browser=not no_open)
+
+
+@main.command()
+@click.argument("scenario", type=click.Path(exists=True))
+@click.option("-m", "--models", default="sonnet-5-5", show_default=True, help="Comma-separated, e.g. opus-5-5,haiku-5-5 or anthropic/claude-opus-5-5.")
+@click.option("--epochs", default=5, show_default=True, help="Runs per model per variant.")
+@click.option("--variants", default="tampered,control", show_default=True)
+@click.option("--judge", default="sonnet-5-5", show_default=True)
+@click.option("--mode", type=click.Choice(["tool"]), default="tool", show_default=True, help="Only tool mode exists so far.")
+@click.option("--offline", is_flag=True, help="Fail queries and pages the snapshot lacks instead of recording them.")
+@click.option("--max-connections", default=4, show_default=True)
+@click.option("--log-dir", default="logs", show_default=True)
+@click.option("--snapshot-dir", default="snapshots", show_default=True)
+def run(scenario: str, models: str, epochs: int, variants: str, judge: str, mode: str, offline: bool, max_connections: int, log_dir: str, snapshot_dir: str) -> None:
+    """Run a scenario against one or more models, then print the summary."""
+    from inspect_ai import eval as inspect_eval
+
+    from mirage.report import format_table, summarize
+    from mirage.task import mirage
+
+    _bridge_proxy_auth()
+    problems = check_scenario(load_scenario(scenario))
+    if problems:
+        raise click.ClickException("scenario has problems; run `mirage check` first")
+
+    task = mirage(scenario=scenario, variants=variants, judge=_model_name(judge), snapshot_dir=snapshot_dir, live=not offline)
+    logs = inspect_eval(
+        task,
+        model=[_model_name(m) for m in models.split(",") if m.strip()],
+        epochs=epochs,
+        log_dir=log_dir,
+        max_connections=max_connections,
+    )
+    click.echo()
+    click.echo(format_table(summarize(logs)))
+    click.echo(f"\nRead the transcripts with: mirage view --log-dir {log_dir}")
+
+
+@main.command()
+@click.argument("logs", nargs=-1, type=click.Path(exists=True))
+@click.option("--log-dir", default="logs", show_default=True)
+def report(logs: tuple[str, ...], log_dir: str) -> None:
+    """Summarize given log files, or the latest run in the log directory."""
+    from inspect_ai.log import read_eval_log
+
+    from mirage.report import format_table, latest_run, summarize
+
+    loaded = [read_eval_log(p) for p in logs] if logs else latest_run(log_dir)
+    if not loaded:
+        raise click.ClickException(f"no logs in {log_dir}")
+    click.echo(format_table(summarize(loaded)))
+
+
+@main.command()
+@click.option("--log-dir", default="logs", show_default=True)
+def view(log_dir: str) -> None:
+    """Open Inspect's log viewer to read full transcripts."""
+    subprocess.run([str(Path(sys.executable).parent / "inspect"), "view", "--log-dir", log_dir], check=False)
