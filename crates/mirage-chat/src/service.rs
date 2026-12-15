@@ -395,7 +395,8 @@ impl ChatService {
         let mut parent_ids: Vec<String> = parents.iter().flatten().cloned().collect();
         dedup(&mut parent_ids);
         // The parents' child lists changed too: a client replacing nodes it hears about needs them.
-        let changed: Vec<Node> = parent_ids.iter().filter_map(|p| chat.nodes.get(p).cloned()).chain(created.iter().cloned()).collect();
+        // The new nodes go out as they are now: a user node's copy in `created` predates its turns.
+        let changed: Vec<Node> = parent_ids.iter().chain(created.iter().map(|n| &n.id)).filter_map(|id| chat.nodes.get(id).cloned()).collect();
         for node in changed {
             self.inner.publish(&mut state, chat_id, node);
         }

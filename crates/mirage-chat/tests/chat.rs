@@ -195,6 +195,21 @@ async fn a_send_republishes_the_parents_whose_children_changed() {
 }
 
 #[tokio::test]
+async fn a_new_user_message_is_published_with_its_turns_as_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, engines) = echo();
+    let svc = service(dir.path(), engines);
+    let chat = svc.create(new_chat()).unwrap();
+    let mut sub = svc.subscribe(&chat.id).unwrap();
+    let sent = svc.send(&chat.id, &[None], "hi", Some(&["tampered".to_owned(), "control".to_owned()])).unwrap();
+    let (user, turns) = (&sent[0], ids(&sent[1..]));
+    // A client that replaces nodes it hears about needs the user node's child list, or it
+    // never finds the turns below it.
+    assert_eq!(node_events(&sub.take(), &user.id)[0]["children"], json!(turns));
+    svc.wait(&chat.id).await.unwrap();
+}
+
+#[tokio::test]
 async fn cancel_only_reaches_the_named_chats_turns() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, open) = EchoEngine::gated();
