@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import certifi
 from inspect_ai.model import ChatMessageAssistant, ChatMessageTool, ContentReasoning, ContentText
-from inspect_ai.tool import ToolCall
+from inspect_ai.tool import ToolCall, ToolCallError
 
 from mirage import models
 from mirage.chat.engines import OnMessage, Turn, TurnContext
@@ -187,9 +187,9 @@ class StreamReader:
             for block in _blocks((event.get("message") or {}).get("content")):
                 if block.get("type") == "tool_result":
                     call_id = block.get("tool_use_id", "")
-                    await self._emit(
-                        ChatMessageTool(content=_text(block.get("content")), tool_call_id=call_id, function=self._names.get(call_id))
-                    )
+                    text = _text(block.get("content"))
+                    failed = ToolCallError("unknown", text) if block.get("is_error") else None
+                    await self._emit(ChatMessageTool(content=text, tool_call_id=call_id, function=self._names.get(call_id), error=failed))
         elif kind == "result":
             await self.flush()
             self.session = event.get("session_id") or self.session

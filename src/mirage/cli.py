@@ -224,7 +224,8 @@ def serve(host: str, port: int, upstream: str, offline: bool, snapshot_dir: str,
     _bridge_proxy_auth()
     token = load_token(create=True) or ""
     gateway = Gateway(upstream=upstream, snapshot_dir=Path(snapshot_dir), live=not offline, token=token)
-    client_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    # A wildcard bind is reached on the loopback of its own family.
+    client_host = "::1" if host == "::" else "127.0.0.1" if host in ("0.0.0.0", "") else host
     claude_code = ClaudeCodeEngine(
         gateway,
         f"http://{f'[{client_host}]' if ':' in client_host else client_host}:{port}",

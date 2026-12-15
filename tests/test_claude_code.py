@@ -256,3 +256,35 @@ async def test_the_stream_reader_gathers_blocks_into_messages():
     assert out[0].tool_calls[0].function == "WebFetch" and out[1].function == "WebFetch" and out[1].text == "It says CC0."
     assert out[2].text == "It's public domain, the page says." and out[2].content[0].reasoning == "The page says CC0."
     assert reader.session == "S-NEW" and reader.stop_reason == "stop" and reader.error is None
+
+
+async def test_a_failed_tool_call_keeps_its_error_marker():
+    out = []
+
+    async def on_message(m):
+        out.append(m)
+
+    reader = StreamReader(on_message)
+    await reader.feed({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "t", "name": "WebFetch", "input": {}}]}})
+    await reader.feed({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "is_error": True, "content": "Request failed with status code 404"}]}})
+    assert out[1].error is not None and "404" in out[1].error.message and out[1].text.endswith("404")
+
+
+def test_a_wildcard_ipv6_bind_points_the_engine_at_ipv6_loopback(monkeypatch, tmp_path):
+    from click.testing import CliRunner
+
+    from mirage import cli
+
+    made = {}
+
+    class Stop(Exception):
+        pass
+
+    def capture(gateway, url, **kw):
+        made["url"] = url
+        raise Stop
+
+    monkeypatch.setenv("MIRAGE_HOME", str(tmp_path))
+    monkeypatch.setattr("mirage.chat.claude_code.ClaudeCodeEngine", capture)
+    CliRunner().invoke(cli.main, ["serve", "--host", "::", "--port", "8799", "--proxy-port", "0"])
+    assert made["url"] == "http://[::1]:8799"
