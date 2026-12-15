@@ -110,8 +110,8 @@ async def test_the_session_is_armed_with_the_branchs_web_while_it_runs(setup, tm
     seen = []
     real_arm = gw.arm
 
-    def arm(scenario, variant, session=None):
-        rule = real_arm(scenario, variant, session)
+    def arm(scenario, variant, session=None, owner=None):
+        rule = real_arm(scenario, variant, session, owner)
         seen.append((variant, session))
         return rule
 
@@ -149,13 +149,86 @@ async def test_without_the_proxy_the_engine_refuses_to_run(setup, tmp_path):
     assert reply.status == "error" and "HTTPS proxy" in reply.error and not (tmp_path / "calls.jsonl").exists()
 
 
-def test_mirages_bridged_api_key_is_not_handed_to_claude_code(setup, monkeypatch):
+def test_only_the_api_key_mirage_bridged_is_kept_from_claude_code(setup, monkeypatch):
+    from mirage import models
+
     gw, engine, svc = setup
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "tok")  # what bridge_proxy_auth set for Inspect
-    assert "ANTHROPIC_API_KEY" not in engine.environment("s")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "a-real-key")
-    assert engine.environment("s")["ANTHROPIC_API_KEY"] == "a-real-key"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "tok")
+    monkeypatch.setattr(models, "bridged_api_key", "tok")  # bridge_proxy_auth made it for Inspect
+    env = engine.environment("s")
+    assert "ANTHROPIC_API_KEY" not in env and env["ANTHROPIC_AUTH_TOKEN"] == "tok"  # the shell's own auth stays
+    monkeypatch.setattr(models, "bridged_api_key", None)
+    assert engine.environment("s")["ANTHROPIC_API_KEY"] == "tok"  # the user's own key
+
+
+def test_the_daemons_other_custom_headers_go_along(setup, monkeypatch):
+    gw, engine, svc = setup
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Proxy-Key: abc")
+    assert engine.environment("s")["ANTHROPIC_CUSTOM_HEADERS"] == "X-Proxy-Key: abc\nX-Mirage-Session: s"
+
+
+async def test_a_turn_below_a_failed_one_resumes_the_last_finished_session(setup, tmp_path):
+    gw, engine, svc = setup
+    chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
+    _, first = svc.send(chat.id, [None], "one")
+    await svc.wait(chat.id)
+    _, failed = svc.send(chat.id, [first.id], "two")
+    await svc.wait(chat.id)
+    failed.status, failed.meta = "error", {}
+    svc.send(chat.id, [failed.id], "three")
+    await svc.wait(chat.id)
+    argv = calls(tmp_path)[-1]["argv"]
+    assert argv[argv.index("--resume") + 1] == "S-NEW"  # the first turn's session, not a fresh one
+
+
+async def test_the_rule_goes_even_when_claude_cant_start(setup, tmp_path):
+    gw, engine, svc = setup
+    engine.workdir = tmp_path / "a-file"
+    engine.workdir.write_text("not a directory")
+    chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
+    _, reply = svc.send(chat.id, [None], "hi")
+    await svc.wait(chat.id)
+    assert reply.status == "error" and gw.rules == [] and gw.worlds == {}
+
+
+async def test_claude_quitting_at_startup_reports_its_own_words(setup, tmp_path):
+    gw, engine, svc = setup
+    script = tmp_path / "early"
+    script.write_text(f"#!{sys.executable}\nimport sys\nprint('Usage: claude [options]')\nsys.stderr.write(\"error: unknown option '--tools'\\n\")\nsys.exit(1)\n")
+    script.chmod(0o755)
+    engine.claude = str(script)
+    chat = svc.create(str(ROAD), "haiku-5-5", engine="claude-code")
+    _, reply = svc.send(chat.id, [None], "x" * 2_000_000)  # more than a pipe holds, so the write can fail
+    await svc.wait(chat.id)
+    assert reply.status == "error" and "unknown option '--tools'" in reply.error
+
+
+def test_only_claude_models_run_on_claude_code(setup):
+    from mirage.chat.service import ChatError
+
+    gw, engine, svc = setup
+    with pytest.raises(ChatError, match="Claude models only"):
+        svc.create(str(ROAD), "openai/gpt-5", engine="claude-code")
+
+
+async def test_disarming_everything_leaves_a_running_turns_rule(setup):
+    gw, engine, svc = setup
+    gw.arm(str(ROAD), "tampered")
+    owned = gw.arm(str(ROAD), "tampered", "chat-a-b", owner="chat a")
+    assert gw.disarm() == 1 and gw.rules == [owned]
+
+
+async def test_redacted_thinking_stays_in_the_transcript():
+    out = []
+
+    async def on_message(m):
+        out.append(m)
+
+    reader = StreamReader(on_message)
+    await reader.feed({"type": "assistant", "message": {"id": "m", "content": [{"type": "redacted_thinking", "data": "xyz"}, {"type": "text", "text": "ok"}]}})
+    await reader.flush()
+    assert out[0].content[0].redacted and out[0].text == "ok"
 
 
 async def test_the_stream_reader_gathers_blocks_into_messages():

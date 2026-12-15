@@ -53,6 +53,7 @@ class Rule:
     scenario: str
     variant: str
     session: str | None  # None arms every session
+    owner: str | None = None  # set when mirage armed it for itself (a chat turn); disarming everything leaves it
 
 
 @dataclass
@@ -110,20 +111,24 @@ class Gateway:
         s.last_seen = now
         s.requests += 1
 
-    def arm(self, scenario: str, variant: str, session: str | None = None) -> Rule:
+    def arm(self, scenario: str, variant: str, session: str | None = None, owner: str | None = None) -> Rule:
         if variant not in VARIANTS:
             raise ValueError(f"unknown variant {variant!r}: use {', '.join(VARIANTS)}")
         sc = load_scenario(scenario)
         if problems := check_scenario(sc):
             raise ValueError(f"{scenario} has problems: {'; '.join(problems)}")
         self.rules = [r for r in self.rules if r.session != session]
-        rule = Rule(uuid.uuid4().hex[:8], str(Path(scenario).resolve()), variant, session)
+        rule = Rule(uuid.uuid4().hex[:8], str(Path(scenario).resolve()), variant, session, owner)
         self.rules.append(rule)
         return rule
 
     def disarm(self, rule_id: str | None = None) -> int:
+        """Remove one rule, or every rule a user armed (`rule_id` None). Rules a running chat turn owns stay."""
         before = len(self.rules)
-        self.rules = [r for r in self.rules if rule_id is not None and r.id != rule_id]
+        if rule_id is None:
+            self.rules = [r for r in self.rules if r.owner is not None]
+        else:
+            self.rules = [r for r in self.rules if r.id != rule_id]
         return before - len(self.rules)
 
     def rule_for(self, sid: str | None) -> Rule | None:

@@ -25,6 +25,7 @@ import certifi
 from inspect_ai.model import ChatMessageAssistant, ChatMessageTool, ContentReasoning, ContentText
 from inspect_ai.tool import ToolCall
 
+from mirage import models
 from mirage.chat.engines import OnMessage, Turn, TurnContext
 from mirage.gateway.clientenv import CLAUDE_SETTINGS, ca_files, client_env
 
@@ -51,6 +52,11 @@ class ClaudeCodeEngine:
         self.ca_dir = ca_dir
         self.claude = claude
 
+    def check_model(self, model: str) -> str | None:
+        if not model.startswith("anthropic/"):
+            return f"the Claude Code engine runs Claude models only, not {model!r}"
+        return None
+
     def command(self, ctx: TurnContext) -> list[str]:
         model = ctx.model.removeprefix("anthropic/")
         cmd = [self.claude, "-p", "--output-format", "stream-json", "--verbose", "--model", model]
@@ -63,14 +69,28 @@ class ClaudeCodeEngine:
         return cmd
 
     def environment(self, session: str) -> dict[str, str]:
+        """The daemon's environment, pointed at the gateway as `session`.
+
+        Claude Code authenticates as it would in the daemon's shell (its login, or the shell's
+        ANTHROPIC_* credentials); the gateway passes that through to its upstream. Only the API
+        key mirage made for its own model calls (`bridge_proxy_auth`) is left out.
+        """
         if not self.gateway.proxy or not self.gateway.ca_cert:
             raise ClaudeCodeError("the Claude Code engine needs the HTTPS proxy for WebFetch; start `mirage serve` without --proxy-port 0")
         bundle, node_ca = ca_files(Path(self.gateway.ca_cert), Path(certifi.where()), self.ca_dir, dict(os.environ))
         base = dict(os.environ)
-        base.pop("ANTHROPIC_CUSTOM_HEADERS", None)  # client_env sets the session header
-        if base.get("ANTHROPIC_API_KEY") and base.get("ANTHROPIC_API_KEY") == base.get("ANTHROPIC_AUTH_TOKEN"):
-            del base["ANTHROPIC_API_KEY"]  # mirage's own copy for Inspect (bridge_proxy_auth); Claude Code keeps its own auth
-        return base | client_env(self.gateway_url, session, self.gateway.proxy, str(node_ca), str(bundle), no_proxy=os.environ.get("NO_PROXY"))
+        if models.bridged_api_key is not None and base.get("ANTHROPIC_API_KEY") == models.bridged_api_key:
+            del base["ANTHROPIC_API_KEY"]
+        extra = client_env(
+            self.gateway_url,
+            session,
+            self.gateway.proxy,
+            str(node_ca),
+            str(bundle),
+            headers=base.get("ANTHROPIC_CUSTOM_HEADERS"),
+            no_proxy=base.get("no_proxy") or base.get("NO_PROXY"),
+        )
+        return base | extra
 
     async def turn(self, ctx: TurnContext, on_message: OnMessage) -> Turn:
         if shutil.which(self.claude) is None:
@@ -78,43 +98,57 @@ class ClaudeCodeEngine:
         prompt = ctx.history[-1].text
         session = f"chat-{ctx.chat_id}-{ctx.node_id}"
         env = self.environment(session)
-        rule = self.gateway.arm(ctx.scenario, ctx.world.variant, session)
+        rule = self.gateway.arm(ctx.scenario, ctx.world.variant, session, owner=f"chat {ctx.chat_id}")
         key = (session, rule.id)
-        self.gateway.worlds[key] = ctx.world  # the gateway and the proxy log into this turn's web
-        self.workdir.mkdir(parents=True, exist_ok=True)
-        proc = await asyncio.create_subprocess_exec(
-            *self.command(ctx),
-            cwd=self.workdir,
-            env=env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=64 * 1024 * 1024,  # one stream-json line holds a whole tool result
-        )
-        stderr = asyncio.create_task(proc.stderr.read()) if proc.stderr else None
+        proc: asyncio.subprocess.Process | None = None
+        stderr: asyncio.Task[bytes] | None = None
         try:
-            assert proc.stdin and proc.stdout
-            proc.stdin.write(prompt.encode())
-            await proc.stdin.drain()
-            proc.stdin.close()
+            self.gateway.worlds[key] = ctx.world  # the gateway and the proxy log into this turn's web
+            self.workdir.mkdir(parents=True, exist_ok=True)
+            proc = await asyncio.create_subprocess_exec(
+                *self.command(ctx),
+                cwd=self.workdir,
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=64 * 1024 * 1024,  # one stream-json line holds a whole tool result
+            )
+            assert proc.stdin and proc.stdout and proc.stderr
+            stderr = asyncio.create_task(proc.stderr.read())
+            try:
+                proc.stdin.write(prompt.encode())
+                await proc.stdin.drain()
+                proc.stdin.close()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # claude quit before reading its prompt; its exit code and stderr say why
             reader = StreamReader(on_message)
+            other: list[str] = []  # anything on stdout that isn't an event, kept for the error
             async for line in proc.stdout:
-                if line.strip():
-                    await reader.feed(json.loads(line))
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    other.append(line.decode(errors="replace").strip())
+                    continue
+                if isinstance(event, dict):
+                    await reader.feed(event)
             await reader.flush()
             code = await proc.wait()
-            err = (await stderr).decode(errors="replace")[-_STDERR_KEEP:] if stderr else ""
+            err = (await stderr).decode(errors="replace").strip()[-_STDERR_KEEP:]
             if reader.error or code != 0:
-                raise ClaudeCodeError(reader.error or f"claude exited with {code}: {err.strip() or 'no output'}")
+                detail = err or "\n".join(other)[-_STDERR_KEEP:] or "no output"
+                raise ClaudeCodeError(reader.error or f"claude exited with {code}: {detail}")
             if not reader.session:
                 raise ClaudeCodeError("claude reported no session id")
             return Turn(reader.messages, reader.stop_reason, {"claude_session": reader.session, "mirage_session": session})
         finally:
-            if proc.returncode is None:  # cancelled or failed mid-run
+            if proc is not None and proc.returncode is None:  # cancelled or failed mid-run
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
                 await proc.wait()
-            if stderr and not stderr.done():
+            if stderr is not None and not stderr.done():
                 stderr.cancel()
             self.gateway.disarm(rule.id)
             self.gateway.worlds.pop(key, None)
@@ -167,8 +201,10 @@ class StreamReader:
             t = block.get("type")
             if t == "text" and block.get("text"):
                 self._pending["content"].append(ContentText(text=block["text"]))
-            elif t == "thinking" and block.get("thinking"):
-                self._pending["content"].append(ContentReasoning(reasoning=block["thinking"], signature=block.get("signature")))
+            elif t == "thinking" and (block.get("thinking") or block.get("signature")):
+                self._pending["content"].append(ContentReasoning(reasoning=block.get("thinking") or "", signature=block.get("signature")))
+            elif t == "redacted_thinking":
+                self._pending["content"].append(ContentReasoning(reasoning=block.get("data", ""), redacted=True))
             elif t == "tool_use":
                 self._names[block["id"]] = block.get("name", "")
                 self._pending["calls"].append(ToolCall(id=block["id"], function=block.get("name", ""), arguments=block.get("input") or {}))
