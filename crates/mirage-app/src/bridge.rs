@@ -1,15 +1,16 @@
-//! Work off the UI thread. A [`Bridge`] runs a blocking call on a std thread and hands the result
-//! back to the UI thread through `AppHandle::update_if`, so the view never waits on the network.
-//! Scenes and unit tests have no bridge, so nothing they do reaches the network.
+//! Work off the UI thread. A [`Bridge`] runs a blocking engine call on a std thread and hands the
+//! result back to the UI thread through `AppHandle::update_if`, so the view never waits. It also
+//! follows a chat's or a job's updates for as long as a screen shows it. Scenes and unit tests
+//! have no bridge, so nothing they do reaches the engine.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rune::{AppHandle, Tx};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::api::{Client, StreamEnd};
+use crate::backend::Backend;
 use crate::state::State;
 
 /// A change to apply on the UI thread; returns whether the view needs rebuilding.
@@ -17,18 +18,21 @@ pub type Update = Box<dyn FnOnce(&mut State, &mut Tx) -> bool + Send>;
 
 #[derive(Clone)]
 pub struct Bridge {
-    pub client: Client,
+    pub backend: Backend,
     post: Arc<dyn Fn(Update) + Send + Sync>,
+    /// The app, for window and Dock requests (None in tests driven by hand).
+    pub app: Option<AppHandle<State>>,
 }
 
 impl Bridge {
-    pub fn new(client: Client, handle: AppHandle<State>) -> Bridge {
-        Bridge { client, post: Arc::new(move |u: Update| handle.update_if(move |s, tx| u(s, tx))) }
+    pub fn new(backend: Backend, handle: AppHandle<State>) -> Bridge {
+        let poster = handle.clone();
+        Bridge { backend, post: Arc::new(move |u: Update| poster.update_if(move |s, tx| u(s, tx))), app: Some(handle) }
     }
 
     /// A bridge whose updates go to `sink` (tests drive it by hand).
-    pub fn with_sink(client: Client, sink: impl Fn(Update) + Send + Sync + 'static) -> Bridge {
-        Bridge { client, post: Arc::new(sink) }
+    pub fn with_sink(backend: Backend, sink: impl Fn(Update) + Send + Sync + 'static) -> Bridge {
+        Bridge { backend, post: Arc::new(sink), app: None }
     }
 
     pub fn post(&self, f: impl FnOnce(&mut State, &mut Tx) -> bool + Send + 'static) {
@@ -36,10 +40,10 @@ impl Bridge {
     }
 
     /// Runs `work` on a thread, then `done` with its result on the UI thread.
-    pub fn run<R: Send + 'static>(&self, work: impl FnOnce(&Client) -> R + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, R) + Send + 'static) {
+    pub fn run<R: Send + 'static>(&self, work: impl FnOnce(&Backend) -> R + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, R) + Send + 'static) {
         let b = self.clone();
         let spawned = std::thread::Builder::new().name("mirage-call".into()).spawn(move || {
-            let r = work(&b.client);
+            let r = work(&b.backend);
             b.post(move |s, tx| {
                 done(s, tx, r);
                 true
@@ -54,128 +58,88 @@ impl Bridge {
         }
     }
 
-    /// Follows an SSE stream on a thread for as long as `generation` still holds `mine`, reconnecting
-    /// with backoff when it drops. Each event goes to `on_event` on the UI thread; `on_state`
-    /// hears about connects, drops and refusals. A stream that closes cleanly (a finished job's)
-    /// stops unless `reopen` is set. A `lagged` event means the server dropped a reader that fell
-    /// behind: the stream reconnects at once, and the replay is deduplicated by the caller.
-    pub fn follow(&self, path: String, generation: Arc<AtomicU64>, mine: u64, reopen: bool, on_event: fn(&mut State, &str, Value), on_state: fn(&mut State, StreamState)) {
+    /// Posts `f` unless the stream `generation` no longer holds `mine` (the screen moved on).
+    fn post_live(&self, generation: &Arc<AtomicU64>, mine: u64, f: impl FnOnce(&mut State) + Send + 'static) {
+        let g = generation.clone();
+        self.post(move |s, _| {
+            if g.load(Ordering::SeqCst) != mine {
+                return false; // a stream nobody watches must not touch the shown one's state
+            }
+            f(s);
+            true
+        });
+    }
+
+    /// Follows a chat for as long as `generation` holds `mine`: a `chat` event with the whole
+    /// chat first, then a `node` event per change, each to `on_event` on the UI thread. When the
+    /// engine replaces its chat service (a new snapshot folder), it subscribes again.
+    pub fn follow_chat(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, &str, Value), on_state: fn(&mut State, StreamState)) {
         let b = self.clone();
-        let _ = std::thread::Builder::new().name("mirage-stream".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("mirage-chat-stream".into()).spawn(move || {
             let live = || generation.load(Ordering::SeqCst) == mine;
-            let mut backoff = 1u64;
-            while live() {
-                let g = generation.clone();
-                b.post(move |s, _| {
-                    if g.load(Ordering::SeqCst) != mine {
-                        return false; // a stream nobody watches must not touch the shown one's state
-                    }
-                    on_state(s, StreamState::Connecting);
-                    true
-                });
-                let mut got_any = false;
-                let mut lagged = false;
-                let end = b.client.stream(&path, |event, data| {
-                    if !live() {
-                        return false;
-                    }
-                    if event == ":" {
-                        return true; // a heartbeat: only checked whether this stream is still wanted
-                    }
-                    if event == "lagged" {
-                        lagged = true;
-                    }
-                    if !got_any {
-                        got_any = true;
-                        let g = generation.clone();
-                        b.post(move |s, _| {
-                            if g.load(Ordering::SeqCst) != mine {
-                                return false;
-                            }
-                            on_state(s, StreamState::Live);
-                            true
-                        });
-                    }
-                    let event = event.to_owned();
-                    let g = generation.clone();
-                    b.post(move |s, _| {
-                        if g.load(Ordering::SeqCst) != mine {
-                            return false;
-                        }
-                        on_event(s, &event, data);
-                        true
-                    });
-                    true
-                });
-                if got_any {
-                    backoff = 1;
-                }
-                if after_close(&end, lagged) == AfterClose::Reconnect {
-                    continue;
-                }
-                match end {
-                    StreamEnd::Stopped => return,
-                    StreamEnd::Closed if !reopen => return,
-                    StreamEnd::Refused(msg) => {
-                        let g = generation.clone();
-                        b.post(move |s, _| {
-                            if g.load(Ordering::SeqCst) != mine {
-                                return false;
-                            }
-                            on_state(s, StreamState::Refused(msg));
-                            true
-                        });
+            'subscribe: while live() {
+                let (mut sub, epoch) = match b.backend.chat_subscribe(&id) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        b.post_live(&generation, mine, move |s| on_state(s, StreamState::Refused(e)));
                         return;
                     }
-                    StreamEnd::Closed | StreamEnd::Failed(_) => {
-                        let why = match end {
-                            StreamEnd::Failed(m) => m,
-                            _ => "the stream closed".into(),
-                        };
-                        let wait = backoff;
-                        let g = generation.clone();
-                        b.post(move |s, _| {
-                            if g.load(Ordering::SeqCst) == mine {
-                                on_state(s, StreamState::Retrying { why, seconds: wait });
-                            }
-                            true
-                        });
-                        // Sleep in short steps, so a stream nobody watches any more ends promptly.
-                        for _ in 0..wait * 10 {
-                            if !live() {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                        backoff = (backoff * 2).min(30);
+                };
+                b.post_live(&generation, mine, move |s| on_state(s, StreamState::Live));
+                while live() {
+                    if b.backend.chat_epoch() != epoch {
+                        continue 'subscribe;
+                    }
+                    let events = match b.backend.chat_events(&mut sub, Duration::from_millis(500)) {
+                        Ok(events) => events,
+                        Err(_) => return, // quitting
+                    };
+                    for event in events {
+                        let (name, data) = (event.name(), event.data());
+                        b.post_live(&generation, mine, move |s| on_event(s, name, data));
                     }
                 }
             }
         });
     }
-}
 
-#[derive(Debug, PartialEq)]
-enum AfterClose {
-    Reconnect,
-    Other,
-}
-
-/// A clean close after `lagged` reconnects straight away (no backoff), even on a stream that
-/// doesn't reopen; any other end is handled by `follow`.
-fn after_close(end: &StreamEnd, lagged: bool) -> AfterClose {
-    match end {
-        StreamEnd::Closed if lagged => AfterClose::Reconnect,
-        _ => AfterClose::Other,
+    /// Follows a job's output from its first line: a `line` event (`{n, line}`) per line, then an
+    /// `end` event (`{job}`) when it ends, while `generation` holds `mine`.
+    pub fn follow_job(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, &str, Value), on_state: fn(&mut State, StreamState)) {
+        let b = self.clone();
+        let _ = std::thread::Builder::new().name("mirage-job-stream".into()).spawn(move || {
+            let live = || generation.load(Ordering::SeqCst) == mine;
+            let mut from = 0u64;
+            let mut first = true;
+            while live() {
+                let Some(mut tail) = b.backend.job_tail(&id, from) else {
+                    let msg = format!("no job {id}");
+                    b.post_live(&generation, mine, move |s| on_state(s, StreamState::Refused(msg)));
+                    return;
+                };
+                if first {
+                    first = false;
+                    b.post_live(&generation, mine, move |s| on_state(s, StreamState::Live));
+                }
+                for (n, line) in tail.lines.drain(..) {
+                    from = n + 1;
+                    b.post_live(&generation, mine, move |s| on_event(s, "line", json!({"n": n, "line": line})));
+                }
+                if let Some(job) = tail.ended {
+                    let data = json!({"job": job});
+                    b.post_live(&generation, mine, move |s| on_event(s, "end", data));
+                    return;
+                }
+                b.backend.wait_job(&mut tail.changed, Duration::from_millis(500));
+            }
+        });
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamState {
     Idle,
-    Connecting,
     Live,
-    Retrying { why: String, seconds: u64 },
     Refused(String),
 }
 
@@ -183,24 +147,8 @@ impl StreamState {
     pub fn label(&self) -> String {
         match self {
             StreamState::Idle => String::new(),
-            StreamState::Connecting => "connecting…".into(),
             StreamState::Live => "live".into(),
-            StreamState::Retrying { why, seconds } => {
-                format!("stream dropped ({why}); retrying in {seconds}s")
-            }
-            StreamState::Refused(m) => format!("stream refused: {m}"),
+            StreamState::Refused(m) => format!("can't follow it: {m}"),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_lagged_stream_reconnects() {
-        assert_eq!(after_close(&StreamEnd::Closed, true), AfterClose::Reconnect);
-        assert_eq!(after_close(&StreamEnd::Closed, false), AfterClose::Other);
-        assert_eq!(after_close(&StreamEnd::Stopped, true), AfterClose::Other);
     }
 }

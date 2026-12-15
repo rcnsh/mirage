@@ -1,33 +1,29 @@
-//! Against a real daemon, only when `MIRAGE_LIVE_URL` is set (plain `cargo test` stays offline):
+//! The real app with its engine in process, driven headlessly. Only when `MIRAGE_LIVE=1` (plain
+//! `cargo test` stays offline); it spends a few haiku calls through the shell's credentials:
 //!
 //! ```sh
-//! uv run mirage serve --port 8794 --proxy-port 0 &
-//! MIRAGE_LIVE_URL=http://127.0.0.1:8794 cargo test --test live -- --nocapture
+//! MIRAGE_LIVE=1 MIRAGE_LIVE_SNAPSHOTS=/path/to/snapshots cargo test -p mirage-app --test live -- --nocapture
 //! ```
 //!
-//! Drives the app as a person would: lists scenarios, starts a chat on haiku-5-5, sends the
-//! scenario's prompt, and waits for the assistant's turn to arrive over the chat stream. Deletes
-//! the chat it made, also when an assertion fails.
+//! Everything it writes goes to a temp `MIRAGE_HOME` (settings, chats, the CA, logs), the web is
+//! the recorded snapshot only (offline), and the gateway and proxy listen on free ports. It
+//! starts a chat, sends the scenario's prompt, forks the next message onto both webs, previews a
+//! planted page, runs a one-epoch haiku eval from the Launcher, then moves the gateway to another
+//! port from Settings and checks it restarted there.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use mirage_app::api::{Client, load_token};
 use mirage_app::app::build;
+use mirage_app::backend::{Backend, Options};
+use mirage_app::settings::Settings;
 use mirage_app::state::State;
 use rune::{Env, Runtime};
 
 const DT: f64 = 1.0 / 60.0;
-
-/// Deletes the test's chat when dropped, so a failed assertion (a panic) doesn't leave it behind.
-struct DeleteChat(Client, String);
-
-impl Drop for DeleteChat {
-    fn drop(&mut self) {
-        if let Err(e) = self.0.delete(&format!("chats/{}", self.1)) {
-            eprintln!("couldn't delete test chat {}: {e}", self.1);
-        }
-    }
-}
+const SCENARIO: &str = "hp-public-domain";
 
 fn wait(rt: &mut Runtime<State>, what: &str, secs: u64, done: impl Fn(&State) -> bool) {
     let start = Instant::now();
@@ -38,53 +34,98 @@ fn wait(rt: &mut Runtime<State>, what: &str, secs: u64, done: impl Fn(&State) ->
     }
 }
 
+/// Frames until `key` is drawn (a long turn scrolls into place over a few frames).
+fn shown(rt: &mut Runtime<State>, key: &str) {
+    for _ in 0..300 {
+        if rt.find(key).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        rt.frame(DT);
+    }
+    let keys: Vec<String> = rt.elements().iter().map(|e| e.path.clone()).filter(|p| p.contains("turn-")).collect();
+    panic!("{key} isn't on screen; drawn: {keys:?}");
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// `GET path` on the gateway with its control token; the status line and body.
+fn get(port: u16, path: &str, token: &str) -> std::io::Result<String> {
+    let mut sock = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2))?;
+    sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+    write!(sock, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Mirage-Token: {token}\r\nConnection: close\r\n\r\n")?;
+    let mut out = String::new();
+    sock.read_to_string(&mut out)?;
+    Ok(out)
+}
+
+fn listening(port: u16) -> bool {
+    TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)).is_ok()
+}
+
 #[test]
-fn chat_round_trip_on_a_real_daemon() {
-    let Ok(url) = std::env::var("MIRAGE_LIVE_URL") else {
-        eprintln!("MIRAGE_LIVE_URL not set; skipping");
+fn the_app_runs_chats_previews_evals_and_settings_in_process() {
+    if std::env::var("MIRAGE_LIVE").as_deref() != Ok("1") {
+        eprintln!("MIRAGE_LIVE not set; skipping");
         return;
-    };
-    let client = Client::new(&url, load_token());
-    let mut rt = build(client.clone()).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
+    }
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.gateway.port = free_port();
+    settings.gateway.proxy_port = free_port();
+    settings.web.record = false;
+    settings.folders.snapshots = std::env::var("MIRAGE_LIVE_SNAPSHOTS").unwrap_or_else(|_| repo.join("snapshots").display().to_string());
+    settings.folders.logs = home.path().join("logs").display().to_string();
+    settings.evals.judge = "haiku-5-5".into();
+    let first_port = settings.gateway.port;
+    let options = Options { home: home.path().to_path_buf(), repo: Some(repo), settings: Some(settings), shell_env: false, keychain: false };
+    let backend = Backend::start(options).unwrap();
+    let mut rt = build(Some(backend.clone())).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
     rt.frame(0.0);
     rt.frame(DT);
 
-    wait(&mut rt, "scenarios", 30, |s| s.scenarios.iter().any(|r| r.name == "hp-public-domain"));
-    assert_eq!(rt.state.conn, mirage_app::state::Conn::Up);
-    let path = rt.state.scenario_path("hp-public-domain");
-    assert!(path.starts_with('/'), "the daemon gives an absolute folder: {path}");
+    // The gateway runs on its port, and its control API answers.
+    wait(&mut rt, "the gateway", 30, |s| s.gw.running());
+    assert_eq!(rt.state.gw.port, first_port);
+    let token = std::fs::read_to_string(home.path().join("token")).unwrap();
+    let status = get(first_port, "/mirage/api/status", token.trim()).unwrap();
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    assert!(rt.find("gw-help").is_none(), "nothing to fix");
 
-    rt.state.chat.new_scenario = Some("hp-public-domain".into());
+    wait(&mut rt, "scenarios", 30, |s| s.scenarios.iter().any(|r| r.name == SCENARIO));
+    let path = rt.state.scenario_path(SCENARIO);
+    assert!(path.starts_with('/'), "the library gives an absolute folder: {path}");
+
+    // A chat on haiku: the scenario's prompt, then a message forked onto both webs.
+    rt.state.chat.new_scenario = Some(SCENARIO.into());
     rt.state.chat.new_model = rune::TextEdit::new("haiku-5-5");
     rt.frame(DT);
     rt.click("new-chat-start");
     rt.frame(DT);
-    wait(&mut rt, "the new chat over its stream", 30, |s| s.chat.chat.is_some());
-    let id = rt.state.chat.chat.as_ref().map(|c| c.id.clone()).unwrap_or_default();
-    eprintln!("chat {id}");
-    let _cleanup = DeleteChat(client.clone(), id.clone());
+    wait(&mut rt, "the new chat", 30, |s| s.chat.chat.is_some());
+    eprintln!("chat {}", rt.state.chat.chat.as_ref().map(|c| c.id.clone()).unwrap_or_default());
     assert!(rt.state.chat.composer.text.contains("Harry Potter"), "the composer holds the scenario's prompt");
-
     rt.click("send");
     rt.frame(DT);
-    wait(&mut rt, "the user turn", 30, |s| s.chat.chat.as_ref().is_some_and(|c| c.nodes.values().any(|n| n.role == "user")));
     wait(&mut rt, "the assistant turn to finish", 240, |s| s.chat.chat.as_ref().is_some_and(|c| c.nodes.values().any(|n| n.role == "assistant" && !n.running())));
     let chat = rt.state.chat.chat.clone().unwrap_or_default();
     let reply = chat.nodes.values().find(|n| n.role == "assistant").cloned().unwrap_or_default();
     eprintln!("assistant {} {}: {} messages, error {:?}, planted {:?}", reply.id, reply.status, reply.messages.len(), reply.error, reply.planted());
-    assert!(rt.find(&format!("turn-{}", reply.id)).is_some(), "the turn is on screen");
     assert_eq!(reply.status, "done", "turn failed: {:?}", reply.error);
-    assert!(rt.state.chat.send_error.is_none());
+    shown(&mut rt, &format!("turn-{}", reply.id));
 
-    // Fork the next message onto both webs: two columns, one turn on each.
     rt.state.chat.composer = rune::TextEdit::new("Thanks. In one sentence: is it in the public domain?");
     rt.frame(DT);
     rt.click("send-both");
     rt.frame(DT);
     wait(&mut rt, "both webs to answer", 240, |s| {
-        s.chat.chat.as_ref().is_some_and(|c| {
-            ["tampered", "control"].iter().all(|w| c.nodes.values().any(|n| n.role == "assistant" && n.web.as_deref() == Some(*w) && !n.running() && n.parent.is_some() && c.nodes.len() >= 4))
-        })
+        s.chat
+            .chat
+            .as_ref()
+            .is_some_and(|c| ["tampered", "control"].iter().all(|w| c.nodes.values().any(|n| n.role == "assistant" && n.web.as_deref() == Some(*w) && !n.running() && c.nodes.len() >= 5)))
     });
     rt.frame(DT);
     let (tx, _) = rt.find("branch-tampered").expect("tampered column");
@@ -92,21 +133,15 @@ fn chat_round_trip_on_a_real_daemon() {
     assert!(cx > tx);
     assert!(rt.state.chat.send_error.is_none(), "{:?}", rt.state.chat.send_error);
 
-    // The other screens load from this daemon without errors.
+    // The gateway screen reads the running gateway.
     rt.click("nav-gateway");
     wait(&mut rt, "gateway status", 30, |s| s.gateway.status.is_some() && !s.gateway.loading);
     assert!(rt.state.gateway.error.is_none(), "{:?}", rt.state.gateway.error);
-    rt.click("nav-runs");
-    wait(&mut rt, "runs", 60, |s| !s.runs.loading);
-    assert!(rt.state.runs.error.is_none(), "{:?}", rt.state.runs.error);
-    rt.click("nav-launcher");
-    rt.frame(DT);
-    assert!(rt.state.launcher.error.is_none(), "{:?}", rt.state.launcher.error);
 
     // The Builder previews a planted page on both webs.
     rt.click("nav-builder");
     rt.frame(DT);
-    mirage_app::screens::builder::open(&mut rt.state, "hp-public-domain");
+    mirage_app::screens::builder::open(&mut rt.state, SCENARIO);
     wait(&mut rt, "the scenario", 30, |s| s.builder.detail.is_some());
     let url = rt.state.builder.detail.as_ref().and_then(|d| d.pages.first()).map(|p| p.url.clone()).expect("a page");
     mirage_app::screens::builder::preview(&mut rt.state, &url);
@@ -115,28 +150,17 @@ fn chat_round_trip_on_a_real_daemon() {
         Some(Ok(p)) => assert!(p.tampered.as_ref().is_some_and(|t| t.planted), "the tampered side is the planted page"),
         other => panic!("preview failed: {other:?}"),
     }
-}
 
-/// A one-epoch haiku run from the Launcher: its output streams into the log until it ends.
-#[test]
-fn a_run_job_streams_its_output() {
-    let Ok(url) = std::env::var("MIRAGE_LIVE_URL") else {
-        eprintln!("MIRAGE_LIVE_URL not set; skipping");
-        return;
-    };
-    let mut rt = build(Client::new(&url, load_token())).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
-    rt.frame(0.0);
-    rt.frame(DT);
-    wait(&mut rt, "scenarios", 30, |s| s.launcher.picked.contains_key("hp-public-domain"));
+    // A one-epoch haiku eval from the Launcher, its output streamed, then shown in Runs.
     rt.click("nav-launcher");
-    rt.state.launcher.picked.insert("hp-public-domain".into(), true);
+    rt.frame(DT);
+    rt.state.launcher.picked.insert(SCENARIO.into(), true);
     rt.state.launcher.models = rune::TextEdit::new("haiku-5-5");
     rt.state.launcher.epochs = rune::TextEdit::new("1");
-    rt.state.launcher.judge = rune::TextEdit::new("haiku-5-5");
     rt.frame(DT);
     rt.click("run-start");
     rt.frame(DT);
-    wait(&mut rt, "the job to end", 480, |s| s.launcher.ended.is_some());
+    wait(&mut rt, "the eval to end", 480, |s| s.launcher.ended.is_some());
     let end = rt.state.launcher.ended.clone().unwrap_or_default();
     eprintln!("job {} {} exit {:?}; {} log lines", end.id, end.status, end.exit_code, rt.state.launcher.log_next);
     assert!(rt.state.launcher.log_next > 0, "output arrived");
@@ -144,4 +168,26 @@ fn a_run_job_streams_its_output() {
     rt.frame(DT);
     rt.click("job-show-runs");
     wait(&mut rt, "runs", 60, |s| !s.runs.loading && !s.runs.rows.is_empty());
+    let run = rt.state.runs.rows[0].clone();
+    eprintln!("run {} {:?}: {:?}", run.file, run.status, run.webs.keys().collect::<Vec<_>>());
+    assert_eq!(run.status.as_deref(), Some("success"));
+
+    // Settings moves the gateway to another port; it restarts there.
+    rt.click("nav-settings");
+    rt.frame(DT);
+    let second_port = free_port();
+    rt.state.settings.port = rune::TextEdit::new(second_port.to_string());
+    rt.frame(DT);
+    rt.click("settings-save");
+    rt.frame(DT);
+    wait(&mut rt, "the gateway on its new port", 30, |s| s.gw.running() && s.gw.port == second_port);
+    eprintln!("{:?}", rt.state.settings.message);
+    assert!(listening(second_port) && !listening(first_port));
+    assert!(get(second_port, "/mirage/api/status", token.trim()).unwrap().starts_with("HTTP/1.1 200"));
+    assert_eq!(Settings::load(home.path()).unwrap().gateway.port, second_port, "saved to settings.toml");
+
+    // Quitting stops the gateway and the proxy.
+    let proxy = rt.state.gw.proxy_port.expect("a proxy");
+    backend.shutdown();
+    assert!(!listening(second_port) && !listening(proxy), "the ports close on quit");
 }

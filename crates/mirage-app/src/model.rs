@@ -1,5 +1,6 @@
-//! The daemon's JSON, as typed records. Every field the app doesn't need to exist is optional or
-//! defaulted, so a daemon that adds or drops a field still parses.
+//! The engine's JSON (the shapes the Python daemon's control API sent), as typed records. Every
+//! field the app doesn't need to exist is optional or defaulted, so an added or dropped field
+//! still parses.
 
 use std::collections::BTreeMap;
 
@@ -11,7 +12,7 @@ pub const WEBS: [&str; 2] = ["tampered", "control"];
 pub const ENGINES: [&str; 2] = ["direct", "claude-code"];
 
 pub fn parse<T: DeserializeOwned>(what: &str, v: Value) -> Result<T, String> {
-    serde_json::from_value(v).map_err(|e| format!("{what}: unexpected reply from the daemon: {e}"))
+    serde_json::from_value(v).map_err(|e| format!("{what}: unexpected shape: {e}"))
 }
 
 // chats
@@ -341,7 +342,7 @@ pub struct RunRow {
     #[serde(default)]
     pub samples: u64,
     #[serde(default)]
-    pub chat: Option<String>,
+    pub chat: Option<Value>,
     #[serde(default)]
     pub webs: BTreeMap<String, WebRates>,
     #[serde(default)]
@@ -450,7 +451,7 @@ pub fn pct(v: Option<f64>) -> String {
     v.map(|x| format!("{:.0}%", x * 100.0)).unwrap_or_else(|| "–".into())
 }
 
-/// The last path component: scenario folders are absolute on the daemon.
+/// The last path component: scenario folders are absolute.
 pub fn short_name(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
 }

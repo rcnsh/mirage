@@ -1,4 +1,4 @@
-//! The app's one state value. Each screen owns a section; actions that call the daemon live with
+//! The app's one state value. Each screen owns a section; actions that call the engine live with
 //! their screen (`screens/*`), and go through [`State::net`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -10,9 +10,12 @@ use rune_kit::diff::DiffState;
 use rune_kit::shell::PaneState;
 use rune_kit::{AnsiLog, SelectState, TableState};
 
-use crate::api::{self, Client};
+use crate::backend::Backend;
+use crate::backend::gateway::GatewayInfo;
 use crate::bridge::{Bridge, StreamState};
 use crate::model::*;
+use crate::screens::settings::SettingsScreen;
+use crate::settings::Settings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -21,10 +24,12 @@ pub enum Screen {
     Runs,
     Builder,
     Launcher,
+    Settings,
+    About,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 5] = [Screen::Chat, Screen::Gateway, Screen::Runs, Screen::Builder, Screen::Launcher];
+    pub const ALL: [Screen; 7] = [Screen::Chat, Screen::Gateway, Screen::Runs, Screen::Builder, Screen::Launcher, Screen::Settings, Screen::About];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -33,6 +38,8 @@ impl Screen {
             Screen::Runs => "Runs",
             Screen::Builder => "Builder",
             Screen::Launcher => "Launcher",
+            Screen::Settings => "Settings",
+            Screen::About => "About",
         }
     }
 
@@ -43,30 +50,24 @@ impl Screen {
             Screen::Runs => "nav-runs",
             Screen::Builder => "nav-builder",
             Screen::Launcher => "nav-launcher",
+            Screen::Settings => "nav-settings",
+            Screen::About => "nav-about",
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Conn {
-    Unknown,
-    Up,
-    Down(String),
 }
 
 pub struct State {
     pub screen: Screen,
     pub sidebar: PaneState,
     pub bridge: Option<Bridge>,
-    pub url: String,
-    pub token_missing: bool,
-    /// Where the token should be, for the connection bar.
-    pub token_hint: String,
-    pub conn: Conn,
+    /// The gateway as the top bar shows it (refreshed every second).
+    pub gw: GatewayInfo,
+    /// The prefix `mirage gateway` needs to find this gateway (see `Backend::env_prefix`).
+    pub env_prefix: String,
+    /// The pointer is on the top bar's info icon, so its tip shows.
+    pub gw_help_hover: bool,
     /// A one-off message from an action that failed outside any screen's own error slot.
     pub notice: Option<String>,
-    /// The pointer is on the connection bar's info icon, so its fix tip shows.
-    pub conn_help_hover: bool,
     pub tick: u64,
     pub scenarios: Vec<ScenarioRow>,
     pub chat: ChatScreen,
@@ -74,6 +75,7 @@ pub struct State {
     pub runs: RunsScreen,
     pub builder: BuilderScreen,
     pub launcher: LauncherScreen,
+    pub settings: SettingsScreen,
 }
 
 pub struct ChatScreen {
@@ -141,6 +143,7 @@ pub struct RunsScreen {
     pub open: Option<String>,
     pub detail: Option<Result<RunDetail, String>>,
     pub view_error: Option<String>,
+    pub viewing: bool,
 }
 
 pub struct BuilderScreen {
@@ -183,17 +186,16 @@ pub struct LauncherScreen {
 impl State {
     /// The app as it starts: nothing loaded. `bridge` is None in scenes and unit tests.
     pub fn new(bridge: Option<Bridge>) -> State {
-        let client = bridge.as_ref().map(|b| b.client.clone()).unwrap_or_else(Client::from_env);
-        State {
+        let settings = bridge.as_ref().map(|b| b.backend.settings()).unwrap_or_default();
+        let gw = bridge.as_ref().map(|b| b.backend.gateway_info()).unwrap_or_else(|| GatewayInfo::starting(settings.gateway.port, Some(settings.gateway.proxy_port)));
+        let mut s = State {
             screen: Screen::Chat,
             sidebar: PaneState::new(200.0).range(160.0, 320.0),
-            url: client.base.clone(),
-            token_missing: client.token().is_none(),
-            token_hint: home_relative(&api::token_path()),
+            env_prefix: bridge.as_ref().map(|b| b.backend.env_prefix()).unwrap_or_default(),
             bridge,
-            conn: Conn::Unknown,
+            gw,
+            gw_help_hover: false,
             notice: None,
-            conn_help_hover: false,
             tick: 0,
             scenarios: Vec::new(),
             chat: ChatScreen {
@@ -240,7 +242,18 @@ impl State {
                 arm_error: None,
                 arming: false,
             },
-            runs: RunsScreen { rows: Vec::new(), visible: Vec::new(), different_only: false, table: TableState::new(), error: None, loading: false, open: None, detail: None, view_error: None },
+            runs: RunsScreen {
+                rows: Vec::new(),
+                visible: Vec::new(),
+                different_only: false,
+                table: TableState::new(),
+                error: None,
+                loading: false,
+                open: None,
+                detail: None,
+                view_error: None,
+                viewing: false,
+            },
             builder: BuilderScreen {
                 drafts: Default::default(),
                 selected: None,
@@ -258,7 +271,7 @@ impl State {
             launcher: LauncherScreen {
                 picked: BTreeMap::new(),
                 models: TextEdit::new("haiku-5-5"),
-                epochs: TextEdit::new("2"),
+                epochs: TextEdit::new("1"),
                 judge: TextEdit::new("sonnet-5-5"),
                 tampered: true,
                 control: true,
@@ -275,41 +288,36 @@ impl State {
                 stream_gen: Arc::new(AtomicU64::new(0)),
                 ended: None,
             },
+            settings: SettingsScreen::new(&settings),
+        };
+        s.use_settings_defaults(&settings);
+        if let Some(b) = &s.bridge {
+            let backend = b.backend.clone();
+            crate::screens::settings::refresh_from(&mut s.settings, &backend);
+            s.settings.message = backend.settings_error().map(Err);
         }
+        s
     }
 
-    /// Runs `work` against the daemon off the UI thread, then `done` with its result. Marks the
-    /// connection down when the daemon can't be reached, and up when it answers. Without a
+    /// The Launcher's and the new chat's defaults from the settings.
+    pub fn use_settings_defaults(&mut self, settings: &Settings) {
+        self.launcher.epochs = TextEdit::new(settings.evals.epochs.to_string());
+        self.launcher.judge = TextEdit::new(settings.evals.judge.clone());
+        self.launcher.offline = !settings.web.record;
+    }
+
+    pub fn backend(&self) -> Option<&Backend> {
+        self.bridge.as_ref().map(|b| &b.backend)
+    }
+
+    /// Runs `work` against the engine off the UI thread, then `done` with its result. Without a
     /// bridge (scenes, unit tests) nothing happens.
-    pub fn net<R: Send + 'static>(&self, work: impl FnOnce(&Client) -> Result<R, String> + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static) {
+    pub fn net<R: Send + 'static>(&self, work: impl FnOnce(&Backend) -> Result<R, String> + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static) {
         let Some(b) = &self.bridge else { return };
-        b.run(work, move |s, tx, r| {
-            let was_down = matches!(s.conn, Conn::Down(_));
-            match &r {
-                Err(e) if api::is_connection_error(e) => s.conn = Conn::Down(e.clone()),
-                _ => s.conn = Conn::Up,
-            }
-            done(s, tx, r);
-            if was_down && s.conn == Conn::Up {
-                s.reconnected();
-            }
-        });
+        b.run(work, done);
     }
 
-    /// The daemon answers again (say, the app started before it): drop the errors it left and
-    /// load what failed, such as the scenario list, which nothing else reloads.
-    pub fn reconnected(&mut self) {
-        if self.notice.as_deref().is_some_and(api::is_connection_error) {
-            self.notice = None;
-        }
-        self.load_all();
-    }
-
-    pub fn online(&self) -> bool {
-        self.bridge.is_some()
-    }
-
-    /// The scenario folder to send the daemon for a scenario name.
+    /// The scenario folder to send the engine for a scenario name.
     pub fn scenario_path(&self, name: &str) -> String {
         self.scenarios.iter().find(|r| r.name == name).and_then(|r| r.path.clone()).unwrap_or_else(|| format!("scenarios/{name}"))
     }
@@ -318,44 +326,38 @@ impl State {
         self.scenarios.iter().map(|r| r.name.clone()).collect()
     }
 
-    /// Everything the app shows at start, and again on "Retry".
+    /// Everything the app shows at start, and again when a folder changes.
     pub fn load_all(&mut self) {
-        if let Some(b) = &self.bridge {
-            b.client.reload_token();
-            self.token_missing = b.client.token().is_none();
-        }
-        self.ping();
+        self.refresh_gateway_info();
         self.load_scenarios();
         crate::screens::chat::load_list(self);
-        crate::screens::chat::reconnect_if_refused(self);
         self.enter(self.screen);
     }
 
-    pub fn ping(&self) {
-        self.net(
-            |c| c.get("status"),
-            |s, _, r| {
-                if let Ok(v) = r {
-                    if let Ok(st) = parse::<GatewayStatus>("status", v) {
-                        s.gateway.status = Some(st);
-                    }
-                }
-            },
-        );
+    /// The gateway's state for the top bar, read from the engine (cheap: no thread).
+    pub fn refresh_gateway_info(&mut self) -> bool {
+        let Some(b) = self.backend() else { return false };
+        let (info, prefix) = (b.gateway_info(), b.env_prefix());
+        let changed = info != self.gw || prefix != self.env_prefix;
+        self.gw = info;
+        self.env_prefix = prefix;
+        changed
     }
 
     pub fn load_scenarios(&self) {
         self.net(
-            |c| c.get("scenarios").and_then(|v| parse::<Vec<ScenarioRow>>("scenarios", v)),
+            |b| b.scenarios().and_then(|v| parse::<Vec<ScenarioRow>>("scenarios", v)),
             |s, _, r| match r {
                 Ok(rows) => {
+                    s.launcher.picked.retain(|name, _| rows.iter().any(|r| &r.name == name));
                     for row in &rows {
                         s.launcher.picked.entry(row.name.clone()).or_insert(false);
                     }
-                    if s.chat.new_scenario.is_none() {
+                    let known = |n: &Option<String>| n.as_ref().is_some_and(|n| rows.iter().any(|r| &r.name == n));
+                    if !known(&s.chat.new_scenario) {
                         s.chat.new_scenario = rows.iter().find(|r| r.name == "hp-public-domain").or(rows.first()).map(|r| r.name.clone());
                     }
-                    if s.gateway.arm_scenario.is_none() {
+                    if !known(&s.gateway.arm_scenario) {
                         s.gateway.arm_scenario = s.chat.new_scenario.clone();
                     }
                     s.scenarios = rows;
@@ -379,45 +381,22 @@ impl State {
                 }
             }
             Screen::Launcher => crate::screens::launcher::load_jobs(self),
+            Screen::Settings => crate::screens::settings::load(self),
+            Screen::About => {}
         }
     }
 
-    /// Once a second, from the ticker thread: refresh what's on screen and live.
+    /// Once a second, from the ticker thread: the top bar, and what's on screen and live.
     pub fn on_tick(&mut self) -> bool {
         self.tick += 1;
-        if self.tick % 5 == 0 {
-            self.ping();
-        }
+        let changed = self.refresh_gateway_info();
         match self.screen {
-            Screen::Gateway if self.tick % 2 == 0 => crate::screens::gateway::refresh(self),
-            Screen::Launcher if self.tick % 3 == 0 => crate::screens::launcher::load_jobs(self),
-            Screen::Chat if self.tick % 10 == 0 => crate::screens::chat::load_list(self),
+            Screen::Gateway if self.tick.is_multiple_of(2) => crate::screens::gateway::refresh(self),
+            Screen::Launcher if self.tick.is_multiple_of(3) => crate::screens::launcher::load_jobs(self),
+            Screen::Chat if self.tick.is_multiple_of(10) => crate::screens::chat::load_list(self),
+            Screen::Settings if self.tick.is_multiple_of(2) => crate::screens::settings::poll(self),
             _ => {}
         }
-        false
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reconnecting_clears_the_unreachable_notice_but_keeps_others() {
-        let mut s = State::new(None);
-        s.notice = Some("scenarios: can't reach the daemon at http://127.0.0.1:8790: refused".into());
-        s.reconnected();
-        assert!(s.notice.is_none());
-        s.notice = Some("couldn't open Inspect View".into());
-        s.reconnected();
-        assert_eq!(s.notice.as_deref(), Some("couldn't open Inspect View"));
-    }
-}
-
-/// `path` with the home folder written as `~`, for messages.
-fn home_relative(path: &std::path::Path) -> String {
-    match std::env::var_os("HOME").map(std::path::PathBuf::from) {
-        Some(home) if path.starts_with(&home) => format!("~/{}", path.strip_prefix(&home).unwrap_or(path).display()),
-        _ => path.display().to_string(),
+        changed
     }
 }

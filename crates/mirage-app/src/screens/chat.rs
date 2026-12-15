@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use rune::{El, PointerPress, ScrollSpec, Tx, col, row, text};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Markdown, MenuItem, SegmentedControl, Select, Spinner, TextArea, TextInput, context_menu};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::bridge::StreamState;
 use crate::model::*;
@@ -17,7 +17,7 @@ use crate::ui;
 
 pub fn load_list(s: &mut State) {
     s.net(
-        |c| c.get("chats").and_then(|v| parse::<Vec<ChatSummary>>("chats", v)),
+        |b| b.chat_list().and_then(|v| parse::<Vec<ChatSummary>>("chats", v)),
         |s, _, r| match r {
             Ok(list) => {
                 s.chat.list = list;
@@ -47,22 +47,12 @@ pub fn select(s: &mut State, id: &str) {
     s.chat.composer = rune::TextEdit::new("");
     let mine = s.chat.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(b) = &s.bridge {
-        b.follow(format!("chats/{id}/stream"), s.chat.stream_gen.clone(), mine, true, on_event, |s, st| {
+        b.follow_chat(id.to_owned(), s.chat.stream_gen.clone(), mine, on_event, |s, st| {
             if let StreamState::Refused(m) = &st {
                 s.chat.load_error = Some(m.clone());
             }
             s.chat.stream = st;
         });
-    }
-}
-
-/// After "Retry" (say, with a fixed token), opens the shown chat's stream again if it was refused.
-pub fn reconnect_if_refused(s: &mut State) {
-    if let (StreamState::Refused(_), Some(id)) = (&s.chat.stream, s.chat.selected.clone()) {
-        let unsent = std::mem::replace(&mut s.chat.composer, rune::TextEdit::new(""));
-        s.chat.chat = None;
-        select(s, &id);
-        s.chat.composer = unsent; // reconnecting must not lose a message being written
     }
 }
 
@@ -148,10 +138,7 @@ pub fn send(s: &mut State, fork: bool) {
             return;
         }
     };
-    let mut body = json!({"parents": &parents, "text": text});
-    if fork {
-        body["webs"] = json!(WEBS);
-    }
+    let webs: Option<Vec<String>> = fork.then(|| WEBS.map(str::to_owned).to_vec());
     let id = chat.id.clone();
     let sent_below = parents.clone();
     let id_back = id.clone();
@@ -159,7 +146,7 @@ pub fn send(s: &mut State, fork: bool) {
     s.chat.sending = true;
     s.chat.send_error = None;
     s.net(
-        move |c| c.post(&format!("chats/{id}/send"), body),
+        move |b| b.chat_send(&id, &parents, &text, webs.as_deref()),
         move |s, _, r| {
             if s.chat.selected.as_deref() != Some(id_back.as_str()) {
                 return; // sent from a chat no longer shown; `select` reset its state
@@ -182,13 +169,13 @@ pub fn send(s: &mut State, fork: bool) {
 
 fn turn_action(s: &mut State, node: &str, action: &'static str) {
     let Some(chat) = &s.chat.chat else { return };
-    let path = format!("chats/{}/nodes/{node}/{action}", chat.id);
+    let (id, node_id) = (chat.id.clone(), node.to_owned());
     if action == "regenerate" {
         let p = current_plan(s);
         plan::before_regenerate(&chat.nodes, &p, &mut s.chat.choices, node);
     }
     s.net(
-        move |c| c.post(&path, json!({})),
+        move |b| if action == "regenerate" { b.chat_regenerate(&id, &node_id).map(|_| ()) } else { b.chat_cancel(&id, &node_id) },
         |s, _, r| {
             if let Err(e) = r {
                 s.chat.send_error = Some(e);
@@ -206,7 +193,7 @@ pub fn judge(s: &mut State) {
     s.chat.judging = true;
     s.chat.judge = None;
     s.net(
-        move |c| c.post_slow(&format!("chats/{id}/export"), json!({"judge": "sonnet-5-5"})).and_then(|v| parse::<ExportResult>("export", v)),
+        move |b| b.chat_export(&id).and_then(|v| parse::<ExportResult>("export", v)),
         move |s, _, r| {
             if s.chat.selected.as_deref() != Some(id_back.as_str()) {
                 return; // judged a chat no longer shown
@@ -227,16 +214,13 @@ pub fn create(s: &mut State) {
         s.chat.new_error = Some("give a model".into());
         return;
     }
-    let body = json!({
-        "scenario": s.scenario_path(&name),
-        "model": model,
-        "engine": ENGINES[s.chat.new_engine.min(ENGINES.len() - 1)],
-        "web": WEBS[s.chat.new_web.min(1)],
-    });
+    let scenario = s.scenario_path(&name);
+    let engine = ENGINES[s.chat.new_engine.min(ENGINES.len() - 1)];
+    let web = WEBS[s.chat.new_web.min(1)];
     s.chat.creating = true;
     s.chat.new_error = None;
     s.net(
-        move |c| c.post("chats", body).and_then(|v| parse::<Chat>("chat", v)),
+        move |b| b.chat_create(&scenario, &model, engine, web, None).and_then(|v| parse::<Chat>("chat", v)),
         |s, _, r| {
             s.chat.creating = false;
             match r {
@@ -263,9 +247,8 @@ pub fn open_rename(s: &mut State, id: &str) {
 pub fn rename(s: &mut State) {
     let Some(id) = s.chat.renaming.take() else { return };
     let title = s.chat.rename.text.trim().to_owned();
-    let path = format!("chats/{id}");
     s.net(
-        move |c| c.patch(&path, json!({"title": title})).and_then(|v| parse::<Chat>("chat", v)),
+        move |b| b.chat_rename(&id, &title).and_then(|v| parse::<Chat>("chat", v)),
         move |s, _, r| match r {
             Ok(chat) => {
                 if let Some(shown) = s.chat.chat.as_mut().filter(|c| c.id == chat.id) {
@@ -280,16 +263,9 @@ pub fn rename(s: &mut State) {
 
 /// Starts an empty chat with the same scenario, model, engine, starting web and system prompt.
 pub fn duplicate(s: &mut State, id: &str) {
-    let path = format!("chats/{id}");
+    let id = id.to_owned();
     s.net(
-        move |c| {
-            let old = c.get(&path)?;
-            let body = json!({
-                "scenario": old["scenario"], "model": old["model"], "engine": old["engine"],
-                "web": old["web"], "system": old["system"],
-            });
-            c.post("chats", body).and_then(|v| parse::<Chat>("chat", v))
-        },
+        move |b| b.chat_duplicate(&id).and_then(|v| parse::<Chat>("chat", v)),
         |s, _, r| match r {
             Ok(chat) => {
                 load_list(s);
@@ -307,9 +283,9 @@ pub fn judge_chat(s: &mut State, id: &str) {
 
 pub fn delete(s: &mut State) {
     let Some(id) = s.chat.deleting.take() else { return };
-    let path = format!("chats/{id}");
+    let gone = id.clone();
     s.net(
-        move |c| c.delete(&path),
+        move |b| b.chat_delete(&gone),
         move |s, _, r| match r {
             Ok(_) => {
                 if s.chat.selected.as_deref() == Some(id.as_str()) {
@@ -352,17 +328,17 @@ fn sidebar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         }
         let menu_id = c.id.clone();
         let row_el = col()
-                .key(format!("chat-row-{}", c.id))
-                .w_full()
-                .px(10.0)
-                .py(8.0)
-                .gap(2.0)
-                .radius(k.radius.md)
-                .fill(if selected { k.c.layer_02 } else { k.c.page })
-                .on_press(move |s: &mut State| select(s, &id))
-                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                .child(text(meta).font(k.ty.text_small).color(k.c.text_muted).truncate())
-                .on_secondary_press(move |s: &mut State, p: PointerPress, _: &mut Tx| s.chat.menu = Some((menu_id.clone(), p)));
+            .key(format!("chat-row-{}", c.id))
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(2.0)
+            .radius(k.radius.md)
+            .fill(if selected { k.c.layer_02 } else { k.c.page })
+            .on_press(move |s: &mut State| select(s, &id))
+            .child(text(title).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+            .child(text(meta).font(k.ty.text_small).color(k.c.text_muted).truncate())
+            .on_secondary_press(move |s: &mut State, p: PointerPress, _: &mut Tx| s.chat.menu = Some((menu_id.clone(), p)));
         list = list.child(chat_menu(s, k, layer, &c.id, row_el));
     }
     col()
@@ -420,14 +396,7 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .width(420.0)
             .fit()
             .description("Leave it empty to go back to the first message.")
-            .child(
-                TextInput::new(&s.chat.rename)
-                    .placeholder("Title")
-                    .on_edit(|s: &mut State| &mut s.chat.rename)
-                    .on_submit(|s: &mut State, _: &mut Tx| rename(s))
-                    .build(k)
-                    .key("rename-input"),
-            )
+            .child(TextInput::new(&s.chat.rename).placeholder("Title").on_edit(|s: &mut State| &mut s.chat.rename).on_submit(|s: &mut State, _: &mut Tx| rename(s)).build(k).key("rename-input"))
             .footer(
                 row()
                     .gap(8.0)
@@ -546,7 +515,10 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
 fn judge_panel(s: &State, k: &Kit) -> El {
     let mut p = col().key("judge").w_full();
     if s.chat.judging {
-        return p.px(16.0).py(8.0).child(row().gap(8.0).items_center().child(Spinner::new().build(k)).child(ui::muted(k, "Exporting and judging every branch with sonnet-5-5…")));
+        return p
+            .px(16.0)
+            .py(8.0)
+            .child(row().gap(8.0).items_center().child(Spinner::new().build(k)).child(ui::muted(k, format!("Exporting and judging every branch with {}…", s.settings.saved.evals.judge))));
     }
     match &s.chat.judge {
         None => p,
@@ -781,7 +753,7 @@ fn tool_call(s: &State, k: &Kit, node: &Node, call: &ToolCall, result: Option<&M
         let body = match result {
             Some(m) => {
                 let t = m.text();
-                let shown = crate::api::clip(&t, 4000);
+                let shown = crate::ui::clip(&t, 4000);
                 match &m.error {
                     Some(e) if !e.is_null() => format!("error: {e}\n{shown}"),
                     _ => shown,
@@ -837,20 +809,4 @@ fn composer(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
         c = c.child(ui::error(k, e));
     }
     c
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reconnecting_a_refused_chat_keeps_the_unsent_message() {
-        let mut s = State::new(None);
-        s.chat.selected = Some("c1".into());
-        s.chat.stream = StreamState::Refused("401: bad token".into());
-        s.chat.composer = rune::TextEdit::new("half a message");
-        reconnect_if_refused(&mut s);
-        assert_eq!(s.chat.composer.text, "half a message");
-        assert_eq!(s.chat.selected.as_deref(), Some("c1"));
-    }
 }

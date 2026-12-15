@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-qlmanage -t -s 824 -o "$work" ../../docs/logo.svg </dev/null >/dev/null 2>&1
+qlmanage -t -s 824 -o "$work" ../../../docs/logo.svg </dev/null >/dev/null 2>&1
 magick -size 824x824 xc:black -fill white -draw "roundrectangle 0,0 823,823 180,180" "$work/mask.png"
 magick "$work/logo.svg.png" -alpha off "$work/mask.png" -alpha off -compose CopyOpacity -composite \
   -compose Over -background none -gravity center -extent 1024x1024 PNG32:icon.png

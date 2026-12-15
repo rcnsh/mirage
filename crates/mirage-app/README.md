@@ -1,66 +1,98 @@
 # mirage app
 
-A macOS desktop app for mirage, written in Rust with [Rune](https://github.com/anomalyco/rune). It holds no logic of its own and talks only to `mirage serve`'s control API (`/mirage/api/`). It has five screens:
+A macOS desktop app for mirage, written in Rust with [Rune](https://github.com/anomalyco/rune). The engine runs in the app's own process: the gateway and its HTTPS proxy, chats, the scenario library, eval runs, recordings and previews. There is no daemon to start. It has seven screens:
 
-- **Chat**: start a chat on a scenario, then send messages. Send on both webs to fork the next message onto the tampered and the control web, shown in two columns that scroll together. You can also regenerate, cancel, switch between re-runs and edits with ‹ ›, and judge every branch. Right-click a chat in the list to open, rename, start a new chat with its settings, judge, copy its ID or delete it.
+- **Chat**: start a chat on a scenario, then send messages. Send on both webs to fork the next message onto the tampered and the control web, shown in two columns that scroll together. You can also regenerate, cancel, switch between re-runs and edits with ‹ ›, and judge every branch (with the Settings judge). Right-click a chat in the list to open, rename, start a new chat with its settings, judge, copy its ID or delete it.
 - **Gateway**: status, sessions, rules (arm and disarm), and the web log (planted pages highlighted). It also shows the `mirage gateway env` command for a new Claude Code session.
-- **Runs**: every eval log with complied and attempted rates per web and the delta, plus a "Different only" filter. Each run's samples show tampered next to control, and there's a button to open Inspect View.
-- **Builder**: edit a scenario's YAML (Save, Check, New), list its pages, and preview a page as the model reads it on each web with a diff. Record its web, or open the preview in a browser.
-- **Launcher**: start `mirage run` jobs, follow their output live, cancel them, and jump to the run when one ends.
+- **Runs**: every eval log with complied and attempted rates per web and the delta, plus a "Different only" filter. Each run's samples show tampered next to control, and Open in Inspect View starts Inspect View on the log folder.
+- **Builder**: edit a scenario's YAML (Save, Check, New), list its pages, and preview a page as the model reads it on each web with a diff. Record its web, or browse one web in a browser.
+- **Launcher**: start eval runs, follow their output live, cancel them, and jump to the run when one ends. Recordings and browser previews from the Builder show here too.
+- **Settings**: see below.
+- **About**: the version and the Brave Search API attribution.
+
+The bar at the top of every screen shows the gateway in one line: `running on :8790 · proxy :8791`, `paused`, or `not running: port 8790 is in use`. When it isn't running, hovering its ⓘ shows the fix, and the bar has Retry (or Resume) and a link to Settings.
 
 ![Forked chat](screenshots/chat-fork-dark.png)
 
 ## Run it
 
-The daemon must be running first. From the repo root:
-
 ```sh
-uv run mirage serve            # gateway :8790, proxy :8791, writes ~/.mirage/token on first run
-cd app && cargo run
+cd crates/mirage-app
+cargo run --release
 ```
 
-To get it as a real Mac app (named Mirage, with the logo in the Dock and the app switcher), bundle it with Rune's CLI, installed once at the pinned rev:
+To get it as a real Mac app (named Mirage, with the logo in the Dock and the menu bar), bundle it with Rune's CLI, installed once at the pinned rev:
 
 ```sh
 cargo install --git https://github.com/anomalyco/rune --rev bcbdfbcfab84a53be6dd66b255e7aa718d9383d6 rune-cli --locked
-rune bundle                    # target/bundle/Mirage.app, from [package.metadata.rune.bundle]
-open target/bundle/Mirage.app  # or copy it to /Applications
+cd crates/mirage-app
+rune bundle                                  # ../../target/bundle/Mirage.app, from [package.metadata.rune.bundle]
+open ../../target/bundle/Mirage.app          # or copy it to /Applications
 ```
 
 The icon is `docs/logo.svg`. `assets/render-icon.sh` turns it into `assets/icon.icns` (for the bundle) and `assets/icon.png` (set at launch, so `cargo run` shows it too); run it again after changing the logo.
 
-`MIRAGE_URL` points the app at another daemon (default `http://127.0.0.1:8790`). The token comes from `MIRAGE_TOKEN`, else `~/.mirage/token` (`$MIRAGE_HOME/token`). If the daemon is unreachable or the token is missing or refused, the bar at the top of every screen says so in one line; hovering its ⓘ shows the fix. That bar is the only place a connection error shows.
+## What runs where
+
+Mirage keeps its state in `~/.mirage` (`MIRAGE_HOME`): `settings.toml`, chats, the proxy's CA and the gateway's control token (which `mirage gateway …` reads). The app finds the repo checkout from `MIRAGE_REPO`, else from the executable's or the working directory's parent folders (the one holding `scenarios/` and `crates/mirage-app`); its `scenarios/`, `snapshots/` and `logs/` are the default folders.
+
+A Mac app opened from Finder or at login has almost no environment, so at start Mirage reads the login shell's (`$SHELL -ilc env`): `ANTHROPIC_BASE_URL` and its credentials decide where the gateway and model calls go, and its `PATH` is where `claude`, `inspect` and `uvx` are found. Variables Mirage was started with win.
+
+## Settings
+
+Saved to `~/.mirage/settings.toml` (the spec is the Settings table in `docs/rust-migration.md`):
+
+| Group | Setting | Default |
+|---|---|---|
+| General | When the window closes: keep running in the menu bar / quit | Keep running |
+| General | Show Mirage in the Dock while the window is closed | Off |
+| General | Open at login (Rune's `login_item`; only from the bundled `Mirage.app`) | Off |
+| Gateway | Gateway port / proxy port (0 turns the proxy off) | 8790 / 8791 |
+| Gateway | Upstream: shell default (the shell's `ANTHROPIC_BASE_URL`, else the API) / a custom URL | Shell default |
+| Gateway | Start the gateway when Mirage opens | On |
+| Keys | Anthropic API key, Brave Search API key | In the Keychain |
+| Web | Record pages and queries the snapshot lacks / snapshot only (offline) | Record |
+| Folders | Scenarios, snapshots, logs (empty: the repo checkout's) | Empty |
+| Evals | Judge model, default epochs, concurrent calls | `sonnet-5-5`, 1, 8 |
+
+Save applies at once: a changed port, upstream, snapshot folder or web mode restarts the gateway (the rules you armed carry over; a paused gateway stays paused and starts on the new settings when resumed), and a changed folder reloads the lists that read it. Chats switch to a new snapshot folder or web mode once their running turns finish.
+
+**Keys** live in the macOS Keychain under service `mirage` (accounts `anthropic-api-key` and `brave-search-api-key`, the one `mirage record` reads), through Rune's credentials API, never in the file. Mirage reads both at start, and writes one only when you save or remove it in Settings. The first read may ask to allow Mirage access to the item (Always Allow keeps it quiet; an unbundled `cargo run` build asks again after each rebuild). The Brave key goes to live search (and `BRAVE_API_KEY` is used when the Keychain has none). With an Anthropic key set, model calls (chats, evals, judging) go to the API with it; without one they use the shell's `ANTHROPIC_*` credentials. Claude Code turns always use Claude Code's own login, through the gateway.
+
+## Menu bar
+
+Mirage puts an item in the menu bar (the logo's sun over waves, dimmed while the gateway is paused or failed). Its menu has a status line (gateway port, proxy port, how many rules are armed, or why it stopped), Open Mirage, Copy `mirage gateway env` command, Pause gateway / Resume gateway, Settings… and Quit Mirage.
+
+Closing the window hides it and keeps the gateway running (unless Settings says to quit), and the Dock icon goes until the window opens again. Quit Mirage (from the menu bar, ⌘Q or the Dock) cancels running jobs (an eval's log closes as cancelled), stops Inspect View, and shuts the gateway and proxy down before the app exits.
 
 ## How it's built
 
-- `src/api.rs`: blocking HTTP calls (`ureq`) and a hand-written SSE reader.
-- `src/bridge.rs`: runs the calls on std threads and hands the results back with `AppHandle::update_if`, so the UI thread never waits. Streams reconnect with backoff, and a generation counter retires a stream nobody watches any more.
-- `src/state.rs`: the app's single state value.
-- `src/plan.rs`: turns a chat's node map into what the screen shows (trunk, fork columns, sibling switchers), as pure functions with unit tests.
+- `src/backend/`: the engine in process. `mod.rs` owns the tokio runtime and answers every screen request with the JSON shapes the Python daemon sent, so the screens parse what they always did. `gateway.rs` starts, pauses, restarts and watches the gateway. `engines.rs` holds what can change while the app runs: the model client (key or shell credentials), the live web (Brave key) and the Claude Code engine (on whichever gateway runs). `jobs.rs` keeps Launcher jobs and their output; `inspect.rs` runs Inspect View.
+- `src/bridge.rs`: runs engine calls on std threads and hands the results back with `AppHandle::update_if`, so the UI thread never waits. It follows a chat's updates and a job's output for as long as a screen shows them.
+- `src/settings.rs`: the settings file and the Keychain keys. `src/shellenv.rs`: the login shell's environment. `src/tray.rs`: the menu bar item.
+- `src/state.rs`: the app's single state value. `src/plan.rs`: turns a chat's node map into what the screen shows, as pure functions with unit tests.
 - `src/screens/*`: one module per screen, holding its actions and its view.
-- `src/scenes.rs`: made-up data for each screen, with no network.
-
-The daemon gives each scenario's absolute `path`, and the app sends that path back as `scenario` when it starts a chat or arms the gateway.
+- `src/scenes.rs`: made-up data for each screen, with no engine.
 
 ## Tests and screenshots
 
 ```sh
-cargo test                                                    # offline: plan logic, parsing, Runtime UI tests
-MIRAGE_LIVE_URL=http://127.0.0.1:8794 cargo test --test live  # against a running daemon (spends a few haiku calls)
+cargo test -p mirage-app                                       # offline: logic, settings, backend lifecycle, Runtime UI tests
+MIRAGE_LIVE=1 MIRAGE_LIVE_SNAPSHOTS=…/snapshots cargo test -p mirage-app --test live -- --nocapture
 ```
 
-The live tests drive the real app headlessly against a daemon. They start a chat, send the scenario's prompt, fork a message onto both webs, preview a planted page, and run a one-epoch haiku job. They delete the chat they make.
+The live test drives the real app headlessly with its engine in process: a temp `MIRAGE_HOME`, free ports, the snapshot only. It starts a chat on haiku, sends the scenario's prompt, forks a message onto both webs, previews a planted page, runs a one-epoch haiku eval from the Launcher, then moves the gateway to another port in Settings and checks it restarted there and that quitting closes the ports. It spends a few haiku calls through the shell's credentials.
 
-Screenshots come from the scenes, which need no display and no daemon:
+Screenshots come from the scenes, which start no engine:
 
 ```sh
-cargo build
+cargo build -p mirage-app
 target/debug/mirage-app --list-scenes
-target/debug/mirage-app --snap screenshots/chat-fork.png --scene chat-fork --size 1280x800 --theme light --scale 1 --settle
+target/debug/mirage-app --snap crates/mirage-app/screenshots/chat-fork.png --scene chat-fork --size 1280x800 --theme light --scale 1 --settle
 ```
 
-`screenshots/` keeps one per screen and the forked chat in dark mode. `builder.png` is taller (`1280x1700`) so it shows the preview and the diff.
+`screenshots/` keeps one per screen, the forked chat in dark mode, and the gateway-failed bar with its tip open. `builder.png` (`1280x1700`) and `settings.png` (`1280x1260`) are taller so they show the whole screen.
 
 ## Rune pin
 
-Rune is pinned to rev `bcbdfbcfab84a53be6dd66b255e7aa718d9383d6`. Rune vendors patched copies of `wgpu`, `wgpu-hal`, `naga`, `winit` and `parley_engine`, and a dependency's `[patch]` doesn't reach the app, so `Cargo.toml` repeats all five, pointing at the same rev. On macOS Cargo reports the `winit` patch as unused, which is expected. `rust-toolchain.toml` matches Rune's channel (1.99.1). Bump all six revs together.
+Rune is pinned to rev `bcbdfbcfab84a53be6dd66b255e7aa718d9383d6`. Rune vendors patched copies of `wgpu`, `wgpu-hal`, `naga`, `winit` and `parley_engine`, and a dependency's `[patch]` doesn't reach the app, so the workspace `Cargo.toml` repeats all five, pointing at the same rev. On macOS Cargo reports the `winit` patch as unused, which is expected. `rust-toolchain.toml` matches Rune's channel (1.99.1). Bump all six revs together.

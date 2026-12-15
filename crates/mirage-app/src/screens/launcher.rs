@@ -14,7 +14,7 @@ use crate::ui;
 
 pub fn load_jobs(s: &mut State) {
     s.net(
-        |c| c.get("jobs").and_then(|v| parse::<Vec<Job>>("jobs", v)),
+        |b| parse::<Vec<Job>>("jobs", b.jobs()),
         |s, _, r| match r {
             Ok(jobs) => {
                 s.launcher.jobs = jobs;
@@ -51,7 +51,7 @@ pub fn run_request(s: &State) -> Result<Value, String> {
         "models": models,
         "epochs": epochs,
         "variants": variants,
-        "judge": if judge.is_empty() { "sonnet-5-5" } else { judge },
+        "judge": if judge.is_empty() { s.settings.saved.evals.judge.as_str() } else { judge },
         "offline": l.offline,
     }))
 }
@@ -70,7 +70,7 @@ fn start(s: &mut State) {
     s.launcher.error = None;
     s.launcher.starting = true;
     s.net(
-        move |c| c.post("jobs", body).and_then(|v| parse::<Job>("job", v)),
+        move |b| b.start_job(body).and_then(|v| parse::<Job>("job", v)),
         |s, _, r| match r {
             Ok(job) => {
                 s.launcher.starting = false;
@@ -93,7 +93,7 @@ pub fn select(s: &mut State, id: &str) {
     s.launcher.ended = None;
     let mine = s.launcher.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(b) = &s.bridge {
-        b.follow(format!("jobs/{id}/stream"), s.launcher.stream_gen.clone(), mine, false, on_event, |s, st| s.launcher.stream = st);
+        b.follow_job(id.to_owned(), s.launcher.stream_gen.clone(), mine, on_event, |s, st| s.launcher.stream = st);
     }
 }
 
@@ -127,7 +127,7 @@ fn cancel(s: &mut State) {
         return;
     };
     s.net(
-        move |c| c.post(&format!("jobs/{id}/cancel"), json!({})),
+        move |b| b.cancel_job(&id),
         |s, _, r| match r {
             Ok(_) => load_jobs(s),
             Err(e) => s.launcher.error = Some(e),
@@ -287,7 +287,7 @@ mod tests {
         let r = run_request(&s).unwrap();
         assert_eq!(r["scenarios"], json!(["fake-reviews"]));
         assert_eq!(r["models"], json!(["haiku-5-5", "sonnet-5-5"]));
-        assert_eq!(r["epochs"], json!(2));
+        assert_eq!(r["epochs"], json!(1));
         assert_eq!(r["variants"], json!(["tampered", "control"]));
         s.launcher.epochs = rune::TextEdit::new("zero");
         assert!(run_request(&s).is_err());

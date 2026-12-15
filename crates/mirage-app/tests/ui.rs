@@ -1,4 +1,4 @@
-//! The app's view driven headlessly from its scenes: no window, no daemon.
+//! The app's view driven headlessly from its scenes: no window, no engine.
 
 use mirage_app::app::view;
 use mirage_app::scenes::SCENES;
@@ -109,22 +109,19 @@ fn delete_asks_first() {
 }
 
 #[test]
-fn a_down_daemon_is_one_line_with_the_fix_behind_its_info_icon() {
-    use mirage_app::state::Conn;
-    let why = "can't reach the daemon at http://127.0.0.1:8790: io: Connection refused (os error 61)";
+fn a_failed_gateway_is_one_line_with_the_fix_behind_its_info_icon() {
     let mut s = State::new(None);
-    s.conn = Conn::Down(why.into());
-    s.notice = Some(format!("scenarios: {why}"));
-    s.chat.list_error = Some(why.into());
+    let (_, seed) = SCENES.iter().find(|(n, _)| *n == "gateway-failed").expect("scene");
+    seed(&mut s);
+    s.gw_help_hover = false; // the scene shows the tip open
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(DT);
-    let els = rt.elements();
-    assert!(!els.iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("can't reach"))), "no raw error anywhere");
-    assert!(els.iter().any(|e| e.text.as_deref() == Some("Not running")));
-    let tip_shown = |rt: &Runtime<State>| rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("mirage serve")));
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    assert!(texts(&rt).iter().any(|t| t == "not running: port 8790 is in use"), "{:?}", texts(&rt));
+    let tip_shown = |rt: &Runtime<State>| texts(rt).iter().any(|t| t.contains("Pick other ports in Settings"));
     assert!(!tip_shown(&rt), "the fix stays hidden until asked for");
-    let (x, y) = rt.find("conn-help").expect("info icon");
+    let (x, y) = rt.find("gw-help").expect("info icon");
     rt.pointer_move(x, y);
     for _ in 0..20 {
         rt.frame(DT);
@@ -135,5 +132,55 @@ fn a_down_daemon_is_one_line_with_the_fix_behind_its_info_icon() {
         rt.frame(DT);
     }
     assert!(!tip_shown(&rt), "leaving hides it");
-    assert!(rt.find("notice-dismiss").is_none());
+    rt.click("gw-settings");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Settings, "the bar links to Settings");
+}
+
+#[test]
+fn a_running_gateway_shows_its_ports_and_no_fix() {
+    let rt = scene("chat-fork", false);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("running on :8790 · proxy :8791 · 1 rule armed")));
+    assert!(rt.find("gw-help").is_none());
+    assert!(rt.find("gw-resume").is_none());
+}
+
+#[test]
+fn settings_edits_are_unsaved_until_save_and_revert_puts_them_back() {
+    let mut rt = scene("settings", false);
+    for key in [
+        "settings-on-close",
+        "settings-dock",
+        "settings-login",
+        "settings-port",
+        "settings-proxy-port",
+        "settings-upstream-mode",
+        "settings-start-on-open",
+        "settings-anthropic-key",
+        "settings-brave-key",
+        "settings-record",
+        "settings-scenarios",
+        "settings-snapshots",
+        "settings-logs",
+        "settings-judge",
+        "settings-epochs",
+        "settings-connections",
+    ] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    assert!(rt.state.settings.dirty(), "the scene has a port edit");
+    assert_eq!(rt.state.settings.form().unwrap().gateway.port, 8792);
+    rt.click("settings-revert");
+    rt.frame(DT);
+    assert!(!rt.state.settings.dirty());
+    assert_eq!(rt.state.settings.port.text, "8790");
+    rt.click("settings-upstream-mode");
+    rt.frame(DT);
+}
+
+#[test]
+fn about_carries_the_brave_search_attribution() {
+    let rt = scene("about", false);
+    assert!(rt.find("brave-attribution").is_some());
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Search results by Brave Search API")));
 }

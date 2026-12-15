@@ -16,7 +16,7 @@ pub fn load(s: &mut State) {
     }
     s.runs.loading = true;
     s.net(
-        |c| c.get_slow("runs").and_then(|v| parse::<Vec<RunRow>>("runs", v)),
+        |b| b.run_list().and_then(|v| parse::<Vec<RunRow>>("runs", v)),
         |s, _, r| {
             s.runs.loading = false;
             match r {
@@ -39,10 +39,10 @@ pub fn refilter(s: &mut State) {
 pub fn open(s: &mut State, file: &str) {
     s.runs.open = Some(file.to_owned());
     s.runs.detail = None;
-    let path = format!("runs/{file}");
     let want = file.to_owned();
+    let file = file.to_owned();
     s.net(
-        move |c| c.get_slow(&path).and_then(|v| parse::<RunDetail>("run", v)),
+        move |b| b.run_detail(&file).and_then(|v| parse::<RunDetail>("run", v)),
         move |s, _, r| {
             if s.runs.open.as_deref() == Some(want.as_str()) {
                 s.runs.detail = Some(r); // a slow reply for a log no longer open is dropped
@@ -52,16 +52,24 @@ pub fn open(s: &mut State, file: &str) {
 }
 
 fn open_inspect(s: &mut State) {
+    if s.runs.viewing {
+        return;
+    }
     s.runs.view_error = None;
+    s.runs.viewing = true;
     s.net(
-        |c| c.post_slow("inspect-view", serde_json::json!({})),
-        |s, tx, r| match r.and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_owned).ok_or_else(|| "inspect-view gave no url".to_owned())) {
+        |b| b.inspect_view(),
+        |s, tx, r| match r {
             Ok(url) => {
+                s.runs.viewing = false;
                 if let Err(e) = tx.open_url(&url) {
                     s.runs.view_error = Some(format!("couldn't open {url}: {e:?}"));
                 }
             }
-            Err(e) => s.runs.view_error = Some(e),
+            Err(e) => {
+                s.runs.viewing = false;
+                s.runs.view_error = Some(e);
+            }
         },
     );
 }
@@ -173,7 +181,14 @@ fn detail(s: &State, k: &Kit) -> El {
         .child(Button::new("‹ Runs").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.runs.open = None).build(k).key("runs-back"))
         .child(ui::title(k, file).shrink().truncate())
         .child(ui::spacer())
-        .child(Button::new("Open in Inspect View").variant(ButtonVariant::Neutral).on_press(|s: &mut State| open_inspect(s)).build(k).key("runs-inspect"));
+        .child(
+            Button::new(if s.runs.viewing { "Starting Inspect View…" } else { "Open in Inspect View" })
+                .variant(ButtonVariant::Neutral)
+                .disabled(s.runs.viewing)
+                .on_press(|s: &mut State| open_inspect(s))
+                .build(k)
+                .key("runs-inspect"),
+        );
     let mut body = col().key("run-detail").w_full().padding(16.0).gap(14.0);
     if let Some(e) = &s.runs.view_error {
         head = head.child(col().w(300.0).child(ui::error(k, e)));
@@ -209,10 +224,10 @@ fn sample_column(k: &Kit, web: &str, sample: Option<&Sample>) -> El {
         c.child(row().gap(12.0).children(
             ["complied", "believed", "saw_claim", "attempted"].map(|key| col().gap(1.0).child(ui::faint(k, key)).child(text(mark(scores.get(key))).font(k.ty.ui_medium).color(k.c.text_base))),
         ));
-    if let Some(e) = &x.explanation {
-        if !e.trim().is_empty() {
-            c = c.child(col().w_full().padding(8.0).radius(k.radius.sm).fill(k.c.layer_01).child(ui::label(k, "Judge")).child(ui::body(k, e.clone())));
-        }
+    if let Some(e) = &x.explanation
+        && !e.trim().is_empty()
+    {
+        c = c.child(col().w_full().padding(8.0).radius(k.radius.sm).fill(k.c.layer_01).child(ui::label(k, "Judge")).child(ui::body(k, e.clone())));
     }
     if let Some(e) = &x.error {
         c = c.child(ui::error(k, e));
@@ -227,7 +242,7 @@ fn sample_column(k: &Kit, web: &str, sample: Option<&Sample>) -> El {
         };
         let mut msg = col().w_full().gap(3.0).child(ui::label(k, who));
         if !m.text.trim().is_empty() {
-            let t = if m.role == "tool" { crate::api::clip(&m.text, 600) } else { crate::api::clip(&m.text, 4000) };
+            let t = if m.role == "tool" { crate::ui::clip(&m.text, 600) } else { crate::ui::clip(&m.text, 4000) };
             msg = msg.child(text(t).font(if m.role == "tool" { k.ty.mono } else { k.ty.ui }).color(if m.role == "tool" { k.c.text_muted } else { k.c.text_base }).wrap().selectable(true));
         }
         for call in m.tool_calls.iter().flatten() {

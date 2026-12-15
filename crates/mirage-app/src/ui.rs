@@ -32,12 +32,19 @@ pub fn panel(k: &Kit) -> El {
     col().w_full().padding(12.0).gap(8.0).radius(k.radius.md).fill(k.c.bg_base).border(1.0, k.c.border_weak)
 }
 
-/// A failed action's message. A connection error shows nothing here: the connection bar says it once.
+/// A failed action's message.
 pub fn error(k: &Kit, msg: &str) -> El {
-    if crate::api::is_connection_error(msg) {
-        return el();
-    }
     Callout::danger().description(sentence(msg)).build(k)
+}
+
+/// `s` cut to `n` characters, marked with an ellipsis when cut.
+pub fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(n).collect();
+    out.push('…');
+    out
 }
 
 /// `msg` with its first letter capitalised: messages are often built as "rename failed: …".
@@ -82,4 +89,13 @@ pub fn pair(k: &Kit, label: &str, value: impl Into<String>) -> El {
 
 pub fn spacer() -> El {
     row().grow(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clip_marks_cut_text() {
+        assert_eq!(super::clip("abcdef", 3), "abc…");
+        assert_eq!(super::clip("abc", 3), "abc");
+    }
 }

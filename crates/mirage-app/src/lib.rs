@@ -1,11 +1,15 @@
-//! mirage's desktop app: a thin client of `mirage serve`'s control API.
+//! mirage's desktop app: the engine, the gateway and its proxy in one process, with a window
+//! and a menu bar item.
 
-pub mod api;
 pub mod app;
+pub mod backend;
 pub mod bridge;
 pub mod model;
 pub mod plan;
 pub mod scenes;
 pub mod screens;
+pub mod settings;
+pub mod shellenv;
 pub mod state;
+pub mod tray;
 pub mod ui;

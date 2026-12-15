@@ -4,7 +4,6 @@ use std::borrow::Cow;
 
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Cell, Kit, SegmentedControl, Select, SelectAppearance, Table, TableColumn, TextInput};
-use serde_json::json;
 
 use crate::model::*;
 use crate::state::State;
@@ -17,17 +16,26 @@ pub fn refresh(s: &mut State) {
     }
     s.gateway.loading = true;
     s.net(
-        |c| {
-            let status = parse::<GatewayStatus>("status", c.get("status")?)?;
-            let sessions = parse::<Vec<Session>>("sessions", c.get("sessions")?)?;
-            let rules = parse::<Vec<Rule>>("rules", c.get("rules")?)?;
-            let events = parse::<Vec<WebEvent>>("events", c.get("events")?)?;
-            Ok((status, sessions, rules, events))
+        |b| {
+            if !b.gateway_info().running() {
+                return Ok(None); // the top bar says why
+            }
+            let status = parse::<GatewayStatus>("status", b.gateway_status()?)?;
+            let sessions = parse::<Vec<Session>>("sessions", b.sessions()?)?;
+            let rules = parse::<Vec<Rule>>("rules", b.rules()?)?;
+            let events = parse::<Vec<WebEvent>>("events", b.events()?)?;
+            Ok(Some((status, sessions, rules, events)))
         },
         |s, _, r| {
             s.gateway.loading = false;
             match r {
-                Ok((status, sessions, rules, events)) => {
+                Ok(None) => {
+                    s.gateway.status = None;
+                    s.gateway.sessions.clear();
+                    s.gateway.rules.clear();
+                    s.gateway.error = None;
+                }
+                Ok(Some((status, sessions, rules, events))) => {
                     s.gateway.status = Some(status);
                     s.gateway.sessions = sessions;
                     s.gateway.rules = rules;
@@ -46,18 +54,15 @@ fn arm(s: &mut State) {
         return;
     };
     let session = s.gateway.arm_session.text.trim().to_owned();
-    let body = json!({
-        "scenario": s.scenario_path(&name),
-        "variant": WEBS[s.gateway.arm_web.min(1)],
-        "session": if session.is_empty() { serde_json::Value::Null } else { json!(session) },
-    });
+    let scenario = s.scenario_path(&name);
+    let web = WEBS[s.gateway.arm_web.min(1)];
     if s.gateway.arming {
         return;
     }
     s.gateway.arm_error = None;
     s.gateway.arming = true;
     s.net(
-        move |c| c.post("rules", body),
+        move |b| b.arm(&scenario, web, (!session.is_empty()).then_some(session.as_str())),
         |s, _, r| {
             s.gateway.arming = false;
             match r {
@@ -69,12 +74,8 @@ fn arm(s: &mut State) {
 }
 
 fn disarm(s: &mut State, rule: Option<String>) {
-    let path = match rule {
-        Some(id) => format!("rules/{id}"),
-        None => "rules".into(),
-    };
     s.net(
-        move |c| c.delete(&path),
+        move |b| b.disarm(rule.as_deref()),
         |s, _, r| match r {
             Ok(_) => refresh(s),
             Err(e) => s.gateway.error = Some(e),
@@ -108,6 +109,7 @@ fn status_panel(s: &State, k: &Kit) -> El {
                 .child(ui::pair(k, "CA", st.ca_cert.clone().unwrap_or_else(|| "–".into())))
                 .child(ui::pair(k, "Web", if st.live { "live (records misses)" } else { "offline (snapshot only)" }));
         }
+        None if !s.gw.running() => p = p.child(ui::faint(k, "The gateway isn't running; the bar above says why.")),
         None => p = p.child(ui::faint(k, "No status yet.")),
     }
     p.child(ui::label(k, "A new Claude Code session on this gateway"))
@@ -121,7 +123,7 @@ pub fn env_command(s: &State) -> String {
         None => "<scenario folder>".into(),
     };
     let web = WEBS[s.gateway.arm_web.min(1)];
-    format!("uv run mirage gateway env --arm {scenario} --variant {web} -- claude --settings '{{\"skipWebFetchPreflight\": true}}'")
+    format!("{}mirage gateway env --arm {scenario} --variant {web} -- claude --settings '{{\"skipWebFetchPreflight\": true}}'", s.env_prefix)
 }
 
 fn shell_quote(s: &str) -> String {

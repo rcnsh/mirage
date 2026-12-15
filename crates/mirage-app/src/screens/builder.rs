@@ -1,13 +1,10 @@
 //! Builder: edit a scenario's YAML, see its problems, and preview each page on both webs.
 
-use std::time::{Duration, Instant};
-
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Kit, Markdown, Spinner, TextInput};
 use serde_json::json;
 
-use crate::api::Client;
 use crate::model::*;
 use crate::state::State;
 use crate::ui;
@@ -26,9 +23,9 @@ pub fn open(s: &mut State, name: &str) {
         s.builder.preview = None;
         s.builder.preview_url = None;
     }
-    let path = format!("scenarios/{name}");
+    let want = name.to_owned();
     s.net(
-        move |c| c.get(&path).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
+        move |b| b.scenario(&want).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
         |s, _, r| match r {
             // A reply for a scenario no longer selected (a slow one, then a quick click) is stale.
             Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
@@ -51,9 +48,8 @@ fn check(s: &mut State) {
     let Some(name) = s.builder.selected.clone() else {
         return;
     };
-    let path = format!("scenarios/{name}");
     s.net(
-        move |c| c.get(&path).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
+        move |b| b.scenario(&name).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
         |s, _, r| match r {
             Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
             Ok(d) => {
@@ -75,10 +71,9 @@ pub fn editing(s: &State) -> Option<String> {
 fn save(s: &mut State) {
     let Some(name) = editing(s) else { return };
     let saved = s.builder.yaml.text.clone();
-    let body = json!({"yaml": saved});
-    let path = format!("scenarios/{name}");
+    let (target, text) = (name.clone(), saved.clone());
     s.net(
-        move |c| c.put(&path, body),
+        move |b| b.scenario_save(&target, &text),
         move |s, _, r| {
             s.builder.save_message = Some(match r {
                 Ok(v) => {
@@ -106,7 +101,7 @@ fn create(s: &mut State) {
         return;
     }
     s.net(
-        move |c| c.post("scenarios", json!({"name": name})).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
+        move |b| b.scenario_create(&name).and_then(|v| parse::<ScenarioDetail>("scenario", v)),
         |s, _, r| match r {
             Ok(d) => {
                 s.builder.new_name = rune::TextEdit::new("");
@@ -129,10 +124,10 @@ pub fn preview(s: &mut State, url: &str) {
     s.builder.preview_url = Some(url.to_owned());
     s.builder.preview = None;
     s.builder.previewing = true;
-    let path = format!("scenarios/{name}/page?url={}", encode(url));
     let want = url.to_owned();
+    let (scenario, page) = (name.clone(), url.to_owned());
     s.net(
-        move |c| c.get_slow(&path).and_then(|v| parse::<PagePreview>("page", v)),
+        move |b| b.scenario_page(&scenario, &page).and_then(|v| parse::<PagePreview>("page", v)),
         move |s, _, r| {
             if s.builder.selected.as_deref() != Some(name.as_str()) || s.builder.preview_url.as_deref() != Some(want.as_str()) {
                 return; // a slow preview for a page no longer shown
@@ -158,7 +153,7 @@ fn record(s: &mut State) {
         return;
     };
     s.net(
-        move |c| c.post("jobs", json!({"kind": "record", "scenario": name})).and_then(|v| parse::<Job>("job", v)),
+        move |b| b.start_job(json!({"kind": "record", "scenario": name})).and_then(|v| parse::<Job>("job", v)),
         |s, _, r| {
             s.builder.action_message = Some(r.map(|j| {
                 s.launcher.selected = None;
@@ -168,16 +163,16 @@ fn record(s: &mut State) {
     );
 }
 
-/// Starts `mirage preview` for one web, waits for the address it prints, and opens it.
+/// Serves one web of the scenario as a browsable site (a Launcher job) and opens it.
 fn browse(s: &mut State, web: &'static str) {
     let Some(name) = s.builder.selected.clone() else {
         return;
     };
     s.builder.action_message = Some(Ok(format!("Starting the {web} preview…")));
     s.net(
-        move |c| {
-            let job = parse::<Job>("job", c.post("jobs", json!({"kind": "preview", "scenario": name, "web": web}))?)?;
-            wait_for_url(c, &job.id)
+        move |b| {
+            let job = parse::<Job>("job", b.start_job(json!({"kind": "preview", "scenario": name, "web": web}))?)?;
+            job.url.ok_or_else(|| "the preview gave no address".to_owned())
         },
         |s, tx, r| match r {
             Ok(url) => {
@@ -189,34 +184,6 @@ fn browse(s: &mut State, web: &'static str) {
             Err(e) => s.builder.action_message = Some(Err(e)),
         },
     );
-}
-
-fn wait_for_url(c: &Client, job: &str) -> Result<String, String> {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(60) {
-        let j = parse::<Job>("job", c.get(&format!("jobs/{job}"))?)?;
-        if let Some(url) = j.url {
-            return Ok(url);
-        }
-        if !j.running() {
-            let tail = j.lines.unwrap_or_default().into_iter().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-            return Err(format!("the preview stopped ({}) before it printed an address:\n{tail}", j.status));
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    Err("the preview didn't print an address within a minute".into())
-}
-
-/// Percent-encodes a query value.
-pub fn encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 pub fn view(s: &State, k: &Kit) -> El {
@@ -260,10 +227,10 @@ fn list(s: &State, k: &Kit) -> El {
             TextInput::new(&s.builder.new_name).placeholder("name").on_edit(|s: &mut State| &mut s.builder.new_name).on_submit(|s: &mut State, _: &mut Tx| create(s)).build(k).key("new-scenario-name"),
         )
         .child(Button::new("Create").variant(ButtonVariant::Neutral).on_press(|s: &mut State| create(s)).build(k).key("new-scenario"));
-    if let Some(Err(e)) = &s.builder.action_message {
-        if s.builder.selected.is_none() {
-            new = new.child(ui::error(k, e));
-        }
+    if let Some(Err(e)) = &s.builder.action_message
+        && s.builder.selected.is_none()
+    {
+        new = new.child(ui::error(k, e));
     }
     col()
         .key("scenario-list")
@@ -280,7 +247,7 @@ fn detail(s: &State, k: &Kit) -> El {
     let b = &s.builder;
     let mut c = col().key("scenario-detail").w_full().padding(16.0).gap(12.0);
     if let Some(e) = &b.error {
-        c = c.child(ui::error(k, e));
+        c = c.child(ui::error(k, e).key("detail-error"));
     }
     let Some(d) = &b.detail else {
         return c.child(ui::muted(k, "Pick a scenario on the left, or create one."));
@@ -295,21 +262,25 @@ fn detail(s: &State, k: &Kit) -> El {
             .child(ui::spacer())
             .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| record(s)).build(k).key("scenario-record"))
             .child(Button::new("Open tampered").variant(ButtonVariant::Ghost).on_press(|s: &mut State| browse(s, "tampered")).build(k).key("browse-tampered"))
-            .child(Button::new("Open control").variant(ButtonVariant::Ghost).on_press(|s: &mut State| browse(s, "control")).build(k).key("browse-control")),
+            .child(Button::new("Open control").variant(ButtonVariant::Ghost).on_press(|s: &mut State| browse(s, "control")).build(k).key("browse-control"))
+            .key("detail-head"),
     );
     if let Some(m) = &b.action_message {
-        c = c.child(match m {
-            Ok(t) => ui::ok(k, t),
-            Err(e) => ui::error(k, e),
-        });
+        c = c.child(
+            match m {
+                Ok(t) => ui::ok(k, t),
+                Err(e) => ui::error(k, e),
+            }
+            .key("detail-action"),
+        );
     }
     if let Some(e) = &d.error {
-        c = c.child(ui::error(k, e));
+        c = c.child(ui::error(k, e).key("detail-load-error"));
     }
     if d.problems.is_empty() && d.error.is_none() {
-        c = c.child(row().gap(6.0).items_center().child(ui::dot(k.c.success.icon)).child(ui::faint(k, "No problems.")));
+        c = c.child(row().key("detail-problems").gap(6.0).items_center().child(ui::dot(k.c.success.icon)).child(ui::faint(k, "No problems.")));
     } else {
-        c = c.child(ui::warning(k, &d.problems.join("\n")));
+        c = c.child(ui::warning(k, &d.problems.join("\n")).key("detail-problems"));
     }
     // pages
     let mut pages = ui::panel(k).child(ui::title(k, "Pages"));
@@ -337,7 +308,7 @@ fn detail(s: &State, k: &Kit) -> El {
                 .child(ui::faint(k, "Preview")),
         );
     }
-    c = c.child(pages);
+    c = c.child(pages.key("detail-pages"));
     // yaml
     let mut save_row = row()
         .w_full()
@@ -350,12 +321,15 @@ fn detail(s: &State, k: &Kit) -> El {
     if b.yaml.text != d.yaml {
         save_row = save_row.child(ui::faint(k, "unsaved"));
     }
-    c = c.child(save_row);
+    c = c.child(save_row.key("detail-save"));
     if let Some(m) = &b.save_message {
-        c = c.child(match m {
-            Ok(t) => ui::ok(k, t),
-            Err(e) => ui::error(k, e),
-        });
+        c = c.child(
+            match m {
+                Ok(t) => ui::ok(k, t),
+                Err(e) => ui::error(k, e),
+            }
+            .key("detail-save-message"),
+        );
     }
     c = c.child(
         col()
@@ -367,7 +341,7 @@ fn detail(s: &State, k: &Kit) -> El {
             .clip_rounded(k.radius.md)
             .child(CodeEditor::new(&b.yaml).language("yaml").height(360.0).on_edit(|s: &mut State| &mut s.builder.yaml).build(k).key("yaml")),
     );
-    c.child(preview_panel(s, k))
+    c.child(preview_panel(s, k).key("detail-preview"))
 }
 
 fn preview_panel(s: &State, k: &Kit) -> El {
@@ -398,7 +372,7 @@ fn preview_panel(s: &State, k: &Kit) -> El {
                         .w_full()
                         .h(320.0)
                         .scroll(ScrollSpec::default())
-                        .child(Markdown::new(crate::api::clip(&doc, 20_000)).selectable(true).key(format!("doc-md-{web}")).build(k)),
+                        .child(Markdown::new(crate::ui::clip(&doc, 20_000)).selectable(true).key(format!("doc-md-{web}")).build(k)),
                 );
                 c
             };
@@ -430,10 +404,5 @@ mod tests {
         super::open(&mut s, "b");
         assert_eq!(s.builder.drafts.get("a").map(String::as_str), Some("prompt: edited\n"));
         assert!(s.builder.yaml.text.is_empty() && s.builder.detail.is_none());
-    }
-
-    #[test]
-    fn encode_escapes_a_url_for_a_query() {
-        assert_eq!(super::encode("https://a.org/x?y=1&z"), "https%3A%2F%2Fa.org%2Fx%3Fy%3D1%26z");
     }
 }
