@@ -135,6 +135,8 @@ pub struct RunsScreen {
 }
 
 pub struct BuilderScreen {
+    /// Unsaved editor text per scenario, kept when the user switches to another one.
+    pub drafts: std::collections::HashMap<String, String>,
     pub selected: Option<String>,
     pub detail: Option<ScenarioDetail>,
     pub error: Option<String>,
@@ -226,6 +228,7 @@ impl State {
             },
             runs: RunsScreen { rows: Vec::new(), visible: Vec::new(), different_only: false, table: TableState::new(), error: None, loading: false, open: None, detail: None, view_error: None },
             builder: BuilderScreen {
+                drafts: Default::default(),
                 selected: None,
                 detail: None,
                 error: None,
@@ -298,6 +301,7 @@ impl State {
         self.ping();
         self.load_scenarios();
         crate::screens::chat::load_list(self);
+        crate::screens::chat::reconnect_if_refused(self);
         self.enter(self.screen);
     }
 

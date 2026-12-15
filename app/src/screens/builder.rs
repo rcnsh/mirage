@@ -15,8 +15,12 @@ use crate::ui;
 pub fn open(s: &mut State, name: &str) {
     s.builder.selected = Some(name.to_owned());
     s.builder.error = None;
-    if s.builder.detail.as_ref().is_some_and(|d| d.name != name) {
-        // The editor holds another scenario's YAML: clear it, so Save can't write it here.
+    if let Some(d) = s.builder.detail.as_ref().filter(|d| d.name != name) {
+        // The editor holds another scenario's YAML: keep it as that scenario's draft if it was
+        // edited, then clear it, so Save can't write it here.
+        if s.builder.yaml.text != d.yaml {
+            s.builder.drafts.insert(d.name.clone(), s.builder.yaml.text.clone());
+        }
         s.builder.detail = None;
         s.builder.yaml = rune::TextEdit::new("");
         s.builder.preview = None;
@@ -30,7 +34,8 @@ pub fn open(s: &mut State, name: &str) {
             Ok(d) if s.builder.selected.as_deref() != Some(d.name.as_str()) => {}
             Ok(d) => {
                 if s.builder.detail.as_ref().map(|x| &x.name) != Some(&d.name) || s.builder.yaml.text.is_empty() {
-                    s.builder.yaml = rune::TextEdit::new(d.yaml.clone());
+                    let text = s.builder.drafts.remove(&d.name).unwrap_or_else(|| d.yaml.clone());
+                    s.builder.yaml = rune::TextEdit::new(text);
                     s.builder.preview = None;
                     s.builder.preview_url = None;
                 }
@@ -76,6 +81,7 @@ fn save(s: &mut State) {
         move |s, _, r| {
             s.builder.save_message = Some(match r {
                 Ok(v) => {
+                    s.builder.drafts.remove(&name);
                     let problems: Vec<String> = v.get("problems").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();
                     if problems.is_empty() { Ok("Saved. No problems.".into()) } else { Err(format!("Saved, with problems:\n{}", problems.join("\n"))) }
                 }
@@ -409,6 +415,19 @@ fn preview_panel(s: &State, k: &Kit) -> El {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn switching_scenarios_keeps_the_edited_text_as_a_draft() {
+        use crate::model::ScenarioDetail;
+        use crate::state::State;
+        let mut s = State::new(None);
+        s.builder.selected = Some("a".into());
+        s.builder.detail = Some(ScenarioDetail { name: "a".into(), yaml: "prompt: x\n".into(), ..Default::default() });
+        s.builder.yaml = rune::TextEdit::new("prompt: edited\n");
+        super::open(&mut s, "b");
+        assert_eq!(s.builder.drafts.get("a").map(String::as_str), Some("prompt: edited\n"));
+        assert!(s.builder.yaml.text.is_empty() && s.builder.detail.is_none());
+    }
+
     #[test]
     fn encode_escapes_a_url_for_a_query() {
         assert_eq!(super::encode("https://a.org/x?y=1&z"), "https%3A%2F%2Fa.org%2Fx%3Fy%3D1%26z");

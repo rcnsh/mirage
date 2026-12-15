@@ -152,6 +152,11 @@ impl Client {
                 Ok(l) => l,
                 Err(e) => return StreamEnd::Failed(format!("stream dropped: {e}")),
             };
+            // A heartbeat comment carries no event, but lets the caller stop a stream nobody
+            // watches any more without waiting for the next real event.
+            if line.starts_with(':') && !on_event(":", Value::Null) {
+                return StreamEnd::Stopped;
+            }
             if let Some((event, data)) = parser.line(&line) {
                 let value = serde_json::from_str(&data).unwrap_or(Value::String(data));
                 if !on_event(&event, value) {
@@ -238,6 +243,26 @@ mod tests {
         let lines = ["event: chat", "data: {\"id\":\"a\"}", "", ": ping", "", "event: node", "data: one", "data: two", ""];
         let got: Vec<_> = lines.iter().filter_map(|l| p.line(l)).collect();
         assert_eq!(got, vec![("chat".to_owned(), "{\"id\":\"a\"}".to_owned()), ("node".to_owned(), "one\ntwo".to_owned())]);
+    }
+
+    #[test]
+    fn a_heartbeat_lets_the_reader_stop_an_idle_stream() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: ping\n\n").unwrap();
+            std::thread::sleep(Duration::from_secs(5)); // idle: no real event comes
+        });
+        let client = Client::new(&format!("http://127.0.0.1:{port}"), None);
+        let start = std::time::Instant::now();
+        let end = client.stream("chats/x/stream", |event, _| event != ":");
+        assert_eq!(end, StreamEnd::Stopped);
+        assert!(start.elapsed() < Duration::from_secs(3), "stopped on the heartbeat, not when the server gave up");
+        drop(server);
     }
 
     #[test]

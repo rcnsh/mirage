@@ -79,6 +79,9 @@ impl Bridge {
                     if !live() {
                         return false;
                     }
+                    if event == ":" {
+                        return true; // a heartbeat: only checked whether this stream is still wanted
+                    }
                     if event == "lagged" {
                         lagged = true;
                     }

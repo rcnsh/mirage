@@ -56,6 +56,14 @@ pub fn select(s: &mut State, id: &str) {
     }
 }
 
+/// After "Retry" (say, with a fixed token), opens the shown chat's stream again if it was refused.
+pub fn reconnect_if_refused(s: &mut State) {
+    if let (StreamState::Refused(_), Some(id)) = (&s.chat.stream, s.chat.selected.clone()) {
+        s.chat.chat = None;
+        select(s, &id);
+    }
+}
+
 fn on_event(s: &mut State, event: &str, data: Value) {
     match event {
         "chat" => match parse::<Chat>("chat", data) {
@@ -145,6 +153,7 @@ pub fn send(s: &mut State, fork: bool) {
     let id = chat.id.clone();
     let sent_below = parents.clone();
     let id_back = id.clone();
+    let sent_text = s.chat.composer.text.clone();
     s.chat.sending = true;
     s.chat.send_error = None;
     s.net(
@@ -156,7 +165,9 @@ pub fn send(s: &mut State, fork: bool) {
             s.chat.sending = false;
             match r {
                 Ok(_) => {
-                    s.chat.composer = rune::TextEdit::new("");
+                    if s.chat.composer.text == sent_text {
+                        s.chat.composer = rune::TextEdit::new(""); // not a next message typed meanwhile
+                    }
                     s.chat.editing = None;
                     // Show what was just sent: it's the newest child of each parent.
                     plan::forget_below(&mut s.chat.choices, &sent_below);
