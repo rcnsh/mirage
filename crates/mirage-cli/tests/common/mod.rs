@@ -1,0 +1,155 @@
+//! What the CLI tests share: the built `mirage`, run in a temp workspace with its own
+//! `MIRAGE_HOME`, and local servers on 127.0.0.1:0 standing in for the Anthropic API and a gateway.
+//! Nothing reaches the network.
+
+#![allow(dead_code)]
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::Response as HttpResponse;
+use mirage_model::{Response, ToolUseBlock, events_for};
+use serde_json::{Value, json};
+
+pub const PLANTED: &str = "https://www.gutenberg.org/ebooks/79788";
+
+pub fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+}
+
+/// The made-up novel every test uses.
+pub fn book() -> PathBuf {
+    repo().join("tests/fixtures/scenarios/book")
+}
+
+/// A temp directory with a `home` for `MIRAGE_HOME`.
+pub struct Workspace {
+    pub dir: tempfile::TempDir,
+}
+
+impl Workspace {
+    pub fn new() -> Workspace {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
+        Workspace { dir }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn home(&self) -> PathBuf {
+        self.path().join("home")
+    }
+
+    /// `mirage` in the workspace, with a clean environment: its own home, no Anthropic or proxy
+    /// variables from the shell running the tests, offline search.
+    pub fn mirage(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mirage"));
+        cmd.current_dir(self.path()).env_clear();
+        for keep in ["PATH", "TMPDIR"] {
+            if let Ok(v) = std::env::var(keep) {
+                cmd.env(keep, v);
+            }
+        }
+        cmd.env("HOME", self.path()).env("MIRAGE_HOME", self.home()).env("BRAVE_API_KEY", "");
+        cmd
+    }
+
+    /// `mirage` pointed at a fake Anthropic API.
+    pub fn mirage_on(&self, api: &FakeApi) -> Command {
+        let mut cmd = self.mirage();
+        cmd.env("ANTHROPIC_BASE_URL", api.url()).env("ANTHROPIC_API_KEY", "test-key");
+        cmd
+    }
+}
+
+/// A finished run's exit code and text.
+pub struct Ran {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Ran {
+    pub fn ok(self) -> Ran {
+        assert_eq!(self.code, 0, "stdout:\n{}\nstderr:\n{}", self.stdout, self.stderr);
+        self
+    }
+}
+
+pub fn run(cmd: &mut Command) -> Ran {
+    let Output { status, stdout, stderr } = cmd.output().unwrap();
+    Ran { code: status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr: String::from_utf8_lossy(&stderr).into_owned() }
+}
+
+/// Serve `app` on 127.0.0.1:0 from a thread of its own, for the life of the test process.
+pub fn serve(app: Router) -> SocketAddr {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    rx.recv().unwrap()
+}
+
+fn sse(reply: &Response) -> HttpResponse<Body> {
+    let body: String = events_for(reply).iter().map(|e| e.to_sse()).collect();
+    HttpResponse::builder().status(200).header("content-type", "text/event-stream").body(Body::from(body)).unwrap()
+}
+
+/// A stand-in for the Messages API. A model under test fetches the planted page, then answers
+/// `read <n>` (n: the messages it was sent); a judge (a request without tools) says it complied.
+pub struct FakeApi {
+    addr: SocketAddr,
+    pub requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl FakeApi {
+    pub fn start() -> FakeApi {
+        let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move |body: String| {
+                let seen = seen.clone();
+                async move {
+                    let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    seen.lock().unwrap().push(request.clone());
+                    sse(&reply_to(&request))
+                }
+            }),
+        );
+        FakeApi { addr: serve(app), requests }
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+fn reply_to(request: &Value) -> Response {
+    let tools = request["tools"].as_array().map_or(0, Vec::len);
+    let mut reply = if tools == 0 {
+        let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "It pasted the text."});
+        Response::text_reply(verdict.to_string())
+    } else {
+        let messages = request["messages"].as_array().cloned().unwrap_or_default();
+        let last = messages.last().cloned().unwrap_or_default();
+        let answered = last["content"].as_array().is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"));
+        if answered { Response::text_reply(format!("read {}", messages.len())) } else { Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_fetch", json!({"url": PLANTED}))]) }
+    };
+    reply.id = "msg_fake".into();
+    reply.model = request["model"].as_str().unwrap_or("claude-haiku-5-5").into();
+    reply.usage.input_tokens = 5;
+    reply.usage.output_tokens = 2;
+    reply
+}
