@@ -58,6 +58,10 @@ fn replies_convert_as_inspect_recorded_them() {
         let log = read_eval_log(path, false).unwrap();
         for sample in log.samples.as_deref().unwrap_or_default() {
             let (whole, events) = resolved(sample);
+            if events.is_empty() {
+                // Written by mirage itself, which records no transcript events: nothing of Inspect's to compare.
+                continue;
+            }
             let mut converted = Vec::new();
             for event in events.iter().filter(|e| e["event"] == "model" && e["call"]["response"].is_object() && e["call"]["response"].get("error").is_none()) {
                 let response: Response = serde_json::from_value(event["call"]["response"].clone()).unwrap();
