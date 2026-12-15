@@ -328,6 +328,6 @@ async fn a_panicking_web_fails_its_sample_not_the_run() {
     let run = run_eval(&options, EvalDeps { model, judge, live: Some(Arc::new(PanickingLive)) }, RunControl::default()).await.unwrap();
     let log = read_eval_log(&run.path, false).unwrap();
     assert_eq!(log.status, EvalStatus::Success);
-    assert_eq!(sample(&log, "tampered", 1).error.as_ref().unwrap().message, "the sample's web failed: the renderer broke");
+    assert_eq!(sample(&log, "tampered", 1).error.as_ref().unwrap().message, "the web failed: the renderer broke");
     assert!(sample(&log, "control", 1).scores.is_some());
 }

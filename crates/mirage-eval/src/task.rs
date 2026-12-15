@@ -1,13 +1,12 @@
 //! The eval (`task.py`): one sample per web variant and epoch, the model answering with the two web tools on
 //! a per-sample [`World`], each sample judged and written to an Inspect log as it finishes.
 
-use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use indexmap::IndexMap;
 use mirage_core::{Live, Scenario, ScenarioError, Snapshot, VARIANTS, Variant, World, check_scenario, load_scenario};
 use mirage_inspect::{
@@ -15,15 +14,14 @@ use mirage_inspect::{
     EvalScore, EvalSpec, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, Score, ScoreValue, Target, UserMessage, now_utc, now_utc_seconds, short_uuid,
 };
 use mirage_model::names::{api_id, inspect_name};
-use mirage_model::{LoopConfig, LoopEnd, Message, Model, Request, Response, run_tool_loop};
+use mirage_model::{LoopConfig, LoopEnd, Model, Request, Response};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::convert::loop_transcript;
 use crate::judge::{DEFAULT_JUDGE, JudgeInput, SCORE_KEYS, SCORER, judge_sample};
-use crate::tools::{WebTools, web_tools};
+use crate::turn::web_turn;
 
 /// What to run: one scenario against one model.
 #[derive(Debug, Clone)]
@@ -313,24 +311,6 @@ impl Model for Limited {
     }
 }
 
-/// A model that notes how long each call took.
-struct Timed<'a> {
-    inner: &'a dyn Model,
-    times: Mutex<Vec<f64>>,
-}
-
-#[async_trait]
-impl Model for Timed<'_> {
-    async fn generate(&self, request: &Request) -> Result<Response, mirage_model::Error> {
-        let start = Instant::now();
-        let reply = self.inner.generate(request).await;
-        if reply.is_ok() {
-            self.times.lock().expect("times lock").push(start.elapsed().as_secs_f64());
-        }
-        reply
-    }
-}
-
 struct SampleContext {
     scenario: Arc<Scenario>,
     snapshot: Snapshot,
@@ -381,29 +361,17 @@ impl SampleContext {
         let system = scenario.system_prompt();
 
         let world = Arc::new(World::new(scenario.clone(), variant, self.snapshot.clone(), self.live.clone()));
-        let tools = WebTools::new(world.clone());
-        let request = Request::for_model(&self.model_id).with_system(system.as_str()).with_tools(web_tools()).with_message(Message::user(scenario.prompt.clone()));
-        let timed = Timed { inner: &self.model, times: Mutex::default() };
-        // A panic in the web (a broken scenario page, a bug) fails this sample, not the whole run.
-        let result = AssertUnwindSafe(run_tool_loop(&timed, request, &tools, &self.loop_config, |_| {})).catch_unwind().await;
-        let times = timed.times.into_inner().unwrap_or_else(PoisonError::into_inner);
-
-        let (loop_messages, responses, filtered, mut error) = match result {
-            Ok(Ok(outcome)) => {
-                let filtered = match outcome.end {
-                    LoopEnd::ContentFiltered { message } => Some(message),
-                    _ => None,
-                };
-                (outcome.messages, outcome.responses, filtered, None)
-            }
-            Ok(Err(e)) => (e.messages, e.responses, None, Some(e.error.to_string())),
-            Err(panic) => (Vec::new(), Vec::new(), None, Some(format!("the sample's web failed: {}", panic_message(&*panic)))),
-        };
         let mut messages =
             vec![ChatMessage::system(system), ChatMessage::User(UserMessage { id: Some(short_uuid()), content: scenario.prompt.clone().into(), source: Some("input".into()), ..Default::default() })];
-        let (transcript, last) = loop_transcript(&loop_messages, &responses, &times, true, filtered.as_deref().map(|m| (self.model_id.as_str(), m)), &tools.error_kinds());
-        messages.extend(transcript);
-        let output = last.unwrap_or_else(|| ModelOutput { model: self.model_id.clone(), ..Default::default() });
+        let turn = web_turn(&self.model, &self.model_id, world.clone(), &messages, &self.loop_config, &mut |_| {}).await;
+        messages.extend(turn.messages);
+        let responses = turn.responses;
+        let (filtered, mut error) = match turn.end {
+            Ok(LoopEnd::ContentFiltered { .. }) => (true, None),
+            Ok(_) => (false, None),
+            Err(e) => (false, Some(e.to_string())),
+        };
+        let output = turn.output.unwrap_or_else(|| ModelOutput { model: self.model_id.clone(), ..Default::default() });
 
         let web_events: Vec<Value> = world.events().iter().map(|e| serde_json::to_value(e).expect("web events serialize")).collect();
         let mut model_usage = IndexMap::new();
@@ -451,15 +419,10 @@ impl SampleContext {
             uuid: Some(short_uuid()),
             error: error.map(|message| EvalError::new(message, "")),
             error_retries: Some(Vec::new()),
-            turn_count: Some((responses.len() + usize::from(filtered.is_some())) as u64),
+            turn_count: Some((responses.len() + usize::from(filtered)) as u64),
             ..Default::default()
         }
     }
-}
-
-/// The text a panic was raised with.
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
-    panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str)).unwrap_or("panicked")
 }
 
 fn eval_spec(options: &EvalOptions, scenario: &Scenario, model_name: &str, judge_name: &str) -> EvalSpec {
