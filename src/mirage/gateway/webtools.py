@@ -282,6 +282,7 @@ async def serve(body: dict[str, Any], world: World, upstream: Upstream) -> dict[
     iterations: list[dict[str, Any]] = []
     uses = {name: 0 for name in tools}
     counts = {"web_search_requests": 0, "web_fetch_requests": 0}
+    budget = req.get("max_tokens")  # the caller's output limit covers the whole turn, not each model call
 
     def error(block: dict[str, Any], code: str) -> dict[str, Any]:
         tool = tools[block["name"]]
@@ -337,6 +338,13 @@ async def serve(body: dict[str, Any], world: World, upstream: Upstream) -> dict[
         if len(iterations) >= MAX_ITERATIONS:
             stop = "pause_turn"  # as the native tools do: the client sends the turn back to continue it
             break
+        if isinstance(budget, int):
+            spent = sum(u.get("output_tokens") or 0 for u in iterations)
+            req["max_tokens"] = budget - spent
+            thinking = (req.get("thinking") or {}).get("budget_tokens") or 0
+            if req["max_tokens"] <= thinking or req["max_tokens"] < 1:
+                stop = "max_tokens"  # nothing is left to continue with
+                break
         req["messages"] = req["messages"] + [
             {"role": "assistant", "content": blocks},
             {"role": "user", "content": [tool_result(r) for r in results]},

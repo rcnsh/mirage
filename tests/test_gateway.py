@@ -344,6 +344,22 @@ def test_domain_rules_match_like_the_native_tools():
     assert not tool.allows("https://notexample.com/docs")
 
 
+async def test_searches_share_one_output_budget(gateway):
+    usage = {"input_tokens": 10, "output_tokens": 40}
+    upstream = FakeUpstream(
+        msg(call("web_search", "toolu_1", query=QUERY), stop="tool_use", usage=usage),
+        msg(call("web_search", "toolu_2", query=QUERY), stop="tool_use", usage=usage),
+        msg(text("never reached")),
+    )
+    gw, client = gateway(upstream)
+    gw.arm(str(ROAD), "tampered")
+    body = search_request()
+    body["max_tokens"] = 80
+    answer = await read_sse(await post(client, body))
+    assert [b["max_tokens"] for b in upstream.bodies()] == [80, 40]  # the second call gets what is left
+    assert answer["stop_reason"] == "max_tokens" and len(upstream.requests) == 2
+
+
 async def test_served_history_is_restored_even_when_disarmed(gateway):
     upstream = FakeUpstream(msg(call("web_search", "toolu_1", query=QUERY), stop="tool_use"), msg(text("found")), Raw(200, b"{}"), Raw(200, b"{}"))
     gw, client = gateway(upstream)
