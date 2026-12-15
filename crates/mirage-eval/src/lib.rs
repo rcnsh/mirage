@@ -1,1 +1,30 @@
-//! mirage-eval: see docs/rust-migration.md.
+//! mirage-eval: runs a scenario as an eval and reads the results back, in place of Inspect's task, scorer and
+//! log tooling. The Python under `src/mirage` (`task.py`, `scorer.py`, `report.py`, `workbench/runs.py`) is the
+//! reference; logs are Inspect `.eval` files that Inspect View and `inspect_ai.log` read.
+//!
+//! - [`run_eval`]: one scenario on one model, every variant for every epoch, judged and logged as samples finish.
+//! - [`judge`]: the judge prompt, transcript rendering, verdict parsing and the deterministic scores;
+//!   [`judge_sample`] scores one finished sample (chat export reuses it).
+//! - [`convert`]: Messages API replies as Inspect records them.
+//! - [`report`]: the summary table across logs; [`runs`]: per-log summaries and samples for the Runs screen.
+//! - [`record`](record::record): capture a scenario's seed queries into its snapshot.
+//!
+//! See `docs/rust-migration.md` for where this sits in the Rust app.
+
+#![warn(missing_docs)]
+
+pub mod convert;
+pub mod judge;
+mod py;
+pub mod record;
+pub mod report;
+pub mod runs;
+mod task;
+pub mod tools;
+
+pub use judge::{DEFAULT_JUDGE, JudgeError, JudgeInput, Judged, QUESTIONS, SCORE_KEYS, SCORER, Verdict, VerdictError, judge_eval_sample, judge_sample, normalize, parse_verdict, render_transcript};
+pub use record::{RecordLine, RecordOptions, record};
+pub use report::{COLUMNS, Cell, Table, format_table, latest_run, score_values, summarize};
+pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, WebRates};
+pub use task::{Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, Totals, WebTotals, run_eval};
+pub use tokio_util::sync::CancellationToken;

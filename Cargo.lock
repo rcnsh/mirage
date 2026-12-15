@@ -1951,6 +1951,22 @@ dependencies = [
 [[package]]
 name = "mirage-eval"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures",
+ "indexmap",
+ "mirage-core",
+ "mirage-inspect",
+ "mirage-model",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "mirage-gateway"
