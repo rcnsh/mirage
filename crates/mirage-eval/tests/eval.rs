@@ -108,7 +108,7 @@ async fn a_scripted_eval_runs_end_to_end_and_reads_back() {
 #[tokio::test]
 async fn a_filtered_reply_is_recorded_as_inspect_does() {
     let dir = workspace();
-    let blocked = Err(Error::ContentFiltered { message: "Output blocked by content filtering policy".into() });
+    let blocked = Err(Error::ContentFiltered { message: "Output blocked by content filtering policy".into(), usage: None });
     let model = Arc::new(ScriptedModel::with_results([Ok(search("toolu_s")), blocked, Ok(answer("No."))]));
     let judge = Arc::new(ScriptedModel::new([verdict(false), verdict(false)]));
     let log = run(&options(dir.path(), 1), model, judge).await.log;

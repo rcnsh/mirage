@@ -306,7 +306,12 @@ impl Accumulator {
                 self.message = Some(message);
                 return Ok(());
             }
-            (StreamEvent::Error(e), _) => return Err(Error::from_stream_error(&e.error)),
+            (StreamEvent::Error(e), message) => {
+                return Err(match Error::from_stream_error(&e.error) {
+                    Error::ContentFiltered { message: text, .. } => Error::ContentFiltered { message: text, usage: message.map(|m| Box::new(m.usage.clone())) },
+                    other => other,
+                });
+            }
             (StreamEvent::Ping(_) | StreamEvent::Other(_), _) => return Ok(()),
             (_, None) => return Err(Error::Stream(format!("{} before message_start", event.kind()))),
             (_, Some(message)) => message,
@@ -607,6 +612,22 @@ mod tests {
     fn a_content_filter_error_mid_stream_is_typed() {
         let events = decode_sse(b"data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Output blocked by content filtering policy\"}}\n\n").unwrap();
         assert!(matches!(accumulate(&events), Err(Error::ContentFiltered { .. })));
+    }
+
+    #[test]
+    fn a_reply_filtered_mid_stream_keeps_the_usage_it_had() {
+        let events = decode_sse(
+            concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"x\",\"content\":[],\"usage\":{\"input_tokens\":120,\"output_tokens\":1}}}\n\n",
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Output blocked by content filtering policy\"}}\n\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        match accumulate(&events) {
+            Err(Error::ContentFiltered { usage: Some(usage), .. }) => assert_eq!(usage.input_tokens, 120),
+            other => panic!("expected a filtered reply with usage, got {other:?}"),
+        }
     }
 
     #[test]

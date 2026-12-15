@@ -136,7 +136,7 @@ async fn a_stream_that_stops_early_is_retried() {
 async fn the_content_filter_400_is_typed_and_never_retried() {
     let (client, seen) = fake_api(vec![error_reply(400, "invalid_request_error", "Output blocked by content filtering policy")], 5).await;
     match client.create_streamed(&request()).await {
-        Err(Error::ContentFiltered { message }) => assert_eq!(message, "Output blocked by content filtering policy"),
+        Err(Error::ContentFiltered { message, .. }) => assert_eq!(message, "Output blocked by content filtering policy"),
         other => panic!("{other:?}"),
     }
     assert_eq!(seen.lock().unwrap().len(), 1);

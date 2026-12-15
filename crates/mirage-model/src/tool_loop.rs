@@ -167,7 +167,10 @@ where
         let outgoing = if config.prompt_caching { request.with_cache_breakpoints() } else { request.without_empty_system() };
         let reply = match model.generate(&outgoing).await {
             Ok(reply) => reply,
-            Err(Error::ContentFiltered { message }) => {
+            Err(Error::ContentFiltered { message, usage }) => {
+                if let Some(usage) = &usage {
+                    out.usage.add(usage);
+                }
                 push(&mut request, &mut out, Message::assistant(vec![ContentBlock::text(CONTENT_FILTER_REFUSAL)]));
                 out.end = LoopEnd::ContentFiltered { message };
                 return Ok(out);

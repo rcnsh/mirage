@@ -152,7 +152,10 @@ async fn the_token_limit_stops_before_running_more_tools() {
 
 #[tokio::test]
 async fn a_filtered_reply_becomes_inspects_refusal() {
-    let model = ScriptedModel::with_results([Ok(Response::tool_calls(vec![call("t1", "echo", "x")])), Err(Error::ContentFiltered { message: "Output blocked by content filtering policy".into() })]);
+    let model = ScriptedModel::with_results([
+        Ok(Response::tool_calls(vec![call("t1", "echo", "x")])),
+        Err(Error::ContentFiltered { message: "Output blocked by content filtering policy".into(), usage: None }),
+    ]);
     let (outcome, heard) = run(&model, &LoopConfig::default()).await;
     let outcome = outcome.unwrap();
     assert!(matches!(&outcome.end, LoopEnd::ContentFiltered { message } if message.contains("content filtering")));

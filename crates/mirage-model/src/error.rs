@@ -19,6 +19,8 @@ pub enum Error {
     ContentFiltered {
         /// The API's error message.
         message: String,
+        /// What the call used before the filter stopped it, when it was streaming (Inspect records it).
+        usage: Option<Box<crate::types::Usage>>,
     },
     /// The API answered with an error status, or sent an `error` event mid-stream.
     #[error("API error {status} ({kind}): {message}")]
@@ -75,7 +77,7 @@ impl Error {
         let parsed: Option<ApiErrorBody> = serde_json::from_str::<Value>(&body).ok().and_then(|v| serde_json::from_value(v.get("error")?.clone()).ok());
         let (kind, message) = parsed.map_or_else(|| (String::new(), body.clone()), |e| (e.kind, e.message));
         if is_content_filter(status, &message) {
-            return Error::ContentFiltered { message };
+            return Error::ContentFiltered { message, usage: None };
         }
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
         let retry_after = header("retry-after-ms")
@@ -96,7 +98,7 @@ impl Error {
     pub fn from_stream_error(error: &ApiErrorBody) -> Error {
         let status = status_for(&error.kind);
         if is_content_filter(status, &error.message) {
-            return Error::ContentFiltered { message: error.message.clone() };
+            return Error::ContentFiltered { message: error.message.clone(), usage: None };
         }
         let body = serde_json::json!({"type": "error", "error": error}).to_string();
         Error::Api { status, kind: error.kind.clone(), message: error.message.clone(), body, retry_after: None, should_retry: None }
