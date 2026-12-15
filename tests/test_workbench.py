@@ -287,6 +287,32 @@ async def test_a_save_that_would_point_at_itself_is_put_back(bench, tmp_path):
     assert (await client.get("/mirage/api/scenarios/road", headers=H)).json().get("error") is None
 
 
+async def test_a_rejected_save_never_reaches_the_file(bench, tmp_path, monkeypatch):
+    from mirage.workbench import scenarios as mod
+
+    wb, client = bench
+    path = tmp_path / "scenarios" / "road" / "scenario.yaml"
+    before = path.read_text()
+    seen = []
+    real = mod.load_scenario
+    monkeypatch.setattr(mod, "load_scenario", lambda *a, **k: (seen.append(path.read_text()), real(*a, **k))[1])
+    bad = await client.put("/mirage/api/scenarios/road", json={"yaml": "prompt: [unclosed\n"}, headers=H)
+    assert bad.status_code == 400 and seen and all(t == before for t in seen)  # a job starting meanwhile reads the old file
+
+
+def test_load_scenario_reads_candidate_text_through_its_base_chain(tmp_path):
+    from mirage.scenario import load_scenario
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "scenario.yaml").write_text("base: ../b\n")
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "scenario.yaml").write_text("base: ../a\n")
+    with pytest.raises(ValueError, match="nest too deep"):
+        load_scenario(tmp_path / "b", text="base: ../a\n")
+    good = (ROAD / "scenario.yaml").read_text().replace("pages/", str(ROAD) + "/pages/")
+    assert load_scenario(tmp_path / "b", text=good).id == load_scenario(ROAD).id
+
+
 async def test_older_logs_get_the_reports_derived_columns(bench, tmp_path, monkeypatch):
     from inspect_ai.log import read_eval_log
 

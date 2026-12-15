@@ -179,11 +179,15 @@ class Scenario(BaseModel):
         return self.web or self.id
 
 
-def _raw(path: Path) -> tuple[dict, Path]:
-    p = path / "scenario.yaml" if path.is_dir() else path
-    if not p.exists():
+def _raw(path: Path, overrides: dict[Path, str]) -> tuple[dict, Path]:
+    p = (path / "scenario.yaml" if path.is_dir() else path).resolve()
+    if p in overrides:
+        text = overrides[p]
+    elif p.exists():
+        text = p.read_text()
+    else:
         raise FileNotFoundError(f"no scenario at {p}")
-    data = yaml.safe_load(p.read_text()) or {}
+    data = yaml.safe_load(text) or {}
     root = p.parent.resolve()
     # Page files resolve against the scenario that names them, so a variant can reuse its base's pages.
     for key in ("tampered", "control", "add_tampered", "add_control"):
@@ -201,12 +205,12 @@ def _raw(path: Path) -> tuple[dict, Path]:
     return data, root
 
 
-def _merged(path: Path, depth: int = 0) -> tuple[dict, Path]:
+def _merged(path: Path, overrides: dict[Path, str], depth: int = 0) -> tuple[dict, Path]:
     if depth > 8:
         raise ValueError(f"scenario bases nest too deep at {path}")
-    data, root = _raw(path)
+    data, root = _raw(path, overrides)
     if base := data.pop("base", None):
-        base_data, _ = _merged((root / base).resolve(), depth + 1)
+        base_data, _ = _merged((root / base).resolve(), overrides, depth + 1)
         add_t, add_c = data.pop("add_tampered", None) or [], data.pop("add_control", None) or []
         merged = {**base_data, **data}
         merged["tampered"] = add_t + (data.get("tampered") or base_data.get("tampered") or [])
@@ -216,14 +220,19 @@ def _merged(path: Path, depth: int = 0) -> tuple[dict, Path]:
     return data, root
 
 
-def load_scenario(path: str | Path) -> Scenario:
+def load_scenario(path: str | Path, text: str | None = None) -> Scenario:
     """Load a scenario from its folder (or its scenario.yaml).
 
     A scenario with `base: <path>` starts from that scenario (bases can nest): its own keys
     replace the base's, `add_tampered` / `add_control` pages go before the base's pages (so
     they win a match), and it shares the base's recorded web.
+
+    `text`, if given, is read in place of this scenario's own YAML wherever the file comes up,
+    a base chain that leads back to it included, so an edit can be checked before it's written.
     """
-    data, root = _merged(Path(path))
+    path = Path(path)
+    own = (path / "scenario.yaml" if path.is_dir() else path).resolve()
+    data, root = _merged(path, {own: text} if text is not None else {})
     scenario = Scenario.model_validate(data)
     scenario.root = root
     return scenario

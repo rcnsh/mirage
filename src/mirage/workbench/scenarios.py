@@ -85,18 +85,15 @@ class Scenarios:
         folder = self.folder(name)
         if not (folder / "scenario.yaml").exists():
             raise KeyError(f"no scenario {name!r} in {self.root}")
-        final = folder / "scenario.yaml"
-        old = final.read_text()
-        # Check the file where it will live: a `base:` can point back at scenario.yaml, which a
-        # copy elsewhere would read as the old version. Swap in, load, and put the old one back
-        # if it doesn't load.
-        _write(final, text)
+        # Check the new text as the file it will become (a `base:` chain that leads back to it
+        # reads the new text too) before writing it, so a job starting meanwhile never reads a
+        # rejected edit.
         try:
-            sc = load_scenario(folder)
+            sc = load_scenario(folder, text=text)
             sc.system_prompt()
         except Exception as e:  # any shape of bad YAML: say why, keep the old file
-            _write(final, old)
             raise ScenarioError(f"not saved: {type(e).__name__}: {e}") from None
+        _write(folder / "scenario.yaml", text)
         return {"saved": True, "problems": check_scenario(sc)}
 
     def create(self, name: str) -> dict[str, Any]:
