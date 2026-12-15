@@ -9,7 +9,9 @@ use mirage_eval::{CancellationToken, EvalDeps, EvalOptions, Progress, RecordOpti
 use mirage_inspect::read_eval_log;
 use mirage_model::{Client, Model};
 
-use crate::util::{CliError, CliResult, fail, py_value, which};
+use mirage_core::py::value_str as py_value;
+
+use crate::util::{CliError, CliResult, fail, which};
 
 fn load(path: &Path) -> CliResult<mirage_core::Scenario> {
     load_scenario(path).map_err(fail)

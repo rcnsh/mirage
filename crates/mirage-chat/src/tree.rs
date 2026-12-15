@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::ChatError;
-use crate::pyjson;
 
 /// Who a node speaks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,7 +298,7 @@ impl Chat {
 
     /// The file's text: Python's `json.dumps(chat.to_json(), ensure_ascii=False)`.
     pub fn to_json_text(&self) -> String {
-        pyjson::dumps(self)
+        mirage_core::py::dumps(self)
     }
 
     /// A chat from its file's text. Every stored message must read as an Inspect message.

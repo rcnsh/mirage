@@ -19,7 +19,9 @@ use mirage_model::{Client, Model, Request, Response};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
-use crate::util::{CliError, CliResult, env, fail, file_name, py_dumps, py_value, repr};
+use mirage_core::py::{dumps as py_dumps, repr, value_str as py_value};
+
+use crate::util::{CliError, CliResult, env, fail, file_name};
 
 /// The two webs, in the order a fork runs them.
 pub const WEBS: [&str; 2] = ["tampered", "control"];

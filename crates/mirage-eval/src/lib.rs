@@ -15,7 +15,6 @@
 
 pub mod convert;
 pub mod judge;
-mod py;
 pub mod record;
 pub mod report;
 pub mod runs;

@@ -59,8 +59,8 @@ impl fmt::Display for RecordLine {
     /// The line as `mirage record` prints it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RecordLine::Search { query, results, source } => write!(f, "{results:>2} results  {}  [{source}]", crate::py::repr(query)),
-            RecordLine::SearchFailed { query, error_code } => write!(f, "search failed: {} ({error_code})", crate::py::repr(query)),
+            RecordLine::Search { query, results, source } => write!(f, "{results:>2} results  {}  [{source}]", mirage_core::py::repr(query)),
+            RecordLine::SearchFailed { query, error_code } => write!(f, "search failed: {} ({error_code})", mirage_core::py::repr(query)),
             RecordLine::Page { url, outcome } => write!(f, "     {outcome:<20} {url}"),
         }
     }

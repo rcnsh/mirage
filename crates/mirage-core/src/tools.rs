@@ -13,7 +13,7 @@ use crate::world::World;
 /// A tool result as the text the model reads: `json.dumps(result, ensure_ascii=False, indent=1)`.
 /// The gateway relies on this being deterministic.
 pub fn dump_result(result: &Value) -> String {
-    crate::store::python_json(result, b" ")
+    crate::py::dumps_indented(result, b" ")
 }
 
 /// The `web_search` tool definition as the Messages API receives it (name, description, input_schema).

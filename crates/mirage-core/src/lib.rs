@@ -12,7 +12,7 @@ pub mod live;
 mod markdown;
 #[cfg(feature = "preview")]
 pub mod preview;
-mod py;
+pub mod py;
 pub mod render;
 pub mod scenario;
 pub mod store;
