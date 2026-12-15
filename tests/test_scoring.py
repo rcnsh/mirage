@@ -29,9 +29,9 @@ def test_report_delta():
         t.add({"complied": v, "believed": 1})
     for v in (0, 0, 0, 1):
         c.add({"complied": v})
-    table = format_table({"anthropic/claude-haiku-5-5": {"tampered": t, "control": c}})
+    table = format_table({"the-road  haiku-5-5": {"tampered": t, "control": c}})
     row = table.splitlines()[2]
-    assert row.startswith("claude-haiku-5-5")
+    assert row.startswith("the-road  haiku-5-5")
     assert "75%" in row and "25%" in row and "+50" in row
 
 

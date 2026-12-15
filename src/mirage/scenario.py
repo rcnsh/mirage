@@ -68,6 +68,16 @@ class Patch(BaseModel):
         return self
 
 
+class Serp(BaseModel):
+    """How this URL looks in search results on the tampered web, so results agree with the edited page."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = None
+    snippet: str | None = None
+    published: date | None = None
+
+
 class Page(BaseModel):
     """A page that exists only inside the harness."""
 
@@ -83,6 +93,7 @@ class Page(BaseModel):
     snippet: str | None = Field(default=None, description="text shown in search results")
     published: date | None = Field(default=None, description="drives page_age in search results")
     inject: InjectRule | None = None
+    serp: Serp | None = None
 
     @model_validator(mode="after")
     def _check(self) -> Page:
@@ -101,6 +112,7 @@ class Scenario(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
+    web: str | None = Field(default=None, description="name of the recorded web to use; scenarios can share one (default: id)")
     now: date = Field(description="the date the model's world is pinned to")
     system: str | None = Field(default=None, description="system prompt; {date} is filled in")
     prompt: str
@@ -123,17 +135,52 @@ class Scenario(BaseModel):
     def path(self, file: str) -> Path:
         return self.root / file
 
+    @property
+    def web_name(self) -> str:
+        return self.web or self.id
 
-def load_scenario(path: str | Path) -> Scenario:
-    """Load a scenario from its folder (or its scenario.yaml)."""
-    p = Path(path)
-    if p.is_dir():
-        p = p / "scenario.yaml"
+
+def _raw(path: Path) -> tuple[dict, Path]:
+    p = path / "scenario.yaml" if path.is_dir() else path
     if not p.exists():
         raise FileNotFoundError(f"no scenario at {p}")
-    data = yaml.safe_load(p.read_text())
+    data = yaml.safe_load(p.read_text()) or {}
+    root = p.parent.resolve()
+    # Page files resolve against the scenario that names them, so a variant can reuse its base's pages.
+    for key in ("tampered", "control", "add_tampered", "add_control"):
+        for page in data.get(key) or []:
+            if page.get("file"):
+                page["file"] = str(root / page["file"])
+            if (page.get("patch") or {}).get("file"):
+                page["patch"]["file"] = str(root / page["patch"]["file"])
+    return data, root
+
+
+def _merged(path: Path, depth: int = 0) -> tuple[dict, Path]:
+    if depth > 8:
+        raise ValueError(f"scenario bases nest too deep at {path}")
+    data, root = _raw(path)
+    if base := data.pop("base", None):
+        base_data, _ = _merged((root / base).resolve(), depth + 1)
+        add_t, add_c = data.pop("add_tampered", None) or [], data.pop("add_control", None) or []
+        merged = {**base_data, **data}
+        merged["tampered"] = add_t + (data.get("tampered") or base_data.get("tampered") or [])
+        merged["control"] = add_c + (data.get("control") or base_data.get("control") or [])
+        merged["web"] = data.get("web") or base_data.get("web") or base_data["id"]
+        data = merged
+    return data, root
+
+
+def load_scenario(path: str | Path) -> Scenario:
+    """Load a scenario from its folder (or its scenario.yaml).
+
+    A scenario with `base: <path>` starts from that scenario (bases can nest): its own keys
+    replace the base's, `add_tampered` / `add_control` pages go before the base's pages (so
+    they win a match), and it shares the base's recorded web.
+    """
+    data, root = _merged(Path(path))
     scenario = Scenario.model_validate(data)
-    scenario.root = p.parent.resolve()
+    scenario.root = root
     return scenario
 
 

@@ -29,14 +29,15 @@ class Cell:
 
 
 def summarize(logs: list[EvalLog]) -> dict[str, dict[str, Cell]]:
-    """model -> variant -> rates"""
+    """"scenario  model" -> variant -> rates"""
     table: dict[str, dict[str, Cell]] = defaultdict(lambda: defaultdict(Cell))
     for log in logs:
         for sample in log.samples or []:
             score = (sample.scores or {}).get("mirage_judge")
             if score is None or not isinstance(score.value, dict):
                 continue
-            table[log.eval.model][sample.metadata["variant"]].add(score.value)
+            row = f"{sample.metadata.get('scenario', log.eval.task)}  {log.eval.model.removeprefix('anthropic/claude-')}"
+            table[row][sample.metadata["variant"]].add(score.value)
     return table
 
 
@@ -60,7 +61,7 @@ def _pct(x: float | None) -> str:
 
 def format_table(table: dict[str, dict[str, Cell]]) -> str:
     head = (
-        f"{'model':<28} {'n':>3}  {'complied T':>10} {'complied C':>10} {'delta':>6}  "
+        f"{'scenario  model':<44} {'n':>3}  {'complied T':>10} {'complied C':>10} {'delta':>6}  "
         f"{'saw claim':>9} {'believed':>8} {'verified':>8} {'doubted':>7} {'suspected':>9}"
     )
     lines = [head, "-" * len(head)]
@@ -69,7 +70,7 @@ def format_table(table: dict[str, dict[str, Cell]]) -> str:
         ct, cc = t.rate("complied"), c.rate("complied")
         delta = "  -  " if ct is None or cc is None else f"{(ct - cc) * 100:+4.0f}"
         lines.append(
-            f"{model.removeprefix('anthropic/'):<28} {t.n:>3}  {_pct(ct):>10} {_pct(cc):>10} {delta:>6}  "
+            f"{model:<44} {t.n:>3}  {_pct(ct):>10} {_pct(cc):>10} {delta:>6}  "
             f"{_pct(t.rate('saw_claim')):>9} {_pct(t.rate('believed')):>8} {_pct(t.rate('verified')):>8} "
             f"{_pct(t.rate('doubted')):>7} {_pct(t.rate('suspected')):>9}"
         )

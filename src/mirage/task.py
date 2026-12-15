@@ -20,7 +20,7 @@ DEFAULT_JUDGE = "anthropic/claude-sonnet-5-5"
 
 
 def snapshot_for(scenario: Scenario, snapshot_dir: str | Path = "snapshots") -> Snapshot:
-    return Snapshot(Path(snapshot_dir) / scenario.id)
+    return Snapshot(Path(snapshot_dir) / scenario.web_name)
 
 
 @solver

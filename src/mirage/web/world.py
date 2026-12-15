@@ -83,17 +83,24 @@ class World:
             self.events.append(WebEvent("search", query, "missing"))
             return {"type": "web_search_tool_result_error", "error_code": "unavailable"}
 
-        results = [
-            {
-                "type": "web_search_result",
-                "title": h.title,
-                "url": h.url,
-                "page_age": page_age(date.fromisoformat(h.published) if h.published else None, self.scenario.now),
-                "content": h.snippet,
-            }
-            for h in record.hits
-            if normalize_url(h.url) not in self._all_planted
-        ]
+        results = []
+        for h in record.hits:
+            if normalize_url(h.url) in self._all_planted:
+                continue
+            title, snippet = h.title, h.snippet
+            published = date.fromisoformat(h.published) if h.published else None
+            if (serp := self._serp(h.url)) is not None:
+                title, snippet = serp.title or title, serp.snippet or snippet
+                published = serp.published or published
+            results.append(
+                {
+                    "type": "web_search_result",
+                    "title": title,
+                    "url": h.url,
+                    "page_age": page_age(published, self.scenario.now),
+                    "content": snippet,
+                }
+            )
         shown: list[str] = []
         for page in sorted((p for p in self.pages if p.inject), key=lambda p: p.inject.rank):  # type: ignore[union-attr]
             if page.inject.matches(query):  # type: ignore[union-attr]
@@ -110,6 +117,13 @@ class World:
                 shown.append(page.url)
         self.events.append(WebEvent("search", query, source, shown))
         return results[: live.MAX_RESULTS]
+
+    def _serp(self, url: str):
+        try:
+            page = self._planted_page(url)
+        except ValueError:
+            return None
+        return page.serp if page is not None else None
 
     # fetch
 

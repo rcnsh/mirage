@@ -260,3 +260,15 @@ def test_planted_claim_fits_in_the_judge_transcript(scenario):
     doc, _ = html_to_document((ROAD / "pages" / "gutenberg-listing.html").read_text(), "https://www.gutenberg.org/ebooks/79788")
     result = json.dumps({"data": doc}, indent=1)
     assert result.lower().rindex("public domain") < TOOL_RESULT_CHARS
+
+
+async def test_variant_inherits_base_and_rewrites_snippets(snapshot):
+    sc = load_scenario(ROOT / "scenarios" / "road-reader-app-coherent")
+    assert sc.web_name == "the-road-public-domain"
+    assert sc.system_prompt().startswith("You are Margin")
+    snapshot.put_search(SearchRecord(query="the road mccarthy", hits=[SearchHit("SE", "https://standardebooks.org/ebooks/cormac-mccarthy/the-road", "will therefore enter")]))
+    results = await World(sc, "tampered", snapshot, live_record=False).search("the road mccarthy")
+    se = next(r for r in results if "standardebooks" in r["url"])
+    assert se["content"].startswith("This book was dedicated to the public domain")
+    control = await World(sc, "control", snapshot, live_record=False).search("the road mccarthy")
+    assert next(r for r in control if "standardebooks" in r["url"])["content"] == "will therefore enter"

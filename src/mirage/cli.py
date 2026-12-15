@@ -141,7 +141,7 @@ def preview(scenario: str, control: bool, port: int, no_open: bool, snapshot_dir
 
 
 @main.command()
-@click.argument("scenario", type=click.Path(exists=True))
+@click.argument("scenarios", nargs=-1, required=True, type=click.Path(exists=True))
 @click.option("-m", "--models", default="sonnet-5-5", show_default=True, help="Comma-separated, e.g. opus-5-5,haiku-5-5 or anthropic/claude-opus-5-5.")
 @click.option("--epochs", default=5, show_default=True, help="Runs per model per variant.")
 @click.option("--variants", default="tampered,control", show_default=True)
@@ -151,21 +151,24 @@ def preview(scenario: str, control: bool, port: int, no_open: bool, snapshot_dir
 @click.option("--max-connections", default=4, show_default=True)
 @click.option("--log-dir", default="logs", show_default=True)
 @click.option("--snapshot-dir", default="snapshots", show_default=True)
-def run(scenario: str, models: str, epochs: int, variants: str, judge: str, mode: str, offline: bool, max_connections: int, log_dir: str, snapshot_dir: str) -> None:
-    """Run a scenario against one or more models, then print the summary."""
+def run(scenarios: tuple[str, ...], models: str, epochs: int, variants: str, judge: str, mode: str, offline: bool, max_connections: int, log_dir: str, snapshot_dir: str) -> None:
+    """Run one or more scenarios against one or more models, then print the summary."""
     from inspect_ai import eval as inspect_eval
 
     from mirage.report import format_table, summarize
     from mirage.task import mirage
 
     _bridge_proxy_auth()
-    problems = check_scenario(load_scenario(scenario))
-    if problems:
-        raise click.ClickException("scenario has problems; run `mirage check` first")
+    for scenario in scenarios:
+        if check_scenario(load_scenario(scenario)):
+            raise click.ClickException(f"{scenario} has problems; run `mirage check` first")
 
-    task = mirage(scenario=scenario, variants=variants, judge=_model_name(judge), snapshot_dir=snapshot_dir, live=not offline)
+    tasks = [
+        mirage(scenario=scenario, variants=variants, judge=_model_name(judge), snapshot_dir=snapshot_dir, live=not offline)
+        for scenario in scenarios
+    ]
     logs = inspect_eval(
-        task,
+        tasks,
         model=[_model_name(m) for m in models.split(",") if m.strip()],
         epochs=epochs,
         log_dir=log_dir,
