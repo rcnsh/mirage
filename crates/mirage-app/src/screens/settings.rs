@@ -647,9 +647,11 @@ fn rule(k: &Kit) -> El {
     el().w_full().h(1.0).fill(k.c.border_weak)
 }
 
-/// A switch whose name the row shows (the switch keeps it for VoiceOver).
+/// A switch whose name the row shows (the switch keeps it for VoiceOver). Flat: plain fills, no
+/// sheen, knob shading or shadows, which read as chrome against the app's flat surfaces.
 fn switch(k: &Kit, on: bool, name: &str, key: &str, toggle: fn(&mut State)) -> El {
     Switch::new(on)
+        .flat()
         .label(name)
         .hide_label()
         .on_toggle(move |s: &mut State| {
