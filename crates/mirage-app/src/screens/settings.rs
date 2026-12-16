@@ -914,7 +914,7 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
             k,
             "Judge model",
             Some("Grades runs and chats. A run can pick another.".into()),
-            col().w(240.0).child(model_picker::picker(s, k, layer, "settings-judge", &f.judge, |s| Some(&mut s.settings.judge), apply, apply)),
+            col().w(240.0).child(model_picker::picker(s, k, layer, "settings-judge", "Judge model", &f.judge, |s| Some(&mut s.settings.judge), apply, apply)),
         ),
         setting(k, "Epochs", Some("How many times a run repeats each variant.".into()), input(k, "settings-epochs", "Default epochs", &f.epochs, "1".into(), 72.0, |s| &mut s.settings.epochs)),
         setting(

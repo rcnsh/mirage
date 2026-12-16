@@ -71,11 +71,14 @@ pub struct Entry {
     pub on_press: Option<TxHandler>,
     /// What a right-click on the card opens a menu on ([`super::context`]).
     pub menu: Option<super::context::Target>,
+    /// What a screen reader calls a pressable card (without it: the speaker and the start of
+    /// its text).
+    pub label: Option<String>,
 }
 
 impl Entry {
     pub fn new(key: impl Into<String>, speaker: Speaker) -> Self {
-        Entry { key: key.into(), speaker, parts: Vec::new(), tags: Vec::new(), actions: Vec::new(), footer: Vec::new(), running: false, selected: false, on_press: None, menu: None }
+        Entry { key: key.into(), speaker, parts: Vec::new(), tags: Vec::new(), actions: Vec::new(), footer: Vec::new(), running: false, selected: false, on_press: None, menu: None, label: None }
     }
 
     pub fn text(&self) -> String {
@@ -146,6 +149,7 @@ pub fn entries(prefix: &str, messages: &[Message], planted: &dyn Fn(&str) -> boo
 /// One card.
 pub fn entry(k: &Kit, e: Entry, folds: Folds) -> El {
     let you = e.speaker == Speaker::You;
+    let label = e.label.clone().unwrap_or_else(|| format!("{}: {}", e.speaker.name(), ui::clip(&e.text(), 80)));
     // The name and tags wrap onto a second line in a narrow column; the actions keep the right.
     let mut who = row().grow(1.0).shrink().w(0.0).flex_wrap().gap(8.0).items_center().child(text(e.speaker.name()).font(k.ty.ui_medium).color(k.c.text_base));
     for t in e.tags {
@@ -158,7 +162,10 @@ pub fn entry(k: &Kit, e: Entry, folds: Folds) -> El {
     let mut card = col().key(format!("turn-{}", e.key)).w_full().padding(12.0).gap(8.0).radius(k.radius.md);
     card = if you { card.fill(k.c.layer_02) } else { card.fill(k.c.bg_base).border(1.0, if e.selected { k.c.border_focus } else { k.c.border_weak }) };
     if let Some(h) = e.on_press {
-        card = card.on_press(h);
+        // A pressable card is a Tab stop (Return or Space presses it; the Menu key opens its
+        // menu), named by what it is and marked when selected. A list item, not a button: it
+        // holds buttons of its own.
+        card = card.on_press(h).role("listitem").checked(e.selected).focusable(true).press_on_return().focus_ring(2.0, -2.0, k.c.border_focus).focus_ring_radius(k.radius.md).label(label);
     }
     if let Some(t) = e.menu {
         card = card.on_secondary_press(super::context::opens(t));
@@ -205,13 +212,22 @@ fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
         .items_center()
         .radius(k.radius.sm)
         .fill(if c.planted { crate::theme::planted(k).bg } else { k.c.layer_01 })
+        // A disclosure: one Tab stop, Return or Space opens it, and a screen reader hears what
+        // it holds and whether it's open.
+        .role("button")
+        .label(format!("{} {}{}", c.function, c.target, if c.planted { ", planted page" } else { "" }))
+        .expanded(open)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .focus_ring_radius(k.radius.sm)
         .on_press(move |s: &mut State, _: &mut Tx| {
             let set = slot(s);
             if !set.remove(&toggle) {
                 set.insert(toggle.clone());
             }
         })
-        .child(text(if open { "▾" } else { "▸" }).font(k.ty.ui).color(k.c.text_muted))
+        .child(text(if open { "▾" } else { "▸" }).font(k.ty.ui).color(k.c.text_muted).a11y_hidden())
         .on_secondary_press(super::context::opens(super::context::Target::Call { function: c.function.clone(), target: c.target.clone(), result: c.result.clone() }))
         .child(text(c.function.clone()).font(k.ty.mono).color(k.c.text_base))
         .child(text(c.target.clone()).font(k.ty.mono).color(k.c.text_muted).shrink().truncate());

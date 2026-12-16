@@ -495,7 +495,7 @@ fn a_long_judge_result_folds_and_never_crowds_out_the_transcript() {
     assert!(line.starts_with("complied tampered 20/20"), "the line gives the result: {line}");
     let folded = height(&rt, "judge");
     assert!(height(&rt, "chat-scroll") >= 150.0, "the transcript keeps {} of 560", height(&rt, "chat-scroll"));
-    rt.click("judge-show");
+    rt.click("judge-toggle");
     rt.frame(DT);
     assert!(height(&rt, "judge") <= 220.0, "20 judged branches take {} of 560 open", height(&rt, "judge"));
     assert!(height(&rt, "judge") > folded);

@@ -104,14 +104,15 @@ pub fn next_model(s: &State, taken: &[ModelChoice]) -> Option<String> {
     list.latest.iter().map(|m| m.short().to_owned()).find(|m| !taken.iter().any(|c| list.find(c.slug()).map_or(c.slug(), |f| f.short()) == m))
 }
 
-/// A picker keyed `key`: a select of the models from the credentials (the newest of each family,
+/// A picker keyed `key` and named `label` for a screen reader ("Model", "Judge model": two
+/// pickers on one form must not sound alike): a select of the models from the credentials (the newest of each family,
 /// one row for the older ones, then "Custom slug…"), or once that's picked, a text field with
 /// List to go back. While the list loads or when it can't, the select holds the current model
 /// and "Custom slug…", so a model can always be given. `lens` finds the choice in the state
 /// (`None` once it's gone); `changed` runs when a model is picked (or List goes back with one
 /// typed), and `submit` when Return is pressed in the field, as the form's other fields do.
 #[allow(clippy::too_many_arguments)]
-pub fn picker<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, choice: &ModelChoice, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
+pub fn picker<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, label: &str, choice: &ModelChoice, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
 where
     L: for<'a> Fn(&'a mut State) -> Option<&'a mut ModelChoice> + Clone + 'static,
 {
@@ -140,7 +141,7 @@ where
         let edit_lens = lens.clone();
         let mut field = row().w_full().gap(6.0).items_center().child(
             TextInput::new(edit)
-                .label("Model slug")
+                .label(format!("{label} slug"))
                 .placeholder("Model slug, such as sonnet-5-5")
                 .width(None)
                 .on_edit_opt(rune::edit_access_opt(move |s: &mut State| edit_lens(s).and_then(|c| c.custom.as_mut())))
@@ -183,7 +184,7 @@ where
     let choose = lens;
     Select::options(key.to_owned(), options)
         .placeholder("Model")
-        .label("Model")
+        .label(label)
         .current(Some(&current_id))
         .open_state(&choice.pick, move |s: &mut State| {
             if pick(s).is_none() {
@@ -226,11 +227,11 @@ pub fn note(s: &State, k: &Kit, typing: bool) -> El {
 
 /// A picker with its note under it, as a form field shows one.
 #[allow(clippy::too_many_arguments)]
-pub fn field<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, choice: &ModelChoice, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
+pub fn field<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, label: &str, choice: &ModelChoice, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
 where
     L: for<'a> Fn(&'a mut State) -> Option<&'a mut ModelChoice> + Clone + 'static,
 {
-    col().w_full().gap(4.0).child(picker(s, k, layer, key, choice, lens, changed, submit)).child(note(s, k, choice.custom.is_some()))
+    col().w_full().gap(4.0).child(picker(s, k, layer, key, label, choice, lens, changed, submit)).child(note(s, k, choice.custom.is_some()))
 }
 
 /// For `changed` when picking needs nothing more.

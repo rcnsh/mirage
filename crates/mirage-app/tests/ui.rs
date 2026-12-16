@@ -1077,8 +1077,10 @@ fn press(rt: &mut Runtime<State>, key: rune::Key) {
     press_with(rt, key, rune::Mods::default());
 }
 
+/// A key pressed and let go, as a keyboard sends it.
 fn press_with(rt: &mut Runtime<State>, key: rune::Key, mods: rune::Mods) {
-    rt.key(rune::KeyEvent { key, mods });
+    rt.key(rune::KeyEvent { key: key.clone(), mods });
+    rt.key_up(rune::KeyEvent { key, mods });
     for _ in 0..3 {
         rt.frame(DT);
     }
@@ -1186,8 +1188,6 @@ const AUDIT_ALLOWED: &[(&str, rune::A11yAuditRule, Option<&str>, &str, &str)] = 
     use rune::A11yAuditRule::*;
     &[
         ("*", SmallTarget, Some("close"), "", "rune-kit's Dialog close button is 20 points; Escape and each dialog's Cancel do the same"),
-        ("chat-fork", UnnamedControl, Some("turn-*"), "", "leftover in screens/chat.rs: a chat turn is a pressable card with no name"),
-        ("chat-fork", SmallTarget, Some("judge-open-run"), "", "leftover in screens/chat.rs: a Small button in the judged panel"),
         ("environments", UnnamedControl, Some("input"), "multiline", "leftover in screens/environments.rs: the YAML editor has no name"),
         ("environments", LowTextContrast, Some("eof"), "", "rune-kit's code editor end-of-file mark, decoration"),
         ("connections", SmallTarget, None, "30.5x20", "leftover in screens/connections.rs: the connection's ⋯ menu trigger"),
@@ -1354,4 +1354,43 @@ fn the_keyboard_opens_a_second_run_from_the_table() {
     press(&mut rt, rune::Key::Enter);
     let second = rt.state.runs.rows[rt.state.runs.visible[1]].file.clone();
     assert_eq!(rt.state.runs.open.as_deref(), Some(second.as_str()), "Return opens the selected run");
+}
+
+/// The Run sheet's model and judge pickers sound different to a screen reader.
+#[test]
+fn the_model_and_judge_pickers_are_named_apart() {
+    let mut rt = scene("run-sheet", false);
+    settle(&mut rt);
+    let name = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.accessible_name.or(e.label)).unwrap_or_default();
+    let (first, second, judge) = (name(&rt, "run-model-0-trigger"), name(&rt, "run-model-1-trigger"), name(&rt, "run-judge-trigger"));
+    assert!(first.starts_with("Model 1") && second.starts_with("Model 2") && judge.starts_with("Judge model"), "{first:?} {second:?} {judge:?}");
+}
+
+/// A tool call folds open and shut from the keyboard, and says which it is.
+#[test]
+fn a_tool_call_is_a_named_disclosure_the_keyboard_opens() {
+    let mut rt = scene_with("chat-fork", (1280.0, 2400.0), |s| s.chat.expanded.clear());
+    let call = "call-t2/f1";
+    let info = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(call)).expect("the call's line");
+    assert!(info(&rt).label.as_deref().is_some_and(|l| l.starts_with("web_fetch https://www.gutenberg.org")), "{:?}", info(&rt).label);
+    tab_to(&mut rt, call, 60);
+    press(&mut rt, rune::Key::Enter);
+    assert!(rt.state.chat.expanded.contains("t2/f1"), "Return opens it");
+    assert_eq!(focused_key(&rt), call, "focus stays on it");
+    press(&mut rt, rune::Key::Enter);
+    assert!(!rt.state.chat.expanded.contains("t2/f1"), "and closes it");
+}
+
+/// Show on the judged result keeps focus when it turns into Hide.
+#[test]
+fn the_judged_scores_open_and_close_with_focus_kept() {
+    let mut rt = scene("chat-fork", false);
+    tab_to(&mut rt, "judge-toggle", 30);
+    press(&mut rt, rune::Key::Text(" ".into()));
+    assert!(rt.state.chat.judge_open && rt.find("judge-scores").is_some(), "Space shows the scores");
+    assert_eq!(focused_key(&rt), "judge-toggle", "focus stays on the button, now Hide");
+    let toggle = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("judge-toggle")).unwrap();
+    assert_eq!(toggle.accessible_name.as_deref(), Some("Hide judged scores"));
+    press(&mut rt, rune::Key::Text(" ".into()));
+    assert!(!rt.state.chat.judge_open);
 }

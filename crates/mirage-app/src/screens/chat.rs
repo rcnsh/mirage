@@ -434,7 +434,7 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .appearance(rune_kit::SelectAppearance::Field)
         .fill()
         .build(k, &mut popups);
-    let model = model_picker::field(s, k, &mut popups, "new-model", &s.chat.new_model, |s| Some(&mut s.chat.new_model), model_picker::nothing, model_picker::nothing);
+    let model = model_picker::field(s, k, &mut popups, "new-model", "Model", &s.chat.new_model, |s| Some(&mut s.chat.new_model), model_picker::nothing, model_picker::nothing);
     let mut form = col()
         .key("new-chat")
         .w_full()
@@ -553,29 +553,25 @@ fn judge_panel(s: &State, k: &Kit) -> El {
                 .collect();
             let file = short_name(&r.log).to_owned();
             let open = s.chat.judge_open;
-            let (toggle, toggle_key) = if open { ("Hide", "judge-hide") } else { ("Show", "judge-show") };
+            // One key for Show and Hide, so focus stays on the button that changed its word.
+            let toggle = if open { "Hide" } else { "Show" };
             let mut head =
                 row().key("judge-head").w_full().gap(8.0).items_center().child(ui::title(k, "Judged")).child(ui::faint(k, judge_line(r)).grow(1.0).shrink().w(0.0).truncate().key("judge-line"));
             if judge_stale(s) {
                 head = head.child(ui::badge(k, "chat changed since", BadgeVariant::Warning).key("judge-stale"));
             }
+            // Regular buttons: 24 points, the smallest target the audit passes.
             head = head
                 .child(
                     Button::new(toggle)
                         .variant(ButtonVariant::Ghost)
-                        .control_size(rune_kit::ControlSize::Small)
                         .on_press(|s: &mut State| s.chat.judge_open = !s.chat.judge_open)
                         .build(k)
-                        .key(toggle_key),
+                        .label(format!("{toggle} judged scores"))
+                        .expanded(open)
+                        .key("judge-toggle"),
                 )
-                .child(
-                    Button::new("Open run")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(rune_kit::ControlSize::Small)
-                        .on_press(move |s: &mut State| crate::screens::runs::show(s, &file))
-                        .build(k)
-                        .key("judge-open-run"),
-                );
+                .child(Button::new("Open run").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| crate::screens::runs::show(s, &file)).build(k).key("judge-open-run"));
             let mut panel = ui::panel(k).child(head);
             if open {
                 panel = panel.child(col().key("judge-scores").w_full().max_h(JUDGE_MAX_H).scroll(ScrollSpec::default()).child(scores::table(k, "judge", &rows)));
@@ -707,6 +703,8 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     }
     e.running = node.running();
     e.selected = selected;
+    let web = node.web.as_deref().unwrap_or(&chat.web);
+    e.label = Some(format!("Assistant reply {} on the {web} web{}", node.id, if selected { ", where Send on both webs forks" } else { "" }));
     let id = node.id.clone();
     e.on_press = Some(rune::TxHandler::new(move |s: &mut State, _: &mut Tx| s.chat.selected_tip = Some(id.clone())));
     e.footer.extend(transcript::planted_pages(k, node.planted()));
