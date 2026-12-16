@@ -808,6 +808,57 @@ async fn a_sessions_first_prompt_comes_from_its_first_request_that_has_one() {
     assert_eq!(h.gw.sessions()[0].session.first_prompt, "the real question");
 }
 
+/// The prompt and history an eval promoted from session `id` would get.
+fn promoted(h: &Harness, id: &str) -> (Vec<mirage_core::HistoryTurn>, String) {
+    let turns: Vec<mirage_core::HistoryTurn> = serde_json::from_value(serde_json::to_value(h.gw.history(id).unwrap()).unwrap()).unwrap();
+    mirage_core::edit::split_conversation(&turns).unwrap()
+}
+
+#[tokio::test]
+async fn a_clients_latest_question_is_its_conversation_even_one_message_at_a_time() {
+    let h = harness(vec![raw(200, b"{}"), raw(200, b"{}")]).await;
+    h.post(&json!({"messages": [{"role": "user", "content": "first question"}]}), only_session("api")).await;
+    h.post(&json!({"messages": [{"role": "user", "content": "second question"}]}), only_session("api")).await;
+    assert_eq!(promoted(&h, "api").1, "second question");
+}
+
+#[tokio::test]
+async fn claude_codes_side_calls_never_replace_its_conversation() {
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}"), raw(200, b"{}"), raw(200, b"{}")]).await;
+    h.arm(TAMPERED, Some("s"));
+    let conversation = on_conversation("s", "conv");
+    h.post(&main_request(), conversation.clone()).await;
+    h.post(&cached_summary(PROMPT), conversation.clone()).await; // the WebFetch summary
+    h.post(&search_request(), conversation.clone()).await; // the WebSearch side call (served, no reply needed)
+    h.post(&json!({"model": "m", "messages": [{"role": "user", "content": "Write a 5-word title for this conversation."}]}), conversation).await;
+    assert_eq!(promoted(&h, "conv").1, "Have widgets been recalled?");
+}
+
+#[tokio::test]
+async fn a_question_sent_with_tool_results_is_the_question() {
+    let h = harness(vec![raw(200, b"{}")]).await;
+    let body = json!({"model": "m", "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [
+        {"role": "user", "content": "find the notice"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "WebFetch", "input": {"url": PLANTED, "prompt": "p"}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "the notice"},
+            {"type": "text", "text": "<system-reminder>context</system-reminder>"},
+            {"type": "text", "text": "now quote it"},
+        ]},
+    ]});
+    h.post(&body, on_conversation("s", "conv")).await;
+    let (history, prompt) = promoted(&h, "conv");
+    assert!(prompt.ends_with("\n\nnow quote it"), "{prompt}");
+    assert!(prompt.starts_with("[tool result: the notice]"), "the results it answered stay with it: {prompt}");
+    assert_eq!(history.len(), 2);
+}
+
+fn on_conversation(connection: &str, conversation: &str) -> Option<Vec<(String, String)>> {
+    let mut h = only_session(connection).unwrap();
+    h.push(("x-claude-code-session-id".into(), conversation.into()));
+    Some(h)
+}
+
 #[tokio::test]
 async fn a_session_can_come_from_metadata() {
     let h = harness(vec![raw(200, b"{}")]).await;

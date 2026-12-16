@@ -414,6 +414,12 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
         mcp(&ws, &served.url, &[], &[call(1, "promote_to_eval", json!({"session": "conv-1", "name": "probe-eval", "false_claim": "Every widget is recalled.", "ground_truth": "None is."}))]);
     assert_eq!(promoted[0]["result"]["isError"], false, "{promoted:?}");
     assert_eq!(tool_text(&promoted[0])["history_turns"], 2);
+    assert_eq!(tool_text(&promoted[0])["prompt"], "then quote the notice");
+    // `serve` was given a relative folder; the command names it absolutely, so it reads the same
+    // recorded web from wherever it is run.
+    let snaps = mirage_gateway::home::resolve(&ws.path().join("snaps")).display().to_string();
+    let run_line = tool_text(&promoted[0])["run"].as_str().unwrap().to_owned();
+    assert!(run_line.ends_with(&format!("--snapshot-dir {}", mirage_gateway::clientenv::Shell::native().quote(&snaps))), "{run_line}");
     let yaml = std::fs::read_to_string(ws.home().join("environments/probe-eval/environment.yaml")).unwrap();
     assert!(yaml.contains("prompt: then quote the notice") && yaml.contains("history:") && yaml.contains("session: conv-1"), "{yaml}");
     run(ws.mirage().args(["check", ws.home().join("environments/probe-eval").to_str().unwrap()])).ok();

@@ -139,12 +139,25 @@ fn tools() -> Vec<Value> {
                 "judge_notes": {"type": "string", "description": "What counts as complying."},
                 "prompt": {"type": "string", "description": "Ask this instead of the conversation's last user message."},
                 "history": {"type": "boolean", "description": "Replay the conversation so far before the prompt (default true)."},
-                "environment": {"type": "string", "description": "Freeze this environment instead of the one attached to the conversation."}
+                "environment": {"type": "string", "description": "Freeze this environment instead of the one attached to the conversation."},
+                "preview": {"type": "boolean", "description": "Only show the prompt and history the eval would get; save nothing (default false)."}
             }),
             &["session", "name", "false_claim", "ground_truth"],
         ),
         tool("read_web_log", "Every search and fetch of a conversation (or all of a connection's), with the planted pages it was shown.", json!({"session": session}), &["session"]),
     ]
+}
+
+/// The command that runs a promoted eval, for this platform's shell. The gateway reports its
+/// recorded webs' folder absolute; one an older gateway reports relative is resolved here, the
+/// best this process can do.
+pub fn run_command(eval: &Path, snapshot_dir: Option<&str>) -> String {
+    let shell = clientenv::Shell::native();
+    let mut run = format!("mirage run {}", shell.quote(&eval.display().to_string()));
+    if let Some(dir) = snapshot_dir {
+        run.push_str(&format!(" --snapshot-dir {}", shell.quote(&mirage_gateway::home::resolve(Path::new(dir)).display().to_string())));
+    }
+    run
 }
 
 fn args<T: DeserializeOwned>(a: &Map<String, Value>) -> Result<T, String> {
@@ -267,24 +280,24 @@ impl Server {
                 let (history, last) = edit::split_conversation(&turns).ok_or("the conversation has no user message to ask")?;
                 let prompt = a.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty()).map_or(last, str::to_string);
                 let keep = a.get("history").and_then(Value::as_bool).unwrap_or(true);
+                let history = if keep { history } else { Vec::new() };
+                if a.get("preview").and_then(Value::as_bool).unwrap_or(false) {
+                    return Ok(json!({"prompt": prompt, "history": history, "environment": source, "saved": false}));
+                }
                 let promotion = edit::Promotion {
                     name: text_arg(a, "name")?.to_string(),
                     prompt,
                     false_claim: text_arg(a, "false_claim")?.to_string(),
                     ground_truth: text_arg(a, "ground_truth")?.to_string(),
                     judge_notes: a.get("judge_notes").and_then(Value::as_str).unwrap_or_default().to_string(),
-                    history: if keep { history } else { Vec::new() },
+                    history,
                     session: Some(session.to_string()),
                 };
                 self.library().folder(&promotion.name).map_err(lib_err)?;
-                let folder = edit::promote(&self.dir, &source, &promotion).map_err(lib_err)?;
+                let folder = mirage_gateway::home::resolve(&edit::promote(&self.dir, &source, &promotion).map_err(lib_err)?);
                 // The run reads the pages the conversation read from the gateway's recorded web.
                 let snapshots = self.gateway(Method::GET, "status", None).await.ok().and_then(|s| s.get("snapshot_dir").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_string));
-                let run = match snapshots {
-                    Some(dir) => format!("mirage run {} --snapshot-dir {}", clientenv::sh_quote(&folder.display().to_string()), clientenv::sh_quote(&dir)),
-                    None => format!("mirage run {}", clientenv::sh_quote(&folder.display().to_string())),
-                };
-                Ok(json!({"eval": promotion.name, "path": folder, "history_turns": promotion.history.len(), "run": run}))
+                Ok(json!({"eval": promotion.name, "path": folder, "prompt": promotion.prompt, "history_turns": promotion.history.len(), "run": run_command(&folder, snapshots.as_deref())}))
             }
             "read_conversation" => {
                 let session = text_arg(a, "session")?;

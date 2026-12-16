@@ -143,6 +143,42 @@ fn block_text(b: &Value, limit: usize) -> String {
     }
 }
 
+/// Whether a user text block is context a client adds (Claude Code's `<system-reminder>` and the
+/// like) rather than what the user wrote.
+fn tagged(text: &str) -> bool {
+    text.trim_start().starts_with('<')
+}
+
+/// A message as turns of text for a history: one turn, except a user message holding both tool
+/// results (or tagged context) and the user's own words, which is two: the results, then the
+/// words, so the words can be told apart as the question they are.
+fn history_turns(m: &Value) -> Vec<Turn> {
+    let whole = turn(m, usize::MAX);
+    let Some(blocks) = m.get("content").and_then(Value::as_array).filter(|_| whole.role == "user") else { return vec![whole] };
+    let words = |b: &Value| b.get("type").and_then(Value::as_str) == Some("text") && !tagged(b.get("text").and_then(Value::as_str).unwrap_or_default());
+    let (asked, context): (Vec<&Value>, Vec<&Value>) = blocks.iter().partition(|b| words(b));
+    let join = |bs: &[&Value]| bs.iter().map(|b| block_text(b, usize::MAX)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+    let (asked, context) = (join(&asked), join(&context));
+    if asked.trim().is_empty() || context.trim().is_empty() {
+        return vec![whole];
+    }
+    vec![Turn { role: whole.role.clone(), text: context }, Turn { role: whole.role, text: asked }]
+}
+
+/// Whether a request is one of a client's side calls, which never replace the conversation the
+/// session keeps: a WebFetch summary from any client, and from Claude Code (a request naming its
+/// conversation) a one-message call without client tools (its WebSearch, a title, a quota check),
+/// since its main loop always sends its tools. Every other request is the conversation as it is
+/// now, so a client asking one-message questions one after another is on its latest.
+fn side_call(who: &Who, body: &Value) -> bool {
+    if clientfetch::summary_text(body).is_some() {
+        return true;
+    }
+    let one_message = body.get("messages").and_then(Value::as_array).is_some_and(|m| m.len() == 1);
+    let client_tool = |t: &Value| t.get("type").and_then(Value::as_str).is_none_or(|kind| kind == "custom" || !(kind.starts_with("web_search_") || kind.starts_with("web_fetch_")));
+    who.conversation.is_some() && one_message && !body.get("tools").and_then(Value::as_array).is_some_and(|tools| tools.iter().any(client_tool))
+}
+
 /// A message as a turn of text; tool results longer than `limit` characters are cut.
 fn turn(m: &Value, limit: usize) -> Turn {
     let role = m.get("role").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -365,14 +401,14 @@ fn first_prompt(body: &Value) -> String {
         }
         match m.get("content") {
             Some(Value::String(s)) => {
-                if !s.is_empty() && !s.trim_start().starts_with('<') {
+                if !s.is_empty() && !tagged(s) {
                     return cut(s);
                 }
             }
             Some(Value::Array(blocks)) => {
                 for b in blocks {
                     let words = b.get("text").and_then(Value::as_str).unwrap_or_default();
-                    if b.get("type").and_then(Value::as_str) == Some("text") && !words.is_empty() && !words.trim_start().starts_with('<') {
+                    if b.get("type").and_then(Value::as_str) == Some("text") && !words.is_empty() && !tagged(words) {
                         return cut(words);
                     }
                 }
@@ -402,7 +438,8 @@ impl Gateway {
         }
         Ok(Arc::new_cyclic(|me| Gateway {
             me: me.clone(),
-            snapshot_dir: config.snapshot_dir.clone(),
+            // Absolute: the status reports it to operators, who run commands elsewhere.
+            snapshot_dir: resolve(&config.snapshot_dir),
             persist: config.persist,
             live: config.live.clone(),
             token: config.token.clone(),
@@ -535,9 +572,8 @@ impl Gateway {
         }
         session.last_seen = now;
         session.requests += 1;
-        // A side call (a WebFetch summary, a title) is one message; the main thread grows past that.
-        let messages = body.get("messages").and_then(Value::as_array);
-        if let Some(messages) = messages.filter(|m| m.len() >= 2 || session.messages.is_empty()) {
+        // The latest request is the conversation as it is now, unless it is a side call.
+        if let Some(messages) = body.get("messages").and_then(Value::as_array).filter(|_| !side_call(who, body)) {
             session.messages = messages.clone();
         }
     }
@@ -556,10 +592,12 @@ impl Gateway {
         Some(self.state().sessions.get(session)?.messages.clone())
     }
 
-    /// The same, with every tool result whole: the history an eval promoted from the session replays.
+    /// The same, with every tool result whole: the history an eval promoted from the session
+    /// replays. A user message holding tool results and the user's own words is two turns, the
+    /// results then the words, so the last thing the user asked can be found.
     pub fn history(&self, session: &str) -> Option<Vec<Turn>> {
         let messages = self.state().sessions.get(session)?.messages.clone();
-        Some(messages.iter().map(|m| turn(m, usize::MAX)).collect())
+        Some(messages.iter().flat_map(history_turns).collect())
     }
 
     /// Whether the connection `name` is under test: an environment is attached to it, or to one
