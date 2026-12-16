@@ -256,6 +256,52 @@ fn a_missing_ca_is_made_in_mitmproxys_files() {
 }
 
 #[test]
+fn gateways_starting_at_once_agree_on_one_ca() {
+    // The app and `mirage chat` can both find no CA and make one; every file must end up from
+    // the same one, and each caller must sign with the CA clients trust.
+    let first_cert = |text: &str| {
+        let start = text.find("-----BEGIN CERTIFICATE-----").unwrap();
+        let end = text[start..].find("-----END CERTIFICATE-----").unwrap() + start + "-----END CERTIFICATE-----".len();
+        text[start..end].to_string()
+    };
+    for _ in 0..4 {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let issued: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        ca::load_or_create(dir.path()).unwrap().issuer.key().public_key_pem()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let key_file = std::fs::read_to_string(dir.path().join(CA_KEY_AND_CERT)).unwrap();
+        let theirs = first_cert(&key_file);
+        for name in [CA_CERT, "mitmproxy-ca-cert.cer"] {
+            assert_eq!(first_cert(&std::fs::read_to_string(dir.path().join(name)).unwrap()), theirs, "{name} holds the key file's certificate");
+        }
+        let winner = ca::load_or_create(dir.path()).unwrap().issuer.key().public_key_pem();
+        assert!(issued.iter().all(|k| *k == winner), "every caller signs with the key on disk");
+    }
+}
+
+#[test]
+fn a_stale_certificate_file_is_rewritten_from_the_key_file() {
+    let dir = tempfile::tempdir().unwrap();
+    ca::load_or_create(dir.path()).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    ca::load_or_create(other.path()).unwrap();
+    std::fs::copy(other.path().join(CA_CERT), dir.path().join(CA_CERT)).unwrap();
+    let loaded = ca::load_or_create(dir.path()).unwrap();
+    let key_file = std::fs::read_to_string(dir.path().join(CA_KEY_AND_CERT)).unwrap();
+    let written = std::fs::read_to_string(&loaded.cert_path).unwrap();
+    assert!(key_file.contains(written.trim()), "the certificate file holds the key file's certificate again");
+}
+
+#[test]
 fn a_ca_mitmproxy_made_loads() {
     // mitmproxy writes a PKCS#1 RSA key followed by the certificate. openssl makes the same pair.
     let dir = tempfile::tempdir().unwrap();

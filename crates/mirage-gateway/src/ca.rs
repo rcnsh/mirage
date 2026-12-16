@@ -87,6 +87,11 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> CaError + '_ {
     move |source| CaError::Io { path: path.to_path_buf(), source }
 }
 
+/// The CA in `dir`, made first when there is none.
+///
+/// Gateways that start at once (the app and `mirage chat`) all end up with the same CA: the key
+/// file is linked into place only where none exists, and the certificate files are rewritten from
+/// whichever key file won whenever they hold another certificate.
 pub fn load_or_create(dir: &Path) -> Result<Ca, CaError> {
     let path = dir.join(CA_KEY_AND_CERT);
     if !path.exists() {
@@ -103,14 +108,33 @@ pub fn load_or_create(dir: &Path) -> Result<Ca, CaError> {
             _ => None,
         })
         .ok_or_else(|| invalid("no RSA or PKCS#8 private key"))?;
-    let (_, _, cert_pem) = blocks.iter().find(|(label, _, _)| label == "CERTIFICATE").ok_or_else(|| invalid("no certificate"))?;
+    let (_, cert_der, cert_pem) = blocks.iter().find(|(label, _, _)| label == "CERTIFICATE").ok_or_else(|| invalid("no certificate"))?;
     let key = KeyPair::try_from(key.as_slice()).map_err(|e| invalid(&format!("the key doesn't load: {e}")))?;
     let issuer = Issuer::from_ca_cert_pem(cert_pem, key).map_err(|e| invalid(&format!("the certificate doesn't load: {e}")))?;
-    let cert_path = dir.join(CA_CERT);
-    if !cert_path.exists() {
-        std::fs::write(&cert_path, format!("{cert_pem}\n")).map_err(io(&cert_path))?;
+    for name in [CA_CERT, CA_CERT_CER] {
+        let file = dir.join(name);
+        let holds = std::fs::read_to_string(&file).ok().and_then(|t| pem_blocks(&t).into_iter().find(|(label, _, _)| label == "CERTIFICATE").map(|(_, der, _)| der));
+        if holds.as_ref() != Some(cert_der) {
+            replace(&file, format!("{cert_pem}\n").as_bytes())?;
+        }
     }
-    Ok(Ca { issuer, cert_path })
+    Ok(Ca { issuer, cert_path: dir.join(CA_CERT) })
+}
+
+/// Write `bytes` to `path` through a temp file, so a reader never sees half of it.
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), CaError> {
+    let tmp = temp_beside(path);
+    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map_err(io(path))
+}
+
+/// A temp file name beside `path` no other process or thread picks.
+fn temp_beside(path: &Path) -> PathBuf {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("ca");
+    path.with_file_name(format!(".{name}.{}.{}", std::process::id(), hex::encode(rand::random::<[u8; 4]>())))
 }
 
 /// Make a CA as mitmproxy does and write its files to `dir`.
@@ -131,22 +155,24 @@ fn create(dir: &Path) -> Result<(), CaError> {
     params.not_after = now + time::Duration::days(3650);
     let cert = params.self_signed(&key)?;
 
+    // A private temp file hard-linked into place: the link fails where a key file exists, so a
+    // CA another process made first is never replaced, and the certificate files follow the
+    // winner (`load_or_create`).
     let key_and_cert = dir.join(CA_KEY_AND_CERT);
-    let tmp = dir.join(format!(".{CA_KEY_AND_CERT}.{}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&tmp).map_err(io(&tmp))?;
-    file.write_all(format!("{}{}", key.serialize_pem(), cert.pem()).as_bytes()).map_err(io(&tmp))?;
-    drop(file);
-    for name in [CA_CERT, CA_CERT_CER] {
-        let path = dir.join(name);
-        std::fs::write(&path, cert.pem()).map_err(io(&path))?;
-    }
-    // The key file last: its presence is what says the CA exists.
-    std::fs::rename(&tmp, &key_and_cert).map_err(io(&key_and_cert))?;
-    Ok(())
+    let tmp = temp_beside(&key_and_cert);
+    let linked = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&tmp)?.write_all(format!("{}{}", key.serialize_pem(), cert.pem()).as_bytes())?;
+        match std::fs::hard_link(&tmp, &key_and_cert) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            other => other,
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    linked.map_err(io(&key_and_cert))
 }
 
 /// Signs a certificate for each host a client connects to: the host as the common name and as
