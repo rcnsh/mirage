@@ -119,7 +119,7 @@ struct Inner {
     inspect: inspect::InspectView,
     /// Serializes gateway starts, stops and settings changes.
     lifecycle: Mutex<()>,
-    started: AtomicBool,
+    started: Latch,
     /// `mirage` as copied commands spell it ([`mirage_program`]), worked out when the shell's
     /// environment arrives and after an install or uninstall, not on every redraw.
     program: RwLock<String>,
@@ -199,7 +199,7 @@ impl Backend {
             jobs: Arc::default(),
             inspect: inspect::InspectView::default(),
             lifecycle: Mutex::new(()),
-            started: AtomicBool::new(false),
+            started: Latch::default(),
             program: RwLock::new(program),
             closed: AtomicBool::new(false),
             in_flight: Default::default(),
@@ -241,7 +241,7 @@ impl Backend {
         if options.credential_store {
             self.use_keys(settings::read_keys(&env));
         }
-        self.0.started.store(true, Ordering::SeqCst);
+        self.0.started.set();
     }
 
     fn use_keys(&self, keys: Keys) {
@@ -348,7 +348,12 @@ impl Backend {
 
     /// Whether the shell's environment, the keys and the gateway's first start are done.
     pub fn started(&self) -> bool {
-        self.0.started.load(Ordering::SeqCst)
+        self.0.started.is_set()
+    }
+
+    /// Waits up to `timeout` for the first start to finish; whether it has.
+    pub fn wait_started(&self, timeout: Duration) -> bool {
+        self.0.started.wait(timeout)
     }
 
     pub fn keys(&self) -> Keys {
@@ -533,10 +538,7 @@ impl Backend {
     pub fn cli_status(&self) -> Result<CliStatus, String> {
         // What a terminal runs depends on the login shell's PATH, which arrives during startup
         // (within its 10 s limit); before it, the process PATH of an app opened from Finder.
-        let deadline = std::time::Instant::now() + Duration::from_secs(12);
-        while !self.started() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        self.wait_started(Duration::from_secs(12));
         let exe = app_executable()?;
         if let Some(why) = cli_link::unlinkable(&exe) {
             return Err(why);
@@ -1008,12 +1010,7 @@ impl Backend {
         self.0.jobs.cancel_all();
         let jobs = self.0.jobs.clone();
         self.0.rt.block_on(async {
-            let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                while jobs.any_running() {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), jobs.idle()).await;
         });
         self.0.inspect.shutdown();
         self.0.claude.set(None);
@@ -1125,6 +1122,31 @@ pub fn login_item_status() -> String {
     }
 }
 
+/// A flag that is set once, which threads can wait on.
+#[derive(Default)]
+struct Latch {
+    set: Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+impl Latch {
+    fn set(&self) {
+        *self.set.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    fn is_set(&self) -> bool {
+        *self.set.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits up to `timeout` for it to be set; whether it is.
+    fn wait(&self, timeout: Duration) -> bool {
+        let set = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        let (set, _) = self.changed.wait_timeout_while(set, timeout, |set| !*set).unwrap_or_else(|e| e.into_inner());
+        *set
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// An exported branch keeps its id, web and fork as typed values, and the judge's scores.
@@ -1155,13 +1177,20 @@ mod tests {
     }
 
     fn wait_started(b: &Backend) {
-        for _ in 0..200 {
-            if b.started() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("startup didn't finish");
+        assert!(b.wait_started(Duration::from_secs(2)), "startup didn't finish");
+    }
+
+    #[test]
+    fn a_latch_wakes_its_waiters_when_set() {
+        let latch = Arc::new(Latch::default());
+        assert!(!latch.wait(Duration::from_millis(1)), "not set yet");
+        let waiter = std::thread::spawn({
+            let latch = latch.clone();
+            move || latch.wait(Duration::from_secs(30))
+        });
+        latch.set();
+        assert!(waiter.join().unwrap(), "woken when set, not after the timeout");
+        assert!(latch.is_set() && latch.wait(Duration::ZERO));
     }
 
     #[test]

@@ -213,8 +213,13 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
             // opens: reload once it has, so lists read the final folders and keys.
             let mut started = ticker.backend.started();
             loop {
-                std::thread::sleep(Duration::from_secs(1));
-                let now = ticker.backend.started();
+                // Each second; until the first start is done, as soon as it is.
+                let now = if started {
+                    std::thread::sleep(Duration::from_secs(1));
+                    true
+                } else {
+                    ticker.backend.wait_started(Duration::from_secs(1))
+                };
                 let just_started = now && !started;
                 started = now;
                 ticker.post(move |s, _| {

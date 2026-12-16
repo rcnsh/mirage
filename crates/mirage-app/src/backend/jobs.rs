@@ -364,8 +364,14 @@ impl Jobs {
         }
     }
 
-    pub fn any_running(&self) -> bool {
-        self.lock().values().any(|e| e.info.running())
+    /// Until no job is running: wakes as each job it waits on changes.
+    pub async fn idle(&self) {
+        loop {
+            let Some(mut changed) = self.lock().values().find(|e| e.info.running()).map(|e| e.changed.subscribe()) else { return };
+            // Subscribed under the lock, so a change made since is still heard; a job removed
+            // meanwhile (only finished ones are) is the same as one that changed.
+            let _ = changed.changed().await;
+        }
     }
 
     pub fn tail(&self, id: &str, from: u64) -> Option<Tail> {
@@ -430,6 +436,26 @@ mod tests {
 
     fn record(path: &str) -> JobSpec {
         JobSpec::Record { environment: path.into(), snapshot_dir: "/s".into() }
+    }
+
+    #[tokio::test]
+    async fn idle_waits_for_every_running_job() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        let jobs = Arc::new(Jobs::default());
+        let (a, _) = jobs.create(record("/a"), "a".into());
+        let (b, _) = jobs.create(record("/b"), "b".into());
+        let waiting = tokio::spawn({
+            let jobs = jobs.clone();
+            async move { jobs.idle().await }
+        });
+        tokio::task::yield_now().await;
+        jobs.finish(&a, JobStatus::Cancelled);
+        jobs.line(&b, "still going");
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "b is still running");
+        jobs.finish(&b, JobStatus::Cancelled);
+        tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("idle once both ended").unwrap();
     }
 
     fn run_spec() -> RunSpec {
