@@ -47,7 +47,7 @@ async fn record_fills_the_snapshot_with_seed_queries_and_top_pages() {
     assert_eq!(heard[0], " 5 results  'widget recall notice'  [live]");
     assert_eq!(heard[1], format!("     {:<20} https://example0.com/", "ok"));
     assert_eq!(heard[2], format!("     {:<20} https://example1.com/", "url_not_accessible"));
-    assert_eq!(heard.last().unwrap(), "search failed: 'nothing at all' (unavailable)");
+    assert_eq!(heard.last().unwrap(), " 0 results  'nothing at all'  [live]", "an empty answer is an answer");
     for query in &environment.seed_queries {
         assert!(snapshot.get_search(query).unwrap().is_some(), "{query}");
     }
