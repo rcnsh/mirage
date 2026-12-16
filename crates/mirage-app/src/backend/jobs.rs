@@ -18,7 +18,6 @@ use indexmap::IndexMap;
 use mirage_eval::{PlanOutcome, RecordSummary, RunPlan, RunStatus};
 use mirage_gateway::clientenv::Shell;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -61,7 +60,7 @@ impl From<&RunPlan> for RunSpec {
     }
 }
 
-/// What a job does, typed. The Jobs screen reads it back as it is ([`crate::model::Job`]).
+/// What a job does, typed. The Jobs screen reads it as it is, in [`JobInfo`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum JobSpec {
@@ -132,7 +131,7 @@ fn quote(shell: Shell, arg: &str) -> String {
 }
 
 /// A job as the Jobs screen lists it.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JobInfo {
     pub id: String,
     /// `run`, `record` or `preview`.
@@ -155,6 +154,11 @@ pub struct JobInfo {
 }
 
 impl JobInfo {
+    /// A job that has just started: running, with no output, logs or address yet.
+    pub fn new(id: impl Into<String>, spec: JobSpec, command: String) -> JobInfo {
+        JobInfo { id: id.into(), kind: spec.kind().into(), spec, command, status: "running".into(), summary: None, exit_code: None, url: None, created: now(), logs: Vec::new() }
+    }
+
     pub fn running(&self) -> bool {
         self.status == "running"
     }
@@ -197,7 +201,7 @@ impl Jobs {
     pub fn create(&self, spec: JobSpec, command: String) -> (String, CancellationToken) {
         let id = format!("{:08x}", rand_id());
         let cancel = CancellationToken::new();
-        let info = JobInfo { id: id.clone(), kind: spec.kind().into(), spec, command, status: "running".into(), summary: None, exit_code: None, url: None, created: now(), logs: Vec::new() };
+        let info = JobInfo::new(id.clone(), spec, command);
         let mut entries = self.lock();
         entries.insert(id.clone(), Entry { info, lines: VecDeque::new(), dropped: 0, cancel: cancel.clone(), changed: watch::channel(0).0 });
         let finished: Vec<String> = entries.values().filter(|e| !e.info.running()).map(|e| e.info.id.clone()).collect();
@@ -267,17 +271,8 @@ impl Jobs {
     }
 
     /// Every job, newest first.
-    pub fn list(&self) -> Value {
-        json!(self.lock().values().rev().map(|e| e.info.clone()).collect::<Vec<_>>())
-    }
-
-    /// One job with its kept lines.
-    pub fn get(&self, id: &str) -> Option<Value> {
-        let entries = self.lock();
-        let e = entries.get(id)?;
-        let mut v = serde_json::to_value(&e.info).ok()?;
-        v["lines"] = json!(e.lines);
-        Some(v)
+    pub fn list(&self) -> Vec<JobInfo> {
+        self.lock().values().rev().map(|e| e.info.clone()).collect()
     }
 
     pub fn cancel(&self, id: &str) -> Result<(), String> {
@@ -429,7 +424,7 @@ mod tests {
         let t = jobs.tail(&id, 3).unwrap();
         assert!(t.lines.is_empty());
         assert_eq!(t.ended.map(|j| (j.status, j.exit_code)), Some(("done".to_owned(), Some(0))));
-        assert_eq!(jobs.get(&id).unwrap()["lines"].as_array().map(Vec::len), Some(3));
+        assert_eq!(jobs.tail(&id, 0).unwrap().lines.len(), 3);
     }
 
     #[test]

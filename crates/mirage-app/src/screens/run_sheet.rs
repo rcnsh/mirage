@@ -184,11 +184,11 @@ fn start(s: &mut State) {
     s.run_sheet.error = None;
     s.run_sheet.starting = true;
     let session = s.run_sheet.session;
-    s.net(move |b| b.start_job(body).and_then(|v| parse::<Job>("job", v)), move |s, tx, r| started(s, tx, session, r));
+    s.net(move |b| b.start_job(body), move |s, tx, r| started(s, tx, session, r));
 }
 
 /// The engine's answer to a Start sent from sheet `session`.
-fn started(s: &mut State, tx: &mut Tx, session: u64, r: Result<Job, String>) {
+fn started(s: &mut State, tx: &mut Tx, session: u64, r: Result<JobInfo, String>) {
     let current = s.run_sheet.session == session;
     if current {
         s.run_sheet.starting = false;
@@ -351,14 +351,14 @@ mod tests {
         s.run_sheet.starting = true;
         close(&mut s);
         open(&mut s, Some("hp-public-domain"));
-        let job = Job { id: "j1".into(), ..Job::default() };
+        let job = JobInfo::new("j1", crate::backend::jobs::JobSpec::Record { environment: "/e/a".into(), snapshot_dir: "/s".into() }, String::new());
         started(&mut s, &mut Tx::default(), first, Ok(job));
         assert!(s.run_sheet.open, "the reopened sheet stays open");
         assert!(!s.run_sheet.starting);
         assert_eq!(s.screen, crate::state::Screen::Chat, "no jump to Jobs");
         assert_eq!(s.jobs.jobs.first().map(|j| j.id.as_str()), Some("j1"), "the run still shows on Jobs");
 
-        let job = Job { id: "j2".into(), ..Job::default() };
+        let job = JobInfo::new("j2", crate::backend::jobs::JobSpec::Record { environment: "/e/a".into(), snapshot_dir: "/s".into() }, String::new());
         let now = s.run_sheet.session;
         s.run_sheet.starting = true;
         started(&mut s, &mut Tx::default(), now, Ok(job));

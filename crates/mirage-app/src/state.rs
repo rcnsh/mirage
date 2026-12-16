@@ -298,14 +298,14 @@ pub struct RunSheet {
 }
 
 pub struct JobsScreen {
-    pub jobs: Vec<Job>,
+    pub jobs: Vec<JobInfo>,
     pub jobs_error: Option<String>,
     pub selected: Option<String>,
     pub log: AnsiLog,
     pub log_next: u64,
     pub stream: StreamState,
     pub stream_gen: Arc<AtomicU64>,
-    pub ended: Option<Job>,
+    pub ended: Option<JobInfo>,
 }
 
 impl State {

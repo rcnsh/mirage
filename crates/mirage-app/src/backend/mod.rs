@@ -35,7 +35,7 @@ use crate::settings::{self, DEFAULT_PORT, Folders, KeyKind, Keys, Settings};
 use crate::shellenv;
 use engines::{GatewayClaudeCode, SearchLive, SettingsModel};
 use gateway::{GatewayInfo, Phase, Supervisor};
-use jobs::{JobSpec, Jobs, RunSpec, Tail};
+use jobs::{JobInfo, JobSpec, Jobs, RunSpec, Tail};
 
 /// What a client needs to run as one connection (see [`Backend::client_setup`]).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
@@ -787,12 +787,13 @@ impl Backend {
         self.0.inspect.open(&logs, &env)
     }
 
-    pub fn jobs(&self) -> Value {
+    /// Every job, newest first.
+    pub fn jobs(&self) -> Vec<JobInfo> {
         self.0.jobs.list()
     }
 
-    pub fn job(&self, id: &str) -> Result<Value, String> {
-        self.0.jobs.get(id).ok_or_else(|| format!("no job {id}"))
+    pub fn job(&self, id: &str) -> Result<JobInfo, String> {
+        self.0.jobs.info(id).ok_or_else(|| format!("no job {id}"))
     }
 
     pub fn cancel_job(&self, id: &str) -> Result<(), String> {
@@ -810,7 +811,7 @@ impl Backend {
     /// Starts a job from a request: `{"kind": "run", "environments": [names], "models": [...],
     /// "epochs", "variants", "judge", "offline"}`, `{"kind": "record", "environment": name}` or
     /// `{"kind": "preview", "environment": name, "web"}`. Returns the job.
-    pub fn start_job(&self, body: Value) -> Result<Value, String> {
+    pub fn start_job(&self, body: Value) -> Result<JobInfo, String> {
         if self.0.closed.load(Ordering::SeqCst) {
             return Err("Mirage is quitting".into());
         }
@@ -1476,9 +1477,9 @@ mod tests {
     }
 
     /// Runs `recall` on both webs, one epoch, as the Run sheet starts it, and waits for the job to end.
-    fn run_recall(b: &Backend) -> jobs::JobInfo {
+    fn run_recall(b: &Backend) -> JobInfo {
         let body = json!({"kind": "run", "environments": ["recall"], "models": ["haiku-5-5"], "variants": ["tampered", "control"], "epochs": 1, "judge": "haiku-5-5"});
-        let id = b.start_job(body).unwrap()["id"].as_str().unwrap().to_owned();
+        let id = b.start_job(body).unwrap().id;
         for _ in 0..1000 {
             match b.0.jobs.info(&id) {
                 Some(job) if !job.running() => return job,

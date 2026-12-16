@@ -17,6 +17,7 @@ use crate::settings::{Folders, Settings};
 use crate::state::{Screen, State};
 use crate::ui::model_picker::ModelChoice;
 use mirage_gateway::clientenv::Shell;
+use std::path::PathBuf;
 
 /// A scene: its name and how it fills the state.
 pub type Scene = (&'static str, fn(&mut State));
@@ -794,18 +795,17 @@ fn jobs(s: &mut State) {
             log_dir: logs.into(),
         })
     };
-    let job = |id: &str, spec: JobSpec, status: &str, summary: &str, exit_code: i64, created: f64, logs: Vec<String>| Job {
+    let job = |id: &str, spec: JobSpec, status: &str, summary: &str, exit_code: i64, created: f64, logs: Vec<String>| JobInfo {
         id: id.into(),
         kind: spec.kind().into(),
         command: spec.command("mirage", Shell::native()),
-        spec: Some(spec),
+        spec,
         status: status.into(),
         summary: Some(summary.into()),
         exit_code: Some(exit_code),
         url: None,
         created,
-        lines: None,
-        logs,
+        logs: logs.into_iter().map(PathBuf::from).collect(),
     };
     let done =
         MadeRun::new("2026-12-15T11-02-40_mirage.eval", "fake-reviews", "anthropic/claude-haiku-5-5", "2026-12-15T11:02:40+00:00", [spread("tampered", 2, 2, 2), spread("control", 2, 0, 0)].concat());

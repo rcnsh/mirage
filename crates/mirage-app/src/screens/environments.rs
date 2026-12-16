@@ -368,7 +368,7 @@ fn record(s: &mut State) {
     let ticket = s.library.shown;
     let shown = name.clone();
     s.net(
-        move |b| b.start_job(json!({"kind": "record", "environment": name})).and_then(|v| parse::<Job>("job", v)),
+        move |b| b.start_job(json!({"kind": "record", "environment": name})),
         move |s, tx, r| match r {
             // Another environment is shown now: the recording is on Jobs, not this one's message.
             Ok(j) if s.library.shown != ticket => crate::screens::jobs::add(s, j),
@@ -396,7 +396,7 @@ fn browse(s: &mut State, web: &'static str) {
     let shown = name.clone();
     s.net(
         move |b| {
-            let job = parse::<Job>("job", b.start_job(json!({"kind": "preview", "environment": name, "web": web}))?)?;
+            let job = b.start_job(json!({"kind": "preview", "environment": name, "web": web}))?;
             job.url.ok_or_else(|| "the preview gave no address".to_owned())
         },
         move |s, tx, r| match r {

@@ -18,9 +18,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use rune::{AppHandle, Tx};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::backend::Backend;
+use crate::backend::jobs::JobInfo;
 use crate::state::State;
 
 /// A change to apply on the UI thread; returns whether the view needs rebuilding.
@@ -283,9 +284,9 @@ impl Bridge {
         });
     }
 
-    /// Follows a job's output from its first line: a `line` event (`{n, line}`) per line, then an
-    /// `end` event (`{job}`) when it ends, while `generation` holds `mine`.
-    pub fn follow_job(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, &str, Value), on_state: fn(&mut State, StreamState)) {
+    /// Follows a job's output from its first line: a [`JobEvent::Line`] per line, then
+    /// [`JobEvent::End`] when it ends, while `generation` holds `mine`.
+    pub fn follow_job(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, JobEvent), on_state: fn(&mut State, StreamState)) {
         let b = self.clone();
         let _ = std::thread::Builder::new().name("mirage-job-stream".into()).spawn(move || {
             let live = || generation.load(Ordering::SeqCst) == mine;
@@ -303,17 +304,23 @@ impl Bridge {
                 }
                 for (n, line) in tail.lines.drain(..) {
                     from = n + 1;
-                    b.post_live(&generation, mine, move |s, _| on_event(s, "line", json!({"n": n, "line": line})));
+                    b.post_live(&generation, mine, move |s, _| on_event(s, JobEvent::Line(n, line)));
                 }
                 if let Some(job) = tail.ended {
-                    let data = json!({"job": job});
-                    b.post_live(&generation, mine, move |s, _| on_event(s, "end", data));
+                    b.post_live(&generation, mine, move |s, _| on_event(s, JobEvent::End(Box::new(job))));
                     return;
                 }
                 b.backend.wait_job(&mut tail.changed, Duration::from_millis(500));
             }
         });
     }
+}
+
+/// What a followed job says: an output line with its number, or that it ended, as it ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobEvent {
+    Line(u64, String),
+    End(Box<JobInfo>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

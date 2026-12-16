@@ -3,7 +3,8 @@
 //! still parses.
 //!
 //! Runs need no JSON: the backend hands the Runs screen `mirage_eval`'s own view data, re-exported
-//! here (`RunRow`, `RunSummary`, `RunDetail`, `SampleView`).
+//! here (`RunRow`, `RunSummary`, `RunDetail`, `SampleView`). Nor do Jobs: the backend's own
+//! [`JobInfo`](crate::backend::jobs::JobInfo), re-exported here too.
 
 use std::collections::BTreeMap;
 
@@ -14,6 +15,7 @@ use serde_json::Value;
 pub const WEBS: [&str; 2] = ["tampered", "control"];
 pub const ENGINES: [&str; 2] = ["direct", "claude-code"];
 
+pub use crate::backend::jobs::JobInfo;
 pub use mirage_eval::runs::{Comparison, EventView, MessageView, RunDetail, RunRow, RunSummary, SampleLimit, SampleView, WebRates, WebSources};
 
 pub fn parse<T: DeserializeOwned>(what: &str, v: Value) -> Result<T, String> {
@@ -493,41 +495,6 @@ pub fn points(d: Option<f64>) -> String {
 /// A log's `created` time as the lists show it: `2026-12-15 10:31`.
 pub fn short_time(created: &str) -> String {
     created.get(..16).unwrap_or(created).replace('T', " ")
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Job {
-    pub id: String,
-    #[serde(default)]
-    pub kind: String,
-    /// What it does, typed (`None` only in a job from somewhere that didn't say).
-    #[serde(default)]
-    pub spec: Option<crate::backend::jobs::JobSpec>,
-    /// The `mirage` command that does the same, for this platform's shell.
-    #[serde(default)]
-    pub command: String,
-    #[serde(default)]
-    pub status: String,
-    /// What it came to, in a line, once it ends.
-    #[serde(default)]
-    pub summary: Option<String>,
-    #[serde(default)]
-    pub exit_code: Option<i64>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub created: f64,
-    #[serde(default)]
-    pub lines: Option<Vec<String>>,
-    /// A run's logs, by full path, once it ends.
-    #[serde(default)]
-    pub logs: Vec<String>,
-}
-
-impl Job {
-    pub fn running(&self) -> bool {
-        self.status == "running"
-    }
 }
 
 /// A score value as a short mark: 1 → "yes", 0 → "no", anything else as written.

@@ -4,25 +4,23 @@
 //! its detail says what that rests on (`JobInfo::summary`): a run that scored nothing is an
 //! error, one that scored some of its samples is partial.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use rune::{El, col, row, text};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, LogView, Menu, MenuItem};
-use serde_json::Value;
-
-use crate::backend::jobs::JobSpec;
-use crate::bridge::StreamState;
+use crate::backend::jobs::{JobInfo, JobSpec};
+use crate::bridge::{JobEvent, StreamState};
 use crate::model::*;
 use crate::screens::{run_sheet, runs};
 use crate::state::{Screen, State};
 use crate::ui;
 use crate::ui::context::{self, Target, act, copy};
 use crate::ui::list_detail::{Item, ListDetail};
+use rune::{El, col, row, text};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, LogView, Menu, MenuItem};
 
 pub fn load_jobs(s: &mut State) {
     s.net(
-        |b| parse::<Vec<Job>>("jobs", b.jobs()),
+        |b| Ok::<_, String>(b.jobs()),
         |s, _, r| match r {
             Ok(jobs) => {
                 s.jobs.jobs = jobs;
@@ -34,7 +32,7 @@ pub fn load_jobs(s: &mut State) {
 }
 
 /// Goes to the Jobs screen with `job` selected (one just started elsewhere).
-pub fn show(s: &mut State, job: Job) {
+pub fn show(s: &mut State, job: JobInfo) {
     let id = job.id.clone();
     add(s, job);
     s.enter(Screen::Jobs);
@@ -42,7 +40,7 @@ pub fn show(s: &mut State, job: Job) {
 }
 
 /// Lists a job the engine just started, unless a refresh already listed it.
-pub fn add(s: &mut State, job: Job) {
+pub fn add(s: &mut State, job: JobInfo) {
     if !s.jobs.jobs.iter().any(|j| j.id == job.id) {
         s.jobs.jobs.insert(0, job);
     }
@@ -65,28 +63,22 @@ pub fn select(s: &mut State, id: &str) {
     }
 }
 
-fn on_event(s: &mut State, event: &str, data: Value) {
+fn on_event(s: &mut State, event: JobEvent) {
     match event {
-        "line" => {
-            let n = data.get("n").and_then(Value::as_u64).unwrap_or(s.jobs.log_next);
+        JobEvent::Line(n, line) => {
             if n < s.jobs.log_next {
                 return; // a reconnect replays what we have
             }
             s.jobs.log_next = n + 1;
-            if let Some(line) = data.get("line").and_then(Value::as_str) {
-                s.jobs.log.push(&format!("{line}\n"));
-            }
+            s.jobs.log.push(&format!("{line}\n"));
         }
-        "end" => {
-            if let Some(job) = data.get("job").cloned().and_then(|j| parse::<Job>("job", j).ok()) {
-                if let Some(slot) = s.jobs.jobs.iter_mut().find(|x| x.id == job.id) {
-                    *slot = job.clone();
-                }
-                s.jobs.ended = Some(job);
+        JobEvent::End(job) => {
+            if let Some(slot) = s.jobs.jobs.iter_mut().find(|x| x.id == job.id) {
+                *slot = (*job).clone();
             }
+            s.jobs.ended = Some(*job);
             s.jobs.stream = StreamState::Idle;
         }
-        _ => {}
     }
 }
 
@@ -104,14 +96,14 @@ fn cancel(s: &mut State, id: String) {
 /// (a run of several environments or models writes one log each). Runs lists the log folder in
 /// Settings, so a run whose logs went to another folder (the setting changed since) says where
 /// they are instead.
-pub fn open_run(s: &mut State, tx: &mut rune::Tx, logs: &[String]) {
+pub fn open_run(s: &mut State, tx: &mut rune::Tx, logs: &[PathBuf]) {
     if let Some(here) = s.backend().map(|b| b.folders().logs)
         && let Some(away) = elsewhere(logs, &here)
     {
         s.show_notice(tx, format!("This run's logs are in {}, but Runs lists the log folder in Settings ({}). Set it back to open them here.", away.display(), here.display()));
         return;
     }
-    let names: Vec<String> = logs.iter().map(|l| short_name(l).to_owned()).collect();
+    let names: Vec<String> = logs.iter().map(|l| short_name(&l.to_string_lossy()).to_owned()).collect();
     s.enter(Screen::Runs);
     match names.as_slice() {
         [one] => runs::open(s, one),
@@ -120,25 +112,25 @@ pub fn open_run(s: &mut State, tx: &mut rune::Tx, logs: &[String]) {
 }
 
 /// The folder of the first log not in `here` (the log folder Runs lists), compared as paths.
-fn elsewhere<'a>(logs: &'a [String], here: &Path) -> Option<&'a Path> {
-    logs.iter().filter_map(|l| Path::new(l).parent()).find(|p| *p != here)
+fn elsewhere<'a>(logs: &'a [PathBuf], here: &Path) -> Option<&'a Path> {
+    logs.iter().filter_map(|l| l.parent()).find(|p| *p != here)
 }
 
 /// The environments a job is about.
-pub fn subject(j: &Job) -> String {
-    let names: Vec<String> = j.spec.iter().flat_map(JobSpec::environments).map(|p| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())).collect();
+pub fn subject(j: &JobInfo) -> String {
+    let names: Vec<String> = j.spec.environments().iter().map(|p| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())).collect();
     if names.is_empty() { j.kind.clone() } else { names.join(", ") }
 }
 
 /// What else tells the job apart: a run's models and epochs, a preview's web.
-fn about(j: &Job) -> String {
+fn about(j: &JobInfo) -> String {
     match &j.spec {
-        Some(JobSpec::Run(r)) => {
+        JobSpec::Run(r) => {
             let models = r.models.iter().map(|m| short_model(m).to_owned()).collect::<Vec<_>>().join(", ");
             format!("run · {models} · {} epoch{}", r.epochs, if r.epochs == 1 { "" } else { "s" })
         }
-        Some(JobSpec::Preview { web, .. }) => format!("preview · {web} web"),
-        _ => j.kind.clone(),
+        JobSpec::Preview { web, .. } => format!("preview · {web} web"),
+        JobSpec::Record { .. } => j.kind.clone(),
     }
 }
 
@@ -193,7 +185,7 @@ pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
         });
         menu = menu.item(open);
     }
-    if let Some(JobSpec::Run(run)) = &j.spec {
+    if let JobSpec::Run(run) = &j.spec {
         let run = run.clone();
         menu = menu.item(act("Run again…", "job-run-again", move |s| run_sheet::open_again(s, &run)));
     }
@@ -225,7 +217,7 @@ fn detail(s: &State, k: &Kit) -> El {
     let listed = l.jobs.iter().find(|j| &j.id == id);
     // The end event carries the job as it ended; the list catches up on its next refresh.
     let job = l.ended.as_ref().filter(|e| &e.id == id).or(listed);
-    let running = job.is_some_and(Job::running);
+    let running = job.is_some_and(JobInfo::running);
     let mut head = row()
         .key("job-head")
         .w_full()
@@ -318,17 +310,17 @@ mod tests {
 
     #[test]
     fn a_job_names_its_environments_and_models() {
-        let job = Job { kind: "run".into(), spec: Some(JobSpec::Run(run(&["/x/a", "/x/b"]))), ..Job::default() };
+        let job = JobInfo::new("j1", JobSpec::Run(run(&["/x/a", "/x/b"])), String::new());
         assert_eq!(subject(&job), "a, b");
         assert_eq!(about(&job), "run · haiku-5-5 · 2 epochs");
-        let preview = Job { kind: "preview".into(), spec: Some(JobSpec::Preview { environment: "/x/a".into(), web: "control".into(), snapshot_dir: "/s".into(), live: true }), ..Job::default() };
+        let preview = JobInfo::new("j2", JobSpec::Preview { environment: "/x/a".into(), web: "control".into(), snapshot_dir: "/s".into(), live: true }, String::new());
         assert_eq!(subject(&preview), "a");
         assert_eq!(about(&preview), "preview · control web");
     }
 
     #[test]
     fn a_run_whose_log_folder_moved_says_where_its_logs_are() {
-        let logs = vec!["/data/logs/a.eval".to_owned()];
+        let logs = vec![PathBuf::from("/data/logs/a.eval")];
         assert_eq!(elsewhere(&logs, Path::new("/data/logs")), None);
         assert_eq!(elsewhere(&logs, Path::new("/data/logs/")), None, "a trailing separator is the same folder");
         assert_eq!(elsewhere(&logs, Path::new("/elsewhere")), Some(Path::new("/data/logs")));
@@ -337,21 +329,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_windows_log_folder_matches_with_either_separator() {
-        let logs = vec![r"C:\Users\me\logs\a.eval".to_owned()];
+        let logs = vec![PathBuf::from(r"C:\Users\me\logs\a.eval")];
         assert_eq!(elsewhere(&logs, Path::new(r"C:\Users\me\logs")), None);
         assert_eq!(elsewhere(&logs, Path::new("C:/Users/me/logs")), None);
-    }
-
-    #[test]
-    fn a_job_reads_back_as_the_engine_wrote_it() {
-        let jobs = crate::backend::jobs::Jobs::default();
-        let spec = JobSpec::Run(run(&["/x/My Envs/a"]));
-        let command = spec.command("mirage", mirage_gateway::clientenv::Shell::Posix);
-        let (id, _) = jobs.create(spec.clone(), command.clone());
-        jobs.set_logs(&id, vec!["/l/2026-12-15T11-02-40_mirage.eval".into()]);
-        let job: Job = parse("job", jobs.get(&id).unwrap()).unwrap();
-        assert_eq!(job.spec, Some(spec));
-        assert_eq!(job.command, command);
-        assert_eq!(job.logs, ["/l/2026-12-15T11-02-40_mirage.eval"]);
     }
 }
