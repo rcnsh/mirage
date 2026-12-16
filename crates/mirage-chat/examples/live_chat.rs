@@ -42,9 +42,9 @@ async fn main() {
     let model: Arc<Client> = Arc::new(Client::from_env().expect("Anthropic credentials"));
     let live = Some(Arc::new(WebLive::new(mirage_core::live::check_search_env().expect("a usable MIRAGE_SEARCH"))) as Arc<dyn mirage_core::Live>);
 
-    let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![("direct".into(), Arc::new(DirectEngine::new(model.clone())))];
+    let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone())))];
     let mut gateway = None;
-    if engine_name == "claude-code" {
+    if engine_name == mirage_chat::engines::CLAUDE_CODE {
         let mut config = GatewayConfig::new("live-chat", &home, &snapshots);
         config.port = 0;
         config.proxy_port = Some(0);
@@ -52,7 +52,7 @@ async fn main() {
         let handle = Gateway::start(config).await.expect("the gateway starts");
         handle.set_upstream(&default_upstream(&env, handle.addr().port()));
         println!("gateway {} proxy {:?} upstream {}", handle.url(), handle.proxy_addr(), handle.upstream());
-        engines.push(("claude-code".into(), Arc::new(ClaudeCodeEngine::for_gateway(&handle, &home))));
+        engines.push((mirage_chat::engines::CLAUDE_CODE.into(), Arc::new(ClaudeCodeEngine::for_gateway(&handle, &home))));
         gateway = Some(handle);
     }
     let config = ServiceConfig { store: mirage_chat::ChatStore::in_home(&home), snapshot_dir: snapshots.into(), live };

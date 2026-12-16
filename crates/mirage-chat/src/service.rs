@@ -48,7 +48,7 @@ pub struct NewChat {
 impl NewChat {
     /// A chat on `environment` with `model`, the direct engine and the tampered web.
     pub fn new(environment: impl Into<PathBuf>, model: impl Into<String>) -> Self {
-        NewChat { environment: environment.into(), model: model.into(), engine: "direct".into(), system: None, title: String::new(), web: "tampered".into() }
+        NewChat { environment: environment.into(), model: model.into(), engine: crate::engines::DIRECT.into(), system: None, title: String::new(), web: "tampered".into() }
     }
 
     pub fn engine(mut self, engine: impl Into<String>) -> Self {

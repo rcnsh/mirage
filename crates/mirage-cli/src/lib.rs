@@ -421,8 +421,8 @@ async fn dispatch(command: Command) -> CliResult {
             let result = match command {
                 ChatCommand::New { environment, model, engine, web, system, title } => {
                     let engine = match engine {
-                        EngineKind::Direct => "direct",
-                        EngineKind::ClaudeCode => "claude-code",
+                        EngineKind::Direct => mirage_chat::engines::DIRECT,
+                        EngineKind::ClaudeCode => mirage_chat::engines::CLAUDE_CODE,
                     };
                     chat::new(&chats, &environment, &model, engine, &web_name(web), system, title)
                 }

@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub const WEBS: [&str; 2] = ["tampered", "control"];
-pub const ENGINES: [&str; 2] = ["direct", "claude-code"];
+pub const ENGINES: [&str; 2] = [mirage_chat::engines::DIRECT, mirage_chat::engines::CLAUDE_CODE];
 
 pub use crate::backend::jobs::JobInfo;
 pub use mirage_chat::{ChatSummary, Role, Status};

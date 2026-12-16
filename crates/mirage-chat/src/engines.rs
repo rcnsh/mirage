@@ -14,6 +14,11 @@ use mirage_model::names::api_id;
 use mirage_model::{LoopConfig, Model};
 use serde_json::{Map, Value};
 
+/// The engine name of [`DirectEngine`], as chats record it and the CLI and the app offer it.
+pub const DIRECT: &str = "direct";
+/// The engine name of [`crate::ClaudeCodeEngine`].
+pub const CLAUDE_CODE: &str = "claude-code";
+
 /// Hears each message of a turn as it is added: an assistant message, or one tool result.
 pub type OnMessage<'a> = &'a (dyn Fn(ChatMessage) + Send + Sync);
 

@@ -112,7 +112,8 @@ impl Chats {
         let live = live_web(options.offline)?;
         let model = Arc::new(EnvModel::from_env());
         let claude_code = Arc::new(LazyClaudeCode { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), engine: OnceCell::new(), handle: Mutex::new(None) });
-        let engines: Vec<(String, Arc<dyn Engine>)> = vec![("direct".into(), Arc::new(DirectEngine::new(model.clone()))), ("claude-code".into(), claude_code.clone())];
+        let engines: Vec<(String, Arc<dyn Engine>)> =
+            vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone()))), (mirage_chat::engines::CLAUDE_CODE.into(), claude_code.clone())];
         let service = ChatService::new(ServiceConfig { store: ChatStore::in_home(&home), snapshot_dir: options.snapshot_dir.clone(), live }, engines);
         Ok(Chats { service, model, claude_code })
     }

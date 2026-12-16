@@ -1108,7 +1108,8 @@ fn search_line(chosen: SearchProvider, search: &Search) -> String {
 
 fn make_chats(home: &Path, folders: &Folders, record: bool, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, claude: &Arc<GatewayClaudeCode>) -> ChatService {
     let live = record.then(|| live.clone() as Arc<dyn Live>);
-    let engines: Vec<(String, Arc<dyn Engine>)> = vec![("direct".into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>))), ("claude-code".into(), claude.clone() as Arc<dyn Engine>)];
+    let engines: Vec<(String, Arc<dyn Engine>)> =
+        vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>))), (mirage_chat::engines::CLAUDE_CODE.into(), claude.clone() as Arc<dyn Engine>)];
     ChatService::new(ServiceConfig { store: ChatStore::in_home(home), snapshot_dir: folders.snapshots.clone(), live }, engines)
 }
 
@@ -1392,7 +1393,7 @@ mod tests {
         let chats = {
             let _enter = b.0.rt.enter();
             let config = ServiceConfig { store: ChatStore::in_home(home.path()), snapshot_dir: home.path().join("snapshots"), live: None };
-            ChatService::new(config, vec![("direct".to_owned(), Arc::new(Gated(gate)) as Arc<dyn Engine>)])
+            ChatService::new(config, vec![(mirage_chat::engines::DIRECT.to_owned(), Arc::new(Gated(gate)) as Arc<dyn Engine>)])
         };
         write(&b.0.chats, chats);
         let chat = b.chats().create(mirage_chat::NewChat::new(environment.path().to_str().unwrap(), "haiku-5-5")).unwrap();
