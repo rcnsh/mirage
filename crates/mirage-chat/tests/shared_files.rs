@@ -218,3 +218,59 @@ async fn the_list_reads_a_chat_again_only_when_it_changed_or_a_turn_stopped() {
     app.delete(&chat.id).unwrap();
     assert!(app.list().is_empty());
 }
+
+/// Says when its turn has started, waits for `go`, adds one message, says so, then ends.
+struct Stepped {
+    started: tokio::sync::watch::Sender<bool>,
+    go: tokio::sync::watch::Receiver<bool>,
+    said: tokio::sync::watch::Sender<bool>,
+}
+
+#[async_trait::async_trait]
+impl Engine for Stepped {
+    async fn turn(&self, ctx: mirage_chat::TurnContext, on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
+        self.started.send_replace(true);
+        let _ = self.go.clone().wait_for(|go| *go).await;
+        let reply = mirage_inspect::ChatMessage::assistant("ok", Some(ctx.model.clone()));
+        on_message(reply.clone());
+        self.said.send_replace(true);
+        Ok(mirage_chat::Turn { messages: vec![reply], stop_reason: Some("stop".into()), meta: Default::default() })
+    }
+}
+
+/// Another process holding the store's lock (`mirage chat send` saving) makes a turn's saves wait
+/// for it, and nothing else: on a runtime with one thread, other tasks still run meanwhile.
+#[test]
+fn a_store_locked_elsewhere_holds_up_only_the_saves() {
+    let (alive, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let dir = tempfile::tempdir().unwrap();
+            let env = recall();
+            let (started, mut started_rx) = tokio::sync::watch::channel(false);
+            let (go, go_rx) = tokio::sync::watch::channel(false);
+            let (said, mut said_rx) = tokio::sync::watch::channel(false);
+            let app = service(dir.path(), vec![("direct", Arc::new(Stepped { started, go: go_rx, said }))]);
+            let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+            let node = app.send(&chat.id, &[None], "hi", None).unwrap()[1].id.clone();
+            started_rx.wait_for(|s| *s).await.unwrap();
+
+            let other = mirage_chat::ChatStore::new(dir.path().join("chats"));
+            let held = other.lock().unwrap();
+            go.send_replace(true);
+            said_rx.wait_for(|s| *s).await.unwrap();
+            tokio::spawn(tokio::time::sleep(Duration::from_millis(20))).await.unwrap();
+            alive.send("an unrelated task ran while the store was locked").unwrap();
+            assert!(other.load(&chat.id).unwrap().nodes[&node].messages.is_empty(), "the message waits for the lock");
+
+            drop(held);
+            tokio::time::timeout(Duration::from_secs(10), app.wait(&chat.id)).await.unwrap().unwrap();
+            let saved = &app.chat(&chat.id).unwrap().nodes[&node];
+            assert_eq!((saved.messages.len(), saved.status), (1, Status::Done));
+            alive.send("done").unwrap();
+        });
+    });
+    assert_eq!(heard.recv_timeout(Duration::from_secs(10)).expect("the runtime stalled on the store's lock"), "an unrelated task ran while the store was locked");
+    assert_eq!(heard.recv_timeout(Duration::from_secs(10)).expect("the turn ends once the lock is free"), "done");
+}

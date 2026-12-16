@@ -2,7 +2,10 @@
 //!
 //! Every change to a node is saved, then published to the chat's subscribers as the whole node,
 //! so a client keeps a map of nodes and replaces each one it hears about. Turns run as tokio tasks
-//! on the runtime the service was made on.
+//! on the runtime the service was made on; what they do to the chat file (which waits on the
+//! store's lock, another process's too) runs on its blocking threads, so a slow or locked store
+//! never stalls the runtime's other tasks. A turn's messages are saved one by one, in the order the
+//! engine added them, and its end after the last of them.
 //!
 //! The chat file is shared with other processes (the app, each `mirage chat` command), whose
 //! changes this service never publishes. Each chat file has a [revision](ChatService::revision),
@@ -22,7 +25,7 @@ use mirage_inspect::ChatMessage;
 use mirage_model::names::inspect_name;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::ChatError;
@@ -215,20 +218,11 @@ impl Subscription {
 
     /// Queues what other processes did to the chat file since the subscriber last heard: the
     /// whole chat again when another process changed it, `Gone` when it is deleted.
-    fn check(&mut self) {
+    async fn check(&mut self) {
         let Some(inner) = self.service.upgrade().filter(|_| !self.gone) else { return };
-        match inner.store.revision(&self.chat) {
-            Err(ChatError::NotFound(_)) => {
-                self.gone = true;
-                inner.chat_gone(&self.chat);
-                self.shared.put_other(ChatEvent::Gone(self.chat.clone()));
-            }
-            // Loading it tells every subscriber (this one too) about the other process's change.
-            Ok(now) if Some(&now) != self.known.as_ref() && !inner.saved_here(&self.chat, &now) => match inner.read(&self.chat) {
-                Ok(_) | Err(ChatError::NotFound(_)) => {} // gone: the next check says so
-                Err(e) => tracing::warn!("chat {}: {e}", self.chat),
-            },
-            _ => {}
+        let (chat, known, shared) = (self.chat.clone(), self.known.clone(), self.shared.clone());
+        if inner.blocking(move |inner| inner.check(&chat, known.as_deref(), &shared)).await {
+            self.gone = true;
         }
     }
 
@@ -239,7 +233,7 @@ impl Subscription {
             if !self.is_empty() {
                 return self.take();
             }
-            self.check();
+            self.check().await;
             if !self.is_empty() {
                 return self.take();
             }
@@ -324,6 +318,13 @@ enum Outcome {
     Done(Turn),
     Failed(String),
     Cancelled,
+}
+
+/// A message a turn added, with its web log at that moment, waiting to be saved.
+struct Added {
+    message: ChatMessage,
+    events: Vec<Value>,
+    digest: String,
 }
 
 impl ChatService {
@@ -569,22 +570,15 @@ impl ChatService {
         self.inner.lock().tasks.contains_key(node_id)
     }
 
-    /// Until every running turn of the chat has finished.
+    /// Until every turn of the chat this process is running has finished, a deleted chat's too.
     pub async fn wait(&self, chat_id: &str) -> Result<(), ChatError> {
         let mut ended = self.inner.ended.subscribe();
-        loop {
-            let ids: Vec<String> = match self.inner.read(chat_id) {
-                Ok(chat) => chat.nodes.into_keys().collect(),
-                Err(ChatError::NotFound(_)) => return Ok(()), // deleted meanwhile
-                Err(e) => return Err(e),
-            };
-            if !ids.iter().any(|id| self.inner.lock().tasks.contains_key(id)) {
-                return Ok(());
-            }
+        while self.inner.lock().tasks.values().any(|(chat, _)| chat == chat_id) {
             if ended.changed().await.is_err() {
-                return Ok(());
+                break;
             }
         }
+        Ok(())
     }
 
     pub fn subscribe(&self, chat_id: &str) -> Result<Subscription, ChatError> {
@@ -600,11 +594,13 @@ impl ChatService {
     /// The chat as an Inspect log in `log_dir`, one sample per finished branch tip (only the
     /// branches ending at `leaves`, when given), judged when `judge` is given.
     pub async fn export(&self, chat_id: &str, log_dir: &Path, judge: Option<Judge<'_>>, leaves: Option<&[String]>) -> Result<Exported, ChatError> {
-        let chat = self.chat(chat_id)?;
+        let id = chat_id.to_owned();
+        let chat = self.inner.blocking(move |inner| inner.read(&id)).await?;
         if let Some(bad) = leaves.unwrap_or_default().iter().find(|l| !chat.nodes.contains_key(*l)) {
             return Err(ChatError::Refused(format!("leaves must be this chat's node ids; no node '{bad}'")));
         }
-        let environment = self.environment(&chat.environment)?;
+        let path = chat.environment.clone();
+        let environment = self.inner.blocking(move |inner| inner.environment(&mut inner.lock(), &path)).await?;
         export_chat(&chat, &environment, log_dir, judge, leaves).await
     }
 }
@@ -626,6 +622,40 @@ fn add_turn(chat: &mut Chat, user: &str, web: &str) -> Result<Node, ChatError> {
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `f` on the runtime's blocking threads: the store's lock can be held by another
+    /// process for as long as it likes, and reading and writing a chat is file work.
+    async fn blocking<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Inner) -> T + Send + 'static) -> T {
+        let inner = self.clone();
+        match tokio::task::spawn_blocking(move || f(&inner)).await {
+            Ok(out) => out,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // Only when the runtime shuts down, which drops this task too.
+            Err(e) => panic!("chat store work stopped: {e}"),
+        }
+    }
+
+    /// A subscription's look at the chat file: queues `Gone` on `shared` when the chat is
+    /// deleted (and says so), and reads the chat when another process changed it, which tells
+    /// every subscriber.
+    fn check(&self, chat_id: &str, known: Option<&str>, shared: &Pending) -> bool {
+        match self.store.revision(chat_id) {
+            Err(ChatError::NotFound(_)) => {
+                self.chat_gone(chat_id);
+                shared.put_other(ChatEvent::Gone(chat_id.to_owned()));
+                true
+            }
+            // Loading it tells every subscriber (this one too) about the other process's change.
+            Ok(now) if Some(now.as_str()) != known && !self.saved_here(chat_id, &now) => {
+                match self.read(chat_id) {
+                    Ok(_) | Err(ChatError::NotFound(_)) => {} // gone: the next check says so
+                    Err(e) => tracing::warn!("chat {chat_id}: {e}"),
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Marks turns no process is running (their process stopped mid-turn) as failed. True if
@@ -787,18 +817,52 @@ impl Inner {
         let token = CancellationToken::new();
         state.tasks.insert(node_id.to_owned(), (chat_id.to_owned(), token.clone()));
         let (inner, chat_id, node_id) = (self.clone(), chat_id.to_owned(), node_id.to_owned());
+        // Made here, outside the turn, so a turn that panics still has every message it added
+        // saved before its end.
+        let (added, queue) = mpsc::unbounded_channel();
+        let saver = self.runtime.spawn(self.clone().save_messages(chat_id.clone(), node_id.clone(), queue));
         self.runtime.spawn(async move {
             // A panic in the engine (or the web under it) still ends the turn, so it never stays running.
-            let run = AssertUnwindSafe(inner.run(&chat_id, &node_id, token)).catch_unwind().await;
+            let run = AssertUnwindSafe(inner.run(&chat_id, &node_id, token, added)).catch_unwind().await;
             let (outcome, world) = run.unwrap_or_else(|panic| {
                 let why = panic.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
                 tracing::error!("chat {chat_id} turn {node_id} panicked: {why}");
                 (Outcome::Failed(format!("panic: {why}")), None)
             });
-            inner.finish(&chat_id, &node_id, outcome, world.as_deref());
+            // The turn's sender is gone with it, so this ends once the last message is saved.
+            if let Err(e) = saver.await {
+                tracing::error!("chat {chat_id} turn {node_id}: saving its messages stopped: {e}");
+            }
+            let (c, n) = (chat_id.clone(), node_id.clone());
+            if let Err(e) = tokio::task::spawn_blocking({
+                let inner = inner.clone();
+                move || inner.finish(&c, &n, outcome, world.as_deref())
+            })
+            .await
+            {
+                tracing::error!("chat {chat_id} turn {node_id}: saving its end stopped: {e}");
+                inner.lock().tasks.remove(&node_id);
+            }
             drop(running);
             inner.ended.send_modify(|n| *n += 1);
         });
+    }
+
+    /// Saves each message the turn adds, in the order it added them, one save per message.
+    async fn save_messages(self: Arc<Self>, chat_id: String, node_id: String, mut queue: mpsc::UnboundedReceiver<Added>) {
+        while let Some(added) = queue.recv().await {
+            let (c, n) = (chat_id.clone(), node_id.clone());
+            // A failed save leaves the message out of the file; the turn goes on, and its end says.
+            let _ = self
+                .blocking(move |inner| {
+                    inner.update_turn(&c, &n, |node| {
+                        node.messages.push(dump_message(&added.message));
+                        node.events = added.events;
+                        node.environment_digest = Some(added.digest);
+                    })
+                })
+                .await;
+        }
     }
 
     fn prepare(&self, chat_id: &str, node_id: &str) -> Result<(Arc<dyn Engine>, TurnContext), TurnError> {
@@ -838,13 +902,19 @@ impl Inner {
         Ok((engine, ctx))
     }
 
-    async fn run(&self, chat_id: &str, node_id: &str, cancel: CancellationToken) -> (Outcome, Option<Arc<World>>) {
-        match self.prepare(chat_id, node_id) {
+    async fn run(self: &Arc<Self>, chat_id: &str, node_id: &str, cancel: CancellationToken, added: mpsc::UnboundedSender<Added>) -> (Outcome, Option<Arc<World>>) {
+        let (c, n) = (chat_id.to_owned(), node_id.to_owned());
+        // The turn's environment is frozen, so its digest is worked out once.
+        let prepared = self.blocking(move |inner| inner.prepare(&c, &n).map(|(engine, ctx)| (engine, ctx.world.environment().digest(), ctx))).await;
+        match prepared {
             // Setup failures (an environment folder gone, an engine this process lacks) are the turn's error too.
             Err(e) => (Outcome::Failed(e.to_string()), None),
-            Ok((engine, ctx)) => {
+            Ok((engine, digest, ctx)) => {
                 let world = ctx.world.clone();
-                let on_message = |message: ChatMessage| self.on_message(chat_id, node_id, &world, &message);
+                // The web log as it was when the message came, saved with it.
+                let on_message = |message: ChatMessage| {
+                    let _ = added.send(Added { events: events(&world), digest: digest.clone(), message });
+                };
                 let outcome = tokio::select! {
                     turn = engine.turn(ctx, &on_message) => match turn {
                         Ok(turn) => Outcome::Done(turn),
@@ -858,15 +928,6 @@ impl Inner {
                 (outcome, Some(world))
             }
         }
-    }
-
-    fn on_message(&self, chat_id: &str, node_id: &str, world: &World, message: &ChatMessage) {
-        // A failed save leaves the message out of the file; the turn goes on, and its end says.
-        let _ = self.update_turn(chat_id, node_id, |node| {
-            node.messages.push(dump_message(message));
-            node.events = events(world);
-            node.environment_digest = Some(world.environment().digest());
-        });
     }
 
     /// Saves how the turn ended. The caller drops its running mark after this. An end that can't
