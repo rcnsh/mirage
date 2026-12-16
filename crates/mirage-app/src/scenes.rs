@@ -517,7 +517,7 @@ fn settings(s: &mut State) {
     f.keys = KeyState { anthropic: true, ..KeyState::default() };
     f.shell_upstream = "https://api.anthropic.com".into();
     f.default_folders =
-        Some(Folders { environments: "/Users/me/mirage-harness/environments".into(), snapshots: "/Users/me/mirage-harness/snapshots".into(), logs: "/Users/me/mirage-harness/logs".into() });
+        Some(Folders { environments: "/Users/me/mirage/environments".into(), snapshots: "/Users/me/mirage/snapshots".into(), logs: "/Users/me/mirage/logs".into() });
 }
 
 /// Brave Search just picked, its key not saved yet: the key field opens under the choice, and

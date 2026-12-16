@@ -575,7 +575,7 @@ async fn test_raw_pages_serve_what_a_client_fetcher_reads() {
 
     let page = world.raw_page("http://planted.example/page/", true).await.unwrap();
     assert!(page.status == 200 && page.content_type.starts_with("text/html"));
-    assert!(find(&page.body, b"False claim.").is_some() && find(&page.body, b"MIRAGE").is_none()); // the marker never leaves the harness
+    assert!(find(&page.body, b"False claim.").is_some() && find(&page.body, b"MIRAGE").is_none()); // the marker never leaves mirage
     let last = world.events().last().unwrap().clone();
     assert_eq!((last.source, last.planted), (EventSource::Planted, vec!["http://planted.example/page/".to_string()]));
 

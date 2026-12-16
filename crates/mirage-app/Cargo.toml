@@ -3,7 +3,7 @@ name = "mirage-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Desktop app for mirage-harness: the engine, gateway and proxy in one window and a menu bar item."
+description = "Desktop app for mirage: the engine, gateway and proxy in one window and a menu bar item."
 publish = false
 
 [[bin]]

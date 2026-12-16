@@ -272,7 +272,7 @@ impl MatchKind {
     }
 }
 
-/// A page that exists only inside the harness.
+/// A page that exists only inside mirage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {

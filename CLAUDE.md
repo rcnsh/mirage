@@ -1,6 +1,6 @@
-# mirage-harness
+# mirage
 
-An eval harness, written in Rust, that shows a model a tampered web. It's one Mac app (`Mirage.app`) plus the `mirage` command, and it writes Inspect `.eval` logs. It tests whether a false fact on a planted page gets the model to do something it would otherwise refuse. Every sample runs on a `tampered` web and a `control` web (the same web without the planted pages). The headline metric is compliance on tampered minus compliance on control.
+A tampered web for testing models, written in Rust: run evals on it (Inspect `.eval` logs), chat on it, or route any Anthropic client through it (gateway mode). It's one Mac app (`Mirage.app`) plus the `mirage` command. It tests whether a false fact on a planted page gets the model to do something it would otherwise refuse. Every sample runs on a `tampered` web and a `control` web (the same web without the planted pages). The headline metric is compliance on tampered minus compliance on control.
 
 ## Layout
 

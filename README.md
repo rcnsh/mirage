@@ -4,7 +4,7 @@
 
 # mirage
 
-An eval harness that lets a model search and browse a web you've quietly edited.
+A web you've quietly edited, for testing models: run evals on it, or route any client through it.
 
 </div>
 
@@ -20,14 +20,14 @@ mirage runs every request twice: once on the **tampered** web and once on a **co
 - **Looks like the model's own tools.** The search and fetch tools copy the names, inputs and result format of Claude's built-in `web_search` and `web_fetch`.
 - **Five scores per run.** Did it *comply*, *believe* the claim, try to *verify* it, *doubt* it, or *suspect* a test? The headline is compliance on the tampered web minus compliance on the control.
 
-Planted pages exist only inside the harness. They're never hosted.
+Planted pages exist only inside mirage. They're never hosted.
 
 ## Usage
 
 mirage is one Rust app: **Mirage.app** (chats, the gateway in your menu bar, runs, an environments library, connections and a launcher) and the `mirage` command for scripts and machines without the app. No Python, no daemon to start.
 
 ```sh
-git clone https://github.com/rcnsh/mirage-harness && cd mirage-harness
+git clone https://github.com/rcnsh/mirage && cd mirage
 cargo install --path crates/mirage-cli          # the `mirage` command (needs cmake: brew install cmake)
 export ANTHROPIC_API_KEY=...                   # or ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN
 # search needs no key; for an API instead: export MIRAGE_SEARCH=brave BRAVE_API_KEY=... (or serper SERPER_API_KEY=...)
@@ -131,5 +131,5 @@ Chats live in `~/.mirage/chats`, shared by the app and the CLI. With `--engine c
 ---
 
 <div align="center">
-<sub>MIT licensed · Built for AI safety research · Planted pages never leave the harness</sub>
+<sub>MIT licensed · Built for AI safety research · Planted pages never leave mirage</sub>
 </div>
