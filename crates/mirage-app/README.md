@@ -31,15 +31,17 @@ To explore by hand instead, start a chat on the environment from **Chat** and se
 
 | Screen | What it's for |
 |---|---|
-| Chat | Chats on an environment's web: send, fork onto both webs, regenerate, edit, switch between re-runs with ‹ ›, and judge every branch with the Settings judge. A Claude Code chat runs on Claude Code's own login. |
-| Connections | The gateway's connections (named client setups) and the conversations each started: how to connect a client, which environment and web each reads, transcripts and web logs (planted pages highlighted), and "Make an eval…", which promotes a conversation to an eval in the library. |
+| Chat | Chats on an environment's web: send, fork onto both webs, regenerate, edit, switch between re-runs with ‹ ›, and judge every branch with the Settings judge. The line under the composer names where each Send goes, with its web. A judge result is one line (how many branches complied on each web, Show for the scores, Open run), marked "chat changed since" once a turn is added or re-run after it. A Claude Code chat runs on Claude Code's own login. |
+| Connections | The gateway's connections (named client setups) and the conversations each started: how to connect a client, which environment and web each reads, transcripts and web logs (planted pages highlighted), and "Make an eval…", which promotes a conversation to an eval in the library. A connection a client has used folds its setup behind Show setup, so its conversations come first; Copy waits until the selected connection's setup has loaded. Remove… asks first, naming what goes with it. |
 | Runs | Every eval log, with Δ complied, complied, attempted and saw claim per web (flagged when the model never saw a planted page, since its Δ then means nothing). "Different only" hides runs where the webs agree. A run that didn't finish says "error" or its status instead of a Δ. |
-| Environments | The library, each marked eval or web: edit the YAML (Save, Check, Fork, New), list the planted pages, preview a page as the model reads it on each web with a diff, record the web, browse one web in a browser, or Run…. |
-| Jobs | Every run, recording and browser preview, with the selected one's output live. Cancel, Open run, or run again. |
+| Environments | The library, each marked eval or web: edit the YAML (Save, Check, Fork, New), list the planted pages, preview a page as the model reads it on each web with a diff, record the web, browse one web in a browser, or Run…. Check reads the editor's text. Save is refused when the file changed on disk since you opened it, offering Load the file on disk or Keep my edits. Run…, Fork, Record and Open tampered / Open control read the saved file, so with unsaved edits they ask first (Save and continue, or Use the saved file). A page preview opens on a Preview tab in the editor's place and says it shows the saved file. Only a new environments folder in Settings resets the screen. |
+| Jobs | Every run, recording and browser preview, with the selected one's output live. Cancel, Open run, or run again. Copy command gives the whole plan (folders and concurrency included) for the platform's shell. Open run on a job whose logs aren't in the log folder Settings names says where they are. A job keeps its newest 10,000 lines of output, and the app its newest 50 finished jobs. |
 | Settings | Below. |
 | About | The version, where Mirage keeps its data, the search answering now (a keyed search without its key shows as Yahoo), and the Brave Search API attribution, shown always since snapshots recorded through Brave keep being served. |
 
-Right-click any list row, turn, tool call or planted page for its actions (copy an ID, URL or command, open, rename, fork, delete). The Run sheet opens from Run… on an environment, New run… on Jobs or Run an environment… on an empty Runs. The model picker lists the newest model of each family from `GET /v1/models` (with the credentials model calls use), the older ones behind one row, and Custom slug… for any name `mirage run -m` takes; while the list loads or fails it still offers the current model and Custom slug….
+Right-click any list row, turn, tool call or planted page for its actions (copy an ID, URL or command, open, rename, fork, delete). Each side list is one Tab stop: the arrow keys move between rows, Home and End jump to the ends, Return or Space opens the row, and the Menu key or Shift+F10 opens its right-click menu. Breadcrumb links take Tab and Return.
+
+The Run sheet opens from Run… on an environment, New run… on Jobs or Run an environment… on an empty Runs. Its footer says what Start will run ("4 samples · tampered + control · live web"), or why it can't. Environments that can't run (a web with no prompt, one that doesn't load or has problems) are listed but disabled, with the reason under the name. The model picker lists the newest model of each family from `GET /v1/models` (with the credentials model calls use), the older ones behind one row, and Custom slug… for any name `mirage run -m` takes; while the list loads or fails it still offers the current model and Custom slug….
 
 The bar at the top of every screen shows the gateway in one line: `running on :8790 · proxy :8791`, `paused`, or `not running: port 8790 is in use`. When it isn't running, hovering its ⓘ shows the fix, and the bar has Retry (or Resume) and a link to Settings.
 
@@ -57,11 +59,11 @@ Four tabs, each holding what uses it. Saved to `~/.mirage/settings.toml`:
 | Gateway | Gateway port / proxy port (0 turns the proxy off) | 8790 / 8791 |
 | Gateway | Upstream: shell default (the shell's `ANTHROPIC_BASE_URL`, else the API) / a custom URL | Shell default |
 | Gateway | Start the gateway when Mirage opens | On |
-| Web | Use the live web for anything not yet recorded / recorded only (offline) | On |
+| Web | Use the live web for anything not yet recorded / recorded only (offline; model and judge calls still go to their provider) | On |
 | Web | Search: Yahoo, Brave Search API or Google (via Serper) | Yahoo |
 | Web | Snapshot folder (empty: the repo checkout's `snapshots/`, or `~/.mirage/snapshots` with no checkout) | Empty |
 | Models | Anthropic API key | In the credential store |
-| Models | Eval defaults: judge model, epochs, concurrent calls | `sonnet-5-5`, 1, 8 |
+| Models | Eval defaults: judge model, epochs, concurrent calls (samples a run works on at once for each model, and the cap on calls in flight to any one model across the whole run, the judge's included) | `sonnet-5-5`, 1, 8 |
 | Models | Log folder (empty: the repo checkout's `logs/`, or `~/.mirage/logs` with no checkout) | Empty |
 
 There is no Save button. A switch or a segment applies when you click it; a text field applies when you press Return, after about three seconds without typing, when you switch tabs or leave the screen, and when Mirage quits. A value that doesn't make sense shows why and isn't applied, and the tab stays open on it. Keys are the exception: Save key and Remove write the credential store only when pressed.
@@ -120,8 +122,8 @@ The icon is `docs/logo.svg`. `assets/render-icon.sh` turns it into `assets/icon.
 ## How it's built
 
 - `src/backend/`: the engine in process. `mod.rs` owns the tokio runtime and answers every screen request with the JSON shapes the Python daemon sent, so the screens parse what they always did. `gateway.rs` starts, pauses, restarts and watches the gateway. `engines.rs` holds what can change while the app runs: the model client (key or shell credentials), the live web (the search Settings picks, and its key) and the Claude Code engine (on whichever gateway runs). `jobs.rs` keeps jobs and their output; `inspect.rs` runs Inspect View.
-- `src/bridge.rs`: runs engine calls on std threads and hands the results back with `AppHandle::update_if`, so the UI thread never waits. It follows a chat's updates and a job's output for as long as a screen shows them.
-- `src/theme.rs`: the look, the brand's Reflection direction: a `content` kit for the screens (silver ground, ink and steel accents, derived layers pinned to silver) and a `frame` kit for the sidebar, toolbar and window back (a steel-tinted silver a step below the content in light mode, graphite in dark); the tampered (solid ink), control (outlined steel) and planted (steel tint) tones; the sidebar lockup. Fonts are bundled in `assets/fonts` with their SIL OFL licences: Instrument Sans for the interface, Jost (`theme::DISPLAY`) for the wordmark, window title, every `ui::title` and a run's headline numbers, DM Mono for machine text.
+- `src/bridge.rs`: runs engine calls on a pool of at most eight worker threads (the rest queue; a call no worker can take ends with the reason as its error) and hands the results back with `AppHandle::update_if`, so the UI thread never waits. It follows a chat's updates and a job's output for as long as a screen shows them.
+- `src/theme.rs`: the look, the brand's Reflection direction: a `content` kit for the screens (silver ground, ink and steel accents, derived layers pinned to silver) and a `frame` kit for the sidebar, toolbar and window back (a steel-tinted silver a step below the content in light mode, graphite in dark); the tampered (solid ink), control (outlined steel) and planted (steel tint) tones; the sidebar lockup. Text keeps 4.5:1 contrast on every layer in both themes, which a unit test checks: steel text and the control chip's letters use a darker steel (`#506B84`), and the brand steel (`#5A7894`) is for lines, focus rings and the mark. Fonts are bundled in `assets/fonts` with their SIL OFL licences: Instrument Sans for the interface, Jost (`theme::DISPLAY`) for the wordmark, window title, every `ui::title` and a run's headline numbers, DM Mono for machine text.
 - `src/settings.rs`: the settings file, the folders and the keys in the credential store. `src/shellenv.rs`: the login shell's environment. `src/tray.rs`: the menu bar or tray item. `src/cli_link.rs`: the `mirage` link, per platform.
 - `src/state.rs`: the app's single state value. `src/plan.rs`: turns a chat's node map into what the screen shows, as pure functions with unit tests.
 - `src/screens/*`: one module per screen, holding its actions and its view, and `run_sheet.rs`, the Run dialog any screen opens.
@@ -132,20 +134,21 @@ The icon is `docs/logo.svg`. `assets/render-icon.sh` turns it into `assets/icon.
 
 ```sh
 cargo test -p mirage-app                                       # offline: logic, settings, backend lifecycle, Runtime UI tests
-MIRAGE_LIVE=1 MIRAGE_LIVE_SNAPSHOTS=…/snapshots cargo test -p mirage-app --test live -- --nocapture
+MIRAGE_LIVE=1 MIRAGE_LIVE_SNAPSHOTS=…/snapshots cargo test -p mirage-app --test live -- --ignored --nocapture
 ```
+
+`tests/windows.rs` runs only on Windows: the `mirage.cmd` shim starts the app's executable as the command.
 
 The live test drives the real app headlessly with its engine in process: a temp `MIRAGE_HOME`, free ports, the snapshot only. It starts a chat on haiku, sends the environment's prompt, forks a message onto both webs, previews a planted page, runs a one-epoch haiku eval with Run… on the environment, opens its run from Jobs, then moves the gateway to another port in Settings and checks it restarted there and that quitting closes the ports. It spends a few haiku calls through the shell's credentials.
 
-Screenshots come from the scenes, which start no engine:
+Screenshots come from the scenes, which start no engine. `screenshots.sh` builds the app and renders every stored screenshot from its scene; `--out DIR` writes them elsewhere to compare:
 
 ```sh
-cargo build -p mirage-app
-target/debug/mirage-app --list-scenes
-target/debug/mirage-app --snap crates/mirage-app/screenshots/chat-fork.png --scene chat-fork --size 1280x800 --theme light --scale 1 --settle
+crates/mirage-app/screenshots.sh
+target/debug/mirage-app --list-scenes      # every scene, stored or not
 ```
 
-`screenshots/` keeps one per screen, the forked chat in dark mode, Connections while the gateway has failed (`gateway-failed.png`), and one per Settings tab: `settings.png` (General), `settings-gateway.png`, `settings-brave.png` (Web, with Brave Search picked before its key, `1280x1000` to show the whole tab) and `settings-models.png`. `environments.png` (`1280x1700`) is taller so it shows the whole screen.
+Its `SHOTS` list is the one record of each stored file's scene, size and theme, and a test fails when `screenshots/` holds a file the list doesn't name or the list names a scene that doesn't exist. `screenshots/` keeps one per screen, the forked chat in dark mode, Connections while the gateway has failed (`gateway-failed.png`), and one per Settings tab: `settings.png` (General), `settings-gateway.png`, `settings-brave.png` (Web, with Brave Search picked before its key, `1280x1000` to show the whole tab) and `settings-models.png`. `environments.png` (`1280x1700`) is taller so it shows the whole screen. Other scenes aren't stored, such as a run with blocked replies (`run-detail-blocked`), one with unscored samples (`run-detail-partial`) and a one-web run (`run-detail-one-web`); render one with `target/debug/mirage-app --snap <file> --scene <scene> --size 1280x800 --theme light --scale 1 --settle`.
 
 ## Rune pin
 
