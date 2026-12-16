@@ -153,6 +153,14 @@ async fn conversations_on_different_webs_fetching_one_real_page_at_once_both_rea
 
     // Neither web plants the URL, so whose fetch it is doesn't change the page: no failure.
     assert!(h.gw.proxy_answer(Some("c"), "GET", real).await.is_none(), "the real web answers");
+    // Both read that page, so each conversation's log has the fetch.
+    for _ in 0..100 {
+        if !h.gw.web_log(Some("x")).is_empty() && !h.gw.web_log(Some("y")).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!((h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len()), (1, 1), "each conversation logged the real fetch");
 }
 
 #[tokio::test]
