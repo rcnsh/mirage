@@ -1,18 +1,19 @@
 //! Connections: the clients on the gateway, the environment each one reads, and what its
 //! conversations say and fetch.
 //!
-//! A connection is what a client is launched with (a terminal, a Claude Code command, a T3 Code
-//! provider); its conversations are the sessions inside it. An environment attached to the
+//! A connection is what a client is launched with (a terminal, a Claude Code command, any client
+//! that takes environment variables); its conversations are the sessions inside it. An environment attached to the
 //! connection applies to all of them; one attached to a conversation applies to it alone.
 
-use rune::{El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, SegmentedControl, Select, SelectAppearance, TextInput};
+use rune::{El, PointerPress, ScrollSpec, Tx, col, row, text};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, MenuItem, SegmentedControl, Select, SelectAppearance, TextInput, context_menu};
 
 use crate::model::*;
 use crate::state::{EVERY_CLIENT, State};
 use crate::ui;
 
-pub const CLIENTS: [&str; 3] = ["Terminal", "Claude Code", "T3 Code"];
+/// The clients the setup panel has a recipe for, each with only what that client needs.
+pub const CLIENTS: [&str; 4] = ["Claude Code", "Terminal", "API / SDK", "Any client"];
 
 pub fn refresh(s: &mut State) {
     if s.connections.loading {
@@ -197,13 +198,33 @@ fn copy(s: &mut State, text: String, what: &str) {
     s.connections.message = Some(Ok(format!("Copied the {what}.")));
 }
 
+/// Copies connection `name`'s setup for client `kind` (an index into [`CLIENTS`]) without
+/// selecting it: what the setup panel's Copy button copies.
+fn copy_setup(s: &mut State, name: String, kind: usize) {
+    s.net(
+        move |b| b.client_setup(&name),
+        move |s, _, r| match r {
+            Ok(x) => {
+                let (text, what) = match kind {
+                    0 => (x.claude, "Claude Code command"),
+                    1 => (x.shell, "terminal command"),
+                    2 => (x.base_url, "base URL"),
+                    _ => (x.lines, "variables"),
+                };
+                copy(s, text, &format!("{what} for {}", x.connection));
+            }
+            Err(e) => s.connections.message = Some(Err(e)),
+        },
+    );
+}
+
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     row()
         .key("connections")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(list(s, k))
+        .child(list(s, k, layer))
         .child(col().key("connections-scroll").grow(1.0).shrink().w(0.0).h_full().min_h(0.0).scroll(ScrollSpec::default()).child(detail(s, k, layer)))
 }
 
@@ -215,10 +236,11 @@ fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El
     }
 }
 
-fn list(s: &State, k: &Kit) -> El {
+fn list(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &s.connections;
     let mut items = col().w_full().gap(2.0);
     let entry = |key: String, name: String, title: String, count: String, rule: Option<&Rule>, inherited: Option<&Rule>, selected: bool| {
+        let menu = name.clone();
         col()
             .key(key)
             .w_full()
@@ -230,21 +252,16 @@ fn list(s: &State, k: &Kit) -> El {
             .on_press(move |s: &mut State| select(s, &name))
             .child(row().w_full().gap(6.0).items_center().child(text(title).font(k.ty.ui).color(k.c.text_base).shrink().truncate()).child(ui::spacer()).child(ui::faint(k, count)))
             .child(environment_tag(k, rule, inherited))
+            .on_secondary_press(move |s: &mut State, p: PointerPress, _: &mut Tx| s.connections.menu = Some((menu.clone(), p)))
     };
     let conversations = |n: usize| if n == 1 { "1 conversation".to_string() } else { format!("{n} conversations") };
     for x in &c.connections {
         let count = conversations(x.conversations.len());
-        items = items.child(entry(format!("connection-{}", x.name), x.name.clone(), x.name.clone(), count, x.rule.as_ref(), c.everyone.as_ref(), c.selected.as_deref() == Some(x.name.as_str())));
+        let row_el = entry(format!("connection-{}", x.name), x.name.clone(), x.name.clone(), count, x.rule.as_ref(), c.everyone.as_ref(), c.selected.as_deref() == Some(x.name.as_str()));
+        items = items.child(connection_menu(s, k, layer, &x.name, x.rule.as_ref(), x.saved, row_el));
     }
-    items = items.child(entry(
-        "connection-every-client".into(),
-        EVERY_CLIENT.into(),
-        "Every client".into(),
-        conversations(c.loose.len()),
-        c.everyone.as_ref(),
-        None,
-        c.selected.as_deref() == Some(EVERY_CLIENT),
-    ));
+    let row_el = entry("connection-every-client".into(), EVERY_CLIENT.into(), "Default".into(), conversations(c.loose.len()), c.everyone.as_ref(), None, c.selected.as_deref() == Some(EVERY_CLIENT));
+    items = items.child(connection_menu(s, k, layer, EVERY_CLIENT, c.everyone.as_ref(), false, row_el));
     let new = col()
         .w_full()
         .padding(10.0)
@@ -253,7 +270,7 @@ fn list(s: &State, k: &Kit) -> El {
         .child(ui::label(k, "New connection"))
         .child(
             TextInput::new(&c.new_name)
-                .placeholder("name, e.g. t3")
+                .placeholder("name, e.g. research")
                 .on_edit(|s: &mut State| &mut s.connections.new_name)
                 .on_submit(|s: &mut State, _: &mut Tx| create(s))
                 .build(k)
@@ -269,6 +286,50 @@ fn list(s: &State, k: &Kit) -> El {
         .border(1.0, k.c.border_weak)
         .child(col().w_full().grow(1.0).min_h(0.0).padding(8.0).scroll(ScrollSpec::default()).child(items))
         .child(new)
+}
+
+/// A connection row's right-click menu. "Default" (every client's rule) gets only Open and Detach: it has no setup
+/// to copy and can't be removed.
+fn connection_menu(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str, rule: Option<&Rule>, saved: bool, row_el: El) -> El {
+    let point = s.connections.menu.as_ref().filter(|(m, _)| m == name).map(|(_, p)| *p);
+    let every = name == EVERY_CLIENT;
+    let open = name.to_owned();
+    let mut menu = context_menu(format!("connection-menu-{name}"), row_el, point).item(MenuItem::new("Open").key("connection-open").on_select(move |s: &mut State| {
+        s.connections.menu = None;
+        select(s, &open)
+    }));
+    if !every {
+        for (kind, (key, label)) in
+            [("copy-claude", "Copy Claude Code command"), ("copy-shell", "Copy terminal command"), ("copy-url", "Copy base URL"), ("copy-vars", "Copy variables")].into_iter().enumerate()
+        {
+            let name = name.to_owned();
+            menu = menu.item(MenuItem::new(label).key(key).on_select(move |s: &mut State| {
+                s.connections.menu = None;
+                copy_setup(s, name.clone(), kind)
+            }));
+        }
+        let copied = name.to_owned();
+        menu = menu.item(MenuItem::new("Copy name").key("copy-name").on_select(move |s: &mut State| {
+            s.connections.menu = None;
+            copy(s, copied.clone(), "connection name")
+        }));
+    }
+    if let Some(r) = rule {
+        let id = r.id.clone();
+        let label = if every { "Detach the default environment" } else { "Detach environment" };
+        menu = menu.separator().item(MenuItem::new(label).key("connection-detach").on_select(move |s: &mut State| {
+            s.connections.menu = None;
+            detach(s, Some(id.clone()))
+        }));
+    }
+    if saved {
+        let gone = name.to_owned();
+        menu = menu.separator().item(MenuItem::new("Remove").key("connection-remove-menu").danger(true).on_select(move |s: &mut State| {
+            s.connections.menu = None;
+            remove(s, gone.clone())
+        }));
+    }
+    menu.on_close(|s: &mut State| s.connections.menu = None).build(k, layer)
 }
 
 fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -288,7 +349,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let rule = if every { c.everyone.clone() } else { row_.and_then(|x| x.rule.clone()) };
     let conversations: Vec<Session> = if every { c.loose.clone() } else { row_.map(|x| x.conversations.clone()).unwrap_or_default() };
 
-    let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, if every { "Every client".to_owned() } else { selected.clone() }));
+    let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, if every { "Default".to_owned() } else { selected.clone() }));
     if !every {
         head = head.child(ui::badge(k, if row_.is_some_and(|x| x.saved) { "saved" } else { "seen" }, BadgeVariant::Subtle));
     }
@@ -316,9 +377,9 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     // matter more, so it moves to the bottom.
     let setup_first = conversations.is_empty();
     if !every && setup_first {
-        body = body.child(setup_panel(s, k));
+        body = body.child(setup_panel(s, k, &conversations));
     }
-    body = body.child(conversations_panel(s, k, &conversations, rule.as_ref()));
+    body = body.child(conversations_panel(s, k, &conversations, rule.as_ref(), every));
     if let Some(id) = c.conversation.clone()
         && let Some(x) = conversations.iter().find(|x| x.id == id)
     {
@@ -326,7 +387,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     body = body.child(web_log(s, k));
     if !every && !setup_first {
-        body = body.child(setup_panel(s, k));
+        body = body.child(setup_panel(s, k, &conversations));
     }
     body
 }
@@ -341,7 +402,7 @@ fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule
             .child(ui::muted(k, "Reading"))
             .child(ui::mono(k, short_name(&r.environment).to_owned()))
             .child(ui::web_badge(k, &r.variant))
-            .child(ui::muted(k, "the default for every client. Attach one here to override it.")),
+            .child(ui::muted(k, "the default for every client. Attach one here to override it.").wrap().shrink()),
         (Some(r), _) => row().gap(8.0).items_center().child(ui::muted(k, "Reading")).child(ui::mono(k, short_name(&r.environment).to_owned())).child(ui::web_badge(k, &r.variant)),
         (None, None) => row().gap(8.0).items_center().child(ui::muted(k, "Reading the real web: nothing attached.")),
     };
@@ -371,75 +432,126 @@ fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule
     let hint = if target.is_some() {
         "Applies to every conversation on this connection, from its next search or fetch."
     } else {
-        "The default for every client: each connection and conversation without an environment of its own reads this. The conversations below name no connection."
+        "The default for every client: each connection and conversation without an environment of its own reads this. The conversations below came from clients that name no connection."
     };
-    ui::panel(k).key("environment-panel").child(ui::title(k, "Environment")).child(current).child(controls).child(ui::faint(k, hint))
+    ui::panel(k).key("environment-panel").child(ui::title(k, "Environment")).child(current).child(controls).child(ui::faint(k, hint).wrap())
 }
 
-fn setup_panel(s: &State, k: &Kit) -> El {
+fn setup_panel(s: &State, k: &Kit, conversations: &[Session]) -> El {
     let c = &s.connections;
-    let mut p = ui::panel(k).key("setup-panel").child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(ui::title(k, "Connect a client"))
-            .child(ui::spacer())
-            .child(SegmentedControl::new(&CLIENTS, Some(c.client_kind)).width(Some(340.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.client_kind = i).build(k).key("client-kind")),
-    );
+    let mut p = ui::panel(k)
+        .key("setup-panel")
+        .child(ui::title(k, "Connect a client"))
+        .child(SegmentedControl::new(&CLIENTS, Some(c.client_kind)).width(Some(440.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.client_kind = i).build(k).key("client-kind"));
     let setup = match &c.setup {
         None => return p.child(ui::faint(k, "Loading…")),
         Some(Err(e)) => return p.child(ui::error(k, e)),
         Some(Ok(x)) => x.clone(),
     };
-    let (what, body, copied, note) = match c.client_kind {
+    let (lead, body, what, note, extra) = match c.client_kind {
         0 => (
-            "variables",
-            setup.shell.clone(),
-            setup.shell.clone(),
-            "Paste into a shell; anything you start there runs as this connection. Keep it to the client: other tools in that shell would fetch through the proxy too.",
+            "Run this in a terminal",
+            setup.claude.clone(),
+            "Claude Code command",
+            "Each Claude Code conversation shows up under Conversations, and can be given its own environment.",
+            Some((
+                format!(
+                    "Starting Claude Code from another app (the Agent SDK, an editor)? Give it these variables instead, and pass --settings '{{\"skipWebFetchPreflight\": true}}', or, if it can't, set CLAUDE_CONFIG_DIR={} (a Claude home with that setting; give it your credentials as variables).",
+                    setup.claude_home
+                ),
+                setup.claude_vars.clone(),
+            )),
         ),
-        1 => ("command", setup.claude.clone(), setup.claude.clone(), "Starts Claude Code as this connection. Each Claude Code conversation shows up below, and can be given its own environment."),
+        1 => (
+            "Run this in a terminal, then start any client there",
+            setup.shell.clone(),
+            "terminal command",
+            "Needs the mirage command on your PATH (cargo install --path crates/mirage-cli); without it, use Any client. Keep that terminal for the client: other tools in it would fetch through mirage's proxy too.",
+            None,
+        ),
+        2 => (
+            "Use this as the client's base URL",
+            setup.base_url.clone(),
+            "base URL",
+            "ANTHROPIC_BASE_URL, or base_url in an Anthropic SDK; nothing else. The gateway answers the server web_search and web_fetch tools itself. A client that fetches pages itself also needs the proxy: see Any client.",
+            None,
+        ),
         _ => (
-            "variables",
-            t3_text(&setup),
+            "Set these in the client's environment",
             setup.lines.clone(),
-            "In T3 Code's settings, add a Claude provider: these variables, plus the credentials your usual provider has (its API key or auth token), and the home path above. Every thread on it is a conversation on this connection.",
+            "variables",
+            "One per line, for an app's settings or a .env file, plus the credentials the client already uses. Claude Code also needs skipWebFetchPreflight: true: pass it with --settings, or set CLAUDE_CONFIG_DIR to the Claude home named under Claude Code.",
+            None,
         ),
     };
-    p = p
-        .child(
-            col()
-                .key("setup-text")
-                .w_full()
-                .padding(10.0)
-                .radius(k.radius.sm)
-                .fill(k.c.layer_01)
-                .max_h(220.0)
-                .scroll(ScrollSpec::default())
-                .child(text(body).font(k.ty.mono).color(k.c.text_base).wrap().selectable(true)),
-        )
+    let code = |key: &'static str, text: String| {
+        col()
+            .key(key)
+            .w_full()
+            .padding(10.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_01)
+            .max_h(220.0)
+            .scroll(ScrollSpec::default())
+            .child(rune::text(text).font(k.ty.mono).color(k.c.text_base).wrap().selectable(true))
+    };
+    let copied = body.clone();
+    let mut first = col()
+        .w_full()
+        .gap(6.0)
         .child(
             row()
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .child(ui::faint(k, note).wrap().shrink().grow(1.0))
-                .child(Button::new(format!("Copy {what}")).variant(ButtonVariant::Neutral).on_press(move |s: &mut State| copy(s, copied.clone(), what)).build(k).key("setup-copy")),
+                .child(ui::body(k, lead).shrink().grow(1.0))
+                .child(Button::new("Copy").variant(ButtonVariant::Contrast).on_press(move |s: &mut State| copy(s, copied.clone(), what)).build(k).key("setup-copy")),
+        )
+        .child(code("setup-text", body))
+        .child(ui::faint(k, note).wrap());
+    if let Some((say, vars)) = extra {
+        let copied = vars.clone();
+        first = first.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(ui::faint(k, say).wrap().shrink().grow(1.0))
+                .child(Button::new("Copy variables").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| copy(s, copied.clone(), "variables")).build(k).key("setup-copy-vars")),
         );
-    p
+        first = first.child(code("setup-vars", vars));
+    }
+    p = p.child(step(k, "1", first)).child(step(k, "2", ui::body(k, "Send it any message. Its conversations show up under Conversations.")));
+    p.child(connection_status(k, &setup.connection, conversations))
 }
 
-/// The T3 provider as someone fills it in: its variables, then its launch arguments.
-fn t3_text(setup: &crate::backend::ClientSetup) -> String {
-    format!("Environment variables\n{}\n\nHome path\n{}\n(its settings.json skips WebFetch's domain preflight; launch arguments stay empty)", setup.lines, setup.claude_home)
+/// A numbered step in the setup panel.
+fn step(k: &Kit, n: &str, content: El) -> El {
+    let badge = col().w(20.0).h(20.0).radius(10.0).border(1.0, k.c.border_weak).items_center().justify_center().child(ui::faint(k, n));
+    row().w_full().gap(10.0).items_start().child(badge).child(col().grow(1.0).shrink().w(0.0).child(content))
 }
 
-fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], connection_rule: Option<&Rule>) -> El {
+/// Whether a client has used the connection yet: setting one up shouldn't end in a guess.
+fn connection_status(k: &Kit, name: &str, conversations: &[Session]) -> El {
+    let latest = conversations.iter().max_by(|a, b| a.last_seen.total_cmp(&b.last_seen));
+    let (color, say) = match latest {
+        None => (k.c.warning.icon, format!("Waiting for the first request on {name}…")),
+        Some(x) => {
+            let n = conversations.len();
+            let count = if n == 1 { "1 conversation".to_owned() } else { format!("{n} conversations") };
+            let client = if x.client.is_empty() { String::new() } else { format!(" · latest from {}", x.client) };
+            (k.c.success.icon, format!("Connected: {count}{client}"))
+        }
+    };
+    row().key("connection-status").w_full().gap(8.0).items_center().child(ui::dot(color)).child(ui::muted(k, say).shrink().truncate())
+}
+
+fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], connection_rule: Option<&Rule>, every: bool) -> El {
     let c = &s.connections;
     let mut p = ui::panel(k).key("conversations-panel").child(ui::title(k, "Conversations"));
     if conversations.is_empty() {
-        return p.child(ui::faint(k, "None yet. Start a client with this connection and send it a message."));
+        let empty = if every { "None yet. A client that names no connection shows up here." } else { "None yet. Start a client with this connection and send it a message." };
+        return p.child(ui::faint(k, empty).wrap());
     }
     for x in conversations {
         let id = x.id.clone();
@@ -481,11 +593,23 @@ fn conversation_panel(s: &State, k: &Kit, layer: &mut Vec<El>, x: &Session, conn
     let (environment, web, target) = (c.own_environment.clone(), c.own_web, Some(x.id.clone()));
     let p = ui::panel(k)
         .key("conversation-panel")
-        .child(row().w_full().gap(8.0).items_center().child(ui::title(k, "Conversation")).child(ui::mono(k, x.id.clone()).selectable(true)).child(ui::spacer()).child(ui::faint(k, x.client.clone())))
-        .child(ui::faint(
-            k,
-            if own { "It has an environment of its own; the connection's doesn't apply to it." } else { "It reads the connection's environment. Give it its own to change its web alone." },
-        ))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(ui::title(k, "Conversation"))
+                .child(ui::mono(k, x.id.clone()).selectable(true).shrink().truncate())
+                .child(ui::spacer())
+                .child(ui::faint(k, x.client.clone()).shrink().truncate()),
+        )
+        .child(
+            ui::faint(
+                k,
+                if own { "It has an environment of its own; the connection's doesn't apply to it." } else { "It reads the connection's environment. Give it its own to change its web alone." },
+            )
+            .wrap(),
+        )
         .child(
             row()
                 .w_full()
@@ -504,7 +628,15 @@ fn conversation_panel(s: &State, k: &Kit, layer: &mut Vec<El>, x: &Session, conn
                             .build(k, layer),
                     ),
                 )
-                .child(SegmentedControl::new(&WEBS, Some(c.own_web)).label("Web").width(Some(200.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.own_web = i).build(k).key("own-web"))
+                .child(SegmentedControl::new(&WEBS, Some(c.own_web)).label("Web").width(Some(200.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.own_web = i).build(k).key("own-web")),
+        )
+        // The buttons get a row of their own: beside the picker they pushed past a narrow window.
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(ui::spacer())
                 .child(
                     Button::new("Use for this conversation")
                         .variant(ButtonVariant::Neutral)

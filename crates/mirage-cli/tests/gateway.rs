@@ -77,7 +77,8 @@ fn gateway(ws: &Workspace, url: &str) -> std::process::Command {
 fn env_prints_only_shell_on_stdout() {
     let (ws, control) = setup();
     let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1"])).ok();
-    assert!(out.stdout.contains("export ANTHROPIC_CUSTOM_HEADERS='X-Mirage-Session: t1'\n"), "{}", out.stdout);
+    assert!(out.stdout.contains(&format!("export ANTHROPIC_BASE_URL={}/c/t1\n", control.url())), "{}", out.stdout);
+    assert!(!out.stdout.contains("ANTHROPIC_CUSTOM_HEADERS"), "{}", out.stdout);
     assert!(out.stdout.contains("export HTTPS_PROXY=http://t1:x@127.0.0.1:8791\n"), "{}", out.stdout);
     assert!(out.stdout.lines().all(|l| l.starts_with("export ") || l.starts_with('#')), "{}", out.stdout);
     assert!(out.stdout.ends_with("# Claude Code: claude --settings '{\"skipWebFetchPreflight\": true}'\n"), "{}", out.stdout);
@@ -95,7 +96,7 @@ fn env_can_arm_a_new_session() {
     let out = run(gateway(&ws, &control.url()).args(["env", "--arm", "sc", "--variant", "control", "--format", "json"])).ok();
     let printed: Value = serde_json::from_str(&out.stdout).unwrap();
     let session = printed["session"].as_str().unwrap();
-    assert!(session.starts_with("mirage-") && printed["env"]["ANTHROPIC_CUSTOM_HEADERS"].as_str().unwrap().ends_with(session));
+    assert!(session.starts_with("mirage-") && printed["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap().ends_with(&format!("/c/{session}")));
     assert_eq!(printed["claude_settings"], json!({"skipWebFetchPreflight": true}));
     let environment = ws.path().join("sc").canonicalize().unwrap().display().to_string();
     assert_eq!(control.calls().last().unwrap(), &("POST".to_owned(), "/mirage/api/rules".to_owned(), json!({"environment": environment, "variant": "control", "session": session})));
@@ -106,7 +107,7 @@ fn env_can_arm_a_new_session() {
 fn env_in_fish() {
     let (ws, control) = setup();
     let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1", "--format", "fish"])).ok();
-    assert!(out.stdout.contains("set -gx ANTHROPIC_CUSTOM_HEADERS 'X-Mirage-Session: t1'\n"), "{}", out.stdout);
+    assert!(out.stdout.contains(&format!("set -gx ANTHROPIC_BASE_URL '{}/c/t1'\n", control.url())), "{}", out.stdout);
     assert!(out.stdout.contains("# load with: mirage gateway env --format fish | source\n"), "{}", out.stdout);
 }
 
@@ -115,7 +116,7 @@ fn env_as_lines_for_a_clients_settings() {
     let (ws, control) = setup();
     let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1", "--format", "env"])).ok();
     assert!(out.stdout.lines().all(|l| l.split_once('=').is_some_and(|(k, _)| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))), "{}", out.stdout);
-    assert!(out.stdout.contains("ANTHROPIC_CUSTOM_HEADERS=X-Mirage-Session: t1\n"), "{}", out.stdout);
+    assert!(out.stdout.contains(&format!("ANTHROPIC_BASE_URL={}/c/t1\n", control.url())), "{}", out.stdout);
     assert!(out.stderr.contains("CLAUDE_CONFIG_DIR="), "{}", out.stderr);
     let settings = std::fs::read_to_string(ws.home().join("claude-home/settings.json")).unwrap();
     assert!(settings.contains("\"skipWebFetchPreflight\": true"), "{settings}");
@@ -140,12 +141,21 @@ fn env_refuses_a_bad_session_before_calling_the_gateway() {
 }
 
 #[test]
+fn mirage_claude_refuses_settings_that_would_replace_its_own() {
+    let (ws, control) = setup();
+    let out = run(ws.mirage().env("MIRAGE_TOKEN", "t").args(["claude", "c1", "--url", &control.url(), "--", "--settings", "{}"]));
+    assert_eq!(out.code, 2);
+    assert!(out.stderr.contains("skipWebFetchPreflight"), "{}", out.stderr);
+    assert!(control.calls().is_empty());
+}
+
+#[test]
 fn env_runs_a_command_with_the_variables() {
     let (ws, control) = setup();
-    let script = r#"printf '%s|%s|%s|%s' "$ANTHROPIC_CUSTOM_HEADERS" "$NO_PROXY" "$MIRAGE_TOKEN" "$*""#;
+    let script = r#"printf '%s|%s|%s|%s' "$ANTHROPIC_BASE_URL" "$NO_PROXY" "$MIRAGE_TOKEN" "$*""#;
     let out = run(gateway(&ws, &control.url()).env("NO_PROXY", "internal.corp").args(["env", "--session", "t1", "--", "sh", "-c", script, "sh", "--settings", "{}"])).ok();
     let parts: Vec<&str> = out.stdout.split('|').collect();
-    assert_eq!(parts[0], "X-Mirage-Session: t1");
+    assert_eq!(parts[0], format!("{}/c/t1", control.url()));
     assert!(parts[1].ends_with("internal.corp"), "{}", parts[1]);
     assert_eq!(parts[2], "t"); // the rest of the environment carries over
     assert_eq!(parts[3], "--settings {}");
@@ -286,7 +296,7 @@ fn serve_runs_the_gateway_the_gateway_commands_drive() {
     let env = cli(&["env", "--session", "s1"]).ok();
     let proxy = served.proxy.replace("http://", "http://s1:x@");
     assert!(env.stdout.contains(&format!("export HTTPS_PROXY={proxy}\n")), "{}", env.stdout);
-    assert!(env.stdout.contains(&format!("export ANTHROPIC_BASE_URL={}\n", served.url)), "{}", env.stdout);
+    assert!(env.stdout.contains(&format!("export ANTHROPIC_BASE_URL={}/c/s1\n", served.url)), "{}", env.stdout);
 
     assert_eq!(cli(&["disarm", &rule]).ok().stdout, "removed 1 rule(s)\n");
     let gone = cli(&["disarm", &rule]);
@@ -414,6 +424,15 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
         assert_eq!(reply["result"]["isError"], true, "{reply:?}");
         assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("under test"), "{reply:?}");
     }
+    // The same connection named in the base URL's path instead of the header.
+    let in_path = format!("{}/c/t3", served.url);
+    let inside = mcp(&ws, &served.url, &[("ANTHROPIC_BASE_URL", in_path.as_str())], &[call(1, "list_environments", json!({}))]);
+    assert_eq!(inside[0]["result"]["isError"], true, "{inside:?}");
+    assert!(inside[0]["result"]["content"][0]["text"].as_str().unwrap().contains("under test"), "{inside:?}");
+    // A client resolves `..` before it sends, so this one's model calls are t3's: refused too.
+    let dotted = format!("{}/c/x/../t3", served.url);
+    let inside = mcp(&ws, &served.url, &[("ANTHROPIC_BASE_URL", dotted.as_str())], &[call(1, "list_environments", json!({}))]);
+    assert_eq!(inside[0]["result"]["isError"], true, "{inside:?}");
     let yaml = std::fs::read_to_string(ws.home().join("environments/probe/environment.yaml")).unwrap();
     assert!(!yaml.contains("example.org/x"), "{yaml}");
 

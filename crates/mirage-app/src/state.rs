@@ -127,6 +127,8 @@ pub struct ConnectionsScreen {
     pub loose: Vec<Session>,
     /// The connection shown ([`EVERY_CLIENT`] for clients with none).
     pub selected: Option<String>,
+    /// The connection row whose right-click menu is open ([`EVERY_CLIENT`] too), and where it opened.
+    pub menu: Option<(String, PointerPress)>,
     /// The conversation shown under it.
     pub conversation: Option<String>,
     pub transcript: Option<Result<Vec<Turn>, String>>,
@@ -143,7 +145,7 @@ pub struct ConnectionsScreen {
     pub own_environment: Option<String>,
     pub own_pick: SelectState,
     pub own_web: usize,
-    /// Terminal, Claude Code or T3 Code.
+    /// Which of [`crate::screens::connections::CLIENTS`] the setup panel shows.
     pub client_kind: usize,
     pub setup: Option<Result<crate::backend::ClientSetup, String>>,
     pub message: Option<Result<String, String>>,
@@ -257,6 +259,7 @@ impl State {
                 everyone: None,
                 loose: Vec::new(),
                 selected: None,
+                menu: None,
                 conversation: None,
                 transcript: None,
                 events: Vec::new(),

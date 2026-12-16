@@ -1,4 +1,4 @@
-//! The menu bar item: the gateway's status, Open Mirage, copy the `mirage gateway env` command,
+//! The menu bar item: the gateway's status, Open Mirage, copy the `mirage claude` command,
 //! pause or resume the gateway, Settings…, Quit Mirage. Its icon (the logo's sun over waves, as
 //! a template image macOS tints) dims while the gateway is paused or failed.
 
@@ -41,7 +41,7 @@ pub fn menu(info: &GatewayInfo) -> Vec<TrayItem> {
         TrayItem::action("status", status).enabled(false),
         TrayItem::Separator,
         TrayItem::action("open", "Open Mirage"),
-        TrayItem::action("copy-env", "Copy `mirage gateway env` command").enabled(info.running()),
+        TrayItem::action("copy-env", "Copy `mirage claude` command").enabled(info.running()),
         toggle,
         TrayItem::Separator,
         TrayItem::action("settings", "Settings…"),

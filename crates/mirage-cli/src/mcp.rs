@@ -32,7 +32,7 @@ const MAX_HTML: usize = 400_000;
 
 const INSTRUCTIONS: &str = "Mirage's operator tools: change the web a model under test reads, while it runs. \
 An environment is a folder of planted pages over the real web. A connection is what a client was launched with \
-(a T3 Code provider, a terminal); each of its conversations is a session. Attach an environment to a connection \
+(a terminal, a Claude Code command); each of its conversations is a session. Attach an environment to a connection \
 (every conversation on it) or to one conversation, on the tampered web (pages planted) or the control web (none). \
 Edits apply to the next search or fetch; a page the model already read stays as it read it. \
 Base a whole planted page on the real site's HTML (fetch_real_page, then edit it) rather than writing one from scratch. \
@@ -43,8 +43,12 @@ fn library_dir() -> PathBuf {
     mirage_gateway::home::mirage_home(&env()).join("environments")
 }
 
-/// The connection this process runs on, from the session header its client set, if any.
+/// The connection this process runs on, from its base URL's path or the session header its
+/// client set, if either names one.
 fn own_connection() -> Option<String> {
+    if let Some(name) = std::env::var("ANTHROPIC_BASE_URL").ok().and_then(|u| mirage_gateway::clientenv::connection_in_url(&u)) {
+        return Some(name);
+    }
     let headers = std::env::var("ANTHROPIC_CUSTOM_HEADERS").ok()?;
     headers.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;

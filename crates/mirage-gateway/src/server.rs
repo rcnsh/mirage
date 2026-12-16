@@ -20,6 +20,7 @@ use mirage_core::Variant;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::clientenv::CONNECTION_PREFIX;
 use crate::clientfetch::Tap;
 use crate::gateway::{CALLER_HEADER, Gateway, Published, SESSION_HEADER, TOKEN_HEADER, who};
 use crate::messages::{UpstreamError, accumulate, render_sse, sse_events, truthy};
@@ -47,7 +48,10 @@ async fn entry(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     if path == "/mirage/api" || path.starts_with("/mirage/api/") {
         return control(&gw, req).await;
     }
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
+    if let Err(resp) = connection_from_path(&mut parts) {
+        return resp;
+    }
     let raw = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(raw) => raw,
         Err(e) => return json_response(400, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": format!("couldn't read the request body: {e}")}})),
@@ -62,6 +66,34 @@ async fn entry(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         return passthrough(&gw, &parts, body, None).await;
     }
     passthrough(&gw, &parts, raw, None).await
+}
+
+/// Takes a [`CONNECTION_PREFIX`] off the request's path and sets the session header from it, so
+/// everything after reads the request as the client sent it to a plain base URL. A request whose
+/// path and header name different connections is refused, rather than put on either one's web.
+fn connection_from_path(parts: &mut Parts) -> Result<(), Response> {
+    let Some(rest) = parts.uri.path().strip_prefix(CONNECTION_PREFIX) else { return Ok(()) };
+    let bad = |message: String| json_response(400, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}));
+    let (name, path) = rest.split_once('/').map_or((rest, "/".to_owned()), |(n, p)| (n, format!("/{p}")));
+    let name = crate::clientenv::check_session(name).map_err(|e| bad(format!("the connection in the URL path: {e}")))?.to_owned();
+    if let Some(header) = parts.headers.get(SESSION_HEADER)
+        && header.to_str().ok().map(str::trim) != Some(name.as_str())
+    {
+        return Err(bad(format!("the URL path names connection {name:?} but {SESSION_HEADER} names {header:?}; set one of them")));
+    }
+    if path == "/mirage" || path.starts_with("/mirage/") {
+        // The control API answers on its own path only.
+        return Err(json_response(404, &json!({"type": "error", "error": {"type": "not_found_error", "message": "the control API isn't under a connection's path"}})));
+    }
+    let path_and_query = match parts.uri.query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path,
+    };
+    let mut uri = parts.uri.clone().into_parts();
+    uri.path_and_query = Some(path_and_query.parse().map_err(|e| bad(format!("bad path: {e}")))?);
+    parts.uri = http::Uri::from_parts(uri).map_err(|e| bad(format!("bad path: {e}")))?;
+    parts.headers.insert(SESSION_HEADER, HeaderValue::from_str(&name).expect("a checked session name is a valid header value"));
+    Ok(())
 }
 
 fn upstream_url(upstream: &str, parts: &Parts) -> String {

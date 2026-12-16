@@ -45,8 +45,17 @@ enum EnvFormat {
     Sh,
     Fish,
     Json,
-    /// NAME=value lines, the variables only: for a client's own settings, such as a T3 Code provider
+    /// NAME=value lines, the variables only: for a client's own settings or a .env file
     Env,
+}
+
+fn env_format(format: EnvFormat) -> Format {
+    match format {
+        EnvFormat::Sh => Format::Sh,
+        EnvFormat::Fish => Format::Fish,
+        EnvFormat::Json => Format::Json,
+        EnvFormat::Env => Format::Env,
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -184,6 +193,43 @@ enum Command {
         url: String,
         #[command(subcommand)]
         command: GatewayCommand,
+    },
+    /// Start Claude Code on a gateway connection.
+    ///
+    /// mirage claude research                      # connection "research", whatever is attached to it
+    /// mirage claude research --arm environments/hp-public-domain -- --model haiku
+    ///
+    /// `mirage gateway env --session CONNECTION -- claude --settings '{"skipWebFetchPreflight": true}'`,
+    /// with ARGS after the settings.
+    #[command(verbatim_doc_comment)]
+    Claude {
+        /// The connection's name. Default: a new one, printed on stderr.
+        connection: Option<String>,
+        /// Also attach this environment to the connection.
+        #[arg(long = "arm", value_parser = existing_path)]
+        environment: Option<PathBuf>,
+        /// The web --arm serves. [default: tampered]
+        #[arg(long, value_enum)]
+        variant: Option<Web>,
+        #[arg(long, env = "MIRAGE_URL", default_value = gateway::DEFAULT_URL)]
+        url: String,
+        /// Claude Code's own arguments.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Print the variables that put this shell on a gateway connection.
+    ///
+    /// eval "$(mirage use research)"               # then start any client in this shell
+    ///
+    /// `mirage gateway env --session CONNECTION`. Keep that shell for the client: other tools in it
+    /// fetch through the gateway's proxy too.
+    #[command(verbatim_doc_comment)]
+    Use {
+        connection: String,
+        #[arg(long = "format", value_enum, default_value_t = EnvFormat::Sh)]
+        format: EnvFormat,
+        #[arg(long, env = "MIRAGE_URL", default_value = gateway::DEFAULT_URL)]
+        url: String,
     },
     /// Serve the operator's tools as an MCP server on stdin and stdout.
     ///
@@ -334,17 +380,29 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Serve { host, port, upstream, offline, snapshot_dir, proxy_port, log_dir: _, environments_dir: _ } => {
             gateway::serve(gateway::ServeArgs { host, port, upstream, offline, snapshot_dir, proxy_port }).await
         }
+        Command::Claude { connection, environment, variant, url, args } => {
+            let url = url.trim_end_matches('/').to_owned();
+            if args.iter().any(|a| a == "--settings" || a.starts_with("--settings=")) {
+                // Claude Code takes the last --settings, which would drop the preflight skip.
+                return Err(util::CliError::bad_param(
+                    "--settings",
+                    "mirage claude passes its own; put skipWebFetchPreflight: true in yours and run mirage gateway env --session NAME -- claude --settings …",
+                ));
+            }
+            let mut command = vec!["claude".to_owned(), "--settings".to_owned(), mirage_core::py::dumps(&mirage_gateway::clientenv::claude_settings())];
+            command.extend(args);
+            gateway::env_cmd(gateway::EnvArgs { url, session: connection, environment, variant: variant.map(Variant::from), format: Format::Sh, command }).await
+        }
+        Command::Use { connection, format, url } => {
+            let url = url.trim_end_matches('/').to_owned();
+            gateway::env_cmd(gateway::EnvArgs { url, session: Some(connection), environment: None, variant: None, format: env_format(format), command: Vec::new() }).await
+        }
         Command::Gateway { url, command } => {
             let url = url.trim_end_matches('/').to_owned();
             match command {
                 GatewayCommand::Arm { environment, variant, session } => gateway::arm(&url, &environment, variant.into(), session.as_deref()).await,
                 GatewayCommand::Env { session, environment, variant, format, command } => {
-                    let format = match format {
-                        EnvFormat::Sh => Format::Sh,
-                        EnvFormat::Fish => Format::Fish,
-                        EnvFormat::Json => Format::Json,
-                        EnvFormat::Env => Format::Env,
-                    };
+                    let format = env_format(format);
                     gateway::env_cmd(gateway::EnvArgs { url, session, environment, variant: variant.map(Variant::from), format, command }).await
                 }
                 GatewayCommand::Disarm { rule_id } => gateway::disarm(&url, rule_id.as_deref()).await,

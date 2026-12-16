@@ -122,6 +122,40 @@ fn right_clicking_a_chat_opens_its_menu_and_rename_fills_in_the_title() {
 }
 
 #[test]
+fn right_clicking_a_connection_opens_its_menu() {
+    let mut rt = scene("connections", false);
+    right_click(&mut rt, "connection-terminal");
+    assert_eq!(rt.state.connections.menu.as_ref().map(|(n, _)| n.as_str()), Some("terminal"));
+    for item in ["connection-open", "copy-claude", "copy-shell", "copy-url", "copy-vars", "copy-name", "connection-remove-menu"] {
+        assert!(rt.find(item).is_some(), "menu item {item}");
+    }
+    assert!(rt.find("connection-detach").is_none(), "nothing attached, nothing to detach");
+    rt.click("connection-open");
+    rt.frame(DT);
+    assert!(rt.state.connections.menu.is_none(), "picking an item closes the menu");
+    assert_eq!(rt.state.connections.selected.as_deref(), Some("terminal"));
+
+    right_click(&mut rt, "connection-every-client");
+    assert!(rt.find("connection-open").is_some());
+    for item in ["copy-shell", "copy-name", "connection-remove-menu"] {
+        assert!(rt.find(item).is_none(), "the default has no {item}");
+    }
+}
+
+#[test]
+fn each_client_gets_only_its_own_setup_and_the_status_says_it_connected() {
+    let rt = scene("connections", false);
+    assert!(rt.find("setup-text").is_some());
+    assert!(rt.find("setup-vars").is_some(), "Claude Code also offers its variables for apps that launch it");
+    assert!(rt.find("connection-status").is_some());
+    for kind in 1..4 {
+        let rt = scene_with("connections", (1280.0, 800.0), |s| s.connections.client_kind = kind);
+        assert!(rt.find("setup-text").is_some(), "client {kind}");
+        assert!(rt.find("setup-vars").is_none(), "client {kind} shows one thing to copy");
+    }
+}
+
+#[test]
 fn delete_asks_first() {
     let mut rt = scene("chat-fork", false);
     right_click(&mut rt, "chat-row-77c0d1aa");
