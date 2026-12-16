@@ -30,6 +30,8 @@ use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
 pub const TOOLS: &str = "WebSearch,WebFetch";
 /// How much of claude's stderr a failed turn keeps, from the end.
 const STDERR_KEEP: usize = 4000;
+/// How long a finished turn waits for the real pages the proxy is still recording into its web.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 const SETTINGS: &str = r#"{"skipWebFetchPreflight": true}"#;
 
 static PUBLIC_ROOTS: LazyLock<String> = LazyLock::new(public_roots);
@@ -156,7 +158,7 @@ impl Engine for ClaudeCodeEngine {
         let session = format!("chat-{}-{}", ctx.chat_id, ctx.node_id);
         let env = self.environment(&session)?;
         // The gateway and the proxy serve this turn's web and log into it until the turn ends, however it ends.
-        let _lease = self.gateway.lend(&ctx.environment, ctx.world.clone(), &session, &format!("chat {}", ctx.chat_id)).map_err(|e| error(e.0))?;
+        let lease = self.gateway.lend(&ctx.environment, ctx.world.clone(), &session, &format!("chat {}", ctx.chat_id)).map_err(|e| error(e.0))?;
         std::fs::create_dir_all(&self.workdir).map_err(|e| error(format!("can't make {}: {e}", self.workdir.display())))?;
 
         let cmd = self.command(&ctx);
@@ -208,6 +210,10 @@ impl Engine for ClaudeCodeEngine {
         }
         reader.flush();
         let status = child.wait().await.map_err(|e| error(format!("waiting for claude: {e}")))?;
+        // Real pages the model read through the proxy land in the web's log once mirage has
+        // recorded them too; the turn's log is saved when it returns, so wait for them a while,
+        // and say so when some never came.
+        let unlogged = lease.settle(SETTLE).await;
         writer.abort();
         let err = tail(&String::from_utf8_lossy(&errors.await.unwrap_or_default()), STDERR_KEEP);
         if reader.error.is_some() || !status.success() {
@@ -216,7 +222,11 @@ impl Engine for ClaudeCodeEngine {
             return Err(error(reader.error.take().unwrap_or_else(|| format!("claude exited with {code}: {detail}"))));
         }
         let Some(claude_session) = reader.session.clone() else { return Err(error("claude reported no session id")) };
-        let meta = Map::from_iter([("claude_session".to_owned(), Value::from(claude_session)), ("mirage_session".to_owned(), Value::from(session))]);
+        let mut meta = Map::from_iter([("claude_session".to_owned(), Value::from(claude_session)), ("mirage_session".to_owned(), Value::from(session))]);
+        if unlogged > 0 {
+            tracing::warn!("{unlogged} real pages were still being recorded when the turn ended; its web log lacks them");
+            meta.insert("unlogged_fetches".to_owned(), Value::from(unlogged));
+        }
         Ok(Turn { messages: reader.messages, stop_reason: reader.stop_reason, meta })
     }
 }

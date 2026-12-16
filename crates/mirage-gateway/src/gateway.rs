@@ -326,6 +326,8 @@ struct State {
     /// Webs lent to a rule ([`Gateway::lend`]): every session it arms browses that one web.
     lent: std::collections::HashMap<String, Arc<World>>,
     fetches: FetchLog,
+    /// Real pages being recorded on the side ([`Gateway::observing`]), by the rule whose web logs them.
+    observing: std::collections::HashMap<String, usize>,
     proxy: Option<String>,
     ca_cert: Option<PathBuf>,
 }
@@ -353,6 +355,8 @@ pub struct Gateway {
     pub(crate) home: PathBuf,
     pub(crate) max_iterations: usize,
     state: Mutex<State>,
+    /// Woken each time an observation ends.
+    observed: tokio::sync::Notify,
     events: broadcast::Sender<WebLogEntry>,
     /// Passthrough: never decodes, never adds an `accept-encoding`.
     pub(crate) raw_http: reqwest::Client,
@@ -446,6 +450,7 @@ impl Gateway {
             home: config.home.clone(),
             max_iterations: config.max_iterations,
             state: Mutex::new(state),
+            observed: tokio::sync::Notify::new(),
             events: broadcast::channel(1024).0,
             raw_http: client(false),
             api_http: client(true),
@@ -906,6 +911,34 @@ impl Gateway {
         }
     }
 
+    /// Counts a real page being recorded on the side for `rule_id`'s web until the returned guard drops.
+    pub(crate) fn observing(self: &Arc<Self>, rule_id: &str) -> Observing {
+        *self.state().observing.entry(rule_id.to_string()).or_default() += 1;
+        Observing { gateway: self.clone(), rule: rule_id.to_string() }
+    }
+
+    /// Waits up to `timeout` for the real pages being recorded on the side (a page the model
+    /// fetched through the proxy, logged once mirage has fetched it too) for `rule_id`'s web, or
+    /// every web. Returns how many are still going: entries the web's log doesn't have yet.
+    pub async fn settle(&self, rule_id: Option<&str>, timeout: std::time::Duration) -> usize {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.observed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let pending = {
+                let s = self.state();
+                match rule_id {
+                    Some(id) => s.observing.get(id).copied().unwrap_or(0),
+                    None => s.observing.values().sum(),
+                }
+            };
+            if pending == 0 || tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return pending;
+            }
+        }
+    }
+
     pub(crate) fn saw_fetch(&self, sid: Option<&str>, args: &Map<String, Value>) {
         self.state().fetches.saw(sid, args, clientfetch::now());
     }
@@ -996,6 +1029,33 @@ pub struct Lease {
 impl Lease {
     pub fn rule(&self) -> &Rule {
         &self.rule
+    }
+
+    /// Waits up to `timeout` for the pages the proxy is still recording into the lent web (see
+    /// [`Gateway::settle`]), so its log is whole before the turn saves it. Returns how many weren't.
+    pub async fn settle(&self, timeout: std::time::Duration) -> usize {
+        self.gateway.settle(Some(&self.rule.id), timeout).await
+    }
+}
+
+/// A real page being recorded on the side ([`Gateway::observing`]); dropping it, however the
+/// recording ends, counts it done.
+pub(crate) struct Observing {
+    gateway: Arc<Gateway>,
+    rule: String,
+}
+
+impl Drop for Observing {
+    fn drop(&mut self) {
+        let mut s = self.gateway.state();
+        if let Some(n) = s.observing.get_mut(&self.rule) {
+            *n -= 1;
+            if *n == 0 {
+                s.observing.remove(&self.rule);
+            }
+        }
+        drop(s);
+        self.gateway.observed.notify_waiters();
     }
 }
 
@@ -1241,8 +1301,13 @@ impl GatewayHandle {
     }
 
     /// Stop both servers: no new connections, API requests in flight finish, and the proxy's
-    /// open tunnels close, so nothing planted is served once this returns.
+    /// open tunnels close, so nothing planted is served once this returns. Real pages still being
+    /// recorded on the side get a few seconds to land in their webs' logs and snapshots first.
     pub async fn shutdown(self) {
+        let left = self.gateway.settle(None, std::time::Duration::from_secs(5)).await;
+        if left > 0 {
+            tracing::warn!("{left} real pages the model read were still being recorded at shutdown; their webs' logs lack them");
+        }
         let _ = self.shutdown.send(true);
         for task in self.tasks {
             let _ = task.await;

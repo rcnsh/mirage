@@ -95,17 +95,20 @@ fn request_url(uri: &Uri) -> String {
 
 impl Gateway {
     /// Logs and records, in the background, a real page `who`'s model asked for (its WebFetch call
-    /// streamed past). Nothing happens for traffic the model didn't ask for.
+    /// streamed past). Nothing happens for traffic the model didn't ask for. It counts as pending
+    /// until it lands, so a turn can wait for it before saving its log ([`Gateway::settle`]).
     fn observe_real(&self, who: &Who, rule_id: &str, world: Arc<World>, url: &str) {
         if !self.asked_for(who, url) {
             return;
         }
-        let (gateway, url, rule_id, who) = (self.arc(), url.to_string(), rule_id.to_string(), who.clone());
+        let Some(gateway) = self.arc() else { return };
+        let (url, rule_id, who) = (url.to_string(), rule_id.to_string(), who.clone());
+        // Counted from now until it lands, so a turn ending meanwhile can wait for it (`Gateway::settle`).
+        let pending = gateway.observing(&rule_id);
         tokio::spawn(async move {
+            let _pending = pending;
             world.observe(&url).await;
-            if let Some(gateway) = gateway {
-                gateway.publish(who.key(), &rule_id);
-            }
+            gateway.publish(who.key(), &rule_id);
         });
     }
 

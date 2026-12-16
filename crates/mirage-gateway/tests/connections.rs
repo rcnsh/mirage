@@ -462,6 +462,44 @@ async fn a_real_page_the_model_fetched_through_the_proxy_is_logged_and_recorded(
     assert!(snapshot.get_page(real).unwrap().is_some(), "recorded for a later eval");
 }
 
+/// A live web whose page fetches wait until the test opens the gate.
+struct Gated(std::sync::Arc<tokio::sync::Semaphore>);
+
+impl mirage_core::Live for Gated {
+    fn search<'a>(&'a self, _query: &'a str) -> futures::future::BoxFuture<'a, Result<Vec<mirage_core::SearchHit>, mirage_core::LiveError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> futures::future::BoxFuture<'a, mirage_core::PageRecord> {
+        Box::pin(async move {
+            let _open = self.0.acquire().await.unwrap();
+            mirage_core::PageRecord::ok(url.to_string(), "the real page".to_string(), Some("Real".to_string()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_turn_can_wait_for_the_real_pages_still_being_recorded_into_its_web() {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let real = "https://example.org/real";
+    let reply: common::Reply = msg(vec![json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": real, "prompt": "q"}})], "tool_use", None).into();
+    let h = harness(vec![reply]).await;
+    let env = h.env.load();
+    let snapshot = mirage_core::Snapshot::new(h.snapshots.path().join(env.web_name()));
+    let world = std::sync::Arc::new(mirage_core::World::new(env, Tampered, snapshot, Some(std::sync::Arc::new(Gated(gate.clone())))));
+    let lease = h.gw.gateway().lend(h.env.path(), world.clone(), "turn", "chat 1").unwrap();
+    let main = json!({"model": "claude-opus-5-5", "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "read it"}]});
+    h.post(&main, only_session("turn")).await.text().await.unwrap();
+    assert!(h.gw.proxy_answer(Some("turn"), "GET", real).await.is_none(), "the real web answers the client");
+
+    // The engine has returned, but mirage's own fetch of the page hasn't landed.
+    assert_eq!(lease.settle(std::time::Duration::from_millis(50)).await, 1);
+    assert!(world.events().is_empty());
+    gate.add_permits(1);
+    assert_eq!(lease.settle(std::time::Duration::from_secs(5)).await, 0);
+    assert_eq!(world.events().iter().map(|e| e.target.as_str()).collect::<Vec<_>>(), [real]);
+}
+
 #[tokio::test]
 async fn an_operator_reads_a_conversation_and_is_refused_from_inside_a_test() {
     let h = harness(searched()).await;
