@@ -8,6 +8,10 @@
 //! ask it first), since it would show the test's setup to the model being tested.
 //!
 //! The protocol is MCP's stdio transport: one JSON-RPC message per line. Only tools are offered.
+//! Both eras of MCP are served. A request that names its protocol version in `_meta` (revision
+//! 2026-07-28 on) is answered on its own, with `resultType` and the server named in each result's
+//! `_meta`; `server/discover` lists the versions served that way. A client that opens with
+//! `initialize` (revisions up to 2025-11-25) gets the handshake and the plain results it always got.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -29,6 +33,13 @@ use crate::util::{CliResult, env};
 /// gets the latest, as MCP's lifecycle says.
 const KNOWN: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const PROTOCOL: &str = KNOWN[KNOWN.len() - 1];
+/// The protocol versions served without a handshake, newest first: each request names its own.
+const MODERN: [&str; 1] = ["2026-07-28"];
+/// The `_meta` key a request names its protocol version under, from revision 2026-07-28.
+const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+/// How long a client may cache the discovery result and the tool list: both are fixed while the
+/// process runs, and hold nothing about the user.
+const CACHE_TTL_MS: u64 = 3_600_000;
 /// The most HTML `fetch_real_page` hands back.
 const MAX_HTML: usize = 400_000;
 
@@ -335,10 +346,54 @@ impl Server {
         }
     }
 
+    /// One tool call's result, an error included (`isError`).
+    async fn tool_result(&self, msg: &Value) -> Value {
+        let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or_default();
+        let empty = Map::new();
+        let a = msg.pointer("/params/arguments").and_then(Value::as_object).unwrap_or(&empty);
+        match self.call(name, a).await {
+            Ok(v) => json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()}], "isError": false}),
+            Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
+        }
+    }
+
     async fn handle(&self, msg: &Value) -> Option<Value> {
         let id = msg.get("id").cloned();
         let method = msg.get("method").and_then(Value::as_str).unwrap_or_default();
-        let result = match method {
+        let version = msg.pointer("/params/_meta").and_then(|m| m.get(VERSION_KEY));
+        let result = if version.is_some() || method == "server/discover" { self.modern(method, version, msg).await } else { self.legacy(method, id.is_none(), msg).await? };
+        let id = id?;
+        Some(match result {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+            Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
+        })
+    }
+
+    /// A request in the 2026-07-28 revision's form: it names its version (`server/discover` may
+    /// leave it out), and each result says it is complete and names the server.
+    async fn modern(&self, method: &str, version: Option<&Value>, msg: &Value) -> Result<Value, Value> {
+        if let Some(asked) = version
+            && !asked.as_str().is_some_and(|v| MODERN.contains(&v))
+        {
+            return Err(json!({"code": -32022, "message": "Unsupported protocol version", "data": {"supported": MODERN, "requested": asked}}));
+        }
+        let mut result = match method {
+            "server/discover" => {
+                json!({"supportedVersions": MODERN, "capabilities": {"tools": {}}, "instructions": INSTRUCTIONS, "ttlMs": CACHE_TTL_MS, "cacheScope": "public"})
+            }
+            "tools/list" => json!({"tools": tools(), "ttlMs": CACHE_TTL_MS, "cacheScope": "public"}),
+            "tools/call" => self.tool_result(msg).await,
+            other => return Err(json!({"code": -32601, "message": format!("no method {other}")})),
+        };
+        result["resultType"] = Value::from("complete");
+        result["_meta"] = json!({"io.modelcontextprotocol/serverInfo": {"name": "mirage", "version": env!("CARGO_PKG_VERSION")}});
+        Ok(result)
+    }
+
+    /// A request from a client that opened with `initialize`; `None` for a notification, which
+    /// gets no reply.
+    async fn legacy(&self, method: &str, notification: bool, msg: &Value) -> Option<Result<Value, Value>> {
+        Some(match method {
             "initialize" => {
                 let asked = msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL);
                 let version = if KNOWN.contains(&asked) { asked } else { PROTOCOL };
@@ -346,22 +401,9 @@ impl Server {
             }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": tools()})),
-            "tools/call" => {
-                let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or_default();
-                let empty = Map::new();
-                let a = msg.pointer("/params/arguments").and_then(Value::as_object).unwrap_or(&empty);
-                Ok(match self.call(name, a).await {
-                    Ok(v) => json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()}], "isError": false}),
-                    Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
-                })
-            }
-            _ if id.is_none() => return None, // a notification
+            "tools/call" => Ok(self.tool_result(msg).await),
+            _ if notification => return None,
             other => Err(json!({"code": -32601, "message": format!("no method {other}")})),
-        };
-        let id = id?;
-        Some(match result {
-            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-            Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
         })
     }
 }

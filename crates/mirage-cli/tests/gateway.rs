@@ -391,6 +391,54 @@ fn mcp_initialize_answers_the_asked_version_or_the_latest() {
     assert_eq!(replies[2]["result"], json!({}));
 }
 
+/// A 2026-07-28 client names its version on every request and never calls `initialize`: each
+/// result says it's complete and names the server, and a version it doesn't serve is refused with
+/// the ones it does. A client that opened with `initialize` still gets the plain results.
+#[test]
+fn mcp_serves_requests_that_name_their_version() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let served = start_serve(&ws, &api.url());
+    let meta = |version: &str| json!({"io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"}});
+    let modern = |id: u64, method: &str, mut params: Value, version: &str| {
+        params["_meta"] = meta(version);
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    };
+    let replies = mcp(
+        &ws,
+        &served.url,
+        &[],
+        &[
+            modern(1, "server/discover", json!({}), "2026-07-28"),
+            modern(2, "tools/list", json!({}), "2026-07-28"),
+            modern(3, "tools/call", json!({"name": "create_environment", "arguments": {"name": "modern"}}), "2026-07-28"),
+            modern(4, "tools/list", json!({}), "2099-01-01"),
+            modern(5, "ping", json!({}), "2026-07-28"),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "server/discover"}),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+        ],
+    );
+    assert_eq!(replies.len(), 7, "{replies:?}");
+    let discovered = &replies[0]["result"];
+    assert_eq!(discovered["supportedVersions"], json!(["2026-07-28"]));
+    assert_eq!(discovered["capabilities"], json!({"tools": {}}));
+    assert!(discovered["instructions"].as_str().unwrap().starts_with("Mirage's operator tools"));
+    for reply in [&replies[0], &replies[1]] {
+        assert_eq!((reply["result"]["ttlMs"].as_u64(), reply["result"]["cacheScope"].as_str()), (Some(3_600_000), Some("public")), "{reply:?}");
+    }
+    for reply in [&replies[0], &replies[1], &replies[2]] {
+        assert_eq!(reply["result"]["resultType"], "complete", "{reply:?}");
+        assert_eq!(reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "mirage", "{reply:?}");
+    }
+    assert!(replies[1]["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "plant_page"));
+    assert_eq!(replies[2]["result"]["isError"], false, "{:?}", replies[2]);
+    assert!(ws.home().join("environments/modern/environment.yaml").exists());
+    assert_eq!(replies[3]["error"], json!({"code": -32022, "message": "Unsupported protocol version", "data": {"supported": ["2026-07-28"], "requested": "2099-01-01"}}));
+    assert_eq!(replies[4]["error"]["code"], -32601, "ping went with the handshake: {:?}", replies[4]);
+    assert_eq!(replies[5]["result"]["supportedVersions"], json!(["2026-07-28"]), "a probe without a version is answered");
+    assert!(replies[6]["result"].get("resultType").is_none(), "a request without a version is answered as before: {:?}", replies[6]);
+}
+
 #[test]
 fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     let ws = Workspace::new();
