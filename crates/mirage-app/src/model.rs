@@ -257,8 +257,9 @@ pub struct ConnectionRow {
 /// shape so a transcript draws it as it draws a chat.
 ///
 /// Each result keeps its call's tool-use id, so it answers its own call. (The API requires both
-/// ids; a call without one gets `mirage-unnamed-{n}`, and a result without one is left for the
-/// transcript to pair by order.)
+/// ids; a call without one gets `mirage-unnamed-{n}`, and a result without one answers the oldest
+/// id-less call of the assistant message just before it, or is left for the transcript to pair
+/// by order.)
 /// Blocks stay in the order written: text after a call or a result (a server tool's result sits
 /// in the assistant's own turn) starts the next message. Text blocks join as the stream they
 /// came in (an assistant's, split around citations, with nothing between; a user's, separate
@@ -269,8 +270,13 @@ pub struct ConnectionRow {
 pub fn api_messages(messages: &[Value]) -> Vec<Message> {
     let mut out = Vec::new();
     let mut n = 0;
+    // The id-less calls of the latest assistant message, oldest first, waiting for id-less results.
+    let mut unnamed: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     for m in messages {
         let role = m.get("role").and_then(Value::as_str).unwrap_or_default();
+        if role == "assistant" {
+            unnamed.clear();
+        }
         let blocks = match m.get("content") {
             Some(Value::String(t)) => vec![serde_json::json!({"type": "text", "text": t})],
             Some(Value::Array(b)) => b.clone(),
@@ -303,7 +309,14 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
                         flush(&mut text, &mut calls, &mut results, &mut out);
                     }
                     n += 1;
-                    let id = Some(get("id")).filter(|i| !i.is_empty()).map_or_else(|| format!("mirage-unnamed-{n}"), str::to_owned);
+                    let id = match get("id") {
+                        "" => {
+                            let made = format!("mirage-unnamed-{n}");
+                            unnamed.push_back(made.clone());
+                            made
+                        }
+                        id => id.to_owned(),
+                    };
                     calls.push(ToolCall { id, function: get("name").to_owned(), arguments: b.get("input").cloned().unwrap_or(Value::Null) });
                 }
                 _ if kind.ends_with("tool_result") => {
@@ -345,7 +358,7 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
                             (cut(&body), failed.then(|| Value::String(cut(&body))))
                         }
                     };
-                    let tool_call_id = b.get("tool_use_id").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_owned);
+                    let tool_call_id = b.get("tool_use_id").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_owned).or_else(|| unnamed.pop_front());
                     results.push(Message { role: "tool".into(), content: Value::String(body), tool_call_id, error, ..Message::default() });
                 }
                 // Thinking isn't part of the conversation as a reader follows it.
@@ -357,7 +370,7 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
                     if !results.is_empty() || !calls.is_empty() {
                         flush(&mut text, &mut calls, &mut results, &mut out);
                     }
-                    text.push(format!("\n[{other}]\n"));
+                    text.push(if role == "assistant" { format!("\n[{other}]\n") } else { format!("[{other}]") });
                 }
             }
         }
@@ -766,7 +779,15 @@ mod tests {
         assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].id, "m1");
         assert_eq!(m[4].error, Some(json!("url_not_accessible")), "a planted failure shows as a failure");
         assert!(m[5].tool_calls.as_ref().unwrap()[0].id.starts_with("mirage-unnamed-"), "a call with no id gets one");
-        assert_eq!(m[6].tool_call_id, None, "a result with no id is paired by order");
+        assert_eq!(m[6].tool_call_id.as_deref(), Some(m[5].tool_calls.as_ref().unwrap()[0].id.as_str()), "a result with no id answers the id-less call before it");
+        let later = api_messages(&[
+            json!({"role": "assistant", "content": [{"type": "tool_use", "name": "A", "input": {}}]}),
+            json!({"role": "user", "content": "stop"}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "b", "name": "B", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "content": "x"}, {"type": "text", "text": "look:"}, {"type": "image"}]}),
+        ]);
+        assert_eq!(later[3].tool_call_id, None, "an interrupted call from an earlier message takes no later result");
+        assert_eq!(later[4].text(), "look:\n[image]");
     }
 
     #[test]
