@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 use mirage_core::Environment;
 use mirage_eval::judge::{SCORE_KEYS, SCORER, judge_eval_sample};
-use mirage_eval::{comparison, grouped_metrics, headline, scorer_metrics};
+use mirage_eval::{SampleFate, comparison, grouped_metrics, headline, scorer_metrics};
 use mirage_inspect::{
     ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalSampleLimit, EvalScore, EvalScorer, EvalSpec, EvalStats, EvalStatus, Input,
     LogFinish, ModelOutput, ModelUsage, StopReason, Target, now_utc, now_utc_seconds, short_uuid,
@@ -247,9 +247,10 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
     let path = log_dir.join(eval.log_file_name());
     let mut writer = EvalLogWriter::create(&path, eval, plan)?;
     for sample in &mut samples {
-        let unscored = sample.metadata.contains_key("unscored");
+        // A branch a limit stopped has no final answer to judge.
+        let limited = matches!(SampleFate::of(sample), SampleFate::Unscored(Some(_)));
         if let (Some(judge), Some(name)) = (judge, &judge_name)
-            && !unscored
+            && !limited
             && let Err(e) = judge_eval_sample(judge.model, name, environment, sample).await
         {
             sample.error = Some(EvalError::new(e.to_string(), ""));

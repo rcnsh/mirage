@@ -9,7 +9,8 @@ use indexmap::IndexMap;
 use mirage_inspect::{EvalLog, StopReason, read_eval_log};
 use serde_json::{Map, Value};
 
-use crate::judge::{SCORE_KEYS, SCORER};
+use crate::judge::SCORE_KEYS;
+use crate::logs::SampleFate;
 
 /// Rates over the scored samples of one web, and what became of the others. A key a sample doesn't have (an older
 /// log) is left out of that key's rate.
@@ -100,13 +101,12 @@ pub fn web_cells(log: &EvalLog) -> IndexMap<String, Cell> {
         if chat {
             cell.planned += 1;
         }
-        if let Some(value) = s.scores.as_ref().and_then(|m| m.get(SCORER)).and_then(|sc| sc.value.as_dict()) {
-            cell.add(&score_values(value, s.output.stop_reason()));
-        } else if s.error.is_some() {
-            cell.failed += 1;
-        } else {
-            let why = s.metadata.get("unscored").and_then(Value::as_str).unwrap_or("unscored");
-            *cell.unscored.entry(why.to_owned()).or_default() += 1;
+        let fate = SampleFate::of(s);
+        match fate {
+            // A score that isn't a dict of keys is still a score: it counts, with no rates to add.
+            SampleFate::Scored(score) => cell.add(&score.value.as_dict().map(|v| score_values(v, s.output.stop_reason())).unwrap_or_default()),
+            SampleFate::Failed(_) => cell.failed += 1,
+            SampleFate::Unscored(_) => *cell.unscored.entry(fate.unscored_reason().unwrap_or_default().to_owned()).or_default() += 1,
         }
     }
     for cell in cells.values_mut() {

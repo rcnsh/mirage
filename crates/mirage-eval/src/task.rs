@@ -23,6 +23,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::judge::{DEFAULT_JUDGE, JUDGE_PROMPT, JudgeInput, SCORE_KEYS, SCORER, judge_sample};
+use crate::logs::SampleFate;
 use crate::turn::web_turn;
 
 /// What to run: one environment against one model.
@@ -283,13 +284,11 @@ impl RunCounts {
     fn of(samples: &[EvalSample], planned: usize) -> RunCounts {
         let mut counts = RunCounts { planned, ..RunCounts::default() };
         for sample in samples {
-            if sample.error.is_some() {
-                counts.failed += 1;
-            } else if sample.scores.as_ref().is_some_and(|s| s.contains_key(SCORER)) {
-                counts.scored += 1;
-            } else {
-                let why = sample.metadata.get("unscored").and_then(Value::as_str).unwrap_or("unscored");
-                *counts.unscored.entry(why.to_owned()).or_default() += 1;
+            let fate = SampleFate::of(sample);
+            match fate {
+                SampleFate::Scored(_) => counts.scored += 1,
+                SampleFate::Failed(_) => counts.failed += 1,
+                SampleFate::Unscored(_) => *counts.unscored.entry(fate.unscored_reason().unwrap_or_default().to_owned()).or_default() += 1,
             }
         }
         counts.not_run = planned.saturating_sub(samples.len());
@@ -554,13 +553,20 @@ impl SampleContext {
     }
 
     fn finished(&self, sample: &EvalSample) {
-        let score = sample.scores.as_ref().and_then(|s| s.get(SCORER)).and_then(|s| s.value.as_dict()).cloned();
-        let unscored = sample.metadata.get("unscored").and_then(Value::as_str).map(str::to_owned);
+        let fate = SampleFate::of(sample);
+        let score = match fate {
+            SampleFate::Scored(score) => score.value.as_dict().cloned(),
+            _ => None,
+        };
+        let unscored = match fate {
+            SampleFate::Unscored(reason) => reason.map(str::to_owned),
+            _ => None,
+        };
         {
             let mut totals = self.totals.lock().expect("totals lock");
             totals.finished += 1;
-            totals.errors += usize::from(sample.error.is_some());
-            totals.unscored += usize::from(unscored.is_some());
+            totals.errors += usize::from(matches!(fate, SampleFate::Failed(_)));
+            totals.unscored += usize::from(matches!(fate, SampleFate::Unscored(_)));
             if let Some(score) = &score {
                 let web = totals.webs.entry(sample.id.to_string()).or_default();
                 let yes = |k: &str| usize::from(score.get(k).and_then(Value::as_i64).is_some_and(|v| v != 0));
@@ -869,7 +875,7 @@ fn results(samples: &[EvalSample], reductions: &EvalSampleReductions, options: &
     let total = options.variants.len() as u64 * u64::from(options.epochs);
     let mut webs: IndexMap<String, (usize, usize)> = IndexMap::new();
     for variant in &options.variants {
-        let scored = samples.iter().filter(|s| s.id.to_string() == variant.as_str() && s.scores.as_ref().is_some_and(|sc| sc.contains_key(SCORER))).count();
+        let scored = samples.iter().filter(|s| s.id.to_string() == variant.as_str() && matches!(SampleFate::of(s), SampleFate::Scored(_))).count();
         webs.insert(variant.as_str().to_owned(), (scored, options.epochs as usize));
     }
     let mut results = EvalResults { total_samples: total, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, ..Default::default() };

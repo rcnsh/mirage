@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::judge::{SCORE_KEYS, SCORER};
+use crate::logs::SampleFate;
 use crate::report::{Cell, score_values, web_cells};
 use crate::task::RunStatus;
 
@@ -421,7 +422,7 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
     let scored: usize = cells.values().map(|c| c.n).sum();
     let planned: usize = cells.values().map(|c| c.planned).sum();
     // A log nobody judged (a chat exported without a judge): nothing failed and nothing was cut off.
-    let unjudged = !samples.is_empty() && samples.iter().all(|s| s.error.is_none() && !s.metadata.contains_key("unscored") && s.scores.as_ref().is_none_or(|sc| !sc.contains_key(SCORER)));
+    let unjudged = !samples.is_empty() && samples.iter().all(|s| SampleFate::of(s) == SampleFate::Unscored(None));
     let outcome = match status.as_str() {
         "cancelled" => Some(RunStatus::Cancelled),
         "started" => None,
