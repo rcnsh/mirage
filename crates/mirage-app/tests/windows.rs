@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -20,8 +20,14 @@ fn the_installed_shim_runs_the_app_as_the_command() {
     // With no arguments the executable is the app, unless the shim's variable says otherwise; the
     // command with no subcommand prints its usage and exits 2. Should the app open instead, the
     // test kills it rather than wait for CI's limit.
-    let mut child =
-        Command::new(&link).env("MIRAGE_HOME", root.path().join("home")).env_remove(mirage_cli::COMMAND_VAR).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = mirage_core::os::command(&link)
+        .env("MIRAGE_HOME", root.path().join("home"))
+        .env_remove(mirage_cli::COMMAND_VAR)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() {
         if start.elapsed() > Duration::from_secs(60) {

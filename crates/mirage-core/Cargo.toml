@@ -31,6 +31,9 @@ tracing.workspace = true
 wreq.workspace = true
 wreq-util.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 # Itself with `testing`, so the integration tests get `mirage_core::testing`.
 mirage-core = { workspace = true, features = ["testing"] }

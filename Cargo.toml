@@ -31,6 +31,8 @@ clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 hex = "0.4"
 include_dir = "0.7"
+# mirage-core on macOS: what a child process inherits (`os::command`).
+libc = "0.2"
 http = "1"
 hudsucker = { version = "0.25", default-features = false, features = ["rcgen-ca", "rustls-client"] }
 pdf-extract = "0.12"

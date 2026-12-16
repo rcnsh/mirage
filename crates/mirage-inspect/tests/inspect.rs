@@ -23,6 +23,7 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
+#[allow(clippy::disallowed_methods, reason = "this crate depends on no mirage crate, and these tests hold no sockets a child could keep")]
 fn check(args: &[&str]) {
     let root = repo_root();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inspect_check.py");

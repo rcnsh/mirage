@@ -173,7 +173,7 @@ pub struct PreviewServer {
 impl PreviewServer {
     /// Serve `world` on 127.0.0.1:`port` (0 picks a free port) on the current tokio runtime.
     pub async fn start(world: World, port: u16) -> std::io::Result<PreviewServer> {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+        let listener = crate::os::listen(&format!("127.0.0.1:{port}")).await?;
         let addr = listener.local_addr()?;
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {

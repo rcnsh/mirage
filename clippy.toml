@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "make it with mirage_core::os::command, so the process inherits no sockets" },
+    { path = "tokio::process::Command::new", reason = "make it with tokio::process::Command::from(mirage_core::os::command(..)), so the process inherits no sockets" },
+]

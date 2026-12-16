@@ -261,18 +261,18 @@ fn a_ca_mitmproxy_made_loads() {
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("key.pem");
     let cert = dir.path().join("cert.pem");
-    let made = std::process::Command::new("openssl").args(["genrsa", "-traditional", "-out"]).arg(&key).arg("2048").output();
+    let made = mirage_core::os::command("openssl").args(["genrsa", "-traditional", "-out"]).arg(&key).arg("2048").output();
     let made = match made {
         Ok(out) if out.status.success() => true,
         // LibreSSL writes PKCS#1 without the flag.
-        Ok(_) => std::process::Command::new("openssl").args(["genrsa", "-out"]).arg(&key).arg("2048").status().is_ok_and(|s| s.success()),
+        Ok(_) => mirage_core::os::command("openssl").args(["genrsa", "-out"]).arg(&key).arg("2048").status().is_ok_and(|s| s.success()),
         Err(_) => false,
     };
     if !made {
         eprintln!("skipped: no openssl to make a CA with");
         return;
     }
-    let ok = std::process::Command::new("openssl")
+    let ok = mirage_core::os::command("openssl")
         .args(["req", "-x509", "-new", "-key"])
         .arg(&key)
         .args([

@@ -1187,12 +1187,13 @@ impl std::ops::Deref for GatewayHandle {
 impl Gateway {
     /// Start the API gateway and the HTTPS proxy on the current tokio runtime.
     ///
-    /// Both listeners are bound before this returns, so a busy port is an error here. The proxy
+    /// Both listeners are bound before this returns, so a busy port is an error here (once
+    /// `mirage_core::os::listen` has given it half a second to come free). The proxy
     /// listens on loopback only, whatever `host` says: an open forward proxy that decrypts TLS
     /// and serves planted pages must never be reachable from another machine.
     pub async fn start(config: GatewayConfig) -> Result<GatewayHandle, StartError> {
         let gateway = Gateway::new(&config)?;
-        let bind = |addr: String| async move { tokio::net::TcpListener::bind(&addr).await.map_err(|source| StartError::Bind { addr, source }) };
+        let bind = |addr: String| async move { mirage_core::os::listen(&addr).await.map_err(|source| StartError::Bind { addr, source }) };
         let host = if config.host.contains(':') && !config.host.starts_with('[') { format!("[{}]", config.host) } else { config.host.clone() };
         let listener = bind(format!("{host}:{}", config.port)).await?;
         let addr = listener.local_addr().map_err(|source| StartError::Bind { addr: host.clone(), source })?;
@@ -1201,8 +1202,8 @@ impl Gateway {
                 let ca = crate::ca::load_or_create(&crate::ca::ca_dir(&config.home))?;
                 let at = format!("127.0.0.1:{port}");
                 let failed = |source| StartError::Bind { addr: at.clone(), source };
-                let listener = std::net::TcpListener::bind(&at).map_err(failed)?;
-                listener.set_nonblocking(true).map_err(failed)?;
+                // Non-blocking already, as the proxy needs it.
+                let listener = mirage_core::os::listen(&at).await.and_then(tokio::net::TcpListener::into_std).map_err(failed)?;
                 let proxy_addr = listener.local_addr().map_err(failed)?;
                 gateway.set_proxy(format!("http://127.0.0.1:{}", proxy_addr.port()), ca.cert_path.clone());
                 Some((listener, proxy_addr, ca))

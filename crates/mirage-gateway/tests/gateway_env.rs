@@ -73,7 +73,7 @@ fn the_sh_output_evaluates_to_the_same_values() {
     let existing = Existing { headers: Some("X-Proxy-Key: it's\\$x"), no_proxy: None };
     let e = client_env(GW, "s", Some(PROXY), Some("/ca.pem"), Some("/it's $HOME/b\\undle.pem"), existing).unwrap();
     let script = format!("{}\nprintf \"%s|%s\" \"$ANTHROPIC_CUSTOM_HEADERS\" \"$SSL_CERT_FILE\"", render(&e, Format::Sh, "s"));
-    let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+    let out = mirage_core::os::command("sh").args(["-c", &script]).output().unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "X-Proxy-Key: it's\\$x|/it's $HOME/b\\undle.pem");
 }
@@ -82,7 +82,7 @@ fn the_sh_output_evaluates_to_the_same_values() {
 fn the_fish_output_evaluates_to_the_same_values() {
     let e = client_env(GW, "s", Some(PROXY), Some("/ca.pem"), Some("/it's $HOME/b\\undle.pem"), Existing::default()).unwrap();
     let script = format!("{}\nprintf \"%s\" \"$SSL_CERT_FILE\"", render(&e, Format::Fish, "s"));
-    let Ok(out) = std::process::Command::new("fish").args(["--no-config", "-c", &script]).output() else {
+    let Ok(out) = mirage_core::os::command("fish").args(["--no-config", "-c", &script]).output() else {
         eprintln!("skipped: fish isn't installed");
         return;
     };
@@ -98,7 +98,7 @@ fn the_powershell_output_evaluates_to_the_same_values() {
     assert!(text.lines().all(|l| l.starts_with("$env:") || l.starts_with('#')), "{text}");
     // UTF-8 out, so the typographic quote survives Windows' OEM console code page.
     let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n{text}\n[Console]::Write(\"$env:ANTHROPIC_CUSTOM_HEADERS|$env:SSL_CERT_FILE\")");
-    let Ok(out) = std::process::Command::new("pwsh").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output() else {
+    let Ok(out) = mirage_core::os::command("pwsh").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output() else {
         eprintln!("skipped: pwsh isn't installed");
         return;
     };

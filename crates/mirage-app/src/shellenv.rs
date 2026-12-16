@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 const MARKER: &str = "__MIRAGE_SHELL_ENV__";
@@ -25,7 +25,8 @@ pub fn login_shell_env(timeout: Duration) -> Option<HashMap<String, String>> {
 
 fn shell_env(shell: &str, timeout: Duration) -> Option<HashMap<String, String>> {
     let deadline = Instant::now() + timeout;
-    let mut child = Command::new(shell).args(["-ilc", &format!("printf '\\n{MARKER}\\n'; /usr/bin/env -0")]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child =
+        mirage_core::os::command(shell).args(["-ilc", &format!("printf '\\n{MARKER}\\n'; /usr/bin/env -0")]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     // Chunks as they come: a background job the startup files leave running keeps the pipe open
     // after the shell exits, so the end of the output can't wait for EOF.
@@ -117,8 +118,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_background_job_holding_the_pipe_doesnt_hold_up_the_read() {
-        // Its `sleep 5 &` would keep any socket it inherits open for five seconds.
-        let _turn = crate::backend::one_at_a_time();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let shell = dir.path().join("shell");

@@ -5,9 +5,11 @@
 use std::collections::HashMap;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use mirage_core::os;
 
 use crate::shellenv::which;
 
@@ -117,7 +119,7 @@ fn spawn(log_dir: &Path, env: &HashMap<String, String>) -> Result<Running, Strin
     std::fs::create_dir_all(log_dir).map_err(|e| format!("{}: {e}", log_dir.display()))?;
     let port = free_port()?;
     let cmd = command(log_dir, port, env)?;
-    let mut command = Command::new(&cmd[0]);
+    let mut command = os::command(&cmd[0]);
     command.args(&cmd[1..]).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // Its own process group, so stopping it also stops what `uvx` started. (On Windows
     // `taskkill /T` follows the tree instead.)
@@ -133,10 +135,10 @@ fn stop_group(child: &mut Child) {
     let id = child.id().to_string();
     let signal = |force: bool| {
         #[cfg(unix)]
-        let _ = Command::new("kill").args([if force { "-KILL" } else { "-TERM" }, "--", &format!("-{id}")]).status();
+        let _ = os::command("kill").args([if force { "-KILL" } else { "-TERM" }, "--", &format!("-{id}")]).status();
         #[cfg(windows)]
         {
-            let mut taskkill = Command::new("taskkill");
+            let mut taskkill = os::command("taskkill");
             taskkill.arg("/T");
             if force {
                 taskkill.arg("/F");
@@ -189,7 +191,6 @@ mod tests {
 
     #[test]
     fn quitting_stops_a_viewer_still_starting_without_waiting_for_it() {
-        let _turn = crate::backend::one_at_a_time();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let inspect = dir.path().join("inspect");

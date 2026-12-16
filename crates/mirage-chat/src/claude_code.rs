@@ -23,7 +23,6 @@ use mirage_gateway::{Gateway, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
 
@@ -162,7 +161,7 @@ impl Engine for ClaudeCodeEngine {
         std::fs::create_dir_all(&self.workdir).map_err(|e| error(format!("can't make {}: {e}", self.workdir.display())))?;
 
         let cmd = self.command(&ctx);
-        let mut child = Command::new(&claude)
+        let mut child = tokio::process::Command::from(mirage_core::os::command(&claude))
             .args(&cmd[1..])
             .current_dir(&self.workdir)
             .env_clear()

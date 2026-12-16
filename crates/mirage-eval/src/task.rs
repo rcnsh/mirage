@@ -794,7 +794,7 @@ fn eval_plan(options: &EvalOptions, environment: &Environment) -> EvalPlan {
 /// The repository the run started in, as Inspect records it; None outside a git checkout.
 fn git_revision(dir: &Path) -> Option<EvalRevision> {
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+        let out = mirage_core::os::command("git").arg("-C").arg(dir).args(args).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     };
     let commit = git(&["rev-parse", "--short", "HEAD"])?;

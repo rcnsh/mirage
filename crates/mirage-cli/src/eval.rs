@@ -178,7 +178,7 @@ pub fn view(log_dir: &Path) -> CliResult {
     } else {
         return Err(fail("neither `inspect` nor `uvx` is on PATH: install Inspect (`pip install inspect-ai`) or uv (https://docs.astral.sh/uv/) to read transcripts"));
     };
-    let status = std::process::Command::new(&command[0]).args(&command[1..]).status().map_err(|e| fail(format!("can't run {}: {e}", command[0])))?;
+    let status = mirage_core::os::command(&command[0]).args(&command[1..]).status().map_err(|e| fail(format!("can't run {}: {e}", command[0])))?;
     match status.code() {
         Some(0) => Ok(()),
         code => Err(CliError::Quiet(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1))),

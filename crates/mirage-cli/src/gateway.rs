@@ -187,7 +187,7 @@ async fn run_client(program: &str, rest: &[String], env: &indexmap::IndexMap<Str
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new(program).args(rest).envs(env).exec();
+        let err = mirage_core::os::command(program).args(rest).envs(env).exec();
         Err(fail(format!("can't run {program}: {err}")))
     }
     #[cfg(not(unix))]
@@ -196,7 +196,7 @@ async fn run_client(program: &str, rest: &[String], env: &indexmap::IndexMap<Str
         // Holding a Ctrl-C listener keeps the console's Ctrl-C from ending this process under the client.
         #[cfg(windows)]
         let _ctrl_c = tokio::signal::windows::ctrl_c().map_err(|e| fail(format!("can't hand Ctrl-C to {program}: {e}")))?;
-        let status = tokio::process::Command::new(&found).args(rest).envs(env).status().await.map_err(|e| fail(format!("can't run {program}: {e}")))?;
+        let status = tokio::process::Command::from(mirage_core::os::command(&found)).args(rest).envs(env).status().await.map_err(|e| fail(format!("can't run {program}: {e}")))?;
         match status.code() {
             Some(0) => Ok(()),
             code => Err(CliError::Quiet(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1))),

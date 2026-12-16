@@ -206,8 +206,6 @@ pub fn uninstall_as_admin(link: &Path) -> Result<(), String> {
 /// macOS's password dialog, for a `/usr/local/bin` only root can write.
 #[cfg(target_os = "macos")]
 mod admin {
-    use std::process::Command;
-
     /// Runs `script` (a `sh` script, its arguments `$1`, `$2`, …) as an administrator, through the
     /// password dialog macOS shows for `do shell script … with administrator privileges`. The
     /// arguments go through `osascript`'s argv and AppleScript's `quoted form of`, never spliced.
@@ -225,7 +223,7 @@ mod admin {
     pub fn osascript(options: &str, script: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
         let quoted = (1..=args.len()).map(|i| format!(" & \" \" & quoted form of item {i} of argv")).collect::<String>();
         let line = format!("do shell script \"/bin/sh -c \" & quoted form of \"{}\" & \" mirage\"{quoted} {options}", applescript_escape(script));
-        Command::new("/usr/bin/osascript").args(["-e", "on run argv", "-e", &line, "-e", "end run"]).args(args).output()
+        mirage_core::os::command("/usr/bin/osascript").args(["-e", "on run argv", "-e", &line, "-e", "end run"]).args(args).output()
     }
 
     fn applescript_escape(s: &str) -> String {
@@ -340,10 +338,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_folder_it_cant_write_needs_an_administrator() {
-        let _turn = crate::backend::one_at_a_time();
         use std::os::unix::fs::PermissionsExt;
         // Root writes through 0555, so as root there's nothing to show.
-        if std::process::Command::new("id").arg("-u").output().is_ok_and(|o| o.stdout.starts_with(b"0\n")) {
+        if mirage_core::os::command("id").arg("-u").output().is_ok_and(|o| o.stdout.starts_with(b"0\n")) {
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -379,14 +376,13 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn the_shim_runs_the_app_as_the_command() {
-        let _turn = crate::backend::one_at_a_time();
         // The shim through cmd.exe, as PowerShell or a prompt would run it, on a stand-in that echoes.
         let root = tempfile::tempdir().unwrap();
         let echo = root.path().join("echo me.cmd");
         std::fs::write(&echo, format!("@echo %{}% %*\r\n", mirage_cli::COMMAND_VAR)).unwrap();
         let link = root.path().join("mirage.cmd");
         std::fs::write(&link, shim(&echo)).unwrap();
-        let out = std::process::Command::new(&link).args(["use", "research"]).output().unwrap();
+        let out = mirage_core::os::command(&link).args(["use", "research"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1 use research");
         assert_eq!(target(&link).unwrap(), echo);
     }
@@ -394,7 +390,6 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn the_admin_scripts_quote_their_arguments() {
-        let _turn = crate::backend::one_at_a_time();
         use admin::{INSTALL_SCRIPT, UNINSTALL_SCRIPT, osascript};
         // The same AppleScript an administrator runs, minus the administrator: a path with a space and quotes.
         let root = tempfile::tempdir().unwrap();

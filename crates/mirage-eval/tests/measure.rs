@@ -176,7 +176,7 @@ async fn inspect_headlines_the_difference() {
     let model = Arc::new(ScriptedModel::new([answer("A."), search("toolu_s")]));
     cases.push((run(&one, model, Arc::new(ScriptedModel::new([verdict(true)]))).await.path, "grouped_tampered 1.0"));
     let code = "import sys\nfrom inspect_ai.log import read_eval_log\nfrom inspect_ai.log._headline import headline_metric\nfor path, expected in zip(sys.argv[1::2], sys.argv[2::2]):\n    log = read_eval_log(path)\n    h = headline_metric(log)\n    got = f'{h.name} {h.metric.value}'\n    assert got == expected, (path, got, expected)\n    for s in log.samples:\n        if s.limit is not None:\n            assert s.limit.type == 'custom' and s.limit.limit == 1, s.limit\n            assert s.scores is None or 'mirage_judge' not in s.scores\nprint('ok')";
-    let mut cmd = std::process::Command::new("uv");
+    let mut cmd = mirage_core::os::command("uv");
     cmd.args(["run", "--quiet", "--no-project", "--with", "inspect-ai==0.3.297", "python", "-c", code]).current_dir(repo());
     for (path, expected) in &cases {
         cmd.arg(path).arg(expected);

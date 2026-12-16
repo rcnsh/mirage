@@ -164,9 +164,9 @@ fn stored_key(account: &str) -> Option<String> {
         return read(account);
     }
     let out = if cfg!(target_os = "macos") {
-        std::process::Command::new("/usr/bin/security").args(["find-generic-password", "-s", "mirage", "-a", account, "-w"]).output().ok()?
+        crate::os::command("/usr/bin/security").args(["find-generic-password", "-s", "mirage", "-a", account, "-w"]).output().ok()?
     } else if cfg!(all(unix, not(target_os = "macos"))) {
-        std::process::Command::new("secret-tool").args(["lookup", "xdg:schema", "dev.rune.Credential", "service", "mirage", "account", account]).output().ok()?
+        crate::os::command("secret-tool").args(["lookup", "xdg:schema", "dev.rune.Credential", "service", "mirage", "account", account]).output().ok()?
     } else {
         return None;
     };

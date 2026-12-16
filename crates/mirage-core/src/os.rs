@@ -1,6 +1,6 @@
 //! What differs between macOS, Linux and Windows, in one place so no crate grows its own copy:
-//! finding a program on `PATH`, opening a URL in the browser, and what the platform's credential
-//! store is called.
+//! finding a program on `PATH`, starting a process that inherits nothing but its standard streams
+//! ([`command`]), opening a URL in the browser, and what the platform's credential store is called.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -72,16 +72,110 @@ pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
 /// Opens `url` in the default browser.
 pub fn open_url(url: &str) -> std::io::Result<()> {
     let mut command = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
+        command("open")
     } else if cfg!(windows) {
         // `start` would read `&` in a URL as a command separator; this handler takes it whole.
-        let mut c = std::process::Command::new("rundll32");
+        let mut c = command("rundll32");
         c.arg("url.dll,FileProtocolHandler");
         c
     } else {
-        std::process::Command::new("xdg-open")
+        command("xdg-open")
     };
     command.arg(url).spawn().map(drop)
+}
+
+/// A command for `program` whose process inherits only stdin, stdout and stderr. Every process
+/// mirage starts is made here (clippy's `disallowed-methods` in `clippy.toml` refuses
+/// `Command::new` elsewhere); `tokio::process::Command::from` takes it for an async child, and
+/// `exec` on it replaces this process the same way.
+///
+/// Why: a child that inherits a listening socket holds its port after mirage closes its own copy,
+/// so pausing or restarting the gateway fails with "port … is in use" until the child (Inspect
+/// View, a `claude -p` turn, a login shell) exits. On macOS a socket only becomes close-on-exec in
+/// a second call after it is made (Darwin has no `SOCK_CLOEXEC`; std and mio both make that
+/// call), and a process started from another thread in between inherits it. So there the child,
+/// after `fork` and before `exec`, marks every descriptor above 2 close-on-exec, whoever opened
+/// it, by listing its own descriptors (`proc_pidinfo`), or trying each number below the
+/// descriptor limit if there are too many to list. Marking rather than closing leaves the
+/// descriptor std reports a failed `exec` through; the pipes it gives the child are already on 0
+/// to 2 by then. A caller that wants to pass another descriptor on can't use this.
+///
+/// The cost: std then forks instead of using `posix_spawn`, which takes longer the more memory
+/// this process has (about 1.5 ms per child from a small process and 6 ms from one with 500 MB,
+/// against 0.7 ms either way), and until the child's `exec` it holds every descriptor this
+/// process had. A rebind waits that out ([`listen`]). That is the trade: a port busy for
+/// milliseconds around a start, against one held for as long as the child lives.
+///
+/// Linux and Windows need nothing, so they keep std's own spawn. On Linux std, mio and tokio make
+/// every socket and file close-on-exec in the call that makes it (`SOCK_CLOEXEC`, `O_CLOEXEC`), so
+/// there is no moment to inherit one in, and forking there would add the cost above and fail a
+/// child whose program another child's fork still holds open for writing (`ETXTBSY`). On Windows
+/// std, mio and tokio make sockets and files that can't be inherited
+/// (`WSA_FLAG_NO_HANDLE_INHERIT`), and std makes the standard handles it passes inheritable only
+/// under its own lock around `CreateProcessW`.
+#[allow(clippy::disallowed_methods, reason = "this is the one place a command is made")]
+pub fn command(program: impl AsRef<OsStr>) -> std::process::Command {
+    let command = std::process::Command::new(program);
+    #[cfg(target_os = "macos")]
+    let command = {
+        let mut command = command;
+        // SAFETY: `stdio_only` runs between `fork` and `exec` and only makes system calls: it
+        // doesn't allocate, lock or touch anything another thread could have held at the fork.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, stdio_only) };
+        command
+    };
+    command
+}
+
+/// How long [`listen`] waits for a busy port to come free.
+pub const LISTEN_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A TCP listener on `addr`, made on the current tokio runtime. A port that is busy is tried again
+/// for up to [`LISTEN_PATIENCE`] before it fails: between `fork` and `exec` a child holds every
+/// descriptor this process had, the gateway's listening socket included ([`command`]; std's own
+/// spawn has a shorter such moment too), so for a few milliseconds a port mirage has just closed
+/// can still read as in use. A port something else listens on fails, only later. Every listener
+/// on a port someone chose is made here; one on port 0 needs no waiting.
+pub async fn listen(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
+    let start = std::time::Instant::now();
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && start.elapsed() < LISTEN_PATIENCE => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Marks every descriptor above stderr close-on-exec. Called in the child before `exec`, so it
+/// allocates nothing and makes only system calls.
+#[cfg(target_os = "macos")]
+fn stdio_only() -> std::io::Result<()> {
+    const ROOM: usize = 1024;
+    // SAFETY: `proc_fdinfo` is plain integers, so zeroes are a valid value.
+    let mut open: [libc::proc_fdinfo; ROOM] = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&open) as libc::c_int;
+    // SAFETY: the buffer is `size` bytes; the call fills it with this process's descriptors and
+    // returns how many bytes it wrote.
+    let filled = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, open.as_mut_ptr().cast(), size) };
+    if filled > 0 && filled < size {
+        for info in &open[..filled as usize / std::mem::size_of::<libc::proc_fdinfo>()] {
+            if info.proc_fd > 2 {
+                // SAFETY: setting a flag on a descriptor; at worst it's already closed.
+                unsafe { libc::fcntl(info.proc_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
+        }
+        return Ok(());
+    }
+    // A full buffer may have left some out (or the list failed): try every number below the
+    // limit on open descriptors, the process's capped by the kernel's, as `getdtablesize` gives it.
+    // SAFETY: a plain system call.
+    for fd in 3..unsafe { libc::getdtablesize() } {
+        // SAFETY: as above; most numbers aren't open, and the call fails harmlessly on them.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -121,6 +215,41 @@ mod tests {
         let p = program(dir.path(), "tool");
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(which("tool", Some(dir.path().as_os_str())), None);
+    }
+
+    /// A listening socket that is inheritable when a process starts, as one is on macOS between
+    /// the call that makes it and the one that marks it close-on-exec, stays this process's alone:
+    /// once it closes, its port is free again while the process runs on.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_process_started_while_a_socket_is_inheritable_leaves_its_port() {
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // SAFETY: clearing the descriptor's flags; it stays open and ours.
+        assert_eq!(unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+        let mut child = command("sleep").arg("30").stdin(std::process::Stdio::null()).spawn().unwrap();
+        drop(listener);
+        // Another test's process holds every descriptor for the moment between its fork and its
+        // exec, so a port can be busy for a few milliseconds; the child here would hold it 30 s.
+        let start = std::time::Instant::now();
+        let again = loop {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Err(e) if start.elapsed() < std::time::Duration::from_secs(2) => drop(e),
+                done => break done,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(again.is_ok(), "the child kept port {port}: {:?}", again.err());
+    }
+
+    #[test]
+    fn a_program_that_isnt_there_fails_to_start() {
+        let err = command("mirage-no-such-program").spawn().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(command(std::env::current_exe().unwrap()).arg("--list").output().unwrap().status.success(), "and one that is runs");
     }
 
     #[test]

@@ -41,7 +41,7 @@ impl Workspace {
     /// `mirage` in the workspace, with a clean environment: its own home, no Anthropic or proxy
     /// variables from the shell running the tests, offline search.
     pub fn mirage(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mirage"));
+        let mut cmd = mirage_core::os::command(env!("CARGO_BIN_EXE_mirage"));
         cmd.current_dir(self.path()).env_clear();
         // Windows needs its system variables too: without `SystemRoot` a process can't open a socket
         // (Winsock finds its providers through it), so every request would hang.
