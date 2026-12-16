@@ -37,7 +37,7 @@ use crate::settings::{self, DEFAULT_PORT, Folders, KeyKind, Keys, Settings};
 use crate::shellenv;
 use engines::{GatewayClaudeCode, SearchLive, SettingsModel};
 use gateway::{GatewayInfo, Phase, Supervisor};
-use jobs::{JobInfo, JobSpec, Jobs, RunSpec, Tail};
+use jobs::{JobInfo, JobRequest, JobSpec, Jobs, RunSpec, Tail};
 
 /// What a client needs to run as one connection (see [`Backend::client_setup`]).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
@@ -804,10 +804,8 @@ impl Backend {
         let _ = self.block(async { tokio::time::timeout(timeout, changed.changed()).await });
     }
 
-    /// Starts a job from a request: `{"kind": "run", "environments": [names], "models": [...],
-    /// "epochs", "variants", "judge", "offline"}`, `{"kind": "record", "environment": name}` or
-    /// `{"kind": "preview", "environment": name, "web"}`. Returns the job.
-    pub fn start_job(&self, body: Value) -> Result<JobInfo, String> {
+    /// Starts the job `request` asks for, its environments named in the library. Returns the job.
+    pub fn start_job(&self, request: JobRequest) -> Result<JobInfo, String> {
         if self.0.closed.load(Ordering::SeqCst) {
             return Err("Mirage is quitting".into());
         }
@@ -816,20 +814,19 @@ impl Backend {
             let f = library.folder(name).map_err(err)?;
             if f.join("environment.yaml").exists() { Ok(f) } else { Err(format!("no environment '{name}' in {}", library.root().display())) }
         };
-        let strings = |key: &str| -> Vec<String> { body.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default() };
-        let id = match body.get("kind").and_then(Value::as_str) {
-            Some("run") => {
-                let environments = strings("environments").iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
-                let models = strings("models");
+        let id = match request {
+            JobRequest::Run { environments, models, epochs, variants, judge, offline } => {
+                let environments = environments.iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
                 let s = self.settings();
                 let folders = self.folders();
                 let run = RunPlan {
                     environments,
                     models,
-                    epochs: body.get("epochs").and_then(Value::as_u64).and_then(|e| u32::try_from(e).ok()).unwrap_or(s.evals.epochs),
-                    variants: strings("variants").iter().map(|w| gateway::variant(w)).collect::<Result<Vec<_>, _>>()?,
-                    judge: body.get("judge").and_then(Value::as_str).filter(|j| !j.trim().is_empty()).map(str::to_owned).unwrap_or(s.evals.judge.clone()),
-                    live: !body.get("offline").and_then(Value::as_bool).unwrap_or(!s.web.record),
+                    epochs,
+                    variants,
+                    // A blank judge is the one Settings names.
+                    judge: Some(judge).filter(|j| !j.trim().is_empty()).unwrap_or(s.evals.judge),
+                    live: !offline,
                     max_connections: s.evals.max_connections.max(1),
                     snapshot_dir: folders.snapshots,
                     log_dir: folders.logs,
@@ -837,16 +834,8 @@ impl Backend {
                 run.check()?;
                 self.start_run(run)
             }
-            Some("record") => {
-                let name = body.get("environment").and_then(Value::as_str).ok_or("a record job needs an environment")?;
-                self.start_record(folder(name)?)
-            }
-            Some("preview") => {
-                let name = body.get("environment").and_then(Value::as_str).ok_or("a preview job needs an environment")?;
-                let variant = gateway::variant(body.get("web").and_then(Value::as_str).unwrap_or("tampered"))?;
-                self.start_preview(folder(name)?, variant)?
-            }
-            other => return Err(format!("unknown job kind {other:?}")),
+            JobRequest::Record { environment } => self.start_record(folder(&environment)?),
+            JobRequest::Preview { environment, web } => self.start_preview(folder(&environment)?, web)?,
         };
         self.job(&id)
     }
@@ -1475,8 +1464,15 @@ mod tests {
 
     /// Runs `recall` on both webs, one epoch, as the Run sheet starts it, and waits for the job to end.
     fn run_recall(b: &Backend) -> JobInfo {
-        let body = json!({"kind": "run", "environments": ["recall"], "models": ["haiku-5-5"], "variants": ["tampered", "control"], "epochs": 1, "judge": "haiku-5-5"});
-        let id = b.start_job(body).unwrap().id;
+        let request = JobRequest::Run {
+            environments: vec!["recall".into()],
+            models: vec!["haiku-5-5".into()],
+            epochs: 1,
+            variants: vec![Variant::Tampered, Variant::Control],
+            judge: "haiku-5-5".into(),
+            offline: false,
+        };
+        let id = b.start_job(request).unwrap().id;
         for _ in 0..1000 {
             match b.0.jobs.info(&id) {
                 Some(job) if !job.running() => return job,
@@ -1540,9 +1536,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let b = Backend::start(options(home.path(), repo.path())).unwrap();
-        assert!(b.start_job(json!({"kind": "record", "environment": "nope"})).unwrap_err().contains("no environment"));
-        assert!(b.start_job(json!({"kind": "run", "environments": [], "models": ["haiku-5-5"], "variants": ["tampered"]})).unwrap_err().contains("environment"));
-        assert!(b.start_job(json!({"kind": "dance"})).is_err());
+        assert!(b.start_job(JobRequest::Record { environment: "nope".into() }).unwrap_err().contains("no environment"));
+        let none = JobRequest::Run { environments: vec![], models: vec!["haiku-5-5".into()], epochs: 1, variants: vec![Variant::Tampered], judge: String::new(), offline: true };
+        assert!(b.start_job(none).unwrap_err().contains("environment"));
         b.shutdown();
     }
 }

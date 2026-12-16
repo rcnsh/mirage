@@ -3,7 +3,9 @@
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Markdown, Menu, SegmentedControl, Spinner, TextInput};
-use serde_json::{Value, json};
+use serde_json::Value;
+
+use crate::backend::jobs::JobRequest;
 
 use crate::model::*;
 use crate::screens::{chat, jobs, run_sheet};
@@ -367,7 +369,7 @@ fn record(s: &mut State) {
     let ticket = s.library.shown;
     let shown = name.clone();
     s.net(
-        move |b| b.start_job(json!({"kind": "record", "environment": name})),
+        move |b| b.start_job(JobRequest::Record { environment: name }),
         move |s, tx, r| match r {
             // Another environment is shown now: the recording is on Jobs, not this one's message.
             Ok(j) if s.library.shown != ticket => crate::screens::jobs::add(s, j),
@@ -395,7 +397,7 @@ fn browse(s: &mut State, web: &'static str) {
     let shown = name.clone();
     s.net(
         move |b| {
-            let job = b.start_job(json!({"kind": "preview", "environment": name, "web": web}))?;
+            let job = b.start_job(JobRequest::Preview { environment: name, web: crate::backend::gateway::variant(web)? })?;
             job.url.ok_or_else(|| "the preview gave no address".to_owned())
         },
         move |s, tx, r| match r {

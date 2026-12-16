@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use indexmap::IndexMap;
+use mirage_core::Variant;
 use mirage_eval::{PlanOutcome, RecordSummary, RunPlan, RunStatus};
 use mirage_gateway::clientenv::Shell;
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,28 @@ impl From<&RunPlan> for RunSpec {
             log_dir: p.log_dir.clone(),
         }
     }
+}
+
+/// A job a screen asks for, its environments named in the library: a run (from the Run sheet),
+/// a recording or a browser preview (from an environment).
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobRequest {
+    /// `offline` reads only the recorded web; a blank `judge` is the one Settings names.
+    Run {
+        environments: Vec<String>,
+        models: Vec<String>,
+        epochs: u32,
+        variants: Vec<Variant>,
+        judge: String,
+        offline: bool,
+    },
+    Record {
+        environment: String,
+    },
+    Preview {
+        environment: String,
+        web: Variant,
+    },
 }
 
 /// What a job does, typed. The Jobs screen reads it as it is, in [`JobInfo`].

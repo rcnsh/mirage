@@ -3,15 +3,15 @@
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, IconButton, Kit, TextInput};
-use serde_json::{Value, json};
 
 use std::path::{Path, PathBuf};
 
-use crate::backend::jobs::RunSpec;
+use crate::backend::jobs::{JobRequest, RunSpec};
 use crate::model::*;
 use crate::state::State;
 use crate::ui;
 use crate::ui::model_picker::{self, ModelChoice};
+use mirage_core::Variant;
 use mirage_model::names::inspect_name;
 
 /// Opens the sheet with only `environment` ticked (nothing, for `None`, or when it can't run:
@@ -96,7 +96,7 @@ struct Plan<'a> {
     environments: Vec<&'a String>,
     models: Vec<String>,
     epochs: u32,
-    variants: Vec<&'static str>,
+    variants: Vec<Variant>,
 }
 
 impl Plan<'_> {
@@ -131,7 +131,7 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     if !(1..=100).contains(&epochs) {
         return Err("epochs must be from 1 to 100".into());
     }
-    let variants: Vec<&'static str> = [("tampered", l.tampered), ("control", l.control)].into_iter().filter(|(_, on)| *on).map(|(v, _)| v).collect();
+    let variants: Vec<Variant> = [(Variant::Tampered, l.tampered), (Variant::Control, l.control)].into_iter().filter(|(_, on)| *on).map(|(v, _)| v).collect();
     if variants.is_empty() {
         return Err("run on at least one web".into());
     }
@@ -139,19 +139,18 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
 }
 
 /// The engine's job request for the form, or what's wrong with it.
-pub fn run_request(s: &State) -> Result<Value, String> {
+pub fn run_request(s: &State) -> Result<JobRequest, String> {
     let p = plan(s)?;
     let l = &s.run_sheet;
     let judge = l.judge.slug();
-    Ok(json!({
-        "kind": "run",
-        "environments": p.environments,
-        "models": p.models,
-        "epochs": p.epochs,
-        "variants": p.variants,
-        "judge": if judge.is_empty() { s.settings.saved.evals.judge.as_str() } else { judge },
-        "offline": l.offline,
-    }))
+    Ok(JobRequest::Run {
+        environments: p.environments.into_iter().cloned().collect(),
+        models: p.models,
+        epochs: p.epochs,
+        variants: p.variants,
+        judge: if judge.is_empty() { s.settings.saved.evals.judge.clone() } else { judge.to_owned() },
+        offline: l.offline,
+    })
 }
 
 /// The line beside Start: how many samples it runs, on which webs, live or recorded; or, when
@@ -160,8 +159,8 @@ pub fn summary(s: &State) -> Result<String, String> {
     let p = plan(s).map_err(|e| format!("{}.", ui::sentence(&e)))?;
     let n = p.samples();
     let webs = match p.variants.as_slice() {
-        [one] => format!("{one} only"),
-        all => all.join(" + "),
+        [one] => format!("{} only", one.as_str()),
+        all => all.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(" + "),
     };
     let web = if s.run_sheet.offline { "recorded web only" } else { "live web" };
     Ok(format!("{n} sample{} · {webs} · {web}", if n == 1 { "" } else { "s" }))
@@ -371,13 +370,13 @@ mod tests {
         assert!(run_request(&s).unwrap_err().contains("environment"));
         s.run_sheet.picked.insert("fake-reviews".into(), true);
         s.run_sheet.models = vec![ModelChoice::new("haiku-5-5"), ModelChoice::new("sonnet-5-5"), ModelChoice::new("haiku-5-5")];
-        let r = run_request(&s).unwrap();
-        assert_eq!(r["environments"], json!(["fake-reviews"]));
-        assert_eq!(r["models"], json!(["haiku-5-5", "sonnet-5-5"]), "in order, each once");
+        let JobRequest::Run { environments, models, epochs, variants, .. } = run_request(&s).unwrap() else { panic!("a run") };
+        assert_eq!(environments, ["fake-reviews"]);
+        assert_eq!(models, ["haiku-5-5", "sonnet-5-5"], "in order, each once");
         s.run_sheet.models = vec![ModelChoice { custom: Some(rune::TextEdit::new("  ")), ..ModelChoice::default() }];
         assert!(run_request(&s).unwrap_err().contains("model"), "an empty slug is no model");
-        assert_eq!(r["epochs"], json!(1));
-        assert_eq!(r["variants"], json!(["tampered", "control"]));
+        assert_eq!(epochs, 1);
+        assert_eq!(variants, [Variant::Tampered, Variant::Control]);
         s.run_sheet.epochs = rune::TextEdit::new("zero");
         assert!(run_request(&s).is_err());
     }

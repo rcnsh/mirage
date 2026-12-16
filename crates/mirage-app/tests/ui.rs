@@ -883,7 +883,8 @@ fn run_again_keeps_an_anthropic_model_that_isnt_claude() {
     let run = run_spec(&["/lib/hp-public-domain"], &["anthropic/mythos-1"]);
     mirage_app::screens::run_sheet::open_again(&mut s, &run);
     let r = mirage_app::screens::run_sheet::run_request(&s).unwrap();
-    let sent = r["models"][0].as_str().unwrap().to_owned();
+    let mirage_app::backend::jobs::JobRequest::Run { models, .. } = r else { panic!("a run") };
+    let sent = models[0].clone();
     assert_eq!(mirage_model::names::inspect_name(&sent), "anthropic/mythos-1", "prefilled {sent:?}");
 }
 
@@ -1024,9 +1025,9 @@ fn the_run_sheet_picks_each_model_from_the_list() {
     rt.click("run-judge-option-haiku-5-5");
     rt.frame(DT);
     rt.state.run_sheet.picked.insert("hp-public-domain".into(), true);
-    let r = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap();
-    assert_eq!(r["models"], serde_json::json!(["opus-5-5"]));
-    assert_eq!(r["judge"], serde_json::json!("haiku-5-5"));
+    let mirage_app::backend::jobs::JobRequest::Run { models, judge, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
+    assert_eq!(models, ["opus-5-5"]);
+    assert_eq!(judge, "haiku-5-5");
     // With no list, Add model opens a slug to type.
     rt.state.models.list = Some(Err("no credentials".into()));
     rt.click("run-model-add");
@@ -1057,8 +1058,8 @@ fn the_same_model_named_two_ways_runs_once() {
     let mut s = State::new(None);
     s.run_sheet.picked.insert("x".into(), true);
     s.run_sheet.models = vec![ModelChoice::new("anthropic/claude-haiku-5-5"), ModelChoice::new("haiku-5-5")];
-    let r = mirage_app::screens::run_sheet::run_request(&s).unwrap();
-    assert_eq!(r["models"].as_array().unwrap().len(), 1, "the same model twice runs once; got {}", r["models"]);
+    let mirage_app::backend::jobs::JobRequest::Run { models, .. } = mirage_app::screens::run_sheet::run_request(&s).unwrap() else { panic!("a run") };
+    assert_eq!(models.len(), 1, "the same model twice runs once; got {models:?}");
 }
 
 #[test]
