@@ -249,6 +249,10 @@ fn a_missing_ca_is_made_in_mitmproxys_files() {
         assert_eq!(std::fs::metadata(dir.path().join(CA_KEY_AND_CERT)).unwrap().permissions().mode() & 0o777, 0o600);
     }
     let cert = std::fs::read_to_string(dir.path().join(CA_CERT)).unwrap();
+    let body: String = cert.lines().filter(|l| !l.starts_with("-----")).collect();
+    let der = B64.decode(body).unwrap();
+    let names = |needle: &[u8]| der.windows(needle.len()).filter(|w| *w == needle).count();
+    assert_eq!((names(b"mirage"), names(b"mitmproxy")), (4, 0), "a new CA names mirage as its subject and issuer (CN and O)");
     // Loading again keeps the same CA: clients that trust it keep working.
     let again = ca::load_or_create(dir.path()).unwrap();
     assert_eq!(std::fs::read_to_string(&again.cert_path).unwrap(), cert);

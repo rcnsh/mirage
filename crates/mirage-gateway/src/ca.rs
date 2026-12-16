@@ -2,8 +2,9 @@
 //! Python gateway's CA trust this one.
 //!
 //! An existing `mitmproxy-ca.pem` (mitmproxy writes a PKCS#1 RSA key followed by the certificate)
-//! is loaded as it is. When there is none, a CA is made the way mitmproxy makes one and written
-//! to the same file names. mitmproxy's `.p12` and `dhparam` files are for installing the CA on
+//! is loaded as it is, whatever its subject. When there is none, a CA is made in mitmproxy's shape
+//! (a 2048-bit RSA key, ten years) with mirage's name as its subject, and written to the same file
+//! names. mitmproxy's `.p12` and `dhparam` files are for installing the CA on
 //! devices and aren't written.
 
 use std::collections::HashMap;
@@ -137,14 +138,14 @@ fn temp_beside(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.{}.{}", std::process::id(), hex::encode(rand::random::<[u8; 4]>())))
 }
 
-/// Make a CA as mitmproxy does and write its files to `dir`.
+/// Make a CA named mirage in mitmproxy's shape and write its files to `dir`.
 fn create(dir: &Path) -> Result<(), CaError> {
     std::fs::create_dir_all(dir).map_err(io(dir))?;
     let key = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048)?;
     let mut params = CertificateParams::default();
     let mut name = DistinguishedName::new();
-    name.push(DnType::CommonName, "mitmproxy");
-    name.push(DnType::OrganizationName, "mitmproxy");
+    name.push(DnType::CommonName, "mirage");
+    name.push(DnType::OrganizationName, "mirage");
     params.distinguished_name = name;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
