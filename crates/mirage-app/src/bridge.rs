@@ -395,7 +395,13 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         pool.submit(job(tx.clone()));
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        std::thread::sleep(Duration::from_millis(100)); // its worker is idle now
+        // Until its worker is idle, waiting for the next call: the case this test is about.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pool.lock().idle == 0 {
+            assert!(std::time::Instant::now() < deadline, "the worker never went idle");
+            std::thread::yield_now();
+        }
+        assert_eq!(pool.lock().threads, 1);
         let (release, held) = mpsc::channel::<()>();
         pool.submit(Box::new(move |_| {
             let _ = held.recv_timeout(Duration::from_secs(10));

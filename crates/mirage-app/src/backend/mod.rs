@@ -1523,13 +1523,15 @@ mod tests {
             offline: false,
         };
         let id = b.start_job(request).unwrap().id;
-        for _ in 0..1000 {
-            match b.0.jobs.info(&id) {
-                Some(job) if !job.running() => return job,
-                _ => std::thread::sleep(Duration::from_millis(10)),
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut tail = b.job_tail(&id, u64::MAX).expect("the job is listed");
+            if let Some(job) = tail.ended {
+                return job;
             }
+            assert!(std::time::Instant::now() < deadline, "the run didn't end");
+            b.wait_job(&mut tail.changed, Duration::from_secs(1));
         }
-        panic!("the run didn't end");
     }
 
     /// Settings change the client and the search while a run is under way: the run keeps the ones

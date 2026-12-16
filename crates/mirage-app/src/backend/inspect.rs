@@ -197,7 +197,12 @@ mod tests {
             let view = view.clone();
             move || view.open(&logs, &env)
         });
-        std::thread::sleep(Duration::from_millis(500));
+        // Until the opener has started the viewer and is waiting for it to listen.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while view.lock().running.is_none() {
+            assert!(Instant::now() < deadline, "the viewer never started");
+            std::thread::yield_now();
+        }
         let start = Instant::now();
         view.shutdown();
         assert!(start.elapsed() < Duration::from_secs(3), "shutdown took {:?}", start.elapsed());

@@ -34,12 +34,7 @@ impl App {
         settings.web.record = false;
         let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings), shell_env: false, credential_store: false };
         let backend = Backend::start(options).unwrap();
-        for _ in 0..500 {
-            if backend.started() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        assert!(backend.wait_started(std::time::Duration::from_secs(10)), "startup didn't finish");
         let inbox: Arc<Mutex<Vec<Update>>> = Arc::default();
         let sink = inbox.clone();
         let (bridge, held) = Bridge::held(backend.clone(), move |u| sink.lock().unwrap().push(u));
