@@ -1,10 +1,20 @@
-//! Work off the UI thread. A [`Bridge`] runs a blocking engine call on a std thread and hands the
+//! Work off the UI thread. A [`Bridge`] runs a blocking engine call on a worker and hands the
 //! result back to the UI thread through `AppHandle::update_if`, so the view never waits. It also
 //! follows a chat's or a job's updates for as long as a screen shows it. Scenes and unit tests
 //! have no bridge, so nothing they do reaches the engine.
+//!
+//! Calls share a small pool of workers ([`Pool`]): at most [`WORKERS`] threads, the rest queued,
+//! so a burst of refreshes can't start a thread each. Every call ends in its completion, even one
+//! that never got a worker (it gets an error), so a screen's busy flag always comes down.
+//!
+//! A reply can land after the screen moved on (another row, another folder, a restarted
+//! gateway). Screens guard those reads with a [`Generation`]: bump it when what is shown
+//! changes, and [`State::net_for`](crate::state::State::net_for) drops a reply taken under an
+//! older one.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use rune::{AppHandle, Tx};
@@ -16,10 +26,163 @@ use crate::state::State;
 /// A change to apply on the UI thread; returns whether the view needs rebuilding.
 pub type Update = Box<dyn FnOnce(&mut State, &mut Tx) -> bool + Send>;
 
+/// The most engine calls running at once; more wait their turn.
+pub const WORKERS: usize = 8;
+
+/// How long an idle worker waits for another call before it ends.
+const IDLE: Duration = Duration::from_secs(30);
+
+/// A queued call: run with `None`, or told with `Some(why)` that it will never run, in which case
+/// it reports that through its completion.
+type Job = Box<dyn FnOnce(Option<String>) + Send>;
+
+/// Starts a thread for a worker (tests inject one that refuses).
+type Spawn = Arc<dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + Sync>;
+
+/// A counter a screen bumps each time what a selection-dependent read is for changes (the row
+/// shown, the library, the gateway): a reply taken under an older value is for something no
+/// longer on screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Generation(u64);
+
+impl Generation {
+    /// Moves on, and returns the new value.
+    pub fn bump(&mut self) -> Generation {
+        self.0 += 1;
+        *self
+    }
+}
+
+/// The bounded set of worker threads engine calls run on.
+pub struct Pool {
+    max: usize,
+    spawn: Spawn,
+    state: Mutex<PoolState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct PoolState {
+    queue: VecDeque<Job>,
+    threads: usize,
+    idle: usize,
+}
+
+impl Pool {
+    pub fn new(max: usize) -> Arc<Pool> {
+        Pool::with_spawn(max, Arc::new(|f| std::thread::Builder::new().name("mirage-call".into()).spawn(f).map(|_| ())))
+    }
+
+    fn with_spawn(max: usize, spawn: Spawn) -> Arc<Pool> {
+        Arc::new(Pool { max: max.max(1), spawn, state: Mutex::new(PoolState::default()), ready: Condvar::new() })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queues `job` for a worker, starting one if none is free and there is room. When no worker
+    /// can start and none is left to take the queue, every queued job is told why.
+    fn submit(self: &Arc<Self>, job: Job) {
+        let mut st = self.lock();
+        st.queue.push_back(job);
+        if st.idle > 0 {
+            drop(st);
+            self.ready.notify_one();
+            return;
+        }
+        if st.threads >= self.max {
+            return; // a running worker takes it next
+        }
+        st.threads += 1;
+        drop(st);
+        let me = self.clone();
+        if let Err(e) = (self.spawn)(Box::new(move || me.work())) {
+            let mut st = self.lock();
+            st.threads -= 1;
+            let stranded: Vec<Job> = if st.threads == 0 { st.queue.drain(..).collect() } else { Vec::new() };
+            drop(st);
+            let why = format!("couldn't start a worker thread: {e}");
+            for job in stranded {
+                job(Some(why.clone()));
+            }
+        }
+    }
+
+    fn work(&self) {
+        loop {
+            let job = {
+                let mut st = self.lock();
+                loop {
+                    if let Some(job) = st.queue.pop_front() {
+                        break job;
+                    }
+                    st.idle += 1;
+                    let (next, wait) = self.ready.wait_timeout(st, IDLE).unwrap_or_else(|e| e.into_inner());
+                    st = next;
+                    st.idle -= 1;
+                    if wait.timed_out() && st.queue.is_empty() {
+                        st.threads -= 1;
+                        return;
+                    }
+                }
+            };
+            job(None);
+        }
+    }
+}
+
+/// Where calls run: the pool, or (tests) a list the test runs by hand, in any order.
+#[derive(Clone)]
+enum Exec {
+    Pool(Arc<Pool>),
+    Held(Held),
+}
+
+/// Calls a test holds instead of running: it runs them in the order it likes, so a reply can
+/// land after a later one, or fail as if no worker started.
+#[derive(Clone, Default)]
+pub struct Held(Arc<Mutex<Vec<Job>>>);
+
+impl Held {
+    fn jobs(&self) -> std::sync::MutexGuard<'_, Vec<Job>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Calls waiting.
+    pub fn len(&self) -> usize {
+        self.jobs().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Runs the call made `i`-th among those waiting (0: the oldest), here and now.
+    pub fn run(&self, i: usize) {
+        let job = self.jobs().remove(i);
+        job(None);
+    }
+
+    /// Runs every waiting call, oldest first, including ones they make.
+    pub fn run_all(&self) {
+        while !self.is_empty() {
+            self.run(0);
+        }
+    }
+
+    /// Ends call `i` as if no worker could start for it.
+    pub fn refuse(&self, i: usize, why: &str) {
+        let job = self.jobs().remove(i);
+        job(Some(why.to_owned()));
+    }
+}
+
 #[derive(Clone)]
 pub struct Bridge {
     pub backend: Backend,
     post: Arc<dyn Fn(Update) + Send + Sync>,
+    exec: Exec,
     /// The app, for window and Dock requests (None in tests driven by hand).
     pub app: Option<AppHandle<State>>,
 }
@@ -27,34 +190,42 @@ pub struct Bridge {
 impl Bridge {
     pub fn new(backend: Backend, handle: AppHandle<State>) -> Bridge {
         let poster = handle.clone();
-        Bridge { backend, post: Arc::new(move |u: Update| poster.update_if(move |s, tx| u(s, tx))), app: Some(handle) }
+        Bridge { backend, post: Arc::new(move |u: Update| poster.update_if(move |s, tx| u(s, tx))), exec: Exec::Pool(Pool::new(WORKERS)), app: Some(handle) }
     }
 
-    /// A bridge whose updates go to `sink` (tests drive it by hand).
+    /// A bridge whose updates go to `sink` (tests drive it by hand), with calls on the pool.
     pub fn with_sink(backend: Backend, sink: impl Fn(Update) + Send + Sync + 'static) -> Bridge {
-        Bridge { backend, post: Arc::new(sink), app: None }
+        Bridge { backend, post: Arc::new(sink), exec: Exec::Pool(Pool::new(WORKERS)), app: None }
+    }
+
+    /// A bridge whose updates go to `sink` and whose calls wait in the returned [`Held`] until the
+    /// test runs them.
+    pub fn held(backend: Backend, sink: impl Fn(Update) + Send + Sync + 'static) -> (Bridge, Held) {
+        let held = Held::default();
+        (Bridge { backend, post: Arc::new(sink), exec: Exec::Held(held.clone()), app: None }, held)
     }
 
     pub fn post(&self, f: impl FnOnce(&mut State, &mut Tx) -> bool + Send + 'static) {
         (self.post)(Box::new(f));
     }
 
-    /// Runs `work` on a thread, then `done` with its result on the UI thread.
-    pub fn run<R: Send + 'static>(&self, work: impl FnOnce(&Backend) -> R + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, R) + Send + 'static) {
+    /// Runs `work` on a worker, then `done` with its result on the UI thread. A call that never
+    /// gets a worker still ends in `done`, with the reason as its error.
+    pub fn run<R: Send + 'static>(&self, work: impl FnOnce(&Backend) -> Result<R, String> + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static) {
         let b = self.clone();
-        let spawned = std::thread::Builder::new().name("mirage-call".into()).spawn(move || {
-            let r = work(&b.backend);
+        let job: Job = Box::new(move |refused: Option<String>| {
+            let r = match refused {
+                None => work(&b.backend),
+                Some(why) => Err(why),
+            };
             b.post(move |s, tx| {
                 done(s, tx, r);
                 true
             });
         });
-        if let Err(e) = spawned {
-            let msg = format!("couldn't start a worker thread: {e}");
-            self.post(move |s, tx| {
-                s.show_notice(tx, msg);
-                true
-            });
+        match &self.exec {
+            Exec::Pool(pool) => pool.submit(job),
+            Exec::Held(held) => held.jobs().push(job),
         }
     }
 
@@ -150,5 +321,50 @@ impl StreamState {
             StreamState::Live => "live".into(),
             StreamState::Refused(m) => format!("can't follow it: {m}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn job(tx: mpsc::Sender<Option<String>>) -> Job {
+        Box::new(move |refused| tx.send(refused).unwrap())
+    }
+
+    #[test]
+    fn a_pool_runs_every_call_on_at_most_its_workers() {
+        let started = Arc::new(AtomicU64::new(0));
+        let counter = started.clone();
+        let pool = Pool::with_spawn(
+            2,
+            Arc::new(move |f| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::Builder::new().spawn(f).map(|_| ())
+            }),
+        );
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..20 {
+            pool.submit(job(tx.clone()));
+        }
+        for _ in 0..20 {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), None, "every call runs");
+        }
+        assert!(started.load(Ordering::SeqCst) <= 2, "{} threads for 20 calls", started.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_call_no_worker_can_take_still_completes_with_why() {
+        let pool = Pool::with_spawn(4, Arc::new(|_| Err(std::io::Error::other("no threads left"))));
+        let (tx, rx) = mpsc::channel();
+        pool.submit(job(tx.clone()));
+        pool.submit(job(tx));
+        for _ in 0..2 {
+            let why = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(why.as_deref().is_some_and(|w| w.contains("no threads left")), "{why:?}");
+        }
+        assert_eq!(pool.lock().threads, 0);
+        assert!(pool.lock().queue.is_empty(), "nothing is left waiting for a worker that never comes");
     }
 }

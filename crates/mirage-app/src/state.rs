@@ -14,7 +14,7 @@ use crate::ui::model_picker::{ModelChoice, Models};
 
 use crate::backend::Backend;
 use crate::backend::gateway::GatewayInfo;
-use crate::bridge::{Bridge, StreamState};
+use crate::bridge::{Bridge, Generation, StreamState};
 use crate::model::*;
 use crate::screens::settings::SettingsScreen;
 use crate::settings::Settings;
@@ -438,6 +438,23 @@ impl State {
     pub fn net<R: Send + 'static>(&self, work: impl FnOnce(&Backend) -> Result<R, String> + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static) {
         let Some(b) = &self.bridge else { return };
         b.run(work, done);
+    }
+
+    /// [`net`](Self::net) for a read that belongs to what is on screen now: `done` runs only while
+    /// the generation `slot` names still holds the value it had when the call went out, so a
+    /// reply for a row, folder or gateway the screen has left is dropped.
+    pub fn net_for<R: Send + 'static>(
+        &self,
+        slot: fn(&State) -> Generation,
+        work: impl FnOnce(&Backend) -> Result<R, String> + Send + 'static,
+        done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static,
+    ) {
+        let ticket = slot(self);
+        self.net(work, move |s, tx, r| {
+            if slot(s) == ticket {
+                done(s, tx, r);
+            }
+        });
     }
 
     /// The environment folder to send the engine for an environment name.
