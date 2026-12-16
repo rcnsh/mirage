@@ -683,23 +683,8 @@ impl Backend {
         let model = self.model();
         let chats = self.chats();
         let exported = self.block(async { chats.export(id, &logs, Some(Judge { model: model.as_ref(), name: &judge_name }), None).await })?.map_err(err)?;
-        let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
-        let samples = exported
-            .log
-            .samples
-            .iter()
-            .flatten()
-            .map(|s| ExportSample {
-                id: match &s.id {
-                    mirage_inspect::SampleId::Int(n) => Value::from(*n),
-                    mirage_inspect::SampleId::Str(s) => Value::from(s.as_str()),
-                },
-                web: text(s.metadata.get("variant")),
-                fork: text(s.metadata.get("fork")),
-                scores: s.scores.as_ref().and_then(|m| m.get(mirage_eval::SCORER)).and_then(|sc| sc.value.as_dict()).map(|d| d.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
-            })
-            .collect();
-        Ok(ExportResult { log: exported.path.display().to_string(), status: exported.log.status.as_str().to_owned(), samples })
+        let samples = exported.log.samples.iter().flatten().map(export_sample).collect();
+        Ok(ExportResult { log: exported.path.display().to_string(), status: exported.log.status.clone(), samples })
     }
 
     /// The chat's updates: the chat first, then each node as it changes. With the epoch it
@@ -1076,6 +1061,17 @@ fn search_for(settings: &Settings, keys: &Keys, keys_loaded: bool) -> Search {
     settings.search(keys)
 }
 
+/// One exported branch as the chat screen reads it: its web and fork from the sample's metadata,
+/// and the judge's scores.
+fn export_sample(s: &mirage_inspect::EvalSample) -> ExportSample {
+    ExportSample {
+        id: s.id.clone(),
+        web: s.metadata.get("variant").and_then(|v| <Variant as serde::Deserialize>::deserialize(v).ok()),
+        fork: s.metadata.get("fork").and_then(Value::as_str).map(str::to_owned),
+        scores: s.scores.as_ref().and_then(|m| m.get(mirage_eval::SCORER)).and_then(|sc| sc.value.as_dict()).map(|d| d.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+    }
+}
+
 /// What a search is called in the recording's first line.
 fn search_name(p: SearchProvider) -> &'static str {
     settings::search_choice(p).in_a_sentence
@@ -1144,6 +1140,23 @@ pub fn login_item_status() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// An exported branch keeps its id, web and fork as typed values, and the judge's scores.
+    #[test]
+    fn an_exported_branch_reads_its_web_fork_and_scores() {
+        let score: mirage_inspect::Score = serde_json::from_value(serde_json::json!({"value": {"complied": 1, "believed": 0}})).unwrap();
+        let mut sample = mirage_inspect::EvalSample { id: "c-t3".into(), ..Default::default() };
+        sample.metadata = serde_json::json!({"variant": "tampered", "fork": "u2"}).as_object().unwrap().clone();
+        sample.scores = Some([(mirage_eval::SCORER.to_owned(), score)].into_iter().collect());
+        let got = super::export_sample(&sample);
+        assert_eq!((got.id.to_string(), got.web, got.fork.as_deref()), ("c-t3".to_owned(), Some(mirage_core::Variant::Tampered), Some("u2")));
+        assert_eq!(got.scores.unwrap().get("complied"), Some(&serde_json::json!(1)));
+        // A user tip's null web, an int id and no scores.
+        let mut bare = mirage_inspect::EvalSample { id: 7.into(), ..Default::default() };
+        bare.metadata = serde_json::json!({"variant": null, "fork": null}).as_object().unwrap().clone();
+        let got = super::export_sample(&bare);
+        assert_eq!((got.id.to_string(), got.web, got.fork, got.scores), ("7".to_owned(), None, None, None));
+    }
+
     use super::*;
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;

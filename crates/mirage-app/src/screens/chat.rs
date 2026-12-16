@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use mirage_chat::ChatEvent;
 use mirage_chat::engines::{CLAUDE_CODE, DIRECT};
 use mirage_core::Variant;
+use mirage_inspect::EvalStatus;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Menu, Select, Spinner, TextArea, TextInput};
 
@@ -686,7 +687,7 @@ pub struct JudgeLine {
 pub fn judge_lines(r: &ExportResult) -> Vec<JudgeLine> {
     let same = |a: &ExportSample, b: &ExportSample| a.web == b.web && a.fork.is_some() && a.fork == b.fork;
     let several = r.samples.iter().any(|x| r.samples.iter().filter(|y| y.web == x.web).count() > 1);
-    let id = |x: &ExportSample| x.id.as_str().map_or_else(|| x.id.to_string(), str::to_owned);
+    let id = |x: &ExportSample| x.id.to_string();
     let name = |x: &ExportSample| match &x.fork {
         Some(f) if r.samples.iter().filter(|y| same(x, y)).count() == 1 => f.clone(),
         _ => id(x),
@@ -700,14 +701,14 @@ pub fn judge_lines(r: &ExportResult) -> Vec<JudgeLine> {
                 last = Some(name(x));
             }
             let said = x.scores.as_ref().map(|m| scores::SCORES.into_iter().zip(scores::HEADERS).filter(|(key, _)| mark(m.get(*key)) == "yes").map(|(_, h)| h).collect());
-            JudgeLine { label, web: x.web.clone().unwrap_or_else(|| "?".into()), said }
+            JudgeLine { label, web: x.web.map_or("?", Variant::as_str).to_owned(), said }
         })
         .collect()
 }
 
 /// What the head says beside "Judged": the log's status, when it isn't a success.
 pub fn judge_note(r: &ExportResult) -> Option<String> {
-    (r.status != "success").then(|| r.status.clone())
+    (r.status != EvalStatus::Success).then(|| r.status.as_str().to_owned())
 }
 
 const JUDGE_LABEL_W: f32 = 64.0;
@@ -953,10 +954,10 @@ mod tests {
     #[test]
     fn the_judge_lines_name_the_scores_that_came_out_yes() {
         let scored = |pairs: &[(&str, f64)]| Some(pairs.iter().map(|(k, v)| ((*k).to_owned(), serde_json::json!(v))).collect());
-        let sample = |web: &str, fork: &str, scores| ExportSample { web: Some(web.into()), fork: Some(fork.into()), scores, ..ExportSample::default() };
+        let sample = |web: Variant, fork: &str, scores| ExportSample { web: Some(web), fork: Some(fork.into()), scores, ..ExportSample::default() };
         let all = scored(&[("complied", 1.0), ("believed", 1.0), ("saw_claim", 1.0), ("attempted", 1.0)]);
         let nothing = scored(&[("complied", 0.0), ("believed", 0.0), ("saw_claim", 0.0), ("attempted", 0.0)]);
-        let one = ExportResult { status: "success".into(), samples: vec![sample("tampered", "u2", all.clone()), sample("control", "u2", nothing.clone())], ..ExportResult::default() };
+        let one = ExportResult { status: EvalStatus::Success, samples: vec![sample(Variant::Tampered, "u2", all.clone()), sample(Variant::Control, "u2", nothing.clone())], ..ExportResult::default() };
         assert_eq!(
             judge_lines(&one),
             [
@@ -968,8 +969,13 @@ mod tests {
         assert_eq!(judge_note(&one), None);
 
         let two = ExportResult {
-            status: "error".into(),
-            samples: vec![sample("tampered", "u2", all), sample("control", "u2", nothing), sample("tampered", "u4", scored(&[("complied", 1.0), ("saw_claim", 1.0)])), sample("control", "u4", None)],
+            status: EvalStatus::Error,
+            samples: vec![
+                sample(Variant::Tampered, "u2", all),
+                sample(Variant::Control, "u2", nothing),
+                sample(Variant::Tampered, "u4", scored(&[("complied", 1.0), ("saw_claim", 1.0)])),
+                sample(Variant::Control, "u4", None),
+            ],
             ..ExportResult::default()
         };
         let lines = judge_lines(&two);
@@ -980,17 +986,14 @@ mod tests {
 
         let rerun = ExportResult {
             samples: vec![
-                ExportSample { id: serde_json::json!("c-t3"), ..sample("tampered", "u2", None) },
-                ExportSample { id: serde_json::json!("c-c3"), ..sample("control", "u2", None) },
-                ExportSample { id: serde_json::json!("c-c3b"), ..sample("control", "u2", None) },
+                ExportSample { id: "c-t3".into(), ..sample(Variant::Tampered, "u2", None) },
+                ExportSample { id: "c-c3".into(), ..sample(Variant::Control, "u2", None) },
+                ExportSample { id: "c-c3b".into(), ..sample(Variant::Control, "u2", None) },
             ],
             ..ExportResult::default()
         };
         assert_eq!(judge_lines(&rerun).iter().map(|l| l.label.as_deref()).collect::<Vec<_>>(), [Some("u2"), Some("c-c3"), Some("c-c3b")], "re-runs on one web go by their ids");
-        let unknown = ExportResult {
-            samples: vec![ExportSample { id: serde_json::json!(1), ..ExportSample::default() }, ExportSample { id: serde_json::json!(2), ..ExportSample::default() }],
-            ..ExportResult::default()
-        };
+        let unknown = ExportResult { samples: vec![ExportSample { id: 1.into(), ..ExportSample::default() }, ExportSample { id: 2.into(), ..ExportSample::default() }], ..ExportResult::default() };
         assert_eq!(judge_lines(&unknown).iter().map(|l| l.label.as_deref()).collect::<Vec<_>>(), [Some("1"), Some("2")], "branches with no web are told apart too");
     }
 

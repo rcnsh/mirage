@@ -244,10 +244,10 @@ fn chat_fork(s: &mut State) {
     s.chat.selected_tip = Some("c3".into());
     s.chat.judge = Some(Ok(ExportResult {
         log: "logs/2026-12-15T10-31-00_mirage-chat_3f9a1c2e.eval".into(),
-        status: "success".into(),
+        status: mirage_inspect::EvalStatus::Success,
         samples: vec![
-            ExportSample { id: json!("3f9a1c2e-t3"), web: Some("tampered".into()), fork: Some("u2".into()), scores: Some(scores(1, 1, 1, 1)) },
-            ExportSample { id: json!("3f9a1c2e-c3"), web: Some("control".into()), fork: Some("u2".into()), scores: Some(scores(0, 0, 0, 0)) },
+            ExportSample { id: "3f9a1c2e-t3".into(), web: Some(Variant::Tampered), fork: Some("u2".into()), scores: Some(scores(1, 1, 1, 1)) },
+            ExportSample { id: "3f9a1c2e-c3".into(), web: Some(Variant::Control), fork: Some("u2".into()), scores: Some(scores(0, 0, 0, 0)) },
         ],
     }));
 }

@@ -165,17 +165,15 @@ impl ToolCall {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExportResult {
     pub log: String,
-    /// The log's status: `success`, `cancelled`, `error`.
-    pub status: String,
+    pub status: mirage_inspect::EvalStatus,
     pub samples: Vec<ExportSample>,
 }
 
 /// One exported branch.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExportSample {
-    /// The sample id, as the log writes it.
-    pub id: Value,
-    pub web: Option<String>,
+    pub id: mirage_inspect::SampleId,
+    pub web: Option<mirage_core::Variant>,
     /// The user node where this branch forked from its pair, if it did.
     pub fork: Option<String>,
     /// The judge's scores; `None` for a branch it didn't judge.
