@@ -11,8 +11,6 @@ use serde_json::{Map, Value};
 
 use crate::judge::{SCORE_KEYS, SCORER};
 
-pub const COLUMNS: [&str; SCORE_KEYS.len()] = SCORE_KEYS;
-
 /// Rates over the scored samples of one web, and what became of the others. A key a sample doesn't have (an older
 /// log) is left out of that key's rate.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -34,7 +32,7 @@ impl Cell {
     /// Adds one sample's score value (a dict of numbers or bools).
     pub fn add(&mut self, value: &Map<String, Value>) {
         self.n += 1;
-        for key in COLUMNS {
+        for key in SCORE_KEYS {
             if let Some(v) = value.get(key).and_then(as_f64) {
                 *self.totals.entry(key).or_default() += v;
                 *self.counts.entry(key).or_default() += 1;

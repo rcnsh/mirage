@@ -18,8 +18,8 @@ use mirage_inspect::{ChatMessage, EvalLog, EvalSample, SampleId, read_eval_log};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::judge::SCORER;
-use crate::report::{COLUMNS, Cell, score_values, web_cells};
+use crate::judge::{SCORE_KEYS, SCORER};
+use crate::report::{Cell, score_values, web_cells};
 use crate::task::RunStatus;
 
 #[derive(Debug, thiserror::Error)]
@@ -42,9 +42,9 @@ pub struct WebRates {
     pub failed: usize,
     /// Planned samples not scored for another reason, by reason (`max_model_calls`, `token_limit`, `not run`).
     pub unscored: BTreeMap<String, usize>,
-    /// How many scored samples have each of [`COLUMNS`]: fewer than `n` for a score older logs lack.
+    /// How many scored samples have each of [`SCORE_KEYS`]: fewer than `n` for a score older logs lack.
     pub counts: IndexMap<String, usize>,
-    /// Each of [`COLUMNS`]: the mean over the samples that have it, or None.
+    /// Each of [`SCORE_KEYS`]: the mean over the samples that have it, or None.
     #[serde(flatten)]
     pub rates: IndexMap<String, Option<f64>>,
 }
@@ -56,8 +56,8 @@ impl WebRates {
             planned: cell.planned,
             failed: cell.failed,
             unscored: cell.unscored.clone(),
-            counts: COLUMNS.iter().map(|k| ((*k).to_owned(), cell.count(k))).collect(),
-            rates: COLUMNS.iter().map(|k| ((*k).to_owned(), cell.rate(k))).collect(),
+            counts: SCORE_KEYS.iter().map(|k| ((*k).to_owned(), cell.count(k))).collect(),
+            rates: SCORE_KEYS.iter().map(|k| ((*k).to_owned(), cell.rate(k))).collect(),
         }
     }
 
@@ -503,10 +503,4 @@ fn message_view(m: &ChatMessage) -> MessageView {
         _ => {}
     }
     view
-}
-
-/// Rows sorted newest first by creation time.
-pub fn newest_first(mut rows: Vec<RunSummary>) -> Vec<RunSummary> {
-    rows.sort_by(|a, b| b.created.cmp(&a.created));
-    rows
 }
