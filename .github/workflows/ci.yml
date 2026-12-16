@@ -7,8 +7,9 @@ on:
     branches: [main]
   pull_request:
 
-# A newer push to a pull request replaces its older run; every push to main runs to the end, so
-# main always has a result and a fresh cache even while commits land back to back.
+# A newer push to a pull request replaces its older run. On main a run that has started always
+# finishes, so main gets a result and a fresh cache even while commits land back to back; of the
+# pushes that land meanwhile, only the newest runs next (GitHub keeps one waiting run per group).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
