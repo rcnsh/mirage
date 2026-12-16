@@ -16,6 +16,3 @@ tempfile.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 zip = { workspace = true, features = ["zstd"] }
-
-[dev-dependencies]
-tempfile.workspace = true

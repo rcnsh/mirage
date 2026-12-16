@@ -37,5 +37,3 @@ libc.workspace = true
 [dev-dependencies]
 # Itself with `testing`, so the integration tests get `mirage_core::testing`.
 mirage-core = { workspace = true, features = ["testing"] }
-regex.workspace = true
-tempfile.workspace = true

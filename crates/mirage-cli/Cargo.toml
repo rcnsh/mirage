@@ -32,8 +32,4 @@ tracing-subscriber.workspace = true
 axum.workspace = true
 futures.workspace = true
 mirage-core = { workspace = true, features = ["testing"] }
-mirage-gateway.workspace = true
-mirage-model.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
