@@ -668,29 +668,33 @@ fn the_runs_list_puts_the_delta_first_and_drops_side_columns_when_narrow() {
     let mut wide = scene("runs", false);
     settle(&mut wide);
     let h = headers(&wide);
-    for t in ["Environment · model", "Δ complied", "Complied T / C", "Attempted T / C", "Saw claim", "Status", "Created"] {
+    for t in ["Environment", "Model", "Δ complied", "Complied", "Attempted", "Saw claim", "Samples", "Created", "T", "C"] {
         assert!(h.iter().any(|x| x == t), "{t} at 1280");
     }
-    let (d, c) = (rect(&wide, "runs-legend"), rect(&wide, "runs-frame"));
-    assert!(d[2] > 0.0 && c[2] > 0.0);
+    assert!(rt_has_no_legend(&wide), "the T/C key lives in the headers, not the top bar");
+    assert!(rect(&wide, "runs-frame")[2] > 0.0);
     let mut narrow = scene_with("runs", (900.0, 560.0), |_| {});
     // The table measures itself, drops what doesn't fit, and its columns glide into place.
     for _ in 0..120 {
         narrow.frame(DT);
     }
     let h = headers(&narrow);
-    assert!(h.iter().any(|x| x == "Δ complied") && h.iter().any(|x| x == "Complied T / C"));
+    assert!(h.iter().any(|x| x == "Δ complied") && h.iter().any(|x| x == "Complied"));
     assert!(!h.iter().any(|x| x == "Created"), "the date gives way first");
     // Every header drawn ends inside the table.
     let frame = rect(&narrow, "runs-frame");
     assert!(narrow.state.runs.width > 0.0);
     for e in narrow.elements() {
         if let Some(t) = &e.text
-            && ["Δ complied", "Complied T / C", "Attempted T / C", "Saw claim", "Samples", "Status"].contains(&t.as_str())
+            && ["Δ complied", "Complied", "Attempted", "Saw claim", "Samples"].contains(&t.as_str())
         {
             assert!(e.rect[0] + e.rect[2] <= frame[0] + frame[2] + 0.5, "{t} at {:?} past {frame:?}", e.rect);
         }
     }
+}
+
+fn rt_has_no_legend(rt: &Runtime<State>) -> bool {
+    rt.find("runs-legend").is_none() && !rt.elements().iter().any(|e| e.text.as_deref() == Some("T / C:"))
 }
 
 #[test]

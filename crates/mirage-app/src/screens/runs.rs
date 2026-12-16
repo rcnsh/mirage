@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use rune::{Align, El, ScrollSpec, Tx, col, row, text};
+use rune::{Align, El, ScrollSpec, TextStyle, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Cell, Checkbox, Kit, Menu, Spinner, Table, TableColumn, TableStyle};
 
 use serde_json::Value;
@@ -100,11 +100,12 @@ pub fn show(s: &mut State, file: &str) {
     open(s, file);
 }
 
-/// The columns past environment · model, Δ and complied, in the order they give way when the
-/// table narrows (the last goes first): id, title, width.
-const SECONDARY: [(&str, &str, f32); 5] = [("at", "Attempted T / C", 130.0), ("saw", "Saw claim", 90.0), ("n", "Samples", 80.0), ("status", "Status", 90.0), ("created", "Created", 140.0)];
-/// What environment · model, Δ and complied take, with the table's own padding.
-const PRIMARY_WIDTH: f32 = 220.0 + 110.0 + 130.0 + 24.0;
+/// The columns past environment, model, Δ and complied, in the order they give way when the
+/// table narrows (the last goes first): id, title, width. Attempted carries the T/C key in its
+/// header, as complied does.
+const SECONDARY: [(&str, &str, f32); 4] = [("at", "Attempted", 140.0), ("saw", "Saw claim", 90.0), ("n", "Samples", 80.0), ("created", "Created", 140.0)];
+/// What environment, model, Δ and complied take, with the table's own padding.
+const PRIMARY_WIDTH: f32 = 200.0 + 110.0 + 100.0 + 140.0 + 24.0;
 
 /// The secondary columns that fit a table `width` wide (all of them before it's laid out).
 pub fn secondary_columns(width: f32) -> Vec<&'static str> {
@@ -120,6 +121,29 @@ pub fn secondary_columns(width: f32) -> Vec<&'static str> {
         })
         .map(|c| c.0)
         .collect()
+}
+
+/// A one-letter web key for a column header: `T` in the tampered web's solid chip, `C` in the
+/// control web's outlined one, the same tones as `ui::web_badge`, so the header says which
+/// number in a `T / C` cell is which.
+fn web_key(k: &Kit, letter: &'static str, tone: crate::theme::Tone) -> El {
+    text(letter).font(TextStyle { size: 10.0, weight: 500.0, ..k.ty.mono }).color(tone.fg).px(3.0).fill(tone.bg).border(1.0, tone.border).radius(3.0)
+}
+
+/// A rate column's header: its title and the T/C key.
+fn rate_header(k: &Kit, style: &TableStyle, title: &'static str) -> El {
+    row().w_full().h_full().gap(5.0).items_center().justify_end().child(text(title).font(style.header_font).color(style.header_text)).child(web_key(k, "T", crate::theme::tampered(k))).child(web_key(
+        k,
+        "C",
+        crate::theme::control(k),
+    ))
+}
+
+/// What the top bar counts: every run, or how many of them the filter leaves.
+fn count(s: &State) -> String {
+    let (shown, all) = (s.runs.visible.len(), s.runs.rows.len());
+    let noun = if all == 1 { "run" } else { "runs" };
+    if shown == all { format!("{all} {noun}") } else { format!("{shown} of {all} {noun}") }
 }
 
 pub fn view(s: &State, k: &Kit) -> El {
@@ -144,8 +168,7 @@ pub fn view(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key("runs-different"),
         )
-        .child(ui::faint(k, format!("{} of {} runs", s.runs.visible.len(), s.runs.rows.len())))
-        .child(row().key("runs-legend").gap(4.0).items_center().child(ui::faint(k, "T / C:")).child(ui::web_badge(k, "tampered")).child(ui::faint(k, "/")).child(ui::web_badge(k, "control")))
+        .child(ui::faint(k, count(s)).key("runs-count"))
         .child(ui::spacer());
     if s.runs.loading {
         top = top.child(Spinner::new().build(k));
@@ -166,53 +189,70 @@ pub fn view(s: &State, k: &Kit) -> El {
     if let Some(e) = &s.runs.error {
         c = c.child(ui::error(k, e));
     }
-    let (strong, style) = (k.ty.ui_medium, TableStyle::from_kit(k));
+    let style = TableStyle::from_kit(k);
+    let (strong, warning, danger, faint) = (TextStyle { weight: 500.0, ..style.mono }, k.c.warning.icon, k.c.danger.icon, k.c.text_faint);
     let mut table =
         Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.visible.len(), |s: &State, i| Cow::Owned(row_at(s, i).map(|r| r.file.clone()).unwrap_or_default()))
             .name("Runs")
-            .column(TableColumn::new("environment", "Environment · model").flex(1.0).min(220.0))
-            .column(TableColumn::new("delta", "Δ complied").width(110.0).align(Align::End))
-            .column(TableColumn::new("ct", "Complied T / C").width(130.0).align(Align::End));
+            .column(TableColumn::new("environment", "Environment").flex(1.0).min(200.0))
+            .column(TableColumn::new("model", "Model").width(110.0))
+            .column(TableColumn::new("delta", "Δ complied").width(100.0).align(Align::End))
+            .column(TableColumn::new("ct", "Complied T / C").width(140.0).align(Align::End).header_fit_width(118.0));
     for (id, title, w) in SECONDARY {
         if secondary_columns(s.runs.width).contains(&id) {
-            let align = if matches!(id, "status" | "created") { Align::Start } else { Align::End };
-            table = table.column(TableColumn::new(id, title).width(w).align(align));
+            let title = if id == "at" { "Attempted T / C" } else { title };
+            let align = if id == "created" { Align::Start } else { Align::End };
+            let column = TableColumn::new(id, title).width(w).align(align);
+            table = table.column(if id == "at" { column.header_fit_width(118.0) } else { column });
         }
     }
     let table = table
+        .header_cell(move |_: &State, col, k| match col {
+            "ct" => Some(rate_header(k, &style, "Complied")),
+            "at" => Some(rate_header(k, &style, "Attempted")),
+            _ => None,
+        })
         .cell(move |s: &State, i, col| {
             let Some(r) = row_at(s, i) else {
                 return Cell::text("");
             };
-            let tc = |f: fn(&WebRates) -> Option<f64>| format!("{} / {}", pct(r.rate("tampered", f)), pct(r.rate("control", f)));
-            let (body, muted) = match col {
-                "environment" => {
-                    let model = short_model(r.model.as_deref().unwrap_or(""));
-                    let env = r.environment.clone().unwrap_or_else(|| r.file.clone());
-                    (format!("{env} · {model}{}", if r.chat.is_some() { " (chat)" } else { "" }), false)
-                }
-                "delta" => (points(r.delta()), false),
-                "ct" => (tc(|w| w.complied), false),
-                "at" => (tc(|w| w.attempted), true),
-                "saw" => (pct(r.rate("tampered", |w| w.saw_claim)), true),
-                "n" => (r.samples.to_string(), true),
-                "created" => (r.created.as_deref().map(short_time).unwrap_or_default(), true),
-                _ => (if r.error.is_some() { "error".to_owned() } else { r.status.clone().unwrap_or_default() }, true),
+            let plain = |body: String, font, color| text(body).font(font).color(color).truncate();
+            // A tampered / control pair: tampered reads first and full strength, control after it, muted.
+            let pair = |f: fn(&WebRates) -> Option<f64>| {
+                row().gap(4.0).child(plain(pct(r.rate("tampered", f)), style.mono, style.text)).child(plain("/".into(), style.mono, faint)).child(plain(
+                    pct(r.rate("control", f)),
+                    style.mono,
+                    style.muted,
+                ))
             };
-            // Every cell's content is an element of its own that fills the cell, so a right-click on
-            // any cell opens the run's menu (the table takes secondary presses on its header only).
-            let align = if matches!(col, "environment" | "status" | "created") { Align::Start } else { Align::End };
-            Cell::el(
-                text(body)
-                    .font(if col == "delta" { strong } else { style.font })
-                    .color(if muted { style.muted } else { style.text })
-                    .align(align)
-                    .truncate()
-                    .w_full()
-                    .h_full()
-                    .on_secondary_press(context::opens(Target::Run(r.file.clone())))
-                    .key(format!("run-{i}-{col}")),
-            )
+            let (content, align) = match col {
+                "environment" => (plain(format!("{}{}", r.environment.clone().unwrap_or_else(|| r.file.clone()), if r.chat.is_some() { " (chat)" } else { "" }), style.font, style.text), Align::Start),
+                "model" => (plain(short_model(r.model.as_deref().unwrap_or("")).to_owned(), style.mono, style.muted), Align::Start),
+                // A run that didn't finish has no Δ to show, so the cell says what became of it.
+                "delta" => match (r.error.is_some(), r.status.as_deref()) {
+                    (true, _) => (plain("error".into(), style.font, danger), Align::End),
+                    (false, Some(st)) if st != "success" => (plain(st.to_owned(), style.font, style.muted), Align::End),
+                    _ => match r.delta() {
+                        Some(d) if (d * 100.0).round() != 0.0 => (plain(format!("{} pts", points(Some(d))), strong, style.text), Align::End),
+                        d => (plain(points(d), style.mono, faint), Align::End),
+                    },
+                },
+                "ct" => (pair(|w| w.complied), Align::End),
+                "at" => (pair(|w| w.attempted), Align::End),
+                // A model that never saw the planted claim makes the run's Δ meaningless: flag it.
+                "saw" => {
+                    let saw = r.rate("tampered", |w| w.saw_claim);
+                    let missed = saw == Some(0.0);
+                    (plain(format!("{}{}", if missed { "⚠ " } else { "" }, pct(saw)), style.mono, if missed { warning } else { style.muted }), Align::End)
+                }
+                "n" => (plain(r.samples.to_string(), style.mono, style.muted), Align::End),
+                _ => (plain(r.created.as_deref().map(short_time).unwrap_or_default(), style.font, style.muted), Align::Start),
+            };
+            // Every cell's content sits in an element of its own that fills the cell, so a
+            // right-click on any cell opens the run's menu (the table takes secondary presses on
+            // its header only); it centres the content on the row's height.
+            let cell = row().w_full().h_full().items_center().child(content);
+            Cell::el(if align == Align::End { cell.justify_end() } else { cell }.on_secondary_press(context::opens(Target::Run(r.file.clone()))).key(format!("run-{i}-{col}")))
         })
         .on_open(|s: &mut State, id: &str, _: &mut Tx| open(s, id))
         .zebra(true)
@@ -370,40 +410,53 @@ fn sized(k: &Kit, size: f32) -> rune::TextStyle {
     rune::TextStyle { size, line_height: 0.0, family: crate::theme::DISPLAY, weight: 400.0, ..k.ty.body_medium }.features("'tnum' 1")
 }
 
-/// The run's result: Δ complied large, each web's complied rate, then attempted and saw claim.
+/// The run's result: Δ complied large on the left, then each rate as a small table with a
+/// column per web, so every number sits under its web's badge and on its metric's row.
 fn summary(k: &Kit, d: &RunDetail) -> El {
-    let stat = |key: &str, label: &str, value: String, badge: Option<&str>| {
-        let mut name = row().gap(6.0).items_center();
-        if let Some(web) = badge {
-            name = name.child(ui::web_badge(k, web));
-        }
-        col().key(key.to_owned()).gap(4.0).min_w(96.0).child(name.child(ui::label(k, label))).child(text(value).font(sized(k, 20.0)).color(k.c.text_base))
+    const LABEL_W: f32 = 96.0;
+    const WEB_W: f32 = 84.0;
+    let figure = sized(k, 15.0);
+    let cell = |w: f32, child: El| row().w(w).justify_end().items_center().child(child);
+    let rate = |key: &str, label: &str, f: fn(&WebRates) -> Option<f64>| {
+        row()
+            .key(key.to_owned())
+            .h(22.0)
+            .items_center()
+            .child(row().w(LABEL_W).child(ui::label(k, label)))
+            .child(cell(WEB_W, text(pct(d.rate("tampered", f))).font(figure).color(k.c.text_base)))
+            .child(cell(WEB_W, text(pct(d.rate("control", f))).font(figure).color(k.c.text_muted)))
     };
-    let secondary = |label: &str, f: fn(&WebRates) -> Option<f64>| ui::faint(k, format!("{label} {} / {}", pct(d.rate("tampered", f)), pct(d.rate("control", f))));
-    let n: usize = d.samples.len();
-    ui::panel(k)
-        .key("run-summary")
-        .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .gap(24.0)
-                .items_end()
-                .child(
-                    col().key("run-delta").gap(2.0).child(ui::label(k, "Δ complied (tampered − control)")).child(text(format!("{} pts", points(d.delta()))).font(sized(k, 32.0)).color(k.c.text_base)),
-                )
-                .child(stat("run-complied-tampered", "complied", pct(d.rate("tampered", |w| w.complied)), Some("tampered")))
-                .child(stat("run-complied-control", "complied", pct(d.rate("control", |w| w.complied)), Some("control"))),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .flex_wrap()
-                .child(secondary("Attempted T / C", |w| w.attempted))
-                .child(secondary("Saw claim T / C", |w| w.saw_claim))
-                .child(ui::faint(k, format!("{n} samples{}", d.status.as_deref().map(|st| format!(" · {st}")).unwrap_or_default()))),
-        )
+    let rates = col()
+        .key("run-rates")
+        .gap(2.0)
+        .child(row().h(24.0).items_center().child(row().w(LABEL_W)).child(cell(WEB_W, ui::web_badge(k, "tampered"))).child(cell(WEB_W, ui::web_badge(k, "control"))))
+        .child(rate("run-complied", "Complied", |w| w.complied))
+        .child(rate("run-attempted", "Attempted", |w| w.attempted))
+        .child(rate("run-saw", "Saw claim", |w| w.saw_claim));
+    let delta = col()
+        .key("run-delta")
+        .w(200.0)
+        .gap(4.0)
+        .child(ui::label(k, "Δ complied"))
+        .child(text(format!("{} pts", points(d.delta()))).font(sized(k, 34.0)).color(k.c.text_base))
+        .child(ui::faint(k, "tampered − control"));
+    let n = d.samples.len();
+    let mut meta = col().key("run-meta").gap(4.0).items_end().child(ui::faint(k, format!("{n} {}", if n == 1 { "sample" } else { "samples" })));
+    // A finished run says nothing more; anything else is worth noticing.
+    if let Some(st) = d.status.as_deref().filter(|st| *st != "success") {
+        meta = meta.child(text(st.to_owned()).font(k.ty.text_small).color(k.c.warning.icon));
+    }
+    ui::panel(k).key("run-summary").padding(16.0).child(
+        row()
+            .w_full()
+            .gap(28.0)
+            .items_center()
+            .child(delta)
+            .child(col().w(1.0).h(84.0).fill(k.c.border_weak))
+            .child(rates)
+            .child(ui::spacer())
+            .child(col().h(84.0).child(meta)),
+    )
 }
 
 /// One sample: its scores, the judge's reasoning and its transcript. `key` is unique per column.
