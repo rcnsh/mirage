@@ -83,10 +83,10 @@ fn saving_yaml_keeps_the_old_file_when_the_new_one_doesnt_load() {
     let (dir, lib) = bench();
     let path = yaml_path(dir.path());
     let before = std::fs::read_to_string(&path).unwrap();
-    let bad = lib.save("recall", "id: x\nnot_a_field: 1\n");
+    let bad = lib.save("recall", None, "id: x\nnot_a_field: 1\n");
     assert!(matches!(&bad, Err(LibraryError::Refused(m)) if m.starts_with("not saved: ")), "{bad:?}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-    let good = lib.save("recall", &before.replace("now: 2026-12-15", "now: 2026-12-16")).unwrap();
+    let good = lib.save("recall", None, &before.replace("now: 2026-12-15", "now: 2026-12-16")).unwrap();
     assert!(good.problems.is_empty());
     assert!(std::fs::read_to_string(&path).unwrap().contains("now: 2026-12-16"));
     assert!(leftovers(dir.path()).is_empty());
@@ -96,7 +96,7 @@ fn saving_yaml_keeps_the_old_file_when_the_new_one_doesnt_load() {
 fn yaml_of_any_wrong_shape_is_refused_cleanly() {
     let (dir, lib) = bench();
     for text in ["- a\n", "id: x\nnow: 2026-01-01\ntampered: oops\n", "prompt: [unclosed\n"] {
-        let got = lib.save("recall", text);
+        let got = lib.save("recall", None, text);
         assert!(matches!(&got, Err(LibraryError::Refused(m)) if m.starts_with("not saved: ")), "{text}: {got:?}");
         assert!(leftovers(dir.path()).is_empty());
     }
@@ -107,7 +107,7 @@ fn a_save_that_would_point_at_itself_is_put_back() {
     let (dir, lib) = bench();
     let path = yaml_path(dir.path());
     let before = std::fs::read_to_string(&path).unwrap();
-    assert!(lib.save("recall", "base: .\nprompt: changed\n").is_err());
+    assert!(lib.save("recall", None, "base: .\nprompt: changed\n").is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     assert!(lib.detail("recall").unwrap().error.is_none());
 }
@@ -116,7 +116,7 @@ fn a_save_that_would_point_at_itself_is_put_back() {
 fn saving_reports_the_problems_check_finds() {
     let (dir, lib) = bench();
     let text = std::fs::read_to_string(yaml_path(dir.path())).unwrap().replace("now: 2026-12-15", "now: 1999-01-01");
-    let saved = lib.save("recall", &text).unwrap();
+    let saved = lib.save("recall", None, &text).unwrap();
     assert!(saved.problems.iter().any(|p| p.contains("is after now (1999-01-01)")), "{:?}", saved.problems);
 }
 
@@ -157,4 +157,38 @@ fn a_broken_environment_lists_with_its_error_and_others_still_show() {
 fn a_missing_root_lists_nothing() {
     let lib = Environments::new("/nonexistent/environments", "/tmp", None);
     assert!(lib.list().is_empty());
+}
+
+#[test]
+fn check_reads_the_draft_not_the_saved_file() {
+    let (dir, lib) = bench();
+    let path = yaml_path(dir.path());
+    let saved = std::fs::read_to_string(&path).unwrap();
+    // A draft that doesn't parse, over a file that loads with no problems.
+    let broken = lib.check_text("recall", "prompt: [unclosed\n");
+    assert!(matches!(&broken, Err(LibraryError::Refused(m)) if m.starts_with("doesn't load: ")), "{broken:?}");
+    // A draft that loads but has a problem the saved file doesn't.
+    let problems = lib.check_text("recall", &saved.replace("now: 2026-12-15", "now: 1999-01-01")).unwrap();
+    assert!(problems.iter().any(|p| p.contains("is after now (1999-01-01)")), "{problems:?}");
+    assert_eq!(lib.check_text("recall", &saved).unwrap(), Vec::<String>::new());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved, "checking never writes");
+    assert!(leftovers(dir.path()).is_empty());
+}
+
+#[test]
+fn a_save_from_an_older_text_never_overwrites_a_newer_file() {
+    let (dir, lib) = bench();
+    let path = yaml_path(dir.path());
+    let loaded = lib.detail("recall").unwrap().yaml;
+    // Another operator saves while the editor still holds what it loaded.
+    let theirs = loaded.replace("now: 2026-12-15", "now: 2026-12-16");
+    std::fs::write(&path, &theirs).unwrap();
+    let mine = loaded.replace("now: 2026-12-15", "now: 2026-12-17");
+    let refused = lib.save("recall", Some(&loaded), &mine);
+    assert!(matches!(&refused, Err(LibraryError::Changed(m)) if m.contains("changed")), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs, "their edit stays");
+    assert!(leftovers(dir.path()).is_empty());
+    // Saving over the file as it is now goes through.
+    lib.save("recall", Some(&theirs), &mine).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
 }

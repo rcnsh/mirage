@@ -211,13 +211,29 @@ pub struct RunsScreen {
 }
 
 pub struct LibraryScreen {
-    /// Unsaved editor text per environment, kept when the user switches to another one.
-    pub drafts: std::collections::HashMap<String, String>,
+    /// Unsaved editor text per environment folder, kept when the user switches to another
+    /// environment or library (two libraries can hold the same name).
+    pub drafts: HashMap<String, crate::screens::environments::Draft>,
     pub selected: Option<String>,
     pub detail: Option<EnvironmentDetail>,
     pub error: Option<String>,
     pub yaml: TextEdit,
+    /// The YAML the editor's text started from (None: the detail's). Save expects the file to
+    /// still hold it, so an older buffer never overwrites a newer edit.
+    pub base: Option<String>,
+    /// Moves on when the environment or library shown changes, so replies for the one before
+    /// (a load, Check, Save's message, a preview) don't land on this one.
+    pub shown: Generation,
     pub save_message: Option<Result<String, String>>,
+    pub saving: bool,
+    /// What Check found in the editor's text, and that text.
+    pub checked: Option<crate::screens::environments::Checked>,
+    /// An action that reads the saved file, asking about unsaved edits first.
+    pub confirm: Option<crate::screens::environments::DiskAction>,
+    /// What changed on disk under unsaved edits (opened → on disk now).
+    pub conflict_diff: DiffState,
+    /// Under the pages: 0 the editor, 1 the page preview.
+    pub tab: usize,
     /// The New environment dialog is open, the name typed in it, and why Create failed.
     pub new_open: bool,
     pub new_name: TextEdit,
@@ -368,7 +384,14 @@ impl State {
                 detail: None,
                 error: None,
                 yaml: TextEdit::new(""),
+                base: None,
+                shown: Generation::default(),
                 save_message: None,
+                saving: false,
+                checked: None,
+                confirm: None,
+                conflict_diff: DiffState::new(Vec::new()),
+                tab: 0,
                 new_open: false,
                 new_name: TextEdit::new(""),
                 new_error: None,

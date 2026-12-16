@@ -76,6 +76,9 @@ pub enum LibraryError {
     Refused(String),
     #[error("{0}")]
     NotFound(String),
+    /// A save from text read before the file last changed: someone else saved in between.
+    #[error("{0}")]
+    Changed(String),
     #[error("{}: {source}", path.display())]
     Io { path: PathBuf, source: std::io::Error },
 }
@@ -337,16 +340,33 @@ impl Environments {
         Ok(out)
     }
 
+    /// What `mirage check` finds in `text` as the environment's YAML, without writing it: the
+    /// loader [`save`](Self::save) uses, so a draft that checks clean saves clean. Text that
+    /// doesn't load is refused with why.
+    pub fn check_text(&self, name: &str, text: &str) -> Result<Vec<String>, LibraryError> {
+        let folder = self.existing(name)?;
+        let sc = load_environment_with_text(&folder, text).map_err(|e: EnvironmentError| LibraryError::Refused(format!("doesn't load: {e}")))?;
+        Ok(check(&sc))
+    }
+
     /// Replace the environment's YAML, if it loads. Its problems (from `mirage check`) come back either way.
     ///
     /// The new text is checked as the file it will become (a `base:` chain that leads back to it
     /// reads the new text too) before it is written, and the write is atomic, so a run starting
-    /// meanwhile never reads a rejected or half-written edit.
-    pub fn save(&self, name: &str, text: &str) -> Result<Saved, LibraryError> {
+    /// meanwhile never reads a rejected or half-written edit. With `expected` (the YAML the
+    /// editor started from), the save is refused with [`LibraryError::Changed`] when the file no
+    /// longer holds it: another editor saved in between, and its edit stays.
+    pub fn save(&self, name: &str, expected: Option<&str>, text: &str) -> Result<Saved, LibraryError> {
         let folder = self.existing(name)?;
         let sc = load_environment_with_text(&folder, text).map_err(|e: EnvironmentError| LibraryError::Refused(format!("not saved: {e}")))?;
         crate::edit::locked(&folder, || {
             let file = folder.join("environment.yaml");
+            if let Some(expected) = expected {
+                let now = std::fs::read_to_string(&file).map_err(io(&file))?;
+                if now != expected {
+                    return Err(LibraryError::Changed("not saved: environment.yaml changed on disk since it was opened".into()));
+                }
+            }
             let tmp = folder.join(format!(".environment.yaml.{}", std::process::id()));
             std::fs::write(&tmp, text).map_err(io(&tmp))?;
             if let Err(e) = std::fs::rename(&tmp, &file) {

@@ -712,8 +712,16 @@ impl Backend {
         serde_json::to_value(self.library().detail(name).map_err(err)?).map_err(err)
     }
 
-    pub fn environment_save(&self, name: &str, yaml: &str) -> Result<Value, String> {
-        serde_json::to_value(self.library().save(name, yaml).map_err(err)?).map_err(err)
+    /// Saves `yaml` as the environment's file. With `expected` (the YAML the editor started
+    /// from), refuses when the file no longer holds it, so an older buffer never overwrites a
+    /// newer edit.
+    pub fn environment_save(&self, name: &str, expected: Option<&str>, yaml: &str) -> Result<Value, String> {
+        serde_json::to_value(self.library().save(name, expected, yaml).map_err(err)?).map_err(err)
+    }
+
+    /// What `mirage check` finds in `yaml` as the environment's file, without saving it.
+    pub fn environment_check(&self, name: &str, yaml: &str) -> Result<Vec<String>, String> {
+        self.library().check_text(name, yaml).map_err(err)
     }
 
     /// A new environment `name` built on `base`: everything it has, with room for pages of its own.

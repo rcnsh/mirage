@@ -2,7 +2,7 @@
 
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Markdown, Menu, Spinner, TextInput};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Markdown, Menu, SegmentedControl, Spinner, TextInput};
 use serde_json::json;
 
 use crate::model::*;
@@ -12,59 +12,160 @@ use crate::ui;
 use crate::ui::context::{self, Target, act, browse as open_in_browser, copy};
 use crate::ui::list_detail::{Item, ListDetail};
 
+/// An action that reads the environment as saved on disk, which the editor's unsaved text would
+/// not reach: Run…, Fork, Record and the two browsable webs ask before they go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskAction {
+    Run,
+    Fork,
+    Record,
+    Browse(&'static str),
+}
+
+impl DiskAction {
+    fn label(self) -> &'static str {
+        match self {
+            DiskAction::Run => "Run…",
+            DiskAction::Fork => "Fork",
+            DiskAction::Record => "Record",
+            DiskAction::Browse("tampered") => "Open tampered",
+            DiskAction::Browse(_) => "Open control",
+        }
+    }
+}
+
+/// Editor text kept for an environment while another one shows, with the YAML it started from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    pub text: String,
+    pub base: String,
+}
+
+/// What Check found, and the text it checked: the editor may have moved on since.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Checked {
+    pub text: String,
+    pub result: Result<Vec<String>, String>,
+}
+
+/// The folder an environment's draft is kept under: two libraries can hold the same name.
+fn folder_of(s: &State, d: &EnvironmentDetail) -> String {
+    d.path.clone().unwrap_or_else(|| s.environment_path(&d.name))
+}
+
+/// The YAML the editor's text started from: what a save expects the file to hold.
+pub fn base(s: &State) -> &str {
+    let b = &s.library;
+    b.base.as_deref().or(b.detail.as_ref().map(|d| d.yaml.as_str())).unwrap_or_default()
+}
+
+/// The editor holds text the file doesn't.
+pub fn dirty(s: &State) -> bool {
+    editing(s).is_some() && s.library.yaml.text != base(s)
+}
+
+/// The file changed on disk under unsaved edits: Save would overwrite someone else's change.
+pub fn conflict(s: &State) -> bool {
+    dirty(s) && s.library.detail.as_ref().is_some_and(|d| d.yaml != base(s))
+}
+
+/// Keeps the editor's text as its environment's draft, if it was edited.
+fn stash(s: &mut State) {
+    let Some(d) = s.library.detail.clone() else { return };
+    let base = base(s).to_owned();
+    if s.library.yaml.text != base {
+        let key = folder_of(s, &d);
+        s.library.drafts.insert(key, Draft { text: s.library.yaml.text.clone(), base });
+    }
+}
+
+/// Forgets what the detail shows for the environment that was open, and moves the generation on
+/// so its replies (a load, a check, a preview) don't land on the next one.
+fn leave_detail(s: &mut State) {
+    stash(s);
+    let b = &mut s.library;
+    b.shown.bump();
+    b.detail = None;
+    b.base = None;
+    b.yaml = rune::TextEdit::new("");
+    b.preview = None;
+    b.preview_url = None;
+    b.previewing = false;
+    b.action_message = None;
+    b.action_job = None;
+    b.save_message = None;
+    b.checked = None;
+    b.saving = false;
+    b.confirm = None;
+    b.tab = 0;
+}
+
 pub fn open(s: &mut State, name: &str) {
+    if s.library.selected.as_deref() != Some(name) || s.library.detail.as_ref().is_some_and(|d| d.name != name) {
+        leave_detail(s);
+    }
     s.library.selected = Some(name.to_owned());
     s.library.error = None;
-    if let Some(d) = s.library.detail.as_ref().filter(|d| d.name != name) {
-        // The editor holds another environment's YAML: keep it as that environment's draft if it was
-        // edited, then clear it, so Save can't write it here.
-        if s.library.yaml.text != d.yaml {
-            s.library.drafts.insert(d.name.clone(), s.library.yaml.text.clone());
-        }
-        s.library.detail = None;
-        s.library.yaml = rune::TextEdit::new("");
-        s.library.preview = None;
-        s.library.preview_url = None;
-        s.library.action_message = None;
-        s.library.action_job = None;
-    }
     let want = name.to_owned();
-    s.net(
+    s.net_for(
+        |s| s.library.shown,
         move |b| b.environment(&want).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
         |s, _, r| match r {
-            // A reply for an environment no longer selected (a slow one, then a quick click) is stale.
-            Ok(d) if s.library.selected.as_deref() != Some(d.name.as_str()) => {}
-            Ok(d) => {
-                if s.library.detail.as_ref().map(|x| &x.name) != Some(&d.name) || s.library.yaml.text.is_empty() {
-                    let text = s.library.drafts.remove(&d.name).unwrap_or_else(|| d.yaml.clone());
-                    s.library.yaml = rune::TextEdit::new(text);
-                    s.library.preview = None;
-                    s.library.preview_url = None;
-                }
-                s.library.detail = Some(d);
-            }
+            Ok(d) => arrive(s, d),
             Err(e) => s.library.error = Some(e),
         },
     );
 }
 
-/// Re-reads the environment's problems without touching the editor.
+/// The library folder changed (Settings): keep the draft under its own folder, and show none of
+/// the old library's environments.
+pub fn library_changed(s: &mut State) {
+    leave_detail(s);
+    s.library.selected = None;
+    s.library.error = None;
+    s.load_environments();
+}
+
+/// The snapshot folder or web mode changed: a preview shows a web that is no longer served.
+pub fn web_changed(s: &mut State) {
+    s.library.shown.bump();
+    s.library.preview = None;
+    s.library.preview_url = None;
+    s.library.previewing = false;
+}
+
+/// The environment as the engine read it. The first load fills the editor (with the draft kept
+/// for its folder, if any); a later one follows the file while the editor is clean, and leaves
+/// unsaved text alone, which shows the conflict when the file changed under it.
+fn arrive(s: &mut State, d: EnvironmentDetail) {
+    let first = s.library.detail.as_ref().map(|x| &x.name) != Some(&d.name);
+    if first {
+        let key = folder_of(s, &d);
+        let (text, base) = match s.library.drafts.remove(&key) {
+            Some(draft) => (draft.text, draft.base),
+            None => (d.yaml.clone(), d.yaml.clone()),
+        };
+        s.library.yaml = rune::TextEdit::new(text);
+        s.library.base = Some(base);
+    } else if s.library.yaml.text == base(s) && d.yaml != base(s) {
+        s.library.yaml = rune::TextEdit::new(d.yaml.clone());
+        s.library.base = Some(d.yaml.clone());
+    }
+    let theirs = d.yaml.clone();
+    s.library.detail = Some(d);
+    if conflict(s) {
+        let mut diff = DiffState::new(vec![FileDiff::from_texts("environment.yaml: opened → on disk now", base(s), &theirs)]);
+        diff.set_mode(DiffMode::Split);
+        s.library.conflict_diff = diff;
+    }
+}
+
+/// Checks the editor's text, as Save would load it, without saving it.
 fn check(s: &mut State) {
-    let Some(name) = s.library.selected.clone() else {
-        return;
-    };
-    s.net(
-        move |b| b.environment(&name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
-        |s, _, r| match r {
-            Ok(d) if s.library.selected.as_deref() != Some(d.name.as_str()) => {}
-            Ok(d) => {
-                s.library.save_message =
-                    Some(if d.problems.is_empty() && d.error.is_none() { Ok("No problems.".into()) } else { Err(format!("{} problem(s)", d.problems.len() + d.error.iter().count())) });
-                s.library.detail = Some(d);
-            }
-            Err(e) => s.library.save_message = Some(Err(e)),
-        },
-    );
+    let Some(name) = editing(s) else { return };
+    let text = s.library.yaml.text.clone();
+    let checked = text.clone();
+    s.net_for(|s| s.library.shown, move |b| b.environment_check(&name, &text), move |s, _, r| s.library.checked = Some(Checked { text: checked, result: r }));
 }
 
 /// The environment the editor's text was loaded from, if it's the one selected.
@@ -73,30 +174,89 @@ pub fn editing(s: &State) -> Option<String> {
     (s.library.selected.as_deref() == Some(d.name.as_str())).then(|| d.name.clone())
 }
 
-fn save(s: &mut State) {
+/// Saves the editor's text, expecting the file to hold what the editor started from; then does
+/// `then`, if it was waiting on the save. A reply after the user moved to another environment
+/// reports in the app's notice, since this detail no longer shows.
+fn save(s: &mut State, then: Option<DiskAction>) {
     let Some(name) = editing(s) else { return };
-    let saved = s.library.yaml.text.clone();
-    let (target, text) = (name.clone(), saved.clone());
+    if s.library.saving {
+        return;
+    }
+    let text = s.library.yaml.text.clone();
+    let expected = base(s).to_owned();
+    let folder = s.library.detail.as_ref().map(|d| folder_of(s, d)).unwrap_or_default();
+    let ticket = s.library.shown;
+    s.library.saving = true;
+    let (target, written) = (name.clone(), text.clone());
     s.net(
-        move |b| b.environment_save(&target, &text),
-        move |s, _, r| {
+        move |b| b.environment_save(&target, Some(&expected), &written),
+        move |s, tx, r| {
+            if s.library.shown != ticket {
+                // Another environment (or library) shows now. A saved text is no longer a draft.
+                match &r {
+                    Ok(_) => {
+                        if s.library.drafts.get(&folder).is_some_and(|d| d.text == text) {
+                            s.library.drafts.remove(&folder);
+                        }
+                        s.show_notice(tx, format!("Saved {name}."));
+                    }
+                    Err(e) => s.show_notice(tx, format!("{name} wasn't saved: {e}. Its text is kept for when you open it again.")),
+                }
+                s.load_environments();
+                return;
+            }
+            s.library.saving = false;
             s.library.save_message = Some(match r {
                 Ok(v) => {
-                    // Only the draft this save wrote; text edited after pressing Save stays.
-                    if s.library.drafts.get(&name) == Some(&saved) {
-                        s.library.drafts.remove(&name);
-                    }
+                    s.library.base = Some(text.clone());
                     let problems: Vec<String> = v.get("problems").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();
+                    if let Some(action) = then {
+                        perform(s, action);
+                    }
                     if problems.is_empty() { Ok("Saved. No problems.".into()) } else { Err(format!("Saved, with problems:\n{}", problems.join("\n"))) }
                 }
                 Err(e) => Err(e),
             });
             s.load_environments();
-            if s.library.selected.as_deref() == Some(name.as_str()) {
-                open(s, &name);
+            open(s, &name);
+            // The preview showed the file before this save.
+            if let Some(url) = s.library.preview_url.clone() {
+                preview(s, &url);
             }
         },
     );
+}
+
+/// Does `action`, first asking about unsaved edits it wouldn't see.
+pub fn on_saved(s: &mut State, action: DiskAction) {
+    if dirty(s) {
+        s.library.confirm = Some(action);
+    } else {
+        perform(s, action);
+    }
+}
+
+fn perform(s: &mut State, action: DiskAction) {
+    match action {
+        DiskAction::Run => {
+            if let Some(name) = s.library.selected.clone() {
+                run_sheet::open(s, Some(&name));
+            }
+        }
+        DiskAction::Fork => fork(s),
+        DiskAction::Record => record(s),
+        DiskAction::Browse(web) => browse(s, web),
+    }
+}
+
+/// Unsaved edits after a conflict: take the file as it is now, or keep the edits (the next Save
+/// writes them over it).
+fn resolve(s: &mut State, keep_mine: bool) {
+    let Some(theirs) = s.library.detail.as_ref().map(|d| d.yaml.clone()) else { return };
+    if !keep_mine {
+        s.library.yaml = rune::TextEdit::new(theirs.clone());
+    }
+    s.library.base = Some(theirs);
 }
 
 fn fork_name(s: &State, base: &str) -> String {
@@ -115,16 +275,17 @@ fn fork_name(s: &State, base: &str) -> String {
 fn fork(s: &mut State) {
     let Some(base) = s.library.selected.clone() else { return };
     let name = fork_name(s, &base);
+    let ticket = s.library.shown;
     let shown = base.clone();
     s.net(
         move |b| b.environment_fork(&base, &name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
         move |s, tx, r| match r {
             // Another environment is shown now: list the fork without taking the user to it.
-            Ok(d) if s.library.selected.as_deref() != Some(shown.as_str()) => {
+            Ok(d) if s.library.shown != ticket => {
                 s.load_environments();
                 s.show_notice(tx, format!("Made {}, built on {shown}.", d.name));
             }
-            Err(e) if s.library.selected.as_deref() != Some(shown.as_str()) => s.show_notice(tx, format!("Forking {shown} failed: {e}")),
+            Err(e) if s.library.shown != ticket => s.show_notice(tx, format!("Forking {shown} failed: {e}")),
             Ok(d) => {
                 s.load_environments();
                 open(s, &d.name);
@@ -165,6 +326,7 @@ fn create(s: &mut State) {
     );
 }
 
+/// Fetches `url` on both webs of the environment as saved, and shows it on the Preview tab.
 pub fn preview(s: &mut State, url: &str) {
     let Some(name) = s.library.selected.clone() else {
         return;
@@ -172,12 +334,14 @@ pub fn preview(s: &mut State, url: &str) {
     s.library.preview_url = Some(url.to_owned());
     s.library.preview = None;
     s.library.previewing = true;
+    s.library.tab = PREVIEW_TAB;
     let want = url.to_owned();
-    let (environment, page) = (name.clone(), url.to_owned());
-    s.net(
-        move |b| b.environment_page(&environment, &page).and_then(|v| parse::<PagePreview>("page", v)),
+    let page = url.to_owned();
+    s.net_for(
+        |s| s.library.shown,
+        move |b| b.environment_page(&name, &page).and_then(|v| parse::<PagePreview>("page", v)),
         move |s, _, r| {
-            if s.library.selected.as_deref() != Some(name.as_str()) || s.library.preview_url.as_deref() != Some(want.as_str()) {
+            if s.library.preview_url.as_deref() != Some(want.as_str()) {
                 return; // a slow preview for a page no longer shown
             }
             s.library.previewing = false;
@@ -200,13 +364,14 @@ fn record(s: &mut State) {
     let Some(name) = s.library.selected.clone() else {
         return;
     };
+    let ticket = s.library.shown;
     let shown = name.clone();
     s.net(
         move |b| b.start_job(json!({"kind": "record", "environment": name})).and_then(|v| parse::<Job>("job", v)),
         move |s, tx, r| match r {
             // Another environment is shown now: the recording is on Jobs, not this one's message.
-            Ok(j) if s.library.selected.as_deref() != Some(shown.as_str()) => crate::screens::jobs::add(s, j),
-            Err(e) if s.library.selected.as_deref() != Some(shown.as_str()) => s.show_notice(tx, format!("Recording {shown} didn't start: {e}")),
+            Ok(j) if s.library.shown != ticket => crate::screens::jobs::add(s, j),
+            Err(e) if s.library.shown != ticket => s.show_notice(tx, format!("Recording {shown} didn't start: {e}")),
             Ok(j) => {
                 s.library.action_message = Some(Ok(format!("Recording its web as job {}.", j.id)));
                 s.library.action_job = Some(j.id);
@@ -226,6 +391,7 @@ fn browse(s: &mut State, web: &'static str) {
     };
     s.library.action_message = Some(Ok(format!("Starting the {web} preview…")));
     s.library.action_job = None;
+    let ticket = s.library.shown;
     let shown = name.clone();
     s.net(
         move |b| {
@@ -233,13 +399,13 @@ fn browse(s: &mut State, web: &'static str) {
             job.url.ok_or_else(|| "the preview gave no address".to_owned())
         },
         move |s, tx, r| match r {
-            Ok(url) if s.library.selected.as_deref() != Some(shown.as_str()) => {
+            Ok(url) if s.library.shown != ticket => {
                 // Another environment is shown now: open the browser, leave its message alone.
                 if let Err(e) = tx.open_url(&url) {
                     s.show_notice(tx, format!("Couldn't open the {web} preview of {shown} at {url}: {e:?}"));
                 }
             }
-            Err(e) if s.library.selected.as_deref() != Some(shown.as_str()) => s.show_notice(tx, format!("The {web} preview of {shown} didn't start: {e}")),
+            Err(e) if s.library.shown != ticket => s.show_notice(tx, format!("The {web} preview of {shown} didn't start: {e}")),
             Ok(url) => {
                 s.library.action_message = Some(Ok(format!("Preview at {url}")));
                 if let Err(e) = tx.open_url(&url) {
@@ -273,11 +439,12 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.library.new_open {
         new_dialog(s, k, layer);
     }
-    ld.detail_scrolls("environments-scroll", detail(s, k)).build(k)
+    ld.detail_scrolls("environments-scroll", detail(s, k, layer)).build(k)
 }
 
 /// An environment's right-click menu: what its detail offers. Open, Run… and New chat leave the
-/// detail as it is; Record, the two webs and Fork open the environment first, since they report there. `None` once it has left the library.
+/// detail as it is; Record, the two webs and Fork open the environment first, since they report
+/// there, and ask about unsaved edits as the detail's buttons do. `None` once it has left the library.
 pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
     let r = s.environments.iter().find(|r| r.name == name)?;
     let eval = r.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
@@ -287,7 +454,8 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
     };
     menu = menu.item(act("Open", "environment-open", n(open)));
     if eval {
-        menu = menu.item(act("Run…", "environment-run", n(|s, n| run_sheet::open(s, Some(n)))));
+        // The one open with unsaved edits asks first; another runs as saved, as it shows nothing else.
+        menu = menu.item(act("Run…", "environment-run", n(|s, n| if editing(s).as_deref() == Some(n) { on_saved(s, DiskAction::Run) } else { run_sheet::open(s, Some(n)) })));
     }
     menu = menu
         .item(act("New chat on it…", "environment-chat", n(new_chat)))
@@ -297,7 +465,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
             "environment-record",
             n(|s, n| {
                 open(s, n);
-                record(s)
+                on_saved(s, DiskAction::Record)
             }),
         ))
         .item(act(
@@ -305,7 +473,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
             "environment-tampered",
             n(|s, n| {
                 open(s, n);
-                browse(s, "tampered")
+                on_saved(s, DiskAction::Browse("tampered"))
             }),
         ))
         .item(act(
@@ -313,7 +481,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
             "environment-control",
             n(|s, n| {
                 open(s, n);
-                browse(s, "control")
+                on_saved(s, DiskAction::Browse("control"))
             }),
         ))
         .item(act(
@@ -321,7 +489,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
             "environment-fork",
             n(|s, n| {
                 open(s, n);
-                fork(s)
+                on_saved(s, DiskAction::Fork)
             }),
         ))
         .separator()
@@ -377,7 +545,7 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-fn detail(s: &State, k: &Kit) -> El {
+fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let b = &s.library;
     let mut c = col().key("environment-detail").w_full().padding(16.0).gap(12.0);
     if let Some(e) = &b.error {
@@ -391,14 +559,13 @@ fn detail(s: &State, k: &Kit) -> El {
     // narrow window never pushes one off. Run… leads on an eval: it's what an edit is for.
     let mut actions = row().key("detail-actions").w_full().gap(8.0).items_center().flex_wrap();
     if eval {
-        let name = d.name.clone();
-        actions = actions.child(Button::new("Run…").variant(ButtonVariant::Contrast).on_press(move |s: &mut State| run_sheet::open(s, Some(&name))).build(k).key("environment-run"));
+        actions = actions.child(Button::new("Run…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| on_saved(s, DiskAction::Run)).build(k).key("environment-run"));
     }
     actions = actions
-        .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| record(s)).build(k).key("environment-record"))
-        .child(Button::new("Fork").variant(ButtonVariant::Neutral).on_press(|s: &mut State| fork(s)).build(k).key("environment-fork"))
-        .child(Button::new("Open tampered").variant(ButtonVariant::Neutral).on_press(|s: &mut State| browse(s, "tampered")).build(k).key("browse-tampered"))
-        .child(Button::new("Open control").variant(ButtonVariant::Neutral).on_press(|s: &mut State| browse(s, "control")).build(k).key("browse-control"));
+        .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Record)).build(k).key("environment-record"))
+        .child(Button::new("Fork").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Fork)).build(k).key("environment-fork"))
+        .child(Button::new("Open tampered").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Browse("tampered"))).build(k).key("browse-tampered"))
+        .child(Button::new("Open control").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Browse("control"))).build(k).key("browse-control"));
     c = c.child(
         col()
             .w_full()
@@ -437,10 +604,12 @@ fn detail(s: &State, k: &Kit) -> El {
     if let Some(e) = &d.error {
         c = c.child(ui::error(k, e).key("detail-load-error"));
     }
+    // These are the saved file's problems; with unsaved edits, say so (Check reads the edits).
+    let whose = if dirty(s) { "The saved file: " } else { "" };
     if d.problems.is_empty() && d.error.is_none() {
-        c = c.child(row().key("detail-problems").gap(6.0).items_center().child(ui::dot(k.c.success.icon)).child(ui::faint(k, "No problems.")));
+        c = c.child(row().key("detail-problems").gap(6.0).items_center().child(ui::dot(k.c.success.icon)).child(ui::faint(k, format!("{whose}No problems."))));
     } else {
-        c = c.child(ui::warning(k, &d.problems.join("\n")).key("detail-problems"));
+        c = c.child(ui::warning(k, &format!("{whose}{}", d.problems.join("\n"))).key("detail-problems"));
     }
     let mut pages = ui::panel(k).child(ui::title(k, "Pages"));
     if d.pages.is_empty() {
@@ -449,6 +618,16 @@ fn detail(s: &State, k: &Kit) -> El {
     for (i, p) in d.pages.iter().enumerate() {
         let url = p.url.clone();
         let current = b.preview_url.as_deref() == Some(p.url.as_str());
+        // The row says what its preview is doing, so a click shows progress where it was made.
+        let state = if current && b.previewing {
+            row().gap(6.0).items_center().child(Spinner::new().build(k)).child(ui::faint(k, "Fetching…"))
+        } else if current && matches!(b.preview, Some(Err(_))) {
+            ui::badge(k, "preview failed", BadgeVariant::Danger)
+        } else if current && b.tab == PREVIEW_TAB {
+            ui::faint(k, "Shown below")
+        } else {
+            ui::faint(k, "Preview")
+        };
         pages = pages.child(
             row()
                 .key(format!("page-{i}"))
@@ -465,20 +644,33 @@ fn detail(s: &State, k: &Kit) -> El {
                 .child(col().w(70.0).child(ui::badge(k, p.kind.clone(), BadgeVariant::Subtle)))
                 .child(text(p.url.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate())
                 .child(ui::spacer())
-                .child(ui::faint(k, "Preview")),
+                .child(state.key(format!("page-{i}-state"))),
         );
     }
     c = c.child(pages.key("detail-pages"));
+    // The editor and the preview share the space under the pages, one at a time, so a preview
+    // opens where it can be seen rather than under the editor.
+    c = c.child(SegmentedControl::new(&DETAIL_TABS, Some(b.tab)).label("Show").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| s.library.tab = i).build(k).key("environment-tabs"));
+    if b.tab == PREVIEW_TAB {
+        return c.child(preview_panel(s, k).key("detail-preview"));
+    }
     let mut save_row = row()
         .w_full()
         .gap(8.0)
         .items_center()
         .child(ui::title(k, "environment.yaml"))
         .child(ui::spacer())
-        .child(Button::new("Check").variant(ButtonVariant::Ghost).on_press(|s: &mut State| check(s)).build(k).key("environment-check"))
-        .child(Button::new("Save").variant(ButtonVariant::Contrast).disabled(editing(s).is_none()).on_press(|s: &mut State| save(s)).build(k).key("environment-save"));
-    if b.yaml.text != d.yaml {
-        save_row = save_row.child(ui::faint(k, "unsaved"));
+        .child(Button::new("Check").variant(ButtonVariant::Ghost).disabled(editing(s).is_none()).on_press(|s: &mut State| check(s)).build(k).key("environment-check"))
+        .child(
+            Button::new(if b.saving { "Saving…" } else { "Save" })
+                .variant(ButtonVariant::Contrast)
+                .disabled(editing(s).is_none() || b.saving)
+                .on_press(|s: &mut State| save(s, None))
+                .build(k)
+                .key("environment-save"),
+        );
+    if dirty(s) {
+        save_row = save_row.child(ui::faint(k, "unsaved").key("detail-unsaved"));
     }
     c = c.child(save_row.key("detail-save"));
     if let Some(m) = &b.save_message {
@@ -490,6 +682,12 @@ fn detail(s: &State, k: &Kit) -> El {
             .key("detail-save-message"),
         );
     }
+    if let Some(checked) = &b.checked {
+        c = c.child(check_message(k, checked, checked.text == b.yaml.text).key("detail-check-message"));
+    }
+    if conflict(s) {
+        c = c.child(conflict_panel(s, k));
+    }
     c = c.child(
         col()
             .key("yaml-frame")
@@ -500,15 +698,111 @@ fn detail(s: &State, k: &Kit) -> El {
             .clip_rounded(k.radius.md)
             .child(CodeEditor::new(&b.yaml).language("yaml").height(360.0).on_edit(|s: &mut State| &mut s.library.yaml).build(k).key("yaml")),
     );
-    c.child(preview_panel(s, k).key("detail-preview"))
+    if let Some(action) = b.confirm {
+        unsaved_dialog(s, k, layer, action);
+    }
+    c
+}
+
+/// The tabs under the pages.
+pub const DETAIL_TABS: [&str; 2] = ["environment.yaml", "Preview"];
+pub const PREVIEW_TAB: usize = 1;
+
+/// What Check found, saying which text it read: the one in the editor, or an earlier one.
+fn check_message(k: &Kit, checked: &Checked, current: bool) -> El {
+    let said = match &checked.result {
+        Ok(p) if p.is_empty() => Ok("No problems in this text.".to_owned()),
+        Ok(p) => Err(format!("{} problem(s) in this text:\n{}", p.len(), p.join("\n"))),
+        Err(e) => Err(e.clone()),
+    };
+    if !current {
+        let n = match &checked.result {
+            Ok(p) => format!("{} problem(s)", p.len()),
+            Err(_) => "it didn't load".to_owned(),
+        };
+        return ui::faint(k, format!("Checked an earlier version of this text ({n}). Check again to read the current one.")).wrap();
+    }
+    match said {
+        Ok(t) => ui::ok(k, &t),
+        Err(e) => ui::error(k, &e),
+    }
+}
+
+/// The file changed on disk under unsaved edits: what changed there, and the two ways on.
+fn conflict_panel(s: &State, k: &Kit) -> El {
+    ui::panel(k)
+        .key("yaml-conflict")
+        .child(ui::warning(k, "environment.yaml changed on disk since you opened it. Save would overwrite that change with your edits, so it waits for you to pick."))
+        .child(
+            col()
+                .key("conflict-frame")
+                .w_full()
+                .h(200.0)
+                .radius(k.radius.md)
+                .border(1.0, k.c.border_weak)
+                .clip_rounded(k.radius.md)
+                .child(DiffView::new(|s: &State| &s.library.conflict_diff, |s: &mut State| &mut s.library.conflict_diff).build(s, k)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(ui::spacer())
+                .child(Button::new("Load the file on disk").variant(ButtonVariant::Neutral).on_press(|s: &mut State| resolve(s, false)).build(k).key("conflict-theirs"))
+                .child(Button::new("Keep my edits").variant(ButtonVariant::Contrast).on_press(|s: &mut State| resolve(s, true)).build(k).key("conflict-mine")),
+        )
+}
+
+/// Asks before an action that reads the saved file while the editor holds unsaved edits.
+fn unsaved_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, action: DiskAction) {
+    let name = editing(s).unwrap_or_default();
+    Dialog::new("unsaved-dialog", "Unsaved changes")
+        .open(true)
+        .body_padded(true)
+        .width(460.0)
+        .fit()
+        .description(format!("{} uses {name}'s environment.yaml as saved, without the edits in the editor.", action.label()))
+        .footer(
+            row()
+                .gap(8.0)
+                .child(ui::spacer())
+                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.library.confirm = None).build(k).key("unsaved-cancel"))
+                .child(
+                    Button::new("Use the saved file")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(move |s: &mut State| {
+                            s.library.confirm = None;
+                            perform(s, action);
+                        })
+                        .build(k)
+                        .key("unsaved-ignore"),
+                )
+                .child(
+                    Button::new("Save and continue")
+                        .variant(ButtonVariant::Contrast)
+                        .disabled(conflict(s))
+                        .on_press(move |s: &mut State| {
+                            s.library.confirm = None;
+                            save(s, Some(action));
+                        })
+                        .build(k)
+                        .key("unsaved-save"),
+                ),
+        )
+        .on_close(|s: &mut State| s.library.confirm = None)
+        .build(k, layer);
 }
 
 fn preview_panel(s: &State, k: &Kit) -> El {
     let b = &s.library;
     let Some(url) = &b.preview_url else {
-        return ui::faint(k, "Pick a page above to see it as the model reads it on each web.");
+        return ui::faint(k, "Pick a page above to see it as the model reads it on each web.").wrap();
     };
     let mut p = col().w_full().gap(10.0).child(row().gap(8.0).items_center().child(ui::title(k, "Preview")).child(ui::faint(k, url.clone()).shrink().truncate()));
+    if dirty(s) {
+        p = p.child(ui::faint(k, "From the saved file: the editor's unsaved edits aren't in it.").wrap().key("preview-saved-only"));
+    }
     if b.previewing {
         return p.child(row().gap(8.0).child(Spinner::new().build(k)).child(ui::muted(k, "Fetching on both webs…")));
     }
@@ -559,9 +853,10 @@ mod tests {
         let mut s = State::new(None);
         s.library.selected = Some("a".into());
         s.library.detail = Some(EnvironmentDetail { name: "a".into(), yaml: "prompt: x\n".into(), ..Default::default() });
+        s.library.detail.as_mut().unwrap().path = Some("/lib/a".into());
         s.library.yaml = rune::TextEdit::new("prompt: edited\n");
         super::open(&mut s, "b");
-        assert_eq!(s.library.drafts.get("a").map(String::as_str), Some("prompt: edited\n"));
+        assert_eq!(s.library.drafts.get("/lib/a").map(|d| d.text.as_str()), Some("prompt: edited\n"), "kept under its folder");
         assert!(s.library.yaml.text.is_empty() && s.library.detail.is_none());
     }
 }

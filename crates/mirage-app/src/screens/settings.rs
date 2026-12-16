@@ -471,7 +471,10 @@ fn push(s: &mut State) {
                 Ok(note) => {
                     s.settings.failed = None;
                     s.settings.load_error = None;
-                    let folders_changed = s.settings.saved.folders != applied.folders;
+                    let (was, now) = (&s.settings.saved.folders, &applied.folders);
+                    let folders_changed = was != now;
+                    let (library_changed, logs_changed) = (was.environments != now.environments, was.logs != now.logs);
+                    let web_changed = was.snapshots != now.snapshots || s.settings.saved.web.record != applied.web.record;
                     let login_changed = s.settings.saved.general.open_at_login != applied.general.open_at_login;
                     s.settings.saved = applied.clone();
                     s.use_settings_defaults(&applied);
@@ -484,11 +487,18 @@ fn push(s: &mut State) {
                     if let Some(b) = s.backend().cloned() {
                         refresh_from(&mut s.settings, &b);
                     }
-                    if folders_changed {
-                        s.library.detail = None;
-                        s.library.selected = None;
+                    // Each folder resets only what reads it: an unsaved environment edit survives
+                    // a new log folder, and a new library keeps it as its folder's draft.
+                    if library_changed {
+                        crate::screens::environments::library_changed(s);
+                    }
+                    if web_changed {
+                        crate::screens::environments::web_changed(s);
+                    }
+                    if logs_changed {
                         s.runs.open = None;
-                        s.load_environments();
+                    }
+                    if folders_changed {
                         crate::screens::chat::load_list(s);
                     }
                     if login_changed {
