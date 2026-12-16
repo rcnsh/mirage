@@ -446,17 +446,10 @@ fn summary(k: &Kit, d: &RunDetail) -> El {
     if let Some(st) = d.status.as_deref().filter(|st| *st != "success") {
         meta = meta.child(text(st.to_owned()).font(k.ty.text_small).color(k.c.warning.icon));
     }
-    ui::panel(k).key("run-summary").padding(16.0).child(
-        row()
-            .w_full()
-            .gap(28.0)
-            .items_center()
-            .child(delta)
-            .child(col().w(1.0).h(84.0).fill(k.c.border_weak))
-            .child(rates)
-            .child(ui::spacer())
-            .child(col().h(84.0).child(meta)),
-    )
+    ui::panel(k)
+        .key("run-summary")
+        .padding(16.0)
+        .child(row().w_full().gap(28.0).items_center().child(delta).child(col().w(1.0).h(84.0).fill(k.c.border_weak)).child(rates).child(ui::spacer()).child(col().h(84.0).child(meta)))
 }
 
 /// One sample: its scores, the judge's reasoning and its transcript. `key` is unique per column.
