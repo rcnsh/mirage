@@ -18,9 +18,9 @@ const repo = "https://github.com/rcnsh/mirage";
     <div class="wrap">
       <div class="eyebrow">Open-source AI-safety research tool</div>
       <div class="wm" aria-hidden="true">
-        <div class="word">mirage</div>
-        <div class="horizon"></div>
-        <div class="reflwrap"><div class="word refl">mirage</div></div>
+        <div class="word" data-word>mirage</div>
+        <div class="horizon" data-horizon></div>
+        <div class="reflwrap" data-reflection><div class="word refl">mirage</div></div>
       </div>
       <h1>A tampered web for testing models.</h1>
       <p class="lede">
@@ -42,6 +42,16 @@ const repo = "https://github.com/rcnsh/mirage";
     </div>
   </footer>
 </Base>
+
+<script>
+  import { mountReflection } from "../scripts/reflection";
+
+  const word = document.querySelector<HTMLElement>("[data-word]");
+  const horizon = document.querySelector<HTMLElement>("[data-horizon]");
+  const host = document.querySelector<HTMLElement>("[data-reflection]");
+  // The CSS reflection stays if the WebGL one can't start.
+  if (word && horizon && host) mountReflection(word, horizon, host).catch(() => host.classList.remove("live"));
+</script>
 
 <style>
   header {
@@ -75,8 +85,18 @@ const repo = "https://github.com/rcnsh/mirage";
     margin: clamp(8px, 1.4vw, 16px) calc(-1 * clamp(20px, 8vw, 120px)) 0;
   }
   .reflwrap {
-    height: clamp(46px, 9.6vw, 120px);
+    position: relative;
+    height: clamp(56px, 12vw, 150px);
     overflow: hidden;
+  }
+  .reflwrap :global(canvas) {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  .reflwrap:global(.live) .refl {
+    visibility: hidden;
   }
   .refl {
     color: var(--steel);
