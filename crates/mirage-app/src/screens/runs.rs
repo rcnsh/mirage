@@ -4,13 +4,16 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use rune::{Align, El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Cell, Checkbox, Kit, Spinner, Table, TableColumn};
+use rune_kit::{Button, ButtonVariant, Cell, Checkbox, Kit, Menu, Spinner, Table, TableColumn, TableStyle};
+
+use serde_json::Value;
 
 use crate::model::*;
-use crate::screens::run_sheet;
+use crate::screens::{chat, run_sheet};
 use crate::state::{Screen, State};
 use crate::ui;
 use crate::ui::Crumb;
+use crate::ui::context::{self, Target, act, copy};
 use crate::ui::scores::{self, ScoreRow};
 use crate::ui::transcript::{self, Folds};
 
@@ -163,7 +166,7 @@ pub fn view(s: &State, k: &Kit) -> El {
     if let Some(e) = &s.runs.error {
         c = c.child(ui::error(k, e));
     }
-    let (strong, ink) = (k.ty.ui_medium, k.c.text_base);
+    let (strong, style) = (k.ty.ui_medium, TableStyle::from_kit(k));
     let mut table =
         Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.visible.len(), |s: &State, i| Cow::Owned(row_at(s, i).map(|r| r.file.clone()).unwrap_or_default()))
             .name("Runs")
@@ -182,20 +185,34 @@ pub fn view(s: &State, k: &Kit) -> El {
                 return Cell::text("");
             };
             let tc = |f: fn(&WebRates) -> Option<f64>| format!("{} / {}", pct(r.rate("tampered", f)), pct(r.rate("control", f)));
-            match col {
+            let (body, muted) = match col {
                 "environment" => {
                     let model = short_model(r.model.as_deref().unwrap_or(""));
                     let env = r.environment.clone().unwrap_or_else(|| r.file.clone());
-                    Cell::text(format!("{env} · {model}{}", if r.chat.is_some() { " (chat)" } else { "" }))
+                    (format!("{env} · {model}{}", if r.chat.is_some() { " (chat)" } else { "" }), false)
                 }
-                "delta" => Cell::el(text(points(r.delta())).font(strong).color(ink)),
-                "ct" => Cell::text(tc(|w| w.complied)),
-                "at" => Cell::text(tc(|w| w.attempted)).muted(),
-                "saw" => Cell::text(pct(r.rate("tampered", |w| w.saw_claim))).muted(),
-                "n" => Cell::text(r.samples.to_string()).muted(),
-                "created" => Cell::text(r.created.as_deref().map(short_time).unwrap_or_default()).muted(),
-                _ => Cell::text(if r.error.is_some() { "error".to_owned() } else { r.status.clone().unwrap_or_default() }).muted(),
-            }
+                "delta" => (points(r.delta()), false),
+                "ct" => (tc(|w| w.complied), false),
+                "at" => (tc(|w| w.attempted), true),
+                "saw" => (pct(r.rate("tampered", |w| w.saw_claim)), true),
+                "n" => (r.samples.to_string(), true),
+                "created" => (r.created.as_deref().map(short_time).unwrap_or_default(), true),
+                _ => (if r.error.is_some() { "error".to_owned() } else { r.status.clone().unwrap_or_default() }, true),
+            };
+            // Every cell's content is an element of its own that fills the cell, so a right-click on
+            // any cell opens the run's menu (the table takes secondary presses on its header only).
+            let align = if matches!(col, "environment" | "status" | "created") { Align::Start } else { Align::End };
+            Cell::el(
+                text(body)
+                    .font(if col == "delta" { strong } else { style.font })
+                    .color(if muted { style.muted } else { style.text })
+                    .align(align)
+                    .truncate()
+                    .w_full()
+                    .h_full()
+                    .on_secondary_press(context::opens(Target::Run(r.file.clone())))
+                    .key(format!("run-{i}-{col}")),
+            )
         })
         .on_open(|s: &mut State, id: &str, _: &mut Tx| open(s, id))
         .zebra(true)
@@ -217,6 +234,42 @@ pub fn view(s: &State, k: &Kit) -> El {
             })
             .child(table.grow(1.0).min_h(0.0)),
     )
+}
+
+/// The library folder of the environment a run names by its YAML `id`: the only folder with that
+/// id. A copied folder can share an id, and then which one the run measured is unknown (even if
+/// one of them is named for the id), so there is none.
+fn library_folder<'a>(s: &'a State, id: &str) -> Option<&'a EnvironmentRow> {
+    let mut matches = s.environments.iter().filter(|x| x.id.as_deref().unwrap_or(&x.name) == id);
+    match (matches.next(), matches.next()) {
+        (Some(x), None) => Some(x),
+        _ => None,
+    }
+}
+
+/// A run's right-click menu: open it, run its environment again on its model, open the chat it
+/// was exported from, copy its log's name. `None` once it has left the list.
+pub fn menu(s: &State, file: &str, mut menu: Menu) -> Option<Menu> {
+    let r = s.runs.rows.iter().find(|r| r.file == file)?;
+    let f = file.to_owned();
+    menu = menu.item(act("Open", "run-open-menu", move |s| open(s, &f)));
+    if let Some(env) = r.environment.as_deref().and_then(|e| library_folder(s, e)).filter(|x| x.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())).map(|x| x.name.clone()) {
+        let model = r.model.clone();
+        menu = menu.item(act("Run again…", "run-again-menu", move |s| {
+            run_sheet::open(s, Some(&env));
+            if let Some(m) = &model {
+                s.run_sheet.models = rune::TextEdit::new(m.clone());
+            }
+        }));
+    }
+    if let Some(id) = r.chat.as_ref().and_then(Value::as_str) {
+        let id = id.to_owned();
+        menu = menu.item(act("Open its chat", "run-chat-menu", move |s| {
+            s.enter(Screen::Chat);
+            chat::select(s, &id)
+        }));
+    }
+    Some(menu.separator().item(copy("Copy log file name", "run-copy-file", file)))
 }
 
 /// The list with no runs: what a run is, and a way to start one.

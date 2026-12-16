@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, MenuItem, SegmentedControl, Select, Spinner, TextArea, TextInput, context_menu};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Menu, MenuItem, SegmentedControl, Select, Spinner, TextArea, TextInput, context_menu};
 use serde_json::Value;
 
 use crate::bridge::StreamState;
@@ -11,6 +11,7 @@ use crate::model::*;
 use crate::plan::{self, Plan};
 use crate::state::State;
 use crate::ui;
+use crate::ui::context::{Target, act, copy};
 use crate::ui::list_detail::{Item, ListDetail};
 use crate::ui::scores::{self, ScoreRow};
 use crate::ui::transcript::{self, Entry, Folds, Speaker};
@@ -761,6 +762,7 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     let planted = transcript::planted_in(&node.events);
     let mut e = transcript::entries("", &node.messages, &planted).into_iter().next().unwrap_or_else(|| Entry::new("", if node.role == "user" { Speaker::You } else { Speaker::Assistant }));
     e.key = node.id.clone();
+    e.menu = Some(Target::Message(node.id.clone()));
     if let Some(sw) = switcher(k, plan, &node.id) {
         e.actions.push(sw);
     }
@@ -809,6 +811,34 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     };
     e.footer.push(row().key("actions").w_full().child(ui::spacer()).child(action));
     transcript::entry(k, e, folds)
+}
+
+/// A turn's right-click menu: copy it, and what its card offers (Edit on a message; Regenerate
+/// or Cancel, and picking it as where "Send on both webs" forks, on a reply). `None` once the
+/// chat shown no longer has it.
+pub fn message_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
+    let node = s.chat.chat.as_ref()?.nodes.get(id)?;
+    let text = transcript::entries("", &node.messages, &|_| false).into_iter().map(|e| e.text()).collect::<Vec<_>>().join("\n\n");
+    if node.role == "user" {
+        let (parent, draft) = (node.parent.clone(), text.clone());
+        menu = menu.item(act("Edit", "message-edit-menu", move |s| {
+            s.chat.editing = Some(parent.clone());
+            s.chat.composer = rune::TextEdit::new(draft.clone());
+        }));
+    } else {
+        let (pick, nid) = (id.to_owned(), id.to_owned());
+        menu = menu.item(act("Fork from here", "message-select-menu", move |s| s.chat.selected_tip = Some(pick.clone())));
+        menu = if node.running() {
+            menu.item(act("Cancel", "message-cancel-menu", move |s| turn_action(s, &nid, "cancel")))
+        } else {
+            menu.item(act("Regenerate", "message-regenerate-menu", move |s| turn_action(s, &nid, "regenerate")))
+        };
+    }
+    menu = menu.separator();
+    if !text.trim().is_empty() {
+        menu = menu.item(copy("Copy text", "message-copy-text", text));
+    }
+    Some(menu.item(copy("Copy turn ID", "message-copy-id", id)))
 }
 
 fn composer(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {

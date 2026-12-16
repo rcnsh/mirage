@@ -62,6 +62,12 @@ impl<'a> Item<'a> {
         self
     }
 
+    /// A right-click menu drawn by [`crate::ui::context`]: `target` is what it opens on.
+    pub fn menu_on(mut self, target: crate::ui::context::Target) -> Self {
+        self.on_context = Some(Rc::new(move |s: &mut State, p: PointerPress| s.menu = Some((target.clone(), p))));
+        self
+    }
+
     /// A right-click menu: `open` records where it opened (the screen's menu state), and `wrap`
     /// builds the menu around the row (`rune_kit::context_menu(…, row, point)…build(k, layer)`).
     pub fn context_menu(mut self, open: impl Fn(&mut State, PointerPress) + 'static, wrap: impl FnOnce(El, &mut Vec<El>) -> El + 'a) -> Self {

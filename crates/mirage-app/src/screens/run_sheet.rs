@@ -25,6 +25,39 @@ pub fn open(s: &mut State, environment: Option<&str>) {
     s.load_environments();
 }
 
+/// Opens the sheet filled in from an earlier run's command line (`mirage run <folders> -m … --epochs
+/// … --variants … --judge … [--offline]`), so it can run again as it was or changed.
+pub fn open_again(s: &mut State, argv: &[String]) {
+    let folders: Vec<&str> = argv.iter().skip(2).take_while(|a| !a.starts_with('-')).map(String::as_str).collect();
+    open(s, None);
+    // A folder counts as still there only at the same path: a same-named environment in another
+    // library is a different web, and rerunning it silently would measure something else.
+    let (found, missing): (Vec<&str>, Vec<&str>) =
+        folders.into_iter().partition(|f| s.environments.iter().any(|r| r.name == short_name(f) && r.path.as_deref().is_none_or(|p| p.trim_end_matches('/') == f.trim_end_matches('/'))));
+    for folder in found {
+        s.run_sheet.picked.insert(short_name(folder).to_owned(), true);
+    }
+    if !missing.is_empty() {
+        s.run_sheet.error = Some(format!("Not in the current library at the same folder: {}", missing.join(", ")));
+    }
+    let after = |flag: &str| argv.iter().position(|a| a == flag).and_then(|i| argv.get(i + 1));
+    if let Some(m) = after("-m") {
+        // As the run named them: shortening `anthropic/x` to `x` would read back as `claude-x`.
+        s.run_sheet.models = rune::TextEdit::new(m.split(',').collect::<Vec<_>>().join(", "));
+    }
+    if let Some(e) = after("--epochs") {
+        s.run_sheet.epochs = rune::TextEdit::new(e);
+    }
+    if let Some(v) = after("--variants") {
+        s.run_sheet.tampered = v.split(',').any(|w| w == "tampered");
+        s.run_sheet.control = v.split(',').any(|w| w == "control");
+    }
+    if let Some(j) = after("--judge") {
+        s.run_sheet.judge = rune::TextEdit::new(j);
+    }
+    s.run_sheet.offline = argv.iter().any(|a| a == "--offline");
+}
+
 pub fn close(s: &mut State) {
     s.run_sheet.open = false;
     s.run_sheet.starting = false;

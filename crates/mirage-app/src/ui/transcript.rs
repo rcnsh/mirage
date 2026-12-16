@@ -69,11 +69,13 @@ pub struct Entry {
     /// Drawn with a focus border (the turn "Send on both webs" forks below).
     pub selected: bool,
     pub on_press: Option<TxHandler>,
+    /// What a right-click on the card opens a menu on ([`super::context`]).
+    pub menu: Option<super::context::Target>,
 }
 
 impl Entry {
     pub fn new(key: impl Into<String>, speaker: Speaker) -> Self {
-        Entry { key: key.into(), speaker, parts: Vec::new(), tags: Vec::new(), actions: Vec::new(), footer: Vec::new(), running: false, selected: false, on_press: None }
+        Entry { key: key.into(), speaker, parts: Vec::new(), tags: Vec::new(), actions: Vec::new(), footer: Vec::new(), running: false, selected: false, on_press: None, menu: None }
     }
 
     pub fn text(&self) -> String {
@@ -158,6 +160,9 @@ pub fn entry(k: &Kit, e: Entry, folds: Folds) -> El {
     if let Some(h) = e.on_press {
         card = card.on_press(h);
     }
+    if let Some(t) = e.menu {
+        card = card.on_secondary_press(super::context::opens(t));
+    }
     card = card.child(head);
     let last_text = e.parts.iter().rposition(|p| matches!(p, Part::Text(_)));
     let empty = e.parts.is_empty();
@@ -207,6 +212,7 @@ fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
             }
         })
         .child(text(if open { "▾" } else { "▸" }).font(k.ty.ui).color(k.c.text_muted))
+        .on_secondary_press(super::context::opens(super::context::Target::Call { function: c.function.clone(), target: c.target.clone(), result: c.result.clone() }))
         .child(text(c.function.clone()).font(k.ty.mono).color(k.c.text_base))
         .child(text(c.target.clone()).font(k.ty.mono).color(k.c.text_muted).shrink().truncate());
     if c.planted {

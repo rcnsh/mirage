@@ -17,6 +17,7 @@ use crate::backend::gateway::Phase;
 use crate::model::*;
 use crate::state::{ConnectionsScreen, EVERY_CLIENT, Screen, State};
 use crate::ui;
+use crate::ui::context::{self, Target, act};
 use crate::ui::list_detail::{Item, ListDetail};
 use crate::ui::transcript::{self, Folds};
 use crate::ui::{Crumb, field};
@@ -892,6 +893,7 @@ fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], every: boo
                 .fill(k.c.page)
                 .border(1.0, k.c.border_weak)
                 .on_press(move |s: &mut State| select_conversation(s, &id))
+                .on_secondary_press(context::opens(Target::Conversation(x.id.clone())))
                 .child(
                     row()
                         .w_full()
@@ -906,6 +908,42 @@ fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], every: boo
         );
     }
     p
+}
+
+/// A conversation's right-click menu: what its level offers, which each item opens first so its
+/// result shows there. `None` once the connection shown no longer lists it.
+pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
+    let x = conversations_of(s).into_iter().find(|x| x.id == id)?;
+    let effective = conversation_rule(s, id);
+    let own_rule = effective.as_ref().filter(|(_, own)| *own).map(|(r, _)| r.id.clone());
+    let at = |f: fn(&mut State)| {
+        let id = id.to_owned();
+        move |s: &mut State| {
+            select_conversation(s, &id);
+            f(s)
+        }
+    };
+    menu = menu.item(act("Open", "conversation-open-menu", at(|_| {}))).item(act(
+        if own_rule.is_some() { "Change its web…" } else { "Use its own web…" },
+        "conversation-own-menu",
+        at(|s| s.connections.own_editing = true),
+    ));
+    if let Some(rule) = own_rule {
+        let id = id.to_owned();
+        menu = menu.item(act(Fallback::of(s).label(), "conversation-follow-menu", move |s| {
+            select_conversation(s, &id);
+            let then = Fallback::of(s).done().to_owned();
+            detach(s, Some(rule.clone()), then)
+        }));
+    }
+    if effective.is_some() {
+        menu = menu.item(act("Make an eval…", "conversation-eval-menu", at(open_eval)));
+    }
+    menu = menu.separator().item(context::copy("Copy conversation ID", "conversation-copy-id", x.id.clone()));
+    if !x.first_prompt.trim().is_empty() {
+        menu = menu.item(context::copy("Copy first message", "conversation-copy-prompt", x.first_prompt.clone()));
+    }
+    Some(menu)
 }
 
 fn short_id(id: &str) -> String {
