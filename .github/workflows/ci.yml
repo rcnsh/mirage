@@ -32,6 +32,8 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # A hung test fails the job instead of holding a runner for GitHub's six hours.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       # Rune's window, tray and credentials (X11, Wayland, D-Bus), and BoringSSL for keyless search (cmake, clang).
