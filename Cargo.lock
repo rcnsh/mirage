@@ -1989,6 +1989,7 @@ dependencies = [
  "hudsucker",
  "indexmap",
  "mirage-core",
+ "mirage-model",
  "rand",
  "rcgen",
  "regex",
