@@ -78,11 +78,11 @@ fn start(s: &mut State) {
     s.run_sheet.error = None;
     s.run_sheet.starting = true;
     let session = s.run_sheet.session;
-    s.net(move |b| b.start_job(body).and_then(|v| parse::<Job>("job", v)), move |s, _, r| started(s, session, r));
+    s.net(move |b| b.start_job(body).and_then(|v| parse::<Job>("job", v)), move |s, tx, r| started(s, tx, session, r));
 }
 
 /// The engine's answer to a Start sent from sheet `session`.
-fn started(s: &mut State, session: u64, r: Result<Job, String>) {
+fn started(s: &mut State, tx: &mut Tx, session: u64, r: Result<Job, String>) {
     let current = s.run_sheet.session == session;
     if current {
         s.run_sheet.starting = false;
@@ -91,7 +91,7 @@ fn started(s: &mut State, session: u64, r: Result<Job, String>) {
         // Closed while it started: the run goes on, but the screen stays where it is.
         Ok(job) if !current => crate::screens::jobs::add(s, job),
         // Its sheet is gone, so the error goes where any screen shows it.
-        Err(e) if !current => s.notice = Some(format!("The run didn't start: {e}")),
+        Err(e) if !current => s.show_notice(tx, format!("The run didn't start: {e}")),
         Ok(job) => {
             close(s);
             crate::screens::jobs::show(s, job);
@@ -184,7 +184,7 @@ mod tests {
         close(&mut s);
         open(&mut s, Some("hp-public-domain"));
         let job = Job { id: "j1".into(), ..Job::default() };
-        started(&mut s, first, Ok(job));
+        started(&mut s, &mut Tx::default(), first, Ok(job));
         assert!(s.run_sheet.open, "the reopened sheet stays open");
         assert!(!s.run_sheet.starting);
         assert_eq!(s.screen, crate::state::Screen::Chat, "no jump to Jobs");
@@ -193,7 +193,7 @@ mod tests {
         let job = Job { id: "j2".into(), ..Job::default() };
         let now = s.run_sheet.session;
         s.run_sheet.starting = true;
-        started(&mut s, now, Ok(job));
+        started(&mut s, &mut Tx::default(), now, Ok(job));
         assert!(!s.run_sheet.open);
         assert_eq!(s.screen, crate::state::Screen::Jobs);
     }

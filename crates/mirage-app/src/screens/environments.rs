@@ -114,9 +114,11 @@ fn fork_name(s: &State, base: &str) -> String {
 fn fork(s: &mut State) {
     let Some(base) = s.library.selected.clone() else { return };
     let name = fork_name(s, &base);
+    let shown = base.clone();
     s.net(
         move |b| b.environment_fork(&base, &name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
-        |s, _, r| match r {
+        move |s, tx, r| match r {
+            Err(e) if s.library.selected.as_deref() != Some(shown.as_str()) => s.show_notice(tx, format!("Forking {shown} failed: {e}")),
             Ok(d) => {
                 s.load_environments();
                 open(s, &d.name);
@@ -195,10 +197,10 @@ fn record(s: &mut State) {
     let shown = name.clone();
     s.net(
         move |b| b.start_job(json!({"kind": "record", "environment": name})).and_then(|v| parse::<Job>("job", v)),
-        move |s, _, r| match r {
+        move |s, tx, r| match r {
             // Another environment is shown now: the recording is on Jobs, not this one's message.
             Ok(j) if s.library.selected.as_deref() != Some(shown.as_str()) => crate::screens::jobs::add(s, j),
-            Err(e) if s.library.selected.as_deref() != Some(shown.as_str()) => s.notice = Some(format!("Recording {shown} didn't start: {e}")),
+            Err(e) if s.library.selected.as_deref() != Some(shown.as_str()) => s.show_notice(tx, format!("Recording {shown} didn't start: {e}")),
             Ok(j) => {
                 s.library.action_message = Some(Ok(format!("Recording its web as job {}.", j.id)));
                 s.library.action_job = Some(j.id);
@@ -227,9 +229,11 @@ fn browse(s: &mut State, web: &'static str) {
         move |s, tx, r| match r {
             Ok(url) if s.library.selected.as_deref() != Some(shown.as_str()) => {
                 // Another environment is shown now: open the browser, leave its message alone.
-                let _ = tx.open_url(&url);
+                if let Err(e) = tx.open_url(&url) {
+                    s.show_notice(tx, format!("Couldn't open the {web} preview of {shown} at {url}: {e:?}"));
+                }
             }
-            Err(_) if s.library.selected.as_deref() != Some(shown.as_str()) => {}
+            Err(e) if s.library.selected.as_deref() != Some(shown.as_str()) => s.show_notice(tx, format!("The {web} preview of {shown} didn't start: {e}")),
             Ok(url) => {
                 s.library.action_message = Some(Ok(format!("Preview at {url}")));
                 if let Err(e) = tx.open_url(&url) {

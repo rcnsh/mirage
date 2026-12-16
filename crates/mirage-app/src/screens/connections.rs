@@ -308,16 +308,40 @@ fn detach(s: &mut State, rule: Option<String>, then: String) {
     s.net(move |b| b.disarm(Some(&rule)).map(|_| then), |s, _, r| done(s, r));
 }
 
-/// What the selected conversation reads once its own rule is gone: its connection's web, else the
-/// default rule's, else the real web.
-fn conversation_falls_back(s: &State) -> String {
-    let connection = s.connections.selected.as_deref() != Some(EVERY_CLIENT) && selected_rule(s).is_some();
-    if connection {
-        "Now follows the connection.".into()
-    } else if s.connections.everyone.is_some() {
-        "Now follows the default for every client.".into()
-    } else {
-        "Now reads the real web.".into()
+/// What the selected conversation reads once its own rule is gone.
+enum Fallback {
+    Connection,
+    Default,
+    RealWeb,
+}
+
+impl Fallback {
+    fn of(s: &State) -> Self {
+        if s.connections.selected.as_deref() != Some(EVERY_CLIENT) && selected_rule(s).is_some() {
+            Fallback::Connection
+        } else if s.connections.everyone.is_some() {
+            Fallback::Default
+        } else {
+            Fallback::RealWeb
+        }
+    }
+
+    /// The button that drops the conversation's own web.
+    fn label(&self) -> &'static str {
+        match self {
+            Fallback::Connection => "Follow connection",
+            Fallback::Default => "Follow the default",
+            Fallback::RealWeb => "Use the real web",
+        }
+    }
+
+    /// What the button says once it has.
+    fn done(&self) -> &'static str {
+        match self {
+            Fallback::Connection => "Now follows the connection.",
+            Fallback::Default => "Now follows the default for every client.",
+            Fallback::RealWeb => "Now reads the real web.",
+        }
     }
 }
 
@@ -936,10 +960,10 @@ fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, con
     if own_rule.is_some() {
         let id = own_rule.clone();
         head = head.child(
-            Button::new(if every { "Follow the default" } else { "Follow connection" })
+            Button::new(Fallback::of(s).label())
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut State| {
-                    let then = conversation_falls_back(s);
+                    let then = Fallback::of(s).done().to_owned();
                     detach(s, id.clone(), then)
                 })
                 .build(k)
