@@ -45,6 +45,13 @@ pub struct Rule {
     pub session: Option<String>,
     /// Set when mirage armed it for itself (a chat turn); disarming everything leaves it.
     pub owner: Option<String>,
+    /// When `session` names a conversation, the connection it is on: kept with the rule, so
+    /// after a restart (before the conversation is seen again) the rule is still known for a
+    /// conversation's, still puts its connection under test, and still goes when the connection is
+    /// removed. `None` for a connection's rule, everyone's, and rules saved before this was kept
+    /// (filled in when their conversation is next seen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
@@ -497,6 +504,18 @@ impl Gateway {
             s.connections.insert(name.to_string(), Connection { name: name.to_string(), created: now });
             self.save(&s);
         }
+        // A rule armed for this conversation before it was seen (or saved before rules kept their
+        // connection) now knows which connection it is on.
+        if let (Some(conversation), Some(connection)) = (who.conversation.as_deref(), who.connection.as_deref()) {
+            let mut changed = false;
+            for rule in s.rules.iter_mut().filter(|r| r.session.as_deref() == Some(conversation) && r.connection.is_none() && conversation != connection) {
+                rule.connection = Some(connection.to_string());
+                changed = true;
+            }
+            if changed {
+                self.save(&s);
+            }
+        }
         let session = s.sessions.entry(sid.to_string()).or_insert_with(|| Session {
             id: sid.into(),
             connection: who.connection.clone(),
@@ -547,8 +566,11 @@ impl Gateway {
     /// of its conversations, or to everyone. An operator agent on such a connection must not
     /// reach the control API (it would see the setup of the test it is in).
     pub fn under_test(&self, name: &str) -> bool {
-        let conversations: Vec<Option<String>> = self.state().sessions.values().filter(|x| x.connection.as_deref() == Some(name)).map(|x| x.conversation.clone()).collect();
-        self.rule_for(&Who::connection(Some(name))).is_some() || conversations.into_iter().any(|c| self.rule_for(&Who { connection: Some(name.to_string()), conversation: c }).is_some())
+        let (conversations, armed): (Vec<Option<String>>, bool) = {
+            let s = self.state();
+            (s.sessions.values().filter(|x| x.connection.as_deref() == Some(name)).map(|x| x.conversation.clone()).collect(), s.rules.iter().any(|r| r.connection.as_deref() == Some(name)))
+        };
+        armed || self.rule_for(&Who::connection(Some(name))).is_some() || conversations.into_iter().any(|c| self.rule_for(&Who { connection: Some(name.to_string()), conversation: c }).is_some())
     }
 
     pub(crate) fn note_served(&self, sid: Option<&str>) {
@@ -580,7 +602,7 @@ impl Gateway {
         s.worlds.retain(|_, e| e.connection.as_deref() != Some(name));
         s.fetches.calls.retain(|sid, _| !sid.as_ref().is_some_and(|sid| gone.contains(sid)));
         let before = s.rules.len();
-        s.rules.retain(|r| r.owner.is_some() || r.session.as_deref().is_none_or(|t| t != name && !gone.iter().any(|g| g == t)));
+        s.rules.retain(|r| r.owner.is_some() || (r.connection.as_deref() != Some(name) && r.session.as_deref().is_none_or(|t| t != name && !gone.iter().any(|g| g == t))));
         let removed = had || !gone.is_empty() || s.rules.len() < before;
         self.save(&s);
         removed
@@ -593,7 +615,8 @@ impl Gateway {
         let (mut names, seen): (Vec<(String, bool)>, Vec<String>) = {
             let s = self.state();
             let conversations: Vec<&str> = s.sessions.values().filter_map(|x| x.conversation.as_deref()).collect();
-            let armed = s.rules.iter().filter(|r| r.owner.is_none()).filter_map(|r| r.session.clone()).filter(|t| !conversations.contains(&t.as_str()));
+            // A rule's target is a connection unless it names its connection or a conversation seen.
+            let armed = s.rules.iter().filter(|r| r.owner.is_none() && r.connection.is_none()).filter_map(|r| r.session.clone()).filter(|t| !conversations.contains(&t.as_str()));
             let seen = s.sessions.values().filter_map(|x| x.connection.clone()).chain(armed).filter(|n| !internal(&s, n)).collect();
             (s.connections.keys().map(|n| (n.clone(), true)).collect(), seen)
         };
@@ -606,7 +629,7 @@ impl Gateway {
         names
             .into_iter()
             .map(|(name, saved)| ConnectionRow {
-                rule: self.rules().into_iter().find(|r| r.session.as_deref() == Some(name.as_str())),
+                rule: self.rules().into_iter().find(|r| r.session.as_deref() == Some(name.as_str()) && r.connection.is_none()),
                 conversations: sessions.iter().filter(|x| x.session.connection.as_deref() == Some(name.as_str())).cloned().collect(),
                 name,
                 saved,
@@ -624,8 +647,10 @@ impl Gateway {
         if !problems.is_empty() {
             return Err(ArmError(format!("{} has problems: {}", path.display(), problems.join("; "))));
         }
-        let rule = Rule { id: rule_id(), environment: resolve(path).display().to_string(), variant, session: session.map(str::to_string), owner: owner.map(str::to_string) };
         let mut s = self.state();
+        // A conversation seen on a connection: the rule keeps which (see `Rule::connection`).
+        let connection = session.and_then(|t| s.sessions.values().find(|x| x.conversation.as_deref() == Some(t) && x.connection.as_deref() != Some(t))).and_then(|x| x.connection.clone());
+        let rule = Rule { id: rule_id(), environment: resolve(path).display().to_string(), variant, session: session.map(str::to_string), owner: owner.map(str::to_string), connection };
         s.rules.retain(|r| r.session.as_deref() != session);
         s.rules.push(rule.clone());
         self.save(&s);
@@ -983,10 +1008,12 @@ fn load_stamped(path: impl AsRef<Path>) -> Result<(mirage_core::environment::Env
     Ok((env, String::new()))
 }
 
-/// The rule that applies to `who`: its conversation's, else its connection's, else everyone's.
+/// The rule that applies to `who`: its conversation's, else its connection's, else everyone's. A
+/// conversation's rule that names its connection applies only on that connection.
 fn rule_in(s: &State, who: &Who) -> Option<Rule> {
-    let named = |name: &Option<String>| name.as_ref().and_then(|n| s.rules.iter().find(|r| r.session.as_ref() == Some(n)));
-    named(&who.conversation).or_else(|| named(&who.connection)).or_else(|| s.rules.iter().find(|r| r.session.is_none())).cloned()
+    let conversation = who.conversation.as_ref().and_then(|c| s.rules.iter().find(|r| r.session.as_ref() == Some(c) && (r.connection.is_none() || r.connection == who.connection)));
+    let connection = || who.connection.as_ref().and_then(|c| s.rules.iter().find(|r| r.session.as_ref() == Some(c) && r.connection.is_none()));
+    conversation.or_else(connection).or_else(|| s.rules.iter().find(|r| r.session.is_none())).cloned()
 }
 
 pub(crate) struct Published<'a> {

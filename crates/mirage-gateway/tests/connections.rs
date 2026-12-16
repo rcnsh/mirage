@@ -273,6 +273,60 @@ async fn a_connection_a_client_used_is_kept_across_a_restart_until_removed() {
     assert!(names(&reopen()).is_empty(), "and removed for good");
 }
 
+#[tokio::test]
+async fn a_conversations_rule_stays_its_connections_across_a_restart() {
+    let h = harness_with(searched(), |c| c.persist = true).await;
+    h.ask(&search_request(), on("c", "x")).await;
+    let rule = h.arm(Control, Some("x"));
+    assert_eq!(rule.connection.as_deref(), Some("c"), "a conversation seen on c");
+    let reopen = || {
+        let mut c = GatewayConfig::new(TOKEN, h.home.path(), h.snapshots.path());
+        c.persist = true;
+        mirage_gateway::Gateway::new(&c).unwrap()
+    };
+    let again = reopen();
+    assert_eq!(again.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c"], "x is c's conversation, not a connection");
+    assert!(again.under_test("c"), "x's rule still puts c under test before x is seen again");
+    assert_eq!(again.rule_for(&who("c", "x")).unwrap().id, rule.id);
+    assert_eq!(again.rule_for(&who("d", "x")), None, "only on its own connection");
+    assert!(again.remove_connection("c"));
+    assert!(again.rules().is_empty(), "removing c removes its conversation's rule, seen or not");
+    assert!(reopen().rules().is_empty());
+}
+
+#[tokio::test]
+async fn rules_saved_before_they_kept_their_connection_still_load() {
+    let snapshots = snapshot_dir();
+    let home = tempfile::tempdir().unwrap();
+    let env = mirage_core::testing::recall();
+    let old = json!({
+        "connections": [{"name": "c", "created": 1.0}],
+        "rules": [{"id": "r1", "environment": env.path(), "variant": "control", "session": "x", "owner": null}],
+    });
+    std::fs::write(home.path().join("gateway.json"), old.to_string()).unwrap();
+    let mut config = GatewayConfig::new(TOKEN, home.path(), snapshots.path());
+    config.persist = true;
+    config.port = 0;
+    config.proxy_port = None;
+    let (upstream, url) = FakeUpstream::start(searched()).await;
+    config.upstream = url;
+    let gw = mirage_gateway::Gateway::start(config).await.unwrap();
+    assert_eq!(gw.rules()[0].id, "r1");
+    // Seen again on c: the rule learns its connection, and keeps it.
+    let resp = test_client().post(format!("{}/v1/messages", gw.url())).json(&search_request()).headers(header_map(on("c", "x").unwrap())).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(upstream.requests().len(), 2);
+    assert_eq!(gw.rules()[0].connection.as_deref(), Some("c"));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.path().join("gateway.json")).unwrap()).unwrap();
+    assert_eq!(saved["rules"][0]["connection"], "c");
+    assert_eq!(gw.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c"]);
+    gw.shutdown().await;
+}
+
+fn header_map(pairs: Vec<(String, String)>) -> http::HeaderMap {
+    pairs.into_iter().map(|(k, v)| (http::HeaderName::try_from(k).unwrap(), http::HeaderValue::try_from(v).unwrap())).collect()
+}
+
 /// The harness's environment folder, which the test edits.
 fn editable(h: &Harness) -> std::path::PathBuf {
     h.env.path().to_path_buf()
