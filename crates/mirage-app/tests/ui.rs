@@ -1343,3 +1343,15 @@ fn the_screenshot_script_covers_every_stored_screenshot() {
     listed.sort();
     assert_eq!(stored, listed, "screenshots/ and screenshots.sh list the same files");
 }
+
+#[test]
+fn the_keyboard_opens_a_second_run_from_the_table() {
+    let mut rt = scene("runs", false);
+    tab_to(&mut rt, "table", 6);
+    press(&mut rt, rune::Key::Down);
+    press(&mut rt, rune::Key::Down);
+    assert!(rt.state.runs.open.is_none(), "arrowing only selects");
+    press(&mut rt, rune::Key::Enter);
+    let second = rt.state.runs.rows[rt.state.runs.visible[1]].file.clone();
+    assert_eq!(rt.state.runs.open.as_deref(), Some(second.as_str()), "Return opens the selected run");
+}
