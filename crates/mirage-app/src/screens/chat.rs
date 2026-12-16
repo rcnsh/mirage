@@ -846,23 +846,26 @@ fn places(chat: &Chat, ids: &[Option<String>]) -> String {
     ids.iter().map(|p| place(chat, p)).collect::<Vec<_>>().join(" and ")
 }
 
-/// What the two buttons will do, from the same answer [`send`] acts on.
+/// What the two buttons will do, from the same answer [`send`] acts on. Kept short, as "Send: …
+/// · Both webs: …" (its words held together), so at the smallest window it takes two lines beside the buttons and the
+/// composer keeps its room; pressing a button that can't send says why in full.
 pub fn composer_line(s: &State) -> String {
     let Some(chat) = &s.chat.chat else { return String::new() };
     if let Some(p) = &s.chat.editing {
-        return format!("Editing: sends as a new message below {}, on both webs with Send on both webs", place(chat, p));
+        return format!("Editing: both buttons send below {}", place(chat, p));
     }
     if chat.nodes.is_empty() {
-        return "Send: the first message · Send on both webs: the first message on both webs".to_owned();
+        return format!("Send: the first message, on {} · Both\u{a0}webs: it, forked", chat.web);
     }
     let send = match targets(s, false) {
         Ok(ps) => format!("Send: below {}", places(chat, &ps)),
+        Err(e) if e.contains("still running") => "Send: waits for the running branch".to_owned(),
         Err(e) => format!("Send: {e}"),
     };
     let fork = match (targets(s, true), targets(s, false)) {
-        (Ok(f), Ok(p)) if f == p => "Send on both webs: forks there".to_owned(),
-        (Ok(f), _) => format!("Send on both webs: forks below {}", places(chat, &f)),
-        (Err(e), _) => format!("Send on both webs: {e}"),
+        (Ok(f), Ok(p)) if f == p => "Both\u{a0}webs: forks there".to_owned(),
+        (Ok(f), _) => format!("Both\u{a0}webs: below {}", places(chat, &f)),
+        (Err(e), _) => format!("Both\u{a0}webs: {e}"),
     };
     format!("{send} · {fork}")
 }

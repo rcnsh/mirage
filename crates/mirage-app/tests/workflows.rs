@@ -487,13 +487,22 @@ fn the_composer_names_where_each_button_sends() {
     assert_eq!(chat::targets(&rt.state, true), Ok(vec![Some("a1".to_owned())]));
     assert_eq!(chat::targets(&rt.state, false), Ok(vec![Some("a2".to_owned())]));
     let line = chat::composer_line(&rt.state);
-    assert!(line.contains("Send: below a2 (tampered)") && line.contains("forks below a1 (tampered)"), "{line}");
+    assert!(line.contains("Send: below a2 (tampered)") && line.contains("Both\u{a0}webs: below a1 (tampered)"), "{line}");
 
     // Forked: each tip with its web, at the smallest window without cutting the line.
     let rt = scene("chat-fork", (900.0, 560.0), |s| s.chat.chat.as_mut().unwrap().nodes.get_mut("t3b").unwrap().status = "done".into());
     let line = chat::composer_line(&rt.state);
-    assert!(line.contains("t3b (tampered) and c3 (control)") && line.contains("forks below c3 (control)"), "{line}");
+    assert!(line.contains("t3b (tampered) and c3 (control)") && line.contains("Both\u{a0}webs: below c3 (control)"), "{line}");
     assert!(!cut(&rt, "composer-target"), "the line wraps at 900x560 rather than cut off");
+
+    // A branch still running: the line stays at two lines, so the composer keeps its room.
+    let rt = scene("chat-fork", (900.0, 560.0), |_| {});
+    let line = chat::composer_line(&rt.state);
+    assert!(line.starts_with("Send: waits for the running branch"), "{line}");
+    assert!(!cut(&rt, "composer-target"));
+    let one = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("send")).unwrap().rect[3];
+    let target = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("composer-target")).unwrap().rect[3];
+    assert!(target <= 2.0 * one, "the line is {target} tall beside a {one}-point button: more than two lines");
 }
 
 #[test]
