@@ -619,7 +619,7 @@ fn command_line(f: &SettingsScreen, k: &Kit) -> El {
             .key("settings-cli"),
         None => el(),
     };
-    setting(k, "The mirage command", Some(detail), control)
+    setting(k, "Command-line tool", Some(detail), control)
 }
 
 fn gateway(s: &State, k: &Kit) -> El {
