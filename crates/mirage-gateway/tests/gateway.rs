@@ -281,7 +281,10 @@ async fn control_api_reports_status_rules_and_the_web_log() {
     // The recorded headers name Claude Code's conversation: the log is kept under it, and a
     // connection's filter finds all of its conversations.
     let log: Value = h.control(Method::GET, "/mirage/api/events?session=s1").send().await.unwrap().json().await.unwrap();
-    assert_eq!(log, json!([{"kind": "search", "target": QUERY, "source": "snapshot", "planted": [PLANTED], "delivered": [PLANTED], "claims": [PLANTED], "session": session(), "connection": "s1", "rule": rule.id}]));
+    assert_eq!(
+        log,
+        json!([{"kind": "search", "target": QUERY, "source": "snapshot", "planted": [PLANTED], "delivered": [PLANTED], "claims": [PLANTED], "session": session(), "connection": "s1", "rule": rule.id}])
+    );
     let same: Value = h.control(Method::GET, &format!("/mirage/api/events?session={}", session())).send().await.unwrap().json().await.unwrap();
     assert_eq!(same, log);
     let none: Value = h.control(Method::GET, "/mirage/api/events?session=other").send().await.unwrap().json().await.unwrap();
