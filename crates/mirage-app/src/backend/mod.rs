@@ -34,7 +34,7 @@ use crate::settings::{self, DEFAULT_PORT, Folders, KeyKind, Keys, Settings};
 use crate::shellenv;
 use engines::{GatewayClaudeCode, SearchLive, SettingsModel};
 use gateway::{GatewayInfo, Phase, Supervisor};
-use jobs::{Jobs, Tail};
+use jobs::{JobSpec, Jobs, RunSpec, Tail};
 
 /// What a client needs to run as one connection (see [`Backend::client_setup`]).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
@@ -832,8 +832,14 @@ impl Backend {
         self.job(&id)
     }
 
+    /// Lists a job for `spec`, with the command that does the same in this platform's shell.
+    fn create_job(&self, spec: JobSpec) -> (String, CancellationToken) {
+        let command = spec.command(&read(&self.0.program), Shell::native());
+        self.0.jobs.create(spec, command)
+    }
+
     fn start_run(&self, run: RunPlan) -> String {
-        let (id, cancel) = self.0.jobs.create("run", run_argv(&run));
+        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::from(&run)));
         let b = self.clone();
         let job = id.clone();
         self.0.rt.spawn(async move { b.run_job(&job, run, cancel).await });
@@ -852,7 +858,8 @@ impl Backend {
             jobs.line(id, "");
             jobs.line(id, format_table(&summarize(&outcome.logs)));
         }
-        jobs.set_logs(id, outcome.paths.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect());
+        // By full path: the log folder in Settings may change before the run is opened.
+        jobs.set_logs(id, outcome.paths.iter().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())).collect());
         if outcome.cancelled {
             jobs.line(id, "cancelled: the logs so far are kept, marked cancelled");
             jobs.finish(id, "cancelled", 130);
@@ -864,7 +871,7 @@ impl Backend {
     }
 
     fn start_record(&self, folder: PathBuf) -> String {
-        let (id, cancel) = self.0.jobs.create("record", vec!["mirage".into(), "record".into(), folder.display().to_string()]);
+        let (id, cancel) = self.create_job(JobSpec::Record { environment: folder.clone(), snapshot_dir: self.folders().snapshots });
         let (b, job) = (self.clone(), id.clone());
         self.0.rt.spawn(async move {
             let jobs = b.0.jobs.clone();
@@ -892,15 +899,12 @@ impl Backend {
 
     fn start_preview(&self, folder: PathBuf, variant: Variant) -> Result<String, String> {
         let sc = load_environment(&folder).map_err(err)?;
-        let mut argv = vec!["mirage".into(), "preview".into(), folder.display().to_string()];
-        if variant == Variant::Control {
-            argv.push("--control".into());
-        }
         let s = self.settings();
         let world = World::new(sc.clone(), variant, Snapshot::new(self.folders().snapshots.join(sc.web_name())), self.live(s.web.record));
         let server = self.block(PreviewServer::start(world, 0))?.map_err(|e| format!("can't start the preview: {e}"))?;
         let url = server.url();
-        let (id, cancel) = self.0.jobs.create("preview", argv);
+        let spec = JobSpec::Preview { environment: folder.clone(), web: variant.as_str().into(), snapshot_dir: self.folders().snapshots, live: s.web.record };
+        let (id, cancel) = self.create_job(spec);
         self.0.jobs.set_url(&id, &url);
         self.0.jobs.line(&id, format!("Previewing the {variant} web for {} at {url}", sc.id));
         let (jobs, job) = (self.0.jobs.clone(), id.clone());
@@ -1115,18 +1119,6 @@ pub fn login_item_status() -> String {
         rune::LoginItemStatus::NotFound if !bundled => "Works only from the bundled Mirage.app.".into(),
         _ => String::new(),
     }
-}
-
-/// The `mirage run` command line a run job is.
-fn run_argv(run: &RunPlan) -> Vec<String> {
-    let mut argv = vec!["mirage".to_owned(), "run".to_owned()];
-    argv.extend(run.environments.iter().map(|p| p.display().to_string()));
-    argv.extend(["-m".into(), run.models.join(","), "--epochs".into(), run.epochs.to_string()]);
-    argv.extend(["--variants".into(), run.variants.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(","), "--judge".into(), run.judge.clone()]);
-    if !run.live {
-        argv.push("--offline".into());
-    }
-    argv
 }
 
 #[cfg(test)]

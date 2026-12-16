@@ -5,6 +5,9 @@ use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, IconButton, Kit, TextInput};
 use serde_json::{Value, json};
 
+use std::path::{Path, PathBuf};
+
+use crate::backend::jobs::RunSpec;
 use crate::model::*;
 use crate::state::State;
 use crate::ui;
@@ -34,21 +37,23 @@ pub fn open(s: &mut State, environment: Option<&str>) {
     model_picker::ensure(s);
 }
 
-/// Opens the sheet filled in from an earlier run's command line (`mirage run <folders> -m … --epochs
-/// … --variants … --judge … [--offline]`), so it can run again as it was or changed.
-pub fn open_again(s: &mut State, argv: &[String]) {
-    let folders: Vec<&str> = argv.iter().skip(2).take_while(|a| !a.starts_with('-')).map(String::as_str).collect();
+/// Opens the sheet filled in from an earlier run's plan, so it can run again as it was or changed.
+/// Its folders and concurrency come from Settings, as any run's do.
+pub fn open_again(s: &mut State, run: &RunSpec) {
     open(s, None);
-    // A folder counts as still there only at the same path: a same-named environment in another
-    // library is a different web, and rerunning it silently would measure something else.
-    let (found, missing): (Vec<&str>, Vec<&str>) =
-        folders.into_iter().partition(|f| s.environments.iter().any(|r| r.name == short_name(f) && r.path.as_deref().is_none_or(|p| p.trim_end_matches('/') == f.trim_end_matches('/'))));
+    // A folder counts as still there only at the same path (compared as paths, so separators and
+    // a trailing one don't matter): a same-named environment in another library is a different
+    // web, and rerunning it silently would measure something else.
+    let name_of = |f: &Path| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (found, missing): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        run.environments.iter().partition(|f| s.environments.iter().any(|r| r.name == name_of(f) && r.path.as_deref().is_none_or(|p| Path::new(p) == f.as_path())));
     let mut problems = Vec::new();
     if !missing.is_empty() {
-        problems.push(format!("Not in the current library at the same folder: {}.", missing.join(", ")));
+        problems.push(format!("Not in the current library at the same folder: {}.", missing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
     }
     for folder in found {
-        let name = short_name(folder);
+        let name = name_of(folder);
+        let name = name.as_str();
         match blocker(s, name) {
             None => {
                 s.run_sheet.picked.insert(name.to_owned(), true);
@@ -59,26 +64,19 @@ pub fn open_again(s: &mut State, argv: &[String]) {
     if !problems.is_empty() {
         s.run_sheet.error = Some(problems.join("\n"));
     }
-    let after = |flag: &str| argv.iter().position(|a| a == flag).and_then(|i| argv.get(i + 1));
-    if let Some(m) = after("-m") {
-        // As the run named them: shortening `anthropic/x` to `x` would read back as `claude-x`.
-        let models: Vec<ModelChoice> = m.split(',').filter(|m| !m.trim().is_empty()).map(|m| ModelChoice::new(m.trim())).collect();
-        // A run with no model named keeps the sheet's, so there's always a row to pick in.
-        if !models.is_empty() {
-            s.run_sheet.models = models;
-        }
+    // As the run named them: shortening `anthropic/x` to `x` would read back as `claude-x`.
+    let models: Vec<ModelChoice> = run.models.iter().filter(|m| !m.trim().is_empty()).map(|m| ModelChoice::new(m.trim())).collect();
+    // A run with no model named keeps the sheet's, so there's always a row to pick in.
+    if !models.is_empty() {
+        s.run_sheet.models = models;
     }
-    if let Some(e) = after("--epochs") {
-        s.run_sheet.epochs = rune::TextEdit::new(e);
+    s.run_sheet.epochs = rune::TextEdit::new(run.epochs.to_string());
+    s.run_sheet.tampered = run.variants.iter().any(|w| w == "tampered");
+    s.run_sheet.control = run.variants.iter().any(|w| w == "control");
+    if !run.judge.trim().is_empty() {
+        s.run_sheet.judge = ModelChoice::new(run.judge.as_str());
     }
-    if let Some(v) = after("--variants") {
-        s.run_sheet.tampered = v.split(',').any(|w| w == "tampered");
-        s.run_sheet.control = v.split(',').any(|w| w == "control");
-    }
-    if let Some(j) = after("--judge") {
-        s.run_sheet.judge = ModelChoice::new(j.as_str());
-    }
-    s.run_sheet.offline = argv.iter().any(|a| a == "--offline");
+    s.run_sheet.offline = !run.live;
 }
 
 pub fn close(s: &mut State) {
@@ -385,15 +383,39 @@ mod tests {
         assert!(run_request(&s).is_err());
     }
 
+    pub(crate) fn run(environments: &[&str], models: &[&str]) -> RunSpec {
+        RunSpec {
+            environments: environments.iter().map(Into::into).collect(),
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+            epochs: 2,
+            variants: vec!["tampered".into()],
+            judge: "opus-5-5".into(),
+            live: false,
+            max_connections: 4,
+            snapshot_dir: "/s".into(),
+            log_dir: "/l".into(),
+        }
+    }
+
     #[test]
     fn running_again_with_no_model_named_keeps_a_row() {
         let mut s = State::new(None);
-        let argv: Vec<String> = ["mirage", "run", "/x", "-m", ",", "--epochs", "2"].map(str::to_owned).to_vec();
-        open_again(&mut s, &argv);
+        open_again(&mut s, &run(&["/x"], &[" "]));
         assert_eq!(s.run_sheet.models.len(), 1);
-        let argv: Vec<String> = ["mirage", "run", "/x", "-m", "opus-5-5,haiku-5-5"].map(str::to_owned).to_vec();
-        open_again(&mut s, &argv);
+        open_again(&mut s, &run(&["/x"], &["opus-5-5", "haiku-5-5"]));
         assert_eq!(s.run_sheet.models.iter().map(ModelChoice::slug).collect::<Vec<_>>(), ["opus-5-5", "haiku-5-5"]);
+        assert_eq!(s.run_sheet.epochs.text, "2");
+        assert!(s.run_sheet.tampered && !s.run_sheet.control && s.run_sheet.offline);
+        assert_eq!(s.run_sheet.judge.slug(), "opus-5-5");
+    }
+
+    #[test]
+    fn running_again_matches_folders_as_paths() {
+        let mut s = State::new(None);
+        s.environments = vec![EnvironmentRow { name: "book".into(), path: Some("/lib/book/".into()), prompt: Some("Search.".into()), ..EnvironmentRow::default() }];
+        open_again(&mut s, &run(&["/lib/book"], &["haiku-5-5"]));
+        assert_eq!(s.run_sheet.picked.get("book"), Some(&true), "a trailing separator is the same folder");
+        assert_eq!(s.run_sheet.error, None);
     }
 
     #[test]

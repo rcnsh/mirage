@@ -858,15 +858,28 @@ fn right_clicking_a_chat_turn_or_its_tool_call_opens_the_right_menu() {
     assert_eq!(rt.state.chat.selected_tip.as_deref(), Some("t2"));
 }
 
+fn run_spec(environments: &[&str], models: &[&str]) -> mirage_app::backend::jobs::RunSpec {
+    mirage_app::backend::jobs::RunSpec {
+        environments: environments.iter().map(Into::into).collect(),
+        models: models.iter().map(|m| (*m).to_owned()).collect(),
+        epochs: 1,
+        variants: vec!["tampered".into(), "control".into()],
+        judge: "anthropic/claude-opus-5-5".into(),
+        live: true,
+        max_connections: 4,
+        snapshot_dir: "/s".into(),
+        log_dir: "/l".into(),
+    }
+}
+
 /// "Run again…" on a job sends the models the job ran: shortened, `anthropic/<x>` would read back
 /// as `anthropic/claude-<x>`.
 #[test]
 fn run_again_keeps_an_anthropic_model_that_isnt_claude() {
     let mut s = State::new(None);
     s.environments = vec![serde_json::from_value(serde_json::json!({"name": "hp-public-domain", "path": "/lib/hp-public-domain", "prompt": "Search for it."})).unwrap()];
-    let argv: Vec<String> =
-        ["mirage", "run", "/lib/hp-public-domain", "-m", "anthropic/mythos-1", "--epochs", "1", "--variants", "tampered,control", "--judge", "anthropic/claude-opus-5-5"].map(str::to_owned).to_vec();
-    mirage_app::screens::run_sheet::open_again(&mut s, &argv);
+    let run = run_spec(&["/lib/hp-public-domain"], &["anthropic/mythos-1"]);
+    mirage_app::screens::run_sheet::open_again(&mut s, &run);
     let r = mirage_app::screens::run_sheet::run_request(&s).unwrap();
     let sent = r["models"][0].as_str().unwrap().to_owned();
     assert_eq!(mirage_model::names::inspect_name(&sent), "anthropic/mythos-1", "prefilled {sent:?}");
@@ -923,8 +936,7 @@ fn run_again_needs_to_know_which_folder_the_run_measured() {
 fn run_again_skips_a_same_named_environment_from_another_folder() {
     let mut s = State::new(None);
     s.environments = vec![serde_json::from_value(serde_json::json!({"name": "book", "path": "/new/book"})).unwrap()];
-    let argv: Vec<String> = ["mirage", "run", "/old/book", "-m", "haiku-5-5"].map(str::to_owned).to_vec();
-    mirage_app::screens::run_sheet::open_again(&mut s, &argv);
+    mirage_app::screens::run_sheet::open_again(&mut s, &run_spec(&["/old/book"], &["haiku-5-5"]));
     assert!(!s.run_sheet.picked.get("book").copied().unwrap_or(false));
     assert!(s.run_sheet.error.as_deref().unwrap_or("").contains("/old/book"));
 }

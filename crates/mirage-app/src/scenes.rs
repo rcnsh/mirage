@@ -7,6 +7,7 @@
 use serde_json::{Value, json};
 
 use crate::backend::gateway::{GatewayInfo, Phase};
+use crate::backend::jobs::{JobSpec, RunSpec};
 use crate::bridge::StreamState;
 use crate::model::*;
 use crate::screens;
@@ -14,6 +15,7 @@ use crate::screens::settings::{KeyState, Tab};
 use crate::settings::{Folders, Settings};
 use crate::state::{Screen, State};
 use crate::ui::model_picker::ModelChoice;
+use mirage_gateway::clientenv::Shell;
 
 /// A scene: its name and how it fills the state.
 pub type Scene = (&'static str, fn(&mut State));
@@ -641,22 +643,37 @@ fn environments(s: &mut State) {
 
 fn jobs(s: &mut State) {
     base(s, Screen::Jobs);
+    let (snapshots, logs) = ("/Users/me/mirage/snapshots", "/Users/me/mirage/logs");
+    let run = JobSpec::Run(RunSpec {
+        environments: vec![ENVIRONMENT.into()],
+        models: vec!["anthropic/claude-haiku-5-5".into()],
+        epochs: 2,
+        variants: vec!["tampered".into(), "control".into()],
+        judge: "sonnet-5-5".into(),
+        live: true,
+        max_connections: 8,
+        snapshot_dir: snapshots.into(),
+        log_dir: logs.into(),
+    });
+    let record = JobSpec::Record { environment: ENVIRONMENT.into(), snapshot_dir: snapshots.into() };
     s.jobs.jobs = vec![
         Job {
             id: "9c1d22ab".into(),
             kind: "run".into(),
-            argv: vec!["mirage".into(), "run".into(), ENVIRONMENT.into(), "-m".into(), "anthropic/claude-haiku-5-5".into(), "--epochs".into(), "2".into()],
+            command: run.command("mirage", Shell::native()),
+            spec: Some(run),
             status: "done".into(),
             exit_code: Some(0),
             url: None,
             created: 2.0,
             lines: None,
-            logs: vec!["2026-12-15T11-02-40_mirage.eval".into()],
+            logs: vec![format!("{logs}/2026-12-15T11-02-40_mirage.eval")],
         },
         Job {
             id: "51aa0f3e".into(),
             kind: "record".into(),
-            argv: vec!["mirage".into(), "record".into(), ENVIRONMENT.into()],
+            command: record.command("mirage", Shell::native()),
+            spec: Some(record),
             status: "done".into(),
             exit_code: Some(0),
             url: None,

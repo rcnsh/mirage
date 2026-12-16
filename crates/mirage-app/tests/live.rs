@@ -170,7 +170,8 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     rt.frame(DT);
     rt.click("job-open-run");
     wait(&mut rt, "the run", 60, |s| matches!(s.runs.detail, Some(Ok(_))));
-    assert_eq!(rt.state.runs.open.as_deref(), Some(end.logs[0].as_str()), "Open run lands on that run");
+    let file = std::path::Path::new(&end.logs[0]).file_name().and_then(|n| n.to_str()).expect("the log's file name");
+    assert_eq!(rt.state.runs.open.as_deref(), Some(file), "Open run lands on that run");
     let Some(Ok(run)) = rt.state.runs.detail.clone() else { unreachable!() };
     eprintln!("run {} {:?}: {:?}", run.file, run.status, run.webs.keys().collect::<Vec<_>>());
     assert_eq!(run.status.as_deref(), Some("success"));

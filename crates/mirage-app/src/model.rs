@@ -640,8 +640,12 @@ pub struct Job {
     pub id: String,
     #[serde(default)]
     pub kind: String,
+    /// What it does, typed (`None` only in a job from somewhere that didn't say).
     #[serde(default)]
-    pub argv: Vec<String>,
+    pub spec: Option<crate::backend::jobs::JobSpec>,
+    /// The `mirage` command that does the same, for this platform's shell.
+    #[serde(default)]
+    pub command: String,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -652,7 +656,7 @@ pub struct Job {
     pub created: f64,
     #[serde(default)]
     pub lines: Option<Vec<String>>,
-    /// A run's logs, by file name (what [`crate::screens::runs::open`] takes), once it ends.
+    /// A run's logs, by full path, once it ends.
     #[serde(default)]
     pub logs: Vec<String>,
 }
@@ -682,9 +686,10 @@ pub fn pct(v: Option<f64>) -> String {
     v.map(|x| format!("{:.0}%", x * 100.0)).unwrap_or_else(|| "–".into())
 }
 
-/// The last path component: environment folders are absolute.
+/// The last path component: environment folders are absolute. Either separator counts, so a
+/// Windows path reads the same on every platform.
 pub fn short_name(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 pub fn short_model(m: &str) -> &str {
