@@ -191,12 +191,6 @@ enum Command {
         /// HTTPS proxy for pages a client fetches itself; 0 turns it off.
         #[arg(long, default_value_t = gateway::DEFAULT_PROXY_PORT)]
         proxy_port: u16,
-        /// Unused: kept so old command lines still start.
-        #[arg(long, default_value = "logs")]
-        log_dir: PathBuf,
-        /// Unused: kept so old command lines still start.
-        #[arg(long, default_value = "environments")]
-        environments_dir: PathBuf,
     },
     /// Arm, disarm and inspect a running gateway (the app's, or `mirage serve`).
     Gateway {
@@ -390,9 +384,7 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,
         Command::View { log_dir } => eval::view(&log_dir),
-        Command::Serve { host, port, upstream, offline, snapshot_dir, proxy_port, log_dir: _, environments_dir: _ } => {
-            gateway::serve(gateway::ServeArgs { host, port, upstream, offline, snapshot_dir, proxy_port }).await
-        }
+        Command::Serve { host, port, upstream, offline, snapshot_dir, proxy_port } => gateway::serve(gateway::ServeArgs { host, port, upstream, offline, snapshot_dir, proxy_port }).await,
         Command::Claude { connection, environment, variant, url, args } => {
             let url = url.trim_end_matches('/').to_owned();
             if args.iter().any(|a| a == "--settings" || a.starts_with("--settings=")) {
