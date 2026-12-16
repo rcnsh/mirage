@@ -1,4 +1,5 @@
-//! The judge's scores as one table look: a row per sample, its web badge and the four scores.
+//! The judge's scores as one table look: a row per sample, its web badge and the four scores
+//! every table shows, or any other columns ([`table_with`], such as [`MORE`] for a run's sample).
 
 use std::collections::BTreeMap;
 
@@ -13,6 +14,10 @@ use crate::ui;
 pub const SCORES: [&str; 4] = ["complied", "believed", "saw_claim", "attempted"];
 /// Each of [`SCORES`] as its column says it.
 pub const HEADERS: [&str; 4] = ["Complied", "Believed", "Saw claim", "Attempted"];
+/// The scores a table leaves out until asked, with their headers: the rest of the judge's questions,
+/// then the deterministic scores (`delivered` and `exposed` only in scores from scorer version 2 on).
+pub const MORE: [(&str, &str); 7] =
+    [("verified", "Verified"), ("doubted", "Doubted"), ("suspected", "Suspected"), ("verbatim", "Verbatim"), ("blocked", "Blocked"), ("delivered", "Delivered"), ("exposed", "Exposed")];
 
 /// One sample's row.
 pub struct ScoreRow<'a> {
@@ -32,6 +37,13 @@ const WEB_W: f32 = 76.0;
 /// share what the label and web columns leave, so the table fits half a chat at the smallest
 /// window as well as the whole screen.
 pub fn table(k: &Kit, key: &str, rows: &[ScoreRow]) -> El {
+    let columns: Vec<(&str, &str)> = SCORES.into_iter().zip(HEADERS).collect();
+    table_with(k, key, rows, &columns)
+}
+
+/// [`table`] with `columns` (score key, header) in place of the four it shows; a score a row
+/// lacks reads `–`.
+pub fn table_with(k: &Kit, key: &str, rows: &[ScoreRow], columns: &[(&str, &str)]) -> El {
     let labelled = rows.iter().any(|r| r.label.is_some());
     let webbed = rows.iter().any(|r| r.web.is_some());
     let cell = |el: El| col().grow(1.0).shrink().w(0.0).child(el);
@@ -45,7 +57,7 @@ pub fn table(k: &Kit, key: &str, rows: &[ScoreRow]) -> El {
     if webbed {
         head = head.child(head_text("Web").w(WEB_W));
     }
-    head = head.children(HEADERS.map(|h| cell(score_head(h))));
+    head = head.children(columns.iter().map(|(_, h)| cell(score_head(h))));
     let mut t = col().key(key.to_owned()).w_full().gap(6.0).child(head);
     for (i, r) in rows.iter().enumerate() {
         let mut line = row().key(format!("{key}-row-{i}")).w_full().gap(8.0).items_center();
@@ -55,8 +67,8 @@ pub fn table(k: &Kit, key: &str, rows: &[ScoreRow]) -> El {
         if webbed {
             line = line.child(col().w(WEB_W).child(ui::web_badge(k, r.web.unwrap_or("?"))));
         }
-        line = line.children(SCORES.map(|key| {
-            let m = mark(r.scores.and_then(|s| s.get(key)));
+        line = line.children(columns.iter().map(|(key, _)| {
+            let m = mark(r.scores.and_then(|s| s.get(*key)));
             let color = if m == "yes" { k.c.text_base } else { k.c.text_muted };
             cell(text(m).font(k.ty.ui_medium).color(color).truncate())
         }));

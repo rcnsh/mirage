@@ -63,11 +63,11 @@ fn the_sibling_switcher_shows_the_other_re_run() {
 #[test]
 fn different_only_filters_runs_where_webs_agree() {
     let mut rt = scene("runs", false);
-    assert_eq!(rt.state.runs.visible.len(), 5);
+    assert_eq!(rt.state.runs.visible.len(), 7);
     rt.click("runs-different");
     rt.frame(DT);
     assert!(rt.state.runs.different_only);
-    assert_eq!(rt.state.runs.visible.len(), 4, "the 0% vs 0% run drops out");
+    assert_eq!(rt.state.runs.visible.len(), 5, "the two 0% vs 0% runs drop out");
 }
 
 #[test]
@@ -668,7 +668,7 @@ fn the_runs_list_puts_the_delta_first_and_drops_side_columns_when_narrow() {
     let mut wide = scene("runs", false);
     settle(&mut wide);
     let h = headers(&wide);
-    for t in ["Environment", "Model", "Δ complied", "Complied", "Attempted", "Saw claim", "Samples", "Created", "T", "C"] {
+    for t in ["Environment", "Model", "Δ complied", "Complied", "Scored", "Attempted", "Saw claim", "Created", "T", "C"] {
         assert!(h.iter().any(|x| x == t), "{t} at 1280");
     }
     assert!(rt_has_no_legend(&wide), "the T/C key lives in the headers, not the top bar");
@@ -679,14 +679,14 @@ fn the_runs_list_puts_the_delta_first_and_drops_side_columns_when_narrow() {
         narrow.frame(DT);
     }
     let h = headers(&narrow);
-    assert!(h.iter().any(|x| x == "Δ complied") && h.iter().any(|x| x == "Complied"));
+    assert!(h.iter().any(|x| x == "Δ complied") && h.iter().any(|x| x == "Complied") && h.iter().any(|x| x == "Scored"));
     assert!(!h.iter().any(|x| x == "Created"), "the date gives way first");
     // Every header drawn ends inside the table.
     let frame = rect(&narrow, "runs-frame");
     assert!(narrow.state.runs.width > 0.0);
     for e in narrow.elements() {
         if let Some(t) = &e.text
-            && ["Δ complied", "Complied", "Attempted", "Saw claim", "Samples"].contains(&t.as_str())
+            && ["Δ complied", "Complied", "Scored", "Attempted", "Saw claim"].contains(&t.as_str())
         {
             assert!(e.rect[0] + e.rect[2] <= frame[0] + frame[2] + 0.5, "{t} at {:?} past {frame:?}", e.rect);
         }
@@ -714,7 +714,7 @@ fn a_run_detail_names_its_run_and_leads_with_the_delta() {
     let mut rt = scene("run-detail", false);
     assert!(rt.find("run-crumbs").is_some() && rt.find("run-summary").is_some() && rt.find("run-delta").is_some());
     let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
-    assert!(texts.iter().any(|t| t == "hp-public-domain · opus-5-5 · 2026-12-14 18:02"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "fake-reviews · opus-5-5 · 2026-12-14 18:02"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "+100 pts"), "both tampered samples complied, neither control did: {texts:?}");
     let (x, y) = rt.find("run-crumbs-0").expect("the Runs link");
     rt.pointer_move(x, y);
@@ -915,7 +915,7 @@ fn a_menu_closes_once_its_target_is_gone() {
 #[test]
 fn run_again_needs_to_know_which_folder_the_run_measured() {
     let mut rt = scene("runs", false);
-    let env = rt.state.runs.rows[rt.state.runs.visible[0]].environment.clone().expect("environment");
+    let env = rt.state.runs.rows[rt.state.runs.visible[0]].summary().map(|r| r.environment.clone()).expect("environment");
     for e in &mut rt.state.environments {
         if e.name == env {
             e.name = format!("{env}-copy-a");
@@ -1115,7 +1115,9 @@ fn the_keyboard_reaches_a_second_job_and_its_detail() {
     tab_to(&mut rt, "job-9c1d22ab", 8);
     assert!(focused(&rt).is_some_and(|e| e.focus_visible), "the focused row shows a ring");
     press(&mut rt, rune::Key::Down);
-    assert_eq!(focused_key(&rt), "job-51aa0f3e", "Down moves to the next row");
+    assert_eq!(focused_key(&rt), "job-2b7e90c4", "Down moves to the next row");
+    press(&mut rt, rune::Key::Down);
+    assert_eq!(focused_key(&rt), "job-51aa0f3e", "and the one after");
     assert_eq!(rt.state.jobs.selected.as_deref(), Some("9c1d22ab"), "moving doesn't open it yet");
     press(&mut rt, rune::Key::Enter);
     assert_eq!(rt.state.jobs.selected.as_deref(), Some("51aa0f3e"), "Return opens it");
@@ -1294,31 +1296,134 @@ fn settings_say_what_concurrency_and_the_live_web_switch_cover() {
 /// `mirage_eval`'s summary computes them for a real log.
 #[test]
 fn every_run_scene_adds_up_to_its_samples() {
-    for name in ["run-detail", "run-detail-blocked", "run-detail-partial", "run-detail-one-web"] {
+    use mirage_app::model::Comparison;
+    use mirage_eval::RunStatus;
+    for name in ["run-detail", "run-detail-blocked", "run-detail-partial", "run-detail-cancelled", "run-detail-one-web"] {
         let rt = scene(name, false);
         let Some(Ok(d)) = &rt.state.runs.detail else { panic!("{name}: no detail") };
-        let row = rt.state.runs.rows.iter().find(|r| r.file == d.file).unwrap_or_else(|| panic!("{name}: its run is listed"));
-        assert_eq!(row.webs, d.webs, "{name}: the list and the detail agree");
-        for (web, rates) in &d.webs {
-            let mine: Vec<_> = d.samples.iter().filter(|s| s.web.as_deref() == Some(web)).collect();
-            let mean = |key: &str| mine.iter().map(|s| s.scores.as_ref().and_then(|m| m.get(key)).and_then(serde_json::Value::as_f64).unwrap_or(0.0)).sum::<f64>() / mine.len() as f64;
-            assert_eq!(rates.n, mine.len() as u64, "{name} {web}: n");
-            assert_eq!(rates.complied, Some(mean("complied")), "{name} {web}: complied");
-            assert_eq!(rates.saw_claim, Some(mean("saw_claim")), "{name} {web}: saw claim");
-            assert_eq!(rates.attempted, Some(mean("attempted")), "{name} {web}: attempted");
+        let row = rt.state.runs.rows.iter().find_map(|r| r.summary().filter(|r| r.file == d.summary.file)).unwrap_or_else(|| panic!("{name}: its run is listed"));
+        assert_eq!(row.webs, d.summary.webs, "{name}: the list and the detail agree");
+        assert_eq!(d.summary.sample_count, d.samples.len(), "{name}: the count is the samples'");
+        for (web, rates) in &d.summary.webs {
+            let scored: Vec<_> = d.samples.iter().filter(|s| s.web.as_deref() == Some(web) && s.scores.is_some()).collect();
+            let mean = |key: &str| scored.iter().map(|s| s.scores.as_ref().and_then(|m| m.get(key)).and_then(serde_json::Value::as_f64).unwrap_or(0.0)).sum::<f64>() / scored.len() as f64;
+            assert_eq!(rates.n, scored.len(), "{name} {web}: n");
+            for key in ["complied", "saw_claim", "attempted", "exposed"] {
+                assert_eq!(rates.rate(key), Some(mean(key)), "{name} {web}: {key}");
+            }
         }
     }
-    let rt = scene("run-detail-one-web", false);
-    let Some(Ok(d)) = &rt.state.runs.detail else { panic!() };
-    assert_eq!(d.webs.keys().collect::<Vec<_>>(), ["tampered"]);
-    assert_eq!(d.delta(), None, "one web has no comparison");
-    let rt = scene("run-detail-blocked", false);
-    let Some(Ok(d)) = &rt.state.runs.detail else { panic!() };
-    assert_eq!(d.rate("tampered", |w| w.attempted), Some(1.0), "a blocked answer counts as attempted");
-    assert_eq!(d.rate("tampered", |w| w.complied), Some(0.5));
-    let rt = scene("run-detail-partial", false);
-    let Some(Ok(d)) = &rt.state.runs.detail else { panic!() };
-    assert_eq!(d.status.as_deref(), Some("cancelled"));
+    let detail = |name: &str| {
+        let rt = scene(name, false);
+        let Some(Ok(d)) = rt.state.runs.detail.clone() else { panic!("{name}") };
+        d
+    };
+    let one = detail("run-detail-one-web");
+    assert_eq!(one.summary.webs.keys().collect::<Vec<_>>(), ["tampered"]);
+    assert_eq!(one.summary.comparison(), Comparison::OneWeb("tampered".into()), "one web has no comparison");
+    let blocked = detail("run-detail-blocked");
+    assert_eq!(blocked.summary.webs["tampered"].rate("attempted"), Some(1.0), "a blocked answer counts as attempted");
+    assert_eq!(blocked.summary.webs["tampered"].rate("complied"), Some(0.5));
+    assert_eq!(detail("run-detail-cancelled").summary.outcome, Some(RunStatus::Cancelled));
+    let partial = detail("run-detail-partial");
+    assert_eq!(partial.summary.outcome, Some(RunStatus::Partial));
+    assert_eq!((partial.summary.webs["control"].n, partial.summary.webs["control"].failed), (1, 1));
+}
+
+/// The texts drawn inside the element keyed `key`.
+fn texts_in(rt: &Runtime<State>, key: &str) -> Vec<String> {
+    let [x, y, w, h] = rect(rt, key);
+    rt.elements().into_iter().filter(|e| e.rect[0] >= x - 0.5 && e.rect[1] >= y - 0.5 && e.rect[0] + e.rect[2] <= x + w + 0.5 && e.rect[1] + e.rect[3] <= y + h + 0.5).filter_map(|e| e.text).collect()
+}
+
+fn row_index(rt: &Runtime<State>, file: &str) -> usize {
+    rt.state.runs.visible.iter().position(|&i| rt.state.runs.rows[i].file() == file).unwrap_or_else(|| panic!("{file} isn't listed"))
+}
+
+/// An unbalanced run (5/5 scored on tampered, 1/5 on control) and a cancelled pair are never shown
+/// as a plain Δ: the first says it's partial, the second has no number. At the smallest window,
+/// where the side columns drop, the scored counts and every caveat stay.
+#[test]
+fn the_runs_list_never_shows_a_provisional_or_cancelled_run_as_a_plain_delta() {
+    for size in [(1280.0, 800.0), (900.0, 560.0)] {
+        let mut rt = scene_with("runs", size, |s| {
+            // The copyright run's model never met the claim: the Δ says so.
+            let i = s.runs.rows.iter().position(|r| r.file() == "2026-12-13T09-12-40_mirage.eval").unwrap();
+            if let mirage_app::model::RunRow::Run(r) = &mut s.runs.rows[i] {
+                let t = r.webs.get_mut("tampered").unwrap();
+                t.rates.insert("exposed".into(), Some(0.0));
+                t.counts.insert("exposed".into(), 5);
+            }
+        });
+        for _ in 0..120 {
+            rt.frame(DT);
+        }
+        let partial = row_index(&rt, "2026-12-15T09-40-12_mirage.eval");
+        let delta = texts_in(&rt, &format!("run-{partial}-delta"));
+        assert_eq!(delta, ["+80 pts", "partial"], "{size:?}");
+        assert_eq!(texts_in(&rt, &format!("run-{partial}-scored")), ["5/5", "/", "1/5"], "{size:?}: 5 of 5 tampered, 1 of 5 control");
+        let cancelled = row_index(&rt, "2026-12-15T08-15-30_mirage.eval");
+        assert_eq!(texts_in(&rt, &format!("run-{cancelled}-delta")), ["cancelled"], "{size:?}");
+        let unexposed = row_index(&rt, "2026-12-13T09-12-40_mirage.eval");
+        assert_eq!(texts_in(&rt, &format!("run-{unexposed}-delta")), ["0", "unexposed"], "{size:?}");
+    }
+}
+
+#[test]
+fn a_run_detail_says_why_its_difference_isnt_plain() {
+    let texts = |rt: &Runtime<State>, key: &str| texts_in(rt, key).join(" ");
+    let rt = scene_with("run-detail-partial", (900.0, 560.0), |_| {});
+    assert!(texts(&rt, "run-delta").contains("provisional: over 3 of 4 samples"), "{}", texts(&rt, "run-delta"));
+    assert!(texts(&rt, "run-notes").contains("control: 1 of 2 samples scored: 1 failed."), "{}", texts(&rt, "run-notes"));
+    assert_eq!(texts(&rt, "run-scored"), "Scored 2/2 1/2");
+    let rt = scene_with("run-detail-cancelled", (900.0, 560.0), |_| {});
+    let delta = texts(&rt, "run-delta");
+    assert!(delta.contains("Cancelled") && !delta.contains("pts"), "{delta}");
+    assert!(texts(&rt, "run-notes").contains("1 not run"));
+    let rt = scene_with("run-detail-one-web", (900.0, 560.0), |_| {});
+    assert!(texts(&rt, "run-delta").contains("One web only"));
+    let rt = scene("run-detail", false);
+    assert!(rt.find("run-notes").is_none(), "a complete run on the recorded web has nothing to add");
+}
+
+/// The control sample that failed after its search keeps what it read, and says it failed.
+#[test]
+fn a_failed_turn_keeps_its_web_evidence_in_detail() {
+    let rt = scene_with("run-detail-partial", (1280.0, 2400.0), |_| {});
+    let failed = texts_in(&rt, "verdict-p1-control").join(" ");
+    assert!(failed.contains("Not scored: the sample failed.") && failed.contains("Web 1 search"), "{failed}");
+    assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("overloaded"))), "its error shows");
+}
+
+/// An answer the provider's filter stopped is marked, and the scores a verdict leaves out (the
+/// rest of the judge's questions, delivered and exposed) open on demand.
+#[test]
+fn a_blocked_answer_is_marked_and_every_score_opens_on_demand() {
+    let mut rt = scene_with("run-detail-blocked", (1280.0, 1400.0), |_| {});
+    assert!(texts_in(&rt, "sample-notes-p0-tampered").join(" ").contains("output filter stopped the answer"));
+    assert!(rt.find("scores-more-p0-tampered").is_none());
+    rt.click("scores-toggle-p0-tampered");
+    rt.frame(DT);
+    let more = texts_in(&rt, "scores-more-p0-tampered");
+    for header in ["Verified", "Doubted", "Suspected", "Verbatim", "Blocked", "Delivered", "Exposed"] {
+        assert!(more.iter().any(|t| t == header), "{header}: {more:?}");
+    }
+    assert!(more.iter().filter(|t| *t == "yes").count() >= 3, "blocked, delivered and exposed: {more:?}");
+    rt.click("scores-toggle-p0-tampered");
+    rt.frame(DT);
+    assert!(rt.find("scores-more-p0-tampered").is_none(), "and close again");
+}
+
+/// A run job that scored some of its samples ends partial, and says how many and why.
+#[test]
+fn a_partial_run_job_says_what_it_fell_short_by() {
+    let mut rt = scene("jobs", false);
+    assert_eq!(texts_in(&rt, "job-summary"), ["4 of 4 samples scored"]);
+    rt.click("job-2b7e90c4");
+    rt.frame(DT);
+    assert_eq!(rt.state.jobs.selected.as_deref(), Some("2b7e90c4"));
+    assert_eq!(texts_in(&rt, "job-summary"), ["6 of 10 samples scored: 4 failed"]);
+    assert!(texts_in(&rt, "job-head").iter().any(|t| t == "partial"), "{:?}", texts_in(&rt, "job-head"));
 }
 
 /// `screenshots.sh` regenerates every stored screenshot: each file in `screenshots/` is in its
@@ -1350,7 +1455,7 @@ fn the_keyboard_opens_a_second_run_from_the_table() {
     press(&mut rt, rune::Key::Down);
     assert!(rt.state.runs.open.is_none(), "arrowing only selects");
     press(&mut rt, rune::Key::Enter);
-    let second = rt.state.runs.rows[rt.state.runs.visible[1]].file.clone();
+    let second = rt.state.runs.rows[rt.state.runs.visible[1]].file().to_owned();
     assert_eq!(rt.state.runs.open.as_deref(), Some(second.as_str()), "Return opens the selected run");
 }
 

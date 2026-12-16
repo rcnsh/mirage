@@ -1,6 +1,8 @@
 //! Jobs: every run, recording and browser preview the app started, and the selected one's output
 //! live. Runs start from the Run sheet ([`crate::screens::run_sheet`]); a finished run opens in
-//! Runs.
+//! Runs. A job's badge says how its work ended (`done`, `partial`, `error`, `cancelled`), and
+//! its detail says what that rests on (`JobInfo::summary`): a run that scored nothing is an
+//! error, one that scored some of its samples is partial.
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -144,10 +146,21 @@ fn status_badge(k: &Kit, status: &str) -> El {
     let variant = match status {
         "running" => BadgeVariant::Accent,
         "done" => BadgeVariant::Success,
+        "partial" => BadgeVariant::Warning,
         "error" => BadgeVariant::Danger,
         _ => BadgeVariant::Subtle,
     };
     ui::badge(k, status.to_owned(), variant)
+}
+
+/// The colour of the dot beside a job's summary line: how much its ending needs a look.
+fn summary_tone(k: &Kit, status: &str) -> rune::Color {
+    match status {
+        "done" => k.c.success.icon,
+        "partial" | "cancelled" => k.c.warning.icon,
+        "error" => k.c.danger.icon,
+        _ => k.c.text_faint,
+    }
 }
 
 pub fn view(s: &State, k: &Kit) -> El {
@@ -255,7 +268,22 @@ fn detail(s: &State, k: &Kit) -> El {
         }
         head = head.child(text(format!("exit {}", j.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "–".into()))).font(k.ty.mono).color(k.c.text_muted));
     }
-    col().key("job-view").w_full().h_full().min_h(0.0).padding(16.0).gap(10.0).child(head).child(
+    let mut view = col().key("job-view").w_full().h_full().min_h(0.0).padding(16.0).gap(10.0).child(head);
+    // How it ended, in a line: what a partial or failed run fell short by.
+    if let Some(j) = job.filter(|j| !j.running())
+        && let Some(summary) = &j.summary
+    {
+        view = view.child(
+            row()
+                .key("job-summary")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(ui::dot(summary_tone(k, &j.status)).a11y_hidden())
+                .child(ui::muted(k, ui::sentence(summary)).wrap().grow(1.0).shrink().w(0.0)),
+        );
+    }
+    view.child(
         col()
             .key("log-frame")
             .w_full()

@@ -173,8 +173,9 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     let file = std::path::Path::new(&end.logs[0]).file_name().and_then(|n| n.to_str()).expect("the log's file name");
     assert_eq!(rt.state.runs.open.as_deref(), Some(file), "Open run lands on that run");
     let Some(Ok(run)) = rt.state.runs.detail.clone() else { unreachable!() };
+    let run = run.summary;
     eprintln!("run {} {:?}: {:?}", run.file, run.status, run.webs.keys().collect::<Vec<_>>());
-    assert_eq!(run.status.as_deref(), Some("success"));
+    assert_eq!(run.status, "success");
 
     rt.click("nav-settings");
     rt.frame(DT);

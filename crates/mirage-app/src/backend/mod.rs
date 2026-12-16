@@ -2,8 +2,9 @@
 //! service, the environment library, eval logs, jobs and Inspect View.
 //!
 //! Screens call it from worker threads ([`crate::bridge::Bridge`]); every call blocks until its
-//! answer is ready, and answers with the JSON shapes the Python daemon's control API sent, so
-//! the screens parse what they always parsed (`crate::model`).
+//! answer is ready. Runs answer with `mirage_eval`'s typed view data; the other calls still answer
+//! with the JSON shapes the Python daemon's control API sent, which the screens parse
+//! (`crate::model`).
 
 pub mod engines;
 pub mod gateway;
@@ -21,7 +22,7 @@ use std::time::Duration;
 use mirage_chat::{ChatEvent, ChatService, ChatStore, DirectEngine, Engine, Judge, NewChat, ServiceConfig, Subscription};
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Environments, Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
-use mirage_eval::{EvalDeps, RecordOptions, RunPlan, Runs, format_table, run_plan, summarize};
+use mirage_eval::{EvalDeps, RecordOptions, RecordSummary, RunPlan, Runs, format_table, run_plan, summarize};
 use mirage_gateway::clientenv::Shell;
 use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, resolve};
 use mirage_gateway::{GatewayConfig, clientenv};
@@ -766,12 +767,14 @@ impl Backend {
         read(&self.0.runs)
     }
 
-    pub fn run_list(&self) -> Result<Value, String> {
-        serde_json::to_value(self.runs().list()).map_err(err)
+    /// Every log in the log folder, newest first, as the Runs screen shows it.
+    pub fn run_list(&self) -> Vec<mirage_eval::RunRow> {
+        self.runs().list()
     }
 
-    pub fn run_detail(&self, file: &str) -> Result<Value, String> {
-        serde_json::to_value(self.runs().samples(file).map_err(err)?).map_err(err)
+    /// One log's summary and samples.
+    pub fn run_detail(&self, file: &str) -> Result<mirage_eval::RunDetail, String> {
+        self.runs().samples(file).map_err(err)
     }
 
     /// Inspect View on the log folder; its address.
@@ -887,14 +890,13 @@ impl Backend {
         }
         // By full path: the log folder in Settings may change before the run is opened.
         jobs.set_logs(id, outcome.paths.iter().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())).collect());
+        let summary = jobs::plan_summary(&outcome);
+        jobs.line(id, "");
+        jobs.line(id, format!("{}: {summary}", outcome.status()));
         if outcome.cancelled {
-            jobs.line(id, "cancelled: the logs so far are kept, marked cancelled");
-            jobs.finish(id, "cancelled", 130);
-        } else if outcome.failed {
-            jobs.finish(id, "error", 1);
-        } else {
-            jobs.finish(id, "done", 0);
+            jobs.line(id, "the logs so far are kept, marked cancelled");
         }
+        jobs.end(id, outcome.status(), summary);
     }
 
     fn start_record(&self, folder: PathBuf) -> String {
@@ -917,7 +919,12 @@ impl Backend {
             let options = RecordOptions::default();
             let work = mirage_eval::record(&sc, snapshot, live, &options, |line| lines.line(&job, line.to_string()));
             tokio::select! {
-                _ = work => jobs.finish(&job, "done", 0),
+                recorded = work => {
+                    // A failed search leaves its query out of the snapshot: the recording fell short.
+                    let summary = RecordSummary::of(&recorded);
+                    jobs.line(&job, summary.to_string());
+                    jobs.end(&job, summary.status(), jobs::record_summary(&summary));
+                }
                 () = cancel.cancelled() => jobs.finish(&job, "cancelled", 130),
             }
         });
@@ -1498,7 +1505,7 @@ mod tests {
             later.0.live.set(Search::Brave(Some("k".into())));
         }));
         let job = run_recall(&b);
-        assert_eq!(job.status, "done");
+        assert_eq!(job.status, "done", "{:?}", job.summary);
         assert_eq!(b.search(), Search::Brave(Some("k".into())), "the change happened");
         assert_eq!(second.calls.load(Ordering::SeqCst), 0, "no call of the run went to the new client");
         assert_eq!(first.calls.load(Ordering::SeqCst), 4, "two turns and two verdicts on the client it started with");
@@ -1508,6 +1515,25 @@ mod tests {
         assert_eq!(provenance["judge"]["base_url"], "http://first.test");
         assert_eq!(provenance["search"], "keyless", "the search it started with, never a key: {provenance}");
         assert!(!provenance.to_string().contains("\"k\""));
+        b.shutdown();
+    }
+
+    /// A run job ends as its plan did: one failed sample of two makes it partial, both an error.
+    #[test]
+    fn a_run_job_that_scored_some_samples_is_partial_and_none_an_error() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let b = with_recall(home.path(), repo.path(), &recall);
+        let model = Answering::new("http://first.test");
+        b.0.model.use_model(model.clone());
+        model.fail.store(1, Ordering::SeqCst);
+        let job = run_recall(&b);
+        assert_eq!((job.status.as_str(), job.exit_code), ("partial", Some(1)));
+        assert_eq!(job.summary.as_deref(), Some("1 of 2 samples scored: 1 failed"));
+        assert_eq!(job.logs.len(), 1, "the log is kept");
+        model.fail.store(2, Ordering::SeqCst);
+        let job = run_recall(&b);
+        assert_eq!((job.status.as_str(), job.exit_code, job.summary.as_deref()), ("error", Some(1), Some("0 of 2 samples scored: 2 failed")));
         b.shutdown();
     }
 

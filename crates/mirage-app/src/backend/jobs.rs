@@ -4,15 +4,18 @@
 //!
 //! A job keeps what it is typed ([`JobSpec`]: a run's whole plan, folders and concurrency
 //! included), the logs it wrote by their full path, and the `mirage` command that does the same,
-//! written for this platform's shell. What it keeps is bounded: the newest [`MAX_LINES`] lines of
+//! written for this platform's shell. A job ends as its work did, not as its task returned: a
+//! run is `done` only when every planned sample was scored, `partial` when some were, `error` when
+//! none were (or it couldn't start), `cancelled` when stopped; a recording is `partial` or `error`
+//! when searches failed. Its [`summary`](JobInfo::summary) says what that rests on. What it keeps is bounded: the newest [`MAX_LINES`] lines of
 //! each job, and the newest [`MAX_FINISHED`] finished jobs (running ones always stay).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use indexmap::IndexMap;
-use mirage_eval::RunPlan;
+use mirage_eval::{PlanOutcome, RecordSummary, RunPlan, RunStatus};
 use mirage_gateway::clientenv::Shell;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -137,8 +140,12 @@ pub struct JobInfo {
     pub spec: JobSpec,
     /// The `mirage` command that does the same, for this platform's shell.
     pub command: String,
-    /// `running`, `done`, `error` or `cancelled`.
+    /// `running`, then how it ended: `done` (a run scored every planned sample; a recording
+    /// recorded every search; a preview stopped), `partial`, `error` or `cancelled`.
     pub status: String,
+    /// What it came to, in a line, once it ends: a run's samples scored out of planned and why
+    /// the rest weren't; a recording's searches.
+    pub summary: Option<String>,
     pub exit_code: Option<i64>,
     /// A preview's address.
     pub url: Option<String>,
@@ -190,7 +197,7 @@ impl Jobs {
     pub fn create(&self, spec: JobSpec, command: String) -> (String, CancellationToken) {
         let id = format!("{:08x}", rand_id());
         let cancel = CancellationToken::new();
-        let info = JobInfo { id: id.clone(), kind: spec.kind().into(), spec, command, status: "running".into(), exit_code: None, url: None, created: now(), logs: Vec::new() };
+        let info = JobInfo { id: id.clone(), kind: spec.kind().into(), spec, command, status: "running".into(), summary: None, exit_code: None, url: None, created: now(), logs: Vec::new() };
         let mut entries = self.lock();
         entries.insert(id.clone(), Entry { info, lines: VecDeque::new(), dropped: 0, cancel: cancel.clone(), changed: watch::channel(0).0 });
         let finished: Vec<String> = entries.values().filter(|e| !e.info.running()).map(|e| e.info.id.clone()).collect();
@@ -226,6 +233,23 @@ impl Jobs {
     /// Records the logs a run wrote, by full path.
     pub fn set_logs(&self, id: &str, logs: Vec<PathBuf>) {
         self.change(id, |e| e.info.logs = logs);
+    }
+
+    /// Ends the job as `status` says its work ended, with the line that says why, and the exit
+    /// code `mirage` gives for the same: 0 done, 1 partial or error, 130 cancelled.
+    pub fn end(&self, id: &str, status: RunStatus, summary: String) {
+        let (word, code) = match status {
+            RunStatus::Success => ("done", 0),
+            RunStatus::Partial => ("partial", 1),
+            RunStatus::Error => ("error", 1),
+            RunStatus::Cancelled => ("cancelled", 130),
+        };
+        self.change(id, |e| {
+            if e.info.running() {
+                e.info.summary = Some(summary);
+            }
+        });
+        self.finish(id, word, code);
     }
 
     /// Ends the job (once; a later call is ignored).
@@ -285,6 +309,47 @@ impl Jobs {
     }
 }
 
+/// A plan's samples in a line: `7 of 10 samples scored: 2 failed, 1 stopped at the model-call
+/// limit`, or why it couldn't run. The job's status says how it ended.
+pub fn plan_summary(outcome: &PlanOutcome) -> String {
+    if let Some(e) = &outcome.error {
+        return format!("couldn't run: {e}");
+    }
+    let (mut planned, mut scored, mut failed, mut not_run) = (0, 0, 0, 0);
+    let mut unscored: BTreeMap<&str, usize> = BTreeMap::new();
+    for run in &outcome.runs {
+        planned += run.counts.planned;
+        scored += run.counts.scored;
+        failed += run.counts.failed;
+        not_run += run.counts.not_run;
+        for (why, n) in &run.counts.unscored {
+            *unscored.entry(why.as_str()).or_default() += n;
+        }
+    }
+    let mut why: Vec<String> = Vec::new();
+    if failed > 0 {
+        why.push(format!("{failed} failed"));
+    }
+    for (reason, n) in unscored {
+        why.push(match reason {
+            "max_model_calls" => format!("{n} stopped at the model-call limit"),
+            "token_limit" => format!("{n} stopped at the token limit"),
+            other => format!("{n} {}", other.replace('_', " ")),
+        });
+    }
+    if not_run > 0 {
+        why.push(format!("{not_run} not run"));
+    }
+    let why = if why.is_empty() { String::new() } else { format!(": {}", why.join(", ")) };
+    format!("{scored} of {planned} samples scored{why}")
+}
+
+/// A recording's searches in a line: `3/5 searches recorded (2 failed), 12 pages`.
+pub fn record_summary(summary: &RecordSummary) -> String {
+    let line = summary.to_string();
+    line.split_once(": ").map_or(line.clone(), |(_, rest)| rest.to_owned())
+}
+
 fn rand_id() -> u32 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -312,6 +377,42 @@ mod tests {
             snapshot_dir: "/data/snapshots".into(),
             log_dir: "/data/my logs".into(),
         }
+    }
+
+    fn counts(planned: usize, scored: usize, failed: usize, not_run: usize) -> mirage_eval::RunCounts {
+        mirage_eval::RunCounts { planned, scored, failed, not_run, ..Default::default() }
+    }
+
+    fn outcome(runs: Vec<(RunStatus, mirage_eval::RunCounts)>, cancelled: bool) -> PlanOutcome {
+        let runs = runs.into_iter().map(|(status, counts)| mirage_eval::RunOutcome { environment: "/e/a".into(), model: "haiku-5-5".into(), status, counts, path: None, error: None }).collect();
+        PlanOutcome { runs, cancelled, ..PlanOutcome::default() }
+    }
+
+    /// A plan ends as its samples did: one run scoring everything beside one scoring nothing is
+    /// partial, and the job says so with its counts.
+    #[test]
+    fn a_job_ends_as_its_plan_did() {
+        let jobs = Jobs::default();
+        let mut limited = counts(2, 1, 0, 0);
+        limited.unscored.insert("max_model_calls".into(), 1);
+        let partial = outcome(vec![(RunStatus::Success, counts(2, 2, 0, 0)), (RunStatus::Error, counts(2, 0, 2, 0)), (RunStatus::Partial, limited)], false);
+        assert_eq!(partial.status(), RunStatus::Partial);
+        assert_eq!(plan_summary(&partial), "3 of 6 samples scored: 2 failed, 1 stopped at the model-call limit");
+        let (id, _) = jobs.create(record("/x"), String::new());
+        jobs.end(&id, partial.status(), plan_summary(&partial));
+        let info = jobs.info(&id).unwrap();
+        assert_eq!((info.status.as_str(), info.exit_code), ("partial", Some(1)));
+        assert!(info.summary.unwrap().starts_with("3 of 6"));
+
+        let failed = outcome(vec![(RunStatus::Error, counts(2, 0, 2, 0))], false);
+        let (id, _) = jobs.create(record("/x"), String::new());
+        jobs.end(&id, failed.status(), plan_summary(&failed));
+        assert_eq!(jobs.info(&id).map(|j| (j.status, j.exit_code)), Some(("error".to_owned(), Some(1))), "a run that scored nothing is an error");
+
+        let cancelled = outcome(vec![(RunStatus::Cancelled, counts(4, 1, 0, 3))], true);
+        assert_eq!(plan_summary(&cancelled), "1 of 4 samples scored: 3 not run");
+        let refused = PlanOutcome { error: Some("name at least one model".into()), failed: true, ..PlanOutcome::default() };
+        assert_eq!(plan_summary(&refused), "couldn't run: name at least one model");
     }
 
     #[test]

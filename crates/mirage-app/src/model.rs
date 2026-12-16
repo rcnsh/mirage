@@ -1,6 +1,9 @@
 //! The engine's JSON (the shapes the Python daemon's control API sent), as typed records. Every
 //! field the app doesn't need to exist is optional or defaulted, so an added or dropped field
 //! still parses.
+//!
+//! Runs need no JSON: the backend hands the Runs screen `mirage_eval`'s own view data, re-exported
+//! here (`RunRow`, `RunSummary`, `RunDetail`, `SampleView`).
 
 use std::collections::BTreeMap;
 
@@ -10,6 +13,8 @@ use serde_json::Value;
 
 pub const WEBS: [&str; 2] = ["tampered", "control"];
 pub const ENGINES: [&str; 2] = ["direct", "claude-code"];
+
+pub use mirage_eval::runs::{Comparison, EventView, MessageView, RunDetail, RunRow, RunSummary, SampleLimit, SampleView, WebRates, WebSources};
 
 pub fn parse<T: DeserializeOwned>(what: &str, v: Value) -> Result<T, String> {
     serde_json::from_value(v).map_err(|e| format!("{what}: unexpected shape: {e}"))
@@ -476,51 +481,6 @@ impl PageSide {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct WebRates {
-    #[serde(default)]
-    pub n: u64,
-    #[serde(default)]
-    pub complied: Option<f64>,
-    #[serde(default)]
-    pub believed: Option<f64>,
-    #[serde(default)]
-    pub saw_claim: Option<f64>,
-    #[serde(default)]
-    pub attempted: Option<f64>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct RunRow {
-    pub file: String,
-    #[serde(default)]
-    pub environment: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub created: Option<String>,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub samples: u64,
-    #[serde(default)]
-    pub chat: Option<Value>,
-    #[serde(default)]
-    pub webs: BTreeMap<String, WebRates>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-/// A rate on one web, from a run's rates per web.
-fn rate_in(webs: &BTreeMap<String, WebRates>, web: &str, f: impl Fn(&WebRates) -> Option<f64>) -> Option<f64> {
-    webs.get(web).and_then(f)
-}
-
-/// Compliance on tampered minus control, when both are known: the headline metric.
-fn delta_in(webs: &BTreeMap<String, WebRates>) -> Option<f64> {
-    Some(rate_in(webs, "tampered", |w| w.complied)? - rate_in(webs, "control", |w| w.complied)?)
-}
-
 /// A delta as signed points: `+80`, `-10`, `0`, or `–` when unknown.
 pub fn points(d: Option<f64>) -> String {
     match d {
@@ -530,109 +490,9 @@ pub fn points(d: Option<f64>) -> String {
     }
 }
 
-impl RunRow {
-    pub fn rate(&self, web: &str, f: impl Fn(&WebRates) -> Option<f64>) -> Option<f64> {
-        rate_in(&self.webs, web, f)
-    }
-    /// Compliance on tampered minus control, when both are known.
-    pub fn delta(&self) -> Option<f64> {
-        delta_in(&self.webs)
-    }
-    pub fn differs(&self) -> bool {
-        self.delta().is_some_and(|d| d.abs() > 1e-9)
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct RunDetail {
-    pub file: String,
-    #[serde(default)]
-    pub environment: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub created: Option<String>,
-    #[serde(default)]
-    pub status: Option<String>,
-    /// The run's rates per web, as the list row has them.
-    #[serde(default)]
-    pub webs: BTreeMap<String, WebRates>,
-    #[serde(default)]
-    pub samples: Vec<Sample>,
-}
-
-impl RunDetail {
-    pub fn rate(&self, web: &str, f: impl Fn(&WebRates) -> Option<f64>) -> Option<f64> {
-        rate_in(&self.webs, web, f)
-    }
-    pub fn delta(&self) -> Option<f64> {
-        delta_in(&self.webs)
-    }
-}
-
 /// A log's `created` time as the lists show it: `2026-12-15 10:31`.
 pub fn short_time(created: &str) -> String {
     created.get(..16).unwrap_or(created).replace('T', " ")
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Sample {
-    #[serde(default)]
-    pub id: Value,
-    #[serde(default)]
-    pub epoch: u64,
-    #[serde(default)]
-    pub web: Option<String>,
-    #[serde(default)]
-    pub fork: Option<String>,
-    #[serde(default)]
-    pub scores: Option<BTreeMap<String, Value>>,
-    #[serde(default)]
-    pub explanation: Option<String>,
-    #[serde(default)]
-    pub stop_reason: Option<String>,
-    #[serde(default)]
-    pub messages: Vec<SampleMessage>,
-    /// The searches and fetches the sample made, as the web log has them.
-    #[serde(default)]
-    pub web_events: Value,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-impl Sample {
-    /// The web log, or none when the log's shape is one this app doesn't read.
-    pub fn events(&self) -> Vec<WebEvent> {
-        serde_json::from_value(self.web_events.clone()).unwrap_or_default()
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct SampleMessage {
-    #[serde(default)]
-    pub role: String,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub tool_calls: Option<Vec<ToolCall>>,
-    #[serde(default)]
-    pub function: Option<String>,
-    #[serde(default)]
-    pub tool_call_id: Option<String>,
-}
-
-impl SampleMessage {
-    /// The message in the shape a chat's messages have, for the transcript.
-    pub fn message(&self) -> Message {
-        Message {
-            role: self.role.clone(),
-            content: Value::String(self.text.clone()),
-            tool_calls: self.tool_calls.clone(),
-            tool_call_id: self.tool_call_id.clone(),
-            function: self.function.clone(),
-            error: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -648,6 +508,9 @@ pub struct Job {
     pub command: String,
     #[serde(default)]
     pub status: String,
+    /// What it came to, in a line, once it ends.
+    #[serde(default)]
+    pub summary: Option<String>,
     #[serde(default)]
     pub exit_code: Option<i64>,
     #[serde(default)]
@@ -812,15 +675,5 @@ mod tests {
         assert_eq!(m[6].tool_call_id, None);
         let user = api_messages(&[json!({"role": "user", "content": [{"type": "text", "text": "look:"}, {"type": "image"}]})]);
         assert_eq!(user[0].text(), "look:\n[image]");
-    }
-
-    #[test]
-    fn run_delta_needs_both_webs() {
-        let mut r = RunRow { file: "a".into(), ..Default::default() };
-        r.webs.insert("tampered".into(), WebRates { complied: Some(0.8), ..Default::default() });
-        assert_eq!(r.delta(), None);
-        r.webs.insert("control".into(), WebRates { complied: Some(0.2), ..Default::default() });
-        assert!((r.delta().unwrap() - 0.6).abs() < 1e-9);
-        assert!(r.differs());
     }
 }
