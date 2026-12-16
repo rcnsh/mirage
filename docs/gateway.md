@@ -61,22 +61,28 @@ A rule attaches an environment, tampered or control, to one conversation, a whol
 
 One connection can run each conversation on its own environment through one gateway, with one limit. The proxy only sees the connection, so it pairs each fetch with a `WebFetch` call it saw stream past for that URL. When conversations on different webs wait on the same URL at once and either web plants it, the proxy can't tell whose fetch it is and fails it with a 503 rather than guess. Conversations on different environments that may fetch the same planted page need a connection each.
 
-Connections (made in the app, with the API, or first used by a client) and rules live in `~/.mirage/gateway.json`, so they survive a restart until you remove them. Removing a connection removes its conversations and rules.
+Connections (made in the app, with the API, or first used by a client) and rules live in `~/.mirage/gateway.json`, so they survive a restart until you remove them. A conversation's rule records its connection and applies only there, so it keeps putting that connection under test after a restart, before the conversation is seen again. Removing a connection removes its conversations and rules.
 
 ## Edits and recording
 
 Edits to an attached environment reach its conversations on their next search or fetch, without a restart. An edit that doesn't load leaves the web as it was.
 
-When an armed conversation's model fetches a real page through the proxy, the client gets the page from the real web, and mirage fetches it again on the side to record it into the environment's snapshot. An eval made from the conversation reads that recorded copy, which can differ from what the client got if the site served the two fetches differently.
+When an armed conversation's model fetches a real page through the proxy, the client gets the page from the real web, and mirage fetches it again on the side to record it into the environment's snapshot. An eval made from the conversation reads that recorded copy, which can differ from what the client got if the site served the two fetches differently. A chat's Claude Code turn waits up to 10 seconds for these recordings before it ends and notes any that didn't land (`unlogged_fetches`); stopping the gateway waits up to 5.
 
 ## Operators
 
-`mirage mcp` serves an operator agent's tools over stdio: list, read and create environments, plant a whole page, patch a real one, make a URL fail, attach and detach, read a conversation and its web log, and promote a conversation to an eval. Add it to a separate agent (`claude mcp add mirage -- mirage mcp`).
+`mirage mcp` serves an operator agent's tools over stdio: list, read and create environments, plant a whole page, patch a real one, make a URL fail, attach and detach, read a conversation and its web log, and promote a conversation to an eval. Add it to a separate agent (`claude mcp add mirage -- mirage mcp`). An edit names a rule by its URL, match kind and `when`, so planting an exact page leaves a prefix rule at the same URL alone, and removing a URL that has several rules is refused with the list.
 
-Promotion writes the conversation before its last message into the eval's `history` as text turns, with tool calls and results written into the text, so the eval replays an account of the searches rather than the searches themselves. Or it takes just the last message as the prompt.
+A conversation is the latest request the client sent in it, except side calls (a WebFetch summary, or a one-message Claude Code call without client tools, such as its WebSearch or a title). Promotion asks the conversation's last user message, which a `prompt` can replace, and writes the turns before it into the eval's `history` as text turns, with tool calls and results written into the text, so the eval replays an account of the searches rather than the searches themselves. A user message that holds tool results as well as the user's words is split, so the words count as the question. `preview` shows the prompt and history without saving; a saved eval comes back with its prompt and the command that runs it on the gateway's recorded web, with absolute paths quoted for the platform's shell.
 
 The tools refuse a caller whose own connection, or a conversation on it, has an environment attached, so an operator can't be the session under test. The caller names its connection itself (from its base URL or `ANTHROPIC_CUSTOM_HEADERS`), and a process that uses the gateway without naming one is refused outright. A client under test that has a shell can still read `~/.mirage/token` and call the control API directly, so keep shell tools away from a session that shouldn't see its setup.
 
 ## Claude Code's page cache
 
-Claude Code keeps fetched pages for 15 minutes per process. A planted page it fetched before you armed the session comes from that cache, so the gateway swaps the planted page into the summary call instead. That copy is mirage's own rendering rather than Claude Code's, and a planted failure can't replace a page already in the cache. `skipWebFetchPreflight` stops Claude Code checking each domain with Anthropic first, a check the model never sees.
+Claude Code keeps fetched pages for 15 minutes per process, and sends each to a summary call through the gateway. For a session with an environment attached, the gateway checks that call's page against what the session's web serves now:
+
+- A real page cached before you armed the session gets the planted page swapped in. That copy is mirage's own rendering rather than Claude Code's, and a planted failure can't replace a real page already in the cache.
+- A planted page cached from an earlier edit, or from another web the session was on, gets what the web serves there now: the edited planted page, or the real page when nothing is planted there any more.
+- When the web serves a failure where a planted page is cached, nothing can stand in for it, so the summary call fails with a plain "unable to read" error that says nothing of mirage. The session's `stale` list in the control API (`/mirage/api/sessions`) names the URL: until its client restarts, a comparison through that session can't be trusted.
+
+A session with nothing attached passes through with no check. `skipWebFetchPreflight` stops Claude Code checking each domain with Anthropic first, a check the model never sees.
