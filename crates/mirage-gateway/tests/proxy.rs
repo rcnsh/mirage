@@ -233,8 +233,21 @@ async fn shutdown_stops_both_servers() {
     let (api, proxy) = (r.h.gw.addr(), r.h.gw.proxy_addr().unwrap());
     let Running { h, .. } = r;
     h.gw.shutdown().await;
-    assert!(tokio::net::TcpStream::connect(api).await.is_err());
-    assert!(tokio::net::TcpStream::connect(proxy).await.is_err());
+    // Another test's child (this binary runs `openssl`) holds every descriptor of the process
+    // between its fork and its exec, the listeners too, so a closed port can take a moment to
+    // refuse: as long as `listen` waits for one to come free, and no longer.
+    let refused = |addr| async move {
+        let start = std::time::Instant::now();
+        loop {
+            match tokio::net::TcpStream::connect(addr).await {
+                Err(_) => return true,
+                Ok(_) if start.elapsed() >= mirage_core::os::LISTEN_PATIENCE => return false,
+                Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+    };
+    assert!(refused(api).await, "the API gateway still listens");
+    assert!(refused(proxy).await, "the proxy still listens");
 }
 
 #[test]

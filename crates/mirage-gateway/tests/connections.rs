@@ -155,21 +155,11 @@ async fn conversations_on_different_webs_fetching_one_real_page_at_once_both_rea
     assert!(h.gw.proxy_answer(Some("c"), "GET", real).await.is_none(), "the real web answers");
     // Both read that page, so each conversation's log has the fetch, once.
     let logged = |h: &Harness| (h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len());
-    for _ in 0..100 {
-        if logged(&h) == (1, 1) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    assert_eq!(h.gw.settle(None, std::time::Duration::from_secs(5)).await, 0, "the pages recorded on the side landed");
     assert_eq!(logged(&h), (1, 1), "each conversation logged the real fetch once");
     // Their calls are paired now: a second proxy GET is a retry by the latest conversation alone.
     assert!(h.gw.proxy_answer(Some("c"), "GET", real).await.is_none());
-    for _ in 0..100 {
-        if logged(&h) == (1, 2) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    assert_eq!(h.gw.settle(None, std::time::Duration::from_secs(5)).await, 0);
     assert_eq!(logged(&h), (1, 2), "x is not logged twice for one call");
 }
 
@@ -467,12 +457,7 @@ async fn a_real_page_the_model_fetched_through_the_proxy_is_logged_and_recorded(
     assert!(h.gw.proxy_answer(Some("c"), "GET", real).await.is_none());
     // The client's other traffic is passed through and never recorded.
     assert!(h.gw.proxy_answer(Some("c"), "GET", "https://telemetry.example.com/v1/ping").await.is_none());
-    for _ in 0..200 {
-        if !h.gw.web_log(Some("x")).is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    assert_eq!(h.gw.settle(None, std::time::Duration::from_secs(5)).await, 0, "the page recorded on the side landed");
     let log = h.gw.web_log(Some("x"));
     assert_eq!(log.len(), 1, "{log:?}");
     assert_eq!((log[0].event.target.as_str(), log[0].event.planted.len()), (real, 0));
