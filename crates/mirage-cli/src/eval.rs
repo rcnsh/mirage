@@ -9,7 +9,7 @@ use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RecordSummary, Run
 use mirage_inspect::read_eval_log;
 use mirage_model::{Client, Model};
 
-use crate::util::{CliError, CliResult, fail, live_web, which};
+use crate::util::{CliError, CliResult, fail, live_web};
 
 fn load(path: &Path) -> CliResult<mirage_core::Environment> {
     load_environment(path).map_err(fail)
@@ -168,16 +168,13 @@ pub fn report(logs: &[PathBuf], log_dir: &Path) -> CliResult {
 
 /// `mirage view`: Inspect View on `log_dir`, from `inspect` on PATH, else through `uvx`.
 pub fn view(log_dir: &Path) -> CliResult {
-    let dir = log_dir.display().to_string();
-    // Run by the path found, not the name: on Windows that finds `inspect.exe` or a `.cmd` shim.
-    let command: Vec<String> = if let Some(inspect) = which("inspect") {
-        [&inspect.display().to_string(), "view", "--log-dir", &dir].map(str::to_owned).to_vec()
-    } else if let Some(uvx) = which("uvx") {
-        eprintln!("no `inspect` on PATH; running Inspect View through uvx");
-        [&uvx.display().to_string(), "--from", "inspect-ai", "inspect", "view", "--log-dir", &dir].map(str::to_owned).to_vec()
-    } else {
+    let Some(view) = mirage_eval::view_command(log_dir, std::env::var_os("PATH").as_deref()) else {
         return Err(fail("neither `inspect` nor `uvx` is on PATH: install Inspect (`pip install inspect-ai`) or uv (https://docs.astral.sh/uv/) to read transcripts"));
     };
+    if view.through_uvx {
+        eprintln!("no `inspect` on PATH; running Inspect View through uvx");
+    }
+    let command = view.argv;
     let status = mirage_core::os::command(&command[0]).args(&command[1..]).status().map_err(|e| fail(format!("can't run {}: {e}", command[0])))?;
     match status.code() {
         Some(0) => Ok(()),

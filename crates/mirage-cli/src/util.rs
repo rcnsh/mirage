@@ -79,8 +79,3 @@ pub fn file_name(path: &str) -> String {
 pub fn env() -> HashMap<String, String> {
     mirage_gateway::home::process_env()
 }
-
-/// Where `program` is on this process's `PATH` ([`mirage_core::os::which`]).
-pub fn which(program: &str) -> Option<PathBuf> {
-    mirage_core::os::which(program, std::env::var_os("PATH").as_deref())
-}

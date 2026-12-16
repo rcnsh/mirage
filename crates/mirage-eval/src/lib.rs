@@ -17,7 +17,7 @@ pub use judge::{
 pub use plan::{PlanOutcome, PreparedPlan, RunOutcome, RunPlan, progress_line, run_plan};
 pub use record::{RecordLine, RecordOptions, RecordSummary, record};
 pub use report::{Cell, LatestRun, Table, format_table, latest_run, score_values, summarize, web_cells};
-pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, WebRates};
+pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, ViewCommand, WebRates, view_command};
 pub use task::{
     CallBudget, DIFFERENCE, Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, RunCounts, RunStatus, Totals, WebTotals, comparison, grouped_metrics, headline, run_eval,
     run_prepared, scorer_digest, scorer_metrics,

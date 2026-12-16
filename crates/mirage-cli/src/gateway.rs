@@ -193,7 +193,7 @@ async fn run_client(program: &str, rest: &[String], env: &indexmap::IndexMap<Str
     }
     #[cfg(not(unix))]
     {
-        let found = crate::util::which(program).unwrap_or_else(|| program.into());
+        let found = mirage_core::os::which(program, std::env::var_os("PATH").as_deref()).unwrap_or_else(|| program.into());
         // Holding a Ctrl-C listener keeps the console's Ctrl-C from ending this process under the client.
         #[cfg(windows)]
         let _ctrl_c = tokio::signal::windows::ctrl_c().map_err(|e| fail(format!("can't hand Ctrl-C to {program}: {e}")))?;

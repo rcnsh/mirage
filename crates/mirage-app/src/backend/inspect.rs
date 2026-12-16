@@ -11,8 +11,6 @@ use std::time::{Duration, Instant};
 
 use mirage_core::os;
 
-use crate::shellenv::which;
-
 /// The viewer, if one runs. Its lock is held only to start, check or stop the child, never while
 /// it waits for the viewer to listen, so quitting doesn't wait on a slow first start.
 #[derive(Default)]
@@ -41,15 +39,11 @@ impl Running {
 
 /// The command line that runs Inspect View on `log_dir` at `port`, from what `env`'s `PATH` has.
 pub fn command(log_dir: &Path, port: u16, env: &HashMap<String, String>) -> Result<Vec<String>, String> {
-    let tail = ["view", "--log-dir", &log_dir.display().to_string(), "--host", "127.0.0.1", "--port", &port.to_string()].map(str::to_owned);
-    let mut cmd = if let Some(inspect) = which("inspect", env) {
-        vec![inspect.display().to_string()]
-    } else if let Some(uvx) = which("uvx", env) {
-        vec![uvx.display().to_string(), "--from".into(), "inspect-ai".into(), "inspect".into()]
-    } else {
+    let Some(view) = mirage_eval::view_command(log_dir, os::path_in(env)) else {
         return Err("neither `inspect` nor `uvx` is on your shell's PATH: install Inspect (`pip install inspect-ai`) or uv to read transcripts".into());
     };
-    cmd.extend(tail);
+    let mut cmd = view.argv;
+    cmd.extend(["--host", "127.0.0.1", "--port", &port.to_string()].map(str::to_owned));
     Ok(cmd)
 }
 

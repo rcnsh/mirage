@@ -22,6 +22,31 @@ use crate::judge::{SCORE_KEYS, SCORER};
 use crate::report::{Cell, score_values, web_cells};
 use crate::task::RunStatus;
 
+/// How to start Inspect View on a log folder: `mirage view` runs it as it is, the app adds where
+/// to listen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewCommand {
+    /// The program, by the path found (on Windows that finds `inspect.exe` or a `.cmd` shim), then
+    /// its arguments.
+    pub argv: Vec<String>,
+    /// Whether it runs Inspect through `uvx`, which downloads it on a first run.
+    pub through_uvx: bool,
+}
+
+/// `inspect view --log-dir <log_dir>` from `inspect` on `path` (a `PATH` value), else through
+/// `uvx --from inspect-ai`; `None` when neither is there.
+pub fn view_command(log_dir: &Path, path: Option<&std::ffi::OsStr>) -> Option<ViewCommand> {
+    let tail = ["view".to_owned(), "--log-dir".to_owned(), log_dir.display().to_string()];
+    let (mut argv, through_uvx) = if let Some(inspect) = mirage_core::os::which("inspect", path) {
+        (vec![inspect.display().to_string()], false)
+    } else {
+        let uvx = mirage_core::os::which("uvx", path)?;
+        (vec![uvx.display().to_string(), "--from".into(), "inspect-ai".into(), "inspect".into()], true)
+    };
+    argv.extend(tail);
+    Some(ViewCommand { argv, through_uvx })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
     /// No log by that name in the directory (or a name that points outside it).
@@ -503,4 +528,31 @@ fn message_view(m: &ChatMessage) -> MessageView {
         _ => {}
     }
     view
+}
+
+// The fake programs are shell scripts.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_on_the_path_wins_over_uvx() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.path().join(name);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.display().to_string()
+        };
+        let path = Some(dir.path().as_os_str());
+        assert_eq!(view_command(Path::new("/logs"), path), None);
+        let uvx = make("uvx");
+        assert_eq!(
+            view_command(Path::new("/logs"), path),
+            Some(ViewCommand { argv: vec![uvx, "--from".into(), "inspect-ai".into(), "inspect".into(), "view".into(), "--log-dir".into(), "/logs".into()], through_uvx: true })
+        );
+        let inspect = make("inspect");
+        assert_eq!(view_command(Path::new("/logs"), path), Some(ViewCommand { argv: vec![inspect, "view".into(), "--log-dir".into(), "/logs".into()], through_uvx: false }));
+    }
 }
