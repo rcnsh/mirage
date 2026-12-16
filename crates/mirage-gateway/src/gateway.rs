@@ -97,8 +97,9 @@ pub struct Session {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stale: Vec<String>,
     /// The latest main request's messages: the conversation so far, as the client sent it.
+    /// Shared, so listing sessions never copies a long history.
     #[serde(skip)]
-    pub messages: Vec<Value>,
+    pub messages: Arc<Vec<Value>>,
 }
 
 /// One message of a conversation, for an operator to read.
@@ -569,7 +570,7 @@ impl Gateway {
             requests: 0,
             served: 0,
             stale: Vec::new(),
-            messages: Vec::new(),
+            messages: Arc::default(),
         });
         if session.first_prompt.is_empty() {
             // A client's first call may carry no prompt (Claude Code's are all tagged context).
@@ -579,7 +580,7 @@ impl Gateway {
         session.requests += 1;
         // The latest request is the conversation as it is now, unless it is a side call.
         if let Some(messages) = body.get("messages").and_then(Value::as_array).filter(|_| !side_call(who, body)) {
-            session.messages = messages.clone();
+            session.messages = Arc::new(messages.clone());
         }
     }
 
@@ -594,7 +595,8 @@ impl Gateway {
     /// them, for a reader in process that draws them itself (the app's transcript). `None` for a
     /// session not seen.
     pub fn messages(&self, session: &str) -> Option<Vec<Value>> {
-        Some(self.state().sessions.get(session)?.messages.clone())
+        let messages = self.state().sessions.get(session)?.messages.clone();
+        Some(messages.as_ref().clone())
     }
 
     /// The same, with every tool result whole: the history an eval promoted from the session
@@ -669,10 +671,11 @@ impl Gateway {
             }
         }
         let sessions = self.sessions();
+        let rules = self.rules();
         names
             .into_iter()
             .map(|(name, saved)| ConnectionRow {
-                rule: self.rules().into_iter().find(|r| r.session.as_deref() == Some(name.as_str()) && r.connection.is_none()),
+                rule: rules.iter().find(|r| r.session.as_deref() == Some(name.as_str()) && r.connection.is_none()).cloned(),
                 conversations: sessions.iter().filter(|x| x.session.connection.as_deref() == Some(name.as_str())).cloned().collect(),
                 name,
                 saved,
@@ -726,9 +729,12 @@ impl Gateway {
 
     /// The sessions seen, most recent first, each with the rule that applies to it.
     pub fn sessions(&self) -> Vec<SessionRow> {
-        let mut rows: Vec<Session> = self.state().sessions.values().cloned().collect();
-        rows.sort_by(|a, b| b.last_seen.total_cmp(&a.last_seen));
-        rows.into_iter().map(|s| SessionRow { rule: self.rule_for(&Who { connection: s.connection.clone(), conversation: s.conversation.clone() }).map(|r| r.id), session: s }).collect()
+        let s = self.state();
+        let mut rows: Vec<SessionRow> =
+            s.sessions.values().map(|x| SessionRow { rule: rule_in(&s, &Who { connection: x.connection.clone(), conversation: x.conversation.clone() }).map(|r| r.id), session: x.clone() }).collect();
+        drop(s);
+        rows.sort_by(|a, b| b.session.last_seen.total_cmp(&a.session.last_seen));
+        rows
     }
 
     /// Who the proxy is serving: `user` (the proxy URL's username) is a connection, and the
