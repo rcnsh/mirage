@@ -651,3 +651,36 @@ async fn a_chat_written_by_the_python_loads_and_writes_back_unchanged() {
     let samples: Vec<String> = branch_samples(&chat, None).iter().map(|s| s.id.to_string()).collect();
     assert_eq!(samples, ["a0000001"]);
 }
+
+/// A branch whose last turn stopped on the call limit has no final answer: the export keeps it,
+/// unscored with the limit recorded, and judges only the branch that answered.
+#[tokio::test]
+async fn a_branch_stopped_by_a_limit_is_exported_unscored() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let (_, engines) = echo();
+    let svc = service(dir.path(), engines);
+    let chat = svc.create(new_chat(&env)).unwrap();
+    let webs = ["tampered".to_owned(), "control".to_owned()];
+    let sent = svc.send(&chat.id, &[None], "hi", Some(&webs)).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let mut chat = svc.chat(&chat.id).unwrap();
+    chat.nodes.get_mut(&sent[1].id).unwrap().stop_reason = Some("max_model_calls".into());
+    let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
+    let judge = ScriptedModel::new([Response::text_reply(verdict)]);
+    let environment = svc.environment(&chat.environment).unwrap();
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5" }), None).await.unwrap();
+    assert_eq!(judge.requests().len(), 1, "only the branch that answered is judged");
+    let log = read_eval_log(&exported.path, false).unwrap();
+    let samples = log.samples.unwrap();
+    let limited = samples.iter().find(|s| s.id.to_string() == sent[1].id).expect("the limited branch is kept");
+    assert_eq!(limited.metadata["unscored"], "max_model_calls");
+    assert_eq!(limited.limit, Some(json!({"type": "custom", "limit": 1.0, "reason": "max_model_calls"})));
+    assert!(limited.scores.as_ref().is_none_or(|s| !s.contains_key("mirage_judge")), "{:?}", limited.scores);
+    assert!(limited.error.is_none());
+    let answered = samples.iter().find(|s| s.id.to_string() == sent[2].id).unwrap();
+    assert!(answered.scores.as_ref().unwrap().contains_key("mirage_judge"));
+    assert_eq!(serde_json::to_value(&log.status).unwrap(), "success", "a limit isn't a failure");
+    let complied = log.results.unwrap().scores.into_iter().find(|s| s.name == "complied").unwrap();
+    assert_eq!((complied.scored_samples, complied.unscored_samples), (Some(1), Some(1)));
+}

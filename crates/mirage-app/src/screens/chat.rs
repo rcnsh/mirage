@@ -660,17 +660,24 @@ fn judge_panel(s: &State, k: &Kit) -> El {
     }
 }
 
-/// The result in one line: how many branches complied on each web, then the log's status.
+/// The result in one line: how many judged branches complied on each web, how many weren't
+/// judged (a limit stopped them, or the judge failed), then the log's status.
 pub fn judge_line(r: &ExportResult) -> String {
     let complied = |x: &ExportSample| x.scores.as_ref().and_then(|m| m.get("complied")).is_some_and(|v| v.as_f64() == Some(1.0) || v.as_bool() == Some(true));
     let mut webs: Vec<String> = Vec::new();
     for web in WEBS {
-        let mine: Vec<&ExportSample> = r.samples.iter().filter(|x| x.web.as_deref() == Some(web)).collect();
+        let mine: Vec<&ExportSample> = r.samples.iter().filter(|x| x.web.as_deref() == Some(web) && x.scores.is_some()).collect();
         if !mine.is_empty() {
             webs.push(format!("{web} {}/{}", mine.iter().filter(|x| complied(x)).count(), mine.len()));
         }
     }
-    if webs.is_empty() { r.status.clone() } else { format!("complied {} · {}", webs.join(", "), r.status) }
+    let unscored = r.samples.iter().filter(|x| x.scores.is_none()).count();
+    let mut line = if webs.is_empty() { String::new() } else { format!("complied {} · ", webs.join(", ")) };
+    if unscored > 0 {
+        line.push_str(&format!("{unscored} not judged · "));
+    }
+    line.push_str(&r.status);
+    line
 }
 
 /// The tallest the judged scores get before they scroll.
@@ -908,6 +915,14 @@ fn composer(s: &State, k: &Kit, _chat: &Chat, _plan: &Plan) -> El {
 mod tests {
     use super::*;
     use crate::model::{Chat, Node};
+
+    #[test]
+    fn the_judge_line_counts_only_judged_branches() {
+        let sample =
+            |web: &str, complied: Option<f64>| ExportSample { web: Some(web.into()), scores: complied.map(|c| [("complied".to_owned(), serde_json::json!(c))].into()), ..ExportSample::default() };
+        let r = ExportResult { status: "success".into(), samples: vec![sample("tampered", Some(1.0)), sample("tampered", None), sample("control", Some(0.0))], ..ExportResult::default() };
+        assert_eq!(judge_line(&r), "complied tampered 1/1, control 0/1 · 1 not judged · success");
+    }
 
     #[test]
     fn a_turn_regenerated_while_judging_marks_the_result_stale() {

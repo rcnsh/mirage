@@ -54,6 +54,21 @@ fn stop_reason(reason: Option<&str>) -> StopReason {
     }
 }
 
+/// Why a turn that ended on the runner's limit has no final answer to judge, and the limit as
+/// Inspect records it, as an eval sample keeps one (`mirage_eval::task`). The call limit is the
+/// calls the turn made, since it stopped at the limit; a token limit's size isn't in the chat
+/// file, so only its reason is kept.
+fn limit_of(tip: &Node) -> Option<(&'static str, Option<Value>)> {
+    match tip.stop_reason.as_deref()? {
+        "max_model_calls" => {
+            let calls = tip.chat_messages().iter().filter(|m| matches!(m, ChatMessage::Assistant(_))).count();
+            Some(("max_model_calls", Some(json!({"type": "custom", "limit": calls as f64, "reason": "max_model_calls"}))))
+        }
+        "token_limit" => Some(("token_limit", None)),
+        _ => None,
+    }
+}
+
 /// The branch tips to export: the last finished turn of each branch (ending at `leaves`, or at
 /// every leaf when there are none), each once, oldest first. A branch whose last turn has no finished reply (a message
 /// not answered yet, a turn still running or failed) is judged up to its last finished turn.
@@ -74,7 +89,9 @@ fn tips<'c>(chat: &'c Chat, leaves: Option<&[String]>) -> Vec<&'c Node> {
 }
 
 /// One sample per branch tip, as the Python export's replay solver left them: the path as input
-/// and messages, the last reply as the output, and the branch's web log.
+/// and messages, the last reply as the output, and the branch's web log. A tip that ended on a
+/// call or token limit is kept with the limit (`limit`, and `unscored` in its metadata), and
+/// [`export_chat`] doesn't judge it: it has no final answer.
 pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample> {
     let environment = Path::new(&chat.environment).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     tips(chat, leaves)
@@ -100,7 +117,7 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
                 _ => None,
             });
             let output = last.map(|m| ModelOutput::from_message(m, stop_reason(tip.stop_reason.as_deref()))).unwrap_or_else(|| ModelOutput { model: chat.model.clone(), ..Default::default() });
-            let metadata = json!({
+            let mut metadata = json!({
                 "variant": tip.web,
                 "environment": environment,
                 "chat": chat.id,
@@ -112,6 +129,10 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
                 // The environment's files as each turn on the path read them, oldest first.
                 "environment_digests": digests(&path),
             });
+            let limit = limit_of(tip);
+            if let Some((why, _)) = &limit {
+                metadata["unscored"] = Value::from(*why);
+            }
             EvalSample {
                 id: tip.id.as_str().into(),
                 epoch: 1,
@@ -129,6 +150,7 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
                 uuid: Some(short_uuid()),
                 error_retries: Some(Vec::new()),
                 turn_count: Some(0),
+                limit: limit.and_then(|(_, l)| l),
                 ..Default::default()
             }
         })
@@ -192,8 +214,9 @@ fn results(samples: &[EvalSample], judged: bool) -> EvalResults {
 }
 
 /// Writes the chat (the branches ending at `leaves`, or all of them) as an Inspect `.eval` log in
-/// `log_dir`, judging each sample when `judge` is given. A sample the judge fails on keeps the
-/// error and the log ends as `error`. Refused when no branch has a finished turn.
+/// `log_dir`, judging each sample when `judge` is given, except one a limit stopped (kept
+/// unscored). A sample the judge fails on keeps the error and the log ends as `error`. Refused
+/// when no branch has a finished turn.
 pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path, judge: Option<Judge<'_>>, leaves: Option<&[String]>) -> Result<Exported, ChatError> {
     let mut samples = branch_samples(chat, leaves);
     if samples.is_empty() {
@@ -226,7 +249,9 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
     let path = log_dir.join(eval.log_file_name());
     let mut writer = EvalLogWriter::create(&path, eval, plan)?;
     for sample in &mut samples {
+        let unscored = sample.metadata.contains_key("unscored");
         if let (Some(judge), Some(name)) = (judge, &judge_name)
+            && !unscored
             && let Err(e) = judge_eval_sample(judge.model, name, environment, sample).await
         {
             sample.error = Some(EvalError::new(e.to_string(), ""));
