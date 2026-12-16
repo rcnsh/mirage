@@ -25,7 +25,7 @@ pub mod urls;
 pub mod world;
 
 pub use environment::{
-    Environment, EnvironmentError, HistoryTurn, Page, Promoted, Role, VARIANTS, Variant, check, check_environment, check_eval, load_environment, load_environment_with_text, load_stamped,
+    Environment, EnvironmentError, HistoryTurn, Page, PageSource, Promoted, Role, VARIANTS, Variant, check, check_environment, check_eval, load_environment, load_environment_with_text, load_stamped,
 };
 pub use library::{Environments, LibraryError};
 pub use live::{Live, LiveError, Search, SearchProvider, WebLive};

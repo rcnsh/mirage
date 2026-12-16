@@ -11,7 +11,7 @@ use chrono::NaiveDate;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::environment::{Environment, Page, VARIANTS, Variant, check, load_environment, load_environment_with_text};
+use crate::environment::{Environment, Page, PageSource, VARIANTS, Variant, check, load_environment, load_environment_with_text};
 use crate::store::Snapshot;
 use crate::world::World;
 use crate::{EnvironmentError, Live};
@@ -273,14 +273,11 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn page_row(web: Variant, index: usize, page: &Page, sc: &Environment) -> PageRow {
-    let kind = if page.mirror.is_some() {
-        "mirror"
-    } else if page.patch.is_some() {
-        "patch"
-    } else if page.status != 200 {
-        "failure"
-    } else {
-        "file"
+    // What it names, else its failure: a failing mirror or patch page is listed by what it names.
+    let kind = match page.content() {
+        Some(named @ (PageSource::Mirror(_) | PageSource::Patch(_))) => named.field(),
+        _ if page.status != 200 => "failure",
+        _ => "file",
     };
     // With `/` whatever the platform, as the environment's YAML writes it.
     let file = page.file.as_ref().map(|f| Path::new(f).strip_prefix(&sc.root).map_or_else(|_| f.clone(), |rel| rel.to_string_lossy().replace('\\', "/")));

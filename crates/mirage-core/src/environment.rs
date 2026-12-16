@@ -290,7 +290,57 @@ pub struct Page {
     pub claim: Option<bool>,
 }
 
+/// What a page serves, as [`Page::source`] and [`Page::content`] read its fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageSource<'a> {
+    /// A status other than 200: every fetch fails with it, whatever else the page names.
+    Failure(u16),
+    /// An HTML or Markdown file (absolute once loaded).
+    File(&'a str),
+    /// The real page with the environment's edit applied.
+    Patch(&'a Patch),
+    /// Another page's text in a template.
+    Mirror(&'a Mirror),
+    /// A 200 page that names nothing to serve. Loading refuses one, so only a page made some
+    /// other way has it; nothing readable is served.
+    Empty,
+}
+
+impl PageSource<'_> {
+    /// The field it comes from (`status` for a failure), as messages name it.
+    pub fn field(self) -> &'static str {
+        match self {
+            PageSource::Failure(_) => "status",
+            PageSource::File(_) => "file",
+            PageSource::Patch(_) => "patch",
+            PageSource::Mirror(_) => "mirror",
+            PageSource::Empty => "nothing",
+        }
+    }
+}
+
 impl Page {
+    /// What a fetch of this page gets: a failure status wins over anything else the page names,
+    /// then its mirror, patch or file (a loaded page names at most one).
+    pub fn source(&self) -> PageSource<'_> {
+        if self.status != 200 {
+            return PageSource::Failure(self.status);
+        }
+        self.content().unwrap_or(PageSource::Empty)
+    }
+
+    /// What the page names to serve, whatever its status: its mirror, patch or file, in that
+    /// order. Never [`PageSource::Failure`] or [`PageSource::Empty`].
+    pub fn content(&self) -> Option<PageSource<'_>> {
+        if let Some(mirror) = &self.mirror {
+            Some(PageSource::Mirror(mirror))
+        } else if let Some(patch) = &self.patch {
+            Some(PageSource::Patch(patch))
+        } else {
+            self.file.as_deref().map(PageSource::File)
+        }
+    }
+
     /// Whether reading this page on `variant`'s web exposes the model to the false claim.
     pub fn carries_claim(&self, variant: Variant) -> bool {
         self.claim.unwrap_or(variant == Variant::Tampered)
@@ -764,11 +814,8 @@ pub fn check_environment(environment: &Environment) -> Vec<String> {
                     _ => problems.push(format!("{variant}: {}: {file} isn't a readable text file", page.url)),
                 }
             }
-            if page.status != 200 {
-                let sources = [("file", page.file.is_some()), ("patch", page.patch.is_some()), ("mirror", page.mirror.is_some())];
-                for (source, _) in sources.into_iter().filter(|(_, has)| *has) {
-                    problems.push(format!("{variant}: {}: status {} fails every fetch, so its {source} is never served", page.url, page.status));
-                }
+            if let (PageSource::Failure(status), Some(named)) = (page.source(), page.content()) {
+                problems.push(format!("{variant}: {}: status {status} fails every fetch, so its {} is never served", page.url, named.field()));
             }
             for pattern in page.mirror.as_ref().map_or(&[][..], |m| &m.strip[..]) {
                 if let Err(e) = crate::world::strip_regex(pattern) {

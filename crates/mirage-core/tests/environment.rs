@@ -311,3 +311,16 @@ fn check_reports_page_files_that_arent_readable_text_and_future_serp_dates() {
         ]
     );
 }
+
+/// A page's source: a failure status wins over what it names, and what it names is read
+/// whatever its status.
+#[test]
+fn a_failure_wins_a_pages_source_over_what_it_names() {
+    let body =
+        "tampered:\n  - url: https://x.org/a\n    file: a.md\n  - url: https://x.org/b\n    status: 503\n    patch: {replace: [{find: a, replace: b}]}\n  - url: https://x.org/c\n    status: 404\n";
+    let env = TestEnvironment::new("t", &format!("{HEAD}{body}"), &[("a.md", "# A")]);
+    let loaded = env.load();
+    let sources: Vec<(&str, Option<&str>)> = loaded.tampered.iter().map(|p| (p.source().field(), p.content().map(|c| c.field()))).collect();
+    assert_eq!(sources, [("file", Some("file")), ("status", Some("patch")), ("status", None)]);
+    assert!(matches!(loaded.tampered[1].source(), mirage_core::PageSource::Failure(503)));
+}

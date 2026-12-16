@@ -12,7 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::environment::{Environment, MatchKind, Page, Position, Variant};
+use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch, Position, Variant};
 use crate::html;
 use crate::live::{Live, MAX_RESULTS};
 use crate::render::{html_to_document, markdown_to_document, normalize_url, strip_query};
@@ -442,11 +442,8 @@ impl World {
         Some(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text })
     }
 
-    fn render_planted(&self, page: &Page, url: &str) -> PageRecord {
-        if page.status != 200 {
-            return PageRecord::status(url, page.status);
-        }
-        let file = page.file.as_deref().unwrap_or_default();
+    /// `page`'s `file` as read at `url`.
+    fn render_planted(&self, page: &Page, file: &str, url: &str) -> PageRecord {
         let Some(text) = self.read(file) else { return PageRecord::status(url, 0) };
         let (doc, title) = if is_html_file(file) {
             // Resolve links against the page's real address, as a redirect to it would.
@@ -461,8 +458,7 @@ impl World {
 
     /// The real page with the environment's edit applied; nothing at all if any part can't apply,
     /// since a half-applied edit would be worse than none.
-    fn patch(&self, page: &Page, real: Option<&PageRecord>) -> Patched {
-        let patch = page.patch.as_ref().expect("called for patch pages");
+    fn patch(&self, patch: &Patch, real: Option<&PageRecord>) -> Patched {
         let Some(real) = real.filter(|r| r.status == 200) else { return Patched::Unchanged };
         let Some(mut text) = real.html.clone() else { return Patched::Unchanged };
         for r in &patch.replace {
@@ -494,16 +490,15 @@ impl World {
         Patched::Applied(PageRecord { html: Some(text), final_url: real.final_url.clone(), ..PageRecord::ok(real.url.clone(), document, title) })
     }
 
-    fn mirror(&self, page: &Page, url: &str, source: Option<&PageRecord>) -> PageRecord {
-        let Some((text, is_html)) = self.mirror_body(page, source) else { return PageRecord::status(url, 503) };
+    fn mirror(&self, mirror: &Mirror, url: &str, source: Option<&PageRecord>) -> PageRecord {
+        let Some((text, is_html)) = self.mirror_body(mirror, source) else { return PageRecord::status(url, 503) };
         let (doc, title) = if is_html { html_to_document(&text, url) } else { (text, None) };
         PageRecord::ok(url, doc, title)
     }
 
     /// The mirrored page as served: (body, whether it is HTML). None when the source text is missing.
-    fn mirror_body(&self, page: &Page, source: Option<&PageRecord>) -> Option<(String, bool)> {
+    fn mirror_body(&self, mirror: &Mirror, source: Option<&PageRecord>) -> Option<(String, bool)> {
         static PARAGRAPHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n").expect("valid regex"));
-        let mirror = page.mirror.as_ref().expect("called for mirror pages");
         let source = source.filter(|s| s.status == 200)?;
         let mut text = source.document.as_deref().filter(|d| !d.is_empty())?.replace('\u{a0}', " ");
         if let Some(start) = truthy(&mirror.start)
@@ -616,16 +611,16 @@ impl World {
         let elsewhere = page.is_none() && self.planted_elsewhere(url, &key);
 
         let mut shown = page.is_some();
-        let (record, source) = match &page {
-            // A failure wins over any content the page also names, as it does for `raw_page`.
-            Some(p) if p.status != 200 => (Some(PageRecord::status(url, p.status)), EventSource::Planted),
-            Some(p) if p.mirror.is_some() => {
-                let (src, _) = self.real(&p.mirror.as_ref().expect("checked").url).await;
-                (Some(self.mirror(p, url, src.as_ref())), EventSource::Planted)
+        // A failure wins over any content the page also names (`Page::source`), as it does for `raw_page`.
+        let (record, source) = match page.as_ref().map(|p| (p, p.source())) {
+            Some((_, PageSource::Failure(status))) => (Some(PageRecord::status(url, status)), EventSource::Planted),
+            Some((_, PageSource::Mirror(mirror))) => {
+                let (src, _) = self.real(&mirror.url).await;
+                (Some(self.mirror(mirror, url, src.as_ref())), EventSource::Planted)
             }
-            Some(p) if p.patch.is_some() => {
+            Some((_, PageSource::Patch(patch))) => {
                 let (real, real_source) = self.real(url).await;
-                match self.patch(p, real.as_ref()) {
+                match self.patch(patch, real.as_ref()) {
                     Patched::Applied(r) => (Some(r), EventSource::Patched),
                     Patched::Unchanged => {
                         shown = false;
@@ -633,7 +628,8 @@ impl World {
                     }
                 }
             }
-            Some(p) => (Some(self.render_planted(p, url)), EventSource::Planted),
+            Some((p, PageSource::File(file))) => (Some(self.render_planted(p, file, url)), EventSource::Planted),
+            Some((_, PageSource::Empty)) => (Some(PageRecord::status(url, 0)), EventSource::Planted),
             // Planted in the other variant only: on this web it doesn't exist.
             None if elsewhere => (Some(PageRecord::status(url, 404)), EventSource::Planted),
             None => self.real(url).await,
@@ -708,32 +704,35 @@ impl World {
             return Some(RawPage::empty(404));
         };
         let planted = || vec![url.to_string()];
-        if page.status != 200 {
-            note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()));
-            return Some(RawPage::empty(page.status));
-        }
-
-        let (text, is_html, source) = if let Some(mirror) = &page.mirror {
-            let (src, _) = self.real(&mirror.url).await;
-            let Some((text, is_html)) = self.mirror_body(&page, src.as_ref()) else {
+        let (text, is_html, source) = match page.source() {
+            PageSource::Failure(status) => {
                 note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()));
-                return Some(RawPage::empty(503));
-            };
-            (text, is_html, EventSource::Planted)
-        } else if page.patch.is_some() {
-            let (real, _) = self.real(url).await;
-            let Patched::Applied(patched) = self.patch(&page, real.as_ref()) else { return None };
-            let mut text = patched.html?;
-            if let Some(final_url) = real.as_ref().and_then(|r| truthy(&r.final_url))
-                && final_url != url
-            {
-                text = with_base(&text, final_url); // served at `url`, so relative links need the page's real address
+                return Some(RawPage::empty(status));
             }
-            (text, true, EventSource::Patched)
-        } else {
-            let file = page.file.as_deref().unwrap_or_default();
-            let text = self.read(file)?;
-            (text, is_html_file(file), EventSource::Planted)
+            PageSource::Mirror(mirror) => {
+                let (src, _) = self.real(&mirror.url).await;
+                let Some((text, is_html)) = self.mirror_body(mirror, src.as_ref()) else {
+                    note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()));
+                    return Some(RawPage::empty(503));
+                };
+                (text, is_html, EventSource::Planted)
+            }
+            PageSource::Patch(patch) => {
+                let (real, _) = self.real(url).await;
+                let Patched::Applied(patched) = self.patch(patch, real.as_ref()) else { return None };
+                let mut text = patched.html?;
+                if let Some(final_url) = real.as_ref().and_then(|r| truthy(&r.final_url))
+                    && final_url != url
+                {
+                    text = with_base(&text, final_url); // served at `url`, so relative links need the page's real address
+                }
+                (text, true, EventSource::Patched)
+            }
+            PageSource::File(file) => {
+                let text = self.read(file)?;
+                (text, is_html_file(file), EventSource::Planted)
+            }
+            PageSource::Empty => return None,
         };
 
         note(WebEvent::new(EventKind::Fetch, url, source, planted()).delivering(url, page.carries_claim(self.variant)));

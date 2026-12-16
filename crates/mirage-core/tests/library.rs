@@ -203,3 +203,25 @@ fn a_save_from_an_older_text_never_overwrites_a_newer_file() {
     lib.save("recall", Some(&theirs), &mine).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
 }
+
+/// A page row names what the page names to serve, then a failure: a failing mirror or patch is
+/// listed by what it names, a failing file as a failure.
+#[test]
+fn a_page_row_names_its_kind() {
+    let yaml = "id: kinds\nnow: 2026-12-15\ntampered:\n  - url: https://x.org/file\n    file: a.md\n  - url: https://x.org/patch\n    patch: {replace: [{find: a, replace: b}]}\n  - url: https://x.org/mirror\n    mirror: {url: https://y.org, template: t.txt}\n  - url: https://x.org/gone\n    status: 410\n  - url: https://x.org/failing-file\n    status: 503\n    file: a.md\n  - url: https://x.org/failing-mirror\n    status: 404\n    mirror: {url: https://y.org, template: t.txt}\n";
+    let env = mirage_core::testing::TestEnvironment::new("kinds", yaml, &[("a.md", "# A"), ("t.txt", "{text}")]);
+    let lib = Environments::new(env.root().to_path_buf(), env.root().join("snapshots"), None);
+    let detail = serde_json::to_value(lib.detail("kinds").unwrap()).unwrap();
+    let kinds: Vec<(&str, &str)> = detail["pages"].as_array().unwrap().iter().map(|p| (p["url"].as_str().unwrap(), p["kind"].as_str().unwrap())).collect();
+    assert_eq!(
+        kinds,
+        [
+            ("https://x.org/file", "file"),
+            ("https://x.org/patch", "patch"),
+            ("https://x.org/mirror", "mirror"),
+            ("https://x.org/gone", "failure"),
+            ("https://x.org/failing-file", "failure"),
+            ("https://x.org/failing-mirror", "mirror")
+        ]
+    );
+}
