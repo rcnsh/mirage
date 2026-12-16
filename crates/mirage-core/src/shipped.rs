@@ -8,6 +8,11 @@
 //! `.shipped.json` in the library remembers, for each shipped environment, the digest of the
 //! files last copied in. A folder whose files still have that digest is untouched, so a newer
 //! shipped version may replace it; a name in the record with no folder was deleted on purpose.
+//!
+//! Each environment is checked and replaced holding its edit lock (beside the folder, so it
+//! outlasts the swap), so an edit in progress finishes first and the check then sees it. The
+//! record is saved after every copy, so a failure on a later environment doesn't forget the
+//! earlier ones. Two syncs (two app starts) take turns on `.shipped.lock`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -132,13 +137,24 @@ fn read_record(root: &Path) -> BTreeMap<String, String> {
     std::fs::read_to_string(root.join(RECORD)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
+fn write_record(root: &Path, record: &BTreeMap<String, String>) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(record).map_err(std::io::Error::other)?;
+    let tmp = root.join(format!("{RECORD}.{}", std::process::id()));
+    std::fs::write(&tmp, text + "\n")?;
+    std::fs::rename(tmp, root.join(RECORD))
+}
+
 /// Copy the shipped environments into the library at `root`, keeping what the user changed.
 pub fn sync(root: &Path, shipped: &[ShippedEnvironment]) -> std::io::Result<SyncReport> {
     std::fs::create_dir_all(root)?;
+    let sync_lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(".shipped.lock"))?;
+    sync_lock.lock()?;
     let mut record = read_record(root);
     let mut report = SyncReport::default();
     for env in shipped {
         let target = root.join(&env.name);
+        let _edits = crate::edit::lock_environment(&target)?;
+        let before = record.clone();
         let new = env.digest();
         let current = if target.exists() { Some(folder_digest(&target)?) } else { None };
         let copied = record.get(&env.name).cloned();
@@ -163,11 +179,11 @@ pub fn sync(root: &Path, shipped: &[ShippedEnvironment]) -> std::io::Result<Sync
             record.insert(env.name.clone(), new);
             list.push(env.name.clone());
         }
+        if record != before {
+            write_record(root, &record)?;
+        }
     }
-    let text = serde_json::to_string_pretty(&record).map_err(std::io::Error::other)?;
-    let tmp = root.join(format!("{RECORD}.{}", std::process::id()));
-    std::fs::write(&tmp, text + "\n")?;
-    std::fs::rename(tmp, root.join(RECORD))?;
+    write_record(root, &record)?;
     Ok(report)
 }
 
@@ -211,6 +227,40 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_in_progress_finishes_before_an_update_looks_and_then_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        sync(dir.path(), &[env("a", "v1")]).unwrap();
+        let folder = dir.path().join("a");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let editor = s.spawn(|| {
+                crate::edit::locked(&folder, || {
+                    locked_tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(200)); // the update starts meanwhile
+                    std::fs::write(folder.join("environment.yaml"), "edited").unwrap();
+                    Ok(())
+                })
+                .unwrap()
+            });
+            locked_rx.recv().unwrap();
+            let r = sync(dir.path(), &[env("a", "v2")]).unwrap();
+            assert_eq!(r.kept, ["a"], "it saw the edit");
+            editor.join().unwrap();
+        });
+        assert_eq!(std::fs::read_to_string(folder.join("environment.yaml")).unwrap(), "edited");
+    }
+
+    #[test]
+    fn copies_that_succeeded_are_remembered_when_a_later_one_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b"), "a file where a folder should go").unwrap();
+        assert!(sync(dir.path(), &[env("a", "v1"), env("b", "v1")]).is_err());
+        std::fs::remove_file(dir.path().join("b")).unwrap();
+        let r = sync(dir.path(), &[env("a", "v2"), env("b", "v1")]).unwrap();
+        assert_eq!((r.added, r.updated), (vec!["b".to_string()], vec!["a".to_string()]), "a was known to be ours, untouched");
+    }
+
+    #[test]
     fn hidden_files_dont_count_as_a_change() {
         let dir = tempfile::tempdir().unwrap();
         sync(dir.path(), &[env("a", "v1")]).unwrap();
@@ -222,7 +272,8 @@ mod tests {
         // The update keeps them, and leaves nothing of its own behind.
         assert_eq!(std::fs::read_to_string(dir.path().join("a/.environment.yaml.123")).unwrap(), "tmp");
         assert_eq!(std::fs::read_to_string(dir.path().join("a/pages/.notes/todo")).unwrap(), "mine");
-        let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        // Lock files stay (deleting one another process may hold would break the lock).
+        let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".lock")).collect();
         left.sort();
         assert_eq!(left, [RECORD, "a"]);
     }

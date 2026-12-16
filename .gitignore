@@ -8,6 +8,7 @@ snapshots/
 goldens/
 target/
 
-# Left in environment folders by edits (the edit lock, a save in flight).
+# Left in and beside environment folders by edits (the edit lock, a save in flight).
 .edit.lock
+.*.edit.lock
 .environment.yaml.*

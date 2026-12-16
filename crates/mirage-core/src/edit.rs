@@ -9,6 +9,14 @@
 //! An environment with a `base` keeps its own planted pages in `add_tampered` (the base's
 //! `tampered` pages still apply after them); one without keeps them in `tampered`. Only an
 //! environment's own pages can be replaced or taken out.
+//!
+//! A page is one rule, named by its URL, its match (exact or prefix) and its `when` condition:
+//! several rules can share a URL (a listing and a prefix failure under it), so an edit replaces
+//! only the rule with the same name, and a removal that names a URL with several rules is refused
+//! with the choices rather than taking them all.
+//!
+//! Every planted HTML file starts with [`MARKER`], whole pages and the fragments a patch inserts
+//! alike; the renderer drops comments and the proxy strips the marker, so the model never reads it.
 
 use std::path::{Path, PathBuf};
 
@@ -142,26 +150,82 @@ fn same_url(page: &Value, url: &str) -> bool {
     page.get("url").and_then(Value::as_str).is_some_and(|u| u.trim() == url.trim())
 }
 
-/// Put `entry` in the environment's own list: in place of its page at the same URL, else first
-/// (so it wins a match over older pages).
+fn match_of(page: &Value) -> MatchKind {
+    if page.get("match").and_then(Value::as_str) == Some("prefix") { MatchKind::Prefix } else { MatchKind::Exact }
+}
+
+/// Whether `page` is the rule `other` names: the same URL, match and condition.
+fn same_rule(page: &Value, other: &Mapping) -> bool {
+    let url = other.get("url").and_then(Value::as_str).unwrap_or_default();
+    same_url(page, url) && match_of(page) == match_of(&Value::Mapping(other.clone())) && page.get("when") == other.get("when")
+}
+
+/// Put `entry` in the environment's own list: in place of its rule with the same URL, match and
+/// condition, else first (so it wins a match over older pages).
 fn upsert(data: &mut Mapping, entry: Mapping) {
     let key = own_list(data);
-    let url = entry.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
     let pages = pages_mut(data, key);
-    match pages.iter().position(|p| same_url(p, &url)) {
+    match pages.iter().position(|p| same_rule(p, &entry)) {
         Some(i) => pages[i] = Value::Mapping(entry),
         None => pages.insert(0, Value::Mapping(entry)),
     }
 }
 
+/// A rule as a removal's choices list it: `exact file pages/a.html`, `prefix status 503 when …`.
+fn describe(page: &Value) -> String {
+    let kind = match match_of(page) {
+        MatchKind::Exact => "exact",
+        MatchKind::Prefix => "prefix",
+    };
+    let status = page.get("status").and_then(Value::as_u64).filter(|s| *s != 200);
+    let source = if let Some(file) = page.get("file").and_then(Value::as_str) {
+        format!("file {file}")
+    } else if page.get("patch").is_some() {
+        "patch".to_string()
+    } else if page.get("mirror").is_some() {
+        "mirror".to_string()
+    } else {
+        String::new()
+    };
+    let mut out = kind.to_string();
+    if let Some(status) = status {
+        out.push_str(&format!(" status {status}"));
+    }
+    if !source.is_empty() && (status.is_none() || page.get("file").is_some()) {
+        out.push(' ');
+        out.push_str(&source);
+    }
+    if let Some(when) = page.get("when") {
+        out.push_str(&format!(" when {}", serde_json::to_string(when).unwrap_or_default()));
+    }
+    out
+}
+
+/// The name of the lock file of edits (and [`crate::shipped::sync`]'s updates) to `folder`.
 pub const LOCK: &str = ".edit.lock";
 
+/// The lock file for `folder`: `.<name>.edit.lock` beside it, outside the folder, so it stays the
+/// same file while an update swaps the folder for a new copy. A folder with no name of its own
+/// keeps it inside.
+fn lock_path(folder: &Path) -> PathBuf {
+    match (folder.parent(), folder.file_name()) {
+        (Some(parent), Some(name)) => parent.join(format!(".{}{LOCK}", name.to_string_lossy())),
+        _ => folder.join(LOCK),
+    }
+}
+
+/// Hold `folder`'s edit lock until the returned file is dropped.
+pub(crate) fn lock_environment(folder: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path(folder))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Run `edit` holding the environment's edit lock, so edits from several processes (two operator
-/// agents, the app) each read the YAML the last one saved, and none is lost.
+/// agents, the app) each read the YAML the last one saved, and none is lost, and an update of a
+/// shipped environment never swaps the folder out from under one.
 pub(crate) fn locked<T>(folder: &Path, edit: impl FnOnce() -> Result<T, LibraryError>) -> Result<T, LibraryError> {
-    let path = folder.join(LOCK);
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(io(&path))?;
-    file.lock().map_err(io(&path))?;
+    let _lock = lock_environment(folder).map_err(io(&lock_path(folder)))?;
     edit()
 }
 
@@ -278,7 +342,7 @@ fn patch_locked(folder: &Path, edit: &PagePatch) -> Result<(), LibraryError> {
     let mut written = Vec::new();
     let mut inserts = Vec::new();
     for ins in &edit.inserts {
-        let rel = new_page_file(folder, &format!("{}-insert", edit.url), "html", &ins.html)?;
+        let rel = new_page_file(folder, &format!("{}-insert", edit.url), "html", &with_marker(&ins.html))?;
         written.push(rel.clone());
         inserts.push(to_value(serde_json::json!({"selector": ins.selector, "position": ins.position, "file": rel})));
     }
@@ -321,18 +385,33 @@ pub fn fail(folder: &Path, url: &str, status: u16) -> Result<(), LibraryError> {
     })
 }
 
-/// Take the environment's own planted page at a URL out (its files stay in `pages/`).
+/// Take the environment's own planted page at a URL out (its files stay in `pages/`). Refused
+/// when several of its own rules share the URL: [`remove_rule`] names one.
 pub fn remove(folder: &Path, url: &str) -> Result<(), LibraryError> {
+    remove_rule(folder, url, None)
+}
+
+/// Take out the environment's own rule at a URL with `match_kind` (any, when `None`). Refused,
+/// listing the choices, when more than one rule fits.
+pub fn remove_rule(folder: &Path, url: &str, match_kind: Option<MatchKind>) -> Result<(), LibraryError> {
     locked(folder, || {
         let (text, mut data) = yaml_of(folder)?;
         let key = own_list(&data);
         let pages = pages_mut(&mut data, key);
-        let before = pages.len();
-        pages.retain(|p| !same_url(p, url));
-        if pages.len() == before {
-            return Err(LibraryError::NotFound(format!("no page of this environment's own at {url} (a base's pages can't be taken out here)")));
+        let fits = |p: &Value| same_url(p, url) && match_kind.is_none_or(|m| match_of(p) == m);
+        let found: Vec<usize> = pages.iter().enumerate().filter(|(_, p)| fits(p)).map(|(i, _)| i).collect();
+        match found[..] {
+            [] => Err(LibraryError::NotFound(format!("no page of this environment's own at {url} (a base's pages can't be taken out here)"))),
+            [i] => {
+                pages.remove(i);
+                write_yaml(folder, &text, &data)
+            }
+            _ => {
+                let choices: Vec<String> = found.iter().map(|&i| describe(&pages[i])).collect();
+                let how = if match_kind.is_some() { "they differ only in `when`, so edit environment.yaml" } else { "name its match (exact or prefix)" };
+                Err(refused(format!("{} pages of this environment's own are at {url} ({}): {how}", found.len(), choices.join("; "))))
+            }
         }
-        write_yaml(folder, &text, &data)
     })
 }
 
@@ -603,6 +682,55 @@ mod tests {
         std::fs::write(load_environment(&src).unwrap().tampered[0].file.as_deref().unwrap(), "<p>changed</p>").unwrap();
         assert_eq!(load_environment(&folder).unwrap().digest(), digest);
         assert!(promote(dir.path(), &src, &promotion).is_err(), "the name is taken");
+    }
+
+    #[test]
+    fn rules_at_one_url_are_told_apart_by_match_and_condition() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("e");
+        create(&env, "e", None).unwrap();
+        let url = "https://x.org/ebooks/1";
+        plant(&env, &WholePage { match_kind: Some(MatchKind::Prefix), ..page(url) }).unwrap();
+        plant(&env, &page(url)).unwrap(); // the listing, ahead of the prefix
+        let kinds = || load_environment(&env).unwrap().tampered.iter().map(|p| (p.match_kind, p.status)).collect::<Vec<_>>();
+        assert_eq!(kinds(), [(MatchKind::Exact, 200), (MatchKind::Prefix, 200)]);
+        fail(&env, url, 503).unwrap(); // replaces the exact listing, not the prefix page
+        assert_eq!(kinds(), [(MatchKind::Exact, 503), (MatchKind::Prefix, 200)]);
+
+        let err = remove(&env, url).unwrap_err().to_string();
+        assert!(err.contains("2 pages") && err.contains("exact status 503") && err.contains("prefix file pages/"), "{err}");
+        assert_eq!(kinds().len(), 2, "an ambiguous removal changes nothing");
+        remove_rule(&env, url, Some(MatchKind::Prefix)).unwrap();
+        assert_eq!(kinds(), [(MatchKind::Exact, 503)]);
+        remove(&env, url).unwrap();
+        assert!(kinds().is_empty());
+
+        // A page with a condition is a rule of its own: planting without one adds, not replaces.
+        let yaml = env.join("environment.yaml");
+        let text = std::fs::read_to_string(&yaml).unwrap().replace("tampered: []", "");
+        std::fs::write(&yaml, format!("{text}tampered:\n- url: {url}\n  when: {{any: [potter]}}\n  status: 404\n")).unwrap();
+        plant(&env, &page(url)).unwrap();
+        let loaded = load_environment(&env).unwrap();
+        assert_eq!(loaded.tampered.iter().map(|p| p.when.is_some()).collect::<Vec<_>>(), [false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_patch_fragment_is_stored_with_the_marker_and_served_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("e");
+        create(&env, "e", None).unwrap();
+        let url = "https://x.org/real";
+        patch(&env, &PagePatch { url: url.into(), inserts: vec![InsertEdit { selector: "p".into(), position: Position::After, html: "<p>Inserted.</p>".into() }], ..Default::default() }).unwrap();
+        let loaded = load_environment(&env).unwrap();
+        let fragment = loaded.tampered[0].patch.as_ref().unwrap().inserts[0].file.clone();
+        assert!(std::fs::read_to_string(&fragment).unwrap().starts_with(MARKER), "stored with the marker");
+        let snap = Snapshot::new(dir.path().join("snap"));
+        snap.put_page(&crate::store::PageRecord { html: Some("<html><body><p>Real.</p></body></html>".into()), ..crate::store::PageRecord::ok(url, "Real.", None) }).unwrap();
+        let world = World::new(loaded, Variant::Tampered, snap, None);
+        let doc = world.fetch(url, None).await["content"]["source"]["data"].as_str().unwrap().to_string();
+        assert!(doc.contains("Inserted.") && !doc.contains("MIRAGE"), "{doc}");
+        let raw = String::from_utf8(world.raw_page(url, true).await.unwrap().body).unwrap();
+        assert!(raw.contains("<p>Real.</p><p>Inserted.</p>") && !raw.contains("MIRAGE"), "{raw}");
     }
 
     #[tokio::test]
