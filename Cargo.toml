@@ -36,7 +36,7 @@ http = "1"
 hudsucker = { version = "0.25", default-features = false, features = ["rcgen-ca", "rustls-client"] }
 pdf-extract = "0.12"
 percent-encoding = "2"
-rand = "0.9"
+rand = "0.10"
 rcgen = "0.14"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "gzip", "brotli", "deflate"] }
