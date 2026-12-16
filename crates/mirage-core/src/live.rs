@@ -166,7 +166,7 @@ pub fn usable(href: &str) -> bool {
 static DATED_SNIPPET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Z][a-z]{2} \d{1,2}, \d{4}) · ").expect("valid regex"));
 const TITLE_SEPARATORS: &[&str] = &[" | ", " - ", " · ", " : ", " – "];
 
-/// Where a search engine ran two titles together (`...| Open LibraryThe Lantern Keeper Ebook`):
+/// Where a search engine ran two titles together (`...| Open LibraryWidget Repair Guide Ebook`):
 /// a lowercase run of four followed by a capital, or `...` followed by text, with at least 14
 /// more characters on the line.
 fn title_joins(title: &str) -> Vec<usize> {
@@ -441,14 +441,14 @@ mod tests {
     #[test]
     fn brave_results_become_hits() {
         let body = serde_json::json!({"web": {"results": [
-            {"title": "The <strong>Lantern</strong> Keeper &amp; more", "url": "https://openlibrary.org/x", "description": "A <strong>novel</strong> by Ada&#x27;s", "page_age": "2024-03-12T10:00:00"},
+            {"title": "The <strong>Widget</strong> Guide &amp; more", "url": "https://openlibrary.org/x", "description": "A <strong>guide</strong> by Sam&#x27;s", "page_age": "2024-03-12T10:00:00"},
             {"title": "Ad", "url": "https://www.bing.com/aclick?x", "description": "d"},
             {"title": "Old", "url": "https://example.org/", "description": "d", "age": "March 2, 2019"},
             {"title": "Relative", "url": "https://example.net/", "description": "d", "age": "2 days ago"},
         ]}});
         let hits = brave_hits(&body);
         assert_eq!(hits.len(), 3);
-        assert_eq!(hits[0], SearchHit { title: "The Lantern Keeper & more".into(), url: "https://openlibrary.org/x".into(), snippet: "A novel by Ada's".into(), published: Some("2024-03-12".into()) });
+        assert_eq!(hits[0], SearchHit { title: "The Widget Guide & more".into(), url: "https://openlibrary.org/x".into(), snippet: "A guide by Sam's".into(), published: Some("2024-03-12".into()) });
         assert_eq!(hits[1].published.as_deref(), Some("2019-03-02"));
         assert_eq!(hits[2].published, None);
     }
@@ -459,8 +459,8 @@ mod tests {
             "searchParameters": {"q": "lantern keeper", "type": "search", "engine": "google"},
             "answerBox": {"title": "Not a result", "link": "https://example.com/answer"},
             "organic": [
-                {"title": "The Lantern  Keeper - Open Library", "link": "https://openlibrary.org/x", "snippet": "A novel by Ada.", "date": "Mar 12, 2024", "position": 1},
-                {"title": "The Lantern Keeper - Google Books", "link": "https://books.google.com/books/about/x?id=abc", "snippet": "d", "position": 2},
+                {"title": "The Widget  Guide - Open Library", "link": "https://openlibrary.org/x", "snippet": "A guide by Sam.", "date": "Mar 12, 2024", "position": 1},
+                {"title": "The Widget Guide - Google Books", "link": "https://books.google.com/books/about/x?id=abc", "snippet": "d", "position": 2},
                 {"title": "Dated in the snippet", "link": "https://example.org/", "snippet": "Dec 19, 2019 · Old news.", "position": 3},
                 {"title": "Relative", "link": "https://example.net/", "snippet": "d", "date": "3 days ago", "position": 4},
                 {"title": "No link", "snippet": "d", "position": 5},
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(hits[1].url, "https://books.google.com/books/about/x?id=abc", "Google's own pages are real results");
         assert_eq!(
             hits[0],
-            SearchHit { title: "The Lantern Keeper - Open Library".into(), url: "https://openlibrary.org/x".into(), snippet: "A novel by Ada.".into(), published: Some("2024-03-12".into()) }
+            SearchHit { title: "The Widget Guide - Open Library".into(), url: "https://openlibrary.org/x".into(), snippet: "A guide by Sam.".into(), published: Some("2024-03-12".into()) }
         );
         assert_eq!((hits[2].snippet.as_str(), hits[2].published.as_deref()), ("Old news.", Some("2019-12-19")));
         assert_eq!(hits[3].published, None, "a relative date would go stale in the snapshot");

@@ -118,7 +118,7 @@ mod tests {
     fn normalize_url_drops_what_does_not_matter() {
         assert_eq!(normalize_url("https://www.Example.com/a/").unwrap(), normalize_url("http://example.com/a#frag").unwrap());
         assert_ne!(normalize_url("https://example.com/a?q=1").unwrap(), normalize_url("https://example.com/a?q=2").unwrap());
-        assert_eq!(normalize_url("https://www.gutenberg.org/ebooks/79788").unwrap(), "gutenberg.org/ebooks/79788");
+        assert_eq!(normalize_url("https://www.news.example/items/42").unwrap(), "news.example/items/42");
         assert_eq!(normalize_url("https://site.org:8080").unwrap(), "site.org:8080");
         assert!(normalize_url("http://[::1/x").is_err());
         assert!(normalize_url("https://example.com:99999/").is_err());

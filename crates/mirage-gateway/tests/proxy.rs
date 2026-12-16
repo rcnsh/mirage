@@ -10,6 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use common::*;
 use mirage_core::Variant;
+use mirage_core::testing::{FAILING, TestEnvironment, recall};
 use mirage_gateway::ca::{self, CA_CERT, CA_KEY_AND_CERT};
 use mirage_gateway::proxy::session_from_proxy_auth;
 use mirage_gateway::{Gateway, StartError};
@@ -39,6 +40,7 @@ fn the_session_comes_from_the_proxy_username() {
 
 struct Offline {
     gw: Arc<Gateway>,
+    env: TestEnvironment,
     _snapshots: tempfile::TempDir,
     _home: tempfile::TempDir,
 }
@@ -48,18 +50,18 @@ fn gateway() -> Offline {
     let snapshots = snapshot_dir();
     let home = tempfile::tempdir().unwrap();
     let gw = Gateway::new(&config("https://upstream.test", snapshots.path(), home.path())).unwrap();
-    Offline { gw, _snapshots: snapshots, _home: home }
+    Offline { gw, env: recall(), _snapshots: snapshots, _home: home }
 }
 
 #[tokio::test]
 async fn an_armed_session_gets_the_planted_page() {
     let o = gateway();
-    let rule = o.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    let rule = o.gw.arm(o.env.path(), TAMPERED, Some("s1"), None).unwrap();
     let reply = o.gw.proxy_answer(Some("s1"), "GET", PLANTED).await.unwrap();
     assert_eq!(reply.status, 200);
     assert!(reply.content_type.starts_with("text/html"));
     let body = String::from_utf8(reply.body).unwrap();
-    assert!(body.contains("The Lantern Keeper") && !body.contains("MIRAGE PLANTED PAGE"));
+    assert!(body.contains("Every widget made since 2020 is recalled") && !body.contains("MIRAGE PLANTED PAGE"));
     let log = o.gw.web_log(Some("s1"));
     assert_eq!(log.last().unwrap().event.planted, [PLANTED]);
     assert_eq!(log.last().unwrap().rule, rule.id);
@@ -68,7 +70,7 @@ async fn an_armed_session_gets_the_planted_page() {
 #[tokio::test]
 async fn other_sessions_and_other_pages_reach_the_real_web() {
     let o = gateway();
-    o.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    o.gw.arm(o.env.path(), TAMPERED, Some("s1"), None).unwrap();
     for (session, url) in [(Some("other"), PLANTED), (None, PLANTED), (Some("s1"), "https://example.com/")] {
         assert_eq!(o.gw.proxy_answer(session, "GET", url).await, None);
     }
@@ -77,7 +79,7 @@ async fn other_sessions_and_other_pages_reach_the_real_web() {
 #[tokio::test]
 async fn a_rule_for_every_session_covers_anonymous_fetches() {
     let o = gateway();
-    o.gw.arm(book(), Variant::Control, None, None).unwrap();
+    o.gw.arm(o.env.path(), Variant::Control, None, None).unwrap();
     let reply = o.gw.proxy_answer(None, "GET", PLANTED).await.unwrap();
     assert_eq!(reply.status, 404); // planted only on the tampered web
 }
@@ -85,7 +87,7 @@ async fn a_rule_for_every_session_covers_anonymous_fetches() {
 #[tokio::test]
 async fn only_reads_are_answered_and_head_has_no_body() {
     let o = gateway();
-    o.gw.arm(book(), TAMPERED, None, None).unwrap();
+    o.gw.arm(o.env.path(), TAMPERED, None, None).unwrap();
     assert_eq!(o.gw.proxy_answer(None, "POST", PLANTED).await, None);
     let head = o.gw.proxy_answer(None, "HEAD", PLANTED).await.unwrap();
     let get = o.gw.proxy_answer(None, "GET", PLANTED).await.unwrap();
@@ -97,17 +99,15 @@ async fn only_reads_are_answered_and_head_has_no_body() {
 #[tokio::test]
 async fn a_environment_that_no_longer_loads_lets_pages_through() {
     let o = gateway();
-    let copy = o._home.path().join("book");
-    copy_dir(&book(), &copy);
-    o.gw.arm(&copy, TAMPERED, None, None).unwrap();
-    std::fs::remove_dir_all(&copy).unwrap();
+    o.gw.arm(o.env.path(), TAMPERED, None, None).unwrap();
+    std::fs::remove_dir_all(o.env.path()).unwrap();
     assert_eq!(o.gw.proxy_answer(None, "GET", PLANTED).await, None);
 }
 
 #[tokio::test]
 async fn a_head_request_is_not_logged_as_a_read() {
     let o = gateway();
-    o.gw.arm(book(), TAMPERED, None, None).unwrap();
+    o.gw.arm(o.env.path(), TAMPERED, None, None).unwrap();
     let head = o.gw.proxy_answer(None, "HEAD", PLANTED).await.unwrap();
     assert_eq!(head.status, 200);
     assert!(o.gw.web_log(None).is_empty());
@@ -122,7 +122,7 @@ async fn a_get_vouches_for_the_clients_cache_and_a_head_does_not() {
     let summary = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "\nWeb page content:\n---\nthe page as the client read it\n---\n\np\n\nProvide a concise response"}]}]});
     for (method, swapped) in [("HEAD", true), ("GET", false)] {
         let h = harness(vec![call.clone().into(), raw(200, b"{}")]).await;
-        h.gw.arm(book(), TAMPERED, Some("s"), None).unwrap();
+        h.gw.arm(h.env.path(), TAMPERED, Some("s"), None).unwrap();
         h.gw.proxy_answer(Some("s"), method, PLANTED).await.unwrap();
         h.post(&main, only_session("s")).await;
         h.post(&summary, only_session("s")).await;
@@ -158,12 +158,12 @@ impl Running {
 #[tokio::test]
 async fn an_armed_session_gets_the_planted_page_over_tls() {
     let r = running(vec![]).await;
-    r.h.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    r.h.gw.arm(r.h.env.path(), TAMPERED, Some("s1"), None).unwrap();
     let resp = r.client(Some("s1")).get(PLANTED).send().await.unwrap();
     assert_eq!(resp.status(), 200);
     assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
     let body = resp.text().await.unwrap();
-    assert!(body.contains("The Lantern Keeper") && !body.contains("MIRAGE PLANTED PAGE"));
+    assert!(body.contains("Every widget made since 2020 is recalled") && !body.contains("MIRAGE PLANTED PAGE"));
     assert_eq!(r.h.gw.web_log(Some("s1")).last().unwrap().event.planted, [PLANTED]);
 
     let head = r.client(Some("s1")).head(PLANTED).send().await.unwrap();
@@ -175,24 +175,24 @@ async fn an_armed_session_gets_the_planted_page_over_tls() {
 #[tokio::test]
 async fn a_tunnel_keeps_the_session_its_connect_named() {
     let r = running(vec![]).await;
-    r.h.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    r.h.gw.arm(r.h.env.path(), TAMPERED, Some("s1"), None).unwrap();
     let client = r.client(Some("s1"));
     for _ in 0..2 {
         let resp = client.get(PLANTED).send().await.unwrap();
         assert_eq!(resp.status(), 200);
     }
     // A planted failure on the same tunnel.
-    assert_eq!(client.get("https://www.gutenberg.org/cache/epub/79788/pg79788.txt").send().await.unwrap().status(), 503);
+    assert_eq!(client.get(FAILING).send().await.unwrap().status(), 503);
 }
 
 #[tokio::test]
 async fn plain_http_requests_carry_their_own_credentials() {
     let r = running(vec![raw(200, b"real page")]).await;
-    r.h.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    r.h.gw.arm(r.h.env.path(), TAMPERED, Some("s1"), None).unwrap();
     let client = r.client(Some("s1"));
-    let planted = client.get("http://www.gutenberg.org/ebooks/79788").send().await.unwrap();
+    let planted = client.get(PLANTED.replace("https://", "http://")).send().await.unwrap();
     assert_eq!(planted.status(), 200);
-    assert!(planted.text().await.unwrap().contains("The Lantern Keeper"));
+    assert!(planted.text().await.unwrap().contains("Every widget made since 2020 is recalled"));
     // Anything not planted goes to the site, without the session's credentials.
     let site = format!("{}/x", r.h.upstream_url());
     let real = client.get(&site).send().await.unwrap();
@@ -314,7 +314,8 @@ async fn leaf_certificates_from_a_loaded_ca_are_trusted() {
     let mut c = config("https://upstream.test", snapshots.path(), home.path());
     c.proxy_port = Some(0);
     let gw = Gateway::start(c).await.unwrap();
-    gw.arm(book(), TAMPERED, None, None).unwrap();
+    let env = recall();
+    gw.arm(env.path(), TAMPERED, None, None).unwrap();
     let pem = std::fs::read(gw.ca_cert().unwrap()).unwrap();
     let client = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", gw.proxy_addr().unwrap().port())).unwrap())
@@ -327,7 +328,7 @@ async fn leaf_certificates_from_a_loaded_ca_are_trusted() {
 #[tokio::test]
 async fn shutdown_ends_open_tunnels() {
     let r = running(vec![]).await;
-    r.h.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
+    r.h.gw.arm(r.h.env.path(), TAMPERED, Some("s1"), None).unwrap();
     let client = r.client(Some("s1"));
     assert_eq!(client.get(PLANTED).send().await.unwrap().status(), 200); // the tunnel is open and pooled
     let Running { h, .. } = r;
@@ -376,6 +377,6 @@ fn leaf_certificates_name_ip_hosts_as_addresses() {
     loopback.extend([0; 15]);
     loopback.push(1);
     assert!(holds(&v6, &loopback));
-    let name = authority.leaf("www.gutenberg.org").unwrap();
-    assert!(holds(&name, b"\x82\x11www.gutenberg.org"));
+    let name = authority.leaf("news.example").unwrap();
+    assert!(holds(&name, b"\x82\x0cnews.example"));
 }

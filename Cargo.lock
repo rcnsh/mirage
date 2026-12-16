@@ -2495,6 +2495,7 @@ dependencies = [
  "axum",
  "chrono",
  "hex",
+ "mirage-core",
  "pdf-extract",
  "percent-encoding",
  "pulldown-cmark",

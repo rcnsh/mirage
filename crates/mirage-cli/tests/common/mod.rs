@@ -15,16 +15,8 @@ use axum::http::Response as HttpResponse;
 use mirage_model::{Response, ToolUseBlock, events_for};
 use serde_json::{Value, json};
 
-pub const PLANTED: &str = "https://www.gutenberg.org/ebooks/79788";
-
-pub fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
-}
-
-/// The made-up novel every test uses.
-pub fn book() -> PathBuf {
-    repo().join("tests/fixtures/environments/book")
-}
+#[allow(unused_imports)] // each test file uses some of these
+pub use mirage_core::testing::{PLANTED, TestEnvironment, recall};
 
 /// A temp directory with a `home` for `MIRAGE_HOME`.
 pub struct Workspace {

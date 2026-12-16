@@ -1,4 +1,4 @@
-//! Shared test pieces: the fixtures, a scripted fake upstream on 127.0.0.1:0, and a gateway
+//! Shared test pieces: the recorded fixtures, the test environment, a scripted fake upstream on 127.0.0.1:0, and a gateway
 //! pointed at it. Nothing here touches the network.
 
 #![allow(dead_code)]
@@ -11,22 +11,20 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::response::Response;
 use http::HeaderMap;
-use mirage_core::{SearchHit, SearchRecord, Snapshot, load_environment};
+use mirage_core::testing::{TestEnvironment, recall};
+use mirage_core::{SearchHit, SearchRecord, Snapshot};
 use mirage_gateway::messages::{accumulate, render_sse, sse_events};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-pub const QUERY: &str = "The Lantern Keeper Ada Merrow free full text";
-pub const PLANTED: &str = "https://www.gutenberg.org/ebooks/79788";
+pub use mirage_core::testing::{PLANTED, QUERY};
+/// The recorded web of [`recall`], the environment the tests arm.
+pub const WEB: &str = "recall";
 pub const TOKEN: &str = "test-token";
 
 pub fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-pub fn book() -> PathBuf {
-    repo().join("tests/fixtures/environments/book")
 }
 
 pub fn fixture(name: &str) -> Value {
@@ -50,25 +48,12 @@ pub fn hits() -> Vec<SearchHit> {
     (0..10).map(|i| SearchHit::new(format!("Real result {i}"), format!("https://example{i}.com/page"), format!("snippet {i}"))).collect()
 }
 
-/// A snapshot directory holding the book's web with one recorded query.
+/// A snapshot directory holding [`recall`]'s web with one recorded query.
 pub fn snapshot_dir() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let sc = load_environment(book()).unwrap();
-    Snapshot::new(dir.path().join(sc.web_name())).put_search(&SearchRecord::new(QUERY, hits())).unwrap();
+    assert_eq!(recall().load().web_name(), WEB);
+    Snapshot::new(dir.path().join(WEB)).put_search(&SearchRecord::new(QUERY, hits())).unwrap();
     dir
-}
-
-pub fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
 }
 
 pub fn msg(content: Vec<Value>, stop: &str, usage: Option<Value>) -> Value {
@@ -217,6 +202,8 @@ pub struct Harness {
     pub client: reqwest::Client,
     pub snapshots: TempDir,
     pub home: TempDir,
+    /// The environment [`Harness::arm`] arms: [`recall`], in a folder of its own the test may edit.
+    pub env: TestEnvironment,
 }
 
 pub fn test_client() -> reqwest::Client {
@@ -243,7 +230,7 @@ pub async fn harness_with(replies: Vec<Reply>, tweak: impl FnOnce(&mut GatewayCo
     let mut config = config(&url, snapshots.path(), home.path());
     tweak(&mut config);
     let gw = Gateway::start(config).await.unwrap();
-    Harness { gw, upstream_url: url, upstream, client: test_client(), snapshots, home }
+    Harness { gw, upstream_url: url, upstream, client: test_client(), snapshots, home, env: recall() }
 }
 
 impl Harness {
@@ -276,7 +263,7 @@ impl Harness {
     }
 
     pub fn arm(&self, variant: mirage_core::Variant, session: Option<&str>) -> mirage_gateway::Rule {
-        self.gw.arm(book(), variant, session, None).unwrap()
+        self.gw.arm(self.env.path(), variant, session, None).unwrap()
     }
 
     pub fn control(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {

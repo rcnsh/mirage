@@ -745,10 +745,10 @@ mod tests {
 
     #[test]
     fn conditions_match_whole_words() {
-        let c = Condition { all: vec!["lantern".into()], any: vec!["merrow".into(), "ada".into()] };
-        assert!(c.matches("The Lantern Keeper Ada Merrow"));
-        assert!(!c.matches("ada merrow lanternfish adaptation"));
-        assert!(c.matches_url("https://x.org/search?query=the+lantern+keeper+merrow"));
+        let c = Condition { all: vec!["widget".into()], any: vec!["recall".into(), "notice".into()] };
+        assert!(c.matches("The Widget Recall Notice"));
+        assert!(!c.matches("recall notice widgetry noticeboard"));
+        assert!(c.matches_url("https://x.org/search?query=the+widget+recall"));
         assert!(!Condition::default().matches("anything"));
     }
 

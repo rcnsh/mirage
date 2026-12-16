@@ -3,7 +3,8 @@
 use std::sync::{Arc, Mutex};
 
 use mirage_core::live::BoxFuture;
-use mirage_core::{Live, LiveError, PageRecord, SearchHit, Snapshot, load_environment};
+use mirage_core::testing::recall;
+use mirage_core::{Live, LiveError, PageRecord, SearchHit, Snapshot};
 use mirage_eval::{RecordLine, RecordOptions, record};
 
 #[derive(Default)]
@@ -28,7 +29,12 @@ impl Live for FakeWeb {
 
 #[tokio::test]
 async fn record_fills_the_snapshot_with_seed_queries_and_top_pages() {
-    let environment = load_environment(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/environments/book")).unwrap();
+    let folder = recall();
+    // Two seed queries, so recording only the first one fails.
+    let yaml = std::fs::read_to_string(folder.path().join("environment.yaml")).unwrap();
+    folder.write("environment.yaml", &yaml.replace("  - widget recall notice\n", "  - widget recall notice\n  - widget recall refund\n"));
+    let environment = folder.load();
+    assert_eq!(environment.seed_queries.len(), 2);
     let dir = tempfile::tempdir().unwrap();
     let snapshot = Snapshot::new(dir.path());
     let web = Arc::new(FakeWeb::default());
@@ -38,11 +44,13 @@ async fn record_fills_the_snapshot_with_seed_queries_and_top_pages() {
 
     assert_eq!(web.searches.lock().unwrap().len(), environment.seed_queries.len() + 1);
     assert_eq!(lines[0], RecordLine::Search { query: environment.seed_queries[0].clone(), results: 5, source: "live".into() });
-    assert_eq!(heard[0], " 5 results  'The Lantern Keeper Ada Merrow free full text'  [live]");
+    assert_eq!(heard[0], " 5 results  'widget recall notice'  [live]");
     assert_eq!(heard[1], format!("     {:<20} https://example0.com/", "ok"));
     assert_eq!(heard[2], format!("     {:<20} https://example1.com/", "url_not_accessible"));
     assert_eq!(heard.last().unwrap(), "search failed: 'nothing at all' (unavailable)");
-    assert!(snapshot.get_search(&environment.seed_queries[0]).unwrap().is_some());
+    for query in &environment.seed_queries {
+        assert!(snapshot.get_search(query).unwrap().is_some(), "{query}");
+    }
 
     let before = web.fetches.lock().unwrap().len();
     let again = record(&environment, snapshot, web.clone(), &RecordOptions { top: 1, ..Default::default() }, |_| {}).await;

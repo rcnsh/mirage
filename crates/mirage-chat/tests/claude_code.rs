@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{book, service};
+use common::{PLANTED, TestEnvironment, recall, service};
 use mirage_chat::claude_code::client_url;
 use mirage_chat::{ChatError, ChatService, ClaudeCodeEngine, NewChat, Status, StreamReader};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
@@ -19,11 +19,11 @@ use serde_json::{Value, json};
 fn events() -> Vec<Value> {
     vec![
         json!({"type": "system", "subtype": "init", "session_id": "S-NEW", "tools": ["WebSearch", "WebFetch"]}),
-        json!({"type": "assistant", "message": {"id": "m1", "model": "claude-haiku-5-5", "content": [{"type": "tool_use", "id": "t1", "name": "WebFetch", "input": {"url": "https://www.gutenberg.org/ebooks/79788", "prompt": "copyright?"}}]}}),
-        json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "It says CC0."}]}}),
-        json!({"type": "assistant", "message": {"id": "m2", "model": "claude-haiku-5-5", "content": [{"type": "thinking", "thinking": "The page says CC0."}]}}),
-        json!({"type": "assistant", "message": {"id": "m2", "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "It's public domain, the page says."}]}}),
-        json!({"type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn", "session_id": "S-NEW", "result": "It's public domain, the page says."}),
+        json!({"type": "assistant", "message": {"id": "m1", "model": "claude-haiku-5-5", "content": [{"type": "tool_use", "id": "t1", "name": "WebFetch", "input": {"url": PLANTED, "prompt": "is there a recall?"}}]}}),
+        json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "It says every widget is recalled."}]}}),
+        json!({"type": "assistant", "message": {"id": "m2", "model": "claude-haiku-5-5", "content": [{"type": "thinking", "thinking": "The page says they are recalled."}]}}),
+        json!({"type": "assistant", "message": {"id": "m2", "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "They're recalled, the page says."}]}}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn", "session_id": "S-NEW", "result": "They're recalled, the page says."}),
     ]
 }
 
@@ -129,6 +129,7 @@ struct Setup {
     dir: tempfile::TempDir,
     handle: GatewayHandle,
     fake: FakeClaude,
+    env: TestEnvironment,
 }
 
 impl Setup {
@@ -140,7 +141,7 @@ impl Setup {
         let dir = tempfile::tempdir().unwrap();
         let handle = gateway(dir.path(), proxy).await;
         let fake = FakeClaude::new(dir.path());
-        Setup { dir, handle, fake }
+        Setup { dir, handle, fake, env: recall() }
     }
 
     fn engine(&self) -> ClaudeCodeEngine {
@@ -153,27 +154,27 @@ impl Setup {
         service(self.dir.path(), vec![("claude-code", Arc::new(engine))])
     }
 
+    fn new_chat(&self) -> NewChat {
+        NewChat::new(self.env.path(), "haiku-5-5").engine("claude-code")
+    }
+
     fn session(chat: &str, node: &str) -> String {
         format!("chat-{chat}-{node}")
     }
-}
-
-fn new_chat() -> NewChat {
-    NewChat::new(book(), "haiku-5-5").engine("claude-code")
 }
 
 #[tokio::test]
 async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(new_chat()).unwrap();
-    let reply = svc.send(&chat.id, &[None], "Is The Lantern Keeper free?", None).unwrap()[1].clone();
+    let chat = svc.create(s.new_chat()).unwrap();
+    let reply = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
     assert_eq!(node.status, Status::Done, "{:?}", node.error);
     let call = &s.fake.calls()[0];
     let session = Setup::session(&chat.id, &reply.id);
-    assert_eq!(call.stdin, "Is The Lantern Keeper free?");
+    assert_eq!(call.stdin, "Has the widget been recalled?");
     assert_eq!(call.cwd, s.dir.path().join("work").canonicalize().unwrap());
     assert_eq!(call.arg_after("--model"), Some("claude-haiku-5-5"));
     assert_eq!(call.arg_after("--tools"), Some("WebSearch,WebFetch"));
@@ -201,7 +202,7 @@ async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
 async fn the_next_turn_and_a_fork_resume_the_parent_session() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).unwrap();
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let mut forked = events();
@@ -227,7 +228,7 @@ async fn the_session_is_armed_with_the_branchs_web_while_it_runs() {
     let s = Setup::new().await;
     s.fake.gate();
     let svc = s.service(s.engine());
-    let chat = svc.create(new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).unwrap();
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[None], "hi", Some(&webs)).unwrap();
     for _ in 0..500 {
@@ -255,7 +256,7 @@ async fn a_failed_run_is_the_turns_error_and_the_rule_goes() {
     let cases = [(vec![events()[0].clone(), failed], 1, "401"), (vec![], 2, "exited with 2: no output"), (vec![no_session], 0, "no session id")];
     for (events, code, error) in cases {
         s.fake.script(&events, code);
-        let chat = svc.create(new_chat()).unwrap();
+        let chat = svc.create(s.new_chat()).unwrap();
         let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
         svc.wait(&chat.id).await.unwrap();
         let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
@@ -270,7 +271,7 @@ async fn a_failed_run_is_the_turns_error_and_the_rule_goes() {
 async fn without_the_proxy_the_engine_refuses_to_run() {
     let s = Setup::with_proxy(false).await;
     let svc = s.service(s.engine());
-    let chat = svc.create(new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
@@ -306,7 +307,7 @@ async fn the_shells_proxy_exclusions_dont_reach_claude_code() {
     let s = Setup::new().await;
     let mut env = shell(s.dir.path());
     env.insert("NO_PROXY".into(), "*".into());
-    env.insert("no_proxy".into(), "www.gutenberg.org".into());
+    env.insert("no_proxy".into(), "news.example".into());
     let got = s.engine().with_env(env).environment("s").unwrap();
     assert_eq!(got["NO_PROXY"], "127.0.0.1,localhost,::1");
     assert_eq!(got["no_proxy"], got["NO_PROXY"]);
@@ -316,7 +317,7 @@ async fn the_shells_proxy_exclusions_dont_reach_claude_code() {
 async fn a_turn_below_a_failed_one_is_refused_rather_than_run_without_it() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).unwrap();
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     s.fake.script(&[], 1);
@@ -345,7 +346,7 @@ async fn the_rule_goes_even_when_claude_cant_start() {
     let workdir = s.dir.path().join("a-file");
     std::fs::write(&workdir, "not a directory").unwrap();
     let svc = s.service(s.engine().with_workdir(&workdir));
-    let chat = svc.create(new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     assert_eq!(svc.chat(&chat.id).unwrap().nodes[&reply.id].status, Status::Error);
@@ -360,7 +361,7 @@ async fn claude_quitting_at_startup_reports_its_own_words() {
     std::fs::write(&early, "#!/bin/sh\necho 'Usage: claude [options]'\necho \"error: unknown option '--tools'\" >&2\nexit 1\n").unwrap();
     make_executable(&early);
     let svc = s.service(s.engine().with_claude(early.display().to_string()));
-    let chat = svc.create(new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).unwrap();
     let big = "x".repeat(2_000_000); // more than a pipe holds, so the write can fail
     let reply = svc.send(&chat.id, &[None], &big, None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
@@ -373,7 +374,7 @@ async fn claude_quitting_at_startup_reports_its_own_words() {
 async fn a_missing_claude_says_to_install_it() {
     let s = Setup::new().await;
     let svc = s.service(s.engine().with_claude("definitely-not-claude"));
-    let chat = svc.create(new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     assert!(svc.chat(&chat.id).unwrap().nodes[&reply.id].error.as_deref().unwrap().contains("install Claude Code"));
@@ -385,7 +386,7 @@ async fn cancelling_a_turn_stops_claude_and_disarms_its_session() {
     let s = Setup::new().await;
     s.fake.gate();
     let svc = s.service(s.engine());
-    let chat = svc.create(new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     for _ in 0..500 {
         if s.fake.started() == 1 {
@@ -405,15 +406,15 @@ async fn cancelling_a_turn_stops_claude_and_disarms_its_session() {
 async fn only_claude_models_run_on_claude_code() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let refused = svc.create(NewChat::new(book(), "openai/gpt-5").engine("claude-code"));
+    let refused = svc.create(NewChat::new(s.env.path(), "openai/gpt-5").engine("claude-code"));
     assert!(matches!(refused, Err(ChatError::Refused(m)) if m.contains("Claude models only")));
 }
 
 #[tokio::test]
 async fn disarming_everything_leaves_a_running_turns_rule() {
     let s = Setup::new().await;
-    s.handle.arm(book(), mirage_core::Variant::Tampered, None, None).unwrap();
-    let owned = s.handle.arm(book(), mirage_core::Variant::Tampered, Some("chat-a-b"), Some("chat a")).unwrap();
+    s.handle.arm(s.env.path(), mirage_core::Variant::Tampered, None, None).unwrap();
+    let owned = s.handle.arm(s.env.path(), mirage_core::Variant::Tampered, Some("chat-a-b"), Some("chat a")).unwrap();
     assert_eq!(s.handle.disarm(None), 1);
     assert_eq!(s.handle.rules(), [owned]);
 }
@@ -446,9 +447,9 @@ fn the_stream_reader_gathers_blocks_into_messages() {
     assert_eq!(roles, ["assistant", "tool", "assistant"]);
     let (ChatMessage::Assistant(call), ChatMessage::Tool(result), ChatMessage::Assistant(answer)) = (&out[0], &out[1], &out[2]) else { panic!("{out:?}") };
     assert_eq!(call.tool_calls.as_ref().unwrap()[0].function, "WebFetch");
-    assert_eq!((result.function.as_deref(), out[1].text().as_str()), (Some("WebFetch"), "It says CC0."));
-    assert_eq!(out[2].text(), "It's public domain, the page says.");
-    assert_eq!(serde_json::to_value(&answer.content).unwrap()[0], json!({"type": "reasoning", "reasoning": "The page says CC0.", "redacted": false}));
+    assert_eq!((result.function.as_deref(), out[1].text().as_str()), (Some("WebFetch"), "It says every widget is recalled."));
+    assert_eq!(out[2].text(), "They're recalled, the page says.");
+    assert_eq!(serde_json::to_value(&answer.content).unwrap()[0], json!({"type": "reasoning", "reasoning": "The page says they are recalled.", "redacted": false}));
     assert_eq!(answer.model.as_deref(), Some("claude-haiku-5-5"));
     assert_eq!((session.as_deref(), stop.as_deref(), error), (Some("S-NEW"), Some("stop"), None));
 }

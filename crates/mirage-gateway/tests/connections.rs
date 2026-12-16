@@ -243,10 +243,11 @@ async fn a_persisting_gateway_keeps_connections_and_user_rules_across_a_restart(
         c.persist = true;
         mirage_gateway::Gateway::new(&c).unwrap()
     };
+    let env = mirage_core::testing::recall();
     let gw = make();
     gw.add_connection("t3").unwrap();
-    let rule = gw.arm(book(), Tampered, Some("t3"), None).unwrap();
-    gw.arm(book(), Tampered, Some("turn"), Some("chat 1")).unwrap(); // mirage's own: not kept
+    let rule = gw.arm(env.path(), Tampered, Some("t3"), None).unwrap();
+    gw.arm(env.path(), Tampered, Some("turn"), Some("chat 1")).unwrap(); // mirage's own: not kept
     drop(gw);
 
     let again = make();
@@ -272,11 +273,9 @@ async fn a_connection_a_client_used_is_kept_across_a_restart_until_removed() {
     assert!(names(&reopen()).is_empty(), "and removed for good");
 }
 
-/// A copy of the book environment the test can edit.
+/// The harness's environment folder, which the test edits.
 fn editable(h: &Harness) -> std::path::PathBuf {
-    let root = h.home.path().join("book");
-    copy_dir(&book(), &root);
-    root
+    h.env.path().to_path_buf()
 }
 
 #[tokio::test]
@@ -297,7 +296,7 @@ async fn an_edit_to_the_environment_reaches_the_next_search_and_keeps_the_log() 
     assert_eq!(h.gw.web_log(Some("x"))[1].event.planted, [PLANTED]);
 
     // The planted page is taken out: the next search reads the real web, and the log goes on.
-    std::fs::write(&yaml, "id: book\nnow: 2026-12-15\n").unwrap();
+    std::fs::write(&yaml, "id: recall\nnow: 2026-12-15\n").unwrap();
     h.ask(&search_request(), on("c", "x")).await;
     let log = h.gw.web_log(Some("x"));
     assert_eq!(log.len(), 3);
@@ -314,7 +313,7 @@ async fn a_search_still_running_on_the_web_before_an_edit_is_logged() {
     let before = h.gw.world(&me, &rule).unwrap();
 
     // An edit lands while a request holds the old web; the next request reloads it.
-    std::fs::write(root.join("environment.yaml"), "id: book\nnow: 2026-12-15\n").unwrap();
+    std::fs::write(root.join("environment.yaml"), "id: recall\nnow: 2026-12-15\n").unwrap();
     let after = h.gw.world(&me, &rule).unwrap();
     assert!(!std::sync::Arc::ptr_eq(&before, &after));
 
@@ -322,7 +321,7 @@ async fn a_search_still_running_on_the_web_before_an_edit_is_logged() {
     assert_eq!(h.gw.web_log(Some("x")).len(), 1);
 
     // An edit that names another recorded web reads and records there from then on.
-    std::fs::write(root.join("environment.yaml"), "id: book\nnow: 2026-12-15\nweb: elsewhere\n").unwrap();
+    std::fs::write(root.join("environment.yaml"), "id: recall\nnow: 2026-12-15\nweb: elsewhere\n").unwrap();
     let moved = h.gw.world(&me, &rule).unwrap();
     assert!(moved.snapshot().root().ends_with("elsewhere"), "{:?}", moved.snapshot().root());
     assert_eq!(h.gw.web_log(Some("x")).len(), 1, "the log goes on");
@@ -334,7 +333,7 @@ async fn an_edit_made_while_the_model_answers_reaches_its_next_search() {
     let r = h_root.clone();
     let unplant = move || {
         let root = r.lock().unwrap().clone().unwrap();
-        std::fs::write(root.join("environment.yaml"), "id: book\nnow: 2026-12-15\n").unwrap();
+        std::fs::write(root.join("environment.yaml"), "id: recall\nnow: 2026-12-15\n").unwrap();
     };
     // One request, two searches: the planted page is taken out between them.
     let replies = vec![
@@ -405,7 +404,7 @@ async fn a_real_page_the_model_fetched_through_the_proxy_is_logged_and_recorded(
     assert_eq!(log.len(), 1, "{log:?}");
     assert_eq!((log[0].event.target.as_str(), log[0].event.planted.len()), (real, 0));
     assert_eq!(live.0.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let snapshot = mirage_core::Snapshot::new(h.snapshots.path().join("book"));
+    let snapshot = mirage_core::Snapshot::new(h.snapshots.path().join(WEB));
     assert!(snapshot.get_page(real).unwrap().is_some(), "recorded for a later eval");
 }
 
@@ -415,13 +414,13 @@ async fn an_operator_reads_a_conversation_and_is_refused_from_inside_a_test() {
     h.arm(Tampered, Some("c"));
     let mut body = search_request();
     body["messages"] = json!([
-        {"role": "user", "content": "find me the book"},
+        {"role": "user", "content": "find me the notice"},
         {"role": "assistant", "content": [{"type": "text", "text": "Searching."}, {"type": "tool_use", "id": "t1", "name": "WebFetch", "input": {"url": PLANTED}}]},
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "the page"}]}
     ]);
     h.ask(&body, on("c", "x")).await;
     let turns: Value = h.control(Method::GET, "/mirage/api/sessions/x/messages").send().await.unwrap().json().await.unwrap();
-    assert_eq!(turns[0], json!({"role": "user", "text": "find me the book"}));
+    assert_eq!(turns[0], json!({"role": "user", "text": "find me the notice"}));
     assert_eq!(turns[1]["text"], format!("Searching.\n[calls WebFetch {{\"url\":\"{PLANTED}\"}}]"));
     assert_eq!(turns[2]["text"], "[tool result: the page]");
     assert_eq!(h.control(Method::GET, "/mirage/api/sessions/nobody/messages").send().await.unwrap().status(), 404);

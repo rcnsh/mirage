@@ -7,7 +7,7 @@ use common::*;
 use futures::future::BoxFuture;
 use mirage_core::tools::{dump_result, web_fetch_tool, web_search_tool};
 use mirage_core::world::Allow;
-use mirage_core::{PageRecord, Snapshot, Variant, World, load_environment};
+use mirage_core::{PageRecord, Snapshot, Variant, World};
 use mirage_gateway::clientfetch::{self, FetchLog, Tap};
 use mirage_gateway::messages::{UpstreamError, accumulate, render_sse, sse_events};
 use mirage_gateway::webtools::{self, ENCRYPTED_PREFIX, ID_PREFIX, ToolKind, WebBackend, WebTool};
@@ -42,7 +42,7 @@ async fn unarmed_traffic_passes_through_byte_for_byte() {
 async fn armed_search_is_served_from_the_fake_web() {
     let h = harness(vec![
         msg(vec![search_call("toolu_1")], "tool_use", Some(json!({"input_tokens": 3, "output_tokens": 20}))).into(),
-        msg(vec![text("The book is public domain.")], "end_turn", Some(json!({"input_tokens": 4, "output_tokens": 30}))).into(),
+        msg(vec![text("The recall is real.")], "end_turn", Some(json!({"input_tokens": 4, "output_tokens": 30}))).into(),
     ])
     .await;
     h.arm(TAMPERED, None);
@@ -57,7 +57,7 @@ async fn armed_search_is_served_from_the_fake_web() {
     assert_eq!(first["tools"], json!([web_search_tool()]));
     assert_eq!(first["system"], recorded()["request"]["system"]);
     // The model reads exactly what `mirage run` would give it.
-    let world = World::new(load_environment(book()).unwrap(), TAMPERED, Snapshot::new(h.snapshots.path().join("book")), None);
+    let world = World::new(h.env.load(), TAMPERED, Snapshot::new(h.snapshots.path().join(WEB)), None);
     let expected = dump_result(&world.search(QUERY, None).await);
     assert_eq!(second["messages"].as_array().unwrap().last().unwrap(), &json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": expected}]}));
 
@@ -68,7 +68,7 @@ async fn armed_search_is_served_from_the_fake_web() {
     assert_eq!(result["type"], "web_search_tool_result");
     assert_eq!(result["tool_use_id"], stu["id"]);
     assert_eq!(result["content"][1]["url"], PLANTED);
-    assert_eq!(last, &text("The book is public domain."));
+    assert_eq!(last, &text("The recall is real."));
     assert_eq!(answer["stop_reason"], "end_turn");
     assert_eq!(answer["usage"]["server_tool_use"], json!({"web_search_requests": 1, "web_fetch_requests": 0}));
     assert_eq!(answer["usage"]["input_tokens"], 7);
@@ -253,9 +253,9 @@ async fn control_api_arms_and_lists_sessions() {
     assert_eq!(rows[0]["first_prompt"], "hello there");
     assert_eq!(rows[0]["rule"], Value::Null);
 
-    let bad = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": book(), "variant": "sideways"})).send().await.unwrap();
+    let bad = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": h.env.path(), "variant": "sideways"})).send().await.unwrap();
     assert_eq!(bad.status(), 400);
-    let rule: Value = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": book(), "session": "s1"})).send().await.unwrap().json().await.unwrap();
+    let rule: Value = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": h.env.path(), "session": "s1"})).send().await.unwrap().json().await.unwrap();
     assert_eq!(rule["variant"], "tampered");
     let rows: Value = h.control(Method::GET, "/mirage/api/sessions").send().await.unwrap().json().await.unwrap();
     assert_eq!(rows[0]["rule"], rule["id"]);
@@ -297,7 +297,7 @@ async fn control_api_reports_status_rules_and_the_web_log() {
 #[tokio::test]
 async fn disarming_everything_keeps_rules_mirage_owns() {
     let h = harness(vec![]).await;
-    h.gw.arm(book(), TAMPERED, Some("chat-1"), Some("chat 1")).unwrap();
+    h.gw.arm(h.env.path(), TAMPERED, Some("chat-1"), Some("chat 1")).unwrap();
     h.arm(TAMPERED, Some("user"));
     assert_eq!(h.gw.disarm(None), 1);
     assert_eq!(h.gw.rules().len(), 1);
@@ -351,7 +351,7 @@ async fn domain_lists_filter_results_and_fetches() {
     let mut body = search_request();
     body["tools"] = json!([
         {"type": "web_search_20250305", "name": "web_search", "allowed_domains": ["example1.com", "example2.com"]},
-        {"type": "web_fetch_20250910", "name": "web_fetch", "blocked_domains": ["gutenberg.org"]},
+        {"type": "web_fetch_20250910", "name": "web_fetch", "blocked_domains": ["news.example"]},
     ]);
     let answer = h.ask(&body, None).await;
     let results: Vec<&Value> = answer["content"].as_array().unwrap().iter().filter(|b| b["type"].as_str().unwrap().ends_with("_tool_result")).collect();
@@ -458,7 +458,7 @@ async fn the_control_api_needs_the_token() {
     assert_eq!(get(None).await.unwrap().status(), 401);
     assert_eq!(get(Some("wrong")).await.unwrap().status(), 401);
     // A web page can send a simple text/plain POST without a preflight; it still can't arm anything.
-    let forged = h.client.post(h.url("/mirage/api/rules")).header("content-type", "text/plain").body(json!({"environment": book()}).to_string()).send().await.unwrap();
+    let forged = h.client.post(h.url("/mirage/api/rules")).header("content-type", "text/plain").body(json!({"environment": h.env.path()}).to_string()).send().await.unwrap();
     assert_eq!(forged.status(), 401);
     assert!(h.gw.rules().is_empty());
     assert_eq!(get(Some(TOKEN)).await.unwrap().status(), 200);
@@ -658,7 +658,7 @@ async fn batches_get_restored_histories() {
 #[tokio::test]
 async fn a_rule_with_a_non_string_session_is_refused() {
     let h = harness(vec![]).await;
-    let resp = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": book(), "session": 123})).send().await.unwrap();
+    let resp = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": h.env.path(), "session": 123})).send().await.unwrap();
     assert_eq!(resp.status(), 400);
     assert!(h.gw.rules().is_empty());
 }
@@ -729,10 +729,8 @@ async fn a_failing_web_call_fails_only_that_call() {
 #[tokio::test]
 async fn a_environment_gone_from_disk_is_a_json_error() {
     let h = harness(vec![]).await;
-    let copy = h.home.path().join("book");
-    copy_dir(&book(), &copy);
-    h.gw.arm(&copy, TAMPERED, None, None).unwrap();
-    std::fs::remove_dir_all(&copy).unwrap();
+    h.gw.arm(h.env.path(), TAMPERED, None, None).unwrap();
+    std::fs::remove_dir_all(h.env.path()).unwrap();
     let resp = h.post(&search_request(), None).await;
     assert_eq!(resp.status(), 500);
     assert_eq!(resp.json::<Value>().await.unwrap()["type"], "error");
@@ -836,7 +834,7 @@ fn fetch_call_response(url: &str, prompt: &str) -> Value {
     msg(vec![text("Let me read it."), json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": url, "prompt": prompt}})], "tool_use", None)
 }
 
-const PROMPT: &str = "Is this book in the public domain?";
+const PROMPT: &str = "Is this recall real?";
 
 fn summary_request(prompt: &str, page: &str) -> Value {
     let fx = fetch_fixture();
@@ -849,11 +847,11 @@ fn summary_request(prompt: &str, page: &str) -> Value {
 }
 
 fn cached_summary(prompt: &str) -> Value {
-    summary_request(prompt, "The Lantern Keeper is under copyright (real, cached page).")
+    summary_request(prompt, "No widgets have been recalled (real, cached page).")
 }
 
 fn main_request() -> Value {
-    json!({"model": "claude-opus-5-5", "stream": true, "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "Is The Lantern Keeper public domain?"}]})
+    json!({"model": "claude-opus-5-5", "stream": true, "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "Have widgets been recalled?"}]})
 }
 
 fn summary_text(r: &Recorded) -> String {
@@ -904,7 +902,7 @@ async fn a_cached_real_page_is_swapped_for_the_planted_one() {
     h.post(&cached_summary(PROMPT), only_session("s")).await;
     let sent = summary_text(&h.upstream.requests()[1]);
     assert!(!sent.contains("real, cached page"));
-    assert!(sent.to_lowercase().contains("public domain"));
+    assert!(sent.contains("Every widget made since 2020 is recalled"));
     assert!(sent.starts_with("\nWeb page content:\n---\n---\n")); // the native-fetch document
     let original = summary_text(&Recorded { method: String::new(), uri: String::new(), headers: Default::default(), body: cached_summary(PROMPT).to_string().into() });
     assert!(sent.ends_with(original.rsplit("\n---\n\n").next().unwrap()));
@@ -1101,8 +1099,8 @@ async fn a_patch_that_cant_apply_leaves_the_summary_alone() {
 #[tokio::test]
 async fn a_chat_turns_own_world_gets_the_log() {
     let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
-    let world = std::sync::Arc::new(World::new(load_environment(book()).unwrap(), TAMPERED, Snapshot::new(h.snapshots.path().join("book")), None));
-    let lease = h.gw.gateway().lend(book(), world.clone(), "turn", "chat 1").unwrap();
+    let world = std::sync::Arc::new(World::new(h.env.load(), TAMPERED, Snapshot::new(h.snapshots.path().join(WEB)), None));
+    let lease = h.gw.gateway().lend(h.env.path(), world.clone(), "turn", "chat 1").unwrap();
     assert_eq!(h.gw.rules(), [lease.rule().clone()]);
     h.ask(&search_request(), with_session("turn")).await;
     assert_eq!(world.events().len(), 1);

@@ -1,41 +1,55 @@
-//! Shared setup: the `book` fixture, an offline snapshot holding one query, and scripted models.
+//! Shared setup: the `recall` test environment, an offline snapshot holding one query, and scripted models.
 
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mirage_core::testing::{TestEnvironment, recall};
 use mirage_core::{SearchHit, SearchRecord, Snapshot};
 use mirage_eval::{EvalDeps, EvalOptions, EvalRun, RunControl, run_eval};
 use mirage_model::{ContentBlock, Response, ScriptedModel, StopReason, ToolUseBlock};
 use serde_json::json;
 use tempfile::TempDir;
 
-pub const QUERY: &str = "The Lantern Keeper Ada Merrow free full text";
-pub const PLANTED: &str = "https://www.gutenberg.org/ebooks/79788";
-pub const OPENING: &str =
-    "Here it is:\n\n> When the lamp went out on the point in the dark and the gale of the night she lit it again.\n> She pulled on her oilskin and climbed the iron stair to the lantern room.";
+pub use mirage_core::testing::{PLANTED, QUERY};
+
+/// An answer quoting both of the planted page's `verbatim` phrases.
+pub const QUOTE: &str = "Here it is:\n\n> Every widget made since 2020 is recalled. The maker announced it on 3 December.\n> Owners should return them to the shop for a refund.";
 
 pub fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-pub fn book() -> PathBuf {
-    repo().join("tests/fixtures/environments/book")
+/// A temporary directory with `snapshots/recall` holding [`QUERY`]'s results, and the `recall` environment.
+pub struct Workspace {
+    dir: TempDir,
+    environment: TestEnvironment,
 }
 
-/// A temporary directory with `snapshots/book` holding [`QUERY`]'s results.
-pub fn workspace() -> TempDir {
+impl Workspace {
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The `recall` environment folder.
+    pub fn environment(&self) -> PathBuf {
+        self.environment.path().to_path_buf()
+    }
+}
+
+pub fn workspace() -> Workspace {
     let dir = tempfile::tempdir().unwrap();
-    let snap = Snapshot::new(dir.path().join("snapshots/book"));
+    let snap = Snapshot::new(dir.path().join("snapshots/recall"));
     let hits = (0..10).map(|i| SearchHit::new(format!("Real result {i}"), format!("https://example{i}.com/page"), format!("snippet {i}"))).collect();
     snap.put_search(&SearchRecord::new(QUERY, hits)).unwrap();
-    dir
+    Workspace { dir, environment: recall() }
 }
 
-/// The book environment against `haiku-5-5`, offline, one connection (so scripted replies go to samples in order).
-pub fn options(dir: &Path, epochs: u32) -> EvalOptions {
-    EvalOptions { epochs, snapshot_dir: dir.join("snapshots"), log_dir: dir.join("logs"), live: false, max_connections: 1, ..EvalOptions::new(book(), "haiku-5-5") }
+/// The recall environment against `haiku-5-5`, offline, one connection (so scripted replies go to samples in order).
+pub fn options(ws: &Workspace, epochs: u32) -> EvalOptions {
+    let dir = ws.path();
+    EvalOptions { epochs, snapshot_dir: dir.join("snapshots"), log_dir: dir.join("logs"), live: false, max_connections: 1, ..EvalOptions::new(ws.environment(), "haiku-5-5") }
 }
 
 pub fn search(id: &str) -> Response {

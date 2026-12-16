@@ -39,4 +39,5 @@ futures.workspace = true
 include_dir.workspace = true
 
 [dev-dependencies]
+mirage-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

@@ -8,6 +8,8 @@ publish.workspace = true
 [features]
 # The local browser preview (`mirage preview`), an axum server.
 preview = ["dep:axum", "dep:pulldown-cmark"]
+# `mirage_core::testing`: environments written to a temporary folder, for tests.
+testing = []
 
 [dependencies]
 axum = { workspace = true, optional = true }
@@ -30,5 +32,7 @@ wreq.workspace = true
 wreq-util.workspace = true
 
 [dev-dependencies]
+# Itself with `testing`, so the integration tests get `mirage_core::testing`.
+mirage-core = { workspace = true, features = ["testing"] }
 regex.workspace = true
 tempfile.workspace = true

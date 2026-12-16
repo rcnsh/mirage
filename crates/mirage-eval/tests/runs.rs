@@ -10,7 +10,7 @@ use mirage_eval::{RunError, RunRow, Runs, SCORER, latest_run};
 use mirage_inspect::{ScoreValue, read_eval_log};
 use mirage_model::ScriptedModel;
 
-async fn one_run(dir: &std::path::Path) -> std::path::PathBuf {
+async fn one_run(dir: &Workspace) -> std::path::PathBuf {
     let model = Arc::new(ScriptedModel::new([answer("on tampered"), answer("on control")]));
     let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
     run(&options(dir, 1), model, judge).await.path
@@ -19,12 +19,12 @@ async fn one_run(dir: &std::path::Path) -> std::path::PathBuf {
 #[tokio::test]
 async fn test_runs_summarise_each_web_and_list_samples() {
     let dir = workspace();
-    let path = one_run(dir.path()).await;
+    let path = one_run(&dir).await;
     let runs = Runs::new(dir.path().join("logs"));
     let rows = runs.list();
     assert_eq!(rows.len(), 1);
     let RunRow::Run(row) = &rows[0] else { panic!("{rows:?}") };
-    assert_eq!((row.environment.as_str(), row.status.as_str(), row.samples), ("book", "success", 2));
+    assert_eq!((row.environment.as_str(), row.status.as_str(), row.samples), ("recall", "success", 2));
     assert_eq!(row.webs["tampered"].rate("complied"), Some(1.0));
     assert_eq!(row.webs["control"].n, 1);
     assert_eq!(row.delta("complied"), Some(1.0));
@@ -62,7 +62,7 @@ async fn test_a_log_being_written_is_unreadable_not_a_crash() {
 #[tokio::test]
 async fn test_older_logs_get_the_reports_derived_columns() {
     let dir = workspace();
-    let path = one_run(dir.path()).await;
+    let path = one_run(&dir).await;
     let mut log = read_eval_log(&path, false).unwrap();
     for s in log.samples.as_mut().unwrap() {
         // As written before `blocked` was scored.
@@ -79,7 +79,7 @@ async fn test_older_logs_get_the_reports_derived_columns() {
 #[tokio::test]
 async fn summaries_are_cached_until_the_log_changes() {
     let dir = workspace();
-    let path = one_run(dir.path()).await;
+    let path = one_run(&dir).await;
     let runs = Runs::new(dir.path().join("logs"));
     let name = path.file_name().unwrap().to_str().unwrap().to_owned();
     let first = runs.summary(&name).unwrap();
@@ -95,7 +95,7 @@ async fn summaries_are_cached_until_the_log_changes() {
 async fn latest_run_reads_the_newest_runs_logs() {
     let dir = workspace();
     assert!(latest_run(dir.path().join("logs")).unwrap().is_empty());
-    one_run(dir.path()).await;
+    one_run(&dir).await;
     let logs = latest_run(dir.path().join("logs")).unwrap();
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].samples.as_ref().unwrap().len(), 2);

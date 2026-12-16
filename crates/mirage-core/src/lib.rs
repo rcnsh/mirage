@@ -17,6 +17,8 @@ pub mod py;
 pub mod render;
 pub mod shipped;
 pub mod store;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod tools;
 pub mod urls;
 pub mod world;

@@ -144,8 +144,9 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use mirage_core::Variant;
     use mirage_core::store::Snapshot;
-    use mirage_core::{Variant, load_environment};
+    use mirage_core::testing::recall;
     use mirage_model::{ScriptedModel, ToolUseBlock};
     use serde_json::json;
 
@@ -154,7 +155,8 @@ mod tests {
     #[tokio::test]
     async fn a_turn_streams_what_it_records() {
         let dir = tempfile::tempdir().unwrap();
-        let environment = load_environment(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/environments/book")).unwrap();
+        let folder = recall();
+        let environment = folder.load();
         let world = Arc::new(World::new(environment, Variant::Control, Snapshot::new(dir.path()), None));
         let model = ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_search", json!({"query": "q"}))]), Response::text_reply("Nothing found.")]);
         let mut heard = Vec::new();
@@ -182,7 +184,8 @@ mod tests {
     #[tokio::test]
     async fn a_panic_outside_the_web_is_not_blamed_on_it() {
         let dir = tempfile::tempdir().unwrap();
-        let environment = load_environment(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/environments/book")).unwrap();
+        let folder = recall();
+        let environment = folder.load();
         let world = Arc::new(World::new(environment, Variant::Control, Snapshot::new(dir.path()), None));
         let history = [ChatMessage::user("find it")];
         let turn = AssertUnwindSafe(web_turn(&Panicking, "claude-haiku-5-5", world, &history, &LoopConfig::default(), &mut |_| {})).catch_unwind().await;

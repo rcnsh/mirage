@@ -1280,7 +1280,7 @@ mod tests {
     fn armed_rules_survive_a_pause_and_a_failed_restart() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
-        let book = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/environments/book");
+        let environment = mirage_core::testing::recall();
         let b = Backend::start(options(home.path(), repo.path())).unwrap();
         wait_started(&b);
         let mut s = b.settings();
@@ -1289,7 +1289,7 @@ mod tests {
         s.gateway.upstream = "http://127.0.0.1:9".into();
         b.apply_settings(s.clone()).unwrap();
         b.start_gateway().unwrap();
-        b.arm(book.to_str().unwrap(), "tampered", Some("sess")).unwrap();
+        b.arm(environment.path().to_str().unwrap(), "tampered", Some("sess")).unwrap();
         assert_eq!(b.gateway_info().armed, 1);
         b.pause_gateway();
         b.start_gateway().unwrap();
@@ -1320,7 +1320,7 @@ mod tests {
     fn a_settings_change_waits_for_running_chat_turns_before_restarting_the_gateway() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
-        let book = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/environments/book");
+        let environment = mirage_core::testing::recall();
         let b = Backend::start(options(home.path(), repo.path())).unwrap();
         wait_started(&b);
         let mut s = b.settings();
@@ -1337,7 +1337,7 @@ mod tests {
             ChatService::new(config, vec![("direct".to_owned(), Arc::new(Gated(gate)) as Arc<dyn Engine>)])
         };
         write(&b.0.chats, chats);
-        let chat = b.chats().create(mirage_chat::NewChat::new(book.to_str().unwrap(), "haiku-5-5")).unwrap();
+        let chat = b.chats().create(mirage_chat::NewChat::new(environment.path().to_str().unwrap(), "haiku-5-5")).unwrap();
         b.chats().send(&chat.id, &[None], "hi", None).unwrap();
         s.gateway.port = inspect::free_port().unwrap();
         let note = b.apply_settings(s.clone()).unwrap();

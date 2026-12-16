@@ -25,4 +25,5 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+mirage-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

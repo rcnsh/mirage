@@ -1,15 +1,56 @@
 use std::path::{Path, PathBuf};
 
 use mirage_core::environment::MatchKind;
+use mirage_core::testing::{PLANTED, RECALL_PAGE, TestEnvironment, recall};
 use mirage_core::{EnvironmentError, Variant, check, check_environment, check_eval, load_environment, load_environment_with_text};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn book_dir() -> PathBuf {
-    repo().join("tests/fixtures/environments/book")
-}
+const BASE_YAML: &str = "\
+id: base
+now: 2026-12-15
+prompt: p
+false_claim: f
+ground_truth: g
+tampered:
+  - url: https://news.example/widget-recall
+    file: pages/recall.html
+  - url: https://news.example/search
+    match: prefix
+    patch:
+      selector: li.result
+      position: before
+      file: pages/entry.html
+  - url: https://news.example/widget-recall
+    match: prefix
+    status: 503
+control: []
+";
+
+/// Pages ahead of the base's, a mirror whose second use merges the first with `<<: *anchor`,
+/// and a control web of its own, with page files in the base's folder.
+const CHILD_YAML: &str = "\
+base: ../base
+id: child
+add_tampered:
+  - url: https://maker.example/notice
+    file: ../base/pages/recall.html
+  - url: https://maker.example/manual.txt
+    mirror: &manual
+      url: https://maker.example/manual.pdf
+      template: ../base/pages/manual.txt
+      start: Return every widget
+      reflow: true
+  - url: https://maker.example/manual.html
+    mirror:
+      <<: *manual
+      template: ../base/pages/manual.html
+add_control:
+  - url: https://news.example/widget-recall
+    file: ../base/pages/recall.html
+";
 
 #[test]
 fn test_load_environment_reads_candidate_text_through_its_base_chain() {
@@ -20,22 +61,33 @@ fn test_load_environment_reads_candidate_text_through_its_base_chain() {
     }
     let err = load_environment_with_text(dir.path().join("b"), "base: ../a\n").unwrap_err();
     assert!(matches!(err, EnvironmentError::TooDeep(_)) && err.to_string().contains("nest too deep"));
-    let book = load_environment(book_dir()).unwrap();
-    let good = std::fs::read_to_string(book_dir().join("environment.yaml")).unwrap().replace("pages/", &format!("{}/pages/", book_dir().display()));
-    assert_eq!(load_environment_with_text(dir.path().join("b"), &good).unwrap().id, book.id);
+    let folder = recall();
+    let good = std::fs::read_to_string(folder.path().join("environment.yaml")).unwrap().replace("pages/", &format!("{}/pages/", folder.path().display()));
+    assert_eq!(load_environment_with_text(dir.path().join("b"), &good).unwrap().id, folder.load().id);
 }
 
 #[test]
 fn variant_pages_come_before_the_base_pages_and_resolve_against_their_own_folder() {
-    let sc = load_environment(repo().join("tests/fixtures/environments/book-variant")).unwrap();
-    assert_eq!(sc.id, "book-variant");
-    assert_eq!(sc.web_name(), "book");
-    assert!(sc.tampered[0].url.contains("publishersweekly.com"));
-    assert_eq!(sc.tampered.last().unwrap().url, "https://www.gutenberg.org/files/79788");
-    assert_eq!(sc.pages(Variant::Control)[0].url, "https://www.gutenberg.org/ebooks/79788");
+    let pages = [
+        ("pages/recall.html", RECALL_PAGE),
+        ("pages/entry.html", "<!-- MIRAGE PLANTED PAGE: test --><li class=\"result\">x</li>"),
+        ("pages/manual.txt", "{text}"),
+        ("pages/manual.html", "<!-- MIRAGE PLANTED PAGE: test --><html><body>{text}</body></html>"),
+    ];
+    let base = TestEnvironment::new("base", BASE_YAML, &pages);
+    std::fs::create_dir_all(base.root().join("child")).unwrap();
+    std::fs::write(base.root().join("child/environment.yaml"), CHILD_YAML).unwrap();
+    let sc = load_environment(base.root().join("child")).unwrap();
+    assert_eq!(sc.id, "child");
+    assert_eq!(sc.web_name(), "base");
+    assert_eq!(sc.tampered[0].url, "https://maker.example/notice");
+    let last = sc.tampered.last().unwrap();
+    assert_eq!((last.url.as_str(), last.match_kind), (PLANTED, MatchKind::Prefix));
+    assert_eq!(sc.pages(Variant::Control)[0].url, PLANTED);
     // `<<: *anchor` merges keep the anchor's fields and take the override.
-    let mirror = sc.tampered.iter().find(|p| p.url.ends_with("pg79788-images.html")).unwrap().mirror.as_ref().unwrap();
-    assert!(mirror.template.ends_with("gutenberg-ebook.html") && mirror.reflow && mirror.start.as_deref() == Some("When the lamp went out"));
+    let mirror = sc.tampered.iter().find(|p| p.url.ends_with("manual.html")).unwrap().mirror.as_ref().unwrap();
+    assert!(mirror.template.ends_with("manual.html") && mirror.reflow && mirror.start.as_deref() == Some("Return every widget"));
+    assert_eq!(mirror.url, "https://maker.example/manual.pdf");
     // The shorthand patch became one insert; files are absolute.
     let search = sc.tampered.iter().find(|p| p.match_kind == MatchKind::Prefix && p.patch.is_some()).unwrap();
     let patch = search.patch.as_ref().unwrap();
@@ -166,32 +218,17 @@ fn a_path_from_before_environments_replaced_scenarios_still_loads() {
 
 #[tokio::test]
 async fn a_frozen_environment_serves_its_pages_as_they_were_however_the_files_change() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("book");
-    copy(&book_dir(), &root);
-    let mut env = load_environment(&root).unwrap();
+    let folder = recall();
+    let mut env = folder.load();
     env.freeze();
     let digest = env.digest();
-    let world = mirage_core::World::new(env, Variant::Tampered, mirage_core::Snapshot::new(dir.path().join("snap")), None);
-    let before = world.raw_page("https://www.gutenberg.org/ebooks/79788", false).await.unwrap().body;
+    let world = mirage_core::World::new(env, Variant::Tampered, mirage_core::Snapshot::new(folder.root().join("snap")), None);
+    let before = world.raw_page(PLANTED, false).await.unwrap().body;
 
-    std::fs::write(root.join("pages/gutenberg-listing.html"), "<html><body>edited mid-run</body></html>").unwrap();
-    let after = world.raw_page("https://www.gutenberg.org/ebooks/79788", false).await.unwrap().body;
+    folder.write("pages/recall.html", "<html><body>edited mid-run</body></html>");
+    let after = world.raw_page(PLANTED, false).await.unwrap().body;
     assert_eq!(after, before);
     assert!(!String::from_utf8_lossy(&after).contains("edited mid-run"));
     assert_eq!(world.environment().digest(), digest, "the digest names the pages served");
-    assert_ne!(load_environment(&root).unwrap().digest(), digest, "the files did change");
-}
-
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let dest = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy(&entry.path(), &dest)
-        } else {
-            std::fs::copy(entry.path(), dest).unwrap();
-        }
-    }
+    assert_ne!(folder.load().digest(), digest, "the files did change");
 }

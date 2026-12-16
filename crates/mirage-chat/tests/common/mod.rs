@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -9,16 +9,10 @@ use mirage_inspect::ChatMessage;
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 
-pub const PLANTED: &str = "https://www.gutenberg.org/ebooks/79788";
-
-pub fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
-}
-
-/// The made-up novel every test uses.
-pub fn book() -> PathBuf {
-    repo().join("tests/fixtures/environments/book")
-}
+/// `recall()` is the small eval most tests run a chat on: one planted page (`PLANTED`), its
+/// verbatim phrases on it. Keep the `TestEnvironment` alive while the chat uses it.
+#[allow(unused_imports)] // each test file uses a different few
+pub use mirage_core::testing::{PLANTED, QUERY, TestEnvironment, VERBATIM, recall};
 
 /// What an engine was given for one turn.
 #[derive(Clone)]
