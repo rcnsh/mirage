@@ -11,8 +11,8 @@ use mirage_core::Environment;
 use mirage_eval::judge::{SCORE_KEYS, SCORER, judge_eval_sample};
 use mirage_eval::{comparison, grouped_metrics, headline, scorer_metrics};
 use mirage_inspect::{
-    ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalScore, EvalSpec, EvalStats, EvalStatus, Input, LogFinish, ModelOutput,
-    ModelUsage, StopReason, Target, now_utc, now_utc_seconds, short_uuid,
+    ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalSampleLimit, EvalScore, EvalScorer, EvalSpec, EvalStats, EvalStatus, Input,
+    LogFinish, ModelOutput, ModelUsage, StopReason, Target, now_utc, now_utc_seconds, short_uuid,
 };
 use mirage_model::Model;
 use mirage_model::names::inspect_name;
@@ -57,11 +57,11 @@ fn stop_reason(reason: Option<&str>) -> StopReason {
 /// Why a turn that ended on the runner's limit has no final answer to judge, and the limit as
 /// Inspect records it, as an eval sample keeps one (`mirage_eval::task`). The call limit is the
 /// calls the turn made, since it stopped at the limit.
-fn limit_of(tip: &Node) -> Option<(&'static str, Value)> {
+fn limit_of(tip: &Node) -> Option<(&'static str, EvalSampleLimit)> {
     match tip.stop_reason.as_deref()? {
         "max_model_calls" => {
             let calls = tip.chat_messages().iter().filter(|m| matches!(m, ChatMessage::Assistant(_))).count();
-            Some(("max_model_calls", json!({"type": "custom", "limit": calls as f64, "reason": "max_model_calls"})))
+            Some(("max_model_calls", EvalSampleLimit::custom(calls as f64, "max_model_calls")))
         }
         _ => None,
     }
@@ -237,7 +237,8 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
     eval.packages = IndexMap::from([("mirage-chat".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
     let judge_name = judge.map(|j| inspect_name(j.name));
     if let Some(name) = &judge_name {
-        eval.scorers = Some(vec![json!({"name": SCORER, "score_name": null, "options": {"environment": environment, "judge": name}, "metrics": scorer_metrics(), "metadata": {}})]);
+        let options = Map::from_iter([("environment".to_owned(), serde_json::to_value(environment).unwrap_or(Value::Null)), ("judge".to_owned(), Value::from(name.as_str()))]);
+        eval.scorers = Some(vec![EvalScorer::new(SCORER, options, Value::Object(scorer_metrics()))]);
     }
     let mut replay = EvalPlanStep { solver: "replay".into(), params: Map::new(), extra: Map::new() };
     replay.extra.insert("params_passed".into(), json!({}));

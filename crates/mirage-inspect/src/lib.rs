@@ -37,14 +37,14 @@ pub const INSPECT_VERSION: &str = "0.3.297";
 pub use eval_file::{EvalLogReader, EvalLogWriter, LogFinish, SampleKey, Samples, sample_member, write_eval_file};
 pub use ids::{log_file_name, now_utc, now_utc_seconds, short_uuid};
 pub use log::{
-    EvalConfig, EvalDataset, EvalLog, EvalMetric, EvalPlan, EvalPlanStep, EvalResults, EvalRevision, EvalSampleReductions, EvalSampleScore, EvalScore, EvalSpec, EvalStats, EvalStatus,
+    EvalConfig, EvalDataset, EvalLog, EvalMetric, EvalPlan, EvalPlanStep, EvalResults, EvalRevision, EvalSampleReductions, EvalSampleScore, EvalScore, EvalScorer, EvalSpec, EvalStats, EvalStatus,
     LOG_SCHEMA_VERSION,
 };
 pub use message::{
     AssistantMessage, ChatMessage, Content, ContentImage, ContentReasoning, ContentText, Extra, MessageContent, SystemMessage, ToolCall, ToolCallContent, ToolCallError, ToolMessage, UserMessage,
 };
 pub use output::{ChatCompletionChoice, ModelOutput, ModelUsage, StopReason};
-pub use sample::{EvalError, EvalSample, EvalSampleSummary, Input, SampleId, Target};
+pub use sample::{EvalError, EvalSample, EvalSampleLimit, EvalSampleSummary, Input, SampleId, Target};
 pub use score::{Score, ScoreValue};
 
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +77,17 @@ impl Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Reads an optional field that Inspect writes as `null` when unset and older versions leave out,
+/// as `Some(None)` for `null` (a missing one is `None`, through `#[serde(default)]`), so a round
+/// trip writes back what it read. Pair with `skip_serializing_if = "Option::is_none"`.
+fn nullable<'de, D, T>(d: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(d).map(Some)
+}
 
 /// Read a log (`.eval` or `.json`). With `header_only` the samples are skipped (a `.json` log is
 /// still parsed whole, as Inspect does).

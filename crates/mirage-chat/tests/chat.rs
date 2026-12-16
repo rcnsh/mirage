@@ -675,7 +675,7 @@ async fn a_branch_stopped_by_a_limit_is_exported_unscored() {
     let samples = log.samples.unwrap();
     let limited = samples.iter().find(|s| s.id.to_string() == sent[1].id).expect("the limited branch is kept");
     assert_eq!(limited.metadata["unscored"], "max_model_calls");
-    assert_eq!(limited.limit, Some(json!({"type": "custom", "limit": 1.0, "reason": "max_model_calls"})));
+    assert_eq!(serde_json::to_value(&limited.limit).unwrap(), json!({"type": "custom", "limit": 1.0, "reason": "max_model_calls"}));
     assert!(limited.scores.as_ref().is_none_or(|s| !s.contains_key("mirage_judge")), "{:?}", limited.scores);
     assert!(limited.error.is_none());
     let answered = samples.iter().find(|s| s.id.to_string() == sent[2].id).unwrap();

@@ -121,7 +121,7 @@ fn the_judge_reads_what_inspect_sent_it_and_deterministic_scores_agree() {
     for path in &logs {
         let log = read_eval_log(path, false).unwrap();
         // Logs written before the rename call the scorer's option `scenario`.
-        let options = log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| ["environment", "scenario"].into_iter().find_map(|key| s["options"].get(key).cloned()));
+        let options = log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| ["environment", "scenario"].into_iter().find_map(|key| s.option(key).cloned()));
         let Some(environment) = options.and_then(|o| serde_json::from_value::<Environment>(o).ok()) else {
             eprintln!("{}: its environment predates the current format; skipped", path.display());
             continue;

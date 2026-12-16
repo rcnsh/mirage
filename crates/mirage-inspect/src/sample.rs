@@ -170,11 +170,38 @@ pub struct EvalSample {
     pub events_data: Option<Value>,
     /// The limit that stopped the sample, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<Value>,
+    pub limit: Option<EvalSampleLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_count: Option<u64>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// The limit that stopped a sample (Inspect's `EvalSampleLimit`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalSampleLimit {
+    /// Which limit: `context`, `time`, `working`, `message`, `token`, `turn`, `cost`, `operator`
+    /// or `custom` (mirage's model-call limit).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The limit's value (a float in Inspect; kept as written).
+    pub limit: serde_json::Number,
+    /// Why, for a custom limit (mirage writes `max_model_calls`); `Some(None)` is a `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::nullable")]
+    pub reason: Option<Option<String>>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl EvalSampleLimit {
+    /// A custom limit of `limit`, for `reason`.
+    pub fn custom(limit: f64, reason: &str) -> Self {
+        Self { kind: "custom".into(), limit: serde_json::Number::from_f64(limit).unwrap_or_else(|| 0.into()), reason: Some(Some(reason.into())), extra: Extra::new() }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_ref().and_then(Option::as_deref)
+    }
 }
 
 /// The light view of a sample that `summaries.json` and the journal hold.
@@ -249,8 +276,8 @@ impl EvalSample {
                 extra.insert(key.into(), value.clone());
             }
         }
-        if let Some(reason) = self.limit.as_ref().and_then(|l| l.get("reason")).filter(|r| !r.is_null()) {
-            extra.insert("limit_reason".into(), reason.clone());
+        if let Some(reason) = self.limit.as_ref().and_then(EvalSampleLimit::reason) {
+            extra.insert("limit_reason".into(), reason.into());
         }
         EvalSampleSummary {
             id: self.id.clone(),
@@ -271,7 +298,7 @@ impl EvalSample {
             working_time: self.working_time,
             uuid: self.uuid.clone(),
             error: self.error.as_ref().map(|e| e.message.clone()),
-            limit: self.limit.as_ref().and_then(|l| l.get("type")).and_then(Value::as_str).map(String::from),
+            limit: self.limit.as_ref().map(|l| l.kind.clone()),
             retries: self.error_retries.as_ref().map(|r| r.len() as u64),
             completed: true,
             message_count: Some(self.messages.len() as u64),
@@ -465,6 +492,35 @@ fn thin_part(part: &Content) -> Content {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A limit and a scorer read and write back byte for byte, whichever optional fields were
+    /// left out, written as `null` or set, and an int limit stays an int.
+    #[test]
+    fn limits_and_scorers_round_trip_as_written() {
+        for text in [
+            r#"{"type":"custom","limit":1.0,"reason":"max_model_calls"}"#,
+            r#"{"type":"token","limit":100}"#,
+            r#"{"type":"message","limit":50.0,"reason":null}"#,
+            r#"{"type":"time","limit":2.5,"reason":null,"newer":true}"#,
+        ] {
+            let limit: EvalSampleLimit = serde_json::from_str(text).unwrap();
+            assert_eq!(serde_json::to_string(&limit).unwrap(), text);
+        }
+        for text in [
+            r#"{"name":"mirage_judge","score_name":null,"options":{"judge":"j"},"metrics":{"a":[]},"metadata":{}}"#,
+            r#"{"name":"judge","options":{},"metrics":[{"name":"mean"}],"metadata":{}}"#,
+            r#"{"name":"judge","score_name":"s","options":null,"metrics":null,"metadata":null}"#,
+            r#"{"name":"judge"}"#,
+        ] {
+            let scorer: crate::EvalScorer = serde_json::from_str(text).unwrap();
+            assert_eq!(serde_json::to_string(&scorer).unwrap(), text);
+        }
+        let made = crate::EvalScorer::new("mirage_judge", Map::from_iter([("judge".to_owned(), Value::from("j"))]), serde_json::json!({"a": []}));
+        assert_eq!(serde_json::to_string(&made).unwrap(), r#"{"name":"mirage_judge","score_name":null,"options":{"judge":"j"},"metrics":{"a":[]},"metadata":{}}"#);
+        assert_eq!(made.option("judge"), Some(&Value::from("j")));
+        let custom = EvalSampleLimit::custom(3.0, "max_model_calls");
+        assert_eq!((serde_json::to_string(&custom).unwrap().as_str(), custom.reason()), (r#"{"type":"custom","limit":3.0,"reason":"max_model_calls"}"#, Some("max_model_calls")));
+    }
 
     #[test]
     fn thin_text_matches_textwrap_shorten() {

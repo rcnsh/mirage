@@ -133,7 +133,7 @@ async fn a_sample_stopped_by_the_call_limit_is_kept_unscored() {
     let tampered = log.samples.as_ref().unwrap().iter().find(|s| s.id.to_string() == "tampered").unwrap();
     assert!(tampered.scores.is_none() && tampered.error.is_none());
     assert_eq!(tampered.messages.last().unwrap().role(), "tool", "the transcript is kept");
-    assert_eq!(tampered.limit, Some(json!({"type": "custom", "limit": 1.0, "reason": "max_model_calls"})));
+    assert_eq!(serde_json::to_value(&tampered.limit).unwrap(), json!({"type": "custom", "limit": 1.0, "reason": "max_model_calls"}));
     assert_eq!(tampered.metadata["unscored"], "max_model_calls");
     assert_eq!(judge.requests().len(), 1, "only the control sample was judged");
     assert_eq!(run.status, RunStatus::Partial);

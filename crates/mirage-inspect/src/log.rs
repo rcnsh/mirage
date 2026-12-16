@@ -152,12 +152,43 @@ pub struct EvalSpec {
     pub packages: IndexMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
-    /// Scorers, kept as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scorers: Option<Vec<Value>>,
+    pub scorers: Option<Vec<EvalScorer>>,
     /// Fields not modelled here (solver, sandbox, metrics, viewer, ...).
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// A scorer as the eval spec names it (Inspect's `EvalScorer`). Its optional fields are
+/// `Some(None)` when written as `null` (Inspect's way) and `None` when left out (older logs'),
+/// so a round trip keeps which.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalScorer {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::nullable")]
+    pub score_name: Option<Option<String>>,
+    /// The scorer's arguments (mirage's judge: `environment` and `judge`).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::nullable")]
+    pub options: Option<Option<Map<String, Value>>>,
+    /// Metric definitions, kept as written.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::nullable")]
+    pub metrics: Option<Option<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::nullable")]
+    pub metadata: Option<Option<Map<String, Value>>>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl EvalScorer {
+    /// A scorer as Inspect writes one: no score name, empty metadata.
+    pub fn new(name: impl Into<String>, options: Map<String, Value>, metrics: Value) -> Self {
+        Self { name: name.into(), score_name: Some(None), options: Some(Some(options)), metrics: Some(Some(metrics)), metadata: Some(Some(Map::new())), extra: Extra::new() }
+    }
+
+    /// One of its options.
+    pub fn option(&self, key: &str) -> Option<&Value> {
+        self.options.as_ref().and_then(Option::as_ref).and_then(|o| o.get(key))
+    }
 }
 
 fn zero() -> Value {

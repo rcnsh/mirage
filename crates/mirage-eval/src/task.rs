@@ -11,8 +11,9 @@ use futures::StreamExt;
 use indexmap::IndexMap;
 use mirage_core::{Environment, EnvironmentError, Live, Snapshot, VARIANTS, Variant, World, check_eval, load_environment};
 use mirage_inspect::{
-    ChatMessage, EvalConfig, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalMetric, EvalPlan, EvalPlanStep, EvalResults, EvalRevision, EvalSample, EvalSampleReductions, EvalSampleScore,
-    EvalScore, EvalSpec, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, Score, ScoreValue, StopReason, Target, UserMessage, now_utc, now_utc_seconds, short_uuid,
+    ChatMessage, EvalConfig, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalMetric, EvalPlan, EvalPlanStep, EvalResults, EvalRevision, EvalSample, EvalSampleLimit, EvalSampleReductions,
+    EvalSampleScore, EvalScore, EvalScorer, EvalSpec, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, Score, ScoreValue, StopReason, Target, UserMessage, now_utc, now_utc_seconds,
+    short_uuid,
 };
 use mirage_model::names::{api_id, inspect_name};
 use mirage_model::{LoopConfig, LoopEnd, Model, ModelProvenance, Request, Response};
@@ -605,7 +606,7 @@ impl SampleContext {
             Ok(LoopEnd::ContentFiltered { .. }) => (true, None),
             // The runner's limit, not the model's answer: there is no final answer to judge.
             Ok(LoopEnd::MaxModelCalls) => {
-                limit = Some(json!({"type": "custom", "limit": f64::from(self.loop_config.max_model_calls), "reason": "max_model_calls"}));
+                limit = Some(EvalSampleLimit::custom(f64::from(self.loop_config.max_model_calls), "max_model_calls"));
                 metadata.insert("unscored".into(), "max_model_calls".into());
                 (false, None)
             }
@@ -748,7 +749,7 @@ fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str,
         ("environment_digest".to_owned(), Value::from(environment.digest())),
         ("provenance".to_owned(), provenance(options, environment, deps)),
     ]));
-    eval.scorers = Some(vec![json!({"name": SCORER, "score_name": null, "options": scorer_params(environment, judge_name), "metrics": scorer_metrics(), "metadata": {}})]);
+    eval.scorers = Some(vec![EvalScorer::new(SCORER, scorer_params(environment, judge_name), Value::Object(scorer_metrics()))]);
     eval
 }
 

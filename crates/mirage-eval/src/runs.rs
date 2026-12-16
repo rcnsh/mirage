@@ -486,10 +486,7 @@ fn sample_view(s: &EvalSample) -> SampleView {
     let score = s.scores.as_ref().and_then(|m| m.get(SCORER));
     let stop_reason = s.output.stop_reason();
     let text = |m: &Map<String, Value>, k: &str| m.get(k).and_then(Value::as_str).map(str::to_owned);
-    let limit = s.limit.as_ref().map(|l| SampleLimit {
-        reason: l.get("reason").and_then(Value::as_str).or_else(|| s.metadata.get("unscored").and_then(Value::as_str)).unwrap_or("limit").to_owned(),
-        limit: l.get("limit").and_then(Value::as_f64),
-    });
+    let limit = s.limit.as_ref().map(|l| SampleLimit { reason: l.reason().or_else(|| s.metadata.get("unscored").and_then(Value::as_str)).unwrap_or("limit").to_owned(), limit: l.limit.as_f64() });
     SampleView {
         id: s.id.clone(),
         epoch: s.epoch,

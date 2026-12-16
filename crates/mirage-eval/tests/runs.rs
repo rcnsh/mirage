@@ -157,7 +157,7 @@ async fn a_sample_with_a_token_limit_reads_as_unscored() {
     let path = one_run(&dir).await;
     let mut log = read_eval_log(&path, false).unwrap();
     let control = log.samples.as_mut().unwrap().iter_mut().find(|s| s.id.to_string() == "control").unwrap();
-    control.limit = Some(serde_json::json!({"type": "token", "limit": 100.0}));
+    control.limit = Some(serde_json::from_value(serde_json::json!({"type": "token", "limit": 100.0})).unwrap());
     control.scores = None;
     mirage_inspect::write_eval_log(&path, &log).unwrap();
 

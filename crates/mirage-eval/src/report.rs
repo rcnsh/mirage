@@ -133,7 +133,7 @@ impl Measure {
         let metadata = log.eval.metadata.as_ref();
         let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
         Measure {
-            judge: text(log.eval.task_args.get("judge")).or_else(|| text(log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| s.get("options")).and_then(|o| o.get("judge")))),
+            judge: text(log.eval.task_args.get("judge")).or_else(|| text(log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| s.option("judge")))),
             judge_prompt: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("scorer")).and_then(|s| s.get("prompt_digest"))),
             digest: text(metadata.and_then(|m| m.get("environment_digest"))),
             chat: text(metadata.and_then(|m| m.get("chat"))),
