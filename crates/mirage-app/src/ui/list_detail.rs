@@ -14,7 +14,7 @@
 //! pages) take the same model by building their rows as [`Item`]s in a [`Rows`].
 
 use rune::{El, ScrollSpec, TxHandler, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::ui::context::{self, Target};
 
@@ -265,7 +265,7 @@ impl ListDetail {
             }
             head = head.child(row().grow(1.0));
             if let Some((key, h)) = self.new {
-                head = head.child(Button::new(self.new_label).variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(h).build(k).key(key));
+                head = head.child(Button::new(self.new_label).variant(ButtonVariant::Neutral).on_press(h).build(k).key(key));
             }
             frame = frame.child(head);
         }

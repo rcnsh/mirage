@@ -172,8 +172,9 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if l.picked.is_empty() {
         picks = picks.child(ui::faint(k, "No environments loaded."));
     }
-    let input =
-        |edit: &rune::TextEdit, lens: fn(&mut State) -> &mut rune::TextEdit, key: &str| TextInput::new(edit).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned());
+    let input = |edit: &rune::TextEdit, lens: fn(&mut State) -> &mut rune::TextEdit, key: &str, name: &str| {
+        TextInput::new(edit).label(name.to_owned()).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned())
+    };
     let models = models_field(s, k, layer);
     let judge = model_picker::picker(s, k, layer, "run-judge", &l.judge, |s| Some(&mut s.run_sheet.judge), model_picker::nothing, start);
     let mut form = col()
@@ -186,7 +187,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
             row()
                 .w_full()
                 .gap(12.0)
-                .child(col().w(110.0).child(ui::field(k, "Epochs", input(&l.epochs, |s| &mut s.run_sheet.epochs, "run-epochs"))))
+                .child(col().w(110.0).child(ui::field(k, "Epochs", input(&l.epochs, |s| &mut s.run_sheet.epochs, "run-epochs", "Epochs"))))
                 .child(col().grow(1.0).shrink().w(0.0).child(ui::field(k, "Judge", judge))),
         )
         .child(ui::field(
@@ -246,7 +247,6 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     let add = Button::new("Add model")
         .variant(ButtonVariant::Ghost)
-        .control_size(rune_kit::ControlSize::Small)
         .leading_with(|ink| rune::icon(&rune_kit::glyphs::PLUS, 12.0).color(ink))
         .on_press(|s: &mut State| {
             // The newest model of a family not in the list yet; else a slug to type.

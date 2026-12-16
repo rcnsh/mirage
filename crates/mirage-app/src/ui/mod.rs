@@ -91,6 +91,12 @@ pub fn dot(color: rune::Color) -> El {
     el().size(8.0, 8.0).radius(4.0).fill(color)
 }
 
+/// A danger dot with a word beside it ("problems"), for a list row's trailing slot: the state
+/// reads without its colour, to a screen reader and to anyone who can't tell red apart.
+pub fn problem_mark(k: &Kit, word: &str) -> El {
+    row().gap(4.0).items_center().child(dot(k.c.danger.icon).a11y_hidden()).child(text(word.to_owned()).font(k.ty.text_small).color(k.c.text_muted))
+}
+
 pub fn pair(k: &Kit, label: &str, value: impl Into<String>) -> El {
     row()
         .gap(8.0)

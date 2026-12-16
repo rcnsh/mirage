@@ -74,7 +74,14 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(text(status).font(k.ty.ui).color(if failed { k.c.text_base } else { k.c.text_muted }).shrink().truncate().selectable(true).key("gw-status"));
     if let Some(help) = help {
         // A kit tooltip rather than `El::help`: AppKit's hover delay is too long here.
-        let icon = rune::icon(&rune_kit::glyphs::INFO, 14.0).color(k.c.icon_faint).key("gw-help").on_hover_change(|s: &mut State, on, _: &mut Tx| s.gw_help_hover = on);
+        // Hovering shows the fix; a screen reader reads it as the icon's description. (Keyboard
+        // users find the same fix in full on Connections, with Retry and Settings.)
+        let icon = rune::icon(&rune_kit::glyphs::INFO, 14.0)
+            .color(k.c.icon_faint)
+            .key("gw-help")
+            .label("How to fix it")
+            .description(help.clone())
+            .on_hover_change(|s: &mut State, on, _: &mut Tx| s.gw_help_hover = on);
         let style = TooltipStyle::from_kit(k, TooltipAppearance::Large).padding(10.0, 8.0).max_width(280.0).font(k.ty.ui);
         line = line.child(Tooltip::new("gw-tip").trigger(icon).label(help).placement(Placement::BottomStart).open(s.gw_help_hover).render(&style, layer));
     }

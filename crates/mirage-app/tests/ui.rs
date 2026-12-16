@@ -1164,3 +1164,59 @@ fn the_keyboard_goes_back_from_a_run_to_the_list() {
     press(&mut rt, rune::Key::Enter);
     assert!(rt.state.runs.open.is_none(), "Return on Runs › goes back to the list");
 }
+
+/// What Rune's accessibility audit may still report: (scene, rule, element key, a phrase of the
+/// detail, why). A key ending in `*` matches a prefix; `"*"` as the scene matches every scene.
+/// Anything else the audit finds fails [`every_scene_passes_the_accessibility_audit`], so a new
+/// unnamed control, tiny target or faint text fails the build. Entries for other screens' files
+/// (chat, connections, environments) are leftovers to fix there, then delete here.
+const AUDIT_ALLOWED: &[(&str, rune::A11yAuditRule, Option<&str>, &str, &str)] = {
+    use rune::A11yAuditRule::*;
+    &[
+        ("*", SmallTarget, Some("close"), "", "rune-kit's Dialog close button is 20 points; Escape and each dialog's Cancel do the same"),
+        ("chat-fork", UnnamedControl, Some("turn-*"), "", "leftover in screens/chat.rs: a chat turn is a pressable card with no name"),
+        ("chat-fork", SmallTarget, Some("judge-open-run"), "", "leftover in screens/chat.rs: a Small button in the judged panel"),
+        ("environments", UnnamedControl, Some("input"), "multiline", "leftover in screens/environments.rs: the YAML editor has no name"),
+        ("environments", LowTextContrast, Some("eof"), "", "rune-kit's code editor end-of-file mark, decoration"),
+        ("connections", SmallTarget, None, "30.5x20", "leftover in screens/connections.rs: the connection's ⋯ menu trigger"),
+        ("runs", LowTextContrast, None, "3.87:1", "the disabled Open button's label: rune-kit dims it with layer opacity, which the audit doesn't count as disabled; WCAG exempts disabled controls"),
+    ]
+};
+
+/// A kit text field takes presses over its whole frame (28 points tall), not just the line of
+/// text the audit measures inside it.
+fn field_editor(issue: &rune::A11yIssue) -> bool {
+    issue.rule == rune::A11yAuditRule::SmallTarget && (issue.role.ends_with("text-input") || issue.role == "password-input")
+}
+
+fn allowed(scene: &str, issue: &rune::A11yIssue) -> bool {
+    field_editor(issue)
+        || AUDIT_ALLOWED.iter().any(|(s, rule, key, detail, _)| {
+            let key_matches = match (key, issue.key.as_deref()) {
+                (None, None) => true,
+                (Some(k), Some(got)) => k.strip_suffix('*').map_or(*k == got, |prefix| got.starts_with(prefix)),
+                _ => false,
+            };
+            (*s == "*" || *s == scene) && *rule == issue.rule && key_matches && (issue.detail.contains(detail) || issue.role.contains(detail))
+        })
+}
+
+#[test]
+fn every_scene_passes_the_accessibility_audit() {
+    let options = rune::A11yAuditOptions::all();
+    let mut found = Vec::new();
+    for (name, _) in SCENES {
+        for dark in [false, true] {
+            for size in [(1280.0, 800.0), (900.0, 560.0)] {
+                let rt = scene_in(name, dark, size, |_| {});
+                for issue in rt.a11y_audit_with(&options) {
+                    if !allowed(name, &issue) {
+                        found.push(format!("{name} {} {size:?}: {} {} {:?}: {}", if dark { "dark" } else { "light" }, issue.rule, issue.role, issue.key, issue.detail));
+                    }
+                }
+            }
+        }
+    }
+    found.dedup();
+    assert!(found.is_empty(), "{} accessibility issues:\n{}", found.len(), found.join("\n"));
+}

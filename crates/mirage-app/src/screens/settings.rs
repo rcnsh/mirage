@@ -670,6 +670,8 @@ fn switch(k: &Kit, on: bool, name: &str, key: &str, toggle: fn(&mut State)) -> E
         })
         .build(k)
         .key(key)
+        // The track is 16 points tall; the switch takes presses over a 24-point box around it.
+        .min_h(24.0)
 }
 
 fn general(f: &SettingsScreen, k: &Kit) -> Vec<El> {
@@ -837,7 +839,8 @@ fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
                 let _ = tx.open_url(url);
             })
             .build(k)
-            .key(format!("settings-{}-get-key", kind.slug()));
+            .key(format!("settings-{}-get-key", kind.slug()))
+            .min_h(24.0);
         b = b.child(row().gap(6.0).items_center().child(get).child(ui::faint(k, note)));
     }
     // One Keychain problem covers every key; a tab shows at most one key block, so each says it.
