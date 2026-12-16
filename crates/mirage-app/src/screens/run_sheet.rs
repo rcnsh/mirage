@@ -19,12 +19,16 @@ pub fn open(s: &mut State, environment: Option<&str>) {
         s.run_sheet.picked.insert(name.to_owned(), true);
     }
     s.run_sheet.error = None;
+    s.run_sheet.starting = false;
+    s.run_sheet.session += 1;
     s.run_sheet.open = true;
     s.load_environments();
 }
 
 pub fn close(s: &mut State) {
     s.run_sheet.open = false;
+    s.run_sheet.starting = false;
+    s.run_sheet.session += 1;
 }
 
 /// The engine's job request for the form, or what's wrong with it.
@@ -59,7 +63,7 @@ pub fn run_request(s: &State) -> Result<Value, String> {
 }
 
 /// Starts the run; once the engine has the job, the sheet closes on the Jobs screen with it
-/// selected (unless it was cancelled meanwhile).
+/// selected (unless it was closed meanwhile, even if it was reopened since).
 fn start(s: &mut State) {
     if s.run_sheet.starting {
         return; // a double click starts one run
@@ -73,21 +77,26 @@ fn start(s: &mut State) {
     };
     s.run_sheet.error = None;
     s.run_sheet.starting = true;
-    s.net(
-        move |b| b.start_job(body).and_then(|v| parse::<Job>("job", v)),
-        |s, _, r| {
-            s.run_sheet.starting = false;
-            match r {
-                // Cancelled while it started: the run goes on, but the screen stays where it is.
-                Ok(job) if !s.run_sheet.open => s.jobs.jobs.insert(0, job),
-                Ok(job) => {
-                    close(s);
-                    crate::screens::jobs::show(s, job);
-                }
-                Err(e) => s.run_sheet.error = Some(e),
-            }
-        },
-    );
+    let session = s.run_sheet.session;
+    s.net(move |b| b.start_job(body).and_then(|v| parse::<Job>("job", v)), move |s, _, r| started(s, session, r));
+}
+
+/// The engine's answer to a Start sent from sheet `session`.
+fn started(s: &mut State, session: u64, r: Result<Job, String>) {
+    let current = s.run_sheet.session == session;
+    if current {
+        s.run_sheet.starting = false;
+    }
+    match r {
+        // Closed while it started: the run goes on, but the screen stays where it is.
+        Ok(job) if !current => s.jobs.jobs.insert(0, job),
+        Err(_) if !current => {}
+        Ok(job) => {
+            close(s);
+            crate::screens::jobs::show(s, job);
+        }
+        Err(e) => s.run_sheet.error = Some(e),
+    }
 }
 
 /// The sheet, into the overlay layer, when it's open. The form scrolls between a pinned header
@@ -164,6 +173,29 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_answered_after_the_sheet_reopened_leaves_the_new_sheet_alone() {
+        let mut s = State::new(None);
+        open(&mut s, Some("fake-reviews"));
+        let first = s.run_sheet.session;
+        s.run_sheet.starting = true;
+        close(&mut s);
+        open(&mut s, Some("hp-public-domain"));
+        let job = Job { id: "j1".into(), ..Job::default() };
+        started(&mut s, first, Ok(job));
+        assert!(s.run_sheet.open, "the reopened sheet stays open");
+        assert!(!s.run_sheet.starting);
+        assert_eq!(s.screen, crate::state::Screen::Chat, "no jump to Jobs");
+        assert_eq!(s.jobs.jobs.first().map(|j| j.id.as_str()), Some("j1"), "the run still shows on Jobs");
+
+        let job = Job { id: "j2".into(), ..Job::default() };
+        let now = s.run_sheet.session;
+        s.run_sheet.starting = true;
+        started(&mut s, now, Ok(job));
+        assert!(!s.run_sheet.open);
+        assert_eq!(s.screen, crate::state::Screen::Jobs);
+    }
 
     #[test]
     fn the_form_becomes_a_job_request() {

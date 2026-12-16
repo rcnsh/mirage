@@ -233,8 +233,6 @@ pub struct LibraryScreen {
     pub action_message: Option<Result<String, String>>,
     /// The job `action_message` is about (a recording), which it offers to open.
     pub action_job: Option<String>,
-    /// The header's ⋯ menu is open.
-    pub more_open: bool,
 }
 
 /// The Run sheet's form: what `mirage run` takes.
@@ -250,6 +248,9 @@ pub struct RunSheet {
     pub offline: bool,
     pub error: Option<String>,
     pub starting: bool,
+    /// Counts each opening and closing of the sheet, so a Start the engine answers after the
+    /// sheet closed (or reopened for another run) doesn't close or navigate the sheet now shown.
+    pub session: u64,
 }
 
 pub struct JobsScreen {
@@ -385,7 +386,6 @@ impl State {
                 diff: DiffState::new(Vec::new()),
                 action_message: None,
                 action_job: None,
-                more_open: false,
             },
             run_sheet: RunSheet {
                 open: false,
@@ -398,6 +398,7 @@ impl State {
                 offline: false,
                 error: None,
                 starting: false,
+                session: 0,
             },
             jobs: JobsScreen {
                 jobs_error: None,

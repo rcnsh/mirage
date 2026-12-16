@@ -266,45 +266,70 @@ pub struct Turn {
 impl Turn {
     /// The turns as messages in Inspect's shape, so a transcript draws them as it draws a chat:
     /// each `[calls …]` line becomes a tool call and each result a tool message answering the
-    /// calls in order. A result runs from its `[tool result: ` to the next bracketed block or the
-    /// end of the turn, since its text may span lines. A user turn that is only tool results is
-    /// no user message.
+    /// calls in order. A result runs from its `[tool result: ` to the line that closes its
+    /// bracket, since its text may span lines; text after it (an answer after a server tool's
+    /// result, in the same assistant turn) is the turn's text again. A result type the gateway
+    /// writes only by name (`[bash_code_execution_tool_result]`) still answers its call. A user
+    /// turn that is only tool results is no user message.
     pub fn messages(turns: &[Turn]) -> Vec<Message> {
         const RESULTS: [&str; 3] = ["[tool result: ", "[search results: ", "[fetched "];
+        /// What one turn has read so far: text and calls not yet written out, and the results
+        /// answering them.
+        #[derive(Default)]
+        struct Part<'a> {
+            text: Vec<&'a str>,
+            calls: Vec<ToolCall>,
+            results: Vec<String>,
+        }
+        fn flush(role: &str, p: &mut Part, out: &mut Vec<Message>, first: bool) {
+            let text = p.text.join("\n").trim().to_owned();
+            if !text.is_empty() || !p.calls.is_empty() || (role == "assistant" && first) {
+                let calls = std::mem::take(&mut p.calls);
+                out.push(Message { role: role.to_owned(), content: Value::String(text), tool_calls: (!calls.is_empty()).then_some(calls), ..Message::default() });
+            }
+            p.text.clear();
+            out.extend(p.results.drain(..).map(|mut r| {
+                if r.ends_with(']') {
+                    r.pop();
+                }
+                Message { role: "tool".into(), content: Value::String(r), ..Message::default() }
+            }));
+        }
         let mut out = Vec::new();
         let mut n = 0;
         for t in turns {
-            let mut text = Vec::new();
-            let mut calls = Vec::new();
-            let mut results: Vec<String> = Vec::new();
+            let mut p = Part::default();
+            let mut first = true;
             let mut in_result = false;
             for line in t.text.lines() {
                 if let Some(call) = line.strip_prefix("[calls ").and_then(|r| r.strip_suffix(']')) {
                     in_result = false;
+                    if !p.results.is_empty() {
+                        flush(&t.role, &mut p, &mut out, first);
+                        first = false;
+                    }
                     let (function, input) = call.split_once(' ').unwrap_or((call, ""));
                     n += 1;
-                    calls.push(ToolCall { id: format!("call{n}"), function: function.to_owned(), arguments: serde_json::from_str(input).unwrap_or(Value::Null) });
-                } else if let Some(r) = RESULTS.iter().find_map(|p| line.strip_prefix(p)) {
-                    in_result = true;
-                    results.push(r.to_owned());
-                } else if in_result && let Some(last) = results.last_mut() {
+                    p.calls.push(ToolCall { id: format!("call{n}"), function: function.to_owned(), arguments: serde_json::from_str(input).unwrap_or(Value::Null) });
+                } else if let Some(r) = RESULTS.iter().find_map(|pre| line.strip_prefix(pre)) {
+                    in_result = !line.ends_with(']');
+                    p.results.push(r.to_owned());
+                } else if in_result && let Some(last) = p.results.last_mut() {
                     last.push('\n');
                     last.push_str(line);
+                    in_result = !line.ends_with(']');
+                } else if let Some(kind) = line.strip_prefix('[').and_then(|r| r.strip_suffix("_tool_result]")) {
+                    p.results.push(format!("({kind} result)"));
                 } else {
-                    text.push(line);
+                    if !p.results.is_empty() {
+                        // Text after a result is the model's next message, read after it.
+                        flush(&t.role, &mut p, &mut out, first);
+                        first = false;
+                    }
+                    p.text.push(line);
                 }
             }
-            for r in &mut results {
-                if r.ends_with(']') {
-                    r.pop();
-                }
-            }
-            let text = text.join("\n").trim().to_owned();
-            if t.role == "assistant" || !text.is_empty() {
-                let content = Value::String(text);
-                out.push(Message { role: t.role.clone(), content, tool_calls: (!calls.is_empty()).then_some(calls), ..Message::default() });
-            }
-            out.extend(results.into_iter().map(|r| Message { role: "tool".into(), content: Value::String(r), ..Message::default() }));
+            flush(&t.role, &mut p, &mut out, first);
         }
         out
     }
@@ -636,6 +661,25 @@ mod tests {
         assert_eq!(m[1].text(), "Let me check.");
         assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].target(), "q");
         assert_eq!(m[2].text(), "hits:\n\n- one\n- two", "a result's later lines stay in it");
+    }
+
+    #[test]
+    fn an_answer_after_a_server_tool_result_follows_the_result() {
+        let turns = [
+            Turn { role: "user".into(), text: "find it".into() },
+            Turn {
+                role: "assistant".into(),
+                text: "Let me search.\n[calls web_search {\"query\":\"q\"}]\n[search results: A <https://a>]\n[calls bash {}]\n[bash_code_execution_tool_result]\n[calls web_fetch {\"url\":\"https://a\"}]\n[fetched https://a]\nBased on these results, yes.".into(),
+            },
+        ];
+        let m = Turn::messages(&turns);
+        assert_eq!(m.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["user", "assistant", "tool", "assistant", "tool", "assistant", "tool", "assistant"]);
+        assert_eq!(m[1].text(), "Let me search.");
+        assert_eq!(m[2].text(), "A <https://a>");
+        assert_eq!(m[3].tool_calls.as_ref().unwrap()[0].function, "bash");
+        assert_eq!(m[4].text(), "(bash_code_execution result)", "a result written by name still answers its call");
+        assert_eq!(m[6].text(), "https://a");
+        assert_eq!(m[7].text(), "Based on these results, yes.", "the answer isn't swallowed by the result before it");
     }
 
     #[test]

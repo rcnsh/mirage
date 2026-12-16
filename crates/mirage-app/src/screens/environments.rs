@@ -24,6 +24,8 @@ pub fn open(s: &mut State, name: &str) {
         s.library.yaml = rune::TextEdit::new("");
         s.library.preview = None;
         s.library.preview_url = None;
+        s.library.action_message = None;
+        s.library.action_job = None;
     }
     let want = name.to_owned();
     s.net(

@@ -90,6 +90,14 @@ pub fn refresh(s: &mut State) {
                 }
                 Err(e) => c.error = Some(e),
             }
+            // A conversation the gateway no longer lists (it restarted, or moved) is closed, so
+            // its transcript isn't asked for again and its eval form doesn't linger.
+            if let Some(id) = s.connections.conversation.clone()
+                && s.connections.status.is_some()
+                && !conversations_of(s).iter().any(|x| x.id == id)
+            {
+                leave_conversation_state(s);
+            }
         },
     );
 }
@@ -294,9 +302,18 @@ fn attach(s: &mut State, environment: Option<String>, web: usize, target: Option
     s.net(move |b| b.arm(&path, web, target.as_deref()).map(|_| format!("{name} ({web} web) attached.")), |s, _, r| done(s, r));
 }
 
-fn detach(s: &mut State, rule: Option<String>) {
+/// Detaches `rule`; `then` says what the target reads afterwards.
+fn detach(s: &mut State, rule: Option<String>, then: String) {
     let Some(rule) = rule else { return };
-    s.net(move |b| b.disarm(Some(&rule)).map(|_| "Detached: the real web again.".to_owned()), |s, _, r| done(s, r));
+    s.net(move |b| b.disarm(Some(&rule)).map(|_| then), |s, _, r| done(s, r));
+}
+
+/// What a connection reads once its own rule is gone: the default rule's web, else the real web.
+fn connection_falls_back(s: &State, connection: &str) -> String {
+    match &s.connections.everyone {
+        Some(_) if connection != EVERY_CLIENT => "Detached: it reads the default for every client again.".into(),
+        _ => "Detached: the real web again.".into(),
+    }
 }
 
 fn open_eval(s: &mut State) {
@@ -473,9 +490,11 @@ fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Ru
     if let Some(r) = rule {
         let id = r.id.clone();
         let label = if every { "Detach the default environment" } else { "Detach environment" };
+        let menu_name = name.to_owned();
         menu = menu.separator().item(MenuItem::new(label).key(format!("{prefix}connection-detach")).on_select(move |s: &mut State| {
             close(s);
-            detach(s, Some(id.clone()))
+            let then = connection_falls_back(s, &menu_name);
+            detach(s, Some(id.clone()), then)
         }));
     }
     if saved {
@@ -682,7 +701,16 @@ fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule
         );
     }
     if rule_id.is_some() {
-        head = head.child(Button::new("Detach").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| detach(s, rule_id.clone())).build(k).key("detach"));
+        head = head.child(
+            Button::new("Detach")
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut State| {
+                    let then = connection_falls_back(s, s.connections.selected.as_deref().unwrap_or(EVERY_CLIENT));
+                    detach(s, rule_id.clone(), then)
+                })
+                .build(k)
+                .key("detach"),
+        );
     }
     let mut p = ui::panel(k).key("environment-panel").child(head).child(line.key("attach-current"));
     if editing {
@@ -873,7 +901,7 @@ fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, con
     // The web it reads, in the same pattern as the connection's.
     let whence = match &effective {
         Some((_, true)) => "its own",
-        Some(_) if every => "the default for every client",
+        Some((r, _)) if every || c.everyone.as_ref().is_some_and(|d| d.id == r.id) => "the default for every client",
         Some(_) => "from the connection",
         None => "",
     };
@@ -895,7 +923,14 @@ fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, con
     if own_rule.is_some() {
         let id = own_rule.clone();
         head = head.child(
-            Button::new(if every { "Follow the default" } else { "Follow connection" }).variant(ButtonVariant::Ghost).on_press(move |s: &mut State| detach(s, id.clone())).build(k).key("own-detach"),
+            Button::new(if every { "Follow the default" } else { "Follow connection" })
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut State| {
+                    let then = if every { "Now follows the default for every client." } else { "Now follows the connection." };
+                    detach(s, id.clone(), then.into())
+                })
+                .build(k)
+                .key("own-detach"),
         );
     }
     let mut web = ui::panel(k).key("conversation-web").child(head).child(line.key("own-current"));
