@@ -48,3 +48,18 @@ pub fn table_with(k: &Kit, key: &str, rows: &[ScoreRow], columns: &[(&str, &str)
     }
     t
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A score the judge adds must show somewhere: in every table or under "All scores".
+    #[test]
+    fn the_tables_show_every_score_the_judge_gives_once() {
+        let mut shown: Vec<&str> = SCORES.into_iter().chain(MORE.map(|(key, _)| key)).collect();
+        let mut judged = mirage_eval::SCORE_KEYS.to_vec();
+        shown.sort_unstable();
+        judged.sort_unstable();
+        assert_eq!(shown, judged);
+    }
+}
