@@ -1190,7 +1190,6 @@ const AUDIT_ALLOWED: &[(&str, rune::A11yAuditRule, Option<&str>, &str, &str)] = 
         ("*", SmallTarget, Some("close"), "", "rune-kit's Dialog close button is 20 points; Escape and each dialog's Cancel do the same"),
         ("environments", UnnamedControl, Some("input"), "multiline", "leftover in screens/environments.rs: the YAML editor has no name"),
         ("environments", LowTextContrast, Some("eof"), "", "rune-kit's code editor end-of-file mark, decoration"),
-        ("connections", SmallTarget, None, "30.5x20", "leftover in screens/connections.rs: the connection's ⋯ menu trigger"),
         ("runs", LowTextContrast, None, "3.87:1", "the disabled Open button's label: rune-kit dims it with layer opacity, which the audit doesn't count as disabled; WCAG exempts disabled controls"),
     ]
 };
@@ -1393,4 +1392,48 @@ fn the_judged_scores_open_and_close_with_focus_kept() {
     assert_eq!(toggle.accessible_name.as_deref(), Some("Hide judged scores"));
     press(&mut rt, rune::Key::Text(" ".into()));
     assert!(!rt.state.chat.judge_open);
+}
+
+/// Keys of the rows drawn in list `rows`, in order.
+fn row_keys(rt: &Runtime<State>, rows: &str) -> Vec<String> {
+    rt.elements().into_iter().filter(|e| e.role == "option" && e.path.contains(&format!("{rows}/"))).filter_map(|e| e.key).collect()
+}
+
+#[test]
+fn the_keyboard_reaches_a_second_conversation_and_its_detail() {
+    let mut rt = scene_with("connections", (1280.0, 1400.0), |_| {});
+    let rows = row_keys(&rt, "conversation-rows");
+    assert!(rows.len() >= 2, "{rows:?}");
+    tab_to(&mut rt, &rows[0], 40);
+    assert!(focused(&rt).is_some_and(|e| e.focus_visible));
+    press(&mut rt, rune::Key::Down);
+    assert_eq!(focused_key(&rt), rows[1], "Down moves to the next conversation");
+    assert!(rt.state.connections.conversation.is_none(), "moving doesn't open it");
+    press(&mut rt, rune::Key::Enter);
+    assert_eq!(rt.state.connections.conversation.as_deref(), rows[1].strip_prefix("conversation-"), "Return opens it");
+    assert!(rt.find("conversation-crumbs").is_some() && rt.find("transcript").is_some(), "its detail shows");
+    // From the conversation, the keyboard goes back up to the connection.
+    tab_to(&mut rt, "conversation-crumbs-0", 20);
+    press(&mut rt, rune::Key::Enter);
+    assert!(rt.state.connections.conversation.is_none());
+}
+
+#[test]
+fn the_conversations_are_one_tab_stop() {
+    let mut rt = scene_with("connections", (1280.0, 1400.0), |_| {});
+    let rows = row_keys(&rt, "conversation-rows");
+    tab_to(&mut rt, &rows[0], 40);
+    press(&mut rt, rune::Key::Tab);
+    assert!(!focused(&rt).map(|e| e.path).unwrap_or_default().contains("conversation-rows/"), "one Tab leaves the list");
+}
+
+/// Show setup keeps focus when it turns into Hide setup.
+#[test]
+fn show_setup_opens_from_the_keyboard_and_keeps_focus() {
+    let mut rt = scene_with("connections", (900.0, 560.0), |s| mirage_app::screens::connections::select(s, "research"));
+    assert!(rt.find("client-kind").is_none(), "folded");
+    tab_to(&mut rt, "setup-toggle", 20);
+    press(&mut rt, rune::Key::Text(" ".into()));
+    assert!(rt.find("client-kind").is_some(), "Space shows the setup");
+    assert_eq!(focused_key(&rt), "setup-toggle");
 }

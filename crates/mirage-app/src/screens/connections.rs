@@ -11,14 +11,14 @@
 //! what is selected when it is selected, so nothing typed or picked for one shows under another.
 
 use rune::{El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, Menu, MenuItem, MenuState, SegmentedControl, Select, SelectAppearance, TextInput};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Menu, MenuItem, MenuState, SegmentedControl, Select, SelectAppearance, TextInput};
 
 use crate::backend::gateway::Phase;
 use crate::model::*;
 use crate::state::{ConnectionsScreen, EVERY_CLIENT, State};
 use crate::ui;
 use crate::ui::context::{self, Target, act};
-use crate::ui::list_detail::{Item, ListDetail};
+use crate::ui::list_detail::{Item, ListDetail, Rows};
 use crate::ui::transcript::{self, Folds};
 use crate::ui::{Crumb, field};
 
@@ -688,7 +688,8 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         head = head.child(ui::faint(k, format!("upstream {}", st.upstream)).shrink().truncate());
     }
     if !every || rule.is_some() {
-        let trigger = Button::new("⋯").variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small).help("More actions").build(k);
+        // A regular button (24 points tall), at least as wide, so it is easy to hit.
+        let trigger = Button::new("⋯").variant(ButtonVariant::GhostMuted).help("More actions").build(k).label("More actions").min_w(28.0);
         let close: fn(&mut State) = |s| s.connections.actions = MenuState::default();
         let menu = Menu::new("connection-actions").trigger(trigger).open_state(&c.actions, |s: &mut State| &mut s.connections.actions);
         head = head.child(connection_actions(menu, "actions-", &selected, rule.as_ref(), close).build(k, layer));
@@ -859,8 +860,11 @@ fn setup_panel(s: &State, k: &Kit, conversations: &[Session]) -> El {
     let selected = c.selected.clone().unwrap_or_default();
     let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, "Connect a client")).child(ui::spacer());
     if !conversations.is_empty() {
-        let (label, key) = if c.setup_folded { ("Show setup", "setup-show") } else { ("Hide setup", "setup-hide") };
-        head = head.child(Button::new(label).variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.connections.setup_folded = !s.connections.setup_folded).build(k).key(key));
+        // One key for Show and Hide, so focus stays on the button that changed its word.
+        let label = if c.setup_folded { "Show setup" } else { "Hide setup" };
+        head = head.child(
+            Button::new(label).variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.connections.setup_folded = !s.connections.setup_folded).build(k).expanded(!c.setup_folded).key("setup-toggle"),
+        );
     }
     let mut p = ui::panel(k).key("setup-panel").child(head);
     if c.setup_folded && !conversations.is_empty() {
@@ -962,7 +966,9 @@ fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], every: boo
         let empty = if every { "None yet. A client that names no connection shows up here." } else { "None yet. Start a client with this connection and send it a message." };
         return p.child(ui::faint(k, empty).wrap());
     }
-    for x in conversations {
+    // One list a keyboard moves through, as every list is (Tab enters it, arrows move, Return
+    // opens a conversation, the Menu key opens its menu).
+    let rows = conversations.iter().map(|x| {
         let id = x.id.clone();
         let own = conversation_rule(s, &x.id).is_some_and(|(_, own)| own);
         let mut tags = row().gap(6.0).items_center();
@@ -970,32 +976,15 @@ fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], every: boo
             tags = tags.child(ui::badge(k, "own environment", BadgeVariant::Warning));
         }
         tags = tags.child(ui::faint(k, format!("{} requests · {} served", x.requests, x.served)));
-        p = p.child(
-            col()
-                .key(format!("conversation-{}", x.id))
-                .w_full()
-                .px(10.0)
-                .py(7.0)
-                .gap(3.0)
-                .radius(k.radius.sm)
-                .fill(k.c.page)
-                .border(1.0, k.c.border_weak)
-                .on_press(move |s: &mut State| select_conversation(s, &id))
-                .on_secondary_press(context::opens(Target::Conversation(x.id.clone())))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .child(text(prompt_of(x)).font(k.ty.ui).color(k.c.text_base).shrink().truncate())
-                        .child(ui::spacer())
-                        .child(ui::mono(k, short_id(&x.id)))
-                        .child(ui::faint(k, "›")),
-                )
-                .child(tags),
-        );
-    }
-    p
+        let trailing = row().gap(8.0).items_center().child(ui::mono(k, short_id(&x.id))).child(ui::faint(k, "›").a11y_hidden());
+        Item::new(x.id.clone(), format!("conversation-{}", x.id), prompt_of(x))
+            .primary_el(text(prompt_of(x)).font(k.ty.ui).color(k.c.text_base).shrink().truncate())
+            .trailing(trailing)
+            .secondary_el(tags)
+            .on_select(move |s: &mut State| select_conversation(s, &id))
+            .menu_on(Target::Conversation(x.id.clone()))
+    });
+    p.child(Rows::new("conversation-rows", "Conversations").boxed().items(rows).build(k))
 }
 
 /// A conversation's right-click menu: what its level offers, which each item opens first so its

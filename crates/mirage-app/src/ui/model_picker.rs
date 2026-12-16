@@ -122,7 +122,6 @@ where
         let back = list.map(|_| {
             Button::new("List")
                 .variant(ButtonVariant::Ghost)
-                .control_size(rune_kit::ControlSize::Small)
                 .help("Pick from the models your credentials can use")
                 .on_press(move |s: &mut State| {
                     if let Some(c) = to_list(s)

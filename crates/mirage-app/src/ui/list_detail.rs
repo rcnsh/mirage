@@ -29,6 +29,8 @@ pub struct Item {
     id: String,
     key: String,
     primary: String,
+    /// Drawn in place of `primary`'s text (a row of badges and a URL).
+    primary_el: Option<El>,
     secondary: Option<El>,
     trailing: Option<El>,
     on_select: Option<TxHandler>,
@@ -40,7 +42,14 @@ impl Item {
     /// A row for `id` (what [`ListDetail::selected`] is compared with), drawn under element key
     /// `key`, its first line `primary`.
     pub fn new(id: impl Into<String>, key: impl Into<String>, primary: impl Into<String>) -> Self {
-        Item { id: id.into(), key: key.into(), primary: primary.into(), secondary: None, trailing: None, on_select: None, menu: None, label: None }
+        Item { id: id.into(), key: key.into(), primary: primary.into(), primary_el: None, secondary: None, trailing: None, on_select: None, menu: None, label: None }
+    }
+
+    /// A first line drawn by the screen instead of the primary text (a page's web, kind and
+    /// URL). It names the row unless [`label`](Self::label) does.
+    pub fn primary_el(mut self, el: El) -> Self {
+        self.primary_el = Some(el);
+        self
     }
 
     /// A second line of small muted text, cut to fit.
@@ -79,8 +88,12 @@ impl Item {
         self
     }
 
-    fn build(self, k: &Kit, selected: bool) -> El {
-        let mut first = row().w_full().gap(6.0).items_center().child(text(self.primary).font(k.ty.ui_medium).color(k.c.text_base).shrink().truncate());
+    fn build(self, k: &Kit, selected: bool, boxed: bool) -> El {
+        let primary = match self.primary_el {
+            Some(el) => el.shrink().min_w(0.0),
+            None => text(self.primary).font(k.ty.ui_medium).color(k.c.text_base).shrink().truncate(),
+        };
+        let mut first = row().w_full().gap(6.0).items_center().child(primary);
         if let Some(t) = self.trailing {
             first = first.child(rune::row().grow(1.0)).child(t);
         }
@@ -100,8 +113,17 @@ impl Item {
             .py(8.0)
             .gap(3.0)
             .radius(k.radius.md)
-            .fill(if selected { k.c.layer_02 } else { k.c.bg_base })
+            .fill(if selected {
+                k.c.layer_02
+            } else if boxed {
+                k.c.page
+            } else {
+                k.c.bg_base
+            })
             .child(first);
+        if boxed {
+            el = el.border(1.0, k.c.border_weak);
+        }
         if let Some(l) = self.label {
             el = el.label(l);
         }
@@ -126,11 +148,18 @@ pub struct Rows {
     label: String,
     items: Vec<Item>,
     selected: Option<String>,
+    boxed: bool,
 }
 
 impl Rows {
     pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
-        Rows { key: key.into(), label: label.into(), items: Vec::new(), selected: None }
+        Rows { key: key.into(), label: label.into(), items: Vec::new(), selected: None, boxed: false }
+    }
+
+    /// Each row in a box of its own (a list inside a panel, whose ground is the rows' own).
+    pub fn boxed(mut self) -> Self {
+        self.boxed = true;
+        self
     }
 
     pub fn item(mut self, item: Item) -> Self {
@@ -156,10 +185,10 @@ impl Rows {
     pub fn build(self, k: &Kit) -> El {
         // Manual activation: arrowing only moves focus, since opening a row replaces the detail
         // (and may load it), and Return opens it. The ends stop rather than wrap, as a list does.
-        let mut list = col().key(self.key).role("listbox").label(self.label).focus_group().no_focus_follows().focus_group_wrap(false).w_full().gap(2.0);
+        let mut list = col().key(self.key).role("listbox").label(self.label).focus_group().no_focus_follows().focus_group_wrap(false).w_full().gap(if self.boxed { 6.0 } else { 2.0 });
         for item in self.items {
             let selected = self.selected.as_deref() == Some(item.id.as_str());
-            list = list.child(item.build(k, selected));
+            list = list.child(item.build(k, selected, self.boxed));
         }
         list
     }

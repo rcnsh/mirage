@@ -433,11 +433,11 @@ fn a_used_connection_shows_its_conversations_before_its_setup() {
     let (_, list_y) = rt.find("conversations-panel").expect("conversations");
     let panel = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("conversations-panel")).unwrap().rect;
     assert!(panel[1] < 560.0, "the conversations start on screen at 900x560, at {list_y}");
-    rt.click("setup-show");
+    rt.click("setup-toggle");
     rt.frame(DT);
-    assert!(rt.find("setup-hide").is_some() && rt.find("client-kind").is_some(), "a click away");
+    assert!(rt.find("setup-toggle").is_some() && rt.find("client-kind").is_some(), "a click away");
     let rt = scene("connections", (900.0, 560.0), |s| connections::select(s, "terminal"));
-    assert!(rt.find("client-kind").is_some() && rt.find("setup-show").is_none(), "an unused connection shows how to start a client");
+    assert!(rt.find("client-kind").is_some() && rt.find("setup-toggle").is_none(), "an unused connection shows how to start a client");
 }
 
 fn turn(id: &str, parent: Option<&str>, role: &str, web: Option<&str>, created: f64) -> mirage_app::model::Node {
