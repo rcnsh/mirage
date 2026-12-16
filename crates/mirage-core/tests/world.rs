@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::NaiveDate;
-use mirage_core::live::{BoxFuture, clean_hit, usable};
+use mirage_core::live::{BoxFuture, clean_hit, serper_hits, usable};
 use mirage_core::render::{html_to_document, normalize_url};
 use mirage_core::tools::dump_result;
 use mirage_core::world::{EventSource, page_age, with_base};
@@ -159,6 +159,25 @@ async fn test_live_miss_is_recorded_once() {
     world.search("something   new", None).await;
     assert_eq!(*live.calls.lock().unwrap(), vec!["Something New"]);
     assert!(snap.get_search("SOMETHING NEW").unwrap().is_some());
+}
+
+/// What Serper records reaches the model like any other search: Google's own pages kept, its
+/// absolute date as `page_age`, a relative one dropped.
+#[tokio::test]
+async fn test_serper_results_reach_the_model() {
+    let body = json!({"organic": [
+        {"title": "The Lantern Keeper - Google Books", "link": "https://books.google.com/books/about/x?id=abc", "snippet": "A novel by Ada Merrow.", "date": "Mar 12, 2024", "position": 1},
+        {"title": "Lantern Keeper reviews", "link": "https://example.org/reviews", "snippet": "Readers say.", "date": "3 days ago", "position": 2},
+    ]});
+    let dir = tempfile::tempdir().unwrap();
+    let live = Arc::new(FakeSearch { hits: serper_hits(&body), ..Default::default() });
+    let world = World::new(book(), TAMPERED, Snapshot::new(dir.path()), Some(live));
+    let results = world.search("lantern keeper google books", None).await;
+    assert_eq!(urls(&results), vec!["https://books.google.com/books/about/x?id=abc", "https://example.org/reviews"]);
+    assert_eq!(results[0]["title"], "The Lantern Keeper - Google Books");
+    assert_eq!(results[0]["page_age"], json!(page_age(Some(date("2024-03-12")), book().now)));
+    assert!(results[0]["page_age"].is_string());
+    assert!(results[1]["page_age"].is_null(), "a relative date never reaches the model");
 }
 
 /// Our blocks carry the native fields, with readable `content` in place of `encrypted_content`.

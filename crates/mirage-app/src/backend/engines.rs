@@ -1,6 +1,6 @@
 //! What the engine calls out to, swappable while the app runs: the model client (keys and the
 //! shell's credentials arrive after launch, and Settings can change them), the live web (the
-//! search Settings picks, and the Brave key), and the Claude Code engine (its gateway restarts when a port changes).
+//! search Settings picks, and its key), and the Claude Code engine (its gateway restarts when a port changes).
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};

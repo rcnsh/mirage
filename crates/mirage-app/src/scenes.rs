@@ -490,7 +490,7 @@ fn settings(s: &mut State) {
     base(s, Screen::Settings);
     let f = &mut s.settings;
     f.fill(&Settings::default());
-    f.keys = KeyState { anthropic: true, brave: false, brave_from_env: false, error: None };
+    f.keys = KeyState { anthropic: true, ..KeyState::default() };
     f.shell_upstream = "https://api.anthropic.com".into();
     f.default_folders =
         Some(Folders { environments: "/Users/me/mirage-harness/environments".into(), snapshots: "/Users/me/mirage-harness/snapshots".into(), logs: "/Users/me/mirage-harness/logs".into() });

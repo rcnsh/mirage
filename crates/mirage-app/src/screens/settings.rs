@@ -2,10 +2,10 @@
 //! (Keychain), the web, the folders and eval defaults. Saved to `~/.mirage/settings.toml`.
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Field, Kit, Link, SegmentedControl, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, Field, Kit, Link, RadioGroup, RadioItem, RadioSurface, SegmentedControl, Switch, TextInput};
 
 use crate::backend::Backend;
-use mirage_core::{Search, SearchProvider};
+use mirage_core::SearchProvider;
 
 use crate::settings::{EvalSettings, Folders, KeyKind, OnClose, Settings, check_upstream};
 use crate::state::State;
@@ -13,9 +13,45 @@ use crate::ui;
 
 const ON_CLOSE: [&str; 2] = ["Keep running", "Quit"];
 const UPSTREAM: [&str; 2] = ["Shell default", "Custom URL"];
-const BRAVE_KEYS_URL: &str = "https://api-dashboard.search.brave.com/";
-/// [`SearchProvider::Keyless`], then [`SearchProvider::Brave`].
-const SEARCH: [&str; 2] = ["No key", "Brave Search API"];
+
+/// One search the Web group offers. Another provider is one more entry in [`SEARCHES`]; the list,
+/// its key field and the note on matching indexes all read from here.
+struct SearchChoice {
+    provider: SearchProvider,
+    name: &'static str,
+    /// What it takes to set up and what it costs.
+    setup: &'static str,
+    /// The key it needs, whose field opens under the list while it's picked.
+    key: Option<KeyKind>,
+    /// Where to get that key, and what signing up asks for.
+    get_key: Option<(&'static str, &'static str)>,
+    /// The assistant whose own web search uses the same index, and how we know.
+    same_index_as: Option<(&'static str, &'static str)>,
+}
+
+const SEARCHES: [SearchChoice; 3] = [
+    SearchChoice { provider: SearchProvider::Keyless, name: "Yahoo", setup: "No key. Reads Yahoo's results page, so it can be rate-limited.", key: None, get_key: None, same_index_as: None },
+    SearchChoice {
+        provider: SearchProvider::Brave,
+        name: "Brave Search API",
+        setup: "Needs a key. About 1,000 free searches a month, then $5 per 1,000.",
+        key: Some(KeyKind::Brave),
+        get_key: Some(("https://api-dashboard.search.brave.com/", "Sign-up asks for a card, even for the free monthly credit.")),
+        same_index_as: Some(("Claude's web search", "Anthropic lists Brave Search as a subprocessor for Claude's web search.")),
+    },
+    SearchChoice {
+        provider: SearchProvider::Serper,
+        name: "Google (via Serper)",
+        setup: "Needs a key. 2,500 free searches to start, then about $1 per 1,000.",
+        key: Some(KeyKind::Serper),
+        get_key: Some(("https://serper.dev/api-key", "Sign-up needs no card for the free searches.")),
+        same_index_as: Some(("Gemini's search", "Google documents that Gemini grounds its answers in Google Search.")),
+    },
+];
+
+fn search_choice(p: SearchProvider) -> &'static SearchChoice {
+    SEARCHES.iter().find(|c| c.provider == p).expect("every provider has a choice")
+}
 
 /// What a key in the Keychain looks like to the screen (never the key itself).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -23,7 +59,28 @@ pub struct KeyState {
     pub anthropic: bool,
     pub brave: bool,
     pub brave_from_env: bool,
+    pub serper: bool,
+    pub serper_from_env: bool,
     pub error: Option<String>,
+}
+
+impl KeyState {
+    pub fn set(&self, kind: KeyKind) -> bool {
+        match kind {
+            KeyKind::Anthropic => self.anthropic,
+            KeyKind::Brave => self.brave,
+            KeyKind::Serper => self.serper,
+        }
+    }
+
+    /// The key came from the shell's environment, not the Keychain, so the screen can't remove it.
+    pub fn from_env(&self, kind: KeyKind) -> bool {
+        match kind {
+            KeyKind::Anthropic => false,
+            KeyKind::Brave => self.brave_from_env,
+            KeyKind::Serper => self.serper_from_env,
+        }
+    }
 }
 
 pub struct SettingsScreen {
@@ -39,8 +96,8 @@ pub struct SettingsScreen {
     pub upstream: TextEdit,
     pub start_on_open: bool,
     pub record: bool,
-    /// Brave is chosen (it applies once its key is set).
-    pub brave: bool,
+    /// The chosen search (one that needs a key applies once its key is set).
+    pub search: SearchProvider,
     pub environments: TextEdit,
     pub snapshots: TextEdit,
     pub logs: TextEdit,
@@ -49,6 +106,7 @@ pub struct SettingsScreen {
     pub max_connections: TextEdit,
     pub anthropic_key: TextEdit,
     pub brave_key: TextEdit,
+    pub serper_key: TextEdit,
     pub keys: KeyState,
     /// What saving or removing a key did, shown under that key.
     pub key_message: Option<(KeyKind, Result<String, String>)>,
@@ -83,7 +141,7 @@ impl SettingsScreen {
             upstream: TextEdit::new(""),
             start_on_open: true,
             record: true,
-            brave: false,
+            search: SearchProvider::Keyless,
             environments: TextEdit::new(""),
             snapshots: TextEdit::new(""),
             logs: TextEdit::new(""),
@@ -92,6 +150,7 @@ impl SettingsScreen {
             max_connections: TextEdit::new(""),
             anthropic_key: TextEdit::new(""),
             brave_key: TextEdit::new(""),
+            serper_key: TextEdit::new(""),
             keys: KeyState::default(),
             key_message: None,
             message: None,
@@ -123,7 +182,7 @@ impl SettingsScreen {
         self.upstream = TextEdit::new(s.gateway.upstream.clone());
         self.start_on_open = s.gateway.start_on_open;
         self.record = s.web.record;
-        self.brave = s.web.search == SearchProvider::Brave;
+        self.search = s.web.search;
         self.environments = TextEdit::new(s.folders.environments.clone());
         self.snapshots = TextEdit::new(s.folders.snapshots.clone());
         self.logs = TextEdit::new(s.folders.logs.clone());
@@ -156,7 +215,7 @@ impl SettingsScreen {
         check_upstream(&s.gateway.upstream)?;
         s.gateway.start_on_open = self.start_on_open;
         s.web.record = self.record;
-        s.web.search = self.search();
+        s.web.search = self.search;
         s.folders.environments = self.environments.text.trim().to_owned();
         s.folders.snapshots = self.snapshots.text.trim().to_owned();
         s.folders.logs = self.logs.text.trim().to_owned();
@@ -169,10 +228,6 @@ impl SettingsScreen {
         Ok(s)
     }
 
-    fn search(&self) -> SearchProvider {
-        if self.brave { SearchProvider::Brave } else { SearchProvider::Keyless }
-    }
-
     pub fn dirty(&self) -> bool {
         self.form().map_or(true, |f| f != self.saved)
     }
@@ -181,18 +236,16 @@ impl SettingsScreen {
 /// What the engine knows that the form shows: key presence, default folders, the shell's upstream.
 pub fn refresh_from(screen: &mut SettingsScreen, b: &Backend) {
     let keys = b.keys();
-    screen.keys = KeyState { anthropic: keys.anthropic.is_some(), brave: keys.brave.is_some(), brave_from_env: keys.brave_from_env, error: keys.error };
+    screen.keys = KeyState {
+        anthropic: keys.anthropic.is_some(),
+        brave: keys.brave.is_some(),
+        brave_from_env: keys.brave_from_env,
+        serper: keys.serper.is_some(),
+        serper_from_env: keys.serper_from_env,
+        error: keys.error,
+    };
     screen.default_folders = Some(Settings::default().folders(b.repo(), b.home()));
     screen.shell_upstream = mirage_gateway::home::default_upstream(&b.env(), screen.saved.gateway.port);
-}
-
-/// Whether Brave answers searches now: the engine's search, or with no engine (a scene) what
-/// the form says.
-pub fn brave_in_use(s: &State) -> bool {
-    match s.backend() {
-        Some(b) => matches!(b.search(), Search::Brave(Some(_))),
-        None => s.settings.saved.web.search == SearchProvider::Brave && s.settings.keys.brave,
-    }
 }
 
 /// Entering the screen: the saved settings (unless the form has edits) and what the engine knows.
@@ -273,7 +326,7 @@ fn toggled(s: &mut State) {
     w.general.open_at_login = f.open_at_login;
     w.gateway.start_on_open = f.start_on_open;
     w.web.record = f.record;
-    w.web.search = if f.brave { SearchProvider::Brave } else { SearchProvider::Keyless };
+    w.web.search = f.search;
     if !f.upstream_custom {
         w.gateway.upstream.clear();
     }
@@ -361,11 +414,16 @@ fn push(s: &mut State) {
     );
 }
 
+fn key_edit(f: &mut SettingsScreen, kind: KeyKind) -> &mut TextEdit {
+    match kind {
+        KeyKind::Anthropic => &mut f.anthropic_key,
+        KeyKind::Brave => &mut f.brave_key,
+        KeyKind::Serper => &mut f.serper_key,
+    }
+}
+
 fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
-    let edit = match kind {
-        KeyKind::Anthropic => &mut s.settings.anthropic_key,
-        KeyKind::Brave => &mut s.settings.brave_key,
-    };
+    let edit = key_edit(&mut s.settings, kind);
     let value = edit.text.trim().to_owned();
     if !remove && value.is_empty() {
         s.settings.key_message = Some((kind, Err(format!("paste the {} first", kind.title()))));
@@ -380,9 +438,10 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
             }
             let r = r.map(|()| {
                 let done = format!("{} {}.", kind.title(), if remove { "removed from the Keychain" } else { "saved in the Keychain" });
-                match (kind, s.settings.brave, s.settings.keys.brave) {
-                    (KeyKind::Brave, true, true) => format!("{done} Searches use Brave now."),
-                    (KeyKind::Brave, true, false) => format!("{done} Searches run without a key until you add one."),
+                let chosen = search_choice(s.settings.search);
+                match (chosen.key == Some(kind), s.settings.keys.set(kind)) {
+                    (true, true) => format!("{done} Searches use {} now.", chosen.name),
+                    (true, false) => format!("{done} Searches run without a key until you add one."),
                     _ => done,
                 }
             });
@@ -521,18 +580,21 @@ fn gateway(s: &State, k: &Kit) -> El {
 }
 
 fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
-    let (edit, set, key): (&TextEdit, bool, &str) = match kind {
-        KeyKind::Anthropic => (&f.anthropic_key, f.keys.anthropic, "anthropic"),
-        KeyKind::Brave => (&f.brave_key, f.keys.brave, "brave"),
+    let (set, key, from_env) = (f.keys.set(kind), kind.slug(), f.keys.from_env(kind));
+    let edit = match kind {
+        KeyKind::Anthropic => &f.anthropic_key,
+        KeyKind::Brave => &f.brave_key,
+        KeyKind::Serper => &f.serper_key,
     };
-    let status = match (kind, set) {
-        (KeyKind::Brave, true) if f.keys.brave_from_env => "from BRAVE_API_KEY",
-        (_, true) => "saved",
-        (_, false) => "not set",
+    let status = match (set, kind.env_var()) {
+        (true, Some(var)) if from_env => format!("from {var}"),
+        (true, _) => "saved".into(),
+        (false, _) => "not set".into(),
     };
     let on_edit: fn(&mut State) -> &mut TextEdit = match kind {
         KeyKind::Anthropic => |s| &mut s.settings.anthropic_key,
         KeyKind::Brave => |s| &mut s.settings.brave_key,
+        KeyKind::Serper => |s| &mut s.settings.serper_key,
     };
     col().w_full().gap(4.0).child(row().gap(8.0).items_center().child(ui::label(k, kind.title())).child(ui::faint(k, status))).child(
         row()
@@ -547,31 +609,27 @@ fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
             )
             .child(Button::new("Save key").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| save_key(s, kind, false)).build(k).key(format!("settings-{key}-save")))
             .child(
-                Button::new("Remove")
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(!set || (kind == KeyKind::Brave && f.keys.brave_from_env))
-                    .on_press(move |s: &mut State| save_key(s, kind, true))
-                    .build(k)
-                    .key(format!("settings-{key}-remove")),
+                Button::new("Remove").variant(ButtonVariant::Ghost).disabled(!set || from_env).on_press(move |s: &mut State| save_key(s, kind, true)).build(k).key(format!("settings-{key}-remove")),
             ),
     )
 }
 
 fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
     let mut b = col().w_full().gap(8.0).child(key_row(f, k, kind));
-    if kind == KeyKind::Brave && f.keys.brave_from_env {
-        b = b.child(ui::faint(k, "Set in your shell. Unset BRAVE_API_KEY to remove it."));
+    if let Some(var) = kind.env_var().filter(|_| f.keys.from_env(kind)) {
+        b = b.child(ui::faint(k, format!("Set in your shell. Unset {var} to remove it.")));
     }
-    if kind == KeyKind::Brave && !f.keys.brave {
-        let get = Link::new("Get a Brave Search API key")
-            .on_press(|_: &mut State, tx: &mut Tx| {
-                let _ = tx.open_url(BRAVE_KEYS_URL);
+    let get_key = SEARCHES.iter().find(|c| c.key == Some(kind)).and_then(|c| c.get_key);
+    if let Some((url, note)) = get_key.filter(|_| !f.keys.set(kind)) {
+        let get = Link::new(format!("Get a {}", kind.title()))
+            .on_press(move |_: &mut State, tx: &mut Tx| {
+                let _ = tx.open_url(url);
             })
             .build(k)
-            .key("settings-brave-get-key");
-        b = b.child(row().gap(6.0).items_center().child(get).child(ui::faint(k, "Sign-up asks for a card, even for the free monthly credit.")));
+            .key(format!("settings-{}-get-key", kind.slug()));
+        b = b.child(row().gap(6.0).items_center().child(get).child(ui::faint(k, note)));
     }
-    // One Keychain problem covers both keys, so it shows once, in the Keys group.
+    // One Keychain problem covers every key, so it shows once, in the Keys group.
     if let Some(e) = f.keys.error.as_ref().filter(|_| kind == KeyKind::Anthropic) {
         b = b.child(ui::warning(k, e));
     }
@@ -589,15 +647,36 @@ fn keys(f: &SettingsScreen, k: &Kit) -> El {
 }
 
 fn search_detail(f: &SettingsScreen) -> String {
-    let what = if f.brave {
-        "Closer to the results Claude's own web search sees. About 1,000 free searches a month, then $5 per 1,000."
-    } else {
-        "Reads a search engine's results page. Nothing to set up, but it can be rate-limited."
-    };
+    let what = "Records searches the snapshot doesn't have yet. Searches already recorded are reused, whichever you pick.";
     if f.record { what.to_owned() } else { format!("{what} The live web is off, so nothing is searched now.") }
 }
 
+fn search_item(f: &SettingsScreen, c: &'static SearchChoice) -> RadioItem {
+    let mut about = c.setup.to_owned();
+    if let Some((who, _)) = c.same_index_as {
+        about.push_str(&format!(" Same index as {who}."));
+    }
+    RadioItem::new(c.name, f.search == c.provider).description(about).on_select(move |s: &mut State| {
+        s.settings.search = c.provider;
+        // An old message about the key no longer describes the choice.
+        s.settings.key_message = None;
+        toggled(s);
+    })
+}
+
 fn web(f: &SettingsScreen, k: &Kit) -> El {
+    let choices = SEARCHES.iter().fold(RadioGroup::new().surface(RadioSurface::Base), |g, c| g.item(search_item(f, c)));
+    let mut search = col()
+        .w_full()
+        .gap(2.0)
+        .py(10.0)
+        .child(text("Search").font(k.ty.ui).color(k.c.text_base))
+        .child(text(search_detail(f)).font(k.ty.text_small).color(k.c.text_faint).wrap())
+        .child(col().w_full().pt(10.0).child(choices.build(k).key("settings-search")));
+    let notes: Vec<El> = SEARCHES.iter().filter_map(|c| c.same_index_as).map(|(_, why)| text(why).font(k.ty.text_small).color(k.c.text_faint).wrap()).collect();
+    if !notes.is_empty() {
+        search = search.child(col().w_full().pt(10.0).gap(2.0).children(notes));
+    }
     let mut p = group(k, "Web")
         .child(setting(
             k,
@@ -606,28 +685,13 @@ fn web(f: &SettingsScreen, k: &Kit) -> El {
             switch(k, f.record, "Use the live web for anything not yet recorded", "settings-record", |s| s.settings.record = !s.settings.record),
         ))
         .child(rule(k))
-        .child(setting(
-            k,
-            "Search",
-            Some(search_detail(f)),
-            SegmentedControl::new(&SEARCH, Some(usize::from(f.brave)))
-                .label("Search")
-                .width(Some(260.0))
-                .on_pick(|s: &mut State, i, _: &mut Tx| {
-                    s.settings.brave = i == 1;
-                    // An old message about the key no longer describes the choice.
-                    s.settings.key_message = None;
-                    toggled(s);
-                })
-                .build(k)
-                .key("settings-search"),
-        ));
-    // Brave's key sits under the choice that needs it. Picking Brave without one never breaks
-    // search: it stays keyless, and says so, until the key is saved.
-    if f.brave {
-        p = p.child(col().w_full().pb(10.0).gap(8.0).child(key_block(f, k, KeyKind::Brave)));
-        if !f.keys.brave {
-            p = p.child(col().w_full().pb(10.0).key("settings-brave-pending").child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
+        .child(search);
+    // A key sits under the list while a choice that needs one is picked. Picking it without the
+    // key never breaks search: it stays keyless, and says so, until the key is saved.
+    if let Some(kind) = search_choice(f.search).key {
+        p = p.child(col().w_full().pb(10.0).gap(8.0).child(key_block(f, k, kind)));
+        if !f.keys.set(kind) {
+            p = p.child(col().w_full().pb(10.0).key(format!("settings-{}-pending", kind.slug())).child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
         }
     }
     p

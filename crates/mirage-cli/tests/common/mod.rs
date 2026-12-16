@@ -56,7 +56,7 @@ impl Workspace {
                 cmd.env(keep, v);
             }
         }
-        cmd.env("HOME", self.path()).env("MIRAGE_HOME", self.home()).env("BRAVE_API_KEY", "");
+        cmd.env("HOME", self.path()).env("MIRAGE_HOME", self.home()).env("BRAVE_API_KEY", "").env("SERPER_API_KEY", "");
         cmd
     }
 

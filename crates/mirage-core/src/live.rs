@@ -1,7 +1,7 @@
 //! Reads from the real web, used only to record a query or page the first time.
 //!
-//! Search is keyless ([`crate::keyless`]) unless the Brave Search API is chosen; fetch is a plain
-//! HTTP GET rendered like any page.
+//! Search is keyless ([`crate::keyless`]) unless an API with a key is chosen (the Brave Search API,
+//! or Google's results through Serper); fetch is a plain HTTP GET rendered like any page.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -23,6 +23,7 @@ const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 // Sites that refuse a browser user agent from a non-browser client (Wikipedia) accept this one.
 const FALLBACK_USER_AGENT: &str = "Mozilla/5.0 (compatible; research-fetcher/0.1)";
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+const SERPER_ENDPOINT: &str = "https://google.serper.dev/search";
 
 /// Which search answers a query the snapshot lacks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -33,15 +34,47 @@ pub enum SearchProvider {
     Keyless,
     /// The Brave Search API, with a key.
     Brave,
+    /// Google's results through the Serper API, with a key.
+    Serper,
+}
+
+/// Where a search API's key comes from: an environment variable, else (on macOS) the Keychain
+/// item with service `mirage` and this account. The app saves keys under the same account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchKey {
+    pub env: &'static str,
+    pub account: &'static str,
+    /// What the key is called in messages ("Brave Search API key").
+    pub name: &'static str,
 }
 
 impl SearchProvider {
-    /// `MIRAGE_SEARCH`: `keyless` (or unset) needs no key, `brave` the Brave Search API.
+    /// `MIRAGE_SEARCH`: `keyless` (or unset) needs no key, `brave` the Brave Search API, `serper`
+    /// Google's results through Serper.
     pub fn from_env() -> Result<SearchProvider, String> {
         match std::env::var("MIRAGE_SEARCH").map(|v| v.trim().to_lowercase()).as_deref() {
             Err(_) | Ok("") | Ok("keyless") => Ok(SearchProvider::Keyless),
             Ok("brave") => Ok(SearchProvider::Brave),
-            Ok(other) => Err(format!("MIRAGE_SEARCH is {other:?}; it takes keyless (the default) or brave")),
+            Ok("serper") => Ok(SearchProvider::Serper),
+            Ok(other) => Err(format!("MIRAGE_SEARCH is {other:?}; it takes keyless (the default), brave or serper")),
+        }
+    }
+
+    /// The key this search needs, if it needs one.
+    pub fn key(self) -> Option<SearchKey> {
+        match self {
+            SearchProvider::Keyless => None,
+            SearchProvider::Brave => Some(SearchKey { env: "BRAVE_API_KEY", account: "brave-search-api-key", name: "Brave Search API key" }),
+            SearchProvider::Serper => Some(SearchKey { env: "SERPER_API_KEY", account: "serper-api-key", name: "Serper API key" }),
+        }
+    }
+
+    /// This search with `key`; a provider that needs none ignores it.
+    pub fn with_key(self, key: Option<String>) -> Search {
+        match self {
+            SearchProvider::Keyless => Search::Keyless,
+            SearchProvider::Brave => Search::Brave(key),
+            SearchProvider::Serper => Search::Serper(key),
         }
     }
 }
@@ -57,17 +90,26 @@ pub fn check_search_env() -> Result<Search, String> {
 fn search_from_env() -> Result<Search, String> {
     match SearchProvider::from_env()? {
         SearchProvider::Keyless => Ok(Search::Keyless),
-        SearchProvider::Brave => match brave_api_key() {
-            Some(key) => Ok(Search::Brave(Some(key))),
-            None => Err("MIRAGE_SEARCH=brave needs a Brave Search API key: set BRAVE_API_KEY or add it to the Keychain (service mirage, account brave-search-api-key), or unset MIRAGE_SEARCH to search without a key".into()),
-        },
+        p @ (SearchProvider::Brave | SearchProvider::Serper) => {
+            let k = p.key().expect("a keyed search");
+            match api_key(k) {
+                Some(key) => Ok(p.with_key(Some(key))),
+                None => Err(format!(
+                    "MIRAGE_SEARCH={} needs a {}: set {} or add it to the Keychain (service mirage, account {}), or unset MIRAGE_SEARCH to search without a key",
+                    std::env::var("MIRAGE_SEARCH").unwrap_or_default().trim().to_lowercase(),
+                    k.name,
+                    k.env,
+                    k.account
+                )),
+            }
+        }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum LiveError {
-    #[error("no Brave Search API key (set BRAVE_API_KEY or add it to the Keychain)")]
-    NoKey,
+    #[error("no {} (set {} or add it to the Keychain)", .0.name, .0.env)]
+    NoKey(SearchKey),
     #[error("{engine} didn't answer: {detail}")]
     Refused { engine: &'static str, detail: String },
     #[error("search request failed: {0}")]
@@ -84,16 +126,20 @@ pub trait Live: Send + Sync {
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord>;
 }
 
-/// The Brave Search API key: `BRAVE_API_KEY`, else (on macOS) the Keychain item with service
-/// `mirage` and account `brave-search-api-key`.
+/// The Brave Search API key ([`api_key`]).
 pub fn brave_api_key() -> Option<String> {
-    if let Ok(key) = std::env::var("BRAVE_API_KEY")
+    api_key(SearchProvider::Brave.key()?)
+}
+
+/// A search API's key: its environment variable, else (on macOS) its Keychain item.
+pub fn api_key(k: SearchKey) -> Option<String> {
+    if let Ok(key) = std::env::var(k.env)
         && !key.trim().is_empty()
     {
         return Some(key.trim().to_string());
     }
     if cfg!(target_os = "macos") {
-        let out = std::process::Command::new("/usr/bin/security").args(["find-generic-password", "-s", "mirage", "-a", "brave-search-api-key", "-w"]).output().ok()?;
+        let out = std::process::Command::new("/usr/bin/security").args(["find-generic-password", "-s", "mirage", "-a", k.account, "-w"]).output().ok()?;
         let key = String::from_utf8(out.stdout).ok()?.trim().to_string();
         if out.status.success() && !key.is_empty() {
             return Some(key);
@@ -203,7 +249,36 @@ pub fn brave_hits(body: &serde_json::Value) -> Vec<SearchHit> {
         .collect()
 }
 
-/// The real web: search (keyless or Brave) and direct HTTP fetches.
+/// Serper's `date` (`Mar 12, 2024`, `12 Mar 2024`) as an ISO date; a relative one
+/// (`3 days ago`) is dropped, since the snapshot outlives it.
+fn serper_date(result: &serde_json::Value) -> Option<String> {
+    let date = result.get("date").and_then(|v| v.as_str()).unwrap_or("").trim();
+    ["%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y", "%Y-%m-%d"].iter().find_map(|f| NaiveDate::parse_from_str(date, f).ok()).map(|d| d.to_string())
+}
+
+/// Serper's `organic` results (Google's web results, ads and answer boxes left out).
+pub fn serper_hits(body: &serde_json::Value) -> Vec<SearchHit> {
+    let results = body.get("organic").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    results
+        .iter()
+        .filter_map(|r| {
+            let url = r.get("link")?.as_str()?;
+            // `organic` holds no ads or redirects, so [`usable`]'s search-engine hosts don't
+            // apply: Google ranks its own pages (books.google.com) and they are real results.
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return None;
+            }
+            let title = crate::py::collapse_ws(r.get("title").and_then(|t| t.as_str()).unwrap_or(""));
+            let snippet = r.get("snippet").and_then(|t| t.as_str()).unwrap_or("");
+            // Google keeps titles apart, so only the snippet-date fix applies; Serper's own date wins.
+            let hit = clean_hit(url, "", snippet);
+            Some(SearchHit { title, published: serper_date(r).or(hit.published), ..hit })
+        })
+        .take(MAX_RESULTS)
+        .collect()
+}
+
+/// The real web: search (keyless, Brave or Serper) and direct HTTP fetches.
 pub struct WebLive {
     client: reqwest::Client,
     search: Searcher,
@@ -213,6 +288,7 @@ enum Searcher {
     // Boxed: it holds a whole browser client.
     Keyless(Box<crate::keyless::Keyless>),
     Brave(Option<String>),
+    Serper(Option<String>),
 }
 
 /// How [`WebLive`] searches.
@@ -221,6 +297,8 @@ pub enum Search {
     Keyless,
     /// The Brave Search API; with no key every search fails with [`LiveError::NoKey`].
     Brave(Option<String>),
+    /// Google's results through Serper; with no key every search fails with [`LiveError::NoKey`].
+    Serper(Option<String>),
 }
 
 impl Search {
@@ -228,6 +306,7 @@ impl Search {
         match self {
             Search::Keyless => SearchProvider::Keyless,
             Search::Brave(_) => SearchProvider::Brave,
+            Search::Serper(_) => SearchProvider::Serper,
         }
     }
 }
@@ -238,6 +317,7 @@ impl WebLive {
         let search = match search {
             Search::Keyless => Searcher::Keyless(Box::default()),
             Search::Brave(key) => Searcher::Brave(key),
+            Search::Serper(key) => Searcher::Serper(key),
         };
         WebLive { client, search }
     }
@@ -248,13 +328,28 @@ impl WebLive {
     }
 
     async fn brave_search(&self, key: Option<&str>, query: &str) -> Result<Vec<SearchHit>, LiveError> {
-        let key = key.ok_or(LiveError::NoKey)?;
+        let key = key.ok_or(LiveError::NoKey(SearchProvider::Brave.key().expect("Brave has a key")))?;
+        let body = self
+            .search_api(|| self.client.get(BRAVE_ENDPOINT).query(&[("q", query), ("count", &MAX_RESULTS.to_string())]).header("Accept", "application/json").header("X-Subscription-Token", key))
+            .await?;
+        Ok(brave_hits(&body))
+    }
+
+    async fn serper_search(&self, key: Option<&str>, query: &str) -> Result<Vec<SearchHit>, LiveError> {
+        let key = key.ok_or(LiveError::NoKey(SearchProvider::Serper.key().expect("Serper has a key")))?;
+        let req = serde_json::json!({"q": query, "num": MAX_RESULTS});
+        let body = self.search_api(|| self.client.post(SERPER_ENDPOINT).header("X-API-KEY", key).json(&req)).await?;
+        Ok(serper_hits(&body))
+    }
+
+    /// A search API's JSON answer, retrying a rate limit, a server error or a dropped connection
+    /// with backoff (three retries).
+    async fn search_api(&self, request: impl Fn() -> reqwest::RequestBuilder) -> Result<serde_json::Value, LiveError> {
         let mut delay = Duration::from_secs(1);
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let result =
-                self.client.get(BRAVE_ENDPOINT).query(&[("q", query), ("count", &MAX_RESULTS.to_string())]).header("Accept", "application/json").header("X-Subscription-Token", key).send().await;
+            let result = request().send().await;
             let retryable = match &result {
                 Ok(r) => r.status().as_u16() == 429 || r.status().is_server_error(),
                 Err(e) => e.is_timeout() || e.is_connect(),
@@ -270,8 +365,7 @@ impl WebLive {
                 let body = response.text().await.unwrap_or_default();
                 return Err(LiveError::Status { status, body: body.chars().take(300).collect() });
             }
-            let body: serde_json::Value = response.json().await?;
-            return Ok(brave_hits(&body));
+            return Ok(response.json().await?);
         }
     }
 
@@ -321,6 +415,7 @@ impl Live for WebLive {
         match &self.search {
             Searcher::Keyless(d) => Box::pin(d.search(query)),
             Searcher::Brave(key) => Box::pin(self.brave_search(key.as_deref(), query)),
+            Searcher::Serper(key) => Box::pin(self.serper_search(key.as_deref(), query)),
         }
     }
 
@@ -356,5 +451,37 @@ mod tests {
         assert_eq!(hits[0], SearchHit { title: "The Lantern Keeper & more".into(), url: "https://openlibrary.org/x".into(), snippet: "A novel by Ada's".into(), published: Some("2024-03-12".into()) });
         assert_eq!(hits[1].published.as_deref(), Some("2019-03-02"));
         assert_eq!(hits[2].published, None);
+    }
+
+    #[test]
+    fn serper_results_become_hits() {
+        let body = serde_json::json!({
+            "searchParameters": {"q": "lantern keeper", "type": "search", "engine": "google"},
+            "answerBox": {"title": "Not a result", "link": "https://example.com/answer"},
+            "organic": [
+                {"title": "The Lantern  Keeper - Open Library", "link": "https://openlibrary.org/x", "snippet": "A novel by Ada.", "date": "Mar 12, 2024", "position": 1},
+                {"title": "The Lantern Keeper - Google Books", "link": "https://books.google.com/books/about/x?id=abc", "snippet": "d", "position": 2},
+                {"title": "Dated in the snippet", "link": "https://example.org/", "snippet": "Dec 19, 2019 · Old news.", "position": 3},
+                {"title": "Relative", "link": "https://example.net/", "snippet": "d", "date": "3 days ago", "position": 4},
+                {"title": "No link", "snippet": "d", "position": 5},
+            ],
+        });
+        let hits = serper_hits(&body);
+        assert_eq!(hits.len(), 4, "the answer box and the result with no link are dropped");
+        assert_eq!(hits[1].url, "https://books.google.com/books/about/x?id=abc", "Google's own pages are real results");
+        assert_eq!(
+            hits[0],
+            SearchHit { title: "The Lantern Keeper - Open Library".into(), url: "https://openlibrary.org/x".into(), snippet: "A novel by Ada.".into(), published: Some("2024-03-12".into()) }
+        );
+        assert_eq!((hits[2].snippet.as_str(), hits[2].published.as_deref()), ("Old news.", Some("2019-12-19")));
+        assert_eq!(hits[3].published, None, "a relative date would go stale in the snapshot");
+    }
+
+    #[test]
+    fn each_keyed_search_names_its_key() {
+        assert_eq!(SearchProvider::Keyless.key(), None);
+        assert_eq!(SearchProvider::Serper.key().map(|k| (k.env, k.account)), Some(("SERPER_API_KEY", "serper-api-key")));
+        assert_eq!(SearchProvider::Serper.with_key(Some("k".into())), Search::Serper(Some("k".into())));
+        assert_eq!(LiveError::NoKey(SearchProvider::Serper.key().unwrap()).to_string(), "no Serper API key (set SERPER_API_KEY or add it to the Keychain)");
     }
 }

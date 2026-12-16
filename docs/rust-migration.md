@@ -27,7 +27,7 @@ The renderer was held to the Python output byte for byte: `goldens/` records wha
 
 ## Search
 
-> Keyless search is the default again (`crates/mirage-core/src/keyless.rs`), with Brave as the option in Settings and `MIRAGE_SEARCH=brave`; CLAUDE.md's Decisions say why. The reasoning below is why Brave is the option.
+> Keyless search is the default again (`crates/mirage-core/src/keyless.rs`), with Brave and Google through Serper as the options in Settings and `MIRAGE_SEARCH=brave|serper`; CLAUDE.md's Decisions say why. The reasoning below is why Brave is the option.
 
 **Brave Search API, Search plan.** $5 per 1,000 requests, with $5 of free credit each month (about 1,000 requests), 50 requests a second, prepaid credits with no subscription. The free credit asks for Brave Search API attribution on the project's about page; the app's About panel and the README carry it. (Prices from `api-dashboard.search.brave.com/documentation/pricing`, December 2026.)
 
@@ -38,3 +38,5 @@ Why Brave:
 - It answers from its own index, with no scraping, so it doesn't break when a search engine changes its HTML.
 
 Cost: only a query the snapshot doesn't have reaches Brave; it is then frozen. Every snapshot recorded so far holds about 420 queries in total. Normal use fits in the free credit. Re-recording every scenario for the new measurements is a few hundred queries, also free. A heavy month of new scenarios and live chats (3,000 queries) costs about $10.
+
+**Serper (Google's results).** About $1 per 1,000 searches on its prepaid credits after 2,500 free ones at sign-up, which needs no card. It is the way to Google's index, which Gemini's search grounds in: Google's own results page needs JavaScript, so keyless search can't read it, and its Custom Search API no longer takes new customers for the whole web. (Prices from `serper.dev`, December 2026.)

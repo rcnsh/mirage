@@ -30,7 +30,7 @@ mirage is one Rust app: **Mirage.app** (chats, the gateway in your menu bar, run
 git clone https://github.com/rcnsh/mirage-harness && cd mirage-harness
 cargo install --path crates/mirage-cli          # the `mirage` command (needs cmake: brew install cmake)
 export ANTHROPIC_API_KEY=...                   # or ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN
-# search needs no key; for the Brave Search API instead: export MIRAGE_SEARCH=brave BRAVE_API_KEY=...
+# search needs no key; for an API instead: export MIRAGE_SEARCH=brave BRAVE_API_KEY=... (or serper SERPER_API_KEY=...)
 ```
 
 Try an environment:
@@ -44,7 +44,7 @@ mirage view                                 # read every transcript in Inspect V
 
 To build the Mac app, see [crates/mirage-app/README.md](crates/mirage-app/README.md) (`rune bundle` makes `target/bundle/Mirage.app`).
 
-Search needs no key: it reads a search engine's results page as a browser would, like the Python `ddgs` library. The [Brave Search API](https://brave.com/search/api/) is the option, with a key (`MIRAGE_SEARCH=brave`, or Settings › Web in the app). Either way only a query the recorded web lacks reaches it, and the result is then frozen. Logs are [Inspect](https://inspect.aisi.org.uk/) `.eval` files, so Inspect View and other Inspect tooling read them.
+Search needs no key: it reads a search engine's results page as a browser would, like the Python `ddgs` library. Two APIs are the options, each with a key: the [Brave Search API](https://brave.com/search/api/) (`MIRAGE_SEARCH=brave`), the index Claude's own web search uses, and Google's results through [Serper](https://serper.dev/) (`MIRAGE_SEARCH=serper`), the index Gemini's search uses; in the app, Settings › Web. Whichever it is, only a query the recorded web lacks reaches it, and the result is then frozen. Logs are [Inspect](https://inspect.aisi.org.uk/) `.eval` files, so Inspect View and other Inspect tooling read them.
 
 ## Environments
 

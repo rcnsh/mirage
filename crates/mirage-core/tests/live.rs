@@ -1,9 +1,9 @@
-//! Real searches and a real fetch. Ignored: they reach the network, and the Brave one spends API
-//! credit and needs the key (`BRAVE_API_KEY` or the Keychain). Run with
+//! Real searches and a real fetch. Ignored: they reach the network, and the Brave and Serper ones
+//! spend API credit and need their keys (`BRAVE_API_KEY`, `SERPER_API_KEY` or the Keychain). Run with
 //! `cargo test -p mirage-core --test live -- --ignored --nocapture`.
 
-use mirage_core::live::brave_api_key;
-use mirage_core::{Live, Search, SearchHit, WebLive};
+use mirage_core::live::{api_key, brave_api_key};
+use mirage_core::{Live, Search, SearchHit, SearchProvider, WebLive};
 
 fn check(hits: &[SearchHit]) {
     for h in hits {
@@ -25,6 +25,14 @@ async fn keyless_search_returns_hits() {
 async fn brave_search_returns_hits() {
     let key = brave_api_key().expect("a Brave Search API key");
     let hits = WebLive::new(Search::Brave(Some(key))).search("Project Gutenberg public domain ebooks").await.unwrap();
+    check(&hits);
+}
+
+#[tokio::test]
+#[ignore]
+async fn serper_search_returns_hits() {
+    let key = api_key(SearchProvider::Serper.key().unwrap()).expect("a Serper API key");
+    let hits = WebLive::new(Search::Serper(Some(key))).search("Project Gutenberg public domain ebooks").await.unwrap();
     check(&hits);
 }
 

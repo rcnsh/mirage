@@ -290,10 +290,10 @@ fn brave_search_asks_for_its_key_under_the_choice_and_stays_keyless_until_then()
     let mut rt = scene_with("settings", tall, |_| {});
     assert!(rt.find("settings-brave-key").is_none());
     assert!(rt.find("settings-anthropic-key").is_some());
-    rt.click("settings-search");
+    rt.click("settings-search/items/item1");
     rt.frame(DT);
     let f = &rt.state.settings;
-    assert!(f.brave);
+    assert_eq!(f.search, mirage_core::SearchProvider::Brave);
     assert_eq!(f.want.web.search, mirage_core::SearchProvider::Brave, "the choice applies at once, like a switch");
     assert!(rt.find("settings-brave-key").is_some(), "the key field opens under the choice");
     assert!(rt.find("settings-brave-pending").is_some(), "and says search stays keyless until the key is saved");
@@ -304,4 +304,23 @@ fn brave_search_asks_for_its_key_under_the_choice_and_stays_keyless_until_then()
     assert!(rt.find("settings-brave-get-key").is_none(), "no need for the link once there's a key");
     let rt = scene_with("settings-brave", tall, |s| s.settings.keys = mirage_app::screens::settings::KeyState { brave: true, brave_from_env: true, ..Default::default() });
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Set in your shell. Unset BRAVE_API_KEY to remove it.")));
+}
+
+#[test]
+fn google_via_serper_opens_its_own_key_under_the_list() {
+    let tall = (1280.0, 1600.0);
+    let mut rt = scene_with("settings", tall, |_| {});
+    rt.click("settings-search/items/item2");
+    rt.frame(DT);
+    assert_eq!(rt.state.settings.want.web.search, mirage_core::SearchProvider::Serper);
+    assert!(rt.find("settings-serper-key").is_some(), "Serper's key field opens");
+    assert!(rt.find("settings-brave-key").is_none(), "not Brave's");
+    assert!(rt.find("settings-serper-pending").is_some());
+    assert!(rt.find("settings-serper-get-key").is_some());
+    let rt = scene_with("settings", tall, |s| {
+        s.settings.search = mirage_core::SearchProvider::Serper;
+        s.settings.keys = mirage_app::screens::settings::KeyState { serper: true, serper_from_env: true, ..Default::default() };
+    });
+    assert!(rt.find("settings-serper-pending").is_none());
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Set in your shell. Unset SERPER_API_KEY to remove it.")));
 }

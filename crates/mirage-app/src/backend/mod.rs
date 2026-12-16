@@ -149,7 +149,7 @@ impl Backend {
         };
         let env: HashMap<String, String> = process_env();
         let model = Arc::new(SettingsModel::new(None, &env));
-        let live = Arc::new(SearchLive::new(search_for(&settings, None, false)));
+        let live = Arc::new(SearchLive::new(search_for(&settings, &Keys::default(), false)));
         let claude = Arc::new(GatewayClaudeCode::default());
         let folders = settings.folders(options.repo.as_deref(), &options.home);
         // Copy in the environments the app ships before anything lists the library.
@@ -201,7 +201,7 @@ impl Backend {
     /// The slow part of starting: the shell's environment, the gateway, then the keys.
     ///
     /// The gateway needs no key (clients bring their own auth, and the live recorder takes the
-    /// Brave key whenever it arrives), so it starts before the Keychain is read: macOS can hold
+    /// search key whenever it arrives), so it starts before the Keychain is read: macOS can hold
     /// that read on a prompt (a key saved by another program, or a rebuilt app) until someone answers.
     fn startup(&self, options: &Options) {
         if options.shell_env {
@@ -211,8 +211,12 @@ impl Backend {
         }
         let env = self.env();
         if !options.keychain {
-            let brave = env.get("BRAVE_API_KEY").cloned().filter(|k| !k.trim().is_empty());
-            self.use_keys(Keys { brave_from_env: brave.is_some(), brave, ..Keys::default() });
+            let mut keys = Keys::default();
+            for kind in KeyKind::ALL {
+                let from_env = settings::env_key(&env, kind);
+                keys.set(kind, from_env.clone(), from_env.is_some());
+            }
+            self.use_keys(keys);
         }
         if self.settings().gateway.start_on_open {
             let _ = self.start_gateway();
@@ -239,11 +243,11 @@ impl Backend {
     /// one to run always sees the latest of each.
     fn sync_search(&self) {
         let _sync = self.0.search_sync.lock().unwrap_or_else(|e| e.into_inner());
-        let search = search_for(&self.settings(), self.keys().brave.as_deref(), self.0.keys_loaded.load(Ordering::SeqCst));
+        let search = search_for(&self.settings(), &self.keys(), self.0.keys_loaded.load(Ordering::SeqCst));
         self.0.live.set(search);
     }
 
-    /// The search live recording uses now: Brave only while it's chosen and its key is set.
+    /// The search live recording uses now: one that needs a key only while it's chosen and its key is set.
     pub fn search(&self) -> Search {
         self.0.live.search()
     }
@@ -912,11 +916,12 @@ impl Backend {
         settings::write_key(kind, value)?;
         let mut keys = self.keys();
         let value = value.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
-        match kind {
-            KeyKind::Anthropic => keys.anthropic = value,
-            KeyKind::Brave => {
-                keys.brave_from_env = value.is_none() && self.env().get("BRAVE_API_KEY").is_some_and(|k| !k.trim().is_empty());
-                keys.brave = value.or_else(|| self.env().get("BRAVE_API_KEY").cloned().filter(|_| keys.brave_from_env));
+        // A search key removed from the Keychain falls back to the shell's, as reading does.
+        match value {
+            Some(v) => keys.set(kind, Some(v), false),
+            None => {
+                let from_env = settings::env_key(&self.env(), kind);
+                keys.set(kind, from_env.clone(), from_env.is_some());
             }
         }
         self.use_keys(keys);
@@ -959,23 +964,36 @@ impl Backend {
     }
 }
 
-/// The search `settings` and the Brave key pick. Before the keys are read, a chosen Brave waits
-/// for its key (its searches fail and nothing is recorded) rather than recording keyless results
-/// the user didn't choose.
-fn search_for(settings: &Settings, brave_key: Option<&str>, keys_loaded: bool) -> Search {
-    match settings.web.search {
-        SearchProvider::Brave if !keys_loaded => Search::Brave(None),
-        _ => settings.search(brave_key),
+/// The search `settings` and the keys pick. Before the keys are read, a chosen search that needs
+/// one waits for it (its searches fail and nothing is recorded) rather than recording keyless
+/// results the user didn't choose.
+fn search_for(settings: &Settings, keys: &Keys, keys_loaded: bool) -> Search {
+    let chosen = settings.web.search;
+    if !keys_loaded && KeyKind::for_search(chosen).is_some() {
+        return chosen.with_key(None);
+    }
+    settings.search(keys)
+}
+
+/// What a search is called in the recording's first line.
+fn search_name(p: SearchProvider) -> &'static str {
+    match p {
+        SearchProvider::Keyless => "Yahoo without a key (its results page)",
+        SearchProvider::Brave => "the Brave Search API",
+        SearchProvider::Serper => "Google through Serper",
     }
 }
 
 /// The line a recording starts with: which search answers what the snapshot lacks.
-fn search_line(chosen: SearchProvider, search: &Search) -> &'static str {
-    match (chosen, search) {
-        (_, Search::Brave(Some(_))) => "Searching with the Brave Search API.",
-        (_, Search::Brave(None)) => "Brave Search is chosen and its key is still being read; searches the snapshot lacks fail until it arrives.",
-        (SearchProvider::Brave, Search::Keyless) => "Brave Search is chosen but has no key, so searching without one. Add the key in Settings › Web.",
-        _ => "Searching without a key (a search engine's results page).",
+fn search_line(chosen: SearchProvider, search: &Search) -> String {
+    let running = search.provider();
+    let waiting = matches!(search, Search::Brave(None) | Search::Serper(None));
+    if waiting {
+        format!("Searching with {} once its key is read; searches the snapshot lacks fail until it arrives.", search_name(running))
+    } else if chosen != running {
+        format!("{} is chosen but has no key, so searching {}. Add the key in Settings › Web.", search_name(chosen), search_name(running))
+    } else {
+        format!("Searching with {}.", search_name(running))
     }
 }
 
@@ -1049,8 +1067,16 @@ mod tests {
         let mut s = b.settings();
         let mut brave = s.clone();
         brave.web.search = SearchProvider::Brave;
-        assert_eq!(search_for(&brave, None, false), Search::Brave(None), "before the keys are read, Brave waits for its key");
-        assert_eq!(search_for(&brave, None, true), Search::Keyless);
+        assert_eq!(search_for(&brave, &Keys::default(), false), Search::Brave(None), "before the keys are read, Brave waits for its key");
+        assert_eq!(search_for(&brave, &Keys::default(), true), Search::Keyless);
+        let mut serper = s.clone();
+        serper.web.search = SearchProvider::Serper;
+        assert_eq!(search_for(&serper, &Keys::default(), false), Search::Serper(None), "and so does Serper");
+        assert_eq!(search_for(&serper, &Keys { serper: Some("s".into()), ..Keys::default() }, true), Search::Serper(Some("s".into())));
+        assert_eq!(
+            search_line(SearchProvider::Serper, &Search::Keyless),
+            "Google through Serper is chosen but has no key, so searching Yahoo without a key (its results page). Add the key in Settings › Web."
+        );
         s.web.search = SearchProvider::Brave;
         assert_eq!(b.apply_settings(s.clone()).unwrap(), "");
         assert_eq!(b.search(), Search::Keyless, "Brave without a key stays keyless");
@@ -1061,7 +1087,7 @@ mod tests {
         b.use_keys(Keys { brave: Some("k".into()), ..Keys::default() });
         s.web.search = SearchProvider::Keyless;
         b.apply_settings(s).unwrap();
-        assert_eq!(b.search(), Search::Keyless, "a saved key doesn't keep Brave on once No key is picked");
+        assert_eq!(b.search(), Search::Keyless, "a saved key doesn't keep Brave on once Yahoo (no key) is picked");
         assert_eq!(b.gateway_info().phase, Phase::Paused, "no restart");
         b.shutdown();
     }
