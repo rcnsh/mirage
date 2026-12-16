@@ -23,7 +23,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::judge::{DEFAULT_JUDGE, JUDGE_PROMPT, JudgeInput, SCORE_KEYS, SCORER, judge_sample};
-use crate::logs::SampleFate;
+use crate::logs::{SampleFate, web_log};
 use crate::runs::Comparison;
 use crate::turn::web_turn;
 
@@ -845,7 +845,7 @@ fn reduce(samples: &[EvalSample], order: &[&str]) -> EvalSampleReductions {
 
 /// How many of a sample's web events read the real web: queries and pages the snapshot lacked.
 fn live_misses(samples: &[EvalSample]) -> usize {
-    samples.iter().flat_map(|s| s.store.get("web_events").and_then(Value::as_array).into_iter().flatten()).filter(|e| e.get("source").and_then(Value::as_str) == Some("live")).count()
+    samples.iter().flat_map(web_log).filter(|e| e.get("source").and_then(Value::as_str) == Some("live")).count()
 }
 
 /// The eval's scores: for each key, the mean of the reduced samples over all of them and per variant, and the

@@ -4,9 +4,9 @@
 //! A summary says what a run's numbers rest on: each web's scored and planned samples and why
 //! the rest weren't scored, how the run ended, whether its comparison is a plain difference
 //! ([`Comparison`]), what it read beyond its recorded web ([`WebSources`]) and which scorer wrote
-//! its scores. Older logs stay readable: a web log is read from the sample's store, else the
-//! score's metadata, else the sample's metadata (a chat export), and an event from before
-//! `delivered` and `claims` existed says nothing about them.
+//! its scores. Older logs stay readable: a web log is read where each version kept it
+//! ([`crate::logs::web_log`]), and an event from before `delivered` and `claims` existed says
+//! nothing about them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::judge::{SCORE_KEYS, SCORER};
-use crate::logs::SampleFate;
+use crate::logs::{SampleFate, environment_id, web_log};
 use crate::report::{Cell, score_values, web_cells};
 use crate::task::RunStatus;
 
@@ -446,11 +446,10 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
         _ if unjudged => Some(RunStatus::Success),
         _ => Some(RunStatus::of(scored, planned, false)),
     };
-    let environment = samples.first().and_then(|s| s.metadata.get("environment").or_else(|| s.metadata.get("scenario"))).and_then(Value::as_str).map(str::to_owned);
     RunSummary {
         file: name.to_owned(),
         task: log.eval.task.clone(),
-        environment: environment.unwrap_or_else(|| log.eval.task.rsplit('/').next().unwrap_or_default().to_owned()),
+        environment: environment_id(log),
         model: log.eval.model.clone(),
         created: log.eval.created.clone(),
         run_id: log.eval.run_id.clone(),
@@ -485,12 +484,9 @@ fn web_sources(samples: &[EvalSample]) -> WebSources {
     sources
 }
 
-/// A sample's web log: the sample's store (every eval sample since failed turns kept theirs), else its score's
-/// metadata (older evals), else its own metadata (a chat export). An event that doesn't read is left out.
+/// A sample's web log ([`web_log`]), each event read leniently; an event that doesn't read is left out.
 fn web_events(s: &EvalSample) -> Vec<EventView> {
-    let in_score = s.scores.as_ref().and_then(|m| m.get(SCORER)).and_then(|sc| sc.metadata.as_ref()).and_then(|m| m.get("web_events"));
-    let events = s.store.get("web_events").or(in_score).or_else(|| s.metadata.get("web_events"));
-    events.and_then(Value::as_array).into_iter().flatten().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect()
+    web_log(s).iter().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect()
 }
 
 /// The scorer version a score names; 1 for one from before versions were recorded.

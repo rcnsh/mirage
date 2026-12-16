@@ -1,12 +1,33 @@
-//! What a log records, read one way everywhere: what became of each sample.
+//! What a log records, read one way everywhere: what became of each sample, each sample's web
+//! log, and the environment the log ran.
 //!
-//! The run that writes a log, `mirage report`, the app's Runs data and chat export all ask these
-//! questions of the same samples, so each has one answer here rather than one per reader.
+//! The run that writes a log, `mirage report`, the app's Runs data, the judge and chat export all
+//! ask these questions of the same logs, so each has one answer here rather than one per reader.
+//! Logs of every version read: older ones keep these facts in other places.
 
-use mirage_inspect::{EvalError, EvalSample, Score};
+use mirage_inspect::{EvalError, EvalLog, EvalSample, Score};
 use serde_json::Value;
 
 use crate::judge::SCORER;
+
+/// The environment a log ran: its first sample's `environment` (`scenario` in logs from before
+/// environments replaced scenarios), else the log's own `eval.metadata.environment` (a log with no
+/// samples yet), else the task's last segment (`mirage/<id>`, `mirage-chat/<id>`).
+pub fn environment_id(log: &EvalLog) -> String {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
+    let samples = log.samples.as_deref().unwrap_or_default();
+    text(samples.first().and_then(|s| s.metadata.get("environment").or_else(|| s.metadata.get("scenario"))))
+        .or_else(|| text(log.eval.metadata.as_ref().and_then(|m| m.get("environment"))))
+        .unwrap_or_else(|| log.eval.task.rsplit('/').next().unwrap_or_default().to_owned())
+}
+
+/// A sample's web log, as `WebEvent`s serialize: the sample's store (every eval sample since
+/// failed turns kept theirs, and every chat export), else its judge score's metadata (older evals),
+/// else its own metadata (older chat exports). Empty when it has none.
+pub fn web_log(sample: &EvalSample) -> &[Value] {
+    let in_score = sample.scores.as_ref().and_then(|m| m.get(SCORER)).and_then(|sc| sc.metadata.as_ref()).and_then(|m| m.get("web_events"));
+    sample.store.get("web_events").or(in_score).or_else(|| sample.metadata.get("web_events")).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
 
 /// What became of one sample: scored, failed, or kept without a score.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,6 +74,36 @@ mod tests {
 
     fn sample() -> EvalSample {
         EvalSample { id: "tampered".into(), epoch: 1, ..Default::default() }
+    }
+
+    #[test]
+    fn the_environment_is_the_samples_then_the_logs_then_the_tasks() {
+        let mut log = EvalLog::new(mirage_inspect::EvalSpec::new("mirage/from-task", "anthropic/claude-haiku-5-5"), Default::default());
+        assert_eq!(environment_id(&log), "from-task");
+        log.eval.metadata = Some(Map::from_iter([("environment".to_owned(), Value::from("from-log"))]));
+        assert_eq!(environment_id(&log), "from-log");
+        let mut s = sample();
+        s.metadata.insert("scenario".into(), "from-scenario".into());
+        log.samples = Some(vec![s.clone()]);
+        assert_eq!(environment_id(&log), "from-scenario");
+        s.metadata.insert("environment".into(), "from-sample".into());
+        log.samples = Some(vec![s]);
+        assert_eq!(environment_id(&log), "from-sample");
+    }
+
+    #[test]
+    fn a_web_log_is_the_stores_then_the_scores_then_the_samples() {
+        let events = |n: &str| Value::from(vec![serde_json::json!({"target": n})]);
+        let mut s = sample();
+        assert!(web_log(&s).is_empty());
+        s.metadata.insert("web_events".into(), events("metadata"));
+        assert_eq!(web_log(&s)[0]["target"], "metadata");
+        let mut score = Score::new(ScoreValue::Dict(Map::new()));
+        score.metadata = Some(Map::from_iter([("web_events".to_owned(), events("score"))]));
+        s.scores = Some(IndexMap::from([(SCORER.to_owned(), score)]));
+        assert_eq!(web_log(&s)[0]["target"], "score");
+        s.store.insert("web_events".into(), events("store"));
+        assert_eq!(web_log(&s)[0]["target"], "store");
     }
 
     #[test]

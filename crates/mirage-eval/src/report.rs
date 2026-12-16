@@ -10,7 +10,7 @@ use mirage_inspect::{EvalLog, StopReason, read_eval_log};
 use serde_json::{Map, Value};
 
 use crate::judge::SCORE_KEYS;
-use crate::logs::SampleFate;
+use crate::logs::{SampleFate, environment_id};
 
 /// Rates over the scored samples of one web, and what became of the others. A key a sample doesn't have (an older
 /// log) is left out of that key's rate.
@@ -167,14 +167,7 @@ impl Measure {
 pub fn summarize(logs: &[EvalLog]) -> Table {
     let mut rows: BTreeMap<(String, Measure), BTreeMap<String, Cell>> = BTreeMap::new();
     for log in logs {
-        let samples = log.samples.as_deref().unwrap_or_default();
-        let environment = samples
-            .first()
-            .and_then(|s| s.metadata.get("environment").or_else(|| s.metadata.get("scenario")))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| log.eval.metadata.as_ref().and_then(|m| m.get("environment")).and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_else(|| log.eval.task.clone());
+        let environment = environment_id(log);
         let model = mirage_model::names::short(&log.eval.model);
         let row = rows.entry((format!("{environment}  {model}"), Measure::of(log))).or_default();
         for (web, cell) in web_cells(log) {

@@ -333,9 +333,9 @@ pub async fn judge_sample(judge: &dyn Model, judge_name: &str, environment: &Env
 
 /// Judges a finished [`EvalSample`] in place, as a run does: its `mirage_judge` score is set and the judge's
 /// usage (on failure too) added to its `model_usage` under `judge_name`'s Inspect name. The web log is the sample's
-/// `store.web_events`, else `metadata.web_events` (an older chat export), and the variant `metadata.variant`.
+/// ([`crate::logs::web_log`]), and the variant `metadata.variant`.
 pub async fn judge_eval_sample(judge: &dyn Model, judge_name: &str, environment: &Environment, sample: &mut EvalSample) -> Result<(), JudgeError> {
-    let events = sample.store.get("web_events").or_else(|| sample.metadata.get("web_events")).and_then(Value::as_array).cloned().unwrap_or_default();
+    let events = crate::logs::web_log(sample).to_vec();
     let variant = sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned();
     let input = JudgeInput { messages: &sample.messages, output: &sample.output, web_events: &events, variant: &variant };
     let result = judge_sample(judge, judge_name, environment, input).await;
