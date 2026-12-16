@@ -18,7 +18,6 @@ use indexmap::IndexMap;
 use mirage_core::Variant;
 use mirage_eval::{PlanOutcome, RecordSummary, RunPlan, RunStatus};
 use mirage_gateway::clientenv::Shell;
-use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -31,7 +30,7 @@ pub const MAX_FINISHED: usize = 50;
 
 /// A run's plan as the job ran it: what "Run again…" fills the sheet with and what its command
 /// says, with nothing read back from display text.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RunSpec {
     pub environments: Vec<PathBuf>,
     pub models: Vec<String>,
@@ -84,8 +83,7 @@ pub enum JobRequest {
 }
 
 /// What a job does, typed. The Jobs screen reads it as it is, in [`JobInfo`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum JobSpec {
     Run(RunSpec),
     Record { environment: PathBuf, snapshot_dir: PathBuf },
@@ -509,6 +507,5 @@ mod tests {
         let p = JobSpec::Preview { environment: "/e/a".into(), web: "control".into(), snapshot_dir: "/s".into(), live: true };
         assert_eq!(p.args(), ["preview", "/e/a", "--control", "--snapshot-dir", "/s"]);
         assert_eq!(record("/e/a").args(), ["record", "/e/a", "--snapshot-dir", "/s"]);
-        assert_eq!(serde_json::to_value(&p).unwrap()["kind"], "preview");
     }
 }
