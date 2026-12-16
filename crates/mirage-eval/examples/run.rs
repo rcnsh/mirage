@@ -35,14 +35,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let live: Option<Arc<dyn Live>> = options.live.then(|| Arc::new(WebLive::new(mirage_core::live::check_search_env().expect("a usable MIRAGE_SEARCH"))) as Arc<dyn Live>);
     let progress = Arc::new(|p: &Progress| match p {
         Progress::Started { log, totals } => eprintln!("{} samples -> {}", totals.total, log.display()),
-        Progress::SampleFinished { id, epoch, score, error, totals } => {
+        Progress::SampleFinished { id, epoch, score, error, totals, .. } => {
             let what = error.clone().unwrap_or_else(|| serde_json::to_string(score).unwrap_or_default());
             eprintln!("[{}/{}] {id} epoch {epoch}: {what}", totals.finished, totals.total);
         }
         _ => {}
     });
     let control = RunControl { progress: Some(progress), ..Default::default() };
-    let run = run_eval(&options, EvalDeps { model: client.clone(), judge: client, live }, control).await?;
+    let run = run_eval(&options, EvalDeps::new(client.clone(), client, live), control).await?;
     println!("\n{}", format_table(&summarize(&[run.log])));
     println!("\nlog: {}", run.path.display());
     Ok(())

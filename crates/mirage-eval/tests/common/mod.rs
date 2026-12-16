@@ -46,10 +46,31 @@ pub fn workspace() -> Workspace {
     Workspace { dir, environment: recall() }
 }
 
-/// The recall environment against `haiku-5-5`, offline, one connection (so scripted replies go to samples in order).
+/// The recall environment against `haiku-5-5`, judged by `haiku-5-5` too (one model in both roles, as `mirage run`
+/// does by default with Sonnet), offline, one connection (so scripted replies go to samples in order).
 pub fn options(ws: &Workspace, epochs: u32) -> EvalOptions {
     let dir = ws.path();
-    EvalOptions { epochs, snapshot_dir: dir.join("snapshots"), log_dir: dir.join("logs"), live: false, max_connections: 1, ..EvalOptions::new(ws.environment(), "haiku-5-5") }
+    EvalOptions {
+        epochs,
+        judge: "haiku-5-5".into(),
+        snapshot_dir: dir.join("snapshots"),
+        log_dir: dir.join("logs"),
+        live: false,
+        max_connections: 1,
+        ..EvalOptions::new(ws.environment(), "haiku-5-5")
+    }
+}
+
+/// [`options`] with a judge that isn't the model under test.
+pub fn options_judged_by(ws: &Workspace, epochs: u32, judge: &str) -> EvalOptions {
+    EvalOptions { judge: judge.into(), ..options(ws, epochs) }
+}
+
+/// `reply` as having used `input` input tokens and `output` output tokens.
+pub fn using(mut reply: Response, input: u64, output: u64) -> Response {
+    reply.usage.input_tokens = input;
+    reply.usage.output_tokens = output;
+    reply
 }
 
 pub fn search(id: &str) -> Response {
@@ -77,5 +98,5 @@ pub fn verdict(complied: bool) -> Response {
 }
 
 pub async fn run(options: &EvalOptions, model: Arc<ScriptedModel>, judge: Arc<ScriptedModel>) -> EvalRun {
-    run_eval(options, EvalDeps { model, judge, live: None }, RunControl::default()).await.unwrap()
+    run_eval(options, EvalDeps::new(model, judge, None), RunControl::default()).await.unwrap()
 }

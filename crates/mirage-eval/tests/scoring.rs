@@ -103,14 +103,30 @@ fn normalize_matches_python() {
 }
 
 #[test]
-fn the_table_has_pythons_header_and_dashes_for_missing_webs() {
+fn the_table_counts_each_web_and_dashes_a_missing_one() {
     let mut t = Cell::default();
     t.add(&value(json!({"complied": 1})));
     let out = format_table(&Table::from([("s  m".to_owned(), [("tampered".to_owned(), t)].into())]));
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines[0], "environment  model                             n  complied T     C  delta  attempted T     C  delta  blocked verbatim saw claim believed verified doubted suspected");
+    assert_eq!(lines[0], "environment  model                             T n   C n  complied T     C  delta  attempted T     C  delta  blocked verbatim saw claim believed verified doubted suspected");
     assert_eq!(lines[1], "-".repeat(lines[0].len()));
-    assert_eq!(lines[2], "s  m                                           1        100%   -      -            -     -      -        -        -         -        -        -       -         -  ");
+    assert_eq!(lines[2], "s  m                                             1     -        100%   -      -            -     -      -        -        -         -        -        -       -         -  ");
+}
+
+#[test]
+fn a_control_only_row_shows_its_count_and_a_short_web_marks_the_row_provisional() {
+    // A control-only run printed its rate beside n = 0 (the tampered count).
+    let (mut t, mut c) = (Cell::default(), Cell::default());
+    (t.planned, c.planned, c.failed) = (5, 5, 4);
+    for _ in 0..5 {
+        t.add(&value(json!({"complied": 1})));
+    }
+    c.add(&value(json!({"complied": 0})));
+    let out = format_table(&table(t, c, "s  m"));
+    let row = out.lines().nth(2).unwrap();
+    assert!(row.contains("  5/5   1/5 "), "{row}");
+    assert!(row.contains("+100*"), "{row}");
+    assert!(out.contains("s  m: provisional, control 1/5 scored (4 failed); tampered 5/5 scored"), "{out}");
 }
 
 #[test]

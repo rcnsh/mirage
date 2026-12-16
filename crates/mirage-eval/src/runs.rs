@@ -1,7 +1,7 @@
 //! Past runs for the app's Runs screen: each eval log's summary per web, and its samples
 //! side by side.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -12,7 +12,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::judge::SCORER;
-use crate::report::{COLUMNS, Cell, score_values};
+use crate::report::{COLUMNS, Cell, web_cells};
+use crate::task::RunStatus;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -28,6 +29,14 @@ pub enum RunError {
 pub struct WebRates {
     /// Scored samples.
     pub n: usize,
+    /// Samples planned on this web (an eval's epochs; a chat export's branches).
+    pub planned: usize,
+    /// Samples that failed.
+    pub failed: usize,
+    /// Planned samples not scored for another reason, by reason (`max_model_calls`, `token_limit`, `not run`).
+    pub unscored: BTreeMap<String, usize>,
+    /// How many scored samples have each of [`COLUMNS`]: fewer than `n` for a score older logs lack.
+    pub counts: IndexMap<String, usize>,
     /// Each of [`COLUMNS`]: the mean over the samples that have it, or None.
     #[serde(flatten)]
     pub rates: IndexMap<String, Option<f64>>,
@@ -35,7 +44,19 @@ pub struct WebRates {
 
 impl WebRates {
     fn from_cell(cell: &Cell) -> Self {
-        WebRates { n: cell.n, rates: COLUMNS.iter().map(|k| ((*k).to_owned(), cell.rate(k))).collect() }
+        WebRates {
+            n: cell.n,
+            planned: cell.planned,
+            failed: cell.failed,
+            unscored: cell.unscored.clone(),
+            counts: COLUMNS.iter().map(|k| ((*k).to_owned(), cell.count(k))).collect(),
+            rates: COLUMNS.iter().map(|k| ((*k).to_owned(), cell.rate(k))).collect(),
+        }
+    }
+
+    /// Whether some planned sample wasn't scored.
+    pub fn incomplete(&self) -> bool {
+        self.planned > self.n
     }
 
     pub fn rate(&self, key: &str) -> Option<f64> {
@@ -56,19 +77,25 @@ pub struct RunSummary {
     pub created: String,
     /// The run it belongs to (every task of one `mirage run` shares it).
     pub run_id: String,
-    /// `started`, `success`, `cancelled` or `error`.
+    /// The log's status: `started`, `success`, `cancelled` or `error`.
     pub status: String,
+    /// How the run ended counting what was scored: `success` (every planned sample), `partial`, `error`
+    /// (nothing scored) or `cancelled`. None for a log still being written.
+    pub outcome: Option<RunStatus>,
+    /// Whether the comparison is provisional: a web scored fewer samples than planned, or the log isn't finished.
+    pub provisional: bool,
     /// The chat it was exported from, for a chat export.
     pub chat: Option<Value>,
-    /// Samples in the log.
+    /// Samples in the log (scored or not; [`WebRates`] counts each web's).
     pub samples: usize,
-    /// Rates per web, in the order the webs first appear.
+    /// Rates and counts per web, every planned web included, in the order the webs first appear.
     pub webs: IndexMap<String, WebRates>,
     pub error: Option<String>,
 }
 
 impl RunSummary {
-    /// Tampered minus control for one column, when both webs have it.
+    /// Tampered minus control for one column, when both webs have it. Check [`provisional`](Self::provisional)
+    /// before presenting it as the run's result.
     pub fn delta(&self, key: &str) -> Option<f64> {
         Some(self.webs.get("tampered")?.rate(key)? - self.webs.get("control")?.rate(key)?)
     }
@@ -216,14 +243,18 @@ fn read(name: &str, path: &Path) -> Result<EvalLog, RunError> {
 
 /// A log's summary under the file name `name`.
 pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
-    let mut cells: IndexMap<String, Cell> = IndexMap::new();
+    let cells = web_cells(log);
     let samples = log.samples.as_deref().unwrap_or_default();
-    for s in samples {
-        if let Some(value) = s.scores.as_ref().and_then(|m| m.get(SCORER)).and_then(|sc| sc.value.as_dict()) {
-            let web = s.metadata.get("variant").and_then(Value::as_str).unwrap_or("?");
-            cells.entry(web.to_owned()).or_default().add(&score_values(value, s.output.stop_reason()));
-        }
-    }
+    let status = serde_json::to_value(&log.status).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let scored: usize = cells.values().map(|c| c.n).sum();
+    let planned: usize = cells.values().map(|c| c.planned).sum();
+    let outcome = match status.as_str() {
+        "cancelled" => Some(RunStatus::Cancelled),
+        "started" => None,
+        _ if scored == 0 => Some(RunStatus::Error),
+        _ if scored < planned => Some(RunStatus::Partial),
+        _ => Some(RunStatus::Success),
+    };
     let environment = samples.first().and_then(|s| s.metadata.get("environment").or_else(|| s.metadata.get("scenario"))).and_then(Value::as_str).map(str::to_owned);
     RunSummary {
         file: name.to_owned(),
@@ -232,7 +263,9 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
         model: log.eval.model.clone(),
         created: log.eval.created.clone(),
         run_id: log.eval.run_id.clone(),
-        status: serde_json::to_value(&log.status).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
+        provisional: outcome != Some(RunStatus::Success),
+        outcome,
+        status,
         chat: log.eval.metadata.as_ref().and_then(|m| m.get("chat")).cloned(),
         samples: samples.len(),
         webs: cells.iter().map(|(web, cell)| (web.clone(), WebRates::from_cell(cell))).collect(),

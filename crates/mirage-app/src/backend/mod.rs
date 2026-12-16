@@ -837,7 +837,7 @@ impl Backend {
         let names: Vec<String> = run.environments.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
         jobs.line(id, format!("mirage run: {} on {}, {} epoch(s), {}{}", names.join(", "), run.models.join(", "), run.epochs, webs.join(" + "), if run.live { "" } else { ", offline" }));
-        let deps = EvalDeps { model: self.model(), judge: self.model(), live: self.live(run.live) };
+        let deps = EvalDeps::new(self.model(), self.model(), self.live(run.live));
         let (lines, job) = (jobs.clone(), id.to_owned());
         let outcome = run_plan(&run, deps, cancel, Arc::new(move |line| lines.line(&job, line))).await;
         if !outcome.logs.is_empty() {

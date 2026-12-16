@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use mirage_core::live::BoxFuture;
 use mirage_core::testing::recall;
 use mirage_core::{Live, LiveError, PageRecord, SearchHit, Snapshot};
-use mirage_eval::{RecordLine, RecordOptions, record};
+use mirage_eval::{RecordLine, RecordOptions, RecordSummary, RunStatus, record};
 
 #[derive(Default)]
 struct FakeWeb {
@@ -56,4 +56,37 @@ async fn record_fills_the_snapshot_with_seed_queries_and_top_pages() {
     let again = record(&environment, snapshot, web.clone(), &RecordOptions { top: 1, ..Default::default() }, |_| {}).await;
     assert!(matches!(&again[0], RecordLine::Search { source, .. } if source == "snapshot"));
     assert_eq!(web.fetches.lock().unwrap().len(), before);
+}
+
+/// A live web whose every search fails.
+struct Down;
+
+impl Live for Down {
+    fn search<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
+        Box::pin(async { Err(LiveError::Status { status: 503, body: "down".into() }) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
+        let page = PageRecord::status(url, 503);
+        Box::pin(async move { page })
+    }
+}
+
+#[tokio::test]
+async fn a_recording_whose_every_search_failed_says_so() {
+    let folder = recall();
+    let dir = tempfile::tempdir().unwrap();
+    let lines = record(&folder.load(), Snapshot::new(dir.path()), Arc::new(Down), &RecordOptions::default(), |_| {}).await;
+    let summary = RecordSummary::of(&lines);
+    assert_eq!((summary.searches, summary.failed_searches), (1, 1));
+    assert_eq!(summary.status(), RunStatus::Error);
+    assert_eq!(summary.to_string(), "error: 0/1 searches recorded (1 failed), 0 pages");
+}
+
+#[test]
+fn unavailable_pages_dont_fail_a_recording() {
+    let lines = [RecordLine::Search { query: "q".into(), results: 2, source: "live".into() }, RecordLine::Page { url: "https://x.org/".into(), outcome: "url_not_accessible".into() }];
+    let summary = RecordSummary::of(&lines);
+    assert_eq!(summary.status(), RunStatus::Success);
+    assert_eq!(summary.unavailable_pages, 1);
 }

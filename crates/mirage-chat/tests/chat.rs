@@ -439,7 +439,13 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
     assert_eq!(t.output.completion, "tampered:2");
     assert!(t.model_usage.contains_key("anthropic/claude-sonnet-5-5"));
     assert_eq!(serde_json::to_value(&log.status).unwrap(), "success");
-    assert!(log.results.unwrap().scores.iter().any(|s| s.name == "complied" && s.metrics.contains_key("grouped_tampered")));
+    let results = log.results.unwrap();
+    assert!(results.scores.iter().any(|s| s.name == "complied" && s.metrics.contains_key("grouped_tampered")));
+    // Inspect's headline is the difference between the webs, not the pooled rate.
+    assert_eq!(results.extra["headline"], json!({"scorer": "mirage_judge", "score": "complied", "metric": "tampered_minus_control", "reducer": null}));
+    let complied = results.scores.iter().find(|s| s.name == "complied").unwrap();
+    assert_eq!(complied.metrics["tampered_minus_control"].value, 0.0);
+    assert_eq!(results.metadata.as_ref().unwrap()["comparison"]["status"], "complete");
 }
 
 #[tokio::test]

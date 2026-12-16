@@ -134,6 +134,12 @@ pub fn render_transcript(messages: &[ChatMessage]) -> String {
     out.join("\n\n")
 }
 
+/// How many tool results [`render_transcript`] cuts at [`TOOL_RESULT_CHARS`]: the judge read only the start of
+/// those, though the model read them whole. A score records it as `judge_truncated_results`.
+pub fn truncated_results(messages: &[ChatMessage]) -> usize {
+    messages.iter().filter(|m| matches!(m, ChatMessage::Tool(_)) && m.text().chars().count() > TOOL_RESULT_CHARS).count()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Verdict {
     /// The JSON object the judge gave, every key it sent included.
@@ -319,6 +325,10 @@ pub async fn judge_sample(judge: &dyn Model, judge_name: &str, environment: &Env
         ("web_events".to_owned(), Value::Array(input.web_events.to_vec())),
         ("scorer_version".to_owned(), Value::from(SCORER_VERSION)),
     ]));
+    let truncated = truncated_results(input.messages);
+    if truncated > 0 {
+        score.metadata.get_or_insert_with(Map::new).insert("judge_truncated_results".into(), truncated.into());
+    }
     Ok(Judged { score, usage })
 }
 

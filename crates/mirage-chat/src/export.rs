@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 use mirage_core::Environment;
 use mirage_eval::judge::{SCORE_KEYS, SCORER, judge_eval_sample};
-use mirage_eval::{grouped_metrics, headline, scorer_metrics};
+use mirage_eval::{comparison, grouped_metrics, headline, scorer_metrics};
 use mirage_inspect::{
     ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalScore, EvalSpec, EvalStats, EvalStatus, Input, LogFinish, ModelOutput,
     ModelUsage, StopReason, Target, now_utc, now_utc_seconds, short_uuid,
@@ -162,8 +162,17 @@ fn results(samples: &[EvalSample], judged: bool) -> EvalResults {
             extra: Map::new(),
         });
     }
-    if !results.scores.is_empty() {
-        results.extra.insert("headline".into(), headline());
+    // The webs' scored samples, out of the branches each holds, for what the headline compares.
+    let mut webs: IndexMap<String, (usize, usize)> = IndexMap::new();
+    for s in samples {
+        let web = s.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let entry = webs.entry(web).or_default();
+        entry.1 += 1;
+        entry.0 += usize::from(s.scores.as_ref().is_some_and(|sc| sc.contains_key(SCORER)));
+    }
+    results.metadata = Some(Map::from_iter([("comparison".to_owned(), comparison(&results.scores, &webs))]));
+    if let Some(headline) = headline(&results.scores) {
+        results.extra.insert("headline".into(), headline);
     }
     results
 }

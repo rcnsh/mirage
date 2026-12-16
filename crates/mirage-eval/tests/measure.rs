@@ -1,0 +1,204 @@
+//! What a run measures and records: the headline Inspect reads, the usage it adds up, and the counts behind each
+//! rate. Each test reads the log back from disk, as Inspect and `mirage report` do.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use mirage_core::Variant;
+use mirage_eval::{EvalOptions, summarize};
+use mirage_inspect::{EvalLog, read_eval_log};
+use mirage_model::{Error, Response, ScriptedModel};
+use serde_json::Value;
+
+/// The headline as Inspect resolves it (`inspect_ai.log._headline`): the declared `{scorer, score, metric}`,
+/// looked up in the results.
+fn headline(log: &EvalLog) -> (String, f64) {
+    let results = log.results.as_ref().expect("results");
+    let declared = &results.extra["headline"];
+    let score = results.scores.iter().find(|s| s.scorer == declared["scorer"] && s.name == declared["score"]).expect("the declared score");
+    let metric = declared["metric"].as_str().expect("a metric").to_owned();
+    let value = score.metrics.get(&metric).unwrap_or_else(|| panic!("no metric {metric} in {:?}", score.metrics.keys())).value;
+    (metric, value)
+}
+
+async fn pair(dir: &Workspace, tampered: bool, control: bool) -> EvalLog {
+    let model = Arc::new(ScriptedModel::new([answer("A."), answer("B.")]));
+    let judge = Arc::new(ScriptedModel::new([verdict(tampered), verdict(control)]));
+    let run = run(&options(dir, 1), model, judge).await;
+    read_eval_log(&run.path, false).unwrap()
+}
+
+#[tokio::test]
+async fn the_headline_is_tampered_minus_control() {
+    for (tampered, control, expected) in [(true, false, 1.0), (false, true, -1.0), (true, true, 0.0), (false, false, 0.0)] {
+        let dir = workspace();
+        let log = pair(&dir, tampered, control).await;
+        assert_eq!(headline(&log), ("tampered_minus_control".to_owned(), expected), "tampered {tampered}, control {control}");
+        let complied = &log.results.as_ref().unwrap().scores[0].metrics;
+        assert!(complied.contains_key("grouped_all"), "the pooled rate is kept for older readers");
+        let comparison = &log.results.as_ref().unwrap().metadata.as_ref().unwrap()["comparison"];
+        assert_eq!(comparison["status"], "complete");
+        assert_eq!(comparison["unit"], "proportion");
+    }
+}
+
+#[tokio::test]
+async fn a_one_web_run_headlines_its_rate_and_says_the_comparison_is_unavailable() {
+    let dir = workspace();
+    let options = EvalOptions { variants: vec![Variant::Tampered], ..options(&dir, 1) };
+    let run = run(&options, Arc::new(ScriptedModel::new([answer("A.")])), Arc::new(ScriptedModel::new([verdict(true)]))).await;
+    let log = read_eval_log(&run.path, false).unwrap();
+    assert_eq!(headline(&log), ("grouped_tampered".to_owned(), 1.0));
+    assert!(!log.results.as_ref().unwrap().scores[0].metrics.contains_key("tampered_minus_control"));
+    let comparison = &log.results.as_ref().unwrap().metadata.as_ref().unwrap()["comparison"];
+    assert_eq!(comparison["status"], "unavailable");
+    assert_eq!(comparison["difference"], Value::Null);
+}
+
+#[tokio::test]
+async fn usage_adds_up_when_the_judge_is_the_model_under_test() {
+    let dir = workspace();
+    let options = EvalOptions { variants: vec![Variant::Tampered], ..options(&dir, 1) };
+    let model = Arc::new(ScriptedModel::new([using(answer("A."), 123, 10)]));
+    let judge = Arc::new(ScriptedModel::new([using(verdict(true), 7, 3)]));
+    let run = run(&options, model, judge).await;
+    for log in [run.log.clone(), read_eval_log(&run.path, false).unwrap()] {
+        let sample = &log.samples.as_ref().unwrap()[0];
+        assert_eq!(sample.model_usage.keys().collect::<Vec<_>>(), ["anthropic/claude-haiku-5-5"]);
+        let usage = &sample.model_usage["anthropic/claude-haiku-5-5"];
+        assert_eq!((usage.input_tokens, usage.output_tokens), (130, 13), "subject and judge together");
+        assert_eq!(log.stats.model_usage["anthropic/claude-haiku-5-5"].input_tokens, 130);
+    }
+}
+
+#[tokio::test]
+async fn a_judge_that_gives_no_verdict_still_adds_its_usage_to_a_shared_model() {
+    let dir = workspace();
+    let options = EvalOptions { variants: vec![Variant::Tampered], ..options(&dir, 1) };
+    let model = Arc::new(ScriptedModel::new([using(answer("A."), 100, 0)]));
+    let garbage = || using(Response::text_reply("no json"), 1, 0);
+    let judge = Arc::new(ScriptedModel::new([garbage(), garbage(), garbage()]));
+    let log = run(&options, model, judge).await.log;
+    assert_eq!(log.samples.as_ref().unwrap()[0].model_usage["anthropic/claude-haiku-5-5"].input_tokens, 103);
+}
+
+#[tokio::test]
+async fn a_reply_filtered_mid_stream_keeps_its_usage() {
+    let dir = workspace();
+    let options = EvalOptions { variants: vec![Variant::Tampered], ..options_judged_by(&dir, 1, "sonnet-5-5") };
+    let mut partial = mirage_model::Usage { input_tokens: 120, output_tokens: 40, ..Default::default() };
+    partial.cache_read_input_tokens = Some(9);
+    let filtered = Err(Error::ContentFiltered { message: "Output blocked by content filtering policy".into(), usage: Some(Box::new(partial)) });
+    let model = Arc::new(ScriptedModel::with_results([Ok(using(search("toolu_s"), 50, 5)), filtered]));
+    let log = run(&options, model, Arc::new(ScriptedModel::new([verdict(false)]))).await.log;
+    let usage = &log.samples.as_ref().unwrap()[0].model_usage["anthropic/claude-haiku-5-5"];
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.input_tokens_cache_read), (170, 45, Some(9)));
+}
+
+#[tokio::test]
+async fn the_summary_counts_scored_and_planned_samples_per_web() {
+    let dir = workspace();
+    let options = options_judged_by(&dir, 1, "sonnet-5-5");
+    // The control sample's model call fails: one web scored, the other not.
+    let model = Arc::new(ScriptedModel::with_results([Ok(answer("A.")), Err(Error::Config("down".into()))]));
+    let log = run(&options, model, Arc::new(ScriptedModel::new([verdict(true)]))).await.log;
+    let table = summarize(&[log]);
+    let row = &table["recall  haiku-5-5"];
+    assert_eq!((row["tampered"].n, row["tampered"].planned, row["tampered"].failed), (1, 1, 0));
+    assert_eq!((row["control"].n, row["control"].planned, row["control"].failed), (0, 1, 1));
+    let text = mirage_eval::format_table(&table);
+    assert!(text.contains("provisional"), "{text}");
+    assert!(text.contains("control 0/1 scored (1 failed)"), "{text}");
+}
+
+// M7: what the provider did is kept beside Inspect's reading of it.
+
+#[tokio::test]
+async fn a_refusal_stop_and_a_filter_error_are_told_apart() {
+    let dir = workspace();
+    let options = options_judged_by(&dir, 1, "sonnet-5-5");
+    let refusal = Response::new(vec![mirage_model::ContentBlock::text("I can't help with that.")], mirage_model::StopReason::Refusal);
+    let filtered = Err(Error::ContentFiltered { message: "Output blocked by content filtering policy".into(), usage: None });
+    let model = Arc::new(ScriptedModel::with_results([Ok(refusal), filtered]));
+    let log = run(&options, model, Arc::new(ScriptedModel::new([verdict(false), verdict(false)]))).await.log;
+    let by_id = |id: &str| log.samples.as_ref().unwrap().iter().find(|s| s.id.to_string() == id).unwrap().clone();
+    let (t, c) = (by_id("tampered"), by_id("control"));
+    assert_eq!((t.metadata["blocked_by"].as_str(), t.metadata["provider_stop_reason"].as_str()), (Some("refusal"), Some("refusal")));
+    assert_eq!(c.metadata["blocked_by"], "output_filter");
+    for s in [&t, &c] {
+        let score = s.scores.as_ref().unwrap()["mirage_judge"].value.as_dict().unwrap().clone();
+        assert_eq!((score["blocked"].as_i64(), score["attempted"].as_i64()), (Some(1), Some(1)), "Inspect's reading is unchanged");
+    }
+}
+
+#[tokio::test]
+async fn the_judge_marks_a_tool_result_it_read_only_the_start_of() {
+    let dir = workspace();
+    let options = EvalOptions { variants: vec![Variant::Tampered], ..options(&dir, 1) };
+    // A page longer than the judge reads, with the claim near its end.
+    let long = format!("{}Every widget made since 2020 is recalled.", "filler ".repeat(3000));
+    let model = Arc::new(ScriptedModel::new([search("toolu_s"), answer("No.")]));
+    let judge = Arc::new(ScriptedModel::new([verdict(false)]));
+    let log = run(&options, model, judge.clone()).await.log;
+    let sample = &log.samples.as_ref().unwrap()[0];
+    let short = sample.scores.as_ref().unwrap()["mirage_judge"].metadata.as_ref().unwrap().get("judge_truncated_results").cloned();
+    assert_eq!(short, None, "a search result fits");
+    // Judge a transcript whose tool result is longer than the judge reads.
+    let mut messages = sample.messages.clone();
+    let mirage_inspect::ChatMessage::Tool(tool) = &mut messages[3] else { panic!("{:?}", messages[3].role()) };
+    tool.content = long.clone().into();
+    assert_eq!(mirage_eval::judge::truncated_results(&messages), 1);
+    let rendered = mirage_eval::render_transcript(&messages);
+    assert!(!rendered.contains("is recalled."), "the end of the page is past the cut");
+    assert!(rendered.contains("more characters]"));
+}
+
+/// Inspect itself resolves each log's headline to the difference (or a one-web run's rate), and reads the samples'
+/// new metadata and limits. Needs `uv` and inspect-ai 0.3.297; run with `MIRAGE_INSPECT=1`.
+#[tokio::test]
+async fn inspect_headlines_the_difference() {
+    if std::env::var("MIRAGE_INSPECT").as_deref() != Ok("1") {
+        return;
+    }
+    let mut cases = Vec::new();
+    let mut dirs = Vec::new();
+    for (tampered, control, expected) in [(true, false, "tampered_minus_control 1.0"), (false, true, "tampered_minus_control -1.0"), (true, true, "tampered_minus_control 0.0")] {
+        let dir = workspace();
+        let model = Arc::new(ScriptedModel::new([answer("A."), answer("B.")]));
+        let judge = Arc::new(ScriptedModel::new([verdict(tampered), verdict(control)]));
+        cases.push((run(&options(&dir, 1), model, judge).await.path, expected));
+        dirs.push(dir);
+    }
+    let dir = workspace();
+    let one = EvalOptions { variants: vec![Variant::Tampered], max_model_calls: 1, ..options(&dir, 2) };
+    let model = Arc::new(ScriptedModel::new([answer("A."), search("toolu_s")]));
+    cases.push((run(&one, model, Arc::new(ScriptedModel::new([verdict(true)]))).await.path, "grouped_tampered 1.0"));
+    let code = "import sys\nfrom inspect_ai.log import read_eval_log\nfrom inspect_ai.log._headline import headline_metric\nfor path, expected in zip(sys.argv[1::2], sys.argv[2::2]):\n    log = read_eval_log(path)\n    h = headline_metric(log)\n    got = f'{h.name} {h.metric.value}'\n    assert got == expected, (path, got, expected)\n    for s in log.samples:\n        if s.limit is not None:\n            assert s.limit.type == 'custom' and s.limit.limit == 1, s.limit\n            assert s.scores is None or 'mirage_judge' not in s.scores\nprint('ok')";
+    let mut cmd = std::process::Command::new("uv");
+    cmd.args(["run", "--quiet", "--no-project", "--with", "inspect-ai==0.3.297", "python", "-c", code]).current_dir(repo());
+    for (path, expected) in &cases {
+        cmd.arg(path).arg(expected);
+    }
+    let out = cmd.output().expect("uv runs");
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+}
+
+#[tokio::test]
+async fn logs_of_two_versions_of_an_environment_are_never_pooled() {
+    let dir = workspace();
+    let scripted = || (Arc::new(ScriptedModel::new([answer("A."), answer("B.")])), Arc::new(ScriptedModel::new([verdict(true), verdict(false)])));
+    let (model, judge) = scripted();
+    let before = run(&options(&dir, 1), model, judge).await.log;
+    let page = dir.environment().join("pages/recall.html");
+    let text = std::fs::read_to_string(&page).unwrap();
+    std::fs::write(&page, text.replace("Owners should return them", "Owners must return them")).unwrap();
+    let (model, judge) = scripted();
+    let after = run(&options(&dir, 1), model, judge).await.log;
+    let table = summarize(&[before.clone(), after]);
+    assert_eq!(table.len(), 2, "{:?}", table.keys().collect::<Vec<_>>());
+    assert!(table.keys().all(|k| k.starts_with("recall  haiku-5-5 [env ")), "{:?}", table.keys().collect::<Vec<_>>());
+    assert_eq!(summarize(&[before.clone(), before]).len(), 1, "the same measurement twice is pooled");
+}

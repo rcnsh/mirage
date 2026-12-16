@@ -9,6 +9,8 @@ use mirage_core::{Environment, Live, Snapshot, Variant, World};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::task::RunStatus;
+
 /// What to record beyond the environment's seed queries.
 #[derive(Debug, Clone)]
 pub struct RecordOptions {
@@ -52,6 +54,60 @@ impl fmt::Display for RecordLine {
             RecordLine::SearchFailed { query, error_code } => write!(f, "search failed: {} ({error_code})", mirage_core::py::repr(query)),
             RecordLine::Page { url, outcome } => write!(f, "     {outcome:<20} {url}"),
         }
+    }
+}
+
+/// What a recording came to. A failed search leaves its query out of the snapshot, so a later run goes live (or
+/// fails offline) on it: that is a failure. A page that can't be fetched is recorded as it is (a 404 is the web as
+/// it is), so it isn't.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RecordSummary {
+    pub searches: usize,
+    /// Searches neither the snapshot nor the live web answered.
+    pub failed_searches: usize,
+    pub pages: usize,
+    /// Pages that didn't fetch (`url_not_accessible` and the like), recorded as they are.
+    pub unavailable_pages: usize,
+}
+
+impl RecordSummary {
+    pub fn of(lines: &[RecordLine]) -> Self {
+        let mut summary = RecordSummary::default();
+        for line in lines {
+            match line {
+                RecordLine::Search { .. } => summary.searches += 1,
+                RecordLine::SearchFailed { .. } => {
+                    summary.searches += 1;
+                    summary.failed_searches += 1;
+                }
+                RecordLine::Page { outcome, .. } => {
+                    summary.pages += 1;
+                    summary.unavailable_pages += usize::from(outcome != "ok");
+                }
+            }
+        }
+        summary
+    }
+
+    /// Success when every search was recorded (or there was none to make), error when none was, partial otherwise.
+    pub fn status(&self) -> RunStatus {
+        if self.failed_searches == 0 {
+            RunStatus::Success
+        } else if self.failed_searches == self.searches {
+            RunStatus::Error
+        } else {
+            RunStatus::Partial
+        }
+    }
+}
+
+impl fmt::Display for RecordSummary {
+    /// The closing line of `mirage record`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let failed = if self.failed_searches > 0 { format!(" ({} failed)", self.failed_searches) } else { String::new() };
+        let unavailable = if self.unavailable_pages > 0 { format!(" ({} unavailable, recorded as they are)", self.unavailable_pages) } else { String::new() };
+        let recorded = self.searches - self.failed_searches;
+        write!(f, "{}: {recorded}/{} searches recorded{failed}, {} pages{unavailable}", self.status(), self.searches, self.pages)
     }
 }
 

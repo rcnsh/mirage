@@ -10,10 +10,10 @@ use std::time::Instant;
 use async_trait::async_trait;
 use futures::FutureExt;
 use mirage_core::World;
-use mirage_inspect::{ChatMessage, ModelOutput};
+use mirage_inspect::{ChatMessage, ModelOutput, ModelUsage};
 use mirage_model::{Error as ModelError, LoopConfig, LoopEnd, Message, Model, Request, Response, Role, ToolError, ToolExecutor, ToolUseBlock, run_tool_loop};
 
-use crate::convert::{api_messages, assistant_message, content_filtered_output, model_output, tool_messages};
+use crate::convert::{api_messages, assistant_message, content_filtered_output, model_output, tool_messages, usage};
 use crate::tools::{WebTools, web_tools};
 
 #[derive(Debug)]
@@ -23,6 +23,9 @@ pub struct WebTurn {
     /// The output Inspect records for the last model call; None when no call returned.
     pub output: Option<ModelOutput>,
     pub responses: Vec<Response>,
+    /// What the turn's model calls used, as Inspect counts it: every reply's usage, and what a reply the output
+    /// filter stopped mid-stream had used.
+    pub usage: ModelUsage,
     /// Why the turn ended, or why it failed. The messages before a failure are kept.
     pub end: Result<LoopEnd, TurnFailure>,
 }
@@ -46,7 +49,7 @@ pub async fn web_turn(model: &dyn Model, model_id: &str, world: Arc<World>, hist
     request.system = system;
     request.messages = messages;
     let tools = Guarded { tools: WebTools::new(world), panic: Mutex::default() };
-    let recorder = Recorder { inner: model, replies: Mutex::default(), filtered: Mutex::default() };
+    let recorder = Recorder { inner: model, replies: Mutex::default(), filtered: Mutex::default(), filtered_usage: Mutex::default() };
 
     let mut out = Vec::new();
     let mut output = None;
@@ -92,8 +95,15 @@ pub async fn web_turn(model: &dyn Model, model_id: &str, world: Arc<World>, hist
             None => std::panic::resume_unwind(panic),
         },
     };
-    let responses = recorder.replies.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().map(|(r, _)| r).collect();
-    WebTurn { messages: out, output, responses, end }
+    let responses: Vec<Response> = recorder.replies.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().map(|(r, _)| r).collect();
+    let mut used = ModelUsage::default();
+    for reply in &responses {
+        used += &usage(&reply.usage);
+    }
+    for filtered in recorder.filtered_usage.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        used += &usage(&filtered);
+    }
+    WebTurn { messages: out, output, responses, usage: used, end }
 }
 
 /// The web tools, noting the message of a panic in a web call before it unwinds, so the turn can tell a broken
@@ -116,12 +126,13 @@ impl ToolExecutor for Guarded {
     }
 }
 
-/// The model, noting each reply with its time in seconds (and a filtered reply's message), so each assistant
-/// message the loop appends is recorded as Inspect recorded that reply.
+/// The model, noting each reply with its time in seconds (and a filtered reply's message and usage), so each
+/// assistant message the loop appends is recorded as Inspect recorded that reply.
 struct Recorder<'a> {
     inner: &'a dyn Model,
     replies: Mutex<Vec<(Response, f64)>>,
     filtered: Mutex<Option<String>>,
+    filtered_usage: Mutex<Vec<mirage_model::Usage>>,
 }
 
 #[async_trait]
@@ -131,7 +142,12 @@ impl Model for Recorder<'_> {
         let reply = self.inner.generate(request).await;
         match &reply {
             Ok(r) => self.replies.lock().unwrap_or_else(PoisonError::into_inner).push((r.clone(), start.elapsed().as_secs_f64())),
-            Err(ModelError::ContentFiltered { message, .. }) => *self.filtered.lock().unwrap_or_else(PoisonError::into_inner) = Some(message.clone()),
+            Err(ModelError::ContentFiltered { message, usage }) => {
+                *self.filtered.lock().unwrap_or_else(PoisonError::into_inner) = Some(message.clone());
+                if let Some(usage) = usage {
+                    self.filtered_usage.lock().unwrap_or_else(PoisonError::into_inner).push((**usage).clone());
+                }
+            }
             Err(_) => {}
         }
         reply
