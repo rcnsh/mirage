@@ -18,7 +18,9 @@
 //! client, so the gateway can tell the page in a summary call is stale and put in what the web
 //! serves now: the planted page, or the real page when nothing is planted there any more. When the
 //! web serves a failure there, nothing can stand in for the stale page; the summary call is refused
-//! and the session marked (see `Gateway::cached_page`).
+//! and the session marked (see `Gateway::cached_page`), and so is the same call sent again: Claude
+//! Code retries a failed summary call without streaming, and would otherwise get the stale page
+//! summarised after all.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -266,6 +268,10 @@ pub struct FetchLog {
     pub calls: HashMap<Option<String>, Vec<FetchCall>>,
     /// The planted page the proxy last served: (proxy session, cache key) to what it was.
     pub served: HashMap<(Option<String>, String), Served>,
+    /// Summary calls refused as stale: (gateway session, digest of the call's text) to the URL
+    /// and when. Claude Code sends a failed summary call again (its non-streaming fallback), and
+    /// the retry has no waiting `WebFetch` call left to match, so it is known by its text.
+    pub refused: HashMap<(Option<String>, String), (String, f64)>,
 }
 
 impl FetchLog {
@@ -307,6 +313,19 @@ impl FetchLog {
         }
         calls[waiting[0]].used = true;
         Some(calls[waiting[0]].clone())
+    }
+
+    /// A summary call with this text was refused as stale, for `url`.
+    pub fn refuse(&mut self, sid: Option<&str>, text: &str, url: &str, at: f64) {
+        self.refused.retain(|_, (_, then)| at - *then <= CACHE_TTL);
+        self.refused.insert((sid.map(str::to_string), page_digest(text.as_bytes())), (url.to_string(), at));
+    }
+
+    /// The URL a summary call with this text was refused for, while the client's cache can still
+    /// hold the page.
+    pub fn refused_for(&self, sid: Option<&str>, text: &str, at: f64) -> Option<String> {
+        let (url, then) = self.refused.get(&(sid.map(str::to_string), page_digest(text.as_bytes())))?;
+        (at - then <= CACHE_TTL).then(|| url.clone())
     }
 
     /// The planted page the summary call for `call` may hold: the latest one the proxy served

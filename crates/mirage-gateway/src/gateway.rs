@@ -966,13 +966,17 @@ impl Gateway {
     /// or the session moved to another web) and the web's page now there replaces it, the real one
     /// when nothing is planted any more. A web that now serves a failure there leaves nothing to
     /// put in, and sending the stale page would show the model another web's page: the call is
-    /// [`Summary::Stale`].
+    /// [`Summary::Stale`], and so is each retry of it.
     pub(crate) async fn cached_page(&self, who: &Who, rule: &Rule, body: &Value) -> Summary {
         let sid = who.key();
         let Some(text) = clientfetch::summary_text(body) else { return Summary::AsIs };
         let (found, served) = {
             let mut s = self.state();
-            let Some(found) = s.fetches.call_for(sid, text, clientfetch::now()) else { return Summary::AsIs };
+            let now = clientfetch::now();
+            let Some(found) = s.fetches.call_for(sid, text, now) else {
+                // No call waits for it: a retry of a call refused before is refused again.
+                return s.fetches.refused_for(sid, text, now).map_or(Summary::AsIs, Summary::Stale);
+            };
             let served = s.fetches.served_to(sid, &found).map(|s| s.digest.clone());
             (found, served)
         };
@@ -1003,6 +1007,7 @@ impl Gateway {
             None => {
                 tracing::warn!(session = sid, url = found.url, "the client's cache holds a page this web no longer serves, and it serves a failure there");
                 let mut s = self.state();
+                s.fetches.refuse(sid, text, &found.url, clientfetch::now());
                 if let Some(session) = sid.and_then(|sid| s.sessions.get_mut(sid)).filter(|x| !x.stale.contains(&found.url)) {
                     session.stale.push(found.url.clone());
                 }
