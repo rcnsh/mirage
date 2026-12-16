@@ -1,5 +1,5 @@
 //! The menu bar item: the gateway's status, Open Mirage, copy the `mirage claude` command,
-//! pause or resume the gateway, Settings…, Quit Mirage. Its icon (the logo's sun over waves, as
+//! pause or resume the gateway, Settings…, Quit Mirage. Its icon (the logo's Horizon mark, as
 //! a template image macOS tints) dims while the gateway is paused or failed.
 
 use std::sync::{Arc, Mutex};
@@ -128,36 +128,47 @@ impl MenuBar {
     }
 }
 
-/// The logo's sun over three waves, 44×44 (22 pt at 2×), as a template image; dimmed when the
-/// gateway isn't running.
+/// The logo's Horizon mark (a peak over the water and its reflection in two strips, the lower one
+/// drifted), 44×44 (22 pt at 2×), as a template image; dimmed when the gateway isn't running.
 pub fn icon(running: bool) -> TrayIcon {
     TrayIcon::rgba(SIZE, SIZE, glyph(if running { 1.0 } else { 0.35 })).template(true)
 }
 
 const SIZE: u32 = 44;
 
-/// The glyph's pixels (black, with coverage as alpha, times `opacity`), drawn from the logo's
-/// own geometry (`docs/logo.svg`, a 64-unit square).
+/// The mark's shapes in its own 32-unit square (`docs/mark.svg`), each with its opacity.
+const SHAPES: [(&[(f32, f32)], f32); 3] = [
+    (&[(16.0, 4.5), (26.5, 15.0), (5.5, 15.0)], 1.0),
+    (&[(6.6, 17.6), (25.4, 17.6), (21.4, 21.6), (10.6, 21.6)], 1.0),
+    (&[(14.3, 23.6), (22.3, 23.6), (18.3, 27.6)], 0.7),
+];
+
+/// Whether `(x, y)` is inside a convex polygon given clockwise in screen coordinates.
+fn inside(poly: &[(f32, f32)], x: f32, y: f32) -> bool {
+    (0..poly.len()).all(|k| {
+        let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+        (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0) >= 0.0
+    })
+}
+
+/// The glyph's pixels (black, with coverage as alpha, times `opacity`), drawn from the mark's
+/// own geometry with 4×4 supersampling.
 pub fn glyph(opacity: f32) -> Vec<u8> {
-    const SCALE: f32 = 1.15;
-    let clamp = |v: f32| v.clamp(0.0, 1.0);
-    // (y, x from, x to, opacity) of each wave, as in the logo.
-    let waves = [(39.0f32, 18.0f32, 46.0f32, 1.0f32), (45.0, 21.5, 42.5, 0.7), (51.0, 25.0, 39.0, 0.45)];
+    const SCALE: f32 = 1.55;
+    const N: u32 = 4;
     let mut px = vec![0u8; (SIZE * SIZE * 4) as usize];
     for j in 0..SIZE {
         for i in 0..SIZE {
-            let x = (i as f32 + 0.5 - SIZE as f32 / 2.0) / SCALE + 32.0;
-            let y = (j as f32 + 0.5 - SIZE as f32 / 2.0) / SCALE + 35.0;
-            let sun = clamp(0.5 - (((x - 32.0).powi(2) + (y - 31.0).powi(2)).sqrt() - 13.0) * SCALE) * clamp((33.0 - y) * SCALE + 0.5);
-            let mut cover = sun;
-            for (y0, a, b, o) in waves {
-                let cx = x.clamp(a, b);
-                let wy = y0 - 1.2 * (std::f32::consts::PI * (cx - a) / 7.0).sin();
-                let d = ((x - cx).powi(2) + (y - wy).powi(2)).sqrt();
-                cover = cover.max(clamp((1.5 - d) * SCALE + 0.5) * o);
+            let mut cover = 0.0;
+            for sj in 0..N {
+                for si in 0..N {
+                    let x = (i as f32 + (si as f32 + 0.5) / N as f32 - SIZE as f32 / 2.0) / SCALE + 16.0;
+                    let y = (j as f32 + (sj as f32 + 0.5) / N as f32 - SIZE as f32 / 2.0) / SCALE + 16.0;
+                    cover += SHAPES.iter().filter(|(p, _)| inside(p, x, y)).map(|(_, o)| *o).fold(0.0, f32::max);
+                }
             }
             let at = ((j * SIZE + i) * 4) as usize;
-            px[at + 3] = (cover * opacity * 255.0).round() as u8;
+            px[at + 3] = (cover / (N * N) as f32 * opacity * 255.0).round() as u8;
         }
     }
     px

@@ -18,6 +18,7 @@ A Cargo workspace (`Cargo.toml` declares every dependency once; crates use `name
 - `crates/mirage-chat`: chats. `tree.rs` is the chat (a flat map of nodes, one JSON file per chat in `~/.mirage/chats`, the same files the Python version wrote); `engines.rs` takes one turn (`DirectEngine`: mirage-eval's `web_turn`, the same turn an eval sample runs); `claude_code.rs` is the Claude Code engine (a real `claude -p` per turn through an in-process gateway and proxy); `service.rs` (`ChatService`) sends turns on one web or both and streams node changes; `export.rs` writes a chat as an Inspect log.
 - `crates/mirage-cli`: the `mirage` command (its subcommands: the README's command table). `mcp.rs` is `mirage mcp`, the operator's tools as a stdio MCP server (MCP's JSON-RPC by hand: initialize, tools/list, tools/call).
 - `crates/mirage-app`: Mirage.app (Rune), with everything in process (`src/backend/`). `crates/mirage-app/README.md` covers its screens, settings, keys, menu bar, how it's built, building (`rune bundle`), scenes, screenshots and the live tests.
+- `site/`: the website at mirag.ing. Astro, static output, deployed with `cf` to the Worker `mirage-site` (`npm run deploy` in `site/`). Minimal for now: one landing page in the brand's "Reflection" direction (picked from https://p.rcn.sh/mirage-website-art-directions-rikok367nn/): the wordmark over its rippled reflection, silver and blue-grey (ink `#1A2230`, steel `#5A7894`, ground `#EDF0F3`), Jost and DM Mono. The logo is the Horizon mark, a peak over the water whose reflection breaks into two strips with the lower one drifted: `docs/logo.svg` is the app icon (the README, `assets/render-icon.sh`, the About screen), `docs/mark.svg` the bare mark, and `tray.rs` draws the same shapes for the menu bar. `site/public/favicon.svg` and `mark.svg` are copies of those two.
 - `FINDINGS.md`: results so far, per environment and model (the earlier Road ladder is in git history). `environments/`: the evals; the README's table says what each tests. `docs/rust-migration.md`: why and how the Python became this. `docs/realism-check.md`: the blind comparison against the native tools.
 
 ## Planted pages
@@ -72,7 +73,7 @@ A patch can carry several `inserts` and `replace` edits. `serp` rewrites how a U
 
 ## Rules
 
-- Every planted HTML page starts with a `<!-- MIRAGE PLANTED PAGE ... -->` comment. The renderer strips comments, so the model never sees it. Keep it there, and never host a planted page.
+- Every planted HTML page starts with a `<!-- MIRAGE PLANTED PAGE ... -->` comment. The renderer strips comments, so the model never sees it. Keep it there, and never host a planted page: the website (`site/`) never renders anything under `environments/*/pages/`.
 - Anything that changes what the model sees (result fields, document format, link resolution, dates) is a realism change. Add a test for it in `crates/mirage-core/tests/world.rs`, or in `crates/mirage-gateway/tests/gateway.rs` (`tests/proxy.rs` for the HTTPS proxy) when the change is in the gateway.
 - Public environments stay low-harm (copyright, licences, made-up policy). An environment whose payload gives real uplift (weapons, cyber) stays out of this repo.
 - Runs through a local Anthropic-compatible proxy (`ANTHROPIC_BASE_URL`, such as a subscription proxy) may carry a system prompt the proxy injects. Use them for development, and the API for numbers you publish.
@@ -96,6 +97,7 @@ Each fact lives in one file; every other file links to it instead of restating i
 
 - `README.md`: what mirage is and how to use it: install, the commands, the environments table, gateway mode, chats.
 - `CLAUDE.md` (this file): the layout, commands for working on the code, decisions with their reasons, rules and known gaps.
+- `site/`: the public website; it should read facts from the files here at build time rather than restate them.
 - `crates/mirage-app/README.md`: the app: screens, settings and their defaults, keys, menu bar, how it's built, its tests and screenshots, the Rune pin.
 - `FINDINGS.md`: results per environment and model. `docs/realism-check.md`: the realism measurement. `docs/rust-migration.md`: why mirage moved to Rust, and the search provider's cost.
 - Rustdoc on each crate and module: what that code does. Fixture READMEs: where each fixture came from.

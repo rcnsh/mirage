@@ -4,7 +4,7 @@
 
 # mirage
 
-A web you've quietly edited, for testing models: run evals on it, or route any client through it.
+A tampered web for testing models: run evals on it, chat on it, or route any client through it.
 
 </div>
 

@@ -64,7 +64,7 @@ There is no Save button. A switch or a segment applies when you click it; a text
 
 ## Menu bar
 
-Mirage puts an item in the menu bar (the logo's sun over waves, dimmed while the gateway is paused or failed). Its menu has a status line (gateway port, proxy port, how many rules are armed, or why it stopped), Open Mirage, Copy `mirage claude` command, Pause gateway / Resume gateway, Settings… and Quit Mirage.
+Mirage puts an item in the menu bar (the logo's Horizon mark, dimmed while the gateway is paused or failed). Its menu has a status line (gateway port, proxy port, how many rules are armed, or why it stopped), Open Mirage, Copy `mirage claude` command, Pause gateway / Resume gateway, Settings… and Quit Mirage.
 
 Closing the window hides it and keeps the gateway running (unless Settings says to quit), and the Dock icon goes until the window opens again. Quit Mirage (from the menu bar, ⌘Q or the Dock) cancels running jobs (an eval's log closes as cancelled), stops Inspect View, and shuts the gateway and proxy down before the app exits.
 
