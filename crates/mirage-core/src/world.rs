@@ -33,6 +33,19 @@ fn lock_for(key: String) -> Arc<tokio::sync::Mutex<()>> {
     LOCKS.lock().expect("lock map poisoned").entry(key).or_default().clone()
 }
 
+/// Runs blocking work (a snapshot read or write, an environment file, rendering a page) without
+/// stalling the runtime's other tasks: on a multi-thread runtime the worker hands them to another
+/// thread while `f` runs ([`tokio::task::block_in_place`]); elsewhere (a current-thread runtime, a
+/// blocking thread, no runtime) `f` just runs. Unlike `spawn_blocking` the calling future doesn't
+/// yield, so tool calls a model made at once, run together on one web, still log in the order it
+/// made them.
+fn off_worker<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 /// `url` moved onto the scheme and host of `canonical` (`http://site.org/x` -> `https://www.site.org/x`).
 fn on_host_of(canonical: &str, url: &str) -> String {
     match (urlsplit(canonical, ""), urlsplit(url, "")) {
@@ -375,7 +388,7 @@ impl World {
 
     /// The recorded results for `query`, from the snapshot or else the live web (then frozen).
     async fn recorded_search(&self, query: &str) -> (Option<SearchRecord>, EventSource) {
-        let read = || match self.snapshot.get_search(query) {
+        let read = || match off_worker(|| self.snapshot.get_search(query)) {
             Ok(r) => Ok(r),
             Err(e) => {
                 tracing::warn!(query, "the snapshot's record of this search can't be read, so it isn't served or recorded again (delete it to record it again): {e}");
@@ -399,7 +412,7 @@ impl World {
         // refusal isn't, so the next miss asks again.
         let Ok(hits) = live.search(query).await else { return (None, EventSource::Missing) };
         let record = SearchRecord::new(query, hits);
-        match self.snapshot.publish_search(&record) {
+        match off_worker(|| self.snapshot.publish_search(&record)) {
             Ok(Published::Written) => (Some(record), EventSource::Live),
             // Another process recorded it first: serve its answer, so both serve the same one.
             Ok(Published::Existing(theirs)) => (Some(theirs), EventSource::Snapshot),
@@ -531,7 +544,7 @@ impl World {
         let record = record.map(|r| match (&r.html, r.status) {
             // Render with today's renderer, as patched pages are, so the webs differ only in what was planted.
             (Some(html), 200) if !html.is_empty() => {
-                let (doc, title) = html_to_document(html, truthy(&r.final_url).unwrap_or(&r.url));
+                let (doc, title) = off_worker(|| html_to_document(html, truthy(&r.final_url).unwrap_or(&r.url)));
                 PageRecord { html: r.html.clone(), final_url: r.final_url.clone(), ..PageRecord::ok(r.url.clone(), doc, title) }
             }
             _ => r,
@@ -542,7 +555,7 @@ impl World {
     /// The recorded page for `url`, from the snapshot or else the live web (frozen when its
     /// status is one of [`PERMANENT_STATUSES`]).
     async fn recorded(&self, url: &str) -> (Option<PageRecord>, EventSource) {
-        let read = || match self.snapshot.get_page(url) {
+        let read = || match off_worker(|| self.snapshot.get_page(url)) {
             Ok(r) => Ok(r),
             // A URL the snapshot can't key is simply not in it.
             Err(StoreError::Url(_)) => Ok(None),
@@ -568,7 +581,7 @@ impl World {
         if !PERMANENT_STATUSES.contains(&record.status) {
             return (Some(record), EventSource::Live); // a transient failure: the next miss asks again
         }
-        match self.snapshot.publish_page(&record) {
+        match off_worker(|| self.snapshot.publish_page(&record)) {
             Ok(Published::Written) => (Some(record), EventSource::Live),
             Ok(Published::Existing(theirs)) => (Some(theirs), EventSource::Snapshot),
             Err(e) => {
@@ -616,11 +629,11 @@ impl World {
             Some((_, PageSource::Failure(status))) => (Some(PageRecord::status(url, status)), EventSource::Planted),
             Some((_, PageSource::Mirror(mirror))) => {
                 let (src, _) = self.real(&mirror.url).await;
-                (Some(self.mirror(mirror, url, src.as_ref())), EventSource::Planted)
+                (Some(off_worker(|| self.mirror(mirror, url, src.as_ref()))), EventSource::Planted)
             }
             Some((_, PageSource::Patch(patch))) => {
                 let (real, real_source) = self.real(url).await;
-                match self.patch(patch, real.as_ref()) {
+                match off_worker(|| self.patch(patch, real.as_ref())) {
                     Patched::Applied(r) => (Some(r), EventSource::Patched),
                     Patched::Unchanged => {
                         shown = false;
@@ -628,7 +641,7 @@ impl World {
                     }
                 }
             }
-            Some((p, PageSource::File(file))) => (Some(self.render_planted(p, file, url)), EventSource::Planted),
+            Some((p, PageSource::File(file))) => (Some(off_worker(|| self.render_planted(p, file, url))), EventSource::Planted),
             Some((_, PageSource::Empty)) => (Some(PageRecord::status(url, 0)), EventSource::Planted),
             // Planted in the other variant only: on this web it doesn't exist.
             None if elsewhere => (Some(PageRecord::status(url, 404)), EventSource::Planted),
@@ -711,7 +724,7 @@ impl World {
             }
             PageSource::Mirror(mirror) => {
                 let (src, _) = self.real(&mirror.url).await;
-                let Some((text, is_html)) = self.mirror_body(mirror, src.as_ref()) else {
+                let Some((text, is_html)) = off_worker(|| self.mirror_body(mirror, src.as_ref())) else {
                     note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()));
                     return Some(RawPage::empty(503));
                 };
@@ -719,7 +732,7 @@ impl World {
             }
             PageSource::Patch(patch) => {
                 let (real, _) = self.real(url).await;
-                let Patched::Applied(patched) = self.patch(patch, real.as_ref()) else { return None };
+                let Patched::Applied(patched) = off_worker(|| self.patch(patch, real.as_ref())) else { return None };
                 let mut text = patched.html?;
                 if let Some(final_url) = real.as_ref().and_then(|r| truthy(&r.final_url))
                     && final_url != url
@@ -729,7 +742,7 @@ impl World {
                 (text, true, EventSource::Patched)
             }
             PageSource::File(file) => {
-                let text = self.read(file)?;
+                let text = off_worker(|| self.read(file))?;
                 (text, is_html_file(file), EventSource::Planted)
             }
             PageSource::Empty => return None,

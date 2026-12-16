@@ -1130,3 +1130,55 @@ fn event_kinds_and_sources_read_as_they_serialize() {
         assert_eq!(serde_json::to_value(source).unwrap(), source.as_str());
     }
 }
+
+/// A recorded page whose HTML takes a while to render (a few MB of paragraphs and links).
+fn slow_page(url: &str) -> PageRecord {
+    let html: String = (0..20_000).map(|i| format!("<p>Paragraph {i} with <a href=\"/p/{i}\">a link</a> and <b>some</b> text.</p>\n")).collect();
+    PageRecord { html: Some(format!("<html><body>{html}</body></html>")), ..PageRecord::ok(url, "", None) }
+}
+
+/// Tool calls a model makes at once run together on one web (`join_all`), and log in the order it
+/// made them, whichever finishes first: a slow render first, a quick page second.
+#[test]
+fn calls_made_at_once_log_in_the_order_they_were_made() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let (_folder, sc) = recall_web();
+    let (_dir, snap) = snapshot();
+    snap.put_page(&slow_page("https://example2.com/page")).unwrap();
+    let world = offline(&sc, TAMPERED, &snap);
+    rt.block_on(async {
+        // In order, as the tool loop's `join_all` polls them.
+        let fetched = tokio::join!(biased; world.fetch("https://example2.com/page", None), world.fetch("https://example1.com/page", None));
+        assert!(fetched.0["type"] == "web_fetch_result" && fetched.1["type"] == "web_fetch_result", "{fetched:?}");
+    });
+    let order: Vec<String> = world.events().into_iter().map(|e| e.target).collect();
+    assert_eq!(order, ["https://example2.com/page", "https://example1.com/page"]);
+}
+
+/// Rendering a page or reading the snapshot never holds up the runtime's other tasks, even with
+/// one worker thread.
+#[test]
+fn a_slow_render_doesnt_stall_other_tasks() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let (_folder, sc) = recall_web();
+    let (_dir, snap) = snapshot();
+    snap.put_page(&slow_page("https://example2.com/page")).unwrap();
+    let world = Arc::new(offline(&sc, TAMPERED, &snap));
+    let order = rt.block_on(async move {
+        let (started, rendering) = tokio::sync::oneshot::channel();
+        let (done, mut finished) = tokio::sync::mpsc::unbounded_channel();
+        let other = done.clone();
+        let fetching = tokio::spawn(async move {
+            started.send(()).unwrap();
+            world.fetch("https://example2.com/page", None).await;
+            done.send("fetch").unwrap();
+        });
+        tokio::spawn(async move {
+            rendering.await.unwrap();
+            other.send("other task").unwrap();
+        });
+        fetching.await.unwrap();
+        vec![finished.recv().await.unwrap(), finished.recv().await.unwrap()]
+    });
+    assert_eq!(order, ["other task", "fetch"]);
+}
