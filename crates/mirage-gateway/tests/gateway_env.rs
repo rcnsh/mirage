@@ -6,12 +6,11 @@ use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use http::{HeaderMap, HeaderName, HeaderValue};
 use mirage_core::urls::urlsplit;
-use mirage_gateway::clientenv::{Existing, Format, ca_files, claude_settings, client_env, is_loopback, new_session, render};
+use mirage_gateway::clientenv::{Existing, Format, ca_files, claude_settings, client_env, connection_in_url, connection_url, is_loopback, new_session, render};
 use mirage_gateway::home::{API_URL, default_upstream, load_token, mirage_home, resolve, token_path};
 use mirage_gateway::proxy::session_from_proxy_auth;
-use mirage_gateway::{Gateway, GatewayConfig, StartError, session_id};
+use mirage_gateway::{Gateway, GatewayConfig, StartError};
 use serde_json::{Value, json};
 
 const GW: &str = "http://127.0.0.1:8790";
@@ -24,11 +23,9 @@ fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 #[test]
 fn the_env_names_one_session_to_the_gateway_and_the_proxy() {
     let e = client_env(GW, "my-test.1~a", Some(PROXY), Some("/ca.pem"), None, Existing::default()).unwrap();
-    assert_eq!(e["ANTHROPIC_BASE_URL"], GW);
-    let (name, value) = e["ANTHROPIC_CUSTOM_HEADERS"].split_once(": ").unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert(HeaderName::from_bytes(name.to_lowercase().as_bytes()).unwrap(), HeaderValue::from_str(value).unwrap());
-    assert_eq!(session_id(&headers, None).as_deref(), Some("my-test.1~a"));
+    assert_eq!(e["ANTHROPIC_BASE_URL"], format!("{GW}/c/my-test.1~a"));
+    assert_eq!(connection_in_url(&e["ANTHROPIC_BASE_URL"]).as_deref(), Some("my-test.1~a"));
+    assert!(!e.contains_key("ANTHROPIC_CUSTOM_HEADERS"), "the base URL names the session");
     let proxy = url::Url::parse(&e["HTTPS_PROXY"]).unwrap();
     // Clients decode the URL's username before they send it.
     let user = percent_decode(proxy.username());
@@ -52,7 +49,7 @@ fn without_a_proxy_only_the_api_is_set() {
     let e = client_env(GW, "s", None, None, None, Existing::default()).unwrap();
     let mut names: Vec<&str> = e.keys().map(String::as_str).collect();
     names.sort();
-    assert_eq!(names, ["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"]);
+    assert_eq!(names, ["ANTHROPIC_BASE_URL"]);
 }
 
 #[test]
@@ -63,7 +60,7 @@ fn a_gateway_on_another_host_skips_the_proxy_for_it() {
 
 #[test]
 fn session_names_that_break_a_header_are_refused() {
-    for bad in ["", "a b", "a\nX-Other: 1", "tab\there", "a:b", "a%41", "a\\b", "a@b", "a/b", "mirage", "-"] {
+    for bad in ["", "a b", "a\nX-Other: 1", "tab\there", "a:b", "a%41", "a\\b", "a@b", "a/b", "mirage", "-", ".", ".."] {
         assert!(client_env(GW, bad, Some(PROXY), None, None, Existing::default()).is_err(), "{bad:?}");
     }
     assert!(new_session().starts_with("mirage-"));
@@ -77,7 +74,7 @@ fn the_sh_output_evaluates_to_the_same_values() {
     let script = format!("{}\nprintf \"%s|%s\" \"$ANTHROPIC_CUSTOM_HEADERS\" \"$SSL_CERT_FILE\"", render(&e, Format::Sh, "s"));
     let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "X-Proxy-Key: it's\\$x\nX-Mirage-Session: s|/it's $HOME/b\\undle.pem");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "X-Proxy-Key: it's\\$x|/it's $HOME/b\\undle.pem");
 }
 
 #[test]
@@ -96,14 +93,14 @@ fn the_fish_output_evaluates_to_the_same_values() {
 fn the_output_hints_how_to_load_it_and_claude_codes_settings() {
     let e = client_env(GW, "t1", None, None, None, Existing::default()).unwrap();
     let sh = render(&e, Format::Sh, "t1");
-    assert!(sh.contains("export ANTHROPIC_CUSTOM_HEADERS='X-Mirage-Session: t1'"));
+    assert!(sh.contains(&format!("export ANTHROPIC_BASE_URL={GW}/c/t1\n")), "{sh}");
     assert!(sh.lines().all(|l| l.starts_with("export ") || l.starts_with('#')));
     assert!(sh.ends_with(r#"# Claude Code: claude --settings '{"skipWebFetchPreflight": true}'"#));
     let out: Value = serde_json::from_str(&render(&e, Format::Json, "t1")).unwrap();
     assert_eq!(out["session"], "t1");
     assert_eq!(out["claude_settings"], json!({"skipWebFetchPreflight": true}));
     assert_eq!(out["claude_settings"], claude_settings());
-    assert_eq!(out["env"]["ANTHROPIC_BASE_URL"], GW);
+    assert_eq!(out["env"]["ANTHROPIC_BASE_URL"], format!("{GW}/c/t1"));
 }
 
 #[test]
@@ -116,7 +113,7 @@ fn the_env_format_is_one_variable_per_line_and_nothing_else() {
         assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "{name}");
         assert_eq!(e[*name], *value);
     }
-    assert!(text.contains("ANTHROPIC_CUSTOM_HEADERS=X-Mirage-Session: t1\n"), "{text}");
+    assert!(text.contains(&format!("ANTHROPIC_BASE_URL={GW}/c/t1\n")), "{text}");
     assert!(!text.contains("session=") && !text.contains("claude_settings") && !text.contains('#'), "{text}");
 }
 
@@ -132,10 +129,33 @@ fn the_claude_home_holds_the_settings_and_keeps_the_users_own() {
 }
 
 #[test]
-fn existing_custom_headers_are_kept_and_an_old_session_replaced() {
+fn existing_custom_headers_are_kept_and_an_old_session_dropped() {
     let existing = Existing { headers: Some("X-Proxy-Key: k\n x-mirage-session : old\nX-Mirage-Session: older\n"), no_proxy: None };
     let e = client_env(GW, "new", None, None, None, existing).unwrap();
-    assert_eq!(e["ANTHROPIC_CUSTOM_HEADERS"], "X-Proxy-Key: k\nX-Mirage-Session: new");
+    assert_eq!(e["ANTHROPIC_CUSTOM_HEADERS"], "X-Proxy-Key: k");
+    // A shell whose only custom header was an old session's gets it cleared, not left set.
+    let e = client_env(GW, "new", None, None, None, Existing { headers: Some("X-Mirage-Session: old"), no_proxy: None }).unwrap();
+    assert_eq!(e["ANTHROPIC_CUSTOM_HEADERS"], "");
+}
+
+#[test]
+fn a_connection_url_reads_back_as_its_connection() {
+    assert_eq!(connection_url("http://127.0.0.1:8790/", "research"), "http://127.0.0.1:8790/c/research");
+    assert_eq!(connection_in_url("http://127.0.0.1:8790/c/research").as_deref(), Some("research"));
+    assert_eq!(connection_in_url("http://127.0.0.1:8790/c/research/").as_deref(), Some("research"));
+    // A client resolves dot segments before it sends: none of these may name the first segment.
+    for none in [
+        "http://127.0.0.1:8790",
+        "http://127.0.0.1:8790/v1",
+        "http://127.0.0.1:8790/c/",
+        "http://127.0.0.1:8790/c/a%20b",
+        "http://127.0.0.1:8790/c/mirage",
+        "http://127.0.0.1:8790/c/x/../victim",
+        "http://127.0.0.1:8790/c/./victim",
+        "http://127.0.0.1:8790/c/x/y",
+    ] {
+        assert_eq!(connection_in_url(none), None, "{none}");
+    }
 }
 
 fn pem(name: &str) -> String {

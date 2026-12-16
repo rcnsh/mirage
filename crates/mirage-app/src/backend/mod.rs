@@ -40,15 +40,16 @@ pub struct ClientSetup {
     pub connection: String,
     /// The variables, in the order a shell sets them.
     pub env: Vec<(String, String)>,
-    /// `export` lines for a shell.
-    pub shell: String,
-    /// The `mirage gateway env` line that starts Claude Code as this connection.
+    /// The base URL that names this connection: all an API client needs.
+    pub base_url: String,
+    /// The `mirage claude` line that starts Claude Code as this connection.
     pub claude: String,
-    /// `NAME=value` lines, the variables only: what a T3 Code provider's environment takes.
+    /// The line that puts a shell on this connection (`mirage use`).
+    pub shell: String,
+    /// `NAME=value` lines, only the ones an app launching Claude Code sets.
+    pub claude_vars: String,
+    /// `NAME=value` lines, every variable.
     pub lines: String,
-    /// The Claude Code home (`CLAUDE_CONFIG_DIR`, T3's provider "home path") whose settings.json
-    /// holds the settings a client that can't pass `--settings` needs.
-    pub claude_home: String,
 }
 
 #[derive(Clone, Debug)]
@@ -457,8 +458,8 @@ impl Backend {
         Ok(name.to_owned())
     }
 
-    /// What a client needs to run as connection `name` on this gateway: its variables, and the
-    /// same as a shell's exports, a Claude Code command and a T3 Code provider.
+    /// What a client needs to run as connection `name` on this gateway: its base URL, a Claude
+    /// Code command, a shell line, and the variables.
     pub fn client_setup(&self, name: &str) -> Result<ClientSetup, String> {
         clientenv::check_session(name).map_err(err)?;
         let gateway = self.running_gateway()?;
@@ -471,11 +472,13 @@ impl Backend {
         };
         let (bundle, node) = files.as_ref().map_or((None, None), |(b, n)| (Some(b.display().to_string()), Some(n.display().to_string())));
         let env = clientenv::client_env(&url, name, proxy.as_deref(), node.as_deref(), bundle.as_deref(), clientenv::Existing::default()).map_err(err)?;
-        let shell = clientenv::render(&env, clientenv::Format::Sh, name);
-        let claude = format!("{}mirage gateway env --session {name} -- claude --settings '{{\"skipWebFetchPreflight\": true}}'", self.env_prefix());
+        let prefix = self.env_prefix();
+        let claude = format!("{prefix}mirage claude {name}");
+        let shell = format!("eval \"$({prefix}mirage use {name})\"");
         let lines = clientenv::render(&env, clientenv::Format::Env, name);
-        let claude_home = clientenv::ensure_claude_home(self.home()).map_err(err)?.display().to_string();
-        Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), shell, claude, lines, claude_home })
+        let claude_vars = clientenv::CLAUDE_CODE_VARIABLES.iter().filter_map(|k| env.get(*k).map(|v| format!("{k}={v}"))).collect::<Vec<_>>().join("\n");
+        let base_url = clientenv::connection_url(&url, name);
+        Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), base_url, claude, shell, claude_vars, lines })
     }
 
     pub fn arm(&self, environment: &str, web: &str, session: Option<&str>) -> Result<Value, String> {
@@ -506,7 +509,7 @@ impl Backend {
 
     /// The command that starts Claude Code on this gateway as a new session.
     pub fn env_command(&self) -> String {
-        format!("{}mirage gateway env -- claude --settings '{{\"skipWebFetchPreflight\": true}}'", self.env_prefix())
+        format!("{}mirage claude", self.env_prefix())
     }
 
     fn chats(&self) -> ChatService {

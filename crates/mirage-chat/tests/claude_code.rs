@@ -184,8 +184,8 @@ async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
     assert_eq!(call.arg_after("--append-system-prompt"), Some(chat.system.as_str()));
     assert!(!call.argv.contains(&"--resume".to_owned()));
     let proxy_port = s.handle.proxy_addr().unwrap().port();
-    assert_eq!(call.env["ANTHROPIC_BASE_URL"], s.handle.url());
-    assert_eq!(call.env["ANTHROPIC_CUSTOM_HEADERS"], format!("X-Mirage-Session: {session}"));
+    assert_eq!(call.env["ANTHROPIC_BASE_URL"], format!("{}/c/{session}", s.handle.url().trim_end_matches('/')));
+    assert!(!call.env.contains_key("ANTHROPIC_CUSTOM_HEADERS"), "the base URL names the session");
     assert_eq!(call.env["HTTPS_PROXY"], format!("http://{session}:x@127.0.0.1:{proxy_port}"));
     assert!(Path::new(&call.env["NODE_EXTRA_CA_CERTS"]).exists());
     assert!(Path::new(&call.env["SSL_CERT_FILE"]).exists());
@@ -295,9 +295,10 @@ async fn the_shells_own_credentials_reach_claude_code() {
 async fn the_shells_other_custom_headers_go_along() {
     let s = Setup::new().await;
     let mut env = shell(s.dir.path());
-    env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), "X-Proxy-Key: abc".into());
+    // A session header from a shell already on another connection would contradict the base URL.
+    env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), "X-Proxy-Key: abc\nX-Mirage-Session: other".into());
     let got = s.engine().with_env(env).environment("s").unwrap();
-    assert_eq!(got["ANTHROPIC_CUSTOM_HEADERS"], "X-Proxy-Key: abc\nX-Mirage-Session: s");
+    assert_eq!(got["ANTHROPIC_CUSTOM_HEADERS"], "X-Proxy-Key: abc");
 }
 
 #[tokio::test]

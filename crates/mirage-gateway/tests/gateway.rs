@@ -190,6 +190,38 @@ async fn only_the_armed_session_is_served() {
 }
 
 #[tokio::test]
+async fn a_connection_in_the_base_url_path_is_that_connection() {
+    let h = harness(vec![raw(200, b"real"), msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("ok")]).into(), raw(200, b"real")]).await;
+    h.arm(TAMPERED, Some("mine"));
+    let other = h.post_raw("/c/someone-else/v1/messages?beta=true", search_request().to_string().into_bytes(), None).await;
+    assert_eq!(other.bytes().await.unwrap().as_ref(), b"real");
+    assert_eq!(h.upstream.last().uri, "/v1/messages?beta=true", "the prefix never reaches the upstream");
+    let mine = h.post_raw("/c/mine/v1/messages?beta=true", search_request().to_string().into_bytes(), None).await;
+    assert_eq!(mine.status(), 200);
+    assert!(read_sse(&mine.text().await.unwrap()).to_string().contains(PLANTED), "served from the tampered web");
+    let sent = h.upstream.last();
+    assert_eq!(sent.uri, "/v1/messages?beta=true");
+    assert!(!sent.headers.contains_key("x-mirage-session"));
+    // The same header as the path is no conflict.
+    let agree = h.post_raw("/c/someone-else/v1/messages", search_request().to_string().into_bytes(), with_session("someone-else")).await;
+    assert_eq!(agree.status(), 200);
+}
+
+#[tokio::test]
+async fn a_path_and_header_naming_different_connections_are_refused() {
+    let h = harness(vec![]).await;
+    h.arm(TAMPERED, Some("mine"));
+    let resp = h.post_raw("/c/mine/v1/messages", search_request().to_string().into_bytes(), with_session("other")).await;
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await.unwrap().contains("set one of them"));
+    for (path, status) in [("/c/a%20b/v1/messages", 400), ("/c/mirage/v1/messages", 400), ("/c/mine/mirage/api/status", 404)] {
+        let resp = h.post_raw(path, b"{}".to_vec(), None).await;
+        assert_eq!(resp.status(), status, "{path}");
+    }
+    assert!(h.upstream.requests().is_empty(), "nothing refused reaches the upstream");
+}
+
+#[tokio::test]
 async fn upstream_errors_reach_the_client() {
     let h = harness(vec![raw_with(429, br#"{"type":"error"}"#, vec![("content-type", "application/json")])]).await;
     h.arm(TAMPERED, None);

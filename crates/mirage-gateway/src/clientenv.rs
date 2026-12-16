@@ -18,6 +18,30 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub const SESSION_HEADER: &str = "X-Mirage-Session";
+/// The path prefix that names a connection: a client whose base URL is `<gateway>/c/<name>` is on
+/// connection `name`, as if it sent [`SESSION_HEADER`]. A client that can only be given a base URL
+/// needs nothing else for its API calls.
+pub const CONNECTION_PREFIX: &str = "/c/";
+/// What a client that launches Claude Code (an app's provider settings, the Agent SDK) sets: the
+/// base URL, the proxy and the CA Node reads. The rest of [`client_env`] is spellings other tools
+/// read and the CA variables for Python and curl. `NO_PROXY` isn't needed: Claude Code 2.x
+/// reaches a loopback gateway with or without it (checked with a real `claude -p`).
+pub const CLAUDE_CODE_VARIABLES: [&str; 3] = ["ANTHROPIC_BASE_URL", "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS"];
+
+/// The base URL that puts a client on connection `session`.
+pub fn connection_url(gateway_url: &str, session: &str) -> String {
+    format!("{}{CONNECTION_PREFIX}{session}", gateway_url.trim_end_matches('/'))
+}
+
+/// The connection a base URL names ([`connection_url`]), if it names one. Only a path that is
+/// exactly `/c/<name>` (or with a trailing slash) counts: an HTTP client resolves `.` and `..`
+/// segments before it sends, so `/c/x/../y` reaches the gateway as connection `y`.
+pub fn connection_in_url(base_url: &str) -> Option<String> {
+    let path = urlsplit(base_url.trim(), "").ok()?.path;
+    let rest = path.strip_prefix(CONNECTION_PREFIX)?;
+    let name = rest.strip_suffix('/').unwrap_or(rest);
+    check_session(name).ok().map(str::to_owned)
+}
 /// Proxy usernames that name no session, for clients that need some username to send.
 pub const ANONYMOUS_PROXY_USERS: [&str; 3] = ["", "mirage", "-"];
 /// CA files a client may already trust, which the variables [`client_env`] sets would otherwise replace.
@@ -30,7 +54,7 @@ pub fn claude_settings() -> Value {
 }
 
 /// A Claude Code home (`CLAUDE_CONFIG_DIR`) for clients that can't pass `--settings` themselves,
-/// such as a T3 Code provider, which already passes its own: [`claude_settings`] in its
+/// such as an app that launches Claude Code with its own: [`claude_settings`] in its
 /// `settings.json`, and nothing else of the user's (hooks, plugins, memory). Its credentials come
 /// from the client's variables. Lives in the mirage home.
 pub fn claude_home(mirage_home: &Path) -> PathBuf {
@@ -70,6 +94,8 @@ pub enum SessionError {
     Characters(String),
     #[error("{0:?} means no session to the proxy; pick another name")]
     Anonymous(String),
+    #[error("{0:?} is a path segment HTTP clients resolve away; pick another name")]
+    Dots(String),
 }
 
 pub fn new_session() -> String {
@@ -84,6 +110,9 @@ pub fn check_session(session: &str) -> Result<&str, SessionError> {
     }
     if ANONYMOUS_PROXY_USERS.contains(&session) {
         return Err(SessionError::Anonymous(session.into()));
+    }
+    if session == "." || session == ".." {
+        return Err(SessionError::Dots(session.into()));
     }
     Ok(session)
 }
@@ -158,16 +187,9 @@ pub fn public_roots() -> String {
     out
 }
 
-/// `ANTHROPIC_CUSTOM_HEADERS` (one `Name: value` per line) with the session header set, other headers kept.
-pub fn with_session_header(existing: Option<&str>, session: &str) -> String {
-    let mut lines: Vec<String> = existing
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.split(':').next().unwrap_or_default().trim().eq_ignore_ascii_case(SESSION_HEADER))
-        .map(str::to_string)
-        .collect();
-    lines.push(format!("{SESSION_HEADER}: {session}"));
-    lines.join("\n")
+/// The other headers in `ANTHROPIC_CUSTOM_HEADERS`, without a session header a client set earlier.
+fn without_session_header(existing: Option<&str>) -> Vec<String> {
+    existing.unwrap_or_default().lines().filter(|line| !line.trim().is_empty() && !line.split(':').next().unwrap_or_default().trim().eq_ignore_ascii_case(SESSION_HEADER)).map(str::to_string).collect()
 }
 
 /// What a client already has set, which [`client_env`] keeps alongside its own.
@@ -178,7 +200,8 @@ pub struct Existing<'a> {
     pub no_proxy: Option<&'a str>,
 }
 
-/// Variables that send a client's API calls to the gateway as `session`, and its page fetches
+/// Variables that send a client's API calls to the gateway as `session` (named in the base URL's
+/// path, [`connection_url`]), and its page fetches
 /// through the proxy, in the order a shell should set them.
 ///
 /// `proxy` is the proxy's URL (none: page fetches reach the real web). `ca_cert` and `bundle`
@@ -186,8 +209,12 @@ pub struct Existing<'a> {
 pub fn client_env(gateway_url: &str, session: &str, proxy: Option<&str>, ca_cert: Option<&str>, bundle: Option<&str>, existing: Existing<'_>) -> Result<IndexMap<String, String>, SessionError> {
     check_session(session)?;
     let mut env = IndexMap::new();
-    env.insert("ANTHROPIC_BASE_URL".into(), gateway_url.to_string());
-    env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), with_session_header(existing.headers, session));
+    env.insert("ANTHROPIC_BASE_URL".into(), connection_url(gateway_url, session));
+    if let Some(headers) = existing.headers {
+        // Kept for the client, less a session header from an earlier connection, which the
+        // gateway would refuse next to a different one in the path.
+        env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), without_session_header(Some(headers)).join("\n"));
+    }
     let Some(proxy) = proxy else { return Ok(env) };
     let u = urlsplit(proxy, "").unwrap_or_default();
     // The session rides in the proxy URL's username; some clients send credentials only with a password.
@@ -224,7 +251,7 @@ pub enum Format {
     /// `{"session", "env", "claude_settings"}`: only `env` holds variables.
     Json,
     /// `NAME=value` lines, unquoted, and nothing else: the variables alone, for a client's own
-    /// settings (a T3 Code provider, a `.env` file) that takes one variable per entry.
+    /// settings (an app's provider settings, a `.env` file) that takes one variable per entry.
     Env,
 }
 
