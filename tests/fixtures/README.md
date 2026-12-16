@@ -1,6 +1,6 @@
-# Shared recordings
+# Recordings
 
-Recordings more than one crate's tests read. Each JSON file's `_note` and the HTML file's opening comment say the same in brief. They were trimmed by hand, so a test that needs a field they dropped needs a new recording.
+Recordings of live traffic: what Anthropic's API, Claude Code and a search engine sent. They live here together, whether one crate's tests read them or several (the last column). Each JSON file's `_note` and the HTML file's opening comment say the same in brief. They were trimmed by hand, so a test that needs a field they dropped needs a new recording.
 
 | file | what it is | where it came from | read by |
 |---|---|---|---|
