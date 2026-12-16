@@ -601,17 +601,17 @@ fn absolutize(root: &Path, value: &mut Value) {
     }
 }
 
-fn raw(path: &Path, overrides: &HashMap<PathBuf, String>, parsed: &mut Parsed) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
-    let p = environment_file(path);
-    let text = match overrides.get(&p) {
+/// The YAML at `p` (an [`environment_file`]) as data, page files made absolute, and its folder.
+fn raw(p: &Path, overrides: &HashMap<PathBuf, String>, parsed: &mut Parsed) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
+    let text = match overrides.get(p) {
         Some(t) => t.clone(),
-        None if p.exists() => std::fs::read_to_string(&p).map_err(|source| EnvironmentError::Io { path: p.clone(), source })?,
-        None => return Err(EnvironmentError::NotFound(p)),
+        None if p.exists() => std::fs::read_to_string(p).map_err(|source| EnvironmentError::Io { path: p.to_path_buf(), source })?,
+        None => return Err(EnvironmentError::NotFound(p.to_path_buf())),
     };
-    parsed.insert(p.clone(), text.clone());
-    let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).map_err(|e| EnvironmentError::Yaml { path: p.clone(), message: e.to_string() })?;
-    yaml.apply_merge().map_err(|e| EnvironmentError::Yaml { path: p.clone(), message: e.to_string() })?;
-    let mut data = match serde_json::to_value(&yaml).map_err(|e| EnvironmentError::Yaml { path: p.clone(), message: e.to_string() })? {
+    parsed.insert(p.to_path_buf(), text.clone());
+    let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).map_err(|e| EnvironmentError::Yaml { path: p.to_path_buf(), message: e.to_string() })?;
+    yaml.apply_merge().map_err(|e| EnvironmentError::Yaml { path: p.to_path_buf(), message: e.to_string() })?;
+    let mut data = match serde_json::to_value(&yaml).map_err(|e| EnvironmentError::Yaml { path: p.to_path_buf(), message: e.to_string() })? {
         Value::Object(m) => m,
         Value::Null => Map::new(),
         _ => return Err(EnvironmentError::Invalid("an environment must be a mapping".into())),
@@ -670,8 +670,9 @@ fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, yaml_
     if depth > 8 {
         return Err(EnvironmentError::TooDeep(path.to_path_buf()));
     }
-    yaml_files.push(environment_file(path));
-    let (mut data, root) = raw(path, overrides, parsed)?;
+    let file = environment_file(path);
+    let (mut data, root) = raw(&file, overrides, parsed)?;
+    yaml_files.push(file);
     if let Some(base) = data.remove("base").filter(|b| truthy(Some(b)).is_some()) {
         let base_path = crate::os::resolve(&root.join(base.as_str().unwrap_or_default()));
         let (base_data, _) = merged(&base_path, overrides, depth + 1, yaml_files, parsed)?;
