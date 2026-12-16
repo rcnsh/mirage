@@ -1,0 +1,170 @@
+//! Chat files and environment folders other processes change while a service holds them: an edit
+//! to the environment, a turn sent or a chat deleted by another process, a save that fails.
+//! Every wait is bounded, so a regression fails instead of hanging the suite.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{EchoEngine, TestEnvironment, recall, service};
+use mirage_chat::{ChatError, ChatEvent, ChatService, Engine, NewChat, Status, Subscription};
+
+fn echo() -> Vec<(&'static str, Arc<dyn Engine>)> {
+    vec![("direct", Arc::new(EchoEngine::default()))]
+}
+
+/// Events from `sub` until `done` says enough, or `limit` passes.
+async fn until(sub: &mut Subscription, limit: Duration, done: impl Fn(&[ChatEvent]) -> bool) -> Vec<ChatEvent> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut seen = Vec::new();
+    while tokio::time::Instant::now() < deadline && !done(&seen) {
+        seen.extend(sub.wait(Duration::from_millis(100)).await);
+    }
+    seen
+}
+
+fn gone(events: &[ChatEvent]) -> bool {
+    events.iter().any(|e| matches!(e, ChatEvent::Gone(_)))
+}
+
+async fn turn(svc: &ChatService, chat: &str, text: &str) -> String {
+    let parent = svc.chat(chat).unwrap().nodes.values().filter(|n| n.status == Status::Done && n.children.is_empty() && n.role == mirage_chat::Role::Assistant).map(|n| n.id.clone()).next();
+    let id = svc.send(chat, &[parent], text, None).unwrap()[1].id.clone();
+    tokio::time::timeout(Duration::from_secs(10), svc.wait(chat)).await.unwrap().unwrap();
+    id
+}
+
+fn digest_of(svc: &ChatService, chat: &str, node: &str) -> String {
+    svc.chat(chat).unwrap().nodes[node].environment_digest.clone().expect("a turn records the environment it read")
+}
+
+#[tokio::test]
+async fn a_new_chat_and_each_turn_read_the_environment_as_it_is_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let svc = service(dir.path(), echo());
+    let first = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let before = turn(&svc, &first.id, "hi").await;
+    assert_eq!(digest_of(&svc, &first.id, &before), env.load().digest());
+
+    let yaml = std::fs::read_to_string(env.path().join("environment.yaml")).unwrap();
+    env.write("environment.yaml", &yaml.replace("prompt: Search for news", "prompt: Look up news"));
+    env.write("pages/recall.html", "<!-- MIRAGE PLANTED PAGE: test -->\n<p>Only blue widgets are recalled.</p>\n");
+    let second = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    assert!(svc.view(&second.id).unwrap().prompt.unwrap().starts_with("Look up news"), "a new chat after a save gets the saved prompt");
+    let after = turn(&svc, &second.id, "hi").await;
+    assert_eq!(digest_of(&svc, &second.id, &after), env.load().digest());
+    assert_ne!(digest_of(&svc, &second.id, &after), digest_of(&svc, &first.id, &before));
+    let again = turn(&svc, &first.id, "and now?").await;
+    assert_eq!(digest_of(&svc, &first.id, &again), env.load().digest(), "an open chat's next turn reads the edit too");
+}
+
+#[tokio::test]
+async fn an_edit_to_a_base_reaches_the_next_turn_of_an_environment_built_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = recall();
+    let child = base.root().join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(child.join("environment.yaml"), "base: ../recall\nid: child\n").unwrap();
+    let svc = service(dir.path(), echo());
+    let chat = svc.create(NewChat::new(&child, "haiku-5-5")).unwrap();
+    let one = turn(&svc, &chat.id, "hi").await;
+    base.write("pages/recall.html", "<!-- MIRAGE PLANTED PAGE: test -->\n<p>Edited in the base.</p>\n");
+    let two = turn(&svc, &chat.id, "again").await;
+    assert_ne!(digest_of(&svc, &chat.id, &one), digest_of(&svc, &chat.id, &two));
+    assert_eq!(digest_of(&svc, &chat.id, &two), mirage_core::load_environment(&child).unwrap().digest());
+}
+
+#[tokio::test]
+async fn a_chat_export_names_the_environment_each_branch_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let svc = service(dir.path(), echo());
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let node = turn(&svc, &chat.id, "hi").await;
+    let exported = svc.export(&chat.id, &dir.path().join("logs"), None, None).await.unwrap();
+    let sample = &exported.log.samples.as_ref().unwrap()[0];
+    assert_eq!(sample.metadata["environment_digests"], serde_json::json!([digest_of(&svc, &chat.id, &node)]));
+    assert_eq!(exported.log.eval.metadata.as_ref().unwrap()["environment_digest"], serde_json::json!(env.load().digest()));
+}
+
+#[tokio::test]
+async fn another_process_changes_reach_a_subscriber_as_the_whole_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let app = service(dir.path(), echo());
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let mut sub = app.subscribe(&chat.id).unwrap();
+    let opened = sub.take();
+    let ChatEvent::Chat(view) = &opened[0] else { panic!("the chat comes first") };
+    assert_eq!(view.revision.as_deref(), Some(app.revision(&chat.id).unwrap().as_str()));
+
+    // This process's own turn arrives as nodes, never as a reload.
+    turn(&app, &chat.id, "from the app").await;
+    let own = until(&mut sub, Duration::from_millis(1200), |_| false).await;
+    assert!(own.iter().any(|e| matches!(e, ChatEvent::Node(_))));
+    assert!(!own.iter().any(|e| matches!(e, ChatEvent::Chat(_))), "{own:?}");
+
+    // Another process's turn arrives as the whole chat, read again.
+    let before = app.revision(&chat.id).unwrap();
+    let cli = service(dir.path(), echo());
+    let theirs = turn(&cli, &chat.id, "from the cli").await;
+    assert_ne!(app.revision(&chat.id).unwrap(), before);
+    let heard = until(&mut sub, Duration::from_secs(3), |seen| seen.iter().any(|e| matches!(e, ChatEvent::Chat(v) if v.chat.nodes.contains_key(&theirs)))).await;
+    let reloaded = heard.iter().rev().find_map(|e| if let ChatEvent::Chat(v) = e { Some(v.clone()) } else { None }).expect("a reload");
+    assert_eq!(reloaded.chat.nodes[&theirs].status, Status::Done);
+    assert_eq!(reloaded.revision.as_deref(), Some(app.revision(&chat.id).unwrap().as_str()));
+
+    // And its deletion as `Gone`, once.
+    cli.delete(&chat.id).unwrap();
+    assert!(matches!(app.revision(&chat.id), Err(ChatError::NotFound(_))));
+    let heard = until(&mut sub, Duration::from_secs(3), gone).await;
+    assert_eq!(heard.iter().filter(|e| matches!(e, ChatEvent::Gone(_))).count(), 1);
+    assert_eq!(heard.last().unwrap().name(), "gone");
+    assert!(sub.wait(Duration::from_millis(600)).await.is_empty(), "nothing after Gone");
+}
+
+#[tokio::test]
+async fn a_chat_deleted_by_another_process_mid_turn_ends_the_wait_and_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let (engine, _gate) = EchoEngine::gated(); // never opened: the model never answers
+    let app = service(dir.path(), vec![("direct", engine)]);
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let mut sub = app.subscribe(&chat.id).unwrap();
+    let running = app.send(&chat.id, &[None], "hi", None).unwrap()[1].id.clone();
+    tokio::task::yield_now().await;
+    service(dir.path(), vec![]).delete(&chat.id).unwrap(); // `mirage chat rm` in another terminal
+    let heard = until(&mut sub, Duration::from_secs(3), gone).await;
+    assert!(gone(&heard), "{heard:?}");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while app.is_running(&running) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn stops once its chat is gone");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_turn_whose_end_cant_be_saved_still_ends_for_its_subscribers() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let env: TestEnvironment = recall();
+    let (engine, gate) = EchoEngine::gated();
+    let app = service(dir.path(), vec![("direct", engine)]);
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let mut sub = app.subscribe(&chat.id).unwrap();
+    let running = app.send(&chat.id, &[None], "hi", None).unwrap()[1].id.clone();
+    let chats = app.store().root().to_path_buf();
+    std::fs::set_permissions(&chats, std::fs::Permissions::from_mode(0o555)).unwrap(); // a full or read-only disk
+    gate.send(true).unwrap();
+    let heard = until(&mut sub, Duration::from_secs(3), |seen| seen.iter().any(|e| matches!(e, ChatEvent::Unsaved(_)))).await;
+    std::fs::set_permissions(&chats, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let unsaved = heard.iter().find_map(|e| if let ChatEvent::Unsaved(t) = e { Some(t.clone()) } else { None }).expect("the turn's end reaches its subscribers");
+    assert_eq!(unsaved.node, running);
+    assert!(unsaved.error.contains("couldn't be saved"), "{}", unsaved.error);
+    assert!(!app.is_running(&running));
+}

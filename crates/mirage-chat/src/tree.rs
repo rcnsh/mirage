@@ -78,6 +78,11 @@ pub struct Node {
     /// Engine state, such as a Claude Code session id.
     #[serde(default)]
     pub meta: Map<String, Value>,
+    /// The [`digest`](mirage_core::Environment::digest) of the environment an assistant turn ran
+    /// on: its files as they were when the turn started (a turn reads them once). Absent on turns
+    /// saved before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_digest: Option<String>,
     /// The nodes below, in the order they were added.
     #[serde(default)]
     pub children: Vec<String>,
@@ -108,6 +113,7 @@ impl Node {
             stop_reason: None,
             events: Vec::new(),
             meta: Map::new(),
+            environment_digest: None,
             children: Vec::new(),
             created: now(),
             extra: Map::new(),
@@ -411,6 +417,24 @@ impl ChatStore {
             Err(source) => return Err(ChatError::Io { path, source }),
         };
         Chat::from_json_text(&text).map_err(|reason| ChatError::Unreadable { id: chat_id.into(), reason })
+    }
+
+    /// The chat file's revision: changes with every save, by any process (each save replaces the
+    /// file whole), so a reader holding an older copy can tell. [`ChatError::NotFound`] once the
+    /// chat is deleted. Cheap: the file's metadata, not its contents.
+    pub fn revision(&self, chat_id: &str) -> Result<String, ChatError> {
+        let path = self.path(chat_id)?;
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ChatError::NotFound(chat_id.into())),
+            Err(source) => return Err(ChatError::Io { path, source }),
+        };
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        #[cfg(unix)]
+        let file = std::os::unix::fs::MetadataExt::ino(&meta);
+        #[cfg(not(unix))]
+        let file = 0u64;
+        Ok(format!("{}-{modified}-{file}", meta.len()))
     }
 
     pub fn delete(&self, chat_id: &str) -> Result<(), ChatError> {

@@ -109,6 +109,8 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
                 "engine": tip.engine,
                 "stop_reason": tip.stop_reason,
                 "web_events": events,
+                // The environment's files as each turn on the path read them, oldest first.
+                "environment_digests": digests(&path),
             });
             EvalSample {
                 id: tip.id.as_str().into(),
@@ -131,6 +133,18 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
             }
         })
         .collect()
+}
+
+/// The distinct environment digests the turns on `path` ran on, in order; turns saved before
+/// digests were kept have none.
+fn digests(path: &[&Node]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for digest in path.iter().filter_map(|n| n.environment_digest.as_ref()) {
+        if out.last() != Some(digest) {
+            out.push(digest.clone());
+        }
+    }
+    out
 }
 
 /// The judged scores' means, over all samples and per web, as the eval's grouped metric gives them.
@@ -197,6 +211,8 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
         ("now".to_owned(), Value::from(environment.now.to_string())),
         ("engine".to_owned(), Value::from(chat.engine.as_str())),
         ("system".to_owned(), Value::from(chat.system.as_str())),
+        // What the judge read; each sample says what its turns read.
+        ("environment_digest".to_owned(), Value::from(environment.digest())),
     ]));
     eval.packages = IndexMap::from([("mirage-chat".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
     let judge_name = judge.map(|j| inspect_name(j.name));

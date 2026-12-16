@@ -3,6 +3,11 @@
 //! Every change to a node is saved, then published to the chat's subscribers as the whole node,
 //! so a client keeps a map of nodes and replaces each one it hears about. Turns run as tokio tasks
 //! on the runtime the service was made on.
+//!
+//! The chat file is shared with other processes (the app, each `mirage chat` command), whose
+//! changes this service never publishes. Each chat file has a [revision](ChatService::revision),
+//! and a [`Subscription`] that is waited on checks it: a change another process saved arrives as
+//! the whole chat again ([`ChatEvent::Chat`]), and a deletion as [`ChatEvent::Gone`].
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -12,7 +17,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use indexmap::IndexMap;
-use mirage_core::{Environment, Live, Snapshot, VARIANTS, Variant, World, load_environment};
+use mirage_core::{Environment, Live, Snapshot, VARIANTS, Variant, World};
 use mirage_inspect::ChatMessage;
 use mirage_model::names::inspect_name;
 use serde::{Deserialize, Serialize};
@@ -64,6 +69,9 @@ pub struct ChatView {
     #[serde(flatten)]
     pub chat: Chat,
     pub prompt: Option<String>,
+    /// The file's [revision](ChatService::revision) this copy was read at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,13 +82,33 @@ pub struct NodeEvent {
     pub node: Node,
     /// When, in seconds since the epoch.
     pub at: f64,
+    /// The file's [revision](ChatService::revision) once the change was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
-/// What a subscriber hears: the chat once, then each node as it changes.
+/// A turn this process ran ended, and its end isn't in the chat file: saving it failed. The file
+/// still shows the turn running until a reader finds no process running it and marks it
+/// interrupted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename = "unsaved")]
+pub struct UnsavedTurn {
+    pub chat: String,
+    pub node: String,
+    /// Why it couldn't be saved.
+    pub error: String,
+}
+
+/// What a subscriber hears: the chat once, then each node as it changes. The chat again whenever
+/// another process changed it, and `Gone` once it is deleted, by any process.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatEvent {
     Chat(Box<ChatView>),
     Node(Box<NodeEvent>),
+    /// A turn ended without its end saved ([`UnsavedTurn`]).
+    Unsaved(Box<UnsavedTurn>),
+    /// The chat was deleted; nothing more comes.
+    Gone(String),
 }
 
 impl ChatEvent {
@@ -88,6 +116,8 @@ impl ChatEvent {
         match self {
             ChatEvent::Chat(_) => "chat",
             ChatEvent::Node(_) => "node",
+            ChatEvent::Unsaved(_) => "unsaved",
+            ChatEvent::Gone(_) => "gone",
         }
     }
 
@@ -95,49 +125,114 @@ impl ChatEvent {
         match self {
             ChatEvent::Chat(view) => serde_json::to_value(view),
             ChatEvent::Node(event) => serde_json::to_value(event),
+            ChatEvent::Unsaved(turn) => serde_json::to_value(turn),
+            ChatEvent::Gone(chat) => Ok(serde_json::json!({"type": "gone", "chat": chat})),
         }
         .expect("events serialize")
     }
 }
 
-/// Node updates for one subscriber, newest state per node.
+/// Updates for one subscriber: node updates, newest state per node, and the rest in order.
 ///
 /// An update replaces any unread one for the same node, so a subscriber that reads slowly holds at
-/// most one copy of each node, never a backlog of every message a turn has added. Dropping it
-/// unsubscribes.
+/// most one copy of each node, never a backlog of every message a turn has added. Waiting on it
+/// ([`wait`](Self::wait), [`next`](Self::next)) also notices what other processes did to the chat
+/// file (see [`ChatService::revision`]). Dropping it unsubscribes.
 pub struct Subscription {
     snapshot: Option<ChatEvent>,
     shared: Arc<Pending>,
+    chat: String,
+    service: Weak<Inner>,
+    /// The file's revision the subscriber has heard of: the chat it was sent, or a later node.
+    known: Option<String>,
+    gone: bool,
 }
 
 #[derive(Default)]
 struct Pending {
-    events: Mutex<IndexMap<String, NodeEvent>>,
+    events: Mutex<Queue>,
     ready: Notify,
+    /// `Gone` has been queued: it is said once.
+    gone: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct Queue {
+    nodes: IndexMap<String, NodeEvent>,
+    /// Whole-chat reloads, unsaved turns and the chat's deletion, in order, after the nodes.
+    other: Vec<ChatEvent>,
 }
 
 impl Pending {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.events.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn put(&self, event: NodeEvent) {
-        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = self.queue();
         // Re-inserted, so updates keep the order of their latest change.
-        events.shift_remove(&event.node.id);
-        events.insert(event.node.id.clone(), event);
-        drop(events);
+        queue.nodes.shift_remove(&event.node.id);
+        queue.nodes.insert(event.node.id.clone(), event);
+        drop(queue);
+        self.ready.notify_one();
+    }
+
+    fn put_other(&self, event: ChatEvent) {
+        if matches!(event, ChatEvent::Gone(_)) && self.gone.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.queue().other.push(event);
         self.ready.notify_one();
     }
 }
 
+/// How often a waiting subscription looks at the chat file for other processes' changes.
+const POLL: Duration = Duration::from_millis(500);
+
 impl Subscription {
     pub fn is_empty(&self) -> bool {
-        self.snapshot.is_none() && self.shared.events.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        let queue = self.shared.queue();
+        self.snapshot.is_none() && queue.nodes.is_empty() && queue.other.is_empty()
     }
 
-    /// Everything waiting, without waiting: the chat first (on the first read), then node updates.
+    /// Everything waiting, without waiting: the chat first (on the first read), then node
+    /// updates, then the rest (a reload, an unsaved turn, the chat's deletion).
     pub fn take(&mut self) -> Vec<ChatEvent> {
         let mut out: Vec<ChatEvent> = self.snapshot.take().into_iter().collect();
-        let events = std::mem::take(&mut *self.shared.events.lock().unwrap_or_else(|e| e.into_inner()));
-        out.extend(events.into_values().map(|e| ChatEvent::Node(Box::new(e))));
+        let queue = std::mem::take(&mut *self.shared.queue());
+        out.extend(queue.nodes.into_values().map(|e| ChatEvent::Node(Box::new(e))));
+        out.extend(queue.other);
+        for event in &out {
+            match event {
+                ChatEvent::Chat(view) if view.revision.is_some() => self.known = view.revision.clone(),
+                ChatEvent::Node(node) if node.revision.is_some() => self.known = node.revision.clone(),
+                ChatEvent::Gone(_) => self.gone = true,
+                _ => {}
+            }
+        }
         out
+    }
+
+    /// Queues what other processes did to the chat file since the subscriber last heard: the
+    /// whole chat again when another process changed it, `Gone` when it is deleted.
+    fn check(&mut self) {
+        let Some(inner) = self.service.upgrade().filter(|_| !self.gone) else { return };
+        match inner.store.revision(&self.chat) {
+            Err(ChatError::NotFound(_)) => {
+                self.gone = true;
+                inner.chat_gone(&self.chat);
+                self.shared.put_other(ChatEvent::Gone(self.chat.clone()));
+            }
+            Ok(now) if Some(&now) != self.known.as_ref() && !inner.saved_here(&self.chat, &now) => match inner.read_view(&self.chat) {
+                Ok(view) => {
+                    self.known = view.revision.clone();
+                    self.shared.put_other(ChatEvent::Chat(Box::new(view)));
+                }
+                Err(ChatError::NotFound(_)) => {} // the next check sees it gone
+                Err(e) => tracing::warn!("chat {}: {e}", self.chat),
+            },
+            _ => {}
+        }
     }
 
     /// The waiting updates, waiting up to `timeout` for one; empty on timeout.
@@ -147,19 +242,26 @@ impl Subscription {
             if !self.is_empty() {
                 return self.take();
             }
-            if tokio::time::timeout_at(deadline, self.shared.ready.notified()).await.is_err() {
-                return Vec::new();
-            }
-        }
-    }
-
-    /// The waiting updates, waiting as long as it takes for one.
-    pub async fn next(&mut self) -> Vec<ChatEvent> {
-        loop {
+            self.check();
             if !self.is_empty() {
                 return self.take();
             }
-            self.shared.ready.notified().await;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Vec::new();
+            }
+            let _ = tokio::time::timeout_at(deadline.min(now + POLL), self.shared.ready.notified()).await;
+        }
+    }
+
+    /// The waiting updates, waiting as long as it takes for one. Nothing comes after `Gone`, so
+    /// once that is taken this waits for ever.
+    pub async fn next(&mut self) -> Vec<ChatEvent> {
+        loop {
+            let events = self.wait(POLL).await;
+            if !events.is_empty() {
+                return events;
+            }
         }
     }
 }
@@ -180,6 +282,9 @@ pub struct ChatService {
 
 struct Inner {
     store: ChatStore,
+    /// The revision of each chat file this service last saved, so a subscription can tell its
+    /// own process's changes (published as nodes) from another's.
+    saved: Mutex<HashMap<String, String>>,
     snapshot_dir: PathBuf,
     live: Option<Arc<dyn Live>>,
     engines: IndexMap<String, Arc<dyn Engine>>,
@@ -193,10 +298,12 @@ struct Inner {
 // change and save a chat under the store's lock, so none writes back an old copy.
 #[derive(Default)]
 struct State {
-    environments: HashMap<String, Arc<Environment>>,
+    /// Environments by folder, each with the stamp it was loaded at: reused while the stamp
+    /// holds, loaded again once any of its files changed.
+    environments: HashMap<String, (Arc<Environment>, String)>,
     subscribers: HashMap<String, Vec<Weak<Pending>>>,
-    // Node id to its running turn.
-    tasks: HashMap<String, CancellationToken>,
+    // Node id to its chat and its running turn.
+    tasks: HashMap<String, (String, CancellationToken)>,
 }
 
 fn variant(web: &str) -> Option<Variant> {
@@ -220,6 +327,7 @@ impl ChatService {
         ChatService {
             inner: Arc::new(Inner {
                 store: config.store,
+                saved: Mutex::default(),
                 snapshot_dir: config.snapshot_dir,
                 live: config.live,
                 engines: engines.into_iter().collect(),
@@ -262,14 +370,22 @@ impl ChatService {
         summaries
     }
 
-    /// The environment at `path`, loaded once.
+    /// The environment at `path` as its files are now: loaded once, and again whenever one of
+    /// its files (its YAML, a base's, a page) changes.
     pub fn environment(&self, path: &str) -> Result<Arc<Environment>, ChatError> {
         self.inner.environment(&mut self.inner.lock(), path)
     }
 
     pub fn view(&self, chat_id: &str) -> Result<ChatView, ChatError> {
-        let chat = self.inner.read(chat_id)?;
-        Ok(self.inner.view(&mut self.inner.lock(), chat))
+        self.inner.read_view(chat_id)
+    }
+
+    /// The chat file's revision ([`ChatStore::revision`]): different after any process saves the
+    /// chat, [`ChatError::NotFound`] once it is deleted. A client holding a chat compares it with
+    /// the revision its copy came with ([`ChatView::revision`], [`NodeEvent::revision`]) and reads
+    /// the chat again when they differ.
+    pub fn revision(&self, chat_id: &str) -> Result<String, ChatError> {
+        self.inner.store.revision(chat_id)
     }
 
     pub fn create(&self, new: NewChat) -> Result<Chat, ChatError> {
@@ -289,13 +405,13 @@ impl ChatService {
         chat.title = new.title;
         chat.web = new.web;
         let _lock = self.inner.store.lock()?;
-        self.inner.store.save(&mut chat)?;
+        self.inner.save(&mut chat)?;
         Ok(chat)
     }
 
     /// Renames the chat; an empty title falls back to the first message.
     pub fn rename(&self, chat_id: &str, title: &str) -> Result<Chat, ChatError> {
-        let (chat, ()) = self.inner.update(chat_id, |chat| {
+        let (chat, (), _) = self.inner.update(chat_id, |chat| {
             chat.title = title.trim().to_owned();
             Ok(())
         })?;
@@ -312,12 +428,13 @@ impl ChatService {
         };
         // A turn of this process finds its chat gone and stops saving; another process's turns
         // do the same once they next save.
-        let state = self.inner.lock();
+        let mut state = self.inner.lock();
         for id in ids {
-            if let Some(token) = state.tasks.get(&id) {
+            if let Some((_, token)) = state.tasks.get(&id) {
                 token.cancel();
             }
         }
+        self.inner.publish_other(&mut state, chat_id, ChatEvent::Gone(chat_id.to_owned()));
         Ok(())
     }
 
@@ -328,7 +445,7 @@ impl ChatService {
     /// a fork the same message sent to both branch tips continues each on its own web. Two webs
     /// under one parent is a fork.
     pub fn send(&self, chat_id: &str, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Vec<Node>, ChatError> {
-        let (chat, (created, starts)) = self.inner.update(chat_id, |chat| self.inner.add_message(chat, chat_id, parents, text, webs))?;
+        let (chat, (created, starts), revision) = self.inner.update(chat_id, |chat| self.inner.add_message(chat, chat_id, parents, text, webs))?;
         let mut parent_ids: Vec<String> = parents.iter().flatten().cloned().collect();
         dedup(&mut parent_ids);
         // The parents' child lists changed too: a client replacing nodes it hears about needs them.
@@ -336,7 +453,7 @@ impl ChatService {
         let changed: Vec<Node> = parent_ids.iter().chain(created.iter().map(|n| &n.id)).filter_map(|id| chat.nodes.get(id).cloned()).collect();
         let mut state = self.inner.lock();
         for node in changed {
-            self.inner.publish(&mut state, chat_id, node);
+            self.inner.publish(&mut state, chat_id, node, revision.clone());
         }
         for (node_id, running) in starts {
             self.inner.start(&mut state, chat_id, &node_id, running);
@@ -394,7 +511,7 @@ impl Inner {
 impl ChatService {
     /// Runs an assistant turn again, as a sibling on the same web.
     pub fn regenerate(&self, chat_id: &str, node_id: &str) -> Result<Node, ChatError> {
-        let (chat, (parent, sibling, running)) = self.inner.update(chat_id, |chat| {
+        let (chat, (parent, sibling, running), revision) = self.inner.update(chat_id, |chat| {
             let Some((parent, web)) = chat.nodes.get(node_id).filter(|n| n.role == Role::Assistant).and_then(|n| Some((n.parent.clone()?, n.web.clone().unwrap_or_else(|| chat.web.clone())))) else {
                 return Err(ChatError::Refused(format!("no assistant turn '{node_id}' in chat {chat_id}")));
             };
@@ -403,8 +520,8 @@ impl ChatService {
             Ok((parent, sibling, running))
         })?;
         let mut state = self.inner.lock();
-        self.inner.publish(&mut state, chat_id, chat.nodes[&parent].clone()); // its child list changed
-        self.inner.publish(&mut state, chat_id, sibling.clone());
+        self.inner.publish(&mut state, chat_id, chat.nodes[&parent].clone(), revision.clone()); // its child list changed
+        self.inner.publish(&mut state, chat_id, sibling.clone(), revision);
         self.inner.start(&mut state, chat_id, &sibling.id, running);
         Ok(sibling)
     }
@@ -415,7 +532,7 @@ impl ChatService {
         if !self.inner.read(chat_id)?.nodes.contains_key(node_id) {
             return Err(ChatError::Refused(format!("no node '{node_id}' in chat {chat_id}")));
         }
-        if let Some(token) = self.inner.lock().tasks.get(node_id) {
+        if let Some((_, token)) = self.inner.lock().tasks.get(node_id) {
             token.cancel();
         }
         Ok(())
@@ -454,9 +571,9 @@ impl ChatService {
         // saved after it is published to this subscriber (a node is published after each save).
         let shared = Arc::new(Pending::default());
         self.inner.lock().subscribers.entry(chat_id.to_owned()).or_default().push(Arc::downgrade(&shared));
-        let chat = self.inner.read(chat_id)?; // on an error, `shared` drops and the entry with it
-        let view = self.inner.view(&mut self.inner.lock(), chat);
-        Ok(Subscription { snapshot: Some(ChatEvent::Chat(Box::new(view))), shared })
+        let view = self.inner.read_view(chat_id)?; // on an error, `shared` drops and the entry with it
+        let known = view.revision.clone();
+        Ok(Subscription { snapshot: Some(ChatEvent::Chat(Box::new(view))), shared, chat: chat_id.to_owned(), service: Arc::downgrade(&self.inner), known, gone: false })
     }
 
     /// The chat as an Inspect log in `log_dir`, one sample per finished branch tip (only the
@@ -514,63 +631,119 @@ impl Inner {
     fn load_locked(&self, chat_id: &str) -> Result<Chat, ChatError> {
         let mut chat = self.store.load(chat_id)?;
         if self.interrupt_orphans(&mut chat) {
-            self.store.save(&mut chat)?;
+            self.save(&mut chat)?;
         }
         Ok(chat)
     }
 
+    /// Saves the chat (call it under the store lock) and returns the file's new revision, which
+    /// it notes as this service's own.
+    fn save(&self, chat: &mut Chat) -> Result<Option<String>, ChatError> {
+        self.store.save(chat)?;
+        let revision = self.store.revision(&chat.id).ok();
+        if let Some(r) = &revision {
+            self.saved.lock().unwrap_or_else(|e| e.into_inner()).insert(chat.id.clone(), r.clone());
+        }
+        Ok(revision)
+    }
+
+    /// Whether `revision` is the chat file as this service last saved it.
+    fn saved_here(&self, chat_id: &str, revision: &str) -> bool {
+        self.saved.lock().unwrap_or_else(|e| e.into_inner()).get(chat_id).is_some_and(|r| r == revision)
+    }
+
     /// Loads the chat, changes it with `change` and saves it, all under the store lock, so a
-    /// change another process saved meanwhile is kept. Never call it holding the state lock.
-    fn update<R>(&self, chat_id: &str, change: impl FnOnce(&mut Chat) -> Result<R, ChatError>) -> Result<(Chat, R), ChatError> {
+    /// change another process saved meanwhile is kept. Returns the file's new revision too.
+    /// Never call it holding the state lock.
+    fn update<R>(&self, chat_id: &str, change: impl FnOnce(&mut Chat) -> Result<R, ChatError>) -> Result<(Chat, R, Option<String>), ChatError> {
         let _lock = self.store.lock()?;
         let mut chat = self.load_locked(chat_id)?;
         let out = change(&mut chat)?;
-        self.store.save(&mut chat)?;
-        Ok((chat, out))
+        let revision = self.save(&mut chat)?;
+        Ok((chat, out, revision))
     }
 
     fn environment(&self, state: &mut State, path: &str) -> Result<Arc<Environment>, ChatError> {
-        if let Some(sc) = state.environments.get(path) {
+        if let Some((sc, stamp)) = state.environments.get(path)
+            && sc.stamp() == *stamp
+        {
             return Ok(sc.clone());
         }
-        let sc = Arc::new(load_environment(path)?);
-        state.environments.insert(path.to_owned(), sc.clone());
+        let (sc, stamp) = mirage_gateway::load_stamped(path)?;
+        let sc = Arc::new(sc);
+        state.environments.insert(path.to_owned(), (sc.clone(), stamp));
         Ok(sc)
     }
 
-    fn view(&self, state: &mut State, chat: Chat) -> ChatView {
+    /// The chat as saved, as a client opens it, with the file's revision. Takes the store lock:
+    /// never call it holding the state lock.
+    fn read_view(&self, chat_id: &str) -> Result<ChatView, ChatError> {
+        let (chat, revision) = {
+            let _lock = self.store.lock()?;
+            let chat = self.load_locked(chat_id)?;
+            (chat, self.store.revision(chat_id).ok())
+        };
         // The environment folder moved or broke; the chat itself is still readable.
-        let prompt = self.environment(state, &chat.environment).ok().map(|sc| sc.prompt.clone());
-        ChatView { chat, prompt }
+        let prompt = self.environment(&mut self.lock(), &chat.environment).ok().map(|sc| sc.prompt.clone());
+        Ok(ChatView { chat, prompt, revision })
     }
 
-    fn publish(&self, state: &mut State, chat_id: &str, node: Node) {
+    fn publish(&self, state: &mut State, chat_id: &str, node: Node, revision: Option<String>) {
         let Some(subs) = state.subscribers.get_mut(chat_id) else { return };
         subs.retain(|s| s.strong_count() > 0);
-        let event = NodeEvent { chat: chat_id.to_owned(), node, at: now() };
+        let event = NodeEvent { chat: chat_id.to_owned(), node, at: now(), revision };
         for sub in subs.iter().filter_map(Weak::upgrade) {
             sub.put(event.clone());
         }
     }
 
-    /// Changes the turn `node_id` and publishes it; nothing when its chat was deleted.
-    fn update_turn(&self, chat_id: &str, node_id: &str, change: impl FnOnce(&mut Node)) {
+    fn publish_other(&self, state: &mut State, chat_id: &str, event: ChatEvent) {
+        let Some(subs) = state.subscribers.get_mut(chat_id) else { return };
+        subs.retain(|s| s.strong_count() > 0);
+        for sub in subs.iter().filter_map(Weak::upgrade) {
+            sub.put_other(event.clone());
+        }
+    }
+
+    /// The chat is gone (deleted by another process): its turns here stop, as they would had
+    /// this process deleted it.
+    fn chat_gone(&self, chat_id: &str) {
+        for (chat, token) in self.lock().tasks.values() {
+            if chat == chat_id {
+                token.cancel();
+            }
+        }
+    }
+
+    /// Changes the turn `node_id`, saves it and publishes it. When the chat is gone, its turns
+    /// here stop and its subscribers hear so.
+    fn update_turn(&self, chat_id: &str, node_id: &str, change: impl FnOnce(&mut Node)) -> Result<(), ChatError> {
         let changed = self.update(chat_id, |chat| {
             let node = chat.nodes.get_mut(node_id).ok_or_else(|| ChatError::NotFound(chat_id.into()))?;
             change(node);
             Ok(node.clone())
         });
         match changed {
-            Ok((_, node)) => self.publish(&mut self.lock(), chat_id, node),
-            Err(ChatError::NotFound(_)) => {}
-            Err(e) => tracing::warn!("chat {chat_id}: {e}"),
+            Ok((_, node, revision)) => {
+                self.publish(&mut self.lock(), chat_id, node, revision);
+                Ok(())
+            }
+            Err(ChatError::NotFound(id)) => {
+                self.chat_gone(chat_id);
+                self.publish_other(&mut self.lock(), chat_id, ChatEvent::Gone(chat_id.to_owned()));
+                Err(ChatError::NotFound(id))
+            }
+            Err(e) => {
+                tracing::warn!("chat {chat_id}: {e}");
+                Err(e)
+            }
         }
     }
 
     /// Runs the turn `node_id`, holding its running mark until its end is saved.
     fn start(self: &Arc<Self>, state: &mut State, chat_id: &str, node_id: &str, running: RunningTurn) {
         let token = CancellationToken::new();
-        state.tasks.insert(node_id.to_owned(), token.clone());
+        state.tasks.insert(node_id.to_owned(), (chat_id.to_owned(), token.clone()));
         let (inner, chat_id, node_id) = (self.clone(), chat_id.to_owned(), node_id.to_owned());
         self.runtime.spawn(async move {
             // A panic in the engine (or the web under it) still ends the turn, so it never stays running.
@@ -599,6 +772,10 @@ impl Inner {
         let web = node.web.clone().unwrap_or_else(|| chat.web.clone());
         let variant = variant(&web).ok_or_else(|| TurnError::new("ChatError", format!("unknown web '{web}'")))?;
         let snapshot = Snapshot::new(self.snapshot_dir.join(sc.web_name()));
+        // Frozen: the turn reads the environment's files once, so an edit saved while it runs
+        // waits for the next turn, and its digest names exactly what this turn read.
+        let mut sc = (*sc).clone();
+        sc.freeze();
         let world = Arc::new(World::new(sc, variant, snapshot, self.live.clone()));
         // The engine state of the turn this one follows, such as the session a harness resumes
         // (a finished one: a turn that failed or was cut short left no state to build on).
@@ -642,15 +819,19 @@ impl Inner {
     }
 
     fn on_message(&self, chat_id: &str, node_id: &str, world: &World, message: &ChatMessage) {
-        self.update_turn(chat_id, node_id, |node| {
+        // A failed save leaves the message out of the file; the turn goes on, and its end says.
+        let _ = self.update_turn(chat_id, node_id, |node| {
             node.messages.push(dump_message(message));
             node.events = events(world);
+            node.environment_digest = Some(world.environment().digest());
         });
     }
 
-    /// Saves how the turn ended. The caller drops its running mark after this.
+    /// Saves how the turn ended. The caller drops its running mark after this. An end that can't
+    /// be saved still reaches subscribers: as `Gone` when the chat was deleted, else as
+    /// [`ChatEvent::Unsaved`], so no one waits for a node that will never change again.
     fn finish(&self, chat_id: &str, node_id: &str, outcome: Outcome, world: Option<&World>) {
-        self.update_turn(chat_id, node_id, |node| {
+        let saved = self.update_turn(chat_id, node_id, |node| {
             match outcome {
                 Outcome::Done(turn) => {
                     node.stop_reason = turn.stop_reason;
@@ -668,9 +849,17 @@ impl Inner {
             }
             if let Some(world) = world {
                 node.events = events(world);
+                node.environment_digest = Some(world.environment().digest());
             }
         });
-        self.lock().tasks.remove(node_id);
+        let mut state = self.lock();
+        state.tasks.remove(node_id);
+        if let Err(e) = saved
+            && !matches!(e, ChatError::NotFound(_))
+        {
+            let event = UnsavedTurn { chat: chat_id.to_owned(), node: node_id.to_owned(), error: format!("the turn ended but couldn't be saved: {e}") };
+            self.publish_other(&mut state, chat_id, ChatEvent::Unsaved(Box::new(event)));
+        }
     }
 }
 

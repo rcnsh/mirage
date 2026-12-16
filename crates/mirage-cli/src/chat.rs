@@ -198,23 +198,33 @@ pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
     let mut stream = chats.service.subscribe(&args.chat_id)?;
     let created = chats.service.send(&args.chat_id, &at, &text, webs.as_deref())?;
     let turns = created.iter().filter(|n| n.role == mirage_chat::Role::Assistant).map(|n| n.id.clone()).collect();
-    follow(&mut stream, turns).await;
-    Ok(())
+    follow(&mut stream, turns).await
 }
 
 pub async fn regenerate(chats: &Chats, chat_id: &str, node_id: &str) -> CliResult {
     let mut stream = chats.service.subscribe(chat_id)?;
     let sibling = chats.service.regenerate(chat_id, node_id)?;
-    follow(&mut stream, HashSet::from([sibling.id])).await;
-    Ok(())
+    follow(&mut stream, HashSet::from([sibling.id])).await
 }
 
-/// Print each turn's messages as they arrive, until every one has finished.
-async fn follow(stream: &mut Subscription, mut waiting: HashSet<String>) {
+/// Print each turn's messages as they arrive, until every one has finished. A turn whose end
+/// couldn't be saved, or the chat being deleted (here or by another process), ends the wait with
+/// an error rather than leave it waiting for a save that will never come.
+async fn follow(stream: &mut Subscription, mut waiting: HashSet<String>) -> CliResult {
     let mut printed: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut unsaved = Vec::new();
     while !waiting.is_empty() {
         for event in stream.next().await {
-            let ChatEvent::Node(event) = event else { continue };
+            let event = match event {
+                ChatEvent::Node(event) => event,
+                ChatEvent::Gone(chat) => return Err(fail(format!("chat {chat} was deleted"))),
+                ChatEvent::Unsaved(turn) if waiting.remove(&turn.node) => {
+                    eprintln!("[{}] error: {}", turn.node, turn.error);
+                    unsaved.push(turn.node);
+                    continue;
+                }
+                _ => continue,
+            };
             let node = serde_json::to_value(&event.node).unwrap_or_default();
             let id = event.node.id.clone();
             if !waiting.contains(&id) {
@@ -247,6 +257,7 @@ async fn follow(stream: &mut Subscription, mut waiting: HashSet<String>) {
             }
         }
     }
+    if unsaved.is_empty() { Ok(()) } else { Err(fail(format!("turns {} ended but couldn't be saved", unsaved.join(", ")))) }
 }
 
 fn text(message: &Value) -> String {

@@ -1097,7 +1097,8 @@ pub struct Ambiguous {
 ///
 /// An edit can land between loading and stamping; a stamp of the new files beside the old web
 /// would hide that edit for good. So it loads again until a load and the stamps around it agree.
-fn load_stamped(path: impl AsRef<Path>) -> Result<(mirage_core::environment::Environment, String), mirage_core::environment::EnvironmentError> {
+/// An environment kept beside its stamp is current while `environment.stamp()` still equals it.
+pub fn load_stamped(path: impl AsRef<Path>) -> Result<(mirage_core::environment::Environment, String), mirage_core::environment::EnvironmentError> {
     let path = path.as_ref();
     let mut env = load_environment(path)?;
     for _ in 0..5 {

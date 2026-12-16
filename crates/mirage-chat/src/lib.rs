@@ -11,7 +11,7 @@ use std::path::PathBuf;
 pub use claude_code::{ClaudeCodeEngine, StreamReader};
 pub use engines::{DirectEngine, Engine, OnMessage, Turn, TurnContext, TurnError};
 pub use export::{Exported, Judge, branch_samples, export_chat, fork_point};
-pub use service::{ChatEvent, ChatService, ChatView, NewChat, NodeEvent, ServiceConfig, Subscription};
+pub use service::{ChatEvent, ChatService, ChatView, NewChat, NodeEvent, ServiceConfig, Subscription, UnsavedTurn};
 pub use tree::{Chat, ChatStore, ChatSummary, Node, Role, Status};
 
 #[derive(Debug, thiserror::Error)]

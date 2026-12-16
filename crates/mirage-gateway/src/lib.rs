@@ -18,6 +18,6 @@ pub mod webtools;
 
 pub use gateway::{
     Ambiguous, ArmError, CALLER_HEADER, Connection, ConnectionRow, Gateway, GatewayConfig, GatewayHandle, Lease, Rule, SESSION_HEADER, Session, SessionRow, StartError, Status, TOKEN_HEADER, Turn,
-    WebLogEntry, Who, session_id, who,
+    WebLogEntry, Who, load_stamped, session_id, who,
 };
 pub use proxy::ProxyReply;
