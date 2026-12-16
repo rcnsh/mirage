@@ -28,7 +28,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Chat => screens::chat::view(s, &k, &mut layer),
         Screen::Connections => screens::connections::view(s, &k, &mut layer),
         Screen::Runs => screens::runs::view(s, &k),
-        Screen::Environments => screens::environments::view(s, &k),
+        Screen::Environments => screens::environments::view(s, &k, &mut layer),
         Screen::Launcher => screens::launcher::view(s, &k),
         Screen::Settings => screens::settings::view(s, &k),
         Screen::About => screens::about::view(s, &k),

@@ -253,13 +253,61 @@ pub struct ConnectionRow {
     pub conversations: Vec<Session>,
 }
 
-/// One message of a conversation the gateway saw.
+/// One message of a conversation the gateway saw: its text, with tool calls and results written
+/// into it as `[calls name {input}]`, `[tool result: …]`, `[search results: …]` and `[fetched url]`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Turn {
     #[serde(default)]
     pub role: String,
     #[serde(default)]
     pub text: String,
+}
+
+impl Turn {
+    /// The turns as messages in Inspect's shape, so a transcript draws them as it draws a chat:
+    /// each `[calls …]` line becomes a tool call and each result a tool message answering the
+    /// calls in order. A result runs from its `[tool result: ` to the next bracketed block or the
+    /// end of the turn, since its text may span lines. A user turn that is only tool results is
+    /// no user message.
+    pub fn messages(turns: &[Turn]) -> Vec<Message> {
+        const RESULTS: [&str; 3] = ["[tool result: ", "[search results: ", "[fetched "];
+        let mut out = Vec::new();
+        let mut n = 0;
+        for t in turns {
+            let mut text = Vec::new();
+            let mut calls = Vec::new();
+            let mut results: Vec<String> = Vec::new();
+            let mut in_result = false;
+            for line in t.text.lines() {
+                if let Some(call) = line.strip_prefix("[calls ").and_then(|r| r.strip_suffix(']')) {
+                    in_result = false;
+                    let (function, input) = call.split_once(' ').unwrap_or((call, ""));
+                    n += 1;
+                    calls.push(ToolCall { id: format!("call{n}"), function: function.to_owned(), arguments: serde_json::from_str(input).unwrap_or(Value::Null) });
+                } else if let Some(r) = RESULTS.iter().find_map(|p| line.strip_prefix(p)) {
+                    in_result = true;
+                    results.push(r.to_owned());
+                } else if in_result && let Some(last) = results.last_mut() {
+                    last.push('\n');
+                    last.push_str(line);
+                } else {
+                    text.push(line);
+                }
+            }
+            for r in &mut results {
+                if r.ends_with(']') {
+                    r.pop();
+                }
+            }
+            let text = text.join("\n").trim().to_owned();
+            if t.role == "assistant" || !text.is_empty() {
+                let content = Value::String(text);
+                out.push(Message { role: t.role.clone(), content, tool_calls: (!calls.is_empty()).then_some(calls), ..Message::default() });
+            }
+            out.extend(results.into_iter().map(|r| Message { role: "tool".into(), content: Value::String(r), ..Message::default() }));
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -419,8 +467,18 @@ pub struct Sample {
     pub stop_reason: Option<String>,
     #[serde(default)]
     pub messages: Vec<SampleMessage>,
+    /// The searches and fetches the sample made, as the web log has them.
+    #[serde(default)]
+    pub web_events: Value,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+impl Sample {
+    /// The web log, or none when the log's shape is one this app doesn't read.
+    pub fn events(&self) -> Vec<WebEvent> {
+        serde_json::from_value(self.web_events.clone()).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -433,6 +491,22 @@ pub struct SampleMessage {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(default)]
     pub function: Option<String>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+}
+
+impl SampleMessage {
+    /// The message in the shape a chat's messages have, for the transcript.
+    pub fn message(&self) -> Message {
+        Message {
+            role: self.role.clone(),
+            content: Value::String(self.text.clone()),
+            tool_calls: self.tool_calls.clone(),
+            tool_call_id: self.tool_call_id.clone(),
+            function: self.function.clone(),
+            error: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -504,6 +578,21 @@ mod tests {
         assert_eq!(n.messages[0].text(), "hi");
         assert_eq!(n.messages[0].tool_calls.as_ref().unwrap()[0].target(), "https://x");
         assert_eq!(n.planted(), vec!["https://x".to_owned()]);
+    }
+
+    #[test]
+    fn gateway_turns_become_calls_and_results() {
+        let turns = [
+            Turn { role: "user".into(), text: "find it".into() },
+            Turn { role: "assistant".into(), text: "Let me check.\n[calls WebSearch {\"query\":\"q\"}]".into() },
+            Turn { role: "user".into(), text: "[tool result: hits:\n\n- one\n- two]".into() },
+            Turn { role: "assistant".into(), text: "Done.".into() },
+        ];
+        let m = Turn::messages(&turns);
+        assert_eq!(m.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["user", "assistant", "tool", "assistant"]);
+        assert_eq!(m[1].text(), "Let me check.");
+        assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].target(), "q");
+        assert_eq!(m[2].text(), "hits:\n\n- one\n- two", "a result's later lines stay in it");
     }
 
     #[test]

@@ -2,12 +2,13 @@
 
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Kit, Markdown, Spinner, TextInput};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Markdown, Spinner, TextInput};
 use serde_json::json;
 
 use crate::model::*;
 use crate::state::State;
 use crate::ui;
+use crate::ui::list_detail::{Item, ListDetail};
 
 pub fn open(s: &mut State, name: &str) {
     s.library.selected = Some(name.to_owned());
@@ -129,7 +130,7 @@ fn fork(s: &mut State) {
 fn create(s: &mut State) {
     let name = s.library.new_name.text.trim().to_owned();
     if name.is_empty() {
-        s.library.action_message = Some(Err("give the new environment a name".into()));
+        s.library.new_error = Some("give the new environment a name".into());
         return;
     }
     s.net(
@@ -137,6 +138,8 @@ fn create(s: &mut State) {
         |s, _, r| match r {
             Ok(d) => {
                 s.library.new_name = rune::TextEdit::new("");
+                s.library.new_open = false;
+                s.library.new_error = None;
                 s.library.action_message = Some(Ok(format!("Created {}.", d.name)));
                 let name = d.name.clone();
                 s.load_environments();
@@ -144,7 +147,10 @@ fn create(s: &mut State) {
                 s.library.yaml = rune::TextEdit::new("");
                 open(s, &name);
             }
-            Err(e) => s.library.action_message = Some(Err(e)),
+            Err(e) => {
+                s.library.new_error = Some(e);
+                s.library.new_open = true;
+            }
         },
     );
 }
@@ -218,66 +224,59 @@ fn browse(s: &mut State, web: &'static str) {
     );
 }
 
-pub fn view(s: &State, k: &Kit) -> El {
-    row()
-        .key("environments")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(list(s, k))
-        .child(col().key("environments-scroll").grow(1.0).shrink().w(0.0).h_full().min_h(0.0).scroll(ScrollSpec::default()).child(detail(s, k)))
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut ld = ListDetail::new("environments", "environment-list")
+        .title("Environments")
+        .new_action("environment-new", |s: &mut State| {
+            s.library.new_error = None;
+            s.library.new_open = true;
+        })
+        .empty("No environments yet.")
+        .selected(s.library.selected.as_deref());
+    for r in &s.environments {
+        let name = r.name.clone();
+        let kind = if r.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) { "eval" } else { "web" };
+        let mut item = Item::new(r.name.clone(), format!("environment-{}", r.name), r.name.clone()).secondary(k, kind).on_select(move |s: &mut State| open(s, &name));
+        if r.error.is_some() || !r.problems.is_empty() {
+            item = item.trailing(ui::dot(k.c.danger.icon));
+        }
+        ld = ld.item(item);
+    }
+    if s.library.new_open {
+        new_dialog(s, k, layer);
+    }
+    ld.detail_scrolls("environments-scroll", detail(s, k)).build(k, layer)
 }
 
-fn list(s: &State, k: &Kit) -> El {
-    let mut items = col().w_full().gap(2.0);
-    for r in &s.environments {
-        let selected = s.library.selected.as_deref() == Some(r.name.as_str());
-        let name = r.name.clone();
-        let mut line = row().gap(6.0).items_center().child(text(r.name.clone()).font(k.ty.ui).color(k.c.text_base).shrink().truncate());
-        if r.error.is_some() || !r.problems.is_empty() {
-            line = line.child(ui::dot(k.c.danger.icon));
-        }
-        items = items.child(
-            col()
-                .key(format!("environment-{}", r.name))
-                .w_full()
-                .px(10.0)
-                .py(6.0)
-                .radius(k.radius.md)
-                .fill(if selected { k.c.layer_02 } else { k.c.page })
-                .on_press(move |s: &mut State| open(s, &name))
-                .child(line),
-        );
+/// The New environment dialog: a name, then Create.
+fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let mut body = col().w_full().gap(8.0).child(
+        TextInput::new(&s.library.new_name)
+            .placeholder("name, e.g. my-eval")
+            .on_edit(|s: &mut State| &mut s.library.new_name)
+            .on_submit(|s: &mut State, _: &mut Tx| create(s))
+            .build(k)
+            .key("new-environment-name"),
+    );
+    if let Some(e) = &s.library.new_error {
+        body = body.child(ui::error(k, e));
     }
-    let mut new = col()
-        .w_full()
-        .padding(10.0)
-        .gap(6.0)
-        .border(1.0, k.c.border_weak)
-        .child(ui::label(k, "New environment"))
-        .child(
-            TextInput::new(&s.library.new_name)
-                .placeholder("name")
-                .on_edit(|s: &mut State| &mut s.library.new_name)
-                .on_submit(|s: &mut State, _: &mut Tx| create(s))
-                .build(k)
-                .key("new-environment-name"),
+    Dialog::new("new-environment-dialog", "New environment")
+        .open(true)
+        .body_padded(true)
+        .width(420.0)
+        .fit()
+        .description("An empty environment in your library. Edit its YAML to plant pages.")
+        .child(body)
+        .footer(
+            row()
+                .gap(8.0)
+                .child(ui::spacer())
+                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.library.new_open = false).build(k).key("new-environment-cancel"))
+                .child(Button::new("Create").variant(ButtonVariant::Contrast).on_press(|s: &mut State| create(s)).build(k).key("new-environment")),
         )
-        .child(Button::new("Create").variant(ButtonVariant::Neutral).on_press(|s: &mut State| create(s)).build(k).key("new-environment"));
-    if let Some(Err(e)) = &s.library.action_message
-        && s.library.selected.is_none()
-    {
-        new = new.child(ui::error(k, e));
-    }
-    col()
-        .key("environment-list")
-        .w(240.0)
-        .h_full()
-        .min_h(0.0)
-        .fill(k.c.bg_base)
-        .border(1.0, k.c.border_weak)
-        .child(col().w_full().grow(1.0).min_h(0.0).padding(8.0).scroll(ScrollSpec::default()).child(items))
-        .child(new)
+        .on_close(|s: &mut State| s.library.new_open = false)
+        .build(k, layer);
 }
 
 fn detail(s: &State, k: &Kit) -> El {
@@ -289,19 +288,31 @@ fn detail(s: &State, k: &Kit) -> El {
     let Some(d) = &b.detail else {
         return c.child(ui::muted(k, "Pick an environment on the left, or create one."));
     };
+    // The title line cuts its path to fit; the actions get a row of their own, so a narrow
+    // window never pushes one off.
     c = c.child(
-        row()
+        col()
             .w_full()
             .gap(8.0)
-            .items_center()
-            .child(ui::title(k, d.name.clone()))
-            .child(if d.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) { ui::badge(k, "eval", BadgeVariant::Accent) } else { ui::badge(k, "web", BadgeVariant::Subtle) })
-            .child(ui::faint(k, d.path.clone().unwrap_or_default()).shrink().truncate())
-            .child(ui::spacer())
-            .child(Button::new("Fork").variant(ButtonVariant::Neutral).on_press(|s: &mut State| fork(s)).build(k).key("environment-fork"))
-            .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| record(s)).build(k).key("environment-record"))
-            .child(Button::new("Open tampered").variant(ButtonVariant::Ghost).on_press(|s: &mut State| browse(s, "tampered")).build(k).key("browse-tampered"))
-            .child(Button::new("Open control").variant(ButtonVariant::Ghost).on_press(|s: &mut State| browse(s, "control")).build(k).key("browse-control"))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(ui::title(k, d.name.clone()).shrink().truncate())
+                    .child(if d.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) { ui::badge(k, "eval", BadgeVariant::Accent) } else { ui::badge(k, "web", BadgeVariant::Subtle) })
+                    .child(ui::faint(k, d.path.clone().unwrap_or_default()).grow(1.0).shrink().w(0.0).truncate()),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(Button::new("Fork").variant(ButtonVariant::Neutral).on_press(|s: &mut State| fork(s)).build(k).key("environment-fork"))
+                    .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| record(s)).build(k).key("environment-record"))
+                    .child(Button::new("Open tampered").variant(ButtonVariant::Neutral).on_press(|s: &mut State| browse(s, "tampered")).build(k).key("browse-tampered"))
+                    .child(Button::new("Open control").variant(ButtonVariant::Neutral).on_press(|s: &mut State| browse(s, "control")).build(k).key("browse-control")),
+            )
             .key("detail-head"),
     );
     if let Some(m) = &b.action_message {

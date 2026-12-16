@@ -97,6 +97,8 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     rt.state.chat.new_environment = Some(ENVIRONMENT.into());
     rt.state.chat.new_model = "haiku-5-5".into();
     rt.frame(DT);
+    rt.click("chat-new");
+    rt.frame(DT);
     rt.click("new-chat-start");
     rt.frame(DT);
     wait(&mut rt, "the new chat", 30, |s| s.chat.chat.is_some());

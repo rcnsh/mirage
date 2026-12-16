@@ -372,3 +372,43 @@ fn the_model_list_offers_a_custom_slug_and_keeps_it() {
     rt.frame(DT);
     assert!(rt.find("new-model-option-claude-sonnet-5-5-preview").is_some(), "a slug not in the list shows under Custom");
 }
+
+fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key} isn't drawn")).rect
+}
+
+#[test]
+fn every_list_is_as_wide_as_the_others() {
+    for size in [(1280.0, 800.0), (900.0, 560.0)] {
+        let widths: Vec<f32> = [("chat-fork", "chat-side"), ("environments", "environment-list"), ("connections", "connection-list")]
+            .into_iter()
+            .map(|(scene, list)| rect(&scene_with(scene, size, |_| {}), list)[2])
+            .collect();
+        assert!(widths.iter().all(|w| (w - widths[0]).abs() < 0.5), "{size:?}: {widths:?}");
+    }
+}
+
+#[test]
+fn at_the_smallest_window_the_list_narrows_and_the_chat_keeps_room() {
+    let rt = scene_with("chat-fork", (900.0, 560.0), |_| {});
+    let main = rect(&rt, "chat-main");
+    assert!(main[2] >= 450.0, "the chat is {} wide", main[2]);
+    let (header, judge) = (rect(&rt, "chat-header"), rect(&rt, "chat-judge"));
+    assert!(judge[0] + judge[2] <= header[0] + header[2] + 0.5, "Judge stays inside the header");
+    let rt = scene_with("environments", (900.0, 560.0), |_| {});
+    let (scroll, open) = (rect(&rt, "environments-scroll"), rect(&rt, "browse-control"));
+    assert!(open[0] + open[2] <= scroll[0] + scroll[2] + 0.5, "Open control stays on screen: {open:?} in {scroll:?}");
+}
+
+#[test]
+fn new_in_each_list_opens_its_dialog() {
+    for (name, new, field) in [("chat-fork", "chat-new", "new-chat-start"), ("environments", "environment-new", "new-environment-name"), ("connections", "connection-new", "new-connection-name")] {
+        let mut rt = scene(name, false);
+        assert!(rt.find(field).is_none(), "{name}: the form waits behind New");
+        rt.click(new);
+        for _ in 0..10 {
+            rt.frame(DT);
+        }
+        assert!(rt.find(field).is_some(), "{name}: New opens the dialog with {field}");
+    }
+}

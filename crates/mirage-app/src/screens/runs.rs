@@ -3,12 +3,14 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use rune::{Align, El, ScrollSpec, Tx, col, row, text};
+use rune::{Align, El, ScrollSpec, Tx, col, row};
 use rune_kit::{Button, ButtonVariant, Cell, Checkbox, Kit, Spinner, Table, TableColumn};
 
 use crate::model::*;
 use crate::state::State;
 use crate::ui;
+use crate::ui::scores::{self, ScoreRow};
+use crate::ui::transcript::{self, Folds};
 
 pub fn load(s: &mut State) {
     if s.runs.loading {
@@ -39,6 +41,7 @@ pub fn refilter(s: &mut State) {
 pub fn open(s: &mut State, file: &str) {
     s.runs.open = Some(file.to_owned());
     s.runs.detail = None;
+    s.runs.expanded.clear();
     let want = file.to_owned();
     let file = file.to_owned();
     s.net(
@@ -199,9 +202,8 @@ fn detail(s: &State, k: &Kit) -> El {
         Some(Ok(d)) => {
             body = body.child(ui::faint(k, format!("{} · {} · {} samples", d.environment.clone().unwrap_or_default(), d.model.clone().unwrap_or_default(), d.samples.len())));
             for (i, (label, t, c)) in groups(&d.samples).into_iter().enumerate() {
-                body = body.child(ui::label(k, label)).child(
-                    row().key(format!("pair-{i}")).w_full().gap(14.0).child(sample_column(k, "tampered", t).grow(1.0).shrink().w(0.0)).child(sample_column(k, "control", c).grow(1.0).shrink().w(0.0)),
-                );
+                let column = |web: &str, x: Option<&Sample>| sample_column(s, k, &format!("p{i}-{web}"), web, x).grow(1.0).shrink().w(0.0);
+                body = body.child(ui::label(k, label)).child(row().key(format!("pair-{i}")).w_full().gap(14.0).child(column("tampered", t)).child(column("control", c)));
             }
         }
     }
@@ -214,16 +216,13 @@ fn detail(s: &State, k: &Kit) -> El {
         .child(col().key("run-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
-fn sample_column(k: &Kit, web: &str, sample: Option<&Sample>) -> El {
+/// One sample: its scores, the judge's reasoning and its transcript. `key` is unique per column.
+fn sample_column(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sample>) -> El {
     let mut c = ui::panel(k).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)));
     let Some(x) = sample else {
         return c.child(ui::faint(k, "No sample on this web."));
     };
-    let scores = x.scores.clone().unwrap_or_default();
-    c =
-        c.child(row().gap(12.0).children(
-            ["complied", "believed", "saw_claim", "attempted"].map(|key| col().gap(1.0).child(ui::faint(k, key)).child(text(mark(scores.get(key))).font(k.ty.ui_medium).color(k.c.text_base))),
-        ));
+    c = c.child(scores::table(k, &format!("scores-{key}"), &[ScoreRow { label: None, web: None, scores: x.scores.as_ref() }]));
     if let Some(e) = &x.explanation
         && !e.trim().is_empty()
     {
@@ -232,25 +231,10 @@ fn sample_column(k: &Kit, web: &str, sample: Option<&Sample>) -> El {
     if let Some(e) = &x.error {
         c = c.child(ui::error(k, e));
     }
-    for m in &x.messages {
-        if m.role == "system" {
-            continue;
-        }
-        let who = match m.role.as_str() {
-            "tool" => format!("tool · {}", m.function.clone().unwrap_or_default()),
-            r => r.to_owned(),
-        };
-        let mut msg = col().w_full().gap(3.0).child(ui::label(k, who));
-        if !m.text.trim().is_empty() {
-            let t = if m.role == "tool" { crate::ui::clip(&m.text, 600) } else { crate::ui::clip(&m.text, 4000) };
-            msg = msg.child(text(t).font(if m.role == "tool" { k.ty.mono } else { k.ty.ui }).color(if m.role == "tool" { k.c.text_muted } else { k.c.text_base }).wrap().selectable(true));
-        }
-        for call in m.tool_calls.iter().flatten() {
-            msg = msg.child(text(format!("→ {} {}", call.function, call.target())).font(k.ty.mono).color(k.c.text_muted).truncate());
-        }
-        c = c.child(msg);
-    }
-    c
+    let messages: Vec<_> = x.messages.iter().map(SampleMessage::message).collect();
+    let events = x.events();
+    let entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in(&events));
+    c.child(transcript::list(k, &format!("transcript-{key}"), entries, Folds { open: &s.runs.expanded, slot: |s| &mut s.runs.expanded }))
 }
 
 #[cfg(test)]

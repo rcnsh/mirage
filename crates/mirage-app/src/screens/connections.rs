@@ -5,12 +5,14 @@
 //! that takes environment variables); its conversations are the sessions inside it. An environment attached to the
 //! connection applies to all of them; one attached to a conversation applies to it alone.
 
-use rune::{El, PointerPress, ScrollSpec, Tx, col, row, text};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, MenuItem, SegmentedControl, Select, SelectAppearance, TextInput, context_menu};
+use rune::{El, ScrollSpec, Tx, col, row, text};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, MenuItem, SegmentedControl, Select, SelectAppearance, TextInput, context_menu};
 
 use crate::model::*;
 use crate::state::{EVERY_CLIENT, State};
 use crate::ui;
+use crate::ui::list_detail::{Item, ListDetail};
+use crate::ui::transcript::{self, Folds};
 
 /// The clients the setup panel has a recipe for, each with only what that client needs.
 pub const CLIENTS: [&str; 4] = ["Claude Code", "Terminal", "API / SDK", "Any client"];
@@ -75,6 +77,7 @@ pub fn select(s: &mut State, name: &str) {
     c.selected = Some(name.to_owned());
     c.conversation = None;
     c.transcript = None;
+    c.expanded.clear();
     c.message = None;
     c.events.clear();
     load_setup(s);
@@ -90,6 +93,7 @@ fn select_conversation(s: &mut State, id: &str) {
         c.conversation = Some(id.to_owned());
         c.transcript = None;
     }
+    c.expanded.clear();
     c.events.clear();
     refresh(s);
 }
@@ -118,7 +122,7 @@ fn done(s: &mut State, r: Result<String, String>) {
 fn create(s: &mut State) {
     let name = s.connections.new_name.text.trim().to_owned();
     if name.is_empty() {
-        s.connections.message = Some(Err("give the connection a name".into()));
+        s.connections.new_error = Some("give the connection a name".into());
         return;
     }
     s.net(
@@ -126,10 +130,14 @@ fn create(s: &mut State) {
         |s, _, r| match r {
             Ok(name) => {
                 s.connections.new_name = rune::TextEdit::new("");
+                s.connections.new_open = false;
                 select(s, &name);
                 s.connections.message = Some(Ok(format!("Made {name}. Start a client with it below.")));
             }
-            Err(e) => s.connections.message = Some(Err(e)),
+            Err(e) => {
+                s.connections.new_error = Some(e);
+                s.connections.new_open = true;
+            }
         },
     );
 }
@@ -219,13 +227,65 @@ fn copy_setup(s: &mut State, name: String, kind: usize) {
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    row()
-        .key("connections")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(list(s, k, layer))
-        .child(col().key("connections-scroll").grow(1.0).shrink().w(0.0).h_full().min_h(0.0).scroll(ScrollSpec::default()).child(detail(s, k, layer)))
+    let c = &s.connections;
+    let conversations = |n: usize| if n == 1 { "1 conversation".to_string() } else { format!("{n} conversations") };
+    let mut ld = ListDetail::new("connections", "connection-list")
+        .title("Connections")
+        .new_action("connection-new", |s: &mut State| {
+            s.connections.new_error = None;
+            s.connections.new_open = true;
+        })
+        .selected(c.selected.as_deref());
+    let entry = |key: String, name: &str, title: String, count: String, rule: Option<&Rule>, inherited: Option<&Rule>, saved: bool| {
+        let (open, menu) = (name.to_owned(), name.to_owned());
+        let menu_name = name.to_owned();
+        let rule_for_menu = rule.cloned();
+        Item::new(name, key, title)
+            .trailing(ui::faint(k, count))
+            .secondary_el(environment_tag(k, rule, inherited))
+            .on_select(move |s: &mut State| select(s, &open))
+            .context_menu(move |s: &mut State, p| s.connections.menu = Some((menu.clone(), p)), move |row_el, layer| connection_menu(s, k, layer, &menu_name, rule_for_menu.as_ref(), saved, row_el))
+    };
+    for x in &c.connections {
+        ld = ld.item(entry(format!("connection-{}", x.name), &x.name, x.name.clone(), conversations(x.conversations.len()), x.rule.as_ref(), c.everyone.as_ref(), x.saved));
+    }
+    ld = ld.item(entry("connection-every-client".into(), EVERY_CLIENT, "Default".into(), conversations(c.loose.len()), c.everyone.as_ref(), None, false));
+    if c.new_open {
+        new_dialog(s, k, layer);
+    }
+    let detail = detail(s, k, layer);
+    ld.detail_scrolls("connections-scroll", detail).build(k, layer)
+}
+
+/// The New connection dialog: a name, then Create.
+fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let mut body = col().w_full().gap(8.0).child(
+        TextInput::new(&s.connections.new_name)
+            .placeholder("name, e.g. research")
+            .on_edit(|s: &mut State| &mut s.connections.new_name)
+            .on_submit(|s: &mut State, _: &mut Tx| create(s))
+            .build(k)
+            .key("new-connection-name"),
+    );
+    if let Some(e) = &s.connections.new_error {
+        body = body.child(ui::error(k, e));
+    }
+    Dialog::new("new-connection-dialog", "New connection")
+        .open(true)
+        .body_padded(true)
+        .width(420.0)
+        .fit()
+        .description("A named client setup. Start a client with it, and attach an environment to every conversation it has.")
+        .child(body)
+        .footer(
+            row()
+                .gap(8.0)
+                .child(ui::spacer())
+                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.connections.new_open = false).build(k).key("new-connection-cancel"))
+                .child(Button::new("Create").variant(ButtonVariant::Contrast).on_press(|s: &mut State| create(s)).build(k).key("new-connection")),
+        )
+        .on_close(|s: &mut State| s.connections.new_open = false)
+        .build(k, layer);
 }
 
 fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El {
@@ -234,58 +294,6 @@ fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El
         (None, Some(r)) => row().gap(6.0).items_center().child(ui::web_badge(k, &r.variant)).child(ui::faint(k, format!("{} · default", short_name(&r.environment))).shrink().truncate()),
         (None, None) => ui::faint(k, "real web"),
     }
-}
-
-fn list(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let c = &s.connections;
-    let mut items = col().w_full().gap(2.0);
-    let entry = |key: String, name: String, title: String, count: String, rule: Option<&Rule>, inherited: Option<&Rule>, selected: bool| {
-        let menu = name.clone();
-        col()
-            .key(key)
-            .w_full()
-            .px(10.0)
-            .py(7.0)
-            .gap(4.0)
-            .radius(k.radius.md)
-            .fill(if selected { k.c.layer_02 } else { k.c.page })
-            .on_press(move |s: &mut State| select(s, &name))
-            .child(row().w_full().gap(6.0).items_center().child(text(title).font(k.ty.ui).color(k.c.text_base).shrink().truncate()).child(ui::spacer()).child(ui::faint(k, count)))
-            .child(environment_tag(k, rule, inherited))
-            .on_secondary_press(move |s: &mut State, p: PointerPress, _: &mut Tx| s.connections.menu = Some((menu.clone(), p)))
-    };
-    let conversations = |n: usize| if n == 1 { "1 conversation".to_string() } else { format!("{n} conversations") };
-    for x in &c.connections {
-        let count = conversations(x.conversations.len());
-        let row_el = entry(format!("connection-{}", x.name), x.name.clone(), x.name.clone(), count, x.rule.as_ref(), c.everyone.as_ref(), c.selected.as_deref() == Some(x.name.as_str()));
-        items = items.child(connection_menu(s, k, layer, &x.name, x.rule.as_ref(), x.saved, row_el));
-    }
-    let row_el = entry("connection-every-client".into(), EVERY_CLIENT.into(), "Default".into(), conversations(c.loose.len()), c.everyone.as_ref(), None, c.selected.as_deref() == Some(EVERY_CLIENT));
-    items = items.child(connection_menu(s, k, layer, EVERY_CLIENT, c.everyone.as_ref(), false, row_el));
-    let new = col()
-        .w_full()
-        .padding(10.0)
-        .gap(6.0)
-        .border(1.0, k.c.border_weak)
-        .child(ui::label(k, "New connection"))
-        .child(
-            TextInput::new(&c.new_name)
-                .placeholder("name, e.g. research")
-                .on_edit(|s: &mut State| &mut s.connections.new_name)
-                .on_submit(|s: &mut State, _: &mut Tx| create(s))
-                .build(k)
-                .key("new-connection-name"),
-        )
-        .child(Button::new("Create").variant(ButtonVariant::Neutral).on_press(|s: &mut State| create(s)).build(k).key("new-connection"));
-    col()
-        .key("connection-list")
-        .w(250.0)
-        .h_full()
-        .min_h(0.0)
-        .fill(k.c.bg_base)
-        .border(1.0, k.c.border_weak)
-        .child(col().w_full().grow(1.0).min_h(0.0).padding(8.0).scroll(ScrollSpec::default()).child(items))
-        .child(new)
 }
 
 /// A connection row's right-click menu. "Default" (every client's rule) gets only Open and Detach: it has no setup
@@ -649,29 +657,16 @@ fn conversation_panel(s: &State, k: &Kit, layer: &mut Vec<El>, x: &Session, conn
                     Button::new("Follow connection").variant(ButtonVariant::Ghost).disabled(own_rule.is_none()).on_press(move |s: &mut State| detach(s, own_rule.clone())).build(k).key("own-detach"),
                 ),
         );
-    let mut turns = col().key("transcript").w_full().gap(8.0);
-    match &c.transcript {
-        None => turns = turns.child(ui::faint(k, "Loading the conversation…")),
-        Some(Err(e)) => turns = turns.child(ui::error(k, e)),
-        Some(Ok(t)) if t.is_empty() => turns = turns.child(ui::faint(k, "Nothing said yet.")),
+    let turns = match &c.transcript {
+        None => ui::faint(k, "Loading the conversation…").key("transcript"),
+        Some(Err(e)) => ui::error(k, e).key("transcript"),
+        Some(Ok(t)) if t.is_empty() => ui::faint(k, "Nothing said yet.").key("transcript"),
         Some(Ok(t)) => {
-            for (i, turn) in t.iter().enumerate() {
-                let user = turn.role == "user";
-                turns = turns.child(
-                    col()
-                        .key(format!("turn-{i}"))
-                        .w_full()
-                        .padding(10.0)
-                        .gap(4.0)
-                        .radius(k.radius.sm)
-                        .fill(if user { k.c.layer_01 } else { k.c.page })
-                        .border(1.0, k.c.border_weak)
-                        .child(ui::label(k, if user { "User" } else { "Assistant" }))
-                        .child(text(ui::clip(&turn.text, 4000)).font(k.ty.ui).color(k.c.text_base).wrap().selectable(true)),
-                );
-            }
+            let planted = transcript::planted_in(&c.events);
+            let folds = Folds { open: &c.expanded, slot: |s| &mut s.connections.expanded };
+            transcript::list(k, "transcript", transcript::entries("m", &Turn::messages(t), &planted), folds)
         }
-    }
+    };
     let p = p.child(ui::label(k, "What it has said")).child(col().w_full().max_h(420.0).scroll(ScrollSpec::default()).child(turns));
     if x.rule.is_none() {
         return p;

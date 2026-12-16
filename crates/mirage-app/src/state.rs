@@ -124,6 +124,8 @@ pub struct ChatScreen {
     pub new_web: usize,
     pub new_error: Option<String>,
     pub creating: bool,
+    /// The New chat dialog is open.
+    pub new_open: bool,
 }
 
 /// The connection list's entry for clients that name no connection: a rule there arms every session.
@@ -147,7 +149,12 @@ pub struct ConnectionsScreen {
     pub events: Vec<WebEvent>,
     pub error: Option<String>,
     pub loading: bool,
+    /// The New connection dialog is open, the name typed in it, and why Create failed.
+    pub new_open: bool,
     pub new_name: TextEdit,
+    pub new_error: Option<String>,
+    /// Tool calls in the transcript opened to show their result.
+    pub expanded: HashSet<String>,
     /// The environment and web the connection's Attach uses.
     pub attach_environment: Option<String>,
     pub attach_pick: SelectState,
@@ -181,6 +188,8 @@ pub struct RunsScreen {
     pub detail: Option<Result<RunDetail, String>>,
     pub view_error: Option<String>,
     pub viewing: bool,
+    /// Tool calls in the run's transcripts opened to show their result.
+    pub expanded: HashSet<String>,
 }
 
 pub struct LibraryScreen {
@@ -191,7 +200,11 @@ pub struct LibraryScreen {
     pub error: Option<String>,
     pub yaml: TextEdit,
     pub save_message: Option<Result<String, String>>,
+    /// The New environment dialog is open, the name typed in it, and why Create failed.
+    pub new_open: bool,
     pub new_name: TextEdit,
+    pub new_error: Option<String>,
+
     pub preview_url: Option<String>,
     pub preview: Option<Result<PagePreview, String>>,
     pub previewing: bool,
@@ -269,6 +282,7 @@ impl State {
                 new_web: 0,
                 new_error: None,
                 creating: false,
+                new_open: false,
             },
             connections: ConnectionsScreen {
                 status: None,
@@ -282,7 +296,10 @@ impl State {
                 events: Vec::new(),
                 error: None,
                 loading: false,
+                new_open: false,
                 new_name: TextEdit::new(""),
+                new_error: None,
+                expanded: HashSet::new(),
                 attach_environment: None,
                 attach_pick: SelectState::default(),
                 attach_web: 0,
@@ -309,6 +326,7 @@ impl State {
                 detail: None,
                 view_error: None,
                 viewing: false,
+                expanded: HashSet::new(),
             },
             library: LibraryScreen {
                 drafts: Default::default(),
@@ -317,7 +335,10 @@ impl State {
                 error: None,
                 yaml: TextEdit::new(""),
                 save_message: None,
+                new_open: false,
                 new_name: TextEdit::new(""),
+                new_error: None,
+
                 preview_url: None,
                 preview: None,
                 previewing: false,
