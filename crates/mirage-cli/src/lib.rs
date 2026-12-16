@@ -232,7 +232,7 @@ enum Command {
     /// Print the variables that put this shell on a gateway connection.
     ///
     /// eval "$(mirage use research)"               # then start any client in this shell
-    /// mirage use research | Out-String | Invoke-Expression   # the same in PowerShell (its default on Windows)
+    /// [Console]::OutputEncoding = [Text.Encoding]::UTF8; mirage use research | Out-String | Invoke-Expression   # PowerShell (the default on Windows)
     ///
     /// `mirage gateway env --session CONNECTION`. Keep that shell for the client: other tools in it
     /// fetch through the gateway's proxy too.

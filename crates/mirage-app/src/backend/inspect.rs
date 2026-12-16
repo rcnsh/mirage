@@ -135,7 +135,14 @@ fn stop_group(child: &mut Child) {
         #[cfg(unix)]
         let _ = Command::new("kill").args([if force { "-KILL" } else { "-TERM" }, "--", &format!("-{id}")]).status();
         #[cfg(windows)]
-        let _ = Command::new("taskkill").args(if force { ["/T", "/F", "/PID", &id].as_slice() } else { ["/T", "/PID", &id].as_slice() }).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        {
+            let mut taskkill = Command::new("taskkill");
+            taskkill.arg("/T");
+            if force {
+                taskkill.arg("/F");
+            }
+            let _ = taskkill.args(["/PID", &id]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
     };
     signal(false);
     let start = Instant::now();

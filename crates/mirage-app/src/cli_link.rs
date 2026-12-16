@@ -139,10 +139,16 @@ pub enum LinkError {
     Failed(String),
 }
 
-/// Why Mirage can't link to `exe` at all: an app macOS runs from a temporary copy (App
-/// Translocation, for a downloaded app opened where it landed) would leave a link to nowhere.
+/// Why Mirage can't link to `exe` at all: an executable that lives only while the app runs would
+/// leave a link to nowhere. macOS runs a downloaded app opened where it landed from a temporary
+/// copy (App Translocation), and an AppImage runs from a mount under `/tmp/.mount_…` that goes
+/// when it quits.
 pub fn unlinkable(exe: &Path) -> Option<String> {
-    exe.to_string_lossy().contains("/AppTranslocation/").then(|| "Move Mirage to Applications and open it from there first: macOS is running it from a temporary copy.".into())
+    let exe = exe.to_string_lossy();
+    if exe.contains("/AppTranslocation/") {
+        return Some("Move Mirage to Applications and open it from there first: macOS is running it from a temporary copy.".into());
+    }
+    exe.contains("/.mount_").then(|| "An AppImage runs from a folder that goes when it quits, so a link to it would break: install Mirage's .deb or tarball for the command, or run the AppImage with its arguments (Mirage.AppImage claude …).".into())
 }
 
 /// Points `link` at `exe` as this user: a new link, or one that pointed at another Mirage.
@@ -353,6 +359,12 @@ mod tests {
     fn a_translocated_app_is_refused() {
         let exe = Path::new("/private/var/folders/x/T/AppTranslocation/ABC/d/Mirage.app/Contents/MacOS/mirage-app");
         assert!(matches!(install(Path::new("/tmp/nowhere/mirage"), exe, &HashMap::new()), Err(LinkError::Refused(_))));
+    }
+
+    #[test]
+    fn an_appimage_is_refused() {
+        let exe = Path::new("/tmp/.mount_MirageAbC123/usr/bin/mirage-app");
+        assert!(matches!(install(Path::new("/tmp/nowhere/mirage"), exe, &HashMap::new()), Err(LinkError::Refused(e)) if e.contains("AppImage")));
     }
 
     #[test]

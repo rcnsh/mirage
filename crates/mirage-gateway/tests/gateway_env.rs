@@ -96,7 +96,8 @@ fn the_powershell_output_evaluates_to_the_same_values() {
     let e = client_env(GW, "s", Some(PROXY), Some("/ca.pem"), Some("C:\\it\u{2019}s $HOME\\b'undle.pem"), existing).unwrap();
     let text = render(&e, Format::PowerShell, "s");
     assert!(text.lines().all(|l| l.starts_with("$env:") || l.starts_with('#')), "{text}");
-    let script = format!("{text}\n[Console]::Write(\"$env:ANTHROPIC_CUSTOM_HEADERS|$env:SSL_CERT_FILE\")");
+    // UTF-8 out, so the typographic quote survives Windows' OEM console code page.
+    let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n{text}\n[Console]::Write(\"$env:ANTHROPIC_CUSTOM_HEADERS|$env:SSL_CERT_FILE\")");
     let Ok(out) = std::process::Command::new("pwsh").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output() else {
         eprintln!("skipped: pwsh isn't installed");
         return;

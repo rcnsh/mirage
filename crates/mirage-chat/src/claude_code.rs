@@ -144,7 +144,7 @@ impl Engine for ClaudeCodeEngine {
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
         let base = self.env.clone().unwrap_or_else(|| std::env::vars().collect());
         // Run by the path found: on Windows that is `claude.exe` or npm's `claude.cmd`.
-        let Some(claude) = mirage_core::os::which(&self.claude, base.get("PATH").map(std::ffi::OsStr::new)) else {
+        let Some(claude) = mirage_core::os::which(&self.claude, mirage_core::os::path_in(&base)) else {
             return Err(error(format!("no `{}` on PATH: install Claude Code to use this engine", self.claude)));
         };
         if ctx.unseen.len() > 1 {

@@ -102,7 +102,7 @@ pub fn merge(process: HashMap<String, String>, shell: Option<HashMap<String, Str
 
 /// Whether `program` is on `env`'s `PATH` (or is a runnable path), and where.
 pub fn which(program: &str, env: &HashMap<String, String>) -> Option<std::path::PathBuf> {
-    mirage_core::os::which(program, env.get("PATH").map(std::ffi::OsStr::new))
+    mirage_core::os::which(program, mirage_core::os::path_in(env))
 }
 
 #[cfg(test)]

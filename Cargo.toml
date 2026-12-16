@@ -83,3 +83,6 @@ wreq-util = "=3.0.0-rc.14"
 
 # mirage-cli (pulldown-cmark also backs mirage-core's `preview` feature)
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+# mirage-app on Windows: letting go of a console it was given.
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

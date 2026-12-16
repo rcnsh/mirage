@@ -1287,7 +1287,7 @@ mod tests {
         #[cfg(windows)]
         {
             assert_eq!(x.claude, format!("{mirage} claude '~'"));
-            assert_eq!(x.shell, format!("{mirage} use '~' | Out-String | Invoke-Expression"));
+            assert_eq!(x.shell, format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {mirage} use '~' | Out-String | Invoke-Expression"));
         }
         b.shutdown();
     }

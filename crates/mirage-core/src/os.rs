@@ -15,6 +15,13 @@ pub const KEY_STORE: &str = if cfg!(target_os = "macos") {
     "the keyring"
 };
 
+/// The `PATH` in `env`, a copy of an environment (`std::env::vars()`, a shell's). Windows names
+/// the variable `Path` and matches names in any case, but a map doesn't, so there any spelling counts.
+pub fn path_in(env: &std::collections::HashMap<String, String>) -> Option<&OsStr> {
+    let value = env.get("PATH").or_else(|| if cfg!(windows) { env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v) } else { None });
+    value.map(OsStr::new)
+}
+
 /// Where `program` is: a path to a runnable file, or a name found on `path` (a `PATH` value).
 /// On Windows a name without an extension also matches `program.exe`, `.cmd` and the rest of
 /// `PATHEXT`, as a shell finds it; elsewhere a file must have an execute bit.
@@ -114,6 +121,14 @@ mod tests {
         let p = program(dir.path(), "tool");
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(which("tool", Some(dir.path().as_os_str())), None);
+    }
+
+    #[test]
+    fn path_is_read_in_the_case_the_platform_matches() {
+        let env = std::collections::HashMap::from([("Path".to_owned(), "C:\\bin".to_owned())]);
+        assert_eq!(path_in(&env).is_some(), cfg!(windows), "Windows' own spelling");
+        let env = std::collections::HashMap::from([("PATH".to_owned(), "/bin".to_owned())]);
+        assert_eq!(path_in(&env), Some(OsStr::new("/bin")));
     }
 
     #[test]

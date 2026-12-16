@@ -17,6 +17,8 @@ fn main() -> ExitCode {
         mirage_app::app::build(None).run();
         return ExitCode::SUCCESS;
     }
+    #[cfg(windows)]
+    leave_own_console();
     let backend = match Backend::start(Options::from_env()) {
         Ok(b) => b,
         Err(e) => {
@@ -30,4 +32,20 @@ fn main() -> ExitCode {
     drop(menu_bar);
     backend.shutdown();
     ExitCode::SUCCESS
+}
+
+/// The executable is a console program, since it is the `mirage` command too. Opened from
+/// Explorer, the Start menu or at login, Windows gives it a console window of its own, and closing
+/// that window would end Mirage with its tray and gateway; so the app lets it go. Started from a
+/// terminal, the console is the terminal's (more than one process on it), and it stays for the log.
+#[cfg(windows)]
+fn leave_own_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut ids = [0u32; 2];
+    // SAFETY: the buffer holds `ids.len()` process ids, and that is the count passed.
+    let on_console = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+    if on_console == 1 {
+        // SAFETY: no handle to the console is held here; Rust's stdio fails quietly once it's gone.
+        unsafe { FreeConsole() };
+    }
 }

@@ -330,7 +330,9 @@ impl Shell {
     pub fn load(self, command: &str) -> String {
         match self {
             Shell::Posix => format!("eval \"$({command})\""),
-            Shell::PowerShell => format!("{command} | Out-String | Invoke-Expression"),
+            // PowerShell decodes a program's output in the console's code page (OEM, not UTF-8,
+            // unless the system opts in), which would garble a path such as C:\Users\José.
+            Shell::PowerShell => format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {command} | Out-String | Invoke-Expression"),
         }
     }
 
@@ -364,7 +366,7 @@ pub fn render(env: &IndexMap<String, String>, format: Format, session: &str) -> 
         }
         Format::PowerShell => {
             let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("$env:{k} = {}", ps_quote(v))).collect();
-            lines.push("# load with: mirage gateway env --format powershell | Out-String | Invoke-Expression".into());
+            lines.push(format!("# load with: {}", Shell::PowerShell.load("mirage gateway env --format powershell")));
             lines.push(format!("# Claude Code: claude --settings {}", ps_quote(&settings)));
             return lines.join("\n");
         }
