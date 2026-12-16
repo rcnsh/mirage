@@ -254,14 +254,21 @@ pub struct ConnectionRow {
 }
 
 /// A conversation the gateway saw, from the Messages API messages its client sent, in Inspect's
-/// shape so a transcript draws it as it draws a chat. Each block keeps its tool-use id, so every
-/// result answers its own call. A server tool's result sits in the assistant's own turn, so text
-/// after it starts the model's next message, read after the result. Results longer than
-/// [`RESULT_CHARS`] are cut, saying so. A user message that is only tool results is no user
-/// message.
+/// shape so a transcript draws it as it draws a chat.
+///
+/// Each result keeps its call's tool-use id, so it answers its own call; a call that came with
+/// no id gets one (`call{n}`), and a result with none answers the oldest such call still waiting.
+/// Blocks stay in the order written: text after a call or a result (a server tool's result sits
+/// in the assistant's own turn) starts the next message. Text blocks join as the stream they
+/// came in, thinking is left out, and any other block (an image, a document) is named
+/// `[type]`. A server tool's failure (`…_tool_result_error`) and a client's `is_error` are the
+/// result's error. Results longer than [`RESULT_CHARS`] are cut, saying so. A user message that
+/// is only tool results is no user message.
 pub fn api_messages(messages: &[Value]) -> Vec<Message> {
     let mut out = Vec::new();
     let mut n = 0;
+    // Calls that came without an id, oldest first, for results that came without one.
+    let mut unnamed: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     for m in messages {
         let role = m.get("role").and_then(Value::as_str).unwrap_or_default();
         let blocks = match m.get("content") {
@@ -273,7 +280,7 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
         let mut calls: Vec<ToolCall> = Vec::new();
         let mut results: Vec<Message> = Vec::new();
         let flush = |text: &mut Vec<String>, calls: &mut Vec<ToolCall>, results: &mut Vec<Message>, out: &mut Vec<Message>| {
-            let t = text.join("\n").trim().to_owned();
+            let t = text.concat().trim().to_owned();
             if !t.is_empty() || !calls.is_empty() {
                 out.push(Message { role: role.to_owned(), content: Value::String(t), tool_calls: (!calls.is_empty()).then(|| std::mem::take(calls)), ..Message::default() });
             }
@@ -296,7 +303,14 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
                         flush(&mut text, &mut calls, &mut results, &mut out);
                     }
                     n += 1;
-                    let id = Some(get("id")).filter(|i| !i.is_empty()).map_or_else(|| format!("call{n}"), str::to_owned);
+                    let id = match get("id") {
+                        "" => {
+                            let made = format!("call{n}");
+                            unnamed.push_back(made.clone());
+                            made
+                        }
+                        id => id.to_owned(),
+                    };
                     calls.push(ToolCall { id, function: get("name").to_owned(), arguments: b.get("input").cloned().unwrap_or(Value::Null) });
                 }
                 _ if kind.ends_with("tool_result") => {
@@ -338,17 +352,19 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
                             (cut(&body), failed.then(|| Value::String(cut(&body))))
                         }
                     };
-                    let tool_call_id = b.get("tool_use_id").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_owned);
+                    let tool_call_id = b.get("tool_use_id").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_owned).or_else(|| unnamed.pop_front());
                     results.push(Message { role: "tool".into(), content: Value::String(body), tool_call_id, error, ..Message::default() });
                 }
                 // Thinking isn't part of the conversation as a reader follows it.
                 "thinking" | "redacted_thinking" => {}
+                // A block with no type isn't content.
+                "" => {}
                 // An image, a document: named where it was.
                 other => {
                     if !results.is_empty() || !calls.is_empty() {
                         flush(&mut text, &mut calls, &mut results, &mut out);
                     }
-                    text.push(format!("[{other}]"));
+                    text.push(format!("\n[{other}]\n"));
                 }
             }
         }
@@ -747,7 +763,7 @@ mod tests {
         assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].id, "m1");
         assert_eq!(m[4].error, Some(json!("url_not_accessible")), "a planted failure shows as a failure");
         assert!(m[5].tool_calls.as_ref().unwrap()[0].id.starts_with("call"), "a call with no id gets one");
-        assert_eq!(m[6].tool_call_id, None, "a result with no id pairs by order");
+        assert_eq!(m[6].tool_call_id.as_deref(), Some(m[5].tool_calls.as_ref().unwrap()[0].id.as_str()), "a result with no id answers the call with none");
     }
 
     #[test]

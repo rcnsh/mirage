@@ -120,7 +120,8 @@ pub fn entries(prefix: &str, messages: &[Message], planted: &dyn Fn(&str) -> boo
                     e.parts.push(Part::Text(t));
                 }
                 for c in m.tool_calls.iter().flatten() {
-                    // A result with no call id (older run logs) answers the next call in order.
+                    // A result with no call id (run logs from before ids were kept) answers the
+                    // next call in order.
                     let result = results.get(c.id.as_str()).copied().or_else(|| unpaired.next());
                     let target = c.target();
                     e.parts.push(Part::Call(Call {
