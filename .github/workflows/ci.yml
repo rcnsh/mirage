@@ -7,9 +7,11 @@ on:
     branches: [main]
   pull_request:
 
+# A newer push to a pull request replaces its older run; every push to main runs to the end, so
+# main always has a result and a fresh cache even while commits land back to back.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -46,6 +48,9 @@ jobs:
       - name: NASM
         if: runner.os == 'Windows'
         uses: ilammy/setup-nasm@v1
+      # Save the dependency cache even when a test fails, so the next attempt starts warm.
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
