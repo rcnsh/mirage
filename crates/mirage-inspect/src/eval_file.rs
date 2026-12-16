@@ -401,18 +401,24 @@ impl EvalLogWriter {
         if fsync {
             out.as_file().sync_all().map_err(io_err)?;
         }
-        // On Windows the replace fails while another program (Inspect View, say) has the log open
-        // without sharing delete; such reads are brief, so wait them out for up to two seconds.
+        // `std::fs::rename`, not `persist`: on Windows it renames with POSIX semantics, which replace
+        // a log a reader holds open with delete sharing (ours does), where `persist`'s MoveFileEx
+        // refuses any open log. Another program's reader (Inspect View) may not share delete; its
+        // reads are brief, so wait them out for up to two seconds.
+        let (file, temp) = out.keep().map_err(|e| io_err(e.error))?;
+        drop(file);
         let mut tries = 0;
         loop {
-            match out.persist(&self.path) {
-                Ok(_) => return Ok(()),
-                Err(e) if cfg!(windows) && e.error.kind() == io::ErrorKind::PermissionDenied && tries < 40 => {
+            match std::fs::rename(&temp, &self.path) {
+                Ok(()) => return Ok(()),
+                Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && tries < 40 => {
                     tries += 1;
-                    out = e.file;
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                Err(e) => return Err(io_err(e.error)),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(io_err(e));
+                }
             }
         }
     }

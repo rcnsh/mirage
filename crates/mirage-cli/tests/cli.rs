@@ -53,9 +53,9 @@ fn new_makes_a_environment_that_checks_and_wont_overwrite_it() {
     assert!(run(ws.mirage().args(["check", "environments/fresh"])).ok().stdout.starts_with("fresh: ok (1 tampered pages, 0 control pages"));
     let again = run(ws.mirage().args(["new", "fresh"]));
     assert_eq!(again.code, 1);
-    assert_eq!(again.stderr, "Error: environments/fresh already exists\n");
+    assert_eq!(again.stderr, format!("Error: {fresh} already exists\n"));
     let elsewhere = run(ws.mirage().args(["new", "other", "--dir", "mine"])).ok();
-    assert!(elsewhere.stdout.starts_with("Created mine/other."));
+    assert!(elsewhere.stdout.starts_with(&format!("Created {}.", std::path::Path::new("mine").join("other").display())));
 }
 
 #[test]
