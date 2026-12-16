@@ -58,7 +58,8 @@ function steel(): [number, number, number] {
 }
 
 export async function mountReflection(word: HTMLElement, horizon: HTMLElement, host: HTMLElement) {
-  const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  let still = motion.matches;
   const style = getComputedStyle(word);
   const text = word.textContent ?? "";
   await document.fonts.load(`${style.fontWeight} 100px ${style.fontFamily}`);
@@ -187,9 +188,21 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
     if (ok) draw();
     show(ok);
   }).observe(host);
-  if (still) return;
   new IntersectionObserver(([entry]) => {
     visible = entry.isIntersecting;
-    if (visible && !frame && !lost) frame = requestAnimationFrame(loop);
+    if (visible && !still && !frame && !lost) frame = requestAnimationFrame(loop);
   }).observe(host);
+
+  // Follow the reader's motion setting if it changes while the page is open: stop on one moment,
+  // or start moving again.
+  motion.addEventListener("change", () => {
+    still = motion.matches;
+    if (still) {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      if (!lost) draw();
+    } else if (visible && !frame && !lost) {
+      frame = requestAnimationFrame(loop);
+    }
+  });
 }

@@ -2,11 +2,15 @@
 interface Props {
   title?: string;
   description?: string;
+  /** Pages that shouldn't be indexed or shared (the 404). */
+  noindex?: boolean;
 }
 const {
-  title = "mirage",
-  description = "A tampered web for testing models.",
+  title = "mirage: test whether planted web pages change what an AI model will do",
+  description = "Open-source research tool. mirage runs the same prompt on a tampered web, where planted pages back a false claim, and on a control web, then reports the difference in compliance.",
+  noindex = false,
 } = Astro.props;
+const canonical = new URL(Astro.url.pathname, Astro.site);
 ---
 
 <!doctype html>
@@ -16,6 +20,23 @@ const {
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
+    {
+      noindex ? (
+        <meta name="robots" content="noindex" />
+      ) : (
+        <>
+          <link rel="canonical" href={canonical} />
+          <meta property="og:type" content="website" />
+          <meta property="og:site_name" content="mirage" />
+          <meta property="og:title" content={title} />
+          <meta property="og:description" content={description} />
+          <meta property="og:url" content={canonical} />
+          <meta name="twitter:card" content="summary" />
+          <meta name="twitter:title" content={title} />
+          <meta name="twitter:description" content={description} />
+        </>
+      )
+    }
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <meta name="theme-color" content="#edf0f3" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -36,9 +57,22 @@ const {
     </svg>
     <slot />
     <script is:inline>
+      // The CSS reflection's ripple stops while the reader asks for reduced motion, and follows
+      // the setting if it changes.
       try {
-        if (matchMedia("(prefers-reduced-motion: reduce)").matches)
-          document.querySelectorAll("animate.motion").forEach((a) => a.remove());
+        var still = matchMedia("(prefers-reduced-motion: reduce)");
+        var ripples = Array.prototype.slice.call(document.querySelectorAll("animate.motion"));
+        var apply = function () {
+          ripples.forEach(function (a) {
+            if (still.matches) a.remove();
+            else if (!a.isConnected) a.__parent.appendChild(a);
+          });
+        };
+        ripples.forEach(function (a) {
+          a.__parent = a.parentNode;
+        });
+        apply();
+        still.addEventListener("change", apply);
       } catch (e) {}
     </script>
   </body>
@@ -54,6 +88,8 @@ const {
     --mist: #bcc7d2;
     --line: #d2dae2;
     --steel: #5a7894;
+    /* Steel dark enough for text and fills behind text: 5.2:1 on the ground, 5.7:1 under surface text. */
+    --steel-ink: #4a6681;
     --sans: "Jost", system-ui, -apple-system, sans-serif;
     --mono: "DM Mono", ui-monospace, Menlo, monospace;
   }
@@ -77,6 +113,27 @@ const {
   a {
     color: inherit;
   }
+  :focus-visible {
+    outline: 2px solid var(--steel-ink);
+    outline-offset: 3px;
+    border-radius: 4px;
+  }
+  .btn:focus-visible {
+    border-radius: 999px;
+  }
+  .skip {
+    position: absolute;
+    left: 16px;
+    top: -48px;
+    padding: 8px 14px;
+    background: var(--ink);
+    color: var(--surface);
+    border-radius: 6px;
+    z-index: 10;
+  }
+  .skip:focus {
+    top: 12px;
+  }
   .wrap {
     max-width: 1140px;
     margin: 0 auto;
@@ -96,6 +153,7 @@ const {
   }
   .btn {
     display: inline-flex;
+    min-height: 44px;
     align-items: center;
     gap: 9px;
     font: 400 15px var(--sans);
@@ -106,6 +164,11 @@ const {
     white-space: nowrap;
     transition: background 0.2s, border-color 0.2s, color 0.2s;
   }
+  @media (prefers-reduced-motion: reduce) {
+    .btn {
+      transition: none;
+    }
+  }
   .btn svg {
     width: 16px;
     height: 16px;
@@ -115,8 +178,8 @@ const {
     color: var(--surface);
   }
   .btn.solid:hover {
-    background: var(--steel);
-    border-color: var(--steel);
+    background: var(--steel-ink);
+    border-color: var(--steel-ink);
   }
   .btn.ghost:hover {
     background: var(--surface);

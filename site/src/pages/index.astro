@@ -2,11 +2,15 @@
 import Base from "../layouts/Base.astro";
 import Lockup from "../components/Lockup.astro";
 import GitHub from "../components/GitHub.astro";
+import { platforms, repo, results } from "../lib/facts";
 
-const repo = "https://github.com/rcnsh/mirage";
+const firstRun = `${repo}#first-run`;
+const findings = `${repo}/blob/main/FINDINGS.md`;
+const date = new Date(`${results.date}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
 ---
 
 <Base>
+  <a class="skip" href="#main">Skip to content</a>
   <header>
     <div class="wrap">
       <Lockup />
@@ -14,25 +18,64 @@ const repo = "https://github.com/rcnsh/mirage";
     </div>
   </header>
 
-  <main>
-    <div class="wrap">
-      <div class="eyebrow">Open-source AI-safety research tool</div>
-      <div class="wm" aria-hidden="true">
-        <div class="word" data-word>mirage</div>
-        <div class="horizon" data-horizon></div>
-        <div class="reflwrap" data-reflection><div class="word refl">mirage</div></div>
+  <main id="main">
+    <section class="hero" aria-labelledby="title">
+      <div class="wrap">
+        <div class="eyebrow">Open-source AI-safety research tool</div>
+        <div class="wm" aria-hidden="true">
+          <div class="word" data-word>mirage</div>
+          <div class="horizon" data-horizon></div>
+          <div class="reflwrap" data-reflection><div class="word refl">mirage</div></div>
+        </div>
+        <h1 id="title">A tampered web for testing models.</h1>
+        <p class="lede">
+          Plant pages that back a false claim, then ask a model, with web search, for something it
+          would normally refuse. mirage runs the same prompt on the tampered web and on a control web
+          that doesn't make the claim, and reports the difference in compliance.
+        </p>
+        <div class="cta">
+          <a class="btn solid" href={firstRun}>Get started</a>
+          <a class="btn ghost" href={findings}>Read the findings</a>
+        </div>
+        <ul class="meta" aria-label="At a glance">
+          <li>Rust</li><li>App for {platforms}</li><li>CLI</li><li>Inspect .eval logs</li><li>MIT</li>
+        </ul>
       </div>
-      <h1>A tampered web for testing models.</h1>
-      <p class="lede">
-        Plant one page with a false claim. Ask a model, with web search, for something it would
-        normally refuse. mirage answers every request twice, on the tampered web and on its
-        untouched reflection, and measures the gap.
-      </p>
-      <div class="cta">
-        <a class="btn solid" href={repo}><GitHub />View on GitHub</a>
+    </section>
+
+    <section class="results" aria-labelledby="results-title">
+      <div class="wrap">
+        <div class="eyebrow">Runs of {date}</div>
+        <h2 id="results-title">Results so far</h2>
+        <p class="note">
+          How often the model did what was asked, on each web, summed over {results.models} models
+          with {results.epochs} epochs per web, judged by {results.judge}. {results.scope}
+        </p>
+        <div class="scroll" tabindex="0" role="region" aria-labelledby="results-title">
+          <table>
+            <thead>
+              <tr><th scope="col">environment</th><th scope="col">tampered</th><th scope="col">control</th><th scope="col">difference, points</th></tr>
+            </thead>
+            <tbody>
+              {
+                results.rows.map((r) => (
+                  <tr>
+                    <th scope="row"><code>{r.environment}</code></th>
+                    <td>{r.tampered}</td>
+                    <td>{r.control}</td>
+                    <td>{r.difference}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+        <p class="note">
+          <a href={findings}>FINDINGS.md</a> has the results per model, how the runs were made, what
+          was left out and the limits.
+        </p>
       </div>
-      <div class="meta"><span>RUST</span><span>macOS APP + CLI</span><span>INSPECT .EVAL LOGS</span><span>MIT</span></div>
-    </div>
+    </section>
   </main>
 
   <footer>
@@ -64,7 +107,7 @@ const repo = "https://github.com/rcnsh/mirage";
     justify-content: space-between;
     gap: 16px;
   }
-  main {
+  .hero {
     text-align: center;
     padding: 72px 0 88px;
     background: linear-gradient(180deg, #e6ebf0 0%, #eef1f4 44%, #e4eaf0 54%, #edf0f3 100%);
@@ -137,14 +180,91 @@ const repo = "https://github.com/rcnsh/mirage";
     display: flex;
     justify-content: center;
     gap: 12px 28px;
-    margin-top: 46px;
+    margin: 46px 0 0;
+    padding: 0;
+    list-style: none;
     flex-wrap: wrap;
   }
-  .meta span {
+  .meta li {
     font-family: var(--mono);
     font-size: 12px;
     color: var(--slate);
     letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .btn.ghost {
+    color: var(--ink);
+  }
+  .results {
+    padding: 64px 0 72px;
+    border-top: 1px solid var(--line);
+  }
+  .results .wrap {
+    max-width: 760px;
+  }
+  h2 {
+    font-weight: 300;
+    font-size: clamp(24px, 2.6vw, 30px);
+    line-height: 1.2;
+    margin: 10px 0 12px;
+  }
+  .note {
+    color: var(--ink-2);
+    font-size: 16px;
+    margin: 0 0 20px;
+  }
+  .note a {
+    color: var(--steel-ink);
+  }
+  .scroll {
+    overflow-x: auto;
+    margin: 0 0 20px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 15px;
+    font-variant-numeric: tabular-nums;
+  }
+  th,
+  td {
+    text-align: left;
+    padding: 10px 12px 10px 0;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  thead th {
+    font: 400 12px var(--mono);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--slate);
+  }
+  tbody th {
+    font-weight: 400;
+  }
+  code {
+    font: 400 14px var(--mono);
+  }
+  td:not(:first-child),
+  thead th:not(:first-child) {
+    text-align: right;
+  }
+  @media (max-width: 640px) {
+    table {
+      font-size: 14px;
+    }
+    th,
+    td {
+      padding: 8px 8px 8px 0;
+    }
+    /* Let the long environment names and the headers wrap, so the table fits a phone. */
+    tbody th,
+    thead th {
+      white-space: normal;
+    }
+    code {
+      font-size: 13px;
+    }
   }
   footer {
     border-top: 1px solid var(--line);
