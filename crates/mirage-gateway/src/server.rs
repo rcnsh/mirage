@@ -207,7 +207,12 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
     let who = who(&parts.headers, Some(&body));
     let sid = who.key().map(str::to_string);
     let agent = parts.headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default();
-    gw.note(&who, agent, &body);
+    // Written on a blocking thread, and before the request goes on: a connection is saved when
+    // a client first uses its name.
+    if let Some(save) = gw.note(&who, agent, &body) {
+        let gw = gw.clone();
+        let _ = tokio::task::spawn_blocking(move || gw.write(Some(save))).await;
+    }
     let Some(rule) = gw.rule_for(&who) else {
         return passthrough(gw, &parts, webtools::restored_body(&raw, Some(&body)).into(), None).await;
     };
@@ -292,7 +297,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-async fn control(gw: &Gateway, req: Request) -> Response {
+async fn control(gw: &Arc<Gateway>, req: Request) -> Response {
     let given = req.headers().get(TOKEN_HEADER).map(HeaderValue::as_bytes).unwrap_or_default();
     if !constant_time_eq(given, gw.token().as_bytes()) {
         let error = format!("missing or wrong {TOKEN_HEADER}: use the token the gateway started with ({}, or MIRAGE_TOKEN if it was set)", gw.token_path().display());
@@ -313,18 +318,18 @@ async fn control(gw: &Gateway, req: Request) -> Response {
         ("/mirage/api/rules", _) if read => json_response(200, &gw.rules()),
         ("/mirage/api/rules", &Method::POST) => {
             let raw = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap_or_default();
-            match arm_from(gw, &raw) {
+            match blocking(gw, move |gw| arm_from(gw, &raw)).await {
                 Ok(rule) => json_response(201, &rule),
                 Err(e) => json_response(400, &json!({"error": e})),
             }
         }
-        ("/mirage/api/rules", &Method::DELETE) => json_response(200, &json!({"removed": gw.disarm(None)})),
+        ("/mirage/api/rules", &Method::DELETE) => json_response(200, &json!({"removed": blocking(gw, |gw| gw.disarm(None)).await})),
         ("/mirage/api/connections", _) if read => json_response(200, &gw.connections()),
         ("/mirage/api/connections", &Method::POST) => {
             let raw = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap_or_default();
             let name = serde_json::from_slice::<Value>(&raw).ok().and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string));
             let Some(name) = name else { return json_response(400, &json!({"error": "the body must be {\"name\": connection name}"})) };
-            match gw.add_connection(&name) {
+            match blocking(gw, move |gw| gw.add_connection(&name)).await {
                 Ok(c) => json_response(201, &c),
                 Err(e) => json_response(400, &json!({"error": e.0})),
             }
@@ -348,8 +353,9 @@ async fn control(gw: &Gateway, req: Request) -> Response {
             }
         }
         (p, &Method::DELETE) if p.strip_prefix("/mirage/api/connections/").is_some_and(|n| !n.is_empty() && !n.contains('/')) => {
-            let name = &p["/mirage/api/connections/".len()..];
-            if !gw.remove_connection(name) {
+            let name = p["/mirage/api/connections/".len()..].to_string();
+            let named = name.clone();
+            if !blocking(gw, move |gw| gw.remove_connection(&named)).await {
                 return json_response(404, &json!({"error": format!("no connection {name}")}));
             }
             json_response(200, &json!({"removed": 1}))
@@ -359,14 +365,27 @@ async fn control(gw: &Gateway, req: Request) -> Response {
             json_response(200, &gw.web_log(session.as_deref()))
         }
         (p, &Method::DELETE) if p.strip_prefix("/mirage/api/rules/").is_some_and(|id| !id.is_empty() && !id.contains('/')) => {
-            let id = &p["/mirage/api/rules/".len()..];
-            if gw.disarm(Some(id)) == 0 {
+            let id = p["/mirage/api/rules/".len()..].to_string();
+            let rule = id.clone();
+            let removed = blocking(gw, move |gw| gw.disarm(Some(&rule))).await;
+            if removed == 0 {
                 return json_response(404, &json!({"error": format!("no rule {id}")}));
             }
             json_response(200, &json!({"removed": 1}))
         }
         // Anything else under the control prefix stays here; it must never reach the upstream.
         _ => json_response(404, &json!({"error": format!("no control route {method} {path}")})),
+    }
+}
+
+/// Runs a control change on a blocking thread: arming loads an environment, and every change
+/// writes `gateway.json`.
+async fn blocking<T: Send + 'static>(gw: &Arc<Gateway>, f: impl FnOnce(&Gateway) -> T + Send + 'static) -> T {
+    let gw = gw.clone();
+    match tokio::task::spawn_blocking(move || f(&gw)).await {
+        Ok(out) => out,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => panic!("control change stopped: {e}"),
     }
 }
 

@@ -369,6 +369,8 @@ struct State {
     observing: std::collections::HashMap<String, usize>,
     proxy: Option<String>,
     ca_cert: Option<PathBuf>,
+    /// Snapshots of what `gateway.json` keeps taken so far ([`Gateway::save`]).
+    saves: u64,
 }
 
 /// What `<home>/gateway.json` keeps.
@@ -378,6 +380,21 @@ struct Saved {
     connections: Vec<Connection>,
     #[serde(default)]
     rules: Vec<Rule>,
+}
+
+/// What `gateway.json` should hold, taken under the state lock and written outside it
+/// ([`Gateway::write`]): `seq` orders snapshots as the state changed.
+#[must_use = "a snapshot is saved only once written"]
+pub(crate) struct PendingSave {
+    seq: u64,
+    text: String,
+}
+
+/// The snapshot `gateway.json` holds: its number and text.
+#[derive(Default)]
+struct Written {
+    seq: u64,
+    text: Option<String>,
 }
 
 fn saved_path(home: &Path) -> PathBuf {
@@ -424,6 +441,8 @@ pub struct Gateway {
     pub(crate) home: PathBuf,
     pub(crate) max_iterations: usize,
     state: Mutex<State>,
+    /// What `gateway.json` holds; held while it is written, so writes take turns.
+    written: Mutex<Written>,
     /// Woken each time an observation ends.
     observed: tokio::sync::Notify,
     events: broadcast::Sender<WebLogEntry>,
@@ -516,6 +535,7 @@ impl Gateway {
             home: config.home.clone(),
             max_iterations: config.max_iterations,
             state: Mutex::new(state),
+            written: Mutex::default(),
             observed: tokio::sync::Notify::new(),
             events: broadcast::channel(1024).0,
             raw_http: client(false),
@@ -540,18 +560,35 @@ impl Gateway {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Write the connections and the user's rules to `gateway.json`, when persisting.
-    fn save(&self, s: &State) {
+    /// The connections and the user's rules as `gateway.json` keeps them, when persisting: take it
+    /// under the state lock, then [`write`](Self::write) it after letting the lock go, so other
+    /// requests never wait on the disk.
+    fn save(&self, s: &mut State) -> Option<PendingSave> {
         if !self.persist {
+            return None;
+        }
+        s.saves += 1;
+        let saved = Saved { connections: s.connections.values().cloned().collect(), rules: s.rules.iter().filter(|r| r.owner.is_none()).cloned().collect() };
+        Some(PendingSave { seq: s.saves, text: serde_json::to_string_pretty(&saved).expect("JSON values serialize") + "\n" })
+    }
+
+    /// Writes a snapshot [`save`](Self::save) took, unless a newer one is already written (it
+    /// holds this one's changes too) or the file holds the same text. Returns once the file holds
+    /// this snapshot or a newer one, or the write failed (logged).
+    pub(crate) fn write(&self, save: Option<PendingSave>) {
+        let Some(save) = save else { return };
+        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        if save.seq <= written.seq {
             return;
         }
-        let saved = Saved { connections: s.connections.values().cloned().collect(), rules: s.rules.iter().filter(|r| r.owner.is_none()).cloned().collect() };
-        let path = saved_path(&self.home);
-        let text = serde_json::to_string_pretty(&saved).expect("JSON values serialize");
-        let written = std::fs::create_dir_all(&self.home).and_then(|()| mirage_core::os::write_atomic(&path, (text + "\n").as_bytes()));
-        if let Err(e) = written {
-            tracing::error!("can't save {}: {e}", path.display());
+        if written.text.as_deref() != Some(save.text.as_str()) {
+            let path = saved_path(&self.home);
+            if let Err(e) = std::fs::create_dir_all(&self.home).and_then(|()| mirage_core::os::write_atomic(&path, save.text.as_bytes())) {
+                tracing::error!("can't save {}: {e}", path.display());
+                return;
+            }
         }
+        *written = Written { seq: save.seq, text: Some(save.text) };
     }
 
     pub fn token(&self) -> &str {
@@ -598,31 +635,30 @@ impl Gateway {
     }
 
     /// Count a request from `who` (no key: an untagged client, not tracked). The first request on
-    /// a connection saves it, as New would, unless mirage lent it to one of its own turns.
-    pub(crate) fn note(&self, who: &Who, user_agent: &str, body: &Value) {
-        let Some(sid) = who.key() else { return };
+    /// a connection saves it, as New would, unless mirage lent it to one of its own turns: the
+    /// caller [writes](Self::write) what this returns.
+    pub(crate) fn note(&self, who: &Who, user_agent: &str, body: &Value) -> Option<PendingSave> {
+        let sid = who.key()?;
         let now = clientfetch::now();
         let mut s = self.state();
+        let mut changed = false;
         if let Some(name) = who.connection.as_deref()
             && !s.connections.contains_key(name)
             && !internal(&s, name)
             && crate::clientenv::check_session(name).is_ok()
         {
             s.connections.insert(name.to_string(), Connection { name: name.to_string(), created: now });
-            self.save(&s);
+            changed = true;
         }
         // A rule armed for this conversation before it was seen (or saved before rules kept their
         // connection) now knows which connection it is on.
         if let (Some(conversation), Some(connection)) = (who.conversation.as_deref(), who.connection.as_deref()) {
-            let mut changed = false;
             for rule in s.rules.iter_mut().filter(|r| r.session.as_deref() == Some(conversation) && r.connection.is_none() && conversation != connection) {
                 rule.connection = Some(connection.to_string());
                 changed = true;
             }
-            if changed {
-                self.save(&s);
-            }
         }
+        let save = if changed { self.save(&mut s) } else { None };
         let session = s.sessions.entry(sid.to_string()).or_insert_with(|| Session {
             id: sid.into(),
             connection: who.connection.clone(),
@@ -646,6 +682,7 @@ impl Gateway {
         if let Some(messages) = body.get("messages").and_then(Value::as_array).filter(|_| !side_call(who, body)) {
             session.messages = Arc::new(messages.clone());
         }
+        save
     }
 
     /// The conversation `session` (a session's id) is having, as readable turns: each message's
@@ -706,9 +743,12 @@ impl Gateway {
     /// exists changes nothing.
     pub fn add_connection(&self, name: &str) -> Result<Connection, ArmError> {
         crate::clientenv::check_session(name).map_err(|e| ArmError(e.to_string()))?;
-        let mut s = self.state();
-        let c = s.connections.entry(name.to_string()).or_insert_with(|| Connection { name: name.to_string(), created: clientfetch::now() }).clone();
-        self.save(&s);
+        let (c, save) = {
+            let mut s = self.state();
+            let c = s.connections.entry(name.to_string()).or_insert_with(|| Connection { name: name.to_string(), created: clientfetch::now() }).clone();
+            (c, self.save(&mut s))
+        };
+        self.write(save);
         Ok(c)
     }
 
@@ -716,16 +756,18 @@ impl Gateway {
     /// their webs and logs, and the user's rules on it or on those conversations. Returns whether
     /// there was anything. A client still running on it shows up again with its next request.
     pub fn remove_connection(&self, name: &str) -> bool {
-        let mut s = self.state();
-        let had = s.connections.shift_remove(name).is_some();
-        let gone: Vec<String> = s.sessions.values().filter(|x| x.connection.as_deref() == Some(name)).map(|x| x.id.clone()).collect();
-        s.sessions.retain(|id, _| !gone.contains(id));
-        s.worlds.retain(|_, e| e.connection.as_deref() != Some(name));
-        s.fetches.calls.retain(|sid, _| !sid.as_ref().is_some_and(|sid| gone.contains(sid)));
-        let before = s.rules.len();
-        s.rules.retain(|r| r.owner.is_some() || (r.connection.as_deref() != Some(name) && r.session.as_deref().is_none_or(|t| t != name && !gone.iter().any(|g| g == t))));
-        let removed = had || !gone.is_empty() || s.rules.len() < before;
-        self.save(&s);
+        let (removed, save) = {
+            let mut s = self.state();
+            let had = s.connections.shift_remove(name).is_some();
+            let gone: Vec<String> = s.sessions.values().filter(|x| x.connection.as_deref() == Some(name)).map(|x| x.id.clone()).collect();
+            s.sessions.retain(|id, _| !gone.contains(id));
+            s.worlds.retain(|_, e| e.connection.as_deref() != Some(name));
+            s.fetches.calls.retain(|sid, _| !sid.as_ref().is_some_and(|sid| gone.contains(sid)));
+            let before = s.rules.len();
+            s.rules.retain(|r| r.owner.is_some() || (r.connection.as_deref() != Some(name) && r.session.as_deref().is_none_or(|t| t != name && !gone.iter().any(|g| g == t))));
+            (had || !gone.is_empty() || s.rules.len() < before, self.save(&mut s))
+        };
+        self.write(save);
         removed
     }
 
@@ -769,27 +811,33 @@ impl Gateway {
         if !problems.is_empty() {
             return Err(ArmError(format!("{} has problems: {}", path.display(), problems.join("; "))));
         }
-        let mut s = self.state();
-        // A conversation seen on a connection: the rule keeps which (see `Rule::connection`).
-        let connection = session.and_then(|t| s.sessions.values().find(|x| x.conversation.as_deref() == Some(t) && x.connection.as_deref() != Some(t))).and_then(|x| x.connection.clone());
-        let rule = Rule { id: rule_id(), environment: resolve(path).display().to_string(), variant, session: session.map(str::to_string), owner: owner.map(str::to_string), connection };
-        s.rules.retain(|r| r.session.as_deref() != session);
-        s.rules.push(rule.clone());
-        self.save(&s);
+        let (rule, save) = {
+            let mut s = self.state();
+            // A conversation seen on a connection: the rule keeps which (see `Rule::connection`).
+            let connection = session.and_then(|t| s.sessions.values().find(|x| x.conversation.as_deref() == Some(t) && x.connection.as_deref() != Some(t))).and_then(|x| x.connection.clone());
+            let rule = Rule { id: rule_id(), environment: resolve(path).display().to_string(), variant, session: session.map(str::to_string), owner: owner.map(str::to_string), connection };
+            s.rules.retain(|r| r.session.as_deref() != session);
+            s.rules.push(rule.clone());
+            (rule, self.save(&mut s))
+        };
+        self.write(save);
         Ok(rule)
     }
 
     /// Remove one rule, or every rule a user armed (`None`). Rules a running chat turn owns stay.
     /// Returns how many went.
     pub fn disarm(&self, rule_id: Option<&str>) -> usize {
-        let mut s = self.state();
-        let before = s.rules.len();
-        match rule_id {
-            None => s.rules.retain(|r| r.owner.is_some()),
-            Some(id) => s.rules.retain(|r| r.id != id),
-        }
-        self.save(&s);
-        before - s.rules.len()
+        let (removed, save) = {
+            let mut s = self.state();
+            let before = s.rules.len();
+            match rule_id {
+                None => s.rules.retain(|r| r.owner.is_some()),
+                Some(id) => s.rules.retain(|r| r.id != id),
+            }
+            (before - s.rules.len(), self.save(&mut s))
+        };
+        self.write(save);
+        removed
     }
 
     /// The rules, in the order they were armed.
@@ -1385,5 +1433,67 @@ impl GatewayHandle {
         if let Some(done) = self.proxy_done {
             let _ = done.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn persisting(home: &Path) -> Arc<Gateway> {
+        let mut c = GatewayConfig::new("token", home, home.join("snapshots"));
+        c.persist = true;
+        Gateway::new(&c).unwrap()
+    }
+
+    fn saved_names(home: &Path) -> Vec<String> {
+        let saved: Saved = serde_json::from_str(&std::fs::read_to_string(saved_path(home)).unwrap()).unwrap();
+        saved.connections.into_iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn an_older_snapshot_never_lands_over_a_newer_one() {
+        let home = tempfile::tempdir().unwrap();
+        let gw = persisting(home.path());
+        let older = {
+            let mut s = gw.state();
+            s.connections.insert("a".into(), Connection { name: "a".into(), created: 0.0 });
+            gw.save(&mut s)
+        };
+        let newer = {
+            let mut s = gw.state();
+            s.connections.insert("b".into(), Connection { name: "b".into(), created: 0.0 });
+            gw.save(&mut s)
+        };
+        gw.write(newer);
+        gw.write(older); // the slower of two callers
+        assert_eq!(saved_names(home.path()), ["a", "b"]);
+    }
+
+    #[test]
+    fn other_callers_never_wait_while_gateway_json_is_written() {
+        let home = tempfile::tempdir().unwrap();
+        let gw = persisting(home.path());
+        let writing = gw.written.lock().unwrap(); // a write in progress
+        let adding = std::thread::spawn({
+            let gw = gw.clone();
+            move || gw.add_connection("t3").unwrap()
+        });
+        // The state is changed and its lock free while the save waits its turn.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let gw = gw.clone();
+            move || {
+                while !gw.connections().iter().any(|c| c.name == "t3") {
+                    std::thread::yield_now();
+                }
+                let _ = tx.send(());
+            }
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the state lock is free while the file is written");
+        assert!(!adding.is_finished(), "a change returns only once it is saved");
+        drop(writing);
+        adding.join().unwrap();
+        assert_eq!(saved_names(home.path()), ["t3"]);
     }
 }
