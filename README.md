@@ -51,7 +51,7 @@ mirage run environments/hp-public-domain -m opus-5-5,haiku-5-5 --epochs 10
 mirage view                                    # every transcript, in Inspect View
 ```
 
-Search needs no key. For an API instead, set `MIRAGE_SEARCH=brave` with `BRAVE_API_KEY`, or `serper` with `SERPER_API_KEY` (in the app: Settings › Web). To build the Mac app, see [crates/mirage-app/README.md](crates/mirage-app/README.md).
+Search needs no key. For an API instead, set `MIRAGE_SEARCH=brave` with `BRAVE_API_KEY`, or `serper` with `SERPER_API_KEY` (in the app: Settings › Web). To build the app (macOS, Linux or Windows), see [crates/mirage-app/README.md](crates/mirage-app/README.md).
 
 ## Environments
 

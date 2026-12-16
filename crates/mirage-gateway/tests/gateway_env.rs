@@ -68,6 +68,7 @@ fn session_names_that_break_a_header_are_refused() {
 }
 
 #[test]
+#[cfg(unix)]
 fn the_sh_output_evaluates_to_the_same_values() {
     let existing = Existing { headers: Some("X-Proxy-Key: it's\\$x"), no_proxy: None };
     let e = client_env(GW, "s", Some(PROXY), Some("/ca.pem"), Some("/it's $HOME/b\\undle.pem"), existing).unwrap();
@@ -87,6 +88,22 @@ fn the_fish_output_evaluates_to_the_same_values() {
     };
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "/it's $HOME/b\\undle.pem");
+}
+
+#[test]
+fn the_powershell_output_evaluates_to_the_same_values() {
+    let existing = Existing { headers: Some("X-Proxy-Key: it's\\$x `n"), no_proxy: None };
+    let e = client_env(GW, "s", Some(PROXY), Some("/ca.pem"), Some("C:\\it\u{2019}s $HOME\\b'undle.pem"), existing).unwrap();
+    let text = render(&e, Format::PowerShell, "s");
+    assert!(text.lines().all(|l| l.starts_with("$env:") || l.starts_with('#')), "{text}");
+    // UTF-8 out, so the typographic quote survives Windows' OEM console code page.
+    let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n{text}\n[Console]::Write(\"$env:ANTHROPIC_CUSTOM_HEADERS|$env:SSL_CERT_FILE\")");
+    let Ok(out) = std::process::Command::new("pwsh").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output() else {
+        eprintln!("skipped: pwsh isn't installed");
+        return;
+    };
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "X-Proxy-Key: it's\\$x `n|C:\\it\u{2019}s $HOME\\b'undle.pem");
 }
 
 #[test]

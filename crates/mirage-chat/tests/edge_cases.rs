@@ -114,6 +114,7 @@ async fn a_token_limited_turn_leaves_a_history_the_api_accepts() {
 /// A line of claude's output that isn't UTF-8 is set aside, as the Python's `json.loads` of the
 /// bytes did, and the turn goes on.
 #[tokio::test]
+#[cfg(unix)] // the fake claude is a shell script
 async fn a_non_utf8_stdout_line_does_not_fail_the_turn() {
     use mirage_chat::ClaudeCodeEngine;
     use mirage_gateway::{Gateway, GatewayConfig};

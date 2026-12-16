@@ -81,9 +81,25 @@ pub struct EvalLogReader<R: Read + Seek = BufReader<File>> {
 impl EvalLogReader<BufReader<File>> {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let file = File::open(path).map_err(|e| Error::io(path, e))?;
+        let file = open_shared(path).map_err(|e| Error::io(path, e))?;
         Self::new(BufReader::new(file))
     }
+}
+
+/// Opens a log to read. On Windows a file open without `FILE_SHARE_DELETE` can't be replaced, so
+/// a reader of a running log (the Runs screen, `mirage report`) would stop its writer's next
+/// snapshot; this one lets the writer replace the file under it, as Unix always does.
+fn open_shared(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        const FILE_SHARE_DELETE: u32 = 4;
+        std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).open(path)
+    }
+    #[cfg(not(windows))]
+    File::open(path)
 }
 
 impl<R: Read + Seek> EvalLogReader<R> {
@@ -385,8 +401,26 @@ impl EvalLogWriter {
         if fsync {
             out.as_file().sync_all().map_err(io_err)?;
         }
-        out.persist(&self.path).map_err(|e| io_err(e.error))?;
-        Ok(())
+        // `std::fs::rename`, not `persist`: on Windows it renames with POSIX semantics, which replace
+        // a log a reader holds open with delete sharing (ours does), where `persist`'s MoveFileEx
+        // refuses any open log. Another program's reader (Inspect View) may not share delete; its
+        // reads are brief, so wait them out for up to two seconds.
+        let (file, temp) = out.keep().map_err(|e| io_err(e.error))?;
+        drop(file);
+        let mut tries = 0;
+        loop {
+            match std::fs::rename(&temp, &self.path) {
+                Ok(()) => return Ok(()),
+                Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && tries < 40 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(io_err(e));
+                }
+            }
+        }
     }
 }
 

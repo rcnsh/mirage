@@ -153,7 +153,8 @@ fn an_environment_without_a_prompt_is_a_web_not_an_eval() {
 #[test]
 fn a_missing_environment_names_the_file() {
     let err = load_environment("/nonexistent/environment-dir").unwrap_err();
-    assert!(err.to_string().starts_with("no environment at /nonexistent/environment-dir"));
+    let err = err.to_string();
+    assert!(err.starts_with("no environment at ") && err.contains("environment-dir"), "{err}");
 }
 
 #[test]
@@ -189,7 +190,7 @@ fn the_digest_follows_page_contents_and_bases_and_the_stamp_follows_edits() {
     std::fs::write(base.join("environment.yaml"), "id: base\nnow: 2026-12-15\ntampered:\n  - url: https://x.org/a\n    file: pages/a.html\n").unwrap();
     std::fs::write(child.join("environment.yaml"), "base: ../base\nid: child\n").unwrap();
     let env = load_environment(&child).unwrap();
-    let files: Vec<String> = env.files().iter().map(|f| f.strip_prefix(dir.path().canonicalize().unwrap()).unwrap().display().to_string()).collect();
+    let files: Vec<String> = env.files().iter().map(|f| f.strip_prefix(dir.path().canonicalize().unwrap()).unwrap().to_string_lossy().replace('\\', "/")).collect();
     assert_eq!(files, ["base/environment.yaml", "base/pages/a.html", "child/environment.yaml"]);
     let (digest, stamp) = (env.digest(), env.stamp());
     assert_eq!(load_environment(&child).unwrap().digest(), digest, "same files, same digest");

@@ -1,5 +1,6 @@
 //! The Claude Code engine against a fake `claude` and an in-process gateway on loopback ports (it
-//! never reaches the network).
+//! never reaches the network). The fake is a shell script, so these run on Unix only.
+#![cfg(unix)]
 
 mod common;
 

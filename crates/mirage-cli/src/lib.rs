@@ -48,15 +48,23 @@ impl From<Web> for Variant {
 enum EnvFormat {
     Sh,
     Fish,
+    #[value(name = "powershell")]
+    PowerShell,
     Json,
     /// NAME=value lines, the variables only: for a client's own settings or a .env file
     Env,
+}
+
+impl EnvFormat {
+    /// What a terminal here loads: PowerShell on Windows, sh elsewhere.
+    const NATIVE: EnvFormat = if cfg!(windows) { EnvFormat::PowerShell } else { EnvFormat::Sh };
 }
 
 fn env_format(format: EnvFormat) -> Format {
     match format {
         EnvFormat::Sh => Format::Sh,
         EnvFormat::Fish => Format::Fish,
+        EnvFormat::PowerShell => Format::PowerShell,
         EnvFormat::Json => Format::Json,
         EnvFormat::Env => Format::Env,
     }
@@ -224,13 +232,14 @@ enum Command {
     /// Print the variables that put this shell on a gateway connection.
     ///
     /// eval "$(mirage use research)"               # then start any client in this shell
+    /// [Console]::OutputEncoding = [Text.Encoding]::UTF8; mirage use research | Out-String | Invoke-Expression   # PowerShell (the default on Windows)
     ///
     /// `mirage gateway env --session CONNECTION`. Keep that shell for the client: other tools in it
     /// fetch through the gateway's proxy too.
     #[command(verbatim_doc_comment)]
     Use {
         connection: String,
-        #[arg(long = "format", value_enum, default_value_t = EnvFormat::Sh)]
+        #[arg(long = "format", value_enum, default_value_t = EnvFormat::NATIVE)]
         format: EnvFormat,
         #[arg(long, env = "MIRAGE_URL", default_value = gateway::DEFAULT_URL)]
         url: String,
@@ -297,7 +306,7 @@ enum GatewayCommand {
         /// The web --arm serves. [default: tampered]
         #[arg(long, value_enum)]
         variant: Option<Web>,
-        #[arg(long = "format", value_enum, default_value_t = EnvFormat::Sh)]
+        #[arg(long = "format", value_enum, default_value_t = EnvFormat::NATIVE)]
         format: EnvFormat,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -441,11 +450,19 @@ async fn dispatch(command: Command) -> CliResult {
     }
 }
 
+/// Set to `1`, it makes the app's executable the `mirage` command whatever its arguments. Windows'
+/// `mirage.cmd` sets it, since a shim can't start the program under the name `mirage`.
+pub const COMMAND_VAR: &str = "MIRAGE_AS_COMMAND";
+
 /// Whether a process started with `args` (its whole argv) is the `mirage` command rather than the
-/// app: it was started by that name (a `mirage` link to the app's executable), or its first
-/// argument is one of the command's subcommands, `--version` or `-V`. A Mac app is opened with no
-/// arguments, and Rune's own flags (`--snap`, `--help`, …) aren't subcommands, so neither is taken.
+/// app: it was started by that name (a `mirage` link to the app's executable) or with
+/// [`COMMAND_VAR`] set, or its first argument is one of the command's subcommands, `--version` or
+/// `-V`. An app is opened with no arguments, and Rune's own flags (`--snap`, `--help`, …) aren't
+/// subcommands, so neither is taken.
 pub fn wants_cli(args: impl IntoIterator<Item = OsString>) -> bool {
+    if std::env::var_os(COMMAND_VAR).is_some_and(|v| v == "1") {
+        return true;
+    }
     let mut args = args.into_iter();
     if args.next().as_deref().and_then(|a0| Path::new(a0).file_name()).is_some_and(|n| n == "mirage") {
         return true;

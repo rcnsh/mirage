@@ -11,6 +11,7 @@ pub mod keyless;
 pub mod library;
 pub mod live;
 mod markdown;
+pub mod os;
 #[cfg(feature = "preview")]
 pub mod preview;
 pub mod py;

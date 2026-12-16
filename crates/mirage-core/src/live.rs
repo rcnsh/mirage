@@ -38,7 +38,7 @@ pub enum SearchProvider {
     Serper,
 }
 
-/// Where a search API's key comes from: an environment variable, else (on macOS) the Keychain
+/// Where a search API's key comes from: an environment variable, else the credential store's
 /// item with service `mirage` and this account. The app saves keys under the same account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchKey {
@@ -81,7 +81,7 @@ impl SearchProvider {
 
 /// The search the environment picks, or why it can't work: an unknown `MIRAGE_SEARCH`, or
 /// `brave` with no key, so a bad setting fails once and says why rather than as every search
-/// coming back empty. Worked out once per process, so the Keychain is read (and may prompt) once.
+/// coming back empty. Worked out once per process, so the credential store is read (and may prompt) once.
 pub fn check_search_env() -> Result<Search, String> {
     static CHECKED: std::sync::OnceLock<Result<Search, String>> = std::sync::OnceLock::new();
     CHECKED.get_or_init(search_from_env).clone()
@@ -95,10 +95,11 @@ fn search_from_env() -> Result<Search, String> {
             match api_key(k) {
                 Some(key) => Ok(p.with_key(Some(key))),
                 None => Err(format!(
-                    "MIRAGE_SEARCH={} needs a {}: set {} or add it to the Keychain (service mirage, account {}), or unset MIRAGE_SEARCH to search without a key",
+                    "MIRAGE_SEARCH={} needs a {}: set {} or save it in Mirage's Settings ({}, service mirage, account {}), or unset MIRAGE_SEARCH to search without a key",
                     std::env::var("MIRAGE_SEARCH").unwrap_or_default().trim().to_lowercase(),
                     k.name,
                     k.env,
+                    crate::os::KEY_STORE,
                     k.account
                 )),
             }
@@ -108,7 +109,7 @@ fn search_from_env() -> Result<Search, String> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LiveError {
-    #[error("no {} (set {} or add it to the Keychain)", .0.name, .0.env)]
+    #[error("no {} (set {} or save it in Mirage's Settings)", .0.name, .0.env)]
     NoKey(SearchKey),
     #[error("{engine} didn't answer: {detail}")]
     Refused { engine: &'static str, detail: String },
@@ -131,21 +132,45 @@ pub fn brave_api_key() -> Option<String> {
     api_key(SearchProvider::Brave.key()?)
 }
 
-/// A search API's key: its environment variable, else (on macOS) its Keychain item.
+/// A search API's key: its environment variable, else its item in the platform's credential store
+/// ([`crate::os::KEY_STORE`]), where the app saves it.
 pub fn api_key(k: SearchKey) -> Option<String> {
     if let Ok(key) = std::env::var(k.env)
         && !key.trim().is_empty()
     {
         return Some(key.trim().to_string());
     }
-    if cfg!(target_os = "macos") {
-        let out = std::process::Command::new("/usr/bin/security").args(["find-generic-password", "-s", "mirage", "-a", k.account, "-w"]).output().ok()?;
-        let key = String::from_utf8(out.stdout).ok()?.trim().to_string();
-        if out.status.success() && !key.is_empty() {
-            return Some(key);
-        }
+    stored_key(k.account).map(|key| key.trim().to_string()).filter(|key| !key.is_empty())
+}
+
+/// Reads one account of service `mirage` from the credential store; [`set_key_reader`] sets it.
+pub type KeyReader = fn(account: &str) -> Option<String>;
+
+static KEY_READER: std::sync::OnceLock<KeyReader> = std::sync::OnceLock::new();
+
+/// Reads keys through `reader` from now on. The app sets Rune's credentials API here before it
+/// runs as the `mirage` command, so the command reads keys where the app saved them on every
+/// platform. Only the first call counts.
+pub fn set_key_reader(reader: KeyReader) {
+    let _ = KEY_READER.set(reader);
+}
+
+/// The key stored for `account`: through the reader the app set, else the platform's own tool for
+/// the items the app writes (`security` on macOS, `secret-tool` on Linux, for Rune's Secret
+/// Service schema). A command built without the app has no reader on Windows, so it reads only
+/// the environment there.
+fn stored_key(account: &str) -> Option<String> {
+    if let Some(read) = KEY_READER.get() {
+        return read(account);
     }
-    None
+    let out = if cfg!(target_os = "macos") {
+        std::process::Command::new("/usr/bin/security").args(["find-generic-password", "-s", "mirage", "-a", account, "-w"]).output().ok()?
+    } else if cfg!(all(unix, not(target_os = "macos"))) {
+        std::process::Command::new("secret-tool").args(["lookup", "xdg:schema", "dev.rune.Credential", "service", "mirage", "account", account]).output().ok()?
+    } else {
+        return None;
+    };
+    out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten()
 }
 
 // `search.yahoo.com` covers Yahoo's redirect and tracking hosts (`r.`, `rd.`, `news.`), not
@@ -482,6 +507,6 @@ mod tests {
         assert_eq!(SearchProvider::Keyless.key(), None);
         assert_eq!(SearchProvider::Serper.key().map(|k| (k.env, k.account)), Some(("SERPER_API_KEY", "serper-api-key")));
         assert_eq!(SearchProvider::Serper.with_key(Some("k".into())), Search::Serper(Some("k".into())));
-        assert_eq!(LiveError::NoKey(SearchProvider::Serper.key().unwrap()).to_string(), "no Serper API key (set SERPER_API_KEY or add it to the Keychain)");
+        assert_eq!(LiveError::NoKey(SearchProvider::Serper.key().unwrap()).to_string(), "no Serper API key (set SERPER_API_KEY or save it in Mirage's Settings)");
     }
 }

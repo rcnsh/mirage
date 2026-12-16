@@ -22,6 +22,7 @@ use mirage_chat::{ChatEvent, ChatService, ChatStore, DirectEngine, Engine, Judge
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Environments, Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
 use mirage_eval::{EvalDeps, RecordOptions, RunPlan, Runs, format_table, run_plan, summarize};
+use mirage_gateway::clientenv::Shell;
 use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, resolve};
 use mirage_gateway::{GatewayConfig, clientenv};
 use mirage_model::Model;
@@ -488,9 +489,9 @@ impl Backend {
         let env = clientenv::client_env(&url, name, proxy.as_deref(), node.as_deref(), bundle.as_deref(), clientenv::Existing::default()).map_err(err)?;
         let mirage = self.mirage_command();
         // A name may start with `~`, which a shell would expand.
-        let quoted = clientenv::sh_quote(name);
+        let quoted = Shell::native().quote(name);
         let claude = format!("{mirage} claude {quoted}");
-        let shell = format!("eval \"$({mirage} use {quoted})\"");
+        let shell = Shell::native().load(&format!("{mirage} use {quoted}"));
         let lines = clientenv::render(&env, clientenv::Format::Env, name);
         let claude_vars = clientenv::CLAUDE_CODE_VARIABLES.iter().filter_map(|k| env.get(*k).map(|v| format!("{k}={v}"))).collect::<Vec<_>>().join("\n");
         let base_url = clientenv::connection_url(&url, name);
@@ -510,18 +511,19 @@ impl Backend {
     }
 
     /// What `mirage gateway` needs to find this gateway, when it isn't the default:
-    /// `MIRAGE_URL=… MIRAGE_HOME=… ` (with a trailing space), else nothing.
+    /// `MIRAGE_URL=… MIRAGE_HOME=… ` (with a trailing space; in PowerShell `$env:MIRAGE_URL = …; `),
+    /// else nothing.
     pub fn env_prefix(&self) -> String {
         let mut parts = Vec::new();
         let port = self.gateway_info().port;
         if port != DEFAULT_PORT {
-            parts.push(format!("MIRAGE_URL=http://127.0.0.1:{port}"));
+            parts.push(Shell::native().prefix("MIRAGE_URL", &format!("http://127.0.0.1:{port}")));
         }
         let default_home = std::env::home_dir().map(|h| resolve(&h.join(".mirage")));
         if default_home.as_deref() != Some(self.home()) {
-            parts.push(format!("MIRAGE_HOME={}", clientenv::sh_quote(&self.home().display().to_string())));
+            parts.push(Shell::native().prefix("MIRAGE_HOME", &self.home().display().to_string()));
         }
-        parts.into_iter().map(|p| p + " ").collect()
+        parts.concat()
     }
 
     /// `mirage` as a terminal should run it to reach this gateway: the env prefix, then `mirage`
@@ -535,7 +537,7 @@ impl Backend {
         write(&self.0.program, mirage_program(&self.env(), app_executable().ok().as_deref()));
     }
 
-    /// Whether `mirage` is installed at `cli_link::LINK`, and what a terminal runs.
+    /// Whether `mirage` is installed at `cli_link::link()`, and what a terminal runs.
     pub fn cli_status(&self) -> Result<CliStatus, String> {
         // What a terminal runs depends on the login shell's PATH, which arrives during startup
         // (within its 10 s limit); before it, the process PATH of an app opened from Finder.
@@ -547,15 +549,15 @@ impl Backend {
         if let Some(why) = cli_link::unlinkable(&exe) {
             return Err(why);
         }
-        Ok(cli_link::status(Path::new(cli_link::LINK), &exe, &self.env()))
+        Ok(cli_link::status(&cli_link::link(), &exe, &self.env()))
     }
 
-    /// Links `cli_link::LINK` to this app, asking for an administrator when this user can't.
+    /// Links `cli_link::link()` to this app, asking for an administrator (macOS) when this user can't.
     pub fn install_cli(&self) -> Result<(), String> {
-        let (link, exe) = (Path::new(cli_link::LINK), app_executable()?);
-        let done = match cli_link::install(link, &exe, &self.env()) {
+        let (link, exe) = (cli_link::link(), app_executable()?);
+        let done = match cli_link::install(&link, &exe, &self.env()) {
             Ok(()) => Ok(()),
-            Err(LinkError::NeedsAdmin) => cli_link::install_as_admin(link, &exe),
+            Err(LinkError::NeedsAdmin) => cli_link::install_as_admin(&link, &exe),
             Err(LinkError::Refused(e) | LinkError::Failed(e)) => Err(e),
         };
         self.refresh_program();
@@ -564,10 +566,10 @@ impl Backend {
 
     /// Removes the link, if it's a link to a Mirage.
     pub fn uninstall_cli(&self) -> Result<(), String> {
-        let link = Path::new(cli_link::LINK);
-        let done = match cli_link::uninstall(link, &app_executable()?, &self.env()) {
+        let link = cli_link::link();
+        let done = match cli_link::uninstall(&link, &app_executable()?, &self.env()) {
             Ok(()) => Ok(()),
-            Err(LinkError::NeedsAdmin) => cli_link::uninstall_as_admin(link),
+            Err(LinkError::NeedsAdmin) => cli_link::uninstall_as_admin(&link),
             Err(LinkError::Refused(e) | LinkError::Failed(e)) => Err(e),
         };
         self.refresh_program();
@@ -1068,33 +1070,39 @@ fn make_chats(home: &Path, folders: &Folders, record: bool, model: &Arc<Settings
 
 /// This app's executable, links resolved: what the `mirage` link points at.
 fn app_executable() -> Result<PathBuf, String> {
-    std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| format!("can't find Mirage's executable: {e}"))
+    std::env::current_exe().and_then(|e| mirage_core::os::canonical(&e)).map_err(|e| format!("can't find Mirage's executable: {e}"))
 }
 
 /// `mirage` if the first one on `env`'s PATH is this app (`exe`, through the link Settings
-/// installs), else `exe` shell-quoted: another `mirage` there (an old `cargo install`, some other
+/// installs), else `exe` as the terminal's shell runs a path: another `mirage` there (an old `cargo install`, some other
 /// tool of that name) may not have the subcommands the recipes use. `mirage` when there's no `exe`.
 fn mirage_program(env: &HashMap<String, String>, exe: Option<&Path>) -> String {
     let Some(exe) = exe else { return "mirage".into() };
-    let ours = shellenv::which("mirage", env).and_then(|p| p.canonicalize().ok()).is_some_and(|p| Some(p) == exe.canonicalize().ok());
-    if ours { "mirage".into() } else { clientenv::sh_quote(&exe.display().to_string()) }
+    let ours = shellenv::which("mirage", env).is_some_and(|p| cli_link::runs(&p, exe));
+    if ours { "mirage".into() } else { Shell::native().program(&exe.display().to_string()) }
 }
+
+/// Where the OS lets a person turn a login item back on: macOS's System Settings, or Windows'
+/// Startup apps (Linux never asks).
+const LOGIN_ITEMS: &str = if cfg!(windows) { "Settings › Apps › Startup" } else { "System Settings › General › Login Items" };
 
 /// Registers or removes the login item; a note when the OS wants approval.
 fn set_login_item(on: bool) -> Result<Option<String>, String> {
     match rune::login_item::set_enabled(on) {
-        Ok(rune::LoginItemStatus::RequiresApproval) => Ok(Some("Allow Mirage in System Settings → General → Login Items to finish.".into())),
+        Ok(rune::LoginItemStatus::RequiresApproval) => Ok(Some(format!("Allow Mirage in {LOGIN_ITEMS} to finish."))),
         Ok(_) => Ok(None),
-        Err(e) => Err(format!("Open at login: {e} (it works from the bundled Mirage.app)")),
+        Err(e) if cfg!(target_os = "macos") => Err(format!("Open at login: {e} (it works from the bundled Mirage.app)")),
+        Err(e) => Err(format!("Open at login: {e}")),
     }
 }
 
-/// What the login item still needs from you, if anything. `NotFound` is what a bundled app
-/// reports before it's registered, and what any unbundled build reports.
+/// What the login item still needs from you, if anything. On macOS `NotFound` is what a bundled
+/// app reports before it's registered, and what any unbundled build reports; Windows and Linux
+/// register the running executable, bundled or not.
 pub fn login_item_status() -> String {
-    let bundled = std::env::current_exe().is_ok_and(|e| e.to_string_lossy().contains(".app/Contents/MacOS/"));
+    let bundled = !cfg!(target_os = "macos") || std::env::current_exe().is_ok_and(|e| e.to_string_lossy().contains(".app/Contents/MacOS/"));
     match rune::login_item::status() {
-        rune::LoginItemStatus::RequiresApproval => "Allow Mirage in System Settings › General › Login Items.".into(),
+        rune::LoginItemStatus::RequiresApproval => format!("Allow Mirage in {LOGIN_ITEMS}."),
         rune::LoginItemStatus::Unsupported => "Not supported on this system.".into(),
         rune::LoginItemStatus::NotFound if !bundled => "Works only from the bundled Mirage.app.".into(),
         _ => String::new(),
@@ -1177,7 +1185,7 @@ mod tests {
         wait_started(&b);
         assert_eq!(b.gateway_info().phase, Phase::Paused);
         assert!(b.sessions().unwrap_err().contains("isn't running"));
-        assert!(b.env_prefix().contains("MIRAGE_HOME="), "a temp home is named: {}", b.env_prefix());
+        assert!(b.env_prefix().contains("MIRAGE_HOME"), "a temp home is named: {}", b.env_prefix());
         b.shutdown();
         b.shutdown();
         assert!(b.chat_export("x").unwrap_err().contains("quitting"));
@@ -1228,6 +1236,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_command_is_mirage_when_the_path_runs_this_app_else_its_executable() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
@@ -1268,10 +1277,17 @@ mod tests {
         assert_eq!(x.base_url, format!("http://127.0.0.1:{}/c/~", s.gateway.port));
         // A shell must hand the name to mirage as written, not expand `~`.
         let mirage = b.mirage_command();
+        #[cfg(unix)]
         for cmd in [&x.claude, &x.shell] {
             let echoed = cmd.replace(&mirage, "printf '%s|'").replace("eval ", "printf '%s' ");
             let out = std::process::Command::new("sh").args(["-c", &echoed]).output().unwrap();
             assert!(String::from_utf8_lossy(&out.stdout).contains("|~|"), "{cmd} gave {:?}", String::from_utf8_lossy(&out.stdout));
+        }
+        // PowerShell: the name quoted, and the shell line loads what `mirage use` prints.
+        #[cfg(windows)]
+        {
+            assert_eq!(x.claude, format!("{mirage} claude '~'"));
+            assert_eq!(x.shell, format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {mirage} use '~' | Out-String | Invoke-Expression"));
         }
         b.shutdown();
     }

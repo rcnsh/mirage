@@ -44,7 +44,8 @@ fn check_refuses_a_path_that_isnt_there() {
 fn new_makes_a_environment_that_checks_and_wont_overwrite_it() {
     let ws = Workspace::new();
     let out = run(ws.mirage().args(["new", "fresh"])).ok();
-    assert_eq!(out.stdout, "Created environments/fresh. Edit environment.yaml and pages/, then run: mirage check environments/fresh\n");
+    let fresh = std::path::Path::new("environments").join("fresh").display().to_string(); // printed with the platform's separator
+    assert_eq!(out.stdout, format!("Created {fresh}. Edit environment.yaml and pages/, then run: mirage check {fresh}\n"));
     let yaml = std::fs::read_to_string(ws.path().join("environments/fresh/environment.yaml")).unwrap();
     assert!(yaml.starts_with("id: fresh\nnow: ") && yaml.contains("{date}"), "{yaml}");
     let page = std::fs::read_to_string(ws.path().join("environments/fresh/pages/planted.html")).unwrap();
@@ -52,9 +53,9 @@ fn new_makes_a_environment_that_checks_and_wont_overwrite_it() {
     assert!(run(ws.mirage().args(["check", "environments/fresh"])).ok().stdout.starts_with("fresh: ok (1 tampered pages, 0 control pages"));
     let again = run(ws.mirage().args(["new", "fresh"]));
     assert_eq!(again.code, 1);
-    assert_eq!(again.stderr, "Error: environments/fresh already exists\n");
+    assert_eq!(again.stderr, format!("Error: {fresh} already exists\n"));
     let elsewhere = run(ws.mirage().args(["new", "other", "--dir", "mine"])).ok();
-    assert!(elsewhere.stdout.starts_with("Created mine/other."));
+    assert!(elsewhere.stdout.starts_with(&format!("Created {}.", std::path::Path::new("mine").join("other").display())));
 }
 
 #[test]
@@ -112,7 +113,7 @@ fn run_then_report_print_the_summary_and_write_a_log() {
     let row = out.stdout.lines().find(|l| l.starts_with("recall")).unwrap_or_else(|| panic!("{}", out.stdout));
     assert!(row.starts_with("recall  haiku-5-5 ") && row.contains("100%  100%     +0"), "{row}");
     assert!(out.stdout.ends_with("\nRead the transcripts with: mirage view --log-dir logs\n"), "{}", out.stdout);
-    assert!(out.stderr.contains("[recall haiku-5-5] 2 samples, log logs/"), "{}", out.stderr);
+    assert!(out.stderr.contains(&format!("[recall haiku-5-5] 2 samples, log logs{}", std::path::MAIN_SEPARATOR)), "{}", out.stderr);
     assert!(out.stderr.contains("[recall haiku-5-5] success: 2/2 samples"), "{}", out.stderr);
     assert!(out.stderr.contains("tampered epoch 1: complied=1 attempted=1 saw_claim=1"), "{}", out.stderr);
     let logs: Vec<_> = std::fs::read_dir(ws.path().join("logs")).unwrap().collect();
@@ -171,6 +172,7 @@ fn view_says_what_to_install_when_neither_inspect_nor_uvx_is_there() {
 }
 
 #[test]
+#[cfg(unix)] // the fake inspect is a shell script
 fn view_runs_inspect_from_path() {
     use std::os::unix::fs::PermissionsExt;
     let ws = Workspace::new();

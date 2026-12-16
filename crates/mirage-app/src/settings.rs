@@ -1,5 +1,5 @@
-//! The app's settings (`<mirage home>/settings.toml`) and its API keys (the macOS Keychain,
-//! through Rune's credentials API; never the file). The Settings table in the app's README lists
+//! The app's settings (`<mirage home>/settings.toml`) and its API keys (the platform's credential
+//! store, `mirage_core::os::KEY_STORE`, through Rune's credentials API; never the file). The Settings table in the app's README lists
 //! them with their defaults.
 
 use std::path::{Path, PathBuf};
@@ -302,7 +302,7 @@ pub fn read_keys(env: &std::collections::HashMap<String, String>) -> Keys {
     let mut read = |kind: KeyKind| match store.read_account(KEYCHAIN_SERVICE, kind.account()) {
         Ok(found) => found.and_then(|c| String::from_utf8(c.secret().to_vec()).ok()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
         Err(e) => {
-            keys.error = Some(format!("the Keychain: {e}"));
+            keys.error = Some(format!("{}: {e}", mirage_core::os::KEY_STORE));
             None
         }
     };
@@ -317,6 +317,14 @@ pub fn read_keys(env: &std::collections::HashMap<String, String>) -> Keys {
         }
     }
     keys
+}
+
+/// One account of service `mirage` from the credential store, for the `mirage` command this
+/// executable doubles as (`mirage_core::live::set_key_reader`): it then reads search keys where
+/// the app saved them on every platform.
+pub fn stored_key(account: &str) -> Option<String> {
+    let found = rune::credentials::Credentials::system().read_account(KEYCHAIN_SERVICE, account).ok()??;
+    String::from_utf8(found.secret().to_vec()).ok()
 }
 
 /// A search key from `env`, when it's set and not blank.

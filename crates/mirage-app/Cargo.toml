@@ -38,6 +38,9 @@ toml.workspace = true
 futures.workspace = true
 include_dir.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 mirage-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

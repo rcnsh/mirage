@@ -532,7 +532,7 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
                 refresh_from(&mut s.settings, &b);
             }
             let r = r.map(|()| {
-                let done = format!("{} {}.", kind.title(), if remove { "removed from the Keychain" } else { "saved in the Keychain" });
+                let done = format!("{} {} {}.", kind.title(), if remove { "removed from" } else { "saved in" }, mirage_core::os::KEY_STORE);
                 let chosen = search_choice(s.settings.search);
                 match (chosen.key == Some(kind), s.settings.keys.set(kind)) {
                     (true, true) => format!("{done} Searches use {} now.", chosen.name),
@@ -663,7 +663,7 @@ fn switch(k: &Kit, on: bool, name: &str, key: &str, toggle: fn(&mut State)) -> E
 }
 
 fn general(f: &SettingsScreen, k: &Kit) -> Vec<El> {
-    let window = vec![
+    let mut window = vec![
         setting(
             k,
             "When the window closes",
@@ -680,17 +680,23 @@ fn general(f: &SettingsScreen, k: &Kit) -> Vec<El> {
         ),
         setting(
             k,
-            "Show in the Dock while the window is closed",
-            None,
-            switch(k, f.dock_while_closed, "Show Mirage in the Dock while the window is closed", "settings-dock", |s| s.settings.dock_while_closed = !s.settings.dock_while_closed),
-        ),
-        setting(
-            k,
             "Open at login",
             (!f.login_status.is_empty()).then(|| f.login_status.clone()),
             switch(k, f.open_at_login, "Open at login", "settings-login", |s| s.settings.open_at_login = !s.settings.open_at_login),
         ),
     ];
+    // Only macOS has a Dock to leave the app in; elsewhere the window's taskbar entry comes and goes with it.
+    if cfg!(target_os = "macos") {
+        window.insert(
+            1,
+            setting(
+                k,
+                "Show in the Dock while the window is closed",
+                None,
+                switch(k, f.dock_while_closed, "Show Mirage in the Dock while the window is closed", "settings-dock", |s| s.settings.dock_while_closed = !s.settings.dock_while_closed),
+            ),
+        );
+    }
     let library =
         folder(k, "settings-environments", "Environments folder", "Your environments. Mirage copies the ones it ships into it.", &f.environments, default_folder(f, |d| &d.environments), |s| {
             &mut s.settings.environments

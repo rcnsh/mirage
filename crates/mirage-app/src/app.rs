@@ -106,7 +106,7 @@ pub(crate) fn gateway_status(s: &State, k: &Kit) -> (rune::Color, String, Option
     match &g.phase {
         Phase::Running => (k.c.success.icon, g.summary(), None),
         Phase::Starting => (k.c.icon_faint, "starting…".into(), None),
-        Phase::Paused => (k.c.icon_faint, "paused".into(), Some("Clients pointed at the gateway get no answer until you resume it. Resume here or from the menu bar.".into())),
+        Phase::Paused => (k.c.icon_faint, "paused".into(), Some(format!("Clients pointed at the gateway get no answer until you resume it. Resume here or from {}.", crate::tray::TRAY))),
         Phase::Failed(why) => {
             let help = if why.contains("in use") {
                 "Another program (another Mirage, or `mirage serve`) listens there. Pick other ports in Settings, or stop that program and press Retry.".to_owned()

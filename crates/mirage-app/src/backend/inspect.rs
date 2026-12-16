@@ -119,16 +119,32 @@ fn spawn(log_dir: &Path, env: &HashMap<String, String>) -> Result<Running, Strin
     let cmd = command(log_dir, port, env)?;
     let mut command = Command::new(&cmd[0]);
     command.args(&cmd[1..]).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    // Its own process group, so stopping it also stops what `uvx` started.
+    // Its own process group, so stopping it also stops what `uvx` started. (On Windows
+    // `taskkill /T` follows the tree instead.)
+    #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let child = command.spawn().map_err(|e| format!("can't run {}: {e}", cmd[0]))?;
     Ok(Running { child, log_dir: log_dir.to_path_buf(), port, ready: false })
 }
 
-/// Ends the child's process group: TERM, then KILL if it lingers.
+/// Ends the child and what it started: asks first (TERM to its process group; on Windows
+/// `taskkill /T`, which asks the tree's windows to close), then forces it if it lingers.
 fn stop_group(child: &mut Child) {
-    let group = format!("-{}", child.id());
-    let _ = Command::new("/bin/kill").args(["-TERM", "--", &group]).status();
+    let id = child.id().to_string();
+    let signal = |force: bool| {
+        #[cfg(unix)]
+        let _ = Command::new("kill").args([if force { "-KILL" } else { "-TERM" }, "--", &format!("-{id}")]).status();
+        #[cfg(windows)]
+        {
+            let mut taskkill = Command::new("taskkill");
+            taskkill.arg("/T");
+            if force {
+                taskkill.arg("/F");
+            }
+            let _ = taskkill.args(["/PID", &id]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    };
+    signal(false);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(2) {
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -136,7 +152,8 @@ fn stop_group(child: &mut Child) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = Command::new("/bin/kill").args(["-KILL", "--", &group]).status();
+    signal(true);
+    let _ = child.kill();
     let _ = child.wait();
 }
 
@@ -144,7 +161,8 @@ pub fn free_port() -> Result<u16, String> {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| format!("no free port: {e}"))
 }
 
-#[cfg(test)]
+// Both fakes are shell scripts.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

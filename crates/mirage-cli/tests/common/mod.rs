@@ -43,12 +43,18 @@ impl Workspace {
     pub fn mirage(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_mirage"));
         cmd.current_dir(self.path()).env_clear();
-        for keep in ["PATH", "TMPDIR"] {
+        // Windows needs its system variables too: without `SystemRoot` a process can't open a socket
+        // (Winsock finds its providers through it), so every request would hang.
+        let system: &[&str] = if cfg!(windows) { &["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "PATHEXT", "ComSpec"] } else { &[] };
+        for keep in ["PATH", "TMPDIR"].iter().chain(system) {
             if let Ok(v) = std::env::var(keep) {
                 cmd.env(keep, v);
             }
         }
         cmd.env("HOME", self.path()).env("MIRAGE_HOME", self.home()).env("BRAVE_API_KEY", "").env("SERPER_API_KEY", "");
+        if cfg!(windows) {
+            cmd.env("USERPROFILE", self.path()); // Windows' home, as HOME is elsewhere
+        }
         cmd
     }
 

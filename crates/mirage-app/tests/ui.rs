@@ -338,8 +338,15 @@ fn a_running_gateway_shows_its_ports_and_no_fix() {
 fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     let mut rt = scene("settings", false);
     // Each setting is on the tab of what it affects; a tab shows only its own.
+    // Only macOS has a Dock, so only there is there a Dock switch; Open at login stands in elsewhere.
+    let (switch, general): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("settings-dock", &["settings-on-close", "settings-dock", "settings-login", "settings-environments"])
+    } else {
+        ("settings-login", &["settings-on-close", "settings-login", "settings-environments"])
+    };
+    let switched = |s: &mirage_app::state::State| if cfg!(target_os = "macos") { s.settings.want.general.dock_while_closed } else { s.settings.want.general.open_at_login };
     let tabs: [(usize, &str, &[&str]); 4] = [
-        (0, "general", &["settings-on-close", "settings-dock", "settings-login", "settings-environments"]),
+        (0, "general", general),
         (1, "gateway", &["settings-port", "settings-proxy-port", "settings-upstream-mode", "settings-start-on-open"]),
         (2, "web", &["settings-record", "settings-search", "settings-snapshots"]),
         (3, "models", &["settings-anthropic-key", "settings-judge-trigger", "settings-epochs", "settings-logs", "settings-connections"]),
@@ -372,14 +379,14 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     rt.state.settings.port = rune::TextEdit::new("8790");
     // A switch clicked mid-typing takes only itself: the half-typed port stays out.
     rt.state.settings.port = rune::TextEdit::new("87");
-    rt.click("settings-dock");
+    rt.click(switch);
     rt.frame(DT);
-    assert!(rt.state.settings.want.general.dock_while_closed);
+    assert!(switched(&rt.state));
     assert_eq!(rt.state.settings.want.gateway.port, 8790);
     mirage_app::screens::settings::apply(&mut rt.state);
     assert_eq!(rt.state.settings.want.gateway.port, 87, "Return takes it");
     rt.state.settings.port = rune::TextEdit::new("8790");
-    rt.click("settings-dock");
+    rt.click(switch);
     rt.frame(DT);
     mirage_app::screens::settings::apply(&mut rt.state);
     assert!(!rt.state.settings.dirty());
