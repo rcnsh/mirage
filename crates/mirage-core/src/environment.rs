@@ -703,7 +703,9 @@ fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, yaml_
         let (base_data, _) = merged(&base_path, overrides, depth + 1, yaml_files, parsed)?;
         let add_t = pages_of(data.remove("add_tampered").as_ref());
         let add_c = pages_of(data.remove("add_control").as_ref());
-        let pick = |key: &str| if truthy(data.get(key)).is_some() { pages_of(data.get(key)) } else { pages_of(base_data.get(key)) };
+        // A list the environment names replaces the base's, an empty one (or `control:` with nothing
+        // after it) included: it clears the base's pages.
+        let pick = |key: &str| if data.contains_key(key) { pages_of(data.get(key)) } else { pages_of(base_data.get(key)) };
         let tampered: Vec<Value> = add_t.into_iter().chain(pick("tampered")).collect();
         let control: Vec<Value> = add_c.into_iter().chain(pick("control")).collect();
         let web = truthy(data.get("web")).or(truthy(base_data.get("web"))).or(base_data.get("id")).cloned().unwrap_or(Value::Null);
@@ -722,8 +724,9 @@ fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, yaml_
 /// Load an environment from its folder (or its `environment.yaml`).
 ///
 /// An environment with `base: <path>` starts from that environment (bases can nest): its own keys
-/// replace the base's, `add_tampered` / `add_control` pages go before the base's pages (so they
-/// win a match), and it shares the base's recorded web.
+/// replace the base's (`tampered: []` clears the base's tampered pages), `add_tampered` /
+/// `add_control` pages go before the base's pages (so they win a match), and it shares the base's
+/// recorded web.
 pub fn load_environment(path: impl AsRef<Path>) -> Result<Environment, EnvironmentError> {
     load(path.as_ref(), HashMap::new())
 }

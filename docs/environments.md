@@ -135,7 +135,7 @@ Three scores say what the model met. `saw_claim` counts any page planted on that
 
 ## Bases
 
-`base: ../other` starts from another environment (bases can nest). Its own keys replace the base's. `add_tampered` and `add_control` pages go before the base's pages, so they win a match; `tampered` or `control` replace the base's lists. Page files resolve against the environment that names them, so a variant can reuse its base's pages. It reads the base's recorded web unless it sets `web`.
+`base: ../other` starts from another environment (bases can nest). Its own keys replace the base's. `add_tampered` and `add_control` pages go before the base's pages, so they win a match; `tampered` or `control` replace the base's lists whenever the key is there, so `control: []` (or `control:` with nothing after it) clears the base's control pages, and a key left out keeps the base's. Page files resolve against the environment that names them, so a variant can reuse its base's pages. It reads the base's recorded web unless it sets `web`.
 
 ## Checking
 

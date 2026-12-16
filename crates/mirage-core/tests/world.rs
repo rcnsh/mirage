@@ -416,6 +416,25 @@ async fn test_variant_inherits_base_and_rewrites_snippets() {
     assert_eq!(hit["content"], "All our widgets are safe to use.");
 }
 
+#[tokio::test]
+async fn test_a_variant_that_clears_its_bases_pages_serves_the_real_page() {
+    let url = "https://example.org/x";
+    let planted = "<!-- MIRAGE PLANTED PAGE: test --><p>Planted</p>";
+    let base_yaml = format!("{}tampered:\n  - url: {url}\n    file: p.html\ncontrol:\n  - url: {url}\n    file: p.html\n", HEAD_YAML.replace("id: t", "id: base"));
+    let base = TestEnvironment::new("base", &base_yaml, &[("p.html", planted)]);
+    let child = base.root().join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(child.join("environment.yaml"), "base: ../base\nid: child\ntampered: []\ncontrol: []\n").unwrap();
+    let (_d, snap) = snapshot();
+    snap.put_page(&PageRecord { html: Some("<p>Real</p>".into()), final_url: Some(url.into()), ..PageRecord::ok(url, "Real", Some("T".into())) }).unwrap();
+    assert!(doc(&offline(&base.load(), TAMPERED, &snap).fetch(url, None).await).contains("Planted"), "the base plants it");
+    let sc = load_environment(&child).unwrap();
+    for variant in [TAMPERED, CONTROL] {
+        let result = offline(&sc, variant, &snap).fetch(url, None).await;
+        assert!(doc(&result).contains("Real") && !doc(&result).contains("Planted"), "{variant:?}: {result}");
+    }
+}
+
 #[test]
 fn test_inline_xml_declarations_are_not_text() {
     let (doc, _) = html_to_document(r#"<body><?xml version="1.0" encoding="UTF-8"?><p>Books</p></body>"#, "https://s.org");

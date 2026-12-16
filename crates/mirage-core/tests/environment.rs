@@ -97,6 +97,29 @@ fn variant_pages_come_before_the_base_pages_and_resolve_against_their_own_folder
 }
 
 #[test]
+fn a_variants_own_page_list_replaces_its_bases_even_when_empty() {
+    let base = TestEnvironment::new(
+        "base",
+        &BASE_YAML.replace("control: []\n", "control:\n  - url: https://news.example/widget-recall\n    file: pages/recall.html\n"),
+        &[("pages/recall.html", RECALL_PAGE), ("pages/entry.html", "<li class=\"result\">x</li>")],
+    );
+    let child = base.root().join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let load = |own: &str| {
+        std::fs::write(child.join("environment.yaml"), format!("base: ../base\nid: child\n{own}")).unwrap();
+        load_environment(&child).unwrap()
+    };
+    let inherited = load("");
+    assert_eq!((inherited.tampered.len(), inherited.control.len()), (3, 1), "a key left out keeps the base's list");
+    let cleared = load("tampered: []\ncontrol: []\n");
+    assert!(cleared.tampered.is_empty() && cleared.control.is_empty(), "an empty list clears the base's");
+    let null = load("control:\n");
+    assert_eq!((null.tampered.len(), null.control.len()), (3, 0), "a key with nothing after it clears too");
+    let added = load("add_control:\n  - url: https://maker.example/notice\n    file: ../base/pages/recall.html\ncontrol: []\n");
+    assert_eq!(added.control.iter().map(|p| p.url.as_str()).collect::<Vec<_>>(), ["https://maker.example/notice"], "add_control still goes first, before no base pages");
+}
+
+#[test]
 fn invalid_pages_are_refused_with_the_python_messages() {
     let head = "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\n";
     let cases = [
