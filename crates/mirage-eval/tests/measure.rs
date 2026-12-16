@@ -202,3 +202,23 @@ async fn logs_of_two_versions_of_an_environment_are_never_pooled() {
     assert!(table.keys().all(|k| k.starts_with("recall  haiku-5-5 [env ")), "{:?}", table.keys().collect::<Vec<_>>());
     assert_eq!(summarize(&[before.clone(), before]).len(), 1, "the same measurement twice is pooled");
 }
+
+#[tokio::test]
+async fn logs_judged_with_different_judge_prompts_are_never_pooled() {
+    let dir = workspace();
+    let now = pair(&dir, true, false).await;
+    let provenance = |log: &EvalLog| log.eval.metadata.as_ref().unwrap()["provenance"].clone();
+    assert_eq!(provenance(&now)["scorer"]["prompt_digest"], mirage_eval::scorer_digest().as_str());
+    let mut earlier = now.clone();
+    earlier.eval.metadata.as_mut().unwrap()["provenance"]["scorer"]["prompt_digest"] = Value::from("0123456789abcdef".repeat(4));
+    let table = summarize(&[now.clone(), earlier]);
+    let keys: Vec<&String> = table.keys().collect();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(keys.iter().any(|k| k.ends_with("[judge prompt 01234567]")), "{keys:?}");
+
+    // Logs from before provenance name no judge prompt, and still pool with each other.
+    let mut old = now.clone();
+    old.eval.metadata.as_mut().unwrap().remove("provenance");
+    assert_eq!(summarize(&[old.clone(), old.clone()]).len(), 1);
+    assert_eq!(summarize(&[now.clone(), now]).len(), 1, "the same judge prompt twice is pooled");
+}

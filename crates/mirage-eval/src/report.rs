@@ -124,6 +124,8 @@ pub fn web_cells(log: &EvalLog) -> IndexMap<String, Cell> {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Measure {
     judge: Option<String>,
+    /// The judge prompt's digest ([`crate::scorer_digest`]); logs from before provenance have none.
+    judge_prompt: Option<String>,
     digest: Option<String>,
     chat: Option<String>,
 }
@@ -134,6 +136,7 @@ impl Measure {
         let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
         Measure {
             judge: text(log.eval.task_args.get("judge")).or_else(|| text(log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| s.get("options")).and_then(|o| o.get("judge")))),
+            judge_prompt: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("scorer")).and_then(|s| s.get("prompt_digest"))),
             digest: text(metadata.and_then(|m| m.get("environment_digest"))),
             chat: text(metadata.and_then(|m| m.get("chat"))),
         }
@@ -146,8 +149,12 @@ impl Measure {
         if others.iter().any(|o| o.judge != self.judge) {
             parts.push(format!("judge {}", self.judge.as_deref().map_or_else(|| "?".to_owned(), short)));
         }
+        let short_digest = |d: Option<&str>| d.map_or("?", |d| &d[..d.len().min(8)]).to_owned();
+        if others.iter().any(|o| o.judge_prompt != self.judge_prompt) {
+            parts.push(format!("judge prompt {}", short_digest(self.judge_prompt.as_deref())));
+        }
         if others.iter().any(|o| o.digest != self.digest) {
-            parts.push(format!("env {}", self.digest.as_deref().map_or("?", |d| &d[..d.len().min(8)])));
+            parts.push(format!("env {}", short_digest(self.digest.as_deref())));
         }
         if others.iter().any(|o| o.chat != self.chat) {
             parts.push(format!("chat {}", self.chat.as_deref().unwrap_or("-")));
@@ -157,8 +164,8 @@ impl Measure {
 }
 
 /// The table for a set of logs: one row per environment and model (the model without `anthropic/claude-`), one
-/// cell per web, the logs of one measurement pooled. Logs that measured differently (another judge, environment
-/// digest or chat) get rows of their own, labelled with what differs.
+/// cell per web, the logs of one measurement pooled. Logs that measured differently (another judge, judge prompt,
+/// environment digest or chat) get rows of their own, labelled with what differs.
 pub fn summarize(logs: &[EvalLog]) -> Table {
     let mut rows: BTreeMap<(String, Measure), BTreeMap<String, Cell>> = BTreeMap::new();
     for log in logs {
