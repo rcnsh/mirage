@@ -16,7 +16,7 @@ chat-empty         chat-empty         1280x800   light
 chat-fork          chat-fork          1280x800   light
 chat-fork-dark     chat-fork          1280x800   dark
 connections        connections        1280x800   light
-environments       environments       1280x1700  light
+environments       environments       1280x900   light
 gateway-failed     gateway-failed     1280x800   light
 jobs               jobs               1280x800   light
 run-detail         run-detail         1280x800   light
