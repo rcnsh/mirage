@@ -1389,12 +1389,24 @@ fn a_run_detail_says_why_its_difference_isnt_plain() {
     assert!(rt.find("run-notes").is_none(), "a complete run on the recorded web has nothing to add");
 }
 
+/// A pair's sections line up across the two webs: the tampered judge runs longer than the
+/// control's, and both transcripts still start on the same line.
+#[test]
+fn a_pairs_transcripts_start_level_whatever_the_judge_wrote() {
+    let rt = scene_with("run-detail", (1280.0, 2400.0), |_| {});
+    let (t, c) = (rect(&rt, "judge-p0-tampered"), rect(&rt, "judge-p0-control"));
+    assert_eq!(t[3], c[3], "the shorter judge block stretches to its twin");
+    assert_eq!(rect(&rt, "transcript-rule-p0-tampered")[1], rect(&rt, "transcript-rule-p0-control")[1]);
+}
+
 /// The control sample that failed after its search keeps what it read, and says it failed.
 #[test]
 fn a_failed_turn_keeps_its_web_evidence_in_detail() {
     let rt = scene_with("run-detail-partial", (1280.0, 2400.0), |_| {});
     let failed = texts_in(&rt, "verdict-p1-control").join(" ");
-    assert!(failed.contains("Not scored: the sample failed.") && failed.contains("Web 1 search"), "{failed}");
+    assert!(failed.contains("Not scored: the sample failed."), "{failed}");
+    let read = texts_in(&rt, "judge-p1-control").join(" ");
+    assert!(read.contains("Web 1 search"), "{read}");
     assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("overloaded"))), "its error shows");
 }
 

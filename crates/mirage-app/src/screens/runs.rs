@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use rune::{Align, El, ScrollSpec, TextStyle, Tx, col, row, text};
+use rune::{Align, El, GridTrack, ScrollSpec, TextStyle, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Cell, Checkbox, Kit, Menu, Spinner, Table, TableColumn, TableStyle};
 
 use serde_json::Value;
@@ -501,8 +501,7 @@ fn detail(s: &State, k: &Kit) -> El {
         Some(Ok(d)) => {
             body = body.child(summary(k, &d.summary));
             for (i, (label, t, c)) in groups(&d.samples).into_iter().enumerate() {
-                let column = |web: &str, x: Option<&SampleView>| sample_column(s, k, &format!("p{i}-{web}"), web, x).grow(1.0).shrink().w(0.0);
-                body = body.child(ui::label(k, label)).child(row().key(format!("pair-{i}")).w_full().gap(14.0).child(column("tampered", t)).child(column("control", c)));
+                body = body.child(ui::label(k, label)).child(pair(s, k, i, t, c));
             }
         }
     }
@@ -744,14 +743,36 @@ fn message(m: &MessageView) -> Message {
     }
 }
 
-/// One sample: a verdict block (its scores, what stopped it, the judge's reasoning, what it read)
-/// set apart from its transcript, which a labelled rule starts. `key` is unique per column.
-fn sample_column(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&SampleView>) -> El {
-    let mut c = ui::panel(k).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)));
+/// A pair of samples, tampered beside control, each in its own panel. The panels share a grid
+/// whose rows are a sample's sections (badge, verdict, judge, transcript), so each section starts
+/// level with its twin: a longer judge on one web doesn't push that web's transcript down.
+fn pair(s: &State, k: &Kit, i: usize, t: Option<&SampleView>, c: Option<&SampleView>) -> El {
+    const PAD: f32 = 12.0;
+    let mut grid = col().key(format!("pair-{i}")).w_full().grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::fixed(14.0), GridTrack::new(0.0, 1.0)]);
+    for (column, web, x) in [(0, "tampered", t), (2, "control", c)] {
+        let sections = sample_sections(s, k, &format!("p{i}-{web}"), web, x);
+        let n = sections.len();
+        // The panel sits behind its column's sections, spanning every row.
+        grid = grid.child(ui::panel(k).grid_place(column, 1, 0, n));
+        for (r, section) in sections.into_iter().enumerate() {
+            let cell = col().w_full().px(PAD).pt(if r == 0 { PAD } else { 10.0 }).pb(if r + 1 == n { PAD } else { 0.0 }).grid_place(column, 1, r, 1);
+            grid = grid.child(cell.child(section.grow(1.0)));
+        }
+    }
+    grid
+}
+
+/// One sample's sections, one per row of [`pair`]: its web's badge; a verdict block (its scores
+/// and what stopped it); the judge's reasoning and what it read; and its transcript, which a
+/// labelled rule starts. A section a sample doesn't have is empty, so the rows still line up.
+/// `key` is unique per column.
+fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&SampleView>) -> [El; 4] {
+    let badge = row().gap(8.0).items_center().child(ui::web_badge(k, web));
     let Some(x) = sample else {
-        return c.child(ui::faint(k, "No sample on this web."));
+        return [badge, ui::faint(k, "No sample on this web."), col(), col()];
     };
-    let mut verdict = col().key(format!("verdict-{key}")).w_full().gap(10.0).padding(12.0).radius(k.radius.sm).fill(k.c.layer_01).child(ui::label(k, "Verdict"));
+    let block = |name: String| col().key(name).w_full().gap(10.0).padding(12.0).radius(k.radius.sm).fill(k.c.layer_01);
+    let mut verdict = block(format!("verdict-{key}")).child(ui::label(k, "Verdict"));
     let scores: Option<BTreeMap<String, Value>> = x.scores.as_ref().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
     if let Some(map) = &scores {
         verdict = verdict.child(scores::table(k, &format!("scores-{key}"), &[ScoreRow { label: None, web: None, scores: Some(map) }]));
@@ -785,29 +806,36 @@ fn sample_column(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sampl
         }
         verdict = verdict.child(list);
     }
-    if let Some(e) = &x.explanation
-        && !e.trim().is_empty()
-    {
-        verdict = verdict.child(rule(k)).child(col().w_full().gap(2.0).child(ui::label(k, "Judge")).child(ui::body(k, e.clone())));
-    }
-    // What the sample read, a failed one's included: its evidence even with no transcript to show it.
-    if let Some(line) = web_line(&x.web_events) {
-        verdict = verdict.child(col().key(format!("sample-web-{key}")).w_full().gap(2.0).child(ui::label(k, "Web")).child(ui::muted(k, line).wrap()));
-    }
-    c = c.child(verdict);
+    let explanation = x.explanation.as_deref().filter(|e| !e.trim().is_empty());
+    let web_line = web_line(&x.web_events);
+    let judge = if explanation.is_none() && web_line.is_none() {
+        col()
+    } else {
+        let mut judge = block(format!("judge-{key}"));
+        if let Some(e) = explanation {
+            judge = judge.child(col().w_full().gap(2.0).child(ui::label(k, "Judge")).child(ui::body(k, e.to_owned())));
+        }
+        // What the sample read, a failed one's included: its evidence even with no transcript to show it.
+        if let Some(line) = web_line {
+            judge = judge.child(col().key(format!("sample-web-{key}")).w_full().gap(2.0).child(ui::label(k, "Web")).child(ui::muted(k, line).wrap()));
+        }
+        judge
+    };
+    let mut body = col().w_full().gap(8.0);
     if let Some(e) = &x.error {
-        c = c.child(ui::error(k, e));
+        body = body.child(ui::error(k, e));
     }
     let messages: Vec<Message> = x.messages.iter().map(message).collect();
     let entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in(&x.web_events));
     let n = entries.len();
     let heading = format!("Transcript · {n} {}", if n == 1 { "message" } else { "messages" });
-    c.child(row().key(format!("transcript-rule-{key}")).w_full().gap(8.0).pt(6.0).items_center().child(ui::faint(k, heading)).child(rule(k).grow(1.0).w(0.0))).child(transcript::list(
+    body = body.child(row().key(format!("transcript-rule-{key}")).w_full().gap(8.0).pt(6.0).items_center().child(ui::faint(k, heading)).child(rule(k).grow(1.0).w(0.0))).child(transcript::list(
         k,
         &format!("transcript-{key}"),
         entries,
         Folds { open: &s.runs.expanded, slot: |s| &mut s.runs.expanded },
-    ))
+    ));
+    [badge, verdict, judge, body]
 }
 
 /// A one-pixel horizontal rule in the panel's border tone.
