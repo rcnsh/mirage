@@ -388,6 +388,30 @@ pub struct EnvironmentRow {
     pub error: Option<String>,
 }
 
+impl EnvironmentRow {
+    /// An eval (it has a prompt), rather than a web to connect clients to.
+    pub fn is_eval(&self) -> bool {
+        self.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())
+    }
+
+    /// Why it can't run as an eval, in a few words for beside its name; `None` when it can. One
+    /// check for every place that offers a run (the Run sheet, Run… on an environment), so none
+    /// offers what Start would refuse.
+    pub fn run_blocker(&self) -> Option<String> {
+        if let Some(e) = &self.error {
+            return Some(format!("Doesn't load: {}", crate::ui::clip(e.lines().next().unwrap_or(e), 80)));
+        }
+        if !self.is_eval() {
+            return Some("A web, not an eval: it has no prompt to run.".into());
+        }
+        match self.problems.as_slice() {
+            [] => None,
+            [one] => Some(format!("Has a problem: {}", crate::ui::clip(one, 80))),
+            [first, rest @ ..] => Some(format!("Has {} problems: {} …", rest.len() + 1, crate::ui::clip(first, 60))),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct EnvironmentDetail {
     pub name: String,
@@ -671,6 +695,22 @@ pub fn short_model(m: &str) -> &str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_environment_says_why_it_cant_run() {
+        let eval = EnvironmentRow { name: "a".into(), prompt: Some("Search for it.".into()), ..EnvironmentRow::default() };
+        assert_eq!(eval.run_blocker(), None);
+        assert!(eval.is_eval());
+        let web = EnvironmentRow { prompt: Some("  ".into()), ..eval.clone() };
+        assert!(!web.is_eval());
+        assert!(web.run_blocker().unwrap().contains("no prompt"));
+        let broken = EnvironmentRow { error: Some("environment.yaml: bad indentation\nat line 3".into()), ..eval.clone() };
+        assert_eq!(broken.run_blocker().as_deref(), Some("Doesn't load: environment.yaml: bad indentation"));
+        let one = EnvironmentRow { problems: vec!["pages/a.html: missing".into()], ..eval.clone() };
+        assert_eq!(one.run_blocker().as_deref(), Some("Has a problem: pages/a.html: missing"));
+        let two = EnvironmentRow { problems: vec!["x".into(), "y".into()], ..eval };
+        assert!(two.run_blocker().unwrap().starts_with("Has 2 problems: x"));
+    }
 
     #[test]
     fn node_parses_the_daemon_shape() {

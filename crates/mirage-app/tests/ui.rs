@@ -1220,3 +1220,62 @@ fn every_scene_passes_the_accessibility_audit() {
     found.dedup();
     assert!(found.is_empty(), "{} accessibility issues:\n{}", found.len(), found.join("\n"));
 }
+
+#[test]
+fn the_run_sheet_offers_only_environments_that_can_run() {
+    let mut rt = scene_with("run-sheet", (1280.0, 800.0), |s| {
+        s.environments.push(mirage_app::model::EnvironmentRow { name: "book-club".into(), path: Some("/e/book-club".into()), ..Default::default() });
+        s.environments.push(mirage_app::model::EnvironmentRow { name: "broken".into(), path: Some("/e/broken".into()), error: Some("environment.yaml: bad indentation".into()), ..Default::default() });
+        for n in ["book-club", "broken"] {
+            s.run_sheet.picked.insert(n.into(), false);
+        }
+    });
+    settle(&mut rt);
+    let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    for (pick, why) in [("book-club", "no prompt"), ("broken", "Doesn't load"), ("fake-reviews", "problem")] {
+        let el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&format!("pick-{pick}"))).unwrap_or_else(|| panic!("pick-{pick}"));
+        assert!(el.disabled, "{pick} can't be ticked");
+        assert!(texts.iter().any(|t| t.contains(why)), "{pick} says why ({why}): {texts:?}");
+        rt.click(&format!("pick-{pick}"));
+        settle(&mut rt);
+        assert_eq!(rt.state.run_sheet.picked.get(pick), Some(&false), "{pick} stays unticked");
+    }
+    assert!(rt.find("pick-hp-public-domain").is_some_and(|_| !rt.elements().iter().any(|e| e.key.as_deref() == Some("pick-hp-public-domain") && e.disabled)));
+}
+
+#[test]
+fn the_run_sheet_says_what_start_will_run_beside_it() {
+    let (w, h) = (900.0, 560.0);
+    let rt = {
+        let mut rt = scene_with("run-sheet", (w, h), |_| {});
+        settle(&mut rt);
+        rt
+    };
+    let summary = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("run-summary")).expect("a summary beside Start");
+    assert_eq!(summary.text.as_deref(), Some("4 samples · tampered + control · live web"), "1 environment × 2 models × 1 epoch × 2 webs");
+    let r = summary.rect;
+    assert!(r[1] + r[3] <= h && r[0] + r[2] <= w, "on screen at the smallest window");
+    // The webs are below the fold there (which is why the summary says them); a tall window
+    // shows the whole form to click.
+    let mut rt = scene_with("run-sheet", (1280.0, 1100.0), |_| {});
+    settle(&mut rt);
+    rt.click("run-control");
+    settle(&mut rt);
+    rt.click("run-offline");
+    settle(&mut rt);
+    let text = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("run-summary")).and_then(|e| e.text);
+    assert_eq!(text(&rt).as_deref(), Some("2 samples · tampered only · recorded web only"));
+    rt.click("run-tampered");
+    settle(&mut rt);
+    assert_eq!(text(&rt).as_deref(), Some("Run on at least one web."), "the reason Start is off");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("run-start") && e.disabled));
+}
+
+#[test]
+fn settings_say_what_concurrency_and_the_live_web_switch_cover() {
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let rt = scene("settings-models", false);
+    assert!(texts(&rt).iter().any(|t| t.contains("for each model in it")), "concurrency is per model: {:?}", texts(&rt));
+    let rt = scene("settings-brave", false);
+    assert!(texts(&rt).iter().any(|t| t.contains("Model and judge calls still go to their provider")), "offline still calls models");
+}

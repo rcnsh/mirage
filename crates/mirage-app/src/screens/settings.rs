@@ -878,7 +878,7 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     let live = setting(
         k,
         "Fetch what isn't recorded yet",
-        Some("Off: only pages and searches already in the snapshot.".into()),
+        Some("Off: only pages and searches already in the snapshot. Model and judge calls still go to their provider.".into()),
         switch(k, f.record, "Use the live web for anything not yet recorded", "settings-record", |s| s.settings.record = !s.settings.record),
     );
     let choices = SEARCHES.iter().fold(RadioGroup::new().surface(RadioSurface::Base), |g, c| g.item(search_item(f, c)));
@@ -920,7 +920,9 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         setting(
             k,
             "Concurrent calls",
-            Some("Model calls a run makes at once.".into()),
+            // As `mirage-eval` runs a plan: environments one after another, models side by side,
+            // each model with its own limit for its calls and another for the judge's.
+            Some("Samples a run works on at once, for each model in it. Two models make twice as many calls, and judging counts apart.".into()),
             input(k, "settings-connections", "Concurrent calls", &f.max_connections, "8".into(), 72.0, |s| &mut s.settings.max_connections),
         ),
     ];

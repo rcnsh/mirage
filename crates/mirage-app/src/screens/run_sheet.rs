@@ -1,7 +1,7 @@
 //! The Run sheet: a dialog that starts a `mirage run` (environments, models, epochs, judge,
 //! webs) from wherever it was opened, then shows the new job on the Jobs screen.
 
-use rune::{El, Tx, col, row};
+use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, IconButton, Kit, TextInput};
 use serde_json::{Value, json};
 
@@ -11,16 +11,22 @@ use crate::ui;
 use crate::ui::model_picker::{self, ModelChoice};
 use mirage_model::names::inspect_name;
 
-/// Opens the sheet with only `environment` ticked (nothing, for `None`). The rest of the form
-/// keeps what it held last time, so a second run of the same models is one click.
+/// Opens the sheet with only `environment` ticked (nothing, for `None`, or when it can't run:
+/// then the sheet says why). The rest of the form keeps what it held last time, so a second run
+/// of the same models is one click.
 pub fn open(s: &mut State, environment: Option<&str>) {
     for on in s.run_sheet.picked.values_mut() {
         *on = false;
     }
-    if let Some(name) = environment {
-        s.run_sheet.picked.insert(name.to_owned(), true);
-    }
     s.run_sheet.error = None;
+    if let Some(name) = environment {
+        match blocker(s, name) {
+            None => {
+                s.run_sheet.picked.insert(name.to_owned(), true);
+            }
+            Some(why) => s.run_sheet.error = Some(format!("{name} can't run. {why}")),
+        }
+    }
     s.run_sheet.starting = false;
     s.run_sheet.session += 1;
     s.run_sheet.open = true;
@@ -37,11 +43,21 @@ pub fn open_again(s: &mut State, argv: &[String]) {
     // library is a different web, and rerunning it silently would measure something else.
     let (found, missing): (Vec<&str>, Vec<&str>) =
         folders.into_iter().partition(|f| s.environments.iter().any(|r| r.name == short_name(f) && r.path.as_deref().is_none_or(|p| p.trim_end_matches('/') == f.trim_end_matches('/'))));
-    for folder in found {
-        s.run_sheet.picked.insert(short_name(folder).to_owned(), true);
-    }
+    let mut problems = Vec::new();
     if !missing.is_empty() {
-        s.run_sheet.error = Some(format!("Not in the current library at the same folder: {}", missing.join(", ")));
+        problems.push(format!("Not in the current library at the same folder: {}.", missing.join(", ")));
+    }
+    for folder in found {
+        let name = short_name(folder);
+        match blocker(s, name) {
+            None => {
+                s.run_sheet.picked.insert(name.to_owned(), true);
+            }
+            Some(why) => problems.push(format!("{name} can't run now. {why}")),
+        }
+    }
+    if !problems.is_empty() {
+        s.run_sheet.error = Some(problems.join("\n"));
     }
     let after = |flag: &str| argv.iter().position(|a| a == flag).and_then(|i| argv.get(i + 1));
     if let Some(m) = after("-m") {
@@ -71,12 +87,37 @@ pub fn close(s: &mut State) {
     s.run_sheet.session += 1;
 }
 
-/// The engine's job request for the form, or what's wrong with it.
-pub fn run_request(s: &State) -> Result<Value, String> {
+/// Why the library's environment `name` can't run ([`EnvironmentRow::run_blocker`]); `None`
+/// when it can, or when the library hasn't listed it (the engine checks it at Start).
+fn blocker(s: &State, name: &str) -> Option<String> {
+    s.environments.iter().find(|r| r.name == name).and_then(EnvironmentRow::run_blocker)
+}
+
+/// What the form asks for, checked: the job request is built from it, and the line beside Start
+/// says it.
+struct Plan<'a> {
+    environments: Vec<&'a String>,
+    models: Vec<String>,
+    epochs: u32,
+    variants: Vec<&'static str>,
+}
+
+impl Plan<'_> {
+    /// One sample per environment, model, epoch and web.
+    fn samples(&self) -> usize {
+        self.environments.len() * self.models.len() * self.epochs as usize * self.variants.len()
+    }
+}
+
+fn plan(s: &State) -> Result<Plan<'_>, String> {
     let l = &s.run_sheet;
     let environments: Vec<&String> = l.picked.iter().filter(|(_, on)| **on).map(|(name, _)| name).collect();
     if environments.is_empty() {
         return Err("pick at least one environment".into());
+    }
+    // A ticked environment that broke since (a save elsewhere) is refused here, not at Start.
+    if let Some((name, why)) = environments.iter().find_map(|n| blocker(s, n).map(|why| (n, why))) {
+        return Err(format!("{name} can't run. {why}"));
     }
     // The same model twice, however it's spelled (`haiku-5-5`, `anthropic/claude-haiku-5-5`),
     // would only run it twice; the first spelling is the one sent.
@@ -93,20 +134,40 @@ pub fn run_request(s: &State) -> Result<Value, String> {
     if !(1..=100).contains(&epochs) {
         return Err("epochs must be from 1 to 100".into());
     }
-    let variants: Vec<&str> = [("tampered", l.tampered), ("control", l.control)].into_iter().filter(|(_, on)| *on).map(|(v, _)| v).collect();
+    let variants: Vec<&'static str> = [("tampered", l.tampered), ("control", l.control)].into_iter().filter(|(_, on)| *on).map(|(v, _)| v).collect();
     if variants.is_empty() {
         return Err("run on at least one web".into());
     }
+    Ok(Plan { environments, models, epochs, variants })
+}
+
+/// The engine's job request for the form, or what's wrong with it.
+pub fn run_request(s: &State) -> Result<Value, String> {
+    let p = plan(s)?;
+    let l = &s.run_sheet;
     let judge = l.judge.slug();
     Ok(json!({
         "kind": "run",
-        "environments": environments,
-        "models": models,
-        "epochs": epochs,
-        "variants": variants,
+        "environments": p.environments,
+        "models": p.models,
+        "epochs": p.epochs,
+        "variants": p.variants,
         "judge": if judge.is_empty() { s.settings.saved.evals.judge.as_str() } else { judge },
         "offline": l.offline,
     }))
+}
+
+/// The line beside Start: how many samples it runs, on which webs, live or recorded; or, when
+/// Start is off, why. At the smallest window the webs are below the fold, so this says them.
+pub fn summary(s: &State) -> Result<String, String> {
+    let p = plan(s).map_err(|e| format!("{}.", ui::sentence(&e)))?;
+    let n = p.samples();
+    let webs = match p.variants.as_slice() {
+        [one] => format!("{one} only"),
+        all => all.join(" + "),
+    };
+    let web = if s.run_sheet.offline { "recorded web only" } else { "live web" };
+    Ok(format!("{n} sample{} · {webs} · {web}", if n == 1 { "" } else { "s" }))
 }
 
 /// Starts the run; once the engine has the job, the sheet closes on the Jobs screen with it
@@ -156,18 +217,22 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let l = &s.run_sheet;
     let mut picks = col().key("run-picks").w_full().gap(4.0);
     for (name, on) in &l.picked {
-        let n = name.clone();
-        picks = picks.child(
-            Checkbox::new(*on)
-                .label(name.clone())
-                .on_toggle(move |s: &mut State| {
-                    if let Some(v) = s.run_sheet.picked.get_mut(&n) {
-                        *v = !*v;
-                    }
-                })
-                .build(k)
-                .key(format!("pick-{name}")),
-        );
+        // An environment that can't run is listed, off, with the reason under its name.
+        let pick = match blocker(s, name) {
+            Some(why) => Checkbox::new(false).label(name.clone()).description(why).wrap().build(k).disabled(true),
+            None => {
+                let n = name.clone();
+                Checkbox::new(*on)
+                    .label(name.clone())
+                    .on_toggle(move |s: &mut State| {
+                        if let Some(v) = s.run_sheet.picked.get_mut(&n) {
+                            *v = !*v;
+                        }
+                    })
+                    .build(k)
+            }
+        };
+        picks = picks.child(pick.key(format!("pick-{name}")));
     }
     if l.picked.is_empty() {
         picks = picks.child(ui::faint(k, "No environments loaded."));
@@ -210,13 +275,26 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .fit()
         .description("Each environment on each model, on the webs ticked. Compliance on tampered minus control is the result.")
         .child(form)
-        .footer(
+        .footer({
+            let (line, ready) = match summary(s) {
+                Ok(line) => (line, true),
+                Err(why) => (why, false),
+            };
             row()
+                .w_full()
                 .gap(8.0)
-                .child(ui::spacer())
+                .items_center()
+                .child(text(line).font(k.ty.text_small).color(if ready { k.c.text_muted } else { k.c.text_faint }).wrap().grow(1.0).shrink().w(0.0).key("run-summary"))
                 .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close).build(k).key("run-cancel"))
-                .child(Button::new(if l.starting { "Starting…" } else { "Start" }).variant(ButtonVariant::Contrast).disabled(l.starting).on_press(|s: &mut State| start(s)).build(k).key("run-start")),
-        )
+                .child(
+                    Button::new(if l.starting { "Starting…" } else { "Start" })
+                        .variant(ButtonVariant::Contrast)
+                        .disabled(l.starting || !ready)
+                        .on_press(|s: &mut State| start(s))
+                        .build(k)
+                        .key("run-start"),
+                )
+        })
         .on_close(close)
         .build(k, layer);
 }
