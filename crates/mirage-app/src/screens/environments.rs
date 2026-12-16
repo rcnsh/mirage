@@ -780,7 +780,15 @@ fn conflict_panel(s: &State, k: &Kit) -> El {
                 .radius(k.radius.md)
                 .border(1.0, k.c.border_weak)
                 .clip_rounded(k.radius.md)
-                .child(DiffView::new(|s: &State| &s.library.conflict_diff, |s: &mut State| &mut s.library.conflict_diff).build(s, k)),
+                // A Tab stop whose arrows and Page keys scroll it, like the editor beside it.
+                .child(
+                    DiffView::new(|s: &State| &s.library.conflict_diff, |s: &mut State| &mut s.library.conflict_diff)
+                        .key("conflict-diff")
+                        .focusable(true)
+                        .build(s, k)
+                        .role("document")
+                        .label("What changed on disk"),
+                ),
         )
         .child(
             row()
@@ -858,9 +866,14 @@ fn preview_panel(s: &State, k: &Kit) -> El {
                     tags
                 })));
                 let doc = x.as_ref().map(PageSide::as_text).unwrap_or_else(|| "(nothing)".into());
+                // A Tab stop, so a keyboard scrolls the page (arrows, Page Up and Down).
                 c = c.child(
                     col()
                         .key(format!("doc-{web}"))
+                        .role("document")
+                        .label(format!("The page on the {web} web"))
+                        .focusable(true)
+                        .focus_ring(2.0, -2.0, k.c.border_focus)
                         .w_full()
                         .h(320.0)
                         .scroll(ScrollSpec::default())
@@ -869,16 +882,9 @@ fn preview_panel(s: &State, k: &Kit) -> El {
                 c
             };
             p = p.child(row().key("preview-sides").w_full().gap(12.0).child(side("tampered", &pv.tampered).grow(1.0).shrink().w(0.0)).child(side("control", &pv.control).grow(1.0).shrink().w(0.0)));
-            p.child(ui::title(k, "Diff (control → tampered)")).child(
-                col()
-                    .key("diff-frame")
-                    .w_full()
-                    .h(360.0)
-                    .radius(k.radius.md)
-                    .border(1.0, k.c.border_weak)
-                    .clip_rounded(k.radius.md)
-                    .child(DiffView::new(|s: &State| &s.library.diff, |s: &mut State| &mut s.library.diff).build(s, k)),
-            )
+            p.child(ui::title(k, "Diff (control → tampered)")).child(col().key("diff-frame").w_full().h(360.0).radius(k.radius.md).border(1.0, k.c.border_weak).clip_rounded(k.radius.md).child(
+                DiffView::new(|s: &State| &s.library.diff, |s: &mut State| &mut s.library.diff).key("preview-diff").focusable(true).build(s, k).role("document").label("Diff, control to tampered"),
+            ))
         }
     }
 }

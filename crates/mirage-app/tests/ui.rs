@@ -1506,3 +1506,125 @@ fn an_eval_that_cant_run_says_why_where_run_is() {
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("environment-run") && e.disabled), "Run… waits");
     assert!(texts.iter().any(|t| t.contains("Has a problem: no false_claim")), "and says why: {texts:?}");
 }
+
+/// Tab from the start of the screen until every key in `keys` has had focus, in that order.
+fn tab_through(rt: &mut Runtime<State>, keys: &[&str], limit: usize) {
+    let mut want = keys.iter().peekable();
+    let mut seen = Vec::new();
+    for _ in 0..limit {
+        let Some(next) = want.peek() else { return };
+        press(rt, rune::Key::Tab);
+        let now = focused_key(rt);
+        if now == **next {
+            want.next();
+        }
+        seen.push(now);
+    }
+    assert!(want.peek().is_none(), "Tab never reached {:?}: {seen:?}", want.collect::<Vec<_>>());
+}
+
+/// Audit issues the allowlist doesn't cover, in a state no scene shows.
+fn audit(rt: &Runtime<State>, scene: &str) -> Vec<String> {
+    rt.a11y_audit_with(&rune::A11yAuditOptions::all()).into_iter().filter(|i| !allowed(scene, i)).map(|i| format!("{} {} {:?}: {}", i.rule, i.role, i.key, i.detail)).collect()
+}
+
+#[test]
+fn the_keyboard_reaches_the_preview_and_scrolls_it() {
+    let mut rt = scene_with("environments", (1280.0, 1400.0), |s| {
+        s.library.tab = mirage_app::screens::environments::PREVIEW_TAB;
+        // A page longer than its frame.
+        if let Some(Ok(p)) = &mut s.library.preview
+            && let Some(t) = &mut p.tampered
+        {
+            t.document = Some((0..80).map(|i| format!("Paragraph {i} of the page.\n\n")).collect());
+        }
+    });
+    assert!(audit(&rt, "environments").is_empty(), "{:?}", audit(&rt, "environments"));
+    tab_through(&mut rt, &["segment1", "doc-tampered"], 40);
+    let top = rect(&rt, "doc-md-tampered")[1];
+    press(&mut rt, rune::Key::PageDown);
+    assert!(rect(&rt, "doc-md-tampered")[1] < top, "Page Down scrolls the focused page");
+    tab_through(&mut rt, &["doc-control", "preview-diff"], 4);
+}
+
+#[test]
+fn the_keyboard_reaches_both_ways_out_of_a_save_conflict() {
+    let mut rt = scene_with("environments", (1280.0, 1400.0), |s| {
+        // Edited, and the file changed on disk since it was opened.
+        s.library.yaml = rune::TextEdit::new("id: mine\n");
+        s.library.base = Some("id: opened\n".into());
+        let mut diff = rune_kit::diff::DiffState::new(vec![rune_kit::diff::FileDiff::from_texts("environment.yaml", "id: opened\n", "id: theirs\n")]);
+        diff.set_mode(rune_kit::diff::DiffMode::Split);
+        s.library.conflict_diff = diff;
+    });
+    assert!(rt.find("yaml-conflict").is_some());
+    assert!(audit(&rt, "environments").is_empty(), "{:?}", audit(&rt, "environments"));
+    tab_through(&mut rt, &["environment-save", "conflict-diff", "conflict-theirs", "conflict-mine"], 40);
+    press(&mut rt, rune::Key::Text(" ".into()));
+    assert!(rt.find("yaml-conflict").is_none(), "Space on Keep my edits settles it");
+}
+
+#[test]
+fn the_unsaved_edits_prompt_holds_the_keyboard_and_gives_focus_back() {
+    let mut rt = scene_with("environments", (1280.0, 1400.0), |s| s.library.yaml = rune::TextEdit::new("id: edited\n"));
+    tab_to(&mut rt, "environment-fork", 20);
+    press(&mut rt, rune::Key::Text(" ".into()));
+    assert_eq!(rt.state.library.confirm, Some(mirage_app::screens::environments::DiskAction::Fork), "Fork asks first");
+    settle(&mut rt);
+    assert!(audit(&rt, "environments").is_empty(), "{:?}", audit(&rt, "environments"));
+    tab_through(&mut rt, &["unsaved-cancel", "unsaved-ignore", "unsaved-save"], 8);
+    press(&mut rt, rune::Key::Escape);
+    settle(&mut rt);
+    assert!(rt.state.library.confirm.is_none());
+    assert_eq!(focused_key(&rt), "environment-fork", "focus goes back to Fork");
+}
+
+#[test]
+fn the_remove_confirmation_holds_the_keyboard_and_gives_focus_back() {
+    let mut rt = scene("connections", false);
+    let trigger = rt.elements().into_iter().find(|e| e.label.as_deref() == Some("More actions") || e.accessible_name.as_deref() == Some("More actions")).expect("the ⋯ trigger");
+    let mut reached = false;
+    for _ in 0..20 {
+        press(&mut rt, rune::Key::Tab);
+        if focused(&rt).is_some_and(|e| e.path == trigger.path) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches the ⋯ menu");
+    press(&mut rt, rune::Key::Text(" ".into()));
+    settle(&mut rt);
+    assert!(rt.find("actions-connection-remove").is_some(), "Space opens it");
+    // Down to Remove…, the menu's last item.
+    for _ in 0..12 {
+        if focused_key(&rt) == "actions-connection-remove" {
+            break;
+        }
+        press(&mut rt, rune::Key::Down);
+    }
+    assert_eq!(focused_key(&rt), "actions-connection-remove");
+    press(&mut rt, rune::Key::Enter);
+    settle(&mut rt);
+    assert!(rt.state.connections.removing.is_some(), "Remove… asks first");
+    assert!(audit(&rt, "connections").is_empty(), "{:?}", audit(&rt, "connections"));
+    tab_through(&mut rt, &["remove-connection-cancel", "remove-connection-confirm"], 6);
+    press(&mut rt, rune::Key::Escape);
+    settle(&mut rt);
+    assert!(rt.state.connections.removing.is_none(), "Esc keeps it");
+}
+
+#[test]
+fn the_keyboard_reaches_a_second_chat() {
+    let mut rt = scene("chat-fork", false);
+    let rows = row_keys(&rt, "chat-side-rows");
+    assert!(rows.len() >= 2, "{rows:?}");
+    let first = format!("chat-row-{}", rt.state.chat.selected.clone().unwrap());
+    tab_to(&mut rt, &first, 8);
+    let next = rows.iter().skip_while(|k| **k != first).nth(1).cloned().expect("a chat below the open one");
+    press(&mut rt, rune::Key::Down);
+    assert_eq!(focused_key(&rt), next);
+    press(&mut rt, rune::Key::Enter);
+    assert_eq!(rt.state.chat.selected.as_deref(), next.strip_prefix("chat-row-"), "Return opens it");
+    assert!(rt.find("chat-empty").is_some(), "its detail takes the chat's place (loading, with no engine)");
+    assert_eq!(focused_key(&rt), next, "focus stays on its row");
+}
