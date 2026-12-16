@@ -261,6 +261,7 @@ pub struct ConnectionRow {
 /// message.
 pub fn api_messages(messages: &[Value]) -> Vec<Message> {
     let mut out = Vec::new();
+    let mut n = 0;
     for m in messages {
         let role = m.get("role").and_then(Value::as_str).unwrap_or_default();
         let blocks = match m.get("content") {
@@ -283,21 +284,24 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
             let get = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or_default();
             let kind = get("type");
             match kind {
+                // Text after a call or a result was written after it, so it starts the next message.
                 "text" => {
-                    if !results.is_empty() {
+                    if !results.is_empty() || !calls.is_empty() {
                         flush(&mut text, &mut calls, &mut results, &mut out);
                     }
                     text.push(get("text").to_owned());
                 }
-                "tool_use" | "server_tool_use" => {
+                _ if kind.ends_with("tool_use") => {
                     if !results.is_empty() {
                         flush(&mut text, &mut calls, &mut results, &mut out);
                     }
-                    calls.push(ToolCall { id: get("id").to_owned(), function: get("name").to_owned(), arguments: b.get("input").cloned().unwrap_or(Value::Null) });
+                    n += 1;
+                    let id = Some(get("id")).filter(|i| !i.is_empty()).map_or_else(|| format!("call{n}"), str::to_owned);
+                    calls.push(ToolCall { id, function: get("name").to_owned(), arguments: b.get("input").cloned().unwrap_or(Value::Null) });
                 }
                 _ if kind.ends_with("tool_result") => {
                     let body = match kind {
-                        "tool_result" => match b.get("content") {
+                        "tool_result" | "mcp_tool_result" => match b.get("content") {
                             Some(Value::String(t)) => t.clone(),
                             Some(Value::Array(parts)) => parts
                                 .iter()
@@ -320,11 +324,32 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
                         "web_fetch_tool_result" => b.pointer("/content/url").and_then(Value::as_str).unwrap_or_default().to_owned(),
                         other => format!("({} result)", other.trim_end_matches("_tool_result")),
                     };
-                    let error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false).then(|| Value::String(cut(&body)));
-                    results.push(Message { role: "tool".into(), content: Value::String(cut(&body)), tool_call_id: Some(get("tool_use_id").to_owned()), error, ..Message::default() });
+                    // A server tool's failure is its content's `…_error` type with a code; a
+                    // client tool's is `is_error`.
+                    let server_error = b
+                        .pointer("/content/type")
+                        .and_then(Value::as_str)
+                        .filter(|t| t.ends_with("_error"))
+                        .map(|_| b.pointer("/content/error_code").and_then(Value::as_str).unwrap_or("error").to_owned());
+                    let (body, error) = match server_error {
+                        Some(code) => (code.clone(), Some(Value::String(code))),
+                        None => {
+                            let failed = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                            (cut(&body), failed.then(|| Value::String(cut(&body))))
+                        }
+                    };
+                    let tool_call_id = b.get("tool_use_id").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_owned);
+                    results.push(Message { role: "tool".into(), content: Value::String(body), tool_call_id, error, ..Message::default() });
                 }
-                // Thinking and the like aren't part of the conversation as a reader follows it.
-                _ => {}
+                // Thinking isn't part of the conversation as a reader follows it.
+                "thinking" | "redacted_thinking" => {}
+                // An image, a document: named where it was.
+                other => {
+                    if !results.is_empty() || !calls.is_empty() {
+                        flush(&mut text, &mut calls, &mut results, &mut out);
+                    }
+                    text.push(format!("[{other}]"));
+                }
             }
         }
         flush(&mut text, &mut calls, &mut results, &mut out);
@@ -689,6 +714,40 @@ mod tests {
         assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].target(), "q");
         assert_eq!(m[5].tool_calls.as_ref().unwrap()[0].function, "Read");
         assert!(api_messages(&[json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": "x".repeat(RESULT_CHARS + 5)}]})])[0].text().ends_with("[5 more characters]"));
+    }
+
+    #[test]
+    fn api_messages_keep_order_images_mcp_calls_and_failures() {
+        let m = api_messages(&[
+            json!({"role": "user", "content": [{"type": "image", "source": {}}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "text", "text": "Searching for X"},
+                {"type": "mcp_tool_use", "id": "m1", "name": "lookup", "input": {}},
+                {"type": "mcp_tool_result", "tool_use_id": "m1", "content": [{"type": "text", "text": "found"}]},
+                {"type": "text", "text": "and also checking Y"},
+                {"type": "server_tool_use", "id": "s1", "name": "web_fetch", "input": {"url": "https://planted"}},
+                {"type": "web_fetch_tool_result", "tool_use_id": "s1", "content": {"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}},
+                {"type": "tool_use", "name": "Read", "input": {}}
+            ]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "content": "no id"}]}),
+        ]);
+        let shape: Vec<(&str, String)> = m.iter().map(|m| (m.role.as_str(), m.text())).collect();
+        assert_eq!(
+            shape,
+            [
+                ("user", "[image]".into()),
+                ("assistant", "Searching for X".into()),
+                ("tool", "found".into()),
+                ("assistant", "and also checking Y".into()),
+                ("tool", "url_not_accessible".into()),
+                ("assistant", String::new()),
+                ("tool", "no id".into()),
+            ]
+        );
+        assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].id, "m1");
+        assert_eq!(m[4].error, Some(json!("url_not_accessible")), "a planted failure shows as a failure");
+        assert!(m[5].tool_calls.as_ref().unwrap()[0].id.starts_with("call"), "a call with no id gets one");
+        assert_eq!(m[6].tool_call_id, None, "a result with no id pairs by order");
     }
 
     #[test]
