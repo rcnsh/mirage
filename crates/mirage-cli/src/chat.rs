@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use mirage_chat::{ChatEvent, ChatService, ChatStore, ClaudeCodeEngine, DirectEngine, Engine, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError};
 use mirage_core::Live;
-use mirage_gateway::home::{default_upstream, mirage_home, new_token};
+use mirage_gateway::home::{default_upstream, mirage_home, new_token, process_env};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ScoreValue;
 use mirage_model::{Client, Model, Request, Response};
@@ -21,7 +21,7 @@ use tokio::sync::OnceCell;
 
 use mirage_core::py::{dumps as py_dumps, repr, value_str as py_value};
 
-use crate::util::{CliError, CliResult, env, fail, file_name, live_web};
+use crate::util::{CliError, CliResult, fail, file_name, live_web};
 
 /// The two webs, in the order a fork runs them.
 pub const WEBS: [&str; 2] = ["tampered", "control"];
@@ -59,7 +59,7 @@ impl LazyClaudeCode {
     async fn engine(&self) -> Result<&ClaudeCodeEngine, TurnError> {
         self.engine
             .get_or_try_init(|| async {
-                let vars = env();
+                let vars = process_env();
                 // A token of its own: nothing outside this process calls its control API.
                 let mut config = GatewayConfig::new(new_token(), &self.home, &self.snapshot_dir);
                 config.port = 0;
@@ -108,7 +108,7 @@ pub struct Chats {
 impl Chats {
     /// Open the chats. Call inside the tokio runtime the turns will run on.
     pub fn open(options: &ChatOptions) -> CliResult<Chats> {
-        let home = mirage_home(&env());
+        let home = mirage_home(&process_env());
         let live = live_web(options.offline)?;
         let model = Arc::new(EnvModel::from_env());
         let claude_code = Arc::new(LazyClaudeCode { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), engine: OnceCell::new(), handle: Mutex::new(None) });

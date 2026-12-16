@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use mirage_core::Variant;
 use mirage_gateway::clientenv::{self, Existing, Format};
-use mirage_gateway::home::{default_upstream, load_token, mirage_home, token_path};
+use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, token_path};
 use mirage_gateway::{Gateway, GatewayConfig, StartError, TOKEN_HEADER};
 use reqwest::Method;
 use serde_json::{Value, json};
 
 use mirage_core::py::repr;
 
-use crate::util::{CliError, CliResult, env, fail, file_name, live_web};
+use crate::util::{CliError, CliResult, fail, file_name, live_web};
 use mirage_core::os::resolve;
 
 /// Where `mirage gateway` looks for a gateway unless told.
@@ -33,7 +33,7 @@ pub struct Control {
 impl Control {
     /// A client for the gateway at `url`, with the token from `MIRAGE_TOKEN` or the mirage home.
     pub fn new(url: &str) -> CliResult<Control> {
-        let vars = env();
+        let vars = process_env();
         let home = mirage_home(&vars);
         let token = load_token(&home, &vars, false)
             .map_err(fail)?
@@ -142,7 +142,7 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
     let ca = info.get("ca_cert").and_then(Value::as_str).map(str::to_owned);
     let mut files = None;
     let host = mirage_core::urls::urlsplit(&args.url, "").ok().and_then(|u| u.hostname());
-    let vars = env();
+    let vars = process_env();
     if proxy.is_none() {
         eprintln!("the gateway runs no HTTPS proxy (--proxy-port 0): pages the client fetches itself reach the real web");
     } else if !clientenv::is_loopback(host.as_deref()) {
@@ -217,7 +217,7 @@ pub struct ServeArgs {
 /// `mirage serve`: the gateway and its HTTPS proxy until Ctrl-C, or until one of them stops.
 pub async fn serve(args: ServeArgs) -> CliResult {
     let live = live_web(args.offline)?;
-    let vars = env();
+    let vars = process_env();
     let home = mirage_home(&vars);
     let token = load_token(&home, &vars, true).map_err(|e| fail(format!("can't make the control token in {}: {e}", home.display())))?.unwrap_or_default();
     let mut config = GatewayConfig::new(token, home, &args.snapshot_dir);

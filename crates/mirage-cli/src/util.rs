@@ -1,6 +1,5 @@
 //! What every command shares: its error type (and exit codes).
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -74,8 +73,4 @@ pub fn existing_dir(s: &str) -> Result<PathBuf, String> {
 /// The last part of a path, or nothing for a path that ends in `..` or is a root.
 pub fn file_name(path: &str) -> String {
     Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
-pub fn env() -> HashMap<String, String> {
-    mirage_gateway::home::process_env()
 }

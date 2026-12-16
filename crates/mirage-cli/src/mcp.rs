@@ -28,7 +28,8 @@ use serde_json::{Map, Value, json};
 use mirage_gateway::clientenv;
 
 use crate::gateway::Control;
-use crate::util::{CliResult, env};
+use crate::util::CliResult;
+use mirage_gateway::home::process_env;
 
 /// The protocol versions `initialize` agrees to, oldest first. A client that asks for another
 /// gets the latest, as MCP's lifecycle says.
@@ -54,7 +55,7 @@ Two sessions on one environment both see its edits: to change one session's web 
 base set to the shared one, plant there, and attach the session to it.";
 
 fn library_dir() -> PathBuf {
-    mirage_gateway::home::mirage_home(&env()).join("environments")
+    mirage_gateway::home::mirage_home(&process_env()).join("environments")
 }
 
 /// The connection this process runs on, from its base URL's path or the session header its
@@ -197,7 +198,7 @@ fn lib_err(e: LibraryError) -> String {
 
 impl Server {
     fn library(&self) -> Environments {
-        Environments::new(&self.dir, mirage_gateway::home::mirage_home(&env()).join("snapshots"), None)
+        Environments::new(&self.dir, mirage_gateway::home::mirage_home(&process_env()).join("snapshots"), None)
     }
 
     fn folder(&self, a: &Map<String, Value>) -> Result<PathBuf, String> {
