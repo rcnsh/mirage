@@ -379,6 +379,18 @@ fn tool_text(reply: &Value) -> Value {
     serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
 }
 
+/// `initialize` agrees to a version the server knows, and answers the latest it knows otherwise.
+#[test]
+fn mcp_initialize_answers_the_asked_version_or_the_latest() {
+    let ws = Workspace::new();
+    let init =
+        |id: u64, version: &str| json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}});
+    let replies = mcp(&ws, "http://127.0.0.1:9", &[], &[init(1, "2025-03-26"), init(2, "2099-01-01"), json!({"jsonrpc": "2.0", "id": 3, "method": "ping"})]);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(replies[1]["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(replies[2]["result"], json!({}));
+}
+
 #[test]
 fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     let ws = Workspace::new();

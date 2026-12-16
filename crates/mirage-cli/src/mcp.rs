@@ -25,9 +25,10 @@ use mirage_gateway::clientenv;
 use crate::gateway::Control;
 use crate::util::{CliResult, env};
 
-/// The protocol version answered when the client asks for none this server knows.
-const PROTOCOL: &str = "2025-06-18";
+/// The protocol versions `initialize` agrees to, oldest first. A client that asks for another
+/// gets the latest, as MCP's lifecycle says.
 const KNOWN: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const PROTOCOL: &str = KNOWN[KNOWN.len() - 1];
 /// The most HTML `fetch_real_page` hands back.
 const MAX_HTML: usize = 400_000;
 
