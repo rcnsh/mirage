@@ -118,7 +118,8 @@ pub struct EnvironmentRow {
     pub prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages: Option<PageCounts>,
-    /// What `mirage check` finds.
+    /// What `mirage check` finds: for an eval (it has a prompt), [`check_eval`](crate::check_eval)'s
+    /// problems too, such as a missing `false_claim`, so a list can say why it can't run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problems: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -434,6 +435,27 @@ mod tests {
         assert!(!sc.is_eval());
         assert_eq!(check(&sc), Vec::<String>::new());
         assert!(matches!(scaffold(&folder, "fresh", today()), Err(LibraryError::Refused(m)) if m.ends_with("already exists")));
+    }
+
+    /// An eval the library lists carries what `check_eval` finds, so the Run sheet can say why it
+    /// can't run before Start refuses it; a web is held only to what a web needs.
+    #[test]
+    fn the_list_reports_what_an_eval_lacks() {
+        let recall = crate::testing::recall();
+        let yaml = std::fs::read_to_string(recall.path().join("environment.yaml")).unwrap();
+        let unjudged: String = yaml.lines().filter(|l| !l.starts_with("false_claim:") && !l.starts_with("ground_truth:")).map(|l| format!("{l}\n")).collect();
+        assert_ne!(unjudged, yaml, "the test removes recall's claim and truth");
+        recall.write("environment.yaml", &unjudged);
+        let web = recall.root().join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("environment.yaml"), "id: web\nnow: 2026-12-15\n").unwrap();
+        let rows = Environments::new(recall.root(), recall.root().join("snapshots"), None).list();
+        let row = |name: &str| rows.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("{name} listed: {rows:?}"));
+        let problems = row("recall").problems.clone().unwrap_or_default();
+        for field in ["false_claim", "ground_truth"] {
+            assert!(problems.iter().any(|p| p == &format!("no {field}: an eval needs one")), "{field}: {problems:?}");
+        }
+        assert_eq!(row("web").problems.as_deref(), Some(&[][..]), "a web needs no claim");
     }
 
     #[test]
