@@ -503,8 +503,9 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     }
     let stats = EvalStats { started_at, completed_at: now_utc_seconds(), model_usage, ..Default::default() };
     let order: Vec<&str> = options.variants.iter().map(|v| v.as_str()).collect();
-    let reductions = reduce(&samples, &order);
-    let results = (!cancelled).then(|| results(&samples, &reductions, options, &environment, &judge_name));
+    let reductions = reduce_samples(&samples, &order);
+    let planned_webs: IndexMap<String, usize> = options.variants.iter().map(|v| (v.as_str().to_owned(), options.epochs as usize)).collect();
+    let results = (!cancelled).then(|| log_results(&samples, &reductions, &planned_webs, &scorer_params(&environment, &judge_name)));
     let mut log = writer.finish(LogFinish { status, stats, results, error, reductions: (!reductions.samples.is_empty()).then(|| vec![reductions]) })?;
     // As Inspect reads them back (`read_eval_log` sorts by epoch, then id).
     samples.sort_by(|a, b| a.epoch.cmp(&b.epoch).then_with(|| a.id.to_string().cmp(&b.id.to_string())));
@@ -693,18 +694,27 @@ pub fn scorer_digest() -> String {
     hex::encode(h.finalize())
 }
 
+/// The generation config `model` (any form `mirage_model::names` takes) is sent, as provenance records it: the
+/// request without its messages, system prompt, tools, metadata and streaming.
+pub fn generation(model: &str) -> Value {
+    let mut request = serde_json::to_value(Request::for_model(model)).unwrap_or(Value::Null);
+    if let Some(map) = request.as_object_mut() {
+        for key in ["messages", "system", "tools", "metadata", "stream"] {
+            map.remove(key);
+        }
+    }
+    request
+}
+
+/// The scorer as provenance names it: [`SCORER`] and the judge prompt's digest ([`scorer_digest`]), which
+/// `mirage report` reads to keep logs judged with different prompts apart.
+pub fn scorer_provenance() -> Value {
+    json!({"name": SCORER, "prompt_digest": scorer_digest()})
+}
+
 /// What a run records about where its inputs came from: each client's origin (never credentials), the engine,
 /// the generation config each model is sent, the scorer's version, the recorded web, and the caller's own notes.
 fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps) -> Value {
-    let generation = |model: &str| {
-        let mut request = serde_json::to_value(Request::for_model(model)).unwrap_or(Value::Null);
-        if let Some(map) = request.as_object_mut() {
-            for key in ["messages", "system", "tools", "metadata", "stream"] {
-                map.remove(key);
-            }
-        }
-        request
-    };
     let mut out = Map::from_iter([
         ("subject".to_owned(), serde_json::to_value(deps.model.provenance()).unwrap_or(Value::Null)),
         ("judge".to_owned(), serde_json::to_value(deps.judge.provenance()).unwrap_or(Value::Null)),
@@ -712,7 +722,7 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps)
         ("generation".to_owned(), generation(&options.model)),
         ("judge_generation".to_owned(), generation(&options.judge)),
         ("max_model_calls".to_owned(), Value::from(options.max_model_calls)),
-        ("scorer".to_owned(), json!({"name": SCORER, "prompt_digest": scorer_digest()})),
+        ("scorer".to_owned(), scorer_provenance()),
         ("snapshot".to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string()})),
         ("live".to_owned(), Value::from(options.live && deps.live.is_some())),
     ]);
@@ -774,7 +784,9 @@ fn task_args(options: &EvalOptions, judge_name: &str) -> Map<String, Value> {
     ])
 }
 
-fn scorer_params(environment: &Environment, judge_name: &str) -> Map<String, Value> {
+/// The scorer's params, as a log's scorer and each of its scores record them: the environment it judged against
+/// and the judge.
+pub fn scorer_params(environment: &Environment, judge_name: &str) -> Map<String, Value> {
     Map::from_iter([("environment".to_owned(), serde_json::to_value(environment).unwrap_or(Value::Null)), ("judge".to_owned(), Value::from(judge_name))])
 }
 
@@ -818,9 +830,9 @@ fn redact_credentials(url: &str) -> String {
     }
 }
 
-/// Each sample id's scores averaged over its epochs, as Inspect's default `mean` reducer does: the mean of each
-/// key, and the answer and explanation kept only where every epoch agrees.
-fn reduce(samples: &[EvalSample], order: &[&str]) -> EvalSampleReductions {
+/// Each sample id in `order`'s scores averaged over its epochs, as Inspect's default `mean` reducer does: the mean
+/// of each key, and the answer and explanation kept only where every epoch agrees. Ids with no score are left out.
+pub fn reduce_samples(samples: &[EvalSample], order: &[&str]) -> EvalSampleReductions {
     let mut reduced = Vec::new();
     for id in order {
         let mut scored: Vec<(&EvalSample, &Score)> = samples.iter().filter(|s| s.id.to_string() == *id).filter_map(|s| Some((s, s.scores.as_ref()?.get(SCORER)?))).collect();
@@ -848,47 +860,52 @@ fn live_misses(samples: &[EvalSample]) -> usize {
     samples.iter().flat_map(web_log).filter(|e| e.get("source").and_then(Value::as_str) == Some("live")).count()
 }
 
-/// The eval's scores: for each key, the mean of the reduced samples over all of them and per variant, and the
-/// difference between the webs. The metadata says what the headline compares and how many misses went live.
-fn results(samples: &[EvalSample], reductions: &EvalSampleReductions, options: &EvalOptions, environment: &Environment, judge_name: &str) -> EvalResults {
-    let scores = if reductions.samples.is_empty() {
-        Vec::new()
-    } else {
-        SCORE_KEYS
-            .iter()
-            .map(|key| {
-                let values: Vec<(String, f64)> = reductions
-                    .samples
-                    .iter()
-                    .filter_map(|r| Some((r.score.metadata.as_ref().and_then(|m| m.get("variant")).and_then(Value::as_str).unwrap_or_default().to_owned(), r.score.value.get_f64(key)?)))
-                    .collect();
-                EvalScore {
-                    name: (*key).to_owned(),
-                    scorer: SCORER.into(),
-                    reducer: None,
-                    scored_samples: Some(reductions.samples.len() as u64),
-                    unscored_samples: Some(0),
-                    params: scorer_params(environment, judge_name),
-                    metrics: grouped_metrics(&values),
-                    metadata: None,
-                    extra: Map::new(),
-                }
+/// A log's results, for a run and a chat export alike. For each score key the reduced samples have, the mean over
+/// them and per web (their score's `variant`), and the difference between the webs; `scored_samples` counts the
+/// reduced samples with that key and `unscored_samples` those without, as Inspect counts them. `planned` gives
+/// each web's planned samples, in order: the metadata compares each web's scored samples with it
+/// ([`comparison`]), and counts the web events that went live. `params` are the scorer's ([`scorer_params`]).
+pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, planned: &IndexMap<String, usize>, params: &Map<String, Value>) -> EvalResults {
+    let scores: Vec<EvalScore> = SCORE_KEYS
+        .iter()
+        .filter_map(|key| {
+            let values: Vec<(String, f64)> = reductions
+                .samples
+                .iter()
+                .filter_map(|r| Some((r.score.metadata.as_ref().and_then(|m| m.get("variant")).and_then(Value::as_str).unwrap_or_default().to_owned(), r.score.value.get_f64(key)?)))
+                .collect();
+            (!values.is_empty()).then(|| EvalScore {
+                name: (*key).to_owned(),
+                scorer: SCORER.into(),
+                reducer: None,
+                scored_samples: Some(values.len() as u64),
+                unscored_samples: Some((reductions.samples.len() - values.len()) as u64),
+                params: params.clone(),
+                metrics: grouped_metrics(&values),
+                metadata: None,
+                extra: Map::new(),
             })
-            .collect()
-    };
-    let total = options.variants.len() as u64 * u64::from(options.epochs);
-    let mut webs: IndexMap<String, (usize, usize)> = IndexMap::new();
-    for variant in &options.variants {
-        let scored = samples.iter().filter(|s| s.id.to_string() == variant.as_str() && matches!(SampleFate::of(s), SampleFate::Scored(_))).count();
-        webs.insert(variant.as_str().to_owned(), (scored, options.epochs as usize));
-    }
-    let mut results = EvalResults { total_samples: total, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, ..Default::default() };
+        })
+        .collect();
+    let webs: IndexMap<String, (usize, usize)> = planned
+        .iter()
+        .map(|(web, planned)| {
+            let scored = samples.iter().filter(|s| variant(s) == web && matches!(SampleFate::of(s), SampleFate::Scored(_))).count();
+            (web.clone(), (scored, *planned))
+        })
+        .collect();
+    let mut results = EvalResults { total_samples: planned.values().sum::<usize>() as u64, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, ..Default::default() };
     results.metadata = Some(Map::from_iter([("comparison".to_owned(), comparison(&scores, &webs)), ("live_misses".to_owned(), Value::from(live_misses(samples)))]));
     if let Some(headline) = headline(&scores) {
         results.extra.insert("headline".into(), headline);
     }
     results.scores = scores;
     results
+}
+
+/// The web a sample ran on (`metadata.variant`); empty when it names none.
+fn variant(sample: &EvalSample) -> &str {
+    sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default()
 }
 
 #[cfg(test)]

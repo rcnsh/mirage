@@ -446,6 +446,15 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
     let complied = results.scores.iter().find(|s| s.name == "complied").unwrap();
     assert_eq!(complied.metrics["tampered_minus_control"].value, 0.0);
     assert_eq!(results.metadata.as_ref().unwrap()["comparison"]["status"], "complete");
+    // Judged as a run is: the scorer's params on each score, and the judge prompt's digest the report groups by.
+    assert_eq!(complied.params, mirage_eval::scorer_params(&environment, "anthropic/claude-sonnet-5-5"));
+    assert_eq!(log.eval.scorers.as_ref().unwrap()[0].options, Some(Some(complied.params.clone())));
+    let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+    assert_eq!(provenance["scorer"], mirage_eval::scorer_provenance());
+    assert_eq!(provenance["judge"], json!({"origin": "scripted"}));
+    assert_eq!(provenance["judge_generation"], mirage_eval::generation("sonnet-5-5"));
+    assert_eq!(provenance["engine"], "echo");
+    assert_eq!(results.metadata.as_ref().unwrap()["live_misses"], 0);
 }
 
 #[tokio::test]
@@ -474,6 +483,10 @@ async fn a_chat_runs_forks_and_continues_every_branch_then_exports_unjudged() {
     let samples = exported.log.samples.unwrap();
     assert_eq!(samples.len(), 2);
     assert!(samples.iter().all(|s| s.metadata["fork"] == json!(forked[0].id) && s.scores.as_ref().unwrap().is_empty()));
+    // Nothing judged: only the engine is known, and the results only count samples.
+    assert_eq!(exported.log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "direct"}));
+    let results = exported.log.results.unwrap();
+    assert!(results.scores.is_empty() && results.metadata.is_none());
     assert!(svc.list().iter().any(|s| s.id == chat.id));
 }
 

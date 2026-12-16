@@ -21,8 +21,8 @@ pub use record::{RecordLine, RecordOptions, RecordSummary, record};
 pub use report::{Cell, LatestRun, Table, format_table, latest_run, score_values, summarize, web_cells};
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, ViewCommand, WebRates, view_command};
 pub use task::{
-    CallBudget, DIFFERENCE, Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, RunCounts, RunStatus, Totals, WebTotals, comparison, grouped_metrics, headline, run_eval,
-    run_prepared, scorer_digest, scorer_metrics,
+    CallBudget, DIFFERENCE, Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, RunCounts, RunStatus, Totals, WebTotals, comparison, generation, grouped_metrics, headline,
+    log_results, reduce_samples, run_eval, run_prepared, scorer_digest, scorer_metrics, scorer_params, scorer_provenance,
 };
 pub use tokio_util::sync::CancellationToken;
 pub use turn::{TurnFailure, WebTurn, web_turn};

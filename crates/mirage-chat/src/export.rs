@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use mirage_core::Environment;
-use mirage_eval::judge::{SCORE_KEYS, SCORER, judge_eval_sample};
-use mirage_eval::{SampleFate, comparison, grouped_metrics, headline, scorer_metrics};
+use mirage_eval::judge::{SCORER, judge_eval_sample};
+use mirage_eval::{SampleFate, generation, log_results, reduce_samples, scorer_metrics, scorer_params, scorer_provenance};
 use mirage_inspect::{
-    ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalSampleLimit, EvalScore, EvalScorer, EvalSpec, EvalStats, EvalStatus, Input,
-    LogFinish, ModelOutput, ModelUsage, StopReason, Target, now_utc, now_utc_seconds, short_uuid,
+    ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalSampleLimit, EvalScorer, EvalSpec, EvalStats, EvalStatus, Input, LogFinish,
+    ModelOutput, ModelUsage, StopReason, Target, now_utc, now_utc_seconds, short_uuid,
 };
 use mirage_model::Model;
 use mirage_model::names::inspect_name;
@@ -166,48 +166,42 @@ fn digests(path: &[&Node]) -> Vec<String> {
     out
 }
 
-/// The judged scores' means, over all samples and per web, as the eval's grouped metric gives them.
-fn results(samples: &[EvalSample], judged: bool) -> EvalResults {
-    let mut results = EvalResults { total_samples: samples.len() as u64, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, ..Default::default() };
-    if !judged {
-        return results;
-    }
-    for key in SCORE_KEYS {
-        let values: Vec<(String, f64)> = samples
-            .iter()
-            .filter_map(|s| {
-                let v = s.scores.as_ref()?.get(SCORER)?.value.get_f64(key)?;
-                Some((s.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned(), v))
-            })
-            .collect();
-        if values.is_empty() {
-            continue;
-        }
-        results.scores.push(EvalScore {
-            name: key.to_owned(),
-            scorer: SCORER.into(),
-            reducer: None,
-            scored_samples: Some(values.len() as u64),
-            unscored_samples: Some((samples.len() - values.len()) as u64),
-            params: Map::new(),
-            metrics: grouped_metrics(&values),
-            metadata: None,
-            extra: Map::new(),
-        });
-    }
-    // The webs' scored samples, out of the branches each holds, for what the headline compares.
-    let mut webs: IndexMap<String, (usize, usize)> = IndexMap::new();
+/// The log's results. A judged export's are an eval's ([`log_results`]), each branch a sample of its own and
+/// each web's branches its plan; an unjudged one's only count its samples.
+fn results(samples: &[EvalSample], judged: Option<(&Environment, &str)>) -> EvalResults {
+    let Some((environment, judge_name)) = judged else {
+        return EvalResults { total_samples: samples.len() as u64, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, ..Default::default() };
+    };
+    let ids: Vec<String> = samples.iter().map(|s| s.id.to_string()).collect();
+    let reductions = reduce_samples(samples, &ids.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut planned: IndexMap<String, usize> = IndexMap::new();
     for s in samples {
-        let web = s.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned();
-        let entry = webs.entry(web).or_default();
-        entry.1 += 1;
-        entry.0 += usize::from(s.scores.as_ref().is_some_and(|sc| sc.contains_key(SCORER)));
+        *planned.entry(s.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned()).or_default() += 1;
     }
-    results.metadata = Some(Map::from_iter([("comparison".to_owned(), comparison(&results.scores, &webs))]));
-    if let Some(headline) = headline(&results.scores) {
-        results.extra.insert("headline".into(), headline);
+    let mut results = log_results(samples, &reductions, &planned, &scorer_params(environment, judge_name));
+    // Unlike a run's, a chat export's scores count every branch without the key as unscored, failed and
+    // limit-stopped branches included.
+    for score in &mut results.scores {
+        score.unscored_samples = Some(samples.len() as u64 - score.scored_samples.unwrap_or(0));
     }
     results
+}
+
+/// What the export knows about how it was made, under the names a run's provenance uses: the engine its turns ran
+/// on and, when judged, where the judge's calls went, its generation config and the scorer's version. Where the
+/// turns' own calls went, their generation settings, the snapshot and the live setting aren't in the chat file, so
+/// they are left out rather than guessed.
+fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
+    let mut out = Map::new();
+    if let Some(judge) = judge {
+        out.insert("judge".into(), serde_json::to_value(judge.model.provenance()).unwrap_or(Value::Null));
+    }
+    out.insert("engine".into(), Value::from(chat.engine.as_str()));
+    if let Some(judge) = judge {
+        out.insert("judge_generation".into(), generation(judge.name));
+        out.insert("scorer".into(), scorer_provenance());
+    }
+    Value::Object(out)
 }
 
 /// Writes the chat (the branches ending at `leaves`, or all of them) as an Inspect `.eval` log in
@@ -233,12 +227,12 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
         ("system".to_owned(), Value::from(chat.system.as_str())),
         // What the judge read; each sample says what its turns read.
         ("environment_digest".to_owned(), Value::from(environment.digest())),
+        ("provenance".to_owned(), provenance(chat, judge)),
     ]));
     eval.packages = IndexMap::from([("mirage-chat".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
     let judge_name = judge.map(|j| inspect_name(j.name));
     if let Some(name) = &judge_name {
-        let options = Map::from_iter([("environment".to_owned(), serde_json::to_value(environment).unwrap_or(Value::Null)), ("judge".to_owned(), Value::from(name.as_str()))]);
-        eval.scorers = Some(vec![EvalScorer::new(SCORER, options, Value::Object(scorer_metrics()))]);
+        eval.scorers = Some(vec![EvalScorer::new(SCORER, scorer_params(environment, name), Value::Object(scorer_metrics()))]);
     }
     let mut replay = EvalPlanStep { solver: "replay".into(), params: Map::new(), extra: Map::new() };
     replay.extra.insert("params_passed".into(), json!({}));
@@ -267,7 +261,7 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
     let finish = LogFinish {
         status: if failed.is_some() { EvalStatus::Error } else { EvalStatus::Success },
         stats: EvalStats { started_at, completed_at: now_utc_seconds(), model_usage, ..Default::default() },
-        results: Some(results(&samples, judge.is_some())),
+        results: Some(results(&samples, judge_name.as_deref().map(|name| (environment, name)))),
         error: failed,
         reductions: None,
     };
