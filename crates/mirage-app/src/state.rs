@@ -187,6 +187,8 @@ pub struct ConnectionsScreen {
     /// The Make an eval dialog for the conversation shown: open, its fields (cleared when it
     /// opens or the conversation changes) and why Make eval failed.
     pub eval_open: bool,
+    /// Counts dialog openings and closings, so a reply for an earlier one doesn't clear a newer form.
+    pub eval_gen: u64,
     pub eval_name: TextEdit,
     pub eval_claim: TextEdit,
     pub eval_truth: TextEdit,
@@ -349,6 +351,7 @@ impl State {
                 made_eval: None,
                 busy: false,
                 eval_open: false,
+                eval_gen: 0,
                 eval_name: TextEdit::new(""),
                 eval_claim: TextEdit::new(""),
                 eval_truth: TextEdit::new(""),

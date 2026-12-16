@@ -151,6 +151,7 @@ fn leave_conversation_state(s: &mut State) {
 fn clear_eval(s: &mut State) {
     let c = &mut s.connections;
     c.eval_open = false;
+    c.eval_gen += 1;
     c.eval_error = None;
     c.eval_history = 0;
     for f in [&mut c.eval_name, &mut c.eval_claim, &mut c.eval_truth] {
@@ -370,18 +371,26 @@ fn promote(s: &mut State, session: String) {
     }
     s.connections.busy = true;
     s.connections.eval_error = None;
+    let opening = s.connections.eval_gen;
     s.net(
         move |b| b.promote(&session, &name, &claim, &truth, history),
-        |s, _, r| {
+        move |s, _, r| {
             s.connections.busy = false;
             match r {
                 Ok(name) => {
-                    clear_eval(s);
+                    // A dialog closed and reopened since holds a newer draft: leave it be.
+                    if s.connections.eval_gen == opening {
+                        clear_eval(s);
+                    }
                     s.load_environments();
                     s.connections.message = Some(Ok(format!("Made the eval {name}, frozen from this conversation's web.")));
                     s.connections.made_eval = Some(name);
                 }
-                Err(e) => s.connections.eval_error = Some(e),
+                Err(e) => {
+                    if s.connections.eval_gen == opening {
+                        s.connections.eval_error = Some(e);
+                    }
+                }
             }
         },
     );
