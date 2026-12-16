@@ -420,7 +420,7 @@ impl ChatService {
         if variant(&new.web).is_none() {
             return Err(ChatError::Refused(format!("unknown web '{}': use {}", new.web, webs_hint())));
         }
-        let path = mirage_gateway::home::resolve(&new.environment).display().to_string();
+        let path = mirage_core::os::resolve(&new.environment).display().to_string();
         let sc = self.inner.environment(&mut self.inner.lock(), &path)?;
         let mut chat = Chat::new(path, model, new.engine, new.system.unwrap_or_else(|| sc.system_prompt()));
         chat.title = new.title;

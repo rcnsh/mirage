@@ -104,7 +104,7 @@ fn env_can_arm_a_new_session() {
     let session = printed["session"].as_str().unwrap();
     assert!(session.starts_with("mirage-") && printed["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap().ends_with(&format!("/c/{session}")));
     assert_eq!(printed["claude_settings"], json!({"skipWebFetchPreflight": true}));
-    let environment = ws.path().join("sc").canonicalize().unwrap().display().to_string();
+    let environment = mirage_core::os::canonical(&ws.path().join("sc")).unwrap().display().to_string();
     assert_eq!(control.calls().last().unwrap(), &("POST".to_owned(), "/mirage/api/rules".to_owned(), json!({"environment": environment, "variant": "control", "session": session})));
     assert!(out.stderr.contains(&format!("armed r1: control web of sc for {session} (mirage gateway disarm r1 when done)")), "{}", out.stderr);
 }
@@ -490,7 +490,7 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     assert_eq!(tool_text(&promoted[0])["prompt"], "then quote the notice");
     // `serve` was given a relative folder; the command names it absolutely, so it reads the same
     // recorded web from wherever it is run.
-    let snaps = mirage_gateway::home::resolve(&ws.path().join("snaps")).display().to_string();
+    let snaps = mirage_core::os::resolve(&ws.path().join("snaps")).display().to_string();
     let run_line = tool_text(&promoted[0])["run"].as_str().unwrap().to_owned();
     assert!(run_line.ends_with(&format!("--snapshot-dir {}", mirage_gateway::clientenv::Shell::native().quote(&snaps))), "{run_line}");
     let yaml = std::fs::read_to_string(ws.home().join("environments/probe-eval/environment.yaml")).unwrap();

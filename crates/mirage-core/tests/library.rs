@@ -47,7 +47,7 @@ fn environments_list_and_show_their_pages() {
     assert_eq!(row["id"], "recall");
     assert_eq!(row["now"], "2026-12-15");
     // The app sends this path back as `environment` when it starts a chat or arms the gateway.
-    let folder = dir.path().join("environments/recall").canonicalize().unwrap().display().to_string();
+    let folder = mirage_core::os::canonical(&dir.path().join("environments/recall")).unwrap().display().to_string();
     assert_eq!(row["path"], folder.as_str());
 
     let detail = serde_json::to_value(lib.detail("recall").unwrap()).unwrap();

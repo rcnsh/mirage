@@ -269,10 +269,6 @@ fn valid_name(name: &str) -> bool {
     bytes.next().is_some_and(|b| b.is_ascii_alphanumeric()) && bytes.all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn absolute(path: &Path) -> String {
-    std::fs::canonicalize(path).unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())).display().to_string()
-}
-
 fn page_row(web: Variant, index: usize, page: &Page, sc: &Environment) -> PageRow {
     let kind = if page.mirror.is_some() {
         "mirror"
@@ -331,7 +327,7 @@ impl Environments {
             .map(|folder| {
                 let mut row = EnvironmentRow {
                     name: folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                    path: absolute(&folder),
+                    path: crate::os::resolve(&folder).display().to_string(),
                     id: None,
                     now: None,
                     prompt: None,
@@ -358,7 +354,7 @@ impl Environments {
         let folder = self.existing(name)?;
         let file = folder.join("environment.yaml");
         let yaml = std::fs::read_to_string(&file).map_err(io(&file))?;
-        let mut out = EnvironmentDetail { name: name.to_owned(), path: absolute(&folder), yaml, error: None, loaded: None };
+        let mut out = EnvironmentDetail { name: name.to_owned(), path: crate::os::resolve(&folder).display().to_string(), yaml, error: None, loaded: None };
         match load_environment(&folder) {
             Ok(sc) => {
                 let pages = VARIANTS.iter().flat_map(|&v| sc.pages(v).iter().enumerate().map(move |(i, p)| (v, i, p))).map(|(v, i, p)| page_row(v, i, p, &sc)).collect();

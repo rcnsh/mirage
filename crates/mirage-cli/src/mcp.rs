@@ -177,7 +177,7 @@ pub fn run_command(eval: &Path, snapshot_dir: Option<&str>) -> String {
     let shell = clientenv::Shell::native();
     let mut run = format!("mirage run {}", shell.quote(&eval.display().to_string()));
     if let Some(dir) = snapshot_dir {
-        run.push_str(&format!(" --snapshot-dir {}", shell.quote(&mirage_gateway::home::resolve(Path::new(dir)).display().to_string())));
+        run.push_str(&format!(" --snapshot-dir {}", shell.quote(&mirage_core::os::resolve(Path::new(dir)).display().to_string())));
     }
     run
 }
@@ -329,7 +329,7 @@ impl Server {
                     session: Some(session.to_string()),
                 };
                 self.library().folder(&promotion.name).map_err(lib_err)?;
-                let folder = mirage_gateway::home::resolve(&edit::promote(&self.dir, &source, &promotion).map_err(lib_err)?);
+                let folder = mirage_core::os::resolve(&edit::promote(&self.dir, &source, &promotion).map_err(lib_err)?);
                 // The run reads the pages the conversation read from the gateway's recorded web.
                 let snapshots = self.gateway(Method::GET, "status", None).await.ok().and_then(|s| s.get("snapshot_dir").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_string));
                 Ok(json!({"eval": promotion.name, "path": folder, "prompt": promotion.prompt, "history_turns": promotion.history.len(), "run": run_command(&folder, snapshots.as_deref())}))

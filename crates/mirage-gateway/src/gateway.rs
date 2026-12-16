@@ -24,8 +24,9 @@ use serde_json::{Map, Value};
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::clientfetch::{self, FetchLog};
-use crate::home::{API_URL, resolve, token_path};
+use crate::home::{API_URL, token_path};
 use crate::webtools::{MAX_ITERATIONS, WebBackend};
+use mirage_core::os::resolve;
 
 pub const SESSION_HEADER: &str = "x-mirage-session";
 pub const TOKEN_HEADER: &str = "x-mirage-token";

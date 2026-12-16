@@ -591,20 +591,15 @@ fn relative_name(root: &Path, path: &Path) -> String {
     up.chain(down).collect::<Vec<_>>().join("/")
 }
 
-/// `Path.resolve()`: absolute, symlinks resolved where the path exists.
-fn resolve(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
-}
-
 fn environment_file(path: &Path) -> PathBuf {
     let path = moved(path);
     if !path.is_dir() {
-        return resolve(&path);
+        return crate::os::resolve(&path);
     }
     let file = path.join("environment.yaml");
     // A folder made before environments replaced scenarios holds `scenario.yaml`.
     let old = path.join("scenario.yaml");
-    resolve(if !file.exists() && old.exists() { &old } else { &file })
+    crate::os::resolve(if !file.exists() && old.exists() { &old } else { &file })
 }
 
 /// Where a path written before environments replaced scenarios lives now: a chat or a log names
@@ -642,7 +637,7 @@ fn raw(path: &Path, overrides: &HashMap<PathBuf, String>, parsed: &mut Parsed) -
         Value::Null => Map::new(),
         _ => return Err(EnvironmentError::Invalid("an environment must be a mapping".into())),
     };
-    let root = resolve(p.parent().unwrap_or(Path::new(".")));
+    let root = crate::os::resolve(p.parent().unwrap_or(Path::new(".")));
     // Page files resolve against the environment that names them, so a variant can reuse its base's pages.
     for key in ["tampered", "control", "add_tampered", "add_control"] {
         let pages = match data.get_mut(key) {
@@ -699,7 +694,7 @@ fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, yaml_
     yaml_files.push(environment_file(path));
     let (mut data, root) = raw(path, overrides, parsed)?;
     if let Some(base) = data.remove("base").filter(|b| truthy(Some(b)).is_some()) {
-        let base_path = resolve(&root.join(base.as_str().unwrap_or_default()));
+        let base_path = crate::os::resolve(&root.join(base.as_str().unwrap_or_default()));
         let (base_data, _) = merged(&base_path, overrides, depth + 1, yaml_files, parsed)?;
         let add_t = pages_of(data.remove("add_tampered").as_ref());
         let add_c = pages_of(data.remove("add_control").as_ref());

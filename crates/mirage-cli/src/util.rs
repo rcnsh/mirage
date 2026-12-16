@@ -71,11 +71,6 @@ pub fn existing_dir(s: &str) -> Result<PathBuf, String> {
     if path.is_dir() { Ok(path) } else { Err(format!("Directory '{s}' is a file.")) }
 }
 
-/// `path` made absolute, symlinks resolved.
-pub fn resolve(path: &Path) -> PathBuf {
-    mirage_gateway::home::resolve(path)
-}
-
 /// The last part of a path, or nothing for a path that ends in `..` or is a root.
 pub fn file_name(path: &str) -> String {
     Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()

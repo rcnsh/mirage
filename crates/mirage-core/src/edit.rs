@@ -200,8 +200,7 @@ pub const LOCK: &str = ".edit.lock";
 fn lock_path(folder: &Path) -> PathBuf {
     // By the folder's real path, so the same folder reached through a symlink, or spelled another
     // way, is one lock. While an update has the folder swapped out, its parent's real path does.
-    let real = folder.canonicalize().ok().or_else(|| Some(folder.parent()?.canonicalize().ok()?.join(folder.file_name()?)));
-    let folder = real.as_deref().unwrap_or(folder);
+    let folder = &crate::os::resolve(folder);
     match (folder.parent(), folder.file_name()) {
         (Some(parent), Some(name)) => parent.join(format!(".{}{LOCK}", name.to_string_lossy())),
         _ => folder.join(LOCK),
@@ -712,7 +711,7 @@ mod tests {
         assert_eq!(crate::environment::check(&eval), Vec::<String>::new());
         assert_eq!((eval.web_name(), eval.history.len()), ("src", 2));
         assert_eq!(eval.promoted_from.as_ref().unwrap().session.as_deref(), Some("conv-1"));
-        assert!(eval.tampered[0].file.as_deref().unwrap().starts_with(folder.canonicalize().unwrap().to_str().unwrap()), "its own copy");
+        assert!(eval.tampered[0].file.as_deref().unwrap().starts_with(crate::os::canonical(&folder).unwrap().to_str().unwrap()), "its own copy");
         // Editing the source later leaves the eval alone.
         let digest = eval.digest();
         plant(&src, &page("https://x.org/a")).unwrap();

@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use mirage_core::py::repr;
 
-use crate::util::{CliError, CliResult, env, fail, file_name, live_web, resolve};
+use crate::util::{CliError, CliResult, env, fail, file_name, live_web};
+use mirage_core::os::resolve;
 
 /// Where `mirage gateway` looks for a gateway unless told.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8790";

@@ -213,7 +213,7 @@ fn the_digest_follows_page_contents_and_bases_and_the_stamp_follows_edits() {
     std::fs::write(base.join("environment.yaml"), "id: base\nnow: 2026-12-15\ntampered:\n  - url: https://x.org/a\n    file: pages/a.html\n").unwrap();
     std::fs::write(child.join("environment.yaml"), "base: ../base\nid: child\n").unwrap();
     let env = load_environment(&child).unwrap();
-    let files: Vec<String> = env.files().iter().map(|f| f.strip_prefix(dir.path().canonicalize().unwrap()).unwrap().to_string_lossy().replace('\\', "/")).collect();
+    let files: Vec<String> = env.files().iter().map(|f| f.strip_prefix(mirage_core::os::canonical(dir.path()).unwrap()).unwrap().to_string_lossy().replace('\\', "/")).collect();
     assert_eq!(files, ["base/environment.yaml", "base/pages/a.html", "child/environment.yaml"]);
     let (digest, stamp) = (env.digest(), env.stamp());
     assert_eq!(load_environment(&child).unwrap().digest(), digest, "same files, same digest");

@@ -12,26 +12,6 @@ pub fn process_env() -> HashMap<String, String> {
     std::env::vars().collect()
 }
 
-/// `path` made absolute with symlinks in its existing part resolved, as Python's
-/// `Path.resolve()` does for a path that may not exist yet.
-pub fn resolve(path: &Path) -> PathBuf {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut existing = absolute.as_path();
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(real) = existing.canonicalize() {
-            return rest.iter().rev().fold(real, |p, part| p.join(part));
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
-                existing = parent;
-            }
-            _ => return absolute,
-        }
-    }
-}
-
 /// Where mirage keeps its token and CA: `MIRAGE_HOME`, else `~/.mirage`.
 ///
 /// Absolute, because paths under it (the CA) are handed to clients running in other directories.
@@ -45,7 +25,7 @@ pub fn mirage_home(env: &HashMap<String, String>) -> PathBuf {
         },
         None => home().join(".mirage"),
     };
-    resolve(&path)
+    mirage_core::os::resolve(&path)
 }
 
 pub fn token_path(home: &Path) -> PathBuf {

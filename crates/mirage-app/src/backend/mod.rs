@@ -21,11 +21,12 @@ use std::time::Duration;
 
 use mirage_chat::{ChatEvent, ChatService, ChatStore, ChatSummary, ChatView, DirectEngine, Engine, Judge, NewChat, ServiceConfig, Subscription};
 use mirage_core::library::{EnvironmentDetail, EnvironmentRow, PagePreview, Saved};
+use mirage_core::os::resolve;
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Environments, Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
 use mirage_eval::{EvalDeps, RecordOptions, RecordSummary, RunPlan, Runs, format_table, run_plan, summarize};
 use mirage_gateway::clientenv::Shell;
-use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, resolve};
+use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env};
 use mirage_gateway::{Connection, ConnectionRow, GatewayConfig, Rule, SessionRow, Status as GatewayStatus, WebLogEntry, clientenv};
 use mirage_model::Model;
 use serde_json::Value;

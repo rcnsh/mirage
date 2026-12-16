@@ -1,9 +1,9 @@
 //! What differs between macOS, Linux and Windows, in one place so no crate grows its own copy:
 //! finding a program on `PATH`, starting a process that inherits nothing but its standard streams
 //! ([`command`]), binding a chosen port while a child may briefly hold it ([`listen`]), a resolved
-//! path without Windows' `\\?\` prefix ([`canonical`]), replacing a file in one step
-//! ([`write_atomic`], [`write_private`], [`write_new`]), opening a URL in the browser, and what
-//! the platform's credential store is called.
+//! path without Windows' `\\?\` prefix ([`canonical`], and [`resolve`] for one that may not
+//! exist yet), replacing a file in one step ([`write_atomic`], [`write_private`], [`write_new`]),
+//! opening a URL in the browser, and what the platform's credential store is called.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -75,6 +75,29 @@ pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
         return Ok(PathBuf::from(rest));
     }
     Ok(p)
+}
+
+/// `path` made absolute with links in its existing part resolved, as Python's `Path.resolve()`
+/// does for a path that may not exist yet: the longest part that exists goes through
+/// [`canonical`] (so no `\\?\` on Windows) and the rest is joined on as written. Every path
+/// mirage stores or shows for an environment, a snapshot folder or a home is made here, so one
+/// folder always reads the same.
+pub fn resolve(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = canonical(existing) {
+            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return absolute,
+        }
+    }
 }
 
 /// Replaces `path` with `bytes` in one step: they go to a temp file beside it, renamed over it, so
@@ -313,6 +336,36 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(again.is_ok(), "the child kept port {port}: {:?}", again.err());
+    }
+
+    #[test]
+    fn resolve_follows_links_in_the_part_that_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = canonical(dir.path()).unwrap();
+        std::fs::create_dir(real.join("real")).unwrap();
+        assert_eq!(resolve(&dir.path().join("real")), real.join("real"));
+        assert_eq!(resolve(&dir.path().join("real/missing/file")), real.join("real/missing/file"), "the rest joined on as written");
+        assert_eq!(resolve(&dir.path().join("real/../missing")), real.join("missing"), "`..` in the existing part goes");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(real.join("real"), real.join("link")).unwrap();
+            assert_eq!(resolve(&dir.path().join("link/missing")), real.join("real/missing"));
+        }
+        let relative = resolve(Path::new("no-such-folder-here/x"));
+        assert!(relative.is_absolute() && relative.ends_with("no-such-folder-here/x"), "{relative:?}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn resolved_paths_have_no_verbatim_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        for p in [dir.path().to_path_buf(), dir.path().join("missing"), canonical(dir.path()).unwrap()] {
+            let resolved = resolve(&p).display().to_string();
+            assert!(!resolved.starts_with(r"\\?\"), "{resolved}");
+        }
+        // One spelled with the prefix (a path an older build saved) reads the same without it.
+        let verbatim = dir.path().canonicalize().unwrap();
+        assert_eq!(resolve(&verbatim), resolve(dir.path()));
     }
 
     fn names(dir: &Path) -> Vec<String> {
