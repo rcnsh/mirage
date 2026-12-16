@@ -1,8 +1,11 @@
-//! Settings: how the window and menu bar behave, the gateway's ports and upstream, the API keys
-//! (Keychain), the web, the folders and eval defaults. Saved to `~/.mirage/settings.toml`.
+//! Settings, in four tabs: General (the window, the menu bar, the `mirage` command, the
+//! environments folder), Gateway (ports, upstream, startup), Web (the live web, search and its
+//! key, the snapshot folder) and Models (the Anthropic key, eval defaults, the log folder). Each
+//! folder and key sits on the tab of what uses it. Saved to `~/.mirage/settings.toml`; keys go
+//! to the Keychain.
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Field, Kit, Link, RadioGroup, RadioItem, RadioSurface, SegmentedControl, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, Kit, Link, RadioGroup, RadioItem, RadioSurface, SegmentedControl, Switch, TextInput};
 
 use crate::backend::Backend;
 use crate::cli_link::CliStatus;
@@ -11,9 +14,47 @@ use mirage_core::SearchProvider;
 use crate::settings::{EvalSettings, Folders, KeyKind, OnClose, Settings, check_upstream};
 use crate::state::State;
 use crate::ui;
+use crate::ui::model_picker::{self, ModelChoice};
 
 const ON_CLOSE: [&str; 2] = ["Keep running", "Quit"];
 const UPSTREAM: [&str; 2] = ["Shell default", "Custom URL"];
+
+/// The screen's tabs, in the order the segmented control shows them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    General,
+    Gateway,
+    Web,
+    Models,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::General, Tab::Gateway, Tab::Web, Tab::Models];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::General => "General",
+            Tab::Gateway => "Gateway",
+            Tab::Web => "Web",
+            Tab::Models => "Models",
+        }
+    }
+
+    /// The key of the tab's body (`settings-<slug>`).
+    pub fn slug(self) -> &'static str {
+        match self {
+            Tab::General => "general",
+            Tab::Gateway => "gateway",
+            Tab::Web => "web",
+            Tab::Models => "models",
+        }
+    }
+
+    fn index(self) -> usize {
+        Tab::ALL.iter().position(|t| *t == self).expect("every tab is in ALL")
+    }
+}
 
 /// One search the Web group offers. Another provider is one more entry in [`SEARCHES`]; the list,
 /// its key field and the note on matching indexes all read from here.
@@ -98,6 +139,8 @@ impl KeyState {
 }
 
 pub struct SettingsScreen {
+    /// The tab showing; kept while the app runs, so Settings reopens where it was left.
+    pub tab: Tab,
     pub saved: Settings,
     /// What should be saved: every switch as clicked, the text as last settled.
     pub want: Settings,
@@ -115,7 +158,7 @@ pub struct SettingsScreen {
     pub environments: TextEdit,
     pub snapshots: TextEdit,
     pub logs: TextEdit,
-    pub judge: TextEdit,
+    pub judge: ModelChoice,
     pub epochs: TextEdit,
     pub max_connections: TextEdit,
     pub anthropic_key: TextEdit,
@@ -150,6 +193,7 @@ pub struct SettingsScreen {
 impl SettingsScreen {
     pub fn new(s: &Settings) -> SettingsScreen {
         let mut screen = SettingsScreen {
+            tab: Tab::General,
             saved: s.clone(),
             want: s.clone(),
             on_close: 0,
@@ -165,7 +209,7 @@ impl SettingsScreen {
             environments: TextEdit::new(""),
             snapshots: TextEdit::new(""),
             logs: TextEdit::new(""),
-            judge: TextEdit::new(""),
+            judge: ModelChoice::default(),
             epochs: TextEdit::new(""),
             max_connections: TextEdit::new(""),
             anthropic_key: TextEdit::new(""),
@@ -209,7 +253,7 @@ impl SettingsScreen {
         self.environments = TextEdit::new(s.folders.environments.clone());
         self.snapshots = TextEdit::new(s.folders.snapshots.clone());
         self.logs = TextEdit::new(s.folders.logs.clone());
-        self.judge = TextEdit::new(s.evals.judge.clone());
+        self.judge = ModelChoice::new(s.evals.judge.clone());
         self.epochs = TextEdit::new(s.evals.epochs.to_string());
         self.max_connections = TextEdit::new(s.evals.max_connections.to_string());
     }
@@ -242,7 +286,7 @@ impl SettingsScreen {
         s.folders.environments = self.environments.text.trim().to_owned();
         s.folders.snapshots = self.snapshots.text.trim().to_owned();
         s.folders.logs = self.logs.text.trim().to_owned();
-        let judge = self.judge.text.trim();
+        let judge = self.judge.slug();
         s.evals = EvalSettings {
             judge: if judge.is_empty() { EvalSettings::default().judge } else { judge.to_owned() },
             epochs: self.epochs.text.trim().parse().ok().filter(|e| (1..=100).contains(e)).ok_or("default epochs must be from 1 to 100")?,
@@ -284,6 +328,7 @@ pub fn load(s: &mut State) {
     s.net(|_| Ok(crate::backend::login_item_status()), |s, _, r: Result<String, String>| s.settings.login_status = r.unwrap_or_default());
     s.settings.cli_message = None;
     read_cli(s);
+    crate::ui::model_picker::ensure(s);
 }
 
 fn read_cli(s: &mut State) {
@@ -481,9 +526,7 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
         move |s, _, r| {
             if kind == KeyKind::Anthropic && r.is_ok() {
                 // Another key can use other models; a fetch on the old key is dropped when it lands.
-                s.chat.models = None;
-                s.chat.models_gen += 1;
-                s.chat.models_loading = false;
+                crate::ui::model_picker::reload(s);
             }
             if let Some(b) = s.backend().cloned() {
                 refresh_from(&mut s.settings, &b);
@@ -502,10 +545,11 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
     );
 }
 
-pub fn view(s: &State, k: &Kit) -> El {
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let f = &s.settings;
-    let body = col().key("settings").w_full().max_w(760.0).padding(16.0).gap(14.0).child(general(f, k)).child(gateway(s, k)).child(keys(f, k)).child(web(f, k)).child(folders(f, k)).child(evals(f, k));
-    let mut view = col().key("settings-view").w_full().h_full().min_h(0.0);
+    let labels = Tab::ALL.map(Tab::title);
+    let tabs = SegmentedControl::new(&labels, Some(f.tab.index())).label("Settings").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| pick_tab(s, Tab::ALL[i])).build(k).key("settings-tabs");
+    let mut view = col().key("settings-view").w_full().h_full().min_h(0.0).child(col().w_full().max_w(760.0).px(16.0).pt(14.0).child(tabs));
     if let Some(e) = &f.load_error {
         view = view.child(col().key("settings-load-error").w_full().max_w(760.0).px(16.0).pt(12.0).child(ui::warning(k, e)));
     }
@@ -516,15 +560,70 @@ pub fn view(s: &State, k: &Kit) -> El {
             Err(e) => ui::error(k, e),
         }));
     }
+    let sections = match f.tab {
+        Tab::General => general(f, k),
+        Tab::Gateway => gateway(f, k),
+        Tab::Web => web(f, k),
+        Tab::Models => models(s, k, layer),
+    };
+    let body = col().key(format!("settings-{}", f.tab.slug())).w_full().max_w(760.0).padding(16.0).gap(22.0).children(sections);
     view.child(col().key("settings-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
-fn group(k: &Kit, title: &str) -> El {
-    ui::panel(k).child(ui::title(k, title))
+/// Switching tabs: what's typed applies first, as leaving the screen does, since its field
+/// goes out of sight. Text that doesn't make sense keeps the tab, saying why: the form checks
+/// every field at once, so a bad value on a hidden tab would block the others out of sight.
+pub fn pick_tab(s: &mut State, tab: Tab) {
+    if s.settings.tab != tab {
+        leave(s);
+        if s.settings.form().is_ok() {
+            s.settings.tab = tab;
+        }
+    }
 }
 
-fn text_field(k: &Kit, key: &str, label: &str, edit: &TextEdit, placeholder: String, on_edit: fn(&mut State) -> &mut TextEdit) -> El {
-    Field::new().label(label).control(TextInput::new(edit).placeholder(placeholder).on_edit(on_edit).on_key_preview(apply_on_enter).build(k).key(key)).build(k)
+/// Settings opened on one tab, from another screen or this one (the gateway's Settings links
+/// open Gateway).
+pub fn open(s: &mut State, tab: Tab) {
+    if s.screen == crate::state::Screen::Settings {
+        pick_tab(s, tab);
+    } else {
+        // Text left wrong when Settings was left keeps its tab, as switching tabs would.
+        if s.settings.form().is_ok() {
+            s.settings.tab = tab;
+        }
+        s.enter(crate::state::Screen::Settings);
+    }
+}
+
+/// A titled group as System Settings draws one: the title above a card of rows split by rules.
+fn section(k: &Kit, title: &str, note: Option<&str>, rows: Vec<El>) -> El {
+    let mut card = col().w_full().px(12.0).py(2.0).radius(k.radius.md).fill(k.c.bg_base).border(1.0, k.c.border_weak);
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            card = card.child(rule(k));
+        }
+        card = card.child(r);
+    }
+    let mut head = col().w_full().gap(2.0).child(ui::title(k, title));
+    if let Some(n) = note {
+        head = head.child(text(n.to_owned()).font(k.ty.text_small).color(k.c.text_faint).wrap());
+    }
+    col().w_full().gap(8.0).child(head).child(card)
+}
+
+/// A text box sized to what it holds, for the right side of a [`setting`] row.
+fn input(k: &Kit, key: &str, name: &str, edit: &TextEdit, placeholder: String, width: f32, on_edit: fn(&mut State) -> &mut TextEdit) -> El {
+    TextInput::new(edit).label(name).placeholder(placeholder).width(Some(width)).on_edit(on_edit).on_key_preview(apply_on_enter).build(k).key(key)
+}
+
+/// A folder setting; empty means the default, which the placeholder shows.
+fn folder(k: &Kit, key: &str, title: &str, detail: &str, edit: &TextEdit, default: String, on_edit: fn(&mut State) -> &mut TextEdit) -> El {
+    setting(k, title, Some(format!("{detail} Empty uses the default.")), input(k, key, title, edit, default, 320.0, on_edit))
+}
+
+fn default_folder(f: &SettingsScreen, pick: fn(&Folders) -> &std::path::PathBuf) -> String {
+    f.default_folders.as_ref().map(|d| pick(d).display().to_string()).unwrap_or_default()
 }
 
 fn apply_on_enter(s: &mut State, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
@@ -561,9 +660,9 @@ fn switch(k: &Kit, on: bool, name: &str, key: &str, toggle: fn(&mut State)) -> E
         .key(key)
 }
 
-fn general(f: &SettingsScreen, k: &Kit) -> El {
-    group(k, "General")
-        .child(setting(
+fn general(f: &SettingsScreen, k: &Kit) -> Vec<El> {
+    let window = vec![
+        setting(
             k,
             "When the window closes",
             None,
@@ -576,23 +675,25 @@ fn general(f: &SettingsScreen, k: &Kit) -> El {
                 })
                 .build(k)
                 .key("settings-on-close"),
-        ))
-        .child(rule(k))
-        .child(setting(
+        ),
+        setting(
             k,
             "Show in the Dock while the window is closed",
             None,
             switch(k, f.dock_while_closed, "Show Mirage in the Dock while the window is closed", "settings-dock", |s| s.settings.dock_while_closed = !s.settings.dock_while_closed),
-        ))
-        .child(rule(k))
-        .child(setting(
+        ),
+        setting(
             k,
             "Open at login",
             (!f.login_status.is_empty()).then(|| f.login_status.clone()),
             switch(k, f.open_at_login, "Open at login", "settings-login", |s| s.settings.open_at_login = !s.settings.open_at_login),
-        ))
-        .child(rule(k))
-        .child(command_line(f, k))
+        ),
+    ];
+    let library =
+        folder(k, "settings-environments", "Environments folder", "Your environments. Mirage copies the ones it ships into it.", &f.environments, default_folder(f, |d| &d.environments), |s| {
+            &mut s.settings.environments
+        });
+    vec![section(k, "Window", None, window), section(k, "Command line", None, vec![command_line(f, k)]), section(k, "Library", None, vec![library])]
 }
 
 /// The `mirage` command: a link in /usr/local/bin to this app (`cli_link`).
@@ -622,23 +723,22 @@ fn command_line(f: &SettingsScreen, k: &Kit) -> El {
     setting(k, "Command-line tool", Some(detail), control)
 }
 
-fn gateway(s: &State, k: &Kit) -> El {
-    let f = &s.settings;
-    let mut p = group(k, "Gateway")
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .child(col().w(160.0).child(text_field(k, "settings-port", "Gateway port", &f.port, "8790".into(), |s| &mut s.settings.port)))
-                .child(col().w(160.0).child(text_field(k, "settings-proxy-port", "Proxy port (0 = off)", &f.proxy_port, "8791".into(), |s| &mut s.settings.proxy_port))),
-        )
-        .child(rule(k));
+fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
+    let ports = vec![
+        setting(k, "Gateway port", Some("Clients' base URL points here.".into()), input(k, "settings-port", "Gateway port", &f.port, "8790".into(), 96.0, |s| &mut s.settings.port)),
+        setting(
+            k,
+            "Proxy port",
+            Some("The HTTPS proxy that serves planted pages to clients that fetch them themselves. 0 turns it off.".into()),
+            input(k, "settings-proxy-port", "Proxy port", &f.proxy_port, "8791".into(), 96.0, |s| &mut s.settings.proxy_port),
+        ),
+    ];
     // The URL the shell default resolves to; a custom one shows in its field below.
-    let upstream = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| f.shell_upstream.clone());
-    p = p.child(setting(
+    let resolved = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| f.shell_upstream.clone());
+    let mut upstream = col().w_full().child(setting(
         k,
-        "Upstream",
-        upstream,
+        "Send requests on to",
+        resolved,
         SegmentedControl::new(&UPSTREAM, Some(usize::from(f.upstream_custom)))
             .label("Upstream")
             .width(Some(240.0))
@@ -650,14 +750,26 @@ fn gateway(s: &State, k: &Kit) -> El {
             .key("settings-upstream-mode"),
     ));
     if f.upstream_custom {
-        p = p.child(col().w_full().pb(10.0).child(text_field(k, "settings-upstream", "Custom upstream", &f.upstream, "https://api.anthropic.com".into(), |s| &mut s.settings.upstream)));
+        upstream = upstream.child(
+            col().w_full().pb(10.0).child(
+                TextInput::new(&f.upstream)
+                    .label("Custom upstream")
+                    .placeholder("https://api.anthropic.com")
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.settings.upstream)
+                    .on_key_preview(apply_on_enter)
+                    .build(k)
+                    .key("settings-upstream"),
+            ),
+        );
     }
-    p.child(rule(k)).child(setting(
+    let start = setting(
         k,
         "Start the gateway when Mirage opens",
         None,
         switch(k, f.start_on_open, "Start the gateway when Mirage opens", "settings-start-on-open", |s| s.settings.start_on_open = !s.settings.start_on_open),
-    ))
+    );
+    vec![section(k, "Ports", None, ports), section(k, "Upstream", None, vec![upstream]), section(k, "Startup", None, vec![start])]
 }
 
 fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
@@ -710,8 +822,8 @@ fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
             .key(format!("settings-{}-get-key", kind.slug()));
         b = b.child(row().gap(6.0).items_center().child(get).child(ui::faint(k, note)));
     }
-    // One Keychain problem covers every key, so it shows once, in the Keys group.
-    if let Some(e) = f.keys.error.as_ref().filter(|_| kind == KeyKind::Anthropic) {
+    // One Keychain problem covers every key; a tab shows at most one key block, so each says it.
+    if let Some(e) = &f.keys.error {
         b = b.child(ui::warning(k, e));
     }
     if let Some((_, m)) = f.key_message.as_ref().filter(|(of, _)| *of == kind) {
@@ -721,10 +833,6 @@ fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
         });
     }
     b
-}
-
-fn keys(f: &SettingsScreen, k: &Kit) -> El {
-    group(k, "Keys").child(key_block(f, k, KeyKind::Anthropic))
 }
 
 fn search_detail(f: &SettingsScreen) -> String {
@@ -745,56 +853,58 @@ fn search_item(f: &SettingsScreen, c: &'static SearchChoice) -> RadioItem {
     })
 }
 
-fn web(f: &SettingsScreen, k: &Kit) -> El {
+fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
+    let live = setting(
+        k,
+        "Fetch what isn't recorded yet",
+        Some("Off: only pages and searches already in the snapshot.".into()),
+        switch(k, f.record, "Use the live web for anything not yet recorded", "settings-record", |s| s.settings.record = !s.settings.record),
+    );
     let choices = SEARCHES.iter().fold(RadioGroup::new().surface(RadioSurface::Base), |g, c| g.item(search_item(f, c)));
-    let mut search = col()
-        .w_full()
-        .gap(2.0)
-        .py(10.0)
-        .child(text("Search").font(k.ty.ui).color(k.c.text_base))
-        .child(text(search_detail(f)).font(k.ty.text_small).color(k.c.text_faint).wrap())
-        .child(col().w_full().pt(10.0).child(choices.build(k).key("settings-search")));
+    let mut search = col().w_full().gap(2.0).py(10.0).child(choices.build(k).key("settings-search"));
     let notes: Vec<El> = SEARCHES.iter().filter_map(|c| c.same_index_as).map(|(_, why)| text(why).font(k.ty.text_small).color(k.c.text_faint).wrap()).collect();
     if !notes.is_empty() {
         search = search.child(col().w_full().pt(10.0).gap(2.0).children(notes));
     }
-    let mut p = group(k, "Web")
-        .child(setting(
-            k,
-            "Use the live web for anything not yet recorded",
-            Some("Off: only pages and searches already recorded are used.".into()),
-            switch(k, f.record, "Use the live web for anything not yet recorded", "settings-record", |s| s.settings.record = !s.settings.record),
-        ))
-        .child(rule(k))
-        .child(search);
     // A key sits under the list while a choice that needs one is picked. Picking it without the
     // key never breaks search: it stays keyless, and says so, until the key is saved.
     if let Some(kind) = search_choice(f.search).key {
-        p = p.child(col().w_full().pb(10.0).gap(8.0).child(key_block(f, k, kind)));
+        search = search.child(col().w_full().pt(10.0).gap(8.0).child(key_block(f, k, kind)));
         if !f.keys.set(kind) {
-            p = p.child(col().w_full().pb(10.0).key(format!("settings-{}-pending", kind.slug())).child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
+            search = search.child(col().w_full().pt(8.0).key(format!("settings-{}-pending", kind.slug())).child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
         }
     }
-    p
+    let snapshots =
+        folder(k, "settings-snapshots", "Snapshot folder", "The recorded web: one file per search or page.", &f.snapshots, default_folder(f, |d| &d.snapshots), |s| &mut s.settings.snapshots);
+    let search_note = search_detail(f);
+    vec![section(k, "Live web", None, vec![live]), section(k, "Search", Some(&search_note), vec![search]), section(k, "Snapshots", None, vec![snapshots])]
 }
 
-fn folders(f: &SettingsScreen, k: &Kit) -> El {
-    let default = |pick: fn(&Folders) -> &std::path::PathBuf| f.default_folders.as_ref().map(|d| pick(d).display().to_string()).unwrap_or_default();
-    group(k, "Folders")
-        .child(text_field(k, "settings-environments", "Environments", &f.environments, default(|d| &d.environments), |s| &mut s.settings.environments))
-        .child(text_field(k, "settings-snapshots", "Snapshots", &f.snapshots, default(|d| &d.snapshots), |s| &mut s.settings.snapshots))
-        .child(text_field(k, "settings-logs", "Logs", &f.logs, default(|d| &d.logs), |s| &mut s.settings.logs))
-}
-
-fn evals(f: &SettingsScreen, k: &Kit) -> El {
-    group(k, "Evals").child(
-        row()
-            .w_full()
-            .gap(12.0)
-            .child(col().w(200.0).child(text_field(k, "settings-judge", "Judge model", &f.judge, "sonnet-5-5".into(), |s| &mut s.settings.judge)))
-            .child(col().w(140.0).child(text_field(k, "settings-epochs", "Default epochs", &f.epochs, "1".into(), |s| &mut s.settings.epochs)))
-            .child(col().w(140.0).child(text_field(k, "settings-connections", "Concurrent calls", &f.max_connections, "8".into(), |s| &mut s.settings.max_connections))),
-    )
+fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
+    let f = &s.settings;
+    let key = col().w_full().gap(8.0).py(10.0).child(key_block(f, k, KeyKind::Anthropic)).child(
+        text("Chats, evals and judging use it. Without one, they use the shell's ANTHROPIC_* credentials. Claude Code turns use Claude Code's own login.")
+            .font(k.ty.text_small)
+            .color(k.c.text_faint)
+            .wrap(),
+    );
+    let evals = vec![
+        setting(
+            k,
+            "Judge model",
+            Some("Grades runs and chats. A run can pick another.".into()),
+            col().w(240.0).child(model_picker::picker(s, k, layer, "settings-judge", &f.judge, |s| Some(&mut s.settings.judge), apply, apply)),
+        ),
+        setting(k, "Epochs", Some("How many times a run repeats each variant.".into()), input(k, "settings-epochs", "Default epochs", &f.epochs, "1".into(), 72.0, |s| &mut s.settings.epochs)),
+        setting(
+            k,
+            "Concurrent calls",
+            Some("Model calls a run makes at once.".into()),
+            input(k, "settings-connections", "Concurrent calls", &f.max_connections, "8".into(), 72.0, |s| &mut s.settings.max_connections),
+        ),
+    ];
+    let logs = folder(k, "settings-logs", "Log folder", "Where runs write their .eval logs.", &f.logs, default_folder(f, |d| &d.logs), |s| &mut s.settings.logs);
+    vec![section(k, "Anthropic API key", None, vec![key]), section(k, "Eval defaults", None, evals), section(k, "Logs", None, vec![logs])]
 }
 
 #[cfg(test)]

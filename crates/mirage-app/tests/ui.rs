@@ -2,6 +2,7 @@
 
 use mirage_app::app::view;
 use mirage_app::scenes::SCENES;
+use mirage_app::screens::settings::Tab;
 use mirage_app::state::{Screen, State};
 use mirage_app::ui::context::Target;
 use rune::{Env, Runtime};
@@ -322,6 +323,7 @@ fn a_failed_gateway_is_one_line_with_the_fix_behind_its_info_icon() {
     rt.click("gw-settings");
     rt.frame(DT);
     assert_eq!(rt.state.screen, Screen::Settings, "the bar links to Settings");
+    assert_eq!(rt.state.settings.tab, Tab::Gateway, "on the tab with the gateway's ports");
 }
 
 #[test]
@@ -335,27 +337,34 @@ fn a_running_gateway_shows_its_ports_and_no_fix() {
 #[test]
 fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     let mut rt = scene("settings", false);
-    for key in [
-        "settings-on-close",
-        "settings-dock",
-        "settings-login",
-        "settings-port",
-        "settings-proxy-port",
-        "settings-upstream-mode",
-        "settings-start-on-open",
-        "settings-anthropic-key",
-        "settings-record",
-        "settings-search",
-        "settings-environments",
-        "settings-snapshots",
-        "settings-logs",
-        "settings-judge",
-        "settings-epochs",
-        "settings-connections",
-    ] {
-        assert!(rt.find(key).is_some(), "{key}");
+    // Each setting is on the tab of what it affects; a tab shows only its own.
+    let tabs: [(usize, &str, &[&str]); 4] = [
+        (0, "general", &["settings-on-close", "settings-dock", "settings-login", "settings-environments"]),
+        (1, "gateway", &["settings-port", "settings-proxy-port", "settings-upstream-mode", "settings-start-on-open"]),
+        (2, "web", &["settings-record", "settings-search", "settings-snapshots"]),
+        (3, "models", &["settings-anthropic-key", "settings-judge-trigger", "settings-epochs", "settings-logs", "settings-connections"]),
+    ];
+    for (i, slug, keys) in tabs {
+        rt.click(&format!("settings-tabs/segments/segment{i}"));
+        rt.frame(DT);
+        assert!(rt.find(&format!("settings-{slug}")).is_some(), "{slug}");
+        for key in keys {
+            assert!(rt.find(key).is_some(), "{key} on {slug}");
+        }
+        for (_, other, keys) in tabs.iter().filter(|t| t.1 != slug) {
+            assert!(keys.iter().all(|key| rt.find(key).is_none()), "{other}'s settings stay off {slug}");
+        }
+        assert!(rt.find("settings-save").is_none() && rt.find("settings-revert").is_none());
     }
-    assert!(rt.find("settings-save").is_none() && rt.find("settings-revert").is_none());
+    // Leaving a tab applies what's typed on it, as leaving the screen does.
+    rt.click("settings-tabs/segments/segment1");
+    rt.frame(DT);
+    rt.state.settings.port = rune::TextEdit::new("8793");
+    rt.click("settings-tabs/segments/segment0");
+    rt.frame(DT);
+    assert_eq!(rt.state.settings.want.gateway.port, 8793);
+    rt.state.settings.port = rune::TextEdit::new("8790");
+    mirage_app::screens::settings::apply(&mut rt.state);
     // Quitting takes text that hasn't sat its quiet ticks yet, if it makes sense.
     assert!(mirage_app::screens::settings::pending(&rt.state).is_none());
     rt.state.settings.port = rune::TextEdit::new("8792");
@@ -386,6 +395,8 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     rt.state.settings.port = rune::TextEdit::new("8790");
     mirage_app::screens::settings::apply(&mut rt.state);
     assert!(rt.state.settings.message.is_none());
+    rt.click("settings-tabs/segments/segment1");
+    rt.frame(DT);
     rt.click("settings-upstream-mode");
     rt.frame(DT);
     assert!(rt.state.settings.upstream_custom);
@@ -429,9 +440,9 @@ fn about_names_the_search_in_use() {
 #[test]
 fn brave_search_asks_for_its_key_under_the_choice_and_stays_keyless_until_then() {
     let tall = (1280.0, 1600.0);
-    let mut rt = scene_with("settings", tall, |_| {});
+    let mut rt = scene_with("settings", tall, |s| s.settings.tab = Tab::Web);
     assert!(rt.find("settings-brave-key").is_none());
-    assert!(rt.find("settings-anthropic-key").is_some());
+    assert!(rt.find("settings-anthropic-key").is_none(), "the Anthropic key is on Models");
     rt.click("settings-search/items/item1");
     rt.frame(DT);
     let f = &rt.state.settings;
@@ -451,7 +462,7 @@ fn brave_search_asks_for_its_key_under_the_choice_and_stays_keyless_until_then()
 #[test]
 fn google_via_serper_opens_its_own_key_under_the_list() {
     let tall = (1280.0, 1600.0);
-    let mut rt = scene_with("settings", tall, |_| {});
+    let mut rt = scene_with("settings", tall, |s| s.settings.tab = Tab::Web);
     rt.click("settings-search/items/item2");
     rt.frame(DT);
     assert_eq!(rt.state.settings.want.web.search, mirage_core::SearchProvider::Serper);
@@ -460,6 +471,7 @@ fn google_via_serper_opens_its_own_key_under_the_list() {
     assert!(rt.find("settings-serper-pending").is_some());
     assert!(rt.find("settings-serper-get-key").is_some());
     let rt = scene_with("settings", tall, |s| {
+        s.settings.tab = Tab::Web;
         s.settings.search = mirage_core::SearchProvider::Serper;
         s.settings.keys = mirage_app::screens::settings::KeyState { serper: true, serper_from_env: true, ..Default::default() };
     });
@@ -476,23 +488,23 @@ fn the_model_list_offers_a_custom_slug_and_keeps_it() {
     rt.click("new-model-option-+older");
     rt.frame(DT);
     assert!(rt.find("new-model-option-opus-5").is_some(), "the row shows them in place, the list still open");
-    rt.state.chat.models_older = false;
+    rt.state.chat.new_model.older = false;
     rt.frame(DT);
     rt.click("new-model-option-+custom");
     rt.frame(DT);
-    assert_eq!(rt.state.chat.new_model_custom.as_ref().map(|e| e.text.as_str()), Some("sonnet-5-5"), "the field starts from the picked model");
-    rt.state.chat.new_model_custom = Some(rune::TextEdit::new(""));
+    assert_eq!(rt.state.chat.new_model.custom.as_ref().map(|e| e.text.as_str()), Some("sonnet-5-5"), "the field starts from the picked model");
+    rt.state.chat.new_model.custom = Some(rune::TextEdit::new(""));
     rt.frame(DT);
     rt.click("new-model");
     for ch in "claude-sonnet-5-5-preview".chars() {
         rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
         rt.frame(0.0);
     }
-    assert_eq!(rt.state.chat.new_model_custom.as_ref().map(|e| e.text.as_str()), Some("claude-sonnet-5-5-preview"));
+    assert_eq!(rt.state.chat.new_model.custom.as_ref().map(|e| e.text.as_str()), Some("claude-sonnet-5-5-preview"));
     rt.click("new-model-list");
     rt.frame(DT);
-    assert!(rt.state.chat.new_model_custom.is_none());
-    assert_eq!(rt.state.chat.new_model, "claude-sonnet-5-5-preview", "back on the list, the typed slug stays picked");
+    assert!(rt.state.chat.new_model.custom.is_none());
+    assert_eq!(rt.state.chat.new_model.model, "claude-sonnet-5-5-preview", "back on the list, the typed slug stays picked");
     assert!(rt.find("new-model-option-claude-sonnet-5-5-preview").is_none(), "the list is closed");
     rt.click("new-model-trigger");
     rt.frame(DT);
@@ -894,4 +906,133 @@ fn run_again_skips_a_same_named_environment_from_another_folder() {
     mirage_app::screens::run_sheet::open_again(&mut s, &argv);
     assert!(!s.run_sheet.picked.get("book").copied().unwrap_or(false));
     assert!(s.run_sheet.error.as_deref().unwrap_or("").contains("/old/book"));
+}
+
+#[test]
+fn connections_open_settings_on_a_failed_gateway_opens_the_gateway_tab() {
+    let mut s = State::new(None);
+    let (_, seed) = SCENES.iter().find(|(n, _)| *n == "gateway-failed").expect("scene");
+    seed(&mut s);
+    s.screen = Screen::Connections;
+    s.settings.tab = Tab::Models; // where Settings was last left
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(DT);
+    rt.click("gateway-settings");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Settings);
+    assert_eq!(rt.state.settings.tab, Tab::Gateway, "on the tab with the gateway's ports");
+}
+
+#[test]
+fn a_bad_value_keeps_its_tab_until_it_makes_sense() {
+    let mut rt = scene("settings", false);
+    rt.click("settings-tabs/segments/segment1");
+    rt.frame(DT);
+    rt.state.settings.port = rune::TextEdit::new("abc");
+    rt.click("settings-tabs/segments/segment0");
+    rt.frame(DT);
+    assert_eq!(rt.state.settings.tab, Tab::Gateway, "the tab stays");
+    assert!(rt.find("settings-port").is_some(), "with the bad field in sight");
+    assert!(matches!(&rt.state.settings.message, Some(Err(e)) if e.contains("gateway port")), "saying why");
+    rt.state.settings.port = rune::TextEdit::new("8790");
+    rt.click("settings-tabs/segments/segment0");
+    rt.frame(DT);
+    assert_eq!(rt.state.settings.tab, Tab::General);
+    assert!(rt.state.settings.message.is_none());
+}
+
+#[test]
+fn the_judge_in_settings_is_picked_from_the_list() {
+    let mut rt = scene("settings-models", false);
+    rt.click("settings-judge-trigger");
+    rt.frame(DT);
+    assert!(rt.find("settings-judge-option-haiku-5-5").is_some(), "the account's models");
+    rt.click("settings-judge-option-haiku-5-5");
+    rt.frame(DT);
+    assert_eq!(rt.state.settings.judge.model, "haiku-5-5");
+    assert_eq!(rt.state.settings.want.evals.judge, "haiku-5-5", "picking applies, as a switch does");
+    // A typed slug applies as the other text fields do.
+    rt.click("settings-judge-trigger");
+    rt.frame(DT);
+    rt.click("settings-judge-option-+custom");
+    rt.frame(DT);
+    assert!(rt.find("settings-judge-list").is_some(), "List goes back");
+    rt.state.settings.judge.custom = Some(rune::TextEdit::new("claude-sonnet-5-5-preview"));
+    mirage_app::screens::settings::apply(&mut rt.state);
+    assert_eq!(rt.state.settings.want.evals.judge, "claude-sonnet-5-5-preview");
+}
+
+#[test]
+fn the_run_sheet_picks_each_model_from_the_list() {
+    use mirage_app::ui::model_picker::ModelChoice;
+    let mut rt = scene("run-sheet", false);
+    let slugs = |rt: &Runtime<State>| rt.state.run_sheet.models.iter().map(|c| c.slug().to_owned()).collect::<Vec<_>>();
+    assert_eq!(slugs(&rt), ["haiku-5-5", "sonnet-5-5"]);
+    rt.click("run-model-add");
+    rt.frame(DT);
+    assert_eq!(slugs(&rt), ["haiku-5-5", "sonnet-5-5", "fable-5-2"], "a family not in the list yet");
+    rt.click("run-model-1-trigger");
+    rt.frame(DT);
+    rt.click("run-model-1-option-opus-5-5");
+    rt.frame(DT);
+    assert_eq!(slugs(&rt), ["haiku-5-5", "opus-5-5", "fable-5-2"]);
+    rt.click("run-model-0-remove");
+    rt.frame(DT);
+    assert_eq!(slugs(&rt), ["opus-5-5", "fable-5-2"]);
+    rt.click("run-model-1-remove");
+    rt.frame(DT);
+    assert_eq!(slugs(&rt), ["opus-5-5"]);
+    assert!(rt.find("run-model-0-remove").is_none(), "the last model stays");
+    rt.click("run-judge-trigger");
+    rt.frame(DT);
+    rt.click("run-judge-option-haiku-5-5");
+    rt.frame(DT);
+    rt.state.run_sheet.picked.insert("hp-public-domain".into(), true);
+    let r = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap();
+    assert_eq!(r["models"], serde_json::json!(["opus-5-5"]));
+    assert_eq!(r["judge"], serde_json::json!("haiku-5-5"));
+    // With no list, Add model opens a slug to type.
+    rt.state.models.list = Some(Err("no credentials".into()));
+    rt.click("run-model-add");
+    rt.frame(DT);
+    assert!(rt.state.run_sheet.models.last().is_some_and(|c: &ModelChoice| c.custom.is_some()));
+    assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Couldn't list models"))));
+}
+
+#[test]
+fn return_in_a_run_sheet_model_field_starts_the_run() {
+    use mirage_app::ui::model_picker::ModelChoice;
+    use rune::{Key, KeyEvent, Mods};
+    let mut rt = scene_in("run-sheet", false, (1280.0, 800.0), |s| {
+        s.run_sheet.models = vec![ModelChoice { custom: Some(rune::TextEdit::new("haiku-5-5")), ..ModelChoice::default() }];
+        s.run_sheet.picked.clear();
+    });
+    rt.click("run-model-0");
+    rt.frame(DT);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(DT);
+    // With no environment picked, a Start sets the sheet's error.
+    assert!(rt.state.run_sheet.error.is_some(), "Return starts the run, as in the sheet's other fields");
+}
+
+#[test]
+fn the_same_model_named_two_ways_runs_once() {
+    use mirage_app::ui::model_picker::ModelChoice;
+    let mut s = State::new(None);
+    s.run_sheet.picked.insert("x".into(), true);
+    s.run_sheet.models = vec![ModelChoice::new("anthropic/claude-haiku-5-5"), ModelChoice::new("haiku-5-5")];
+    let r = mirage_app::screens::run_sheet::run_request(&s).unwrap();
+    assert_eq!(r["models"].as_array().unwrap().len(), 1, "the same model twice runs once; got {}", r["models"]);
+}
+
+#[test]
+fn settings_opened_from_elsewhere_keeps_the_tab_with_a_bad_value() {
+    let mut rt = scene("settings-models", false);
+    rt.state.settings.epochs = rune::TextEdit::new("abc");
+    rt.state.enter(Screen::Chat);
+    mirage_app::screens::settings::open(&mut rt.state, Tab::Gateway);
+    rt.frame(DT);
+    assert_eq!(rt.state.settings.tab, Tab::Models, "the field to fix stays in sight");
+    assert!(rt.find("settings-epochs").is_some());
 }

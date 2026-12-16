@@ -10,6 +10,8 @@ use rune_kit::diff::DiffState;
 use rune_kit::shell::PaneState;
 use rune_kit::{AnsiLog, MenuState, SelectState, TableState};
 
+use crate::ui::model_picker::{ModelChoice, Models};
+
 use crate::backend::Backend;
 use crate::backend::gateway::GatewayInfo;
 use crate::bridge::{Bridge, StreamState};
@@ -81,6 +83,8 @@ pub struct State {
     /// The Run sheet, over whichever screen opened it.
     pub run_sheet: RunSheet,
     pub settings: SettingsScreen,
+    /// The models the credentials can use, which every model picker offers.
+    pub models: Models,
 }
 
 pub struct ChatScreen {
@@ -111,18 +115,8 @@ pub struct ChatScreen {
     pub deleting: Option<String>,
     pub new_environment: Option<String>,
     pub new_environment_pick: SelectState,
-    /// The model a new chat runs, in the form `mirage run -m` takes (`sonnet-5-5`).
-    pub new_model: String,
-    pub new_model_pick: SelectState,
-    /// The slug being typed once "Custom slug…" is picked; `None` shows the list.
-    pub new_model_custom: Option<TextEdit>,
-    /// The models the engines' credentials can use, and where the list came from; `None` until it loads.
-    pub models: Option<Result<(mirage_model::ModelList, String), String>>,
-    pub models_loading: bool,
-    /// Counts fetches of `models`, so only the latest one's answer lands.
-    pub models_gen: u64,
-    /// The list shows the older models, not one row standing for them.
-    pub models_older: bool,
+    /// The model a new chat runs.
+    pub new_model: ModelChoice,
     pub new_engine: usize,
     pub new_web: usize,
     pub new_error: Option<String>,
@@ -241,9 +235,10 @@ pub struct RunSheet {
     pub open: bool,
     /// Every environment in the library, ticked or not.
     pub picked: BTreeMap<String, bool>,
-    pub models: TextEdit,
+    /// The models to run, one picker each.
+    pub models: Vec<ModelChoice>,
     pub epochs: TextEdit,
-    pub judge: TextEdit,
+    pub judge: ModelChoice,
     pub tampered: bool,
     pub control: bool,
     pub offline: bool,
@@ -303,13 +298,7 @@ impl State {
                 deleting: None,
                 new_environment: None,
                 new_environment_pick: SelectState::default(),
-                new_model: "sonnet-5-5".into(),
-                new_model_pick: SelectState::default(),
-                new_model_custom: None,
-                models: None,
-                models_loading: false,
-                models_gen: 0,
-                models_older: false,
+                new_model: ModelChoice::new("sonnet-5-5"),
                 new_engine: 0,
                 new_web: 0,
                 new_error: None,
@@ -391,9 +380,9 @@ impl State {
             run_sheet: RunSheet {
                 open: false,
                 picked: BTreeMap::new(),
-                models: TextEdit::new("haiku-5-5"),
+                models: vec![ModelChoice::new("haiku-5-5")],
                 epochs: TextEdit::new("1"),
-                judge: TextEdit::new("sonnet-5-5"),
+                judge: ModelChoice::new("sonnet-5-5"),
                 tampered: true,
                 control: true,
                 offline: false,
@@ -412,6 +401,7 @@ impl State {
                 ended: None,
             },
             settings: SettingsScreen::new(&settings),
+            models: Models::default(),
         };
         s.use_settings_defaults(&settings);
         if let Some(b) = &s.bridge {
@@ -424,7 +414,7 @@ impl State {
 
     pub fn use_settings_defaults(&mut self, settings: &Settings) {
         self.run_sheet.epochs = TextEdit::new(settings.evals.epochs.to_string());
-        self.run_sheet.judge = TextEdit::new(settings.evals.judge.clone());
+        self.run_sheet.judge = ModelChoice::new(settings.evals.judge.clone());
         self.run_sheet.offline = !settings.web.record;
     }
 
@@ -511,7 +501,7 @@ impl State {
             Screen::Chat => {
                 crate::screens::chat::load_list(self);
                 // Fetched each time, so a new key or a newly released model shows without a restart.
-                crate::screens::chat::load_models(self);
+                crate::ui::model_picker::load(self);
             }
             Screen::Connections => {
                 self.load_environments();
@@ -540,10 +530,6 @@ impl State {
             Screen::Jobs if self.tick.is_multiple_of(3) => crate::screens::jobs::load_jobs(self),
             Screen::Chat if self.tick.is_multiple_of(10) => {
                 crate::screens::chat::load_list(self);
-                // The keys arrive after launch, so a list that failed for want of them is tried again.
-                if matches!(self.chat.models, Some(Err(_))) && !self.chat.models_loading && self.chat.new_model_custom.is_none() {
-                    crate::screens::chat::load_models(self);
-                }
             }
             Screen::Settings => {
                 changed |= crate::screens::settings::settle(self);
@@ -552,6 +538,12 @@ impl State {
                 }
             }
             _ => {}
+        }
+        // The keys arrive after launch, so a model list that failed for want of them is tried
+        // again, while a picker shows.
+        let picker_shown = self.run_sheet.open || self.screen == Screen::Chat || (self.screen == Screen::Settings && self.settings.tab == crate::screens::settings::Tab::Models);
+        if self.tick.is_multiple_of(10) && picker_shown && matches!(self.models.list, Some(Err(_))) {
+            crate::ui::model_picker::ensure(self);
         }
         changed
     }

@@ -95,7 +95,7 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     assert!(path.starts_with('/'), "the library gives an absolute folder: {path}");
 
     rt.state.chat.new_environment = Some(ENVIRONMENT.into());
-    rt.state.chat.new_model = "haiku-5-5".into();
+    rt.state.chat.new_model = mirage_app::ui::model_picker::ModelChoice::new("haiku-5-5");
     rt.frame(DT);
     rt.click("chat-new");
     rt.frame(DT);
@@ -149,7 +149,7 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     rt.click("environment-run");
     rt.frame(DT);
     assert!(rt.state.run_sheet.open && rt.state.run_sheet.picked.get(ENVIRONMENT) == Some(&true), "Run… opens the sheet on the environment");
-    rt.state.run_sheet.models = rune::TextEdit::new("haiku-5-5");
+    rt.state.run_sheet.models = vec![mirage_app::ui::model_picker::ModelChoice::new("haiku-5-5")];
     rt.state.run_sheet.epochs = rune::TextEdit::new("1");
     rt.frame(DT);
     rt.click("run-start");

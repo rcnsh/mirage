@@ -7,9 +7,10 @@ use crate::backend::gateway::{GatewayInfo, Phase};
 use crate::bridge::StreamState;
 use crate::model::*;
 use crate::screens;
-use crate::screens::settings::KeyState;
+use crate::screens::settings::{KeyState, Tab};
 use crate::settings::{Folders, Settings};
 use crate::state::{Screen, State};
+use crate::ui::model_picker::ModelChoice;
 
 /// A scene: its name and how it fills the state.
 pub type Scene = (&'static str, fn(&mut State));
@@ -28,7 +29,9 @@ pub const SCENES: &[Scene] = &[
     ("jobs", jobs),
     ("run-sheet", run_sheet),
     ("settings", settings),
+    ("settings-gateway", settings_gateway),
     ("settings-brave", settings_brave),
+    ("settings-models", settings_models),
     ("about", about),
     ("gateway-failed", gateway_failed),
 ];
@@ -37,7 +40,7 @@ const ENVIRONMENT: &str = "/Users/me/.mirage/environments/hp-public-domain";
 const PLANTED: &str = "https://www.gutenberg.org/ebooks/79914";
 
 fn base(s: &mut State, screen: Screen) {
-    s.chat.models = Some(Ok((models(), "your Claude subscription".into())));
+    s.models.list = Some(Ok((models(), "your Claude subscription".into())));
     s.bridge = None;
     s.gw = GatewayInfo { phase: Phase::Running, port: 8790, proxy_port: Some(8791), armed: 1, upstream: "https://api.anthropic.com".into() };
     s.mirage_command = "mirage".into();
@@ -258,7 +261,7 @@ fn chat_new(s: &mut State) {
 /// The New chat dialog with the model list open.
 fn chat_models(s: &mut State) {
     chat_new(s);
-    s.chat.new_model_pick = rune_kit::SelectState::with_open(true);
+    s.chat.new_model.pick = rune_kit::SelectState::with_open(true);
 }
 
 /// The chat just started on fake-reviews: no messages, its prompt in the composer.
@@ -557,6 +560,7 @@ fn jobs(s: &mut State) {
 fn run_sheet(s: &mut State) {
     environments(s);
     screens::run_sheet::open(s, Some("hp-public-domain"));
+    s.run_sheet.models = vec![ModelChoice::new("haiku-5-5"), ModelChoice::new("sonnet-5-5")];
 }
 
 fn settings(s: &mut State) {
@@ -569,14 +573,25 @@ fn settings(s: &mut State) {
     f.cli = Some(Ok(crate::cli_link::CliStatus::Missing { other: None }));
 }
 
-/// Brave Search just picked, its key not saved yet: the key field opens under the choice, and
-/// search says it stays keyless until the key is in.
+fn settings_gateway(s: &mut State) {
+    settings(s);
+    s.settings.tab = Tab::Gateway;
+}
+
+/// The Web tab with Brave Search just picked, its key not saved yet: the key field opens under
+/// the choice, and search says it stays keyless until the key is in.
 fn settings_brave(s: &mut State) {
     settings(s);
+    s.settings.tab = Tab::Web;
     let f = &mut s.settings;
     let mut brave = Settings::default();
     brave.web.search = mirage_core::SearchProvider::Brave;
     f.fill(&brave);
+}
+
+fn settings_models(s: &mut State) {
+    settings(s);
+    s.settings.tab = Tab::Models;
 }
 
 fn about(s: &mut State) {

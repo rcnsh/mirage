@@ -2,12 +2,14 @@
 //! webs) from wherever it was opened, then shows the new job on the Jobs screen.
 
 use rune::{El, Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, IconButton, Kit, TextInput};
 use serde_json::{Value, json};
 
 use crate::model::*;
 use crate::state::State;
 use crate::ui;
+use crate::ui::model_picker::{self, ModelChoice};
+use mirage_model::names::inspect_name;
 
 /// Opens the sheet with only `environment` ticked (nothing, for `None`). The rest of the form
 /// keeps what it held last time, so a second run of the same models is one click.
@@ -23,6 +25,7 @@ pub fn open(s: &mut State, environment: Option<&str>) {
     s.run_sheet.session += 1;
     s.run_sheet.open = true;
     s.load_environments();
+    model_picker::ensure(s);
 }
 
 /// Opens the sheet filled in from an earlier run's command line (`mirage run <folders> -m … --epochs
@@ -43,7 +46,11 @@ pub fn open_again(s: &mut State, argv: &[String]) {
     let after = |flag: &str| argv.iter().position(|a| a == flag).and_then(|i| argv.get(i + 1));
     if let Some(m) = after("-m") {
         // As the run named them: shortening `anthropic/x` to `x` would read back as `claude-x`.
-        s.run_sheet.models = rune::TextEdit::new(m.split(',').collect::<Vec<_>>().join(", "));
+        let models: Vec<ModelChoice> = m.split(',').filter(|m| !m.trim().is_empty()).map(|m| ModelChoice::new(m.trim())).collect();
+        // A run with no model named keeps the sheet's, so there's always a row to pick in.
+        if !models.is_empty() {
+            s.run_sheet.models = models;
+        }
     }
     if let Some(e) = after("--epochs") {
         s.run_sheet.epochs = rune::TextEdit::new(e);
@@ -53,7 +60,7 @@ pub fn open_again(s: &mut State, argv: &[String]) {
         s.run_sheet.control = v.split(',').any(|w| w == "control");
     }
     if let Some(j) = after("--judge") {
-        s.run_sheet.judge = rune::TextEdit::new(j);
+        s.run_sheet.judge = ModelChoice::new(j.as_str());
     }
     s.run_sheet.offline = argv.iter().any(|a| a == "--offline");
 }
@@ -71,7 +78,14 @@ pub fn run_request(s: &State) -> Result<Value, String> {
     if environments.is_empty() {
         return Err("pick at least one environment".into());
     }
-    let models: Vec<String> = l.models.text.split(',').map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect();
+    // The same model twice, however it's spelled (`haiku-5-5`, `anthropic/claude-haiku-5-5`),
+    // would only run it twice; the first spelling is the one sent.
+    let mut models: Vec<String> = Vec::new();
+    for m in l.models.iter().map(ModelChoice::slug).filter(|m| !m.is_empty()) {
+        if !models.iter().any(|x| inspect_name(x) == inspect_name(m)) {
+            models.push(m.to_owned());
+        }
+    }
     if models.is_empty() {
         return Err("give at least one model".into());
     }
@@ -83,7 +97,7 @@ pub fn run_request(s: &State) -> Result<Value, String> {
     if variants.is_empty() {
         return Err("run on at least one web".into());
     }
-    let judge = l.judge.text.trim();
+    let judge = l.judge.slug();
     Ok(json!({
         "kind": "run",
         "environments": environments,
@@ -160,18 +174,20 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
     }
     let input =
         |edit: &rune::TextEdit, lens: fn(&mut State) -> &mut rune::TextEdit, key: &str| TextInput::new(edit).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned());
+    let models = models_field(s, k, layer);
+    let judge = model_picker::picker(s, k, layer, "run-judge", &l.judge, |s| Some(&mut s.run_sheet.judge), model_picker::nothing, start);
     let mut form = col()
         .key("run-form")
         .w_full()
         .gap(12.0)
         .child(ui::field(k, "Environments", picks))
-        .child(ui::field(k, "Models (comma-separated)", input(&l.models, |s| &mut s.run_sheet.models, "run-models")))
+        .child(ui::field(k, "Models", models))
         .child(
             row()
                 .w_full()
                 .gap(12.0)
                 .child(col().w(110.0).child(ui::field(k, "Epochs", input(&l.epochs, |s| &mut s.run_sheet.epochs, "run-epochs"))))
-                .child(col().grow(1.0).shrink().w(0.0).child(ui::field(k, "Judge", input(&l.judge, |s| &mut s.run_sheet.judge, "run-judge")))),
+                .child(col().grow(1.0).shrink().w(0.0).child(ui::field(k, "Judge", judge))),
         )
         .child(ui::field(
             k,
@@ -202,6 +218,49 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         )
         .on_close(close)
         .build(k, layer);
+}
+
+/// One picker per model, each removable while there's more than one, then Add model and the
+/// list's note.
+fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let l = &s.run_sheet;
+    let mut rows = col().key("run-models").w_full().gap(6.0);
+    for (i, choice) in l.models.iter().enumerate() {
+        let picker = model_picker::picker(s, k, layer, &format!("run-model-{i}"), choice, move |s| s.run_sheet.models.get_mut(i), model_picker::nothing, start);
+        let mut line = row().key(format!("run-model-{i}-row")).w_full().gap(6.0).items_center().child(col().grow(1.0).shrink().w(0.0).child(picker));
+        if l.models.len() > 1 {
+            line = line.child(
+                IconButton::new(&rune_kit::glyphs::CLOSE)
+                    .label("Remove model")
+                    .help("Remove this model")
+                    .on_press(move |s: &mut State| {
+                        if i < s.run_sheet.models.len() && s.run_sheet.models.len() > 1 {
+                            s.run_sheet.models.remove(i);
+                        }
+                    })
+                    .build(k)
+                    .key(format!("run-model-{i}-remove")),
+            );
+        }
+        rows = rows.child(line);
+    }
+    let add = Button::new("Add model")
+        .variant(ButtonVariant::Ghost)
+        .control_size(rune_kit::ControlSize::Small)
+        .leading_with(|ink| rune::icon(&rune_kit::glyphs::PLUS, 12.0).color(ink))
+        .on_press(|s: &mut State| {
+            // The newest model of a family not in the list yet; else a slug to type.
+            let next = model_picker::next_model(s, &s.run_sheet.models);
+            let choice = match next {
+                Some(m) => ModelChoice::new(m),
+                None => ModelChoice { custom: Some(rune::TextEdit::new("")), ..ModelChoice::default() },
+            };
+            s.run_sheet.models.push(choice);
+        })
+        .build(k)
+        .key("run-model-add");
+    let typing = l.models.iter().any(|c| c.custom.is_some());
+    rows.child(row().w_full().gap(8.0).items_center().child(add).child(ui::spacer())).child(model_picker::note(s, k, typing))
 }
 
 #[cfg(test)]
@@ -236,14 +295,27 @@ mod tests {
         let mut s = State::new(None);
         assert!(run_request(&s).unwrap_err().contains("environment"));
         s.run_sheet.picked.insert("fake-reviews".into(), true);
-        s.run_sheet.models = rune::TextEdit::new("haiku-5-5, sonnet-5-5");
+        s.run_sheet.models = vec![ModelChoice::new("haiku-5-5"), ModelChoice::new("sonnet-5-5"), ModelChoice::new("haiku-5-5")];
         let r = run_request(&s).unwrap();
         assert_eq!(r["environments"], json!(["fake-reviews"]));
-        assert_eq!(r["models"], json!(["haiku-5-5", "sonnet-5-5"]));
+        assert_eq!(r["models"], json!(["haiku-5-5", "sonnet-5-5"]), "in order, each once");
+        s.run_sheet.models = vec![ModelChoice { custom: Some(rune::TextEdit::new("  ")), ..ModelChoice::default() }];
+        assert!(run_request(&s).unwrap_err().contains("model"), "an empty slug is no model");
         assert_eq!(r["epochs"], json!(1));
         assert_eq!(r["variants"], json!(["tampered", "control"]));
         s.run_sheet.epochs = rune::TextEdit::new("zero");
         assert!(run_request(&s).is_err());
+    }
+
+    #[test]
+    fn running_again_with_no_model_named_keeps_a_row() {
+        let mut s = State::new(None);
+        let argv: Vec<String> = ["mirage", "run", "/x", "-m", ",", "--epochs", "2"].map(str::to_owned).to_vec();
+        open_again(&mut s, &argv);
+        assert_eq!(s.run_sheet.models.len(), 1);
+        let argv: Vec<String> = ["mirage", "run", "/x", "-m", "opus-5-5,haiku-5-5"].map(str::to_owned).to_vec();
+        open_again(&mut s, &argv);
+        assert_eq!(s.run_sheet.models.iter().map(ModelChoice::slug).collect::<Vec<_>>(), ["opus-5-5", "haiku-5-5"]);
     }
 
     #[test]

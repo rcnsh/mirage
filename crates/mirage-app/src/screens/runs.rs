@@ -258,7 +258,7 @@ pub fn menu(s: &State, file: &str, mut menu: Menu) -> Option<Menu> {
         menu = menu.item(act("Run again…", "run-again", move |s| {
             run_sheet::open(s, Some(&env));
             if let Some(m) = &model {
-                s.run_sheet.models = rune::TextEdit::new(m.clone());
+                s.run_sheet.models = vec![crate::ui::model_picker::ModelChoice::new(m.as_str())];
             }
         }));
     }

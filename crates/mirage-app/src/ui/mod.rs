@@ -2,6 +2,7 @@
 
 pub mod context;
 pub mod list_detail;
+pub mod model_picker;
 pub mod scores;
 pub mod transcript;
 

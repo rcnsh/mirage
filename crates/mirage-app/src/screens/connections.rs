@@ -15,7 +15,7 @@ use rune_kit::{BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, Me
 
 use crate::backend::gateway::Phase;
 use crate::model::*;
-use crate::state::{ConnectionsScreen, EVERY_CLIENT, Screen, State};
+use crate::state::{ConnectionsScreen, EVERY_CLIENT, State};
 use crate::ui;
 use crate::ui::context::{self, Target, act};
 use crate::ui::list_detail::{Item, ListDetail};
@@ -633,7 +633,13 @@ fn gateway_down(s: &State, k: &Kit) -> El {
         buttons = buttons.child(Button::new(label).variant(ButtonVariant::Contrast).on_press(|s: &mut State| crate::app::resume_gateway(s)).build(k).key("gateway-retry"));
     }
     if matches!(s.gw.phase, Phase::Failed(_)) {
-        buttons = buttons.child(Button::new("Open Settings").variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.enter(Screen::Settings)).build(k).key("gateway-settings"));
+        buttons = buttons.child(
+            Button::new("Open Settings")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut State| crate::screens::settings::open(s, crate::screens::settings::Tab::Gateway))
+                .build(k)
+                .key("gateway-settings"),
+        );
     }
     // The fix the bar's info icon gives, said here in full.
     let help = crate::app::gateway_status(s, k).2.unwrap_or_else(|| "Clients can't connect until it runs.".to_owned());

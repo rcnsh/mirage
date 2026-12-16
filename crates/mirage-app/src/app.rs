@@ -31,7 +31,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Runs => screens::runs::view(s, &k),
         Screen::Environments => screens::environments::view(s, &k, &mut layer),
         Screen::Jobs => screens::jobs::view(s, &k),
-        Screen::Settings => screens::settings::view(s, &k),
+        Screen::Settings => screens::settings::view(s, &k, &mut layer),
         Screen::About => screens::about::view(s, &k),
     };
     ui::context::view(s, &k, &mut layer);
@@ -83,7 +83,7 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         line = line.child(Button::new(if failed { "Retry" } else { "Resume" }).variant(ButtonVariant::Ghost).on_press(|s: &mut State| resume_gateway(s)).build(k).key("gw-resume"));
     }
     if failed {
-        line = line.child(Button::new("Settings").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.enter(Screen::Settings)).build(k).key("gw-settings"));
+        line = line.child(Button::new("Settings").variant(ButtonVariant::Ghost).on_press(|s: &mut State| screens::settings::open(s, screens::settings::Tab::Gateway)).build(k).key("gw-settings"));
     }
     let mut bar = rune::col().key("gw-bar").w_full().px(16.0).py(8.0).gap(6.0).fill(k.c.bg_base).border(1.0, k.c.border_weak).child(line);
     if let Some(n) = &s.notice {
