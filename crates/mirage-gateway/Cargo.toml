@@ -9,7 +9,6 @@ publish.workspace = true
 async-stream.workspace = true
 axum.workspace = true
 base64.workspace = true
-bytes.workspace = true
 futures.workspace = true
 hex.workspace = true
 http.workspace = true

@@ -15,7 +15,6 @@ path = "src/main.rs"
 [dependencies]
 async-trait.workspace = true
 clap.workspace = true
-futures.workspace = true
 indexmap.workspace = true
 mirage-chat.workspace = true
 mirage-core = { workspace = true, features = ["preview"] }
@@ -31,6 +30,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+futures.workspace = true
 mirage-core = { workspace = true, features = ["testing"] }
 mirage-gateway.workspace = true
 mirage-model.workspace = true
