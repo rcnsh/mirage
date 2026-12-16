@@ -2,8 +2,7 @@
 //! `cargo test -p mirage-model --test live -- --ignored --nocapture`.
 
 use async_trait::async_trait;
-use futures::StreamExt;
-use mirage_model::{Accumulator, Client, LoopConfig, LoopEnd, Message, Request, Tool, ToolError, ToolExecutor, ToolUseBlock, run_tool_loop};
+use mirage_model::{Client, LoopConfig, LoopEnd, Message, Request, Tool, ToolError, ToolExecutor, ToolUseBlock, run_tool_loop};
 use serde_json::json;
 
 const MODEL: &str = "haiku-5-5";
@@ -13,16 +12,7 @@ const MODEL: &str = "haiku-5-5";
 async fn streams_say_ok() {
     let client = Client::from_env().unwrap();
     let request = Request::for_model(MODEL).with_message(Message::user("say ok"));
-    let mut events = client.stream(&request);
-    let mut acc = Accumulator::new();
-    let mut kinds = vec![];
-    while let Some(event) = events.next().await {
-        let event = event.unwrap();
-        kinds.push(event.kind().to_owned());
-        acc.push(&event).unwrap();
-    }
-    let reply = acc.finish().unwrap();
-    println!("events: {kinds:?}");
+    let reply = client.create_streamed(&request).await.unwrap();
     println!("model {} said {:?}, stop {:?}, usage {:?}", reply.model, reply.text(), reply.stop_reason, reply.usage);
     assert!(reply.text().to_lowercase().contains("ok"));
 }

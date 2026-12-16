@@ -1,18 +1,17 @@
-//! The Messages API client: plain and streamed calls, retried with backoff.
+//! The Messages API client: streamed calls, retried with backoff, and the model list.
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use futures::stream::BoxStream;
 use rand::RngExt;
 use reqwest::header::{HeaderMap, HeaderValue};
 
 use crate::error::Error;
 use crate::models::{ModelList, Page};
 use crate::names::API_URL;
-use crate::stream::{Accumulator, SseDecoder, StreamEvent};
+use crate::stream::{Accumulator, SseDecoder};
 use crate::tool_loop::Model;
 use crate::types::{Request, Response};
 
@@ -180,12 +179,12 @@ impl Client {
         headers
     }
 
-    /// Sends `request` once; an error status becomes an `Error`.
-    async fn send(&self, request: &Request, stream: bool) -> Result<reqwest::Response, Error> {
+    /// Sends `request` once, asking for a stream; an error status becomes an `Error`.
+    async fn send(&self, request: &Request) -> Result<reqwest::Response, Error> {
         let mut body = request.clone();
-        body.stream = stream.then_some(true);
+        body.stream = Some(true);
         let mut headers = self.headers(request);
-        headers.insert("accept", HeaderValue::from_static(if stream { "text/event-stream" } else { "application/json" }));
+        headers.insert("accept", HeaderValue::from_static("text/event-stream"));
         let response = self.http.post(format!("{}/v1/messages", self.config.base_url)).headers(headers).timeout(self.config.timeout).json(&body).send().await?;
         let status = response.status();
         if status.is_success() {
@@ -241,21 +240,11 @@ impl Client {
         Ok(ModelList::new(models))
     }
 
-    /// One reply, not streamed. Retried on rate limits, overload and server errors.
-    pub async fn create(&self, request: &Request) -> Result<Response, Error> {
-        self.with_retries(|| async {
-            let response = self.send(request, false).await?;
-            let bytes = response.bytes().await?;
-            Ok(serde_json::from_slice(&bytes)?)
-        })
-        .await
-    }
-
     /// One reply, streamed and put back together. Inspect streamed every mirage call (it streams from
     /// `max_tokens` 8192), so this is what the `Model` impl uses. A stream that fails partway is retried whole.
     pub async fn create_streamed(&self, request: &Request) -> Result<Response, Error> {
         self.with_retries(|| async {
-            let response = self.send(request, true).await?;
+            let response = self.send(request).await?;
             let mut body = response.bytes_stream();
             let mut decoder = SseDecoder::new();
             let mut acc = Accumulator::new();
@@ -270,42 +259,6 @@ impl Client {
             acc.finish()
         })
         .await
-    }
-
-    /// The reply's events as they arrive. Opening the stream is retried; once events flow, a failure is
-    /// yielded and the stream ends. An `error` event is yielded as an event, as the API sent it
-    /// (`Accumulator::push` turns it into an `Error`).
-    pub fn stream(&self, request: &Request) -> BoxStream<'static, Result<StreamEvent, Error>> {
-        let client = self.clone();
-        let request = request.clone();
-        async_stream::stream! {
-            let response = match client.with_retries(|| client.send(&request, true)).await {
-                Ok(response) => response,
-                Err(e) => {
-                    yield Err(e);
-                    return;
-                }
-            };
-            let mut body = response.bytes_stream();
-            let mut decoder = SseDecoder::new();
-            while let Some(chunk) = body.next().await {
-                match chunk {
-                    Ok(chunk) => {
-                        for frame in decoder.push(&chunk) {
-                            yield frame.parse();
-                        }
-                    }
-                    Err(e) => {
-                        yield Err(e.into());
-                        return;
-                    }
-                }
-            }
-            if let Some(frame) = decoder.finish() {
-                yield frame.parse();
-            }
-        }
-        .boxed()
     }
 }
 

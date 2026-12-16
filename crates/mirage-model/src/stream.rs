@@ -250,7 +250,9 @@ impl SseDecoder {
     }
 }
 
-pub fn decode_sse(body: &[u8]) -> Result<Vec<StreamEvent>, Error> {
+/// A whole body's events, for tests.
+#[cfg(test)]
+fn decode_sse(body: &[u8]) -> Result<Vec<StreamEvent>, Error> {
     let mut decoder = SseDecoder::new();
     let mut frames = decoder.push(body);
     frames.extend(decoder.finish());

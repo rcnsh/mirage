@@ -8,9 +8,8 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, Response as HttpResponse};
 use axum::routing::post;
-use futures::StreamExt;
 use mirage_model::stream::StreamEvent;
-use mirage_model::{Accumulator, Auth, Backoff, Client, ClientConfig, Error, LoopConfig, LoopEnd, Message, Request, events_for, run_tool_loop};
+use mirage_model::{Auth, Backoff, Client, ClientConfig, Error, LoopConfig, LoopEnd, Message, Request, events_for, run_tool_loop};
 use serde_json::{Value, json};
 
 struct Canned {
@@ -82,9 +81,9 @@ fn request() -> Request {
 async fn a_429_waits_for_retry_after_then_succeeds() {
     let mut limited = error_reply(429, "rate_limit_error", "Number of requests has exceeded your rate limit");
     limited.headers.push(("retry-after", "1".into()));
-    let (client, seen) = fake_api(vec![limited, json_reply(200, serde_json::to_value(message("ok")).unwrap())], 3).await;
+    let (client, seen) = fake_api(vec![limited, sse_reply(&events_for(&message("ok")))], 3).await;
 
-    let reply = client.create(&request()).await.unwrap();
+    let reply = client.create_streamed(&request()).await.unwrap();
     assert_eq!(reply.text(), "ok");
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
@@ -97,9 +96,9 @@ async fn retry_after_ms_wins_over_retry_after() {
     let mut limited = error_reply(429, "rate_limit_error", "slow down");
     limited.headers.push(("retry-after", "30".into()));
     limited.headers.push(("retry-after-ms", "20".into()));
-    let (client, seen) = fake_api(vec![limited, json_reply(200, serde_json::to_value(message("ok")).unwrap())], 3).await;
+    let (client, seen) = fake_api(vec![limited, sse_reply(&events_for(&message("ok")))], 3).await;
     let started = Instant::now();
-    client.create(&request()).await.unwrap();
+    client.create_streamed(&request()).await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
@@ -172,7 +171,7 @@ impl mirage_model::ToolExecutor for NoTools {
 #[tokio::test]
 async fn other_400s_fail_at_once() {
     let (client, seen) = fake_api(vec![error_reply(400, "invalid_request_error", "max_tokens: too large")], 5).await;
-    match client.create(&request()).await {
+    match client.create_streamed(&request()).await {
         Err(e @ Error::Api { status: 400, .. }) => assert!(!e.is_retryable()),
         other => panic!("{other:?}"),
     }
@@ -182,7 +181,7 @@ async fn other_400s_fail_at_once() {
 #[tokio::test]
 async fn retries_stop_at_max_retries() {
     let (client, seen) = fake_api((0..5).map(|_| error_reply(500, "api_error", "Internal server error")).collect(), 2).await;
-    assert!(matches!(client.create(&request()).await, Err(Error::Api { status: 500, .. })));
+    assert!(matches!(client.create_streamed(&request()).await, Err(Error::Api { status: 500, .. })));
     assert_eq!(seen.lock().unwrap().len(), 3, "one call and two retries");
 }
 
@@ -191,30 +190,14 @@ async fn x_should_retry_false_stops_retries() {
     let mut no = error_reply(503, "api_error", "unavailable");
     no.headers.push(("x-should-retry", "false".into()));
     let (client, seen) = fake_api(vec![no], 5).await;
-    assert!(client.create(&request()).await.is_err());
+    assert!(client.create_streamed(&request()).await.is_err());
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn stream_yields_the_events_after_retrying_the_open() {
-    let reply = message("ok");
-    let (client, seen) = fake_api(vec![error_reply(529, "overloaded_error", "Overloaded"), sse_reply(&events_for(&reply))], 3).await;
-    let events: Vec<StreamEvent> = client.stream(&request()).map(Result::unwrap).collect().await;
-    assert_eq!(events.first().map(StreamEvent::kind), Some("message_start"));
-    assert_eq!(events.last().map(StreamEvent::kind), Some("message_stop"));
-    let mut acc = Accumulator::new();
-    for e in &events {
-        acc.push(e).unwrap();
-    }
-    assert_eq!(acc.finish().unwrap(), reply);
-    assert_eq!(seen.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
 async fn requests_carry_the_headers_and_body_inspect_sent() {
-    let (client, seen) = fake_api(vec![sse_reply(&events_for(&message("ok"))), json_reply(200, serde_json::to_value(message("ok")).unwrap())], 0).await;
+    let (client, seen) = fake_api(vec![sse_reply(&events_for(&message("ok")))], 0).await;
     client.create_streamed(&request()).await.unwrap();
-    client.create(&request()).await.unwrap();
     let seen = seen.lock().unwrap();
     let (headers, body, _) = &seen[0];
     assert_eq!(headers["x-api-key"], "test-key");
@@ -225,16 +208,15 @@ async fn requests_carry_the_headers_and_body_inspect_sent() {
     assert_eq!(body["model"], "claude-haiku-5-5");
     assert_eq!(body["max_tokens"], 32000);
     assert_eq!(body["messages"], json!([{"role": "user", "content": "say ok"}]));
-    assert!(seen[1].1.get("stream").is_none(), "a plain call doesn't ask for a stream");
 }
 
 #[tokio::test]
 async fn bearer_auth_sends_the_oauth_beta() {
-    let fake = fake_api(vec![json_reply(200, serde_json::to_value(message("ok")).unwrap())], 0).await;
+    let fake = fake_api(vec![sse_reply(&events_for(&message("ok")))], 0).await;
     let mut config = fake.0.config().clone();
     config = ClientConfig { auth: Auth::Bearer("tok".into()), betas: vec![mirage_model::OAUTH_BETA.into()], ..config };
     let client = Client::new(config).unwrap();
-    client.create(&request()).await.unwrap();
+    client.create_streamed(&request()).await.unwrap();
     let seen = fake.1.lock().unwrap();
     assert_eq!(seen[0].0["authorization"], "Bearer tok");
     assert!(seen[0].0.get("x-api-key").is_none());
