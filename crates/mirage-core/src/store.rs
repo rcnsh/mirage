@@ -11,7 +11,6 @@
 //! same first answer. A record that exists but can't be read is an error, never a miss, so it is
 //! never recorded over: it stays for someone to repair (delete it to record it again).
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -145,10 +144,7 @@ impl Snapshot {
         let io = |source| StoreError::Io { path: path.to_path_buf(), source };
         let dir = path.parent().expect("snapshot paths have a parent");
         std::fs::create_dir_all(dir).map_err(io)?;
-        let mut tmp = tempfile::Builder::new().suffix(".tmp").tempfile_in(dir).map_err(io)?;
-        tmp.write_all(crate::py::dumps_indented(value, b"  ").as_bytes()).map_err(io)?;
-        tmp.persist(path).map_err(|e| io(e.error))?;
-        Ok(())
+        crate::os::write_atomic(path, crate::py::dumps_indented(value, b"  ").as_bytes()).map_err(io)
     }
 
     /// Write `value` at `path` unless a record is there already; then return that record.
@@ -156,16 +152,17 @@ impl Snapshot {
         let io = |source| StoreError::Io { path: path.to_path_buf(), source };
         let dir = path.parent().expect("snapshot paths have a parent");
         std::fs::create_dir_all(dir).map_err(io)?;
-        let mut tmp = tempfile::Builder::new().suffix(".tmp").tempfile_in(dir).map_err(io)?;
-        tmp.write_all(crate::py::dumps_indented(value, b"  ").as_bytes()).map_err(io)?;
-        match tmp.persist_noclobber(path) {
-            Ok(_) => Ok(Published::Written),
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => match self.read(path)? {
-                Some(existing) => Ok(Published::Existing(existing)),
-                // Gone again already (someone repairing it): ours is as good a first answer.
-                None => e.file.persist_noclobber(path).map(|_| Published::Written).map_err(|e| io(e.error)),
+        let text = crate::py::dumps_indented(value, b"  ");
+        if crate::os::write_new(path, text.as_bytes()).map_err(io)? {
+            return Ok(Published::Written);
+        }
+        match self.read(path)? {
+            Some(existing) => Ok(Published::Existing(existing)),
+            // Gone again already (someone repairing it): ours is as good a first answer.
+            None => match crate::os::write_new(path, text.as_bytes()).map_err(io)? {
+                true => Ok(Published::Written),
+                false => Err(io(std::io::ErrorKind::AlreadyExists.into())),
             },
-            Err(e) => Err(io(e.error)),
         }
     }
 

@@ -8,7 +8,6 @@
 //! devices and aren't written.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -116,26 +115,10 @@ pub fn load_or_create(dir: &Path) -> Result<Ca, CaError> {
         let file = dir.join(name);
         let holds = std::fs::read_to_string(&file).ok().and_then(|t| pem_blocks(&t).into_iter().find(|(label, _, _)| label == "CERTIFICATE").map(|(_, der, _)| der));
         if holds.as_ref() != Some(cert_der) {
-            replace(&file, format!("{cert_pem}\n").as_bytes())?;
+            mirage_core::os::write_atomic(&file, format!("{cert_pem}\n").as_bytes()).map_err(io(&file))?;
         }
     }
     Ok(Ca { issuer, cert_path: dir.join(CA_CERT) })
-}
-
-/// Write `bytes` to `path` through a temp file, so a reader never sees half of it.
-fn replace(path: &Path, bytes: &[u8]) -> Result<(), CaError> {
-    let tmp = temp_beside(path);
-    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written.map_err(io(path))
-}
-
-/// A temp file name beside `path` no other process or thread picks.
-fn temp_beside(path: &Path) -> PathBuf {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("ca");
-    path.with_file_name(format!(".{name}.{}.{}", std::process::id(), hex::encode(rand::random::<[u8; 4]>())))
 }
 
 /// Make a CA named mirage in mitmproxy's shape and write its files to `dir`.
@@ -156,24 +139,10 @@ fn create(dir: &Path) -> Result<(), CaError> {
     params.not_after = now + time::Duration::days(3650);
     let cert = params.self_signed(&key)?;
 
-    // A private temp file hard-linked into place: the link fails where a key file exists, so a
-    // CA another process made first is never replaced, and the certificate files follow the
-    // winner (`load_or_create`).
+    // Private, and written only where no key file exists, so a CA another process made first is
+    // never replaced, and the certificate files follow the winner (`load_or_create`).
     let key_and_cert = dir.join(CA_KEY_AND_CERT);
-    let tmp = temp_beside(&key_and_cert);
-    let linked = (|| {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options.open(&tmp)?.write_all(format!("{}{}", key.serialize_pem(), cert.pem()).as_bytes())?;
-        match std::fs::hard_link(&tmp, &key_and_cert) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            other => other,
-        }
-    })();
-    let _ = std::fs::remove_file(&tmp);
-    linked.map_err(io(&key_and_cert))
+    mirage_core::os::write_new(&key_and_cert, format!("{}{}", key.serialize_pem(), cert.pem()).as_bytes()).map(drop).map_err(io(&key_and_cert))
 }
 
 /// Signs a certificate for each host a client connects to: the host as the common name and as

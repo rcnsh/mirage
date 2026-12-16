@@ -81,9 +81,7 @@ pub fn ensure_claude_home(mirage_home: &Path) -> std::io::Result<PathBuf> {
         }
     }
     if changed {
-        let tmp = home.join(format!(".settings.json.{}", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_string_pretty(&settings).map_err(std::io::Error::other)? + "\n")?;
-        std::fs::rename(&tmp, &file)?;
+        mirage_core::os::write_atomic(&file, (serde_json::to_string_pretty(&settings).map_err(std::io::Error::other)? + "\n").as_bytes())?;
     }
     Ok(home)
 }
@@ -149,9 +147,7 @@ fn write_once(out_dir: &Path, kind: &str, text: &str) -> std::io::Result<PathBuf
     let out = out_dir.join(format!("{kind}-{}.pem", &digest[..16]));
     if !out.exists() {
         std::fs::create_dir_all(out_dir)?;
-        let tmp = out_dir.join(format!(".{kind}-{}.pem.{}.{}", &digest[..16], std::process::id(), hex::encode(rand::random::<[u8; 4]>())));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &out)?;
+        mirage_core::os::write_atomic(&out, text.as_bytes())?;
     }
     Ok(out)
 }

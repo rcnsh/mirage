@@ -163,16 +163,18 @@ pub fn install(link: &Path, exe: &Path, env: &HashMap<String, String>) -> Result
     let io = |e: std::io::Error| if e.kind() == ErrorKind::PermissionDenied { LinkError::NeedsAdmin } else { LinkError::Failed(format!("{}: {e}", link.display())) };
     std::fs::create_dir_all(dir).map_err(io)?;
     // Made beside it and renamed over it, so a link to an older Mirage is swapped in one step.
-    let temp = dir.join(format!(".mirage-link-{}", std::process::id()));
-    let _ = std::fs::remove_file(&temp);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(exe, &temp).map_err(io)?;
-    #[cfg(not(unix))]
-    std::fs::write(&temp, shim(exe)).map_err(io)?;
-    std::fs::rename(&temp, link).map_err(|e| {
+    {
+        let temp = dir.join(format!(".mirage-link-{}", std::process::id()));
         let _ = std::fs::remove_file(&temp);
-        io(e)
-    })
+        std::os::unix::fs::symlink(exe, &temp).map_err(io)?;
+        std::fs::rename(&temp, link).map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            io(e)
+        })
+    }
+    #[cfg(not(unix))]
+    mirage_core::os::write_atomic(link, shim(exe).as_bytes()).map_err(io)
 }
 
 /// Removes `link` as this user, if it's a link to a Mirage.

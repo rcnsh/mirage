@@ -120,17 +120,7 @@ fn write_yaml(folder: &Path, old_text: &str, data: &Mapping) -> Result<(), Libra
     let text = format!("{}{body}", head_comments(old_text));
     load_environment_with_text(folder, &text).map_err(|e| refused(format!("not saved: {e}")))?;
     let file = folder.join("environment.yaml");
-    let tmp = folder.join(format!(".environment.yaml.{}.{}", std::process::id(), hex::encode(rand_bytes())));
-    std::fs::write(&tmp, &text).map_err(io(&tmp))?;
-    std::fs::rename(&tmp, &file).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io(&file)(e)
-    })
-}
-
-fn rand_bytes() -> [u8; 4] {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    nanos.to_le_bytes()
+    crate::os::write_atomic(&file, text.as_bytes()).map_err(io(&file))
 }
 
 /// The list this environment's own planted pages go in.

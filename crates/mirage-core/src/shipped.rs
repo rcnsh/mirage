@@ -139,9 +139,7 @@ fn read_record(root: &Path) -> BTreeMap<String, String> {
 
 fn write_record(root: &Path, record: &BTreeMap<String, String>) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(record).map_err(std::io::Error::other)?;
-    let tmp = root.join(format!("{RECORD}.{}", std::process::id()));
-    std::fs::write(&tmp, text + "\n")?;
-    std::fs::rename(tmp, root.join(RECORD))
+    crate::os::write_atomic(&root.join(RECORD), (text + "\n").as_bytes())
 }
 
 /// Copy the shipped environments into the library at `root`, keeping what the user changed.

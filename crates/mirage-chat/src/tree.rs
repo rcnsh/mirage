@@ -405,9 +405,7 @@ impl ChatStore {
         let path = self.path(&chat.id)?;
         let io = |source: io::Error| ChatError::Io { path: path.clone(), source };
         std::fs::create_dir_all(&self.root).map_err(io)?;
-        let tmp = self.root.join(format!(".{}.json.{}", chat.id, std::process::id()));
-        std::fs::write(&tmp, chat.to_json_text()).map_err(io)?;
-        std::fs::rename(&tmp, &path).map_err(io)
+        mirage_core::os::write_atomic(&path, chat.to_json_text().as_bytes()).map_err(io)
     }
 
     /// The chat `chat_id`: [`ChatError::NotFound`] when there is no such file, and

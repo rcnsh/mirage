@@ -135,9 +135,7 @@ impl Settings {
         let path = settings_path(home);
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
-        let tmp = home.join(format!(".settings.toml.{}", std::process::id()));
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
+        mirage_core::os::write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// The folders, with an empty setting replaced by the default. Environments default to the

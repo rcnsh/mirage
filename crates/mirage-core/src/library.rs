@@ -406,13 +406,7 @@ impl Environments {
                     return Err(LibraryError::Changed("not saved: environment.yaml changed on disk since it was opened".into()));
                 }
             }
-            let tmp = folder.join(format!(".environment.yaml.{}", std::process::id()));
-            std::fs::write(&tmp, text).map_err(io(&tmp))?;
-            if let Err(e) = std::fs::rename(&tmp, &file) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(io(&file)(e));
-            }
-            Ok(())
+            crate::os::write_atomic(&file, text.as_bytes()).map_err(io(&file))
         })?;
         Ok(Saved { problems: check(&sc) })
     }

@@ -511,9 +511,8 @@ impl Gateway {
         }
         let saved = Saved { connections: s.connections.values().cloned().collect(), rules: s.rules.iter().filter(|r| r.owner.is_none()).cloned().collect() };
         let path = saved_path(&self.home);
-        let tmp = self.home.join(format!(".gateway.json.{}", std::process::id()));
         let text = serde_json::to_string_pretty(&saved).expect("JSON values serialize");
-        let written = std::fs::create_dir_all(&self.home).and_then(|()| std::fs::write(&tmp, text + "\n")).and_then(|()| std::fs::rename(&tmp, &path));
+        let written = std::fs::create_dir_all(&self.home).and_then(|()| mirage_core::os::write_atomic(&path, (text + "\n").as_bytes()));
         if let Err(e) = written {
             tracing::error!("can't save {}: {e}", path.display());
         }

@@ -1,7 +1,8 @@
 //! What differs between macOS, Linux and Windows, in one place so no crate grows its own copy:
 //! finding a program on `PATH`, starting a process that inherits nothing but its standard streams
 //! ([`command`]), binding a chosen port while a child may briefly hold it ([`listen`]), a resolved
-//! path without Windows' `\\?\` prefix ([`canonical`]), opening a URL in the browser, and what
+//! path without Windows' `\\?\` prefix ([`canonical`]), replacing a file in one step
+//! ([`write_atomic`], [`write_private`], [`write_new`]), opening a URL in the browser, and what
 //! the platform's credential store is called.
 
 use std::ffi::OsStr;
@@ -74,6 +75,68 @@ pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
         return Ok(PathBuf::from(rest));
     }
     Ok(p)
+}
+
+/// Replaces `path` with `bytes` in one step: they go to a temp file beside it, renamed over it, so
+/// a reader sees the old file or the new one, never half of one, and a failed write leaves the old
+/// file as it was and no temp file behind. The file gets the permissions `std::fs::write` gives a
+/// new one (0o666 less the umask). The folder must exist.
+///
+/// The rename is `std::fs::rename`, not tempfile's `persist`: on Windows std renames with POSIX
+/// semantics, which replace a file a reader holds open with delete sharing, where `persist`'s
+/// `MoveFileEx` refuses.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace(temp_beside(path, false, bytes)?, path)
+}
+
+/// [`write_atomic`] for a secret: only its owner may read the file (0o600 on Unix), from the
+/// moment it exists.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace(temp_beside(path, true, bytes)?, path)
+}
+
+/// Writes `bytes` at `path` only where no file is there yet, in one step, and says whether this
+/// call wrote it: when processes race to make the same file, the first one's stays and the others
+/// get `false` (and then read the winner's). Nothing is left behind either way. The file is
+/// private (0o600 on Unix), since the first-writer-wins files are the secrets (the control token,
+/// the CA key) and the snapshot's records, which were always written so.
+pub fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    match temp_beside(path, true, bytes)?.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        // The temp file goes when the error drops.
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.error),
+    }
+}
+
+/// A temp file holding `bytes`, in `path`'s folder and named after it (`.<name>.<random>.tmp`).
+fn temp_beside(path: &Path, private: bool, bytes: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let prefix = format!(".{name}.");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix).suffix(".tmp");
+    // tempfile makes files private by default; a shared one gets what `std::fs::write` gives.
+    #[cfg(unix)]
+    if !private {
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut tmp = builder.tempfile_in(dir)?;
+    tmp.write_all(bytes)?;
+    Ok(tmp)
+}
+
+/// Renames `tmp` over `path`; on failure the temp file goes when `tmp` drops.
+fn replace(tmp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    let tmp = tmp.into_temp_path();
+    std::fs::rename(&tmp, path)?;
+    tmp.keep().map(drop).map_err(|e| e.error)
 }
 
 /// Opens `url` in the default browser.
@@ -250,6 +313,62 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(again.is_ok(), "the child kept port {port}: {:?}", again.err());
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_atomic_write_replaces_the_file_and_leaves_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        write_atomic(&file, b"one").unwrap();
+        write_atomic(&file, b"two").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        write_private(&file, b"three").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"three");
+        assert_eq!(names(dir.path()), ["settings.json"]);
+    }
+
+    #[test]
+    fn a_failed_atomic_write_leaves_what_was_there_and_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder where the file would go: the rename over it fails.
+        let target = dir.path().join("taken");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("inside"), "kept").unwrap();
+        assert!(write_atomic(&target, b"new").is_err());
+        assert!(write_private(&target, b"new").is_err());
+        assert_eq!(std::fs::read_to_string(target.join("inside")).unwrap(), "kept");
+        assert_eq!(names(dir.path()), ["taken"]);
+        assert!(write_atomic(&dir.path().join("no-folder").join("file"), b"new").is_err(), "the folder must exist");
+    }
+
+    #[test]
+    fn the_first_new_write_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("token");
+        assert!(write_new(&file, b"first").unwrap());
+        assert!(!write_new(&file, b"second").unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), b"first");
+        assert_eq!(names(dir.path()), ["token"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn private_files_are_the_owners_and_shared_ones_as_std_writes_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |name: &str| std::fs::metadata(dir.path().join(name)).unwrap().permissions().mode() & 0o777;
+        std::fs::write(dir.path().join("std"), "").unwrap();
+        write_atomic(&dir.path().join("shared"), b"").unwrap();
+        write_private(&dir.path().join("private"), b"").unwrap();
+        write_new(&dir.path().join("new"), b"").unwrap();
+        assert_eq!(mode("shared"), mode("std"));
+        assert_eq!((mode("private"), mode("new")), (0o600, 0o600));
     }
 
     #[test]

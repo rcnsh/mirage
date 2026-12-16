@@ -1,7 +1,6 @@
 //! Where mirage keeps its state (`MIRAGE_HOME`), the control token, and the default upstream.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -78,31 +77,18 @@ pub fn load_token(home: &Path, env: &HashMap<String, String>, create: bool) -> s
 
 /// Write `token` to `path` unless another process got there first, and return the winner.
 ///
-/// A private temp file is hard-linked into place: the link is atomic and fails if the file
-/// exists, so every process ends up with the winning token.
+/// The file is private and written only where none exists, so every process ends up with the
+/// winning token.
 fn install_token(path: &Path, token: &str) -> std::io::Result<String> {
-    let tmp = path.with_file_name(format!(".token.{}.{}", std::process::id(), hex::encode(rand::random::<[u8; 4]>())));
-    let result = (|| {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options.open(&tmp)?.write_all(token.as_bytes())?;
-        match std::fs::hard_link(&tmp, path) {
-            Ok(()) => Ok(token.to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let winner = std::fs::read_to_string(path)?.trim().to_string();
-                if !winner.is_empty() {
-                    return Ok(winner);
-                }
-                std::fs::rename(&tmp, path)?; // an empty file is no token: take its place
-                Ok(token.to_string())
-            }
-            Err(e) => Err(e),
-        }
-    })();
-    let _ = std::fs::remove_file(&tmp);
-    result
+    if mirage_core::os::write_new(path, token.as_bytes())? {
+        return Ok(token.to_string());
+    }
+    let winner = std::fs::read_to_string(path)?.trim().to_string();
+    if !winner.is_empty() {
+        return Ok(winner);
+    }
+    mirage_core::os::write_private(path, token.as_bytes())?; // an empty file is no token: take its place
+    Ok(token.to_string())
 }
 
 /// Where the gateway sends requests unless told: the endpoint the shell's credentials are for.
