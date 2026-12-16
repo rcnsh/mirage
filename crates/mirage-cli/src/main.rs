@@ -382,6 +382,13 @@ async fn dispatch(command: Command) -> CliResult {
         }
         Command::Claude { connection, environment, variant, url, args } => {
             let url = url.trim_end_matches('/').to_owned();
+            if args.iter().any(|a| a == "--settings" || a.starts_with("--settings=")) {
+                // Claude Code takes the last --settings, which would drop the preflight skip.
+                return Err(util::CliError::bad_param(
+                    "--settings",
+                    "mirage claude passes its own; put skipWebFetchPreflight: true in yours and run mirage gateway env --session NAME -- claude --settings …",
+                ));
+            }
             let mut command = vec!["claude".to_owned(), "--settings".to_owned(), mirage_core::py::dumps(&mirage_gateway::clientenv::claude_settings())];
             command.extend(args);
             gateway::env_cmd(gateway::EnvArgs { url, session: connection, environment, variant: variant.map(Variant::from), format: Format::Sh, command }).await

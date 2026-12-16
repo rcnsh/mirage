@@ -50,6 +50,9 @@ pub struct ClientSetup {
     pub claude_vars: String,
     /// `NAME=value` lines, every variable.
     pub lines: String,
+    /// A Claude Code home (`CLAUDE_CONFIG_DIR`) whose settings skip WebFetch's domain preflight,
+    /// for an app that launches Claude Code and can't pass `--settings`.
+    pub claude_home: String,
 }
 
 #[derive(Clone, Debug)]
@@ -480,7 +483,8 @@ impl Backend {
         let lines = clientenv::render(&env, clientenv::Format::Env, name);
         let claude_vars = clientenv::CLAUDE_CODE_VARIABLES.iter().filter_map(|k| env.get(*k).map(|v| format!("{k}={v}"))).collect::<Vec<_>>().join("\n");
         let base_url = clientenv::connection_url(&url, name);
-        Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), base_url, claude, shell, claude_vars, lines })
+        let claude_home = clientenv::ensure_claude_home(self.home()).map_err(err)?.display().to_string();
+        Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), base_url, claude, shell, claude_vars, lines, claude_home })
     }
 
     pub fn arm(&self, environment: &str, web: &str, session: Option<&str>) -> Result<Value, String> {
@@ -1133,6 +1137,7 @@ mod tests {
         b.apply_settings(s.clone()).unwrap();
         b.start_gateway().unwrap();
         let x = b.client_setup("~").unwrap();
+        assert!(Path::new(&x.claude_home).join("settings.json").exists(), "the Claude home the recipes name is made");
         assert_eq!(x.base_url, format!("http://127.0.0.1:{}/c/~", s.gateway.port));
         // A shell must hand the name to mirage as written, not expand `~`.
         for cmd in [&x.claude, &x.shell] {

@@ -1,8 +1,8 @@
 //! The environment a client needs to use a running gateway: `mirage gateway env`.
 //!
-//! One set of variables serves Claude Code and most other clients: the Anthropic SDKs read
-//! `ANTHROPIC_BASE_URL`, Claude Code sends `ANTHROPIC_CUSTOM_HEADERS`, and HTTP clients in most
-//! languages honour `HTTPS_PROXY` and one of the CA variables.
+//! One set of variables serves Claude Code and most other clients: the Anthropic SDKs and
+//! Claude Code read `ANTHROPIC_BASE_URL`, whose path names the connection ([`connection_url`]),
+//! and HTTP clients in most languages honour `HTTPS_PROXY` and one of the CA variables.
 
 use std::collections::HashMap;
 use std::net::IpAddr;

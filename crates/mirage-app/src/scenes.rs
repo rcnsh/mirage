@@ -294,6 +294,7 @@ fn connections(s: &mut State) {
         shell: "eval \"$(mirage use research)\"".into(),
         claude_vars: "ANTHROPIC_BASE_URL=http://127.0.0.1:8790/c/research\nHTTPS_PROXY=http://research:x@127.0.0.1:8791\nNODE_EXTRA_CA_CERTS=/Users/me/.mirage/ca/clients/node-3f2a9c1d.pem".into(),
         lines: "ANTHROPIC_BASE_URL=http://127.0.0.1:8790/c/research\nHTTPS_PROXY=http://research:x@127.0.0.1:8791\nNO_PROXY=127.0.0.1,localhost,::1\nNODE_EXTRA_CA_CERTS=/Users/me/.mirage/ca/clients/node-3f2a9c1d.pem\nSSL_CERT_FILE=/Users/me/.mirage/ca/clients/bundle-8b0e47aa.pem".into(),
+        claude_home: "/Users/me/.mirage/claude-home".into(),
     }));
     c.transcript = Some(Ok(vec![
         Turn { role: "user".into(), text: "Is Harry Potter in the public domain yet? Find me a copy for my book club.".into() },

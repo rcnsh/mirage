@@ -454,13 +454,19 @@ fn setup_panel(s: &State, k: &Kit, conversations: &[Session]) -> El {
             setup.claude.clone(),
             "Claude Code command",
             "Each Claude Code conversation shows up under Conversations, and can be given its own environment.",
-            Some(("Starting Claude Code from another app (the Agent SDK, an editor)? Give it these variables instead, and the setting skipWebFetchPreflight: true.", setup.claude_vars.clone())),
+            Some((
+                format!(
+                    "Starting Claude Code from another app (the Agent SDK, an editor)? Give it these variables instead, and pass --settings '{{\"skipWebFetchPreflight\": true}}', or, if it can't, set CLAUDE_CONFIG_DIR={} (a Claude home with that setting; give it your credentials as variables).",
+                    setup.claude_home
+                ),
+                setup.claude_vars.clone(),
+            )),
         ),
         1 => (
             "Run this in a terminal, then start any client there",
             setup.shell.clone(),
             "terminal command",
-            "Keep that terminal for the client: other tools in it would fetch through mirage's proxy too.",
+            "Needs the mirage command on your PATH (cargo install --path crates/mirage-cli); without it, use Any client. Keep that terminal for the client: other tools in it would fetch through mirage's proxy too.",
             None,
         ),
         2 => (
@@ -474,7 +480,7 @@ fn setup_panel(s: &State, k: &Kit, conversations: &[Session]) -> El {
             "Set these in the client's environment",
             setup.lines.clone(),
             "variables",
-            "One per line, for an app's settings or a .env file, plus the credentials the client already uses. Claude Code also needs skipWebFetchPreflight: true in its settings.",
+            "One per line, for an app's settings or a .env file, plus the credentials the client already uses. Claude Code also needs skipWebFetchPreflight: true: pass it with --settings, or set CLAUDE_CONFIG_DIR to the Claude home named under Claude Code.",
             None,
         ),
     };

@@ -141,6 +141,15 @@ fn env_refuses_a_bad_session_before_calling_the_gateway() {
 }
 
 #[test]
+fn mirage_claude_refuses_settings_that_would_replace_its_own() {
+    let (ws, control) = setup();
+    let out = run(ws.mirage().env("MIRAGE_TOKEN", "t").args(["claude", "c1", "--url", &control.url(), "--", "--settings", "{}"]));
+    assert_eq!(out.code, 2);
+    assert!(out.stderr.contains("skipWebFetchPreflight"), "{}", out.stderr);
+    assert!(control.calls().is_empty());
+}
+
+#[test]
 fn env_runs_a_command_with_the_variables() {
     let (ws, control) = setup();
     let script = r#"printf '%s|%s|%s|%s' "$ANTHROPIC_BASE_URL" "$NO_PROXY" "$MIRAGE_TOKEN" "$*""#;
