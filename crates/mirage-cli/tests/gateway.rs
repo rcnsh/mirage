@@ -76,7 +76,7 @@ fn gateway(ws: &Workspace, url: &str) -> std::process::Command {
 #[test]
 fn env_prints_only_shell_on_stdout() {
     let (ws, control) = setup();
-    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1"])).ok();
+    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1", "--format", "sh"])).ok();
     assert!(out.stdout.contains(&format!("export ANTHROPIC_BASE_URL={}/c/t1\n", control.url())), "{}", out.stdout);
     assert!(!out.stdout.contains("ANTHROPIC_CUSTOM_HEADERS"), "{}", out.stdout);
     assert!(out.stdout.contains("export HTTPS_PROXY=http://t1:x@127.0.0.1:8791\n"), "{}", out.stdout);
@@ -84,6 +84,10 @@ fn env_prints_only_shell_on_stdout() {
     assert!(out.stdout.ends_with("# Claude Code: claude --settings '{\"skipWebFetchPreflight\": true}'\n"), "{}", out.stdout);
     assert!(out.stderr.contains("the real web if nothing is"), "{}", out.stderr);
     assert_eq!(control.calls().iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["GET"]); // nothing armed without --arm
+    // Without --format it prints what this platform's terminal loads: PowerShell on Windows, sh elsewhere.
+    let native = run(gateway(&ws, &control.url()).args(["env", "--session", "t1"])).ok();
+    let line = if cfg!(windows) { format!("$env:ANTHROPIC_BASE_URL = '{}/c/t1'\n", control.url()) } else { format!("export ANTHROPIC_BASE_URL={}/c/t1\n", control.url()) };
+    assert!(native.stdout.contains(&line), "{}", native.stdout);
     let bundle = out.stdout.lines().find_map(|l| l.strip_prefix("export SSL_CERT_FILE=")).unwrap();
     assert_eq!(Path::new(bundle).parent().unwrap(), ws.home().canonicalize().unwrap().join("ca/clients"));
     assert!(std::fs::read_to_string(bundle).unwrap().ends_with("MIRAGE\n-----END CERTIFICATE-----\n"));
@@ -150,6 +154,7 @@ fn mirage_claude_refuses_settings_that_would_replace_its_own() {
 }
 
 #[test]
+#[cfg(unix)] // the client is `sh`
 fn env_runs_a_command_with_the_variables() {
     let (ws, control) = setup();
     let script = r#"printf '%s|%s|%s|%s' "$ANTHROPIC_BASE_URL" "$NO_PROXY" "$MIRAGE_TOKEN" "$*""#;
@@ -182,7 +187,7 @@ fn env_refuses_a_proxy_whose_ca_isnt_there() {
 fn env_without_a_proxy_points_only_the_api_at_the_gateway() {
     let (ws, control) = setup();
     control.status.lock().unwrap()["proxy"] = Value::Null;
-    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "s"])).ok();
+    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "s", "--format", "sh"])).ok();
     assert!(!out.stdout.contains("HTTPS_PROXY") && out.stdout.contains("export ANTHROPIC_BASE_URL="), "{}", out.stdout);
     assert!(out.stderr.contains("runs no HTTPS proxy"), "{}", out.stderr);
 }
@@ -294,7 +299,7 @@ fn serve_runs_the_gateway_the_gateway_commands_drive() {
     assert_eq!(lines[1], format!("rule {rule}: tampered recall for s1"));
     assert_eq!(lines[2], format!("s1  rule {rule}  1 req, 0 served  'say ok'"));
 
-    let env = cli(&["env", "--session", "s1"]).ok();
+    let env = cli(&["env", "--session", "s1", "--format", "sh"]).ok();
     let proxy = served.proxy.replace("http://", "http://s1:x@");
     assert!(env.stdout.contains(&format!("export HTTPS_PROXY={proxy}\n")), "{}", env.stdout);
     assert!(env.stdout.contains(&format!("export ANTHROPIC_BASE_URL={}/c/s1\n", served.url)), "{}", env.stdout);

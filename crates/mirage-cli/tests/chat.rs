@@ -3,8 +3,6 @@
 
 mod common;
 
-use std::path::Path;
-
 use common::{FakeApi, PLANTED, Ran, TestEnvironment, Workspace, recall, run};
 use serde_json::Value;
 
@@ -161,7 +159,7 @@ fn a_turn_without_credentials_fails_as_the_turns_error() {
 }
 
 #[cfg(unix)] // a shell script
-fn fake_claude(dir: &Path) -> std::path::PathBuf {
+fn fake_claude(dir: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();

@@ -109,6 +109,7 @@ pub fn which(program: &str, env: &HashMap<String, String>) -> Option<std::path::
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
     }

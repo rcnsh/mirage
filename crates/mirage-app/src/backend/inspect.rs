@@ -161,12 +161,12 @@ pub fn free_port() -> Result<u16, String> {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| format!("no free port: {e}"))
 }
 
-#[cfg(test)]
+// Both fakes are shell scripts.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(unix)]
     fn inspect_on_path_wins_over_uvx() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path();
@@ -188,7 +188,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn quitting_stops_a_viewer_still_starting_without_waiting_for_it() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
