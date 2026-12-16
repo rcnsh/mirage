@@ -24,7 +24,9 @@ use tokio::net::TcpListener;
 
 use crate::ca::{Authority, Ca};
 use crate::clientenv::ANONYMOUS_PROXY_USERS;
-use crate::gateway::Gateway;
+use mirage_core::World;
+
+use crate::gateway::{Gateway, Who};
 
 /// Percent-decoding as Python's `unquote` does it: invalid UTF-8 becomes U+FFFD.
 fn unquote(s: &str) -> String {
@@ -93,6 +95,21 @@ fn request_url(uri: &Uri) -> String {
 }
 
 impl Gateway {
+    /// Logs and records, in the background, a real page `who`'s model asked for (its WebFetch call
+    /// streamed past). Nothing happens for traffic the model didn't ask for.
+    fn observe_real(&self, who: &Who, rule_id: &str, world: Arc<World>, url: &str) {
+        if !self.asked_for(who, url) {
+            return;
+        }
+        let (gateway, url, rule_id, who) = (self.arc(), url.to_string(), rule_id.to_string(), who.clone());
+        tokio::spawn(async move {
+            world.observe(&url).await;
+            if let Some(gateway) = gateway {
+                gateway.publish(who.key(), &rule_id);
+            }
+        });
+    }
+
     /// What the proxy answers for `session`'s `method` request of `url`: a planted page (or a
     /// planted failure) when the session is armed and the URL is planted on its web, else `None`
     /// and the request goes to the real web. `session` is the proxy URL's username, a connection;
@@ -114,6 +131,15 @@ impl Gateway {
                     // answer is the real page: let it through. Else fail the fetch rather than
                     // hand one of them the other's page.
                     if !self.planted_for_any(&a, url) {
+                        // Each of them still read the real page: log it and record it for each.
+                        for c in &a.conversations {
+                            let who = Who { connection: Some(a.connection.clone()), conversation: Some(c.clone()) };
+                            if let Some(rule) = self.rule_for(&who)
+                                && let Ok(world) = self.world(&who, &rule)
+                            {
+                                self.observe_real(&who, &rule.id, world, url);
+                            }
+                        }
                         return None;
                     }
                     tracing::warn!(connection = %a.connection, conversations = ?a.conversations, url, "two conversations on different webs fetched this URL at once; give each its own connection");
@@ -149,14 +175,8 @@ impl Gateway {
                 // The real web answers. A page the session's model asked for (its WebFetch call
                 // streamed past) goes in its log and its recorded web; the client's other traffic
                 // (telemetry, updates) is none of the web's business.
-                if get && self.asked_for(&who, url) {
-                    let (gateway, url, rule_id, who) = (self.arc(), url.to_string(), rule.id.clone(), who.clone());
-                    tokio::spawn(async move {
-                        world.observe(&url).await;
-                        if let Some(gateway) = gateway {
-                            gateway.publish(who.key(), &rule_id);
-                        }
-                    });
+                if get {
+                    self.observe_real(&who, &rule.id, world, url);
                 }
                 return None;
             }
