@@ -97,7 +97,7 @@ target/debug/mirage-app --list-scenes
 target/debug/mirage-app --snap crates/mirage-app/screenshots/chat-fork.png --scene chat-fork --size 1280x800 --theme light --scale 1 --settle
 ```
 
-`screenshots/` keeps one per screen, the forked chat in dark mode, the gateway-failed bar with its tip open, and Settings with Brave Search picked before its key (`settings-brave.png`). `environments.png` (`1280x1700`), `settings.png` and `settings-brave.png` (`1280x1400`) are taller so they show the whole screen.
+`screenshots/` keeps one per screen, the forked chat in dark mode, Connections while the gateway has failed (`gateway-failed.png`), and Settings with Brave Search picked before its key (`settings-brave.png`). `environments.png` (`1280x1700`), `settings.png` and `settings-brave.png` (`1280x1400`) are taller so they show the whole screen.
 
 ## Rune pin
 
