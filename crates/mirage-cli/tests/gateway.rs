@@ -129,6 +129,7 @@ fn env_as_lines_for_a_clients_settings() {
 }
 
 #[test]
+#[cfg(not(windows))] // Windows can't connect to 0.0.0.0, the stand-in for another host
 fn env_for_a_remote_gateway_leaves_the_proxy_out() {
     let (ws, control) = setup();
     // 0.0.0.0 reaches the fake on this machine but isn't a loopback name, as a LAN host wouldn't be.

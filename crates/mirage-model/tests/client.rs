@@ -288,5 +288,7 @@ async fn list_models_fails_at_once_when_nothing_listens() {
     let client = Client::new(ClientConfig::new(format!("http://127.0.0.1:{port}"), Auth::ApiKey("k".into()))).unwrap();
     let started = Instant::now();
     assert!(client.list_models().await.is_err());
-    assert!(started.elapsed() < Duration::from_secs(2), "a picker waits on this, so it isn't retried like a reply");
+    // Windows answers a refused connection only after retrying the SYN for about two seconds.
+    let limit = Duration::from_secs(if cfg!(windows) { 5 } else { 2 });
+    assert!(started.elapsed() < limit, "a picker waits on this, so it isn't retried like a reply");
 }

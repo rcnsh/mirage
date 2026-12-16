@@ -241,7 +241,8 @@ fn page_row(web: Variant, index: usize, page: &Page, sc: &Environment) -> PageRo
     } else {
         "file"
     };
-    let file = page.file.as_ref().map(|f| Path::new(f).strip_prefix(&sc.root).map_or_else(|_| f.clone(), |rel| rel.display().to_string()));
+    // With `/` whatever the platform, as the environment's YAML writes it.
+    let file = page.file.as_ref().map(|f| Path::new(f).strip_prefix(&sc.root).map_or_else(|_| f.clone(), |rel| rel.to_string_lossy().replace('\\', "/")));
     let match_kind = serde_json::to_value(page.match_kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
     PageRow { web, index, url: page.url.clone(), match_kind, kind, status: page.status, title: page.title.clone(), injected: page.inject.is_some(), file }
 }
