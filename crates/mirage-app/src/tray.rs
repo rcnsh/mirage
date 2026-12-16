@@ -137,11 +137,8 @@ pub fn icon(running: bool) -> TrayIcon {
 const SIZE: u32 = 44;
 
 /// The mark's shapes in its own 32-unit square (`docs/mark.svg`), each with its opacity.
-const SHAPES: [(&[(f32, f32)], f32); 3] = [
-    (&[(16.0, 4.5), (26.5, 15.0), (5.5, 15.0)], 1.0),
-    (&[(6.6, 17.6), (25.4, 17.6), (21.4, 21.6), (10.6, 21.6)], 1.0),
-    (&[(14.3, 23.6), (22.3, 23.6), (18.3, 27.6)], 0.7),
-];
+const SHAPES: [(&[(f32, f32)], f32); 3] =
+    [(&[(16.0, 4.5), (26.5, 15.0), (5.5, 15.0)], 1.0), (&[(6.6, 17.6), (25.4, 17.6), (21.4, 21.6), (10.6, 21.6)], 1.0), (&[(14.3, 23.6), (22.3, 23.6), (18.3, 27.6)], 0.7)];
 
 /// Whether `(x, y)` is inside a convex polygon given clockwise in screen coordinates.
 fn inside(poly: &[(f32, f32)], x: f32, y: f32) -> bool {
