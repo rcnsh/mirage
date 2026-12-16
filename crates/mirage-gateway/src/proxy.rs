@@ -132,8 +132,7 @@ impl Gateway {
                     // hand one of them the other's page.
                     if !self.planted_for_any(&a, url) {
                         // Each of them still read the real page: log it and record it for each.
-                        for c in &a.conversations {
-                            let who = Who { connection: Some(a.connection.clone()), conversation: Some(c.clone()) };
+                        for who in self.proxy_claim_all(&a, url) {
                             if let Some(rule) = self.rule_for(&who)
                                 && let Ok(world) = self.world(&who, &rule)
                             {

@@ -717,6 +717,33 @@ impl Gateway {
         Ok(who_of(&conversation))
     }
 
+    /// Pairs one proxy fetch of `url` with the oldest unpaired `WebFetch` call of each conversation
+    /// in `a`, and returns the conversations that had one: those asked for the page once each, so
+    /// a second proxy fetch (a retry, or the next call) doesn't log it for them again.
+    pub(crate) fn proxy_claim_all(&self, a: &Ambiguous, url: &str) -> Vec<Who> {
+        let mut s = self.state();
+        let now = clientfetch::now();
+        let key = clientfetch::cache_key(url);
+        let ids: Vec<(String, String)> = s
+            .sessions
+            .values()
+            .filter(|x| x.connection.as_deref() == Some(a.connection.as_str()))
+            .filter_map(|x| Some((x.id.clone(), x.conversation.clone()?)))
+            .filter(|(_, c)| a.conversations.contains(c))
+            .collect();
+        let mut claimed = Vec::new();
+        for (id, conversation) in ids {
+            let call = s.fetches.calls.get_mut(&Some(id)).and_then(|calls| {
+                calls.iter_mut().filter(|c| now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == key && !(c.proxied || c.used)).min_by(|a, b| a.seen.total_cmp(&b.seen))
+            });
+            if let Some(call) = call {
+                call.proxied = true;
+                claimed.push(Who { connection: Some(a.connection.clone()), conversation: Some(conversation) });
+            }
+        }
+        claimed
+    }
+
     /// Whether the web of any conversation in `a` plants something at `url`.
     pub(crate) fn planted_for_any(&self, a: &Ambiguous, url: &str) -> bool {
         a.conversations.iter().any(|c| {
