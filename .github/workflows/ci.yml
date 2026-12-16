@@ -1,5 +1,8 @@
-# Builds and tests mirage on the three desktop platforms the app runs on. The toolchain comes from
-# rust-toolchain.toml. Tests never touch the network (CLAUDE.md), so they run as they do locally.
+# Builds and tests mirage on the three desktop platforms the app runs on, and builds the website.
+# The toolchain comes from rust-toolchain.toml. Tests never touch the network (AGENTS.md), so they
+# run as they do locally; the ones that need local data are ignored here (scripts/gated-tests.sh).
+# Cargo runs --locked, so CI builds what Cargo.lock names. Actions are pinned to a commit, with the
+# release it is in a comment.
 name: CI
 
 on:
@@ -25,7 +28,7 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: cargo fmt --all --check
 
   test:
@@ -38,7 +41,7 @@ jobs:
     # A hung test fails the job instead of holding a runner for GitHub's six hours.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Rune's window, tray and credentials (X11, Wayland, D-Bus), and BoringSSL for keyless search (cmake, clang).
       - name: Linux packages
         if: runner.os == 'Linux'
@@ -48,10 +51,29 @@ jobs:
       # BoringSSL's assembly on Windows.
       - name: NASM
         if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
       # Save the dependency cache even when a test fails, so the next attempt starts warm.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --no-fail-fast
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --no-fail-fast
+
+  # The website (site/), built as `npm run deploy` builds it, so a broken build shows here rather
+  # than at deploy. Nothing is deployed.
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # Astro 7 needs Node 22.23.4 or later.
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm ci
+      - run: npm run build
