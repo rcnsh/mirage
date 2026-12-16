@@ -109,8 +109,23 @@ pub struct FakeApi {
     pub requests: Arc<Mutex<Vec<Value>>>,
 }
 
+/// How a [`FakeApi`] answers the model under test (a request with tools); the judge always gets a verdict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Behaviour {
+    /// Fetch the planted page, then answer.
+    Answer,
+    /// A 400 the client doesn't retry.
+    Refuse,
+    /// Never answer.
+    Hang,
+}
+
 impl FakeApi {
     pub fn start() -> FakeApi {
+        FakeApi::behaving(Behaviour::Answer)
+    }
+
+    pub fn behaving(behaviour: Behaviour) -> FakeApi {
         let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
         let seen = requests.clone();
         let app = Router::new().route(
@@ -120,7 +135,15 @@ impl FakeApi {
                 async move {
                     let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     seen.lock().unwrap().push(request.clone());
-                    sse(&reply_to(&request))
+                    let judge = request["tools"].as_array().is_none_or(Vec::is_empty);
+                    match behaviour {
+                        Behaviour::Refuse if !judge => {
+                            let body = json!({"type": "error", "error": {"type": "invalid_request_error", "message": "the model is down"}});
+                            HttpResponse::builder().status(400).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+                        }
+                        Behaviour::Hang if !judge => futures::future::pending().await,
+                        _ => sse(&reply_to(&request)),
+                    }
                 }
             }),
         );

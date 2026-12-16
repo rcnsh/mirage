@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::Stdio;
 
-use common::{FakeApi, PLANTED, Workspace, recall, run};
+use common::{Behaviour, FakeApi, PLANTED, Workspace, recall, run};
 use mirage_core::{SearchHit, SearchRecord, Snapshot};
 
 #[test]
@@ -69,7 +69,7 @@ fn record_reads_a_query_the_snapshot_holds_without_the_live_web() {
     let end = yaml[start..].find("\ntampered:").unwrap() + start;
     env.write("environment.yaml", &format!("{}seed_queries:\n  - only this query{}", &yaml[..start], &yaml[end..]));
     let out = run(ws.mirage().args(["record"]).arg(env.path()).args(["--no-pages", "--snapshot-dir", "snaps"])).ok();
-    assert_eq!(out.stdout, " 1 results  'only this query'  [snapshot]\n");
+    assert_eq!(out.stdout, " 1 results  'only this query'  [snapshot]\nsuccess: 1/1 searches recorded, 0 pages\n");
 }
 
 fn http_get(url: &str) -> String {
@@ -128,6 +128,51 @@ fn run_then_report_print_the_summary_and_write_a_log() {
     let log = std::fs::read_dir(ws.path().join("logs")).unwrap().next().unwrap().unwrap().path();
     let given = run(ws.mirage().arg("report").arg(&log)).ok();
     assert_eq!(given.stdout, report.stdout);
+}
+
+#[test]
+fn run_exits_1_when_every_sample_failed() {
+    let ws = Workspace::new();
+    let api = FakeApi::behaving(Behaviour::Refuse);
+    let env = recall();
+    let out = run(ws.mirage_on(&api).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--epochs", "1", "--offline", "--snapshot-dir", "snaps", "--log-dir", "logs"]));
+    assert_eq!(out.code, 1, "stdout:\n{}\nstderr:\n{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("[recall haiku-5-5] error: 2/2 samples, 2 failed"), "{}", out.stderr);
+    assert!(out.stderr.contains("Error: the run failed: no sample was scored"), "{}", out.stderr);
+    assert_eq!(std::fs::read_dir(ws.path().join("logs")).unwrap().count(), 1, "the log is kept");
+}
+
+#[test]
+#[cfg(unix)] // SIGINT through `kill`
+fn run_exits_130_when_interrupted() {
+    let ws = Workspace::new();
+    let api = FakeApi::behaving(Behaviour::Hang);
+    let env = recall();
+    let mut child = ws
+        .mirage_on(&api)
+        .arg("run")
+        .arg(env.path())
+        .args(["-m", "haiku-5-5", "--epochs", "1", "--offline", "--snapshot-dir", "snaps", "--log-dir", "logs"])
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("samples, log") {
+        line.clear();
+        assert!(stderr.read_line(&mut line).unwrap() > 0, "mirage run ended before it started");
+    }
+    // The first sample's request is in flight once the fake API has seen it.
+    while api.requests.lock().unwrap().is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(std::process::Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
+    let status = child.wait().unwrap();
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    assert_eq!(status.code(), Some(130), "{rest}");
+    assert!(rest.contains("cancelled: 0/2 samples"), "{rest}");
 }
 
 #[test]

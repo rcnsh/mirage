@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Snapshot, Variant, WebLive, World, load_environment};
-use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RunPlan, format_table, latest_run, run_plan, summarize};
+use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RecordSummary, RunPlan, RunStatus, format_table, latest_run, run_plan, summarize};
 use mirage_inspect::read_eval_log;
 use mirage_model::{Client, Model};
 
@@ -36,13 +36,19 @@ pub fn check(path: &Path) -> CliResult {
     Ok(())
 }
 
-/// `mirage record`: capture the real web for the environment's seed queries, once.
+/// `mirage record`: capture the real web for the environment's seed queries, once. Ends with a summary line, and
+/// exits 1 when a search failed (its query isn't in the snapshot); pages that don't fetch are recorded as they are.
 pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, snapshot_dir: &Path) -> CliResult {
     let live: Arc<dyn Live> = Arc::new(WebLive::from_env().map_err(fail)?);
     let sc = load(path)?;
     let snapshot = Snapshot::new(snapshot_dir.join(sc.web_name()));
-    mirage_eval::record(&sc, snapshot, live, &RecordOptions { queries, pages, top }, |line| println!("{line}")).await;
-    Ok(())
+    let lines = mirage_eval::record(&sc, snapshot, live, &RecordOptions { queries, pages, top }, |line| println!("{line}")).await;
+    let summary = RecordSummary::of(&lines);
+    println!("{summary}");
+    match summary.status() {
+        RunStatus::Success => Ok(()),
+        _ => Err(fail(format!("{} of {} searches failed and aren't in the snapshot", summary.failed_searches, summary.searches))),
+    }
 }
 
 /// `mirage preview`: browse one web of the environment in a browser, as the model would see it.
@@ -88,7 +94,8 @@ fn variants(spec: &str) -> CliResult<Vec<Variant>> {
 }
 
 /// `mirage run`: every environment against every model (models side by side), progress on stderr,
-/// then the summary table.
+/// then the summary table. Exits 0 when every planned sample was scored, 1 when the run failed or some samples
+/// weren't scored (the table marks those rows provisional), 130 when interrupted (the logs so far are kept).
 pub async fn run(args: RunArgs) -> CliResult {
     let live = live_web(args.offline)?;
     let plan = RunPlan {
@@ -107,7 +114,12 @@ pub async fn run(args: RunArgs) -> CliResult {
     }
     plan.check().map_err(fail)?;
     let client: Arc<dyn Model> = Arc::new(Client::from_env().map_err(fail)?);
-    let deps = EvalDeps { model: client.clone(), judge: client, live };
+    // The search that answers what the snapshot lacks, for the log's provenance (none offline).
+    let search = live.as_ref().and_then(|_| mirage_core::SearchProvider::from_env().ok()).and_then(|p| serde_json::to_value(p).ok());
+    let mut deps = EvalDeps::new(client.clone(), client, live);
+    if let Some(search) = search {
+        deps.provenance.insert("search".into(), search);
+    }
     let cancel = CancellationToken::new();
     let on_ctrl_c = cancel.clone();
     tokio::spawn(async move {
@@ -117,15 +129,36 @@ pub async fn run(args: RunArgs) -> CliResult {
         }
     });
     let outcome = run_plan(&plan, deps, cancel, Arc::new(|line| eprintln!("{line}"))).await;
-    println!();
-    println!("{}", format_table(&summarize(&outcome.logs)));
-    println!("\nRead the transcripts with: mirage view --log-dir {}", plan.log_dir.display());
-    if outcome.failed { Err(fail("some runs failed; see above")) } else { Ok(()) }
+    if !outcome.logs.is_empty() {
+        println!();
+        println!("{}", format_table(&summarize(&outcome.logs)));
+        println!("\nRead the transcripts with: mirage view --log-dir {}", plan.log_dir.display());
+    }
+    let scored: usize = outcome.runs.iter().map(|r| r.counts.scored).sum();
+    let planned: usize = outcome.runs.iter().map(|r| r.counts.planned).sum();
+    match outcome.status() {
+        RunStatus::Success => Ok(()),
+        RunStatus::Cancelled => Err(CliError::Quiet(130)),
+        RunStatus::Partial => Err(fail(format!("the run is incomplete: {scored} of {planned} samples were scored; see above"))),
+        RunStatus::Error => Err(fail(match &outcome.error {
+            Some(e) => e.clone(),
+            None => "the run failed: no sample was scored; see above".to_owned(),
+        })),
+    }
 }
 
-/// `mirage report`: the summary of the given logs, or of the latest run in `log_dir`.
+/// `mirage report`: the summary of the given logs, or of the latest run in `log_dir`. A log in `log_dir` that can't
+/// be read is named on stderr and left out, rather than failing the report.
 pub fn report(logs: &[PathBuf], log_dir: &Path) -> CliResult {
-    let loaded = if logs.is_empty() { latest_run(log_dir).map_err(fail)? } else { logs.iter().map(|p| read_eval_log(p, false)).collect::<Result<Vec<_>, _>>().map_err(fail)? };
+    let loaded = if logs.is_empty() {
+        let latest = latest_run(log_dir).map_err(fail)?;
+        for (path, error) in &latest.skipped {
+            eprintln!("warning: left out {} (can't read it: {error}); if it belongs to the latest run, that run is incomplete here", path.display());
+        }
+        latest.logs
+    } else {
+        logs.iter().map(|p| read_eval_log(p, false)).collect::<Result<Vec<_>, _>>().map_err(fail)?
+    };
     if loaded.is_empty() {
         return Err(fail(format!("no logs in {}", log_dir.display())));
     }
