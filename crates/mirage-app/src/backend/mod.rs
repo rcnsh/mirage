@@ -2,9 +2,9 @@
 //! service, the environment library, eval logs, jobs and Inspect View.
 //!
 //! Screens call it from worker threads ([`crate::bridge::Bridge`]); every call blocks until its
-//! answer is ready. Runs answer with `mirage_eval`'s typed view data; the other calls still answer
-//! with the JSON shapes the Python daemon's control API sent, which the screens parse
-//! (`crate::model`).
+//! answer is ready. Every call answers with typed view data, the owning crate's own types where
+//! they fit (`crate::model` says which); JSON is left to the files on disk, the gateway's control
+//! API and `mirage mcp`.
 
 pub mod engines;
 pub mod gateway;
