@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use rune::{Anim, AppSpec, Chrome, Cx, El, Tx, row, text};
+use rune::{AppSpec, Chrome, Cx, El, Tx, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, Kit, Placement, Tooltip, TooltipAppearance, TooltipStyle};
 
@@ -16,6 +16,9 @@ use crate::settings::OnClose;
 use crate::state::{Screen, State};
 use crate::theme;
 use crate::ui;
+
+/// Wide enough for the longest screen name ("Environments") at the default text size.
+const TITLE_WIDTH: f32 = 160.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
@@ -34,9 +37,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     ui::context::view(s, &k, &mut layer);
     screens::run_sheet::view(s, &k, &mut layer);
     let main = rune::col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(gateway_bar(s, &k, &mut layer)).child(rune::col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
-    // The title snaps to the new screen's name: springing its frame between names of different
-    // widths made it slide and squash on every switch.
-    let title = text(s.screen.title()).key("title").font(theme::display(fk.ty.ui_medium)).color(fk.c.text_base).truncate().frame_motion(Anim::INSTANT);
+    // The title crossfades in a fixed-width box. Each screen's name is its own layer, keyed by
+    // the screen and pinned over the whole box, so the old name fades out where it stood while
+    // the new one fades in (the default enter and exit fade). A plain text in the toolbar's
+    // centre slot made the slot resize to each name's width and spring there, sliding the
+    // title back and forth on every switch.
+    let name = text(s.screen.title()).font(theme::display(fk.ty.ui_medium)).color(fk.c.text_base).truncate();
+    let layer_of_name = row().key(format!("title-{}", s.screen.key())).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).min_w(0.0).center().child(name);
+    let title = row().key("title").w(fk.text_size(TITLE_WIDTH)).h_full().min_w(0.0).shrink().child(layer_of_name);
     let split = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &fk))
         .toolbar(Toolbar::new().center(title).label(s.screen.title()))
