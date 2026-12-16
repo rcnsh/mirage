@@ -108,7 +108,18 @@ pub struct ChatScreen {
     pub deleting: Option<String>,
     pub new_environment: Option<String>,
     pub new_environment_pick: SelectState,
-    pub new_model: TextEdit,
+    /// The model a new chat runs, in the form `mirage run -m` takes (`sonnet-5-5`).
+    pub new_model: String,
+    pub new_model_pick: SelectState,
+    /// The slug being typed once "Custom slug…" is picked; `None` shows the list.
+    pub new_model_custom: Option<TextEdit>,
+    /// The models the engines' credentials can use, and where the list came from; `None` until it loads.
+    pub models: Option<Result<(mirage_model::ModelList, String), String>>,
+    pub models_loading: bool,
+    /// Counts fetches of `models`, so only the latest one's answer lands.
+    pub models_gen: u64,
+    /// The list shows the older models, not one row standing for them.
+    pub models_older: bool,
     pub new_engine: usize,
     pub new_web: usize,
     pub new_error: Option<String>,
@@ -247,7 +258,13 @@ impl State {
                 deleting: None,
                 new_environment: None,
                 new_environment_pick: SelectState::default(),
-                new_model: TextEdit::new("sonnet-5-5"),
+                new_model: "sonnet-5-5".into(),
+                new_model_pick: SelectState::default(),
+                new_model_custom: None,
+                models: None,
+                models_loading: false,
+                models_gen: 0,
+                models_older: false,
                 new_engine: 0,
                 new_web: 0,
                 new_error: None,
@@ -423,7 +440,11 @@ impl State {
         }
         self.screen = screen;
         match screen {
-            Screen::Chat => crate::screens::chat::load_list(self),
+            Screen::Chat => {
+                crate::screens::chat::load_list(self);
+                // Fetched each time, so a new key or a newly released model shows without a restart.
+                crate::screens::chat::load_models(self);
+            }
             Screen::Connections => {
                 self.load_environments();
                 crate::screens::connections::refresh(self);
@@ -448,7 +469,13 @@ impl State {
         match self.screen {
             Screen::Connections if self.tick.is_multiple_of(2) => crate::screens::connections::refresh(self),
             Screen::Launcher if self.tick.is_multiple_of(3) => crate::screens::launcher::load_jobs(self),
-            Screen::Chat if self.tick.is_multiple_of(10) => crate::screens::chat::load_list(self),
+            Screen::Chat if self.tick.is_multiple_of(10) => {
+                crate::screens::chat::load_list(self);
+                // The keys arrive after launch, so a list that failed for want of them is tried again.
+                if matches!(self.chat.models, Some(Err(_))) && !self.chat.models_loading && self.chat.new_model_custom.is_none() {
+                    crate::screens::chat::load_models(self);
+                }
+            }
             Screen::Settings => {
                 changed |= crate::screens::settings::settle(self);
                 if self.tick.is_multiple_of(2) {

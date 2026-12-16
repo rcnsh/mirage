@@ -324,3 +324,35 @@ fn google_via_serper_opens_its_own_key_under_the_list() {
     assert!(rt.find("settings-serper-pending").is_none());
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Set in your shell. Unset SERPER_API_KEY to remove it.")));
 }
+
+#[test]
+fn the_model_list_offers_a_custom_slug_and_keeps_it() {
+    use rune::{Key, KeyEvent, Mods};
+    let mut rt = scene("chat-models", false);
+    assert!(rt.find("new-model-option-sonnet-5-5").is_some(), "the list holds the account's models");
+    assert!(rt.find("new-model-option-opus-4-8").is_none(), "older models wait behind one row");
+    rt.click("new-model-option-+older");
+    rt.frame(DT);
+    assert!(rt.find("new-model-option-opus-5").is_some(), "the row shows them in place, the list still open");
+    rt.state.chat.models_older = false;
+    rt.frame(DT);
+    rt.click("new-model-option-+custom");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.new_model_custom.as_ref().map(|e| e.text.as_str()), Some("sonnet-5-5"), "the field starts from the picked model");
+    rt.state.chat.new_model_custom = Some(rune::TextEdit::new(""));
+    rt.frame(DT);
+    rt.click("new-model");
+    for ch in "claude-sonnet-5-5-preview".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.chat.new_model_custom.as_ref().map(|e| e.text.as_str()), Some("claude-sonnet-5-5-preview"));
+    rt.click("new-model-list");
+    rt.frame(DT);
+    assert!(rt.state.chat.new_model_custom.is_none());
+    assert_eq!(rt.state.chat.new_model, "claude-sonnet-5-5-preview", "back on the list, the typed slug stays picked");
+    assert!(rt.find("new-model-option-claude-sonnet-5-5-preview").is_none(), "the list is closed");
+    rt.click("new-model-trigger");
+    rt.frame(DT);
+    assert!(rt.find("new-model-option-claude-sonnet-5-5-preview").is_some(), "a slug not in the list shows under Custom");
+}

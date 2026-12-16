@@ -240,3 +240,53 @@ async fn bearer_auth_sends_the_oauth_beta() {
     assert!(seen[0].0.get("x-api-key").is_none());
     assert_eq!(seen[0].0["anthropic-beta"], "oauth-2025-04-20,thinking-binding-controls-2026-08-01");
 }
+
+#[tokio::test]
+async fn list_models_follows_pages_with_the_clients_credentials() {
+    use axum::extract::Query;
+    use axum::routing::get;
+    use std::collections::HashMap;
+
+    /// Each request's authorization, anthropic-beta and after_id.
+    type Asked = Vec<(Option<String>, Option<String>, Option<String>)>;
+    let seen: Arc<Mutex<Asked>> = Arc::default();
+    let log = seen.clone();
+    let app = Router::new().route(
+        "/v1/models",
+        get(move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| {
+            let log = log.clone();
+            async move {
+                let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                log.lock().unwrap().push((h("authorization"), h("anthropic-beta"), q.get("after_id").cloned()));
+                let body = if !q.contains_key("after_id") {
+                    r#"{"data":[{"id":"claude-sonnet-5-5","display_name":"Claude Sonnet 5.5","created_at":"2026-09-28T00:00:00Z","owned_by":"anthropic"}],"has_more":true,"last_id":"claude-sonnet-5-5"}"#
+                } else {
+                    r#"{"data":[{"id":"claude-sonnet-5","display_name":"Claude Sonnet 5","created_at":"2026-07-01T00:00:00Z"},{"id":"claude-gemini","owned_by":"antigravity"}],"has_more":false}"#
+                };
+                axum::Json(serde_json::from_str::<Value>(body).unwrap())
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = Client::new(ClientConfig::new(format!("http://{addr}"), Auth::Bearer("tok".into()))).unwrap();
+
+    let list = client.list_models().await.unwrap();
+    assert_eq!(list.latest.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-sonnet-5-5"]);
+    assert_eq!(list.older.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-sonnet-5"]);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0.as_deref(), Some("Bearer tok"));
+    assert_eq!(seen[0].1.as_deref(), Some(mirage_model::OAUTH_BETA));
+    assert_eq!(seen[1].2.as_deref(), Some("claude-sonnet-5-5"));
+}
+
+#[tokio::test]
+async fn list_models_fails_at_once_when_nothing_listens() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let client = Client::new(ClientConfig::new(format!("http://127.0.0.1:{port}"), Auth::ApiKey("k".into()))).unwrap();
+    let started = Instant::now();
+    assert!(client.list_models().await.is_err());
+    assert!(started.elapsed() < Duration::from_secs(2), "a picker waits on this, so it isn't retried like a reply");
+}

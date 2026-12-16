@@ -433,6 +433,12 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
     s.net(
         move |b| b.set_key(kind, (!remove).then_some(value.as_str())),
         move |s, _, r| {
+            if kind == KeyKind::Anthropic && r.is_ok() {
+                // Another key can use other models; a fetch on the old key is dropped when it lands.
+                s.chat.models = None;
+                s.chat.models_gen += 1;
+                s.chat.models_loading = false;
+            }
             if let Some(b) = s.backend().cloned() {
                 refresh_from(&mut s.settings, &b);
             }

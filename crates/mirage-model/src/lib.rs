@@ -5,6 +5,7 @@
 mod client;
 mod config;
 mod error;
+mod models;
 pub mod names;
 mod scripted;
 pub mod stream;
@@ -14,6 +15,7 @@ pub mod types;
 pub use client::{API_VERSION, Auth, Backoff, Client, ClientConfig, OAUTH_BETA};
 pub use config::{DEFAULT_MAX_TOKENS, THINKING_BINDING_BETA};
 pub use error::{CONTENT_FILTER_REFUSAL, Error};
+pub use models::{ModelInfo, ModelList};
 pub use scripted::{DEFAULT_REPLY, ScriptedModel};
 pub use stream::{Accumulator, SseDecoder, StreamEvent, decode_sse, events_for};
 pub use tool_loop::{LoopConfig, LoopEnd, LoopError, LoopOutcome, Model, ToolError, ToolExecutor, run_tool_loop, tool_result};

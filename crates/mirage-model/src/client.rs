@@ -10,6 +10,7 @@ use rand::Rng;
 use reqwest::header::{HeaderMap, HeaderValue};
 
 use crate::error::Error;
+use crate::models::{ModelList, Page};
 use crate::names::API_URL;
 use crate::stream::{Accumulator, SseDecoder, StreamEvent};
 use crate::tool_loop::Model;
@@ -17,6 +18,9 @@ use crate::types::{Request, Response};
 
 /// The `anthropic-version` header: what the Python SDK (anthropic 2.21) under Inspect sent for mirage.
 pub const API_VERSION: &str = "2026-10-21";
+
+/// How long one page of `/v1/models` may take.
+const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The beta the API wants alongside an OAuth bearer token; the SDK adds it whenever it sends `ANTHROPIC_AUTH_TOKEN`.
 pub const OAUTH_BETA: &str = "oauth-2025-04-20";
@@ -147,6 +151,10 @@ impl Client {
     }
 
     pub fn headers(&self, request: &Request) -> HeaderMap {
+        self.headers_with(&request.betas)
+    }
+
+    fn headers_with(&self, request_betas: &[String]) -> HeaderMap {
         let mut headers = HeaderMap::new();
         let mut put = |name: &'static str, value: &str| {
             if let Ok(v) = HeaderValue::from_str(value) {
@@ -161,7 +169,7 @@ impl Client {
             Auth::None => {}
         }
         let mut betas: Vec<&str> = Vec::new();
-        for beta in self.config.betas.iter().chain(&request.betas) {
+        for beta in self.config.betas.iter().chain(request_betas) {
             if !betas.contains(&beta.as_str()) {
                 betas.push(beta);
             }
@@ -199,6 +207,38 @@ impl Client {
                 result => return result,
             }
         }
+    }
+
+    /// Every model these credentials can use, following the pages (`GET /v1/models`). Tried once, with
+    /// a short deadline: a picker waits on it, and its caller decides when to ask again.
+    pub async fn list_models(&self) -> Result<ModelList, Error> {
+        let mut models = Vec::new();
+        let mut after: Option<String> = None;
+        // A guard against a server whose `has_more` never ends; the API lists a few dozen.
+        for _ in 0..20 {
+            let page: Page = async {
+                let mut url = url::Url::parse(&format!("{}/v1/models", self.config.base_url)).map_err(|e| Error::Config(e.to_string()))?;
+                url.query_pairs_mut().append_pair("limit", "1000");
+                if let Some(after) = &after {
+                    url.query_pairs_mut().append_pair("after_id", after);
+                }
+                let response = self.http.get(url).headers(self.headers_with(&[])).timeout(LIST_TIMEOUT).send().await?;
+                let status = response.status();
+                if !status.is_success() {
+                    let headers = response.headers().clone();
+                    return Err(Error::from_response(status.as_u16(), &headers, response.text().await.unwrap_or_default()));
+                }
+                Ok::<_, Error>(serde_json::from_slice(&response.bytes().await?)?)
+            }
+            .await?;
+            let next = page.last_id.clone().or_else(|| page.data.last().map(|m| m.id.clone()));
+            models.extend(page.data);
+            match next {
+                Some(next) if page.has_more && after.as_deref() != Some(next.as_str()) => after = Some(next),
+                _ => break,
+            }
+        }
+        Ok(ModelList::new(models))
     }
 
     /// One reply, not streamed. Retried on rate limits, overload and server errors.

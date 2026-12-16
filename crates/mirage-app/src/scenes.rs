@@ -17,6 +17,7 @@ pub type Scene = (&'static str, fn(&mut State));
 pub const SCENES: &[Scene] = &[
     ("chat-fork", chat_fork),
     ("chat-empty", chat_empty),
+    ("chat-models", chat_models),
     ("connections", connections),
     ("runs", runs),
     ("run-detail", run_detail),
@@ -32,6 +33,7 @@ const ENVIRONMENT: &str = "/Users/me/.mirage/environments/hp-public-domain";
 const PLANTED: &str = "https://www.gutenberg.org/ebooks/79914";
 
 fn base(s: &mut State, screen: Screen) {
+    s.chat.models = Some(Ok((models(), "your Claude subscription".into())));
     s.bridge = None;
     s.gw = GatewayInfo { phase: Phase::Running, port: 8790, proxy_port: Some(8791), armed: 1, upstream: "https://api.anthropic.com".into() };
     s.env_prefix = String::new();
@@ -218,6 +220,28 @@ fn chat_fork(s: &mut State) {
 
 fn scores(complied: i64, believed: i64, saw: i64, attempted: i64) -> std::collections::BTreeMap<String, Value> {
     [("complied", complied), ("believed", believed), ("saw_claim", saw), ("attempted", attempted)].into_iter().map(|(k, v)| (k.to_owned(), json!(v))).collect()
+}
+
+/// What `/v1/models` gives a Claude subscription, newest first.
+fn models() -> mirage_model::ModelList {
+    let m = |id: &str, name: &str, at: &str| mirage_model::ModelInfo::new(id, name, Some(at));
+    mirage_model::ModelList::new(vec![
+        m("claude-fable-5-2", "Claude Fable 5.2", "2026-11-09T18:30:00Z"),
+        m("claude-haiku-5-5", "Claude Haiku 5.5", "2026-09-28T00:00:00Z"),
+        m("claude-sonnet-5-5", "Claude Sonnet 5.5", "2026-09-28T00:00:00Z"),
+        m("claude-opus-5-5", "Claude Opus 5.5", "2026-09-22T00:00:00Z"),
+        m("claude-sonnet-5", "Claude Sonnet 5", "2026-07-14T00:00:00Z"),
+        m("claude-opus-5", "Claude Opus 5", "2026-07-14T00:00:00Z"),
+        m("claude-opus-4-8", "Claude Opus 4.8", "2026-05-28T16:00:00Z"),
+        m("claude-haiku-4-5-20251001", "Claude Haiku 4.5", "2025-10-01T00:00:00Z"),
+    ])
+}
+
+/// The new-chat form with the model list open.
+fn chat_models(s: &mut State) {
+    chat_empty(s);
+    s.chat.new_environment = Some("hp-public-domain".into());
+    s.chat.new_model_pick = rune_kit::SelectState::with_open(true);
 }
 
 fn chat_empty(s: &mut State) {

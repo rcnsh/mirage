@@ -553,6 +553,11 @@ impl Backend {
         true
     }
 
+    /// The models the chat engines' credentials can use (`GET /v1/models`) and where they came from.
+    pub fn models(&self) -> Result<(mirage_model::ModelList, String), String> {
+        self.block(self.0.model.list())?
+    }
+
     pub fn chat_list(&self) -> Result<Value, String> {
         serde_json::to_value(self.chats().list()).map_err(err)
     }

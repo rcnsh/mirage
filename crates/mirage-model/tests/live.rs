@@ -55,3 +55,12 @@ async fn runs_a_tool_loop() {
     assert!(outcome.responses.len() >= 2, "the model called the tool");
     assert!(outcome.last_reply().unwrap().text().contains("mirage"));
 }
+
+#[tokio::test]
+#[ignore = "calls the real API"]
+async fn lists_the_credentials_models() {
+    let list = Client::from_env().unwrap().list_models().await.unwrap();
+    println!("latest: {:?}", list.latest.iter().map(|m| m.short()).collect::<Vec<_>>());
+    println!("older: {:?}", list.older.iter().map(|m| m.short()).collect::<Vec<_>>());
+    assert!(list.find(MODEL).is_some(), "{MODEL} is listed");
+}

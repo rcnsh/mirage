@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use mirage_chat::{ClaudeCodeEngine, Engine, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit, WebLive};
-use mirage_model::{Auth, Client, ClientConfig, Model, Request, Response};
+use mirage_model::{Auth, Client, ClientConfig, Model, ModelList, Request, Response};
 
 /// The Anthropic API, where a key from Settings goes.
 pub const API_URL: &str = "https://api.anthropic.com";
@@ -31,6 +31,18 @@ impl SettingsModel {
 
     fn current(&self) -> Result<Client, String> {
         self.client.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The models these credentials can use, and where the list came from, for the model picker.
+    pub async fn list(&self) -> Result<(ModelList, String), String> {
+        let client = self.current()?;
+        let source = match &client.config().auth {
+            Auth::ApiKey(_) if client.config().base_url == API_URL => "your Anthropic API key".to_owned(),
+            _ if client.config().base_url == API_URL => "your Claude subscription".to_owned(),
+            _ => client.config().base_url.trim_start_matches("https://").trim_start_matches("http://").to_owned(),
+        };
+        let list = client.list_models().await.map_err(|e| e.to_string())?;
+        Ok((list, source))
     }
 }
 

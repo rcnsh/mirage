@@ -212,7 +212,10 @@ pub fn create(s: &mut State) {
         s.chat.new_error = Some("pick an environment".into());
         return;
     };
-    let model = s.chat.new_model.text.trim().to_owned();
+    let model = match &s.chat.new_model_custom {
+        Some(edit) => edit.text.trim().to_owned(),
+        None => s.chat.new_model.trim().to_owned(),
+    };
     if model.is_empty() {
         s.chat.new_error = Some("give a model".into());
         return;
@@ -236,6 +239,126 @@ pub fn create(s: &mut State) {
             }
         },
     );
+}
+
+/// Fetches the models the engines' credentials can use, for the new-chat form's list.
+/// A fetch started before another (a key saved meanwhile, the screen opened again) is dropped when it lands.
+pub fn load_models(s: &mut State) {
+    s.chat.models_gen += 1;
+    let mine = s.chat.models_gen;
+    s.chat.models_loading = true;
+    s.net(
+        |b| b.models(),
+        move |s, _, r| {
+            if s.chat.models_gen != mine {
+                return;
+            }
+            s.chat.models_loading = false;
+            s.chat.models = Some(r);
+        },
+    );
+}
+
+/// The option that swaps the list for a text field.
+const CUSTOM: &str = "+custom";
+/// The option that shows the older models in place (a select has no submenu).
+const OLDER: &str = "+older";
+
+/// "Claude Sonnet 5.5" reads as "Sonnet 5.5" in a list that holds only Claude models.
+fn model_label(m: &mirage_model::ModelInfo) -> String {
+    m.label().strip_prefix("Claude ").unwrap_or(m.label()).to_owned()
+}
+
+/// The model field: a list from the credentials, with "Custom slug…" to type one. While the list
+/// loads or when it can't, the select holds the current model and "Custom slug…", so a chat can always start.
+fn model_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let list = match &s.chat.models {
+        Some(Ok((list, source))) if !list.is_empty() => Some((list, source)),
+        _ => None,
+    };
+    if let Some(edit) = &s.chat.new_model_custom {
+        let back = list.map(|_| {
+            Button::new("List")
+                .variant(ButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Small)
+                .help("Pick from the models your credentials can use")
+                .on_press(|s: &mut State| {
+                    if let Some(edit) = s.chat.new_model_custom.take() {
+                        let typed = edit.text.trim();
+                        if !typed.is_empty() {
+                            s.chat.new_model = typed.to_owned();
+                        }
+                    }
+                })
+                .build(k)
+                .key("new-model-list")
+        });
+        let mut field = row().w_full().gap(6.0).items_center().child(
+            TextInput::new(edit)
+                .placeholder("Model slug, such as sonnet-5-5")
+                .on_edit(|s: &mut State| s.chat.new_model_custom.get_or_insert_with(|| rune::TextEdit::new("")))
+                .build(k)
+                .key("new-model")
+                .grow(1.0),
+        );
+        if let Some(back) = back {
+            field = field.child(back);
+        }
+        let note = match &s.chat.models {
+            Some(Err(e)) => ui::faint(k, format!("Couldn't list models ({}). Type a slug.", ui::clip(e, 80))),
+            None | Some(Ok(_)) if list.is_none() && s.chat.models_loading => ui::faint(k, "Loading models…"),
+            _ => ui::faint(k, "Custom slug, as mirage run -m takes it"),
+        };
+        return col().w_full().gap(4.0).child(field).child(note);
+    }
+    let mut options: Vec<rune_kit::SelectOption> = Vec::new();
+    let current = s.chat.new_model.trim();
+    let mut current_id = current.to_owned();
+    if let Some((list, _)) = list {
+        options.extend(list.latest.iter().map(|m| rune_kit::SelectOption::new(m.short(), model_label(m)).group("Latest")));
+        let found = list.find(current);
+        // An older model that is picked shows the older ones, so the picked row is in the list.
+        let older_shown = s.chat.models_older || found.is_some_and(|m| list.older.contains(m));
+        if older_shown {
+            options.extend(list.older.iter().map(|m| rune_kit::SelectOption::new(m.short(), model_label(m)).group("Older")));
+        } else if !list.older.is_empty() {
+            options.push(rune_kit::SelectOption::new(OLDER, format!("{} older models…", list.older.len())).group("Latest"));
+        }
+        match found {
+            Some(m) => current_id = m.short().to_owned(),
+            None => options.push(rune_kit::SelectOption::new(current, current).group("Custom")),
+        }
+    } else {
+        options.push(rune_kit::SelectOption::new(current, current).group("Custom"));
+    }
+    options.push(rune_kit::SelectOption::new(CUSTOM, "Custom slug…").group("Custom"));
+    let select = Select::options("new-model", options)
+        .placeholder("Model")
+        .label("Model")
+        .current(Some(&current_id))
+        .open_state(&s.chat.new_model_pick, |s: &mut State| &mut s.chat.new_model_pick)
+        .on_choose(|s: &mut State, v: &str, _: &mut Tx| {
+            if v == CUSTOM {
+                s.chat.new_model_custom = Some(rune::TextEdit::new(&s.chat.new_model));
+            } else if v == OLDER {
+                s.chat.models_older = true;
+                s.chat.new_model_pick.open();
+            } else {
+                s.chat.new_model = v.to_owned();
+            }
+        })
+        .appearance(rune_kit::SelectAppearance::Field)
+        // Tall enough for each family's newest, the older row and "Custom slug…" without scrolling.
+        .max_height(360.0)
+        .fill()
+        .build(k, layer);
+    let note = match (&s.chat.models, s.chat.models_loading) {
+        (None, true) => ui::faint(k, "Loading models…"),
+        (Some(Ok((list, source))), _) => ui::faint(k, format!("{} models from {source}", list.len())),
+        (Some(Err(e)), _) => ui::faint(k, format!("Couldn't list models ({})", ui::clip(e, 80))),
+        (None, false) => rune::el(),
+    };
+    col().w_full().gap(4.0).child(select).child(note)
 }
 
 pub fn open_rename(s: &mut State, id: &str) {
@@ -436,6 +559,7 @@ fn new_chat_form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .appearance(rune_kit::SelectAppearance::Field)
         .fill()
         .build(k, layer);
+    let model = model_field(s, k, layer);
     let mut form = col()
         .key("new-chat")
         .w_full()
@@ -444,7 +568,7 @@ fn new_chat_form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .border(1.0, k.c.border_weak)
         .child(ui::label(k, "New chat"))
         .child(environment)
-        .child(TextInput::new(&s.chat.new_model).placeholder("Model").on_edit(|s: &mut State| &mut s.chat.new_model).build(k).key("new-model"))
+        .child(model)
         .child(SegmentedControl::new(&ENGINES, Some(s.chat.new_engine)).label("Engine").width(Some(266.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_engine = i).build(k).key("new-engine"))
         .child(SegmentedControl::new(&WEBS, Some(s.chat.new_web)).label("Starting web").width(Some(266.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = i).build(k).key("new-web"));
     if let Some(e) = &s.chat.new_error {

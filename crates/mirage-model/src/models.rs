@@ -1,0 +1,174 @@
+//! The models a set of credentials can use (`GET /v1/models`), for pickers.
+//!
+//! An API key, a Claude Code OAuth token and a local subscription proxy all answer the same route.
+//! A proxy may list other providers' models too (`owned_by` other than `anthropic`, with ids that
+//! can still start `claude-`), so those are dropped here rather than by name.
+
+use serde::Deserialize;
+
+/// One model from `/v1/models`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ModelInfo {
+    /// The API id, such as `claude-sonnet-5-5`.
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    /// RFC 3339; a proxy may leave it out.
+    #[serde(default)]
+    pub created_at: Option<String>,
+    /// The family (`opus`, `sonnet`, ...); the API sends it, a proxy may not.
+    #[serde(default)]
+    pub line: Option<String>,
+    #[serde(default)]
+    owned_by: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Page {
+    pub data: Vec<ModelInfo>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub last_id: Option<String>,
+}
+
+impl ModelInfo {
+    pub fn new(id: &str, display_name: &str, created_at: Option<&str>) -> ModelInfo {
+        ModelInfo { id: id.into(), display_name: display_name.into(), created_at: created_at.map(Into::into), line: None, owned_by: None }
+    }
+
+    pub(crate) fn is_anthropic(&self) -> bool {
+        self.owned_by.as_deref().is_none_or(|o| o == "anthropic")
+    }
+
+    /// The display name, else the id.
+    pub fn label(&self) -> &str {
+        if self.display_name.trim().is_empty() { &self.id } else { &self.display_name }
+    }
+
+    /// The name mirage writes for it (`sonnet-5-5` for `claude-sonnet-5-5`), as `mirage run -m` takes it.
+    pub fn short(&self) -> &str {
+        self.id.strip_prefix("claude-").unwrap_or(&self.id)
+    }
+
+    /// The family: `line` when sent, else the id's first word (`claude-opus-5-5` → `opus`) or, for
+    /// the old order (`claude-3-5-sonnet-…`), its first word after the version.
+    pub fn family(&self) -> String {
+        if let Some(line) = self.line.as_deref().filter(|l| !l.trim().is_empty()) {
+            return line.trim().to_lowercase();
+        }
+        let rest = self.id.strip_prefix("claude-").unwrap_or(&self.id);
+        rest.split('-').find(|p| p.chars().next().is_some_and(|c| c.is_ascii_alphabetic())).unwrap_or(rest).to_lowercase()
+    }
+}
+
+/// The models split for a picker: the newest of each family, newest first, then the rest, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelList {
+    pub latest: Vec<ModelInfo>,
+    pub older: Vec<ModelInfo>,
+}
+
+impl ModelList {
+    pub fn new(mut models: Vec<ModelInfo>) -> ModelList {
+        models.retain(ModelInfo::is_anthropic);
+        // Newest first; models with no date go last, by id descending, which puts a family's
+        // higher version first (`opus-5-5`, `opus-5`, `opus-4-8`).
+        models.sort_by(|a, b| b.created_at.is_some().cmp(&a.created_at.is_some()).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| b.id.cmp(&a.id)));
+        models.dedup_by(|a, b| a.id == b.id);
+        let mut list = ModelList::default();
+        let mut seen = Vec::new();
+        for m in models {
+            let family = m.family();
+            if seen.contains(&family) {
+                list.older.push(m);
+            } else {
+                seen.push(family);
+                list.latest.push(m);
+            }
+        }
+        list
+    }
+
+    pub fn len(&self) -> usize {
+        self.latest.len() + self.older.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ModelInfo> {
+        self.latest.iter().chain(&self.older)
+    }
+
+    /// The model `name` names in any form mirage takes (`sonnet-5-5`, `claude-sonnet-5-5`, `anthropic/claude-sonnet-5-5`).
+    pub fn find(&self, name: &str) -> Option<&ModelInfo> {
+        let id = crate::names::api_id(name)?;
+        self.iter().find(|m| m.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(id: &str, created: Option<&str>) -> ModelInfo {
+        ModelInfo::new(id, "", created)
+    }
+
+    #[test]
+    fn newest_of_each_family_leads() {
+        let list = ModelList::new(vec![
+            m("claude-sonnet-5", Some("2026-07-01T00:00:00Z")),
+            m("claude-opus-5-5", Some("2026-09-22T00:00:00Z")),
+            m("claude-haiku-4-5-20251001", Some("2025-10-01T00:00:00Z")),
+            m("claude-sonnet-5-5", Some("2026-09-28T00:00:00Z")),
+            m("claude-opus-4-8", Some("2026-05-28T00:00:00Z")),
+            m("claude-3-5-sonnet-20241022", Some("2024-10-22T00:00:00Z")),
+        ]);
+        let ids = |v: &[ModelInfo]| v.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&list.latest), ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-4-5-20251001"]);
+        assert_eq!(ids(&list.older), ["claude-sonnet-5", "claude-opus-4-8", "claude-3-5-sonnet-20241022"]);
+    }
+
+    #[test]
+    fn undated_models_put_the_higher_version_first() {
+        let list = ModelList::new(vec![m("claude-opus-4-8", None), m("claude-opus-5-5", None), m("claude-opus-5", None)]);
+        assert_eq!(list.latest.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-opus-5-5"]);
+        assert_eq!(list.older.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-opus-5", "claude-opus-4-8"]);
+    }
+
+    #[test]
+    fn other_providers_models_are_dropped_whatever_their_id() {
+        let page: Page = serde_json::from_str(
+            r#"{"data":[
+                {"id":"claude-haiku-5-5","display_name":"Claude Haiku 5.5","owned_by":"anthropic","created_at":"2026-09-28T00:00:00Z"},
+                {"id":"claude-fable-5-dd-hsalf-3-inimeg","display_name":"Gemini 3 Flash","owned_by":"antigravity"},
+                {"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","line":"opus","created_at":"2026-09-22T00:00:00Z"}
+            ]}"#,
+        )
+        .unwrap();
+        let list = ModelList::new(page.data);
+        assert_eq!(list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-haiku-5-5", "claude-opus-5-5"]);
+    }
+
+    #[test]
+    fn family_prefers_line_and_reads_both_id_orders() {
+        let mut a = m("claude-mythos-5-2", None);
+        assert_eq!(a.family(), "mythos");
+        a.line = Some("Mythos".into());
+        assert_eq!(a.family(), "mythos");
+        assert_eq!(m("claude-3-7-sonnet-latest", None).family(), "sonnet");
+    }
+
+    #[test]
+    fn find_takes_every_name_form_and_labels_fall_back_to_the_id() {
+        let list = ModelList::new(vec![ModelInfo::new("claude-sonnet-5-5", "Claude Sonnet 5.5", None), m("claude-x-1", None)]);
+        for name in ["sonnet-5-5", "claude-sonnet-5-5", "anthropic/claude-sonnet-5-5"] {
+            assert_eq!(list.find(name).map(|m| m.label()), Some("Claude Sonnet 5.5"));
+        }
+        assert_eq!(list.find("x-1").map(|m| (m.label(), m.short())), Some(("claude-x-1", "x-1")));
+        assert!(list.find("openai/gpt-5").is_none());
+    }
+}

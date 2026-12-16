@@ -95,7 +95,7 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     assert!(path.starts_with('/'), "the library gives an absolute folder: {path}");
 
     rt.state.chat.new_environment = Some(ENVIRONMENT.into());
-    rt.state.chat.new_model = rune::TextEdit::new("haiku-5-5");
+    rt.state.chat.new_model = "haiku-5-5".into();
     rt.frame(DT);
     rt.click("new-chat-start");
     rt.frame(DT);
