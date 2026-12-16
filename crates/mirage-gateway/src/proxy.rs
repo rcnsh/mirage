@@ -185,7 +185,7 @@ impl Gateway {
             }
         };
         if get {
-            self.note_fetch(&rule.id, session, url);
+            self.note_fetch(session, url, &page.body);
         }
         let content_length = page.body.len();
         Some(ProxyReply { status: page.status, content_type: page.content_type, body: if get { page.body } else { Vec::new() }, content_length })

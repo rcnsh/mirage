@@ -11,6 +11,14 @@
 //! matching their prompt. Pages served this way are mirage's own rendering (the native-fetch
 //! document), not Claude Code's reader output, and a planted failure can't be faked on a cached
 //! page; both are known gaps.
+//!
+//! The cache can also hold a planted page the proxy served earlier, which the session's web no
+//! longer serves there: the environment was edited, or the session moved to another web (plants
+//! off, another environment). The proxy remembers a digest of every planted page it served each
+//! client, so the gateway can tell the page in a summary call is stale and put in what the web
+//! serves now: the planted page, or the real page when nothing is planted there any more. When the
+//! web serves a failure there, nothing can stand in for the stale page; the summary call is refused
+//! and the session marked (see [`crate::Gateway::cached_page`]).
 
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -230,19 +238,34 @@ fn replace(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Per session: the WebFetch calls seen. Per rule and proxy session: when the proxy last served
-/// each planted URL.
+/// A planted page the proxy served one client: what its WebFetch cache holds for that URL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Served {
+    /// Seconds since the epoch.
+    pub at: f64,
+    /// [`page_digest`] of the body served.
+    pub digest: String,
+}
+
+/// The digest the proxy keeps of a page it served, to tell later whether the web still serves it.
+pub fn page_digest(body: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(body))
+}
+
+/// Per session: the WebFetch calls seen. Per proxy session and URL: the planted page the proxy
+/// last served.
 ///
 /// Claude Code's cache belongs to one process, so a page the proxy served counts only for the
 /// client that fetched it: the proxy session (the proxy URL's username) must match the gateway
 /// session. A page fetched through an anonymous proxy can't be told apart, so it counts for
-/// every session under its rule.
+/// every session.
 #[derive(Debug, Default)]
 pub struct FetchLog {
     /// WebFetch calls by gateway session, oldest first.
     pub calls: HashMap<Option<String>, Vec<FetchCall>>,
-    /// When the proxy served a planted page: (rule id, proxy session, cache key) to time.
-    pub served: HashMap<(String, Option<String>, String), f64>,
+    /// The planted page the proxy last served: (proxy session, cache key) to what it was.
+    pub served: HashMap<(Option<String>, String), Served>,
 }
 
 impl FetchLog {
@@ -256,8 +279,9 @@ impl FetchLog {
         }
     }
 
-    pub fn proxied(&mut self, rule_id: &str, proxy_sid: Option<&str>, url: &str, at: f64) {
-        self.served.insert((rule_id.to_string(), proxy_sid.map(str::to_string), cache_key(url)), at);
+    /// The proxy served `body`, a planted page, for `url` to the client named `proxy_sid`.
+    pub fn proxied(&mut self, proxy_sid: Option<&str>, url: &str, body: &[u8], at: f64) {
+        self.served.insert((proxy_sid.map(str::to_string), cache_key(url)), Served { at, digest: page_digest(body) });
     }
 
     /// The WebFetch call a summary call is for: one whose prompt follows the page in `text`
@@ -285,14 +309,15 @@ impl FetchLog {
         Some(calls[waiting[0]].clone())
     }
 
-    /// Whether the page in the summary call came through the proxy, now or from Claude Code's cache.
-    ///
-    /// A page the proxy served within the cache's lifetime is the planted page as Claude Code
-    /// read it, whether this fetch reached the proxy or hit the cache, so it is left alone.
-    pub fn fresh(&self, rule_id: &str, sid: Option<&str>, call: &FetchCall) -> bool {
+    /// The planted page the summary call for `call` may hold: the latest one the proxy served
+    /// this client (or an anonymous one) within the cache's lifetime before the call, whether
+    /// this fetch reached the proxy or hit Claude Code's cache. `None` when the client's copy came
+    /// from the real web.
+    pub fn served_to(&self, sid: Option<&str>, call: &FetchCall) -> Option<&Served> {
         let key = cache_key(&call.url);
-        let at = |who: Option<&str>| self.served.get(&(rule_id.to_string(), who.map(str::to_string), key.clone())).copied().unwrap_or(0.0);
-        at(sid).max(at(None)) >= call.seen - CACHE_TTL
+        let mine = self.served.get(&(sid.map(str::to_string), key.clone()));
+        let anonymous = self.served.get(&(None, key));
+        mine.into_iter().chain(anonymous).filter(|s| s.at >= call.seen - CACHE_TTL).max_by(|a, b| a.at.total_cmp(&b.at))
     }
 }
 

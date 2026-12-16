@@ -84,6 +84,11 @@ pub struct Session {
     pub requests: u64,
     /// Requests answered from the fake web.
     pub served: u64,
+    /// URLs whose page the client's own cache held from another web or an earlier edit, where the
+    /// web it is on now serves a failure, so nothing could replace it: its fetch of the page was
+    /// refused, and a comparison through this session can't be trusted until its client restarts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale: Vec<String>,
     /// The latest main request's messages: the conversation so far, as the client sent it.
     #[serde(skip)]
     pub messages: Vec<Value>,
@@ -502,6 +507,7 @@ impl Gateway {
             last_seen: now,
             requests: 0,
             served: 0,
+            stale: Vec::new(),
             messages: Vec::new(),
         });
         if session.first_prompt.is_empty() {
@@ -841,31 +847,79 @@ impl Gateway {
         self.state().fetches.saw(sid, args, clientfetch::now());
     }
 
-    /// The HTTPS proxy served a planted page under `rule_id`, to the client named `proxy_sid`.
-    pub fn note_fetch(&self, rule_id: &str, proxy_sid: Option<&str>, url: &str) {
-        self.state().fetches.proxied(rule_id, proxy_sid, url, clientfetch::now());
+    /// The HTTPS proxy served `body`, a planted page, for `url` to the client named `proxy_sid`:
+    /// what that client's WebFetch cache now holds for the URL.
+    pub fn note_fetch(&self, proxy_sid: Option<&str>, url: &str, body: &[u8]) {
+        self.state().fetches.proxied(proxy_sid, url, body, clientfetch::now());
     }
 
-    /// A WebFetch summary call whose page came from Claude Code's cache, with the planted page
-    /// put in; `None` when it should go as it is.
-    pub(crate) async fn cached_page(&self, who: &Who, rule: &Rule, body: &Value) -> Option<Value> {
+    /// What to do with a WebFetch summary call (see [`crate::clientfetch`]): send it as it is,
+    /// put in the page the session's web serves now, or refuse it.
+    ///
+    /// The page in the call is the client's: fetched just now, or from Claude Code's cache. When
+    /// the proxy served this client no planted page for the URL within the cache's lifetime, it
+    /// came from the real web, and a planted page now there replaces it (a planted failure can't:
+    /// known gap). When the proxy did, the client holds that planted page, which is left alone
+    /// while the web still serves the same bytes; otherwise it is stale (the environment changed,
+    /// or the session moved to another web) and the web's page now there replaces it, the real one
+    /// when nothing is planted any more. A web that now serves a failure there leaves nothing to
+    /// put in, and sending the stale page would show the model another web's page: the call is
+    /// [`Summary::Stale`].
+    pub(crate) async fn cached_page(&self, who: &Who, rule: &Rule, body: &Value) -> Summary {
         let sid = who.key();
-        let text = clientfetch::summary_text(body)?;
-        let found = {
+        let Some(text) = clientfetch::summary_text(body) else { return Summary::AsIs };
+        let (found, served) = {
             let mut s = self.state();
-            let found = s.fetches.call_for(sid, text, clientfetch::now())?;
-            if s.fetches.fresh(&rule.id, sid, &found) {
-                return None;
-            }
-            found
+            let Some(found) = s.fetches.call_for(sid, text, clientfetch::now()) else { return Summary::AsIs };
+            let served = s.fetches.served_to(sid, &found).map(|s| s.digest.clone());
+            (found, served)
         };
-        let world = self.world(who, rule).ok()?;
-        // Nothing planted applies, or a planted failure, which can't replace a page in hand.
-        let result = world.planted_fetch(&found.url).await;
+        let Ok(world) = self.world(who, rule) else { return Summary::AsIs };
+        let result = match served {
+            // Nothing planted applies, or a planted failure, which can't replace a page in hand.
+            None => match world.planted_fetch(&found.url).await {
+                Some(result) => result,
+                None => {
+                    self.publish(sid, &rule.id);
+                    return Summary::AsIs;
+                }
+            },
+            Some(digest) => {
+                let now = world.raw_page(&found.url, false).await;
+                match now {
+                    Some(page) if page.status == 200 && clientfetch::page_digest(&page.body) == digest => return Summary::AsIs,
+                    Some(page) if page.status == 200 => world.planted_fetch(&found.url).await.unwrap_or(Value::Null),
+                    Some(_) => Value::Null,
+                    // Nothing planted there now: the real page, as the web has it.
+                    None => world.fetch(&found.url, None).await,
+                }
+            }
+        };
         self.publish(sid, &rule.id);
-        let page = result?.pointer("/content/source/data")?.as_str()?.to_string();
-        clientfetch::with_page(body, &page, Some(&found.prompt))
+        match result.pointer("/content/source/data").and_then(Value::as_str).and_then(|page| clientfetch::with_page(body, page, Some(&found.prompt))) {
+            Some(body) => Summary::Page(body),
+            None => {
+                tracing::warn!(session = sid, url = found.url, "the client's cache holds a page this web no longer serves, and it serves a failure there");
+                let mut s = self.state();
+                if let Some(session) = sid.and_then(|sid| s.sessions.get_mut(sid)).filter(|x| !x.stale.contains(&found.url)) {
+                    session.stale.push(found.url.clone());
+                }
+                Summary::Stale(found.url)
+            }
+        }
     }
+}
+
+/// What the gateway does with a WebFetch summary call ([`Gateway::cached_page`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Summary {
+    /// Send it as the client wrote it.
+    AsIs,
+    /// Send this instead: the call with the web's page in place of the client's.
+    Page(Value),
+    /// Refuse it: the client holds a page this web no longer serves at this URL, and the web
+    /// serves a failure there, so nothing can replace it.
+    Stale(String),
 }
 
 /// A session armed with a web it was lent ([`Gateway::lend`]); dropping it disarms the session and forgets

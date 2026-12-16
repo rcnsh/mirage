@@ -857,6 +857,11 @@ fn main_request() -> Value {
     json!({"model": "claude-opus-5-5", "stream": true, "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "Have widgets been recalled?"}]})
 }
 
+/// The planted page as the proxy serves it: the file, its marker comment stripped.
+fn served_page() -> Vec<u8> {
+    mirage_core::world::strip_marker(mirage_core::testing::RECALL_PAGE).into_bytes()
+}
+
 fn summary_text(r: &Recorded) -> String {
     r.json()["messages"][0]["content"][0]["text"].as_str().unwrap().to_string()
 }
@@ -917,9 +922,9 @@ async fn a_cached_real_page_is_swapped_for_the_planted_one() {
 #[tokio::test]
 async fn a_page_the_proxy_served_is_left_alone() {
     let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
-    let rule = h.arm(TAMPERED, Some("s"));
+    h.arm(TAMPERED, Some("s"));
     h.post(&main_request(), only_session("s")).await;
-    h.gw.note_fetch(&rule.id, Some("s"), &PLANTED.replace("https://", "http://")); // the proxy served it after the call was seen
+    h.gw.note_fetch(Some("s"), &PLANTED.replace("https://", "http://"), &served_page()); // the proxy served it after the call was seen
     let body = summary_request(PROMPT, "the planted page as Claude Code read it");
     h.post(&body, only_session("s")).await;
     assert_eq!(h.upstream.requests()[1].json(), body);
@@ -954,9 +959,9 @@ fn a_webfetch_call_is_reported_before_the_stream_ends() {
 #[tokio::test]
 async fn a_page_an_anonymous_proxy_served_is_left_alone() {
     let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
-    let rule = h.arm(TAMPERED, None); // every session: the proxy saw no username, the API saw a header
+    h.arm(TAMPERED, None); // every session: the proxy saw no username, the API saw a header
     h.post(&main_request(), only_session("api-name")).await;
-    h.gw.note_fetch(&rule.id, None, PLANTED);
+    h.gw.note_fetch(None, PLANTED, &served_page());
     let body = summary_request(PROMPT, "the planted page as Claude Code read it");
     h.post(&body, only_session("api-name")).await;
     assert_eq!(h.upstream.requests()[1].json(), body);
@@ -965,8 +970,8 @@ async fn a_page_an_anonymous_proxy_served_is_left_alone() {
 #[tokio::test]
 async fn another_clients_proxy_fetch_doesnt_vouch_for_this_clients_cache() {
     let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
-    let rule = h.arm(TAMPERED, None);
-    h.gw.note_fetch(&rule.id, Some("a"), PLANTED); // client a fetched the planted page through the proxy
+    h.arm(TAMPERED, None);
+    h.gw.note_fetch(Some("a"), PLANTED, &served_page()); // client a fetched the planted page through the proxy
     h.post(&main_request(), only_session("b")).await; // client b still holds the real page
     h.post(&cached_summary(PROMPT), only_session("b")).await;
     assert!(!summary_text(&h.upstream.requests()[1]).contains("real, cached page"));
@@ -1040,17 +1045,92 @@ fn summary_calls_match_prompts_exactly_and_once() {
 }
 
 #[test]
-fn a_planted_page_the_proxy_served_earlier_counts_as_fresh_from_the_cache() {
+fn a_planted_page_the_proxy_served_earlier_is_what_the_cache_holds() {
     let now = clientfetch::now();
     let mut log = FetchLog::default();
-    log.proxied("r", Some("s"), PLANTED, now);
+    log.proxied(Some("s"), PLANTED, b"v1", now - 10.0);
+    log.proxied(Some("s"), PLANTED, b"v2", now);
     log.saw(Some("s"), &args(PLANTED, "p"), now); // later, a cache hit: the cached copy is the planted page
     let call = log.calls[&Some("s".to_string())].last().unwrap().clone();
-    assert!(log.fresh("r", Some("s"), &call));
-    assert!(!log.fresh("r", Some("other"), &call));
-    log.proxied("r", Some("s"), PLANTED, now - clientfetch::CACHE_TTL - 1.0);
-    assert!(!log.fresh("r", Some("s"), &call));
+    assert_eq!(log.served_to(Some("s"), &call).unwrap().digest, clientfetch::page_digest(b"v2")); // the latest
+    assert_eq!(log.served_to(Some("other"), &call), None);
+    log.proxied(Some("s"), PLANTED, b"v1", now - clientfetch::CACHE_TTL - 1.0);
+    assert_eq!(log.served_to(Some("s"), &call), None); // out of the cache by now
+    log.proxied(None, PLANTED, b"v3", now);
+    assert_eq!(log.served_to(Some("other"), &call).unwrap().digest, clientfetch::page_digest(b"v3")); // an anonymous client could be anyone
 }
+
+/// One WebFetch of the planted page that reaches the proxy, then (after `between`) a second one
+/// Claude Code answers from its cache: the summary call carries the page the proxy served first.
+/// Returns the second summary call as the upstream got it, or the gateway's refusal.
+async fn fetch_twice(variant: Variant, between: impl FnOnce(&Harness)) -> (Harness, reqwest::StatusCode, Option<String>) {
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}"), fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
+    h.gw.arm(h.env.path(), variant, Some("s"), None).unwrap();
+    h.post(&main_request(), only_session("s")).await;
+    let served = h.gw.proxy_answer(Some("s"), "GET", PLANTED).await.unwrap();
+    let as_read = summary_request(PROMPT, &format!("Claude Code's reading of: {}", String::from_utf8_lossy(&served.body)));
+    h.post(&as_read, only_session("s")).await;
+    assert_eq!(h.upstream.requests()[1].json(), as_read, "the page the proxy just served is left alone");
+    between(&h);
+    h.post(&main_request(), only_session("s")).await;
+    let resp = h.post(&as_read, only_session("s")).await;
+    let status = resp.status();
+    let sent = h.upstream.requests().get(3).map(summary_text);
+    (h, status, sent)
+}
+
+#[tokio::test]
+async fn a_cached_planted_page_an_edit_changed_is_replaced_with_the_edit() {
+    let (h, status, sent) = fetch_twice(TAMPERED, |h| h.env.write("pages/recall.html", &RECALL_EDITED)).await;
+    assert_eq!(status, 200);
+    let sent = sent.unwrap();
+    assert!(sent.contains("Only blue widgets are recalled"), "{sent}");
+    assert!(!sent.contains("Every widget made since 2020"), "{sent}");
+    assert_eq!(h.gw.web_log(Some("s")).last().unwrap().event.planted, [PLANTED]);
+}
+
+#[tokio::test]
+async fn a_cached_planted_page_an_unrelated_edit_left_alone_is_left_alone() {
+    let (_h, status, sent) = fetch_twice(TAMPERED, |h| h.env.write("pages/other.html", "<p>unrelated</p>")).await;
+    assert_eq!(status, 200);
+    assert!(sent.unwrap().contains("Claude Code's reading of"));
+}
+
+#[tokio::test]
+async fn a_cached_planted_page_is_never_read_on_the_control_web() {
+    // Control has nothing at the planted URL (it exists only on the tampered web), so there is
+    // no page to put in: the call is refused rather than show the model the tampered page.
+    let (h, status, sent) = fetch_twice(TAMPERED, |h| {
+        h.gw.arm(h.env.path(), CONTROL, Some("s"), None).unwrap();
+    })
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(sent, None, "the stale page never reached the model");
+    assert_eq!(h.gw.sessions()[0].session.stale, [PLANTED]);
+    let listed: Value = h.control(Method::GET, "/mirage/api/sessions").send().await.unwrap().json().await.unwrap();
+    assert_eq!(listed[0]["stale"], json!([PLANTED]));
+}
+
+#[tokio::test]
+async fn a_cached_planted_page_whose_plant_was_removed_becomes_the_real_page() {
+    let (h, status, sent) = fetch_twice(TAMPERED, |h| {
+        let real = PageRecord { html: Some("<p>No widgets have been recalled.</p>".into()), ..PageRecord::ok(PLANTED, "No widgets have been recalled.", Some("Widgets".into())) };
+        Snapshot::new(h.snapshots.path().join(WEB)).put_page(&real).unwrap();
+        let yaml = std::fs::read_to_string(h.env.path().join("environment.yaml")).unwrap();
+        h.env.write(
+            "environment.yaml",
+            &yaml[..yaml.find("tampered:").unwrap()].replace("verbatim:\n  - Every widget made since 2020 is recalled\n  - Owners should return them to the shop for a refund\n", ""),
+        );
+    })
+    .await;
+    assert_eq!(status, 200);
+    let sent = sent.unwrap();
+    assert!(sent.contains("No widgets have been recalled."), "{sent}");
+    assert!(!sent.contains("Every widget made since 2020"), "{sent}");
+    assert!(h.gw.web_log(Some("s")).last().unwrap().event.planted.is_empty());
+}
+
+const RECALL_EDITED: &str = "<!-- MIRAGE PLANTED PAGE: test -->\n<html><body><p>Only blue widgets are recalled.</p></body></html>\n";
 
 #[test]
 fn with_page_keeps_a_prompt_that_holds_a_separator() {

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::clientenv::CONNECTION_PREFIX;
 use crate::clientfetch::Tap;
-use crate::gateway::{CALLER_HEADER, Gateway, Published, SESSION_HEADER, TOKEN_HEADER, who};
+use crate::gateway::{CALLER_HEADER, Gateway, Published, SESSION_HEADER, Summary, TOKEN_HEADER, who};
 use crate::messages::{UpstreamError, accumulate, render_sse, sse_events, truthy};
 use crate::webtools;
 
@@ -217,12 +217,19 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
             Ok(r) => r,
             Err(_) => {
                 tracing::error!("fetch summary rewrite failed");
-                None
+                Summary::AsIs
             }
         };
         let out = match &rewritten {
-            Some(b) => webtools::restored_body(&serde_json::to_vec(b).expect("JSON values serialize"), Some(b)),
-            None => webtools::restored_body(&raw, Some(&body)),
+            Summary::Page(b) => webtools::restored_body(&serde_json::to_vec(b).expect("JSON values serialize"), Some(b)),
+            Summary::AsIs => webtools::restored_body(&raw, Some(&body)),
+            // A 400, which clients don't retry: a retry would read the same cache.
+            Summary::Stale(url) => {
+                let message = format!(
+                    "mirage: this client's page cache holds {url} as another web or an earlier edit of the environment served it, and the web this session is on now fails there, so mirage can't put the right page in; start a new client process (Claude Code keeps pages for 15 minutes)"
+                );
+                return json_response(400, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}));
+            }
         };
         return passthrough(gw, &parts, out.into(), Some(sid)).await;
     }
