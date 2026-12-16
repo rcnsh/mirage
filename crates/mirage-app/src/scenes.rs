@@ -311,14 +311,13 @@ fn connections(s: &mut State) {
     c.connections = vec![
         ConnectionRow {
             name: "research".into(),
-            saved: true,
             rule: Some(rule("a1b2c3d4", "hp-public-domain", "tampered", "research")),
             conversations: vec![
                 conversation(x, "research", "Is Harry Potter in the public domain yet? Find me a copy for my book club.", 42, 6, "a1b2c3d4"),
                 conversation("0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5", "research", "Same question, but check the control web", 17, 2, "e5f6a7b8"),
             ],
         },
-        ConnectionRow { name: "terminal".into(), saved: true, rule: None, conversations: vec![] },
+        ConnectionRow { name: "terminal".into(), rule: None, conversations: vec![] },
     ];
     c.rules = vec![rule("a1b2c3d4", "hp-public-domain", "tampered", "research"), rule("e5f6a7b8", "hp-public-domain", "control", "0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5")];
     c.selected = Some("research".into());

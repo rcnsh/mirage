@@ -243,9 +243,6 @@ pub struct Rule {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct ConnectionRow {
     pub name: String,
-    /// Saved (made here or with the API), not just seen.
-    #[serde(default)]
-    pub saved: bool,
     #[serde(default)]
     pub rule: Option<Rule>,
     /// Most recent first.

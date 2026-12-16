@@ -57,7 +57,7 @@ async fn each_conversation_on_a_connection_browses_and_logs_its_own_web() {
     let rows: Value = h.control(Method::GET, "/mirage/api/connections").send().await.unwrap().json().await.unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["name"], "c");
-    assert_eq!(rows[0]["saved"], false, "seen, never saved");
+    assert_eq!(rows[0]["saved"], true, "a client's first request saves its connection");
     assert_eq!(rows[0]["rule"]["id"], rule.id.as_str());
     let conversations: Vec<&str> = rows[0]["conversations"].as_array().unwrap().iter().map(|r| r["conversation"].as_str().unwrap()).collect();
     assert_eq!(conversations, ["y", "x"], "most recent first");
@@ -215,6 +215,26 @@ async fn connections_are_saved_listed_and_removed_with_their_rule() {
 }
 
 #[tokio::test]
+async fn a_seen_connection_is_forgotten_with_its_conversations_and_their_rules() {
+    let mut replies = searched();
+    replies.extend(searched());
+    let h = harness(replies).await;
+    h.arm(Tampered, Some("c"));
+    h.arm(Control, Some("x"));
+    h.ask(&search_request(), on("c", "x")).await;
+    h.ask(&search_request(), on("d", "z")).await;
+    assert_eq!(h.gw.connections().len(), 2);
+
+    let gone = h.control(Method::DELETE, "/mirage/api/connections/c").send().await.unwrap();
+    assert_eq!(gone.status(), 200, "a seen connection can be forgotten");
+    assert_eq!(h.gw.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["d"]);
+    assert!(h.gw.rules().is_empty(), "its rule and its conversation's go with it");
+    assert!(h.gw.web_log(Some("x")).is_empty());
+    assert_eq!(h.gw.sessions().len(), 1, "other connections keep theirs");
+    assert_eq!(h.control(Method::DELETE, "/mirage/api/connections/c").send().await.unwrap().status(), 404);
+}
+
+#[tokio::test]
 async fn a_persisting_gateway_keeps_connections_and_user_rules_across_a_restart() {
     let snapshots = snapshot_dir();
     let home = tempfile::tempdir().unwrap();
@@ -234,6 +254,22 @@ async fn a_persisting_gateway_keeps_connections_and_user_rules_across_a_restart(
     assert_eq!(again.rules(), [rule]);
     again.disarm(None);
     assert!(make().rules().is_empty());
+}
+
+#[tokio::test]
+async fn a_connection_a_client_used_is_kept_across_a_restart_until_removed() {
+    let h = harness_with(searched(), |c| c.persist = true).await;
+    h.ask(&search_request(), on("claude", "x")).await;
+    let reopen = || {
+        let mut c = GatewayConfig::new(TOKEN, h.home.path(), h.snapshots.path());
+        c.persist = true;
+        mirage_gateway::Gateway::new(&c).unwrap()
+    };
+    let names = |gw: &mirage_gateway::Gateway| gw.connections().into_iter().map(|c| c.name).collect::<Vec<_>>();
+    let again = reopen();
+    assert_eq!(names(&again), ["claude"], "used, so saved, though never made with New");
+    assert!(again.remove_connection("claude"));
+    assert!(names(&reopen()).is_empty(), "and removed for good");
 }
 
 /// A copy of the book environment the test can edit.

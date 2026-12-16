@@ -1107,8 +1107,10 @@ async fn a_chat_turns_own_world_gets_the_log() {
     h.ask(&search_request(), with_session("turn")).await;
     assert_eq!(world.events().len(), 1);
     assert_eq!(h.gw.web_log(Some("turn")).len(), 1);
+    assert!(h.gw.gateway().connections().is_empty(), "a turn's connection is mirage's own: never saved or listed");
     drop(lease);
     assert!(h.gw.rules().is_empty() && h.gw.web_log(None).is_empty(), "the session is disarmed and its web forgotten");
+    assert!(h.gw.gateway().connections().is_empty() && h.gw.sessions().is_empty(), "and its sessions with it");
 }
 
 #[test]

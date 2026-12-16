@@ -446,7 +446,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             s.connections.new_open = true;
         });
     }
-    let entry = |key: String, name: &str, title: String, count: String, rule: Option<&Rule>, inherited: Option<&Rule>, saved: bool| {
+    let entry = |key: String, name: &str, title: String, count: String, rule: Option<&Rule>, inherited: Option<&Rule>| {
         let open = name.to_owned();
         let menu = name.to_owned();
         let menu_name = name.to_owned();
@@ -456,16 +456,16 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .trailing(trailing)
             .secondary_el(environment_tag(k, rule, inherited))
             .on_select(move |s: &mut State| select(s, &open))
-            .context_menu(move |s: &mut State, p| s.connections.menu = Some((menu.clone(), p)), move |row_el, layer| connection_menu(s, k, layer, &menu_name, rule_for_menu.as_ref(), saved, row_el))
+            .context_menu(move |s: &mut State, p| s.connections.menu = Some((menu.clone(), p)), move |row_el, layer| connection_menu(s, k, layer, &menu_name, rule_for_menu.as_ref(), row_el))
     };
     if !s.gw.running() {
         let ld = ld.empty("Connections show here while the gateway runs.");
         return ld.detail_scrolls("connections-scroll", detail(s, k, layer)).build(k, layer);
     }
     for x in &c.connections {
-        ld = ld.item(entry(format!("connection-{}", x.name), &x.name, x.name.clone(), conversations(x.conversations.len()), x.rule.as_ref(), c.everyone.as_ref(), x.saved));
+        ld = ld.item(entry(format!("connection-{}", x.name), &x.name, x.name.clone(), conversations(x.conversations.len()), x.rule.as_ref(), c.everyone.as_ref()));
     }
-    ld = ld.item(entry("connection-every-client".into(), EVERY_CLIENT, "Default".into(), conversations(c.loose.len()), c.everyone.as_ref(), None, false));
+    ld = ld.item(entry("connection-every-client".into(), EVERY_CLIENT, "Default".into(), conversations(c.loose.len()), c.everyone.as_ref(), None));
     if c.new_open {
         new_dialog(s, k, layer);
     }
@@ -515,7 +515,7 @@ fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El
 /// The actions on a connection, for its right-click menu (`prefix` "") and its header's ⋯ menu
 /// (`prefix` "actions-"). "Default" (every client's rule) gets only Detach: it has no setup to
 /// copy and can't be removed. `close` closes whichever menu it is.
-fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Rule>, saved: bool, close: fn(&mut State)) -> Menu {
+fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Rule>, close: fn(&mut State)) -> Menu {
     let every = name == EVERY_CLIENT;
     if !every {
         for (kind, (key, label)) in
@@ -543,7 +543,7 @@ fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Ru
             detach(s, Some(id.clone()), then)
         }));
     }
-    if saved {
+    if !every {
         let gone = name.to_owned();
         menu = menu.separator().item(MenuItem::new("Remove").key(format!("{prefix}connection-remove{}", if prefix.is_empty() { "-menu" } else { "" })).danger(true).on_select(move |s: &mut State| {
             close(s);
@@ -554,14 +554,14 @@ fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Ru
 }
 
 /// A connection row's right-click menu: Open, then its actions.
-fn connection_menu(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str, rule: Option<&Rule>, saved: bool, row_el: El) -> El {
+fn connection_menu(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str, rule: Option<&Rule>, row_el: El) -> El {
     let point = s.connections.menu.as_ref().filter(|(m, _)| m == name).map(|(_, p)| *p);
     let open = name.to_owned();
     let menu = context_menu(format!("connection-menu-{name}"), row_el, point).item(MenuItem::new("Open").key("connection-open").on_select(move |s: &mut State| {
         s.connections.menu = None;
         select(s, &open)
     }));
-    connection_actions(menu, "", name, rule, saved, |s| s.connections.menu = None).on_close(|s: &mut State| s.connections.menu = None).build(k, layer)
+    connection_actions(menu, "", name, rule, |s| s.connections.menu = None).on_close(|s: &mut State| s.connections.menu = None).build(k, layer)
 }
 
 fn message(s: &State, k: &Kit) -> Option<El> {
@@ -598,14 +598,9 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         return conversation_level(s, k, layer, body, &selected, x);
     }
     let every = selected == EVERY_CLIENT;
-    let row_ = c.connections.iter().find(|x| x.name == selected);
     let rule = selected_rule(s);
-    let saved = row_.is_some_and(|x| x.saved);
 
     let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, if every { "Default".to_owned() } else { selected.clone() }).shrink().truncate());
-    if !every {
-        head = head.child(ui::badge(k, if saved { "saved" } else { "seen" }, BadgeVariant::Subtle));
-    }
     head = head.child(ui::spacer());
     if let Some(st) = &c.status {
         head = head.child(ui::faint(k, format!("upstream {}", st.upstream)).shrink().truncate());
@@ -614,7 +609,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let trigger = Button::new("⋯").variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small).help("More actions").build(k);
         let close: fn(&mut State) = |s| s.connections.actions = MenuState::default();
         let menu = Menu::new("connection-actions").trigger(trigger).open_state(&c.actions, |s: &mut State| &mut s.connections.actions);
-        head = head.child(connection_actions(menu, "actions-", &selected, rule.as_ref(), saved, close).build(k, layer));
+        head = head.child(connection_actions(menu, "actions-", &selected, rule.as_ref(), close).build(k, layer));
     }
     body = body.child(head.key("connection-head"));
     if let Some(m) = message(s, k) {

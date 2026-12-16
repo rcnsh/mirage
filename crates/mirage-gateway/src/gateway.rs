@@ -174,7 +174,8 @@ pub struct Connection {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ConnectionRow {
     pub name: String,
-    /// Saved (made in the app or with the API), not just seen.
+    /// Saved in `gateway.json` (made with New or the API, or by a client's first request), not
+    /// only named by a rule.
     pub saved: bool,
     pub rule: Option<Rule>,
     /// Its conversations, most recent first, each with the rule that applies to it.
@@ -477,11 +478,20 @@ impl Gateway {
         }
     }
 
-    /// Count a request from `who` (no key: an untagged client, not tracked).
+    /// Count a request from `who` (no key: an untagged client, not tracked). The first request on
+    /// a connection saves it, as New would, unless mirage lent it to one of its own turns.
     pub(crate) fn note(&self, who: &Who, user_agent: &str, body: &Value) {
         let Some(sid) = who.key() else { return };
         let now = clientfetch::now();
         let mut s = self.state();
+        if let Some(name) = who.connection.as_deref()
+            && !s.connections.contains_key(name)
+            && !internal(&s, name)
+            && crate::clientenv::check_session(name).is_ok()
+        {
+            s.connections.insert(name.to_string(), Connection { name: name.to_string(), created: now });
+            self.save(&s);
+        }
         let session = s.sessions.entry(sid.to_string()).or_insert_with(|| Session {
             id: sid.into(),
             connection: who.connection.clone(),
@@ -553,25 +563,33 @@ impl Gateway {
         Ok(c)
     }
 
-    /// Forget a saved connection and the rule that arms it. Returns whether there was one.
+    /// Forget a connection, saved or only seen: its saved entry, the conversations seen on it with
+    /// their webs and logs, and the user's rules on it or on those conversations. Returns whether
+    /// there was anything. A client still running on it shows up again with its next request.
     pub fn remove_connection(&self, name: &str) -> bool {
         let mut s = self.state();
         let had = s.connections.shift_remove(name).is_some();
+        let gone: Vec<String> = s.sessions.values().filter(|x| x.connection.as_deref() == Some(name)).map(|x| x.id.clone()).collect();
+        s.sessions.retain(|id, _| !gone.contains(id));
+        s.worlds.retain(|_, e| e.connection.as_deref() != Some(name));
+        s.fetches.calls.retain(|sid, _| !sid.as_ref().is_some_and(|sid| gone.contains(sid)));
         let before = s.rules.len();
-        s.rules.retain(|r| r.owner.is_some() || r.session.as_deref() != Some(name));
-        let removed = had || s.rules.len() < before;
+        s.rules.retain(|r| r.owner.is_some() || r.session.as_deref().is_none_or(|t| t != name && !gone.iter().any(|g| g == t)));
+        let removed = had || !gone.is_empty() || s.rules.len() < before;
         self.save(&s);
         removed
     }
 
-    /// Saved connections, then ones only seen in requests or armed by a rule (a rule's target that
-    /// isn't a conversation), each with its rule and conversations.
+    /// Saved connections, then ones only armed by a rule (a rule's target that isn't a
+    /// conversation), each with its rule and conversations. Connections mirage lent to its own
+    /// turns aren't listed.
     pub fn connections(&self) -> Vec<ConnectionRow> {
         let (mut names, seen): (Vec<(String, bool)>, Vec<String>) = {
             let s = self.state();
             let conversations: Vec<&str> = s.sessions.values().filter_map(|x| x.conversation.as_deref()).collect();
             let armed = s.rules.iter().filter(|r| r.owner.is_none()).filter_map(|r| r.session.clone()).filter(|t| !conversations.contains(&t.as_str()));
-            (s.connections.keys().map(|n| (n.clone(), true)).collect(), s.sessions.values().filter_map(|x| x.connection.clone()).chain(armed).collect())
+            let seen = s.sessions.values().filter_map(|x| x.connection.clone()).chain(armed).filter(|n| !internal(&s, n)).collect();
+            (s.connections.keys().map(|n| (n.clone(), true)).collect(), seen)
         };
         for name in seen {
             if !names.iter().any(|(n, _)| *n == name) {
@@ -870,7 +888,17 @@ impl Drop for Lease {
         let mut s = self.gateway.state();
         s.lent.remove(&self.rule.id);
         s.worlds.retain(|(_, rule), _| *rule != self.rule.id);
+        // The turn's client is gone with it: its sessions would only be rows nobody can use.
+        if let Some(name) = self.rule.session.as_deref() {
+            s.sessions.retain(|id, x| id != name && x.connection.as_deref() != Some(name));
+        }
     }
+}
+
+/// Whether `name` is a connection mirage lent to one of its own turns ([`Gateway::lend`]): never
+/// saved, never listed.
+fn internal(s: &State, name: &str) -> bool {
+    s.rules.iter().any(|r| r.owner.is_some() && r.session.as_deref() == Some(name))
 }
 
 /// A web that tells the gateway's subscribers about each search and fetch as it happens.
