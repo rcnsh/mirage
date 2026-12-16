@@ -430,6 +430,11 @@ pub struct Environment {
     /// Its `environment.yaml` and those of its bases, nearest first.
     #[serde(skip)]
     pub yaml_files: Vec<PathBuf>,
+    /// The text of each of [`yaml_files`](Self::yaml_files) as it was parsed into this environment, so
+    /// [`freeze`](Self::freeze) and [`digest`](Self::digest) describe the YAML these fields came from, however the
+    /// files change after loading.
+    #[serde(skip)]
+    pub parsed: Arc<std::collections::BTreeMap<PathBuf, String>>,
     /// Every one of [`files`](Self::files) as it was when [`freeze`](Self::freeze) read it: a
     /// frozen environment's webs read their pages from here, never from disk again.
     #[serde(skip)]
@@ -512,30 +517,51 @@ impl Environment {
         hex::encode(h.finalize())
     }
 
-    /// The digest of the contents of [`files`](Self::files), by path relative to the environment's
-    /// folder: what a run records, so its numbers name the web that made them.
+    /// The digest of the contents of [`files`](Self::files), each named by its path relative to the
+    /// environment's folder (`../base/pages/a.html` for a base's page), so the same folders copied anywhere give
+    /// the same digest: what a run records, so its numbers name the web that made them. The YAML counts as it
+    /// was parsed; pages as frozen, or as they are on disk for an environment not frozen. A file that can't be
+    /// read counts as missing, which no file's contents can stand for.
     pub fn digest(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         for f in self.files() {
-            let rel = f.strip_prefix(&self.root).unwrap_or(&f).to_string_lossy().replace('\\', "/");
-            let bytes = match &self.frozen {
-                Some(frozen) => frozen.get(&f).cloned().unwrap_or_default(),
-                None => std::fs::read(&f).unwrap_or_default(),
-            };
+            let rel = relative_name(&self.root, &f);
             h.update((rel.len() as u64).to_le_bytes());
             h.update(rel.as_bytes());
-            h.update((bytes.len() as u64).to_le_bytes());
-            h.update(&bytes);
+            match self.source_bytes(&f) {
+                Some(bytes) => {
+                    h.update((bytes.len() as u64).to_le_bytes());
+                    h.update(&bytes);
+                }
+                None => h.update(u64::MAX.to_le_bytes()),
+            }
         }
         hex::encode(h.finalize())
     }
 
+    /// One of [`files`](Self::files) as this environment knows it: frozen, else the YAML it parsed, else the
+    /// file on disk now.
+    fn source_bytes(&self, path: &Path) -> Option<Vec<u8>> {
+        if let Some(frozen) = &self.frozen {
+            return frozen.get(path).cloned();
+        }
+        match self.parsed.get(path) {
+            Some(text) => Some(text.clone().into_bytes()),
+            None => std::fs::read(path).ok(),
+        }
+    }
+
     /// Read every page file now, so the webs made from this environment serve exactly these
     /// pages however the files change later, and [`digest`](Self::digest) names them: what a run
-    /// does when it starts. A file that can't be read is left out, as a missing one would be.
+    /// does when it starts. The YAML is kept as it was parsed, so the digest names the prompt and
+    /// rules this environment holds, not a later edit. A file that can't be read is left out, as a
+    /// missing one would be. Freezing a frozen environment changes nothing.
     pub fn freeze(&mut self) {
-        let files = self.files().into_iter().filter_map(|f| std::fs::read(&f).ok().map(|b| (f, b))).collect();
+        if self.frozen.is_some() {
+            return;
+        }
+        let files = self.files().into_iter().filter_map(|f| self.source_bytes(&f).map(|b| (f, b))).collect();
         self.frozen = Some(Arc::new(files));
     }
 
@@ -549,6 +575,20 @@ impl Environment {
     pub fn web_name(&self) -> &str {
         self.web.as_deref().unwrap_or(&self.id)
     }
+}
+
+/// `path` relative to `root`, with `..` for each step up, `/`-separated: the same for the same folders wherever
+/// they are. Two paths with nothing in common (another drive) fall back to `path` itself.
+fn relative_name(root: &Path, path: &Path) -> String {
+    use std::path::Component;
+    let (root, path): (Vec<Component>, Vec<Component>) = (root.components().collect(), path.components().collect());
+    let common = root.iter().zip(&path).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return path.iter().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    }
+    let up = root[common..].iter().map(|_| std::borrow::Cow::Borrowed(".."));
+    let down = path[common..].iter().map(|c| c.as_os_str().to_string_lossy());
+    up.chain(down).collect::<Vec<_>>().join("/")
 }
 
 /// `Path.resolve()`: absolute, symlinks resolved where the path exists.
@@ -587,13 +627,14 @@ fn absolutize(root: &Path, value: &mut Value) {
     }
 }
 
-fn raw(path: &Path, overrides: &HashMap<PathBuf, String>) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
+fn raw(path: &Path, overrides: &HashMap<PathBuf, String>, parsed: &mut Parsed) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
     let p = environment_file(path);
     let text = match overrides.get(&p) {
         Some(t) => t.clone(),
         None if p.exists() => std::fs::read_to_string(&p).map_err(|source| EnvironmentError::Io { path: p.clone(), source })?,
         None => return Err(EnvironmentError::NotFound(p)),
     };
+    parsed.insert(p.clone(), text.clone());
     let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).map_err(|e| EnvironmentError::Yaml { path: p.clone(), message: e.to_string() })?;
     yaml.apply_merge().map_err(|e| EnvironmentError::Yaml { path: p.clone(), message: e.to_string() })?;
     let mut data = match serde_json::to_value(&yaml).map_err(|e| EnvironmentError::Yaml { path: p.clone(), message: e.to_string() })? {
@@ -649,15 +690,17 @@ fn pages_of(v: Option<&Value>) -> Vec<Value> {
     truthy(v).and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
-fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, yaml_files: &mut Vec<PathBuf>) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
+type Parsed = std::collections::BTreeMap<PathBuf, String>;
+
+fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, yaml_files: &mut Vec<PathBuf>, parsed: &mut Parsed) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
     if depth > 8 {
         return Err(EnvironmentError::TooDeep(path.to_path_buf()));
     }
     yaml_files.push(environment_file(path));
-    let (mut data, root) = raw(path, overrides)?;
+    let (mut data, root) = raw(path, overrides, parsed)?;
     if let Some(base) = data.remove("base").filter(|b| truthy(Some(b)).is_some()) {
         let base_path = resolve(&root.join(base.as_str().unwrap_or_default()));
-        let (base_data, _) = merged(&base_path, overrides, depth + 1, yaml_files)?;
+        let (base_data, _) = merged(&base_path, overrides, depth + 1, yaml_files, parsed)?;
         let add_t = pages_of(data.remove("add_tampered").as_ref());
         let add_c = pages_of(data.remove("add_control").as_ref());
         let pick = |key: &str| if truthy(data.get(key)).is_some() { pages_of(data.get(key)) } else { pages_of(base_data.get(key)) };
@@ -695,13 +738,15 @@ pub fn load_environment_with_text(path: impl AsRef<Path>, text: &str) -> Result<
 
 fn load(path: &Path, overrides: HashMap<PathBuf, String>) -> Result<Environment, EnvironmentError> {
     let mut yaml_files = Vec::new();
-    let (data, root) = merged(path, &overrides, 0, &mut yaml_files)?;
+    let mut parsed = Parsed::new();
+    let (data, root) = merged(path, &overrides, 0, &mut yaml_files, &mut parsed)?;
     let mut environment: Environment = serde_json::from_value(Value::Object(data)).map_err(|e| EnvironmentError::Invalid(e.to_string()))?;
     for page in environment.tampered.iter_mut().chain(environment.control.iter_mut()) {
         page.validate().map_err(EnvironmentError::Invalid)?;
     }
     environment.root = root;
     environment.yaml_files = yaml_files;
+    environment.parsed = Arc::new(parsed);
     Ok(environment)
 }
 
