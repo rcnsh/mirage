@@ -2,7 +2,7 @@
 //! environments folder), Gateway (ports, upstream, startup), Web (the live web, search and its
 //! key, the snapshot folder) and Models (the Anthropic key, eval defaults, the log folder). Each
 //! folder and key sits on the tab of what uses it. Saved to `~/.mirage/settings.toml`; keys go
-//! to the Keychain.
+//! to the platform's credential store.
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, Link, RadioGroup, RadioItem, RadioSurface, SegmentedControl, Switch, TextInput};
@@ -108,7 +108,7 @@ pub fn search_in_use(s: &State) -> &'static str {
     search_choice(p).name
 }
 
-/// What a key in the Keychain looks like to the screen (never the key itself).
+/// What a key in the credential store looks like to the screen (never the key itself).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyState {
     pub anthropic: bool,
@@ -128,7 +128,7 @@ impl KeyState {
         }
     }
 
-    /// The key came from the shell's environment, not the Keychain, so the screen can't remove it.
+    /// The key came from the shell's environment, not the credential store, so the screen can't remove it.
     pub fn from_env(&self, kind: KeyKind) -> bool {
         match kind {
             KeyKind::Anthropic => false,
@@ -843,7 +843,7 @@ fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
             .min_h(24.0);
         b = b.child(row().gap(6.0).items_center().child(get).child(ui::faint(k, note)));
     }
-    // One Keychain problem covers every key; a tab shows at most one key block, so each says it.
+    // One credential store problem covers every key; a tab shows at most one key block, so each says it.
     if let Some(e) = &f.keys.error {
         b = b.child(ui::warning(k, e));
     }

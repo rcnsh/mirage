@@ -4,10 +4,10 @@
 
 use std::path::{Path, PathBuf};
 
+use mirage_core::os::KEY_SERVICE;
 use mirage_core::{Search, SearchProvider};
 use serde::{Deserialize, Serialize};
 
-pub const KEYCHAIN_SERVICE: &str = "mirage";
 pub const ANTHROPIC_ACCOUNT: &str = "anthropic-api-key";
 
 /// The gateway's and proxy's default ports.
@@ -214,12 +214,12 @@ pub fn check_upstream(url: &str) -> Result<(), String> {
 pub struct Keys {
     pub anthropic: Option<String>,
     pub brave: Option<String>,
-    /// The Brave key came from `BRAVE_API_KEY`, not the Keychain.
+    /// The Brave key came from `BRAVE_API_KEY`, not the credential store.
     pub brave_from_env: bool,
     pub serper: Option<String>,
-    /// The Serper key came from `SERPER_API_KEY`, not the Keychain.
+    /// The Serper key came from `SERPER_API_KEY`, not the credential store.
     pub serper_from_env: bool,
-    /// Why the Keychain couldn't be read, if it couldn't.
+    /// Why the credential store couldn't be read, if it couldn't.
     pub error: Option<String>,
 }
 
@@ -232,7 +232,7 @@ impl Keys {
         }
     }
 
-    /// Sets one key, and whether it came from the environment rather than the Keychain.
+    /// Sets one key, and whether it came from the environment rather than the credential store.
     pub fn set(&mut self, kind: KeyKind, value: Option<String>, from_env: bool) {
         match kind {
             KeyKind::Anthropic => self.anthropic = value,
@@ -269,12 +269,12 @@ impl KeyKind {
         }
     }
 
-    /// The Keychain account; a search key's is the one `mirage record` reads.
+    /// The credential store account; a search key's is the one `mirage record` reads.
     pub fn account(self) -> &'static str {
         self.search_key().map_or(ANTHROPIC_ACCOUNT, |k| k.account)
     }
 
-    /// The environment variable that supplies a search key when the Keychain has none, as
+    /// The environment variable that supplies a search key when the credential store has none, as
     /// `mirage record` reads it.
     pub fn env_var(self) -> Option<&'static str> {
         self.search_key().map(|k| k.env)
@@ -294,12 +294,12 @@ impl KeyKind {
     }
 }
 
-/// Reads every key from the Keychain (blocking; it may show a system prompt). A search key only in
+/// Reads every key from the credential store (blocking; it may show a system prompt). A search key only in
 /// `env` (`BRAVE_API_KEY`, `SERPER_API_KEY`) is used too, as `mirage record` does.
 pub fn read_keys(env: &std::collections::HashMap<String, String>) -> Keys {
     let store = rune::credentials::Credentials::system();
     let mut keys = Keys::default();
-    let mut read = |kind: KeyKind| match store.read_account(KEYCHAIN_SERVICE, kind.account()) {
+    let mut read = |kind: KeyKind| match store.read_account(KEY_SERVICE, kind.account()) {
         Ok(found) => found.and_then(|c| String::from_utf8(c.secret().to_vec()).ok()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
         Err(e) => {
             keys.error = Some(format!("{}: {e}", mirage_core::os::KEY_STORE));
@@ -319,11 +319,11 @@ pub fn read_keys(env: &std::collections::HashMap<String, String>) -> Keys {
     keys
 }
 
-/// One account of service `mirage` from the credential store, for the `mirage` command this
+/// One account of service [`KEY_SERVICE`] from the credential store, for the `mirage` command this
 /// executable doubles as (`mirage_core::live::set_key_reader`): it then reads search keys where
 /// the app saved them on every platform.
 pub fn stored_key(account: &str) -> Option<String> {
-    let found = rune::credentials::Credentials::system().read_account(KEYCHAIN_SERVICE, account).ok()??;
+    let found = rune::credentials::Credentials::system().read_account(KEY_SERVICE, account).ok()??;
     String::from_utf8(found.secret().to_vec()).ok()
 }
 
@@ -332,18 +332,25 @@ pub fn env_key(env: &std::collections::HashMap<String, String>, kind: KeyKind) -
     env.get(kind.env_var()?).map(|k| k.trim().to_owned()).filter(|k| !k.is_empty())
 }
 
-/// Saves (`Some`) or removes (`None`) one key in the Keychain (blocking).
+/// Saves (`Some`) or removes (`None`) one key in the credential store (blocking).
 pub fn write_key(kind: KeyKind, value: Option<&str>) -> Result<(), String> {
     let store = rune::credentials::Credentials::system();
     match value.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(v) => store.write_account(KEYCHAIN_SERVICE, kind.account(), v.as_bytes()).map_err(|e| format!("couldn't save the {}: {e}", kind.title())),
-        None => store.delete_account(KEYCHAIN_SERVICE, kind.account()).map(|_| ()).map_err(|e| format!("couldn't remove the {}: {e}", kind.title())),
+        Some(v) => store.write_account(KEY_SERVICE, kind.account(), v.as_bytes()).map_err(|e| format!("couldn't save the {}: {e}", kind.title())),
+        None => store.delete_account(KEY_SERVICE, kind.account()).map(|_| ()).map_err(|e| format!("couldn't remove the {}: {e}", kind.title())),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keys already saved are found only under the same service and accounts.
+    #[test]
+    fn keys_keep_their_service_and_account_names() {
+        assert_eq!(KEY_SERVICE, "mirage");
+        assert_eq!(KeyKind::ALL.map(KeyKind::account), ["anthropic-api-key", "brave-search-api-key", "serper-api-key"]);
+    }
 
     #[test]
     fn a_missing_file_is_the_defaults_and_a_partial_one_fills_in() {

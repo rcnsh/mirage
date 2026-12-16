@@ -83,7 +83,7 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     settings.folders.logs = home.path().join("logs").display().to_string();
     settings.evals.judge = "haiku-5-5".into();
     let first_port = settings.gateway.port;
-    let options = Options { home: home.path().to_path_buf(), repo: Some(repo), settings: Some(settings), shell_env: false, keychain: false };
+    let options = Options { home: home.path().to_path_buf(), repo: Some(repo), settings: Some(settings), shell_env: false, credential_store: false };
     let backend = Backend::start(options).unwrap();
     let mut rt = build(Some(backend.clone())).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
     rt.frame(0.0);
@@ -205,7 +205,7 @@ fn removing_a_connection_leaves_no_banner_on_the_next() {
     settings.gateway.port = free_port();
     settings.gateway.proxy_port = free_port();
     settings.web.record = false;
-    let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings), shell_env: false, keychain: false };
+    let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings), shell_env: false, credential_store: false };
     let backend = Backend::start(options).unwrap();
     let mut rt = build(Some(backend)).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
     rt.frame(0.0);

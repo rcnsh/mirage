@@ -32,7 +32,7 @@ impl App {
         let home = tempfile::tempdir().unwrap();
         settings.gateway.start_on_open = false;
         settings.web.record = false;
-        let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings), shell_env: false, keychain: false };
+        let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings), shell_env: false, credential_store: false };
         let backend = Backend::start(options).unwrap();
         for _ in 0..500 {
             if backend.started() {

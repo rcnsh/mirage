@@ -17,6 +17,11 @@ pub const KEY_STORE: &str = if cfg!(target_os = "macos") {
     "the keyring"
 };
 
+/// The service every key mirage keeps in the credential store is saved under (the account names
+/// the key). The app writes there and `live::api_key` reads there, so this never changes: keys
+/// saved under it must stay findable.
+pub const KEY_SERVICE: &str = "mirage";
+
 /// The `PATH` in `env`, a copy of an environment (`std::env::vars()`, a shell's). Windows names
 /// the variable `Path` and matches names in any case, but a map doesn't, so there any spelling counts.
 pub fn path_in(env: &std::collections::HashMap<String, String>) -> Option<&OsStr> {

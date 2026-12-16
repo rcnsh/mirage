@@ -138,7 +138,7 @@ pub fn api_key(k: SearchKey) -> Option<String> {
     stored_key(k.account).map(|key| key.trim().to_string()).filter(|key| !key.is_empty())
 }
 
-/// Reads one account of service `mirage` from the credential store; [`set_key_reader`] sets it.
+/// Reads one account of service [`crate::os::KEY_SERVICE`] from the credential store; [`set_key_reader`] sets it.
 pub type KeyReader = fn(account: &str) -> Option<String>;
 
 static KEY_READER: std::sync::OnceLock<KeyReader> = std::sync::OnceLock::new();
@@ -159,9 +159,9 @@ fn stored_key(account: &str) -> Option<String> {
         return read(account);
     }
     let out = if cfg!(target_os = "macos") {
-        crate::os::command("/usr/bin/security").args(["find-generic-password", "-s", "mirage", "-a", account, "-w"]).output().ok()?
+        crate::os::command("/usr/bin/security").args(["find-generic-password", "-s", crate::os::KEY_SERVICE, "-a", account, "-w"]).output().ok()?
     } else if cfg!(all(unix, not(target_os = "macos"))) {
-        crate::os::command("secret-tool").args(["lookup", "xdg:schema", "dev.rune.Credential", "service", "mirage", "account", account]).output().ok()?
+        crate::os::command("secret-tool").args(["lookup", "xdg:schema", "dev.rune.Credential", "service", crate::os::KEY_SERVICE, "account", account]).output().ok()?
     } else {
         return None;
     };

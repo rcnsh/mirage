@@ -73,13 +73,13 @@ pub struct Options {
     pub settings: Option<Settings>,
     /// Read the login shell's environment at start (off where the process already has it).
     pub shell_env: bool,
-    /// Read the API keys from the Keychain at start.
-    pub keychain: bool,
+    /// Read the API keys from the credential store at start.
+    pub credential_store: bool,
 }
 
 impl Options {
     pub fn from_env() -> Options {
-        Options { home: mirage_home(&process_env()), repo: settings::find_repo(), settings: None, shell_env: true, keychain: true }
+        Options { home: mirage_home(&process_env()), repo: settings::find_repo(), settings: None, shell_env: true, credential_store: true }
     }
 }
 
@@ -100,7 +100,7 @@ struct Inner {
     live: Arc<SearchLive>,
     /// Keys and settings both pick the search; this makes each re-pick read both at once.
     search_sync: Mutex<()>,
-    /// The keys have been read (the Keychain, or the environment without it).
+    /// The keys have been read (the credential store, or the environment without it).
     keys_loaded: AtomicBool,
     claude: Arc<GatewayClaudeCode>,
     chats: RwLock<ChatService>,
@@ -214,8 +214,8 @@ impl Backend {
     /// The slow part of starting: the shell's environment, the gateway, then the keys.
     ///
     /// The gateway needs no key (clients bring their own auth, and the live recorder takes the
-    /// search key whenever it arrives), so it starts before the Keychain is read: macOS can hold
-    /// that read on a prompt (a key saved by another program, or a rebuilt app) until someone answers.
+    /// search key whenever it arrives), so it starts before the credential store is read: the macOS
+    /// Keychain can hold that read on a prompt (a key saved by another program, or a rebuilt app) until someone answers.
     fn startup(&self, options: &Options) {
         if options.shell_env {
             let shell = shellenv::login_shell_env(Duration::from_secs(10));
@@ -224,7 +224,7 @@ impl Backend {
             self.refresh_program();
         }
         let env = self.env();
-        if !options.keychain {
+        if !options.credential_store {
             let mut keys = Keys::default();
             for kind in KeyKind::ALL {
                 let from_env = settings::env_key(&env, kind);
@@ -238,7 +238,7 @@ impl Backend {
             let _lock = self.lock();
             let _ = self.block(self.0.gateway.stop(Phase::Paused));
         }
-        if options.keychain {
+        if options.credential_store {
             self.use_keys(settings::read_keys(&env));
         }
         self.0.started.store(true, Ordering::SeqCst);
@@ -1008,12 +1008,12 @@ impl Backend {
         Ok(())
     }
 
-    /// Saves or removes a key in the Keychain and uses it from now on.
+    /// Saves or removes a key in the credential store and uses it from now on.
     pub fn set_key(&self, kind: KeyKind, value: Option<&str>) -> Result<(), String> {
         settings::write_key(kind, value)?;
         let mut keys = self.keys();
         let value = value.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
-        // A search key removed from the Keychain falls back to the shell's, as reading does.
+        // A search key removed from the credential store falls back to the shell's, as reading does.
         match value {
             Some(v) => keys.set(kind, Some(v), false),
             None => {
@@ -1161,7 +1161,7 @@ mod tests {
     fn options(home: &Path, repo: &Path) -> Options {
         let mut s = Settings::default();
         s.gateway.start_on_open = false;
-        Options { home: home.to_path_buf(), repo: Some(repo.to_path_buf()), settings: Some(s), shell_env: false, keychain: false }
+        Options { home: home.to_path_buf(), repo: Some(repo.to_path_buf()), settings: Some(s), shell_env: false, credential_store: false }
     }
 
     fn wait_started(b: &Backend) {
