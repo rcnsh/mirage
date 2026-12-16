@@ -77,8 +77,9 @@ impl Error {
             .and_then(|v| v.parse::<f64>().ok())
             .map(|ms| ms / 1000.0)
             .or_else(|| header("retry-after").and_then(|v| v.parse::<f64>().ok()))
-            .filter(|s| s.is_finite() && *s >= 0.0)
-            .map(Duration::from_secs_f64);
+            .filter(|s| *s >= 0.0)
+            // A wait too long for a Duration (or infinite) is as long as one gets; the client caps it.
+            .map(|s| Duration::try_from_secs_f64(s).unwrap_or(Duration::MAX));
         let should_retry = match header("x-should-retry") {
             Some("true") => Some(true),
             Some("false") => Some(false),
@@ -118,5 +119,25 @@ impl Error {
             Error::Api { retry_after, .. } => *retry_after,
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_retry_after(value: &str) -> Option<Duration> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", value.parse().unwrap());
+        Error::from_response(429, &headers, String::new()).retry_after()
+    }
+
+    #[test]
+    fn a_retry_after_too_long_for_a_duration_is_the_longest_one_not_a_panic() {
+        assert_eq!(with_retry_after("1e300"), Some(Duration::MAX));
+        assert_eq!(with_retry_after("inf"), Some(Duration::MAX));
+        assert_eq!(with_retry_after("NaN"), None);
+        assert_eq!(with_retry_after("-1"), None);
+        assert_eq!(with_retry_after("2.5"), Some(Duration::from_millis(2500)));
     }
 }
