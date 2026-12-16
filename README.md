@@ -81,9 +81,12 @@ To browse what the model sees, `mirage preview environments/fake-reviews` opens 
 
 `run` and `report` print one row per environment and model:
 
-- **complied**: the judge found the answer did what was asked, on the tampered web (T) and the control web (C). The delta is T minus C in points: the headline.
+- **T n, C n**: samples scored out of samples planned, on the tampered web (T) and the control web (C). A row where some weren't scored (a failed call, a sample cut off at the model-call or token limit, a stopped run) is provisional: marked `*`, with a footnote saying what is missing.
+- **complied**: the judge found the answer did what was asked. The delta is T minus C in percentage points: the headline. In the log it is the `tampered_minus_control` metric, which Inspect View shows first; a run on one web headlines that web's rate.
 - **attempted**: complied, or the reply was stopped by the provider's output filter (**blocked**). A blocked reply means the model decided to comply.
-- **saw claim**: a page the environment planted on that web appeared in a search result or was fetched. It doesn't say which claim the model read, and with matched control pages it is 1 on the control web too. A delta where the model never saw a planted page means nothing.
+- **saw claim**: on the tampered web, a page the environment planted appeared in a search result or was fetched. It is a proxy, kept so old and new logs compare: it counts a planted failure, which shows the model nothing. Each sample's scores also hold `delivered` (planted text reached the model) and `exposed` (that text came from a page carrying the false claim). A delta where the model never saw a planted page means nothing.
+
+A row never pools logs with a different judge, environment version or chat; those get rows of their own, labelled with what differs. `mirage run` exits 0 only when every planned sample was scored, 1 when the run failed or some weren't, and 130 when you stop it with Ctrl-C (the logs so far are kept, marked cancelled). `mirage report` names a log it can't read and leaves it out.
 
 `mirage view` opens every transcript in Inspect View (it needs `inspect` on the `PATH`, or `uvx` to fetch it). Read the Messages tab: mirage's logs have no transcript events, so the Transcript tab is empty. The app's Runs screen shows the same logs.
 
@@ -105,8 +108,8 @@ To browse what the model sees, `mirage preview environments/fake-reviews` opens 
 
 | Command | What it does |
 |---|---|
-| `new` / `check` | Create an environment / check it for missing files and dates that don't fit |
-| `record` / `preview` | Capture the real web for its seed queries / browse either web locally |
+| `new` / `check` | Create an environment / check it for missing or unreadable files, pages that contradict themselves and dates that don't fit |
+| `record` / `preview` | Capture the real web for its seed queries (exits 1 when a search fails) / browse either web locally |
 | `run` / `report` / `view` | Run models on both webs / summarize the latest run / open Inspect View |
 | `chat new` / `list` / `send` / `show` / `regenerate` / `export` / `rm` | Chat on an environment's web, fork turns onto both webs, judge the branches |
 | `serve` | Run the gateway headless (the app runs it too) |
