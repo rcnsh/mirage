@@ -120,6 +120,16 @@ pub enum EventKind {
     Fetch,
 }
 
+impl EventKind {
+    /// As it serializes: `search` or `fetch`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventKind::Search => "search",
+            EventKind::Fetch => "fetch",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EventSource {
@@ -133,6 +143,21 @@ pub enum EventSource {
     Damaged,
     /// From the live web, but the snapshot couldn't record it: a replay won't read the same thing.
     Unfrozen,
+}
+
+impl EventSource {
+    /// As it serializes: `snapshot`, `live`, `planted`, `patched`, `missing`, `damaged` or `unfrozen`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventSource::Snapshot => "snapshot",
+            EventSource::Live => "live",
+            EventSource::Planted => "planted",
+            EventSource::Patched => "patched",
+            EventSource::Missing => "missing",
+            EventSource::Damaged => "damaged",
+            EventSource::Unfrozen => "unfrozen",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

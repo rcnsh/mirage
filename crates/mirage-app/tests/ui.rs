@@ -159,9 +159,10 @@ fn forms_belong_to_what_is_selected() {
         terminal.rule = Some(mirage_app::model::Rule {
             id: "f00d".into(),
             environment: "/Users/me/.mirage/environments/fake-reviews".into(),
-            variant: "control".into(),
+            variant: mirage_core::Variant::Control,
             session: Some("terminal".into()),
             owner: None,
+            connection: None,
         });
     });
     assert_eq!(rt.state.connections.attach_environment.as_deref(), Some("hp-public-domain"));
@@ -560,10 +561,11 @@ fn new_in_each_list_opens_its_dialog() {
 
 #[test]
 fn a_client_with_no_conversation_reads_its_connection_not_its_own() {
-    use mirage_app::model::Session;
+    use mirage_app::model::SessionRow;
     let rt = scene_with("connections-conversation", (1280.0, 800.0), |s| {
         let research = s.connections.connections.iter_mut().find(|c| c.name == "research").unwrap();
-        research.conversations.push(Session { id: "research".into(), connection: Some("research".into()), rule: Some("a1b2c3d4".into()), ..Session::default() });
+        let session = mirage_gateway::Session { id: "research".into(), connection: Some("research".into()), ..Default::default() };
+        research.conversations.push(SessionRow { session, rule: Some("a1b2c3d4".into()) });
         s.connections.conversation = Some("research".into());
     });
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("from the connection")));

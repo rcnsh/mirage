@@ -26,7 +26,7 @@ use mirage_core::{Environments, Live, Search, SearchProvider, Snapshot, Variant,
 use mirage_eval::{EvalDeps, RecordOptions, RecordSummary, RunPlan, Runs, format_table, run_plan, summarize};
 use mirage_gateway::clientenv::Shell;
 use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, resolve};
-use mirage_gateway::{GatewayConfig, clientenv};
+use mirage_gateway::{Connection, ConnectionRow, GatewayConfig, Rule, SessionRow, Status as GatewayStatus, WebLogEntry, clientenv};
 use mirage_model::Model;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -413,35 +413,27 @@ impl Backend {
         self.0.gateway.gateway().ok_or_else(|| format!("the gateway isn't running ({})", self.gateway_info().summary()))
     }
 
-    pub fn gateway_status(&self) -> Result<Value, String> {
-        serde_json::to_value(self.running_gateway()?.status()).map_err(err)
+    pub fn gateway_status(&self) -> Result<GatewayStatus, String> {
+        Ok(self.running_gateway()?.status())
     }
 
-    pub fn sessions(&self) -> Result<Value, String> {
-        serde_json::to_value(self.running_gateway()?.sessions()).map_err(err)
-    }
-
-    pub fn rules(&self) -> Result<Value, String> {
-        serde_json::to_value(self.running_gateway()?.rules()).map_err(err)
-    }
-
-    pub fn events(&self) -> Result<Value, String> {
-        self.events_for(None)
+    pub fn sessions(&self) -> Result<Vec<SessionRow>, String> {
+        Ok(self.running_gateway()?.sessions())
     }
 
     /// The web log of one session, or all of a connection's conversations; everything for `None`.
-    pub fn events_for(&self, session: Option<&str>) -> Result<Value, String> {
-        serde_json::to_value(self.running_gateway()?.web_log(session)).map_err(err)
+    pub fn events_for(&self, session: Option<&str>) -> Result<Vec<WebLogEntry>, String> {
+        Ok(self.running_gateway()?.web_log(session))
     }
 
     /// Connections, each with its rule and conversations.
-    pub fn connections(&self) -> Result<Value, String> {
-        serde_json::to_value(self.running_gateway()?.connections()).map_err(err)
+    pub fn connections(&self) -> Result<Vec<ConnectionRow>, String> {
+        Ok(self.running_gateway()?.connections())
     }
 
     /// Saves a connection, so it stays listed (and armed) across restarts.
-    pub fn connection_add(&self, name: &str) -> Result<Value, String> {
-        serde_json::to_value(self.running_gateway()?.add_connection(name).map_err(err)?).map_err(err)
+    pub fn connection_add(&self, name: &str) -> Result<Connection, String> {
+        self.running_gateway()?.add_connection(name).map_err(err)
     }
 
     /// Forgets a saved connection and the rule on it.
@@ -504,10 +496,9 @@ impl Backend {
         Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), base_url, claude, shell, claude_vars, lines, claude_home })
     }
 
-    pub fn arm(&self, environment: &str, web: &str, session: Option<&str>) -> Result<Value, String> {
+    pub fn arm(&self, environment: &str, web: &str, session: Option<&str>) -> Result<Rule, String> {
         let variant = gateway::variant(web)?;
-        let rule = self.running_gateway()?.arm(environment, variant, session, None).map_err(err)?;
-        serde_json::to_value(rule).map_err(err)
+        self.running_gateway()?.arm(environment, variant, session, None).map_err(err)
     }
 
     /// Removes one rule, or every rule the user armed.

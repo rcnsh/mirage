@@ -75,7 +75,7 @@ impl Who {
 }
 
 /// A client session the gateway has seen: one conversation, or a connection whose client names none.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Session {
     /// The conversation's id, else the connection's name.
     pub id: String,
@@ -242,7 +242,9 @@ pub struct Status {
     /// The CA a client must trust to use the proxy.
     pub ca_cert: Option<String>,
     pub rules: Vec<Rule>,
-    pub sessions: usize,
+    /// How many sessions the gateway has seen.
+    #[serde(rename = "sessions")]
+    pub session_count: usize,
     pub snapshot_dir: String,
 }
 
@@ -528,7 +530,7 @@ impl Gateway {
             proxy: s.proxy.clone(),
             ca_cert: s.ca_cert.as_ref().map(|p| p.display().to_string()),
             rules: s.rules.clone(),
-            sessions: s.sessions.len(),
+            session_count: s.sessions.len(),
             snapshot_dir: self.snapshot_dir.display().to_string(),
         }
     }

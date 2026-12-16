@@ -153,7 +153,7 @@ pub struct ConnectionsScreen {
     /// The rule that arms every session, if any.
     pub everyone: Option<Rule>,
     /// Sessions that came in on no connection, most recent first.
-    pub loose: Vec<Session>,
+    pub loose: Vec<SessionRow>,
     /// The connection shown ([`EVERY_CLIENT`] for clients with none).
     pub selected: Option<String>,
     /// The connection header's ⋯ menu.
@@ -162,7 +162,7 @@ pub struct ConnectionsScreen {
     pub conversation: Option<String>,
     pub transcript: Option<Result<Vec<Message>, String>>,
     /// The web log of the conversation shown.
-    pub events: Vec<WebEvent>,
+    pub events: Vec<WebLogEntry>,
     /// The conversation's view: 0 transcript, 1 web log.
     pub tab: usize,
     pub error: Option<String>,

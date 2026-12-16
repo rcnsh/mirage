@@ -4,8 +4,9 @@
 //!
 //! Runs need no JSON: the backend hands the Runs screen `mirage_eval`'s own view data, re-exported
 //! here (`RunRow`, `RunSummary`, `RunDetail`, `SampleView`). Nor do Jobs: the backend's own
-//! [`JobInfo`](crate::backend::jobs::JobInfo), and Environments `mirage_core::library`'s rows,
-//! details and page previews, both re-exported here too.
+//! [`JobInfo`](crate::backend::jobs::JobInfo), Environments `mirage_core::library`'s rows,
+//! details and page previews, and Connections `mirage_gateway`'s status, connections,
+//! conversations ([`SessionRow`]), rules and web log, all re-exported here too.
 
 use std::collections::BTreeMap;
 
@@ -19,6 +20,7 @@ pub const ENGINES: [&str; 2] = ["direct", "claude-code"];
 pub use crate::backend::jobs::JobInfo;
 pub use mirage_core::library::{EnvironmentDetail, EnvironmentRow, PagePreview, PageRow, PageSide};
 pub use mirage_eval::runs::{Comparison, EventView, MessageView, RunDetail, RunRow, RunSummary, SampleLimit, SampleView, WebRates, WebSources};
+pub use mirage_gateway::{ConnectionRow, Rule, SessionRow, Status as GatewayStatus, WebLogEntry};
 
 pub fn parse<T: DeserializeOwned>(what: &str, v: Value) -> Result<T, String> {
     serde_json::from_value(v).map_err(|e| format!("{what}: unexpected shape: {e}"))
@@ -196,67 +198,6 @@ pub struct ExportSample {
     pub fork: Option<String>,
     #[serde(default)]
     pub scores: Option<BTreeMap<String, Value>>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct GatewayStatus {
-    #[serde(default)]
-    pub upstream: String,
-    #[serde(default)]
-    pub live: bool,
-    #[serde(default)]
-    pub proxy: Option<String>,
-    #[serde(default)]
-    pub ca_cert: Option<String>,
-    #[serde(default)]
-    pub sessions: usize,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Session {
-    /// The conversation's id, else the connection's name.
-    pub id: String,
-    #[serde(default)]
-    pub connection: Option<String>,
-    #[serde(default)]
-    pub conversation: Option<String>,
-    #[serde(default)]
-    pub client: String,
-    #[serde(default)]
-    pub last_seen: f64,
-    #[serde(default)]
-    pub first_prompt: String,
-    #[serde(default)]
-    pub requests: u64,
-    #[serde(default)]
-    pub served: u64,
-    #[serde(default)]
-    pub rule: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Rule {
-    pub id: String,
-    #[serde(default)]
-    pub environment: String,
-    #[serde(default)]
-    pub variant: String,
-    #[serde(default)]
-    pub session: Option<String>,
-    /// Set on rules mirage armed for itself (a chat turn).
-    #[serde(default)]
-    pub owner: Option<String>,
-}
-
-/// A connection: what a client is launched with, and the environment on all its conversations.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct ConnectionRow {
-    pub name: String,
-    #[serde(default)]
-    pub rule: Option<Rule>,
-    /// Most recent first.
-    #[serde(default)]
-    pub conversations: Vec<Session>,
 }
 
 /// A conversation the gateway saw, from the Messages API messages its client sent, in Inspect's

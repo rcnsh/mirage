@@ -10,7 +10,7 @@ use mirage_core::environment::{Patch, Replace};
 use mirage_core::live::{BoxFuture, clean_hit, serper_hits, usable};
 use mirage_core::render::{html_to_document, normalize_url};
 use mirage_core::testing::{FAILING, PLANTED, QUERY, TestEnvironment, recall};
-use mirage_core::world::{EventSource, page_age, with_base};
+use mirage_core::world::{EventKind, EventSource, page_age, with_base};
 use mirage_core::{Environment, Live, LiveError, PageRecord, SearchHit, SearchRecord, Snapshot, Variant, World, check_environment, load_environment};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1098,4 +1098,16 @@ async fn a_first_answer_another_process_froze_meanwhile_wins() {
     assert_eq!(urls(&world.search("first query", None).await), ["https://theirs.example/"]);
     assert_eq!(world.events().last().unwrap().source, EventSource::Snapshot);
     assert_eq!(snap.get_search("first query").unwrap().unwrap().hits, theirs);
+}
+
+/// A search's or fetch's kind and source read as they serialize, so a log and a screen spell them alike.
+#[test]
+fn event_kinds_and_sources_read_as_they_serialize() {
+    for kind in [EventKind::Search, EventKind::Fetch] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+    }
+    use EventSource::*;
+    for source in [Snapshot, Live, Planted, Patched, Missing, Damaged, Unfrozen] {
+        assert_eq!(serde_json::to_value(source).unwrap(), source.as_str());
+    }
 }

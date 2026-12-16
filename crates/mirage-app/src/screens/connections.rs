@@ -21,6 +21,8 @@ use crate::ui::context::{self, Target, act};
 use crate::ui::list_detail::{Item, ListDetail, Rows};
 use crate::ui::transcript::{self, Folds};
 use crate::ui::{Crumb, field};
+use mirage_core::WebEvent;
+use mirage_core::world::EventSource;
 
 /// The clients the setup panel has a recipe for, each with only what that client needs.
 pub const CLIENTS: [&str; 4] = ["Claude Code", "Terminal", "API / SDK", "Any client"];
@@ -48,13 +50,12 @@ pub fn refresh(s: &mut State) {
             }
             // The status carries the rules, so they aren't asked for again.
             let status = b.gateway_status()?;
-            let rules = parse::<Vec<Rule>>("rules", status.get("rules").cloned().unwrap_or_default())?;
-            let status = parse::<GatewayStatus>("status", status)?;
-            let connections = parse::<Vec<ConnectionRow>>("connections", b.connections()?)?;
-            let sessions = parse::<Vec<Session>>("sessions", b.sessions()?)?;
+            let rules = status.rules.clone();
+            let connections = b.connections()?;
+            let sessions = b.sessions()?;
             // Only the conversation level shows a web log (and marks planted pages in its transcript).
             let events = match &conversation {
-                Some(c) => parse::<Vec<WebEvent>>("events", b.events_for(Some(c))?)?,
+                Some(c) => b.events_for(Some(c))?,
                 None => Vec::new(),
             };
             let transcript = conversation.filter(|_| transcript).map(|c| b.transcript(&c).map(|v| crate::model::api_messages(&v)));
@@ -84,7 +85,7 @@ pub fn refresh(s: &mut State) {
                     c.connections = connections;
                     c.everyone = rules.iter().find(|r| r.session.is_none() && r.owner.is_none()).cloned();
                     c.rules = rules;
-                    c.loose = sessions.into_iter().filter(|x| x.connection.is_none()).collect();
+                    c.loose = sessions.into_iter().filter(|x| x.session.connection.is_none()).collect();
                     c.events = events;
                     if transcript.is_some() {
                         c.transcript = transcript;
@@ -106,7 +107,7 @@ pub fn refresh(s: &mut State) {
             // its transcript isn't asked for again and its eval form doesn't linger.
             if let Some(id) = s.connections.conversation.clone()
                 && s.connections.status.is_some()
-                && !conversations_of(s).iter().any(|x| x.id == id)
+                && !conversations_of(s).iter().any(|x| x.session.id == id)
             {
                 leave_conversation_state(s);
             }
@@ -203,7 +204,7 @@ fn clear_eval(s: &mut State) {
 /// The picker's choice as a rule says it: its environment's name and web.
 fn seed_from(rule: Option<&Rule>, fallback: Option<String>) -> (Option<String>, usize) {
     match rule {
-        Some(r) => (Some(short_name(&r.environment).to_owned()), WEBS.iter().position(|w| *w == r.variant).unwrap_or(0)),
+        Some(r) => (Some(short_name(&r.environment).to_owned()), WEBS.iter().position(|w| *w == r.variant.as_str()).unwrap_or(0)),
         None => (fallback, 0),
     }
 }
@@ -240,7 +241,7 @@ fn selected_rule(s: &State) -> Option<Rule> {
     c.connections.iter().find(|x| x.name == name).and_then(|x| x.rule.clone())
 }
 
-fn conversations_of(s: &State) -> Vec<Session> {
+fn conversations_of(s: &State) -> Vec<SessionRow> {
     let c = &s.connections;
     match c.selected.as_deref() {
         Some(EVERY_CLIENT) => c.loose.clone(),
@@ -252,7 +253,7 @@ fn conversations_of(s: &State) -> Vec<Session> {
 /// The rule conversation `id` reads, and whether it is its own (attached to it alone).
 fn conversation_rule(s: &State, id: &str) -> Option<(Rule, bool)> {
     let c = &s.connections;
-    let x = conversations_of(s).into_iter().find(|x| x.id == id)?;
+    let x = conversations_of(s).into_iter().find(|x| x.session.id == id)?;
     let rule_id = x.rule?;
     let connection = selected_rule(s);
     // Its own: a rule that is neither the connection's nor the default. (A client that names no
@@ -590,8 +591,8 @@ fn remove_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str) {
 
 fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El {
     match (rule, inherited) {
-        (Some(r), _) => row().gap(6.0).items_center().child(ui::web_badge(k, &r.variant)).child(ui::faint(k, short_name(&r.environment).to_owned()).shrink().truncate()),
-        (None, Some(r)) => row().gap(6.0).items_center().child(ui::web_badge(k, &r.variant)).child(ui::faint(k, format!("{} · default", short_name(&r.environment))).shrink().truncate()),
+        (Some(r), _) => row().gap(6.0).items_center().child(ui::web_badge(k, r.variant.as_str())).child(ui::faint(k, short_name(&r.environment).to_owned()).shrink().truncate()),
+        (None, Some(r)) => row().gap(6.0).items_center().child(ui::web_badge(k, r.variant.as_str())).child(ui::faint(k, format!("{} · default", short_name(&r.environment))).shrink().truncate()),
         (None, None) => ui::faint(k, "real web"),
     }
 }
@@ -675,7 +676,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     let conversations = conversations_of(s);
     if let Some(id) = c.conversation.clone()
-        && let Some(x) = conversations.iter().find(|x| x.id == id)
+        && let Some(x) = conversations.iter().find(|x| x.session.id == id)
     {
         return conversation_level(s, k, layer, body, &selected, x);
     }
@@ -736,7 +737,7 @@ fn reading(k: &Kit, lead: &str, rule: Option<&Rule>, whence: &str) -> El {
     let mut r = row().w_full().gap(8.0).items_center().child(ui::muted(k, lead.to_owned()));
     match rule {
         Some(rule) => {
-            r = r.child(ui::mono(k, short_name(&rule.environment).to_owned()).truncate()).child(ui::web_badge(k, &rule.variant));
+            r = r.child(ui::mono(k, short_name(&rule.environment).to_owned()).truncate()).child(ui::web_badge(k, rule.variant.as_str()));
             if !whence.is_empty() {
                 r = r.child(ui::faint(k, whence.to_owned()).shrink().truncate());
             }
@@ -855,7 +856,7 @@ fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule
     p.child(ui::faint(k, hint).wrap())
 }
 
-fn setup_panel(s: &State, k: &Kit, conversations: &[Session]) -> El {
+fn setup_panel(s: &State, k: &Kit, conversations: &[SessionRow]) -> El {
     let c = &s.connections;
     let selected = c.selected.clone().unwrap_or_default();
     let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, "Connect a client")).child(ui::spacer());
@@ -942,25 +943,25 @@ fn step(k: &Kit, n: &str, content: El) -> El {
 }
 
 /// Whether a client has used the connection yet: setting one up shouldn't end in a guess.
-fn connection_status(k: &Kit, name: &str, conversations: &[Session]) -> El {
-    let latest = conversations.iter().max_by(|a, b| a.last_seen.total_cmp(&b.last_seen));
+fn connection_status(k: &Kit, name: &str, conversations: &[SessionRow]) -> El {
+    let latest = conversations.iter().max_by(|a, b| a.session.last_seen.total_cmp(&b.session.last_seen));
     let (color, say) = match latest {
         None => (k.c.warning.icon, format!("Waiting for the first request on {name}…")),
         Some(x) => {
             let n = conversations.len();
             let count = if n == 1 { "1 conversation".to_owned() } else { format!("{n} conversations") };
-            let client = if x.client.is_empty() { String::new() } else { format!(" · latest from {}", x.client) };
+            let client = if x.session.client.is_empty() { String::new() } else { format!(" · latest from {}", x.session.client) };
             (k.c.success.icon, format!("Connected: {count}{client}"))
         }
     };
     row().key("connection-status").w_full().gap(8.0).items_center().child(ui::dot(color)).child(ui::muted(k, say).shrink().truncate())
 }
 
-fn prompt_of(x: &Session) -> String {
-    if x.first_prompt.trim().is_empty() { "(no prompt yet)".to_owned() } else { x.first_prompt.replace('\n', " ") }
+fn prompt_of(x: &SessionRow) -> String {
+    if x.session.first_prompt.trim().is_empty() { "(no prompt yet)".to_owned() } else { x.session.first_prompt.replace('\n', " ") }
 }
 
-fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], every: bool) -> El {
+fn conversations_panel(s: &State, k: &Kit, conversations: &[SessionRow], every: bool) -> El {
     let p = ui::panel(k).key("conversations-panel").child(ui::title(k, "Conversations"));
     if conversations.is_empty() {
         let empty = if every { "None yet. A client that names no connection shows up here." } else { "None yet. Start a client with this connection and send it a message." };
@@ -969,20 +970,20 @@ fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], every: boo
     // One list a keyboard moves through, as every list is (Tab enters it, arrows move, Return
     // opens a conversation, the Menu key opens its menu).
     let rows = conversations.iter().map(|x| {
-        let id = x.id.clone();
-        let own = conversation_rule(s, &x.id).is_some_and(|(_, own)| own);
+        let id = x.session.id.clone();
+        let own = conversation_rule(s, &x.session.id).is_some_and(|(_, own)| own);
         let mut tags = row().gap(6.0).items_center();
         if own {
             tags = tags.child(ui::badge(k, "own environment", BadgeVariant::Warning));
         }
-        tags = tags.child(ui::faint(k, format!("{} requests · {} served", x.requests, x.served)));
-        let trailing = row().gap(8.0).items_center().child(ui::mono(k, short_id(&x.id))).child(ui::faint(k, "›").a11y_hidden());
-        Item::new(x.id.clone(), format!("conversation-{}", x.id), prompt_of(x))
+        tags = tags.child(ui::faint(k, format!("{} requests · {} served", x.session.requests, x.session.served)));
+        let trailing = row().gap(8.0).items_center().child(ui::mono(k, short_id(&x.session.id))).child(ui::faint(k, "›").a11y_hidden());
+        Item::new(x.session.id.clone(), format!("conversation-{}", x.session.id), prompt_of(x))
             .primary_el(text(prompt_of(x)).font(k.ty.ui).color(k.c.text_base).shrink().truncate())
             .trailing(trailing)
             .secondary_el(tags)
             .on_select(move |s: &mut State| select_conversation(s, &id))
-            .menu_on(Target::Conversation(x.id.clone()))
+            .menu_on(Target::Conversation(x.session.id.clone()))
     });
     p.child(Rows::new("conversation-rows", "Conversations").boxed().items(rows).build(k))
 }
@@ -990,7 +991,7 @@ fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], every: boo
 /// A conversation's right-click menu: what its level offers, which each item opens first so its
 /// result shows there. `None` once the connection shown no longer lists it.
 pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
-    let x = conversations_of(s).into_iter().find(|x| x.id == id)?;
+    let x = conversations_of(s).into_iter().find(|x| x.session.id == id)?;
     let effective = conversation_rule(s, id);
     let own_rule = effective.as_ref().filter(|(_, own)| *own).map(|(r, _)| r.id.clone());
     let at = |f: fn(&mut State)| {
@@ -1016,9 +1017,9 @@ pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     if effective.is_some() {
         menu = menu.item(act("Make an eval…", "conversation-eval", at(open_eval)));
     }
-    menu = menu.separator().item(context::copy("Copy conversation ID", "conversation-copy-id", x.id.clone()));
-    if !x.first_prompt.trim().is_empty() {
-        menu = menu.item(context::copy("Copy first message", "conversation-copy-prompt", x.first_prompt.clone()));
+    menu = menu.separator().item(context::copy("Copy conversation ID", "conversation-copy-id", x.session.id.clone()));
+    if !x.session.first_prompt.trim().is_empty() {
+        menu = menu.item(context::copy("Copy first message", "conversation-copy-prompt", x.session.first_prompt.clone()));
     }
     Some(menu)
 }
@@ -1029,11 +1030,11 @@ fn short_id(id: &str) -> String {
 
 /// A conversation, a level under its connection: the web it reads, what it said or fetched, and
 /// "Make an eval…".
-fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, connection: &str, x: &Session) -> El {
+fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, connection: &str, x: &SessionRow) -> El {
     let c = &s.connections;
     let every = connection == EVERY_CLIENT;
     let crumbs = vec![Crumb::link(if every { "Default".to_owned() } else { connection.to_owned() }, |s: &mut State| leave_conversation(s)), Crumb::here(ui::clip(&prompt_of(x), 80))];
-    let effective = conversation_rule(s, &x.id);
+    let effective = conversation_rule(s, &x.session.id);
     let own_rule = effective.as_ref().filter(|(_, own)| *own).map(|(r, _)| r.id.clone());
     let can_eval = effective.is_some();
     let mut eval = Button::new("Make an eval…").variant(if c.own_editing { ButtonVariant::Neutral } else { ButtonVariant::Contrast }).disabled(!can_eval).on_press(|s: &mut State| open_eval(s));
@@ -1050,7 +1051,7 @@ fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, con
                 .child(col().grow(1.0).shrink().w(0.0).child(ui::breadcrumb(s, k, "conversation-crumbs", crumbs)))
                 .child(eval.build(k).key("eval-open")),
         )
-        .child(row().w_full().gap(8.0).items_center().child(ui::mono(k, x.id.clone()).selectable(true).shrink().truncate()).child(ui::faint(k, x.client.clone()).shrink().truncate()));
+        .child(row().w_full().gap(8.0).items_center().child(ui::mono(k, x.session.id.clone()).selectable(true).shrink().truncate()).child(ui::faint(k, x.session.client.clone()).shrink().truncate()));
     if let Some(m) = message(s, k) {
         body = body.child(m);
     }
@@ -1092,7 +1093,7 @@ fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, con
     }
     let mut web = ui::panel(k).key("conversation-web").child(head).child(line.key("own-current"));
     if c.own_editing {
-        web = web.child(web_picker(s, k, layer, Level::Conversation, Some(x.id.clone()), Some(|s: &mut State| seed_own(s))));
+        web = web.child(web_picker(s, k, layer, Level::Conversation, Some(x.session.id.clone()), Some(|s: &mut State| seed_own(s))));
         web = web.child(ui::faint(k, "Only this conversation reads it, from its next search or fetch; the connection's other conversations keep theirs.").wrap());
     }
     body = body.child(web);
@@ -1112,7 +1113,7 @@ fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, con
     );
     body = body.child(if c.tab == 0 { transcript_view(s, k) } else { web_log(s, k) });
     if c.eval_open {
-        eval_dialog(s, k, layer, x.id.clone());
+        eval_dialog(s, k, layer, x.session.id.clone());
     }
     body
 }
@@ -1124,9 +1125,9 @@ fn transcript_view(s: &State, k: &Kit) -> El {
         Some(Err(e)) => ui::error(k, e).key("transcript"),
         Some(Ok(t)) if t.is_empty() => ui::faint(k, "Nothing said yet.").key("transcript"),
         Some(Ok(t)) => {
-            let planted = transcript::planted_in(&c.events);
+            let planted_at = |target: &str| c.events.iter().any(|e| e.event.target == target && planted(&e.event));
             let folds = Folds { open: &c.expanded, slot: |s| &mut s.connections.expanded };
-            transcript::list(k, "transcript", transcript::entries("m", t, &planted), folds)
+            transcript::list(k, "transcript", transcript::entries("m", t, &planted_at), folds)
         }
     }
 }
@@ -1178,6 +1179,11 @@ fn eval_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, session: String) {
         .build(k, layer);
 }
 
+/// A search or fetch that met a planted page, or served one.
+fn planted(e: &WebEvent) -> bool {
+    !e.planted.is_empty() || e.source == EventSource::Planted
+}
+
 fn web_log(s: &State, k: &Kit) -> El {
     let c = &s.connections;
     let mut log = col().key("web-log").w_full().gap(2.0);
@@ -1186,8 +1192,9 @@ fn web_log(s: &State, k: &Kit) -> El {
     } else {
         log = log.child(ui::faint(k, "Newest first; refreshes every 2 s; planted pages highlighted."));
     }
-    for (i, e) in c.events.iter().enumerate().rev().take(200) {
-        let planted = e.is_planted();
+    for (i, entry) in c.events.iter().enumerate().rev().take(200) {
+        let e = &entry.event;
+        let planted = planted(e);
         let mut r = row()
             .key(format!("event-{i}"))
             .w_full()
@@ -1197,10 +1204,10 @@ fn web_log(s: &State, k: &Kit) -> El {
             .items_center()
             .radius(k.radius.sm)
             .fill(if planted { crate::theme::planted(k).bg } else { k.c.bg_base })
-            .child(text(e.kind.clone()).font(k.ty.mono).color(k.c.text_muted).w(56.0))
+            .child(text(e.kind.as_str()).font(k.ty.mono).color(k.c.text_muted).w(56.0))
             .child(text(e.target.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate())
             .child(ui::spacer())
-            .child(ui::faint(k, e.source.clone()));
+            .child(ui::faint(k, e.source.as_str()));
         if planted {
             r = r.child(ui::planted_badge(k));
         }
