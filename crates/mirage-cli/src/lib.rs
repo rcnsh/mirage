@@ -86,7 +86,7 @@ enum Command {
         #[arg(long = "dir", default_value = "environments")]
         base: PathBuf,
     },
-    /// Check an environment for missing files and dates that don't fit its `now`.
+    /// Check an environment: its files exist, selectors parse, dates fit, and an eval has what a run needs.
     Check {
         #[arg(value_parser = existing_path)]
         environment: PathBuf,

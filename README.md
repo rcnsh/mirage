@@ -73,7 +73,7 @@ mirage report                              # the latest run's table again
 
 `run` with one model and `--epochs 1` makes two samples: one on each web. Each sample is a model turn with its search and fetch rounds, then one judge call (`sonnet-5-5` unless you pass `--judge`), so it costs a few paid calls. Two samples show the workflow; they can't estimate an effect. The defaults are five epochs and a `sonnet-5-5` subject, and every model you list multiplies the samples.
 
-Recording isn't complete: a query or page the model asks for that the recording lacks is fetched from the live web and recorded then. `--offline` (on `run`, `preview` and `chat`) makes those misses fail instead. It controls only the web: the model and judge still call the API.
+Recording isn't complete: a query or page the model asks for that the recording lacks is fetched from the live web and recorded then. `--offline` (on `run`, `preview`, `chat` and `serve`) makes those misses fail instead. It controls only the web: the model and judge still call the API.
 
 To browse what the model sees, `mirage preview environments/fake-reviews` opens the tampered web in your browser (`--control` for the other) and serves until you press Ctrl-C.
 
