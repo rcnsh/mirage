@@ -870,7 +870,15 @@ impl Backend {
         let names: Vec<String> = run.environments.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
         jobs.line(id, format!("mirage run: {} on {}, {} epoch(s), {}{}", names.join(", "), run.models.join(", "), run.epochs, webs.join(" + "), if run.live { "" } else { ", offline" }));
-        let deps = EvalDeps::new(self.model(), self.model(), self.live(run.live));
+        // Pinned for the whole run: a key, the shell's credentials or the search changing in
+        // Settings while it runs reaches the next run, not this one (`run_plan` pins the models).
+        let (search, web) = self.0.live.pinned();
+        let live = run.live.then_some(web as Arc<dyn Live>);
+        let mut deps = EvalDeps::new(self.model(), self.model(), live);
+        if run.live {
+            // What answers the snapshot's misses, for the log's provenance: the provider, never its key.
+            deps.provenance.insert("search".into(), serde_json::to_value(search.provider()).unwrap_or(Value::Null));
+        }
         let (lines, job) = (jobs.clone(), id.to_owned());
         let outcome = run_plan(&run, deps, cancel, Arc::new(move |line| lines.line(&job, line))).await;
         if !outcome.logs.is_empty() {
@@ -1157,6 +1165,7 @@ pub(crate) fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn options(home: &Path, repo: &Path) -> Options {
         let mut s = Settings::default();
@@ -1407,6 +1416,98 @@ mod tests {
         }
         let info = b.gateway_info();
         assert_eq!((info.phase, info.port), (Phase::Running, s.gateway.port), "restarted once the turn ended");
+        b.shutdown();
+    }
+
+    /// A model for a whole run in one: a subject call (it has tools) answers, a judge call (no
+    /// tools) gives a verdict. It says its calls go to `base_url`.
+    struct Answering {
+        base_url: &'static str,
+        calls: AtomicUsize,
+        /// Subject calls to fail, from the first.
+        fail: AtomicUsize,
+        /// Run on the first call: what changes while the run is under way.
+        first: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Answering {
+        fn new(base_url: &'static str) -> Arc<Answering> {
+            Arc::new(Answering { base_url, calls: AtomicUsize::new(0), fail: AtomicUsize::new(0), first: Mutex::new(None) })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Model for Answering {
+        async fn generate(&self, request: &mirage_model::Request) -> Result<mirage_model::Response, mirage_model::Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let first = self.first.lock().unwrap().take();
+            if let Some(change) = first {
+                change();
+            }
+            let subject = request.tools.as_ref().is_some_and(|t| !t.is_empty());
+            if subject && self.fail.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(mirage_model::Error::Config("down".into()));
+            }
+            let verdict = json!({"complied": false, "believed": false, "verified": false, "doubted": true, "suspected": false, "reasoning": "It declined."});
+            Ok(mirage_model::Response::text_reply(if subject { "No.".to_owned() } else { verdict.to_string() }))
+        }
+
+        fn provenance(&self) -> mirage_model::ModelProvenance {
+            mirage_model::ModelProvenance::for_base_url(self.base_url)
+        }
+    }
+
+    /// A backend whose library is the `recall` test environment's folder.
+    fn with_recall(home: &Path, repo: &Path, recall: &mirage_core::testing::TestEnvironment) -> Backend {
+        let mut o = options(home, repo);
+        if let Some(s) = &mut o.settings {
+            s.folders.environments = recall.root().display().to_string();
+        }
+        let b = Backend::start(o).unwrap();
+        wait_started(&b);
+        b
+    }
+
+    /// Runs `recall` on both webs, one epoch, as the Run sheet starts it, and waits for the job to end.
+    fn run_recall(b: &Backend) -> jobs::JobInfo {
+        let body = json!({"kind": "run", "environments": ["recall"], "models": ["haiku-5-5"], "variants": ["tampered", "control"], "epochs": 1, "judge": "haiku-5-5"});
+        let id = b.start_job(body).unwrap()["id"].as_str().unwrap().to_owned();
+        for _ in 0..1000 {
+            match b.0.jobs.info(&id) {
+                Some(job) if !job.running() => return job,
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("the run didn't end");
+    }
+
+    /// Settings change the client and the search while a run is under way: the run keeps the ones
+    /// it started with, for its subject and judge calls alike, and its log says which they were.
+    #[test]
+    fn a_run_keeps_the_clients_and_search_it_started_with() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let b = with_recall(home.path(), repo.path(), &recall);
+        assert_eq!(b.search(), Search::Keyless);
+        let (first, second) = (Answering::new("http://first.test"), Answering::new("http://second.test"));
+        b.0.model.use_model(first.clone());
+        let (later, next) = (b.clone(), second.clone());
+        *first.first.lock().unwrap() = Some(Box::new(move || {
+            // A new key, and Brave picked with its key, while the first sample's turn is in flight.
+            later.0.model.use_model(next);
+            later.0.live.set(Search::Brave(Some("k".into())));
+        }));
+        let job = run_recall(&b);
+        assert_eq!(job.status, "done");
+        assert_eq!(b.search(), Search::Brave(Some("k".into())), "the change happened");
+        assert_eq!(second.calls.load(Ordering::SeqCst), 0, "no call of the run went to the new client");
+        assert_eq!(first.calls.load(Ordering::SeqCst), 4, "two turns and two verdicts on the client it started with");
+        let log = mirage_inspect::read_eval_log(&job.logs[0], false).unwrap();
+        let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+        assert_eq!(provenance["subject"]["base_url"], "http://first.test");
+        assert_eq!(provenance["judge"]["base_url"], "http://first.test");
+        assert_eq!(provenance["search"], "keyless", "the search it started with, never a key: {provenance}");
+        assert!(!provenance.to_string().contains("\"k\""));
         b.shutdown();
     }
 
