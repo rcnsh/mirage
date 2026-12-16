@@ -744,11 +744,6 @@ fn message(m: &MessageView) -> Message {
     }
 }
 
-/// A web log event as the transcript's planted marks read it.
-fn event(e: &EventView) -> WebEvent {
-    WebEvent { kind: e.kind.clone(), target: e.target.clone(), source: e.source.clone(), planted: e.planted.clone(), ..WebEvent::default() }
-}
-
 /// One sample: a verdict block (its scores, what stopped it, the judge's reasoning, what it read)
 /// set apart from its transcript, which a labelled rule starts. `key` is unique per column.
 fn sample_column(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&SampleView>) -> El {
@@ -804,8 +799,7 @@ fn sample_column(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sampl
         c = c.child(ui::error(k, e));
     }
     let messages: Vec<Message> = x.messages.iter().map(message).collect();
-    let events: Vec<WebEvent> = x.web_events.iter().map(event).collect();
-    let entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in(&events));
+    let entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in(&x.web_events));
     let n = entries.len();
     let heading = format!("Transcript · {n} {}", if n == 1 { "message" } else { "messages" });
     c.child(row().key(format!("transcript-rule-{key}")).w_full().gap(8.0).pt(6.0).items_center().child(ui::faint(k, heading)).child(rule(k).grow(1.0).w(0.0))).child(transcript::list(

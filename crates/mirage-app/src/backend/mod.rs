@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use mirage_chat::{ChatEvent, ChatService, ChatStore, DirectEngine, Engine, Judge, NewChat, ServiceConfig, Subscription};
+use mirage_chat::{ChatEvent, ChatService, ChatStore, ChatSummary, ChatView, DirectEngine, Engine, Judge, NewChat, ServiceConfig, Subscription};
 use mirage_core::library::{EnvironmentDetail, EnvironmentRow, PagePreview, Saved};
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Environments, Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
@@ -28,10 +28,11 @@ use mirage_gateway::clientenv::Shell;
 use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, resolve};
 use mirage_gateway::{Connection, ConnectionRow, GatewayConfig, Rule, SessionRow, Status as GatewayStatus, WebLogEntry, clientenv};
 use mirage_model::Model;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli_link::{self, CliStatus, LinkError};
+use crate::model::{ExportResult, ExportSample};
 use crate::settings::{self, DEFAULT_PORT, Folders, KeyKind, Keys, Settings};
 use crate::shellenv;
 use engines::{GatewayClaudeCode, SearchLive, SettingsModel};
@@ -613,27 +614,28 @@ impl Backend {
         self.block(self.0.model.list())?
     }
 
-    pub fn chat_list(&self) -> Result<Value, String> {
-        serde_json::to_value(self.chats().list()).map_err(err)
+    /// Every chat's summary, most recently updated first.
+    pub fn chat_list(&self) -> Vec<ChatSummary> {
+        self.chats().list()
     }
 
     /// A new chat, as a client opens it (with the environment's prompt).
-    pub fn chat_create(&self, environment: &str, model: &str, engine: &str, web: &str, system: Option<String>) -> Result<Value, String> {
+    pub fn chat_create(&self, environment: &str, model: &str, engine: &str, web: &str, system: Option<String>) -> Result<ChatView, String> {
         let chats = self.chats();
         let mut new = NewChat::new(environment, model).engine(engine).web(web);
         new.system = system;
         let chat = chats.create(new).map_err(err)?;
-        serde_json::to_value(chats.view(&chat.id).map_err(err)?).map_err(err)
+        chats.view(&chat.id).map_err(err)
     }
 
     /// A new empty chat with another's environment, model, engine, starting web and system prompt.
-    pub fn chat_duplicate(&self, id: &str) -> Result<Value, String> {
+    pub fn chat_duplicate(&self, id: &str) -> Result<ChatView, String> {
         let old = self.chats().chat(id).map_err(err)?;
         self.chat_create(&old.environment, &old.model, &old.engine, &old.web, Some(old.system))
     }
 
-    pub fn chat_rename(&self, id: &str, title: &str) -> Result<Value, String> {
-        serde_json::to_value(self.chats().rename(id, title).map_err(err)?).map_err(err)
+    pub fn chat_rename(&self, id: &str, title: &str) -> Result<mirage_chat::Chat, String> {
+        self.chats().rename(id, title).map_err(err)
     }
 
     pub fn chat_delete(&self, id: &str) -> Result<(), String> {
@@ -652,7 +654,7 @@ impl Backend {
     ///
     /// Starting a turn takes the backend lock, so a gateway restart (under the same lock) never
     /// falls between its check for running turns and the restart.
-    pub fn chat_send(&self, id: &str, seen: Option<&str>, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Value, String> {
+    pub fn chat_send(&self, id: &str, seen: Option<&str>, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Vec<mirage_chat::Node>, String> {
         let _lock = self.lock();
         let _enter = self.0.rt.enter();
         let chats = self.chats();
@@ -661,13 +663,13 @@ impl Backend {
         {
             return Err(CHAT_CHANGED.into());
         }
-        serde_json::to_value(chats.send(id, parents, text, webs).map_err(err)?).map_err(err)
+        chats.send(id, parents, text, webs).map_err(err)
     }
 
-    pub fn chat_regenerate(&self, id: &str, node: &str) -> Result<Value, String> {
+    pub fn chat_regenerate(&self, id: &str, node: &str) -> Result<mirage_chat::Node, String> {
         let _lock = self.lock();
         let _enter = self.0.rt.enter();
-        serde_json::to_value(self.chats().regenerate(id, node).map_err(err)?).map_err(err)
+        self.chats().regenerate(id, node).map_err(err)
     }
 
     pub fn chat_cancel(&self, id: &str, node: &str) -> Result<(), String> {
@@ -675,28 +677,30 @@ impl Backend {
     }
 
     /// Writes the chat as an Inspect log in the log folder, every branch judged by the Settings
-    /// judge; the shape the Chat screen's judge panel reads.
-    pub fn chat_export(&self, id: &str) -> Result<Value, String> {
+    /// judge: where it went, and each branch's scores.
+    pub fn chat_export(&self, id: &str) -> Result<ExportResult, String> {
         let judge_name = self.settings().evals.judge;
         let logs = self.folders().logs;
         let model = self.model();
         let chats = self.chats();
         let exported = self.block(async { chats.export(id, &logs, Some(Judge { model: model.as_ref(), name: &judge_name }), None).await })?.map_err(err)?;
-        let samples: Vec<Value> = exported
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
+        let samples = exported
             .log
             .samples
             .iter()
             .flatten()
-            .map(|s| {
-                json!({
-                    "id": s.id,
-                    "web": s.metadata.get("variant"),
-                    "fork": s.metadata.get("fork"),
-                    "scores": s.scores.as_ref().and_then(|m| m.get(mirage_eval::SCORER)).map(|sc| &sc.value),
-                })
+            .map(|s| ExportSample {
+                id: match &s.id {
+                    mirage_inspect::SampleId::Int(n) => Value::from(*n),
+                    mirage_inspect::SampleId::Str(s) => Value::from(s.as_str()),
+                },
+                web: text(s.metadata.get("variant")),
+                fork: text(s.metadata.get("fork")),
+                scores: s.scores.as_ref().and_then(|m| m.get(mirage_eval::SCORER)).and_then(|sc| sc.value.as_dict()).map(|d| d.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
             })
             .collect();
-        Ok(json!({"log": exported.path.display().to_string(), "status": exported.log.status, "samples": samples}))
+        Ok(ExportResult { log: exported.path.display().to_string(), status: exported.log.status.as_str().to_owned(), samples })
     }
 
     /// The chat's updates: the chat first, then each node as it changes. With the epoch it
@@ -1165,6 +1169,7 @@ pub(crate) fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::atomic::AtomicUsize;
 
     fn options(home: &Path, repo: &Path) -> Options {

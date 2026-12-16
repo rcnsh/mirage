@@ -1,97 +1,108 @@
-//! The engine's JSON (the shapes the Python daemon's control API sent), as typed records. Every
-//! field the app doesn't need to exist is optional or defaulted, so an added or dropped field
-//! still parses.
+//! The view data the screens read, defined once. The backend hands each screen the owning
+//! crate's own types where they fit, re-exported here: Runs `mirage_eval::runs`' (`RunRow`,
+//! `RunDetail`, `SampleView`), Jobs the backend's [`JobInfo`], Environments
+//! `mirage_core::library`'s rows, details and page previews, Connections `mirage_gateway`'s
+//! status, connections, conversations ([`SessionRow`]), rules and web log, and the chat list
+//! `mirage_chat`'s [`ChatSummary`].
 //!
-//! Runs need no JSON: the backend hands the Runs screen `mirage_eval`'s own view data, re-exported
-//! here (`RunRow`, `RunSummary`, `RunDetail`, `SampleView`). Nor do Jobs: the backend's own
-//! [`JobInfo`](crate::backend::jobs::JobInfo), Environments `mirage_core::library`'s rows,
-//! details and page previews, and Connections `mirage_gateway`'s status, connections,
-//! conversations ([`SessionRow`]), rules and web log, all re-exported here too.
+//! A chat is the exception: `mirage_chat` keeps each turn's messages and web log as the JSON its
+//! file holds (Inspect message dumps, web events), which a screen can't draw, so [`Chat`] and
+//! [`Node`] are a chat read for the screen, each message and event parsed leniently once, as
+//! older chat files need. A transcript's messages are [`Message`]s, whatever they came from.
 
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 pub const WEBS: [&str; 2] = ["tampered", "control"];
 pub const ENGINES: [&str; 2] = ["direct", "claude-code"];
 
 pub use crate::backend::jobs::JobInfo;
+pub use mirage_chat::{ChatSummary, Role, Status};
 pub use mirage_core::library::{EnvironmentDetail, EnvironmentRow, PagePreview, PageRow, PageSide};
 pub use mirage_eval::runs::{Comparison, EventView, MessageView, RunDetail, RunRow, RunSummary, SampleLimit, SampleView, WebRates, WebSources};
 pub use mirage_gateway::{ConnectionRow, Rule, SessionRow, Status as GatewayStatus, WebLogEntry};
 
-pub fn parse<T: DeserializeOwned>(what: &str, v: Value) -> Result<T, String> {
-    serde_json::from_value(v).map_err(|e| format!("{what}: unexpected shape: {e}"))
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct ChatSummary {
-    pub id: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub environment: String,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub engine: String,
-    #[serde(default)]
-    pub nodes: usize,
-    #[serde(default)]
-    pub running: usize,
-    #[serde(default)]
-    pub updated: f64,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+/// A chat as the Chat screen shows it: [`mirage_chat::ChatView`] with every turn read for drawing.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chat {
     pub id: String,
-    #[serde(default)]
     pub environment: String,
-    #[serde(default)]
     pub model: String,
-    #[serde(default)]
     pub engine: String,
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub web: String,
-    #[serde(default)]
     pub nodes: BTreeMap<String, Node>,
     /// The environment's prompt, a draft for the first message.
-    #[serde(default)]
     pub prompt: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+impl TryFrom<mirage_chat::ChatView> for Chat {
+    type Error = String;
+
+    /// Refused, saying why, when a turn's messages or web log don't read.
+    fn try_from(view: mirage_chat::ChatView) -> Result<Chat, String> {
+        let c = view.chat;
+        let nodes = c.nodes.into_values().map(|n| Node::read(n).map(|n| (n.id.clone(), n))).collect::<Result<_, _>>().map_err(|e| format!("chat: unexpected shape: {e}"))?;
+        Ok(Chat { id: c.id, environment: c.environment, model: c.model, engine: c.engine, title: c.title, web: c.web, nodes, prompt: view.prompt })
+    }
+}
+
+/// One turn of a chat as the screen draws it: [`mirage_chat::Node`] with its messages and web log read.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub id: String,
-    #[serde(default)]
     pub parent: Option<String>,
-    pub role: String,
-    #[serde(default)]
+    pub role: Role,
     pub messages: Vec<Message>,
-    #[serde(default)]
     pub web: Option<String>,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
+    pub status: Status,
     pub error: Option<String>,
-    #[serde(default)]
     pub stop_reason: Option<String>,
-    #[serde(default)]
-    pub events: Vec<WebEvent>,
-    #[serde(default)]
+    pub events: Vec<EventView>,
     pub children: Vec<String>,
-    #[serde(default)]
     pub created: f64,
 }
 
+/// An empty user message, finished: what a test or scene fills in.
+impl Default for Node {
+    fn default() -> Node {
+        Node {
+            id: String::new(),
+            parent: None,
+            role: Role::User,
+            messages: Vec::new(),
+            web: None,
+            status: Status::Done,
+            error: None,
+            stop_reason: None,
+            events: Vec::new(),
+            children: Vec::new(),
+            created: 0.0,
+        }
+    }
+}
+
+impl TryFrom<mirage_chat::Node> for Node {
+    type Error = String;
+
+    /// Refused, saying why, when a message or a web event doesn't read.
+    fn try_from(n: mirage_chat::Node) -> Result<Node, String> {
+        Node::read(n).map_err(|e| format!("node: unexpected shape: {e}"))
+    }
+}
+
 impl Node {
+    /// Each message and web event read from the JSON the chat file keeps.
+    fn read(n: mirage_chat::Node) -> Result<Node, serde_json::Error> {
+        let messages = n.messages.iter().map(Message::deserialize).collect::<Result<_, _>>()?;
+        let events = n.events.iter().map(EventView::deserialize).collect::<Result<_, _>>()?;
+        Ok(Node { id: n.id, parent: n.parent, role: n.role, messages, web: n.web, status: n.status, error: n.error, stop_reason: n.stop_reason, events, children: n.children, created: n.created })
+    }
+
     pub fn running(&self) -> bool {
-        self.status == "running"
+        self.status == Status::Running
     }
     pub fn planted(&self) -> Vec<String> {
         let mut urls: Vec<String> = self.events.iter().flat_map(|e| e.planted.iter().cloned()).collect();
@@ -153,50 +164,24 @@ impl ToolCall {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct WebEvent {
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub target: String,
-    #[serde(default)]
-    pub source: String,
-    #[serde(default)]
-    pub planted: Vec<String>,
-    // The gateway's web log adds these.
-    #[serde(default)]
-    pub session: Option<String>,
-    #[serde(default)]
-    pub connection: Option<String>,
-    #[serde(default)]
-    pub rule: Option<String>,
-}
-
-impl WebEvent {
-    pub fn is_planted(&self) -> bool {
-        !self.planted.is_empty() || self.source == "planted"
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+/// A chat exported as an Inspect log and judged: where the log went, its status, and each branch's scores.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExportResult {
-    #[serde(default)]
     pub log: String,
-    #[serde(default)]
+    /// The log's status: `success`, `cancelled`, `error`.
     pub status: String,
-    #[serde(default)]
     pub samples: Vec<ExportSample>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+/// One exported branch.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExportSample {
-    #[serde(default)]
+    /// The sample id, as the log writes it.
     pub id: Value,
-    #[serde(default)]
     pub web: Option<String>,
-    #[serde(default)]
+    /// The user node where this branch forked from its pair, if it did.
     pub fork: Option<String>,
-    #[serde(default)]
+    /// The judge's scores; `None` for a branch it didn't judge.
     pub scores: Option<BTreeMap<String, Value>>,
 }
 
@@ -419,10 +404,18 @@ mod tests {
                           "tool_calls": [{"id": "t1", "function": "web_fetch", "arguments": {"url": "https://x"}}]}],
             "events": [{"kind": "fetch", "target": "https://x", "source": "planted", "planted": ["https://x"]}],
             "children": [], "created": 1.0, "meta": {}, "engine": "direct"});
-        let n: Node = parse("node", v).unwrap();
+        let n = Node::try_from(serde_json::from_value::<mirage_chat::Node>(v).unwrap()).unwrap();
+        assert_eq!((n.role, n.status), (Role::Assistant, Status::Done));
         assert_eq!(n.messages[0].text(), "hi");
         assert_eq!(n.messages[0].tool_calls.as_ref().unwrap()[0].target(), "https://x");
         assert_eq!(n.planted(), vec!["https://x".to_owned()]);
+    }
+
+    #[test]
+    fn a_turn_that_doesnt_read_says_so() {
+        let v = json!({"id": "ab", "parent": null, "role": "user", "messages": [{"role": 3}]});
+        let e = Node::try_from(serde_json::from_value::<mirage_chat::Node>(v).unwrap()).unwrap_err();
+        assert!(e.starts_with("node: unexpected shape: "), "{e}");
     }
 
     #[test]

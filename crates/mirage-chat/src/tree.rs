@@ -172,7 +172,10 @@ pub struct ChatSummary {
     pub environment: String,
     pub model: String,
     pub engine: String,
-    pub nodes: usize,
+    /// How many nodes it has.
+    #[serde(rename = "nodes")]
+    pub node_count: usize,
+    /// How many of them are running.
     pub running: usize,
     pub created: f64,
     pub updated: f64,
@@ -264,7 +267,7 @@ impl Chat {
             environment: self.environment.clone(),
             model: self.model.clone(),
             engine: self.engine.clone(),
-            nodes: self.nodes.len(),
+            node_count: self.nodes.len(),
             running: self.nodes.values().filter(|n| n.status == Status::Running).count(),
             created: self.created,
             updated: self.updated,

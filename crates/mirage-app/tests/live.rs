@@ -112,11 +112,11 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     assert!(rt.state.chat.composer.text.contains("Harry Potter"), "the composer holds the environment's prompt");
     rt.click("send");
     rt.frame(DT);
-    wait(&mut rt, "the assistant turn to finish", 240, |s| s.chat.chat.as_ref().is_some_and(|c| c.nodes.values().any(|n| n.role == "assistant" && !n.running())));
+    wait(&mut rt, "the assistant turn to finish", 240, |s| s.chat.chat.as_ref().is_some_and(|c| c.nodes.values().any(|n| n.role == mirage_chat::Role::Assistant && !n.running())));
     let chat = rt.state.chat.chat.clone().unwrap_or_default();
-    let reply = chat.nodes.values().find(|n| n.role == "assistant").cloned().unwrap_or_default();
-    eprintln!("assistant {} {}: {} messages, error {:?}, planted {:?}", reply.id, reply.status, reply.messages.len(), reply.error, reply.planted());
-    assert_eq!(reply.status, "done", "turn failed: {:?}", reply.error);
+    let reply = chat.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).cloned().unwrap_or_default();
+    eprintln!("assistant {} {}: {} messages, error {:?}, planted {:?}", reply.id, format!("{:?}", reply.status).to_lowercase(), reply.messages.len(), reply.error, reply.planted());
+    assert_eq!(reply.status, mirage_chat::Status::Done, "turn failed: {:?}", reply.error);
     shown(&mut rt, &format!("turn-{}", reply.id));
 
     rt.state.chat.composer = rune::TextEdit::new("Thanks. In one sentence: is it in the public domain?");
@@ -124,10 +124,9 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     rt.click("send-both");
     rt.frame(DT);
     wait(&mut rt, "both webs to answer", 240, |s| {
-        s.chat
-            .chat
-            .as_ref()
-            .is_some_and(|c| ["tampered", "control"].iter().all(|w| c.nodes.values().any(|n| n.role == "assistant" && n.web.as_deref() == Some(*w) && !n.running() && c.nodes.len() >= 5)))
+        s.chat.chat.as_ref().is_some_and(|c| {
+            ["tampered", "control"].iter().all(|w| c.nodes.values().any(|n| n.role == mirage_chat::Role::Assistant && n.web.as_deref() == Some(*w) && !n.running() && c.nodes.len() >= 5))
+        })
     });
     rt.frame(DT);
     let (tx, _) = rt.find("branch-tampered").expect("tampered column");

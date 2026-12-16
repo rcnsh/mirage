@@ -25,6 +25,19 @@ pub enum EvalStatus {
     Other(String),
 }
 
+impl EvalStatus {
+    /// As it serializes: `started`, `success`, `cancelled`, `error`, or an unknown one as written.
+    pub fn as_str(&self) -> &str {
+        match self {
+            EvalStatus::Started => "started",
+            EvalStatus::Success => "success",
+            EvalStatus::Cancelled => "cancelled",
+            EvalStatus::Error => "error",
+            EvalStatus::Other(s) => s,
+        }
+    }
+}
+
 /// A whole eval log. In a `.eval` file the header (`header.json`) is this without samples and
 /// reductions, which live in their own members.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

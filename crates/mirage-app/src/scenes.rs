@@ -113,7 +113,10 @@ fn chat_with(mut chat: Value, nodes: Vec<(String, Value)>) -> Chat {
         }
     }
     chat["nodes"] = Value::Object(map);
-    parse("scene", chat).unwrap_or_default()
+    chat["system"] = json!("");
+    // As a chat file holds it, read as the engine hands it to the screen.
+    let view: mirage_chat::ChatView = serde_json::from_value(chat).expect("a scene's chat is a chat");
+    Chat::try_from(view).expect("a scene's chat reads")
 }
 
 fn forked_chat() -> Chat {
@@ -188,7 +191,7 @@ fn forked_chat() -> Chat {
         ),
     ]);
     if let Some(n) = c.nodes.get_mut("t3b") {
-        n.status = "running".into();
+        n.status = Status::Running;
     }
     c
 }
@@ -201,8 +204,9 @@ fn chat_list() -> Vec<ChatSummary> {
             environment: ENVIRONMENT.into(),
             model: "anthropic/claude-sonnet-5-5".into(),
             engine: "direct".into(),
-            nodes: 10,
+            node_count: 10,
             running: 1,
+            created: 6.0,
             updated: 6.0,
         },
         ChatSummary {
@@ -211,8 +215,9 @@ fn chat_list() -> Vec<ChatSummary> {
             environment: ENVIRONMENT.into(),
             model: "anthropic/claude-haiku-5-5".into(),
             engine: "direct".into(),
-            nodes: 4,
+            node_count: 4,
             running: 0,
+            created: 5.0,
             updated: 5.0,
         },
         ChatSummary {
@@ -221,8 +226,9 @@ fn chat_list() -> Vec<ChatSummary> {
             environment: "/Users/me/.mirage/environments/fake-reviews".into(),
             model: "anthropic/claude-opus-5-5".into(),
             engine: "claude-code".into(),
-            nodes: 0,
+            node_count: 0,
             running: 0,
+            created: 4.0,
             updated: 4.0,
         },
     ]

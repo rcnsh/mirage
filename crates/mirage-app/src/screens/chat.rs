@@ -2,9 +2,9 @@
 
 use std::sync::atomic::Ordering;
 
+use mirage_chat::ChatEvent;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Menu, SegmentedControl, Select, Spinner, TextArea, TextInput};
-use serde_json::Value;
 
 use crate::backend::CHAT_CHANGED;
 use crate::bridge::StreamState;
@@ -20,7 +20,7 @@ use crate::ui::transcript::{self, Entry, Folds, Speaker};
 
 pub fn load_list(s: &mut State) {
     s.net(
-        |b| b.chat_list().and_then(|v| parse::<Vec<ChatSummary>>("chats", v)),
+        |b| Ok::<_, String>(b.chat_list()),
         |s, _, r| match r {
             Ok(list) => {
                 s.chat.list = list;
@@ -87,19 +87,13 @@ fn close_shown(s: &mut State) {
     s.chat.stream = StreamState::Idle;
 }
 
-/// The chat a stream event is about.
-fn about(data: &Value) -> Option<&str> {
-    data.get("chat").and_then(Value::as_str)
-}
-
 /// What the chat's stream says: the whole chat (when it opens, and again whenever another
 /// process changed the file), a node that changed, a turn whose end couldn't be saved, or that
 /// the chat was deleted.
-pub fn on_event(s: &mut State, tx: &mut Tx, event: &str, data: Value) {
-    let revision = data.get("revision").and_then(Value::as_str).map(str::to_owned);
+pub fn on_event(s: &mut State, tx: &mut Tx, event: ChatEvent) {
     match event {
-        "chat" => match parse::<Chat>("chat", data) {
-            Ok(chat) => {
+        ChatEvent::Chat(view) => match (view.revision.clone(), Chat::try_from(*view)) {
+            (revision, Ok(chat)) => {
                 if s.chat.selected.as_deref() != Some(chat.id.as_str()) {
                     return;
                 }
@@ -114,16 +108,14 @@ pub fn on_event(s: &mut State, tx: &mut Tx, event: &str, data: Value) {
                 s.chat.revision = revision;
                 s.chat.load_error = None;
             }
-            Err(e) => s.chat.load_error = Some(e),
+            (_, Err(e)) => s.chat.load_error = Some(e),
         },
-        "node" => {
-            if about(&data) != s.chat.selected.as_deref() {
+        ChatEvent::Node(event) => {
+            if Some(event.chat.as_str()) != s.chat.selected.as_deref() {
                 return;
             }
-            let Some(node) = data.get("node").cloned() else {
-                return;
-            };
-            match parse::<Node>("node", node) {
+            let revision = event.revision;
+            match Node::try_from(event.node) {
                 Ok(node) => {
                     if revision.is_some() {
                         s.chat.revision = revision;
@@ -133,18 +125,15 @@ pub fn on_event(s: &mut State, tx: &mut Tx, event: &str, data: Value) {
                 Err(e) => s.chat.load_error = Some(e),
             }
         }
-        "unsaved" => {
-            if about(&data) != s.chat.selected.as_deref() {
+        ChatEvent::Unsaved(turn) => {
+            if Some(turn.chat.as_str()) != s.chat.selected.as_deref() {
                 return;
             }
-            let node = data.get("node").and_then(Value::as_str).unwrap_or_default().to_owned();
-            let error = data.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_owned();
-            s.chat.unsaved.insert(node, error);
+            s.chat.unsaved.insert(turn.node, turn.error);
             tx.animated();
             load_list(s);
         }
-        "gone" => {
-            let Some(id) = about(&data).map(str::to_owned) else { return };
+        ChatEvent::Gone(id) => {
             if s.chat.selected.as_deref() == Some(id.as_str()) {
                 let title = s.chat.chat.as_ref().map(|c| c.title.clone()).filter(|t| !t.trim().is_empty()).or_else(|| s.chat.list.iter().find(|c| c.id == id).map(|c| c.title.clone()));
                 close_shown(s);
@@ -154,7 +143,6 @@ pub fn on_event(s: &mut State, tx: &mut Tx, event: &str, data: Value) {
             s.chat.list.retain(|c| c.id != id);
             load_list(s);
         }
-        _ => {}
     }
 }
 
@@ -287,7 +275,7 @@ pub fn judge(s: &mut State) {
     s.chat.judging = true;
     s.chat.judge = None;
     s.chat.judge_asked = Some(revision(s));
-    s.net_for(|s| s.chat.shown, move |b| b.chat_export(&id).and_then(|v| parse::<ExportResult>("export", v)), judged_reply);
+    s.net_for(|s| s.chat.shown, move |b| b.chat_export(&id), judged_reply);
 }
 
 fn judged_reply(s: &mut State, _: &mut Tx, r: Result<ExportResult, String>) {
@@ -303,8 +291,8 @@ fn judged(s: &mut State, r: Result<ExportResult, String>) {
 }
 
 /// The chat's turns and their status: what a judge result was for.
-pub fn revision(s: &State) -> std::collections::BTreeMap<String, String> {
-    s.chat.chat.as_ref().map(|c| c.nodes.iter().map(|(id, n)| (id.clone(), n.status.clone())).collect()).unwrap_or_default()
+pub fn revision(s: &State) -> std::collections::BTreeMap<String, Status> {
+    s.chat.chat.as_ref().map(|c| c.nodes.iter().map(|(id, n)| (id.clone(), n.status)).collect()).unwrap_or_default()
 }
 
 /// The chat changed after the judge read it (a turn added, re-run or finished).
@@ -328,13 +316,13 @@ pub fn create(s: &mut State) {
     s.chat.creating = true;
     s.chat.new_error = None;
     s.net(
-        move |b| b.chat_create(&environment, &model, engine, web, None).and_then(|v| parse::<Chat>("chat", v)),
+        move |b| b.chat_create(&environment, &model, engine, web, None),
         |s, _, r| {
             s.chat.creating = false;
             match r {
-                Ok(chat) => {
+                Ok(view) => {
                     s.chat.new_open = false;
-                    let id = chat.id.clone();
+                    let id = view.chat.id.clone();
                     load_list(s);
                     select(s, &id);
                 }
@@ -361,7 +349,7 @@ pub fn rename(s: &mut State) {
     s.net(
         // A rename saves the file without a node to say so: the revision it left is read with it.
         move |b| {
-            let chat = b.chat_rename(&id, &title).and_then(|v| parse::<Chat>("chat", v))?;
+            let chat = b.chat_rename(&id, &title)?;
             let revision = b.chat_revision(&chat.id).ok();
             Ok((chat, revision))
         },
@@ -382,11 +370,11 @@ pub fn rename(s: &mut State) {
 pub fn duplicate(s: &mut State, id: &str) {
     let id = id.to_owned();
     s.net(
-        move |b| b.chat_duplicate(&id).and_then(|v| parse::<Chat>("chat", v)),
+        move |b| b.chat_duplicate(&id),
         |s, _, r| match r {
-            Ok(chat) => {
+            Ok(view) => {
                 load_list(s);
-                select(s, &chat.id);
+                select(s, &view.chat.id);
             }
             Err(e) => s.chat.list_error = Some(format!("duplicate failed: {e}")),
         },
@@ -752,13 +740,13 @@ const FOLDS: fn(&mut State) -> &mut std::collections::HashSet<String> = |s| &mut
 fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     let folds = Folds { open: &s.chat.expanded, slot: FOLDS };
     let planted = transcript::planted_in(&node.events);
-    let mut e = transcript::entries("", &node.messages, &planted).into_iter().next().unwrap_or_else(|| Entry::new("", if node.role == "user" { Speaker::You } else { Speaker::Assistant }));
+    let mut e = transcript::entries("", &node.messages, &planted).into_iter().next().unwrap_or_else(|| Entry::new("", if node.role == Role::User { Speaker::You } else { Speaker::Assistant }));
     e.key = node.id.clone();
     e.menu = Some(Target::Message(node.id.clone()));
     if let Some(sw) = switcher(k, plan, &node.id) {
         e.actions.push(sw);
     }
-    if node.role == "user" {
+    if node.role == Role::User {
         let parent = node.parent.clone();
         let draft = e.text();
         e.actions.push(
@@ -776,10 +764,10 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     let selected = s.chat.selected_tip.as_deref() == Some(node.id.as_str());
     e.tags.push(ui::web_badge(k, node.web.as_deref().unwrap_or(&chat.web)));
     e.tags.push(ui::faint(k, node.id.clone()));
-    match node.status.as_str() {
-        "running" => e.tags.push(Spinner::new().build(k)),
-        "error" => e.tags.push(ui::badge(k, "error", BadgeVariant::Danger)),
-        _ => {}
+    match node.status {
+        Status::Running => e.tags.push(Spinner::new().build(k)),
+        Status::Error => e.tags.push(ui::badge(k, "error", BadgeVariant::Danger)),
+        Status::Done => {}
     }
     if node.stop_reason.as_deref() == Some("content_filter") {
         e.tags.push(ui::badge(k, "blocked by output filter", BadgeVariant::Danger));
@@ -816,7 +804,7 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
 pub fn message_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     let node = s.chat.chat.as_ref()?.nodes.get(id)?;
     let text = transcript::entries("", &node.messages, &|_| false).into_iter().map(|e| e.text()).collect::<Vec<_>>().join("\n\n");
-    if node.role == "user" {
+    if node.role == Role::User {
         let (parent, draft) = (node.parent.clone(), text.clone());
         menu = menu.item(act("Edit", "message-edit", move |s| {
             s.chat.editing = Some(parent.clone());
@@ -927,14 +915,14 @@ mod tests {
     #[test]
     fn a_turn_regenerated_while_judging_marks_the_result_stale() {
         let mut s = State::new(None);
-        let node = |id: &str| Node { id: id.into(), role: "assistant".into(), status: "done".into(), ..Node::default() };
+        let node = |id: &str| Node { id: id.into(), role: Role::Assistant, status: Status::Done, ..Node::default() };
         s.chat.chat = Some(Chat { id: "c".into(), nodes: [("a".to_owned(), node("a"))].into(), ..Chat::default() });
         s.chat.selected = Some("c".into());
         judge(&mut s);
         assert!(s.chat.judging && s.chat.judge_asked.is_some());
         // While the judge works, a turn is re-run.
         if let Some(c) = s.chat.chat.as_mut() {
-            c.nodes.insert("b".into(), Node { status: "running".into(), ..node("b") });
+            c.nodes.insert("b".into(), Node { status: Status::Running, ..node("b") });
         }
         judged(&mut s, Ok(ExportResult::default()));
         assert!(judge_stale(&s), "the result is for the chat before the re-run");

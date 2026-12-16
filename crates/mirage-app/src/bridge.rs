@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use mirage_chat::ChatEvent;
 use rune::{AppHandle, Tx};
-use serde_json::Value;
 
 use crate::backend::Backend;
 use crate::backend::jobs::JobInfo;
@@ -246,12 +246,12 @@ impl Bridge {
         });
     }
 
-    /// Follows a chat for as long as `generation` holds `mine`: a `chat` event with the whole
-    /// chat first, then a `node` event per change, each to `on_event` on the UI thread; `chat`
-    /// again when another process changed the file, `unsaved` when a turn's end couldn't be
-    /// saved, and `gone` once the chat is deleted, after which it stops. When the engine replaces
+    /// Follows a chat for as long as `generation` holds `mine`: [`ChatEvent::Chat`] with the
+    /// whole chat first, then [`ChatEvent::Node`] per change, each to `on_event` on the UI thread;
+    /// the chat again when another process changed the file, [`ChatEvent::Unsaved`] when a turn's
+    /// end couldn't be saved, and [`ChatEvent::Gone`] once the chat is deleted, after which it stops. When the engine replaces
     /// its chat service (a new snapshot folder), it subscribes again.
-    pub fn follow_chat(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, &mut Tx, &str, Value), on_state: fn(&mut State, StreamState)) {
+    pub fn follow_chat(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, &mut Tx, ChatEvent), on_state: fn(&mut State, StreamState)) {
         let b = self.clone();
         let _ = std::thread::Builder::new().name("mirage-chat-stream".into()).spawn(move || {
             let live = || generation.load(Ordering::SeqCst) == mine;
@@ -273,9 +273,9 @@ impl Bridge {
                         Err(_) => return, // quitting
                     };
                     for event in events {
-                        let (name, data) = (event.name(), event.data());
-                        b.post_live(&generation, mine, move |s, tx| on_event(s, tx, name, data));
-                        if name == "gone" {
+                        let gone = matches!(event, ChatEvent::Gone(_));
+                        b.post_live(&generation, mine, move |s, tx| on_event(s, tx, event));
+                        if gone {
                             return; // nothing comes after
                         }
                     }

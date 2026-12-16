@@ -44,15 +44,19 @@ fn a_notice_from_background_work_fades_in_and_the_screen_glides_down() {
     assert_eq!(screen.rect, screen.target, "and lands");
 }
 
+/// A node as the chat stream carries it (the chat file's JSON), read as the screen reads it.
+fn node(v: serde_json::Value) -> Node {
+    Node::try_from(serde_json::from_value::<mirage_chat::Node>(v).unwrap()).unwrap()
+}
+
 fn reply(text: &str) -> Node {
-    serde_json::from_value(json!({"id": "a1", "parent": "u1", "role": "assistant", "web": "tampered", "status": "running", "messages": [{"role": "assistant", "content": text}]})).unwrap()
+    node(json!({"id": "a1", "parent": "u1", "role": "assistant", "web": "tampered", "status": "running", "messages": [{"role": "assistant", "content": text}]}))
 }
 
 #[test]
 fn a_new_turn_from_the_chat_stream_glides_open_and_a_running_one_grows() {
     let mut rt = app("chat-empty");
-    let user: Node =
-        serde_json::from_value(json!({"id": "u1", "role": "user", "status": "done", "children": ["a1"], "messages": [{"role": "user", "content": "Is it in the public domain?"}]})).unwrap();
+    let user = node(json!({"id": "u1", "role": "user", "status": "done", "children": ["a1"], "messages": [{"role": "user", "content": "Is it in the public domain?"}]}));
     rt.update(move |s, tx| apply_node(s, tx, user));
     rt.frame(DT);
     let turn = el(&rt, "turn-u1");
@@ -75,17 +79,14 @@ fn a_new_turn_from_the_chat_stream_glides_open_and_a_running_one_grows() {
 #[test]
 fn a_turn_that_ends_glides_to_its_final_height() {
     let mut rt = app("chat-empty");
-    let user: Node =
-        serde_json::from_value(json!({"id": "u1", "role": "user", "status": "done", "children": ["a1"], "messages": [{"role": "user", "content": "Is it in the public domain?"}]})).unwrap();
+    let user = node(json!({"id": "u1", "role": "user", "status": "done", "children": ["a1"], "messages": [{"role": "user", "content": "Is it in the public domain?"}]}));
     rt.update(move |s, tx| apply_node(s, tx, user));
     rt.update(|s, tx| apply_node(s, tx, reply("The answer.")));
     rt.settle_all();
     rt.frame(DT);
     let before = el(&rt, "turn-a1").rect[3];
-    let done: Node = serde_json::from_value(
-        json!({"id": "a1", "parent": "u1", "role": "assistant", "web": "tampered", "status": "done", "error": "the stream broke", "messages": [{"role": "assistant", "content": "The answer."}]}),
-    )
-    .unwrap();
+    let done =
+        node(json!({"id": "a1", "parent": "u1", "role": "assistant", "web": "tampered", "status": "done", "error": "the stream broke", "messages": [{"role": "assistant", "content": "The answer."}]}));
     rt.update(move |s, tx| apply_node(s, tx, done));
     rt.frame(DT);
     let turn = el(&rt, "turn-a1");

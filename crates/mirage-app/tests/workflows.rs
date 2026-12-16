@@ -458,8 +458,14 @@ fn a_used_connection_shows_its_conversations_before_its_setup() {
     assert!(rt.find("client-kind").is_some() && rt.find("setup-toggle").is_none(), "an unused connection shows how to start a client");
 }
 
+/// A turn whose end couldn't be saved, as the chat stream says it.
+fn unsaved(chat: String, node: &str, error: &str) -> mirage_chat::ChatEvent {
+    mirage_chat::ChatEvent::Unsaved(Box::new(mirage_chat::UnsavedTurn { chat, node: node.into(), error: error.into() }))
+}
+
 fn turn(id: &str, parent: Option<&str>, role: &str, web: Option<&str>, created: f64) -> mirage_app::model::Node {
-    mirage_app::model::Node { id: id.into(), parent: parent.map(Into::into), role: role.into(), web: web.map(Into::into), status: "done".into(), created, ..Default::default() }
+    let role = if role == "user" { mirage_chat::Role::User } else { mirage_chat::Role::Assistant };
+    mirage_app::model::Node { id: id.into(), parent: parent.map(Into::into), role, web: web.map(Into::into), status: mirage_chat::Status::Done, created, ..Default::default() }
 }
 
 /// A chat on one web, two replies deep, with the first reply picked to fork from.
@@ -490,7 +496,7 @@ fn the_composer_names_where_each_button_sends() {
     assert!(line.contains("Send: below a2 (tampered)") && line.contains("Both\u{a0}webs: below a1 (tampered)"), "{line}");
 
     // Forked: each tip with its web, at the smallest window without cutting the line.
-    let rt = scene("chat-fork", (900.0, 560.0), |s| s.chat.chat.as_mut().unwrap().nodes.get_mut("t3b").unwrap().status = "done".into());
+    let rt = scene("chat-fork", (900.0, 560.0), |s| s.chat.chat.as_mut().unwrap().nodes.get_mut("t3b").unwrap().status = mirage_chat::Status::Done);
     let line = chat::composer_line(&rt.state);
     assert!(line.contains("t3b (tampered) and c3 (control)") && line.contains("Both\u{a0}webs: below c3 (control)"), "{line}");
     assert!(!cut(&rt, "composer-target"), "the line wraps at 900x560 rather than cut off");
@@ -534,7 +540,7 @@ fn a_judge_result_says_when_the_chat_moved_on() {
     assert!(rt.find("judge-stale").is_none(), "judged as it is");
     rt.update(|s, tx| {
         let mut n = turn("c4", Some("u3c"), "assistant", Some("control"), 9.0);
-        n.status = "running".into();
+        n.status = mirage_chat::Status::Running;
         chat::apply_node(s, tx, n);
     });
     rt.frame(DT);
@@ -583,7 +589,7 @@ impl OtherProcess {
 }
 
 fn shown_has(s: &State, node: &str) -> bool {
-    s.chat.chat.as_ref().is_some_and(|c| c.nodes.get(node).is_some_and(|n| n.status == "done"))
+    s.chat.chat.as_ref().is_some_and(|c| c.nodes.get(node).is_some_and(|n| n.status == mirage_chat::Status::Done))
 }
 
 /// The open chat follows what another process does to it: a turn it sends and finishes shows,
@@ -645,9 +651,9 @@ fn a_chat_changed_or_deleted_by_another_process_reaches_the_open_chat() {
 #[test]
 fn a_turn_that_couldnt_be_saved_says_so() {
     let mut rt = scene("chat-fork", (1280.0, 2400.0), |_| {});
-    rt.update(|s, tx| chat::on_event(s, tx, "unsaved", serde_json::json!({"type": "unsaved", "chat": s.chat.selected.clone(), "node": "c3", "error": "disk full"})));
+    rt.update(|s, tx| chat::on_event(s, tx, unsaved(s.chat.selected.clone().unwrap_or_default(), "c3", "disk full")));
     rt.frame(DT);
     assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("couldn't be saved (disk full)"))));
-    rt.update(|s, tx| chat::on_event(s, tx, "unsaved", serde_json::json!({"type": "unsaved", "chat": "another-chat", "node": "t2", "error": "x"})));
+    rt.update(|s, tx| chat::on_event(s, tx, unsaved("another-chat".into(), "t2", "x")));
     assert!(!rt.state.chat.unsaved.contains_key("t2"), "another chat's turn isn't this one's");
 }

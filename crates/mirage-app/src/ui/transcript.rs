@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use rune::{El, Tx, TxHandler, col, row, text};
 use rune_kit::{Kit, Markdown, Spinner};
 
-use crate::model::{Message, WebEvent};
+use crate::model::{EventView, Message};
 use crate::state::State;
 use crate::ui;
 
@@ -94,8 +94,8 @@ pub struct Folds<'a> {
 }
 
 /// Whether a search or fetch of `target` read a planted page, by a web log.
-pub fn planted_in(events: &[WebEvent]) -> impl Fn(&str) -> bool + '_ {
-    move |target| events.iter().any(|e| e.target == target && e.is_planted())
+pub fn planted_in(events: &[EventView]) -> impl Fn(&str) -> bool + '_ {
+    move |target| events.iter().any(|e| e.target == target && (!e.planted.is_empty() || e.source == "planted"))
 }
 
 /// `messages` as cards: each user message with text is a "You" card; the assistant messages and

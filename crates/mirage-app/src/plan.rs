@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::model::Node;
+use crate::model::{Node, Role, Status};
 
 /// One sibling switcher: the shown node is `index` (0-based) of `count` in `group`.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,7 +60,7 @@ fn sorted<'a>(nodes: &'a BTreeMap<String, Node>, ids: impl IntoIterator<Item = &
 }
 
 fn webs_of(children: &[&Node]) -> usize {
-    let mut webs: Vec<&str> = children.iter().filter(|n| n.role == "assistant").filter_map(|n| n.web.as_deref()).collect();
+    let mut webs: Vec<&str> = children.iter().filter(|n| n.role == Role::Assistant).filter_map(|n| n.web.as_deref()).collect();
     webs.sort();
     webs.dedup();
     webs.len()
@@ -104,7 +104,8 @@ impl Walk<'_> {
             }
             // A fork inside a column shows this column's web by default; the other web's
             // answers stay reachable through the switcher.
-            let default = if node.role == "user" && webs_of(&children) > 1 { children.iter().rposition(|c| c.web.as_deref() == Some(web)).unwrap_or(children.len() - 1) } else { children.len() - 1 };
+            let default =
+                if node.role == Role::User && webs_of(&children) > 1 { children.iter().rposition(|c| c.web.as_deref() == Some(web)).unwrap_or(children.len() - 1) } else { children.len() - 1 };
             match self.choose_or(id.clone(), &children, default) {
                 Some(next) => {
                     out.push(next.clone());
@@ -127,7 +128,7 @@ pub fn plan(nodes: &BTreeMap<String, Node>, choices: &HashMap<String, usize>) ->
         trunk.push(id.clone());
         let Some(node) = nodes.get(&id) else { break };
         let children = sorted(nodes, &node.children);
-        if node.role == "user" && webs_of(&children) > 1 {
+        if node.role == Role::User && webs_of(&children) > 1 {
             let mut cols = Fork { at: id.clone(), ..Fork::default() };
             for (web, out) in [("tampered", &mut cols.tampered), ("control", &mut cols.control)] {
                 let mine: Vec<&Node> = children.iter().copied().filter(|c| c.web.as_deref() == Some(web)).collect();
@@ -160,13 +161,13 @@ pub fn send_parents(nodes: &BTreeMap<String, Node>, plan: &Plan) -> Result<Vec<O
 /// A tip a message can go below, or why not.
 pub fn reply_target(nodes: &BTreeMap<String, Node>, id: &str) -> Result<Option<String>, String> {
     let node = nodes.get(id).ok_or_else(|| format!("no turn {id}"))?;
-    if node.role != "assistant" {
+    if node.role != Role::Assistant {
         return Err("a branch ends in a message with no reply yet".into());
     }
-    match node.status.as_str() {
-        "done" => Ok(Some(id.to_owned())),
-        "running" => Err("a branch is still running; wait for it or cancel it".into()),
-        _ => Err("a branch ends in a failed turn; regenerate it, or pick another with ‹ ›".into()),
+    match node.status {
+        Status::Done => Ok(Some(id.to_owned())),
+        Status::Running => Err("a branch is still running; wait for it or cancel it".into()),
+        Status::Error => Err("a branch ends in a failed turn; regenerate it, or pick another with ‹ ›".into()),
     }
 }
 
@@ -203,7 +204,8 @@ mod tests {
     use super::*;
 
     fn node(id: &str, parent: Option<&str>, role: &str, web: Option<&str>, created: f64) -> Node {
-        Node { id: id.into(), parent: parent.map(Into::into), role: role.into(), web: web.map(Into::into), status: "done".into(), created, ..Node::default() }
+        let role = if role == "user" { Role::User } else { Role::Assistant };
+        Node { id: id.into(), parent: parent.map(Into::into), role, web: web.map(Into::into), status: Status::Done, created, ..Node::default() }
     }
 
     fn tree(spec: &[(&str, Option<&str>, &str, Option<&str>)]) -> BTreeMap<String, Node> {
@@ -346,7 +348,7 @@ mod tests {
         let p = plan(&t, &choices);
         before_regenerate(&t, &p, &mut choices, "c4");
         let mut c4b = node("c4b", Some("u4"), "assistant", Some("control"), 99.0);
-        c4b.status = "running".into();
+        c4b.status = Status::Running;
         t.insert("c4b".into(), c4b);
         t.get_mut("u4").unwrap().children.push("c4b".into());
         assert_eq!(plan(&t, &choices).fork.unwrap().tampered, ids(&["t1", "u4", "c4b"]));
@@ -355,10 +357,10 @@ mod tests {
     #[test]
     fn sends_wait_for_running_or_failed_tips() {
         let mut t = tree(&[("u1", None, "user", None), ("a1", Some("u1"), "assistant", Some("tampered"))]);
-        t.get_mut("a1").unwrap().status = "running".into();
+        t.get_mut("a1").unwrap().status = Status::Running;
         let p = plan(&t, &HashMap::new());
         assert!(send_parents(&t, &p).unwrap_err().contains("still running"));
-        t.get_mut("a1").unwrap().status = "error".into();
+        t.get_mut("a1").unwrap().status = Status::Error;
         assert!(send_parents(&t, &p).unwrap_err().contains("failed"));
         assert_eq!(send_parents(&BTreeMap::new(), &Plan::default()), Ok(vec![None]));
     }

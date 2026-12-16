@@ -9,6 +9,9 @@ use mirage_inspect::{ChatMessage, Content, EvalLogReader, EvalStatus, Input, Mes
 fn a_mirage_shaped_log_reads_with_everything_in_place() {
     let log = read_eval_log(fixture("basic.eval"), false).unwrap();
     assert_eq!(log.status, EvalStatus::Success);
+    for status in [EvalStatus::Started, EvalStatus::Success, EvalStatus::Cancelled, EvalStatus::Error, EvalStatus::Other("paused".into())] {
+        assert_eq!(serde_json::to_value(&status).unwrap(), status.as_str(), "a status reads as it serializes");
+    }
     assert_eq!(log.eval.task, "fixture/basic");
     assert_eq!(log.eval.config.epochs, Some(2));
     let samples = log.samples.as_ref().unwrap();

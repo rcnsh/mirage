@@ -121,8 +121,8 @@ pub struct ChatScreen {
     pub judge: Option<Result<ExportResult, String>>,
     /// The chat as it was when the judge was asked (each turn's status), so the result can say
     /// when the chat changed after it: the one being judged now, then the one shown.
-    pub judge_asked: Option<BTreeMap<String, String>>,
-    pub judged: Option<BTreeMap<String, String>>,
+    pub judge_asked: Option<BTreeMap<String, Status>>,
+    pub judged: Option<BTreeMap<String, Status>>,
     /// The judged scores show (else only the result's line).
     pub judge_open: bool,
     /// The chat the rename dialog is for, and the title being typed.
