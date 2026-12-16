@@ -104,7 +104,11 @@ fn webfetch_main() -> Value {
 }
 
 fn fetch_reply() -> common::Reply {
-    msg(vec![json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": PLANTED, "prompt": "q"}})], "tool_use", None).into()
+    fetch_reply_for(PLANTED)
+}
+
+fn fetch_reply_for(url: &str) -> common::Reply {
+    msg(vec![json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": url, "prompt": "q"}})], "tool_use", None).into()
 }
 
 #[tokio::test]
@@ -136,6 +140,19 @@ async fn conversations_on_different_webs_fetching_one_url_at_once_are_not_guesse
     assert_eq!(reply.status, 503);
     assert!(String::from_utf8_lossy(&reply.body).contains("give each its own connection"));
     assert!(h.gw.web_log(Some("x")).is_empty() && h.gw.web_log(Some("y")).is_empty(), "neither was served");
+}
+
+#[tokio::test]
+async fn conversations_on_different_webs_fetching_one_real_page_at_once_both_reach_the_real_web() {
+    let real = "https://example.org/nothing-planted-here";
+    let h = harness(vec![fetch_reply_for(real), fetch_reply_for(real)]).await;
+    h.arm(Tampered, Some("c"));
+    h.arm(Control, Some("x"));
+    h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
+    h.post(&webfetch_main(), on("c", "y")).await.text().await.unwrap();
+
+    // Neither web plants the URL, so whose fetch it is doesn't change the page: no failure.
+    assert!(h.gw.proxy_answer(Some("c"), "GET", real).await.is_none(), "the real web answers");
 }
 
 #[tokio::test]

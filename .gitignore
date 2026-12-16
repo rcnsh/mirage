@@ -7,3 +7,7 @@ snapshots/
 .claude/worktrees/
 goldens/
 target/
+
+# Left in environment folders by edits (the edit lock, a save in flight).
+.edit.lock
+.environment.yaml.*

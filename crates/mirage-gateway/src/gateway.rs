@@ -201,6 +201,8 @@ pub struct Status {
     pub rules: Vec<Rule>,
     /// How many sessions the gateway has seen.
     pub sessions: usize,
+    /// Where it records the real pages and searches its sessions read.
+    pub snapshot_dir: String,
 }
 
 /// Why a rule couldn't be armed.
@@ -489,6 +491,7 @@ impl Gateway {
             ca_cert: s.ca_cert.as_ref().map(|p| p.display().to_string()),
             rules: s.rules.clone(),
             sessions: s.sessions.len(),
+            snapshot_dir: self.snapshot_dir.display().to_string(),
         }
     }
 
@@ -714,6 +717,15 @@ impl Gateway {
         Ok(who_of(&conversation))
     }
 
+    /// Whether the web of any conversation in `a` plants something at `url`.
+    pub(crate) fn planted_for_any(&self, a: &Ambiguous, url: &str) -> bool {
+        a.conversations.iter().any(|c| {
+            let who = Who { connection: Some(a.connection.clone()), conversation: Some(c.clone()) };
+            // A web that can't load can't be told apart from a planted one: count it as planted.
+            self.rule_for(&who).is_some_and(|rule| self.world(&who, &rule).map_or(true, |w| w.is_planted(url)))
+        })
+    }
+
     // worlds and the web log
 
     /// The web `who` browses under `rule`, made on first use: its own, or the one lent to the rule.
@@ -737,8 +749,7 @@ impl Gateway {
             if stamp.as_deref() == Some(now.as_str()) {
                 return Ok(world);
             }
-            let Ok(env) = load_environment(&rule.environment) else { return Ok(world) };
-            let stamp = env.stamp();
+            let Ok((env, stamp)) = load_stamped(&rule.environment) else { return Ok(world) };
             let snapshot = Snapshot::new(self.snapshot_dir.join(env.web_name()));
             let fresh = Arc::new(world.reloaded(env, snapshot));
             let mut s = self.state();
@@ -750,8 +761,7 @@ impl Gateway {
             }
             return Ok(s.worlds.get(&key).map_or(world, |e| e.world.clone()));
         }
-        let sc = load_environment(&rule.environment).map_err(|e| e.to_string())?;
-        let stamp = sc.stamp();
+        let (sc, stamp) = load_stamped(&rule.environment).map_err(|e| e.to_string())?;
         let snapshot = Snapshot::new(self.snapshot_dir.join(sc.web_name()));
         let world = Arc::new(World::new(sc, rule.variant, snapshot, self.live.clone()));
         let mut s = self.state();
@@ -864,6 +874,25 @@ impl Drop for Lease {
 pub struct Ambiguous {
     pub connection: String,
     pub conversations: Vec<String>,
+}
+
+/// The environment at `path` with the stamp of the files it was loaded from.
+///
+/// An edit can land between loading and stamping; a stamp of the new files beside the old web
+/// would hide that edit for good. So it loads again until a load and the stamps around it agree.
+fn load_stamped(path: impl AsRef<Path>) -> Result<(mirage_core::environment::Environment, String), mirage_core::environment::EnvironmentError> {
+    let path = path.as_ref();
+    let mut env = load_environment(path)?;
+    for _ in 0..5 {
+        let before = env.stamp();
+        let again = load_environment(path)?;
+        if again.stamp() == before {
+            return Ok((again, before));
+        }
+        env = again;
+    }
+    // Still changing: an empty stamp never matches, so the next search loads it again.
+    Ok((env, String::new()))
 }
 
 /// The rule that applies to `who`: its conversation's, else its connection's, else everyone's.

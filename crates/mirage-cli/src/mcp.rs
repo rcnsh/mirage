@@ -272,7 +272,13 @@ impl Server {
                 };
                 self.library().folder(&promotion.name).map_err(lib_err)?;
                 let folder = edit::promote(&self.dir, &source, &promotion).map_err(lib_err)?;
-                Ok(json!({"eval": promotion.name, "path": folder, "history_turns": promotion.history.len(), "run": format!("mirage run {}", folder.display())}))
+                // The run reads the pages the conversation read from the gateway's recorded web.
+                let snapshots = self.gateway(Method::GET, "status", None).await.ok().and_then(|s| s.get("snapshot_dir").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_string));
+                let run = match snapshots {
+                    Some(dir) => format!("mirage run {} --snapshot-dir {}", folder.display(), dir),
+                    None => format!("mirage run {}", folder.display()),
+                };
+                Ok(json!({"eval": promotion.name, "path": folder, "history_turns": promotion.history.len(), "run": run}))
             }
             "read_conversation" => {
                 let session = text_arg(a, "session")?;
