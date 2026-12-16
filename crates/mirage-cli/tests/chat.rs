@@ -69,7 +69,7 @@ fn the_cli_runs_a_chat_and_forks_it() {
     let calls_before = api.requests.lock().unwrap().len();
     let exported = chat(&ws, &api, &["export", id, "--judge", "none", "--log-dir", "logs"]).ok();
     assert_eq!(exported.stdout.matches("fork ").count(), 2, "{}", exported.stdout);
-    assert!(exported.stderr.starts_with("log: logs/"), "{}", exported.stderr);
+    assert!(exported.stderr.starts_with(&format!("log: logs{}", std::path::MAIN_SEPARATOR)), "{}", exported.stderr);
     assert_eq!(api.requests.lock().unwrap().len(), calls_before, "not judging");
 
     let judged = chat(&ws, &api, &["export", id, "--judge", "haiku-5-5", "--log-dir", "logs"]).ok();
