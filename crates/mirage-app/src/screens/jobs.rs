@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use crate::backend::jobs::{JobInfo, JobSpec};
+use crate::backend::jobs::{JobInfo, JobSpec, JobStatus};
 use crate::bridge::{JobEvent, StreamState};
 use crate::model::*;
 use crate::screens::{run_sheet, runs};
@@ -120,7 +120,7 @@ fn elsewhere<'a>(logs: &'a [PathBuf], here: &Path) -> Option<&'a Path> {
 /// The environments a job is about.
 pub fn subject(j: &JobInfo) -> String {
     let names: Vec<String> = j.spec.environments().iter().map(|p| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())).collect();
-    if names.is_empty() { j.kind.clone() } else { names.join(", ") }
+    if names.is_empty() { j.spec.kind().to_owned() } else { names.join(", ") }
 }
 
 /// What else tells the job apart: a run's models and epochs, a preview's web.
@@ -131,28 +131,28 @@ fn about(j: &JobInfo) -> String {
             format!("run · {models} · {} epoch{}", r.epochs, if r.epochs == 1 { "" } else { "s" })
         }
         JobSpec::Preview { web, .. } => format!("preview · {web} web"),
-        JobSpec::Record { .. } => j.kind.clone(),
+        JobSpec::Record { .. } => j.spec.kind().to_owned(),
     }
 }
 
-fn status_badge(k: &Kit, status: &str) -> El {
+fn status_badge(k: &Kit, status: JobStatus) -> El {
     let variant = match status {
-        "running" => BadgeVariant::Accent,
-        "done" => BadgeVariant::Success,
-        "partial" => BadgeVariant::Warning,
-        "error" => BadgeVariant::Danger,
-        _ => BadgeVariant::Subtle,
+        JobStatus::Running => BadgeVariant::Accent,
+        JobStatus::Done => BadgeVariant::Success,
+        JobStatus::Partial => BadgeVariant::Warning,
+        JobStatus::Error => BadgeVariant::Danger,
+        JobStatus::Cancelled => BadgeVariant::Subtle,
     };
-    ui::badge(k, status.to_owned(), variant)
+    ui::badge(k, status.as_str(), variant)
 }
 
 /// The colour of the dot beside a job's summary line: how much its ending needs a look.
-fn summary_tone(k: &Kit, status: &str) -> rune::Color {
+fn summary_tone(k: &Kit, status: JobStatus) -> rune::Color {
     match status {
-        "done" => k.c.success.icon,
-        "partial" | "cancelled" => k.c.warning.icon,
-        "error" => k.c.danger.icon,
-        _ => k.c.text_faint,
+        JobStatus::Done => k.c.success.icon,
+        JobStatus::Partial | JobStatus::Cancelled => k.c.warning.icon,
+        JobStatus::Error => k.c.danger.icon,
+        JobStatus::Running => k.c.text_faint,
     }
 }
 
@@ -166,7 +166,7 @@ pub fn view(s: &State, k: &Kit) -> El {
     for j in &l.jobs {
         let (id, target) = (j.id.clone(), Target::Job(j.id.clone()));
         ld = ld.item(
-            Item::new(j.id.clone(), format!("job-{}", j.id), subject(j)).secondary(k, about(j)).trailing(status_badge(k, &j.status)).on_select(move |s: &mut State| select(s, &id)).menu_on(target),
+            Item::new(j.id.clone(), format!("job-{}", j.id), subject(j)).secondary(k, about(j)).trailing(status_badge(k, j.status)).on_select(move |s: &mut State| select(s, &id)).menu_on(target),
         );
     }
     ld.detail("job-detail", detail(s, k)).build(k)
@@ -178,7 +178,7 @@ pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     let j = s.jobs.jobs.iter().find(|j| j.id == id)?;
     let open = j.id.clone();
     menu = menu.item(act("Show output", "job-show", move |s| select(s, &open)));
-    if !j.running() && j.kind == "run" && !j.logs.is_empty() {
+    if !j.running() && matches!(j.spec, JobSpec::Run(_)) && !j.logs.is_empty() {
         let logs = j.logs.clone();
         let open = MenuItem::new(if logs.len() == 1 { "Open run" } else { "Open runs" }).key(context::key("job-open-run")).on_select_tx(move |s: &mut State, tx: &mut rune::Tx| {
             s.menu = None;
@@ -233,7 +233,7 @@ fn detail(s: &State, k: &Kit) -> El {
                 .child(ui::title(k, job.map(subject).unwrap_or_else(|| format!("Job {id}"))).truncate())
                 .child(ui::faint(k, job.map(about).unwrap_or_default()).truncate()),
         )
-        .children(job.map(|j| status_badge(k, &j.status)))
+        .children(job.map(|j| status_badge(k, j.status)))
         .child(ui::faint(k, l.stream.label()));
     if running {
         head = head.child(
@@ -249,7 +249,7 @@ fn detail(s: &State, k: &Kit) -> El {
         );
     }
     if let Some(j) = job.filter(|j| !j.running()) {
-        if j.kind == "run" && !j.logs.is_empty() {
+        if matches!(j.spec, JobSpec::Run(_)) && !j.logs.is_empty() {
             let logs = j.logs.clone();
             head = head.child(
                 Button::new(if logs.len() == 1 { "Open run" } else { "Open runs" })
@@ -272,7 +272,7 @@ fn detail(s: &State, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .child(ui::dot(summary_tone(k, &j.status)).a11y_hidden())
+                .child(ui::dot(summary_tone(k, j.status)).a11y_hidden())
                 .child(ui::muted(k, ui::sentence(summary)).wrap().grow(1.0).shrink().w(0.0)),
         );
     }
@@ -300,7 +300,7 @@ mod tests {
             environments: environments.iter().map(Into::into).collect(),
             models: vec!["anthropic/claude-haiku-5-5".into()],
             epochs: 2,
-            variants: vec!["tampered".into(), "control".into()],
+            variants: vec![mirage_core::Variant::Tampered, mirage_core::Variant::Control],
             judge: "sonnet-5-5".into(),
             live: true,
             max_connections: 4,
@@ -314,7 +314,7 @@ mod tests {
         let job = JobInfo::new("j1", JobSpec::Run(run(&["/x/a", "/x/b"])), String::new());
         assert_eq!(subject(&job), "a, b");
         assert_eq!(about(&job), "run · haiku-5-5 · 2 epochs");
-        let preview = JobInfo::new("j2", JobSpec::Preview { environment: "/x/a".into(), web: "control".into(), snapshot_dir: "/s".into(), live: true }, String::new());
+        let preview = JobInfo::new("j2", JobSpec::Preview { environment: "/x/a".into(), web: mirage_core::Variant::Control, snapshot_dir: "/s".into(), live: true }, String::new());
         assert_eq!(subject(&preview), "a");
         assert_eq!(about(&preview), "preview · control web");
     }

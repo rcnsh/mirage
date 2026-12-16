@@ -35,8 +35,7 @@ pub struct RunSpec {
     pub environments: Vec<PathBuf>,
     pub models: Vec<String>,
     pub epochs: u32,
-    /// `tampered` and/or `control`.
-    pub variants: Vec<String>,
+    pub variants: Vec<Variant>,
     pub judge: String,
     pub live: bool,
     pub max_connections: usize,
@@ -50,7 +49,7 @@ impl From<&RunPlan> for RunSpec {
             environments: p.environments.clone(),
             models: p.models.clone(),
             epochs: p.epochs,
-            variants: p.variants.iter().map(|v| v.as_str().to_owned()).collect(),
+            variants: p.variants.clone(),
             judge: p.judge.clone(),
             live: p.live,
             max_connections: p.max_connections,
@@ -87,10 +86,11 @@ pub enum JobRequest {
 pub enum JobSpec {
     Run(RunSpec),
     Record { environment: PathBuf, snapshot_dir: PathBuf },
-    Preview { environment: PathBuf, web: String, snapshot_dir: PathBuf, live: bool },
+    Preview { environment: PathBuf, web: Variant, snapshot_dir: PathBuf, live: bool },
 }
 
 impl JobSpec {
+    /// `run`, `record` or `preview`, as the Jobs screen names it.
     pub fn kind(&self) -> &'static str {
         match self {
             JobSpec::Run(_) => "run",
@@ -116,7 +116,16 @@ impl JobSpec {
             JobSpec::Run(r) => {
                 let mut a = vec!["run".to_owned()];
                 a.extend(r.environments.iter().map(|p| path(p)));
-                a.extend(["-m".into(), r.models.join(","), "--epochs".into(), r.epochs.to_string(), "--variants".into(), r.variants.join(","), "--judge".into(), r.judge.clone()]);
+                a.extend([
+                    "-m".into(),
+                    r.models.join(","),
+                    "--epochs".into(),
+                    r.epochs.to_string(),
+                    "--variants".into(),
+                    r.variants.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(","),
+                    "--judge".into(),
+                    r.judge.clone(),
+                ]);
                 a.extend(["--max-connections".into(), r.max_connections.to_string(), "--snapshot-dir".into(), path(&r.snapshot_dir), "--log-dir".into(), path(&r.log_dir)]);
                 if !r.live {
                     a.push("--offline".into());
@@ -126,7 +135,7 @@ impl JobSpec {
             JobSpec::Record { environment, snapshot_dir } => vec!["record".into(), path(environment), "--snapshot-dir".into(), path(snapshot_dir)],
             JobSpec::Preview { environment, web, snapshot_dir, live } => {
                 let mut a = vec!["preview".into(), path(environment)];
-                if web == "control" {
+                if *web == Variant::Control {
                     a.push("--control".into());
                 }
                 a.extend(["--snapshot-dir".into(), path(snapshot_dir)]);
@@ -151,18 +160,67 @@ fn quote(shell: Shell, arg: &str) -> String {
     if !arg.is_empty() && arg.chars().all(safe) { arg.to_owned() } else { shell.quote(arg) }
 }
 
+/// Where a job is: running, then how it ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobStatus {
+    Running,
+    /// A run scored every planned sample; a recording recorded every search.
+    Done,
+    Partial,
+    Error,
+    /// Stopped, as every preview ends.
+    Cancelled,
+}
+
+impl JobStatus {
+    /// The word the Jobs screen shows.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobStatus::Running => "running",
+            JobStatus::Done => "done",
+            JobStatus::Partial => "partial",
+            JobStatus::Error => "error",
+            JobStatus::Cancelled => "cancelled",
+        }
+    }
+
+    /// The exit code `mirage` gives for the same ending: 0 done, 1 partial or error, 130
+    /// cancelled; none while running.
+    pub fn exit_code(self) -> Option<i64> {
+        match self {
+            JobStatus::Running => None,
+            JobStatus::Done => Some(0),
+            JobStatus::Partial | JobStatus::Error => Some(1),
+            JobStatus::Cancelled => Some(130),
+        }
+    }
+}
+
+impl From<RunStatus> for JobStatus {
+    fn from(status: RunStatus) -> JobStatus {
+        match status {
+            RunStatus::Success => JobStatus::Done,
+            RunStatus::Partial => JobStatus::Partial,
+            RunStatus::Error => JobStatus::Error,
+            RunStatus::Cancelled => JobStatus::Cancelled,
+        }
+    }
+}
+
+impl std::fmt::Display for JobStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A job as the Jobs screen lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JobInfo {
     pub id: String,
-    /// `run`, `record` or `preview`.
-    pub kind: String,
     pub spec: JobSpec,
     /// The `mirage` command that does the same, for this platform's shell.
     pub command: String,
-    /// `running`, then how it ended: `done` (a run scored every planned sample; a recording
-    /// recorded every search; a preview stopped), `partial`, `error` or `cancelled`.
-    pub status: String,
+    pub status: JobStatus,
     /// What it came to, in a line, once it ends: a run's samples scored out of planned and why
     /// the rest weren't; a recording's searches.
     pub summary: Option<String>,
@@ -177,11 +235,11 @@ pub struct JobInfo {
 impl JobInfo {
     /// A job that has just started: running, with no output, logs or address yet.
     pub fn new(id: impl Into<String>, spec: JobSpec, command: String) -> JobInfo {
-        JobInfo { id: id.into(), kind: spec.kind().into(), spec, command, status: "running".into(), summary: None, exit_code: None, url: None, created: now(), logs: Vec::new() }
+        JobInfo { id: id.into(), spec, command, status: JobStatus::Running, summary: None, exit_code: None, url: None, created: now(), logs: Vec::new() }
     }
 
     pub fn running(&self) -> bool {
-        self.status == "running"
+        self.status == JobStatus::Running
     }
 }
 
@@ -260,29 +318,23 @@ impl Jobs {
         self.change(id, |e| e.info.logs = logs);
     }
 
-    /// Ends the job as `status` says its work ended, with the line that says why, and the exit
-    /// code `mirage` gives for the same: 0 done, 1 partial or error, 130 cancelled.
+    /// Ends the job as `status` says its work ended, with the line that says why.
     pub fn end(&self, id: &str, status: RunStatus, summary: String) {
-        let (word, code) = match status {
-            RunStatus::Success => ("done", 0),
-            RunStatus::Partial => ("partial", 1),
-            RunStatus::Error => ("error", 1),
-            RunStatus::Cancelled => ("cancelled", 130),
-        };
         self.change(id, |e| {
             if e.info.running() {
                 e.info.summary = Some(summary);
             }
         });
-        self.finish(id, word, code);
+        self.finish(id, status.into());
     }
 
-    /// Ends the job (once; a later call is ignored).
-    pub fn finish(&self, id: &str, status: &str, exit_code: i64) {
+    /// Ends the job as `status`, with the exit code `mirage` gives for it (once; a later call
+    /// is ignored).
+    pub fn finish(&self, id: &str, status: JobStatus) {
         self.change(id, |e| {
             if e.info.running() {
-                e.info.status = status.into();
-                e.info.exit_code = Some(exit_code);
+                e.info.status = status;
+                e.info.exit_code = status.exit_code();
             }
         });
     }
@@ -385,7 +437,7 @@ mod tests {
             environments: vec!["/Users/me/My Envs/it's here".into(), "/lib/b".into()],
             models: vec!["haiku-5-5".into(), "anthropic/claude-opus-5-5".into()],
             epochs: 2,
-            variants: vec!["tampered".into(), "control".into()],
+            variants: vec![Variant::Tampered, Variant::Control],
             judge: "sonnet-5-5".into(),
             live: false,
             max_connections: 8,
@@ -416,13 +468,13 @@ mod tests {
         let (id, _) = jobs.create(record("/x"), String::new());
         jobs.end(&id, partial.status(), plan_summary(&partial));
         let info = jobs.info(&id).unwrap();
-        assert_eq!((info.status.as_str(), info.exit_code), ("partial", Some(1)));
+        assert_eq!((info.status, info.exit_code), (JobStatus::Partial, Some(1)));
         assert!(info.summary.unwrap().starts_with("3 of 6"));
 
         let failed = outcome(vec![(RunStatus::Error, counts(2, 0, 2, 0))], false);
         let (id, _) = jobs.create(record("/x"), String::new());
         jobs.end(&id, failed.status(), plan_summary(&failed));
-        assert_eq!(jobs.info(&id).map(|j| (j.status, j.exit_code)), Some(("error".to_owned(), Some(1))), "a run that scored nothing is an error");
+        assert_eq!(jobs.info(&id).map(|j| (j.status, j.exit_code)), Some((JobStatus::Error, Some(1))), "a run that scored nothing is an error");
 
         let cancelled = outcome(vec![(RunStatus::Cancelled, counts(4, 1, 0, 3))], true);
         assert_eq!(plan_summary(&cancelled), "1 of 4 samples scored: 3 not run");
@@ -439,11 +491,11 @@ mod tests {
         let t = jobs.tail(&id, 1).unwrap();
         assert_eq!(t.lines, vec![(1, "two".to_owned()), (2, "three".to_owned())]);
         assert!(t.ended.is_none());
-        jobs.finish(&id, "done", 0);
-        jobs.finish(&id, "error", 1);
+        jobs.finish(&id, JobStatus::Done);
+        jobs.finish(&id, JobStatus::Error);
         let t = jobs.tail(&id, 3).unwrap();
         assert!(t.lines.is_empty());
-        assert_eq!(t.ended.map(|j| (j.status, j.exit_code)), Some(("done".to_owned(), Some(0))));
+        assert_eq!(t.ended.map(|j| (j.status, j.exit_code)), Some((JobStatus::Done, Some(0))));
         assert_eq!(jobs.tail(&id, 0).unwrap().lines.len(), 3);
     }
 
@@ -468,7 +520,7 @@ mod tests {
         let mut finished = Vec::new();
         for i in 0..MAX_FINISHED + 3 {
             let (id, _) = jobs.create(record(&format!("/{i}")), String::new());
-            jobs.finish(&id, "done", 0);
+            jobs.finish(&id, JobStatus::Done);
             finished.push(id);
         }
         jobs.create(record("/last"), String::new());
@@ -503,8 +555,29 @@ mod tests {
 
     #[test]
     fn a_preview_and_a_recording_name_their_folders() {
-        let p = JobSpec::Preview { environment: "/e/a".into(), web: "control".into(), snapshot_dir: "/s".into(), live: true };
+        let p = JobSpec::Preview { environment: "/e/a".into(), web: Variant::Control, snapshot_dir: "/s".into(), live: true };
         assert_eq!(p.args(), ["preview", "/e/a", "--control", "--snapshot-dir", "/s"]);
         assert_eq!(record("/e/a").args(), ["record", "/e/a", "--snapshot-dir", "/s"]);
+        let p = JobSpec::Preview { environment: "/e/a".into(), web: Variant::Tampered, snapshot_dir: "/s".into(), live: false };
+        assert_eq!(p.args(), ["preview", "/e/a", "--snapshot-dir", "/s", "--offline"]);
+    }
+
+    /// The words the Jobs screen shows and the exit codes `mirage` gives, one per ending.
+    #[test]
+    fn each_status_has_its_word_and_exit_code() {
+        let table = [
+            (JobStatus::Running, "running", None),
+            (JobStatus::Done, "done", Some(0)),
+            (JobStatus::Partial, "partial", Some(1)),
+            (JobStatus::Error, "error", Some(1)),
+            (JobStatus::Cancelled, "cancelled", Some(130)),
+        ];
+        for (status, word, code) in table {
+            assert_eq!((status.as_str(), status.to_string().as_str(), status.exit_code()), (word, word, code));
+        }
+        let ends = [(RunStatus::Success, JobStatus::Done), (RunStatus::Partial, JobStatus::Partial), (RunStatus::Error, JobStatus::Error), (RunStatus::Cancelled, JobStatus::Cancelled)];
+        for (run, job) in ends {
+            assert_eq!(JobStatus::from(run), job);
+        }
     }
 }

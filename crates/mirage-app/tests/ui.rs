@@ -865,7 +865,7 @@ fn run_spec(environments: &[&str], models: &[&str]) -> mirage_app::backend::jobs
         environments: environments.iter().map(Into::into).collect(),
         models: models.iter().map(|m| (*m).to_owned()).collect(),
         epochs: 1,
-        variants: vec!["tampered".into(), "control".into()],
+        variants: vec![mirage_core::Variant::Tampered, mirage_core::Variant::Control],
         judge: "anthropic/claude-opus-5-5".into(),
         live: true,
         max_connections: 4,

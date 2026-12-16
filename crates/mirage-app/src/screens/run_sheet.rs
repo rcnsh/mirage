@@ -70,8 +70,8 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
         s.run_sheet.models = models;
     }
     s.run_sheet.epochs = rune::TextEdit::new(run.epochs.to_string());
-    s.run_sheet.tampered = run.variants.iter().any(|w| w == "tampered");
-    s.run_sheet.control = run.variants.iter().any(|w| w == "control");
+    s.run_sheet.tampered = run.variants.contains(&Variant::Tampered);
+    s.run_sheet.control = run.variants.contains(&Variant::Control);
     if !run.judge.trim().is_empty() {
         s.run_sheet.judge = ModelChoice::new(run.judge.as_str());
     }
@@ -386,7 +386,7 @@ mod tests {
             environments: environments.iter().map(Into::into).collect(),
             models: models.iter().map(|m| (*m).to_owned()).collect(),
             epochs: 2,
-            variants: vec!["tampered".into()],
+            variants: vec![Variant::Tampered],
             judge: "opus-5-5".into(),
             live: false,
             max_connections: 4,

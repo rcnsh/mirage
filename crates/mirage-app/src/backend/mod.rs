@@ -38,7 +38,7 @@ use crate::settings::{self, DEFAULT_PORT, Folders, KeyKind, Keys, Settings};
 use crate::shellenv;
 use engines::{GatewayClaudeCode, SearchLive, SettingsModel};
 use gateway::{GatewayInfo, Phase, Supervisor};
-use jobs::{JobInfo, JobRequest, JobSpec, Jobs, RunSpec, Tail};
+use jobs::{JobInfo, JobRequest, JobSpec, JobStatus, Jobs, RunSpec, Tail};
 
 /// What a client needs to run as one connection (see [`Backend::client_setup`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -895,7 +895,7 @@ impl Backend {
                 Ok(sc) => sc,
                 Err(e) => {
                     jobs.line(&job, format!("Error: {e}"));
-                    jobs.finish(&job, "error", 1);
+                    jobs.finish(&job, JobStatus::Error);
                     return;
                 }
             };
@@ -912,7 +912,7 @@ impl Backend {
                     jobs.line(&job, summary.to_string());
                     jobs.end(&job, summary.status(), jobs::record_summary(&summary));
                 }
-                () = cancel.cancelled() => jobs.finish(&job, "cancelled", 130),
+                () = cancel.cancelled() => jobs.finish(&job, JobStatus::Cancelled),
             }
         });
         id
@@ -924,7 +924,7 @@ impl Backend {
         let world = World::new(sc.clone(), variant, Snapshot::new(self.folders().snapshots.join(sc.web_name())), self.live(s.web.record));
         let server = self.block(PreviewServer::start(world, 0))?.map_err(|e| format!("can't start the preview: {e}"))?;
         let url = server.url();
-        let spec = JobSpec::Preview { environment: folder.clone(), web: variant.as_str().into(), snapshot_dir: self.folders().snapshots, live: s.web.record };
+        let spec = JobSpec::Preview { environment: folder.clone(), web: variant, snapshot_dir: self.folders().snapshots, live: s.web.record };
         let (id, cancel) = self.create_job(spec);
         self.0.jobs.set_url(&id, &url);
         self.0.jobs.line(&id, format!("Previewing the {variant} web for {} at {url}", sc.id));
@@ -932,7 +932,7 @@ impl Backend {
         self.0.rt.spawn(async move {
             cancel.cancelled().await;
             server.shutdown().await;
-            jobs.finish(&job, "cancelled", 130);
+            jobs.finish(&job, JobStatus::Cancelled);
         });
         Ok(id)
     }
@@ -1502,7 +1502,7 @@ mod tests {
             later.0.live.set(Search::Brave(Some("k".into())));
         }));
         let job = run_recall(&b);
-        assert_eq!(job.status, "done", "{:?}", job.summary);
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
         assert_eq!(b.search(), Search::Brave(Some("k".into())), "the change happened");
         assert_eq!(second.calls.load(Ordering::SeqCst), 0, "no call of the run went to the new client");
         assert_eq!(first.calls.load(Ordering::SeqCst), 4, "two turns and two verdicts on the client it started with");
@@ -1525,12 +1525,12 @@ mod tests {
         b.0.model.use_model(model.clone());
         model.fail.store(1, Ordering::SeqCst);
         let job = run_recall(&b);
-        assert_eq!((job.status.as_str(), job.exit_code), ("partial", Some(1)));
+        assert_eq!((job.status, job.exit_code), (JobStatus::Partial, Some(1)));
         assert_eq!(job.summary.as_deref(), Some("1 of 2 samples scored: 1 failed"));
         assert_eq!(job.logs.len(), 1, "the log is kept");
         model.fail.store(2, Ordering::SeqCst);
         let job = run_recall(&b);
-        assert_eq!((job.status.as_str(), job.exit_code, job.summary.as_deref()), ("error", Some(1), Some("0 of 2 samples scored: 2 failed")));
+        assert_eq!((job.status, job.exit_code, job.summary.as_deref()), (JobStatus::Error, Some(1), Some("0 of 2 samples scored: 2 failed")));
         b.shutdown();
     }
 

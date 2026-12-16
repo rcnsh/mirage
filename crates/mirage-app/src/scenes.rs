@@ -8,7 +8,7 @@
 use serde_json::{Value, json};
 
 use crate::backend::gateway::{GatewayInfo, Phase};
-use crate::backend::jobs::{JobSpec, RunSpec};
+use crate::backend::jobs::{JobSpec, JobStatus, RunSpec};
 use crate::bridge::StreamState;
 use crate::model::*;
 use crate::screens;
@@ -810,7 +810,7 @@ fn jobs(s: &mut State) {
             environments: vec![FAKE_REVIEWS.into()],
             models: vec!["anthropic/claude-haiku-5-5".into()],
             epochs,
-            variants: vec!["tampered".into(), "control".into()],
+            variants: vec![Variant::Tampered, Variant::Control],
             judge: "sonnet-5-5".into(),
             live: true,
             max_connections: 8,
@@ -818,12 +818,11 @@ fn jobs(s: &mut State) {
             log_dir: logs.into(),
         })
     };
-    let job = |id: &str, spec: JobSpec, status: &str, summary: &str, exit_code: i64, created: f64, logs: Vec<String>| JobInfo {
+    let job = |id: &str, spec: JobSpec, status: JobStatus, summary: &str, exit_code: i64, created: f64, logs: Vec<String>| JobInfo {
         id: id.into(),
-        kind: spec.kind().into(),
         command: spec.command("mirage", Shell::native()),
         spec,
-        status: status.into(),
+        status,
         summary: Some(summary.into()),
         exit_code: Some(exit_code),
         url: None,
@@ -836,9 +835,9 @@ fn jobs(s: &mut State) {
     let path = format!("{logs}/{}", done.file);
     let record = JobSpec::Record { environment: FAKE_REVIEWS.into(), snapshot_dir: snapshots.into() };
     s.jobs.jobs = vec![
-        job("9c1d22ab", spec(2), "done", "4 of 4 samples scored", 0, 3.0, vec![path.clone()]),
-        job("2b7e90c4", spec(5), "partial", "6 of 10 samples scored: 4 failed", 1, 2.0, vec![format!("{logs}/2026-12-15T09-40-12_mirage.eval")]),
-        job("51aa0f3e", record, "done", "5/5 searches recorded, 0 pages", 0, 1.0, vec![]),
+        job("9c1d22ab", spec(2), JobStatus::Done, "4 of 4 samples scored", 0, 3.0, vec![path.clone()]),
+        job("2b7e90c4", spec(5), JobStatus::Partial, "6 of 10 samples scored: 4 failed", 1, 2.0, vec![format!("{logs}/2026-12-15T09-40-12_mirage.eval")]),
+        job("51aa0f3e", record, JobStatus::Done, "5/5 searches recorded, 0 pages", 0, 1.0, vec![]),
     ];
     s.jobs.selected = Some("9c1d22ab".into());
     // The output as the run printed it: each sample's line, then the summary table, from the run's samples.

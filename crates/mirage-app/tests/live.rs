@@ -164,7 +164,7 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     let end = rt.state.jobs.ended.clone().expect("the job ended");
     eprintln!("job {} {} exit {:?}; {} log lines; logs {:?}", end.id, end.status, end.exit_code, rt.state.jobs.log_next, end.logs);
     assert!(rt.state.jobs.log_next > 0, "output arrived");
-    assert_eq!(end.status, "done");
+    assert_eq!(end.status, mirage_app::backend::jobs::JobStatus::Done);
     assert_eq!(end.logs.len(), 1, "one environment on one model writes one log");
     rt.frame(DT);
     rt.click("job-open-run");
