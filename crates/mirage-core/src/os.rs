@@ -1,6 +1,8 @@
 //! What differs between macOS, Linux and Windows, in one place so no crate grows its own copy:
 //! finding a program on `PATH`, starting a process that inherits nothing but its standard streams
-//! ([`command`]), opening a URL in the browser, and what the platform's credential store is called.
+//! ([`command`]), binding a chosen port while a child may briefly hold it ([`listen`]), a resolved
+//! path without Windows' `\\?\` prefix ([`canonical`]), opening a URL in the browser, and what
+//! the platform's credential store is called.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
