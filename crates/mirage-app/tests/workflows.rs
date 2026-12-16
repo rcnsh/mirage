@@ -513,3 +513,16 @@ fn a_judge_result_says_when_the_chat_moved_on() {
     rt.frame(DT);
     assert!(rt.find("judge-stale").is_some(), "a re-run after judging marks the result");
 }
+
+#[test]
+fn a_judge_answered_after_leaving_the_chat_lands_nowhere() {
+    let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Chat);
+    app.act(|s| chat::select(s, "aaaa"));
+    app.act(chat::judge);
+    let judging = app.held.len() - 1;
+    // A -> B -> A: the reply is for the first visit.
+    app.act(|s| chat::select(s, "bbbb"));
+    app.act(|s| chat::select(s, "aaaa"));
+    app.run(judging);
+    assert!(app.rt.state.chat.judge.is_none() && !app.rt.state.chat.judging, "{:?}", app.rt.state.chat.judge);
+}

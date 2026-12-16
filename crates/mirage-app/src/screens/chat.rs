@@ -49,6 +49,7 @@ pub fn select(s: &mut State, id: &str) {
     s.chat.judge_asked = None;
     s.chat.sending = false;
     s.chat.composer = rune::TextEdit::new("");
+    s.chat.shown.bump();
     let mine = s.chat.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(b) = &s.bridge {
         b.follow_chat(id.to_owned(), s.chat.stream_gen.clone(), mine, on_event, |s, st| {
@@ -157,16 +158,14 @@ pub fn send(s: &mut State, fork: bool) {
     let webs: Option<Vec<String>> = fork.then(|| WEBS.map(str::to_owned).to_vec());
     let id = chat.id.clone();
     let sent_below = parents.clone();
-    let id_back = id.clone();
     let sent_text = s.chat.composer.text.clone();
     s.chat.sending = true;
     s.chat.send_error = None;
-    s.net(
+    // A reply after the chat shown changed (even A -> B -> A) is for a visit `select` reset.
+    s.net_for(
+        |s| s.chat.shown,
         move |b| b.chat_send(&id, &parents, &text, webs.as_deref()),
         move |s, _, r| {
-            if s.chat.selected.as_deref() != Some(id_back.as_str()) {
-                return; // sent from a chat no longer shown; `select` reset its state
-            }
             s.chat.sending = false;
             match r {
                 Ok(_) => {
@@ -190,7 +189,8 @@ fn turn_action(s: &mut State, node: &str, action: &'static str) {
         let p = current_plan(s);
         plan::before_regenerate(&chat.nodes, &p, &mut s.chat.choices, node);
     }
-    s.net(
+    s.net_for(
+        |s| s.chat.shown,
         move |b| if action == "regenerate" { b.chat_regenerate(&id, &node_id).map(|_| ()) } else { b.chat_cancel(&id, &node_id) },
         |s, _, r| {
             if let Err(e) = r {
@@ -205,19 +205,14 @@ pub fn judge(s: &mut State) {
     if s.chat.judging {
         return;
     }
-    let id_back = id.clone();
     s.chat.judging = true;
     s.chat.judge = None;
     s.chat.judge_asked = Some(revision(s));
-    s.net(
-        move |b| b.chat_export(&id).and_then(|v| parse::<ExportResult>("export", v)),
-        move |s, _, r| {
-            if s.chat.selected.as_deref() != Some(id_back.as_str()) {
-                return; // judged a chat no longer shown
-            }
-            judged(s, r);
-        },
-    );
+    s.net_for(|s| s.chat.shown, move |b| b.chat_export(&id).and_then(|v| parse::<ExportResult>("export", v)), judged_reply);
+}
+
+fn judged_reply(s: &mut State, _: &mut Tx, r: Result<ExportResult, String>) {
+    judged(s, r);
 }
 
 /// The judge answered for the chat as it was when asked.
@@ -327,6 +322,7 @@ pub fn delete(s: &mut State) {
             Ok(_) => {
                 if s.chat.selected.as_deref() == Some(id.as_str()) {
                     s.chat.stream_gen.fetch_add(1, Ordering::SeqCst); // retire its stream
+                    s.chat.shown.bump();
                     s.chat.selected = None;
                     s.chat.chat = None;
                     s.chat.judge = None;

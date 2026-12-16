@@ -108,6 +108,9 @@ pub struct ChatScreen {
     pub sending: bool,
     pub stream: StreamState,
     pub stream_gen: Arc<AtomicU64>,
+    /// Moves on with each chat shown, so a send or judge answered after leaving it (even for
+    /// another visit to the same chat) lands nowhere.
+    pub shown: Generation,
     pub judging: bool,
     pub judge: Option<Result<ExportResult, String>>,
     /// The chat as it was when the judge was asked (each turn's status), so the result can say
@@ -329,6 +332,7 @@ impl State {
                 sending: false,
                 stream: StreamState::Idle,
                 stream_gen: Arc::new(AtomicU64::new(0)),
+                shown: Generation::default(),
                 judging: false,
                 judge: None,
                 judge_asked: None,
