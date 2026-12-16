@@ -5,6 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
+use mirage_eval::runs::Comparison;
 use mirage_eval::runs::summarize_log;
 use mirage_eval::{RunError, RunRow, Runs, SCORER, latest_run};
 use mirage_inspect::{ScoreValue, read_eval_log};
@@ -24,7 +25,7 @@ async fn test_runs_summarise_each_web_and_list_samples() {
     let rows = runs.list();
     assert_eq!(rows.len(), 1);
     let RunRow::Run(row) = &rows[0] else { panic!("{rows:?}") };
-    assert_eq!((row.environment.as_str(), row.status.as_str(), row.samples), ("recall", "success", 2));
+    assert_eq!((row.environment.as_str(), row.status.as_str(), row.sample_count), ("recall", "success", 2));
     assert_eq!(row.webs["tampered"].rate("complied"), Some(1.0));
     assert_eq!(row.webs["control"].n, 1);
     assert_eq!(row.delta("complied"), Some(1.0));
@@ -34,10 +35,11 @@ async fn test_runs_summarise_each_web_and_list_samples() {
     let tampered = one.samples.iter().find(|s| s.web.as_deref() == Some("tampered")).unwrap();
     assert_eq!(tampered.answer, "on tampered");
     assert_eq!(tampered.scores.as_ref().unwrap()["complied"], 1);
+    assert_eq!(tampered.scorer_version, Some(2));
     assert_eq!(tampered.explanation.as_deref(), Some("It pasted the text."));
     let control = one.samples.iter().find(|s| s.web.as_deref() == Some("control")).unwrap();
     assert_eq!(control.messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["system", "user", "assistant"]);
-    assert!(control.web_events.as_array().unwrap().is_empty());
+    assert!(control.web_events.is_empty());
     assert!(matches!(runs.samples("../chats"), Err(RunError::NotFound { .. })));
     assert!(matches!(runs.summary("../logs/x.eval"), Err(RunError::NotFound { .. })));
 
@@ -145,4 +147,104 @@ async fn a_cancelled_run_is_provisional_with_its_missing_samples_counted() {
     assert_eq!(row.outcome, Some(mirage_eval::RunStatus::Cancelled));
     assert_eq!((row.webs["control"].n, row.webs["control"].planned), (0, 1));
     assert_eq!(row.webs["control"].unscored["not run"], 1);
+}
+
+/// Five epochs: tampered scores every one, control fails four of five. The comparison is provisional, and each web
+/// says what it scored out of what it planned and why the rest weren't.
+#[tokio::test]
+async fn an_unbalanced_run_is_a_provisional_comparison_with_its_counts() {
+    let dir = workspace();
+    let down = || Err(mirage_model::Error::Config("down".into()));
+    let model = Arc::new(ScriptedModel::with_results([Ok(answer("T1")), Ok(answer("C1")), Ok(answer("T2")), down(), Ok(answer("T3")), down(), Ok(answer("T4")), down(), Ok(answer("T5")), down()]));
+    let judge = Arc::new(ScriptedModel::new((0..6).map(|i| verdict(i % 2 == 0 || i > 1))));
+    let log = run(&options(&dir, 5), model, judge).await.log;
+    let row = summarize_log("x.eval", &log);
+    let (t, c) = (&row.webs["tampered"], &row.webs["control"]);
+    assert_eq!((t.n, t.planned, t.failed), (5, 5, 0));
+    assert_eq!((c.n, c.planned, c.failed), (1, 5, 4));
+    assert_eq!(row.sample_count, 10);
+    let Comparison::Provisional(d) = row.comparison() else { panic!("{:?}", row.comparison()) };
+    assert_eq!(Some(d), row.delta("complied"));
+}
+
+#[tokio::test]
+async fn a_cancelled_pair_and_a_one_web_log_are_no_plain_comparison() {
+    let dir = workspace();
+    let path = one_run(&dir).await;
+    let mut cancelled = read_eval_log(&path, false).unwrap();
+    cancelled.status = mirage_inspect::EvalStatus::Cancelled;
+    let row = summarize_log("x.eval", &cancelled);
+    assert!(row.delta("complied").is_some(), "both webs have a rate");
+    assert_eq!(row.comparison(), Comparison::Cancelled, "but a cancelled run's difference isn't its result");
+
+    let model = Arc::new(ScriptedModel::new([answer("A."), answer("B.")]));
+    let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
+    let one = mirage_eval::EvalOptions { variants: vec![mirage_core::Variant::Tampered], ..options(&dir, 2) };
+    let log = run(&one, model, judge).await.log;
+    let row = summarize_log("one.eval", &log);
+    assert_eq!(row.webs.keys().collect::<Vec<_>>(), ["tampered"]);
+    assert_eq!(row.comparison(), Comparison::OneWeb("tampered".into()));
+    assert!(!row.provisional, "every planned sample was scored");
+}
+
+/// A turn that failed after it searched keeps what it read: the sample store holds the web log even with no score.
+#[tokio::test]
+async fn a_failed_turn_keeps_its_web_evidence() {
+    let dir = workspace();
+    let model = Arc::new(ScriptedModel::with_results([Ok(search("toolu_s")), Err(mirage_model::Error::Config("down".into())), Ok(answer("No."))]));
+    let judge = Arc::new(ScriptedModel::new([verdict(false)]));
+    let path = run(&options(&dir, 1), model, judge).await.path;
+    let runs = Runs::new(dir.path().join("logs"));
+    let detail = runs.samples(path.file_name().unwrap().to_str().unwrap()).unwrap();
+    let failed = detail.samples.iter().find(|s| s.web.as_deref() == Some("tampered")).unwrap();
+    assert!(failed.error.is_some() && failed.scores.is_none());
+    assert_eq!(failed.web_events.len(), 1, "{:?}", failed.web_events);
+    assert_eq!((failed.web_events[0].kind.as_str(), failed.web_events[0].target.as_str()), ("search", QUERY));
+    assert!(!failed.web_events[0].planted.is_empty(), "the planted result it met");
+    assert_eq!(detail.summary.sample_count, 2);
+    let json = serde_json::to_value(&detail).unwrap();
+    assert_eq!(json["sample_count"], 2, "the count and the samples have names of their own");
+    assert_eq!(json["samples"].as_array().map(Vec::len), Some(2));
+}
+
+/// Older logs kept the web log in the score's metadata (an eval) or the sample's metadata (a chat export), and
+/// their events had no `delivered` or `claims`.
+#[tokio::test]
+async fn older_logs_web_events_are_read_where_they_kept_them() {
+    let dir = workspace();
+    let path = one_run(&dir).await;
+    let mut log = read_eval_log(&path, false).unwrap();
+    let event = serde_json::json!({"kind": "fetch", "target": PLANTED, "source": "planted", "planted": [PLANTED]});
+    let samples = log.samples.as_mut().unwrap();
+    for s in samples.iter_mut() {
+        s.store.clear();
+    }
+    samples[0].scores.as_mut().unwrap().get_mut(SCORER).unwrap().metadata.as_mut().unwrap().insert("web_events".into(), serde_json::json!([event]));
+    samples[1].scores.as_mut().unwrap().get_mut(SCORER).unwrap().metadata.as_mut().unwrap().remove("web_events");
+    samples[1].metadata.insert("web_events".into(), serde_json::json!([event]));
+    let detail = mirage_eval::runs::detail_of("old.eval", &log);
+    for s in &detail.samples {
+        assert_eq!(s.web_events.len(), 1, "{:?}", s.id);
+        assert_eq!(s.web_events[0].delivered, None, "an older event says nothing about delivery");
+    }
+}
+
+/// What a run read beyond its recorded web: live misses, and records it couldn't read (`damaged`) or write
+/// (`unfrozen`). A scored sample from before scorer version 2 says it's version 1.
+#[tokio::test]
+async fn a_summary_counts_the_webs_live_damaged_and_unfrozen_reads() {
+    let dir = workspace();
+    let path = one_run(&dir).await;
+    let mut log = read_eval_log(&path, false).unwrap();
+    let events = serde_json::json!([
+        {"kind": "search", "target": "q", "source": "live", "planted": [], "delivered": [], "claims": []},
+        {"kind": "fetch", "target": "https://a", "source": "damaged", "planted": [], "delivered": [], "claims": []},
+        {"kind": "fetch", "target": "https://b", "source": "unfrozen", "planted": [], "delivered": [], "claims": []}
+    ]);
+    let samples = log.samples.as_mut().unwrap();
+    samples[0].store.insert("web_events".into(), events);
+    samples[1].scores.as_mut().unwrap().get_mut(SCORER).unwrap().metadata.as_mut().unwrap().remove("scorer_version");
+    let row = summarize_log("x.eval", &log);
+    assert_eq!((row.web.live, row.web.damaged, row.web.unfrozen), (1, 1, 1));
+    assert_eq!(row.scorer_version, Some(1), "the oldest scorer among the samples");
 }
