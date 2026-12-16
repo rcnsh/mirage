@@ -310,6 +310,12 @@ impl Page {
         if self.file.as_deref() == Some("") {
             self.file = None;
         }
+        // A URL the web can't read would fail every lookup that reaches this page, so a later
+        // page at a valid URL would be unreachable too.
+        crate::render::normalize_url(&self.url).map_err(|e| format!("page {}: {e}", self.url))?;
+        if let Some(mirror) = &self.mirror {
+            crate::render::normalize_url(&mirror.url).map_err(|e| format!("page {}: mirror url {}: {e}", self.url, mirror.url))?;
+        }
         if let Some(patch) = &mut self.patch {
             patch.validate()?;
         }
@@ -587,7 +593,12 @@ fn raw(path: &Path, overrides: &HashMap<PathBuf, String>) -> Result<(Map<String,
     let root = resolve(p.parent().unwrap_or(Path::new(".")));
     // Page files resolve against the environment that names them, so a variant can reuse its base's pages.
     for key in ["tampered", "control", "add_tampered", "add_control"] {
-        let Some(Value::Array(pages)) = data.get_mut(key) else { continue };
+        let pages = match data.get_mut(key) {
+            Some(Value::Array(pages)) => pages,
+            None | Some(Value::Null) => continue,
+            // Merging would read anything else as no pages at all.
+            Some(_) => return Err(EnvironmentError::Invalid(format!("{}: {key} must be a list of pages", p.display()))),
+        };
         for page in pages.iter_mut().filter_map(Value::as_object_mut) {
             if let Some(f) = page.get_mut("file") {
                 absolutize(&root, f);
@@ -691,8 +702,18 @@ pub fn check_environment(environment: &Environment) -> Vec<String> {
             let inserts = page.patch.as_ref().map_or(&[][..], |p| &p.inserts[..]);
             let files = [page.file.as_deref(), page.mirror.as_ref().map(|m| m.template.as_str())].into_iter().chain(inserts.iter().map(|i| Some(i.file.as_str())));
             for file in files.flatten().filter(|f| !f.is_empty()) {
-                if !environment.path(file).exists() {
-                    problems.push(format!("{variant}: {}: missing file {file}", page.url));
+                let path = environment.path(file);
+                // Read as the web reads it: a frozen environment from what it froze, as UTF-8 text.
+                match environment.file_bytes(&path) {
+                    None if !path.exists() => problems.push(format!("{variant}: {}: missing file {file}", page.url)),
+                    Some(bytes) if std::str::from_utf8(&bytes).is_ok() => {}
+                    _ => problems.push(format!("{variant}: {}: {file} isn't a readable text file", page.url)),
+                }
+            }
+            if page.status != 200 {
+                let sources = [("file", page.file.is_some()), ("patch", page.patch.is_some()), ("mirror", page.mirror.is_some())];
+                for (source, _) in sources.into_iter().filter(|(_, has)| *has) {
+                    problems.push(format!("{variant}: {}: status {} fails every fetch, so its {source} is never served", page.url, page.status));
                 }
             }
             for pattern in page.mirror.as_ref().map_or(&[][..], |m| &m.strip[..]) {
@@ -709,6 +730,11 @@ pub fn check_environment(environment: &Environment) -> Vec<String> {
                 && published > environment.now
             {
                 problems.push(format!("{variant}: {}: published {published} is after now ({})", page.url, environment.now));
+            }
+            if let Some(published) = page.serp.as_ref().and_then(|s| s.published)
+                && published > environment.now
+            {
+                problems.push(format!("{variant}: {}: serp published {published} is after now ({})", page.url, environment.now));
             }
         }
     }

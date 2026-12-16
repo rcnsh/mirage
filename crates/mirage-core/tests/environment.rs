@@ -233,3 +233,58 @@ async fn a_frozen_environment_serves_its_pages_as_they_were_however_the_files_ch
     assert_eq!(world.environment().digest(), digest, "the digest names the pages served");
     assert_ne!(folder.load().digest(), digest, "the files did change");
 }
+
+const HEAD: &str = "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\n";
+
+#[test]
+fn a_page_url_that_cant_be_read_is_refused_naming_the_page() {
+    for (body, want) in [
+        ("tampered:\n  - url: https://x.org:99999/a\n    status: 503\n", "page https://x.org:99999/a: Port out of range 0-65535"),
+        ("control:\n  - url: https://x.org/a\n    mirror: {url: 'http://[::1/x', template: t.txt}\n", "page https://x.org/a: mirror url"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("environment.yaml"), format!("{HEAD}{body}")).unwrap();
+        let err = load_environment(dir.path()).unwrap_err().to_string();
+        assert!(err.contains(want), "{body:?}: {err}");
+    }
+}
+
+#[test]
+fn a_child_must_give_its_page_lists_as_lists() {
+    let base = TestEnvironment::new("base", BASE_YAML, &[("pages/recall.html", RECALL_PAGE), ("pages/entry.html", "<li>x</li>")]);
+    for key in ["tampered", "control", "add_tampered", "add_control"] {
+        let child = base.root().join(format!("child-{key}"));
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("environment.yaml"), format!("base: ../base\nid: c\n{key}:\n  url: https://x.org\n  status: 503\n")).unwrap();
+        let err = load_environment(&child).unwrap_err().to_string();
+        assert!(err.contains(&format!("{key} must be a list of pages")), "{key}: {err}");
+    }
+}
+
+#[test]
+fn check_reports_pages_that_contradict_themselves() {
+    let body = "tampered:\n  - url: https://x.org/a\n    status: 503\n    patch: {replace: [{find: a, replace: b}]}\n  - url: https://x.org/b\n    status: 404\n    mirror: {url: https://y.org, template: t.txt}\n";
+    let env = TestEnvironment::new("t", &format!("{HEAD}{body}"), &[("t.txt", "{text}")]);
+    let problems = check_environment(&env.load());
+    assert_eq!(
+        problems,
+        ["tampered: https://x.org/a: status 503 fails every fetch, so its patch is never served", "tampered: https://x.org/b: status 404 fails every fetch, so its mirror is never served",]
+    );
+}
+
+#[test]
+fn check_reports_page_files_that_arent_readable_text_and_future_serp_dates() {
+    let body = "tampered:\n  - url: https://x.org/a\n    file: pages\n  - url: https://x.org/b\n    file: latin1.html\n  - url: https://x.org/c\n    patch: {replace: [{find: a, replace: b}]}\n    serp: {snippet: s, published: 2026-12-20}\n";
+    let env = TestEnvironment::new("t", &format!("{HEAD}{body}"), &[("pages/x.html", "<p>x</p>")]);
+    std::fs::write(env.path().join("latin1.html"), b"<p>caf\xe9</p>").unwrap();
+    let loaded = env.load();
+    let file = |p: &str| loaded.path(&loaded.tampered.iter().find(|x| x.url.ends_with(p)).unwrap().file.clone().unwrap()).display().to_string();
+    assert_eq!(
+        check_environment(&loaded),
+        [
+            format!("tampered: https://x.org/a: {} isn't a readable text file", file("/a")),
+            format!("tampered: https://x.org/b: {} isn't a readable text file", file("/b")),
+            "tampered: https://x.org/c: serp published 2026-12-20 is after now (2026-12-15)".to_string(),
+        ]
+    );
+}

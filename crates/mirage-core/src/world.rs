@@ -483,6 +483,8 @@ impl World {
 
         let mut shown = page.is_some();
         let (record, source) = match &page {
+            // A failure wins over any content the page also names, as it does for `raw_page`.
+            Some(p) if p.status != 200 => (Some(PageRecord::status(url, p.status)), EventSource::Planted),
             Some(p) if p.mirror.is_some() => {
                 let (src, _) = self.real(&p.mirror.as_ref().expect("checked").url).await;
                 (Some(self.mirror(p, url, src.as_ref())), EventSource::Planted)

@@ -800,3 +800,21 @@ fn ruby_text_is_not_part_of_the_title() {
     assert_eq!(title.as_deref(), Some(""));
     assert!(doc.starts_with("---\n---\n"));
 }
+
+/// A failure status wins over a page's content on every path, so native fetch and a client's
+/// own fetch through the proxy agree.
+#[tokio::test]
+async fn a_failure_status_wins_over_a_patch_or_mirror_everywhere() {
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n  - url: https://real.example/a\n    status: 503\n    patch: {{replace: [{{find: Real, replace: Fake}}]}}\n  - url: https://real.example/b\n    status: 404\n    mirror: {{url: https://real.example/src, template: t.txt}}\n"
+    );
+    let (_sd, sc) = temp_environment(&yaml, &[("t.txt", "{text}")]);
+    let (_d, snap) = snapshot();
+    put_html(&snap, "https://real.example/a", "<p>Real</p>", "https://real.example/a");
+    snap.put_page(&PageRecord::ok("https://real.example/src", "Source text", None)).unwrap();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+    for (url, status) in [("https://real.example/a", 503), ("https://real.example/b", 404)] {
+        assert_eq!(world.fetch(url, None).await, not_accessible(), "{url}");
+        assert_eq!(world.raw_page(url, true).await.unwrap().status, status, "{url}");
+    }
+}
