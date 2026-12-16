@@ -7,6 +7,7 @@ use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, IconButton, Kit, TextInp
 use std::path::{Path, PathBuf};
 
 use crate::backend::jobs::{JobRequest, RunSpec};
+use crate::bridge::Generation;
 use crate::model::*;
 use crate::state::State;
 use crate::ui;
@@ -31,7 +32,7 @@ pub fn open(s: &mut State, environment: Option<&str>) {
         }
     }
     s.run_sheet.starting = false;
-    s.run_sheet.session += 1;
+    s.run_sheet.session.bump();
     s.run_sheet.open = true;
     s.load_environments();
     model_picker::ensure(s);
@@ -81,7 +82,7 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
 pub fn close(s: &mut State) {
     s.run_sheet.open = false;
     s.run_sheet.starting = false;
-    s.run_sheet.session += 1;
+    s.run_sheet.session.bump();
 }
 
 /// Why the library's environment `name` can't run ([`run_blocker`]); `None`
@@ -182,11 +183,13 @@ fn start(s: &mut State) {
     s.run_sheet.error = None;
     s.run_sheet.starting = true;
     let session = s.run_sheet.session;
+    // Only the sheet is guarded, not the whole reply (so not `net_for`): a run started from a
+    // sheet since closed still lists on Jobs, and its error still shows ([`started`]).
     s.net(move |b| b.start_job(body), move |s, tx, r| started(s, tx, session, r));
 }
 
 /// The engine's answer to a Start sent from sheet `session`.
-fn started(s: &mut State, tx: &mut Tx, session: u64, r: Result<JobInfo, String>) {
+fn started(s: &mut State, tx: &mut Tx, session: Generation, r: Result<JobInfo, String>) {
     let current = s.run_sheet.session == session;
     if current {
         s.run_sheet.starting = false;

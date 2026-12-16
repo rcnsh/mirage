@@ -209,8 +209,10 @@ pub struct ConnectionsScreen {
     /// The Make an eval dialog for the conversation shown: open, its fields (cleared when it
     /// opens or the conversation changes) and why Make eval failed.
     pub eval_open: bool,
-    /// Counts dialog openings and closings, so a reply for an earlier one doesn't clear a newer form.
-    pub eval_gen: u64,
+    /// Moves on with each dialog opening and closing, so a reply for an earlier one doesn't clear a newer form.
+    /// It guards only the form, never the whole reply (so not `net_for`): a stale reply still clears `busy`
+    /// and reports the eval it made.
+    pub eval_gen: Generation,
     pub eval_name: TextEdit,
     pub eval_claim: TextEdit,
     pub eval_truth: TextEdit,
@@ -290,9 +292,11 @@ pub struct RunSheet {
     pub offline: bool,
     pub error: Option<String>,
     pub starting: bool,
-    /// Counts each opening and closing of the sheet, so a Start the engine answers after the
+    /// Moves on with each opening and closing of the sheet, so a Start the engine answers after the
     /// sheet closed (or reopened for another run) doesn't close or navigate the sheet now shown.
-    pub session: u64,
+    /// It guards only the sheet, never the whole reply (so not `net_for`): a stale Start still lists its
+    /// job on Jobs, or shows its error as a notice.
+    pub session: Generation,
 }
 
 pub struct JobsScreen {
@@ -394,7 +398,7 @@ impl State {
                 made_eval: None,
                 busy: false,
                 eval_open: false,
-                eval_gen: 0,
+                eval_gen: Generation::default(),
                 eval_name: TextEdit::new(""),
                 eval_claim: TextEdit::new(""),
                 eval_truth: TextEdit::new(""),
@@ -453,7 +457,7 @@ impl State {
                 offline: false,
                 error: None,
                 starting: false,
-                session: 0,
+                session: Generation::default(),
             },
             jobs: JobsScreen {
                 jobs_error: None,

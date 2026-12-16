@@ -230,7 +230,7 @@ fn leave_conversation_state(s: &mut State) {
 fn clear_eval(s: &mut State) {
     let c = &mut s.connections;
     c.eval_open = false;
-    c.eval_gen += 1;
+    c.eval_gen.bump();
     c.eval_error = None;
     c.eval_history = EvalHistory::Replay;
     for f in [&mut c.eval_name, &mut c.eval_claim, &mut c.eval_truth] {
@@ -452,6 +452,8 @@ fn promote(s: &mut State, session: String) {
     s.connections.busy = true;
     s.connections.eval_error = None;
     let opening = s.connections.eval_gen;
+    // Only the form is guarded, not the whole reply (so not `net_for`): an eval made for a dialog
+    // since closed still clears `busy`, reloads the library and says it was made.
     s.net(
         move |b| b.promote(&session, &name, &claim, &truth, history),
         move |s, _, r| {
