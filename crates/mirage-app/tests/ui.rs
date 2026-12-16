@@ -81,16 +81,140 @@ fn the_sidebar_switches_screens() {
 }
 
 #[test]
-fn a_connection_shows_its_setup_its_conversations_and_the_one_picked() {
+fn a_connection_shows_its_environment_setup_and_conversations_and_drills_into_one() {
     let mut rt = scene("connections", false);
-    for key in ["environment-panel", "setup-text", "conversations-panel", "conversation-panel", "transcript", "web-log"] {
+    for key in ["connection-head", "environment-panel", "setup-text", "conversations-panel"] {
         assert!(rt.find(key).is_some(), "{key}");
     }
-    let id = rt.state.connections.conversation.clone().unwrap();
+    for key in ["conversation-crumbs", "transcript", "web-log", "eval-open"] {
+        assert!(rt.find(key).is_none(), "{key} waits for a conversation");
+    }
+    let (_, env_y) = rt.find("environment-panel").unwrap();
+    let (_, setup_y) = rt.find("setup-panel").unwrap();
+    let (_, list_y) = rt.find("conversations-panel").unwrap();
+    assert!(env_y < setup_y && setup_y < list_y, "environment, then setup, then conversations");
+    let id = "7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01";
     rt.click(&format!("conversation-{id}"));
     rt.frame(DT);
+    assert_eq!(rt.state.connections.conversation.as_deref(), Some(id));
+    for key in ["conversation-crumbs", "conversation-web", "conversation-tabs", "transcript", "eval-open"] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    assert!(rt.find("setup-panel").is_none(), "the conversation replaces the connection's detail");
+    assert!(rt.find("web-log").is_none(), "one view at a time");
+    rt.click("conversation-tabs/segments/segment1");
+    rt.frame(DT);
+    assert!(rt.find("web-log").is_some() && rt.find("transcript").is_none());
+    rt.click("conversation-crumbs-0");
+    rt.frame(DT);
     assert!(rt.state.connections.conversation.is_none());
-    assert!(rt.find("conversation-panel").is_none());
+    assert!(rt.find("setup-panel").is_some(), "back to the connection");
+}
+
+#[test]
+fn the_conversation_says_where_its_web_comes_from() {
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let rt = scene("connections-conversation", false);
+    assert!(texts(&rt).iter().any(|t| t == "from the connection"), "{:?}", texts(&rt));
+    assert!(rt.find("own-change").is_some() && rt.find("own-detach").is_none(), "nothing of its own to undo");
+    let rt = scene_with("connections-conversation", (1280.0, 800.0), |s| s.connections.conversation = Some("0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5".into()));
+    assert!(texts(&rt).iter().any(|t| t == "its own"));
+    assert!(rt.find("own-detach").is_some(), "Follow connection undoes it");
+}
+
+#[test]
+fn forms_belong_to_what_is_selected() {
+    use rune::{Key, KeyEvent, Mods};
+    let mut rt = scene("connections-conversation", false);
+    rt.click("eval-open");
+    for _ in 0..10 {
+        rt.frame(DT);
+    }
+    assert!(rt.find("eval-name").is_some(), "Make an eval… opens its dialog");
+    rt.click("eval-name");
+    for ch in "book-club".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.connections.eval_name.text, "book-club");
+    // Another conversation: what was typed for the first is gone, dialog and all.
+    mirage_app::screens::connections::select_conversation(&mut rt.state, "0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5");
+    rt.frame(DT);
+    assert!(!rt.state.connections.eval_open);
+    assert_eq!(rt.state.connections.eval_name.text, "");
+    rt.click("eval-open");
+    for _ in 0..10 {
+        rt.frame(DT);
+    }
+    assert!(rt.find("eval-name").is_some());
+    assert_eq!(rt.state.connections.eval_name.text, "", "the dialog opens empty under the second conversation");
+    // Its own-web picker starts at the web it reads (control), not the first one's.
+    assert_eq!(rt.state.connections.own_web, 1);
+
+    // The connection picker shows the selected connection's environment.
+    let mut rt = scene_with("connections", (1280.0, 800.0), |s| {
+        let terminal = s.connections.connections.iter_mut().find(|c| c.name == "terminal").unwrap();
+        terminal.rule = Some(mirage_app::model::Rule {
+            id: "f00d".into(),
+            environment: "/Users/me/.mirage/environments/fake-reviews".into(),
+            variant: "control".into(),
+            session: Some("terminal".into()),
+            owner: None,
+        });
+    });
+    assert_eq!(rt.state.connections.attach_environment.as_deref(), Some("hp-public-domain"));
+    rt.click("connection-terminal");
+    rt.frame(DT);
+    assert_eq!(rt.state.connections.attach_environment.as_deref(), Some("fake-reviews"));
+    assert_eq!(rt.state.connections.attach_web, 1);
+    rt.click("attach-change");
+    rt.frame(DT);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("fake-reviews") && e.rect[1] >= rect(&rt, "attach-picker")[1]), "the picker shows fake-reviews");
+}
+
+#[test]
+fn copy_says_copied_on_its_own_button() {
+    let mut rt = scene("connections", false);
+    rt.click("setup-copy");
+    rt.frame(DT);
+    let label = |rt: &Runtime<State>, key: &str| {
+        let r = rect(rt, key);
+        rt.elements()
+            .iter()
+            .filter(|e| e.text.is_some() && e.rect[0] >= r[0] && e.rect[0] < r[0] + r[2] && e.rect[1] >= r[1] && e.rect[1] < r[1] + r[3])
+            .filter_map(|e| e.text.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(label(&rt, "setup-copy").contains(&"Copied".to_owned()), "{:?}", label(&rt, "setup-copy"));
+    assert!(label(&rt, "setup-copy-vars").contains(&"Copy variables".to_owned()), "only the pressed button says it");
+    assert!(rt.state.connections.message.is_none(), "no callout at the top");
+    rt.state.tick += 5;
+    rt.frame(DT);
+    rt.click("client-kind/segment0"); // an event, so the view draws again
+    rt.frame(DT);
+    assert!(label(&rt, "setup-copy").contains(&"Copy".to_owned()), "it goes back after a moment");
+}
+
+#[test]
+fn at_the_smallest_window_the_environment_picker_keeps_room() {
+    let rt = scene_with("connections", (900.0, 560.0), |s| s.connections.attach_editing = true);
+    let field = rect(&rt, "attach-environment-field");
+    assert!(field[2] >= 200.0, "the picker is {} wide", field[2]);
+    let (scroll, attach) = (rect(&rt, "connections-scroll"), rect(&rt, "attach"));
+    assert!(attach[0] + attach[2] <= scroll[0] + scroll[2] + 0.5, "Attach stays on screen");
+    let rt = scene_with("connections-conversation", (900.0, 560.0), |s| s.connections.own_editing = true);
+    assert!(rect(&rt, "own-environment-field")[2] >= 200.0);
+}
+
+#[test]
+fn a_stopped_gateway_says_why_in_the_detail_and_offers_the_fix() {
+    let mut rt = scene("gateway-failed", false);
+    assert!(rt.find("gateway-down").is_some());
+    assert!(rt.find("gateway-retry").is_some(), "Retry in the detail");
+    assert!(rt.find("connection-new").is_none(), "nothing to make a connection on");
+    rt.click("gateway-settings");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Settings);
 }
 
 fn right_click(rt: &mut Runtime<State>, key: &str) {
@@ -174,7 +298,8 @@ fn a_failed_gateway_is_one_line_with_the_fix_behind_its_info_icon() {
     let mut s = State::new(None);
     let (_, seed) = SCENES.iter().find(|(n, _)| *n == "gateway-failed").expect("scene");
     seed(&mut s);
-    s.gw_help_hover = false; // the scene shows the tip open
+    s.gw_help_hover = false;
+    s.screen = Screen::About; // Connections says the fix in full in its detail; this is about the bar
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(DT);

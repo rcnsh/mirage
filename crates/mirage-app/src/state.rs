@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicU64;
 use rune::{PointerPress, TextEdit, Tx};
 use rune_kit::diff::DiffState;
 use rune_kit::shell::PaneState;
-use rune_kit::{AnsiLog, SelectState, TableState};
+use rune_kit::{AnsiLog, MenuState, SelectState, TableState};
 
 use crate::backend::Backend;
 use crate::backend::gateway::GatewayInfo;
@@ -134,6 +134,8 @@ pub const EVERY_CLIENT: &str = "";
 pub struct ConnectionsScreen {
     pub status: Option<GatewayStatus>,
     pub connections: Vec<ConnectionRow>,
+    /// Every rule armed, to tell a conversation's own environment from its connection's.
+    pub rules: Vec<Rule>,
     /// The rule that arms every session, if any.
     pub everyone: Option<Rule>,
     /// Sessions that came in on no connection, most recent first.
@@ -142,11 +144,15 @@ pub struct ConnectionsScreen {
     pub selected: Option<String>,
     /// The connection row whose right-click menu is open ([`EVERY_CLIENT`] too), and where it opened.
     pub menu: Option<(String, PointerPress)>,
-    /// The conversation shown under it.
+    /// The connection header's ⋯ menu.
+    pub actions: MenuState,
+    /// The conversation drilled into: the detail shows it instead of its connection.
     pub conversation: Option<String>,
     pub transcript: Option<Result<Vec<Turn>, String>>,
-    /// The web log of the conversation shown, else the connection's.
+    /// The web log of the conversation shown.
     pub events: Vec<WebEvent>,
+    /// The conversation's view: 0 transcript, 1 web log.
+    pub tab: usize,
     pub error: Option<String>,
     pub loading: bool,
     /// The New connection dialog is open, the name typed in it, and why Create failed.
@@ -155,25 +161,36 @@ pub struct ConnectionsScreen {
     pub new_error: Option<String>,
     /// Tool calls in the transcript opened to show their result.
     pub expanded: HashSet<String>,
-    /// The environment and web the connection's Attach uses.
+    /// The connection's environment picker: open, and what it holds (seeded from the selected
+    /// connection's rule each time one is selected).
+    pub attach_editing: bool,
     pub attach_environment: Option<String>,
     pub attach_pick: SelectState,
     pub attach_web: usize,
-    /// The same for one conversation.
+    /// The same for the conversation shown (seeded when it is selected).
+    pub own_editing: bool,
     pub own_environment: Option<String>,
     pub own_pick: SelectState,
     pub own_web: usize,
     /// Which of [`crate::screens::connections::CLIENTS`] the setup panel shows.
     pub client_kind: usize,
     pub setup: Option<Result<crate::backend::ClientSetup, String>>,
+    /// What was copied last (a Copy button's key, or `row:<connection>`) and on which tick, so
+    /// that button says "Copied" for a moment.
+    pub copied: Option<(String, u64)>,
     pub message: Option<Result<String, String>>,
+    /// The eval the last Make eval made, for the message's "Run it…".
+    pub made_eval: Option<String>,
     pub busy: bool,
-    /// Making an eval of the conversation shown.
+    /// The Make an eval dialog for the conversation shown: open, its fields (cleared when it
+    /// opens or the conversation changes) and why Make eval failed.
+    pub eval_open: bool,
     pub eval_name: TextEdit,
     pub eval_claim: TextEdit,
     pub eval_truth: TextEdit,
     /// 0: replay the conversation so far; 1: ask its last message fresh.
     pub eval_history: usize,
+    pub eval_error: Option<String>,
 }
 
 pub struct RunsScreen {
@@ -287,33 +304,42 @@ impl State {
             connections: ConnectionsScreen {
                 status: None,
                 connections: Vec::new(),
+                rules: Vec::new(),
                 everyone: None,
                 loose: Vec::new(),
                 selected: None,
                 menu: None,
+                actions: MenuState::default(),
                 conversation: None,
                 transcript: None,
                 events: Vec::new(),
+                tab: 0,
                 error: None,
                 loading: false,
                 new_open: false,
                 new_name: TextEdit::new(""),
                 new_error: None,
                 expanded: HashSet::new(),
+                attach_editing: false,
                 attach_environment: None,
                 attach_pick: SelectState::default(),
                 attach_web: 0,
+                own_editing: false,
                 own_environment: None,
                 own_pick: SelectState::default(),
                 own_web: 0,
                 client_kind: 0,
                 setup: None,
+                copied: None,
                 message: None,
+                made_eval: None,
                 busy: false,
+                eval_open: false,
                 eval_name: TextEdit::new(""),
                 eval_claim: TextEdit::new(""),
                 eval_truth: TextEdit::new(""),
                 eval_history: 0,
+                eval_error: None,
             },
             runs: RunsScreen {
                 rows: Vec::new(),

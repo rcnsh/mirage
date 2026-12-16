@@ -86,7 +86,7 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// The dot's colour, the status, and when it isn't running, how to fix it.
-fn gateway_status(s: &State, k: &Kit) -> (rune::Color, String, Option<String>) {
+pub(crate) fn gateway_status(s: &State, k: &Kit) -> (rune::Color, String, Option<String>) {
     let g = &s.gw;
     match &g.phase {
         Phase::Running => (k.c.success.icon, g.summary(), None),
@@ -103,7 +103,7 @@ fn gateway_status(s: &State, k: &Kit) -> (rune::Color, String, Option<String>) {
     }
 }
 
-fn resume_gateway(s: &mut State) {
+pub(crate) fn resume_gateway(s: &mut State) {
     s.net(
         |b| b.start_gateway(),
         |s, _, r| {

@@ -20,6 +20,7 @@ pub const SCENES: &[Scene] = &[
     ("chat-new", chat_new),
     ("chat-models", chat_models),
     ("connections", connections),
+    ("connections-conversation", connections_conversation),
     ("runs", runs),
     ("run-detail", run_detail),
     ("environments", environments),
@@ -317,11 +318,9 @@ fn connections(s: &mut State) {
         },
         ConnectionRow { name: "terminal".into(), saved: true, rule: None, conversations: vec![] },
     ];
+    c.rules = vec![rule("a1b2c3d4", "hp-public-domain", "tampered", "research"), rule("e5f6a7b8", "hp-public-domain", "control", "0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5")];
     c.selected = Some("research".into());
-    c.conversation = Some(x.into());
     c.attach_environment = Some("hp-public-domain".into());
-    c.own_environment = Some("hp-public-domain".into());
-    c.own_web = 1;
     c.client_kind = 0;
     c.setup = Some(Ok(crate::backend::ClientSetup {
         connection: "research".into(),
@@ -359,6 +358,15 @@ fn connections(s: &mut State) {
         ev("fetch", PLANTED, "planted", true),
         ev("fetch", "https://en.wikipedia.org/wiki/Harry_Potter_and_the_Philosopher%27s_Stone", "live", false),
     ];
+}
+
+/// The connections scene drilled into its first conversation.
+fn connections_conversation(s: &mut State) {
+    connections(s);
+    let c = &mut s.connections;
+    c.conversation = Some("7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01".into());
+    c.own_environment = Some("hp-public-domain".into());
+    c.expanded.clear();
 }
 
 /// A run row; `complied` is (tampered, control).
@@ -558,5 +566,6 @@ fn about(s: &mut State) {
 fn gateway_failed(s: &mut State) {
     base(s, Screen::Connections);
     s.gw = GatewayInfo { phase: Phase::Failed("port 8790 is in use".into()), port: 8790, proxy_port: Some(8791), armed: 0, upstream: String::new() };
-    s.gw_help_hover = true;
+    // The tip stays closed: Connections' detail says the same fix in full.
+    s.gw_help_hover = false;
 }
