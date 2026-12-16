@@ -654,3 +654,21 @@ fn a_turn_that_couldnt_be_saved_says_so() {
     rt.update(|s, tx| chat::on_event(s, tx, unsaved("another-chat".into(), "t2", "x")));
     assert!(!rt.state.chat.unsaved.contains_key("t2"), "another chat's turn isn't this one's");
 }
+
+/// A chat or job stream whose thread can't start says so, rather than leave the screen idle.
+#[test]
+fn a_stream_whose_thread_cant_start_says_why() {
+    use mirage_app::bridge::StreamState;
+    use std::sync::atomic::AtomicU64;
+    let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Jobs);
+    let sink = app.inbox.clone();
+    let (bridge, _held) = Bridge::held(app.backend.clone(), move |u| sink.lock().unwrap().push(u));
+    let bridge = bridge.refusing_streams("no threads left");
+    let generation = Arc::new(AtomicU64::new(1));
+    bridge.follow_job("job".into(), generation.clone(), 1, |_, _| {}, |s, st| s.jobs.stream = st);
+    bridge.follow_chat("chat".into(), generation, 1, |_, _, _| {}, |s, st| s.chat.stream = st);
+    app.deliver();
+    for stream in [&app.rt.state.jobs.stream, &app.rt.state.chat.stream] {
+        assert!(matches!(stream, StreamState::Refused(why) if why.contains("no threads left")), "{stream:?}");
+    }
+}

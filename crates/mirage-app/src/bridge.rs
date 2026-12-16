@@ -37,8 +37,12 @@ const IDLE: Duration = Duration::from_secs(30);
 /// it reports that through its completion.
 type Job = Box<dyn FnOnce(Option<String>) + Send>;
 
-/// Starts a thread for a worker (tests inject one that refuses).
-type Spawn = Arc<dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + Sync>;
+/// Starts a named thread (tests inject one that refuses).
+type Spawn = Arc<dyn Fn(&str, Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + Sync>;
+
+fn spawn_thread() -> Spawn {
+    Arc::new(|name, f| std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()))
+}
 
 /// A counter a screen bumps each time what a selection-dependent read is for changes (the row
 /// shown, the library, the gateway): a reply taken under an older value is for something no
@@ -71,7 +75,7 @@ struct PoolState {
 
 impl Pool {
     pub fn new(max: usize) -> Arc<Pool> {
-        Pool::with_spawn(max, Arc::new(|f| std::thread::Builder::new().name("mirage-call".into()).spawn(f).map(|_| ())))
+        Pool::with_spawn(max, spawn_thread())
     }
 
     fn with_spawn(max: usize, spawn: Spawn) -> Arc<Pool> {
@@ -101,7 +105,7 @@ impl Pool {
         st.threads += 1;
         drop(st);
         let me = self.clone();
-        if let Err(e) = (self.spawn)(Box::new(move || me.work())) {
+        if let Err(e) = (self.spawn)("mirage-call", Box::new(move || me.work())) {
             let mut st = self.lock();
             st.threads -= 1;
             let stranded: Vec<Job> = if st.threads == 0 { st.queue.drain(..).collect() } else { Vec::new() };
@@ -187,6 +191,8 @@ pub struct Bridge {
     pub backend: Backend,
     post: Arc<dyn Fn(Update) + Send + Sync>,
     exec: Exec,
+    /// Starts the threads that follow a chat or a job.
+    streams: Spawn,
     /// The app, for window and Dock requests (None in tests driven by hand).
     pub app: Option<AppHandle<State>>,
 }
@@ -194,14 +200,30 @@ pub struct Bridge {
 impl Bridge {
     pub fn new(backend: Backend, handle: AppHandle<State>) -> Bridge {
         let poster = handle.clone();
-        Bridge { backend, post: Arc::new(move |u: Update| poster.update_if(move |s, tx| u(s, tx))), exec: Exec::Pool(Pool::new(WORKERS)), app: Some(handle) }
+        Bridge { backend, post: Arc::new(move |u: Update| poster.update_if(move |s, tx| u(s, tx))), exec: Exec::Pool(Pool::new(WORKERS)), streams: spawn_thread(), app: Some(handle) }
     }
 
     /// A bridge whose updates go to `sink` and whose calls wait in the returned [`Held`] until the
     /// test runs them.
     pub fn held(backend: Backend, sink: impl Fn(Update) + Send + Sync + 'static) -> (Bridge, Held) {
         let held = Held::default();
-        (Bridge { backend, post: Arc::new(sink), exec: Exec::Held(held.clone()), app: None }, held)
+        (Bridge { backend, post: Arc::new(sink), exec: Exec::Held(held.clone()), streams: spawn_thread(), app: None }, held)
+    }
+
+    /// The same bridge, except that no thread to follow a chat or a job can start (`why`), for
+    /// a test of what the screen says then.
+    pub fn refusing_streams(mut self, why: &str) -> Bridge {
+        let why = why.to_owned();
+        self.streams = Arc::new(move |_, _| Err(std::io::Error::other(why.clone())));
+        self
+    }
+
+    /// Runs `follow` on a thread of its own; when none can start, the stream is refused with why.
+    fn stream(&self, name: &str, generation: &Arc<AtomicU64>, mine: u64, on_state: fn(&mut State, StreamState), follow: impl FnOnce() + Send + 'static) {
+        if let Err(e) = (self.streams)(name, Box::new(follow)) {
+            let why = format!("couldn't start a thread to follow it: {e}");
+            self.post_live(generation, mine, move |s, _| on_state(s, StreamState::Refused(why)));
+        }
     }
 
     pub fn post(&self, f: impl FnOnce(&mut State, &mut Tx) -> bool + Send + 'static) {
@@ -247,8 +269,8 @@ impl Bridge {
     /// end couldn't be saved, and [`ChatEvent::Gone`] once the chat is deleted, after which it stops. When the engine replaces
     /// its chat service (a new snapshot folder), it subscribes again.
     pub fn follow_chat(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, &mut Tx, ChatEvent), on_state: fn(&mut State, StreamState)) {
-        let b = self.clone();
-        let _ = std::thread::Builder::new().name("mirage-chat-stream".into()).spawn(move || {
+        let (b, g) = (self.clone(), generation.clone());
+        self.stream("mirage-chat-stream", &g, mine, on_state, move || {
             let live = || generation.load(Ordering::SeqCst) == mine;
             'subscribe: while live() {
                 let (mut sub, epoch) = match b.backend.chat_subscribe(&id) {
@@ -282,8 +304,8 @@ impl Bridge {
     /// Follows a job's output from its first line: a [`JobEvent::Line`] per line, then
     /// [`JobEvent::End`] when it ends, while `generation` holds `mine`.
     pub fn follow_job(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, JobEvent), on_state: fn(&mut State, StreamState)) {
-        let b = self.clone();
-        let _ = std::thread::Builder::new().name("mirage-job-stream".into()).spawn(move || {
+        let (b, g) = (self.clone(), generation.clone());
+        self.stream("mirage-job-stream", &g, mine, on_state, move || {
             let live = || generation.load(Ordering::SeqCst) == mine;
             let mut from = 0u64;
             let mut first = true;
@@ -350,7 +372,7 @@ mod tests {
         let counter = started.clone();
         let pool = Pool::with_spawn(
             2,
-            Arc::new(move |f| {
+            Arc::new(move |_, f| {
                 counter.fetch_add(1, Ordering::SeqCst);
                 std::thread::Builder::new().spawn(f).map(|_| ())
             }),
@@ -385,7 +407,7 @@ mod tests {
 
     #[test]
     fn a_call_no_worker_can_take_still_completes_with_why() {
-        let pool = Pool::with_spawn(4, Arc::new(|_| Err(std::io::Error::other("no threads left"))));
+        let pool = Pool::with_spawn(4, Arc::new(|_, _| Err(std::io::Error::other("no threads left"))));
         let (tx, rx) = mpsc::channel();
         pool.submit(job(tx.clone()));
         pool.submit(job(tx));

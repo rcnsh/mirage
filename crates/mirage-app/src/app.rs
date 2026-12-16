@@ -208,7 +208,7 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
             true
         });
         let ticker = ready.clone();
-        let _ = std::thread::Builder::new().name("mirage-tick".into()).spawn(move || {
+        let started = std::thread::Builder::new().name("mirage-tick".into()).spawn(move || {
             // The first start (shell environment, keys, gateway) finishes after the window
             // opens: reload once it has, so lists read the final folders and keys.
             let mut started = ticker.backend.started();
@@ -233,6 +233,15 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
                 });
             }
         });
+        if let Err(e) = started {
+            // Nothing refreshes on its own without it; what the user does still works.
+            let why = format!("Mirage couldn't start its one-second refresh ({e}), so lists update only when you act on them. Restart Mirage to get it back.");
+            eprintln!("mirage: {why}");
+            ready.post(move |s, tx| {
+                s.show_notice(tx, why);
+                true
+            });
+        }
     })
 }
 

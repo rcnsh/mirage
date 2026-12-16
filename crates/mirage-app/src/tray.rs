@@ -106,7 +106,8 @@ impl MenuBar {
             }
         }
         let watched = Arc::downgrade(&slot);
-        let _ = std::thread::Builder::new().name("mirage-menubar".into()).spawn(move || {
+        // Without it the item stays as it was drawn: it works, but doesn't follow the gateway.
+        let watcher = std::thread::Builder::new().name("mirage-menubar".into()).spawn(move || {
             let mut shown = info;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
@@ -125,6 +126,9 @@ impl MenuBar {
                 shown = now;
             }
         });
+        if let Err(e) = watcher {
+            eprintln!("mirage: the {TRAY} item won't follow the gateway (no thread to watch it): {e}");
+        }
         Some(MenuBar { tray: slot })
     }
 }
