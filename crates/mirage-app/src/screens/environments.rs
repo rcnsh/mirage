@@ -118,6 +118,11 @@ fn fork(s: &mut State) {
     s.net(
         move |b| b.environment_fork(&base, &name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
         move |s, tx, r| match r {
+            // Another environment is shown now: list the fork without taking the user to it.
+            Ok(d) if s.library.selected.as_deref() != Some(shown.as_str()) => {
+                s.load_environments();
+                s.show_notice(tx, format!("Made {}, built on {shown}.", d.name));
+            }
             Err(e) if s.library.selected.as_deref() != Some(shown.as_str()) => s.show_notice(tx, format!("Forking {shown} failed: {e}")),
             Ok(d) => {
                 s.load_environments();

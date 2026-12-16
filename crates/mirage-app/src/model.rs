@@ -266,15 +266,24 @@ pub struct Turn {
 impl Turn {
     /// The turns as messages in Inspect's shape, so a transcript draws them as it draws a chat:
     /// each `[calls …]` line becomes a tool call and each result a tool message answering the
-    /// calls in order. A result's text may span lines and hold brackets of its own (a JSON array,
-    /// a `Links: […]` line), so it runs to the `]` that balances its opening `[`, or to the end of
-    /// the turn if none does. Text after it is the turn's text again: an answer after a server
-    /// tool's result is the model's next message, read after the result; text after a client
-    /// result is the user's. A result the gateway writes only by name
-    /// (`[bash_code_execution_tool_result]`) still answers its call. A user turn that is only tool
-    /// results is no user message.
+    /// calls in order.
+    ///
+    /// The gateway writes a server tool's result on one line (`[search results: …]`,
+    /// `[fetched …]`, or only its name, `[bash_code_execution_tool_result]`). A client tool's
+    /// `[tool result: …]` may span lines and hold brackets of its own, and the gateway may have
+    /// cut it short, so it runs to the next line that starts a block, and within that ends at the
+    /// last line ending in `]`: lines after that are text written after the result (the user's,
+    /// in a user turn). Text after a result in an assistant turn is the model's next message, read
+    /// after the result. A user turn that is only tool results is no user message.
     pub fn messages(turns: &[Turn]) -> Vec<Message> {
-        const RESULTS: [&str; 3] = ["[tool result: ", "[search results: ", "[fetched "];
+        const CLIENT: &str = "[tool result: ";
+        const SERVER: [&str; 2] = ["[search results: ", "[fetched "];
+        /// A line the gateway writes for a block of its own: a call, a result, or a block it
+        /// names only by its type (`[image]`, `[x_tool_result]`).
+        fn starts_block(line: &str) -> bool {
+            let named = line.strip_prefix('[').and_then(|r| r.strip_suffix(']')).is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+            named || line.starts_with(CLIENT) || SERVER.iter().any(|p| line.starts_with(p)) || (line.starts_with("[calls ") && line.ends_with(']'))
+        }
         /// What one turn has read so far: text and calls not yet written out, and the results
         /// answering them.
         #[derive(Default)]
@@ -290,38 +299,19 @@ impl Turn {
                 out.push(Message { role: role.to_owned(), content: Value::String(text), tool_calls: (!calls.is_empty()).then_some(calls), ..Message::default() });
             }
             p.text.clear();
-            out.extend(p.results.drain(..).map(|mut r| {
-                if r.ends_with(']') {
-                    r.pop();
-                }
-                Message { role: "tool".into(), content: Value::String(r), ..Message::default() }
-            }));
+            out.extend(p.results.drain(..).map(|r| Message { role: "tool".into(), content: Value::String(r), ..Message::default() }));
         }
         let mut out = Vec::new();
-        /// How far `line` moves the bracket depth.
-        fn balance(line: &str) -> i32 {
-            line.chars()
-                .map(|c| match c {
-                    '[' => 1,
-                    ']' => -1,
-                    _ => 0,
-                })
-                .sum()
-        }
         let mut n = 0;
         for t in turns {
+            let lines: Vec<&str> = t.text.lines().collect();
             let mut p = Part::default();
             let mut first = true;
-            // The open result's bracket depth; 0 when no result is open.
-            let mut depth = 0;
-            for line in t.text.lines() {
-                if depth > 0
-                    && let Some(last) = p.results.last_mut()
-                {
-                    last.push('\n');
-                    last.push_str(line);
-                    depth = (depth + balance(line)).max(0);
-                } else if let Some(call) = line.strip_prefix("[calls ").and_then(|r| r.strip_suffix(']')) {
+            let mut i = 0;
+            while i < lines.len() {
+                let line = lines[i];
+                i += 1;
+                if let Some(call) = line.strip_prefix("[calls ").and_then(|r| r.strip_suffix(']')) {
                     if !p.results.is_empty() {
                         flush(&t.role, &mut p, &mut out, first);
                         first = false;
@@ -329,14 +319,22 @@ impl Turn {
                     let (function, input) = call.split_once(' ').unwrap_or((call, ""));
                     n += 1;
                     p.calls.push(ToolCall { id: format!("call{n}"), function: function.to_owned(), arguments: serde_json::from_str(input).unwrap_or(Value::Null) });
-                } else if let Some(r) = RESULTS.iter().find_map(|pre| line.strip_prefix(pre)) {
-                    depth = (1 + balance(r)).max(0);
-                    p.results.push(r.to_owned());
+                } else if let Some(r) = line.strip_prefix(CLIENT) {
+                    let next = (i..lines.len()).find(|&j| starts_block(lines[j])).unwrap_or(lines.len());
+                    let last = (i - 1..next).rev().find(|&j| lines[j].ends_with(']')).unwrap_or(next - 1);
+                    let mut result = std::iter::once(r).chain(lines[i..last + 1].iter().copied()).collect::<Vec<_>>().join("\n");
+                    if lines[last].ends_with(']') {
+                        result.pop();
+                    }
+                    p.results.push(result);
+                    i = last + 1;
+                } else if let Some(r) = SERVER.iter().find_map(|pre| line.strip_prefix(pre)) {
+                    p.results.push(r.strip_suffix(']').unwrap_or(r).to_owned());
                 } else if let Some(kind) = line.strip_prefix('[').and_then(|r| r.strip_suffix("_tool_result]")) {
                     p.results.push(format!("({kind} result)"));
                 } else {
                     if !p.results.is_empty() {
-                        // Text after a result is the model's next message, read after it.
+                        // Text after a result was written after it.
                         flush(&t.role, &mut p, &mut out, first);
                         first = false;
                     }
@@ -678,13 +676,14 @@ mod tests {
     }
 
     #[test]
-    fn a_result_ends_at_its_own_bracket() {
+    fn a_client_result_runs_to_its_last_bracket_before_the_next_block() {
         let turns = [
             Turn { role: "assistant".into(), text: "[calls WebFetch {}]".into() },
             Turn { role: "user".into(), text: "[tool result: the page]\nActually, stop and summarise".into() },
-            Turn { role: "assistant".into(), text: "[calls Read {}]".into() },
-            Turn { role: "user".into(), text: "[tool result: a [b]\nc]\n[image]".into() },
-            Turn { role: "assistant".into(), text: "[calls web_search {}]\n[search results: Foo\nBar <https://a>]\nBased on this, yes.".into() },
+            Turn { role: "assistant".into(), text: "[calls Read {}]\n[calls Grep {}]".into() },
+            // Brackets that don't balance: a stray `]` early, and a result the gateway cut short.
+            Turn { role: "user".into(), text: "[tool result:      1\t}]\n     2\tfoo]\n[tool result: [{\"a\":1}… [5000 more characters]]\n[image]".into() },
+            Turn { role: "assistant".into(), text: "[calls web_search {}]\n[search results: Spec [draft… <https://a>]\nBased on this, yes.".into() },
         ];
         let m = Turn::messages(&turns);
         let shape: Vec<(&str, String)> = m.iter().map(|m| (m.role.as_str(), m.text())).collect();
@@ -695,10 +694,11 @@ mod tests {
                 ("tool", "the page".into()),
                 ("user", "Actually, stop and summarise".into()),
                 ("assistant", String::new()),
-                ("tool", "a [b]\nc".into()),
+                ("tool", "     1\t}]\n     2\tfoo".into()),
+                ("tool", "[{\"a\":1}… [5000 more characters]".into()),
                 ("user", "[image]".into()),
                 ("assistant", String::new()),
-                ("tool", "Foo\nBar <https://a>".into()),
+                ("tool", "Spec [draft… <https://a>".into()),
                 ("assistant", "Based on this, yes.".into()),
             ]
         );
