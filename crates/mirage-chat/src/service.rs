@@ -285,6 +285,8 @@ struct Inner {
     /// The revision of each chat file this service last saved, so a subscription can tell its
     /// own process's changes (published as nodes) from another's.
     saved: Mutex<HashMap<String, String>>,
+    /// Each chat's summary as [`ChatService::list`] last read it.
+    summaries: Mutex<HashMap<String, Listed>>,
     snapshot_dir: PathBuf,
     live: Option<Arc<dyn Live>>,
     engines: IndexMap<String, Arc<dyn Engine>>,
@@ -304,6 +306,13 @@ struct State {
     subscribers: HashMap<String, Vec<Weak<Pending>>>,
     // Node id to its chat and its running turn.
     tasks: HashMap<String, (String, CancellationToken)>,
+}
+
+/// A chat's summary at one revision of its file, with the turns it showed running.
+struct Listed {
+    revision: String,
+    summary: ChatSummary,
+    running: Vec<String>,
 }
 
 fn variant(web: &str) -> Option<Variant> {
@@ -328,6 +337,7 @@ impl ChatService {
             inner: Arc::new(Inner {
                 store: config.store,
                 saved: Mutex::default(),
+                summaries: Mutex::default(),
                 snapshot_dir: config.snapshot_dir,
                 live: config.live,
                 engines: engines.into_iter().collect(),
@@ -353,19 +363,33 @@ impl ChatService {
     }
 
     /// Every chat's summary, most recently updated first.
+    ///
+    /// A chat is read only when its file changed since the last list (its [revision](Self::revision)),
+    /// or when a turn it showed running is no longer running anywhere.
     pub fn list(&self) -> Vec<ChatSummary> {
+        let store = &self.inner.store;
         // Under the lock, so a turn that just ended isn't read as running with its lock gone.
-        let _lock = self.inner.store.lock();
-        let mut summaries: Vec<ChatSummary> = self
-            .inner
-            .store
-            .all()
-            .into_iter()
-            .map(|mut c| {
-                self.inner.interrupt_orphans(&mut c);
-                c.summary()
-            })
-            .collect();
+        let _lock = store.lock();
+        let ids = store.ids();
+        let mut cache = self.inner.summaries.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|id, _| ids.contains(id));
+        let mut summaries = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Ok(revision) = store.revision(&id) else { continue };
+            if let Some(c) = cache.get(&id).filter(|c| c.revision == revision && c.running.iter().all(|n| store.is_running(n))) {
+                summaries.push(c.summary.clone());
+                continue;
+            }
+            let Ok(mut chat) = store.load(&id) else {
+                cache.remove(&id);
+                continue;
+            };
+            self.inner.interrupt_orphans(&mut chat);
+            let running = chat.nodes.values().filter(|n| n.status == Status::Running).map(|n| n.id.clone()).collect();
+            let summary = chat.summary();
+            cache.insert(id, Listed { revision, summary: summary.clone(), running });
+            summaries.push(summary);
+        }
         summaries.sort_by(|a, b| b.updated.total_cmp(&a.updated));
         summaries
     }

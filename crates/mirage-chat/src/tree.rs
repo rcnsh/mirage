@@ -483,12 +483,17 @@ impl ChatStore {
 
     /// Every chat this version can read; other files are skipped.
     pub fn all(&self) -> Vec<Chat> {
+        self.ids().iter().filter_map(|id| self.load(id).ok()).collect()
+    }
+
+    /// The ids of the chat files in the store, without reading them.
+    pub fn ids(&self) -> Vec<String> {
         let Ok(dir) = std::fs::read_dir(&self.root) else { return Vec::new() };
         dir.filter_map(|e| e.ok())
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
                 let id = name.strip_suffix(".json")?;
-                self.load(id).ok()
+                self.path(id).is_ok().then(|| id.to_owned())
             })
             .collect()
     }

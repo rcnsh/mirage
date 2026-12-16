@@ -168,3 +168,31 @@ async fn a_turn_whose_end_cant_be_saved_still_ends_for_its_subscribers() {
     assert!(unsaved.error.contains("couldn't be saved"), "{}", unsaved.error);
     assert!(!app.is_running(&running));
 }
+
+#[tokio::test]
+async fn the_list_reads_a_chat_again_only_when_it_changed_or_a_turn_stopped() {
+    use mirage_chat::tree::{Node, Role};
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let app = service(dir.path(), echo());
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    assert_eq!(app.list()[0].nodes, 0);
+    // Another process adds a turn: the file changed, so the list reads it again.
+    let cli = service(dir.path(), echo());
+    turn(&cli, &chat.id, "hi").await;
+    assert_eq!(app.list()[0].nodes, 2);
+    // A turn a process is running, then that process stops without saving: the file is the same,
+    // but the turn no longer runs anywhere.
+    let store = app.store().clone();
+    let mut saved = store.load(&chat.id).unwrap();
+    let mut node = Node::new(None, Role::Assistant);
+    node.status = Status::Running;
+    let running = store.mark_running(&node.id).unwrap();
+    saved.add(node).unwrap();
+    store.save(&mut saved).unwrap();
+    assert_eq!(app.list()[0].running, 1);
+    drop(running); // the process is gone
+    assert_eq!(app.list()[0].running, 0);
+    app.delete(&chat.id).unwrap();
+    assert!(app.list().is_empty());
+}
