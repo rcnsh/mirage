@@ -19,8 +19,8 @@ mirage-chat = { path = "crates/mirage-chat" }
 mirage-inspect = { path = "crates/mirage-inspect" }
 mirage-cli = { path = "crates/mirage-cli" }
 
-rune = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6", features = ["markdown"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "67c555ebb34bfc8abf870cf8b438173322a4a3b0" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "67c555ebb34bfc8abf870cf8b438173322a4a3b0", features = ["markdown"] }
 
 anyhow = "1"
 async-stream = "0.3"
@@ -83,12 +83,3 @@ wreq-util = "=3.0.0-rc.14"
 
 # mirage-cli (pulldown-cmark also backs mirage-core's `preview` feature)
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
-
-# Rune vendors patched copies of these; a dependency's [patch] doesn't reach the app, so repeat them.
-# On macOS Cargo reports the winit patch as unused, which is expected.
-[patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }

@@ -28,7 +28,7 @@ cargo run --release
 To get it as a real Mac app (named Mirage, with the logo in the Dock and the menu bar), bundle it with Rune's CLI, installed once at the pinned rev:
 
 ```sh
-cargo install --git https://github.com/anomalyco/rune --rev bcbdfbcfab84a53be6dd66b255e7aa718d9383d6 rune-cli --locked
+cargo install --git https://github.com/anomalyco/rune --rev 67c555ebb34bfc8abf870cf8b438173322a4a3b0 rune-cli --locked
 cd crates/mirage-app
 rune bundle                                  # ../../target/bundle/Mirage.app, from [package.metadata.rune.bundle]
 open ../../target/bundle/Mirage.app          # or copy it to /Applications
@@ -111,4 +111,4 @@ target/debug/mirage-app --snap crates/mirage-app/screenshots/chat-fork.png --sce
 
 ## Rune pin
 
-Rune is pinned to rev `bcbdfbcfab84a53be6dd66b255e7aa718d9383d6`. Rune vendors patched copies of `wgpu`, `wgpu-hal`, `naga`, `winit` and `parley_engine`, and a dependency's `[patch]` doesn't reach the app, so the workspace `Cargo.toml` repeats all five, pointing at the same rev. On macOS Cargo reports the `winit` patch as unused, which is expected. `rust-toolchain.toml` matches Rune's channel (1.99.1). Bump all six revs together.
+Rune is pinned to rev `67c555ebb34bfc8abf870cf8b438173322a4a3b0`. Rune no longer vendors patched third-party crates (it dropped `wgpu`, `winit` and `parley_engine` for its own crates), so the app needs no `[patch.crates-io]`; if a Rune bump fails with "does not contain packages matching", check Rune's root `Cargo.toml` for a `[patch.crates-io]` and repeat it in ours, since a dependency's `[patch]` doesn't reach the app. `rust-toolchain.toml` matches Rune's channel (1.99.1). Bump the revs in `Cargo.toml` and the `rune-cli` install command above together.
