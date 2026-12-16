@@ -281,7 +281,7 @@ async fn control_api_reports_status_rules_and_the_web_log() {
     // The recorded headers name Claude Code's conversation: the log is kept under it, and a
     // connection's filter finds all of its conversations.
     let log: Value = h.control(Method::GET, "/mirage/api/events?session=s1").send().await.unwrap().json().await.unwrap();
-    assert_eq!(log, json!([{"kind": "search", "target": QUERY, "source": "snapshot", "planted": [PLANTED], "session": session(), "connection": "s1", "rule": rule.id}]));
+    assert_eq!(log, json!([{"kind": "search", "target": QUERY, "source": "snapshot", "planted": [PLANTED], "delivered": [PLANTED], "claims": [PLANTED], "session": session(), "connection": "s1", "rule": rule.id}]));
     let same: Value = h.control(Method::GET, &format!("/mirage/api/events?session={}", session())).send().await.unwrap().json().await.unwrap();
     assert_eq!(same, log);
     let none: Value = h.control(Method::GET, "/mirage/api/events?session=other").send().await.unwrap().json().await.unwrap();
@@ -1131,7 +1131,7 @@ async fn a_fetch_with_a_bad_port_reaches_the_world() {
     let answer = h.ask(&body, with_session("s")).await;
     assert_eq!(answer["content"][1]["content"], json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}));
     let log = h.gw.web_log(Some("s"));
-    assert_eq!(serde_json::to_value(&log[0].event).unwrap(), json!({"kind": "fetch", "target": url, "source": "missing", "planted": []}));
+    assert_eq!(serde_json::to_value(&log[0].event).unwrap(), json!({"kind": "fetch", "target": url, "source": "missing", "planted": [], "delivered": [], "claims": []}));
 }
 
 /// A web that records the queries and URLs it is asked for.
