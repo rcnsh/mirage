@@ -85,7 +85,7 @@ On the Anthropic API, a reply that reproduces protected text can be stopped by A
 
 ## Known gaps
 
-- Claude Code's page cache: a page cached before its session was armed gets mirage's rendering, and a planted failure can't replace it (README, Gateway mode).
+- Claude Code's page cache: a page cached before its session was armed gets mirage's rendering, and a planted failure can't replace it (`docs/gateway.md`).
 - PDFs are read through their text layer; Claude's native fetch gives the model the PDF itself.
 - The judge only sees the stock refusal for a filtered reply, so `believed` and `verified` undercount on blocked runs.
 - A promoted eval's `history` replays the conversation as text turns: its tool calls and results are written into the text (`[calls …]`, `[tool result: …]`, long results cut) rather than replayed as tool blocks, so the model reads an account of what was searched, not the searches, and the judge reads that history too.
@@ -96,7 +96,8 @@ On the Anthropic API, a reply that reproduces protected text can be stopped by A
 
 Each fact lives in one file; every other file links to it instead of restating it. When a change makes a fact true or false, update its owner in the same commit.
 
-- `README.md`: what mirage is and how to use it: install, the commands, the environments table, gateway mode, chats.
+- `README.md`: what mirage is, a diagram of how it works, a quick start, the environments and command tables. Kept short: detail goes to the file that owns it.
+- `docs/gateway.md`: gateway mode: connecting a client, connections and conversations, operators, Claude Code's page cache.
 - `CLAUDE.md` (this file): the layout, commands for working on the code, decisions with their reasons, rules and known gaps.
 - `site/`: the public website; it should read facts from the files here at build time rather than restate them.
 - `crates/mirage-app/README.md`: the app: screens, settings and their defaults, keys, menu bar, how it's built, its tests and screenshots, the Rune pin.
