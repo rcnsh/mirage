@@ -288,10 +288,9 @@ async fn a_environment_with_problems_is_refused() {
 }
 
 #[tokio::test]
+#[ignore = "needs MIRAGE_INSPECT=1 and uv"]
 async fn inspect_reads_the_log() {
-    if std::env::var("MIRAGE_INSPECT").as_deref() != Ok("1") {
-        return;
-    }
+    assert_eq!(std::env::var("MIRAGE_INSPECT").as_deref(), Ok("1"), "needs MIRAGE_INSPECT=1 and uv");
     let dir = workspace();
     let model = Arc::new(ScriptedModel::new([browse(QUOTE), vec![answer("No.")]].concat()));
     let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));

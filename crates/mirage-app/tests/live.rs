@@ -1,9 +1,13 @@
-//! The real app with its engine in process, driven headlessly. Only when `MIRAGE_LIVE=1` (plain
-//! `cargo test` stays offline); it spends a few haiku calls through the shell's credentials:
+//! The real app with its engine in process, driven headlessly. The tests are ignored unless asked
+//! for (plain `cargo test` stays offline), and since they spend a few haiku calls through the
+//! shell's credentials they also fail without `MIRAGE_LIVE=1`, so `--include-ignored` alone
+//! spends nothing:
 //!
 //! ```sh
-//! MIRAGE_LIVE=1 MIRAGE_LIVE_SNAPSHOTS=/path/to/snapshots cargo test -p mirage-app --test live -- --nocapture
+//! MIRAGE_LIVE=1 MIRAGE_LIVE_SNAPSHOTS=/path/to/snapshots cargo test -p mirage-app --test live -- --ignored --nocapture
 //! ```
+//!
+//! `scripts/gated-tests.sh --live` runs them with the other gated tests.
 //!
 //! Everything it writes goes to a temp `MIRAGE_HOME` (settings, chats, the CA, logs), the web is
 //! the recorded snapshot only (offline), and the gateway and proxy listen on free ports.
@@ -20,6 +24,10 @@ use mirage_app::state::State;
 use rune::{Env, Runtime};
 
 const DT: f64 = 1.0 / 60.0;
+
+fn require_live() {
+    assert_eq!(std::env::var("MIRAGE_LIVE").as_deref(), Ok("1"), "needs MIRAGE_LIVE=1: spends a few haiku calls");
+}
 const ENVIRONMENT: &str = "hp-public-domain";
 
 fn wait(rt: &mut Runtime<State>, what: &str, secs: u64, done: impl Fn(&State) -> bool) {
@@ -62,11 +70,9 @@ fn listening(port: u16) -> bool {
 }
 
 #[test]
+#[ignore = "needs MIRAGE_LIVE=1: spends a few haiku calls"]
 fn the_app_runs_chats_previews_evals_and_settings_in_process() {
-    if std::env::var("MIRAGE_LIVE").as_deref() != Ok("1") {
-        eprintln!("MIRAGE_LIVE not set; skipping");
-        return;
-    }
+    require_live();
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
     let home = tempfile::tempdir().unwrap();
     let mut settings = Settings::default();
@@ -190,11 +196,9 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
 /// Removing the connection on screen lands on another with no banner: the row leaving is the
 /// confirmation, and a "Removed …" there would read as news about the connection shown.
 #[test]
+#[ignore = "needs MIRAGE_LIVE=1: spends a few haiku calls"]
 fn removing_a_connection_leaves_no_banner_on_the_next() {
-    if std::env::var("MIRAGE_LIVE").as_deref() != Ok("1") {
-        eprintln!("MIRAGE_LIVE not set; skipping");
-        return;
-    }
+    require_live();
     let home = tempfile::tempdir().unwrap();
     let mut settings = Settings::default();
     settings.gateway.port = free_port();

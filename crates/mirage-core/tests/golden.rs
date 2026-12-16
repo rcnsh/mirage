@@ -1,7 +1,8 @@
 //! Replays what the Python version showed the model (`scripts/golden.py` at commit ca703cd, which wrote `goldens/` from the Python before it was removed) through the Rust world.
 //!
-//! The goldens and snapshots hold third-party page text, so they aren't in the repo: set
-//! `MIRAGE_GOLDENS` and `MIRAGE_SNAPSHOTS` to their folders to run this; without them it skips.
+//! The goldens and snapshots hold third-party page text, so they aren't in the repo, and the test
+//! is ignored unless asked for: set `MIRAGE_GOLDENS` and `MIRAGE_SNAPSHOTS` to their folders and
+//! pass `--ignored` (or run `scripts/gated-tests.sh`); without them it fails.
 //! Search, fetch and raw pages must match exactly (fetch's `retrieved_at` time of day aside);
 //! renders must match structurally, and exact mismatches are listed.
 
@@ -100,10 +101,10 @@ fn document(result: &Value) -> Option<&str> {
 }
 
 #[tokio::test]
+#[ignore = "needs MIRAGE_GOLDENS and MIRAGE_SNAPSHOTS, folders of local data"]
 async fn replays_the_python_goldens() {
     let (Ok(goldens), Ok(snapshots)) = (std::env::var("MIRAGE_GOLDENS"), std::env::var("MIRAGE_SNAPSHOTS")) else {
-        eprintln!("MIRAGE_GOLDENS / MIRAGE_SNAPSHOTS not set: skipped");
-        return;
+        panic!("needs MIRAGE_GOLDENS and MIRAGE_SNAPSHOTS, folders of local data");
     };
     let mut names: Vec<String> = std::fs::read_dir(&goldens).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();

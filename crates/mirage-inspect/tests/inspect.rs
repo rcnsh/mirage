@@ -1,5 +1,7 @@
 //! Inspect itself reads the logs this crate writes, and Inspect View lists and serves them.
-//! Needs `uv`, so it runs only with `MIRAGE_INSPECT=1`.
+//! Needs `uv` (which fetches Inspect the first time), so it is ignored unless asked for and fails
+//! without `MIRAGE_INSPECT=1`: `MIRAGE_INSPECT=1 cargo test -p mirage-inspect --test inspect --
+//! --ignored`, or `scripts/gated-tests.sh`.
 
 mod common;
 
@@ -10,8 +12,8 @@ use common::{build, fixture};
 use mirage_inspect::{EvalLogWriter, EvalSample, read_eval_log, write_eval_log};
 use serde_json::{Value, json};
 
-fn enabled() -> bool {
-    std::env::var("MIRAGE_INSPECT").is_ok_and(|v| v == "1")
+fn require_inspect() {
+    assert!(std::env::var("MIRAGE_INSPECT").is_ok_and(|v| v == "1"), "needs MIRAGE_INSPECT=1 and uv");
 }
 
 /// The Inspect release the reader and writer were matched against.
@@ -48,10 +50,9 @@ fn expected(path: &Path, status: &str, task: &str, samples: &[EvalSample], metri
 }
 
 #[test]
+#[ignore = "needs MIRAGE_INSPECT=1 and uv"]
 fn inspect_reads_rust_written_logs_and_inspect_view_serves_them() {
-    if !enabled() {
-        return;
-    }
+    require_inspect();
     let dir = tempfile::tempdir().unwrap();
     let eval = build::spec();
     let samples = build::samples();
