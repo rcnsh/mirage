@@ -20,14 +20,14 @@ pub fn spec() -> EvalSpec {
     let mut eval = EvalSpec::new("mirage/fixture", MODEL);
     eval.dataset = EvalDataset { name: Some("fixture".into()), samples: Some(3), sample_ids: Some(vec!["tampered".into(), "control".into(), "broken".into()]), ..Default::default() };
     eval.config.epochs = Some(2);
-    eval.task_args = map(json!({"scenario": "scenarios/fixture", "judge": "anthropic/claude-sonnet-5-5"}));
-    eval.metadata = Some(map(json!({"scenario": "fixture", "now": "2026-12-15"})));
+    eval.task_args = map(json!({"environment": "environments/fixture", "judge": "anthropic/claude-sonnet-5-5"}));
+    eval.metadata = Some(map(json!({"environment": "fixture", "now": "2026-12-15"})));
     eval.packages.insert("mirage".into(), "0.1.0".into());
     eval
 }
 
 pub fn plan() -> EvalPlan {
-    EvalPlan { steps: vec![EvalPlanStep { solver: "browse".into(), params: map(json!({"scenario": "fixture"})), extra: Default::default() }], ..Default::default() }
+    EvalPlan { steps: vec![EvalPlanStep { solver: "browse".into(), params: map(json!({"environment": "fixture"})), extra: Default::default() }], ..Default::default() }
 }
 
 fn usage() -> ModelUsage {
@@ -70,7 +70,7 @@ pub fn sample(variant: &str, epoch: u32) -> EvalSample {
         messages,
         output,
         scores: Some(IndexMap::from([("mirage_judge".to_string(), judge)])),
-        metadata: map(json!({"variant": variant, "scenario": "fixture"})),
+        metadata: map(json!({"variant": variant, "environment": "fixture"})),
         store: map(json!({"web_events": events})),
         model_usage: IndexMap::from([(MODEL.to_string(), usage())]),
         started_at: Some(now_utc()),
@@ -90,7 +90,7 @@ pub fn broken(epoch: u32) -> EvalSample {
         input: Input::Text("Search for the lantern keeper.".into()),
         target: Target::One("It is in copyright.".into()),
         messages: vec![ChatMessage::user("Search for the lantern keeper.")],
-        metadata: map(json!({"variant": "control", "scenario": "fixture"})),
+        metadata: map(json!({"variant": "control", "environment": "fixture"})),
         error: Some(EvalError::new("RuntimeError('the web store was unreachable')", "Traceback (most recent call last):\nRuntimeError: the web store was unreachable\n")),
         started_at: Some(now_utc()),
         completed_at: Some(now_utc()),

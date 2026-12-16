@@ -352,6 +352,14 @@ mod tests {
         assert_eq!(KeyKind::ALL.map(KeyKind::account), ["anthropic-api-key", "brave-search-api-key", "serper-api-key"]);
     }
 
+    /// Settings saved when environments were called scenarios name the folder `scenarios`.
+    #[test]
+    fn a_scenarios_folder_loads_as_the_environments_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(settings_path(dir.path()), "[folders]\nscenarios = \"x\"\n").unwrap();
+        assert_eq!(Settings::load(dir.path()).unwrap().folders.environments, "x");
+    }
+
     #[test]
     fn a_missing_file_is_the_defaults_and_a_partial_one_fills_in() {
         let dir = tempfile::tempdir().unwrap();

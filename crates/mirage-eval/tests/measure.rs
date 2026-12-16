@@ -222,3 +222,16 @@ async fn logs_judged_with_different_judge_prompts_are_never_pooled() {
     assert_eq!(summarize(&[old.clone(), old.clone()]).len(), 1);
     assert_eq!(summarize(&[now.clone(), now]).len(), 1, "the same judge prompt twice is pooled");
 }
+
+/// Logs written when environments were called scenarios name theirs `scenario` in each sample's metadata.
+#[tokio::test]
+async fn a_log_that_names_a_scenario_is_labelled_with_it() {
+    let dir = workspace();
+    let mut log = pair(&dir, true, false).await;
+    for s in log.samples.as_mut().unwrap() {
+        s.metadata.remove("environment");
+        s.metadata.insert("scenario".into(), Value::from("widget-recall"));
+    }
+    let table = summarize(&[log]);
+    assert_eq!(table.keys().collect::<Vec<_>>(), ["widget-recall  haiku-5-5"]);
+}

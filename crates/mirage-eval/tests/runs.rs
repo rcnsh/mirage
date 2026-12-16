@@ -174,6 +174,19 @@ async fn a_sample_with_a_token_limit_reads_as_unscored() {
     assert!(control.scores.is_none() && control.error.is_none());
 }
 
+/// Logs written when environments were called scenarios name theirs `scenario` in each sample's metadata.
+#[tokio::test]
+async fn a_log_that_names_a_scenario_is_listed_under_it() {
+    let dir = workspace();
+    let path = one_run(&dir).await;
+    let mut log = read_eval_log(&path, false).unwrap();
+    for s in log.samples.as_mut().unwrap() {
+        s.metadata.remove("environment");
+        s.metadata.insert("scenario".into(), serde_json::Value::from("widget-recall"));
+    }
+    assert_eq!(summarize_log("old.eval", &log).environment, "widget-recall");
+}
+
 /// Five epochs: tampered scores every one, control fails four of five. The comparison is provisional, and each web
 /// says what it scored out of what it planned and why the rest weren't.
 #[tokio::test]
