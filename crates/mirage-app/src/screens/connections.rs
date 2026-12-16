@@ -333,10 +333,9 @@ fn promote(s: &mut State, session: String) {
     );
 }
 
-/// Runs the eval just made. For now it opens the Launcher.
-fn run_new_eval(s: &mut State, _name: &str) {
-    // run_sheet::open
-    s.enter(Screen::Launcher);
+/// Opens the Run sheet with the eval just made ticked.
+fn run_new_eval(s: &mut State, name: &str) {
+    crate::screens::run_sheet::open(s, Some(name));
 }
 
 /// Copies `text` and marks `what` (a Copy button's key, or `row:<connection>`) as just copied.

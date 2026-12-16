@@ -24,7 +24,7 @@ Planted pages exist only inside mirage. They're never hosted.
 
 ## Usage
 
-mirage is one Rust app: **Mirage.app** (chats, the gateway in your menu bar, runs, an environments library, connections and a launcher) and the `mirage` command for scripts and machines without the app. No Python, no daemon to start.
+mirage is one Rust app: **Mirage.app** (chats, the gateway in your menu bar, runs, an environments library, connections and jobs) and the `mirage` command for scripts and machines without the app. No Python, no daemon to start.
 
 ```sh
 git clone https://github.com/rcnsh/mirage && cd mirage

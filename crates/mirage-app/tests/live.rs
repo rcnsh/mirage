@@ -145,23 +145,27 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
         other => panic!("preview failed: {other:?}"),
     }
 
-    rt.click("nav-launcher");
     rt.frame(DT);
-    rt.state.launcher.picked.insert(ENVIRONMENT.into(), true);
-    rt.state.launcher.models = rune::TextEdit::new("haiku-5-5");
-    rt.state.launcher.epochs = rune::TextEdit::new("1");
+    rt.click("environment-run");
+    rt.frame(DT);
+    assert!(rt.state.run_sheet.open && rt.state.run_sheet.picked.get(ENVIRONMENT) == Some(&true), "Run… opens the sheet on the environment");
+    rt.state.run_sheet.models = rune::TextEdit::new("haiku-5-5");
+    rt.state.run_sheet.epochs = rune::TextEdit::new("1");
     rt.frame(DT);
     rt.click("run-start");
     rt.frame(DT);
-    wait(&mut rt, "the eval to end", 480, |s| s.launcher.ended.is_some());
-    let end = rt.state.launcher.ended.clone().unwrap_or_default();
-    eprintln!("job {} {} exit {:?}; {} log lines", end.id, end.status, end.exit_code, rt.state.launcher.log_next);
-    assert!(rt.state.launcher.log_next > 0, "output arrived");
+    wait(&mut rt, "the job to start", 30, |s| s.screen == mirage_app::state::Screen::Jobs && !s.run_sheet.open);
+    wait(&mut rt, "the eval to end", 480, |s| s.jobs.ended.is_some());
+    let end = rt.state.jobs.ended.clone().unwrap_or_default();
+    eprintln!("job {} {} exit {:?}; {} log lines; logs {:?}", end.id, end.status, end.exit_code, rt.state.jobs.log_next, end.logs);
+    assert!(rt.state.jobs.log_next > 0, "output arrived");
     assert_eq!(end.status, "done");
+    assert_eq!(end.logs.len(), 1, "one environment on one model writes one log");
     rt.frame(DT);
-    rt.click("job-show-runs");
-    wait(&mut rt, "runs", 60, |s| !s.runs.loading && !s.runs.rows.is_empty());
-    let run = rt.state.runs.rows[0].clone();
+    rt.click("job-open-run");
+    wait(&mut rt, "the run", 60, |s| matches!(s.runs.detail, Some(Ok(_))));
+    assert_eq!(rt.state.runs.open.as_deref(), Some(end.logs[0].as_str()), "Open run lands on that run");
+    let Some(Ok(run)) = rt.state.runs.detail.clone() else { unreachable!() };
     eprintln!("run {} {:?}: {:?}", run.file, run.status, run.webs.keys().collect::<Vec<_>>());
     assert_eq!(run.status.as_deref(), Some("success"));
 

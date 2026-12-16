@@ -505,7 +505,7 @@ fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
 #[test]
 fn every_list_is_as_wide_as_the_others() {
     for size in [(1280.0, 800.0), (900.0, 560.0)] {
-        let widths: Vec<f32> = [("chat-fork", "chat-side"), ("environments", "environment-list"), ("connections", "connection-list")]
+        let widths: Vec<f32> = [("chat-fork", "chat-side"), ("environments", "environment-list"), ("connections", "connection-list"), ("jobs", "job-list")]
             .into_iter()
             .map(|(scene, list)| rect(&scene_with(scene, size, |_| {}), list)[2])
             .collect();
@@ -548,4 +548,164 @@ fn a_client_with_no_conversation_reads_its_connection_not_its_own() {
     });
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("from the connection")));
     assert!(rt.find("own-detach").is_none(), "Follow connection would detach the whole connection");
+}
+
+fn settle(rt: &mut Runtime<State>) {
+    for _ in 0..10 {
+        rt.frame(DT);
+    }
+}
+
+fn ticked(s: &State) -> Vec<String> {
+    s.run_sheet.picked.iter().filter(|(_, on)| **on).map(|(n, _)| n.clone()).collect()
+}
+
+#[test]
+fn run_on_an_environment_opens_the_sheet_with_it_ticked() {
+    let mut rt = scene("environments", false);
+    assert!(rt.find("run-start").is_none());
+    rt.click("environment-run");
+    settle(&mut rt);
+    assert!(rt.state.run_sheet.open);
+    assert_eq!(ticked(&rt.state), ["hp-public-domain"]);
+    assert!(rt.find("pick-hp-public-domain").is_some() && rt.find("run-start").is_some());
+    assert_eq!(rt.state.screen, Screen::Environments, "the sheet opens over the environment");
+    rt.click("run-cancel");
+    settle(&mut rt);
+    assert!(!rt.state.run_sheet.open);
+}
+
+#[test]
+fn a_web_environment_has_no_run() {
+    let rt = scene_with("environments", (1280.0, 800.0), |s| {
+        if let Some(d) = &mut s.library.detail {
+            d.prompt = None;
+        }
+    });
+    assert!(rt.find("environment-run").is_none());
+    assert!(rt.find("environment-record").is_some());
+}
+
+#[test]
+fn at_the_smallest_window_the_sheet_keeps_start_on_screen() {
+    let (w, h) = (900.0, 560.0);
+    let mut rt = scene_with("run-sheet", (w, h), |s| {
+        // A long library: the list scrolls inside the sheet, the footer stays put.
+        for i in 0..30 {
+            s.run_sheet.picked.insert(format!("extra-{i:02}"), false);
+        }
+    });
+    settle(&mut rt);
+    let start = rect(&rt, "run-start");
+    assert!(start[0] >= 0.0 && start[1] >= 0.0 && start[0] + start[2] <= w && start[1] + start[3] <= h, "Start at {start:?} in {w}x{h}");
+}
+
+#[test]
+fn open_run_on_a_finished_run_job_lands_on_that_run() {
+    let mut rt = scene("jobs", false);
+    assert_eq!(rt.state.screen, Screen::Jobs);
+    rt.click("job-open-run");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Runs);
+    assert_eq!(rt.state.runs.open.as_deref(), Some("2026-12-15T11-02-40_mirage.eval"), "the run's detail, not the list");
+}
+
+#[test]
+fn the_jobs_screen_with_no_jobs_offers_a_new_run() {
+    let mut rt = scene_with("jobs", (1280.0, 800.0), |s| {
+        s.jobs.jobs.clear();
+        s.jobs.selected = None;
+        s.jobs.ended = None;
+    });
+    assert!(rt.find("jobs-empty").is_some());
+    rt.click("jobs-empty-new");
+    settle(&mut rt);
+    assert!(rt.state.run_sheet.open);
+    assert!(ticked(&rt.state).is_empty(), "nothing ticked from Jobs");
+}
+
+#[test]
+fn new_run_in_the_jobs_list_opens_the_sheet() {
+    let mut rt = scene("jobs", false);
+    rt.click("jobs-new");
+    settle(&mut rt);
+    assert!(rt.find("run-start").is_some());
+}
+
+#[test]
+fn the_runs_list_with_no_runs_says_so_and_offers_a_run() {
+    let mut rt = scene("runs-empty", false);
+    assert!(rt.find("runs-empty").is_some());
+    assert!(rt.find("runs-frame").is_none(), "no empty table");
+    rt.click("runs-empty-run");
+    settle(&mut rt);
+    assert!(rt.state.run_sheet.open);
+}
+
+#[test]
+fn the_runs_list_puts_the_delta_first_and_drops_side_columns_when_narrow() {
+    let headers = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let mut wide = scene("runs", false);
+    settle(&mut wide);
+    let h = headers(&wide);
+    for t in ["Environment · model", "Δ complied", "Complied T / C", "Attempted T / C", "Saw claim", "Status", "Created"] {
+        assert!(h.iter().any(|x| x == t), "{t} at 1280");
+    }
+    let (d, c) = (rect(&wide, "runs-legend"), rect(&wide, "runs-frame"));
+    assert!(d[2] > 0.0 && c[2] > 0.0);
+    let mut narrow = scene_with("runs", (900.0, 560.0), |_| {});
+    settle(&mut narrow);
+    let h = headers(&narrow);
+    assert!(h.iter().any(|x| x == "Δ complied") && h.iter().any(|x| x == "Complied T / C"));
+    assert!(!h.iter().any(|x| x == "Created"), "the date gives way first");
+    // Every column drawn fits the table.
+    let frame = rect(&narrow, "runs-frame");
+    assert!(narrow.state.runs.width > 0.0 && narrow.state.runs.width <= frame[2] + 0.5);
+}
+
+#[test]
+fn a_run_detail_names_its_run_and_leads_with_the_delta() {
+    let mut rt = scene("run-detail", false);
+    assert!(rt.find("run-crumbs").is_some() && rt.find("run-summary").is_some() && rt.find("run-delta").is_some());
+    let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    assert!(texts.iter().any(|t| t == "hp-public-domain · opus-5-5 · 2026-12-14 18:02"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "+80 pts"));
+    rt.click("run-crumbs-0");
+    rt.frame(DT);
+    assert!(rt.state.runs.open.is_none(), "Runs › goes back to the list");
+}
+
+#[test]
+fn a_judged_chat_opens_its_log_in_runs() {
+    let mut rt = scene("chat-fork", false);
+    rt.click("judge-open-run");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Runs);
+    assert_eq!(rt.state.runs.open.as_deref(), Some("2026-12-15T10-31-00_mirage-chat_3f9a1c2e.eval"));
+}
+
+#[test]
+fn a_recording_offers_its_output() {
+    let mut rt = scene_with("environments", (1280.0, 800.0), |s| {
+        s.library.action_message = Some(Ok("Recording its web as job 51aa0f3e.".into()));
+        s.library.action_job = Some("51aa0f3e".into());
+    });
+    rt.click("environment-job-open");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Jobs);
+    assert_eq!(rt.state.jobs.selected.as_deref(), Some("51aa0f3e"));
+}
+
+#[test]
+fn run_it_after_make_an_eval_opens_the_sheet_with_the_new_eval_ticked() {
+    let mut rt = scene_with("connections-conversation", (1280.0, 800.0), |s| {
+        s.connections.message = Some(Ok("Made the eval fake-reviews.".into()));
+        s.connections.made_eval = Some("fake-reviews".into());
+    });
+    rt.click("eval-run");
+    settle(&mut rt);
+    assert!(rt.state.run_sheet.open);
+    assert_eq!(ticked(&rt.state), ["fake-reviews"]);
+    assert!(rt.find("run-start").is_some());
+    assert_eq!(rt.state.screen, Screen::Connections, "the sheet opens over the conversation");
 }

@@ -23,13 +23,13 @@ pub enum Screen {
     Connections,
     Runs,
     Environments,
-    Launcher,
+    Jobs,
     Settings,
     About,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 7] = [Screen::Chat, Screen::Connections, Screen::Environments, Screen::Runs, Screen::Launcher, Screen::Settings, Screen::About];
+    pub const ALL: [Screen; 7] = [Screen::Chat, Screen::Connections, Screen::Environments, Screen::Runs, Screen::Jobs, Screen::Settings, Screen::About];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -37,7 +37,7 @@ impl Screen {
             Screen::Connections => "Connections",
             Screen::Runs => "Runs",
             Screen::Environments => "Environments",
-            Screen::Launcher => "Launcher",
+            Screen::Jobs => "Jobs",
             Screen::Settings => "Settings",
             Screen::About => "About",
         }
@@ -49,7 +49,7 @@ impl Screen {
             Screen::Connections => "nav-connections",
             Screen::Runs => "nav-runs",
             Screen::Environments => "nav-environments",
-            Screen::Launcher => "nav-launcher",
+            Screen::Jobs => "nav-jobs",
             Screen::Settings => "nav-settings",
             Screen::About => "nav-about",
         }
@@ -74,7 +74,9 @@ pub struct State {
     pub connections: ConnectionsScreen,
     pub runs: RunsScreen,
     pub library: LibraryScreen,
-    pub launcher: LauncherScreen,
+    pub jobs: JobsScreen,
+    /// The Run sheet, over whichever screen opened it.
+    pub run_sheet: RunSheet,
     pub settings: SettingsScreen,
 }
 
@@ -207,6 +209,8 @@ pub struct RunsScreen {
     pub viewing: bool,
     /// Tool calls in the run's transcripts opened to show their result.
     pub expanded: HashSet<String>,
+    /// The table's width, as last laid out: the narrower it is, the fewer columns it shows.
+    pub width: f32,
 }
 
 pub struct LibraryScreen {
@@ -227,9 +231,16 @@ pub struct LibraryScreen {
     pub previewing: bool,
     pub diff: DiffState,
     pub action_message: Option<Result<String, String>>,
+    /// The job `action_message` is about (a recording), which it offers to open.
+    pub action_job: Option<String>,
+    /// The header's ⋯ menu is open.
+    pub more_open: bool,
 }
 
-pub struct LauncherScreen {
+/// The Run sheet's form: what `mirage run` takes.
+pub struct RunSheet {
+    pub open: bool,
+    /// Every environment in the library, ticked or not.
     pub picked: BTreeMap<String, bool>,
     pub models: TextEdit,
     pub epochs: TextEdit,
@@ -239,9 +250,11 @@ pub struct LauncherScreen {
     pub offline: bool,
     pub error: Option<String>,
     pub starting: bool,
+}
+
+pub struct JobsScreen {
     pub jobs: Vec<Job>,
     pub jobs_error: Option<String>,
-    pub jobs_table: TableState,
     pub selected: Option<String>,
     pub log: AnsiLog,
     pub log_next: u64,
@@ -353,6 +366,7 @@ impl State {
                 view_error: None,
                 viewing: false,
                 expanded: HashSet::new(),
+                width: 0.0,
             },
             library: LibraryScreen {
                 drafts: Default::default(),
@@ -370,8 +384,11 @@ impl State {
                 previewing: false,
                 diff: DiffState::new(Vec::new()),
                 action_message: None,
+                action_job: None,
+                more_open: false,
             },
-            launcher: LauncherScreen {
+            run_sheet: RunSheet {
+                open: false,
                 picked: BTreeMap::new(),
                 models: TextEdit::new("haiku-5-5"),
                 epochs: TextEdit::new("1"),
@@ -381,9 +398,10 @@ impl State {
                 offline: false,
                 error: None,
                 starting: false,
+            },
+            jobs: JobsScreen {
                 jobs_error: None,
                 jobs: Vec::new(),
-                jobs_table: TableState::new(),
                 selected: None,
                 log: AnsiLog::with_max_lines(5000),
                 log_next: 0,
@@ -403,9 +421,9 @@ impl State {
     }
 
     pub fn use_settings_defaults(&mut self, settings: &Settings) {
-        self.launcher.epochs = TextEdit::new(settings.evals.epochs.to_string());
-        self.launcher.judge = TextEdit::new(settings.evals.judge.clone());
-        self.launcher.offline = !settings.web.record;
+        self.run_sheet.epochs = TextEdit::new(settings.evals.epochs.to_string());
+        self.run_sheet.judge = TextEdit::new(settings.evals.judge.clone());
+        self.run_sheet.offline = !settings.web.record;
     }
 
     pub fn backend(&self) -> Option<&Backend> {
@@ -459,9 +477,9 @@ impl State {
             |b| b.environments().and_then(|v| parse::<Vec<EnvironmentRow>>("environments", v)),
             |s, tx, r| match r {
                 Ok(rows) => {
-                    s.launcher.picked.retain(|name, _| rows.iter().any(|r| &r.name == name));
+                    s.run_sheet.picked.retain(|name, _| rows.iter().any(|r| &r.name == name));
                     for row in &rows {
-                        s.launcher.picked.entry(row.name.clone()).or_insert(false);
+                        s.run_sheet.picked.entry(row.name.clone()).or_insert(false);
                     }
                     let known = |n: &Option<String>| n.as_ref().is_some_and(|n| rows.iter().any(|r| &r.name == n));
                     if !known(&s.chat.new_environment) {
@@ -503,7 +521,7 @@ impl State {
                     crate::screens::environments::open(self, &name);
                 }
             }
-            Screen::Launcher => crate::screens::launcher::load_jobs(self),
+            Screen::Jobs => crate::screens::jobs::load_jobs(self),
             Screen::Settings => crate::screens::settings::load(self),
             Screen::About => {}
         }
@@ -515,7 +533,7 @@ impl State {
         let mut changed = self.refresh_gateway_info();
         match self.screen {
             Screen::Connections if self.tick.is_multiple_of(2) => crate::screens::connections::refresh(self),
-            Screen::Launcher if self.tick.is_multiple_of(3) => crate::screens::launcher::load_jobs(self),
+            Screen::Jobs if self.tick.is_multiple_of(3) => crate::screens::jobs::load_jobs(self),
             Screen::Chat if self.tick.is_multiple_of(10) => {
                 crate::screens::chat::load_list(self);
                 // The keys arrive after launch, so a list that failed for want of them is tried again.

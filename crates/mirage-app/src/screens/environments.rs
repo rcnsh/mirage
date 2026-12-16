@@ -6,6 +6,7 @@ use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Mar
 use serde_json::json;
 
 use crate::model::*;
+use crate::screens::{jobs, run_sheet};
 use crate::state::State;
 use crate::ui;
 use crate::ui::list_detail::{Item, ListDetail};
@@ -116,13 +117,17 @@ fn fork(s: &mut State) {
         |s, _, r| match r {
             Ok(d) => {
                 s.library.action_message = Some(Ok(format!("Made {}, built on the one you had open. Its own pages go first.", d.name)));
+                s.library.action_job = None;
                 let name = d.name.clone();
                 s.load_environments();
                 s.library.detail = None;
                 s.library.yaml = rune::TextEdit::new("");
                 open(s, &name);
             }
-            Err(e) => s.library.action_message = Some(Err(e)),
+            Err(e) => {
+                s.library.action_message = Some(Err(e));
+                s.library.action_job = None;
+            }
         },
     );
 }
@@ -141,6 +146,7 @@ fn create(s: &mut State) {
                 s.library.new_open = false;
                 s.library.new_error = None;
                 s.library.action_message = Some(Ok(format!("Created {}.", d.name)));
+                s.library.action_job = None;
                 let name = d.name.clone();
                 s.load_environments();
                 s.library.detail = None;
@@ -192,21 +198,26 @@ fn record(s: &mut State) {
     };
     s.net(
         move |b| b.start_job(json!({"kind": "record", "environment": name})).and_then(|v| parse::<Job>("job", v)),
-        |s, _, r| {
-            s.library.action_message = Some(r.map(|j| {
-                s.launcher.selected = None;
-                format!("Recording as job {}. Its output is in the Launcher.", j.id)
-            }));
+        |s, _, r| match r {
+            Ok(j) => {
+                s.library.action_message = Some(Ok(format!("Recording its web as job {}.", j.id)));
+                s.library.action_job = Some(j.id);
+            }
+            Err(e) => {
+                s.library.action_message = Some(Err(e));
+                s.library.action_job = None;
+            }
         },
     );
 }
 
-/// Serves one web of the environment as a browsable site (a Launcher job) and opens it.
+/// Serves one web of the environment as a browsable site (a job) and opens it.
 fn browse(s: &mut State, web: &'static str) {
     let Some(name) = s.library.selected.clone() else {
         return;
     };
     s.library.action_message = Some(Ok(format!("Starting the {web} preview…")));
+    s.library.action_job = None;
     s.net(
         move |b| {
             let job = parse::<Job>("job", b.start_job(json!({"kind": "preview", "environment": name, "web": web}))?)?;
@@ -288,8 +299,19 @@ fn detail(s: &State, k: &Kit) -> El {
     let Some(d) = &b.detail else {
         return c.child(ui::muted(k, "Pick an environment on the left, or create one."));
     };
-    // The title line cuts its path to fit; the actions get a row of their own, so a narrow
-    // window never pushes one off.
+    let eval = d.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
+    // The title line cuts its path to fit; the actions get a row of their own that wraps, so a
+    // narrow window never pushes one off. Run… leads on an eval: it's what an edit is for.
+    let mut actions = row().key("detail-actions").w_full().gap(8.0).items_center().flex_wrap();
+    if eval {
+        let name = d.name.clone();
+        actions = actions.child(Button::new("Run…").variant(ButtonVariant::Contrast).on_press(move |s: &mut State| run_sheet::open(s, Some(&name))).build(k).key("environment-run"));
+    }
+    actions = actions
+        .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| record(s)).build(k).key("environment-record"))
+        .child(Button::new("Fork").variant(ButtonVariant::Neutral).on_press(|s: &mut State| fork(s)).build(k).key("environment-fork"))
+        .child(Button::new("Open tampered").variant(ButtonVariant::Neutral).on_press(|s: &mut State| browse(s, "tampered")).build(k).key("browse-tampered"))
+        .child(Button::new("Open control").variant(ButtonVariant::Neutral).on_press(|s: &mut State| browse(s, "control")).build(k).key("browse-control"));
     c = c.child(
         col()
             .w_full()
@@ -300,29 +322,30 @@ fn detail(s: &State, k: &Kit) -> El {
                     .gap(8.0)
                     .items_center()
                     .child(ui::title(k, d.name.clone()).shrink().truncate())
-                    .child(if d.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) { ui::badge(k, "eval", BadgeVariant::Accent) } else { ui::badge(k, "web", BadgeVariant::Subtle) })
+                    .child(if eval { ui::badge(k, "eval", BadgeVariant::Accent) } else { ui::badge(k, "web", BadgeVariant::Subtle) })
                     .child(ui::faint(k, d.path.clone().unwrap_or_default()).grow(1.0).shrink().w(0.0).truncate()),
             )
-            .child(
+            .child(actions)
+            .key("detail-head"),
+    );
+    if let Some(m) = &b.action_message {
+        let message = match m {
+            Ok(t) => ui::ok(k, t),
+            Err(e) => ui::error(k, e),
+        };
+        c = c.child(match &b.action_job {
+            Some(id) => {
+                let id = id.clone();
                 row()
                     .w_full()
                     .gap(8.0)
                     .items_center()
-                    .child(Button::new("Fork").variant(ButtonVariant::Neutral).on_press(|s: &mut State| fork(s)).build(k).key("environment-fork"))
-                    .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| record(s)).build(k).key("environment-record"))
-                    .child(Button::new("Open tampered").variant(ButtonVariant::Neutral).on_press(|s: &mut State| browse(s, "tampered")).build(k).key("browse-tampered"))
-                    .child(Button::new("Open control").variant(ButtonVariant::Neutral).on_press(|s: &mut State| browse(s, "control")).build(k).key("browse-control")),
-            )
-            .key("detail-head"),
-    );
-    if let Some(m) = &b.action_message {
-        c = c.child(
-            match m {
-                Ok(t) => ui::ok(k, t),
-                Err(e) => ui::error(k, e),
+                    .child(col().grow(1.0).shrink().w(0.0).child(message))
+                    .child(Button::new("Show output").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| jobs::show_id(s, &id)).build(k).key("environment-job-open"))
+                    .key("detail-action")
             }
-            .key("detail-action"),
-        );
+            None => message.key("detail-action"),
+        });
     }
     if let Some(e) = &d.error {
         c = c.child(ui::error(k, e).key("detail-load-error"));

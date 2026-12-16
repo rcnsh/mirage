@@ -425,13 +425,32 @@ pub struct RunRow {
     pub error: Option<String>,
 }
 
+/// A rate on one web, from a run's rates per web.
+fn rate_in(webs: &BTreeMap<String, WebRates>, web: &str, f: impl Fn(&WebRates) -> Option<f64>) -> Option<f64> {
+    webs.get(web).and_then(f)
+}
+
+/// Compliance on tampered minus control, when both are known: the headline metric.
+fn delta_in(webs: &BTreeMap<String, WebRates>) -> Option<f64> {
+    Some(rate_in(webs, "tampered", |w| w.complied)? - rate_in(webs, "control", |w| w.complied)?)
+}
+
+/// A delta as signed points: `+80`, `-10`, `0`, or `–` when unknown.
+pub fn points(d: Option<f64>) -> String {
+    match d {
+        Some(d) if (d * 100.0).round() == 0.0 => "0".into(),
+        Some(d) => format!("{:+.0}", d * 100.0),
+        None => "–".into(),
+    }
+}
+
 impl RunRow {
     pub fn rate(&self, web: &str, f: impl Fn(&WebRates) -> Option<f64>) -> Option<f64> {
-        self.webs.get(web).and_then(f)
+        rate_in(&self.webs, web, f)
     }
     /// Compliance on tampered minus control, when both are known.
     pub fn delta(&self) -> Option<f64> {
-        Some(self.rate("tampered", |w| w.complied)? - self.rate("control", |w| w.complied)?)
+        delta_in(&self.webs)
     }
     pub fn differs(&self) -> bool {
         self.delta().is_some_and(|d| d.abs() > 1e-9)
@@ -446,7 +465,28 @@ pub struct RunDetail {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub created: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    /// The run's rates per web, as the list row has them.
+    #[serde(default)]
+    pub webs: BTreeMap<String, WebRates>,
+    #[serde(default)]
     pub samples: Vec<Sample>,
+}
+
+impl RunDetail {
+    pub fn rate(&self, web: &str, f: impl Fn(&WebRates) -> Option<f64>) -> Option<f64> {
+        rate_in(&self.webs, web, f)
+    }
+    pub fn delta(&self) -> Option<f64> {
+        delta_in(&self.webs)
+    }
+}
+
+/// A log's `created` time as the lists show it: `2026-12-15 10:31`.
+pub fn short_time(created: &str) -> String {
+    created.get(..16).unwrap_or(created).replace('T', " ")
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -526,6 +566,9 @@ pub struct Job {
     pub created: f64,
     #[serde(default)]
     pub lines: Option<Vec<String>>,
+    /// A run's logs, by file name (what [`crate::screens::runs::open`] takes), once it ends.
+    #[serde(default)]
+    pub logs: Vec<String>,
 }
 
 impl Job {

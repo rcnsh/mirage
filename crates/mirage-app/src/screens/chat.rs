@@ -671,9 +671,19 @@ fn judge_panel(s: &State, k: &Kit) -> El {
                     scores: x.scores.as_ref(),
                 })
                 .collect();
+            let file = short_name(&r.log).to_owned();
             p.px(16.0).py(8.0).child(
                 ui::panel(k)
-                    .child(row().w_full().gap(8.0).child(ui::title(k, "Judged")).child(ui::faint(k, format!("{} · {}", r.status, r.log)).shrink().truncate()))
+                    .child(
+                        row().w_full().gap(8.0).items_center().child(ui::title(k, "Judged")).child(ui::faint(k, format!("{} · {file}", r.status)).grow(1.0).shrink().w(0.0).truncate()).child(
+                            Button::new("Open run")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(rune_kit::ControlSize::Small)
+                                .on_press(move |s: &mut State| crate::screens::runs::show(s, &file))
+                                .build(k)
+                                .key("judge-open-run"),
+                        ),
+                    )
                     .child(scores::table(k, "judge", &rows)),
             )
         }

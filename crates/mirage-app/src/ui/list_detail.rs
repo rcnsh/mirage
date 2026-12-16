@@ -99,6 +99,7 @@ pub struct ListDetail<'a> {
     list_key: String,
     title: Option<String>,
     new: Option<(String, TxHandler)>,
+    new_label: String,
     notices: Vec<El>,
     empty: Option<String>,
     items: Vec<Item<'a>>,
@@ -109,7 +110,7 @@ pub struct ListDetail<'a> {
 impl<'a> ListDetail<'a> {
     /// `key` names the whole screen, `list_key` the list's frame.
     pub fn new(key: impl Into<String>, list_key: impl Into<String>) -> Self {
-        ListDetail { key: key.into(), list_key: list_key.into(), title: None, new: None, notices: Vec::new(), empty: None, items: Vec::new(), selected: None, detail: None }
+        ListDetail { key: key.into(), list_key: list_key.into(), title: None, new: None, new_label: "New".into(), notices: Vec::new(), empty: None, items: Vec::new(), selected: None, detail: None }
     }
 
     /// A header over the rows: the list's name.
@@ -121,6 +122,12 @@ impl<'a> ListDetail<'a> {
     /// A "New" button in the header, keyed `key`; the screen decides what it opens (a dialog).
     pub fn new_action<M>(mut self, key: impl Into<String>, handler: impl rune::IntoPressHandler<M>) -> Self {
         self.new = Some((key.into(), handler.into_tx_handler()));
+        self
+    }
+
+    /// The New button's label when it says more than "New" ("New run…").
+    pub fn new_label(mut self, label: impl Into<String>) -> Self {
+        self.new_label = label.into();
         self
     }
 
@@ -187,7 +194,7 @@ impl<'a> ListDetail<'a> {
             }
             head = head.child(row().grow(1.0));
             if let Some((key, h)) = self.new {
-                head = head.child(Button::new("New").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(h).build(k).key(key));
+                head = head.child(Button::new(self.new_label).variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(h).build(k).key(key));
             }
             frame = frame.child(head);
         }

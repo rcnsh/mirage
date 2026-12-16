@@ -1,5 +1,5 @@
 //! The engine in the app's process: one tokio runtime, the gateway and its proxy, the chat
-//! service, the environment library, eval logs, Launcher jobs and Inspect View.
+//! service, the environment library, eval logs, jobs and Inspect View.
 //!
 //! Screens call it from worker threads ([`crate::bridge::Bridge`]); every call blocks until its
 //! answer is ready, and answers with the JSON shapes the Python daemon's control API sent, so
@@ -785,6 +785,7 @@ impl Backend {
             jobs.line(id, "");
             jobs.line(id, format_table(&summarize(&outcome.logs)));
         }
+        jobs.set_logs(id, outcome.paths.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect());
         if outcome.cancelled {
             jobs.line(id, "cancelled: the logs so far are kept, marked cancelled");
             jobs.finish(id, "cancelled", 130);
@@ -1029,7 +1030,7 @@ pub fn login_item_status() -> String {
     }
 }
 
-/// The `mirage run` command line a Launcher run is.
+/// The `mirage run` command line a run job is.
 fn run_argv(run: &RunPlan) -> Vec<String> {
     let mut argv = vec!["mirage".to_owned(), "run".to_owned()];
     argv.extend(run.environments.iter().map(|p| p.display().to_string()));

@@ -1,4 +1,4 @@
-//! A run of several environments against several models: what `mirage run` and the app's Launcher both start.
+//! A run of several environments against several models: what `mirage run` and the app's Run sheet both start.
 //! Each environment runs on every model side by side, the environments one after another, and every log shares one
 //! run id.
 
@@ -35,6 +35,8 @@ pub struct RunPlan {
 pub struct PlanOutcome {
     /// Every log written, finished or cancelled.
     pub logs: Vec<EvalLog>,
+    /// Where each of `logs` was written, in the same order.
+    pub paths: Vec<PathBuf>,
     /// Whether an environment on a model couldn't run (each was reported as a line).
     pub failed: bool,
     pub cancelled: bool,
@@ -103,7 +105,10 @@ pub async fn run_plan(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken,
         });
         for (model, result) in futures::future::join_all(runs).await {
             match result {
-                Ok(run) => outcome.logs.push(run.log),
+                Ok(run) => {
+                    outcome.paths.push(run.path);
+                    outcome.logs.push(run.log);
+                }
                 Err(e) => {
                     on_line(format!("{} on {model}: {e}", environment.display()));
                     outcome.failed = true;

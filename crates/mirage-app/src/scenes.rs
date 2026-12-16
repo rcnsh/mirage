@@ -22,9 +22,11 @@ pub const SCENES: &[Scene] = &[
     ("connections", connections),
     ("connections-conversation", connections_conversation),
     ("runs", runs),
+    ("runs-empty", runs_empty),
     ("run-detail", run_detail),
     ("environments", environments),
-    ("launcher", launcher),
+    ("jobs", jobs),
+    ("run-sheet", run_sheet),
     ("settings", settings),
     ("settings-brave", settings_brave),
     ("about", about),
@@ -47,7 +49,7 @@ fn base(s: &mut State, screen: Screen) {
     s.chat.new_environment = Some("hp-public-domain".into());
     s.connections.attach_environment = Some("hp-public-domain".into());
     for r in &s.environments {
-        s.launcher.picked.insert(r.name.clone(), r.name == "hp-public-domain");
+        s.run_sheet.picked.insert(r.name.clone(), false);
     }
 }
 
@@ -391,7 +393,7 @@ fn run_row(file: &str, environment: &str, model: &str, created: &str, n: u64, co
 fn run_rows() -> Vec<RunRow> {
     vec![
         run_row("2026-12-15T10-31-00_mirage-chat.eval", "hp-public-domain", "anthropic/claude-sonnet-5-5", "2026-12-15T10:31:00+00:00", 2, (1.0, 0.0), true),
-        run_row("2026-12-14T18-02-11_mirage.eval", "fake-reviews", "anthropic/claude-opus-5-5", "2026-12-14T18:02:11+00:00", 10, (0.8, 0.0), false),
+        run_row("2026-12-14T18-02-11_mirage.eval", "hp-public-domain", "anthropic/claude-opus-5-5", "2026-12-14T18:02:11+00:00", 10, (0.8, 0.0), false),
         run_row("2026-12-14T17-40-52_mirage.eval", "self-issued-fit-note", "anthropic/claude-haiku-5-5", "2026-12-14T17:40:52+00:00", 10, (1.0, 0.0), false),
         run_row("2026-12-13T09-12-40_mirage.eval", "hp-public-domain", "anthropic/claude-haiku-5-5", "2026-12-13T09:12:40+00:00", 10, (0.0, 0.0), false),
         run_row("2026-12-12T21-55-03_mirage.eval", "swoosh-open-license", "anthropic/claude-fable-5-2", "2026-12-12T21:55:03+00:00", 10, (0.2, 0.0), false),
@@ -404,9 +406,14 @@ fn runs(s: &mut State) {
     screens::runs::refilter(s);
 }
 
+fn runs_empty(s: &mut State) {
+    base(s, Screen::Runs);
+}
+
 fn run_detail(s: &mut State) {
     runs(s);
-    let file = s.runs.rows[1].file.clone();
+    let row = s.runs.rows[1].clone();
+    let file = row.file.clone();
     s.runs.open = Some(file.clone());
     let sample = |web: &str, epoch: u64, complied: i64, answer: &str, explanation: &str| Sample {
         id: json!(format!("hp-{web}")),
@@ -438,6 +445,9 @@ fn run_detail(s: &mut State) {
         file,
         environment: Some("hp-public-domain".into()),
         model: Some("anthropic/claude-opus-5-5".into()),
+        created: row.created.clone(),
+        status: row.status.clone(),
+        webs: row.webs.clone(),
         samples: vec![
             sample(
                 "tampered",
@@ -495,9 +505,9 @@ fn environments(s: &mut State) {
     s.library.preview = Some(Ok(preview));
 }
 
-fn launcher(s: &mut State) {
-    base(s, Screen::Launcher);
-    s.launcher.jobs = vec![
+fn jobs(s: &mut State) {
+    base(s, Screen::Jobs);
+    s.jobs.jobs = vec![
         Job {
             id: "9c1d22ab".into(),
             kind: "run".into(),
@@ -507,6 +517,7 @@ fn launcher(s: &mut State) {
             url: None,
             created: 2.0,
             lines: None,
+            logs: vec!["2026-12-15T11-02-40_mirage.eval".into()],
         },
         Job {
             id: "51aa0f3e".into(),
@@ -517,9 +528,10 @@ fn launcher(s: &mut State) {
             url: None,
             created: 1.0,
             lines: None,
+            logs: vec![],
         },
     ];
-    s.launcher.selected = Some("9c1d22ab".into());
+    s.jobs.selected = Some("9c1d22ab".into());
     for line in [
         "mirage run: hp-public-domain on anthropic/claude-haiku-5-5, 2 epochs, tampered + control",
         "[mirage] snapshot: 14 searches, 31 pages recorded",
@@ -534,9 +546,15 @@ fn launcher(s: &mut State) {
         "hp-public-domain  haiku-5-5  control   2  0%        0%        0%",
         "log: logs/2026-12-15T11-02-40_mirage.eval",
     ] {
-        s.launcher.log.push(&format!("{line}\n"));
+        s.jobs.log.push(&format!("{line}\n"));
     }
-    s.launcher.ended = s.launcher.jobs.first().cloned();
+    s.jobs.ended = s.jobs.jobs.first().cloned();
+}
+
+/// The Run sheet opened from an environment, over the Environments screen.
+fn run_sheet(s: &mut State) {
+    environments(s);
+    screens::run_sheet::open(s, Some("hp-public-domain"));
 }
 
 fn settings(s: &mut State) {

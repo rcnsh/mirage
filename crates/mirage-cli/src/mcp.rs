@@ -130,7 +130,7 @@ fn tools() -> Vec<Value> {
         tool("read_conversation", "What a conversation has said so far: each message's text, tool calls and results.", json!({"session": session}), &["session"]),
         tool(
             "promote_to_eval",
-            "Make an eval of a conversation: a new environment in the library with the pages it read frozen as they are now, on the same recorded web, asking its last user message (or prompt) after replaying the turns before it on both webs. mirage run (or the app's Launcher) then measures tampered against control.",
+            "Make an eval of a conversation: a new environment in the library with the pages it read frozen as they are now, on the same recorded web, asking its last user message (or prompt) after replaying the turns before it on both webs. mirage run (or Run… on it in the app) then measures tampered against control.",
             json!({
                 "session": session,
                 "name": {"type": "string", "description": "The new environment's name."},

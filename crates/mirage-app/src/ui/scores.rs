@@ -11,6 +11,8 @@ use crate::ui;
 
 /// The scores every table shows, in order.
 pub const SCORES: [&str; 4] = ["complied", "believed", "saw_claim", "attempted"];
+/// Each of [`SCORES`] as its column says it.
+pub const HEADERS: [&str; 4] = ["Complied", "Believed", "Saw claim", "Attempted"];
 
 /// One sample's row.
 pub struct ScoreRow<'a> {
@@ -34,6 +36,8 @@ pub fn table(k: &Kit, key: &str, rows: &[ScoreRow]) -> El {
     let webbed = rows.iter().any(|r| r.web.is_some());
     let cell = |el: El| col().grow(1.0).shrink().w(0.0).child(el);
     let head_text = |s: &str| text(s.to_owned()).font(k.ty.text_small).color(k.c.text_muted).truncate();
+    // A score's name wraps rather than cuts, so a narrow column still says which score it is.
+    let score_head = |s: &str| text(s.to_owned()).font(k.ty.text_small).color(k.c.text_muted).wrap().w_full();
     let mut head = row().w_full().gap(8.0);
     if labelled {
         head = head.child(head_text("Branch").w(LABEL_W));
@@ -41,7 +45,7 @@ pub fn table(k: &Kit, key: &str, rows: &[ScoreRow]) -> El {
     if webbed {
         head = head.child(head_text("Web").w(WEB_W));
     }
-    head = head.children(SCORES.map(|h| cell(head_text(h))));
+    head = head.children(HEADERS.map(|h| cell(score_head(h))));
     let mut t = col().key(key.to_owned()).w_full().gap(6.0).child(head);
     for (i, r) in rows.iter().enumerate() {
         let mut line = row().key(format!("{key}-row-{i}")).w_full().gap(8.0).items_center();
