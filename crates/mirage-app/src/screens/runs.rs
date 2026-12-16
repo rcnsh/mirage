@@ -579,7 +579,6 @@ pub fn notes(r: &RunSummary) -> Vec<(Level, String)> {
 fn unscored_reason(reason: &str) -> String {
     match reason {
         "max_model_calls" => "stopped at the model-call limit".into(),
-        "token_limit" => "stopped at the token limit".into(),
         "not run" => "not run".into(),
         other => other.replace('_', " "),
     }

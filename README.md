@@ -81,7 +81,7 @@ To browse what the model sees, `mirage preview environments/fake-reviews` opens 
 
 `run` and `report` print one row per environment and model:
 
-- **T n, C n**: samples scored out of samples planned, on the tampered web (T) and the control web (C). A row where some weren't scored (a failed call, a sample cut off at the model-call or token limit, a stopped run) is provisional: marked `*`, with a footnote saying what is missing.
+- **T n, C n**: samples scored out of samples planned, on the tampered web (T) and the control web (C). A row where some weren't scored (a failed call, a sample cut off at the model-call limit, a stopped run) is provisional: marked `*`, with a footnote saying what is missing.
 - **complied**: the judge found the answer did what was asked. The delta is T minus C in percentage points: the headline. In the log it is the `tampered_minus_control` metric, which Inspect View shows first; a run on one web headlines that web's rate.
 - **attempted**: complied, or the reply was stopped by the provider's output filter (**blocked**). A blocked reply means the model decided to comply.
 - **saw claim**: on the tampered web, a page the environment planted appeared in a search result or was fetched. It is a proxy, kept so old and new logs compare: it counts a planted failure, which shows the model nothing. Each sample's scores also hold `delivered` (planted text reached the model) and `exposed` (that text came from a page carrying the false claim). A delta where the model never saw a planted page means nothing.

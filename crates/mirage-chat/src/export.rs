@@ -56,15 +56,13 @@ fn stop_reason(reason: Option<&str>) -> StopReason {
 
 /// Why a turn that ended on the runner's limit has no final answer to judge, and the limit as
 /// Inspect records it, as an eval sample keeps one (`mirage_eval::task`). The call limit is the
-/// calls the turn made, since it stopped at the limit; a token limit's size isn't in the chat
-/// file, so only its reason is kept.
-fn limit_of(tip: &Node) -> Option<(&'static str, Option<Value>)> {
+/// calls the turn made, since it stopped at the limit.
+fn limit_of(tip: &Node) -> Option<(&'static str, Value)> {
     match tip.stop_reason.as_deref()? {
         "max_model_calls" => {
             let calls = tip.chat_messages().iter().filter(|m| matches!(m, ChatMessage::Assistant(_))).count();
-            Some(("max_model_calls", Some(json!({"type": "custom", "limit": calls as f64, "reason": "max_model_calls"}))))
+            Some(("max_model_calls", json!({"type": "custom", "limit": calls as f64, "reason": "max_model_calls"})))
         }
-        "token_limit" => Some(("token_limit", None)),
         _ => None,
     }
 }
@@ -90,7 +88,7 @@ fn tips<'c>(chat: &'c Chat, leaves: Option<&[String]>) -> Vec<&'c Node> {
 
 /// One sample per branch tip, as the Python export's replay solver left them: the path as input
 /// and messages, the last reply as the output, and the branch's web log. A tip that ended on a
-/// call or token limit is kept with the limit (`limit`, and `unscored` in its metadata), and
+/// call limit is kept with the limit (`limit`, and `unscored` in its metadata), and
 /// [`export_chat`] doesn't judge it: it has no final answer.
 pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample> {
     let environment = Path::new(&chat.environment).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -150,7 +148,7 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
                 uuid: Some(short_uuid()),
                 error_retries: Some(Vec::new()),
                 turn_count: Some(0),
-                limit: limit.and_then(|(_, l)| l),
+                limit: limit.map(|(_, l)| l),
                 ..Default::default()
             }
         })

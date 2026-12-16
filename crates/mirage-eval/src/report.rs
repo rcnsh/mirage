@@ -21,7 +21,7 @@ pub struct Cell {
     pub planned: usize,
     /// Samples that failed.
     pub failed: usize,
-    /// Samples planned but not scored for another reason, by reason: `max_model_calls`, `token_limit`, `not run`
+    /// Samples planned but not scored for another reason, by reason: `max_model_calls`, `not run`
     /// (cancelled before they finished).
     pub unscored: BTreeMap<String, usize>,
     totals: BTreeMap<&'static str, f64>,

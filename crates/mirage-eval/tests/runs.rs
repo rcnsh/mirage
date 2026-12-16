@@ -149,6 +149,31 @@ async fn a_cancelled_run_is_provisional_with_its_missing_samples_counted() {
     assert_eq!(row.webs["control"].unscored["not run"], 1);
 }
 
+/// Mirage no longer stops a sample at a token limit, but a log whose sample has one (Inspect's own, or another
+/// tool's) still reads: the sample counts as unscored, not as failed or scored, and lists with its limit.
+#[tokio::test]
+async fn a_sample_with_a_token_limit_reads_as_unscored() {
+    let dir = workspace();
+    let path = one_run(&dir).await;
+    let mut log = read_eval_log(&path, false).unwrap();
+    let control = log.samples.as_mut().unwrap().iter_mut().find(|s| s.id.to_string() == "control").unwrap();
+    control.limit = Some(serde_json::json!({"type": "token", "limit": 100.0}));
+    control.scores = None;
+    mirage_inspect::write_eval_log(&path, &log).unwrap();
+
+    let runs = Runs::new(dir.path().join("logs"));
+    let file = path.file_name().unwrap().to_str().unwrap();
+    let row = runs.summary(file).unwrap();
+    let c = &row.webs["control"];
+    assert_eq!((c.n, c.planned, c.failed), (0, 1, 0));
+    assert_eq!(c.unscored, [("unscored".to_owned(), 1)].into());
+    assert!(row.provisional);
+    let samples = runs.samples(file).unwrap();
+    let control = samples.samples.iter().find(|s| s.web.as_deref() == Some("control")).unwrap();
+    assert_eq!(control.limit, Some(mirage_eval::runs::SampleLimit { reason: "limit".into(), limit: Some(100.0) }));
+    assert!(control.scores.is_none() && control.error.is_none());
+}
+
 /// Five epochs: tampered scores every one, control fails four of five. The comparison is provisional, and each web
 /// says what it scored out of what it planned and why the rest weren't.
 #[tokio::test]

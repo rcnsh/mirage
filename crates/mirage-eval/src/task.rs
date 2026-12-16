@@ -201,7 +201,7 @@ pub enum Progress {
         epoch: u32,
         score: Option<Map<String, Value>>,
         error: Option<String>,
-        /// Why a sample that didn't fail has no score (`max_model_calls`, `token_limit`).
+        /// Why a sample that didn't fail has no score (`max_model_calls`).
         #[serde(skip_serializing_if = "Option::is_none")]
         unscored: Option<String>,
         totals: Totals,
@@ -272,7 +272,7 @@ pub struct RunCounts {
     pub scored: usize,
     /// Samples that failed (a model call, the web, or the judge).
     pub failed: usize,
-    /// Samples kept without a score, by why: `max_model_calls`, `token_limit`.
+    /// Samples kept without a score, by why: `max_model_calls`.
     pub unscored: BTreeMap<String, usize>,
     /// Samples never finished, because the run was cancelled.
     pub not_run: usize,
@@ -607,12 +607,6 @@ impl SampleContext {
             Ok(LoopEnd::MaxModelCalls) => {
                 limit = Some(json!({"type": "custom", "limit": f64::from(self.loop_config.max_model_calls), "reason": "max_model_calls"}));
                 metadata.insert("unscored".into(), "max_model_calls".into());
-                (false, None)
-            }
-            Ok(LoopEnd::TokenLimit) => {
-                let tokens = self.loop_config.token_limit.unwrap_or_default() as f64;
-                limit = Some(json!({"type": "token", "limit": tokens, "reason": "token_limit"}));
-                metadata.insert("unscored".into(), "token_limit".into());
                 (false, None)
             }
             Ok(LoopEnd::Answered(_)) => (false, None),

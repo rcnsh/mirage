@@ -84,8 +84,6 @@ pub fn tool_result(call_id: &str, result: &Result<String, ToolError>) -> Content
 pub struct LoopConfig {
     /// The most model calls in one loop. The Python direct engine cut a turn off at 40.
     pub max_model_calls: u32,
-    /// Stop once the calls so far have used this many tokens in all (`Usage::total`).
-    pub token_limit: Option<u64>,
     /// Send Inspect's cache breakpoints with each call (`Request::with_cache_breakpoints`). The messages the loop
     /// keeps and reports are left unmarked.
     pub prompt_caching: bool,
@@ -93,7 +91,7 @@ pub struct LoopConfig {
 
 impl Default for LoopConfig {
     fn default() -> Self {
-        LoopConfig { max_model_calls: 40, token_limit: None, prompt_caching: true }
+        LoopConfig { max_model_calls: 40, prompt_caching: true }
     }
 }
 
@@ -106,20 +104,17 @@ pub enum LoopEnd {
     ContentFiltered { message: String },
     /// `max_model_calls` was reached while the model was still calling tools.
     MaxModelCalls,
-    /// `token_limit` was reached; the last reply's tool calls were not run (nor a paused turn continued).
-    TokenLimit,
 }
 
 impl LoopEnd {
     /// The stop reason mirage records for the turn: Inspect's `StopReason` names (`stop`, `tool_calls`,
-    /// `max_tokens`, `content_filter`, `unknown`), plus `max_model_calls` and `token_limit` for the loop's own limits.
+    /// `max_tokens`, `content_filter`, `unknown`), plus `max_model_calls` for the loop's own limit.
     pub fn stop_reason(&self) -> &'static str {
         match self {
             LoopEnd::Answered(Some(reason)) => reason.inspect(),
             LoopEnd::Answered(None) => "unknown",
             LoopEnd::ContentFiltered { .. } => "content_filter",
             LoopEnd::MaxModelCalls => "max_model_calls",
-            LoopEnd::TokenLimit => "token_limit",
         }
     }
 }
@@ -188,10 +183,6 @@ where
         let paused = stop == Some(StopReason::PauseTurn);
         if calls.is_empty() && !paused {
             out.end = LoopEnd::Answered(stop);
-            return Ok(out);
-        }
-        if config.token_limit.is_some_and(|limit| out.usage.total() >= limit) {
-            out.end = LoopEnd::TokenLimit;
             return Ok(out);
         }
         if calls.is_empty() {

@@ -7,8 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::{EchoEngine, recall, service};
-use mirage_chat::{Chat, ChatStore, DirectEngine, Engine, NewChat, OnMessage, Status, Turn, TurnContext, TurnError};
-use mirage_model::{LoopConfig, Response, ScriptedModel, ToolUseBlock};
+use mirage_chat::{Chat, ChatStore, Engine, NewChat, OnMessage, Status, Turn, TurnContext, TurnError};
 use serde_json::json;
 
 /// An engine whose turn panics (a bug in an engine, the tools or the web code).
@@ -82,33 +81,6 @@ fn python_float_spelling_survives_a_round_trip() {
     let chat = Chat::from_json_text(python).unwrap();
     // The one key renamed since: `scenario` loads, and saves as `environment`.
     assert_eq!(chat.to_json_text(), python.replace(r#""scenario""#, r#""environment""#));
-}
-
-/// A turn the loop stopped at its token limit ends with a tool call nobody answered; the next
-/// turn's history leaves it out, since the Messages API rejects a `tool_use` without its result.
-#[tokio::test]
-async fn a_token_limited_turn_leaves_a_history_the_api_accepts() {
-    let dir = tempfile::tempdir().unwrap();
-    let env = recall();
-    let model = Arc::new(ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_search", json!({"query": "q"}))]), Response::text_reply("ok")]));
-    let config = LoopConfig { token_limit: Some(0), ..LoopConfig::default() };
-    let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::with_config(model.clone(), config)) as Arc<dyn Engine>)]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
-    let first = svc.send(&chat.id, &[None], "Search", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    let node = svc.chat(&chat.id).unwrap().nodes[&first.id].clone();
-    assert_eq!((node.status, node.stop_reason.as_deref()), (Status::Done, Some("token_limit")));
-    svc.send(&chat.id, &[Some(first.id)], "And?", None).unwrap();
-    svc.wait(&chat.id).await.unwrap();
-    let last = serde_json::to_value(model.requests().last().unwrap()).unwrap();
-    let messages = last["messages"].as_array().unwrap();
-    for (i, m) in messages.iter().enumerate() {
-        let uses: Vec<&str> = m["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use").map(|b| b["id"].as_str().unwrap()).collect();
-        for id in uses {
-            let answered = messages.get(i + 1).and_then(|n| n["content"].as_array()).is_some_and(|bs| bs.iter().any(|b| b["type"] == "tool_result" && b["tool_use_id"] == id));
-            assert!(answered, "tool_use {id} in message {i} has no tool_result after it: {}", serde_json::to_string(messages).unwrap());
-        }
-    }
 }
 
 /// A line of claude's output that isn't UTF-8 is set aside, as the Python's `json.loads` of the

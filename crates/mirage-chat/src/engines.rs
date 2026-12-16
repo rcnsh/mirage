@@ -76,18 +76,13 @@ pub trait Engine: Send + Sync {
 
 pub struct DirectEngine {
     model: Arc<dyn Model>,
-    config: LoopConfig,
 }
 
 impl DirectEngine {
     /// Turns answered by `model` (the API client, or a `ScriptedModel` in tests), cut off after
     /// 40 model calls as the Python engine was.
     pub fn new(model: Arc<dyn Model>) -> Self {
-        DirectEngine { model, config: LoopConfig::default() }
-    }
-
-    pub fn with_config(model: Arc<dyn Model>, config: LoopConfig) -> Self {
-        DirectEngine { model, config }
+        DirectEngine { model }
     }
 }
 
@@ -99,7 +94,7 @@ impl Engine for DirectEngine {
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
         let model_id = api_id(&ctx.model).ok_or_else(|| TurnError::new("ChatError", format!("the direct engine runs Anthropic models only, not '{}'", ctx.model)))?;
-        let turn = web_turn(&*self.model, &model_id, ctx.world.clone(), &ctx.history, &self.config, &mut |m| on_message(m.clone())).await;
+        let turn = web_turn(&*self.model, &model_id, ctx.world.clone(), &ctx.history, &LoopConfig::default(), &mut |m| on_message(m.clone())).await;
         match turn.end {
             Ok(end) => Ok(Turn { messages: turn.messages, stop_reason: Some(end.stop_reason().to_owned()), meta: Map::new() }),
             Err(e @ TurnFailure::Model(_)) => Err(TurnError::new("ModelError", e.to_string())),

@@ -349,7 +349,6 @@ pub fn plan_summary(outcome: &PlanOutcome) -> String {
     for (reason, n) in unscored {
         why.push(match reason {
             "max_model_calls" => format!("{n} stopped at the model-call limit"),
-            "token_limit" => format!("{n} stopped at the token limit"),
             other => format!("{n} {}", other.replace('_', " ")),
         });
     }

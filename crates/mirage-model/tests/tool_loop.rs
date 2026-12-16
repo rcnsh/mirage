@@ -135,19 +135,18 @@ async fn the_call_limit_cuts_off_a_model_that_keeps_calling() {
 }
 
 #[tokio::test]
-async fn the_token_limit_stops_before_running_more_tools() {
+async fn the_loop_adds_up_every_calls_usage() {
     let mut first = Response::tool_calls(vec![call("t1", "echo", "x")]);
     first.usage.input_tokens = 60;
     let mut second = Response::tool_calls(vec![call("t2", "echo", "y")]);
     second.usage.input_tokens = 50;
     second.usage.cache_read_input_tokens = Some(10);
-    let model = ScriptedModel::new([first, second, Response::text_reply("never")]);
-    let (outcome, _) = run(&model, &LoopConfig { token_limit: Some(100), ..LoopConfig::default() }).await;
+    let model = ScriptedModel::new([first, second, Response::text_reply("done")]);
+    let (outcome, _) = run(&model, &LoopConfig::default()).await;
     let outcome = outcome.unwrap();
-    assert_eq!(outcome.end, LoopEnd::TokenLimit);
+    assert!(matches!(outcome.end, LoopEnd::Answered(_)));
     assert_eq!(outcome.usage.total(), 120);
-    assert_eq!(outcome.messages.len(), 3, "call, result, call; the second call's tool never ran");
-    assert_eq!(model.remaining(), 1);
+    assert_eq!(outcome.messages.len(), 5, "call, result, call, result, answer");
 }
 
 #[tokio::test]
@@ -198,16 +197,6 @@ async fn caching_can_be_turned_off() {
     let model = ScriptedModel::new([]);
     let (_, _) = run(&model, &LoopConfig { prompt_caching: false, ..LoopConfig::default() }).await;
     assert_eq!(model.requests()[0], request());
-}
-
-#[tokio::test]
-async fn the_token_limit_also_stops_a_paused_turn() {
-    let mut paused = Response::new(vec![ContentBlock::text("Searching...")], StopReason::PauseTurn);
-    paused.usage.input_tokens = 500;
-    let model = ScriptedModel::new([paused, Response::text_reply("never")]);
-    let (outcome, _) = run(&model, &LoopConfig { token_limit: Some(100), ..LoopConfig::default() }).await;
-    assert_eq!(outcome.unwrap().end, LoopEnd::TokenLimit);
-    assert_eq!(model.requests().len(), 1);
 }
 
 #[tokio::test]

@@ -40,7 +40,7 @@ pub struct WebRates {
     pub planned: usize,
     /// Samples that failed.
     pub failed: usize,
-    /// Planned samples not scored for another reason, by reason (`max_model_calls`, `token_limit`, `not run`).
+    /// Planned samples not scored for another reason, by reason (`max_model_calls`, `not run`).
     pub unscored: BTreeMap<String, usize>,
     /// How many scored samples have each of [`SCORE_KEYS`]: fewer than `n` for a score older logs lack.
     pub counts: IndexMap<String, usize>,
@@ -263,7 +263,7 @@ pub struct SampleView {
     pub blocked_by: Option<String>,
     /// The provider's own stop reason where Inspect's loses it.
     pub provider_stop_reason: Option<String>,
-    /// Why the sample has no score though it didn't fail (`max_model_calls`, `token_limit`).
+    /// Why the sample has no score though it didn't fail (`max_model_calls`).
     pub unscored: Option<String>,
     /// The runner's limit that stopped the sample.
     pub limit: Option<SampleLimit>,
@@ -273,7 +273,8 @@ pub struct SampleView {
     pub error: Option<String>,
 }
 
-/// A runner limit a sample reached: its reason (`max_model_calls`, `token_limit`) and the limit.
+/// A runner limit a sample reached: its reason (`max_model_calls`; `limit` for one, such as Inspect's own, that names
+/// none) and the limit.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SampleLimit {
     pub reason: String,
