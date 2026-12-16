@@ -14,6 +14,7 @@ use mirage_core::SearchProvider;
 use crate::settings::{EvalSettings, Folders, KeyKind, OnClose, Settings, check_upstream};
 use crate::state::State;
 use crate::ui;
+use crate::ui::choice::{self, Choice};
 use crate::ui::model_picker::{self, ModelChoice};
 
 const ON_CLOSE: [&str; 2] = ["Keep running", "Quit"];
@@ -29,10 +30,10 @@ pub enum Tab {
     Models,
 }
 
-impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::General, Tab::Gateway, Tab::Web, Tab::Models];
+impl Choice for Tab {
+    const ALL: &'static [Tab] = &[Tab::General, Tab::Gateway, Tab::Web, Tab::Models];
 
-    pub fn title(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Tab::General => "General",
             Tab::Gateway => "Gateway",
@@ -40,7 +41,9 @@ impl Tab {
             Tab::Models => "Models",
         }
     }
+}
 
+impl Tab {
     /// The key of the tab's body (`settings-<slug>`).
     pub fn slug(self) -> &'static str {
         match self {
@@ -49,10 +52,6 @@ impl Tab {
             Tab::Web => "web",
             Tab::Models => "models",
         }
-    }
-
-    fn index(self) -> usize {
-        Tab::ALL.iter().position(|t| *t == self).expect("every tab is in ALL")
     }
 }
 
@@ -557,8 +556,7 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let f = &s.settings;
-    let labels = Tab::ALL.map(Tab::title);
-    let tabs = SegmentedControl::new(&labels, Some(f.tab.index())).label("Settings").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| pick_tab(s, Tab::ALL[i])).build(k).key("settings-tabs");
+    let tabs = choice::segmented(f.tab).label("Settings").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| pick_tab(s, Tab::at(i))).build(k).key("settings-tabs");
     let mut view = col().key("settings-view").w_full().h_full().min_h(0.0).child(col().w_full().max_w(760.0).px(16.0).pt(14.0).child(tabs));
     if let Some(e) = &f.load_error {
         view = view.child(col().key("settings-load-error").w_full().max_w(760.0).px(16.0).pt(12.0).child(ui::warning(k, e)));

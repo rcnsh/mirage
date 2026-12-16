@@ -4,7 +4,6 @@
 
 use std::sync::{Arc, Mutex, RwLock};
 
-use mirage_core::Variant;
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle, Rule, StartError};
 use tokio_util::sync::CancellationToken;
 
@@ -202,9 +201,4 @@ fn keep(gateway: &RwLock<Option<Arc<Gateway>>>, kept: &Mutex<Vec<Rule>>) {
     if let Some(g) = write(gateway).take() {
         *lock(kept) = user_rules(&g);
     }
-}
-
-/// `tampered` / `control` as a variant.
-pub fn variant(web: &str) -> Result<Variant, String> {
-    mirage_core::VARIANTS.into_iter().find(|v| v.as_str() == web).ok_or_else(|| format!("unknown web '{web}': use tampered or control"))
 }

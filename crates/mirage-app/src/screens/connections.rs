@@ -17,17 +17,54 @@ use crate::backend::gateway::Phase;
 use crate::model::*;
 use crate::state::{ConnectionsScreen, EVERY_CLIENT, State};
 use crate::ui;
+use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act};
 use crate::ui::list_detail::{Item, ListDetail, Rows};
 use crate::ui::transcript::{self, Folds};
 use crate::ui::{Crumb, field};
-use mirage_core::WebEvent;
 use mirage_core::world::EventSource;
+use mirage_core::{Variant, WebEvent};
 
 /// The clients the setup panel has a recipe for, each with only what that client needs.
 pub const CLIENTS: [&str; 4] = ["Claude Code", "Terminal", "API / SDK", "Any client"];
 /// The conversation level's two views.
-pub const CONVERSATION_TABS: [&str; 2] = ["Transcript", "Web log"];
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConversationTab {
+    #[default]
+    Transcript,
+    WebLog,
+}
+
+impl Choice for ConversationTab {
+    const ALL: &'static [ConversationTab] = &[ConversationTab::Transcript, ConversationTab::WebLog];
+
+    fn label(self) -> &'static str {
+        match self {
+            ConversationTab::Transcript => "Transcript",
+            ConversationTab::WebLog => "Web log",
+        }
+    }
+}
+
+/// How an eval made from a conversation asks: replaying the conversation so far, or its last
+/// message fresh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EvalHistory {
+    #[default]
+    Replay,
+    LastMessage,
+}
+
+impl Choice for EvalHistory {
+    const ALL: &'static [EvalHistory] = &[EvalHistory::Replay, EvalHistory::LastMessage];
+
+    fn label(self) -> &'static str {
+        match self {
+            EvalHistory::Replay => "Replay the conversation",
+            EvalHistory::LastMessage => "Last message only",
+        }
+    }
+}
 /// How long a Copy button reads "Copied", in ticks (seconds).
 const COPIED_TICKS: u64 = 2;
 
@@ -41,7 +78,7 @@ pub fn refresh(s: &mut State) {
     s.connections.loading = true;
     let (selected, conversation) = (s.connections.selected.clone(), s.connections.conversation.clone());
     let asked = (selected.clone(), conversation.clone());
-    let transcript = s.connections.tab == 0;
+    let transcript = s.connections.tab == ConversationTab::Transcript;
     let used_before = selected.as_deref().map(|n| conversation_count(s, n));
     s.net(
         move |b| {
@@ -164,7 +201,7 @@ pub fn select_conversation(s: &mut State, id: &str) {
     c.transcript = None;
     c.expanded.clear();
     c.events.clear();
-    c.tab = 0;
+    c.tab = ConversationTab::Transcript;
     c.message = None;
     c.made_eval = None;
     clear_eval(s);
@@ -195,17 +232,17 @@ fn clear_eval(s: &mut State) {
     c.eval_open = false;
     c.eval_gen += 1;
     c.eval_error = None;
-    c.eval_history = 0;
+    c.eval_history = EvalHistory::Replay;
     for f in [&mut c.eval_name, &mut c.eval_claim, &mut c.eval_truth] {
         *f = rune::TextEdit::new("");
     }
 }
 
 /// The picker's choice as a rule says it: its environment's name and web.
-fn seed_from(rule: Option<&Rule>, fallback: Option<String>) -> (Option<String>, usize) {
+fn seed_from(rule: Option<&Rule>, fallback: Option<String>) -> (Option<String>, Variant) {
     match rule {
-        Some(r) => (Some(short_name(&r.environment).to_owned()), WEBS.iter().position(|w| *w == r.variant.as_str()).unwrap_or(0)),
-        None => (fallback, 0),
+        Some(r) => (Some(short_name(&r.environment).to_owned()), r.variant),
+        None => (fallback, Variant::Tampered),
     }
 }
 
@@ -333,7 +370,7 @@ fn remove(s: &mut State, name: String) {
 }
 
 /// Attach `environment` (a name) on `web` to `target` (a connection or conversation; `None`: everyone).
-fn attach(s: &mut State, environment: Option<String>, web: usize, target: Option<String>) {
+fn attach(s: &mut State, environment: Option<String>, web: Variant, target: Option<String>) {
     let Some(name) = environment else {
         s.connections.message = Some(Err("pick an environment".into()));
         return;
@@ -343,7 +380,6 @@ fn attach(s: &mut State, environment: Option<String>, web: usize, target: Option
     }
     s.connections.busy = true;
     let path = s.environment_path(&name);
-    let web = WEBS[web.min(1)];
     s.net(move |b| b.arm(&path, web, target.as_deref()).map(|_| format!("{name} ({web} web) attached.")), |s, _, r| done(s, r));
 }
 
@@ -405,7 +441,7 @@ fn open_eval(s: &mut State) {
 
 fn promote(s: &mut State, session: String) {
     let c = &s.connections;
-    let (name, claim, truth, history) = (c.eval_name.text.trim().to_owned(), c.eval_claim.text.trim().to_owned(), c.eval_truth.text.trim().to_owned(), c.eval_history == 0);
+    let (name, claim, truth, history) = (c.eval_name.text.trim().to_owned(), c.eval_claim.text.trim().to_owned(), c.eval_truth.text.trim().to_owned(), c.eval_history == EvalHistory::Replay);
     if name.is_empty() || claim.is_empty() || truth.is_empty() {
         s.connections.eval_error = Some("an eval needs a name, the false claim and the truth".into());
         return;
@@ -762,7 +798,7 @@ impl Level {
         }
     }
     /// The picker's environment, its open state and its web.
-    fn slots(self, c: &mut ConnectionsScreen) -> (&mut Option<String>, &mut rune_kit::SelectState, &mut usize) {
+    fn slots(self, c: &mut ConnectionsScreen) -> (&mut Option<String>, &mut rune_kit::SelectState, &mut Variant) {
         match self {
             Level::Connection => (&mut c.attach_environment, &mut c.attach_pick, &mut c.attach_web),
             Level::Conversation => (&mut c.own_environment, &mut c.own_pick, &mut c.own_web),
@@ -803,9 +839,11 @@ fn web_picker(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: Opt
         .key(format!("{prefix}-picker"))
         .w_full()
         .gap(8.0)
-        .child(row().w_full().gap(10.0).items_end().child(col().key(format!("{prefix}-environment-field")).grow(1.0).shrink().w(0.0).child(select)).child(
-            SegmentedControl::new(&WEBS, Some(web)).label("Web").fit().on_pick(move |s: &mut State, i, _: &mut Tx| *level.slots(&mut s.connections).2 = i).build(k).key(format!("{prefix}-web")),
-        ))
+        .child(
+            row().w_full().gap(10.0).items_end().child(col().key(format!("{prefix}-environment-field")).grow(1.0).shrink().w(0.0).child(select)).child(
+                choice::segmented(web).label("Web").fit().on_pick(move |s: &mut State, i, _: &mut Tx| *level.slots(&mut s.connections).2 = Variant::at(i)).build(k).key(format!("{prefix}-web")),
+            ),
+        )
         .child(buttons)
 }
 
@@ -1100,18 +1138,21 @@ fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, con
 
     // Transcript or web log, one at a time, in the page's own scroll.
     body = body.child(
-        SegmentedControl::new(&CONVERSATION_TABS, Some(c.tab))
+        choice::segmented(c.tab)
             .label("Show")
             .as_tabs()
             .fit()
             .on_pick(|s: &mut State, i, _: &mut Tx| {
-                s.connections.tab = i;
+                s.connections.tab = ConversationTab::at(i);
                 refresh(s);
             })
             .build(k)
             .key("conversation-tabs"),
     );
-    body = body.child(if c.tab == 0 { transcript_view(s, k) } else { web_log(s, k) });
+    body = body.child(match c.tab {
+        ConversationTab::Transcript => transcript_view(s, k),
+        ConversationTab::WebLog => web_log(s, k),
+    });
     if c.eval_open {
         eval_dialog(s, k, layer, x.session.id.clone());
     }
@@ -1148,12 +1189,7 @@ fn eval_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, session: String) {
         .child(field(
             k,
             "Prompt",
-            SegmentedControl::new(&["Replay the conversation", "Last message only"], Some(c.eval_history))
-                .label("Prompt")
-                .width(None)
-                .on_pick(|s: &mut State, i, _: &mut Tx| s.connections.eval_history = i)
-                .build(k)
-                .key("eval-history"),
+            choice::segmented(c.eval_history).label("Prompt").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.eval_history = EvalHistory::at(i)).build(k).key("eval-history"),
         ));
     if let Some(e) = &c.eval_error {
         form = form.child(ui::error(k, e).key("eval-error"));

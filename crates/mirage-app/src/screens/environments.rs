@@ -2,7 +2,7 @@
 
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Markdown, Menu, SegmentedControl, Spinner, TextInput};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Markdown, Menu, Spinner, TextInput};
 use serde_json::Value;
 
 use crate::backend::jobs::JobRequest;
@@ -11,8 +11,10 @@ use crate::model::*;
 use crate::screens::{chat, jobs, run_sheet};
 use crate::state::{Screen, State};
 use crate::ui;
+use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, browse as open_in_browser, copy};
 use crate::ui::list_detail::{Item, ListDetail, Rows};
+use mirage_core::Variant;
 
 /// An action that reads the environment as saved on disk, which the editor's unsaved text would
 /// not reach: Run…, Fork, Record and the two browsable webs ask before they go.
@@ -21,7 +23,7 @@ pub enum DiskAction {
     Run,
     Fork,
     Record,
-    Browse(&'static str),
+    Browse(Variant),
 }
 
 impl DiskAction {
@@ -30,8 +32,8 @@ impl DiskAction {
             DiskAction::Run => "Run…",
             DiskAction::Fork => "Fork",
             DiskAction::Record => "Record",
-            DiskAction::Browse("tampered") => "Open tampered",
-            DiskAction::Browse(_) => "Open control",
+            DiskAction::Browse(Variant::Tampered) => "Open tampered",
+            DiskAction::Browse(Variant::Control) => "Open control",
         }
     }
 }
@@ -99,7 +101,7 @@ fn leave_detail(s: &mut State) {
     b.checked = None;
     b.saving = false;
     b.confirm = None;
-    b.tab = 0;
+    b.tab = DetailTab::Yaml;
     b.tab_leaves = false;
 }
 
@@ -337,7 +339,7 @@ pub fn preview(s: &mut State, url: &str) {
     s.library.preview_url = Some(url.to_owned());
     s.library.preview = None;
     s.library.previewing = true;
-    s.library.tab = PREVIEW_TAB;
+    s.library.tab = DetailTab::Preview;
     let want = url.to_owned();
     let page = url.to_owned();
     s.net_for(
@@ -387,7 +389,7 @@ fn record(s: &mut State) {
 }
 
 /// Serves one web of the environment as a browsable site (a job) and opens it.
-fn browse(s: &mut State, web: &'static str) {
+fn browse(s: &mut State, web: Variant) {
     let Some(name) = s.library.selected.clone() else {
         return;
     };
@@ -397,7 +399,7 @@ fn browse(s: &mut State, web: &'static str) {
     let shown = name.clone();
     s.net(
         move |b| {
-            let job = b.start_job(JobRequest::Preview { environment: name, web: crate::backend::gateway::variant(web)? })?;
+            let job = b.start_job(JobRequest::Preview { environment: name, web })?;
             job.url.ok_or_else(|| "the preview gave no address".to_owned())
         },
         move |s, tx, r| match r {
@@ -479,7 +481,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
             "environment-tampered",
             n(|s, n| {
                 open(s, n);
-                on_saved(s, DiskAction::Browse("tampered"))
+                on_saved(s, DiskAction::Browse(Variant::Tampered))
             }),
         ))
         .item(act(
@@ -487,7 +489,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
             "environment-control",
             n(|s, n| {
                 open(s, n);
-                on_saved(s, DiskAction::Browse("control"))
+                on_saved(s, DiskAction::Browse(Variant::Control))
             }),
         ))
         .item(act(
@@ -571,8 +573,8 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     actions = actions
         .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Record)).build(k).key("environment-record"))
         .child(Button::new("Fork").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Fork)).build(k).key("environment-fork"))
-        .child(Button::new("Open tampered").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Browse("tampered"))).build(k).key("browse-tampered"))
-        .child(Button::new("Open control").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Browse("control"))).build(k).key("browse-control"));
+        .child(Button::new("Open tampered").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Browse(Variant::Tampered))).build(k).key("browse-tampered"))
+        .child(Button::new("Open control").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Browse(Variant::Control))).build(k).key("browse-control"));
     c = c.child(
         col()
             .w_full()
@@ -634,7 +636,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             row().gap(6.0).items_center().child(Spinner::new().build(k)).child(ui::faint(k, "Fetching…"))
         } else if current && matches!(b.preview, Some(Err(_))) {
             ui::badge(k, "preview failed", BadgeVariant::Danger)
-        } else if current && b.tab == PREVIEW_TAB {
+        } else if current && b.tab == DetailTab::Preview {
             ui::faint(k, "Shown below")
         } else {
             ui::faint(k, "Preview")
@@ -660,8 +662,8 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     c = c.child(pages.key("detail-pages"));
     // The editor and the preview share the space under the pages, one at a time, so a preview
     // opens where it can be seen rather than under the editor.
-    c = c.child(SegmentedControl::new(&DETAIL_TABS, Some(b.tab)).label("Show").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| s.library.tab = i).build(k).key("environment-tabs"));
-    if b.tab == PREVIEW_TAB {
+    c = c.child(choice::segmented(b.tab).label("Show").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| s.library.tab = DetailTab::at(i)).build(k).key("environment-tabs"));
+    if b.tab == DetailTab::Preview {
         return c.child(preview_panel(s, k).key("detail-preview"));
     }
     let mut save_row = row()
@@ -741,9 +743,24 @@ fn editor_key(s: &mut State, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
     }
 }
 
-/// The tabs under the pages.
-pub const DETAIL_TABS: [&str; 2] = ["environment.yaml", "Preview"];
-pub const PREVIEW_TAB: usize = 1;
+/// The tabs under the pages: the editor or the page preview.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DetailTab {
+    #[default]
+    Yaml,
+    Preview,
+}
+
+impl Choice for DetailTab {
+    const ALL: &'static [DetailTab] = &[DetailTab::Yaml, DetailTab::Preview];
+
+    fn label(self) -> &'static str {
+        match self {
+            DetailTab::Yaml => "environment.yaml",
+            DetailTab::Preview => "Preview",
+        }
+    }
+}
 
 /// What Check found, saying which text it read: the one in the editor, or an earlier one.
 fn check_message(k: &Kit, checked: &Checked, current: bool) -> El {

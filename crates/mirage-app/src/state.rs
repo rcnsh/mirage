@@ -18,6 +18,7 @@ use crate::bridge::{Bridge, Generation, StreamState};
 use crate::model::*;
 use crate::screens::settings::SettingsScreen;
 use crate::settings::Settings;
+use mirage_core::Variant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -132,8 +133,8 @@ pub struct ChatScreen {
     pub new_environment_pick: SelectState,
     /// The model a new chat runs.
     pub new_model: ModelChoice,
-    pub new_engine: usize,
-    pub new_web: usize,
+    pub new_engine: crate::screens::chat::ChatEngine,
+    pub new_web: Variant,
     pub new_error: Option<String>,
     pub creating: bool,
     /// The New chat dialog is open.
@@ -161,8 +162,8 @@ pub struct ConnectionsScreen {
     pub transcript: Option<Result<Vec<Message>, String>>,
     /// The web log of the conversation shown.
     pub events: Vec<WebLogEntry>,
-    /// The conversation's view: 0 transcript, 1 web log.
-    pub tab: usize,
+    /// The conversation's view.
+    pub tab: crate::screens::connections::ConversationTab,
     pub error: Option<String>,
     pub loading: bool,
     /// The New connection dialog is open, the name typed in it, and why Create failed.
@@ -176,12 +177,12 @@ pub struct ConnectionsScreen {
     pub attach_editing: bool,
     pub attach_environment: Option<String>,
     pub attach_pick: SelectState,
-    pub attach_web: usize,
+    pub attach_web: Variant,
     /// The same for the conversation shown (seeded when it is selected).
     pub own_editing: bool,
     pub own_environment: Option<String>,
     pub own_pick: SelectState,
-    pub own_web: usize,
+    pub own_web: Variant,
     /// Which of [`crate::screens::connections::CLIENTS`] the setup panel shows.
     pub client_kind: usize,
     /// The selected connection's setup; None while it loads (no Copy then, so nothing stale is
@@ -213,8 +214,7 @@ pub struct ConnectionsScreen {
     pub eval_name: TextEdit,
     pub eval_claim: TextEdit,
     pub eval_truth: TextEdit,
-    /// 0: replay the conversation so far; 1: ask its last message fresh.
-    pub eval_history: usize,
+    pub eval_history: crate::screens::connections::EvalHistory,
     pub eval_error: Option<String>,
 }
 
@@ -258,8 +258,8 @@ pub struct LibraryScreen {
     pub confirm: Option<crate::screens::environments::DiskAction>,
     /// What changed on disk under unsaved edits (opened → on disk now).
     pub conflict_diff: DiffState,
-    /// Under the pages: 0 the editor, 1 the page preview.
-    pub tab: usize,
+    /// Under the pages: the editor or the page preview.
+    pub tab: crate::screens::environments::DetailTab,
     /// Esc was pressed in the YAML editor: its next Tab moves focus on instead of indenting.
     pub tab_leaves: bool,
     /// The New environment dialog is open, the name typed in it, and why Create failed.
@@ -351,8 +351,8 @@ impl State {
                 new_environment: None,
                 new_environment_pick: SelectState::default(),
                 new_model: ModelChoice::new("sonnet-5-5"),
-                new_engine: 0,
-                new_web: 0,
+                new_engine: Default::default(),
+                new_web: Variant::Tampered,
                 new_error: None,
                 creating: false,
                 new_open: false,
@@ -368,7 +368,7 @@ impl State {
                 conversation: None,
                 transcript: None,
                 events: Vec::new(),
-                tab: 0,
+                tab: Default::default(),
                 error: None,
                 loading: false,
                 new_open: false,
@@ -378,11 +378,11 @@ impl State {
                 attach_editing: false,
                 attach_environment: None,
                 attach_pick: SelectState::default(),
-                attach_web: 0,
+                attach_web: Variant::Tampered,
                 own_editing: false,
                 own_environment: None,
                 own_pick: SelectState::default(),
-                own_web: 0,
+                own_web: Variant::Tampered,
                 client_kind: 0,
                 setup: None,
                 setup_for: Generation::default(),
@@ -398,7 +398,7 @@ impl State {
                 eval_name: TextEdit::new(""),
                 eval_claim: TextEdit::new(""),
                 eval_truth: TextEdit::new(""),
-                eval_history: 0,
+                eval_history: Default::default(),
                 eval_error: None,
             },
             runs: RunsScreen {
@@ -428,7 +428,7 @@ impl State {
                 checked: None,
                 confirm: None,
                 conflict_diff: DiffState::new(Vec::new()),
-                tab: 0,
+                tab: Default::default(),
                 tab_leaves: false,
                 new_open: false,
                 new_name: TextEdit::new(""),

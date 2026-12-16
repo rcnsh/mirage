@@ -151,7 +151,7 @@ fn forms_belong_to_what_is_selected() {
     assert!(rt.find("eval-name").is_some());
     assert_eq!(rt.state.connections.eval_name.text, "", "the dialog opens empty under the second conversation");
     // Its own-web picker starts at the web it reads (control), not the first one's.
-    assert_eq!(rt.state.connections.own_web, 1);
+    assert_eq!(rt.state.connections.own_web, mirage_core::Variant::Control);
 
     // The connection picker shows the selected connection's environment.
     let mut rt = scene_with("connections", (1280.0, 800.0), |s| {
@@ -169,7 +169,7 @@ fn forms_belong_to_what_is_selected() {
     rt.click("connection-terminal");
     rt.frame(DT);
     assert_eq!(rt.state.connections.attach_environment.as_deref(), Some("fake-reviews"));
-    assert_eq!(rt.state.connections.attach_web, 1);
+    assert_eq!(rt.state.connections.attach_web, mirage_core::Variant::Control);
     rt.click("attach-change");
     rt.frame(DT);
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("fake-reviews") && e.rect[1] >= rect(&rt, "attach-picker")[1]), "the picker shows fake-reviews");
@@ -1561,7 +1561,7 @@ fn the_keyboard_reaches_a_second_page_and_its_preview() {
     let mut rt = scene_with("environments", (1280.0, 1400.0), |s| {
         s.library.preview_url = None;
         s.library.preview = None;
-        s.library.tab = 0;
+        s.library.tab = mirage_app::screens::environments::DetailTab::Yaml;
     });
     let rows = row_keys(&rt, "page-rows");
     assert!(rows.len() >= 2, "{rows:?}");
@@ -1572,7 +1572,7 @@ fn the_keyboard_reaches_a_second_page_and_its_preview() {
     press(&mut rt, rune::Key::Enter);
     let url = rt.state.library.detail.as_ref().unwrap().pages()[1].url.clone();
     assert_eq!(rt.state.library.preview_url.as_deref(), Some(url.as_str()), "Return previews it");
-    assert_eq!(rt.state.library.tab, mirage_app::screens::environments::PREVIEW_TAB, "on the Preview tab");
+    assert_eq!(rt.state.library.tab, mirage_app::screens::environments::DetailTab::Preview, "on the Preview tab");
     assert!(rt.find("detail-preview").is_some());
     press(&mut rt, rune::Key::Tab);
     assert!(!focused(&rt).map(|e| e.path).unwrap_or_default().contains("page-rows/"), "one Tab leaves the pages");
@@ -1580,7 +1580,7 @@ fn the_keyboard_reaches_a_second_page_and_its_preview() {
 
 #[test]
 fn the_yaml_editor_is_named_and_esc_lets_tab_leave_it() {
-    let mut rt = scene_with("environments", (1280.0, 1400.0), |s| s.library.tab = 0);
+    let mut rt = scene_with("environments", (1280.0, 1400.0), |s| s.library.tab = mirage_app::screens::environments::DetailTab::Yaml);
     let editor = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.focused && e.path.contains("/yaml")).map(|e| (e.key, e.accessible_name.or(e.label)));
     let mut found = None;
     for _ in 0..40 {
@@ -1650,7 +1650,7 @@ fn audit(rt: &Runtime<State>, scene: &str) -> Vec<String> {
 #[test]
 fn the_keyboard_reaches_the_preview_and_scrolls_it() {
     let mut rt = scene_with("environments", (1280.0, 1400.0), |s| {
-        s.library.tab = mirage_app::screens::environments::PREVIEW_TAB;
+        s.library.tab = mirage_app::screens::environments::DetailTab::Preview;
         // A page longer than its frame.
         if let Some(Ok(p)) = &mut s.library.preview {
             p.tampered.document = Some((0..80).map(|i| format!("Paragraph {i} of the page.\n\n")).collect());

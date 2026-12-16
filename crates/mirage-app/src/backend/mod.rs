@@ -498,9 +498,8 @@ impl Backend {
         Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), base_url, claude, shell, claude_vars, lines, claude_home })
     }
 
-    pub fn arm(&self, environment: &str, web: &str, session: Option<&str>) -> Result<Rule, String> {
-        let variant = gateway::variant(web)?;
-        self.running_gateway()?.arm(environment, variant, session, None).map_err(err)
+    pub fn arm(&self, environment: &str, web: Variant, session: Option<&str>) -> Result<Rule, String> {
+        self.running_gateway()?.arm(environment, web, session, None).map_err(err)
     }
 
     /// Removes one rule, or every rule the user armed.
@@ -1348,7 +1347,7 @@ mod tests {
         s.gateway.upstream = "http://127.0.0.1:9".into();
         b.apply_settings(s.clone()).unwrap();
         b.start_gateway().unwrap();
-        b.arm(environment.path().to_str().unwrap(), "tampered", Some("sess")).unwrap();
+        b.arm(environment.path().to_str().unwrap(), Variant::Tampered, Some("sess")).unwrap();
         assert_eq!(b.gateway_info().armed, 1);
         b.pause_gateway();
         b.start_gateway().unwrap();

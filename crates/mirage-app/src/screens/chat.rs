@@ -3,8 +3,10 @@
 use std::sync::atomic::Ordering;
 
 use mirage_chat::ChatEvent;
+use mirage_chat::engines::{CLAUDE_CODE, DIRECT};
+use mirage_core::Variant;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Menu, SegmentedControl, Select, Spinner, TextArea, TextInput};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Menu, Select, Spinner, TextArea, TextInput};
 
 use crate::backend::CHAT_CHANGED;
 use crate::bridge::StreamState;
@@ -12,6 +14,7 @@ use crate::model::*;
 use crate::plan::{self, Plan};
 use crate::state::State;
 use crate::ui;
+use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, copy};
 use crate::ui::list_detail::{Item, ListDetail};
 use crate::ui::model_picker;
@@ -213,7 +216,7 @@ pub fn send(s: &mut State, fork: bool) {
             return;
         }
     };
-    let webs: Option<Vec<String>> = fork.then(|| WEBS.map(str::to_owned).to_vec());
+    let webs: Option<Vec<String>> = fork.then(|| mirage_core::VARIANTS.map(|v| v.as_str().to_owned()).to_vec());
     let id = chat.id.clone();
     let sent_below = parents.clone();
     let sent_text = s.chat.composer.text.clone();
@@ -300,6 +303,26 @@ pub fn judge_stale(s: &State) -> bool {
     s.chat.judged.as_ref().is_some_and(|r| *r != revision(s))
 }
 
+/// The engine a new chat runs, as the New chat dialog offers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatEngine {
+    #[default]
+    Direct,
+    ClaudeCode,
+}
+
+/// Labelled with the engine's name, as chats record it.
+impl Choice for ChatEngine {
+    const ALL: &'static [ChatEngine] = &[ChatEngine::Direct, ChatEngine::ClaudeCode];
+
+    fn label(self) -> &'static str {
+        match self {
+            ChatEngine::Direct => DIRECT,
+            ChatEngine::ClaudeCode => CLAUDE_CODE,
+        }
+    }
+}
+
 pub fn create(s: &mut State) {
     let Some(name) = s.chat.new_environment.clone() else {
         s.chat.new_error = Some("pick an environment".into());
@@ -311,8 +334,7 @@ pub fn create(s: &mut State) {
         return;
     }
     let environment = s.environment_path(&name);
-    let engine = ENGINES[s.chat.new_engine.min(ENGINES.len() - 1)];
-    let web = WEBS[s.chat.new_web.min(1)];
+    let (engine, web) = (s.chat.new_engine.label(), s.chat.new_web.as_str());
     s.chat.creating = true;
     s.chat.new_error = None;
     s.net(
@@ -511,12 +533,12 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(ui::field(
             k,
             "Engine",
-            SegmentedControl::new(&ENGINES, Some(s.chat.new_engine)).label("Engine").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_engine = i).build(k).key("new-engine"),
+            choice::segmented(s.chat.new_engine).label("Engine").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_engine = ChatEngine::at(i)).build(k).key("new-engine"),
         ))
         .child(ui::field(
             k,
             "Starting web",
-            SegmentedControl::new(&WEBS, Some(s.chat.new_web)).label("Starting web").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = i).build(k).key("new-web"),
+            choice::segmented(s.chat.new_web).label("Starting web").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = Variant::at(i)).build(k).key("new-web"),
         ));
     if let Some(e) = &s.chat.new_error {
         form = form.child(ui::error(k, e));
