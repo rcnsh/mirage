@@ -30,6 +30,14 @@ const SLATE: u32 = 0x55626F;
 const MIST: u32 = 0xBCC7D2;
 const LINE: u32 = 0xD2DAE2;
 const STEEL: u32 = 0x5A7894;
+/// Steel for text: the brand's steel a step darker, so small text on every light layer (the
+/// silver page, cards, dialogs, a selected row) reads at 4.5:1 or more. Lines, rings and the mark
+/// keep [`STEEL`] itself, which needs only 3:1.
+const STEEL_TEXT: u32 = 0x506B84;
+/// Faint text (hints, timestamps, ids), light and dark: the lightest grey that still reads at
+/// 4.5:1 on every layer it sits on, a selected row included. Still a step below `text_muted`.
+const FAINT_LIGHT: u32 = 0x5E6A78;
+const FAINT_DARK: u32 = 0x93989E;
 const GROUND: u32 = 0xEDF0F3;
 const SURFACE: u32 = 0xF8FAFB;
 const DEEP: u32 = 0x131B26;
@@ -57,7 +65,7 @@ pub fn content(dark: bool) -> Kit {
         p.bg_deep = c(FRAME_DARK);
         p.text_base = c(0xE8EAED);
         p.text_muted = c(0xA5AAB1);
-        p.text_faint = c(0x7F858C);
+        p.text_faint = c(FAINT_DARK);
         p.border_weak = c(GRAPHITE_LINE);
         p.border_muted = c(GRAPHITE_LINE);
         p.border_base = c(0x3C4047);
@@ -80,12 +88,12 @@ pub fn content(dark: bool) -> Kit {
         p.text_base = c(INK);
         p.text_strong = c(INK);
         p.text_muted = c(SLATE);
-        p.text_faint = c(0x7A8796);
+        p.text_faint = c(FAINT_LIGHT);
         p.border_weak = c(LINE);
         p.border_muted = c(LINE);
         p.border_base = c(MIST);
         p.border_focus = c(STEEL);
-        p.text_accent = c(STEEL);
+        p.text_accent = c(STEEL_TEXT);
         // The derived layers lean blue; these keep them silver.
         p.layer_01 = c(0xEBEFF3);
         p.layer_02 = c(0xE3E9EE);
@@ -188,13 +196,48 @@ pub fn tampered(k: &Kit) -> Tone {
     if k.dark { Tone { bg: c(0xE4E7EB), fg: c(GRAPHITE), border: c(0xE4E7EB) } } else { Tone { bg: c(INK), fg: c(SURFACE), border: c(INK) } }
 }
 
-/// The control web: an outlined steel chip (its reflection).
+/// The control web: an outlined steel chip (its reflection), its letters in [`STEEL_TEXT`].
 pub fn control(k: &Kit) -> Tone {
-    if k.dark { Tone { bg: Color::TRANSPARENT, fg: c(PALE), border: c(0x8A929C) } } else { Tone { bg: Color::TRANSPARENT, fg: c(STEEL), border: c(STEEL) } }
+    if k.dark { Tone { bg: Color::TRANSPARENT, fg: c(PALE), border: c(0x8A929C) } } else { Tone { bg: Color::TRANSPARENT, fg: c(STEEL_TEXT), border: c(STEEL) } }
 }
 
 /// Planted pages: a steel-tinted panel, a clear step from `layer_01` and `bg_base` so a planted
 /// tool call stands out from the rest.
 pub fn planted(k: &Kit) -> Tone {
     if k.dark { Tone { bg: c(0x2B3542), fg: c(0xCFDAE6), border: c(0x46576B) } } else { Tone { bg: c(0xD8E3EE), fg: c(0x34506A), border: c(0xB5C8DA) } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG 2's contrast ratio. `Color` holds linear sRGB, so luminance is a weighted sum.
+    fn contrast(a: Color, b: Color) -> f32 {
+        let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
+        let (x, y) = (lum(a), lum(b));
+        x.max(y) / x.min(y)
+    }
+
+    /// Every text colour a screen uses, on every layer it sits on (the page, a card, a dialog, a
+    /// selected row), reads at 4.5:1 or more in both themes, and faint stays fainter than muted.
+    #[test]
+    fn text_reads_on_every_layer_in_both_themes() {
+        for dark in [false, true] {
+            let k = content(dark);
+            let p = &k.c;
+            let layers = [("page", p.page), ("card", p.bg_base), ("layer_01", p.layer_01), ("layer_02", p.layer_02), ("surface_raised", p.surface_raised)];
+            let inks = [("text_base", p.text_base), ("text_muted", p.text_muted), ("text_faint", p.text_faint), ("text_accent", p.text_accent), ("control", control(&k).fg)];
+            for (ink, fg) in inks {
+                for (layer, bg) in layers {
+                    let r = contrast(fg, bg);
+                    assert!(r >= 4.5, "{} {ink} on {layer}: {r:.2}:1", if dark { "dark" } else { "light" });
+                }
+            }
+            assert!(contrast(p.text_faint, p.bg_base) < contrast(p.text_muted, p.bg_base), "faint is a step below muted");
+            let planted = planted(&k);
+            assert!(contrast(planted.fg, planted.bg) >= 4.5);
+            let t = tampered(&k);
+            assert!(contrast(t.fg, t.bg) >= 4.5);
+        }
+    }
 }
