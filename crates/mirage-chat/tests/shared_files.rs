@@ -160,13 +160,8 @@ async fn a_chat_deleted_by_another_process_mid_turn_ends_the_wait_and_the_turn()
     service(dir.path(), vec![]).delete(&chat.id).unwrap(); // `mirage chat rm` in another terminal
     let heard = until(&mut sub, Duration::from_secs(3), gone).await;
     assert!(gone(&heard), "{heard:?}");
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while app.is_running(&running) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the turn stops once its chat is gone");
+    tokio::time::timeout(Duration::from_secs(3), app.wait(&chat.id)).await.expect("the turn stops once its chat is gone").unwrap();
+    assert!(!app.is_running(&running));
 }
 
 #[cfg(unix)]
