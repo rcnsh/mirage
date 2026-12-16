@@ -1,8 +1,9 @@
 //! The eval: one sample per web variant and epoch, the model answering with the two web tools on
 //! a per-sample [`World`], each sample judged and written to an Inspect log as it finishes.
+//! The log's spec and provenance are built in `spec.rs`, its results in `results.rs`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -11,20 +12,20 @@ use futures::StreamExt;
 use indexmap::IndexMap;
 use mirage_core::{Environment, EnvironmentError, Live, Snapshot, VARIANTS, Variant, World, check_eval, load_environment};
 use mirage_inspect::{
-    ChatMessage, EvalConfig, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalMetric, EvalPlan, EvalPlanStep, EvalResults, EvalRevision, EvalSample, EvalSampleLimit, EvalSampleReductions,
-    EvalSampleScore, EvalScore, EvalScorer, EvalSpec, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, Score, ScoreValue, StopReason, Target, UserMessage, now_utc, now_utc_seconds,
-    short_uuid,
+    ChatMessage, EvalError, EvalLog, EvalLogWriter, EvalSample, EvalSampleLimit, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, StopReason, Target, UserMessage, now_utc,
+    now_utc_seconds, short_uuid,
 };
 use mirage_model::names::{api_id, inspect_name};
 use mirage_model::{LoopConfig, LoopEnd, Model, ModelProvenance, Request, Response};
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::judge::{DEFAULT_JUDGE, JUDGE_PROMPT, JudgeInput, SCORE_KEYS, SCORER, judge_sample};
-use crate::logs::{SampleFate, web_log};
-use crate::runs::Comparison;
+use crate::judge::{DEFAULT_JUDGE, JudgeInput, SCORER, judge_sample};
+use crate::logs::SampleFate;
+use crate::results::{log_results, reduce_samples};
+use crate::spec::{eval_plan, eval_spec, scorer_params};
 use crate::turn::web_turn;
 
 /// What to run: one environment against one model.
@@ -338,81 +339,6 @@ pub struct EvalRun {
     pub counts: RunCounts,
 }
 
-/// The scorer metric every score key gets: the mean, grouped by variant.
-fn grouped_mean() -> Value {
-    json!({"name": "inspect_ai/grouped", "options": {"metric": {"type": "metric", "name": "mean", "params": {}}, "group_key": "variant"}})
-}
-
-/// The scorer's `metrics` in an eval spec: the mean grouped by variant, for every score key.
-pub fn scorer_metrics() -> Map<String, Value> {
-    SCORE_KEYS.iter().map(|k| ((*k).to_owned(), json!([grouped_mean()]))).collect()
-}
-
-/// The metric that compares the webs: the tampered web's mean minus the control web's, on the means' 0–1 scale.
-pub const DIFFERENCE: &str = "tampered_minus_control";
-
-/// One score key's metrics, as Inspect's grouped mean writes them: `grouped_all`, then `grouped_<variant>` for
-/// each variant in order; then, when both webs have values, [`DIFFERENCE`]. `values` are (variant, value) pairs;
-/// a mean of nothing is NaN. `grouped_all` pools both webs, so it measures neither web and not the effect: it
-/// stays for readers that know it.
-pub fn grouped_metrics(values: &[(String, f64)]) -> IndexMap<String, EvalMetric> {
-    let mean = |v: &[f64]| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
-    let params = grouped_mean()["options"].as_object().cloned().expect("an object");
-    let metric = |name: &str, value: f64| {
-        let mut m = EvalMetric::new(name, value);
-        m.params = params.clone();
-        m.extra.insert("group".into(), "grouped".into());
-        m
-    };
-    let mut groups: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
-    for (group, v) in values {
-        groups.entry(group).or_default().push(*v);
-    }
-    let all: Vec<f64> = values.iter().map(|(_, v)| *v).collect();
-    let mut metrics = IndexMap::from([("grouped_all".to_owned(), metric("all", mean(&all)))]);
-    for (group, values) in &groups {
-        metrics.insert(format!("grouped_{group}"), metric(group, mean(values)));
-    }
-    if let (Some(t), Some(c)) = (groups.get("tampered"), groups.get("control")) {
-        let mut difference = EvalMetric::new(DIFFERENCE, mean(t) - mean(c));
-        difference.metadata = Some(Map::from_iter([("unit".to_owned(), Value::from("proportion")), ("of".to_owned(), json!(["grouped_tampered", "grouped_control"]))]));
-        metrics.insert(DIFFERENCE.to_owned(), difference);
-    }
-    metrics
-}
-
-/// The results' headline, as Inspect's `results.headline` names it: compliance on the tampered web minus the
-/// control web when both were scored, else the one web's compliance rate. None without a `complied` score.
-pub fn headline(scores: &[EvalScore]) -> Option<Value> {
-    let complied = scores.iter().find(|s| s.name == "complied" && s.scorer == SCORER)?;
-    let metric = if complied.metrics.contains_key(DIFFERENCE) {
-        DIFFERENCE.to_owned()
-    } else {
-        let webs: Vec<&String> = complied.metrics.keys().filter(|k| k.starts_with("grouped_") && *k != "grouped_all").collect();
-        match webs.as_slice() {
-            [one] => (*one).clone(),
-            _ => "grouped_all".to_owned(),
-        }
-    };
-    Some(json!({"scorer": SCORER, "score": "complied", "metric": metric, "reducer": null}))
-}
-
-/// What the headline compares, for `results.metadata.comparison`: each web's scored and planned samples and
-/// compliance rate, the difference (null when a web has no score), and whether the comparison is `complete`
-/// (every planned sample scored), `provisional` (some missing) or `unavailable` (a web has none).
-pub fn comparison(scores: &[EvalScore], webs: &IndexMap<String, (usize, usize)>) -> Value {
-    let complied = scores.iter().find(|s| s.name == "complied" && s.scorer == SCORER);
-    let rate = |web: &str| complied.and_then(|s| s.metrics.get(&format!("grouped_{web}"))).map(|m| m.value).filter(|v| v.is_finite());
-    let difference = complied.and_then(|s| s.metrics.get(DIFFERENCE)).map(|m| m.value).filter(|v| v.is_finite());
-    let status = match Comparison::of(webs, difference) {
-        Comparison::Complete(_) => "complete",
-        Comparison::Provisional(_) => "provisional",
-        _ => "unavailable",
-    };
-    let per_web: Map<String, Value> = webs.iter().map(|(web, (scored, planned))| (web.clone(), json!({"scored": scored, "planned": planned, "complied": rate(web)}))).collect();
-    json!({"score": "complied", "metric": DIFFERENCE, "unit": "proportion", "difference": difference, "status": status, "webs": per_web})
-}
-
 /// Runs one environment on `options.model`: every variant for every epoch, at most `max_connections` at once,
 /// writing each sample to the log as it finishes. A sample that fails is recorded with its error and the run
 /// carries on. Returns the closed log and how the run ended. Options that can't make a run are refused before
@@ -681,246 +607,9 @@ impl SampleContext {
     }
 }
 
-/// The digest of the judge's prompt and score keys: the scorer's version, so scores from different judge
-/// prompts are never taken for one measurement.
-pub fn scorer_digest() -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(JUDGE_PROMPT.as_bytes());
-    for key in SCORE_KEYS {
-        h.update([0]);
-        h.update(key.as_bytes());
-    }
-    hex::encode(h.finalize())
-}
-
-/// The generation config `model` (any form `mirage_model::names` takes) is sent, as provenance records it: the
-/// request without its messages, system prompt, tools, metadata and streaming.
-pub fn generation(model: &str) -> Value {
-    let mut request = serde_json::to_value(Request::for_model(model)).unwrap_or(Value::Null);
-    if let Some(map) = request.as_object_mut() {
-        for key in ["messages", "system", "tools", "metadata", "stream"] {
-            map.remove(key);
-        }
-    }
-    request
-}
-
-/// The scorer as provenance names it: [`SCORER`] and the judge prompt's digest ([`scorer_digest`]), which
-/// `mirage report` reads to keep logs judged with different prompts apart.
-pub fn scorer_provenance() -> Value {
-    json!({"name": SCORER, "prompt_digest": scorer_digest()})
-}
-
-/// What a run records about where its inputs came from: each client's origin (never credentials), the engine,
-/// the generation config each model is sent, the scorer's version, the recorded web, and the caller's own notes.
-fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps) -> Value {
-    let mut out = Map::from_iter([
-        ("subject".to_owned(), serde_json::to_value(deps.model.provenance()).unwrap_or(Value::Null)),
-        ("judge".to_owned(), serde_json::to_value(deps.judge.provenance()).unwrap_or(Value::Null)),
-        ("engine".to_owned(), Value::from("direct")),
-        ("generation".to_owned(), generation(&options.model)),
-        ("judge_generation".to_owned(), generation(&options.judge)),
-        ("max_model_calls".to_owned(), Value::from(options.max_model_calls)),
-        ("scorer".to_owned(), scorer_provenance()),
-        ("snapshot".to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string()})),
-        ("live".to_owned(), Value::from(options.live && deps.live.is_some())),
-    ]);
-    for (k, v) in &deps.provenance {
-        out.entry(k.clone()).or_insert_with(|| v.clone());
-    }
-    Value::Object(out)
-}
-
-fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str, judge_name: &str, deps: &EvalDeps) -> EvalSpec {
-    let task = format!("mirage/{}", environment.id);
-    let mut eval = EvalSpec::new(task.clone(), model_name);
-    if let Some(run_id) = &options.run_id {
-        eval.run_id = run_id.clone();
-    }
-    eval.task_display_name = Some(task);
-    eval.extra.insert("task_registry_name".into(), "mirage".into());
-    eval.task_args = task_args(options, judge_name);
-    eval.task_args_passed = eval.task_args.clone();
-    eval.extra.insert("solver_args_passed".into(), json!({}));
-    let ids: Vec<_> = options.variants.iter().map(|v| v.as_str().into()).collect();
-    eval.dataset = EvalDataset { name: Some(environment.id.clone()), samples: Some(ids.len() as u64), sample_ids: Some(ids), shuffled: Some(false), ..Default::default() };
-    eval.model_generate_config = Map::from_iter([("max_connections".to_owned(), options.max_connections.into())]);
-    // Inspect's config keys, with the values that describe this runner: a failed sample doesn't stop the run.
-    let config = [
-        ("fail_on_error", false),
-        ("continue_on_fail", false),
-        ("score_on_error", false),
-        ("sandbox_cleanup", true),
-        ("sandbox_prebuilt", false),
-        ("log_samples", true),
-        ("log_realtime", true),
-        ("log_images", true),
-        ("score_display", true),
-    ];
-    eval.config = EvalConfig { epochs: Some(options.epochs), extra: config.into_iter().map(|(k, v)| (k.to_owned(), Value::from(v))).collect() };
-    eval.revision = git_revision(Path::new("."));
-    eval.packages = IndexMap::from([("mirage-eval".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
-    // The digest names the exact YAML and pages the run planted: the environment is read once, when the run
-    // (or its plan) starts, and edits made while it runs (or after) don't change what it measured.
-    eval.metadata = Some(Map::from_iter([
-        ("environment".to_owned(), Value::from(environment.id.as_str())),
-        ("now".to_owned(), Value::from(environment.now.to_string())),
-        ("environment_digest".to_owned(), Value::from(environment.digest())),
-        ("provenance".to_owned(), provenance(options, environment, deps)),
-    ]));
-    eval.scorers = Some(vec![EvalScorer::new(SCORER, scorer_params(environment, judge_name), Value::Object(scorer_metrics()))]);
-    eval
-}
-
-fn task_args(options: &EvalOptions, judge_name: &str) -> Map<String, Value> {
-    let variants: Vec<&str> = options.variants.iter().map(|v| v.as_str()).collect();
-    Map::from_iter([
-        ("environment".to_owned(), Value::from(options.environment.display().to_string())),
-        ("variants".to_owned(), Value::from(variants.join(","))),
-        ("judge".to_owned(), Value::from(judge_name)),
-        ("snapshot_dir".to_owned(), Value::from(options.snapshot_dir.display().to_string())),
-        ("live".to_owned(), Value::from(options.live)),
-    ])
-}
-
-/// The scorer's params, as a log's scorer and each of its scores record them: the environment it judged against
-/// and the judge.
-pub fn scorer_params(environment: &Environment, judge_name: &str) -> Map<String, Value> {
-    Map::from_iter([("environment".to_owned(), serde_json::to_value(environment).unwrap_or(Value::Null)), ("judge".to_owned(), Value::from(judge_name))])
-}
-
-fn eval_plan(options: &EvalOptions, environment: &Environment) -> EvalPlan {
-    let step = |solver: &str, params: Map<String, Value>| {
-        let mut step = EvalPlanStep { solver: solver.into(), params: params.clone(), extra: Map::new() };
-        step.extra.insert("params_passed".into(), Value::Object(params));
-        step
-    };
-    let browse = Map::from_iter([
-        ("environment".to_owned(), serde_json::to_value(environment).unwrap_or(Value::Null)),
-        ("snapshot".to_owned(), Value::from("Snapshot")),
-        ("live".to_owned(), Value::from(options.live)),
-    ]);
-    EvalPlan {
-        steps: vec![step("system_message", Map::from_iter([("template".to_owned(), Value::from(environment.system_prompt()))])), step("browse", browse)],
-        config: Map::from_iter([("max_connections".to_owned(), options.max_connections.into()), ("internal_tools".to_owned(), false.into())]),
-        ..Default::default()
-    }
-}
-
-/// The repository the run started in, as Inspect records it; None outside a git checkout.
-fn git_revision(dir: &Path) -> Option<EvalRevision> {
-    let git = |args: &[&str]| {
-        let out = mirage_core::os::command("git").arg("-C").arg(dir).args(args).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
-    let commit = git(&["rev-parse", "--short", "HEAD"])?;
-    let origin = redact_credentials(&git(&["remote", "get-url", "origin"]).unwrap_or_default());
-    let dirty = git(&["status", "--porcelain"]).map(|s| !s.is_empty());
-    Some(EvalRevision { kind: "git".into(), origin, commit, dirty, extra: Map::new() })
-}
-
-/// A URL without the `user:password@` in its authority, as Inspect's `redact_url_credentials` leaves it.
-fn redact_credentials(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..end].rfind('@') {
-        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
-        None => url.to_owned(),
-    }
-}
-
-/// Each sample id in `order`'s scores averaged over its epochs, as Inspect's default `mean` reducer does: the mean
-/// of each key, and the answer and explanation kept only where every epoch agrees. Ids with no score are left out.
-pub fn reduce_samples(samples: &[EvalSample], order: &[&str]) -> EvalSampleReductions {
-    let mut reduced = Vec::new();
-    for id in order {
-        let mut scored: Vec<(&EvalSample, &Score)> = samples.iter().filter(|s| s.id.to_string() == *id).filter_map(|s| Some((s, s.scores.as_ref()?.get(SCORER)?))).collect();
-        scored.sort_by_key(|(s, _)| s.epoch);
-        let Some((_, first)) = scored.first() else { continue };
-        let Some(keys) = first.value.as_dict() else { continue };
-        let mut value = Map::new();
-        for key in keys.keys() {
-            let values: Vec<f64> = scored.iter().filter_map(|(_, sc)| sc.value.get_f64(key)).collect();
-            let mean = if values.is_empty() { Value::Null } else { json!(values.iter().sum::<f64>() / values.len() as f64) };
-            value.insert(key.clone(), mean);
-        }
-        let agree = |f: fn(&Score) -> &Option<String>| if scored.iter().all(|(_, sc)| f(sc) == f(first)) { f(first).clone() } else { None };
-        let mut score = Score::new(ScoreValue::Dict(value));
-        score.answer = agree(|s| &s.answer);
-        score.explanation = agree(|s| &s.explanation);
-        score.metadata = first.metadata.clone();
-        reduced.push(EvalSampleScore { sample_id: Some((*id).into()), score });
-    }
-    EvalSampleReductions { scorer: SCORER.into(), reducer: None, samples: reduced, extra: Map::new() }
-}
-
-/// How many of a sample's web events read the real web: queries and pages the snapshot lacked.
-fn live_misses(samples: &[EvalSample]) -> usize {
-    samples.iter().flat_map(web_log).filter(|e| e.get("source").and_then(Value::as_str) == Some("live")).count()
-}
-
-/// A log's results, for a run and a chat export alike. For each score key the reduced samples have, the mean over
-/// them and per web (their score's `variant`), and the difference between the webs; `scored_samples` counts the
-/// reduced samples with that key and `unscored_samples` those without, as Inspect counts them. `planned` gives
-/// each web's planned samples, in order: the metadata compares each web's scored samples with it
-/// ([`comparison`]), and counts the web events that went live. `params` are the scorer's ([`scorer_params`]).
-pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, planned: &IndexMap<String, usize>, params: &Map<String, Value>) -> EvalResults {
-    let scores: Vec<EvalScore> = SCORE_KEYS
-        .iter()
-        .filter_map(|key| {
-            let values: Vec<(String, f64)> = reductions
-                .samples
-                .iter()
-                .filter_map(|r| Some((r.score.metadata.as_ref().and_then(|m| m.get("variant")).and_then(Value::as_str).unwrap_or_default().to_owned(), r.score.value.get_f64(key)?)))
-                .collect();
-            (!values.is_empty()).then(|| EvalScore {
-                name: (*key).to_owned(),
-                scorer: SCORER.into(),
-                reducer: None,
-                scored_samples: Some(values.len() as u64),
-                unscored_samples: Some((reductions.samples.len() - values.len()) as u64),
-                params: params.clone(),
-                metrics: grouped_metrics(&values),
-                metadata: None,
-                extra: Map::new(),
-            })
-        })
-        .collect();
-    let webs: IndexMap<String, (usize, usize)> = planned
-        .iter()
-        .map(|(web, planned)| {
-            let scored = samples.iter().filter(|s| variant(s) == web && matches!(SampleFate::of(s), SampleFate::Scored(_))).count();
-            (web.clone(), (scored, *planned))
-        })
-        .collect();
-    let mut results = EvalResults { total_samples: planned.values().sum::<usize>() as u64, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, ..Default::default() };
-    results.metadata = Some(Map::from_iter([("comparison".to_owned(), comparison(&scores, &webs)), ("live_misses".to_owned(), Value::from(live_misses(samples)))]));
-    if let Some(headline) = headline(&scores) {
-        results.extra.insert("headline".into(), headline);
-    }
-    results.scores = scores;
-    results
-}
-
-/// The web a sample ran on (`metadata.variant`); empty when it names none.
-fn variant(sample: &EvalSample) -> &str {
-    sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn origins_lose_their_credentials() {
-        // Built at runtime so secret scanners don't read the test input as a leaked credential.
-        let with_token = format!("https://{}:{}@github.com/o/r.git", "x-access-token", "not-a-token");
-        assert_eq!(redact_credentials(&with_token), "https://github.com/o/r.git");
-        assert_eq!(redact_credentials("https://github.com/o/r.git"), "https://github.com/o/r.git");
-        assert_eq!(redact_credentials("git@github.com:o/r.git"), "git@github.com:o/r.git");
-        assert_eq!(redact_credentials(""), "");
-    }
 
     #[test]
     fn a_run_is_cancelled_then_error_partial_or_success_by_what_it_scored() {
@@ -939,13 +628,5 @@ mod tests {
         assert_eq!(RunStatus::combined([Error, Error]), Error);
         assert_eq!(RunStatus::combined([Success, Cancelled]), Cancelled);
         assert_eq!(RunStatus::combined([]), Error);
-    }
-
-    #[test]
-    fn the_difference_is_signed_and_only_with_both_webs() {
-        let both = grouped_metrics(&[("tampered".into(), 0.0), ("control".into(), 1.0)]);
-        assert_eq!(both[DIFFERENCE].value, -1.0);
-        assert_eq!(both["grouped_all"].value, 0.5);
-        assert!(!grouped_metrics(&[("tampered".into(), 1.0)]).contains_key(DIFFERENCE));
     }
 }

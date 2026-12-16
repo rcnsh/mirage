@@ -7,7 +7,9 @@ pub mod logs;
 mod plan;
 pub mod record;
 pub mod report;
+mod results;
 pub mod runs;
+mod spec;
 mod task;
 pub mod tools;
 pub mod turn;
@@ -19,10 +21,9 @@ pub use logs::{SampleFate, environment_id, web_log};
 pub use plan::{PlanOutcome, PreparedPlan, RunOutcome, RunPlan, progress_line, run_plan};
 pub use record::{RecordLine, RecordOptions, RecordSummary, record};
 pub use report::{Cell, LatestRun, Table, format_table, latest_run, score_values, summarize, web_cells};
+pub use results::{DIFFERENCE, comparison, grouped_metrics, headline, log_results, reduce_samples, scorer_metrics};
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, ViewCommand, WebRates, view_command};
-pub use task::{
-    CallBudget, DIFFERENCE, Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, RunCounts, RunStatus, Totals, WebTotals, comparison, generation, grouped_metrics, headline,
-    log_results, reduce_samples, run_eval, run_prepared, scorer_digest, scorer_metrics, scorer_params, scorer_provenance,
-};
+pub use spec::{generation, scorer_digest, scorer_params, scorer_provenance};
+pub use task::{CallBudget, Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, RunCounts, RunStatus, Totals, WebTotals, run_eval, run_prepared};
 pub use tokio_util::sync::CancellationToken;
 pub use turn::{TurnFailure, WebTurn, web_turn};
