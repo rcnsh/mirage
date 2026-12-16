@@ -186,3 +186,51 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     backend.shutdown();
     assert!(!listening(second_port) && !listening(proxy), "the ports close on quit");
 }
+
+/// Removing the connection on screen lands on another with no banner: the row leaving is the
+/// confirmation, and a "Removed …" there would read as news about the connection shown.
+#[test]
+fn removing_a_connection_leaves_no_banner_on_the_next() {
+    if std::env::var("MIRAGE_LIVE").as_deref() != Ok("1") {
+        eprintln!("MIRAGE_LIVE not set; skipping");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.gateway.port = free_port();
+    settings.gateway.proxy_port = free_port();
+    settings.web.record = false;
+    let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings), shell_env: false, keychain: false };
+    let backend = Backend::start(options).unwrap();
+    let mut rt = build(Some(backend)).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.frame(DT);
+    wait(&mut rt, "the gateway", 30, |s| s.gw.running());
+
+    rt.click("nav-connections");
+    wait(&mut rt, "gateway status", 30, |s| s.connections.status.is_some() && !s.connections.loading);
+    rt.click("connection-new");
+    rt.frame(DT);
+    rt.state.connections.new_name = rune::TextEdit::new("gone-soon");
+    rt.click("new-connection");
+    rt.frame(DT);
+    wait(&mut rt, "the new connection", 30, |s| s.connections.selected.as_deref() == Some("gone-soon") && s.connections.connections.iter().any(|c| c.name == "gone-soon"));
+
+    rt.frame(DT);
+    let (x, y) = rt.find("connection-gone-soon").expect("its row");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    for _ in 0..30 {
+        rt.frame(DT);
+    }
+    rt.click("connection-remove-menu");
+    rt.frame(DT);
+    wait(&mut rt, "the connection to go", 30, |s| !s.connections.connections.iter().any(|c| c.name == "gone-soon"));
+    for _ in 0..5 {
+        rt.frame(DT);
+    }
+    assert_ne!(rt.state.connections.selected.as_deref(), Some("gone-soon"));
+    assert!(rt.state.connections.message.is_none(), "{:?}", rt.state.connections.message);
+    assert!(rt.find("connection-message").is_none(), "no banner on the connection shown next");
+    assert!(rt.state.notice.is_none(), "{:?}", rt.state.notice);
+}

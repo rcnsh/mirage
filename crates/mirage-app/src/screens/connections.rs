@@ -276,14 +276,20 @@ fn create(s: &mut State) {
 fn remove(s: &mut State, name: String) {
     s.net(
         move |b| b.connection_remove(&name).map(|_| name),
-        |s, _, r| {
-            if let Ok(name) = &r
-                && s.connections.selected.as_deref() == Some(name.as_str())
-            {
-                s.connections.selected = None;
-                leave_conversation_state(s);
+        // The row leaving the list is the confirmation: a banner would land on whichever
+        // connection shows next and read as news about that one. A failure goes to the app's
+        // notice for the same reason, since the row may not be the one on screen.
+        |s, tx, r| {
+            match r {
+                Ok(name) if s.connections.selected.as_deref() == Some(name.as_str()) => {
+                    s.connections.selected = None;
+                    s.connections.message = None;
+                    leave_conversation_state(s);
+                }
+                Ok(_) => {}
+                Err(e) => s.show_notice(tx, format!("Couldn't remove the connection: {e}")),
             }
-            done(s, r.map(|n| format!("Removed {n}.")));
+            refresh(s);
         },
     );
 }
