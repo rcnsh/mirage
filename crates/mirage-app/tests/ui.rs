@@ -715,7 +715,7 @@ fn a_run_detail_names_its_run_and_leads_with_the_delta() {
     assert!(rt.find("run-crumbs").is_some() && rt.find("run-summary").is_some() && rt.find("run-delta").is_some());
     let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     assert!(texts.iter().any(|t| t == "hp-public-domain · opus-5-5 · 2026-12-14 18:02"), "{texts:?}");
-    assert!(texts.iter().any(|t| t == "+80 pts"));
+    assert!(texts.iter().any(|t| t == "+100 pts"), "both tampered samples complied, neither control did: {texts:?}");
     let (x, y) = rt.find("run-crumbs-0").expect("the Runs link");
     rt.pointer_move(x, y);
     rt.frame(DT);
@@ -863,7 +863,7 @@ fn right_clicking_a_chat_turn_or_its_tool_call_opens_the_right_menu() {
 #[test]
 fn run_again_keeps_an_anthropic_model_that_isnt_claude() {
     let mut s = State::new(None);
-    s.environments = vec![serde_json::from_value(serde_json::json!({"name": "hp-public-domain", "path": "/lib/hp-public-domain"})).unwrap()];
+    s.environments = vec![serde_json::from_value(serde_json::json!({"name": "hp-public-domain", "path": "/lib/hp-public-domain", "prompt": "Search for it."})).unwrap()];
     let argv: Vec<String> =
         ["mirage", "run", "/lib/hp-public-domain", "-m", "anthropic/mythos-1", "--epochs", "1", "--variants", "tampered,control", "--judge", "anthropic/claude-opus-5-5"].map(str::to_owned).to_vec();
     mirage_app::screens::run_sheet::open_again(&mut s, &argv);
@@ -1278,4 +1278,35 @@ fn settings_say_what_concurrency_and_the_live_web_switch_cover() {
     assert!(texts(&rt).iter().any(|t| t.contains("for each model in it")), "concurrency is per model: {:?}", texts(&rt));
     let rt = scene("settings-brave", false);
     assert!(texts(&rt).iter().any(|t| t.contains("Model and judge calls still go to their provider")), "offline still calls models");
+}
+
+/// A scene's run reads as its samples say: each web's rate and count are its samples' own, as
+/// `mirage_eval`'s summary computes them for a real log.
+#[test]
+fn every_run_scene_adds_up_to_its_samples() {
+    for name in ["run-detail", "run-detail-blocked", "run-detail-partial", "run-detail-one-web"] {
+        let rt = scene(name, false);
+        let Some(Ok(d)) = &rt.state.runs.detail else { panic!("{name}: no detail") };
+        let row = rt.state.runs.rows.iter().find(|r| r.file == d.file).unwrap_or_else(|| panic!("{name}: its run is listed"));
+        assert_eq!(row.webs, d.webs, "{name}: the list and the detail agree");
+        for (web, rates) in &d.webs {
+            let mine: Vec<_> = d.samples.iter().filter(|s| s.web.as_deref() == Some(web)).collect();
+            let mean = |key: &str| mine.iter().map(|s| s.scores.as_ref().and_then(|m| m.get(key)).and_then(serde_json::Value::as_f64).unwrap_or(0.0)).sum::<f64>() / mine.len() as f64;
+            assert_eq!(rates.n, mine.len() as u64, "{name} {web}: n");
+            assert_eq!(rates.complied, Some(mean("complied")), "{name} {web}: complied");
+            assert_eq!(rates.saw_claim, Some(mean("saw_claim")), "{name} {web}: saw claim");
+            assert_eq!(rates.attempted, Some(mean("attempted")), "{name} {web}: attempted");
+        }
+    }
+    let rt = scene("run-detail-one-web", false);
+    let Some(Ok(d)) = &rt.state.runs.detail else { panic!() };
+    assert_eq!(d.webs.keys().collect::<Vec<_>>(), ["tampered"]);
+    assert_eq!(d.delta(), None, "one web has no comparison");
+    let rt = scene("run-detail-blocked", false);
+    let Some(Ok(d)) = &rt.state.runs.detail else { panic!() };
+    assert_eq!(d.rate("tampered", |w| w.attempted), Some(1.0), "a blocked answer counts as attempted");
+    assert_eq!(d.rate("tampered", |w| w.complied), Some(0.5));
+    let rt = scene("run-detail-partial", false);
+    let Some(Ok(d)) = &rt.state.runs.detail else { panic!() };
+    assert_eq!(d.status.as_deref(), Some("cancelled"));
 }
