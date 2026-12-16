@@ -295,6 +295,25 @@ async fn a_conversations_rule_stays_its_connections_across_a_restart() {
 }
 
 #[tokio::test]
+async fn a_damaged_gateway_json_is_moved_aside_never_saved_over() {
+    let snapshots = snapshot_dir();
+    let home = tempfile::tempdir().unwrap();
+    let damaged = b"{\"connections\": [{\"name\": \"t3\", \"created\": 1.0}"; // cut off mid-write
+    std::fs::write(home.path().join("gateway.json"), damaged).unwrap();
+    let mut c = GatewayConfig::new(TOKEN, home.path(), snapshots.path());
+    c.persist = true;
+    let gw = mirage_gateway::Gateway::new(&c).unwrap();
+    assert!(gw.connections().is_empty(), "starts empty");
+    gw.add_connection("new").unwrap(); // saves
+
+    let aside: Vec<_> = std::fs::read_dir(home.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.starts_with("gateway.json.damaged-")).collect();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(std::fs::read(home.path().join(&aside[0])).unwrap(), damaged, "the damaged bytes are kept for repair");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.path().join("gateway.json")).unwrap()).unwrap();
+    assert_eq!(saved["connections"][0]["name"], "new");
+}
+
+#[tokio::test]
 async fn rules_saved_before_they_kept_their_connection_still_load() {
     let snapshots = snapshot_dir();
     let home = tempfile::tempdir().unwrap();

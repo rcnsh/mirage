@@ -348,6 +348,36 @@ fn saved_path(home: &Path) -> PathBuf {
     home.join("gateway.json")
 }
 
+/// What `<home>/gateway.json` holds, and whether the gateway may save over it.
+///
+/// A missing file starts empty. One that can't be read or parsed is never saved over: it is moved
+/// aside to `gateway.json.damaged-<seconds since the epoch>` for repair and the gateway starts
+/// empty, or, when even that fails, the gateway keeps nothing it changes ([`Gateway::save`] is off).
+fn load_saved(home: &Path) -> (Saved, bool) {
+    let path = saved_path(home);
+    let why = match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(saved) => return (saved, true),
+            Err(e) => e.to_string(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Saved::default(), true),
+        Err(e) => e.to_string(),
+    };
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+    let aside = home.join(format!("gateway.json.damaged-{stamp}"));
+    // A hard link, so a damaged file moved aside in the same second is never replaced.
+    match std::fs::hard_link(&path, &aside).and_then(|()| std::fs::remove_file(&path)) {
+        Ok(()) => {
+            tracing::error!("can't read {} ({why}); moved it to {} and started with no saved connections or rules", path.display(), aside.display());
+            (Saved::default(), true)
+        }
+        Err(e) => {
+            tracing::error!("can't read {} ({why}) or move it aside ({e}); nothing this gateway changes will be saved", path.display());
+            (Saved::default(), false)
+        }
+    }
+}
+
 pub struct Gateway {
     /// Itself, for work that outlives a call (recording a page after the proxy passed it on).
     me: std::sync::Weak<Gateway>,
@@ -437,8 +467,10 @@ impl Gateway {
             return Err(StartError::NoToken);
         }
         let mut state = State { upstream: config.upstream.trim_end_matches('/').to_string(), ..Default::default() };
+        let mut persist = config.persist;
         if config.persist {
-            let saved: Saved = std::fs::read_to_string(saved_path(&config.home)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let (saved, writable) = load_saved(&config.home);
+            persist = writable;
             state.connections = saved.connections.into_iter().map(|c| (c.name.clone(), c)).collect();
             // A rule whose environment is gone stays, and serves nothing until it loads again.
             state.rules = saved.rules.into_iter().filter(|r| r.owner.is_none()).collect();
@@ -447,7 +479,7 @@ impl Gateway {
             me: me.clone(),
             // Absolute: the status reports it to operators, who run commands elsewhere.
             snapshot_dir: resolve(&config.snapshot_dir),
-            persist: config.persist,
+            persist,
             live: config.live.clone(),
             token: config.token.clone(),
             home: config.home.clone(),
