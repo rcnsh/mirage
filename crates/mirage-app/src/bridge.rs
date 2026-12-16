@@ -197,11 +197,6 @@ impl Bridge {
         Bridge { backend, post: Arc::new(move |u: Update| poster.update_if(move |s, tx| u(s, tx))), exec: Exec::Pool(Pool::new(WORKERS)), app: Some(handle) }
     }
 
-    /// A bridge whose updates go to `sink` (tests drive it by hand), with calls on the pool.
-    pub fn with_sink(backend: Backend, sink: impl Fn(Update) + Send + Sync + 'static) -> Bridge {
-        Bridge { backend, post: Arc::new(sink), exec: Exec::Pool(Pool::new(WORKERS)), app: None }
-    }
-
     /// A bridge whose updates go to `sink` and whose calls wait in the returned [`Held`] until the
     /// test runs them.
     pub fn held(backend: Backend, sink: impl Fn(Update) + Send + Sync + 'static) -> (Bridge, Held) {
