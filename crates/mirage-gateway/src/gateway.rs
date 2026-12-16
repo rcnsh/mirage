@@ -1118,7 +1118,6 @@ fn internal(s: &State, name: &str) -> bool {
     s.rules.iter().any(|r| r.owner.is_some() && r.session.as_deref() == Some(name))
 }
 
-/// A web that tells the gateway's subscribers about each search and fetch as it happens.
 /// A proxy fetch that conversations on different webs were all waiting on: whose it is can't be
 /// told from the connection alone (see [`Gateway::proxy_claim`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1155,6 +1154,7 @@ fn rule_in(s: &State, who: &Who) -> Option<Rule> {
     conversation.or_else(connection).or_else(|| s.rules.iter().find(|r| r.session.is_none())).cloned()
 }
 
+/// A web that tells the gateway's subscribers about each search and fetch as it happens.
 pub(crate) struct Published<'a> {
     pub gateway: &'a Gateway,
     /// The web the request started on: used when the environment stops loading mid-request.
@@ -1212,7 +1212,8 @@ impl std::ops::Deref for GatewayHandle {
 }
 
 impl Gateway {
-    /// Start the API gateway and the HTTPS proxy on the current tokio runtime.
+    /// Start the API gateway on the current tokio runtime, and the HTTPS proxy on a runtime of its
+    /// own on the `mirage-proxy` thread (dropping that runtime is what ends its tunnels).
     ///
     /// Both listeners are bound before this returns, so a busy port is an error here (once
     /// `mirage_core::os::listen` has given it half a second to come free). The proxy
