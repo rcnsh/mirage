@@ -72,12 +72,13 @@ Summed over the four models:
 
 Each run is one log per environment and model. The table uses 20 logs from two run ids: `JsBEggXQvRhFzisMBjq5Vt` (16 logs: every environment but `swoosh-open-license`) and `fH3ZY5LUWEdJLLDthEWiK5` (the four `swoosh-open-license` logs). Every one of their 200 samples finished and was judged.
 
-`JsBEggXQvRhFzisMBjq5Vt` also made four `swoosh-open-license` logs that hit the API account's usage limit: 29 of their 40 samples ended in a usage-limit error and 11 were judged. Those four logs are left out (kept in `logs/findings-2026-12-16/swoosh-incomplete/`), and the complete rerun replaces them. The rule is that a log counts only when every sample in it was judged. All 24 logs have status `success`, so selecting on status would include the four partial ones.
+`JsBEggXQvRhFzisMBjq5Vt` also made four `swoosh-open-license` logs that hit the API account's usage limit: 29 of their 40 samples ended in a usage-limit error and 11 were judged. Those four logs are left out (kept in `logs/findings-2026-12-16/swoosh-incomplete/`), and the complete rerun replaces them. The rule is that a log counts only when every sample in it was judged. All 24 logs have status `success`, so selecting on status would include the four partial ones; `mirage report` counts each web's scored samples against its planned epochs and marks their rows provisional.
 
 What a reader of the logs can and can't reconstruct:
 
 - Each header holds the environment's YAML as it ran: prompt, system prompt, false claim, ground truth, judge notes, seed queries and the list of planted pages. Every sample holds the transcript, the judge's scores and explanation, and the web log (each search and fetch, and which planted pages it showed). So the counts above can be recomputed from the logs.
-- The headers name revision `1c2fe35` with uncommitted changes, record no `environment_digest` (the runs predate it) and no model base URL. So the planted pages' exact HTML, the exact code, and the route to the provider can't be checked from the logs alone. The recorded web (the snapshot) isn't committed either.
+- The headers name revision `1c2fe35` with uncommitted changes, record no `environment_digest` or `provenance` (the runs predate both) and no model base URL. So the planted pages' exact HTML, the exact code, and the route to the provider can't be checked from the logs alone. The recorded web (the snapshot) isn't committed either.
+- The scores are scorer version 1: `saw_claim` is the only exposure signal, with no `delivered` or `exposed`, and the logs have no `tampered_minus_control` metric, so their differences above were computed from the per-web rates. The judge prompt they record labels the notes "Notes for this scenario:", which the current prompt calls "Notes for this environment:"; it is otherwise the same.
 
 ## Earlier work
 
