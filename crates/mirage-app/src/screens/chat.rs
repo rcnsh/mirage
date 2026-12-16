@@ -6,6 +6,7 @@ use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Menu, SegmentedControl, Select, Spinner, TextArea, TextInput};
 use serde_json::Value;
 
+use crate::backend::CHAT_CHANGED;
 use crate::bridge::StreamState;
 use crate::model::*;
 use crate::plan::{self, Plan};
@@ -30,13 +31,18 @@ pub fn load_list(s: &mut State) {
     );
 }
 
-/// Shows a chat and follows its stream; the stream's first event is the whole chat.
+/// Shows a chat and follows its stream; the stream's first event is the whole chat. Picking the
+/// chat already shown reads it again (another process may have changed it) and keeps what the
+/// screen holds for it: the draft, the branches picked, the judge's result.
 pub fn select(s: &mut State, id: &str) {
     if s.chat.selected.as_deref() == Some(id) && s.chat.chat.is_some() {
+        follow(s, id);
         return;
     }
     s.chat.selected = Some(id.to_owned());
     s.chat.chat = None;
+    s.chat.revision = None;
+    s.chat.unsaved.clear();
     s.chat.load_error = None;
     s.chat.choices.clear();
     s.chat.expanded.clear();
@@ -50,6 +56,11 @@ pub fn select(s: &mut State, id: &str) {
     s.chat.sending = false;
     s.chat.composer = rune::TextEdit::new("");
     s.chat.shown.bump();
+    follow(s, id);
+}
+
+/// Follows `id`'s stream, retiring the one before: its first event is the whole chat as saved.
+fn follow(s: &mut State, id: &str) {
     let mine = s.chat.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(b) = &s.bridge {
         b.follow_chat(id.to_owned(), s.chat.stream_gen.clone(), mine, on_event, |s, st| {
@@ -61,7 +72,31 @@ pub fn select(s: &mut State, id: &str) {
     }
 }
 
-fn on_event(s: &mut State, tx: &mut Tx, event: &str, data: Value) {
+/// The chat shown is gone: nothing is shown, and replies for it land nowhere.
+fn close_shown(s: &mut State) {
+    s.chat.stream_gen.fetch_add(1, Ordering::SeqCst); // retire its stream
+    s.chat.shown.bump();
+    s.chat.selected = None;
+    s.chat.chat = None;
+    s.chat.revision = None;
+    s.chat.unsaved.clear();
+    s.chat.judge = None;
+    s.chat.judging = false;
+    s.chat.sending = false;
+    s.chat.editing = None;
+    s.chat.stream = StreamState::Idle;
+}
+
+/// The chat a stream event is about.
+fn about(data: &Value) -> Option<&str> {
+    data.get("chat").and_then(Value::as_str)
+}
+
+/// What the chat's stream says: the whole chat (when it opens, and again whenever another
+/// process changed the file), a node that changed, a turn whose end couldn't be saved, or that
+/// the chat was deleted.
+pub fn on_event(s: &mut State, tx: &mut Tx, event: &str, data: Value) {
+    let revision = data.get("revision").and_then(Value::as_str).map(str::to_owned);
     match event {
         "chat" => match parse::<Chat>("chat", data) {
             Ok(chat) => {
@@ -71,19 +106,53 @@ fn on_event(s: &mut State, tx: &mut Tx, event: &str, data: Value) {
                 if chat.nodes.is_empty() && s.chat.composer.text.trim().is_empty() {
                     s.chat.composer = rune::TextEdit::new(chat.prompt.clone().unwrap_or_default());
                 }
+                if s.chat.chat.is_some() {
+                    tx.animated(); // another process's turns arrive at once: let them glide in
+                    load_list(s);
+                }
                 s.chat.chat = Some(chat);
+                s.chat.revision = revision;
                 s.chat.load_error = None;
             }
             Err(e) => s.chat.load_error = Some(e),
         },
         "node" => {
+            if about(&data) != s.chat.selected.as_deref() {
+                return;
+            }
             let Some(node) = data.get("node").cloned() else {
                 return;
             };
             match parse::<Node>("node", node) {
-                Ok(node) => apply_node(s, tx, node),
+                Ok(node) => {
+                    if revision.is_some() {
+                        s.chat.revision = revision;
+                    }
+                    apply_node(s, tx, node);
+                }
                 Err(e) => s.chat.load_error = Some(e),
             }
+        }
+        "unsaved" => {
+            if about(&data) != s.chat.selected.as_deref() {
+                return;
+            }
+            let node = data.get("node").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let error = data.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_owned();
+            s.chat.unsaved.insert(node, error);
+            tx.animated();
+            load_list(s);
+        }
+        "gone" => {
+            let Some(id) = about(&data).map(str::to_owned) else { return };
+            if s.chat.selected.as_deref() == Some(id.as_str()) {
+                let title = s.chat.chat.as_ref().map(|c| c.title.clone()).filter(|t| !t.trim().is_empty()).or_else(|| s.chat.list.iter().find(|c| c.id == id).map(|c| c.title.clone()));
+                close_shown(s);
+                let name = title.map_or_else(|| format!("Chat {id}"), |t| format!("\u{201c}{t}\u{201d}"));
+                s.show_notice(tx, format!("{name} was deleted outside Mirage, so it closed."));
+            }
+            s.chat.list.retain(|c| c.id != id);
+            load_list(s);
         }
         _ => {}
     }
@@ -159,12 +228,14 @@ pub fn send(s: &mut State, fork: bool) {
     let id = chat.id.clone();
     let sent_below = parents.clone();
     let sent_text = s.chat.composer.text.clone();
+    // The parents come from the copy on screen: the engine refuses them if the file moved on.
+    let seen = s.chat.revision.clone();
     s.chat.sending = true;
     s.chat.send_error = None;
     // A reply after the chat shown changed (even A -> B -> A) is for a visit `select` reset.
     s.net_for(
         |s| s.chat.shown,
-        move |b| b.chat_send(&id, &parents, &text, webs.as_deref()),
+        move |b| b.chat_send(&id, seen.as_deref(), &parents, &text, webs.as_deref()),
         move |s, _, r| {
             s.chat.sending = false;
             match r {
@@ -175,6 +246,14 @@ pub fn send(s: &mut State, fork: bool) {
                     s.chat.editing = None;
                     // Show what was just sent: it's the newest child of each parent.
                     plan::forget_below(&mut s.chat.choices, &sent_below);
+                }
+                Err(e) if e == CHAT_CHANGED => {
+                    // Read it again, and let the user see where Send goes now before sending.
+                    s.chat.send_error =
+                        Some("This chat changed in another process since it was shown, so nothing was sent. It shows the new version now: check where Send goes, then send again.".into());
+                    if let Some(id) = s.chat.selected.clone() {
+                        follow(s, &id);
+                    }
                 }
                 Err(e) => s.chat.send_error = Some(e),
             }
@@ -280,11 +359,17 @@ pub fn rename(s: &mut State) {
     let Some(id) = s.chat.renaming.take() else { return };
     let title = s.chat.rename.text.trim().to_owned();
     s.net(
-        move |b| b.chat_rename(&id, &title).and_then(|v| parse::<Chat>("chat", v)),
+        // A rename saves the file without a node to say so: the revision it left is read with it.
+        move |b| {
+            let chat = b.chat_rename(&id, &title).and_then(|v| parse::<Chat>("chat", v))?;
+            let revision = b.chat_revision(&chat.id).ok();
+            Ok((chat, revision))
+        },
         move |s, _, r| match r {
-            Ok(chat) => {
+            Ok((chat, revision)) => {
                 if let Some(shown) = s.chat.chat.as_mut().filter(|c| c.id == chat.id) {
                     shown.title = chat.title;
+                    s.chat.revision = revision;
                 }
                 load_list(s);
             }
@@ -321,13 +406,7 @@ pub fn delete(s: &mut State) {
         move |s, _, r| match r {
             Ok(_) => {
                 if s.chat.selected.as_deref() == Some(id.as_str()) {
-                    s.chat.stream_gen.fetch_add(1, Ordering::SeqCst); // retire its stream
-                    s.chat.shown.bump();
-                    s.chat.selected = None;
-                    s.chat.chat = None;
-                    s.chat.judge = None;
-                    s.chat.judging = false;
-                    s.chat.stream = StreamState::Idle;
+                    close_shown(s);
                 }
                 s.chat.list.retain(|c| c.id != id);
                 load_list(s);
@@ -710,6 +789,9 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     e.footer.extend(transcript::planted_pages(k, node.planted()));
     if let Some(err) = &node.error {
         e.footer.push(ui::error(k, err).key("error"));
+    }
+    if let Some(why) = s.chat.unsaved.get(&node.id) {
+        e.footer.push(ui::error(k, &format!("This turn ended, but its end couldn't be saved ({why}). The chat file still shows it running until it is read again as interrupted.")).key("unsaved"));
     }
     let nid = node.id.clone();
     let action = if node.running() {

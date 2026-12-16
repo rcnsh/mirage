@@ -961,7 +961,7 @@ fn prompt_of(x: &Session) -> String {
 }
 
 fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], every: bool) -> El {
-    let mut p = ui::panel(k).key("conversations-panel").child(ui::title(k, "Conversations"));
+    let p = ui::panel(k).key("conversations-panel").child(ui::title(k, "Conversations"));
     if conversations.is_empty() {
         let empty = if every { "None yet. A client that names no connection shows up here." } else { "None yet. Start a client with this connection and send it a message." };
         return p.child(ui::faint(k, empty).wrap());

@@ -242,8 +242,10 @@ impl Bridge {
     }
 
     /// Follows a chat for as long as `generation` holds `mine`: a `chat` event with the whole
-    /// chat first, then a `node` event per change, each to `on_event` on the UI thread. When the
-    /// engine replaces its chat service (a new snapshot folder), it subscribes again.
+    /// chat first, then a `node` event per change, each to `on_event` on the UI thread; `chat`
+    /// again when another process changed the file, `unsaved` when a turn's end couldn't be
+    /// saved, and `gone` once the chat is deleted, after which it stops. When the engine replaces
+    /// its chat service (a new snapshot folder), it subscribes again.
     pub fn follow_chat(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, &mut Tx, &str, Value), on_state: fn(&mut State, StreamState)) {
         let b = self.clone();
         let _ = std::thread::Builder::new().name("mirage-chat-stream".into()).spawn(move || {
@@ -268,6 +270,9 @@ impl Bridge {
                     for event in events {
                         let (name, data) = (event.name(), event.data());
                         b.post_live(&generation, mine, move |s, tx| on_event(s, tx, name, data));
+                        if name == "gone" {
+                            return; // nothing comes after
+                        }
                     }
                 }
             }

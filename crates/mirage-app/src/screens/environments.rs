@@ -9,7 +9,7 @@ use crate::model::*;
 use crate::screens::{chat, jobs, run_sheet};
 use crate::state::{Screen, State};
 use crate::ui;
-use crate::ui::context::{self, Target, act, browse as open_in_browser, copy};
+use crate::ui::context::{Target, act, browse as open_in_browser, copy};
 use crate::ui::list_detail::{Item, ListDetail, Rows};
 
 /// An action that reads the environment as saved on disk, which the editor's unsaved text would

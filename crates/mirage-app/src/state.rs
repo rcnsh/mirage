@@ -94,6 +94,12 @@ pub struct ChatScreen {
     pub list_error: Option<String>,
     pub selected: Option<String>,
     pub chat: Option<Chat>,
+    /// The chat file's revision the shown copy is at (from the stream's `chat` and `node`
+    /// events): a send made from an older copy is refused, so it never goes somewhere the screen
+    /// didn't show.
+    pub revision: Option<String>,
+    /// Turns that ended without their end saved (node -> why), from the stream's `unsaved`.
+    pub unsaved: HashMap<String, String>,
     pub load_error: Option<String>,
     /// Sibling group -> which sibling shows (see `plan`).
     pub choices: HashMap<String, usize>,
@@ -324,6 +330,8 @@ impl State {
                 list_error: None,
                 selected: None,
                 chat: None,
+                revision: None,
+                unsaved: HashMap::new(),
                 load_error: None,
                 choices: HashMap::new(),
                 expanded: HashSet::new(),

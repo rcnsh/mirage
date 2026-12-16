@@ -102,6 +102,24 @@ impl App {
         self.rt.elements().iter().filter_map(|e| e.text.clone()).collect()
     }
 
+    /// Lands what was posted (the chat stream posts from its own thread) until `done` holds;
+    /// fails after `secs`.
+    fn wait_for(&mut self, secs: u64, what: &str, done: impl Fn(&State) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            self.deliver();
+            if done(&self.rt.state) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("waited {secs}s for {what}");
+    }
+
+    fn home(&self) -> &Path {
+        self._home.path()
+    }
+
     fn rect(&self, key: &str) -> [f32; 4] {
         self.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key} isn't drawn")).rect
     }
@@ -525,4 +543,102 @@ fn a_judge_answered_after_leaving_the_chat_lands_nowhere() {
     app.act(|s| chat::select(s, "aaaa"));
     app.run(judging);
     assert!(app.rt.state.chat.judge.is_none() && !app.rt.state.chat.judging, "{:?}", app.rt.state.chat.judge);
+}
+
+/// `mirage chat` in another terminal: a second chat service on the app's chat files, whose turns
+/// a scripted model answers.
+struct OtherProcess {
+    chats: mirage_chat::ChatService,
+    rt: tokio::runtime::Runtime,
+}
+
+impl OtherProcess {
+    fn new(home: &Path) -> OtherProcess {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _enter = rt.enter();
+        let model: Arc<dyn mirage_model::Model> = Arc::new(mirage_model::ScriptedModel::default());
+        let engines: Vec<(String, Arc<dyn mirage_chat::Engine>)> = vec![("direct".into(), Arc::new(mirage_chat::DirectEngine::new(model)))];
+        let config = mirage_chat::ServiceConfig { store: mirage_chat::ChatStore::in_home(home), snapshot_dir: home.join("snapshots"), live: None };
+        OtherProcess { chats: mirage_chat::ChatService::new(config, engines), rt }
+    }
+
+    /// Sends `text` below the chat's newest reply and waits (up to 10s) for the turn to finish.
+    fn turn(&self, chat: &str, text: &str) -> String {
+        let _enter = self.rt.enter();
+        let c = self.chats.chat(chat).unwrap();
+        let parent = c.nodes.values().filter(|n| n.role == mirage_chat::Role::Assistant && n.children.is_empty()).max_by(|a, b| a.created.total_cmp(&b.created)).map(|n| n.id.clone());
+        let id = self.chats.send(chat, &[parent], text, None).unwrap()[1].id.clone();
+        self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(10), self.chats.wait(chat)).await }).expect("the turn finishes").unwrap();
+        id
+    }
+}
+
+fn shown_has(s: &State, node: &str) -> bool {
+    s.chat.chat.as_ref().is_some_and(|c| c.nodes.get(node).is_some_and(|n| n.status == "done"))
+}
+
+/// The open chat follows what another process does to it: a turn it sends and finishes shows,
+/// a send from a copy it has made stale is refused, and its deletion closes the chat.
+#[test]
+fn a_chat_changed_or_deleted_by_another_process_reaches_the_open_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = library(dir.path(), "lib");
+    let mut app = App::new(on_library(&lib), (1280.0, 800.0), Screen::Chat);
+    let cli = OtherProcess::new(app.home());
+    let chat = cli.chats.create(mirage_chat::NewChat::new(lib.join("recall"), "haiku-5-5")).unwrap().id;
+    let id = chat.clone();
+    app.act(move |s| chat::select(s, &id));
+    app.run_all();
+    app.wait_for(5, "the chat to open", |s| s.chat.chat.is_some());
+    let opened = app.rt.state.chat.revision.clone();
+    assert!(opened.is_some(), "the chat comes with its file's revision");
+
+    // A turn sent and finished in the other process shows, as the whole chat read again.
+    let theirs = cli.turn(&chat, "from the cli");
+    app.wait_for(5, "the other process's turn", |s| shown_has(s, &theirs));
+    assert_ne!(app.rt.state.chat.revision, opened);
+    assert_eq!(app.rt.state.chat.revision.as_deref(), Some(cli.chats.revision(&chat).unwrap().as_str()));
+
+    // Another turn lands in the file before the screen hears of it: a send worked out from the
+    // copy shown is refused. (It edits below a turn that doesn't exist, so even a send that
+    // slipped through would be refused for that, never reach a model.)
+    let later = cli.turn(&chat, "again from the cli");
+    app.act(|s| {
+        s.chat.editing = Some(Some("no-such-turn".into()));
+        s.chat.composer = rune::TextEdit::new("mine");
+        chat::send(s, false);
+    });
+    let sending = app.held.len() - 1;
+    app.run(sending);
+    let said = app.rt.state.chat.send_error.clone().unwrap_or_default();
+    assert!(said.starts_with("This chat changed in another process"), "{said:?}");
+    assert_eq!(app.rt.state.chat.composer.text, "mine", "the draft stays");
+    app.run_all();
+    app.wait_for(5, "the newer turn", |s| shown_has(s, &later));
+
+    // Picking the chat shown reads it again and keeps the draft.
+    let id = chat.clone();
+    app.act(move |s| chat::select(s, &id));
+    app.run_all();
+    app.wait_for(5, "the chat read again", |s| shown_has(s, &later));
+    assert_eq!(app.rt.state.chat.composer.text, "mine");
+
+    // Deleted in the other process: the chat closes, saying why.
+    cli.chats.delete(&chat).unwrap();
+    app.wait_for(5, "the chat to close", |s| s.chat.selected.is_none());
+    assert!(app.rt.state.chat.chat.is_none());
+    assert!(app.rt.state.notice.as_deref().is_some_and(|n| n.contains("was deleted outside Mirage")), "{:?}", app.rt.state.notice);
+    app.run_all();
+    assert!(!app.rt.state.chat.list.iter().any(|c| c.id == chat), "and leaves the list");
+}
+
+/// A turn whose end couldn't be saved says so on the turn, not only in a log.
+#[test]
+fn a_turn_that_couldnt_be_saved_says_so() {
+    let mut rt = scene("chat-fork", (1280.0, 2400.0), |_| {});
+    rt.update(|s, tx| chat::on_event(s, tx, "unsaved", serde_json::json!({"type": "unsaved", "chat": s.chat.selected.clone(), "node": "c3", "error": "disk full"})));
+    rt.frame(DT);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("couldn't be saved (disk full)"))));
+    rt.update(|s, tx| chat::on_event(s, tx, "unsaved", serde_json::json!({"type": "unsaved", "chat": "another-chat", "node": "t2", "error": "x"})));
+    assert!(!rt.state.chat.unsaved.contains_key("t2"), "another chat's turn isn't this one's");
 }

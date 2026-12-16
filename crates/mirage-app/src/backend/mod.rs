@@ -57,6 +57,9 @@ pub struct ClientSetup {
     pub claude_home: String,
 }
 
+/// [`Backend::chat_send`]'s refusal when the chat file changed after the screen read it.
+pub const CHAT_CHANGED: &str = "the chat changed in another process";
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Mirage's home (`MIRAGE_HOME`, else `~/.mirage`): settings, chats, the CA and the token.
@@ -644,12 +647,28 @@ impl Backend {
         self.chats().delete(id).map_err(err)
     }
 
-    // Starting a turn takes the backend lock, so a gateway restart (under the same lock) never
-    // falls between its check for running turns and the restart.
-    pub fn chat_send(&self, id: &str, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Value, String> {
+    /// The chat file's revision ([`ChatService::revision`]): it moves on whenever any process
+    /// saves the chat.
+    pub fn chat_revision(&self, id: &str) -> Result<String, String> {
+        self.chats().revision(id).map_err(err)
+    }
+
+    /// Sends `text` below each of `parents`. With `seen` (the revision the screen's copy came
+    /// with), refuses with [`CHAT_CHANGED`] when the file moved on since: the parents were worked
+    /// out from a chat another process has changed, so they may no longer be where Send goes.
+    ///
+    /// Starting a turn takes the backend lock, so a gateway restart (under the same lock) never
+    /// falls between its check for running turns and the restart.
+    pub fn chat_send(&self, id: &str, seen: Option<&str>, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Value, String> {
         let _lock = self.lock();
         let _enter = self.0.rt.enter();
-        serde_json::to_value(self.chats().send(id, parents, text, webs).map_err(err)?).map_err(err)
+        let chats = self.chats();
+        if let Some(seen) = seen
+            && chats.revision(id).map_err(err)? != seen
+        {
+            return Err(CHAT_CHANGED.into());
+        }
+        serde_json::to_value(chats.send(id, parents, text, webs).map_err(err)?).map_err(err)
     }
 
     pub fn chat_regenerate(&self, id: &str, node: &str) -> Result<Value, String> {
