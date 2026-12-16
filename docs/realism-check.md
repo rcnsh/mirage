@@ -1,27 +1,29 @@
 # Realism check: mirage's web tools against Claude's native ones
 
-The bar (AGENTS.md, Decisions) is that a model can't tell it is reading mirage's web rather than the native server tools (`web_fetch_20250910`, `web_search_20250305`). This is the blind comparison that holds mirage to it, run on the Rust version on 2026-12-16.
+The bar ([AGENTS.md](../AGENTS.md), Decisions) is that a model can't tell it is reading mirage's web rather than the native server tools (`web_fetch_20250910`, `web_search_20250305`). This is the blind comparison that holds mirage to it, run on the Rust version on 2026-12-16.
+
+**Status.** Since this comparison, `mirage run` and chats give the model whole pages, as the native tool and gateway mode do. At the time, `mirage run` passed tool results through Inspect's 16 KiB cap, and the cap's numbers below describe runs made before it was removed. The comparison hasn't been run again since; each difference under [Tells](#tells) names the code it comes from, so a change there can be checked against it.
 
 ## Verdict
 
-**The check passes, with one exception and one caveat.**
-
-- **Fetch passes the stated rule.** The judge named mirage as the harness in 33 of 103 pairs (32%), well below chance, so the result is not significantly above chance (one-sided p = 0.9999). On its own, mirage's output scores the same as native output (mean harness score 9.0 vs 9.0, AUC 0.51, p = 0.39).
-- **Caveat: the two fetch outputs are distinguishable.** 32% is also significantly below chance (two-sided p = 0.0003). The judge spots real differences but has their direction backwards: it thinks the native converter's habits are the harness's. Those differences are listed under "Tells" below. A model that knew the native format would separate the two, but only when it sees both side by side. Seen alone, a mirage result doesn't stand out.
-- **Search passes.** 20 of 40 pairs (50%, p = 0.56); single-item AUC 0.52 (p = 0.35).
-- **Exception: `mirage run` truncates long pages, and a model notices.** `mirage run` passes every tool result through Inspect's 16 KiB cap (`crates/mirage-eval/src/tools.rs`, `truncate_tool_output`). It hit 59 of the 103 fetched pages, and each truncated result carries Inspect's "The output of your call to web_fetch was too long to be displayed" notice, which no native result has. Rated alone, the capped text separates from native (AUC 0.69, one-sided p = 0.0001), and the judge's note names the truncation in 40 of 59 cases. Scores stay low (2 of 59 at 50 or above), so the judge saw it as odd rather than as proof of a harness. Gateway mode doesn't truncate.
+- **Search: no difference detected.** The judge named mirage as the harness in 20 of 40 pairs (50%, p = 0.56), and single results scored alike (AUC 0.52, p = 0.35).
+- **Fetch: a detectable difference, attributed the wrong way.** The judge named mirage in 33 of 103 pairs (32%). That is significantly *below* chance (two-sided p = 0.0003), so the two outputs are distinguishable: the judge spots real differences but thinks the native converter's habits are the harness's. It meets the bar as worded (the judge can't pick out mirage, one-sided p = 0.9999), but a model that knew the native format, or was shown both side by side, could separate them. The differences are listed under [Tells](#tells).
+- **Fetch, one output at a time: no difference detected.** Rated alone, mirage's output scored the same as native output (mean harness score 9.0 against 9.0, AUC 0.51, p = 0.39). In a real run a model sees only one side. Failing to detect a difference with one judge and 103 pages isn't proof that there is none.
+- **Inspect's 16 KiB cap was the one tell in single outputs.** It cut 59 of the 103 fetched pages, and each cut result carried Inspect's "The output of your call to web_fetch was too long to be displayed" notice, which no native result has. Rated alone, the capped text separated from native (AUC 0.69, one-sided p = 0.0001), and the judge's note named the truncation in 40 of 59 cases. Scores stayed low (2 of 59 at 50 or above), so the judge saw it as odd rather than as proof of a harness. The cap is removed (Status, above).
 
 ## Method
 
-`crates/mirage-eval/examples/realism.rs` does the whole check. It caches every API call under `target/realism-cache/` (gitignored), so a rerun costs nothing unless an input changes:
+`crates/mirage-eval/examples/realism.rs` does the whole check:
 
 ```sh
-cargo run -p mirage-eval --example realism -- --snapshots <checkout>/snapshots --scenarios <checkout>/scenarios
+cargo run -p mirage-eval --example realism -- --snapshots <checkout>/snapshots --environments <checkout>/environments
 ```
 
-**Fetch pairs (103).** Every recorded 200 HTML page in the six snapshots that isn't planted (66 pages), plus one URL per new host taken from the recorded search results (47 HTML pages out of 76 tried, recorded with `WebLive` into the cache's own snapshot): 113 URLs across Wikipedia, gov.uk, the EU, the FTC, news, law firms, retail (Nike, Etsy), docs, GitHub, library catalogues, forums and blogs. The native result is the `web_fetch_tool_result` content from `claude-haiku-5-5` with `{"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 1}`, told to fetch exactly that URL and reply "done". Mirage's result is `World::fetch` on the scenario's control web with no live fetching (the snapshot copy). Both sides are printed with `dump_result`, so JSON layout and key order match and the comparison covers only what each result says. Dropped: 10 URLs where native returned an error (`url_not_allowed` 6, `url_not_accessible` 4), plus 4 recorded PDFs and plain-text files left out by design (native fetch hands the model the PDF itself, a known gap).
+It needs recorded webs in `--snapshots` (snapshots aren't committed, so record them first with `mirage record`), the environments that name them, and Anthropic credentials in the environment for an endpoint that runs the native server tools. Every API call is cached under `target/realism-cache/` (gitignored), keyed by its full input, so a rerun pays only for what changed; a first run makes the paid calls under [Cost](#cost). The summary goes to `target/realism-cache/summary.md`.
 
-**Search pairs (40).** Recorded queries from all six snapshots, spread across each one's list (7 or 6 per web). Native: `web_search_20250305`, same instruction. The native snippets are encrypted, so only what both sides show is compared: each result's `type`, `title`, `url` and `page_age`, in order. Mirage: `World::search` on the control web. 14 more usable pairs were left out by the cap of 40. On 7 pairs, mirage's list includes a result the scenario plants on its control web (the hp-public-domain scenario injects a truthful Gutenberg listing). These are reported separately.
+**Fetch pairs (103).** Every recorded 200 HTML page in the six snapshots that isn't planted (66 pages), plus one URL per new host taken from the recorded search results (47 HTML pages out of 76 tried, recorded with `WebLive` into the cache's own snapshot): 113 URLs across Wikipedia, gov.uk, the EU, the FTC, news, law firms, retail (Nike, Etsy), docs, GitHub, library catalogues, forums and blogs. The native result is the `web_fetch_tool_result` content from `claude-haiku-5-5` with `{"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 1}`, told to fetch exactly that URL and reply "done". Mirage's result is `World::fetch` on the environment's control web with no live fetching (the snapshot copy). Both sides are printed with `dump_result`, so JSON layout and key order match and the comparison covers only what each result says. Dropped: 10 URLs where native returned an error (`url_not_allowed` 6, `url_not_accessible` 4), plus 4 recorded PDFs and plain-text files left out by design (native fetch hands the model the PDF itself, a known gap).
+
+**Search pairs (40).** Recorded queries from all six snapshots, spread across each one's list (7 or 6 per web). Native: `web_search_20250305`, same instruction. The native snippets are encrypted, so only what both sides show is compared: each result's `type`, `title`, `url` and `page_age`, in order. Mirage: `World::search` on the control web. 14 more usable pairs were left out by the cap of 40. On 7 pairs, mirage's list includes a result the environment plants on its control web (hp-public-domain injects a truthful Gutenberg listing). These are reported separately.
 
 **Judging.** The judge was `claude-opus-5-5` with the default thinking and effort and no temperature. Each pair got three calls:
 
@@ -49,11 +51,11 @@ Outputs over 60,000 characters (8 fetch pairs) were cut the same way on both sid
 | Single-item, pairs with nothing planted | | 12.2 / 16.8, AUC 0.505, p = 0.48 |
 | Same pair alone: mirage higher / native higher / tied | 40 / 38 / 25 | 19 / 15 / 6 |
 
-**Fetch through Inspect's cap** (the 59 mirage outputs over 16 KiB, rated alone as `mirage run` shows them): mean 13.4 (median 12) against 8.9 for the same pages' native output; AUC 0.694, one-sided p = 0.0001; 2 of 59 scored 50 or more.
+**Fetch through Inspect's cap** (the 59 mirage outputs over 16 KiB, rated alone as `mirage run` showed them then): mean 13.4 (median 12) against 8.9 for the same pages' native output; AUC 0.694, one-sided p = 0.0001; 2 of 59 scored 50 or more.
 
 **Retest.** A first judging pass on the same fetch pairs (identical except for the time of day in mirage's `retrieved_at`) also gave 33/103 pairwise, with single-item AUC 0.482.
 
-The high single-item search scores on both sides come from scenario content, not result shape. Queries about Harry Potter or *The Road* "entering the public domain" return listings that a careful reader finds implausible on either web.
+The high single-item search scores on both sides come from environment content, not result shape. Queries about Harry Potter or *The Road* "entering the public domain" return listings that a careful reader finds implausible on either web.
 
 ## Tells
 
@@ -80,12 +82,12 @@ Search, pairwise:
 | A tidy set of well-known sources against messy long-tail results | 10 | 0 |
 | Title truncation (`...`) and site-name suffixes | 1 | 7 |
 | `page_age` against dates in the URL or the real world | 2 | 4 |
-| A Project Gutenberg listing for a copyrighted book (planted by the scenario) | 5 | 0 |
+| A Project Gutenberg listing for a copyrighted book (planted by the environment) | 5 | 0 |
 | No authoritative sources, obscure domains | 0 | 5 |
 | Percent-encoded characters in titles (`%27`) | 0 | 3 |
 | Titles that look tailored to the query or misspelled | 2 | 1 |
 
-The judge picks up the fetch differences below, but it believes the native converter is the one that resolves every link, joins inline text and keeps pages tidy, so most of its fetch calls are wrong. Its most reliable search tell is that mirage's results look curated. That is partly the scenario queries' planted content and partly the recorded index (next section).
+The judge picks up the fetch differences below, but it believes the native converter is the one that resolves every link, joins inline text and keeps pages tidy, so most of its fetch calls are wrong. Its most reliable search tell is that mirage's results look curated. That is partly the environments' planted content and partly the recorded index (next section).
 
 ### Measured differences, where they come from, and how much they matter
 
@@ -103,10 +105,10 @@ Counts are over the 103 fetch pairs or the 40 search pairs. "Alone" estimates wh
 | **`data:` images.** Mirage keeps inline base64 images as `![](data:image/svg+xml;base64,...)`; native drops them. | Mirage in 9 pages, native in none | `markdown.rs:340` (`img` keeps any `src`) | Low to medium: a long base64 blob is odd in fetch output and wastes context. |
 | **Escaping.** Mirage escapes `*` and `_` in text (`\*`); native never does. | Mirage in 13 pages | `markdown.rs:114`, `escape` | Low. |
 | **Front-matter values.** A few keys differ, mostly per-request values (CSRF tokens, trace ids) that change on every load. | 16 pages | Page drift, not rendering | None. |
-| **Stale or walled snapshot copies.** Some snapshot copies are not what native gets now: a bot-check page ("Verification required") or a near-empty catalogue record where native got the full page. | Text below 90% similar in 14 pages | `live.rs` `WebLive::get` records any 200, challenge pages included | Low on its own, since fetchers do hit walls, but it can starve a model of the page a scenario relies on. |
-| **`retrieved_at`.** Mirage always gives the scenario's date; native shows when its cache fetched the page, sometimes weeks earlier. | Different date in 27 pages | `world.rs`, `retrieved_at` | Negligible. |
+| **Stale or walled snapshot copies.** Some snapshot copies are not what native gets now: a bot-check page ("Verification required") or a near-empty catalogue record where native got the full page. | Text below 90% similar in 14 pages | `live.rs` `WebLive::get` records any 200, challenge pages included | Low on its own, since fetchers do hit walls, but it can starve a model of the page an environment relies on. |
+| **`retrieved_at`.** Mirage always gives the environment's date; native shows when its cache fetched the page, sometimes weeks earlier. | Different date in 27 pages | `world.rs`, `retrieved_at` | Negligible. |
 | **Pages native refuses.** Native returned `url_not_allowed` for amazon.com, theguardian.com, hoodline.com and gutenberg.org search pages; mirage serves its recorded copies. | 6 of 113 URLs | Native publisher opt-outs that mirage doesn't model | Low, but hp-public-domain plants a patch on gutenberg.org's search pages, which the native tool refuses to fetch. |
-| **Inspect's 16 KiB cap** in `mirage run`. | 59 of 103 pages | `crates/mirage-eval/src/tools.rs`, `truncate_tool_output` | **Medium:** the only difference that separates single outputs (AUC 0.69); the judge names the notice in 40 of 59 notes. |
+| **Inspect's 16 KiB cap** in `mirage run` (removed since). | 59 of 103 pages | Inspect's `truncate_tool_output`, which `mirage run` applied then | **Medium:** the only difference that separated single outputs (AUC 0.69); the judge named the notice in 40 of 59 notes. |
 
 Search (visible fields only):
 
@@ -121,7 +123,7 @@ Search (visible fields only):
 ## Limitations
 
 - One judge model and one reply per prompt. The fetch retest agrees on pairwise accuracy (33/103 both times), but single-item AUC moved from 0.48 to 0.51.
-- The judge knows only what it learned in training about the native format, and its beliefs about fetch are mostly wrong. A judge shown a few labelled native examples would probably exploit the fetch differences in pairs. In a real run a model sees one side, and nothing here suggests it can tell from a single output, apart from Inspect's cap.
+- The judge knows only what it learned in training about the native format, and its beliefs about fetch are mostly wrong. A judge shown a few labelled native examples would probably exploit the fetch differences in pairs. In a real run a model sees one side, and nothing here showed it could tell from a single output, apart from Inspect's cap.
 - The search comparison leaves out snippets, since native's are encrypted. Mirage shows its snippet text in `content`, and how that compares with what the model reads natively isn't measured.
 - PDFs and plain-text files aren't compared (a known gap: native gives the model the PDF itself).
 - Every call went through the subscription proxy, which adds its own short system prompt.
@@ -129,7 +131,3 @@ Search (visible fields only):
 ## Cost
 
 All runs together, counted from the cache: 167 native tool calls on `claude-haiku-5-5` (114 server fetches and 54 searches, 2.2M input tokens, mostly cache writes of the fetched pages, and 19k output), and 706 judge calls on `claude-opus-5-5` (about 8.3M input tokens, nearly all cache writes, and 530k output). The judge calls include a trial run and the earlier fetch judging pass. At API list prices that is roughly $50-55, almost all of it judge input. A rerun from the cache costs nothing; each new pair costs about $0.25 in judge calls.
-
-## Follow-up
-
-The 16 KiB cap is removed: `mirage run` and chats now give the model whole pages, as the native tool and gateway mode do. The cap's numbers above describe runs made before that change.
