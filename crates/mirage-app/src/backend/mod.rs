@@ -40,7 +40,7 @@ use gateway::{GatewayInfo, Phase, Supervisor};
 use jobs::{JobInfo, JobRequest, JobSpec, Jobs, RunSpec, Tail};
 
 /// What a client needs to run as one connection (see [`Backend::client_setup`]).
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClientSetup {
     pub connection: String,
     /// The variables, in the order a shell sets them.
