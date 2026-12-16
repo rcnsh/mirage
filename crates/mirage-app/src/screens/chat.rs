@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, MenuItem, SegmentedControl, Select, Spinner, TextArea, TextInput, context_menu};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Menu, SegmentedControl, Select, Spinner, TextArea, TextInput};
 use serde_json::Value;
 
 use crate::bridge::StreamState;
@@ -11,6 +11,7 @@ use crate::model::*;
 use crate::plan::{self, Plan};
 use crate::state::State;
 use crate::ui;
+use crate::ui::context::{Target, act, copy};
 use crate::ui::list_detail::{Item, ListDetail};
 use crate::ui::scores::{self, ScoreRow};
 use crate::ui::transcript::{self, Entry, Folds, Speaker};
@@ -447,16 +448,10 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         if c.running > 0 {
             meta.push_str(&format!(" · {} running", c.running));
         }
-        let menu_id = c.id.clone();
-        ld = ld.item(
-            Item::new(c.id.clone(), format!("chat-row-{}", c.id), title)
-                .secondary(k, meta)
-                .on_select(move |s: &mut State| select(s, &id))
-                .context_menu(move |s: &mut State, p| s.chat.menu = Some((menu_id.clone(), p)), |row_el, layer| chat_menu(s, k, layer, &c.id, row_el)),
-        );
+        ld = ld.item(Item::new(c.id.clone(), format!("chat-row-{}", c.id), title).secondary(k, meta).on_select(move |s: &mut State| select(s, &id)).menu_on(Target::Chat(c.id.clone())));
     }
     dialogs(s, k, layer);
-    ld.detail("chat-main", main(s, k)).build(k, layer)
+    ld.detail("chat-main", main(s, k)).build(k)
 }
 
 /// Opens the New chat dialog.
@@ -465,38 +460,19 @@ pub fn open_new(s: &mut State) {
     s.chat.new_open = true;
 }
 
-fn chat_menu(s: &State, k: &Kit, layer: &mut Vec<El>, id: &str, row_el: El) -> El {
-    let point = s.chat.menu.as_ref().filter(|(m, _)| m == id).map(|(_, p)| *p);
-    let close = |s: &mut State| s.chat.menu = None;
-    let (open, ren, dup, jdg, copy, del) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
-    context_menu(format!("chat-menu-{id}"), row_el, point)
-        .item(MenuItem::new("Open").key("open").on_select(move |s: &mut State| {
-            s.chat.menu = None;
-            select(s, &open)
-        }))
-        .item(MenuItem::new("Rename…").key("rename").on_select(move |s: &mut State| {
-            s.chat.menu = None;
-            open_rename(s, &ren)
-        }))
-        .item(MenuItem::new("New chat with these settings").key("duplicate").on_select(move |s: &mut State| {
-            s.chat.menu = None;
-            duplicate(s, &dup)
-        }))
-        .item(MenuItem::new("Judge every branch").key("judge").on_select(move |s: &mut State| {
-            s.chat.menu = None;
-            judge_chat(s, &jdg)
-        }))
-        .item(MenuItem::new("Copy chat ID").key("copy-id").on_select_tx(move |s: &mut State, tx: &mut Tx| {
-            s.chat.menu = None;
-            tx.copy(copy.clone())
-        }))
-        .separator()
-        .item(MenuItem::new("Delete…").key("delete").danger(true).on_select(move |s: &mut State| {
-            s.chat.menu = None;
-            s.chat.deleting = Some(del.clone())
-        }))
-        .on_close(close)
-        .build(k, layer)
+/// A chat's right-click menu. `None` once it has left the list.
+pub fn chat_menu(s: &State, id: &str, menu: Menu) -> Option<Menu> {
+    s.chat.list.iter().find(|c| c.id == id)?;
+    let (open, ren, dup, jdg, del) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
+    Some(
+        menu.item(act("Open", "chat-open", move |s| select(s, &open)))
+            .item(act("Rename…", "chat-rename", move |s| open_rename(s, &ren)))
+            .item(act("New chat with these settings", "chat-duplicate", move |s| duplicate(s, &dup)))
+            .item(act("Judge every branch", "chat-judge", move |s| judge_chat(s, &jdg)))
+            .item(copy("Copy chat ID", "chat-copy-id", id))
+            .separator()
+            .item(act("Delete…", "chat-delete", move |s| s.chat.deleting = Some(del.clone())).danger(true)),
+    )
 }
 
 /// The rename and delete dialogs; they draw into the overlay layer, so the element itself is empty.
@@ -761,6 +737,7 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     let planted = transcript::planted_in(&node.events);
     let mut e = transcript::entries("", &node.messages, &planted).into_iter().next().unwrap_or_else(|| Entry::new("", if node.role == "user" { Speaker::You } else { Speaker::Assistant }));
     e.key = node.id.clone();
+    e.menu = Some(Target::Message(node.id.clone()));
     if let Some(sw) = switcher(k, plan, &node.id) {
         e.actions.push(sw);
     }
@@ -809,6 +786,34 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     };
     e.footer.push(row().key("actions").w_full().child(ui::spacer()).child(action));
     transcript::entry(k, e, folds)
+}
+
+/// A turn's right-click menu: copy it, and what its card offers (Edit on a message; Regenerate
+/// or Cancel, and picking it as where "Send on both webs" forks, on a reply). `None` once the
+/// chat shown no longer has it.
+pub fn message_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
+    let node = s.chat.chat.as_ref()?.nodes.get(id)?;
+    let text = transcript::entries("", &node.messages, &|_| false).into_iter().map(|e| e.text()).collect::<Vec<_>>().join("\n\n");
+    if node.role == "user" {
+        let (parent, draft) = (node.parent.clone(), text.clone());
+        menu = menu.item(act("Edit", "message-edit", move |s| {
+            s.chat.editing = Some(parent.clone());
+            s.chat.composer = rune::TextEdit::new(draft.clone());
+        }));
+    } else {
+        let (pick, nid) = (id.to_owned(), id.to_owned());
+        menu = menu.item(act("Fork from here", "message-select", move |s| s.chat.selected_tip = Some(pick.clone())));
+        menu = if node.running() {
+            menu.item(act("Cancel", "message-cancel", move |s| turn_action(s, &nid, "cancel")))
+        } else {
+            menu.item(act("Regenerate", "message-regenerate", move |s| turn_action(s, &nid, "regenerate")))
+        };
+    }
+    menu = menu.separator();
+    if !text.trim().is_empty() {
+        menu = menu.item(copy("Copy text", "message-copy-text", text));
+    }
+    Some(menu.item(copy("Copy turn ID", "message-copy-id", id)))
 }
 
 fn composer(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {

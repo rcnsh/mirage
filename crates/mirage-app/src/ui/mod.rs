@@ -1,5 +1,6 @@
 //! View helpers every screen uses: small ones here, and the shared layouts in submodules.
 
+pub mod context;
 pub mod list_detail;
 pub mod scores;
 pub mod transcript;

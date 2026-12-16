@@ -29,10 +29,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Connections => screens::connections::view(s, &k, &mut layer),
         Screen::Runs => screens::runs::view(s, &k),
         Screen::Environments => screens::environments::view(s, &k, &mut layer),
-        Screen::Jobs => screens::jobs::view(s, &k, &mut layer),
+        Screen::Jobs => screens::jobs::view(s, &k),
         Screen::Settings => screens::settings::view(s, &k),
         Screen::About => screens::about::view(s, &k),
     };
+    ui::context::view(s, &k, &mut layer);
     screens::run_sheet::view(s, &k, &mut layer);
     let main = rune::col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(gateway_bar(s, &k, &mut layer)).child(rune::col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
     let split = SplitView::new(main).sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &k)).toolbar(Toolbar::new().title(s.screen.title())).titlebar_inset(cx.titlebar_inset()).build(&k);

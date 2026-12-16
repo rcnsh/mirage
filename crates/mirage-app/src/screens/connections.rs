@@ -11,12 +11,13 @@
 //! what is selected when it is selected, so nothing typed or picked for one shows under another.
 
 use rune::{El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, Menu, MenuItem, MenuState, SegmentedControl, Select, SelectAppearance, TextInput, context_menu};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, Menu, MenuItem, MenuState, SegmentedControl, Select, SelectAppearance, TextInput};
 
 use crate::backend::gateway::Phase;
 use crate::model::*;
 use crate::state::{ConnectionsScreen, EVERY_CLIENT, Screen, State};
 use crate::ui;
+use crate::ui::context::{self, Target, act};
 use crate::ui::list_detail::{Item, ListDetail};
 use crate::ui::transcript::{self, Folds};
 use crate::ui::{Crumb, field};
@@ -454,19 +455,12 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     let entry = |key: String, name: &str, title: String, count: String, rule: Option<&Rule>, inherited: Option<&Rule>| {
         let open = name.to_owned();
-        let menu = name.to_owned();
-        let menu_name = name.to_owned();
-        let rule_for_menu = rule.cloned();
         let trailing = if just_copied(s, &format!("row:{name}")) { ui::faint(k, "Copied").key(format!("{key}-copied")) } else { ui::faint(k, count) };
-        Item::new(name, key, title)
-            .trailing(trailing)
-            .secondary_el(environment_tag(k, rule, inherited))
-            .on_select(move |s: &mut State| select(s, &open))
-            .context_menu(move |s: &mut State, p| s.connections.menu = Some((menu.clone(), p)), move |row_el, layer| connection_menu(s, k, layer, &menu_name, rule_for_menu.as_ref(), row_el))
+        Item::new(name, key, title).trailing(trailing).secondary_el(environment_tag(k, rule, inherited)).on_select(move |s: &mut State| select(s, &open)).menu_on(Target::Connection(name.to_owned()))
     };
     if !s.gw.running() {
         let ld = ld.empty("Connections show here while the gateway runs.");
-        return ld.detail_scrolls("connections-scroll", detail(s, k, layer)).build(k, layer);
+        return ld.detail_scrolls("connections-scroll", detail(s, k, layer)).build(k);
     }
     for x in &c.connections {
         ld = ld.item(entry(format!("connection-{}", x.name), &x.name, x.name.clone(), conversations(x.conversations.len()), x.rule.as_ref(), c.everyone.as_ref()));
@@ -476,7 +470,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         new_dialog(s, k, layer);
     }
     let detail = detail(s, k, layer);
-    ld.detail_scrolls("connections-scroll", detail).build(k, layer)
+    ld.detail_scrolls("connections-scroll", detail).build(k)
 }
 
 /// The New connection dialog: a name, then Create.
@@ -551,7 +545,7 @@ fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Ru
     }
     if !every {
         let gone = name.to_owned();
-        menu = menu.separator().item(MenuItem::new("Remove").key(format!("{prefix}connection-remove{}", if prefix.is_empty() { "-menu" } else { "" })).danger(true).on_select(move |s: &mut State| {
+        menu = menu.separator().item(MenuItem::new("Remove").key(format!("{prefix}connection-remove")).danger(true).on_select(move |s: &mut State| {
             close(s);
             remove(s, gone.clone())
         }));
@@ -559,15 +553,13 @@ fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Ru
     menu
 }
 
-/// A connection row's right-click menu: Open, then its actions.
-fn connection_menu(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str, rule: Option<&Rule>, row_el: El) -> El {
-    let point = s.connections.menu.as_ref().filter(|(m, _)| m == name).map(|(_, p)| *p);
+/// A connection's right-click menu: Open, then the actions its ⋯ menu has. `None` once the
+/// connection has gone.
+pub fn connection_menu(s: &State, name: &str, menu: Menu) -> Option<Menu> {
+    let c = &s.connections;
+    let rule = if name == EVERY_CLIENT { c.everyone.clone() } else { c.connections.iter().find(|x| x.name == name)?.rule.clone() };
     let open = name.to_owned();
-    let menu = context_menu(format!("connection-menu-{name}"), row_el, point).item(MenuItem::new("Open").key("connection-open").on_select(move |s: &mut State| {
-        s.connections.menu = None;
-        select(s, &open)
-    }));
-    connection_actions(menu, "", name, rule, |s| s.connections.menu = None).on_close(|s: &mut State| s.connections.menu = None).build(k, layer)
+    Some(connection_actions(menu.item(act("Open", "connection-open", move |s| select(s, &open))), &context::key(""), name, rule.as_ref(), |s| s.menu = None))
 }
 
 fn message(s: &State, k: &Kit) -> Option<El> {
@@ -892,6 +884,7 @@ fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], every: boo
                 .fill(k.c.page)
                 .border(1.0, k.c.border_weak)
                 .on_press(move |s: &mut State| select_conversation(s, &id))
+                .on_secondary_press(context::opens(Target::Conversation(x.id.clone())))
                 .child(
                     row()
                         .w_full()
@@ -906,6 +899,42 @@ fn conversations_panel(s: &State, k: &Kit, conversations: &[Session], every: boo
         );
     }
     p
+}
+
+/// A conversation's right-click menu: what its level offers, which each item opens first so its
+/// result shows there. `None` once the connection shown no longer lists it.
+pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
+    let x = conversations_of(s).into_iter().find(|x| x.id == id)?;
+    let effective = conversation_rule(s, id);
+    let own_rule = effective.as_ref().filter(|(_, own)| *own).map(|(r, _)| r.id.clone());
+    let at = |f: fn(&mut State)| {
+        let id = id.to_owned();
+        move |s: &mut State| {
+            select_conversation(s, &id);
+            f(s)
+        }
+    };
+    menu = menu.item(act("Open", "conversation-open", at(|_| {}))).item(act(
+        if own_rule.is_some() { "Change its web…" } else { "Use its own web…" },
+        "conversation-own",
+        at(|s| s.connections.own_editing = true),
+    ));
+    if let Some(rule) = own_rule {
+        let id = id.to_owned();
+        menu = menu.item(act(Fallback::of(s).label(), "conversation-follow", move |s| {
+            select_conversation(s, &id);
+            let then = Fallback::of(s).done().to_owned();
+            detach(s, Some(rule.clone()), then)
+        }));
+    }
+    if effective.is_some() {
+        menu = menu.item(act("Make an eval…", "conversation-eval", at(open_eval)));
+    }
+    menu = menu.separator().item(context::copy("Copy conversation ID", "conversation-copy-id", x.id.clone()));
+    if !x.first_prompt.trim().is_empty() {
+        menu = menu.item(context::copy("Copy first message", "conversation-copy-prompt", x.first_prompt.clone()));
+    }
+    Some(menu)
 }
 
 fn short_id(id: &str) -> String {

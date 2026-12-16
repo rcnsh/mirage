@@ -223,7 +223,7 @@ fn removing_a_connection_leaves_no_banner_on_the_next() {
     for _ in 0..30 {
         rt.frame(DT);
     }
-    rt.click("connection-remove-menu");
+    rt.click("menu-connection-remove");
     rt.frame(DT);
     wait(&mut rt, "the connection to go", 30, |s| !s.connections.connections.iter().any(|c| c.name == "gone-soon"));
     for _ in 0..5 {

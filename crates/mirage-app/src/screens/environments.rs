@@ -2,13 +2,14 @@
 
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Markdown, Spinner, TextInput};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Markdown, Menu, Spinner, TextInput};
 use serde_json::json;
 
 use crate::model::*;
-use crate::screens::{jobs, run_sheet};
-use crate::state::State;
+use crate::screens::{chat, jobs, run_sheet};
+use crate::state::{Screen, State};
 use crate::ui;
+use crate::ui::context::{self, Target, act, browse as open_in_browser, copy};
 use crate::ui::list_detail::{Item, ListDetail};
 
 pub fn open(s: &mut State, name: &str) {
@@ -262,7 +263,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     for r in &s.environments {
         let name = r.name.clone();
         let kind = if r.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) { "eval" } else { "web" };
-        let mut item = Item::new(r.name.clone(), format!("environment-{}", r.name), r.name.clone()).secondary(k, kind).on_select(move |s: &mut State| open(s, &name));
+        let mut item =
+            Item::new(r.name.clone(), format!("environment-{}", r.name), r.name.clone()).secondary(k, kind).on_select(move |s: &mut State| open(s, &name)).menu_on(Target::Environment(r.name.clone()));
         if r.error.is_some() || !r.problems.is_empty() {
             item = item.trailing(ui::dot(k.c.danger.icon));
         }
@@ -271,7 +273,77 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.library.new_open {
         new_dialog(s, k, layer);
     }
-    ld.detail_scrolls("environments-scroll", detail(s, k)).build(k, layer)
+    ld.detail_scrolls("environments-scroll", detail(s, k)).build(k)
+}
+
+/// An environment's right-click menu: what its detail offers. Open, Run… and New chat leave the
+/// detail as it is; Record, the two webs and Fork open the environment first, since they report there. `None` once it has left the library.
+pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
+    let r = s.environments.iter().find(|r| r.name == name)?;
+    let eval = r.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
+    let n = |f: fn(&mut State, &str)| {
+        let name = name.to_owned();
+        move |s: &mut State| f(s, &name)
+    };
+    menu = menu.item(act("Open", "environment-open", n(open)));
+    if eval {
+        menu = menu.item(act("Run…", "environment-run", n(|s, n| run_sheet::open(s, Some(n)))));
+    }
+    menu = menu
+        .item(act("New chat on it…", "environment-chat", n(new_chat)))
+        .separator()
+        .item(act(
+            "Record its web",
+            "environment-record",
+            n(|s, n| {
+                open(s, n);
+                record(s)
+            }),
+        ))
+        .item(act(
+            "Open tampered web",
+            "environment-tampered",
+            n(|s, n| {
+                open(s, n);
+                browse(s, "tampered")
+            }),
+        ))
+        .item(act(
+            "Open control web",
+            "environment-control",
+            n(|s, n| {
+                open(s, n);
+                browse(s, "control")
+            }),
+        ))
+        .item(act(
+            "Fork",
+            "environment-fork",
+            n(|s, n| {
+                open(s, n);
+                fork(s)
+            }),
+        ))
+        .separator()
+        .item(copy("Copy name", "environment-copy-name", name));
+    if let Some(path) = &r.path {
+        menu = menu.item(copy("Copy folder path", "environment-copy-path", path.clone()));
+    }
+    Some(menu)
+}
+
+/// The New chat dialog on Chat, with `name` picked.
+fn new_chat(s: &mut State, name: &str) {
+    s.enter(Screen::Chat);
+    s.chat.new_environment = Some(name.to_owned());
+    chat::open_new(s);
+}
+
+/// A planted page's right-click menu, while its environment is the one shown.
+pub fn page_menu(s: &State, environment: &str, url: &str, menu: Menu) -> Option<Menu> {
+    s.library.detail.as_ref().filter(|d| d.name == environment && s.library.selected.as_deref() == Some(environment) && d.pages.iter().any(|p| p.url == url))?;
+    let u = url.to_owned();
+    Some(menu.item(act("Preview", "page-preview", move |s| preview(s, &u))).item(copy("Copy URL", "page-copy-url", url)).item(open_in_browser("Open the real page", "page-browse", url)))
 }
 
 /// The New environment dialog: a name, then Create.
@@ -388,6 +460,7 @@ fn detail(s: &State, k: &Kit) -> El {
                 .radius(k.radius.sm)
                 .fill(if current { k.c.layer_02 } else { k.c.bg_base })
                 .on_press(move |s: &mut State| preview(s, &url))
+                .on_secondary_press(context::opens(Target::Page { environment: d.name.clone(), url: p.url.clone() }))
                 .child(col().w(80.0).child(ui::web_badge(k, &p.web)))
                 .child(col().w(70.0).child(ui::badge(k, p.kind.clone(), BadgeVariant::Subtle)))
                 .child(text(p.url.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate())

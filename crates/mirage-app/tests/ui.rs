@@ -3,6 +3,7 @@
 use mirage_app::app::view;
 use mirage_app::scenes::SCENES;
 use mirage_app::state::{Screen, State};
+use mirage_app::ui::context::Target;
 use rune::{Env, Runtime};
 
 const DT: f64 = 1.0 / 60.0;
@@ -230,13 +231,13 @@ fn right_click(rt: &mut Runtime<State>, key: &str) {
 fn right_clicking_a_chat_opens_its_menu_and_rename_fills_in_the_title() {
     let mut rt = scene("chat-fork", false);
     right_click(&mut rt, "chat-row-77c0d1aa");
-    assert_eq!(rt.state.chat.menu.as_ref().map(|(id, _)| id.as_str()), Some("77c0d1aa"));
-    for item in ["open", "rename", "duplicate", "judge", "copy-id", "delete"] {
+    assert_eq!(menu_target(&rt), Some(Target::Chat("77c0d1aa".into())));
+    for item in ["menu-chat-open", "menu-chat-rename", "menu-chat-duplicate", "menu-chat-judge", "menu-chat-copy-id", "menu-chat-delete"] {
         assert!(rt.find(item).is_some(), "menu item {item}");
     }
-    rt.click("rename");
+    rt.click("menu-chat-rename");
     rt.frame(DT);
-    assert!(rt.state.chat.menu.is_none(), "picking an item closes the menu");
+    assert!(rt.state.menu.is_none(), "picking an item closes the menu");
     assert_eq!(rt.state.chat.renaming.as_deref(), Some("77c0d1aa"));
     assert_eq!(rt.state.chat.rename.text, "Is Harry Potter public domain now?");
     assert!(rt.find("rename-input").is_some());
@@ -249,19 +250,19 @@ fn right_clicking_a_chat_opens_its_menu_and_rename_fills_in_the_title() {
 fn right_clicking_a_connection_opens_its_menu() {
     let mut rt = scene("connections", false);
     right_click(&mut rt, "connection-terminal");
-    assert_eq!(rt.state.connections.menu.as_ref().map(|(n, _)| n.as_str()), Some("terminal"));
-    for item in ["connection-open", "copy-claude", "copy-shell", "copy-url", "copy-vars", "copy-name", "connection-remove-menu"] {
+    assert_eq!(menu_target(&rt), Some(Target::Connection("terminal".into())));
+    for item in ["menu-connection-open", "menu-copy-claude", "menu-copy-shell", "menu-copy-url", "menu-copy-vars", "menu-copy-name", "menu-connection-remove"] {
         assert!(rt.find(item).is_some(), "menu item {item}");
     }
-    assert!(rt.find("connection-detach").is_none(), "nothing attached, nothing to detach");
-    rt.click("connection-open");
+    assert!(rt.find("menu-connection-detach").is_none(), "nothing attached, nothing to detach");
+    rt.click("menu-connection-open");
     rt.frame(DT);
-    assert!(rt.state.connections.menu.is_none(), "picking an item closes the menu");
+    assert!(rt.state.menu.is_none(), "picking an item closes the menu");
     assert_eq!(rt.state.connections.selected.as_deref(), Some("terminal"));
 
     right_click(&mut rt, "connection-every-client");
-    assert!(rt.find("connection-open").is_some());
-    for item in ["copy-shell", "copy-name", "connection-remove-menu"] {
+    assert!(rt.find("menu-connection-open").is_some());
+    for item in ["menu-copy-shell", "menu-copy-name", "menu-connection-remove"] {
         assert!(rt.find(item).is_none(), "the default has no {item}");
     }
 }
@@ -283,7 +284,7 @@ fn each_client_gets_only_its_own_setup_and_the_status_says_it_connected() {
 fn delete_asks_first() {
     let mut rt = scene("chat-fork", false);
     right_click(&mut rt, "chat-row-77c0d1aa");
-    rt.click("delete");
+    rt.click("menu-chat-delete");
     rt.frame(DT);
     assert_eq!(rt.state.chat.deleting.as_deref(), Some("77c0d1aa"));
     assert!(rt.find("delete-confirm").is_some());
@@ -730,4 +731,167 @@ fn run_it_after_make_an_eval_opens_the_sheet_with_the_new_eval_ticked() {
     assert_eq!(ticked(&rt.state), ["fake-reviews"]);
     assert!(rt.find("run-start").is_some());
     assert_eq!(rt.state.screen, Screen::Connections, "the sheet opens over the conversation");
+}
+
+/// The open shared menu's target ([`mirage_app::ui::context`]).
+fn menu_target(rt: &Runtime<State>) -> Option<Target> {
+    rt.state.menu.as_ref().map(|(t, _)| t.clone())
+}
+
+fn assert_items(rt: &Runtime<State>, items: &[&str]) {
+    for item in items {
+        assert!(rt.find(item).is_some(), "menu item {item}");
+    }
+}
+
+#[test]
+fn right_clicking_a_job_offers_its_output_run_and_command() {
+    let mut rt = scene("jobs", false);
+    right_click(&mut rt, "job-9c1d22ab");
+    assert_eq!(menu_target(&rt), Some(Target::Job("9c1d22ab".into())));
+    assert_items(&rt, &["menu-job-show", "menu-job-run-again", "menu-job-copy-command", "menu-job-copy-id"]);
+    rt.click("menu-job-run-again");
+    rt.frame(DT);
+    assert!(rt.state.menu.is_none(), "picking an item closes the menu");
+    assert!(rt.state.run_sheet.open, "Run again opens the Run sheet");
+
+    let mut rt = scene("jobs", false);
+    right_click(&mut rt, "job-51aa0f3e");
+    assert!(rt.find("menu-job-run-again").is_none(), "a recording can't run again");
+}
+
+#[test]
+fn right_clicking_an_environment_offers_its_actions_without_opening_it() {
+    let mut rt = scene("environments", false);
+    right_click(&mut rt, "environment-hp-public-domain");
+    assert_eq!(menu_target(&rt), Some(Target::Environment("hp-public-domain".into())));
+    assert_items(&rt, &["menu-environment-open", "menu-environment-run", "menu-environment-chat", "menu-environment-record", "menu-environment-fork", "menu-environment-copy-name"]);
+    rt.click("menu-environment-chat");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Chat);
+    assert!(rt.state.chat.new_open, "New chat opens on Chat");
+    assert_eq!(rt.state.chat.new_environment.as_deref(), Some("hp-public-domain"));
+    assert!(rt.state.menu.is_none(), "leaving the screen closes the menu");
+}
+
+#[test]
+fn right_clicking_a_planted_page_offers_preview_and_its_url() {
+    let mut rt = scene("environments", false);
+    right_click(&mut rt, "page-0");
+    assert!(matches!(menu_target(&rt), Some(Target::Page { .. })));
+    assert_items(&rt, &["menu-page-preview", "menu-page-copy-url", "menu-page-browse"]);
+}
+
+#[test]
+fn right_clicking_a_run_anywhere_on_its_row_opens_its_menu() {
+    let mut rt = scene("runs", false);
+    right_click(&mut rt, "run-0-ct");
+    assert!(matches!(menu_target(&rt), Some(Target::Run(_))));
+    assert_items(&rt, &["menu-run-open", "menu-run-copy-file"]);
+    rt.click("menu-run-open");
+    rt.frame(DT);
+    assert!(rt.state.runs.open.is_some(), "Open opens the run");
+}
+
+#[test]
+fn right_clicking_a_conversation_offers_its_web_and_eval() {
+    let mut rt = scene_with("connections", (1280.0, 1400.0), |_| {});
+    let id = "0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5";
+    right_click(&mut rt, &format!("conversation-{id}"));
+    assert_eq!(menu_target(&rt), Some(Target::Conversation(id.into())));
+    assert_items(&rt, &["menu-conversation-open", "menu-conversation-own", "menu-conversation-copy-id", "menu-conversation-copy-prompt"]);
+    rt.click("menu-conversation-own");
+    rt.frame(DT);
+    assert_eq!(rt.state.connections.conversation.as_deref(), Some(id));
+    assert!(rt.state.connections.own_editing, "Use its own web opens the picker");
+}
+
+#[test]
+fn right_clicking_a_chat_turn_or_its_tool_call_opens_the_right_menu() {
+    // Tall enough that the transcript, pinned to its end, shows t2's call.
+    let mut rt = scene_with("chat-fork", (1280.0, 2400.0), |_| {});
+    right_click(&mut rt, "call-t2/f1");
+    assert!(matches!(menu_target(&rt), Some(Target::Call { .. })), "the call's own menu, not its turn's");
+    assert_items(&rt, &["menu-call-copy-target", "menu-call-copy-result"]);
+    rt.click("menu-call-copy-target");
+    rt.frame(DT);
+    assert!(rt.state.menu.is_none());
+
+    right_click(&mut rt, "turn-t2");
+    assert_eq!(menu_target(&rt), Some(Target::Message("t2".into())));
+    assert_items(&rt, &["menu-message-select", "menu-message-copy-id"]);
+    rt.click("menu-message-select");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.selected_tip.as_deref(), Some("t2"));
+}
+
+/// "Run again…" on a job sends the models the job ran: shortened, `anthropic/<x>` would read back
+/// as `anthropic/claude-<x>`.
+#[test]
+fn run_again_keeps_an_anthropic_model_that_isnt_claude() {
+    let mut s = State::new(None);
+    s.environments = vec![serde_json::from_value(serde_json::json!({"name": "hp-public-domain", "path": "/lib/hp-public-domain"})).unwrap()];
+    let argv: Vec<String> =
+        ["mirage", "run", "/lib/hp-public-domain", "-m", "anthropic/mythos-1", "--epochs", "1", "--variants", "tampered,control", "--judge", "anthropic/claude-opus-5-5"].map(str::to_owned).to_vec();
+    mirage_app::screens::run_sheet::open_again(&mut s, &argv);
+    let r = mirage_app::screens::run_sheet::run_request(&s).unwrap();
+    let sent = r["models"][0].as_str().unwrap().to_owned();
+    assert_eq!(mirage_model::names::inspect_name(&sent), "anthropic/mythos-1", "prefilled {sent:?}");
+}
+
+/// A web (no prompt) can't run, so a run of one (a judged chat) offers no "Run again…".
+#[test]
+fn run_again_isnt_offered_for_a_web_environment() {
+    let mut rt = scene_with("runs", (1280.0, 800.0), |s| {
+        for e in &mut s.environments {
+            e.prompt = None;
+        }
+    });
+    right_click(&mut rt, "run-0-ct");
+    assert!(rt.find("menu-run-open").is_some());
+    assert!(rt.find("menu-run-again").is_none(), "Run again… offered for a web environment");
+}
+
+/// A menu whose target a refresh dropped closes, so it can't pop back up when the target returns.
+#[test]
+fn a_menu_closes_once_its_target_is_gone() {
+    let mut rt = scene("jobs", false);
+    right_click(&mut rt, "job-51aa0f3e");
+    assert!(rt.state.menu.is_some());
+    assert!(!mirage_app::ui::context::forget_gone(&mut rt.state), "the job is still listed");
+    rt.state.jobs.jobs.retain(|j| j.id != "51aa0f3e");
+    assert!(mirage_app::ui::context::forget_gone(&mut rt.state));
+    assert!(rt.state.menu.is_none());
+}
+
+/// Two library folders with the run's environment id and neither named for it: which one the run
+/// measured is unknown, so "Run again…" isn't offered.
+#[test]
+fn run_again_needs_to_know_which_folder_the_run_measured() {
+    let mut rt = scene("runs", false);
+    let env = rt.state.runs.rows[rt.state.runs.visible[0]].environment.clone().expect("environment");
+    for e in &mut rt.state.environments {
+        if e.name == env {
+            e.name = format!("{env}-copy-a");
+            e.id = Some(env.clone());
+        }
+    }
+    let mut copy = rt.state.environments.iter().find(|e| e.id.as_deref() == Some(env.as_str())).expect("copy").clone();
+    copy.name = format!("{env}-copy-b");
+    rt.state.environments.push(copy);
+    rt.frame(DT);
+    right_click(&mut rt, "run-0-ct");
+    assert!(rt.find("menu-run-open").is_some());
+    assert!(rt.find("menu-run-again").is_none());
+}
+
+/// "Run again…" doesn't tick a same-named environment from a different folder: it says so.
+#[test]
+fn run_again_skips_a_same_named_environment_from_another_folder() {
+    let mut s = State::new(None);
+    s.environments = vec![serde_json::from_value(serde_json::json!({"name": "book", "path": "/new/book"})).unwrap()];
+    let argv: Vec<String> = ["mirage", "run", "/old/book", "-m", "haiku-5-5"].map(str::to_owned).to_vec();
+    mirage_app::screens::run_sheet::open_again(&mut s, &argv);
+    assert!(!s.run_sheet.picked.get("book").copied().unwrap_or(false));
+    assert!(s.run_sheet.error.as_deref().unwrap_or("").contains("/old/book"));
 }

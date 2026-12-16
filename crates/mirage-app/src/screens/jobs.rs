@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering;
 
 use rune::{El, col, row, text};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, LogView};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, LogView, Menu};
 use serde_json::Value;
 
 use crate::bridge::StreamState;
@@ -13,6 +13,7 @@ use crate::model::*;
 use crate::screens::{run_sheet, runs};
 use crate::state::{Screen, State};
 use crate::ui;
+use crate::ui::context::{Target, act, copy};
 use crate::ui::list_detail::{Item, ListDetail};
 
 pub fn load_jobs(s: &mut State) {
@@ -85,10 +86,7 @@ fn on_event(s: &mut State, event: &str, data: Value) {
     }
 }
 
-fn cancel(s: &mut State) {
-    let Some(id) = s.jobs.selected.clone() else {
-        return;
-    };
+fn cancel(s: &mut State, id: String) {
     s.net(
         move |b| b.cancel_job(&id),
         |s, tx, r| match r {
@@ -138,7 +136,7 @@ fn status_badge(k: &Kit, status: &str) -> El {
     ui::badge(k, status.to_owned(), variant)
 }
 
-pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn view(s: &State, k: &Kit) -> El {
     let l = &s.jobs;
     let mut ld =
         ListDetail::new("jobs", "job-list").title("Jobs").new_action("jobs-new", |s: &mut State| run_sheet::open(s, None)).new_label("New run…").empty("No jobs yet.").selected(l.selected.as_deref());
@@ -146,10 +144,40 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         ld = ld.notice(ui::error(k, e));
     }
     for j in &l.jobs {
-        let id = j.id.clone();
-        ld = ld.item(Item::new(j.id.clone(), format!("job-{}", j.id), subject(j)).secondary(k, about(j)).trailing(status_badge(k, &j.status)).on_select(move |s: &mut State| select(s, &id)));
+        let (id, target) = (j.id.clone(), Target::Job(j.id.clone()));
+        ld = ld.item(
+            Item::new(j.id.clone(), format!("job-{}", j.id), subject(j)).secondary(k, about(j)).trailing(status_badge(k, &j.status)).on_select(move |s: &mut State| select(s, &id)).menu_on(target),
+        );
     }
-    ld.detail("job-detail", detail(s, k)).build(k, layer)
+    ld.detail("job-detail", detail(s, k)).build(k)
+}
+
+/// A job's right-click menu: what its detail pane offers, plus running it again and copying its
+/// command. `None` once the job has left the list.
+pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
+    let j = s.jobs.jobs.iter().find(|j| j.id == id)?;
+    let open = j.id.clone();
+    menu = menu.item(act("Show output", "job-show", move |s| select(s, &open)));
+    if !j.running() && j.kind == "run" && !j.logs.is_empty() {
+        let logs = j.logs.clone();
+        menu = menu.item(act(if logs.len() == 1 { "Open run" } else { "Open runs" }, "job-open-run", move |s| open_run(s, &logs)));
+    }
+    if j.kind == "run" {
+        let argv = j.argv.clone();
+        menu = menu.item(act("Run again…", "job-run-again", move |s| run_sheet::open_again(s, &argv)));
+    }
+    menu = menu.separator().item(copy("Copy command", "job-copy-command", command_line(&j.argv))).item(copy("Copy job ID", "job-copy-id", j.id.clone()));
+    if j.running() {
+        let id = j.id.clone();
+        menu = menu.separator().item(act("Cancel", "job-cancel", move |s| cancel(s, id.clone())).danger(true));
+    }
+    Some(menu)
+}
+
+/// `argv` as one line a shell runs as it is: words with anything but safe characters single-quoted.
+fn command_line(argv: &[String]) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "-_./,:=@+%".contains(c);
+    argv.iter().map(|a| if !a.is_empty() && a.chars().all(safe) { a.clone() } else { format!("'{}'", a.replace('\'', "'\\''")) }).collect::<Vec<_>>().join(" ")
 }
 
 fn detail(s: &State, k: &Kit) -> El {
@@ -187,7 +215,17 @@ fn detail(s: &State, k: &Kit) -> El {
         .children(job.map(|j| status_badge(k, &j.status)))
         .child(ui::faint(k, l.stream.label()));
     if running {
-        head = head.child(Button::new("Cancel").variant(ButtonVariant::Danger).on_press(|s: &mut State| cancel(s)).build(k).key("job-cancel"));
+        head = head.child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Danger)
+                .on_press(|s: &mut State| {
+                    if let Some(id) = s.jobs.selected.clone() {
+                        cancel(s, id)
+                    }
+                })
+                .build(k)
+                .key("job-cancel"),
+        );
     }
     if let Some(j) = job.filter(|j| !j.running()) {
         if j.kind == "run" && !j.logs.is_empty() {
@@ -225,5 +263,11 @@ mod tests {
         let preview = Job { kind: "preview".into(), argv: argv(&["mirage", "preview", "/x/a", "--control"]), ..Job::default() };
         assert_eq!(subject(&preview), "a");
         assert_eq!(about(&preview), "preview · control web");
+    }
+
+    #[test]
+    fn a_job_copies_as_a_command_a_shell_runs() {
+        let argv = ["mirage", "run", "/Users/me/My Envs/a", "-m", "haiku-5-5", "--judge", "it's"].map(str::to_owned);
+        assert_eq!(command_line(&argv), "mirage run '/Users/me/My Envs/a' -m haiku-5-5 --judge 'it'\\''s'");
     }
 }

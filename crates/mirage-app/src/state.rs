@@ -66,6 +66,9 @@ pub struct State {
     pub mirage_command: String,
     /// The pointer is on the top bar's info icon, so its tip shows.
     pub gw_help_hover: bool,
+    /// The right-click menu open on a job, environment, run, conversation, page, call or message
+    /// ([`crate::ui::context`]), and where it opened.
+    pub menu: Option<(crate::ui::context::Target, PointerPress)>,
     /// A one-off message from an action that failed outside any screen's own error slot.
     pub notice: Option<String>,
     pub tick: u64,
@@ -101,8 +104,6 @@ pub struct ChatScreen {
     pub stream_gen: Arc<AtomicU64>,
     pub judging: bool,
     pub judge: Option<Result<ExportResult, String>>,
-    /// The chat row whose right-click menu is open, and where it opened.
-    pub menu: Option<(String, PointerPress)>,
     /// The chat the rename dialog is for, and the title being typed.
     pub renaming: Option<String>,
     pub rename: TextEdit,
@@ -144,8 +145,6 @@ pub struct ConnectionsScreen {
     pub loose: Vec<Session>,
     /// The connection shown ([`EVERY_CLIENT`] for clients with none).
     pub selected: Option<String>,
-    /// The connection row whose right-click menu is open ([`EVERY_CLIENT`] too), and where it opened.
-    pub menu: Option<(String, PointerPress)>,
     /// The connection header's ⋯ menu.
     pub actions: MenuState,
     /// The conversation drilled into: the detail shows it instead of its connection.
@@ -278,6 +277,7 @@ impl State {
             bridge,
             gw,
             gw_help_hover: false,
+            menu: None,
             notice: None,
             tick: 0,
             environments: Vec::new(),
@@ -298,7 +298,6 @@ impl State {
                 stream_gen: Arc::new(AtomicU64::new(0)),
                 judging: false,
                 judge: None,
-                menu: None,
                 renaming: None,
                 rename: TextEdit::new(""),
                 deleting: None,
@@ -324,7 +323,6 @@ impl State {
                 everyone: None,
                 loose: Vec::new(),
                 selected: None,
-                menu: None,
                 actions: MenuState::default(),
                 conversation: None,
                 transcript: None,
@@ -508,6 +506,7 @@ impl State {
             crate::screens::settings::leave(self);
         }
         self.screen = screen;
+        self.menu = None;
         match screen {
             Screen::Chat => {
                 crate::screens::chat::load_list(self);
@@ -535,6 +534,7 @@ impl State {
     pub fn on_tick(&mut self) -> bool {
         self.tick += 1;
         let mut changed = self.refresh_gateway_info();
+        changed |= crate::ui::context::forget_gone(self);
         match self.screen {
             Screen::Connections if self.tick.is_multiple_of(2) => crate::screens::connections::refresh(self),
             Screen::Jobs if self.tick.is_multiple_of(3) => crate::screens::jobs::load_jobs(self),
