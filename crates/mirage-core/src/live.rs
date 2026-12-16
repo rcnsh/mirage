@@ -95,11 +95,12 @@ fn search_from_env() -> Result<Search, String> {
             match api_key(k) {
                 Some(key) => Ok(p.with_key(Some(key))),
                 None => Err(format!(
-                    "MIRAGE_SEARCH={} needs a {}: set {} or save it in Mirage's Settings ({}, service mirage, account {}), or unset MIRAGE_SEARCH to search without a key",
+                    "MIRAGE_SEARCH={} needs a {}: set {} or save it in Mirage's Settings ({}, service {}, account {}), or unset MIRAGE_SEARCH to search without a key",
                     std::env::var("MIRAGE_SEARCH").unwrap_or_default().trim().to_lowercase(),
                     k.name,
                     k.env,
                     crate::os::KEY_STORE,
+                    crate::os::KEY_SERVICE,
                     k.account
                 )),
             }
