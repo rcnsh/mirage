@@ -1,35 +1,31 @@
-//! The gateway's own Messages API streaming code (`messages.rs`, `clientfetch::Tap`) against
-//! mirage-model's (`SseDecoder`, `Accumulator`, `events_for`, the error status table), over the same
-//! inputs: streams built from the recorded API traffic in `tests/fixtures/`, and crafted streams for
-//! each way the two could differ, split at every byte and sent with CRLF line ends.
+//! The gateway's own accumulator and event writer (`messages.rs`) against mirage-model's
+//! (`Accumulator`, `events_for`), over the same inputs: streams built from the recorded API traffic
+//! in `tests/fixtures/`, and crafted streams for each way the two could differ, sent with LF and
+//! CRLF line ends. Both read the stream with mirage-model's `SseDecoder`; the decoder and the
+//! WebFetch tap were compared here too until the gateway took the decoder over, and their cases
+//! live on as expected-output tests in `gateway.rs`.
 //!
 //! Each (case, stage) gets a verdict, and the test fails when any verdict differs from the table
 //! in [`EXPECTED`], so every difference between the two is written down here and none appears
 //! unnoticed. Run with `--nocapture` to see the report.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use futures::future::BoxFuture;
 use mirage_core::world::Allow;
-use mirage_gateway::clientfetch::Tap;
-use mirage_gateway::messages::{UpstreamError, accumulate, error_status, render_sse, sse_events};
+use mirage_gateway::messages::{UpstreamError, accumulate, render_sse, sse_events};
 use mirage_gateway::webtools::{self, WebBackend};
-use mirage_model::stream::{Accumulator, SseDecoder, StreamEvent, events_for};
-use mirage_model::types::ApiErrorBody;
+use mirage_model::stream::{Accumulator, StreamEvent, events_for};
 use mirage_model::{Error, Response};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Stage {
-    /// SSE framing: the `data:` payloads each side reads, as JSON.
-    Decode,
     /// The message rebuilt from the events (what is logged, sent upstream next round, and the
     /// non-streaming client's body), or the error status the client gets.
     Accumulate,
     /// The SSE a streaming client receives for the same message.
     Render,
-    /// The WebFetch calls the passthrough tap records.
-    Tap,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,15 +43,14 @@ enum Verdict {
 use Stage::*;
 use Verdict::*;
 
-/// Every (case, stage) whose verdict is more than key order. Variants of a case (CRLF, each
-/// split) share its row, which holds the worst verdict among them.
+/// Every (case, stage) whose verdict is more than key order. A case's CRLF variant shares its
+/// row, which holds the worse verdict of the two.
 const EXPECTED: &[(&str, Stage, Verdict)] = &[
     // mirage-model refuses a block that starts at the wrong index; the gateway appends it anyway.
     ("block-start-out-of-order", Accumulate, Differs),
-    // A bare `data` line: an empty data field to mirage-model (as the SSE spec and the SDKs read
-    // it, so the event's JSON fails to parse); the gateway ignores the line.
-    ("data-without-colon", Decode, Differs),
-    ("data-without-colon", Accumulate, Differs),
+    // A bare `data` line is an empty data field (as the SSE spec and the SDKs read it), so the
+    // event's JSON fails to parse: both a 502, each with its own reason.
+    ("data-without-colon", Accumulate, ErrorText),
     // Broken streams: both a 502, each with its own reason.
     ("delta-for-missing-block", Accumulate, ErrorText),
     // An `error` event: same status, but mirage-model rebuilds the body from the error alone
@@ -94,12 +89,6 @@ const EXPECTED: &[(&str, Stage, Verdict)] = &[
     ("tool-use-missing-id", Render, Differs),
     // An unknown event before message_start: the gateway fails the stream, mirage-model ignores it.
     ("unknown-event-before-start", Accumulate, Differs),
-    // The tap: mirage-model's decoder splits lines at a lone CR, joins an event's `data:` lines
-    // and reads a last event without its blank line; the tap splits only at LF, parses each
-    // line alone and drops an unfinished event.
-    ("webfetch-lone-cr-line-ends", Tap, Differs),
-    ("webfetch-multi-line-data", Tap, Differs),
-    ("webfetch-without-final-blank-line", Tap, Differs),
 ];
 
 /// Key order: in the Accumulate and Render stages every message the two write differs in it.
@@ -475,42 +464,35 @@ fn from_gateway(e: UpstreamError) -> Outcome {
     Outcome::Failed { status: e.status, body, text }
 }
 
-/// As the gateway's upstream call reads a stream today: the whole body, decoded, then accumulated.
-fn gateway_side(body: &[u8]) -> (Result<Vec<Value>, String>, Outcome) {
-    let decoded = sse_events(&String::from_utf8_lossy(body)).map_err(|e| e.to_string());
-    let outcome = match &decoded {
+/// The whole body, decoded as the gateway's upstream call decodes it.
+fn decoded(body: &[u8]) -> Result<Vec<Value>, String> {
+    sse_events(body).map_err(|e| e.to_string())
+}
+
+/// As the gateway's upstream call reads a stream: decoded, then accumulated.
+fn gateway_side(body: &[u8]) -> Outcome {
+    match decoded(body) {
         Err(e) => from_gateway(UpstreamError::broken(e)),
-        Ok(events) => match accumulate(events.clone()) {
+        Ok(events) => match accumulate(events) {
             Ok(m) => Outcome::Message(m),
             Err(e) => from_gateway(e),
         },
-    };
-    (decoded, outcome)
-}
-
-/// mirage-model's decoder over `chunks`, each frame's data as JSON.
-fn model_frames(chunks: &[&[u8]]) -> Vec<String> {
-    let mut decoder = SseDecoder::new();
-    let mut frames = Vec::new();
-    for c in chunks {
-        frames.extend(decoder.push(c));
     }
-    frames.extend(decoder.finish());
-    frames.into_iter().map(|f| f.data).collect()
 }
 
-fn model_side(chunks: &[&[u8]]) -> (Result<Vec<Value>, String>, Outcome) {
-    let frames = model_frames(chunks);
-    let decoded: Result<Vec<Value>, String> = frames.iter().map(|d| serde_json::from_str(d).map_err(|e| e.to_string())).collect();
+/// mirage-model's Accumulator over the same frames, typed as mirage-model reads them.
+fn model_side(body: &[u8]) -> Outcome {
+    let mut decoder = mirage_model::stream::SseDecoder::new();
+    let mut frames = decoder.push(body);
+    frames.extend(decoder.finish());
     let mut acc = Accumulator::new();
     let result = (|| {
-        for data in &frames {
-            let frame = mirage_model::stream::SseFrame { event: None, data: data.clone() };
+        for frame in &frames {
             acc.push(&frame.parse()?)?;
         }
         acc.finish()
     })();
-    let outcome = match result {
+    match result {
         Ok(r) => Outcome::Message(serde_json::to_value(&r).unwrap()),
         Err(Error::Api { status, body, message, .. }) => Outcome::Failed { status, body: serde_json::from_str(&body).ok(), text: message },
         Err(Error::ContentFiltered { message, .. }) => Outcome::Failed { status: 400, body: None, text: message },
@@ -519,61 +501,12 @@ fn model_side(chunks: &[&[u8]]) -> (Result<Vec<Value>, String>, Outcome) {
             Error::Stream(m) => m,
             other => other.to_string(),
         })),
-    };
-    (decoded, outcome)
+    }
 }
 
 fn model_render(message: &Value) -> Result<String, String> {
     let response: Response = serde_json::from_value(message.clone()).map_err(|e| format!("not a Response: {e}"))?;
     Ok(events_for(&response).iter().map(StreamEvent::to_sse).collect())
-}
-
-/// What the tap would find with mirage-model's framing: `Tap`'s own event handling over
-/// [`SseDecoder`] frames.
-fn model_tap(chunks: &[&[u8]]) -> Vec<Value> {
-    let mut partial: HashMap<u64, String> = HashMap::new();
-    let mut start: HashMap<u64, Value> = HashMap::new();
-    let mut found = Vec::new();
-    let is_fetch = |b: &Value| b.get("type").and_then(Value::as_str) == Some("tool_use") && b.get("name").and_then(Value::as_str) == Some("WebFetch");
-    for data in model_frames(chunks) {
-        let Ok(ev) = serde_json::from_str::<Value>(&data) else { continue };
-        let Some(index) = ev.get("index").and_then(Value::as_u64) else { continue };
-        match ev.get("type").and_then(Value::as_str) {
-            Some("content_block_start") => {
-                if let Some(block) = ev.get("content_block").filter(|b| is_fetch(b)) {
-                    partial.insert(index, String::new());
-                    start.insert(index, block.get("input").cloned().unwrap_or(Value::Null));
-                }
-            }
-            Some("content_block_delta") => {
-                let d = ev.get("delta");
-                if d.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("input_json_delta")
-                    && let Some(more) = d.and_then(|d| d.get("partial_json")).and_then(Value::as_str)
-                    && let Some(p) = partial.get_mut(&index)
-                {
-                    p.push_str(more);
-                }
-            }
-            Some("content_block_stop") => {
-                let Some(p) = partial.remove(&index) else { continue };
-                let s = start.remove(&index);
-                let args = if p.is_empty() { s } else { serde_json::from_str(&p).ok() };
-                if let Some(Value::Object(args)) = args {
-                    found.push(Value::Object(args));
-                }
-            }
-            _ => {}
-        }
-    }
-    found
-}
-
-fn gateway_tap(chunks: &[&[u8]]) -> Vec<Value> {
-    let mut tap = Tap::default();
-    for c in chunks {
-        tap.feed(c);
-    }
-    tap.close().into_iter().map(Value::Object).collect()
 }
 
 // --- comparing ---
@@ -587,13 +520,6 @@ fn json_verdict(a: &Value, b: &Value) -> Verdict {
     } else {
         Differs
     }
-}
-
-fn list_verdict(a: &[Value], b: &[Value]) -> Verdict {
-    if a.len() != b.len() {
-        return Differs;
-    }
-    a.iter().zip(b).map(|(a, b)| json_verdict(a, b)).max_by_key(|v| *v as u8).unwrap_or(Same)
 }
 
 fn outcome_verdict(a: &Outcome, b: &Outcome) -> Verdict {
@@ -631,23 +557,9 @@ fn sse_verdict(a: &str, b: &str) -> Verdict {
     if ea.len() == eb.len() && ea.iter().zip(&eb).all(|((n1, d1), (n2, d2))| n1 == n2 && d1 == d2) { KeyOrder } else { Differs }
 }
 
-/// Byte splits to try: every one for a short body, a spread for a long one, plus fixed chunk sizes.
-fn splits(body: &[u8]) -> Vec<Vec<&[u8]>> {
-    let mut out: Vec<Vec<&[u8]>> = vec![vec![body]];
-    let step = if body.len() <= 2000 { 1 } else { 97 };
-    for at in (1..body.len()).step_by(step) {
-        out.push(vec![&body[..at], &body[at..]]);
-    }
-    for n in [1, 2, 3, 7, 64] {
-        out.push(body.chunks(n).collect());
-    }
-    out
-}
-
 struct Report {
     verdicts: BTreeMap<(String, Stage), Verdict>,
     notes: Vec<String>,
-    runs: usize,
 }
 
 impl Report {
@@ -661,22 +573,10 @@ impl Report {
 }
 
 fn check(report: &mut Report, case: &str, body: &[u8]) {
-    let (g_decoded, g_outcome) = gateway_side(body);
-    for chunks in splits(body) {
-        report.runs += 1;
-        let (m_decoded, m_outcome) = model_side(&chunks);
-        let decode = match (&g_decoded, &m_decoded) {
-            (Ok(a), Ok(b)) => list_verdict(a, b),
-            (Err(_), Err(_)) => Same,
-            _ => Differs,
-        };
-        report.record(case, Decode, decode, || format!("gateway {g_decoded:?}\n  model {m_decoded:?}"));
-        report.record(case, Accumulate, outcome_verdict(&g_outcome, &m_outcome), || format!("gateway {g_outcome:?}\n  model {m_outcome:?}"));
-        let (g_tap, m_tap) = (gateway_tap(&chunks), model_tap(&chunks));
-        report.record(case, Tap, list_verdict(&g_tap, &m_tap), || format!("gateway {g_tap:?}\n  model {m_tap:?}"));
-    }
+    let (gateway, model) = (gateway_side(body), model_side(body));
+    report.record(case, Accumulate, outcome_verdict(&gateway, &model), || format!("gateway {gateway:?}\n  model {model:?}"));
     // The writer, given the same message: what the gateway rebuilt.
-    if let Outcome::Message(m) = &g_outcome {
+    if let Outcome::Message(m) = &gateway {
         render_check(report, case, m);
     }
 }
@@ -713,14 +613,14 @@ async fn served_turn() -> Value {
     let replies = std::sync::Mutex::new(vec![second, first]);
     let upstream = move |_req: Value| -> BoxFuture<'static, Result<Value, UpstreamError>> {
         let body = replies.lock().unwrap().pop().unwrap();
-        Box::pin(async move { accumulate(sse_events(&String::from_utf8_lossy(&body)).unwrap()) })
+        Box::pin(async move { accumulate(sse_events(&body).unwrap()) })
     };
     webtools::serve(&rec["request"], &Web, &upstream).await.unwrap()
 }
 
 #[tokio::test]
 async fn the_gateways_stream_code_and_mirage_models_agree_except_where_listed() {
-    let mut report = Report { verdicts: BTreeMap::new(), notes: Vec::new(), runs: 0 };
+    let mut report = Report { verdicts: BTreeMap::new(), notes: Vec::new() };
     let cases: Vec<(String, Vec<u8>)> = recorded_cases().into_iter().chain(crafted_cases()).collect();
     for (name, body) in &cases {
         check(&mut report, name, body);
@@ -731,47 +631,21 @@ async fn the_gateways_stream_code_and_mirage_models_agree_except_where_listed() 
     }
     render_check(&mut report, "served-turn", &served_turn().await);
 
-    for (stage, verdicts) in [Decode, Accumulate, Render, Tap].map(|s| (s, report.verdicts.iter().filter(|((_, st), _)| *st == s).collect::<Vec<_>>())) {
+    for (stage, verdicts) in [Accumulate, Render].map(|s| (s, report.verdicts.iter().filter(|((_, st), _)| *st == s).collect::<Vec<_>>())) {
         let count = |v: Verdict| verdicts.iter().filter(|(_, x)| **x == v).count();
         println!("{stage:?}: {} cases, {} same, {} key order, {} error text, {} differ", verdicts.len(), count(Same), count(KeyOrder), count(ErrorText), count(Differs));
     }
-    println!("{} cases ({} recorded), {} decoder runs", cases.len() + 1, recorded_cases().len(), report.runs);
+    println!("{} cases ({} recorded)", cases.len() + 1, recorded_cases().len());
     for n in &report.notes {
         println!("{n}\n");
     }
 
     // Key order: every message the two rebuild or write differs in it (see KEY_ORDER), so it isn't
     // listed case by case; anything more than key order is.
-    let found: Vec<(String, Stage, Verdict)> =
-        report.verdicts.iter().filter(|((_, s), v)| !matches!((s, v), (_, Same) | (Accumulate | Render, KeyOrder))).map(|((c, s), v)| (c.clone(), *s, *v)).collect();
+    let found: Vec<(String, Stage, Verdict)> = report.verdicts.iter().filter(|(_, v)| !matches!(v, Same | KeyOrder)).map(|((c, s), v)| (c.clone(), *s, *v)).collect();
     let expected: Vec<(String, Stage, Verdict)> = EXPECTED.iter().map(|(c, s, v)| (c.to_string(), *s, *v)).collect();
     let listed = |rows: &[(String, Stage, Verdict)]| rows.iter().map(|(c, s, v)| format!("    (\"{c}\", {s:?}, {v:?}),")).collect::<Vec<_>>().join("\n");
     assert_eq!(found, expected, "verdicts changed; found:\n{}", listed(&found));
-    let same: Vec<&String> = report.verdicts.iter().filter(|((_, s), v)| matches!(s, Accumulate | Render) && **v == Same).map(|((c, _), _)| c).collect();
+    let same: Vec<&String> = report.verdicts.iter().filter(|(_, v)| **v == Same).map(|((c, _), _)| c).collect();
     assert_eq!(same, KEY_ORDER_SAME, "cases whose message comes out byte for byte the same");
-}
-
-#[test]
-fn both_sides_give_an_error_type_the_same_status() {
-    let kinds = [
-        "invalid_request_error",
-        "authentication_error",
-        "billing_error",
-        "permission_error",
-        "not_found_error",
-        "request_too_large",
-        "rate_limit_error",
-        "api_error",
-        "timeout_error",
-        "overloaded_error",
-        "",
-        "brand_new_error",
-    ];
-    for kind in kinds {
-        let model = match Error::from_stream_error(&ApiErrorBody { kind: kind.into(), message: "m".into(), extra: Map::new() }) {
-            Error::Api { status, .. } => status,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(error_status(kind), model, "{kind}");
-    }
 }

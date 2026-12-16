@@ -238,7 +238,7 @@ fn sse_round_trip_keeps_every_block() {
     message["stop_reason"] = json!("end_turn");
     message["stop_sequence"] = Value::Null;
     message["usage"] = rec["response"]["message_delta"]["usage"].clone();
-    let rebuilt = accumulate(sse_events(&render_sse(&message)).unwrap()).unwrap();
+    let rebuilt = accumulate(sse_events(render_sse(&message)).unwrap()).unwrap();
     assert_eq!(rebuilt["content"], message["content"]);
     assert_eq!(rebuilt["usage"], message["usage"]);
 }
@@ -1094,6 +1094,101 @@ fn the_tap_keeps_input_sent_whole_in_the_start_event() {
     let mut tap = Tap::default();
     tap.feed(s.as_bytes());
     assert_eq!(found(tap.close()), [json!({"url": PLANTED, "prompt": "q"})]);
+}
+
+fn sse_of(events: &[Value]) -> String {
+    events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect()
+}
+
+fn text_stream_events() -> Vec<Value> {
+    vec![
+        start_event(),
+        json!({"type": "ping"}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "é😀"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 2}}),
+        json!({"type": "message_stop"}),
+    ]
+}
+
+// What the gateway's own decoder read from each of these before it took mirage-model's
+// (`tests/differential.rs` compared the two over them); only a bare `data` line reads differently.
+#[test]
+fn an_upstream_stream_decodes_to_the_events_it_carries() {
+    let events = text_stream_events();
+    let lf = sse_of(&events);
+    let first = sse_of(&events[..1]);
+    let rest = sse_of(&events[1..]);
+    let reads_as_sent = [
+        ("lf", lf.clone()),
+        ("crlf", lf.replace('\n', "\r\n")),
+        ("cr", lf.replace('\n', "\r")),
+        ("comments and other fields", format!(": keepalive\nid: 1\nretry: 100\n\n{lf}")),
+        ("whitespace after data:", lf.replace("data: ", "data:  \t")),
+        ("data over two lines", lf.replace(",\"index\"", "\ndata: ,\"index\"")),
+        ("no blank line at the end", lf.strip_suffix("\n\n").unwrap().to_string()),
+        ("an event without data", format!("event: ping\n\n{lf}")),
+        ("an empty data line", format!("{first}data:\n{rest}")),
+    ];
+    for (case, body) in reads_as_sent {
+        assert_eq!(sse_events(&body).unwrap(), events, "{case}");
+    }
+    assert_eq!(sse_events("").unwrap(), Vec::<Value>::new());
+    // Bytes that aren't UTF-8 read as U+FFFD, wherever a chunk ended.
+    let bad: Vec<u8> = lf.replace("é😀", "\u{1}").into_bytes().into_iter().map(|b| if b == 1 { 0xff } else { b }).collect();
+    assert_eq!(read_sse_bytes(&bad)["content"][0]["text"], "\u{fffd}");
+    // A bare `data` line is a data field with no value (as the SSE spec and the SDKs read it), so
+    // the event can't be parsed; the gateway's own decoder skipped the line.
+    assert!(sse_events(format!("data\n\n{lf}")).is_err());
+}
+
+fn read_sse_bytes(body: &[u8]) -> Value {
+    accumulate(sse_events(body).unwrap()).unwrap()
+}
+
+#[test]
+fn the_tap_reads_any_line_end_and_any_framing_the_api_may_send() {
+    let fetch =
+        |index: usize, input: Value| json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": format!("toolu_{index}"), "name": "WebFetch", "input": input}});
+    let delta = |index: usize, partial: &str| json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": partial}});
+    let stop = |index: usize| json!({"type": "content_block_stop", "index": index});
+    let lf = sse_of(&[
+        start_event(),
+        fetch(0, json!({})),
+        delta(0, "{\"url\": \"https://a.example/\", "),
+        delta(0, "\"prompt\": \"q\"}"),
+        stop(0),
+        fetch(1, json!({"url": "https://b.example/", "prompt": "r"})),
+        stop(1),
+        json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_2", "name": "Other", "input": {}}}),
+        delta(2, "{\"url\": \"https://c.example/\"}"),
+        stop(2),
+    ]);
+    let calls = [json!({"url": "https://a.example/", "prompt": "q"}), json!({"url": "https://b.example/", "prompt": "r"})];
+    let cases = [
+        ("lf", lf.clone(), &calls[..]),
+        ("crlf", lf.replace('\n', "\r\n"), &calls[..]),
+        // The gateway's own framing split only at LF, joined no data lines and dropped an event
+        // left without its blank line, so it found none of these.
+        ("cr", lf.replace('\n', "\r"), &calls[..]),
+        ("data over two lines", lf.replace(",\"content_block\"", "\ndata: ,\"content_block\""), &calls[..]),
+    ];
+    for (case, body, expected) in cases {
+        let body = body.as_bytes();
+        for n in [1, 2, 3, 5, 7, body.len()] {
+            let mut tap = Tap::default();
+            for chunk in body.chunks(n) {
+                tap.feed(chunk);
+            }
+            assert_eq!(found(tap.close()), expected, "{case}, chunks of {n}");
+        }
+    }
+    // A last event without its blank line is read when the stream ends.
+    let unfinished = sse_of(&[start_event(), fetch(0, json!({"url": "https://a.example/", "prompt": "q"})), stop(0)]);
+    let mut tap = Tap::default();
+    tap.feed(unfinished.strip_suffix("\n\n").unwrap().as_bytes());
+    assert_eq!(found(tap.close()), [calls[0].clone()]);
 }
 
 fn args(url: &str, prompt: &str) -> Map<String, Value> {

@@ -47,7 +47,7 @@ pub enum Error {
 }
 
 /// The HTTP status the API uses for each error type, for errors that arrive inside a stream.
-fn status_for(kind: &str) -> u16 {
+pub fn status_for(kind: &str) -> u16 {
     match kind {
         "invalid_request_error" => 400,
         "authentication_error" => 401,
@@ -130,6 +130,28 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("retry-after", value.parse().unwrap());
         Error::from_response(429, &headers, String::new()).retry_after()
+    }
+
+    #[test]
+    fn error_types_have_the_statuses_the_gateway_gave_them() {
+        let table = [
+            ("invalid_request_error", 400),
+            ("authentication_error", 401),
+            ("permission_error", 403),
+            ("not_found_error", 404),
+            ("request_too_large", 413),
+            ("rate_limit_error", 429),
+            ("overloaded_error", 529),
+            ("api_error", 500),
+            ("billing_error", 500),
+            ("conflict_error", 500),
+            ("timeout_error", 500),
+            ("", 500),
+            ("brand_new_error", 500),
+        ];
+        for (kind, status) in table {
+            assert_eq!(status_for(kind), status, "{kind}");
+        }
     }
 
     #[test]

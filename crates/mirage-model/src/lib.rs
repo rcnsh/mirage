@@ -15,7 +15,7 @@ pub mod types;
 
 pub use client::{API_VERSION, Auth, Backoff, Client, ClientConfig, OAUTH_BETA};
 pub use config::{DEFAULT_MAX_TOKENS, THINKING_BINDING_BETA};
-pub use error::{CONTENT_FILTER_REFUSAL, Error};
+pub use error::{CONTENT_FILTER_REFUSAL, Error, status_for};
 pub use models::{ModelInfo, ModelList};
 pub use provenance::{ModelProvenance, Origin};
 pub use scripted::{DEFAULT_REPLY, ScriptedModel};

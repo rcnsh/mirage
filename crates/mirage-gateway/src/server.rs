@@ -289,7 +289,7 @@ async fn call_upstream(gw: &Gateway, base: &str, url: &str, mut headers: HeaderM
         return Err(UpstreamError { status, body, headers: vec![("content-type".into(), content_type)] });
     }
     let bytes = resp.bytes().await.map_err(UpstreamError::broken)?;
-    let events = sse_events(&String::from_utf8_lossy(&bytes)).map_err(UpstreamError::broken)?;
+    let events = sse_events(&bytes).map_err(UpstreamError::broken)?;
     accumulate(events)
 }
 

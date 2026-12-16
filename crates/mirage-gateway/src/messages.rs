@@ -1,20 +1,8 @@
 //! The Messages API's streamed (SSE) form: rebuild a message from events, and write one back out.
 
+use mirage_model::status_for;
+use mirage_model::stream::SseDecoder;
 use serde_json::{Map, Value, json};
-
-/// The HTTP status the API uses for an error type, for errors that arrive inside a stream.
-pub fn error_status(kind: &str) -> u16 {
-    match kind {
-        "invalid_request_error" => 400,
-        "authentication_error" => 401,
-        "permission_error" => 403,
-        "not_found_error" => 404,
-        "request_too_large" => 413,
-        "rate_limit_error" => 429,
-        "overloaded_error" => 529,
-        _ => 500,
-    }
-}
 
 /// The upstream API answered with an error, as an HTTP status or as an `error` event. The gateway
 /// hands it to the client as this status, body and headers.
@@ -44,49 +32,13 @@ impl std::fmt::Display for UpstreamError {
 
 impl std::error::Error for UpstreamError {}
 
-/// Each `data:` payload of a server-sent event stream, parsed. Lines end in `\n`, `\r\n` or `\r`.
-pub fn sse_events(text: &str) -> Result<Vec<Value>, serde_json::Error> {
-    let mut events = Vec::new();
-    let mut data: Vec<&str> = Vec::new();
-    let mut flush = |data: &mut Vec<&str>| -> Result<(), serde_json::Error> {
-        if !data.is_empty() {
-            events.push(serde_json::from_str(&data.join("\n"))?);
-            data.clear();
-        }
-        Ok(())
-    };
-    for line in lines(text) {
-        if let Some(rest) = line.strip_prefix("data:") {
-            data.push(rest.trim_start());
-        } else if line.is_empty() {
-            flush(&mut data)?;
-        }
-    }
-    flush(&mut data)?;
-    Ok(events)
-}
-
-/// Lines split as Python's universal newlines split them.
-fn lines(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = text;
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        match rest.find(['\r', '\n']) {
-            Some(i) => {
-                let line = &rest[..i];
-                let skip = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
-                rest = &rest[i + skip..];
-                Some(line)
-            }
-            None => {
-                let line = rest;
-                rest = "";
-                Some(line)
-            }
-        }
-    })
+/// Each `data:` payload of a server-sent event stream, parsed, framed by mirage-model's
+/// [`SseDecoder`] (lines end in LF, CRLF or CR).
+pub fn sse_events(body: impl AsRef<[u8]>) -> Result<Vec<Value>, serde_json::Error> {
+    let mut decoder = SseDecoder::new();
+    let mut frames = decoder.push(body.as_ref());
+    frames.extend(decoder.finish());
+    frames.iter().map(|f| serde_json::from_str(&f.data)).collect()
 }
 
 fn obj(v: &Value, what: &str) -> Result<Map<String, Value>, UpstreamError> {
@@ -120,7 +72,7 @@ pub fn accumulate(events: impl IntoIterator<Item = Value>) -> Result<Value, Upst
         let t = ev.get("type").and_then(Value::as_str).unwrap_or_default();
         if t == "error" {
             let kind = ev.get("error").and_then(|e| e.get("type")).and_then(Value::as_str).unwrap_or("api_error");
-            return Err(UpstreamError::json(error_status(kind), &ev));
+            return Err(UpstreamError::json(status_for(kind), &ev));
         }
         if t == "message_start" {
             let mut m = obj(ev.get("message").unwrap_or(&Value::Null), "message_start's message")?;

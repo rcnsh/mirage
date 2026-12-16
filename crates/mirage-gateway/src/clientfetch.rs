@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mirage_core::urls::{urlsplit, urlunsplit};
+use mirage_model::stream::{SseDecoder, SseFrame};
 use serde_json::{Map, Value};
 
 /// What a summary call's text starts with, before the page.
@@ -124,7 +125,11 @@ type OnCall<'a> = Box<dyn FnMut(&Map<String, Value>) + Send + 'a>;
 pub struct Tap<'a> {
     calls: Vec<Map<String, Value>>,
     on_call: Option<OnCall<'a>>,
-    buffer: Vec<u8>,
+    /// SSE framing; it reads CRLF and CR line ends too, from this copy only (the client gets the
+    /// bytes as sent).
+    decoder: SseDecoder,
+    /// Whether anything has been read, which decides between a stream and a whole JSON body.
+    started: bool,
     raw: Vec<u8>,
     partial: HashMap<u64, String>,
     // Input sent whole in content_block_start, as some proxies do.
@@ -134,7 +139,7 @@ pub struct Tap<'a> {
 
 impl Default for Tap<'_> {
     fn default() -> Self {
-        Tap { calls: Vec::new(), on_call: None, buffer: Vec::new(), raw: Vec::new(), partial: HashMap::new(), start: HashMap::new(), stream: true }
+        Tap { calls: Vec::new(), on_call: None, decoder: SseDecoder::new(), started: false, raw: Vec::new(), partial: HashMap::new(), start: HashMap::new(), stream: true }
     }
 }
 
@@ -144,30 +149,34 @@ impl<'a> Tap<'a> {
     }
 
     pub fn feed(&mut self, chunk: &[u8]) {
-        if self.raw.is_empty() && self.buffer.is_empty() && chunk.trim_ascii_start().starts_with(b"{") {
-            self.stream = false; // a whole JSON message, read at the end
+        if !self.started && !chunk.is_empty() {
+            self.started = true;
+            if chunk.trim_ascii_start().starts_with(b"{") {
+                self.stream = false; // a whole JSON message, read at the end
+            }
         }
         if !self.stream {
             self.raw.extend_from_slice(chunk);
             return;
         }
-        // SSE allows CRLF line ends; only this copy is normalised, the client gets the bytes as sent.
-        self.buffer.extend_from_slice(chunk);
-        self.buffer = replace(&self.buffer, b"\r\n", b"\n");
-        while let Some(at) = find(&self.buffer, b"\n\n") {
-            let event: Vec<u8> = self.buffer.drain(..at + 2).collect();
-            for line in event[..at].split(|&b| b == b'\n') {
-                if let Some(data) = line.strip_prefix(b"data:")
-                    && let Ok(ev) = serde_json::from_slice::<Value>(data)
-                {
-                    self.event(&ev);
-                }
-            }
+        for frame in self.decoder.push(chunk) {
+            self.frame(&frame);
+        }
+    }
+
+    fn frame(&mut self, frame: &SseFrame) {
+        if let Ok(ev) = serde_json::from_str::<Value>(&frame.data) {
+            self.event(&ev);
         }
     }
 
     /// The end of the response: every call found.
     pub fn close(mut self) -> Vec<Map<String, Value>> {
+        if self.stream
+            && let Some(frame) = self.decoder.finish()
+        {
+            self.frame(&frame); // an event the stream left without its blank line
+        }
         if !self.stream
             && let Ok(message) = serde_json::from_slice::<Value>(&self.raw)
         {
@@ -219,25 +228,6 @@ impl<'a> Tap<'a> {
             _ => {}
         }
     }
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn replace(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut i = 0;
-    while i < data.len() {
-        if data[i..].starts_with(from) {
-            out.extend_from_slice(to);
-            i += from.len();
-        } else {
-            out.push(data[i]);
-            i += 1;
-        }
-    }
-    out
 }
 
 /// A planted page the proxy served one client: what its WebFetch cache holds for that URL.
