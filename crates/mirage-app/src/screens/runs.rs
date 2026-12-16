@@ -366,7 +366,8 @@ fn detail(s: &State, k: &Kit) -> El {
 
 /// The medium UI face at `size` points, for the summary's figures.
 fn sized(k: &Kit, size: f32) -> rune::TextStyle {
-    rune::TextStyle { size, line_height: 0.0, ..k.ty.body_medium }.features("'tnum' 1")
+    // The headline numbers are display type, as on the website.
+    rune::TextStyle { size, line_height: 0.0, family: crate::theme::DISPLAY, weight: 400.0, ..k.ty.body_medium }.features("'tnum' 1")
 }
 
 /// The run's result: Δ complied large, each web's complied rate, then attempted and saw claim.

@@ -19,7 +19,7 @@ fn logo() -> OwnedIcon {
 }
 
 pub fn view(s: &State, k: &Kit) -> El {
-    let name = TextStyle { size: 28.0, weight: 650.0, line_height: 34.0, ..k.ty.body_medium };
+    let name = TextStyle { size: 30.0, weight: 300.0, line_height: 36.0, family: crate::theme::DISPLAY, ..k.ty.body_medium };
     col().key("about-scroll").w_full().h_full().min_h(0.0).scroll(ScrollSpec::default()).child(
         col()
             .key("about")

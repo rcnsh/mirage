@@ -14,15 +14,13 @@ use crate::scenes::SCENES;
 use crate::screens;
 use crate::settings::OnClose;
 use crate::state::{Screen, State};
+use crate::theme;
 use crate::ui;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let mut k = Kit::neutral(cx.system_dark()).with_fill_fields(true);
-    if !k.dark {
-        // The neutral kit's off track is nearly white and vanishes on a white panel; macOS's is
-        // a light grey. Only Switch reads layer_04.
-        k.c.layer_04 = rune::Color::srgb(0xdcdce0);
-    }
+    let dark = cx.system_dark();
+    let k = theme::content(dark);
+    let fk = theme::frame(dark);
     let mut layer: Vec<El> = Vec::new();
     let screen = match s.screen {
         Screen::Chat => screens::chat::view(s, &k, &mut layer),
@@ -36,12 +34,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     ui::context::view(s, &k, &mut layer);
     screens::run_sheet::view(s, &k, &mut layer);
     let main = rune::col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(gateway_bar(s, &k, &mut layer)).child(rune::col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
-    let split = SplitView::new(main).sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &k)).toolbar(Toolbar::new().title(s.screen.title())).titlebar_inset(cx.titlebar_inset()).build(&k);
+    let title = text(s.screen.title()).key("title").font(theme::display(fk.ty.ui_medium)).color(fk.c.text_base).truncate();
+    let split = SplitView::new(main)
+        .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &fk))
+        .toolbar(Toolbar::new().center(title).label(s.screen.title()))
+        .titlebar_inset(cx.titlebar_inset())
+        .build(&fk);
     rune_kit::root(split, layer)
 }
 
 fn nav(s: &State, k: &Kit) -> El {
-    let mut sb = Sidebar::new().label("Mirage");
+    let mut sb = Sidebar::new().label("Mirage").header(theme::lockup(k));
     for screen in Screen::ALL {
         sb = sb.child(SidebarRow::new(screen.title()).selected(s.screen == screen).on_select(move |s: &mut State, _: &mut Tx| s.enter(screen)).build(k).key(screen.key()));
     }
@@ -171,7 +174,8 @@ fn on_quit_cleanup(s: &mut State, cleanup: rune::QuitCleanup, _tx: &mut Tx) {
 /// The app on `backend` (None: offline, for scenes and screenshots). Workers report through an
 /// `AppHandle`; once a window is up it loads everything and starts the one-second ticker.
 pub fn build(backend: Option<Backend>) -> rune::App<State> {
-    let spec = AppSpec { scenes: SCENES, on_key: Some(on_key), min_size: Some((900.0, 560.0)), ..AppSpec::without_init("Mirage", (1280.0, 800.0), view) };
+    let spec =
+        AppSpec { scenes: SCENES, on_key: Some(on_key), min_size: Some((900.0, 560.0)), fonts: theme::FONTS, families: theme::FAMILIES, ..AppSpec::without_init("Mirage", (1280.0, 800.0), view) };
     // A bundled app gets its icon from the bundle; this gives `cargo run` the same one.
     let _ = rune::set_app_icon(include_bytes!("../assets/icon.png").as_slice());
     let app = rune::App::new(spec);

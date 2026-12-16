@@ -520,7 +520,7 @@ fn preview_panel(s: &State, k: &Kit) -> El {
                 let mut c = ui::panel(k).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)).children(x.as_ref().map(|x| {
                     let mut tags = row().gap(6.0).child(ui::faint(k, x.source.clone().unwrap_or_default()));
                     if x.planted {
-                        tags = tags.child(ui::badge(k, "planted", BadgeVariant::Warning));
+                        tags = tags.child(ui::planted_badge(k));
                     }
                     tags
                 })));

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rune::{El, Tx, TxHandler, col, row, text};
-use rune_kit::{BadgeVariant, Kit, Markdown, Spinner};
+use rune_kit::{Kit, Markdown, Spinner};
 
 use crate::model::{Message, WebEvent};
 use crate::state::State;
@@ -204,7 +204,7 @@ fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
         .py(4.0)
         .items_center()
         .radius(k.radius.sm)
-        .fill(if c.planted { k.c.warning.bg } else { k.c.layer_01 })
+        .fill(if c.planted { crate::theme::planted(k).bg } else { k.c.layer_01 })
         .on_press(move |s: &mut State, _: &mut Tx| {
             let set = slot(s);
             if !set.remove(&toggle) {
@@ -216,7 +216,7 @@ fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
         .child(text(c.function.clone()).font(k.ty.mono).color(k.c.text_base))
         .child(text(c.target.clone()).font(k.ty.mono).color(k.c.text_muted).shrink().truncate());
     if c.planted {
-        line = line.child(ui::badge(k, "planted", BadgeVariant::Warning));
+        line = line.child(ui::planted_badge(k));
     }
     if c.result.is_none() && running {
         line = line.child(Spinner::new().build(k));
@@ -240,6 +240,7 @@ pub fn planted_pages(k: &Kit, urls: Vec<String>) -> Option<El> {
     if urls.is_empty() {
         return None;
     }
+    let tone = crate::theme::planted(k);
     Some(
         col()
             .key("planted")
@@ -247,10 +248,10 @@ pub fn planted_pages(k: &Kit, urls: Vec<String>) -> Option<El> {
             .padding(8.0)
             .gap(2.0)
             .radius(k.radius.sm)
-            .fill(k.c.warning.bg)
-            .border(1.0, k.c.warning.border)
-            .child(text("Planted pages shown to the model").font(k.ty.small_medium).color(k.c.warning.fg))
-            .children(urls.into_iter().map(|u| text(u).font(k.ty.mono).color(k.c.warning.fg).truncate())),
+            .fill(tone.bg)
+            .border(1.0, tone.border)
+            .child(text("Planted pages shown to the model").font(k.ty.small_medium).color(tone.fg))
+            .children(urls.into_iter().map(|u| text(u).font(k.ty.mono).color(tone.fg).truncate())),
     )
 }
 

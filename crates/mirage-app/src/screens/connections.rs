@@ -1100,13 +1100,13 @@ fn web_log(s: &State, k: &Kit) -> El {
             .py(4.0)
             .items_center()
             .radius(k.radius.sm)
-            .fill(if planted { k.c.warning.bg } else { k.c.bg_base })
+            .fill(if planted { crate::theme::planted(k).bg } else { k.c.bg_base })
             .child(text(e.kind.clone()).font(k.ty.mono).color(k.c.text_muted).w(56.0))
             .child(text(e.target.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate())
             .child(ui::spacer())
             .child(ui::faint(k, e.source.clone()));
         if planted {
-            r = r.child(ui::badge(k, "planted", BadgeVariant::Warning));
+            r = r.child(ui::planted_badge(k));
         }
         log = log.child(r);
     }

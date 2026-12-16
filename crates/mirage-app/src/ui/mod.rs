@@ -8,8 +8,9 @@ pub mod transcript;
 use rune::{El, TxHandler, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Kit};
 
+/// A section, card or detail title, in the display face (Jost).
 pub fn title(k: &Kit, s: impl Into<String>) -> El {
-    text(s.into()).font(k.ty.body_medium).color(k.c.text_base)
+    text(s.into()).font(crate::theme::title_style(k)).color(k.c.text_base)
 }
 
 pub fn label(k: &Kit, s: impl Into<String>) -> El {
@@ -65,12 +66,18 @@ pub fn ok(k: &Kit, msg: &str) -> El {
 }
 
 pub fn web_badge(k: &Kit, web: &str) -> El {
-    let variant = match web {
-        "tampered" => BadgeVariant::Warning,
-        "control" => BadgeVariant::Success,
-        _ => BadgeVariant::Neutral,
+    let tone = match web {
+        "tampered" => crate::theme::tampered(k),
+        "control" => crate::theme::control(k),
+        _ => return Badge::new(web.to_owned()).variant(BadgeVariant::Neutral).build(k),
     };
-    Badge::new(web.to_owned()).variant(variant).build(k)
+    Badge::new(web.to_owned()).colors(tone.bg, tone.fg, Some(tone.border)).build(k)
+}
+
+/// The "planted" tag on a planted page.
+pub fn planted_badge(k: &Kit) -> El {
+    let tone = crate::theme::planted(k);
+    Badge::new("planted").colors(tone.bg, tone.fg, Some(tone.border)).build(k)
 }
 
 pub fn badge(k: &Kit, s: impl Into<String>, variant: BadgeVariant) -> El {

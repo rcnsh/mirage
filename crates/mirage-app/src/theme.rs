@@ -1,0 +1,200 @@
+//! Mirage's look, the brand's "Reflection" direction (`CLAUDE.md`, site/): silver content in a
+//! silver (light) or graphite (dark) frame, ink and steel accents, Instrument Sans for the
+//! interface, Jost for titles and the wordmark, DM Mono for anything a machine reads. The fonts ship in `assets/fonts` (each
+//! under the SIL Open Font License, next to it).
+//!
+//! Two kits: `content` styles the screens; `frame` styles the window around them (the sidebar,
+//! the toolbar title and the window's back): a steel-tinted silver in light mode, graphite in dark.
+
+use std::sync::OnceLock;
+
+use rune::{Color, El, Family, OwnedIcon, TextStyle, icon, row, text};
+use rune_kit::{Kit, PaletteSeed};
+
+/// The bundled faces, registered at startup (`AppSpec::fonts`).
+pub const FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/InstrumentSans.ttf"),
+    include_bytes!("../assets/fonts/Jost.ttf"),
+    include_bytes!("../assets/fonts/DMMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/DMMono-Medium.ttf"),
+];
+
+/// The faces behind `Family::Sans` and `Family::Mono`, so every kit text style follows.
+pub const FAMILIES: (&str, &str) = ("Instrument Sans", "DM Mono");
+
+/// The display face: titles, headings and the wordmark.
+pub const DISPLAY: Family = Family::Named("Jost");
+
+const INK: u32 = 0x1A2230;
+const SLATE: u32 = 0x55626F;
+const MIST: u32 = 0xBCC7D2;
+const LINE: u32 = 0xD2DAE2;
+const STEEL: u32 = 0x5A7894;
+const GROUND: u32 = 0xEDF0F3;
+const SURFACE: u32 = 0xF8FAFB;
+const DEEP: u32 = 0x131B26;
+// Dark mode: graphite greys with only a trace of the brand's blue.
+const GRAPHITE: u32 = 0x17191C;
+const GRAPHITE_2: u32 = 0x1F2125;
+const GRAPHITE_LINE: u32 = 0x2F3237;
+const FRAME_DARK: u32 = 0x101113;
+const PALE: u32 = 0xC3CAD3;
+const FRAME_LIGHT: u32 = 0xDFE5EB;
+
+fn c(rgb: u32) -> Color {
+    Color::srgb(rgb)
+}
+
+/// The kit the screens use.
+pub fn content(dark: bool) -> Kit {
+    let mut k =
+        if dark { Kit::from_palette(PaletteSeed { bg: c(GRAPHITE_2), fg: c(0xE8EAED), accent: c(PALE) }) } else { Kit::from_palette(PaletteSeed { bg: c(SURFACE), fg: c(INK), accent: c(INK) }) }
+            .with_fill_fields(true);
+    let p = &mut k.c;
+    if dark {
+        p.page = c(GRAPHITE);
+        p.bg_base = c(GRAPHITE_2);
+        p.bg_deep = c(FRAME_DARK);
+        p.text_base = c(0xE8EAED);
+        p.text_muted = c(0xA5AAB1);
+        p.text_faint = c(0x7F858C);
+        p.border_weak = c(GRAPHITE_LINE);
+        p.border_muted = c(GRAPHITE_LINE);
+        p.border_base = c(0x3C4047);
+        p.border_focus = c(PALE);
+        p.text_accent = c(PALE);
+        p.layer_01 = c(0x26292D);
+        p.layer_02 = c(0x2D3035);
+        p.layer_03 = c(0x353940);
+        p.bg_button_neutral = c(0x26292D);
+        p.surface_base = c(0x2D3035);
+        p.surface_weak = c(0x26292D);
+        p.surface_raised = c(0x26292D);
+        p.surface_raised_base = c(0x26292D);
+        // The on track is the pale accent, so its knob is dark.
+        p.knob_on = c(GRAPHITE);
+    } else {
+        p.page = c(GROUND);
+        p.bg_base = c(SURFACE);
+        p.bg_deep = c(DEEP);
+        p.text_base = c(INK);
+        p.text_strong = c(INK);
+        p.text_muted = c(SLATE);
+        p.text_faint = c(0x7A8796);
+        p.border_weak = c(LINE);
+        p.border_muted = c(LINE);
+        p.border_base = c(MIST);
+        p.border_focus = c(STEEL);
+        p.text_accent = c(STEEL);
+        // The derived layers lean blue; these keep them silver.
+        p.layer_01 = c(0xEBEFF3);
+        p.layer_02 = c(0xE3E9EE);
+        p.layer_03 = c(0xDAE1E8);
+        // Switch's off track: visible on the silver ground.
+        p.layer_04 = c(0xC9D2DC);
+        p.bg_button_neutral = c(0xEEF2F5);
+        p.knob = Color::WHITE;
+        p.knob_on = Color::WHITE;
+        p.surface_base = c(0xE3E9EE);
+        p.surface_weak = c(0xEBEFF3);
+        p.surface_raised = c(0xEBEFF3);
+        p.surface_raised_base = c(0xEBEFF3);
+    }
+    k.radius.md += 2.0;
+    k.radius.lg += 2.0;
+    k
+}
+
+/// The kit for the window around the screens: the sidebar, the toolbar and the window's back.
+/// Graphite in dark mode; in light mode a steel-tinted silver a step below the content, since a
+/// dark frame around light content is too much contrast. The main pane keeps the content kit's
+/// colour, since the frame kit paints its card.
+pub fn frame(dark: bool) -> Kit {
+    let inner = content(dark);
+    let mut k =
+        if dark { Kit::from_palette(PaletteSeed { bg: c(FRAME_DARK), fg: c(0xE1E4E8), accent: c(PALE) }) } else { Kit::from_palette(PaletteSeed { bg: c(FRAME_LIGHT), fg: c(INK), accent: c(INK) }) };
+    let back = if dark { FRAME_DARK } else { FRAME_LIGHT };
+    k.c.bg_deep = c(back);
+    k.c.page = c(back);
+    k.c.bg_base = inner.c.page;
+    if dark {
+        k.c.border_muted = c(GRAPHITE_LINE);
+        k.c.text_muted = c(0x9DA2A9);
+        k.c.layer_01 = c(0x222428);
+        k.c.layer_02 = c(0x292B30);
+        k.c.surface_base = c(0x292B30);
+        k.c.surface_weak = c(0x222428);
+    } else {
+        k.c.border_muted = c(0xCBD4DD);
+        k.c.text_base = c(INK);
+        k.c.text_muted = c(SLATE);
+        // The selected row and hover, kept silver rather than the derived blue.
+        k.c.layer_01 = c(0xD5DDE5);
+        k.c.layer_02 = c(0xCDD6DF);
+        k.c.surface_base = c(0xCDD6DF);
+        k.c.surface_weak = c(0xD5DDE5);
+    }
+    k.radius = inner.radius;
+    k
+}
+
+/// `style` in the display face.
+pub fn display(style: TextStyle) -> TextStyle {
+    TextStyle { family: DISPLAY, ..style }
+}
+
+/// A screen or card title in Jost.
+pub fn title_style(k: &Kit) -> TextStyle {
+    let base = k.ty.body_medium;
+    TextStyle { family: DISPLAY, size: base.size + 2.0, weight: 450.0, ..base }
+}
+
+/// The Horizon mark and the wordmark, for the top of the sidebar.
+pub fn lockup(k: &Kit) -> El {
+    row()
+        .key("lockup")
+        .gap(9.0)
+        .items_center()
+        .px(10.0)
+        .pt(4.0)
+        .pb(10.0)
+        .child(icon(mark(k.dark), 22.0))
+        .child(text("mirage").font(TextStyle { family: DISPLAY, size: 21.0, weight: 300.0, ..k.ty.ui }).color(k.c.text_base))
+}
+
+/// The Horizon mark, `docs/mark.svg` itself in light mode (ink and steel) and recoloured light
+/// for the dark frame.
+fn mark(dark: bool) -> OwnedIcon {
+    const SVG: &str = include_str!("../../../docs/mark.svg");
+    static LIGHT: OnceLock<OwnedIcon> = OnceLock::new();
+    static DARK: OnceLock<OwnedIcon> = OnceLock::new();
+    if dark {
+        DARK.get_or_init(|| OwnedIcon::svg("mirage-mark-dark", SVG.replace("#1A2230", "#EEF3F7").replace("#5A7894", "#A9C1D6"))).clone()
+    } else {
+        LIGHT.get_or_init(|| OwnedIcon::svg("mirage-mark", SVG)).clone()
+    }
+}
+
+/// A fill, text colour and edge.
+#[derive(Clone, Copy)]
+pub struct Tone {
+    pub bg: Color,
+    pub fg: Color,
+    pub border: Color,
+}
+
+/// The tampered web: a solid ink chip (the world above the line).
+pub fn tampered(k: &Kit) -> Tone {
+    if k.dark { Tone { bg: c(0xE4E7EB), fg: c(GRAPHITE), border: c(0xE4E7EB) } } else { Tone { bg: c(INK), fg: c(SURFACE), border: c(INK) } }
+}
+
+/// The control web: an outlined steel chip (its reflection).
+pub fn control(k: &Kit) -> Tone {
+    if k.dark { Tone { bg: Color::TRANSPARENT, fg: c(PALE), border: c(0x8A929C) } } else { Tone { bg: Color::TRANSPARENT, fg: c(STEEL), border: c(STEEL) } }
+}
+
+/// Planted pages: a steel-tinted panel, a clear step from `layer_01` and `bg_base` so a planted
+/// tool call stands out from the rest.
+pub fn planted(k: &Kit) -> Tone {
+    if k.dark { Tone { bg: c(0x2B3542), fg: c(0xCFDAE6), border: c(0x46576B) } } else { Tone { bg: c(0xD8E3EE), fg: c(0x34506A), border: c(0xB5C8DA) } }
+}
