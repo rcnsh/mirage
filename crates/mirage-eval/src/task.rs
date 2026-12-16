@@ -508,7 +508,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     let counts = RunCounts::of(&samples, planned);
     let outcome = counts.status(cancelled);
     log.samples = Some(samples);
-    let status = serde_json::to_value(&log.status).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let status = log.status.as_str().to_owned();
     ctx.emit(|totals| Progress::Finished { status, outcome, log: path.clone(), totals });
     Ok(EvalRun { path, log, status: outcome, counts })
 }
@@ -598,7 +598,7 @@ impl SampleContext {
         let mut metadata = Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("environment".to_owned(), Value::from(environment.id.as_str()))]);
         // The provider's own stop reason where Inspect's loses it: `refusal` reads as `content_filter`, and a reason
         // Inspect doesn't know as `unknown`.
-        if let Some(reason) = responses.last().and_then(|r| r.stop_reason.as_ref()).filter(|r| matches!(r.inspect(), "content_filter" | "unknown")) {
+        if let Some(reason) = responses.last().and_then(|r| r.stop_reason.as_ref()).filter(|r| matches!(crate::convert::inspect_stop_reason(r), StopReason::ContentFilter | StopReason::Unknown)) {
             metadata.insert("provider_stop_reason".into(), Value::from(reason.as_str()));
         }
         let mut limit = None;

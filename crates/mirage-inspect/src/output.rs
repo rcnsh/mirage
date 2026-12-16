@@ -21,6 +21,22 @@ pub enum StopReason {
     Other(String),
 }
 
+impl StopReason {
+    /// As it serializes: `stop`, `max_tokens`, `model_length`, `tool_calls`, `content_filter`,
+    /// `unknown`, or an unknown one as written.
+    pub fn as_str(&self) -> &str {
+        match self {
+            StopReason::Stop => "stop",
+            StopReason::MaxTokens => "max_tokens",
+            StopReason::ModelLength => "model_length",
+            StopReason::ToolCalls => "tool_calls",
+            StopReason::ContentFilter => "content_filter",
+            StopReason::Unknown => "unknown",
+            StopReason::Other(s) => s,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatCompletionChoice {
     /// The assistant message (written with `"role": "assistant"`, as Inspect does).
@@ -155,6 +171,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_stop_reason_reads_as_it_serializes() {
+        let reasons = [StopReason::Stop, StopReason::MaxTokens, StopReason::ModelLength, StopReason::ToolCalls, StopReason::ContentFilter, StopReason::Unknown, StopReason::Other("refusal".into())];
+        for reason in reasons {
+            assert_eq!(serde_json::to_value(&reason).unwrap(), reason.as_str());
+        }
+    }
 
     #[test]
     fn stop_reasons_this_version_doesnt_know_survive() {

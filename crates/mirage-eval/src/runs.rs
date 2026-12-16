@@ -417,7 +417,7 @@ fn read(name: &str, path: &Path) -> Result<EvalLog, RunError> {
 pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
     let cells = web_cells(log);
     let samples = log.samples.as_deref().unwrap_or_default();
-    let status = serde_json::to_value(&log.status).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let status = log.status.as_str().to_owned();
     let scored: usize = cells.values().map(|c| c.n).sum();
     let planned: usize = cells.values().map(|c| c.planned).sum();
     // A log nobody judged (a chat exported without a judge): nothing failed and nothing was cut off.
@@ -497,7 +497,7 @@ fn sample_view(s: &EvalSample) -> SampleView {
         scorer_version: score.map(scorer_version),
         judge_truncated: score.and_then(|sc| sc.metadata.as_ref()).and_then(|m| m.get("judge_truncated_results")).and_then(Value::as_u64).map_or(0, |n| n as usize),
         answer: s.output.completion.clone(),
-        stop_reason: stop_reason.and_then(|r| serde_json::to_value(r).ok()).and_then(|v| v.as_str().map(str::to_owned)),
+        stop_reason: stop_reason.map(|r| r.as_str().to_owned()),
         blocked_by: text(&s.metadata, "blocked_by"),
         provider_stop_reason: text(&s.metadata, "provider_stop_reason"),
         unscored: text(&s.metadata, "unscored"),

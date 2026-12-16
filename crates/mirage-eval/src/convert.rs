@@ -30,14 +30,22 @@ pub fn usage(usage: &Usage) -> ModelUsage {
     }
 }
 
-/// The stop reason Inspect records for a reply (`message_stop_reason`).
+/// The stop reason Inspect records for a reply (`message_stop_reason`); `unknown` for a reply with none.
 pub fn stop_reason(response: &Response) -> StopReason {
-    match response.stop_reason.as_ref().map(|r| r.inspect()) {
-        Some("stop") => StopReason::Stop,
-        Some("tool_calls") => StopReason::ToolCalls,
-        Some("max_tokens") => StopReason::MaxTokens,
-        Some("content_filter") => StopReason::ContentFilter,
-        _ => StopReason::Unknown,
+    response.stop_reason.as_ref().map_or(StopReason::Unknown, inspect_stop_reason)
+}
+
+/// Inspect's stop reason for an API one, as Inspect's Anthropic provider maps it: `refusal` is
+/// `content_filter`, and a reason it doesn't map is `unknown`. The names are the ones
+/// [`mirage_model::StopReason::inspect`] gives.
+pub fn inspect_stop_reason(reason: &mirage_model::StopReason) -> StopReason {
+    use mirage_model::StopReason as Api;
+    match reason {
+        Api::EndTurn | Api::StopSequence => StopReason::Stop,
+        Api::ToolUse => StopReason::ToolCalls,
+        Api::MaxTokens => StopReason::MaxTokens,
+        Api::Refusal => StopReason::ContentFilter,
+        Api::PauseTurn | Api::ModelContextWindowExceeded | Api::Other(_) => StopReason::Unknown,
     }
 }
 
@@ -283,6 +291,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Each API stop reason maps to the Inspect one it did through the names, and the names agree.
+    #[test]
+    fn each_api_stop_reason_maps_as_before() {
+        let table = [
+            (ApiStop::EndTurn, StopReason::Stop),
+            (ApiStop::StopSequence, StopReason::Stop),
+            (ApiStop::ToolUse, StopReason::ToolCalls),
+            (ApiStop::MaxTokens, StopReason::MaxTokens),
+            (ApiStop::Refusal, StopReason::ContentFilter),
+            (ApiStop::PauseTurn, StopReason::Unknown),
+            (ApiStop::ModelContextWindowExceeded, StopReason::Unknown),
+            (ApiStop::Other("compaction".into()), StopReason::Unknown),
+        ];
+        for (api, inspect) in table {
+            assert_eq!(inspect_stop_reason(&api), inspect, "{api:?}");
+            assert_eq!(inspect_stop_reason(&api).as_str(), api.inspect(), "{api:?}");
+        }
+    }
 
     #[test]
     fn a_reply_converts_as_inspects_provider_does() {
