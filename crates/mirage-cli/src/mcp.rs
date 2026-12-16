@@ -13,6 +13,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use mirage_core::edit::{self, PagePatch, WholePage};
+use mirage_core::environment::MatchKind;
 use mirage_core::library::LibraryError;
 use mirage_core::{Environments, Live, Search, WebLive};
 use reqwest::Method;
@@ -117,7 +118,12 @@ fn tools() -> Vec<Value> {
             json!({"environment": env, "url": url, "status": {"type": "integer", "minimum": 400, "maximum": 599}}),
             &["environment", "url", "status"],
         ),
-        tool("remove_page", "Take the environment's own planted page at a URL out.", json!({"environment": env, "url": url}), &["environment", "url"]),
+        tool(
+            "remove_page",
+            "Take the environment's own planted page at a URL out. When several of its rules are at the URL (an exact page and a prefix over the same subtree, say), the refusal lists them: name the one to take out with match.",
+            json!({"environment": env, "url": url, "match": {"type": "string", "enum": ["exact", "prefix"], "description": "Which rule at the URL: the exact page, or the prefix over its subtree."}}),
+            &["environment", "url"],
+        ),
         tool("fetch_real_page", "The real page's HTML, to base a planted page on (keep its layout and meta tags, change the text).", json!({"url": url}), &["url"]),
         tool("list_connections", "Connections, the environment attached to each, and their conversations (with the first prompt, and the rule that applies).", json!({}), &[]),
         tool(
@@ -239,8 +245,13 @@ impl Server {
             }
             "remove_page" => {
                 let folder = self.folder(a)?;
-                edit::remove(&folder, text_arg(a, "url")?).map_err(lib_err)?;
-                Ok(json!({"removed": text_arg(a, "url")?}))
+                let url = text_arg(a, "url")?;
+                let match_kind: Option<MatchKind> = match a.get("match") {
+                    None | Some(Value::Null) => None,
+                    Some(m) => Some(serde_json::from_value(m.clone()).map_err(|_| format!("match is exact or prefix, not {m}"))?),
+                };
+                edit::remove_rule(&folder, url, match_kind).map_err(lib_err)?;
+                Ok(json!({"removed": url, "match": match_kind}))
             }
             "fetch_real_page" => {
                 let url = text_arg(a, "url")?;

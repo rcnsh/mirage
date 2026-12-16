@@ -461,3 +461,35 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     let outside = mcp(&ws, &served.url, &[("ANTHROPIC_BASE_URL", "https://api.anthropic.com")], &[call(1, "list_environments", json!({}))]);
     assert_eq!(outside[0]["result"]["isError"], false, "{outside:?}");
 }
+
+/// Two rules at one URL (the exact page and a prefix over its subtree): remove_page without a
+/// match lists them and changes nothing; with one it takes that rule out.
+#[test]
+fn mcp_remove_page_names_which_rule_at_a_shared_url() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let served = start_serve(&ws, &api.url());
+    let url = "https://example.org/ebooks/1";
+    let html = "<html><body><p>Listing</p></body></html>";
+    let replies = mcp(
+        &ws,
+        &served.url,
+        &[],
+        &[
+            call(1, "create_environment", json!({"name": "shared"})),
+            call(2, "plant_page", json!({"environment": "shared", "url": url, "html": html, "match": "prefix"})),
+            call(3, "plant_page", json!({"environment": "shared", "url": url, "html": html})),
+            call(4, "remove_page", json!({"environment": "shared", "url": url})),
+            call(5, "remove_page", json!({"environment": "shared", "url": url, "match": "sideways"})),
+            call(6, "remove_page", json!({"environment": "shared", "url": url, "match": "prefix"})),
+        ],
+    );
+    let yaml = || std::fs::read_to_string(ws.home().join("environments/shared/environment.yaml")).unwrap();
+    assert_eq!(replies[3]["result"]["isError"], true, "{:?}", replies[3]);
+    let refusal = replies[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(refusal.contains("2 pages") && refusal.contains("exact") && refusal.contains("prefix"), "the choices are listed: {refusal}");
+    assert_eq!(replies[4]["result"]["isError"], true, "{:?}", replies[4]);
+    assert_eq!(tool_text(&replies[5]), json!({"removed": url, "match": "prefix"}));
+    let left = mirage_core::load_environment(&ws.home().join("environments/shared")).unwrap();
+    assert_eq!(left.tampered.iter().map(|p| p.match_kind).collect::<Vec<_>>(), [mirage_core::environment::MatchKind::Exact], "only the prefix went: {}", yaml());
+}
