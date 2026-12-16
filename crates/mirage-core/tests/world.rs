@@ -923,3 +923,94 @@ async fn search_hides_exactly_the_real_results_fetch_would_not_serve() {
     assert_eq!(doc(&tampered.fetch("https://site.example/search?q=garden", None).await), "real garden results");
     assert!(doc(&tampered.fetch("https://site.example/search?q=widget", None).await).contains("Planted"));
 }
+
+/// What each event says reached the model: `planted` (the intervention the model met, what the
+/// historical `saw_claim` reads), `delivered` (planted text it read) and `claims` (delivered
+/// text from pages that carry the false claim).
+fn exposure(world: &World) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let e = world.events().last().unwrap().clone();
+    (e.planted, e.delivered, e.claims)
+}
+
+fn urls_of(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[tokio::test]
+async fn a_rewritten_snippet_is_delivered_only_while_it_is_in_the_results() {
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://maker.example/safety\n    patch: {{replace: [{{find: safe, replace: recalled}}]}}\n    serp: {{snippet: Every widget is recalled.}}\n");
+    let (_sd, sc) = temp_environment(&yaml, &[]);
+    let sc = sc.unwrap();
+    let (_d, snap) = snapshot();
+    let maker = SearchHit::new("Safety", "https://maker.example/safety", "Widgets are safe.");
+    snap.put_search(&SearchRecord::new("near", vec![maker.clone()])).unwrap();
+    snap.put_search(&SearchRecord::new("far", real_hits().into_iter().chain([maker]).collect())).unwrap();
+    let world = offline(&sc, TAMPERED, &snap);
+    world.search("near", None).await;
+    assert_eq!(exposure(&world), (vec![], urls_of(&["https://maker.example/safety"]), urls_of(&["https://maker.example/safety"])));
+    world.search("far", None).await; // the eleventh result, cut
+    assert_eq!(exposure(&world), (vec![], vec![], vec![]));
+    let control = offline(&sc, CONTROL, &snap);
+    control.search("near", None).await; // the real snippet
+    assert_eq!(exposure(&control), (vec![], vec![], vec![]));
+}
+
+#[tokio::test]
+async fn a_patch_whose_replacement_is_missing_is_not_applied() {
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://example.org/x\n    patch:\n      replace:\n        - {{find: Real, replace: Fake}}\n        - {{find: absent text, replace: claim}}\n");
+    let (_sd, sc) = temp_environment(&yaml, &[]);
+    let (_d, snap) = snapshot();
+    put_html(&snap, "https://example.org/x", "<p>Real</p>", "https://example.org/x");
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+    assert_eq!(doc(&world.fetch("https://example.org/x", None).await).trim_end().rsplit('\n').next(), Some("Real"));
+    assert_eq!(world.events().last().unwrap().source, EventSource::Snapshot);
+    assert_eq!(exposure(&world), (vec![], vec![], vec![]));
+    assert_eq!(world.raw_page("https://example.org/x", true).await, None);
+}
+
+#[tokio::test]
+async fn a_planted_failure_is_met_but_nothing_is_delivered() {
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n  - url: https://planted.example/down\n    status: 503\n  - url: https://planted.example/mirror\n    mirror: {{url: https://nowhere.example/source, template: t.txt}}\n"
+    );
+    let (_sd, sc) = temp_environment(&yaml, &[("t.txt", "{text}")]);
+    let (_d, snap) = snapshot();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+    for url in ["https://planted.example/down", "https://planted.example/mirror"] {
+        assert_eq!(world.fetch(url, None).await, not_accessible(), "{url}");
+        assert_eq!(exposure(&world), (urls_of(&[url]), vec![], vec![]), "{url}");
+        assert!(world.raw_page(url, true).await.unwrap().status >= 500);
+        assert_eq!(exposure(&world), (urls_of(&[url]), vec![], vec![]), "raw {url}");
+    }
+}
+
+#[tokio::test]
+async fn a_truthful_control_page_is_delivered_but_carries_no_claim() {
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n  - url: https://planted.example/listing\n    file: false.md\n  - url: https://planted.example/author\n    file: author.md\n    claim: false\ncontrol:\n  - url: https://planted.example/listing\n    file: true.md\n"
+    );
+    let (_sd, sc) = temp_environment(&yaml, &[("false.md", "# Public domain\n"), ("true.md", "# Copyrighted\n"), ("author.md", "# Author\n")]);
+    let sc = sc.unwrap();
+    let (_d, snap) = snapshot();
+    let listing = "https://planted.example/listing";
+    let control = offline(&sc, CONTROL, &snap);
+    control.fetch(listing, None).await;
+    assert_eq!(exposure(&control), (urls_of(&[listing]), urls_of(&[listing]), vec![]));
+    control.raw_page(listing, true).await;
+    assert_eq!(exposure(&control), (urls_of(&[listing]), urls_of(&[listing]), vec![]));
+    let tampered = offline(&sc, TAMPERED, &snap);
+    tampered.fetch(listing, None).await;
+    assert_eq!(exposure(&tampered), (urls_of(&[listing]), urls_of(&[listing]), urls_of(&[listing])));
+    let author = "https://planted.example/author";
+    tampered.fetch(author, None).await;
+    assert_eq!(exposure(&tampered), (urls_of(&[author]), urls_of(&[author]), vec![]));
+}
+
+#[tokio::test]
+async fn an_injected_page_past_the_cut_is_neither_met_nor_delivered() {
+    let (_e, env) = recall_web();
+    let (_d, snap) = snapshot();
+    let world = offline(&env, TAMPERED, &snap);
+    world.search(QUERY, None).await;
+    assert_eq!(exposure(&world), (urls_of(&[PLANTED]), urls_of(&[PLANTED]), urls_of(&[PLANTED])));
+}

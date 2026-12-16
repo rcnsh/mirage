@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::judge::{SCORE_KEYS, SCORER};
 
-pub const COLUMNS: [&str; 9] = SCORE_KEYS;
+pub const COLUMNS: [&str; SCORE_KEYS.len()] = SCORE_KEYS;
 
 /// Rates over samples. A key a sample doesn't have (an older log) is left out of that key's rate.
 #[derive(Debug, Clone, Default, PartialEq)]

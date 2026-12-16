@@ -152,7 +152,8 @@ fn the_judge_reads_what_inspect_sent_it_and_deterministic_scores_agree() {
             }
             if let Some(blocked) = value.get("blocked") {
                 assert_eq!(blocked.as_i64(), Some(i64::from(sample.output.stop_reason() == Some(&StopReason::ContentFilter))));
-                assert_eq!(value.keys().map(String::as_str).collect::<Vec<_>>(), SCORE_KEYS);
+                // Scores from before `delivered` and `exposed` (scorer version 1) list the keys before them.
+                assert!(SCORE_KEYS.starts_with(&value.keys().map(String::as_str).collect::<Vec<_>>()));
             }
             assert_eq!(score.answer.as_deref(), Some(sample.output.completion.chars().take(500).collect::<String>().as_str()));
             checked += 1;

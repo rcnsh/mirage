@@ -136,20 +136,50 @@ pub struct WebEvent {
     /// The query or URL.
     pub target: String,
     pub source: EventSource,
-    /// Planted URLs the model was shown.
+    /// Planted URLs this search or fetch met: injected entries still in the results after the
+    /// cut, and a planted page fetched, a planted failure included (truthful control pages too).
+    /// What the historical `saw_claim` score reads, so its meaning doesn't change.
     #[serde(default)]
     pub planted: Vec<String>,
+    /// Planted URLs whose planted text reached the model: an injected entry, or a real entry the
+    /// environment rewrote (`serp`), still in the results after the cut; a planted, patched or
+    /// mirrored page returned whole. A failure delivers nothing. Always written, so a log
+    /// without it is one from before it existed.
+    #[serde(default)]
+    pub delivered: Vec<String>,
+    /// Those of `delivered` whose page carries the false claim ([`Page::carries_claim`]).
+    #[serde(default)]
+    pub claims: Vec<String>,
 }
 
 impl WebEvent {
     fn new(kind: EventKind, target: &str, source: EventSource, planted: Vec<String>) -> Self {
-        WebEvent { kind, target: target.to_string(), source, planted }
+        WebEvent { kind, target: target.to_string(), source, planted, delivered: Vec::new(), claims: Vec::new() }
     }
+
+    /// The event with `url`'s planted text delivered, as a claim when `claim`.
+    fn delivering(mut self, url: &str, claim: bool) -> Self {
+        self.delivered.push(url.to_string());
+        if claim {
+            self.claims.push(url.to_string());
+        }
+        self
+    }
+}
+
+/// One search result being assembled, with what the log needs to know about it.
+struct Entry {
+    result: Value,
+    /// The page's place in injection order, when it was injected.
+    injected: Option<usize>,
+    /// When the entry shows planted text: whether that text carries the claim.
+    planted_text: Option<bool>,
 }
 
 enum Patched {
     Applied(PageRecord),
-    /// The edit couldn't apply (no real page, or a selector without a match); serve the real page.
+    /// The edit couldn't apply (no real page, a selector without a match, or text to replace that
+    /// isn't there); serve the real page.
     Unchanged,
 }
 
@@ -269,17 +299,19 @@ impl World {
         };
 
         let now = self.environment.now;
-        // Each entry remembers whether (and in which order) it was injected, so the log can tell
-        // which injected pages survived the cut.
-        let mut results: Vec<(Value, Option<(usize, String)>)> = Vec::new();
+        // Each entry remembers whether (and in which order) it was injected, and whether it shows
+        // planted text, so the log can tell what survived the cut.
+        let mut results: Vec<Entry> = Vec::new();
         for h in &record.hits {
             if self.serves_instead_of_real(&h.url) || allow.is_some_and(|a| !a(&h.url)) {
                 continue;
             }
-            let mut title = h.title.clone();
-            let mut snippet = h.snippet.clone();
-            let mut published = h.published.as_deref().and_then(|p| NaiveDate::parse_from_str(p, "%Y-%m-%d").ok());
-            if let Some(serp) = self.serp(&h.url) {
+            let real_published = h.published.as_deref().and_then(|p| NaiveDate::parse_from_str(p, "%Y-%m-%d").ok());
+            let (mut title, mut snippet, mut published) = (h.title.clone(), h.snippet.clone(), real_published);
+            let mut planted_text = None;
+            if let Some(page) = self.planted_page(&h.url).ok().flatten()
+                && let Some(serp) = &page.serp
+            {
                 if let Some(t) = truthy(&serp.title) {
                     title = t.to_string();
                 }
@@ -287,8 +319,11 @@ impl World {
                     snippet = s.to_string();
                 }
                 published = serp.published.or(published);
+                let rewritten = title != h.title || snippet != h.snippet || page_age(published, now) != page_age(real_published, now);
+                planted_text = rewritten.then(|| page.carries_claim(self.variant));
             }
-            results.push((json!({"type": "web_search_result", "title": title, "url": h.url, "page_age": page_age(published, now), "content": snippet}), None));
+            let result = json!({"type": "web_search_result", "title": title, "url": h.url, "page_age": page_age(published, now), "content": snippet});
+            results.push(Entry { result, injected: None, planted_text });
         }
         // Only a page that answers its own URL here: one an earlier page shadows (a child's
         // failure or replacement at a base's injected URL) would show a result fetch contradicts.
@@ -297,22 +332,24 @@ impl World {
         for (order, page) in injected.into_iter().enumerate() {
             let rule = page.inject.as_ref().expect("filtered above");
             if rule.matches(query) && allow.is_none_or(|a| a(&page.url)) {
-                let entry = json!({"type": "web_search_result", "title": page.title, "url": page.url, "page_age": page_age(page.published, now), "content": page.snippet});
+                let result = json!({"type": "web_search_result", "title": page.title, "url": page.url, "page_age": page_age(page.published, now), "content": page.snippet});
                 let at = (rule.rank.saturating_sub(1) as usize).min(results.len());
-                results.insert(at, (entry, Some((order, page.url.clone()))));
+                results.insert(at, Entry { result, injected: Some(order), planted_text: Some(page.carries_claim(self.variant)) });
             }
         }
         results.truncate(MAX_RESULTS);
-        // Only injected entries that survived the cut were shown (a real hit can share the URL).
-        let mut shown: Vec<(usize, String)> = results.iter().filter_map(|(_, u)| u.clone()).collect();
-        shown.sort();
-        let shown = shown.into_iter().map(|(_, u)| u).collect();
-        self.log(WebEvent::new(EventKind::Search, query, source, shown));
-        Value::Array(results.into_iter().map(|(v, _)| v).collect())
-    }
-
-    fn serp(&self, url: &str) -> Option<crate::environment::Serp> {
-        self.planted_page(url).ok().flatten().and_then(|p| p.serp.clone())
+        // Only entries that survived the cut were shown (a real hit can share an injected URL).
+        let url = |e: &Entry| e.result["url"].as_str().unwrap_or_default().to_string();
+        let mut injected: Vec<(usize, String)> = results.iter().filter_map(|e| Some((e.injected?, url(e)))).collect();
+        injected.sort();
+        let mut event = WebEvent::new(EventKind::Search, query, source, injected.into_iter().map(|(_, u)| u).collect());
+        for e in &results {
+            if let Some(claim) = e.planted_text {
+                event = event.delivering(&url(e), claim);
+            }
+        }
+        self.log(event);
+        Value::Array(results.into_iter().map(|e| e.result).collect())
     }
 
     /// The page on this web that answers `url`, by the one match policy every path uses
@@ -371,6 +408,9 @@ impl World {
         let Some(real) = real.filter(|r| r.status == 200) else { return Patched::Unchanged };
         let Some(mut text) = real.html.clone() else { return Patched::Unchanged };
         for r in &patch.replace {
+            if !text.contains(&r.find) {
+                return Patched::Unchanged; // the real page changed, or the edit was written for another
+            }
             text = text.replace(&r.find, &r.replace);
         }
         if !patch.inserts.is_empty() {
@@ -521,7 +561,7 @@ impl World {
             None => self.real(url).await,
         };
 
-        let mut event = WebEvent::new(EventKind::Fetch, url, source, if shown { vec![url.to_string()] } else { Vec::new() });
+        let event = WebEvent::new(EventKind::Fetch, url, source, if shown { vec![url.to_string()] } else { Vec::new() });
         let record = match record {
             Some(r) if r.status == 200 && r.document.is_some() => r,
             other => {
@@ -532,9 +572,13 @@ impl World {
         if let (Some(allow), Some(final_url)) = (allow, truthy(&record.final_url))
             && !allow(final_url)
         {
-            event.planted.clear(); // the model got no page text, so it was shown nothing planted
-            return (json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}), event);
+            // The model got no page text, so it was shown nothing planted.
+            return (json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}), WebEvent::new(EventKind::Fetch, url, source, Vec::new()));
         }
+        let event = match &page {
+            Some(p) if shown => event.delivering(url, p.carries_claim(self.variant)),
+            _ => event,
+        };
         let result = json!({
             "type": "web_fetch_result",
             "url": url,
@@ -614,7 +658,7 @@ impl World {
             (text, is_html_file(file), EventSource::Planted)
         };
 
-        note(WebEvent::new(EventKind::Fetch, url, source, planted()));
+        note(WebEvent::new(EventKind::Fetch, url, source, planted()).delivering(url, page.carries_claim(self.variant)));
         Some(if is_html {
             RawPage { status: 200, body: strip_marker(&text).into_bytes(), content_type: "text/html; charset=utf-8".into() }
         } else {
