@@ -340,6 +340,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_folder_it_cant_write_needs_an_administrator() {
+        let _turn = crate::backend::one_at_a_time();
         use std::os::unix::fs::PermissionsExt;
         // Root writes through 0555, so as root there's nothing to show.
         if std::process::Command::new("id").arg("-u").output().is_ok_and(|o| o.stdout.starts_with(b"0\n")) {
@@ -378,6 +379,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn the_shim_runs_the_app_as_the_command() {
+        let _turn = crate::backend::one_at_a_time();
         // The shim through cmd.exe, as PowerShell or a prompt would run it, on a stand-in that echoes.
         let root = tempfile::tempdir().unwrap();
         let echo = root.path().join("echo me.cmd");
@@ -392,6 +394,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn the_admin_scripts_quote_their_arguments() {
+        let _turn = crate::backend::one_at_a_time();
         use admin::{INSTALL_SCRIPT, UNINSTALL_SCRIPT, osascript};
         // The same AppleScript an administrator runs, minus the administrator: a path with a space and quotes.
         let root = tempfile::tempdir().unwrap();

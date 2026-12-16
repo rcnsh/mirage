@@ -189,6 +189,7 @@ mod tests {
 
     #[test]
     fn quitting_stops_a_viewer_still_starting_without_waiting_for_it() {
+        let _turn = crate::backend::one_at_a_time();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let inspect = dir.path().join("inspect");

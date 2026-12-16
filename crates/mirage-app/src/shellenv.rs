@@ -117,6 +117,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_background_job_holding_the_pipe_doesnt_hold_up_the_read() {
+        // Its `sleep 5 &` would keep any socket it inherits open for five seconds.
+        let _turn = crate::backend::one_at_a_time();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let shell = dir.path().join("shell");

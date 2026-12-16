@@ -1140,6 +1140,20 @@ pub fn login_item_status() -> String {
     }
 }
 
+/// Tests that start a gateway and tests that start a process take turns, through this lock.
+///
+/// On macOS a socket becomes close-on-exec only after it's made (mio and std both set
+/// `FD_CLOEXEC` with a second call; Darwin has no `SOCK_CLOEXEC`). A process another test starts in
+/// between inherits the gateway's listening socket and keeps it open after the gateway closes
+/// its own: the port stays in use (a `sleep 5 &` in a fake login shell holds it five seconds), and
+/// a test that resumes on it fails. Parallel tests in one binary start both at once, so without
+/// turns `armed_rules_survive_a_pause_and_a_failed_restart` failed about one run in fifty.
+#[cfg(test)]
+pub(crate) fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1230,6 +1244,7 @@ mod tests {
 
     #[test]
     fn a_busy_port_fails_with_the_port_and_a_new_port_recovers() {
+        let _turn = one_at_a_time();
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1281,6 +1296,7 @@ mod tests {
 
     #[test]
     fn a_connections_setup_names_it_in_the_url_and_survives_a_shell() {
+        let _turn = one_at_a_time();
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let b = Backend::start(options(home.path(), repo.path())).unwrap();
@@ -1313,6 +1329,7 @@ mod tests {
 
     #[test]
     fn armed_rules_survive_a_pause_and_a_failed_restart() {
+        let _turn = one_at_a_time();
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let environment = mirage_core::testing::recall();
@@ -1353,6 +1370,7 @@ mod tests {
 
     #[test]
     fn a_settings_change_waits_for_running_chat_turns_before_restarting_the_gateway() {
+        let _turn = one_at_a_time();
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let environment = mirage_core::testing::recall();
@@ -1381,7 +1399,8 @@ mod tests {
         assert!(std::net::TcpStream::connect(("127.0.0.1", old_port)).is_ok());
         open.send(true).unwrap();
         for _ in 0..100 {
-            if b.gateway_info().port == s.gateway.port {
+            let info = b.gateway_info();
+            if (info.phase, info.port) == (Phase::Running, s.gateway.port) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
