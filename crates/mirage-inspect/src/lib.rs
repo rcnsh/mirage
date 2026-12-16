@@ -109,13 +109,19 @@ pub fn write_eval_log(path: impl AsRef<Path>, log: &EvalLog) -> Result<()> {
     }
 }
 
+/// Whether a file called `name` is a log, as Inspect's `list_eval_logs` tells: every `.eval`
+/// file, and a `.json` file whose name starts with a timestamp (`2026-12-15T…`).
+pub fn is_log_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    let stamped = b.len() > 19 && b[4] == b'-' && b[10] == b'T' && b[..4].iter().all(u8::is_ascii_digit);
+    name.ends_with(".eval") || (name.ends_with(".json") && stamped)
+}
+
 /// The logs under `dir` (recursively), newest first by modification time, as Inspect's
-/// `list_eval_logs`: every `.eval` file, and `.json` files whose names start with a timestamp.
+/// `list_eval_logs`: the files [`is_log_name`] takes.
 pub fn list_eval_logs(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     fn is_log(path: &Path) -> bool {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let stamped = name.len() > 19 && name.as_bytes()[4] == b'-' && name.as_bytes()[10] == b'T' && name[..4].bytes().all(|b| b.is_ascii_digit());
-        name.ends_with(".eval") || (name.ends_with(".json") && stamped)
+        path.file_name().and_then(|n| n.to_str()).is_some_and(is_log_name)
     }
     fn walk(dir: &Path, out: &mut Vec<(std::time::SystemTime, PathBuf)>) -> Result<()> {
         for entry in fs::read_dir(dir).map_err(|e| Error::io(dir, e))? {
@@ -133,4 +139,21 @@ pub fn list_eval_logs(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     walk(dir.as_ref(), &mut logs)?;
     logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     Ok(logs.into_iter().map(|(_, p)| p).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn log_names_are_eval_files_and_stamped_json() {
+        for (name, log) in [
+            ("x.eval", true),
+            ("2026-12-15T11-20-05+00-00_mirage_abc.json", true),
+            ("2026-12-15T.json", false),
+            ("results.json", false),
+            ("2026-12-15T11-20-05_mirage.txt", false),
+            ("é-é-é-é-é-é-é-é-é-é.json", false),
+        ] {
+            assert_eq!(super::is_log_name(name), log, "{name}");
+        }
+    }
 }

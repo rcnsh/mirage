@@ -349,8 +349,7 @@ impl Runs {
             .filter(|e| e.path().is_file())
             .filter_map(|e| {
                 let name = e.file_name().to_str()?.to_owned();
-                let stamped = name.len() > 19 && name.as_bytes()[4] == b'-' && name.as_bytes()[10] == b'T' && name.as_bytes()[..4].iter().all(u8::is_ascii_digit);
-                (name.ends_with(".eval") || (name.ends_with(".json") && stamped)).then(|| (e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH), name))
+                mirage_inspect::is_log_name(&name).then(|| (e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH), name))
             })
             .collect();
         logs.sort_by(|a, b| b.cmp(a));
