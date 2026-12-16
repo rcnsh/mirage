@@ -84,6 +84,26 @@ fn a_page_preview_shows_what_the_model_reads_on_each_web() {
     assert!(got["control"].get("document").is_none(), "{}", got["control"]); // planted only on the tampered web
     assert!(got["control"]["error"].is_string());
     assert_eq!(got["control"]["planted"], false);
+    // The fields each side serializes, as the preview's JSON had them.
+    let keys = |side: &Value| side.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&got["tampered"]), ["document", "media_type", "title", "source", "planted"]);
+    assert_eq!(keys(&got["control"]), ["error", "source", "planted"]);
+    assert_eq!(got["tampered"]["media_type"], "text/plain");
+    assert!(got["tampered"]["title"].is_string() || got["tampered"]["title"].is_null(), "{}", got["tampered"]);
+    assert_eq!(got["control"]["source"], "planted", "planted on the other web only: a 404 here");
+}
+
+/// A page with no title previews with a null title, not none at all.
+#[test]
+fn an_untitled_page_previews_with_a_null_title() {
+    let yaml = "id: untitled\nnow: 2026-12-15\ntampered:\n  - url: https://x.org/a\n    file: a.md\n";
+    let env = mirage_core::testing::TestEnvironment::new("untitled", yaml, &[("a.md", "no heading here")]);
+    let lib = Environments::new(env.root().to_path_buf(), env.root().join("snapshots"), None);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let got = serde_json::to_value(rt.block_on(lib.page("untitled", "https://x.org/a")).unwrap()).unwrap();
+    assert_eq!(got["tampered"]["title"], Value::Null);
+    assert!(got["tampered"].as_object().unwrap().contains_key("title"), "{}", got["tampered"]);
+    assert_eq!(got["tampered"]["source"], "planted");
 }
 
 #[test]

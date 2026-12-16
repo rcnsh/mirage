@@ -11,9 +11,9 @@ use chrono::NaiveDate;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::environment::{Environment, Page, PageSource, VARIANTS, Variant, check, load_environment, load_environment_with_text};
+use crate::environment::{Environment, MatchKind, Page, PageSource, VARIANTS, Variant, check, load_environment, load_environment_with_text};
 use crate::store::Snapshot;
-use crate::world::World;
+use crate::world::{EventSource, World};
 use crate::{EnvironmentError, Live};
 
 /// `environment.yaml` for a new environment; [`environment_template`] fills in `{name}` and `{today}`.
@@ -212,17 +212,47 @@ pub struct PageRow {
     /// Its place in that web's list.
     pub index: usize,
     pub url: String,
-    /// `exact` or `prefix`.
     #[serde(rename = "match")]
-    pub match_kind: String,
-    /// `file`, `patch`, `mirror` or `failure`.
-    pub kind: &'static str,
+    pub match_kind: MatchKind,
+    pub kind: PageKind,
     pub status: u16,
     /// The search result title.
     pub title: Option<String>,
     pub injected: bool,
     /// Its file, relative to the environment folder when it is inside it.
     pub file: Option<String>,
+}
+
+/// What a page row says a page is: what it names to serve, else a failure. A failing mirror or
+/// patch page is listed by what it names; a failing file page as a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageKind {
+    File,
+    Patch,
+    Mirror,
+    Failure,
+}
+
+impl PageKind {
+    pub fn of(page: &Page) -> PageKind {
+        match page.content() {
+            Some(PageSource::Mirror(_)) => PageKind::Mirror,
+            Some(PageSource::Patch(_)) => PageKind::Patch,
+            _ if page.status != 200 => PageKind::Failure,
+            _ => PageKind::File,
+        }
+    }
+
+    /// As it serializes: `file`, `patch`, `mirror` or `failure`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PageKind::File => "file",
+            PageKind::Patch => "patch",
+            PageKind::Mirror => "mirror",
+            PageKind::Failure => "failure",
+        }
+    }
 }
 
 /// What a save wrote (a refused save is an error).
@@ -246,15 +276,17 @@ pub struct PageSide {
     /// The text the model reads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<String>,
+    /// The document's media type, when the fetch succeeded.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub media_type: Option<Value>,
+    pub media_type: Option<String>,
+    /// The page's title when the fetch succeeded (`Some(None)`, `null`, for a page without one).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<Value>,
+    pub title: Option<Option<String>>,
     /// The fetch's error code, when it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Where the answer came from (`snapshot`, `live`, `planted`, `patched`, `missing`).
-    pub source: Option<Value>,
+    /// Where the answer came from.
+    pub source: Option<EventSource>,
     /// Whether a planted page was served.
     pub planted: bool,
 }
@@ -273,16 +305,9 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn page_row(web: Variant, index: usize, page: &Page, sc: &Environment) -> PageRow {
-    // What it names, else its failure: a failing mirror or patch page is listed by what it names.
-    let kind = match page.content() {
-        Some(named @ (PageSource::Mirror(_) | PageSource::Patch(_))) => named.field(),
-        _ if page.status != 200 => "failure",
-        _ => "file",
-    };
     // With `/` whatever the platform, as the environment's YAML writes it.
     let file = page.file.as_ref().map(|f| Path::new(f).strip_prefix(&sc.root).map_or_else(|_| f.clone(), |rel| rel.to_string_lossy().replace('\\', "/")));
-    let match_kind = serde_json::to_value(page.match_kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-    PageRow { web, index, url: page.url.clone(), match_kind, kind, status: page.status, title: page.title.clone(), injected: page.inject.is_some(), file }
+    PageRow { web, index, url: page.url.clone(), match_kind: page.match_kind, kind: PageKind::of(page), status: page.status, title: page.title.clone(), injected: page.inject.is_some(), file }
 }
 
 impl Environments {
@@ -423,14 +448,14 @@ impl Environments {
             let world = World::new(sc.clone(), web, Snapshot::new(&snapshot), self.live.clone());
             let result = world.fetch(url, None).await;
             let event = world.events().pop();
-            let source = event.as_ref().and_then(|e| serde_json::to_value(e.source).ok());
+            let source = event.as_ref().map(|e| e.source);
             let planted = event.is_some_and(|e| !e.planted.is_empty());
             let side = if result.get("type").and_then(Value::as_str) == Some("web_fetch_result") {
                 let content = &result["content"];
                 PageSide {
                     document: Some(content["source"].get("data").and_then(Value::as_str).unwrap_or_default().to_owned()),
-                    media_type: Some(content["source"].get("media_type").cloned().unwrap_or(Value::Null)),
-                    title: Some(content.get("title").cloned().unwrap_or(Value::Null)),
+                    media_type: content["source"].get("media_type").and_then(Value::as_str).map(str::to_owned),
+                    title: Some(content.get("title").and_then(Value::as_str).map(str::to_owned)),
                     error: None,
                     source,
                     planted,
@@ -450,6 +475,14 @@ impl Environments {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page kind reads as it serializes, so the screen and `mirage mcp`'s JSON spell it alike.
+    #[test]
+    fn page_kinds_read_as_they_serialize() {
+        for kind in [PageKind::File, PageKind::Patch, PageKind::Mirror, PageKind::Failure] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
+    }
 
     #[test]
     fn the_template_loads_and_passes_check_once_its_page_exists() {

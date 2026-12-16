@@ -3,7 +3,6 @@
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Markdown, Menu, Spinner, TextInput};
-use serde_json::Value;
 
 use crate::backend::jobs::JobRequest;
 
@@ -646,7 +645,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .gap(10.0)
             .items_center()
             .child(col().w(80.0).child(ui::web_badge(k, p.web.as_str())))
-            .child(col().w(70.0).child(ui::badge(k, p.kind, BadgeVariant::Subtle)))
+            .child(col().w(70.0).child(ui::badge(k, p.kind.as_str(), BadgeVariant::Subtle)))
             .child(text(p.url.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate());
         rows = rows.item(
             Item::new(p.url.clone(), format!("page-{i}"), p.url.clone())
@@ -873,7 +872,7 @@ fn preview_panel(s: &State, k: &Kit) -> El {
         Some(Err(e)) => p.child(ui::error(k, e)),
         Some(Ok(pv)) => {
             let side = |web: &str, x: &PageSide| {
-                let mut tags = row().gap(6.0).child(ui::faint(k, x.source.as_ref().and_then(Value::as_str).unwrap_or_default().to_owned()));
+                let mut tags = row().gap(6.0).child(ui::faint(k, x.source.map(|s| s.as_str()).unwrap_or_default()));
                 if x.planted {
                     tags = tags.child(ui::planted_badge(k));
                 }
