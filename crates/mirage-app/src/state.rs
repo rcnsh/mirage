@@ -458,7 +458,7 @@ impl State {
                 jobs_error: None,
                 jobs: Vec::new(),
                 selected: None,
-                log: AnsiLog::with_max_lines(5000),
+                log: AnsiLog::with_max_lines(crate::backend::jobs::MAX_LINES),
                 log_next: 0,
                 stream: StreamState::Idle,
                 stream_gen: Arc::new(AtomicU64::new(0)),

@@ -1745,3 +1745,19 @@ fn the_keyboard_reaches_a_second_chat() {
     assert!(rt.find("chat-empty").is_some(), "its detail takes the chat's place (loading, with no engine)");
     assert_eq!(focused_key(&rt), next, "focus stays on its row");
 }
+
+/// The Jobs screen shows as many lines of a job's output as the backend keeps.
+#[test]
+fn the_jobs_screen_keeps_as_many_lines_as_a_job_does() {
+    use mirage_app::backend::jobs::MAX_LINES;
+    let mut s = State::new(None);
+    for n in 0..MAX_LINES + 10 {
+        s.jobs.log.push(&format!("line {n}\n"));
+    }
+    assert_eq!(s.jobs.log.line_count(), MAX_LINES);
+    s.jobs.log.clear();
+    for n in 0..MAX_LINES + 10 {
+        s.jobs.log.push(&format!("line {n}\n"));
+    }
+    assert_eq!(s.jobs.log.line_count(), MAX_LINES, "and still after a clear (another job selected)");
+}
