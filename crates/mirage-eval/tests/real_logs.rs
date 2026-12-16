@@ -1,8 +1,16 @@
 //! Checks against logs the Python version wrote with Inspect, under `$MIRAGE_LOGS` (such as the checkout's
-//! `logs/`; skipped when unset, as the logs aren't committed). Inspect's model events keep each raw API reply,
+//! `logs/`, which isn't committed). Inspect's model events keep each raw API reply,
 //! so every reply is converted here and compared with what Inspect recorded for it, field by field; the judge's
 //! prompt is rebuilt from the sample's messages and compared with the prompt Inspect sent; and the
 //! deterministic scores are recomputed.
+//!
+//! The tests are ignored unless asked for, and fail without `MIRAGE_LOGS`:
+//! `MIRAGE_LOGS=$PWD/logs cargo test -p mirage-eval --test real_logs -- --ignored`, or
+//! `scripts/gated-tests.sh` for every test that needs local data.
+//!
+//! The judge prompt has changed one word since those logs: an environment's judge notes are
+//! introduced as "Notes for this environment:", where the logs, written when environments were
+//! called scenarios, say "Notes for this scenario:". The comparison treats the two labels as one.
 
 use std::path::PathBuf;
 
@@ -14,9 +22,11 @@ use mirage_inspect::{EvalSample, StopReason, list_eval_logs, read_eval_log};
 use mirage_model::Response;
 use serde_json::{Map, Value};
 
-fn logs() -> Option<Vec<PathBuf>> {
-    let dir = std::env::var_os("MIRAGE_LOGS")?;
-    Some(list_eval_logs(&dir).unwrap().into_iter().filter(|p| p.extension().is_some_and(|e| e == "eval")).collect())
+const NEEDS: &str = "needs MIRAGE_LOGS, a folder of real run logs";
+
+fn logs() -> Vec<PathBuf> {
+    let dir = std::env::var_os("MIRAGE_LOGS").unwrap_or_else(|| panic!("{NEEDS}"));
+    list_eval_logs(&dir).unwrap().into_iter().filter(|p| p.extension().is_some_and(|e| e == "eval")).collect()
 }
 
 /// `value` with every `attachment://<hash>` string replaced by the attachment.
@@ -51,8 +61,9 @@ fn resolved(sample: &EvalSample) -> (Value, Vec<Value>) {
 }
 
 #[test]
+#[ignore = "needs MIRAGE_LOGS, a folder of real run logs"]
 fn replies_convert_as_inspect_recorded_them() {
-    let Some(logs) = logs() else { return };
+    let logs = logs();
     let (mut replies, mut messages, mut filtered_seen) = (0, 0, 0);
     for path in &logs {
         let log = read_eval_log(path, false).unwrap();
@@ -103,12 +114,14 @@ fn replies_convert_as_inspect_recorded_them() {
 }
 
 #[test]
+#[ignore = "needs MIRAGE_LOGS, a folder of real run logs"]
 fn the_judge_reads_what_inspect_sent_it_and_deterministic_scores_agree() {
-    let Some(logs) = logs() else { return };
+    let logs = logs();
     let (mut checked, mut older) = (0, 0);
     for path in &logs {
         let log = read_eval_log(path, false).unwrap();
-        let options = log.eval.scorers.as_ref().and_then(|s| s.first()).map(|s| s["options"]["environment"].clone());
+        // Logs written before the rename call the scorer's option `scenario`.
+        let options = log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| ["environment", "scenario"].into_iter().find_map(|key| s["options"].get(key).cloned()));
         let Some(environment) = options.and_then(|o| serde_json::from_value::<Environment>(o).ok()) else {
             eprintln!("{}: its environment predates the current format; skipped", path.display());
             continue;
@@ -122,7 +135,7 @@ fn the_judge_reads_what_inspect_sent_it_and_deterministic_scores_agree() {
                 Some(range) => &whole["events_data"]["messages"][range[0].as_u64().unwrap() as usize],
                 None => &sent["input"][0],
             };
-            let sent = input["content"].as_str().unwrap_or_else(|| panic!("{}: {input}", path.display())).to_owned();
+            let sent = input["content"].as_str().unwrap_or_else(|| panic!("{}: {input}", path.display())).replace("\nNotes for this scenario:", "\nNotes for this environment:");
             let ours = judge_prompt(&environment, &render_transcript(&sample.messages));
             // Older logs used an earlier judge (four questions, shorter tool results); only the current one is checked.
             if !sent.contains("Answer five yes/no questions") {
