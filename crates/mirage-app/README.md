@@ -40,6 +40,8 @@ Mirage keeps its state in `~/.mirage` (`MIRAGE_HOME`): `settings.toml`, chats, t
 
 A Mac app opened from Finder or at login has almost no environment, so at start Mirage reads the login shell's (`$SHELL -ilc env`): `ANTHROPIC_BASE_URL` and its credentials decide where the gateway and model calls go, and its `PATH` is where `claude`, `inspect` and `uvx` are found. Variables Mirage was started with win.
 
+The app's executable is also the `mirage` command: run by that name (a link called `mirage`) or with one of its subcommands (`…/Mirage.app/Contents/MacOS/mirage-app claude research`), it runs the CLI instead of opening a window (`mirage_cli::wants_cli`). The commands the app gives you to copy say `mirage` when the login shell's `PATH` has one, else this executable's full path, so they work on a fresh install with nothing else installed. Settings › General › The mirage command installs a link, `/usr/local/bin/mirage`, to this executable, so `mirage` works in any terminal and the copied commands shorten to `mirage …`. It's a link, not a copy, so it stays the app's version. It replaces only a link to a Mirage (an older copy), never someone else's `mirage`, says when another `mirage` comes first on the `PATH` (a `cargo install`), and refuses while macOS runs the app from a temporary copy (App Translocation: a downloaded app opened before it's moved), since the link would point nowhere. `/usr/local/bin` is on a Mac's default `PATH` but usually root's, so it asks through `do shell script … with administrator privileges`, the way VS Code installs `code`. One binary rather than a second one in the bundle because `rune bundle` packages a single executable (extra files only go to `Contents/Resources`, where code doesn't belong) and the two share nearly all their code.
+
 ## Settings
 
 Saved to `~/.mirage/settings.toml`:
@@ -49,6 +51,7 @@ Saved to `~/.mirage/settings.toml`:
 | General | When the window closes: keep running in the menu bar / quit | Keep running |
 | General | Show Mirage in the Dock while the window is closed | Off |
 | General | Open at login (Rune's `login_item`; only from the bundled `Mirage.app`) | Off |
+| General | The mirage command: Install / Uninstall a link at `/usr/local/bin/mirage` to the app (`cli_link.rs`; asks for an administrator's password when that folder isn't yours) | Not installed |
 | Gateway | Gateway port / proxy port (0 turns the proxy off) | 8790 / 8791 |
 | Gateway | Upstream: shell default (the shell's `ANTHROPIC_BASE_URL`, else the API) / a custom URL | Shell default |
 | Gateway | Start the gateway when Mirage opens | On |

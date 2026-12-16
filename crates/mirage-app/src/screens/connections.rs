@@ -795,12 +795,7 @@ fn setup_panel(s: &State, k: &Kit, conversations: &[Session]) -> El {
                 setup.claude_vars.clone(),
             )),
         ),
-        1 => (
-            "Run this in a terminal, then start any client there",
-            setup.shell.clone(),
-            "Needs the mirage command on your PATH (cargo install --path crates/mirage-cli); without it, use Any client. Keep that terminal for the client: other tools in it would fetch through mirage's proxy too.",
-            None,
-        ),
+        1 => ("Run this in a terminal, then start any client there", setup.shell.clone(), "Keep that terminal for the client: other tools in it would fetch through mirage's proxy too.", None),
         2 => (
             "Use this as the client's base URL",
             setup.base_url.clone(),

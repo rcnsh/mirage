@@ -5,6 +5,7 @@ use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Field, Kit, Link, RadioGroup, RadioItem, RadioSurface, SegmentedControl, Switch, TextInput};
 
 use crate::backend::Backend;
+use crate::cli_link::CliStatus;
 use mirage_core::SearchProvider;
 
 use crate::settings::{EvalSettings, Folders, KeyKind, OnClose, Settings, check_upstream};
@@ -134,6 +135,12 @@ pub struct SettingsScreen {
     pub failed: Option<Settings>,
     /// What the login item still needs from you; empty when nothing.
     pub login_status: String,
+    /// The `mirage` command's link (None until read), or why it can't be installed.
+    pub cli: Option<Result<CliStatus, String>>,
+    /// What the last Install or Uninstall did, until the status is read again.
+    pub cli_message: Option<Result<String, String>>,
+    /// Install or Uninstall is running (it may be waiting on the password dialog).
+    pub cli_busy: bool,
     /// The folders an empty setting means.
     pub default_folders: Option<Folders>,
     /// Where the shell default sends requests.
@@ -173,6 +180,9 @@ impl SettingsScreen {
             load_error: None,
             failed: None,
             login_status: String::new(),
+            cli: None,
+            cli_message: None,
+            cli_busy: false,
             default_folders: None,
             shell_upstream: String::new(),
         };
@@ -272,6 +282,29 @@ pub fn load(s: &mut State) {
         refresh_from(&mut s.settings, &b);
     }
     s.net(|_| Ok(crate::backend::login_item_status()), |s, _, r: Result<String, String>| s.settings.login_status = r.unwrap_or_default());
+    s.settings.cli_message = None;
+    read_cli(s);
+}
+
+fn read_cli(s: &mut State) {
+    s.net(|b| Ok(b.cli_status()), |s, _, r: Result<Result<CliStatus, String>, String>| s.settings.cli = Some(r.and_then(|r| r)));
+}
+
+/// Install or Uninstall the `mirage` command, then read its status again.
+fn change_cli(s: &mut State, install: bool) {
+    if s.settings.cli_busy {
+        return;
+    }
+    s.settings.cli_busy = true;
+    s.settings.cli_message = None;
+    s.net(
+        move |b| if install { b.install_cli() } else { b.uninstall_cli() },
+        move |s, _, r| {
+            s.settings.cli_busy = false;
+            s.settings.cli_message = Some(r.map(|()| if install { "Installed.".into() } else { "Removed.".into() }));
+            read_cli(s);
+        },
+    );
 }
 
 /// While the screen shows: keys read at start arrive, the model client changes.
@@ -558,6 +591,35 @@ fn general(f: &SettingsScreen, k: &Kit) -> El {
             (!f.login_status.is_empty()).then(|| f.login_status.clone()),
             switch(k, f.open_at_login, "Open at login", "settings-login", |s| s.settings.open_at_login = !s.settings.open_at_login),
         ))
+        .child(rule(k))
+        .child(command_line(f, k))
+}
+
+/// The `mirage` command: a link in /usr/local/bin to this app (`cli_link`).
+fn command_line(f: &SettingsScreen, k: &Kit) -> El {
+    let (detail, button) = match &f.cli {
+        None => ("Checking…".to_owned(), None),
+        Some(Err(e)) => (e.clone(), None),
+        Some(Ok(st)) => {
+            let button = if st.can_uninstall() && !st.can_install() { Some(("Uninstall", false)) } else { st.can_install().then_some(("Install", true)) };
+            (st.detail(), button)
+        }
+    };
+    let detail = match &f.cli_message {
+        Some(Ok(m)) => format!("{m} {detail}"),
+        Some(Err(e)) => format!("{e} {detail}"),
+        None => detail,
+    };
+    let control = match button {
+        Some((label, install)) => Button::new(if f.cli_busy { "Waiting…" } else { label })
+            .variant(ButtonVariant::Neutral)
+            .disabled(f.cli_busy)
+            .on_press(move |s: &mut State| change_cli(s, install))
+            .build(k)
+            .key("settings-cli"),
+        None => el(),
+    };
+    setting(k, "The mirage command", Some(detail), control)
 }
 
 fn gateway(s: &State, k: &Kit) -> El {

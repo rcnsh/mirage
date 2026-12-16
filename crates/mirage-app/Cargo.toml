@@ -24,6 +24,7 @@ rune-kit.workspace = true
 async-trait.workspace = true
 indexmap.workspace = true
 mirage-chat.workspace = true
+mirage-cli.workspace = true
 mirage-core = { workspace = true, features = ["preview"] }
 mirage-eval.workspace = true
 mirage-gateway.workspace = true

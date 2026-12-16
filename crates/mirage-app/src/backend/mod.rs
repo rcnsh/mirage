@@ -28,6 +28,7 @@ use mirage_model::Model;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::cli_link::{self, CliStatus, LinkError};
 use crate::settings::{self, DEFAULT_PORT, Folders, KeyKind, Keys, Settings};
 use crate::shellenv;
 use engines::{GatewayClaudeCode, SearchLive, SettingsModel};
@@ -111,6 +112,9 @@ struct Inner {
     /// Serializes gateway starts, stops and settings changes.
     lifecycle: Mutex<()>,
     started: AtomicBool,
+    /// `mirage` as copied commands spell it ([`mirage_program`]), worked out when the shell's
+    /// environment arrives and after an install or uninstall, not on every redraw.
+    program: RwLock<String>,
     closed: AtomicBool,
     /// Calls running on the runtime from other threads. Quitting waits for them before it stops
     /// the runtime, which would otherwise panic their timers.
@@ -148,6 +152,7 @@ impl Backend {
             },
         };
         let env: HashMap<String, String> = process_env();
+        let program = mirage_program(&env, app_executable().ok().as_deref());
         let model = Arc::new(SettingsModel::new(None, &env));
         let live = Arc::new(SearchLive::new(search_for(&settings, &Keys::default(), false)));
         let claude = Arc::new(GatewayClaudeCode::default());
@@ -187,6 +192,7 @@ impl Backend {
             inspect: inspect::InspectView::default(),
             lifecycle: Mutex::new(()),
             started: AtomicBool::new(false),
+            program: RwLock::new(program),
             closed: AtomicBool::new(false),
             in_flight: Default::default(),
             quitting: CancellationToken::new(),
@@ -208,6 +214,7 @@ impl Backend {
             let shell = shellenv::login_shell_env(Duration::from_secs(10));
             let env = shellenv::merge(process_env(), shell);
             write(&self.0.env, Arc::new(env));
+            self.refresh_program();
         }
         let env = self.env();
         if !options.keychain {
@@ -479,11 +486,11 @@ impl Backend {
         };
         let (bundle, node) = files.as_ref().map_or((None, None), |(b, n)| (Some(b.display().to_string()), Some(n.display().to_string())));
         let env = clientenv::client_env(&url, name, proxy.as_deref(), node.as_deref(), bundle.as_deref(), clientenv::Existing::default()).map_err(err)?;
-        let prefix = self.env_prefix();
+        let mirage = self.mirage_command();
         // A name may start with `~`, which a shell would expand.
         let quoted = clientenv::sh_quote(name);
-        let claude = format!("{prefix}mirage claude {quoted}");
-        let shell = format!("eval \"$({prefix}mirage use {quoted})\"");
+        let claude = format!("{mirage} claude {quoted}");
+        let shell = format!("eval \"$({mirage} use {quoted})\"");
         let lines = clientenv::render(&env, clientenv::Format::Env, name);
         let claude_vars = clientenv::CLAUDE_CODE_VARIABLES.iter().filter_map(|k| env.get(*k).map(|v| format!("{k}={v}"))).collect::<Vec<_>>().join("\n");
         let base_url = clientenv::connection_url(&url, name);
@@ -517,9 +524,59 @@ impl Backend {
         parts.into_iter().map(|p| p + " ").collect()
     }
 
+    /// `mirage` as a terminal should run it to reach this gateway: the env prefix, then `mirage`
+    /// when the login shell has it on its PATH, else this executable's path (the app's executable
+    /// is the command too), so a copied command works on a fresh install.
+    pub fn mirage_command(&self) -> String {
+        format!("{}{}", self.env_prefix(), read(&self.0.program))
+    }
+
+    fn refresh_program(&self) {
+        write(&self.0.program, mirage_program(&self.env(), app_executable().ok().as_deref()));
+    }
+
+    /// Whether `mirage` is installed at `cli_link::LINK`, and what a terminal runs.
+    pub fn cli_status(&self) -> Result<CliStatus, String> {
+        // What a terminal runs depends on the login shell's PATH, which arrives during startup
+        // (within its 10 s limit); before it, the process PATH of an app opened from Finder.
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        while !self.started() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let exe = app_executable()?;
+        if let Some(why) = cli_link::unlinkable(&exe) {
+            return Err(why);
+        }
+        Ok(cli_link::status(Path::new(cli_link::LINK), &exe, &self.env()))
+    }
+
+    /// Links `cli_link::LINK` to this app, asking for an administrator when this user can't.
+    pub fn install_cli(&self) -> Result<(), String> {
+        let (link, exe) = (Path::new(cli_link::LINK), app_executable()?);
+        let done = match cli_link::install(link, &exe, &self.env()) {
+            Ok(()) => Ok(()),
+            Err(LinkError::NeedsAdmin) => cli_link::install_as_admin(link, &exe),
+            Err(LinkError::Refused(e) | LinkError::Failed(e)) => Err(e),
+        };
+        self.refresh_program();
+        done
+    }
+
+    /// Removes the link, if it's a link to a Mirage.
+    pub fn uninstall_cli(&self) -> Result<(), String> {
+        let link = Path::new(cli_link::LINK);
+        let done = match cli_link::uninstall(link, &app_executable()?, &self.env()) {
+            Ok(()) => Ok(()),
+            Err(LinkError::NeedsAdmin) => cli_link::uninstall_as_admin(link),
+            Err(LinkError::Refused(e) | LinkError::Failed(e)) => Err(e),
+        };
+        self.refresh_program();
+        done
+    }
+
     /// The command that starts Claude Code on this gateway as a new session.
     pub fn env_command(&self) -> String {
-        format!("{}mirage claude", self.env_prefix())
+        format!("{} claude", self.mirage_command())
     }
 
     fn chats(&self) -> ChatService {
@@ -1009,6 +1066,20 @@ fn make_chats(home: &Path, folders: &Folders, record: bool, model: &Arc<Settings
     ChatService::new(ServiceConfig { store: ChatStore::in_home(home), snapshot_dir: folders.snapshots.clone(), live }, engines)
 }
 
+/// This app's executable, links resolved: what the `mirage` link points at.
+fn app_executable() -> Result<PathBuf, String> {
+    std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| format!("can't find Mirage's executable: {e}"))
+}
+
+/// `mirage` if the first one on `env`'s PATH is this app (`exe`, through the link Settings
+/// installs), else `exe` shell-quoted: another `mirage` there (an old `cargo install`, some other
+/// tool of that name) may not have the subcommands the recipes use. `mirage` when there's no `exe`.
+fn mirage_program(env: &HashMap<String, String>, exe: Option<&Path>) -> String {
+    let Some(exe) = exe else { return "mirage".into() };
+    let ours = shellenv::which("mirage", env).and_then(|p| p.canonicalize().ok()).is_some_and(|p| Some(p) == exe.canonicalize().ok());
+    if ours { "mirage".into() } else { clientenv::sh_quote(&exe.display().to_string()) }
+}
+
 /// Registers or removes the login item; a note when the OS wants approval.
 fn set_login_item(on: bool) -> Result<Option<String>, String> {
     match rune::login_item::set_enabled(on) {
@@ -1157,6 +1228,30 @@ mod tests {
     }
 
     #[test]
+    fn the_command_is_mirage_when_the_path_runs_this_app_else_its_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("Mirage Beta.app/Contents/MacOS/mirage-app");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let full = clientenv::sh_quote(&exe.display().to_string());
+        assert!(full.starts_with('\''), "quoted, since the path has a space: {full}");
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let env = HashMap::from([("PATH".to_owned(), bin.display().to_string())]);
+        assert_eq!(mirage_program(&env, Some(&exe)), full, "nothing on the PATH");
+        let mirage = bin.join("mirage");
+        std::fs::write(&mirage, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&mirage, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mirage_program(&env, Some(&exe)), full, "someone else's mirage");
+        std::fs::remove_file(&mirage).unwrap();
+        std::os::unix::fs::symlink(&exe, &mirage).unwrap();
+        assert_eq!(mirage_program(&env, Some(&exe)), "mirage", "the link Settings installs");
+        assert_eq!(mirage_program(&HashMap::new(), None), "mirage");
+    }
+
+    #[test]
     fn a_connections_setup_names_it_in_the_url_and_survives_a_shell() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
@@ -1172,8 +1267,9 @@ mod tests {
         assert!(Path::new(&x.claude_home).join("settings.json").exists(), "the Claude home the recipes name is made");
         assert_eq!(x.base_url, format!("http://127.0.0.1:{}/c/~", s.gateway.port));
         // A shell must hand the name to mirage as written, not expand `~`.
+        let mirage = b.mirage_command();
         for cmd in [&x.claude, &x.shell] {
-            let echoed = cmd.replace("mirage ", "printf '%s|' ").replace("eval ", "printf '%s' ");
+            let echoed = cmd.replace(&mirage, "printf '%s|'").replace("eval ", "printf '%s' ");
             let out = std::process::Command::new("sh").args(["-c", &echoed]).output().unwrap();
             assert!(String::from_utf8_lossy(&out.stdout).contains("|~|"), "{cmd} gave {:?}", String::from_utf8_lossy(&out.stdout));
         }

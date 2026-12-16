@@ -28,7 +28,7 @@ mirage is one Rust app: **Mirage.app** (chats, the gateway in your menu bar, run
 
 ```sh
 git clone https://github.com/rcnsh/mirage && cd mirage
-cargo install --path crates/mirage-cli          # the `mirage` command (needs cmake: brew install cmake)
+cargo install --path crates/mirage-cli          # the `mirage` command (needs cmake: brew install cmake); Mirage.app carries one too
 export ANTHROPIC_API_KEY=...                   # or ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN
 # search needs no key; for an API instead: export MIRAGE_SEARCH=brave BRAVE_API_KEY=... (or serper SERPER_API_KEY=...)
 ```

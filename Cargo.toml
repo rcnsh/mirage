@@ -17,6 +17,7 @@ mirage-gateway = { path = "crates/mirage-gateway" }
 mirage-eval = { path = "crates/mirage-eval" }
 mirage-chat = { path = "crates/mirage-chat" }
 mirage-inspect = { path = "crates/mirage-inspect" }
+mirage-cli = { path = "crates/mirage-cli" }
 
 rune = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "bcbdfbcfab84a53be6dd66b255e7aa718d9383d6", features = ["markdown"] }

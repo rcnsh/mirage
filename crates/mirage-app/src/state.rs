@@ -62,8 +62,8 @@ pub struct State {
     pub bridge: Option<Bridge>,
     /// The gateway as the top bar shows it (refreshed every second).
     pub gw: GatewayInfo,
-    /// The prefix `mirage gateway` needs to find this gateway (see `Backend::env_prefix`).
-    pub env_prefix: String,
+    /// `mirage` as the copied commands spell it (see `Backend::mirage_command`).
+    pub mirage_command: String,
     /// The pointer is on the top bar's info icon, so its tip shows.
     pub gw_help_hover: bool,
     /// A one-off message from an action that failed outside any screen's own error slot.
@@ -274,7 +274,7 @@ impl State {
         let mut s = State {
             screen: Screen::Chat,
             sidebar: PaneState::new(200.0).range(160.0, 320.0),
-            env_prefix: bridge.as_ref().map(|b| b.backend.env_prefix()).unwrap_or_default(),
+            mirage_command: bridge.as_ref().map(|b| b.backend.mirage_command()).unwrap_or_default(),
             bridge,
             gw,
             gw_help_hover: false,
@@ -469,10 +469,10 @@ impl State {
     /// The gateway's state for the top bar, read from the engine (cheap: no thread).
     pub fn refresh_gateway_info(&mut self) -> bool {
         let Some(b) = self.backend() else { return false };
-        let (info, prefix) = (b.gateway_info(), b.env_prefix());
-        let changed = info != self.gw || prefix != self.env_prefix;
+        let (info, mirage) = (b.gateway_info(), b.mirage_command());
+        let changed = info != self.gw || mirage != self.mirage_command;
         self.gw = info;
-        self.env_prefix = prefix;
+        self.mirage_command = mirage;
         changed
     }
 

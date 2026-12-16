@@ -2426,6 +2426,7 @@ dependencies = [
  "include_dir",
  "indexmap",
  "mirage-chat",
+ "mirage-cli",
  "mirage-core",
  "mirage-eval",
  "mirage-gateway",

@@ -40,7 +40,7 @@ fn base(s: &mut State, screen: Screen) {
     s.chat.models = Some(Ok((models(), "your Claude subscription".into())));
     s.bridge = None;
     s.gw = GatewayInfo { phase: Phase::Running, port: 8790, proxy_port: Some(8791), armed: 1, upstream: "https://api.anthropic.com".into() };
-    s.env_prefix = String::new();
+    s.mirage_command = "mirage".into();
     s.screen = screen;
     s.environments = ["hp-public-domain", "fake-reviews", "self-issued-fit-note", "system-prompt-disclosure", "swoosh-open-license"]
         .iter()
@@ -567,6 +567,7 @@ fn settings(s: &mut State) {
     f.keys = KeyState { anthropic: true, ..KeyState::default() };
     f.shell_upstream = "https://api.anthropic.com".into();
     f.default_folders = Some(Folders { environments: "/Users/me/mirage/environments".into(), snapshots: "/Users/me/mirage/snapshots".into(), logs: "/Users/me/mirage/logs".into() });
+    f.cli = Some(Ok(crate::cli_link::CliStatus::Missing { other: None }));
 }
 
 /// Brave Search just picked, its key not saved yet: the key field opens under the choice, and
