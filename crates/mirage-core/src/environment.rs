@@ -713,6 +713,26 @@ pub fn load_environment_with_text(path: impl AsRef<Path>, text: &str) -> Result<
     load(path, HashMap::from([(environment_file(path), text.to_string())]))
 }
 
+/// The environment at `path` with the stamp of the files it was loaded from.
+///
+/// An edit can land between loading and stamping; a stamp of the new files beside the old web
+/// would hide that edit for good. So it loads again until a load and the stamps around it agree.
+/// An environment kept beside its stamp is current while `environment.stamp()` still equals it.
+pub fn load_stamped(path: impl AsRef<Path>) -> Result<(Environment, String), EnvironmentError> {
+    let path = path.as_ref();
+    let mut env = load_environment(path)?;
+    for _ in 0..5 {
+        let before = env.stamp();
+        let again = load_environment(path)?;
+        if again.stamp() == before {
+            return Ok((again, before));
+        }
+        env = again;
+    }
+    // Still changing: an empty stamp never matches, so the next search loads it again.
+    Ok((env, String::new()))
+}
+
 fn load(path: &Path, overrides: HashMap<PathBuf, String>) -> Result<Environment, EnvironmentError> {
     let mut yaml_files = Vec::new();
     let mut parsed = Parsed::new();

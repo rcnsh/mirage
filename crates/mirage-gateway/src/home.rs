@@ -1,4 +1,5 @@
-//! Where mirage keeps its state (`MIRAGE_HOME`), the control token, and the default upstream.
+//! Where mirage keeps its state (`MIRAGE_HOME`, else `~/.mirage`), the control token, and the
+//! upstream a gateway calls by default.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

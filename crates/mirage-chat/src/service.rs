@@ -711,7 +711,7 @@ impl Inner {
         {
             return Ok(sc.clone());
         }
-        let (sc, stamp) = mirage_gateway::load_stamped(path)?;
+        let (sc, stamp) = mirage_core::load_stamped(path)?;
         let sc = Arc::new(sc);
         state.environments.insert(path.to_owned(), (sc.clone(), stamp));
         Ok(sc)

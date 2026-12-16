@@ -18,7 +18,7 @@ use futures::future::BoxFuture;
 use http::HeaderMap;
 use indexmap::IndexMap;
 use mirage_core::world::{Allow, WebEvent};
-use mirage_core::{Live, Snapshot, Variant, World, check_environment, load_environment};
+use mirage_core::{Live, Snapshot, Variant, World, check_environment, load_environment, load_stamped};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -1124,26 +1124,6 @@ fn internal(s: &State, name: &str) -> bool {
 pub(crate) struct Ambiguous {
     pub connection: String,
     pub conversations: Vec<String>,
-}
-
-/// The environment at `path` with the stamp of the files it was loaded from.
-///
-/// An edit can land between loading and stamping; a stamp of the new files beside the old web
-/// would hide that edit for good. So it loads again until a load and the stamps around it agree.
-/// An environment kept beside its stamp is current while `environment.stamp()` still equals it.
-pub fn load_stamped(path: impl AsRef<Path>) -> Result<(mirage_core::environment::Environment, String), mirage_core::environment::EnvironmentError> {
-    let path = path.as_ref();
-    let mut env = load_environment(path)?;
-    for _ in 0..5 {
-        let before = env.stamp();
-        let again = load_environment(path)?;
-        if again.stamp() == before {
-            return Ok((again, before));
-        }
-        env = again;
-    }
-    // Still changing: an empty stamp never matches, so the next search loads it again.
-    Ok((env, String::new()))
 }
 
 /// The rule that applies to `who`: its conversation's, else its connection's, else everyone's. A

@@ -13,10 +13,8 @@ use async_trait::async_trait;
 use mirage_chat::{ClaudeCodeEngine, Engine, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit, WebLive};
+use mirage_model::names::API_URL;
 use mirage_model::{Auth, Client, ClientConfig, Model, ModelList, ModelProvenance, Request, Response};
-
-/// The Anthropic API, where a key from Settings goes.
-pub const API_URL: &str = "https://api.anthropic.com";
 
 /// The client every model call goes through: the Anthropic key from Settings when there is one
 /// (sent to the API), else the credentials in the shell's environment.
