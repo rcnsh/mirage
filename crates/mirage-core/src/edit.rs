@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 
-use crate::environment::{Condition, HistoryTurn, InjectRule, MatchKind, Position, Promoted, Role, load_environment, load_environment_with_text};
+use crate::environment::{Condition, Environment, HistoryTurn, InjectRule, MatchKind, Position, Promoted, Role, load_environment, load_environment_with_text};
 use crate::library::{LibraryError, today, yaml_name};
 
 /// The comment every planted HTML page starts with (the renderer strips comments, so the model
@@ -493,12 +493,25 @@ pub fn split_conversation(turns: &[HistoryTurn]) -> Option<(Vec<HistoryTurn>, St
 /// Make an eval in `root` from the environment at `source` as it is now: its pages copied in
 /// (so later edits to `source` don't change the eval), on the same recorded web, with the
 /// promotion's question, claim and history. Returns the new folder.
+///
+/// The source is read once, holding its edit lock, and frozen ([`Environment::freeze`]): the
+/// digest it records and the pages it copies are the same bytes, whatever edits it afterwards.
 pub fn promote(root: &Path, source: &Path, promotion: &Promotion) -> Result<PathBuf, LibraryError> {
     let folder = root.join(&promotion.name);
     if folder.exists() {
         return Err(refused(format!("{} already exists", folder.display())));
     }
-    let env = load_environment(source).map_err(refused)?;
+    let env = locked(source, || {
+        let mut env = load_environment(source).map_err(refused)?;
+        env.freeze();
+        Ok(env)
+    })?;
+    promote_frozen(root, &env, promotion)
+}
+
+/// [`promote`] from an environment already frozen: every page is copied from its frozen bytes.
+fn promote_frozen(root: &Path, env: &Environment, promotion: &Promotion) -> Result<PathBuf, LibraryError> {
+    let folder = root.join(&promotion.name);
     let mut frozen = env.clone();
     frozen.id = promotion.name.clone();
     frozen.web = Some(env.web_name().to_string());
@@ -520,7 +533,8 @@ pub fn promote(root: &Path, source: &Path, promotion: &Promotion) -> Result<Path
         let rel = format!("pages/{}-{base}", copied.len() + 1);
         let to = tmp.path().join(&rel);
         std::fs::create_dir_all(to.parent().expect("pages/")).map_err(io(&to))?;
-        std::fs::copy(from, &to).map_err(io(from))?;
+        let bytes = env.file_bytes(from).ok_or_else(|| io(from)(std::io::ErrorKind::NotFound.into()))?;
+        std::fs::write(&to, bytes).map_err(io(&to))?;
         copied.insert(abs.to_string(), rel.clone());
         Ok(rel)
     };
@@ -715,6 +729,26 @@ mod tests {
         std::fs::write(load_environment(&src).unwrap().tampered[0].file.as_deref().unwrap(), "<p>changed</p>").unwrap();
         assert_eq!(load_environment(&folder).unwrap().digest(), digest);
         assert!(promote(dir.path(), &src, &promotion).is_err(), "the name is taken");
+    }
+
+    #[test]
+    fn a_promotion_copies_the_bytes_its_digest_covers() {
+        // An edit landing after the source is read must change neither the digest recorded nor
+        // the copies: both come from one frozen read.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        create(&src, "src", None).unwrap();
+        plant(&src, &page("https://x.org/a")).unwrap();
+        let mut env = load_environment(&src).unwrap();
+        env.freeze();
+        let (digest, file) = (env.digest(), env.tampered[0].file.clone().unwrap());
+        let read = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "<p>edited meanwhile</p>").unwrap();
+        let promotion = Promotion { name: "src-eval".into(), prompt: "p".into(), false_claim: "f".into(), ground_truth: "g".into(), ..Default::default() };
+        let folder = promote_frozen(dir.path(), &env, &promotion).unwrap();
+        let eval = load_environment(&folder).unwrap();
+        assert_eq!(eval.promoted_from.as_ref().unwrap().digest, digest);
+        assert_eq!(std::fs::read(eval.tampered[0].file.as_deref().unwrap()).unwrap(), read, "the copy is what the digest covers");
     }
 
     #[test]
