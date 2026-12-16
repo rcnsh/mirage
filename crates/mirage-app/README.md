@@ -34,7 +34,7 @@ The icon is `docs/logo.svg`. `assets/render-icon.sh` turns it into `assets/icon.
 
 ## What runs where
 
-Mirage keeps its state in `~/.mirage` (`MIRAGE_HOME`): `settings.toml`, chats, the proxy's CA and the gateway's control token (which `mirage gateway …` reads). The app finds the repo checkout from `MIRAGE_REPO`, else from the executable's or the working directory's parent folders (the one holding `environments/` and `crates/mirage-app`); its `environments/`, `snapshots/` and `logs/` are the default folders.
+Mirage keeps its state in `~/.mirage` (`MIRAGE_HOME`): `settings.toml`, chats, the proxy's CA and the gateway's control token (which `mirage gateway …` reads). The app finds the repo checkout from `MIRAGE_REPO`, else from the executable's or the working directory's parent folders (the one holding `environments/` and `crates/mirage-app`). The library of environments is `~/.mirage/environments`, never the repo; the checkout's `snapshots/` and `logs/` are the default folders for those (Settings has the table).
 
 A Mac app opened from Finder or at login has almost no environment, so at start Mirage reads the login shell's (`$SHELL -ilc env`): `ANTHROPIC_BASE_URL` and its credentials decide where the gateway and model calls go, and its `PATH` is where `claude`, `inspect` and `uvx` are found. Variables Mirage was started with win.
 
