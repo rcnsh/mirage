@@ -54,3 +54,28 @@ fn reads_what_python_writes() {
 fn queries_normalize_case_and_spacing() {
     assert_eq!(normalize_query("  The\tLantern  KEEPER "), "the lantern keeper");
 }
+
+#[test]
+fn publishing_never_replaces_what_another_writer_put_first() {
+    use mirage_core::store::Published;
+
+    let dir = tempfile::tempdir().unwrap();
+    // Two processes' snapshots on one folder, each with its own first answer.
+    let (a, b) = (Snapshot::new(dir.path()), Snapshot::new(dir.path()));
+    let first = SearchRecord::new("q", vec![SearchHit::new("A", "https://a.org", "a")]);
+    let second = SearchRecord::new("q", vec![SearchHit::new("B", "https://b.org", "b")]);
+    assert_eq!(a.publish_search(&first).unwrap(), Published::Written);
+    assert_eq!(b.publish_search(&second).unwrap(), Published::Existing(first.clone()));
+    assert_eq!(b.get_search("q").unwrap(), Some(first));
+    let page = PageRecord::ok("https://x.org/a", "first", None);
+    assert_eq!(a.publish_page(&page).unwrap(), Published::Written);
+    assert_eq!(b.publish_page(&PageRecord::ok("https://x.org/a", "second", None)).unwrap(), Published::Existing(page));
+    // A damaged record is never published over: the error names it, and it stays for repair.
+    let path = dir.path().join("search/9dc8ff4f779bddb6b259.json");
+    std::fs::write(&path, "{not json").unwrap();
+    assert!(a.get_search("the lantern keeper").unwrap_err().to_string().contains("9dc8ff4f779bddb6b259.json"));
+    assert!(a.publish_search(&SearchRecord::new("The Lantern Keeper", vec![])).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("search")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(leftovers.len(), 2, "no temporary files left behind: {leftovers:?}");
+}

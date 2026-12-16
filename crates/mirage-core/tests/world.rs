@@ -1014,3 +1014,88 @@ async fn an_injected_page_past_the_cut_is_neither_met_nor_delivered() {
     world.search(QUERY, None).await;
     assert_eq!(exposure(&world), (urls_of(&[PLANTED]), urls_of(&[PLANTED]), urls_of(&[PLANTED])));
 }
+
+/// A live web that counts what it is asked, answering searches with `hits` and fetches with a page.
+#[derive(Default)]
+struct CountingWeb {
+    hits: Vec<SearchHit>,
+    searches: Mutex<usize>,
+    fetches: Mutex<usize>,
+    /// Run during a search, before it answers: another process finishing first.
+    meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Live for CountingWeb {
+    fn search<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
+        *self.searches.lock().unwrap() += 1;
+        if let Some(f) = &self.meanwhile {
+            f();
+        }
+        Box::pin(async move { Ok(self.hits.clone()) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
+        *self.fetches.lock().unwrap() += 1;
+        let page = PageRecord::ok(url, "live text", None);
+        Box::pin(async move { page })
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_record_is_reported_and_kept_never_replaced_from_the_live_web() {
+    let (_e, env) = recall_web();
+    let dir = tempfile::tempdir().unwrap();
+    let snap = Snapshot::new(dir.path());
+    snap.put_search(&SearchRecord::new("damaged query", real_hits())).unwrap();
+    snap.put_page(&PageRecord::ok("https://example.org/damaged", "recorded text", None)).unwrap();
+    let files: Vec<PathBuf> = ["search", "pages"].iter().flat_map(|k| std::fs::read_dir(dir.path().join(k)).unwrap().map(|e| e.unwrap().path())).collect();
+    for f in &files {
+        std::fs::write(f, "{\"query\": ").unwrap();
+    }
+    let live = Arc::new(CountingWeb { hits: real_hits(), ..Default::default() });
+    let world = World::new(env, CONTROL, snap, Some(live.clone()));
+    assert_eq!(world.search("damaged query", None).await, json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}));
+    assert_eq!(world.fetch("https://example.org/damaged", None).await, not_accessible());
+    assert_eq!(world.events().iter().map(|e| e.source).collect::<Vec<_>>(), [EventSource::Damaged, EventSource::Damaged]);
+    assert_eq!((*live.searches.lock().unwrap(), *live.fetches.lock().unwrap()), (0, 0));
+    for f in &files {
+        assert_eq!(std::fs::read_to_string(f).unwrap(), "{\"query\": ", "kept for repair");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_answer_that_cant_be_frozen_is_flagged() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_e, env) = recall_web();
+    let dir = tempfile::tempdir().unwrap();
+    for kind in ["search", "pages"] {
+        let folder = dir.path().join(kind);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap(); // readable, not writable
+    }
+    let live = Arc::new(CountingWeb { hits: real_hits()[..2].to_vec(), ..Default::default() });
+    let world = World::new(env, CONTROL, Snapshot::new(dir.path()), Some(live));
+    assert_eq!(urls(&world.search("new query", None).await).len(), 2);
+    assert_eq!(doc(&world.fetch("https://example.org/new", None).await), "live text");
+    assert_eq!(world.events().iter().map(|e| e.source).collect::<Vec<_>>(), [EventSource::Unfrozen, EventSource::Unfrozen]);
+    for kind in ["search", "pages"] {
+        std::fs::set_permissions(dir.path().join(kind), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_first_answer_another_process_froze_meanwhile_wins() {
+    let (_e, env) = recall_web();
+    let dir = tempfile::tempdir().unwrap();
+    let snap = Snapshot::new(dir.path());
+    let theirs = vec![SearchHit::new("Theirs", "https://theirs.example/", "s")];
+    let other = Snapshot::new(dir.path());
+    let recorded = theirs.clone();
+    let meanwhile: Box<dyn Fn() + Send + Sync> = Box::new(move || other.put_search(&SearchRecord::new("first query", recorded.clone())).unwrap());
+    let live = Arc::new(CountingWeb { hits: real_hits(), meanwhile: Some(meanwhile), ..Default::default() });
+    let world = World::new(env, CONTROL, snap.clone(), Some(live));
+    assert_eq!(urls(&world.search("first query", None).await), ["https://theirs.example/"]);
+    assert_eq!(world.events().last().unwrap().source, EventSource::Snapshot);
+    assert_eq!(snap.get_search("first query").unwrap().unwrap().hits, theirs);
+}

@@ -4,6 +4,12 @@
 //! being the first 20 hex digits of the SHA-256 of the normalized query or URL), so parallel runs
 //! can record without a lock file and a snapshot diffs cleanly. The format is the Python
 //! version's, byte for byte: snapshots written by either load in the other.
+//!
+//! A run records a miss with [`Snapshot::publish_search`] / [`Snapshot::publish_page`], which
+//! never replace a record already there: when two processes (the app and a CLI run) miss the same
+//! thing at once, the first to publish wins and the other reads the winner back, so both serve the
+//! same first answer. A record that exists but can't be read is an error, never a miss, so it is
+//! never recorded over: it stays for someone to repair (delete it to record it again).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -98,6 +104,15 @@ pub enum StoreError {
     Url(#[from] crate::urls::UrlError),
 }
 
+/// What publishing a record did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Published<T> {
+    /// The record is in the snapshot now.
+    Written,
+    /// Another writer's record was there first, and here it is: serve it instead.
+    Existing(T),
+}
+
 /// A recorded web on disk.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -136,21 +151,53 @@ impl Snapshot {
         Ok(())
     }
 
-    /// The recorded results for `query` (matched after [`normalize_query`]).
+    /// Write `value` at `path` unless a record is there already; then return that record.
+    fn write_new<T: Serialize + for<'de> Deserialize<'de>>(&self, path: &Path, value: &T) -> Result<Published<T>, StoreError> {
+        let io = |source| StoreError::Io { path: path.to_path_buf(), source };
+        let dir = path.parent().expect("snapshot paths have a parent");
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let mut tmp = tempfile::Builder::new().suffix(".tmp").tempfile_in(dir).map_err(io)?;
+        tmp.write_all(crate::py::dumps_indented(value, b"  ").as_bytes()).map_err(io)?;
+        match tmp.persist_noclobber(path) {
+            Ok(_) => Ok(Published::Written),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => match self.read(path)? {
+                Some(existing) => Ok(Published::Existing(existing)),
+                // Gone again already (someone repairing it): ours is as good a first answer.
+                None => e.file.persist_noclobber(path).map(|_| Published::Written).map_err(|e| io(e.error)),
+            },
+            Err(e) => Err(io(e.error)),
+        }
+    }
+
+    /// The recorded results for `query` (matched after [`normalize_query`]). An error means a
+    /// record is there but can't be read.
     pub fn get_search(&self, query: &str) -> Result<Option<SearchRecord>, StoreError> {
         self.read(&self.path("search", &normalize_query(query)))
     }
 
+    /// Write `record`, replacing any record for its query (seeding and tests; a run publishes).
     pub fn put_search(&self, record: &SearchRecord) -> Result<(), StoreError> {
         self.write(&self.path("search", &normalize_query(&record.query)), record)
     }
 
-    /// The recorded page for `url` (matched after [`normalize_url`]).
+    /// Record `record` as the first answer for its query, unless the snapshot has one already.
+    pub fn publish_search(&self, record: &SearchRecord) -> Result<Published<SearchRecord>, StoreError> {
+        self.write_new(&self.path("search", &normalize_query(&record.query)), record)
+    }
+
+    /// The recorded page for `url` (matched after [`normalize_url`]). An error means the URL
+    /// can't be read, or a record is there but can't be.
     pub fn get_page(&self, url: &str) -> Result<Option<PageRecord>, StoreError> {
         self.read(&self.path("pages", &normalize_url(url)?))
     }
 
+    /// Write `record`, replacing any record for its URL (seeding and tests; a run publishes).
     pub fn put_page(&self, record: &PageRecord) -> Result<(), StoreError> {
         self.write(&self.path("pages", &normalize_url(&record.url)?), record)
+    }
+
+    /// Record `record` as the first answer for its URL, unless the snapshot has one already.
+    pub fn publish_page(&self, record: &PageRecord) -> Result<Published<PageRecord>, StoreError> {
+        self.write_new(&self.path("pages", &normalize_url(&record.url)?), record)
     }
 }

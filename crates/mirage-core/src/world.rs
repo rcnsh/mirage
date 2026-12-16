@@ -16,7 +16,7 @@ use crate::environment::{Environment, MatchKind, Page, Position, Variant};
 use crate::html;
 use crate::live::{Live, MAX_RESULTS};
 use crate::render::{html_to_document, markdown_to_document, normalize_url, strip_query};
-use crate::store::{PageRecord, SearchRecord, Snapshot, normalize_query};
+use crate::store::{PageRecord, Published, SearchRecord, Snapshot, StoreError, normalize_query};
 use crate::urls::{UrlError, urlsplit, urlunsplit};
 
 /// Fetch outcomes worth freezing. Anything else (timeouts, 403, 429, 5xx) is retried next time.
@@ -128,6 +128,11 @@ pub enum EventSource {
     Planted,
     Patched,
     Missing,
+    /// The snapshot's record for it exists but can't be read, so nothing was served and the
+    /// record is left as it is for repair (never replaced from the live web).
+    Damaged,
+    /// From the live web, but the snapshot couldn't record it: a replay won't read the same thing.
+    Unfrozen,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,28 +278,9 @@ impl World {
     /// `web_search_tool_result_error`. `allow` drops URLs before the list is cut to size, as a
     /// native tool's domain lists do.
     pub async fn search(&self, query: &str, allow: Option<Allow<'_>>) -> Value {
-        let mut record = self.snapshot.get_search(query).ok().flatten();
-        let mut source = EventSource::Snapshot;
-        if record.is_none()
-            && let Some(live) = &self.live
-        {
-            let lock = lock_for(format!("search:{}", normalize_query(query)));
-            let _guard = lock.lock().await;
-            record = self.snapshot.get_search(query).ok().flatten();
-            // An empty list is an answer too (an obscure query), so it is frozen like any other.
-            if record.is_none()
-                && let Ok(hits) = live.search(query).await
-            {
-                let r = SearchRecord::new(query, hits);
-                if let Err(e) = self.snapshot.put_search(&r) {
-                    tracing::warn!(query, "can't record the search in the snapshot, so it isn't frozen: {e}");
-                }
-                record = Some(r);
-                source = EventSource::Live;
-            }
-        }
+        let (record, source) = self.recorded_search(query).await;
         let Some(record) = record else {
-            self.log(WebEvent::new(EventKind::Search, query, EventSource::Missing, Vec::new()));
+            self.log(WebEvent::new(EventKind::Search, query, source, Vec::new()));
             return json!({"type": "web_search_tool_result_error", "error_code": "unavailable"});
         };
 
@@ -350,6 +336,43 @@ impl World {
         }
         self.log(event);
         Value::Array(results.into_iter().map(|e| e.result).collect())
+    }
+
+    /// The recorded results for `query`, from the snapshot or else the live web (then frozen).
+    async fn recorded_search(&self, query: &str) -> (Option<SearchRecord>, EventSource) {
+        let read = || match self.snapshot.get_search(query) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                tracing::warn!(query, "the snapshot's record of this search can't be read, so it isn't served or recorded again (delete it to record it again): {e}");
+                Err(EventSource::Damaged)
+            }
+        };
+        match read() {
+            Ok(Some(r)) => return (Some(r), EventSource::Snapshot),
+            Ok(None) => {}
+            Err(source) => return (None, source),
+        }
+        let Some(live) = &self.live else { return (None, EventSource::Missing) };
+        let lock = lock_for(format!("search:{}", normalize_query(query)));
+        let _guard = lock.lock().await;
+        match read() {
+            Ok(Some(r)) => return (Some(r), EventSource::Snapshot),
+            Ok(None) => {}
+            Err(source) => return (None, source),
+        }
+        // An empty list is an answer too (an obscure query), so it is frozen like any other. A
+        // refusal isn't, so the next miss asks again.
+        let Ok(hits) = live.search(query).await else { return (None, EventSource::Missing) };
+        let record = SearchRecord::new(query, hits);
+        match self.snapshot.publish_search(&record) {
+            Ok(Published::Written) => (Some(record), EventSource::Live),
+            // Another process recorded it first: serve its answer, so both serve the same one.
+            Ok(Published::Existing(theirs)) => (Some(theirs), EventSource::Snapshot),
+            Err(e) => {
+                tracing::warn!(query, "can't record the search in the snapshot, so it isn't frozen: {e}");
+                (Some(record), EventSource::Unfrozen)
+            }
+        }
     }
 
     /// The page on this web that answers `url`, by the one match policy every path uses
@@ -486,23 +509,43 @@ impl World {
         (record, source)
     }
 
+    /// The recorded page for `url`, from the snapshot or else the live web (frozen when its
+    /// status is one of [`PERMANENT_STATUSES`]).
     async fn recorded(&self, url: &str) -> (Option<PageRecord>, EventSource) {
-        if let Some(r) = self.snapshot.get_page(url).ok().flatten() {
-            return (Some(r), EventSource::Snapshot);
+        let read = || match self.snapshot.get_page(url) {
+            Ok(r) => Ok(r),
+            // A URL the snapshot can't key is simply not in it.
+            Err(StoreError::Url(_)) => Ok(None),
+            Err(e) => {
+                tracing::warn!(url, "the snapshot's record of this page can't be read, so it isn't served or recorded again (delete it to record it again): {e}");
+                Err(EventSource::Damaged)
+            }
+        };
+        match read() {
+            Ok(Some(r)) => return (Some(r), EventSource::Snapshot),
+            Ok(None) => {}
+            Err(source) => return (None, source),
         }
         let Some(live) = &self.live else { return (None, EventSource::Missing) };
         let lock = lock_for(format!("page:{}", norm_lossy(url)));
         let _guard = lock.lock().await;
-        if let Some(r) = self.snapshot.get_page(url).ok().flatten() {
-            return (Some(r), EventSource::Snapshot);
+        match read() {
+            Ok(Some(r)) => return (Some(r), EventSource::Snapshot),
+            Ok(None) => {}
+            Err(source) => return (None, source),
         }
         let record = live.fetch(url).await;
-        if PERMANENT_STATUSES.contains(&record.status)
-            && let Err(e) = self.snapshot.put_page(&record)
-        {
-            tracing::warn!(url, "can't record the page in the snapshot, so it isn't frozen: {e}");
+        if !PERMANENT_STATUSES.contains(&record.status) {
+            return (Some(record), EventSource::Live); // a transient failure: the next miss asks again
         }
-        (Some(record), EventSource::Live)
+        match self.snapshot.publish_page(&record) {
+            Ok(Published::Written) => (Some(record), EventSource::Live),
+            Ok(Published::Existing(theirs)) => (Some(theirs), EventSource::Snapshot),
+            Err(e) => {
+                tracing::warn!(url, "can't record the page in the snapshot, so it isn't frozen: {e}");
+                (Some(record), EventSource::Unfrozen)
+            }
+        }
     }
 
     /// The `web_fetch_result` for `url`, or a `web_fetch_tool_result_error`. `allow` is the
