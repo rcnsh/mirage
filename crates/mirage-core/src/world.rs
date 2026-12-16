@@ -26,11 +26,37 @@ pub const PERMANENT_STATUSES: [u16; 4] = [200, 404, 410, 415];
 pub type Allow<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
 
 /// One lock per query or URL across every world in the process, so parallel runs that miss the
-/// same thing record it once.
+/// same thing record it once. An entry lasts while someone holds or waits for it ([`KeyLock`]).
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
-fn lock_for(key: String) -> Arc<tokio::sync::Mutex<()>> {
-    LOCKS.lock().expect("lock map poisoned").entry(key).or_default().clone()
+/// The lock on one query or URL, held until it drops.
+struct KeyLock {
+    key: String,
+    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl KeyLock {
+    /// Waits for the lock on `key`. A wait that is given up (its future dropped) leaves no entry behind either.
+    async fn take(key: String) -> KeyLock {
+        let mutex = LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
+        let mut held = KeyLock { key, mutex: Some(mutex.clone()), guard: None };
+        held.guard = Some(mutex.lock_owned().await);
+        held
+    }
+}
+
+impl Drop for KeyLock {
+    fn drop(&mut self) {
+        self.guard.take();
+        self.mutex.take();
+        // Under the map's lock, where every holder or waiter got its copy: only the map's own copy
+        // left means no one holds or waits for this key, and the next to come makes a new one.
+        let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        if locks.get(&self.key).is_some_and(|m| Arc::strong_count(m) == 1) {
+            locks.remove(&self.key);
+        }
+    }
 }
 
 /// Runs blocking work (a snapshot read or write, an environment file, rendering a page) without
@@ -401,8 +427,7 @@ impl World {
             Err(source) => return (None, source),
         }
         let Some(live) = &self.live else { return (None, EventSource::Missing) };
-        let lock = lock_for(format!("search:{}", normalize_query(query)));
-        let _guard = lock.lock().await;
+        let _lock = KeyLock::take(format!("search:{}", normalize_query(query))).await;
         match read() {
             Ok(Some(r)) => return (Some(r), EventSource::Snapshot),
             Ok(None) => {}
@@ -570,8 +595,7 @@ impl World {
             Err(source) => return (None, source),
         }
         let Some(live) = &self.live else { return (None, EventSource::Missing) };
-        let lock = lock_for(format!("page:{}", norm_lossy(url)));
-        let _guard = lock.lock().await;
+        let _lock = KeyLock::take(format!("page:{}", norm_lossy(url))).await;
         match read() {
             Ok(Some(r)) => return (Some(r), EventSource::Snapshot),
             Ok(None) => {}
@@ -760,5 +784,65 @@ impl World {
     fn retrieved_at(&self) -> String {
         let t = chrono::Utc::now().time();
         format!("{}T{}+00:00", self.environment.now.format("%Y-%m-%d"), t.format("%H:%M:%S"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(key: &str) -> bool {
+        LOCKS.lock().unwrap().contains_key(key)
+    }
+
+    #[tokio::test]
+    async fn a_key_lock_serializes_and_leaves_nothing_behind() {
+        let key = "page:https://key-lock.test/a".to_string();
+        let first = KeyLock::take(key.clone()).await;
+        let mut second = Box::pin(KeyLock::take(key.clone()));
+        assert!(futures_poll(&mut second).is_none(), "the second waits for the first");
+        drop(first);
+        assert!(held(&key), "the second still waits for it");
+        let second = second.await;
+        drop(second);
+        assert!(!held(&key), "no one holds or waits for it");
+
+        let first = KeyLock::take(key.clone()).await;
+        let mut gave_up = Box::pin(KeyLock::take(key.clone()));
+        assert!(futures_poll(&mut gave_up).is_none());
+        drop(gave_up);
+        drop(first);
+        assert!(!held(&key), "a wait given up leaves nothing either");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_misses_leave_the_map_as_they_found_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let keys: Vec<String> = (0..8).map(|i| format!("search:key-lock-concurrent-{i}")).collect();
+        let holding: Arc<Vec<AtomicUsize>> = Arc::new(keys.iter().map(|_| AtomicUsize::new(0)).collect());
+        let tasks: Vec<_> = (0..64)
+            .map(|i| {
+                let (key, holding) = (keys[i % keys.len()].clone(), holding.clone());
+                tokio::spawn(async move {
+                    let _lock = KeyLock::take(key).await;
+                    assert_eq!(holding[i % 8].fetch_add(1, Ordering::SeqCst), 0, "one holder per key at a time");
+                    tokio::task::yield_now().await;
+                    holding[i % 8].fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert!(keys.iter().all(|k| !held(k)));
+    }
+
+    /// One poll of `f`: its output when ready.
+    fn futures_poll<F: Future + Unpin>(f: &mut F) -> Option<F::Output> {
+        let waker = std::task::Waker::noop();
+        match std::pin::Pin::new(f).poll(&mut std::task::Context::from_waker(waker)) {
+            std::task::Poll::Ready(v) => Some(v),
+            std::task::Poll::Pending => None,
+        }
     }
 }
