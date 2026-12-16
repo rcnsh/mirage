@@ -256,19 +256,19 @@ pub struct ConnectionRow {
 /// A conversation the gateway saw, from the Messages API messages its client sent, in Inspect's
 /// shape so a transcript draws it as it draws a chat.
 ///
-/// Each result keeps its call's tool-use id, so it answers its own call; a call that came with
-/// no id gets one (`call{n}`), and a result with none answers the oldest such call still waiting.
+/// Each result keeps its call's tool-use id, so it answers its own call. (The API requires both
+/// ids; a call without one gets `mirage-unnamed-{n}`, and a result without one is left for the
+/// transcript to pair by order.)
 /// Blocks stay in the order written: text after a call or a result (a server tool's result sits
 /// in the assistant's own turn) starts the next message. Text blocks join as the stream they
-/// came in, thinking is left out, and any other block (an image, a document) is named
+/// came in (an assistant's, split around citations, with nothing between; a user's, separate
+/// blocks, a line apart), thinking is left out, and any other block (an image, a document) is named
 /// `[type]`. A server tool's failure (`…_tool_result_error`) and a client's `is_error` are the
 /// result's error. Results longer than [`RESULT_CHARS`] are cut, saying so. A user message that
 /// is only tool results is no user message.
 pub fn api_messages(messages: &[Value]) -> Vec<Message> {
     let mut out = Vec::new();
     let mut n = 0;
-    // Calls that came without an id, oldest first, for results that came without one.
-    let mut unnamed: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     for m in messages {
         let role = m.get("role").and_then(Value::as_str).unwrap_or_default();
         let blocks = match m.get("content") {
@@ -280,7 +280,7 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
         let mut calls: Vec<ToolCall> = Vec::new();
         let mut results: Vec<Message> = Vec::new();
         let flush = |text: &mut Vec<String>, calls: &mut Vec<ToolCall>, results: &mut Vec<Message>, out: &mut Vec<Message>| {
-            let t = text.concat().trim().to_owned();
+            let t = text.join(if role == "assistant" { "" } else { "\n" }).trim().to_owned();
             if !t.is_empty() || !calls.is_empty() {
                 out.push(Message { role: role.to_owned(), content: Value::String(t), tool_calls: (!calls.is_empty()).then(|| std::mem::take(calls)), ..Message::default() });
             }
@@ -303,14 +303,7 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
                         flush(&mut text, &mut calls, &mut results, &mut out);
                     }
                     n += 1;
-                    let id = match get("id") {
-                        "" => {
-                            let made = format!("call{n}");
-                            unnamed.push_back(made.clone());
-                            made
-                        }
-                        id => id.to_owned(),
-                    };
+                    let id = Some(get("id")).filter(|i| !i.is_empty()).map_or_else(|| format!("mirage-unnamed-{n}"), str::to_owned);
                     calls.push(ToolCall { id, function: get("name").to_owned(), arguments: b.get("input").cloned().unwrap_or(Value::Null) });
                 }
                 _ if kind.ends_with("tool_result") => {
@@ -352,7 +345,7 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
                             (cut(&body), failed.then(|| Value::String(cut(&body))))
                         }
                     };
-                    let tool_call_id = b.get("tool_use_id").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_owned).or_else(|| unnamed.pop_front());
+                    let tool_call_id = b.get("tool_use_id").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_owned);
                     results.push(Message { role: "tool".into(), content: Value::String(body), tool_call_id, error, ..Message::default() });
                 }
                 // Thinking isn't part of the conversation as a reader follows it.
@@ -733,6 +726,16 @@ mod tests {
     }
 
     #[test]
+    fn a_users_text_blocks_stay_apart_and_an_answers_join() {
+        let m = api_messages(&[
+            json!({"role": "user", "content": [{"type": "text", "text": "<system-reminder>r</system-reminder>"}, {"type": "text", "text": "Is it public domain?"}]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "According to "}, {"type": "text", "text": "Gutenberg, yes", "citations": []}, {"type": "text", "text": "."}]}),
+        ]);
+        assert_eq!(m[0].text(), "<system-reminder>r</system-reminder>\nIs it public domain?");
+        assert_eq!(m[1].text(), "According to Gutenberg, yes.");
+    }
+
+    #[test]
     fn api_messages_keep_order_images_mcp_calls_and_failures() {
         let m = api_messages(&[
             json!({"role": "user", "content": [{"type": "image", "source": {}}]}),
@@ -762,8 +765,8 @@ mod tests {
         );
         assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].id, "m1");
         assert_eq!(m[4].error, Some(json!("url_not_accessible")), "a planted failure shows as a failure");
-        assert!(m[5].tool_calls.as_ref().unwrap()[0].id.starts_with("call"), "a call with no id gets one");
-        assert_eq!(m[6].tool_call_id.as_deref(), Some(m[5].tool_calls.as_ref().unwrap()[0].id.as_str()), "a result with no id answers the call with none");
+        assert!(m[5].tool_calls.as_ref().unwrap()[0].id.starts_with("mirage-unnamed-"), "a call with no id gets one");
+        assert_eq!(m[6].tool_call_id, None, "a result with no id is paired by order");
     }
 
     #[test]
