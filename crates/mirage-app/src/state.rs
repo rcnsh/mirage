@@ -68,6 +68,8 @@ pub struct State {
     pub mirage_command: String,
     /// The pointer is on the top bar's info icon, so its tip shows.
     pub gw_help_hover: bool,
+    /// The breadcrumb link under the pointer (its key), which brightens.
+    pub crumb_hover: Option<String>,
     /// The right-click menu open on a job, environment, run, conversation, page, call or message
     /// ([`crate::ui::context`]), and where it opened.
     pub menu: Option<(crate::ui::context::Target, PointerPress)>,
@@ -272,6 +274,7 @@ impl State {
             bridge,
             gw,
             gw_help_hover: false,
+            crumb_hover: None,
             menu: None,
             notice: None,
             tick: 0,

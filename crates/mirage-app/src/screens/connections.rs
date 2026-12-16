@@ -967,7 +967,7 @@ fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, con
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .child(col().grow(1.0).shrink().w(0.0).child(ui::breadcrumb(k, "conversation-crumbs", crumbs)))
+                .child(col().grow(1.0).shrink().w(0.0).child(ui::breadcrumb(s, k, "conversation-crumbs", crumbs)))
                 .child(eval.build(k).key("eval-open")),
         )
         .child(row().w_full().gap(8.0).items_center().child(ui::mono(k, x.id.clone()).selectable(true).shrink().truncate()).child(ui::faint(k, x.client.clone()).shrink().truncate()));

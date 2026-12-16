@@ -371,7 +371,7 @@ fn detail(s: &State, k: &Kit) -> El {
         .w_full()
         .gap(10.0)
         .items_center()
-        .child(ui::breadcrumb(k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| s.runs.open = None), Crumb::here(here)]).grow(1.0).shrink().w(0.0))
+        .child(ui::breadcrumb(s, k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| s.runs.open = None), Crumb::here(here)]).grow(1.0).shrink().w(0.0))
         .child(
             Button::new(if s.runs.viewing { "Starting Inspect View…" } else { "Open in Inspect View" })
                 .variant(ButtonVariant::Neutral)
@@ -400,7 +400,10 @@ fn detail(s: &State, k: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(col().w_full().px(16.0).pt(12.0).child(head))
+        // The header sits on its own band, ruled off from the scrolling body so the samples
+        // don't run up against the button as they pass under it.
+        .child(col().w_full().px(16.0).pt(14.0).pb(12.0).child(head))
+        .child(rule(k))
         .child(col().key("run-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
@@ -452,25 +455,43 @@ fn summary(k: &Kit, d: &RunDetail) -> El {
         .child(row().w_full().gap(28.0).items_center().child(delta).child(col().w(1.0).h(84.0).fill(k.c.border_weak)).child(rates).child(ui::spacer()).child(col().h(84.0).child(meta)))
 }
 
-/// One sample: its scores, the judge's reasoning and its transcript. `key` is unique per column.
+/// One sample: a verdict block (its scores and the judge's reasoning) set apart from its
+/// transcript, which a labelled rule starts. `key` is unique per column.
 fn sample_column(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sample>) -> El {
     let mut c = ui::panel(k).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)));
     let Some(x) = sample else {
         return c.child(ui::faint(k, "No sample on this web."));
     };
-    c = c.child(scores::table(k, &format!("scores-{key}"), &[ScoreRow { label: None, web: None, scores: x.scores.as_ref() }]));
+    let mut verdict = col().key(format!("verdict-{key}")).w_full().gap(10.0).padding(12.0).radius(k.radius.sm).fill(k.c.layer_01).child(ui::label(k, "Verdict")).child(scores::table(
+        k,
+        &format!("scores-{key}"),
+        &[ScoreRow { label: None, web: None, scores: x.scores.as_ref() }],
+    ));
     if let Some(e) = &x.explanation
         && !e.trim().is_empty()
     {
-        c = c.child(col().w_full().padding(8.0).radius(k.radius.sm).fill(k.c.layer_01).child(ui::label(k, "Judge")).child(ui::body(k, e.clone())));
+        verdict = verdict.child(rule(k)).child(col().w_full().gap(2.0).child(ui::label(k, "Judge")).child(ui::body(k, e.clone())));
     }
+    c = c.child(verdict);
     if let Some(e) = &x.error {
         c = c.child(ui::error(k, e));
     }
     let messages: Vec<_> = x.messages.iter().map(SampleMessage::message).collect();
     let events = x.events();
     let entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in(&events));
-    c.child(transcript::list(k, &format!("transcript-{key}"), entries, Folds { open: &s.runs.expanded, slot: |s| &mut s.runs.expanded }))
+    let n = entries.len();
+    let heading = format!("Transcript · {n} {}", if n == 1 { "message" } else { "messages" });
+    c.child(row().key(format!("transcript-rule-{key}")).w_full().gap(8.0).pt(6.0).items_center().child(ui::faint(k, heading)).child(rule(k).grow(1.0).w(0.0))).child(transcript::list(
+        k,
+        &format!("transcript-{key}"),
+        entries,
+        Folds { open: &s.runs.expanded, slot: |s| &mut s.runs.expanded },
+    ))
+}
+
+/// A one-pixel horizontal rule in the panel's border tone.
+fn rule(k: &Kit) -> El {
+    col().w_full().h(1.0).fill(k.c.border_weak)
 }
 
 #[cfg(test)]

@@ -6,8 +6,10 @@ pub mod model_picker;
 pub mod scores;
 pub mod transcript;
 
-use rune::{El, TxHandler, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Kit};
+use rune::{El, Tx, TxHandler, col, el, row, text};
+use rune_kit::{Badge, BadgeVariant, Callout, Kit};
+
+use crate::state::State;
 
 /// A section, card or detail title, in the display face (Jost).
 pub fn title(k: &Kit, s: impl Into<String>) -> El {
@@ -123,16 +125,31 @@ impl Crumb {
 
 /// Where a nested detail is (a connection › a conversation): each level above is a link back,
 /// the last is the title. Keyed `key`; link `i` is `{key}-{i}`. The last crumb cuts to fit.
-pub fn breadcrumb(k: &Kit, key: &str, crumbs: Vec<Crumb>) -> El {
-    let mut r = row().key(key.to_owned()).w_full().gap(4.0).items_center();
+pub fn breadcrumb(s: &State, k: &Kit, key: &str, crumbs: Vec<Crumb>) -> El {
+    let mut r = row().key(key.to_owned()).w_full().gap(8.0).items_center();
     let n = crumbs.len();
     for (i, c) in crumbs.into_iter().enumerate() {
         r = match c {
-            Crumb::Link(label, h) => r.child(Button::new(label).variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small).on_press(h).build(k).key(format!("{key}-{i}"))),
+            // A level above reads as part of the title (same face and size, muted), so the path
+            // is one line of type rather than a small button beside a large heading. It
+            // brightens to the title's colour under the pointer.
+            Crumb::Link(label, h) => {
+                let link = format!("{key}-{i}");
+                let ink = if s.crumb_hover.as_deref() == Some(link.as_str()) { k.c.text_base } else { k.c.text_muted };
+                let id = link.clone();
+                let hover = move |s: &mut State, on: bool, _: &mut Tx| {
+                    if on {
+                        s.crumb_hover = Some(id.clone());
+                    } else if s.crumb_hover.as_deref() == Some(id.as_str()) {
+                        s.crumb_hover = None;
+                    }
+                };
+                r.child(text(label).font(crate::theme::title_style(k)).color(ink).cursor(rune::Cursor::Pointer).on_hover_change(hover).on_press(h).key(link))
+            }
             Crumb::Here(label) => r.child(title(k, label).shrink().truncate()),
         };
         if i + 1 < n {
-            r = r.child(faint(k, "›"));
+            r = r.child(text("›").font(crate::theme::title_style(k)).color(k.c.text_faint));
         }
     }
     r

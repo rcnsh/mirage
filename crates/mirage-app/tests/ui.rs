@@ -716,9 +716,19 @@ fn a_run_detail_names_its_run_and_leads_with_the_delta() {
     let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     assert!(texts.iter().any(|t| t == "hp-public-domain · opus-5-5 · 2026-12-14 18:02"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "+80 pts"));
+    let (x, y) = rt.find("run-crumbs-0").expect("the Runs link");
+    rt.pointer_move(x, y);
+    rt.frame(DT);
+    assert_eq!(rt.state.crumb_hover.as_deref(), Some("run-crumbs-0"), "the link under the pointer brightens");
+    rt.pointer_move(640.0, 600.0);
+    rt.frame(DT);
+    assert_eq!(rt.state.crumb_hover, None, "and dims again when the pointer leaves");
+    rt.pointer_move(x, y);
+    rt.frame(DT);
     rt.click("run-crumbs-0");
     rt.frame(DT);
     assert!(rt.state.runs.open.is_none(), "Runs › goes back to the list");
+    assert_eq!(rt.state.crumb_hover, None, "a link that goes away under the pointer doesn't stay bright for next time");
 }
 
 #[test]
