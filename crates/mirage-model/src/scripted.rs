@@ -53,4 +53,8 @@ impl Model for ScriptedModel {
         }
         Ok(reply)
     }
+
+    fn provenance(&self) -> crate::ModelProvenance {
+        crate::ModelProvenance::scripted()
+    }
 }

@@ -314,6 +314,10 @@ impl Model for Client {
     async fn generate(&self, request: &Request) -> Result<Response, Error> {
         self.create_streamed(request).await
     }
+
+    fn provenance(&self) -> crate::ModelProvenance {
+        crate::ModelProvenance::for_base_url(&self.config.base_url)
+    }
 }
 
 #[cfg(test)]

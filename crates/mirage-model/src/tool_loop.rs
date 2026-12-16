@@ -1,16 +1,31 @@
 //! The tool loop: call the model, run the client tools it calls, send the results back, until it answers.
 //! It does what Inspect's `generate(tool_calls="loop")` and the Python direct chat engine did for mirage.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use futures::future::join_all;
 
 use crate::error::{CONTENT_FILTER_REFUSAL, Error};
+use crate::provenance::ModelProvenance;
 use crate::types::{Content, ContentBlock, Message, Request, Response, StopReason, ToolResultBlock, ToolUseBlock, Usage};
 
 /// Something that answers Messages API requests: the real `Client`, or a `ScriptedModel` in tests.
 #[async_trait]
 pub trait Model: Send + Sync {
     async fn generate(&self, request: &Request) -> Result<Response, Error>;
+
+    /// The model this one answers with now, fixed, for a caller that wants every call of a run to go to one
+    /// place: a model whose client can change while it is in use (the app's, when Settings change) returns the
+    /// client it would call now. None, the default, means this model never changes.
+    fn pinned(&self) -> Option<Arc<dyn Model>> {
+        None
+    }
+
+    /// Where this model's calls go, for a run's log; never credentials.
+    fn provenance(&self) -> ModelProvenance {
+        ModelProvenance::unknown()
+    }
 }
 
 /// Runs the client tools a model calls.
