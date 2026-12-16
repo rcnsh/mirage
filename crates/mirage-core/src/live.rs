@@ -62,10 +62,10 @@ impl SearchProvider {
 
     /// `MIRAGE_SEARCH`: `keyless` (or unset) needs no key, `brave` the Brave Search API, `serper`
     /// Google's results through Serper.
-    pub fn from_env() -> Result<SearchProvider, String> {
+    pub fn from_env() -> Result<SearchProvider, SearchConfigError> {
         match std::env::var("MIRAGE_SEARCH").map(|v| v.trim().to_lowercase()).as_deref() {
             Err(_) | Ok("") => Ok(SearchProvider::Keyless),
-            Ok(other) => SearchProvider::ALL.into_iter().find(|p| p.as_str() == other).ok_or_else(|| format!("MIRAGE_SEARCH is {other:?}; it takes keyless (the default), brave or serper")),
+            Ok(other) => SearchProvider::ALL.into_iter().find(|p| p.as_str() == other).ok_or_else(|| SearchConfigError::Unknown(other.to_owned())),
         }
     }
 
@@ -88,32 +88,39 @@ impl SearchProvider {
     }
 }
 
+/// Why `MIRAGE_SEARCH` can't pick a working search.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SearchConfigError {
+    /// A value that names no search (as given, trimmed and lowercased).
+    #[error("MIRAGE_SEARCH is {0:?}; it takes keyless (the default), brave or serper")]
+    Unknown(String),
+    /// A search that needs a key, with none set or saved.
+    #[error(
+        "MIRAGE_SEARCH={} needs a {}: set {} or save it in Mirage's Settings ({}, service {}, account {}), or unset MIRAGE_SEARCH to search without a key",
+        provider.as_str(),
+        key.name,
+        key.env,
+        crate::os::KEY_STORE,
+        crate::os::KEY_SERVICE,
+        key.account
+    )]
+    NoKey { provider: SearchProvider, key: SearchKey },
+}
+
 /// The search the environment picks, or why it can't work: an unknown `MIRAGE_SEARCH`, or
 /// `brave` with no key, so a bad setting fails once and says why rather than as every search
 /// coming back empty. Worked out once per process, so the credential store is read (and may prompt) once.
-pub fn check_search_env() -> Result<Search, String> {
-    static CHECKED: std::sync::OnceLock<Result<Search, String>> = std::sync::OnceLock::new();
+pub fn check_search_env() -> Result<Search, SearchConfigError> {
+    static CHECKED: std::sync::OnceLock<Result<Search, SearchConfigError>> = std::sync::OnceLock::new();
     CHECKED.get_or_init(search_from_env).clone()
 }
 
-fn search_from_env() -> Result<Search, String> {
-    match SearchProvider::from_env()? {
-        SearchProvider::Keyless => Ok(Search::Keyless),
-        p @ (SearchProvider::Brave | SearchProvider::Serper) => {
-            let k = p.key().expect("a keyed search");
-            match api_key(k) {
-                Some(key) => Ok(p.with_key(Some(key))),
-                None => Err(format!(
-                    "MIRAGE_SEARCH={} needs a {}: set {} or save it in Mirage's Settings ({}, service {}, account {}), or unset MIRAGE_SEARCH to search without a key",
-                    std::env::var("MIRAGE_SEARCH").unwrap_or_default().trim().to_lowercase(),
-                    k.name,
-                    k.env,
-                    crate::os::KEY_STORE,
-                    crate::os::KEY_SERVICE,
-                    k.account
-                )),
-            }
-        }
+fn search_from_env() -> Result<Search, SearchConfigError> {
+    let provider = SearchProvider::from_env()?;
+    let Some(key) = provider.key() else { return Ok(provider.with_key(None)) };
+    match api_key(key) {
+        Some(found) => Ok(provider.with_key(Some(found))),
+        None => Err(SearchConfigError::NoKey { provider, key }),
     }
 }
 
@@ -361,7 +368,7 @@ impl WebLive {
     }
 
     /// With the search [`check_search_env`] picks, or why it can't work.
-    pub fn from_env() -> Result<Self, String> {
+    pub fn from_env() -> Result<Self, SearchConfigError> {
         check_search_env().map(WebLive::new)
     }
 
@@ -522,6 +529,20 @@ mod tests {
         assert_eq!(SearchProvider::Serper.with_key(Some("k".into())), Search::Serper(Some("k".into())));
         assert_eq!(LiveError::NoKey(SearchProvider::Serper.key().unwrap()).to_string(), "no Serper API key (set SERPER_API_KEY or save it in Mirage's Settings)");
         assert_eq!((Search::Serper(Some("k".into())).key(), Search::Brave(None).key(), Search::Keyless.key()), (Some("k"), None, None));
+    }
+
+    /// What the CLI prints for a `MIRAGE_SEARCH` it can't use.
+    #[test]
+    fn a_bad_search_setting_says_what_to_do() {
+        assert_eq!(SearchConfigError::Unknown("bing".into()).to_string(), "MIRAGE_SEARCH is \"bing\"; it takes keyless (the default), brave or serper");
+        let key = SearchProvider::Brave.key().unwrap();
+        assert_eq!(
+            SearchConfigError::NoKey { provider: SearchProvider::Brave, key }.to_string(),
+            format!(
+                "MIRAGE_SEARCH=brave needs a Brave Search API key: set BRAVE_API_KEY or save it in Mirage's Settings ({}, service mirage, account brave-search-api-key), or unset MIRAGE_SEARCH to search without a key",
+                crate::os::KEY_STORE
+            )
+        );
     }
 
     /// Each provider's name is the one settings files save it under.

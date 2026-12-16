@@ -28,6 +28,6 @@ pub use environment::{
     Environment, EnvironmentError, HistoryTurn, Page, PageSource, Promoted, Role, VARIANTS, Variant, check, check_environment, check_eval, load_environment, load_environment_with_text, load_stamped,
 };
 pub use library::{Environments, LibraryError};
-pub use live::{Live, LiveError, Search, SearchProvider, WebLive};
+pub use live::{Live, LiveError, Search, SearchConfigError, SearchProvider, WebLive};
 pub use store::{PageRecord, SearchHit, SearchRecord, Snapshot};
 pub use world::{RawPage, WebEvent, World};
