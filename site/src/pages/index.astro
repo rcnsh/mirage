@@ -70,23 +70,28 @@ const repo = "https://github.com/rcnsh/mirage";
     background: linear-gradient(180deg, #e6ebf0 0%, #eef1f4 44%, #e4eaf0 54%, #edf0f3 100%);
     overflow: hidden;
   }
+  /* The word's size, in which the horizon and reflection are measured. The g's descender hangs
+     0.167em below the line box (Jost 200); the horizon sits there, so the g rests on the water and
+     its reflection, mirrored about the horizon, touches it. */
   .wm {
     display: inline-block;
     margin-top: 22px;
+    font-size: clamp(88px, 19vw, 236px);
+    --drop: 0.167em;
   }
   .word {
-    font: 200 clamp(88px, 19vw, 236px) / 0.82 var(--sans);
+    font: 200 1em / 0.82 var(--sans);
     letter-spacing: -0.035em;
     padding: 0 0.04em;
   }
   .horizon {
     height: 1px;
     background: linear-gradient(90deg, transparent, var(--slate) 12%, var(--slate) 88%, transparent);
-    margin: clamp(8px, 1.4vw, 16px) calc(-1 * clamp(20px, 8vw, 120px)) 0;
+    margin: var(--drop) calc(-1 * clamp(20px, 8vw, 120px)) 0;
   }
   .reflwrap {
     position: relative;
-    height: clamp(56px, 12vw, 150px);
+    height: 0.78em;
     overflow: hidden;
   }
   .reflwrap :global(canvas) {
@@ -105,7 +110,9 @@ const repo = "https://github.com/rcnsh/mirage";
     -webkit-mask-image: linear-gradient(to top, #000 10%, rgba(0, 0, 0, 0.35) 45%, transparent 72%);
     mask-image: linear-gradient(to top, #000 10%, rgba(0, 0, 0, 0.35) 45%, transparent 72%);
     filter: url(#ripple);
-    margin-top: -0.02em;
+    /* Room inside the mask for the g's tail, which overflows the line box (at the top once flipped). */
+    padding-bottom: 0.2em;
+    margin-top: calc(var(--drop) - 1px - 0.2em);
   }
   h1 {
     font-weight: 300;
