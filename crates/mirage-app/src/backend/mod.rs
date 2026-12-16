@@ -473,8 +473,10 @@ impl Backend {
         let (bundle, node) = files.as_ref().map_or((None, None), |(b, n)| (Some(b.display().to_string()), Some(n.display().to_string())));
         let env = clientenv::client_env(&url, name, proxy.as_deref(), node.as_deref(), bundle.as_deref(), clientenv::Existing::default()).map_err(err)?;
         let prefix = self.env_prefix();
-        let claude = format!("{prefix}mirage claude {name}");
-        let shell = format!("eval \"$({prefix}mirage use {name})\"");
+        // A name may start with `~`, which a shell would expand.
+        let quoted = clientenv::sh_quote(name);
+        let claude = format!("{prefix}mirage claude {quoted}");
+        let shell = format!("eval \"$({prefix}mirage use {quoted})\"");
         let lines = clientenv::render(&env, clientenv::Format::Env, name);
         let claude_vars = clientenv::CLAUDE_CODE_VARIABLES.iter().filter_map(|k| env.get(*k).map(|v| format!("{k}={v}"))).collect::<Vec<_>>().join("\n");
         let base_url = clientenv::connection_url(&url, name);
@@ -1116,6 +1118,29 @@ mod tests {
         assert_eq!(Settings::load(home.path()).unwrap(), s, "saved to the file");
         b.shutdown();
         assert!(std::net::TcpStream::connect(("127.0.0.1", s.gateway.port)).is_err(), "quitting closes the port");
+    }
+
+    #[test]
+    fn a_connections_setup_names_it_in_the_url_and_survives_a_shell() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let b = Backend::start(options(home.path(), repo.path())).unwrap();
+        wait_started(&b);
+        let mut s = b.settings();
+        s.gateway.port = inspect::free_port().unwrap();
+        s.gateway.proxy_port = 0;
+        s.gateway.upstream = "http://127.0.0.1:9".into();
+        b.apply_settings(s.clone()).unwrap();
+        b.start_gateway().unwrap();
+        let x = b.client_setup("~").unwrap();
+        assert_eq!(x.base_url, format!("http://127.0.0.1:{}/c/~", s.gateway.port));
+        // A shell must hand the name to mirage as written, not expand `~`.
+        for cmd in [&x.claude, &x.shell] {
+            let echoed = cmd.replace("mirage ", "printf '%s|' ").replace("eval ", "printf '%s' ");
+            let out = std::process::Command::new("sh").args(["-c", &echoed]).output().unwrap();
+            assert!(String::from_utf8_lossy(&out.stdout).contains("|~|"), "{cmd} gave {:?}", String::from_utf8_lossy(&out.stdout));
+        }
+        b.shutdown();
     }
 
     #[test]
