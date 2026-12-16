@@ -423,11 +423,6 @@ pub fn who(headers: &HeaderMap, body: Option<&Value>) -> Who {
     Who { connection, conversation }
 }
 
-/// The id a request's session is kept under ([`Who::key`]).
-pub fn session_id(headers: &HeaderMap, body: Option<&Value>) -> Option<String> {
-    who(headers, body).key().map(str::to_string)
-}
-
 /// The first user text that isn't tagged context (Claude Code's `<system-reminder>` and the
 /// like), cut to 200 characters.
 fn first_prompt(body: &Value) -> String {
@@ -1127,7 +1122,7 @@ fn internal(s: &State, name: &str) -> bool {
 /// A proxy fetch that conversations on different webs were all waiting on: whose it is can't be
 /// told from the connection alone (see [`Gateway::proxy_claim`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ambiguous {
+pub(crate) struct Ambiguous {
     pub connection: String,
     pub conversations: Vec<String>,
 }
