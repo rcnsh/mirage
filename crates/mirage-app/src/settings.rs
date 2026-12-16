@@ -208,35 +208,90 @@ pub fn check_upstream(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// One search the app offers, as Settings lists it and a recording names it. Adding a search
+/// provider takes its `mirage_core::SearchProvider` variant (with its key, if it needs one), a
+/// [`KeyKind`] variant when it needs a key, and one entry here; the Settings list, its key field,
+/// the note on matching indexes, About and the recording's first line all read from here.
+pub struct SearchChoice {
+    pub provider: SearchProvider,
+    /// Its name in the list and on About.
+    pub name: &'static str,
+    /// Its name in a sentence ("Searching with the Brave Search API.").
+    pub in_a_sentence: &'static str,
+    /// What it takes to set up and what it costs.
+    pub setup: &'static str,
+    /// Where to get its key, and what signing up asks for.
+    pub get_key: Option<(&'static str, &'static str)>,
+    /// The assistant whose own web search uses the same index, and how we know.
+    pub same_index_as: Option<(&'static str, &'static str)>,
+}
+
+pub const SEARCHES: [SearchChoice; 3] = [
+    SearchChoice {
+        provider: SearchProvider::Keyless,
+        name: "Yahoo",
+        in_a_sentence: "Yahoo without a key (its results page)",
+        setup: "No key. Reads Yahoo's results page, so it can be rate-limited.",
+        get_key: None,
+        same_index_as: None,
+    },
+    SearchChoice {
+        provider: SearchProvider::Brave,
+        name: "Brave Search API",
+        in_a_sentence: "the Brave Search API",
+        setup: "Needs a key. About 1,000 free searches a month, then $5 per 1,000.",
+        get_key: Some(("https://api-dashboard.search.brave.com/", "Sign-up asks for a card, even for the free monthly credit.")),
+        same_index_as: Some(("Claude's web search", "Anthropic lists Brave Search as a subprocessor for Claude's web search.")),
+    },
+    SearchChoice {
+        provider: SearchProvider::Serper,
+        name: "Google (via Serper)",
+        in_a_sentence: "Google through Serper",
+        setup: "Needs a key. 2,500 free searches to start, then about $1 per 1,000.",
+        get_key: Some(("https://serper.dev/api-key", "Sign-up needs no card for the free searches.")),
+        same_index_as: Some(("Gemini's search", "Google documents that Gemini grounds its answers in Google Search.")),
+    },
+];
+
+pub fn search_choice(p: SearchProvider) -> &'static SearchChoice {
+    SEARCHES.iter().find(|c| c.provider == p).expect("every provider has a choice")
+}
+
+/// Where a key was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    /// The credential store, where Settings saves it.
+    Store,
+    /// The shell's environment (`BRAVE_API_KEY`, ...), which Settings can't remove.
+    Env,
+}
+
+/// Every key found, by kind.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keys {
-    pub anthropic: Option<String>,
-    pub brave: Option<String>,
-    /// The Brave key came from `BRAVE_API_KEY`, not the credential store.
-    pub brave_from_env: bool,
-    pub serper: Option<String>,
-    /// The Serper key came from `SERPER_API_KEY`, not the credential store.
-    pub serper_from_env: bool,
+    found: [Option<(String, KeySource)>; KeyKind::ALL.len()],
     /// Why the credential store couldn't be read, if it couldn't.
     pub error: Option<String>,
 }
 
 impl Keys {
     pub fn get(&self, kind: KeyKind) -> Option<&str> {
-        match kind {
-            KeyKind::Anthropic => self.anthropic.as_deref(),
-            KeyKind::Brave => self.brave.as_deref(),
-            KeyKind::Serper => self.serper.as_deref(),
-        }
+        self.found[kind.index()].as_ref().map(|(key, _)| key.as_str())
     }
 
-    /// Sets one key, and whether it came from the environment rather than the credential store.
-    pub fn set(&mut self, kind: KeyKind, value: Option<String>, from_env: bool) {
-        match kind {
-            KeyKind::Anthropic => self.anthropic = value,
-            KeyKind::Brave => (self.brave, self.brave_from_env) = (value, from_env),
-            KeyKind::Serper => (self.serper, self.serper_from_env) = (value, from_env),
-        }
+    pub fn source(&self, kind: KeyKind) -> Option<KeySource> {
+        self.found[kind.index()].as_ref().map(|(_, source)| *source)
+    }
+
+    /// Sets one key (or clears it), with where it came from.
+    pub fn set(&mut self, kind: KeyKind, found: Option<(String, KeySource)>) {
+        self.found[kind.index()] = found;
+    }
+
+    /// These keys with `kind` set to `key`, from the credential store.
+    pub fn with(mut self, kind: KeyKind, key: &str) -> Keys {
+        self.set(kind, Some((key.to_owned(), KeySource::Store)));
+        self
     }
 }
 
@@ -250,21 +305,27 @@ pub enum KeyKind {
 impl KeyKind {
     pub const ALL: [KeyKind; 3] = [KeyKind::Anthropic, KeyKind::Brave, KeyKind::Serper];
 
-    /// The key a search needs, if it needs one.
-    pub fn for_search(p: SearchProvider) -> Option<KeyKind> {
-        match p {
-            SearchProvider::Keyless => None,
-            SearchProvider::Brave => Some(KeyKind::Brave),
-            SearchProvider::Serper => Some(KeyKind::Serper),
+    /// The search whose key this is; `None` for the Anthropic key.
+    pub fn search(self) -> Option<SearchProvider> {
+        match self {
+            KeyKind::Anthropic => None,
+            KeyKind::Brave => Some(SearchProvider::Brave),
+            KeyKind::Serper => Some(SearchProvider::Serper),
         }
     }
 
+    /// The key a search needs, if it needs one.
+    pub fn for_search(p: SearchProvider) -> Option<KeyKind> {
+        KeyKind::ALL.into_iter().find(|k| k.search() == Some(p))
+    }
+
+    /// Its place in [`ALL`](KeyKind::ALL).
+    pub fn index(self) -> usize {
+        KeyKind::ALL.iter().position(|k| *k == self).expect("every key kind is in ALL")
+    }
+
     fn search_key(self) -> Option<mirage_core::live::SearchKey> {
-        match self {
-            KeyKind::Anthropic => None,
-            KeyKind::Brave => SearchProvider::Brave.key(),
-            KeyKind::Serper => SearchProvider::Serper.key(),
-        }
+        self.search()?.key()
     }
 
     /// The credential store account; a search key's is the one `mirage record` reads.
@@ -278,13 +339,10 @@ impl KeyKind {
         self.search_key().map(|k| k.env)
     }
 
-    /// The name in the keys of this key's elements (`settings-<slug>-key`).
+    /// The name in the keys of this key's elements (`settings-<slug>-key`): its search's name,
+    /// or `anthropic`.
     pub fn slug(self) -> &'static str {
-        match self {
-            KeyKind::Anthropic => "anthropic",
-            KeyKind::Brave => "brave",
-            KeyKind::Serper => "serper",
-        }
+        self.search().map_or("anthropic", SearchProvider::as_str)
     }
 
     pub fn title(self) -> &'static str {
@@ -306,13 +364,7 @@ pub fn read_keys(env: &std::collections::HashMap<String, String>) -> Keys {
     };
     let found: Vec<(KeyKind, Option<String>)> = KeyKind::ALL.iter().map(|&kind| (kind, read(kind))).collect();
     for (kind, value) in found {
-        match value {
-            Some(v) => keys.set(kind, Some(v), false),
-            None => {
-                let from_env = env_key(env, kind);
-                keys.set(kind, from_env.clone(), from_env.is_some());
-            }
-        }
+        keys.set(kind, found_key(env, kind, value));
     }
     keys
 }
@@ -323,6 +375,15 @@ pub fn read_keys(env: &std::collections::HashMap<String, String>) -> Keys {
 pub fn stored_key(account: &str) -> Option<String> {
     let found = rune::credentials::Credentials::system().read_account(KEY_SERVICE, account).ok()??;
     String::from_utf8(found.secret().to_vec()).ok()
+}
+
+/// A key as it is found: `stored` (from the credential store) when there is one, else a search
+/// key in `env`, as `mirage record` reads them.
+pub fn found_key(env: &std::collections::HashMap<String, String>, kind: KeyKind, stored: Option<String>) -> Option<(String, KeySource)> {
+    match stored {
+        Some(key) => Some((key, KeySource::Store)),
+        None => env_key(env, kind).map(|key| (key, KeySource::Env)),
+    }
 }
 
 /// A search key from `env`, when it's set and not blank.
@@ -348,6 +409,30 @@ mod tests {
     fn keys_keep_their_service_and_account_names() {
         assert_eq!(KEY_SERVICE, "mirage");
         assert_eq!(KeyKind::ALL.map(KeyKind::account), ["anthropic-api-key", "brave-search-api-key", "serper-api-key"]);
+    }
+
+    /// Each search that needs a key has one kind of key, named after it, and a choice in the list.
+    #[test]
+    fn every_search_has_its_key_kind_and_choice() {
+        assert_eq!(KeyKind::ALL.map(KeyKind::slug), ["anthropic", "brave", "serper"]);
+        for p in SearchProvider::ALL {
+            assert_eq!(KeyKind::for_search(p).is_some(), p.key().is_some(), "{p:?}");
+            assert_eq!(search_choice(p).get_key.is_some(), p.key().is_some(), "{p:?}");
+        }
+        assert_eq!(SEARCHES.map(|c| c.provider), SearchProvider::ALL, "listed in one order");
+        assert_eq!(SEARCHES.map(|c| c.in_a_sentence), ["Yahoo without a key (its results page)", "the Brave Search API", "Google through Serper"]);
+    }
+
+    /// A key in the credential store wins over the shell's; the shell's is used when there's none.
+    #[test]
+    fn a_stored_key_wins_over_the_shells() {
+        let env = std::collections::HashMap::from([("BRAVE_API_KEY".to_owned(), " b ".to_owned())]);
+        assert_eq!(found_key(&env, KeyKind::Brave, Some("s".into())), Some(("s".into(), KeySource::Store)));
+        assert_eq!(found_key(&env, KeyKind::Brave, None), Some(("b".into(), KeySource::Env)));
+        assert_eq!(found_key(&env, KeyKind::Anthropic, None), None, "the Anthropic key isn't read from here");
+        let mut keys = Keys::default();
+        keys.set(KeyKind::Brave, found_key(&env, KeyKind::Brave, None));
+        assert_eq!((keys.get(KeyKind::Brave), keys.source(KeyKind::Brave), keys.get(KeyKind::Serper)), (Some("b"), Some(KeySource::Env), None));
     }
 
     /// Settings saved when environments were called scenarios name the folder `scenarios`.
@@ -407,14 +492,14 @@ mod tests {
     fn search_is_keyless_unless_brave_has_a_key() {
         let mut s = Settings::default();
         assert_eq!(s.web.search, SearchProvider::Keyless);
-        let both = Keys { brave: Some("b".into()), serper: Some("s".into()), ..Keys::default() };
+        let both = Keys::default().with(KeyKind::Brave, "b").with(KeyKind::Serper, "s");
         assert_eq!(s.search(&both), Search::Keyless);
         s.web.search = SearchProvider::Brave;
         assert_eq!(s.search(&both), Search::Brave(Some("b".into())));
         assert_eq!(s.search(&Keys::default()), Search::Keyless);
         s.web.search = SearchProvider::Serper;
         assert_eq!(s.search(&both), Search::Serper(Some("s".into())), "each search takes its own key");
-        assert_eq!(s.search(&Keys { brave: Some("b".into()), ..Keys::default() }), Search::Keyless, "never another's");
+        assert_eq!(s.search(&Keys::default().with(KeyKind::Brave, "b")), Search::Keyless, "never another's");
         s.web.search = SearchProvider::Brave;
         let dir = tempfile::tempdir().unwrap();
         s.save(dir.path()).unwrap();

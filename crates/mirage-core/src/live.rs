@@ -49,14 +49,23 @@ pub struct SearchKey {
 }
 
 impl SearchProvider {
+    pub const ALL: [SearchProvider; 3] = [SearchProvider::Keyless, SearchProvider::Brave, SearchProvider::Serper];
+
+    /// Its name in `MIRAGE_SEARCH` and in settings files (`keyless`, `brave`, `serper`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SearchProvider::Keyless => "keyless",
+            SearchProvider::Brave => "brave",
+            SearchProvider::Serper => "serper",
+        }
+    }
+
     /// `MIRAGE_SEARCH`: `keyless` (or unset) needs no key, `brave` the Brave Search API, `serper`
     /// Google's results through Serper.
     pub fn from_env() -> Result<SearchProvider, String> {
         match std::env::var("MIRAGE_SEARCH").map(|v| v.trim().to_lowercase()).as_deref() {
-            Err(_) | Ok("") | Ok("keyless") => Ok(SearchProvider::Keyless),
-            Ok("brave") => Ok(SearchProvider::Brave),
-            Ok("serper") => Ok(SearchProvider::Serper),
-            Ok(other) => Err(format!("MIRAGE_SEARCH is {other:?}; it takes keyless (the default), brave or serper")),
+            Err(_) | Ok("") => Ok(SearchProvider::Keyless),
+            Ok(other) => SearchProvider::ALL.into_iter().find(|p| p.as_str() == other).ok_or_else(|| format!("MIRAGE_SEARCH is {other:?}; it takes keyless (the default), brave or serper")),
         }
     }
 
@@ -330,6 +339,14 @@ impl Search {
             Search::Serper(_) => SearchProvider::Serper,
         }
     }
+
+    /// The key it searches with; `None` for a search that needs none, or one still without it.
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Search::Keyless => None,
+            Search::Brave(key) | Search::Serper(key) => key.as_deref(),
+        }
+    }
 }
 
 impl WebLive {
@@ -504,5 +521,15 @@ mod tests {
         assert_eq!(SearchProvider::Serper.key().map(|k| (k.env, k.account)), Some(("SERPER_API_KEY", "serper-api-key")));
         assert_eq!(SearchProvider::Serper.with_key(Some("k".into())), Search::Serper(Some("k".into())));
         assert_eq!(LiveError::NoKey(SearchProvider::Serper.key().unwrap()).to_string(), "no Serper API key (set SERPER_API_KEY or save it in Mirage's Settings)");
+        assert_eq!((Search::Serper(Some("k".into())).key(), Search::Brave(None).key(), Search::Keyless.key()), (Some("k"), None, None));
+    }
+
+    /// Each provider's name is the one settings files save it under.
+    #[test]
+    fn each_search_is_named_as_settings_save_it() {
+        for p in SearchProvider::ALL {
+            assert_eq!(serde_json::to_value(p).unwrap(), p.as_str());
+        }
+        assert_eq!(SearchProvider::ALL.map(SearchProvider::as_str), ["keyless", "brave", "serper"]);
     }
 }

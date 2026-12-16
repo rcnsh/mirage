@@ -228,8 +228,7 @@ impl Backend {
         if !options.credential_store {
             let mut keys = Keys::default();
             for kind in KeyKind::ALL {
-                let from_env = settings::env_key(&env, kind);
-                keys.set(kind, from_env.clone(), from_env.is_some());
+                keys.set(kind, settings::found_key(&env, kind, None));
             }
             self.use_keys(keys);
         }
@@ -247,7 +246,7 @@ impl Backend {
 
     fn use_keys(&self, keys: Keys) {
         let env = self.env();
-        self.0.model.update(keys.anthropic.as_deref(), &env);
+        self.0.model.update(keys.get(KeyKind::Anthropic), &env);
         write(&self.0.keys, keys);
         self.0.keys_loaded.store(true, Ordering::SeqCst);
         self.sync_search();
@@ -1014,13 +1013,7 @@ impl Backend {
         let mut keys = self.keys();
         let value = value.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
         // A search key removed from the credential store falls back to the shell's, as reading does.
-        match value {
-            Some(v) => keys.set(kind, Some(v), false),
-            None => {
-                let from_env = settings::env_key(&self.env(), kind);
-                keys.set(kind, from_env.clone(), from_env.is_some());
-            }
-        }
+        keys.set(kind, settings::found_key(&self.env(), kind, value));
         self.use_keys(keys);
         Ok(())
     }
@@ -1085,17 +1078,13 @@ fn search_for(settings: &Settings, keys: &Keys, keys_loaded: bool) -> Search {
 
 /// What a search is called in the recording's first line.
 fn search_name(p: SearchProvider) -> &'static str {
-    match p {
-        SearchProvider::Keyless => "Yahoo without a key (its results page)",
-        SearchProvider::Brave => "the Brave Search API",
-        SearchProvider::Serper => "Google through Serper",
-    }
+    settings::search_choice(p).in_a_sentence
 }
 
 /// The line a recording starts with: which search answers what the snapshot lacks.
 fn search_line(chosen: SearchProvider, search: &Search) -> String {
     let running = search.provider();
-    let waiting = matches!(search, Search::Brave(None) | Search::Serper(None));
+    let waiting = running.key().is_some() && search.key().is_none();
     if waiting {
         format!("Searching with {} once its key is read; searches the snapshot lacks fail until it arrives.", search_name(running))
     } else if chosen != running {
@@ -1191,19 +1180,22 @@ mod tests {
         let mut serper = s.clone();
         serper.web.search = SearchProvider::Serper;
         assert_eq!(search_for(&serper, &Keys::default(), false), Search::Serper(None), "and so does Serper");
-        assert_eq!(search_for(&serper, &Keys { serper: Some("s".into()), ..Keys::default() }, true), Search::Serper(Some("s".into())));
+        assert_eq!(search_for(&serper, &Keys::default().with(KeyKind::Serper, "s"), true), Search::Serper(Some("s".into())));
         assert_eq!(
             search_line(SearchProvider::Serper, &Search::Keyless),
             "Google through Serper is chosen but has no key, so searching Yahoo without a key (its results page). Add the key in Settings › Web."
         );
+        assert_eq!(search_line(SearchProvider::Brave, &Search::Brave(None)), "Searching with the Brave Search API once its key is read; searches the snapshot lacks fail until it arrives.");
+        assert_eq!(search_line(SearchProvider::Serper, &Search::Serper(Some("s".into()))), "Searching with Google through Serper.");
+        assert_eq!(search_line(SearchProvider::Keyless, &Search::Keyless), "Searching with Yahoo without a key (its results page).");
         s.web.search = SearchProvider::Brave;
         assert_eq!(b.apply_settings(s.clone()).unwrap(), "");
         assert_eq!(b.search(), Search::Keyless, "Brave without a key stays keyless");
-        b.use_keys(Keys { brave: Some("k".into()), ..Keys::default() });
+        b.use_keys(Keys::default().with(KeyKind::Brave, "k"));
         assert_eq!(b.search(), Search::Brave(Some("k".into())), "the key arriving turns Brave on");
         b.use_keys(Keys::default());
         assert_eq!(b.search(), Search::Keyless, "and removing it falls back");
-        b.use_keys(Keys { brave: Some("k".into()), ..Keys::default() });
+        b.use_keys(Keys::default().with(KeyKind::Brave, "k"));
         s.web.search = SearchProvider::Keyless;
         b.apply_settings(s).unwrap();
         assert_eq!(b.search(), Search::Keyless, "a saved key doesn't keep Brave on once Yahoo (no key) is picked");

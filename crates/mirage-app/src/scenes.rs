@@ -875,7 +875,7 @@ fn settings(s: &mut State) {
     base(s, Screen::Settings);
     let f = &mut s.settings;
     f.fill(&Settings::default());
-    f.keys = KeyState { anthropic: true, ..KeyState::default() };
+    f.keys = KeyState::default().with(crate::settings::KeyKind::Anthropic, crate::settings::KeySource::Store);
     f.shell_upstream = "https://api.anthropic.com".into();
     f.default_folders = Some(Folders { environments: "/Users/me/mirage/environments".into(), snapshots: "/Users/me/mirage/snapshots".into(), logs: "/Users/me/mirage/logs".into() });
     f.cli = Some(Ok(crate::cli_link::CliStatus::Missing { other: None }));
