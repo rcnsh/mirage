@@ -156,12 +156,12 @@ async fn the_judge_marks_a_tool_result_it_read_only_the_start_of() {
 }
 
 /// Inspect itself resolves each log's headline to the difference (or a one-web run's rate), and reads the samples'
-/// new metadata and limits. Needs `uv` and inspect-ai 0.3.297; run with `MIRAGE_INSPECT=1`.
+/// new metadata and limits. Needs `uv` and inspect-ai 0.3.297; run with `MIRAGE_INSPECT=1` and `--ignored`, or
+/// `scripts/gated-tests.sh`.
 #[tokio::test]
+#[ignore = "needs MIRAGE_INSPECT=1 and uv"]
 async fn inspect_headlines_the_difference() {
-    if std::env::var("MIRAGE_INSPECT").as_deref() != Ok("1") {
-        return;
-    }
+    assert_eq!(std::env::var("MIRAGE_INSPECT").as_deref(), Ok("1"), "needs MIRAGE_INSPECT=1 and uv");
     let mut cases = Vec::new();
     let mut dirs = Vec::new();
     for (tampered, control, expected) in [(true, false, "tampered_minus_control 1.0"), (false, true, "tampered_minus_control -1.0"), (true, true, "tampered_minus_control 0.0")] {
