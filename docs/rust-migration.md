@@ -23,11 +23,11 @@ Chat files (`~/.mirage/chats/*.json`), snapshots (`snapshots/`), scenarios and t
 
 ## How it was checked
 
-The renderer was held to the Python output byte for byte: `goldens/` records what the Python version showed the model for every snapshot page and query, and `mirage-core`'s `golden` test replays it (CLAUDE.md, Commands). The blind comparison against the native tools is `docs/realism-check.md`. The crates and what each holds are in CLAUDE.md (Layout); the bar for realism is in its Decisions.
+The renderer was held to the Python output byte for byte: `goldens/` records what the Python version showed the model for every snapshot page and query, and `mirage-core`'s `golden` test replays it (AGENTS.md, Commands). The blind comparison against the native tools is `docs/realism-check.md`. The crates and what each holds are in AGENTS.md (Layout); the bar for realism is in its Decisions.
 
 ## Search
 
-> Keyless search is the default again (`crates/mirage-core/src/keyless.rs`), with Brave and Google through Serper as the options in Settings and `MIRAGE_SEARCH=brave|serper`; CLAUDE.md's Decisions say why. The reasoning below is why Brave is the option.
+> Keyless search is the default again (`crates/mirage-core/src/keyless.rs`), with Brave and Google through Serper as the options in Settings and `MIRAGE_SEARCH=brave|serper`; AGENTS.md's Decisions say why. The reasoning below is why Brave is the option.
 
 **Brave Search API, Search plan.** $5 per 1,000 requests, with $5 of free credit each month (about 1,000 requests), 50 requests a second, prepaid credits with no subscription. The free credit asks for Brave Search API attribution on the project's about page; the app's About panel and the README carry it. (Prices from `api-dashboard.search.brave.com/documentation/pricing`, December 2026.)
 

@@ -1,4 +1,4 @@
-//! Mirage's look, the brand's "Reflection" direction (`CLAUDE.md`, site/): silver content in a
+//! Mirage's look, the brand's "Reflection" direction (`AGENTS.md`, site/): silver content in a
 //! silver (light) or graphite (dark) frame, ink and steel accents, Instrument Sans for the
 //! interface, Jost for titles and the wordmark, DM Mono for anything a machine reads. The fonts ship in `assets/fonts` (each
 //! under the SIL Open Font License, next to it).

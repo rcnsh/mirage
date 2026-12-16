@@ -1,6 +1,6 @@
 //! The Anthropic Messages API for mirage, in place of Inspect's model layer.
 //!
-//! CLAUDE.md (Layout) shows where this sits among the crates.
+//! AGENTS.md (Layout) shows where this sits among the crates.
 
 mod client;
 mod config;

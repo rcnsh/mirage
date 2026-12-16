@@ -1,6 +1,6 @@
 # Realism check: mirage's web tools against Claude's native ones
 
-The bar (CLAUDE.md, Decisions) is that a model can't tell it is reading mirage's web rather than the native server tools (`web_fetch_20250910`, `web_search_20250305`). This is the blind comparison that holds mirage to it, run on the Rust version on 2026-12-16.
+The bar (AGENTS.md, Decisions) is that a model can't tell it is reading mirage's web rather than the native server tools (`web_fetch_20250910`, `web_search_20250305`). This is the blind comparison that holds mirage to it, run on the Rust version on 2026-12-16.
 
 ## Verdict
 
