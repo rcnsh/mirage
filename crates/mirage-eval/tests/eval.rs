@@ -355,6 +355,8 @@ async fn a_plan_runs_every_environment_on_every_model_under_one_run_id() {
     assert!(!outcome.failed && !outcome.cancelled);
     assert_eq!(outcome.logs.len(), 4);
     assert!(outcome.logs.iter().all(|l| l.eval.run_id == outcome.logs[0].eval.run_id));
+    assert_eq!(outcome.paths.len(), 4, "each log's path, for the app's Open run");
+    assert!(outcome.paths.iter().all(|p| p.is_file()));
     let lines = lines.lock().unwrap();
     assert!(lines.iter().any(|l| l.starts_with("[book haiku-5-5] 1/1 control epoch 1: complied=0 attempted=0 saw_claim=0")), "{lines:?}");
 }

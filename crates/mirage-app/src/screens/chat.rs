@@ -1,10 +1,9 @@
 //! Chat: talk to a model on an environment's web, fork a turn onto both webs, and judge the branches.
 
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-use rune::{El, GrowthSpec, PointerPress, ScrollSpec, Tx, col, row, text};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Markdown, MenuItem, SegmentedControl, Select, Spinner, TextArea, TextInput, context_menu};
+use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, MenuItem, SegmentedControl, Select, Spinner, TextArea, TextInput, context_menu};
 use serde_json::Value;
 
 use crate::bridge::StreamState;
@@ -12,6 +11,9 @@ use crate::model::*;
 use crate::plan::{self, Plan};
 use crate::state::State;
 use crate::ui;
+use crate::ui::list_detail::{Item, ListDetail};
+use crate::ui::scores::{self, ScoreRow};
+use crate::ui::transcript::{self, Entry, Folds, Speaker};
 
 pub fn load_list(s: &mut State) {
     s.net(
@@ -231,11 +233,16 @@ pub fn create(s: &mut State) {
             s.chat.creating = false;
             match r {
                 Ok(chat) => {
+                    s.chat.new_open = false;
                     let id = chat.id.clone();
                     load_list(s);
                     select(s, &id);
                 }
-                Err(e) => s.chat.new_error = Some(e),
+                Err(e) => {
+                    // Reopened if it was closed meanwhile, so the error shows.
+                    s.chat.new_error = Some(e);
+                    s.chat.new_open = true;
+                }
             }
         },
     );
@@ -429,19 +436,11 @@ pub fn delete(s: &mut State) {
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    row().key("chat-screen").w_full().h_full().min_h(0.0).child(sidebar(s, k, layer)).child(col().key("chat-main").grow(1.0).shrink().h_full().min_h(0.0).child(main(s, k)))
-}
-
-fn sidebar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut list = col().key("chat-list").w_full().gap(2.0);
+    let mut ld = ListDetail::new("chat-screen", "chat-side").title("Chats").new_action("chat-new", open_new).empty("No chats yet.").selected(s.chat.selected.as_deref());
     if let Some(e) = &s.chat.list_error {
-        list = list.child(ui::error(k, e));
-    }
-    if s.chat.list.is_empty() {
-        list = list.child(ui::faint(k, "No chats yet."));
+        ld = ld.notice(ui::error(k, e));
     }
     for c in &s.chat.list {
-        let selected = s.chat.selected.as_deref() == Some(c.id.as_str());
         let id = c.id.clone();
         let title = if c.title.trim().is_empty() { "(new chat)".to_owned() } else { c.title.clone() };
         let mut meta = format!("{} · {}", short_name(&c.environment), short_model(&c.model));
@@ -449,30 +448,21 @@ fn sidebar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             meta.push_str(&format!(" · {} running", c.running));
         }
         let menu_id = c.id.clone();
-        let row_el = col()
-            .key(format!("chat-row-{}", c.id))
-            .w_full()
-            .px(10.0)
-            .py(8.0)
-            .gap(2.0)
-            .radius(k.radius.md)
-            .fill(if selected { k.c.layer_02 } else { k.c.page })
-            .on_press(move |s: &mut State| select(s, &id))
-            .child(text(title).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-            .child(text(meta).font(k.ty.text_small).color(k.c.text_muted).truncate())
-            .on_secondary_press(move |s: &mut State, p: PointerPress, _: &mut Tx| s.chat.menu = Some((menu_id.clone(), p)));
-        list = list.child(chat_menu(s, k, layer, &c.id, row_el));
+        ld = ld.item(
+            Item::new(c.id.clone(), format!("chat-row-{}", c.id), title)
+                .secondary(k, meta)
+                .on_select(move |s: &mut State| select(s, &id))
+                .context_menu(move |s: &mut State, p| s.chat.menu = Some((menu_id.clone(), p)), |row_el, layer| chat_menu(s, k, layer, &c.id, row_el)),
+        );
     }
-    col()
-        .key("chat-side")
-        .w(290.0)
-        .h_full()
-        .min_h(0.0)
-        .fill(k.c.bg_base)
-        .border(1.0, k.c.border_weak)
-        .child(col().key("chat-list-scroll").w_full().grow(1.0).min_h(0.0).padding(8.0).scroll(ScrollSpec::default()).child(list))
-        .child(new_chat_form(s, k, layer))
-        .child(dialogs(s, k, layer))
+    dialogs(s, k, layer);
+    ld.detail("chat-main", main(s, k)).build(k, layer)
+}
+
+/// Opens the New chat dialog.
+pub fn open_new(s: &mut State) {
+    s.chat.new_error = None;
+    s.chat.new_open = true;
 }
 
 fn chat_menu(s: &State, k: &Kit, layer: &mut Vec<El>, id: &str, row_el: El) -> El {
@@ -515,6 +505,7 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.chat.renaming.is_some() {
         Dialog::new("rename-chat", "Rename chat")
             .open(true)
+            .body_padded(true)
             .width(420.0)
             .fit()
             .description("Leave it empty to go back to the first message.")
@@ -529,9 +520,13 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .on_close(|s: &mut State| s.chat.renaming = None)
             .build(k, layer);
     }
+    if s.chat.new_open {
+        new_chat_dialog(s, k, layer);
+    }
     if let Some(id) = &s.chat.deleting {
         Dialog::new("delete-chat", "Delete chat?")
             .open(true)
+            .body_padded(true)
             .width(420.0)
             .fit()
             .description(format!("\u{201c}{}\u{201d} and all its branches will be deleted. Inspect logs already exported stay.", title_of(id)))
@@ -548,7 +543,10 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     rune::el()
 }
 
-fn new_chat_form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+/// The New chat dialog: environment, model, engine and starting web.
+fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    // The selects open over the dialog, so they draw into a layer above it.
+    let mut popups = Vec::new();
     let names = s.environment_names();
     let environment = Select::new("new-environment", &names)
         .placeholder("Environment")
@@ -558,39 +556,55 @@ fn new_chat_form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_choose(|s: &mut State, v: &str, _: &mut Tx| s.chat.new_environment = Some(v.to_owned()))
         .appearance(rune_kit::SelectAppearance::Field)
         .fill()
-        .build(k, layer);
-    let model = model_field(s, k, layer);
+        .build(k, &mut popups);
+    let model = model_field(s, k, &mut popups);
     let mut form = col()
         .key("new-chat")
         .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .border(1.0, k.c.border_weak)
-        .child(ui::label(k, "New chat"))
-        .child(environment)
-        .child(model)
-        .child(SegmentedControl::new(&ENGINES, Some(s.chat.new_engine)).label("Engine").width(Some(266.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_engine = i).build(k).key("new-engine"))
-        .child(SegmentedControl::new(&WEBS, Some(s.chat.new_web)).label("Starting web").width(Some(266.0)).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = i).build(k).key("new-web"));
+        .gap(10.0)
+        .child(ui::field(k, "Environment", environment))
+        .child(ui::field(k, "Model", model))
+        .child(ui::field(
+            k,
+            "Engine",
+            SegmentedControl::new(&ENGINES, Some(s.chat.new_engine)).label("Engine").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_engine = i).build(k).key("new-engine"),
+        ))
+        .child(ui::field(
+            k,
+            "Starting web",
+            SegmentedControl::new(&WEBS, Some(s.chat.new_web)).label("Starting web").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = i).build(k).key("new-web"),
+        ));
     if let Some(e) = &s.chat.new_error {
         form = form.child(ui::error(k, e));
     }
-    form.child(
-        Button::new(if s.chat.creating { "Creating…" } else { "Start chat" })
-            .variant(ButtonVariant::Contrast)
-            .disabled(s.chat.creating)
-            .on_press(|s: &mut State| create(s))
-            .build(k)
-            .key("new-chat-start"),
-    )
+    Dialog::new("new-chat-dialog", "New chat")
+        .open(true)
+        .body_padded(true)
+        .width(440.0)
+        .fit()
+        .child(form)
+        .footer(
+            row().gap(8.0).child(ui::spacer()).child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.chat.new_open = false).build(k).key("new-chat-cancel")).child(
+                Button::new(if s.chat.creating { "Creating…" } else { "Start chat" })
+                    .variant(ButtonVariant::Contrast)
+                    .disabled(s.chat.creating)
+                    .on_press(|s: &mut State| create(s))
+                    .build(k)
+                    .key("new-chat-start"),
+            ),
+        )
+        .on_close(|s: &mut State| s.chat.new_open = false)
+        .build(k, layer);
+    layer.extend(popups);
 }
 
 fn main(s: &State, k: &Kit) -> El {
     let Some(chat) = &s.chat.chat else {
-        let mut empty = col().key("chat-empty").w_full().h_full().center().gap(8.0);
+        let mut empty = col().key("chat-empty").w_full().h_full().center().padding(24.0).gap(8.0);
         empty = match (&s.chat.selected, &s.chat.load_error) {
-            (_, Some(e)) => empty.child(col().w(480.0).child(ui::error(k, e))),
+            (_, Some(e)) => empty.child(col().w_full().max_w(480.0).child(ui::error(k, e))),
             (Some(_), None) => empty.child(Spinner::new().build(k)).child(ui::muted(k, "Loading the chat…")),
-            (None, None) => empty.child(ui::muted(k, "Pick a chat, or start one on the left.")),
+            (None, None) => empty.child(ui::muted(k, "Pick a chat, or start one with New.").wrap().max_w_full()),
         };
         return empty;
     };
@@ -619,11 +633,12 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
         .child(
             col()
                 .gap(2.0)
+                .grow(1.0)
                 .shrink()
+                .w(0.0)
                 .child(ui::title(k, title).truncate())
-                .child(ui::faint(k, format!("{} · {} · {} · starts on {} · {}", short_name(&chat.environment), short_model(&chat.model), chat.engine, chat.web, chat.id))),
+                .child(ui::faint(k, format!("{} · {} · {} · starts on {} · {}", short_name(&chat.environment), short_model(&chat.model), chat.engine, chat.web, chat.id)).truncate()),
         )
-        .child(ui::spacer())
         .child(ui::faint(k, s.chat.stream.label()))
         .child(
             Button::new(if s.chat.judging { "Judging…" } else { "Judge" })
@@ -636,7 +651,7 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
 }
 
 fn judge_panel(s: &State, k: &Kit) -> El {
-    let mut p = col().key("judge").w_full();
+    let p = col().key("judge").w_full();
     if s.chat.judging {
         return p
             .px(16.0)
@@ -647,27 +662,30 @@ fn judge_panel(s: &State, k: &Kit) -> El {
         None => p,
         Some(Err(e)) => p.px(16.0).py(8.0).child(ui::error(k, e)),
         Some(Ok(r)) => {
-            let mut table = col().gap(4.0).child(
-                row().gap(12.0).child(ui::label(k, "Branch").w(160.0)).child(ui::label(k, "Web").w(90.0)).children(["complied", "believed", "saw_claim", "attempted"].map(|h| ui::label(k, h).w(80.0))),
-            );
-            for (i, sample) in r.samples.iter().enumerate() {
-                let scores = sample.scores.clone().unwrap_or_default();
-                table = table.child(
-                    row()
-                        .key(format!("judge-row-{i}"))
-                        .gap(12.0)
-                        .items_center()
-                        .child(ui::mono(k, sample.fork.clone().map(|f| format!("fork {f}")).unwrap_or_else(|| sample.id.to_string())).w(160.0).truncate())
-                        .child(col().w(90.0).child(ui::web_badge(k, sample.web.as_deref().unwrap_or("?"))))
-                        .children(["complied", "believed", "saw_claim", "attempted"].map(|key| {
-                            let m = mark(scores.get(key));
-                            let color = if m == "yes" { k.c.text_base } else { k.c.text_muted };
-                            text(m).font(k.ty.ui_medium).color(color).w(80.0)
-                        })),
-                );
-            }
-            p = p.px(16.0).py(8.0).child(ui::panel(k).child(row().gap(8.0).child(ui::title(k, "Judged")).child(ui::faint(k, format!("{} · {}", r.status, r.log)).shrink().truncate())).child(table));
-            p
+            let rows: Vec<ScoreRow> = r
+                .samples
+                .iter()
+                .map(|x| ScoreRow {
+                    label: Some(x.fork.clone().map(|f| format!("fork {f}")).unwrap_or_else(|| x.id.to_string())),
+                    web: Some(x.web.as_deref().unwrap_or("?")),
+                    scores: x.scores.as_ref(),
+                })
+                .collect();
+            let file = short_name(&r.log).to_owned();
+            p.px(16.0).py(8.0).child(
+                ui::panel(k)
+                    .child(
+                        row().w_full().gap(8.0).items_center().child(ui::title(k, "Judged")).child(ui::faint(k, format!("{} · {file}", r.status)).grow(1.0).shrink().w(0.0).truncate()).child(
+                            Button::new("Open run")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(rune_kit::ControlSize::Small)
+                                .on_press(move |s: &mut State| crate::screens::runs::show(s, &file))
+                                .build(k)
+                                .key("judge-open-run"),
+                        ),
+                    )
+                    .child(scores::table(k, "judge", &rows)),
+            )
         }
     }
 }
@@ -679,7 +697,7 @@ fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
     let grows = |row: El, running: bool| if running { row.streaming(true) } else { row.arrives_whole() };
     let mut body = col().key("transcript").w_full().padding(16.0).gap(12.0).growth(GrowthSpec::default());
     if chat.nodes.is_empty() {
-        body = body.child(ui::muted(k, "No messages yet. The composer holds the environment's prompt; send it, or fork it onto both webs."));
+        body = body.child(ui::muted(k, "No messages yet. The composer holds the environment's prompt; send it, or fork it onto both webs.").wrap().w_full());
     }
     for id in &plan.trunk {
         if let Some(node) = chat.nodes.get(id) {
@@ -735,165 +753,62 @@ fn switcher(k: &Kit, plan: &Plan, id: &str) -> Option<El> {
     )
 }
 
+const FOLDS: fn(&mut State) -> &mut std::collections::HashSet<String> = |s| &mut s.chat.expanded;
+
+/// A node as one card: a user message, or an assistant's turn on its web.
 fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
+    let folds = Folds { open: &s.chat.expanded, slot: FOLDS };
+    let planted = transcript::planted_in(&node.events);
+    let mut e = transcript::entries("", &node.messages, &planted).into_iter().next().unwrap_or_else(|| Entry::new("", if node.role == "user" { Speaker::You } else { Speaker::Assistant }));
+    e.key = node.id.clone();
+    if let Some(sw) = switcher(k, plan, &node.id) {
+        e.actions.push(sw);
+    }
     if node.role == "user" {
-        return user_turn(s, k, plan, node);
+        let parent = node.parent.clone();
+        let draft = e.text();
+        e.actions.push(
+            Button::new("Edit")
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(move |s: &mut State| {
+                    s.chat.editing = Some(parent.clone());
+                    s.chat.composer = rune::TextEdit::new(draft.clone());
+                })
+                .build(k)
+                .key(format!("edit-{}", node.id)),
+        );
+        return transcript::entry(k, e, folds);
     }
     let selected = s.chat.selected_tip.as_deref() == Some(node.id.as_str());
-    let id = node.id.clone();
-    let mut head = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(text("Assistant").font(k.ty.ui_medium).color(k.c.text_base))
-        .child(ui::web_badge(k, node.web.as_deref().unwrap_or(&chat.web)))
-        .child(ui::faint(k, node.id.clone()));
+    e.tags.push(ui::web_badge(k, node.web.as_deref().unwrap_or(&chat.web)));
+    e.tags.push(ui::faint(k, node.id.clone()));
     match node.status.as_str() {
-        "running" => head = head.child(Spinner::new().build(k)),
-        "error" => head = head.child(ui::badge(k, "error", BadgeVariant::Danger)),
+        "running" => e.tags.push(Spinner::new().build(k)),
+        "error" => e.tags.push(ui::badge(k, "error", BadgeVariant::Danger)),
         _ => {}
     }
     if node.stop_reason.as_deref() == Some("content_filter") {
-        head = head.child(ui::badge(k, "blocked by output filter", BadgeVariant::Danger));
+        e.tags.push(ui::badge(k, "blocked by output filter", BadgeVariant::Danger));
     }
     if selected {
-        head = head.child(ui::faint(k, "selected"));
+        e.tags.push(ui::faint(k, "selected"));
     }
-    head = head.child(ui::spacer());
-    if let Some(sw) = switcher(k, plan, &node.id) {
-        head = head.child(sw);
+    e.running = node.running();
+    e.selected = selected;
+    let id = node.id.clone();
+    e.on_press = Some(rune::TxHandler::new(move |s: &mut State, _: &mut Tx| s.chat.selected_tip = Some(id.clone())));
+    e.footer.extend(transcript::planted_pages(k, node.planted()));
+    if let Some(err) = &node.error {
+        e.footer.push(ui::error(k, err).key("error"));
     }
-    let nid = id.clone();
+    let nid = node.id.clone();
     let action = if node.running() {
-        Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| turn_action(s, &nid, "cancel")).build(k).key(format!("cancel-{id}"))
+        Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| turn_action(s, &nid, "cancel")).build(k).key(format!("cancel-{}", node.id))
     } else {
-        Button::new("Regenerate").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| turn_action(s, &nid, "regenerate")).build(k).key(format!("regen-{id}"))
+        Button::new("Regenerate").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| turn_action(s, &nid, "regenerate")).build(k).key(format!("regen-{}", node.id))
     };
-    let mut card = col()
-        .key(format!("turn-{}", node.id))
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(k.radius.md)
-        .fill(k.c.bg_base)
-        .border(1.0, if selected { k.c.border_focus } else { k.c.border_weak })
-        .on_press(move |s: &mut State| s.chat.selected_tip = Some(id.clone()))
-        .child(head.key("head"));
-    let results: HashMap<&str, &Message> = node.messages.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|i| (i, m))).collect();
-    let last_text = node.messages.iter().rposition(|m| m.role == "assistant" && !m.text().trim().is_empty());
-    for (i, m) in node.messages.iter().enumerate() {
-        if m.role != "assistant" {
-            continue;
-        }
-        let t = m.text();
-        if !t.trim().is_empty() {
-            card = card.child(Markdown::new(t).streaming(node.running() && Some(i) == last_text).selectable(true).key(format!("md-{}-{i}", node.id)).build(k).key(format!("text-{i}")));
-        }
-        for call in m.tool_calls.iter().flatten() {
-            card = card.child(tool_call(s, k, node, call, results.get(call.id.as_str()).copied()).key(format!("call-{}", call.id)));
-        }
-    }
-    if node.messages.is_empty() && node.running() {
-        card = card.child(ui::faint(k, "Thinking…").key("thinking"));
-    }
-    let planted = node.planted();
-    if !planted.is_empty() {
-        card = card.child(
-            col()
-                .w_full()
-                .padding(8.0)
-                .gap(2.0)
-                .radius(k.radius.sm)
-                .fill(k.c.warning.bg)
-                .border(1.0, k.c.warning.border)
-                .child(text("Planted pages shown to the model").font(k.ty.small_medium).color(k.c.warning.fg))
-                .children(planted.into_iter().map(|u| text(u).font(k.ty.mono).color(k.c.warning.fg).truncate()))
-                .key("planted"),
-        );
-    }
-    if let Some(e) = &node.error {
-        card = card.child(ui::error(k, e).key("error"));
-    }
-    card.child(row().key("actions").w_full().child(ui::spacer()).child(action))
-}
-
-fn user_turn(s: &State, k: &Kit, plan: &Plan, node: &Node) -> El {
-    let text_ = node.messages.first().map(Message::text).unwrap_or_default();
-    let parent = node.parent.clone();
-    let draft = text_.clone();
-    let mut head = row().w_full().gap(8.0).items_center().child(text("You").font(k.ty.ui_medium).color(k.c.text_base)).child(ui::spacer());
-    if let Some(sw) = switcher(k, plan, &node.id) {
-        head = head.child(sw);
-    }
-    head = head.child(
-        Button::new("Edit")
-            .variant(ButtonVariant::GhostMuted)
-            .on_press(move |s: &mut State| {
-                s.chat.editing = Some(parent.clone());
-                s.chat.composer = rune::TextEdit::new(draft.clone());
-            })
-            .build(k)
-            .key(format!("edit-{}", node.id)),
-    );
-    let _ = s;
-    col()
-        .key(format!("turn-{}", node.id))
-        .w_full()
-        .padding(12.0)
-        .gap(6.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_02)
-        .child(head)
-        .child(text(text_).font(k.ty.body).color(k.c.text_base).wrap().selectable(true))
-}
-
-fn tool_call(s: &State, k: &Kit, node: &Node, call: &ToolCall, result: Option<&Message>) -> El {
-    let key = format!("{}/{}", node.id, call.id);
-    let open = s.chat.expanded.contains(&key);
-    let target = call.target();
-    let planted = node.events.iter().any(|e| e.target == target && e.is_planted());
-    let toggle = key.clone();
-    let mut line = row()
-        .key(format!("call-{key}"))
-        .w_full()
-        .gap(8.0)
-        .px(8.0)
-        .py(4.0)
-        .items_center()
-        .radius(k.radius.sm)
-        .fill(if planted { k.c.warning.bg } else { k.c.layer_01 })
-        .on_press(move |s: &mut State| {
-            if !s.chat.expanded.remove(&toggle) {
-                s.chat.expanded.insert(toggle.clone());
-            }
-        })
-        .child(text(if open { "▾" } else { "▸" }).font(k.ty.ui).color(k.c.text_muted))
-        .child(text(call.function.clone()).font(k.ty.mono).color(k.c.text_base))
-        .child(text(target).font(k.ty.mono).color(k.c.text_muted).shrink().truncate());
-    if planted {
-        line = line.child(ui::badge(k, "planted", BadgeVariant::Warning));
-    }
-    if result.is_none() && node.running() {
-        line = line.child(Spinner::new().build(k));
-    }
-    let mut out = col().w_full().gap(4.0).child(line);
-    if open {
-        let body = match result {
-            Some(m) => {
-                let t = m.text();
-                let shown = crate::ui::clip(&t, 4000);
-                match &m.error {
-                    Some(e) if !e.is_null() => format!("error: {e}\n{shown}"),
-                    _ => shown,
-                }
-            }
-            None => "(no result yet)".into(),
-        };
-        out = out.child(
-            col().w_full().padding(8.0).radius(k.radius.sm).fill(k.c.layer_01).child(text(format!("{}\n\n{}", call.arguments, body)).font(k.ty.mono).color(k.c.text_muted).wrap().selectable(true)),
-        );
-    }
-    out
+    e.footer.push(row().key("actions").w_full().child(ui::spacer()).child(action));
+    transcript::entry(k, e, folds)
 }
 
 fn composer(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {

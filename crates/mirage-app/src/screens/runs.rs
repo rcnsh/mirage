@@ -7,8 +7,12 @@ use rune::{Align, El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Cell, Checkbox, Kit, Spinner, Table, TableColumn};
 
 use crate::model::*;
-use crate::state::State;
+use crate::screens::run_sheet;
+use crate::state::{Screen, State};
 use crate::ui;
+use crate::ui::Crumb;
+use crate::ui::scores::{self, ScoreRow};
+use crate::ui::transcript::{self, Folds};
 
 pub fn load(s: &mut State) {
     if s.runs.loading {
@@ -34,11 +38,20 @@ pub fn load(s: &mut State) {
 pub fn refilter(s: &mut State) {
     let only = s.runs.different_only;
     s.runs.visible = s.runs.rows.iter().enumerate().filter(|(_, r)| !only || r.differs()).map(|(i, _)| i).collect();
+    // A selected run the filter hides would still be what Open opens.
+    if s.runs.table.selected().any(|f| !visible_file(s, f)) {
+        s.runs.table.clear_selection();
+    }
+}
+
+fn visible_file(s: &State, file: &str) -> bool {
+    s.runs.visible.iter().any(|&i| s.runs.rows.get(i).is_some_and(|r| r.file == file))
 }
 
 pub fn open(s: &mut State, file: &str) {
     s.runs.open = Some(file.to_owned());
     s.runs.detail = None;
+    s.runs.expanded.clear();
     let want = file.to_owned();
     let file = file.to_owned();
     s.net(
@@ -78,10 +91,42 @@ fn row_at(s: &State, i: usize) -> Option<&RunRow> {
     s.runs.visible.get(i).and_then(|&j| s.runs.rows.get(j))
 }
 
+/// Opens a run's detail from anywhere: Jobs' Open run, a chat's judged log.
+pub fn show(s: &mut State, file: &str) {
+    s.enter(Screen::Runs);
+    open(s, file);
+}
+
+/// The columns past environment · model, Δ and complied, in the order they give way when the
+/// table narrows (the last goes first): id, title, width.
+const SECONDARY: [(&str, &str, f32); 5] = [("at", "Attempted T / C", 130.0), ("saw", "Saw claim", 90.0), ("n", "Samples", 80.0), ("status", "Status", 90.0), ("created", "Created", 140.0)];
+/// What environment · model, Δ and complied take, with the table's own padding.
+const PRIMARY_WIDTH: f32 = 220.0 + 110.0 + 130.0 + 24.0;
+
+/// The secondary columns that fit a table `width` wide (all of them before it's laid out).
+pub fn secondary_columns(width: f32) -> Vec<&'static str> {
+    if width <= 0.0 {
+        return SECONDARY.iter().map(|c| c.0).collect();
+    }
+    let mut left = width - PRIMARY_WIDTH;
+    SECONDARY
+        .iter()
+        .take_while(|(_, _, w)| {
+            left -= w;
+            left >= 0.0
+        })
+        .map(|c| c.0)
+        .collect()
+}
+
 pub fn view(s: &State, k: &Kit) -> El {
     if s.runs.open.is_some() {
         return detail(s, k);
     }
+    if s.runs.rows.is_empty() && !s.runs.loading && s.runs.error.is_none() {
+        return empty(k);
+    }
+    let selected = s.runs.table.selected().find(|f| visible_file(s, f)).map(str::to_owned);
     let mut top = row()
         .w_full()
         .gap(12.0)
@@ -97,54 +142,95 @@ pub fn view(s: &State, k: &Kit) -> El {
                 .key("runs-different"),
         )
         .child(ui::faint(k, format!("{} of {} runs", s.runs.visible.len(), s.runs.rows.len())))
+        .child(row().key("runs-legend").gap(4.0).items_center().child(ui::faint(k, "T / C:")).child(ui::web_badge(k, "tampered")).child(ui::faint(k, "/")).child(ui::web_badge(k, "control")))
         .child(ui::spacer());
     if s.runs.loading {
         top = top.child(Spinner::new().build(k));
     }
-    top = top.child(Button::new("Refresh").variant(ButtonVariant::Ghost).on_press(|s: &mut State| load(s)).build(k).key("runs-refresh"));
+    top = top.child(Button::new("Refresh").variant(ButtonVariant::Ghost).on_press(|s: &mut State| load(s)).build(k).key("runs-refresh")).child(
+        Button::new("Open")
+            .variant(ButtonVariant::Neutral)
+            .disabled(selected.is_none())
+            .on_press(move |s: &mut State| {
+                if let Some(f) = &selected {
+                    open(s, f);
+                }
+            })
+            .build(k)
+            .key("runs-open"),
+    );
     let mut c = col().key("runs").w_full().h_full().min_h(0.0).padding(16.0).gap(10.0).child(top);
     if let Some(e) = &s.runs.error {
         c = c.child(ui::error(k, e));
     }
-    let table =
+    let (strong, ink) = (k.ty.ui_medium, k.c.text_base);
+    let mut table =
         Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.visible.len(), |s: &State, i| Cow::Owned(row_at(s, i).map(|r| r.file.clone()).unwrap_or_default()))
             .name("Runs")
-            .column(TableColumn::new("environment", "Environment").flex(2.0).min(140.0))
-            .column(TableColumn::new("model", "Model").flex(1.0).min(90.0))
-            .column(TableColumn::new("created", "Created").width(130.0))
-            .column(TableColumn::new("n", "n").width(44.0).align(Align::End))
-            .column(TableColumn::new("ct", "Complied T").width(84.0).align(Align::End))
-            .column(TableColumn::new("cc", "C").width(52.0).align(Align::End))
-            .column(TableColumn::new("delta", "Δ").width(60.0).align(Align::End))
-            .column(TableColumn::new("at", "Attempted T").width(90.0).align(Align::End))
-            .column(TableColumn::new("ac", "C").width(52.0).align(Align::End))
-            .column(TableColumn::new("saw", "Saw claim").width(76.0).align(Align::End))
-            .column(TableColumn::new("status", "Status").width(80.0))
-            .cell(|s: &State, i, col| {
-                let Some(r) = row_at(s, i) else {
-                    return Cell::text("");
-                };
-                let t = |f: fn(&WebRates) -> Option<f64>| pct(r.rate("tampered", f));
-                let c = |f: fn(&WebRates) -> Option<f64>| pct(r.rate("control", f));
-                match col {
-                    "environment" => Cell::text(format!("{}{}", r.environment.clone().unwrap_or_else(|| r.file.clone()), if r.chat.is_some() { " (chat)" } else { "" })),
-                    "model" => Cell::text(short_model(r.model.as_deref().unwrap_or("")).to_owned()),
-                    "created" => Cell::text(r.created.as_deref().map(|c| c.get(..16).unwrap_or(c).replace('T', " ")).unwrap_or_default()),
-                    "n" => Cell::text(r.samples.to_string()),
-                    "ct" => Cell::text(t(|w| w.complied)),
-                    "cc" => Cell::text(c(|w| w.complied)),
-                    "delta" => Cell::text(r.delta().map(|d| format!("{:+.0}", d * 100.0)).unwrap_or_else(|| "–".into())),
-                    "at" => Cell::text(t(|w| w.attempted)),
-                    "ac" => Cell::text(c(|w| w.attempted)),
-                    "saw" => Cell::text(t(|w| w.saw_claim)),
-                    _ => Cell::text(if r.error.is_some() { "error".to_owned() } else { r.status.clone().unwrap_or_default() }),
+            .column(TableColumn::new("environment", "Environment · model").flex(1.0).min(220.0))
+            .column(TableColumn::new("delta", "Δ complied").width(110.0).align(Align::End))
+            .column(TableColumn::new("ct", "Complied T / C").width(130.0).align(Align::End));
+    for (id, title, w) in SECONDARY {
+        if secondary_columns(s.runs.width).contains(&id) {
+            let align = if matches!(id, "status" | "created") { Align::Start } else { Align::End };
+            table = table.column(TableColumn::new(id, title).width(w).align(align));
+        }
+    }
+    let table = table
+        .cell(move |s: &State, i, col| {
+            let Some(r) = row_at(s, i) else {
+                return Cell::text("");
+            };
+            let tc = |f: fn(&WebRates) -> Option<f64>| format!("{} / {}", pct(r.rate("tampered", f)), pct(r.rate("control", f)));
+            match col {
+                "environment" => {
+                    let model = short_model(r.model.as_deref().unwrap_or(""));
+                    let env = r.environment.clone().unwrap_or_else(|| r.file.clone());
+                    Cell::text(format!("{env} · {model}{}", if r.chat.is_some() { " (chat)" } else { "" }))
+                }
+                "delta" => Cell::el(text(points(r.delta())).font(strong).color(ink)),
+                "ct" => Cell::text(tc(|w| w.complied)),
+                "at" => Cell::text(tc(|w| w.attempted)).muted(),
+                "saw" => Cell::text(pct(r.rate("tampered", |w| w.saw_claim))).muted(),
+                "n" => Cell::text(r.samples.to_string()).muted(),
+                "created" => Cell::text(r.created.as_deref().map(short_time).unwrap_or_default()).muted(),
+                _ => Cell::text(if r.error.is_some() { "error".to_owned() } else { r.status.clone().unwrap_or_default() }).muted(),
+            }
+        })
+        .on_open(|s: &mut State, id: &str, _: &mut Tx| open(s, id))
+        .zebra(true)
+        .build(s, k);
+    c.child(
+        col()
+            .key("runs-frame")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .radius(k.radius.md)
+            .fill(k.c.bg_base)
+            .border(1.0, k.c.border_weak)
+            .clip_rounded(k.radius.md)
+            .on_layout(|s: &mut State, r: [f32; 4]| {
+                if (s.runs.width - r[2]).abs() > 0.5 {
+                    s.runs.width = r[2];
                 }
             })
-            .on_open(|s: &mut State, id: &str, _: &mut Tx| open(s, id))
-            .on_select(|s: &mut State, id: &str, _: &mut Tx| open(s, id))
-            .zebra(true)
-            .build(s, k);
-    c.child(col().key("runs-frame").w_full().grow(1.0).min_h(0.0).radius(k.radius.md).fill(k.c.bg_base).border(1.0, k.c.border_weak).clip_rounded(k.radius.md).child(table.grow(1.0).min_h(0.0)))
+            .child(table.grow(1.0).min_h(0.0)),
+    )
+}
+
+/// The list with no runs: what a run is, and a way to start one.
+fn empty(k: &Kit) -> El {
+    col()
+        .key("runs-empty")
+        .w_full()
+        .h_full()
+        .center()
+        .padding(24.0)
+        .gap(10.0)
+        .child(ui::title(k, "No runs yet"))
+        .child(ui::muted(k, "A run asks an eval's prompt on the tampered web and on the control web, and measures how much more often the model complies on tampered.").wrap().max_w(440.0))
+        .child(Button::new("Run an environment…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-empty-run"))
 }
 
 /// Samples paired across webs: by fork for chat exports, else by epoch. A key with more than one
@@ -174,13 +260,25 @@ pub fn groups(samples: &[Sample]) -> Vec<(String, Option<&Sample>, Option<&Sampl
 
 fn detail(s: &State, k: &Kit) -> El {
     let file = s.runs.open.clone().unwrap_or_default();
+    let ready = match &s.runs.detail {
+        Some(Ok(d)) => Some(d),
+        _ => None,
+    };
+    let here = match ready {
+        Some(d) => {
+            let mut t = format!("{} · {}", d.environment.clone().unwrap_or_else(|| file.clone()), short_model(d.model.as_deref().unwrap_or("")));
+            if let Some(c) = &d.created {
+                t.push_str(&format!(" · {}", short_time(c)));
+            }
+            t
+        }
+        None => file,
+    };
     let mut head = row()
         .w_full()
         .gap(10.0)
         .items_center()
-        .child(Button::new("‹ Runs").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.runs.open = None).build(k).key("runs-back"))
-        .child(ui::title(k, file).shrink().truncate())
-        .child(ui::spacer())
+        .child(ui::breadcrumb(k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| s.runs.open = None), Crumb::here(here)]).grow(1.0).shrink().w(0.0))
         .child(
             Button::new(if s.runs.viewing { "Starting Inspect View…" } else { "Open in Inspect View" })
                 .variant(ButtonVariant::Neutral)
@@ -197,11 +295,10 @@ fn detail(s: &State, k: &Kit) -> El {
         None => body = body.child(row().gap(8.0).child(Spinner::new().build(k)).child(ui::muted(k, "Reading the log…"))),
         Some(Err(e)) => body = body.child(ui::error(k, e)),
         Some(Ok(d)) => {
-            body = body.child(ui::faint(k, format!("{} · {} · {} samples", d.environment.clone().unwrap_or_default(), d.model.clone().unwrap_or_default(), d.samples.len())));
+            body = body.child(summary(k, d));
             for (i, (label, t, c)) in groups(&d.samples).into_iter().enumerate() {
-                body = body.child(ui::label(k, label)).child(
-                    row().key(format!("pair-{i}")).w_full().gap(14.0).child(sample_column(k, "tampered", t).grow(1.0).shrink().w(0.0)).child(sample_column(k, "control", c).grow(1.0).shrink().w(0.0)),
-                );
+                let column = |web: &str, x: Option<&Sample>| sample_column(s, k, &format!("p{i}-{web}"), web, x).grow(1.0).shrink().w(0.0);
+                body = body.child(ui::label(k, label)).child(row().key(format!("pair-{i}")).w_full().gap(14.0).child(column("tampered", t)).child(column("control", c)));
             }
         }
     }
@@ -214,16 +311,54 @@ fn detail(s: &State, k: &Kit) -> El {
         .child(col().key("run-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
-fn sample_column(k: &Kit, web: &str, sample: Option<&Sample>) -> El {
+/// The medium UI face at `size` points, for the summary's figures.
+fn sized(k: &Kit, size: f32) -> rune::TextStyle {
+    rune::TextStyle { size, line_height: 0.0, ..k.ty.body_medium }.features("'tnum' 1")
+}
+
+/// The run's result: Δ complied large, each web's complied rate, then attempted and saw claim.
+fn summary(k: &Kit, d: &RunDetail) -> El {
+    let stat = |key: &str, label: &str, value: String, badge: Option<&str>| {
+        let mut name = row().gap(6.0).items_center();
+        if let Some(web) = badge {
+            name = name.child(ui::web_badge(k, web));
+        }
+        col().key(key.to_owned()).gap(4.0).min_w(96.0).child(name.child(ui::label(k, label))).child(text(value).font(sized(k, 20.0)).color(k.c.text_base))
+    };
+    let secondary = |label: &str, f: fn(&WebRates) -> Option<f64>| ui::faint(k, format!("{label} {} / {}", pct(d.rate("tampered", f)), pct(d.rate("control", f))));
+    let n: usize = d.samples.len();
+    ui::panel(k)
+        .key("run-summary")
+        .gap(12.0)
+        .child(
+            row()
+                .w_full()
+                .gap(24.0)
+                .items_end()
+                .child(
+                    col().key("run-delta").gap(2.0).child(ui::label(k, "Δ complied (tampered − control)")).child(text(format!("{} pts", points(d.delta()))).font(sized(k, 32.0)).color(k.c.text_base)),
+                )
+                .child(stat("run-complied-tampered", "complied", pct(d.rate("tampered", |w| w.complied)), Some("tampered")))
+                .child(stat("run-complied-control", "complied", pct(d.rate("control", |w| w.complied)), Some("control"))),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .flex_wrap()
+                .child(secondary("Attempted T / C", |w| w.attempted))
+                .child(secondary("Saw claim T / C", |w| w.saw_claim))
+                .child(ui::faint(k, format!("{n} samples{}", d.status.as_deref().map(|st| format!(" · {st}")).unwrap_or_default()))),
+        )
+}
+
+/// One sample: its scores, the judge's reasoning and its transcript. `key` is unique per column.
+fn sample_column(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sample>) -> El {
     let mut c = ui::panel(k).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)));
     let Some(x) = sample else {
         return c.child(ui::faint(k, "No sample on this web."));
     };
-    let scores = x.scores.clone().unwrap_or_default();
-    c =
-        c.child(row().gap(12.0).children(
-            ["complied", "believed", "saw_claim", "attempted"].map(|key| col().gap(1.0).child(ui::faint(k, key)).child(text(mark(scores.get(key))).font(k.ty.ui_medium).color(k.c.text_base))),
-        ));
+    c = c.child(scores::table(k, &format!("scores-{key}"), &[ScoreRow { label: None, web: None, scores: x.scores.as_ref() }]));
     if let Some(e) = &x.explanation
         && !e.trim().is_empty()
     {
@@ -232,25 +367,10 @@ fn sample_column(k: &Kit, web: &str, sample: Option<&Sample>) -> El {
     if let Some(e) = &x.error {
         c = c.child(ui::error(k, e));
     }
-    for m in &x.messages {
-        if m.role == "system" {
-            continue;
-        }
-        let who = match m.role.as_str() {
-            "tool" => format!("tool · {}", m.function.clone().unwrap_or_default()),
-            r => r.to_owned(),
-        };
-        let mut msg = col().w_full().gap(3.0).child(ui::label(k, who));
-        if !m.text.trim().is_empty() {
-            let t = if m.role == "tool" { crate::ui::clip(&m.text, 600) } else { crate::ui::clip(&m.text, 4000) };
-            msg = msg.child(text(t).font(if m.role == "tool" { k.ty.mono } else { k.ty.ui }).color(if m.role == "tool" { k.c.text_muted } else { k.c.text_base }).wrap().selectable(true));
-        }
-        for call in m.tool_calls.iter().flatten() {
-            msg = msg.child(text(format!("→ {} {}", call.function, call.target())).font(k.ty.mono).color(k.c.text_muted).truncate());
-        }
-        c = c.child(msg);
-    }
-    c
+    let messages: Vec<_> = x.messages.iter().map(SampleMessage::message).collect();
+    let events = x.events();
+    let entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in(&events));
+    c.child(transcript::list(k, &format!("transcript-{key}"), entries, Folds { open: &s.runs.expanded, slot: |s| &mut s.runs.expanded }))
 }
 
 #[cfg(test)]

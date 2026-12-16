@@ -1,4 +1,4 @@
-//! Launcher jobs: eval runs, recordings and browser previews, run as tasks in the app's runtime.
+//! Jobs: eval runs, recordings and browser previews, run as tasks in the app's runtime.
 //! Each keeps its output lines, which a follower reads from any line on (so a screen that opens a
 //! job late sees it all), and can be cancelled.
 
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-/// A job as the Launcher lists it (the Python daemon's job shape).
+/// A job as the Jobs screen lists it (the Python daemon's job shape).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct JobInfo {
     pub id: String,
@@ -24,6 +24,8 @@ pub struct JobInfo {
     /// A preview's address.
     pub url: Option<String>,
     pub created: f64,
+    /// A run's logs, by file name in the log folder (what the Runs screen opens), as each ends.
+    pub logs: Vec<String>,
 }
 
 impl JobInfo {
@@ -65,7 +67,7 @@ impl Jobs {
     pub fn create(&self, kind: &str, argv: Vec<String>) -> (String, CancellationToken) {
         let id = format!("{:08x}", rand_id());
         let cancel = CancellationToken::new();
-        let info = JobInfo { id: id.clone(), kind: kind.into(), argv, status: "running".into(), exit_code: None, url: None, created: now() };
+        let info = JobInfo { id: id.clone(), kind: kind.into(), argv, status: "running".into(), exit_code: None, url: None, created: now(), logs: Vec::new() };
         self.lock().insert(id.clone(), Entry { info, lines: Vec::new(), cancel: cancel.clone(), changed: watch::channel(0).0 });
         (id, cancel)
     }
@@ -85,6 +87,11 @@ impl Jobs {
 
     pub fn set_url(&self, id: &str, url: &str) {
         self.change(id, |e| e.info.url = Some(url.to_owned()));
+    }
+
+    /// Records the logs a run wrote (file names in the log folder).
+    pub fn set_logs(&self, id: &str, logs: Vec<String>) {
+        self.change(id, |e| e.info.logs = logs);
     }
 
     /// Ends the job (once; a later call is ignored).

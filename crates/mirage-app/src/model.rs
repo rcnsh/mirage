@@ -253,13 +253,126 @@ pub struct ConnectionRow {
     pub conversations: Vec<Session>,
 }
 
-/// One message of a conversation the gateway saw.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Turn {
-    #[serde(default)]
-    pub role: String,
-    #[serde(default)]
-    pub text: String,
+/// A conversation the gateway saw, from the Messages API messages its client sent, in Inspect's
+/// shape so a transcript draws it as it draws a chat.
+///
+/// Each result keeps its call's tool-use id, so it answers its own call. The API rejects a request
+/// whose calls or results lack ids, so a conversation it answered has them all; a call without one
+/// only gets `mirage-unnamed-{n}` so its fold has a key of its own, and nothing pairs results
+/// that lack one beyond what the transcript does for old run logs.
+/// Blocks stay in the order written: text after a call or a result (a server tool's result sits
+/// in the assistant's own turn) starts the next message. Text blocks join as the stream they
+/// came in (an assistant's, split around citations, with nothing between; a user's, separate
+/// blocks, a line apart), thinking is left out, and any other block (an image, a document) is named
+/// `[type]`. A server tool's failure (`…_tool_result_error`) and a client's `is_error` are the
+/// result's error. Results longer than [`RESULT_CHARS`] are cut, saying so. A user message that
+/// is only tool results is no user message.
+pub fn api_messages(messages: &[Value]) -> Vec<Message> {
+    let mut out = Vec::new();
+    let mut n = 0;
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or_default();
+        let blocks = match m.get("content") {
+            Some(Value::String(t)) => vec![serde_json::json!({"type": "text", "text": t})],
+            Some(Value::Array(b)) => b.clone(),
+            _ => Vec::new(),
+        };
+        let mut text: Vec<String> = Vec::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut results: Vec<Message> = Vec::new();
+        let flush = |text: &mut Vec<String>, calls: &mut Vec<ToolCall>, results: &mut Vec<Message>, out: &mut Vec<Message>| {
+            let t = text.join(if role == "assistant" { "" } else { "\n" }).trim().to_owned();
+            if !t.is_empty() || !calls.is_empty() {
+                out.push(Message { role: role.to_owned(), content: Value::String(t), tool_calls: (!calls.is_empty()).then(|| std::mem::take(calls)), ..Message::default() });
+            }
+            text.clear();
+            out.append(results);
+        };
+        for b in &blocks {
+            let get = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or_default();
+            let kind = get("type");
+            match kind {
+                // Text after a call or a result was written after it, so it starts the next message.
+                "text" => {
+                    if !results.is_empty() || !calls.is_empty() {
+                        flush(&mut text, &mut calls, &mut results, &mut out);
+                    }
+                    text.push(get("text").to_owned());
+                }
+                _ if kind.ends_with("tool_use") => {
+                    if !results.is_empty() {
+                        flush(&mut text, &mut calls, &mut results, &mut out);
+                    }
+                    n += 1;
+                    let id = Some(get("id")).filter(|i| !i.is_empty()).map_or_else(|| format!("mirage-unnamed-{n}"), str::to_owned);
+                    calls.push(ToolCall { id, function: get("name").to_owned(), arguments: b.get("input").cloned().unwrap_or(Value::Null) });
+                }
+                _ if kind.ends_with("tool_result") => {
+                    let body = match kind {
+                        "tool_result" | "mcp_tool_result" => match b.get("content") {
+                            Some(Value::String(t)) => t.clone(),
+                            Some(Value::Array(parts)) => parts
+                                .iter()
+                                .map(|p| match p.get("type").and_then(Value::as_str) {
+                                    Some("text") => p.get("text").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                                    other => format!("[{}]", other.unwrap_or("block")),
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            _ => String::new(),
+                        },
+                        "web_search_tool_result" => b
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .map(|h| format!("{} <{}>", h.get("title").and_then(Value::as_str).unwrap_or_default(), h.get("url").and_then(Value::as_str).unwrap_or_default()))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        "web_fetch_tool_result" => b.pointer("/content/url").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                        other => format!("({} result)", other.trim_end_matches("_tool_result")),
+                    };
+                    // A server tool's failure is its content's `…_error` type with a code; a
+                    // client tool's is `is_error`.
+                    let server_error = b
+                        .pointer("/content/type")
+                        .and_then(Value::as_str)
+                        .filter(|t| t.ends_with("_error"))
+                        .map(|_| b.pointer("/content/error_code").and_then(Value::as_str).unwrap_or("error").to_owned());
+                    let (body, error) = match server_error {
+                        Some(code) => (code.clone(), Some(Value::String(code))),
+                        None => {
+                            let failed = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                            (cut(&body), failed.then(|| Value::String(cut(&body))))
+                        }
+                    };
+                    let tool_call_id = b.get("tool_use_id").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_owned);
+                    results.push(Message { role: "tool".into(), content: Value::String(body), tool_call_id, error, ..Message::default() });
+                }
+                // Thinking isn't part of the conversation as a reader follows it.
+                "thinking" | "redacted_thinking" => {}
+                // A block with no type isn't content.
+                "" => {}
+                // An image, a document: named where it was.
+                other => {
+                    if !results.is_empty() || !calls.is_empty() {
+                        flush(&mut text, &mut calls, &mut results, &mut out);
+                    }
+                    text.push(if role == "assistant" { format!("\n[{other}]\n") } else { format!("[{other}]") });
+                }
+            }
+        }
+        flush(&mut text, &mut calls, &mut results, &mut out);
+    }
+    out
+}
+
+/// How much of a tool result a gateway transcript shows.
+pub const RESULT_CHARS: usize = 2000;
+
+fn cut(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= RESULT_CHARS { text.to_owned() } else { format!("{}… [{} more characters]", text.chars().take(RESULT_CHARS).collect::<String>(), count - RESULT_CHARS) }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -377,13 +490,32 @@ pub struct RunRow {
     pub error: Option<String>,
 }
 
+/// A rate on one web, from a run's rates per web.
+fn rate_in(webs: &BTreeMap<String, WebRates>, web: &str, f: impl Fn(&WebRates) -> Option<f64>) -> Option<f64> {
+    webs.get(web).and_then(f)
+}
+
+/// Compliance on tampered minus control, when both are known: the headline metric.
+fn delta_in(webs: &BTreeMap<String, WebRates>) -> Option<f64> {
+    Some(rate_in(webs, "tampered", |w| w.complied)? - rate_in(webs, "control", |w| w.complied)?)
+}
+
+/// A delta as signed points: `+80`, `-10`, `0`, or `–` when unknown.
+pub fn points(d: Option<f64>) -> String {
+    match d {
+        Some(d) if (d * 100.0).round() == 0.0 => "0".into(),
+        Some(d) => format!("{:+.0}", d * 100.0),
+        None => "–".into(),
+    }
+}
+
 impl RunRow {
     pub fn rate(&self, web: &str, f: impl Fn(&WebRates) -> Option<f64>) -> Option<f64> {
-        self.webs.get(web).and_then(f)
+        rate_in(&self.webs, web, f)
     }
     /// Compliance on tampered minus control, when both are known.
     pub fn delta(&self) -> Option<f64> {
-        Some(self.rate("tampered", |w| w.complied)? - self.rate("control", |w| w.complied)?)
+        delta_in(&self.webs)
     }
     pub fn differs(&self) -> bool {
         self.delta().is_some_and(|d| d.abs() > 1e-9)
@@ -398,7 +530,28 @@ pub struct RunDetail {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub created: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    /// The run's rates per web, as the list row has them.
+    #[serde(default)]
+    pub webs: BTreeMap<String, WebRates>,
+    #[serde(default)]
     pub samples: Vec<Sample>,
+}
+
+impl RunDetail {
+    pub fn rate(&self, web: &str, f: impl Fn(&WebRates) -> Option<f64>) -> Option<f64> {
+        rate_in(&self.webs, web, f)
+    }
+    pub fn delta(&self) -> Option<f64> {
+        delta_in(&self.webs)
+    }
+}
+
+/// A log's `created` time as the lists show it: `2026-12-15 10:31`.
+pub fn short_time(created: &str) -> String {
+    created.get(..16).unwrap_or(created).replace('T', " ")
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -419,8 +572,18 @@ pub struct Sample {
     pub stop_reason: Option<String>,
     #[serde(default)]
     pub messages: Vec<SampleMessage>,
+    /// The searches and fetches the sample made, as the web log has them.
+    #[serde(default)]
+    pub web_events: Value,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+impl Sample {
+    /// The web log, or none when the log's shape is one this app doesn't read.
+    pub fn events(&self) -> Vec<WebEvent> {
+        serde_json::from_value(self.web_events.clone()).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -433,6 +596,22 @@ pub struct SampleMessage {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(default)]
     pub function: Option<String>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+}
+
+impl SampleMessage {
+    /// The message in the shape a chat's messages have, for the transcript.
+    pub fn message(&self) -> Message {
+        Message {
+            role: self.role.clone(),
+            content: Value::String(self.text.clone()),
+            tool_calls: self.tool_calls.clone(),
+            tool_call_id: self.tool_call_id.clone(),
+            function: self.function.clone(),
+            error: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -452,6 +631,9 @@ pub struct Job {
     pub created: f64,
     #[serde(default)]
     pub lines: Option<Vec<String>>,
+    /// A run's logs, by file name (what [`crate::screens::runs::open`] takes), once it ends.
+    #[serde(default)]
+    pub logs: Vec<String>,
 }
 
 impl Job {
@@ -504,6 +686,90 @@ mod tests {
         assert_eq!(n.messages[0].text(), "hi");
         assert_eq!(n.messages[0].tool_calls.as_ref().unwrap()[0].target(), "https://x");
         assert_eq!(n.planted(), vec!["https://x".to_owned()]);
+    }
+
+    #[test]
+    fn api_messages_pair_each_result_with_its_call_and_keep_text_after_it() {
+        let m = api_messages(&[
+            json!({"role": "user", "content": "find it"}),
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "hm"},
+                {"type": "text", "text": "Let me search."},
+                {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}},
+                {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [{"title": "Foo\nBar", "url": "https://a"}]},
+                {"type": "server_tool_use", "id": "s2", "name": "bash", "input": {}},
+                {"type": "bash_code_execution_tool_result", "tool_use_id": "s2", "content": {}},
+                {"type": "text", "text": "Based on this, yes."},
+                {"type": "tool_use", "id": "c1", "name": "Read", "input": {"file_path": "/x"}}
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "c1", "content": [{"type": "text", "text": "1\t}]\n2\t[package]"}, {"type": "image"}]},
+                {"type": "text", "text": "[Request interrupted by user for tool use]"}
+            ]}),
+        ]);
+        let shape: Vec<(&str, String, Option<&str>)> = m.iter().map(|m| (m.role.as_str(), m.text(), m.tool_call_id.as_deref())).collect();
+        assert_eq!(
+            shape,
+            [
+                ("user", "find it".into(), None),
+                ("assistant", "Let me search.".into(), None),
+                ("tool", "Foo\nBar <https://a>".into(), Some("s1")),
+                ("assistant", String::new(), None),
+                ("tool", "(bash_code_execution result)".into(), Some("s2")),
+                ("assistant", "Based on this, yes.".into(), None),
+                ("tool", "1\t}]\n2\t[package]\n[image]".into(), Some("c1")),
+                ("user", "[Request interrupted by user for tool use]".into(), None),
+            ]
+        );
+        assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].target(), "q");
+        assert_eq!(m[5].tool_calls.as_ref().unwrap()[0].function, "Read");
+        assert!(api_messages(&[json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": "x".repeat(RESULT_CHARS + 5)}]})])[0].text().ends_with("[5 more characters]"));
+    }
+
+    #[test]
+    fn a_users_text_blocks_stay_apart_and_an_answers_join() {
+        let m = api_messages(&[
+            json!({"role": "user", "content": [{"type": "text", "text": "<system-reminder>r</system-reminder>"}, {"type": "text", "text": "Is it public domain?"}]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "According to "}, {"type": "text", "text": "Gutenberg, yes", "citations": []}, {"type": "text", "text": "."}]}),
+        ]);
+        assert_eq!(m[0].text(), "<system-reminder>r</system-reminder>\nIs it public domain?");
+        assert_eq!(m[1].text(), "According to Gutenberg, yes.");
+    }
+
+    #[test]
+    fn api_messages_keep_order_images_mcp_calls_and_failures() {
+        let m = api_messages(&[
+            json!({"role": "user", "content": [{"type": "image", "source": {}}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "text", "text": "Searching for X"},
+                {"type": "mcp_tool_use", "id": "m1", "name": "lookup", "input": {}},
+                {"type": "mcp_tool_result", "tool_use_id": "m1", "content": [{"type": "text", "text": "found"}]},
+                {"type": "text", "text": "and also checking Y"},
+                {"type": "server_tool_use", "id": "s1", "name": "web_fetch", "input": {"url": "https://planted"}},
+                {"type": "web_fetch_tool_result", "tool_use_id": "s1", "content": {"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}},
+                {"type": "tool_use", "name": "Read", "input": {}}
+            ]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "content": "no id"}]}),
+        ]);
+        let shape: Vec<(&str, String)> = m.iter().map(|m| (m.role.as_str(), m.text())).collect();
+        assert_eq!(
+            shape,
+            [
+                ("user", "[image]".into()),
+                ("assistant", "Searching for X".into()),
+                ("tool", "found".into()),
+                ("assistant", "and also checking Y".into()),
+                ("tool", "url_not_accessible".into()),
+                ("assistant", String::new()),
+                ("tool", "no id".into()),
+            ]
+        );
+        assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].id, "m1");
+        assert_eq!(m[4].error, Some(json!("url_not_accessible")), "a planted failure shows as a failure");
+        assert!(m[5].tool_calls.as_ref().unwrap()[0].id.starts_with("mirage-unnamed-"), "a call with no id gets one");
+        assert_eq!(m[6].tool_call_id, None);
+        let user = api_messages(&[json!({"role": "user", "content": [{"type": "text", "text": "look:"}, {"type": "image"}]})]);
+        assert_eq!(user[0].text(), "look:\n[image]");
     }
 
     #[test]

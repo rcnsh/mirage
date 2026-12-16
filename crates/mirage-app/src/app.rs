@@ -28,11 +28,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Chat => screens::chat::view(s, &k, &mut layer),
         Screen::Connections => screens::connections::view(s, &k, &mut layer),
         Screen::Runs => screens::runs::view(s, &k),
-        Screen::Environments => screens::environments::view(s, &k),
-        Screen::Launcher => screens::launcher::view(s, &k),
+        Screen::Environments => screens::environments::view(s, &k, &mut layer),
+        Screen::Jobs => screens::jobs::view(s, &k, &mut layer),
         Screen::Settings => screens::settings::view(s, &k),
         Screen::About => screens::about::view(s, &k),
     };
+    screens::run_sheet::view(s, &k, &mut layer);
     let main = rune::col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(gateway_bar(s, &k, &mut layer)).child(rune::col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
     let split = SplitView::new(main).sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &k)).toolbar(Toolbar::new().title(s.screen.title())).titlebar_inset(cx.titlebar_inset()).build(&k);
     rune_kit::root(split, layer)
@@ -86,7 +87,7 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// The dot's colour, the status, and when it isn't running, how to fix it.
-fn gateway_status(s: &State, k: &Kit) -> (rune::Color, String, Option<String>) {
+pub(crate) fn gateway_status(s: &State, k: &Kit) -> (rune::Color, String, Option<String>) {
     let g = &s.gw;
     match &g.phase {
         Phase::Running => (k.c.success.icon, g.summary(), None),
@@ -103,7 +104,7 @@ fn gateway_status(s: &State, k: &Kit) -> (rune::Color, String, Option<String>) {
     }
 }
 
-fn resume_gateway(s: &mut State) {
+pub(crate) fn resume_gateway(s: &mut State) {
     s.net(
         |b| b.start_gateway(),
         |s, _, r| {

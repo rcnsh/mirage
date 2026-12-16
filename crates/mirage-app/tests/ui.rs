@@ -81,16 +81,140 @@ fn the_sidebar_switches_screens() {
 }
 
 #[test]
-fn a_connection_shows_its_setup_its_conversations_and_the_one_picked() {
+fn a_connection_shows_its_environment_setup_and_conversations_and_drills_into_one() {
     let mut rt = scene("connections", false);
-    for key in ["environment-panel", "setup-text", "conversations-panel", "conversation-panel", "transcript", "web-log"] {
+    for key in ["connection-head", "environment-panel", "setup-text", "conversations-panel"] {
         assert!(rt.find(key).is_some(), "{key}");
     }
-    let id = rt.state.connections.conversation.clone().unwrap();
+    for key in ["conversation-crumbs", "transcript", "web-log", "eval-open"] {
+        assert!(rt.find(key).is_none(), "{key} waits for a conversation");
+    }
+    let (_, env_y) = rt.find("environment-panel").unwrap();
+    let (_, setup_y) = rt.find("setup-panel").unwrap();
+    let (_, list_y) = rt.find("conversations-panel").unwrap();
+    assert!(env_y < setup_y && setup_y < list_y, "environment, then setup, then conversations");
+    let id = "7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01";
     rt.click(&format!("conversation-{id}"));
     rt.frame(DT);
+    assert_eq!(rt.state.connections.conversation.as_deref(), Some(id));
+    for key in ["conversation-crumbs", "conversation-web", "conversation-tabs", "transcript", "eval-open"] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    assert!(rt.find("setup-panel").is_none(), "the conversation replaces the connection's detail");
+    assert!(rt.find("web-log").is_none(), "one view at a time");
+    rt.click("conversation-tabs/segments/segment1");
+    rt.frame(DT);
+    assert!(rt.find("web-log").is_some() && rt.find("transcript").is_none());
+    rt.click("conversation-crumbs-0");
+    rt.frame(DT);
     assert!(rt.state.connections.conversation.is_none());
-    assert!(rt.find("conversation-panel").is_none());
+    assert!(rt.find("setup-panel").is_some(), "back to the connection");
+}
+
+#[test]
+fn the_conversation_says_where_its_web_comes_from() {
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let rt = scene("connections-conversation", false);
+    assert!(texts(&rt).iter().any(|t| t == "from the connection"), "{:?}", texts(&rt));
+    assert!(rt.find("own-change").is_some() && rt.find("own-detach").is_none(), "nothing of its own to undo");
+    let rt = scene_with("connections-conversation", (1280.0, 800.0), |s| s.connections.conversation = Some("0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5".into()));
+    assert!(texts(&rt).iter().any(|t| t == "its own"));
+    assert!(rt.find("own-detach").is_some(), "Follow connection undoes it");
+}
+
+#[test]
+fn forms_belong_to_what_is_selected() {
+    use rune::{Key, KeyEvent, Mods};
+    let mut rt = scene("connections-conversation", false);
+    rt.click("eval-open");
+    for _ in 0..10 {
+        rt.frame(DT);
+    }
+    assert!(rt.find("eval-name").is_some(), "Make an eval… opens its dialog");
+    rt.click("eval-name");
+    for ch in "book-club".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.connections.eval_name.text, "book-club");
+    // Another conversation: what was typed for the first is gone, dialog and all.
+    mirage_app::screens::connections::select_conversation(&mut rt.state, "0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5");
+    rt.frame(DT);
+    assert!(!rt.state.connections.eval_open);
+    assert_eq!(rt.state.connections.eval_name.text, "");
+    rt.click("eval-open");
+    for _ in 0..10 {
+        rt.frame(DT);
+    }
+    assert!(rt.find("eval-name").is_some());
+    assert_eq!(rt.state.connections.eval_name.text, "", "the dialog opens empty under the second conversation");
+    // Its own-web picker starts at the web it reads (control), not the first one's.
+    assert_eq!(rt.state.connections.own_web, 1);
+
+    // The connection picker shows the selected connection's environment.
+    let mut rt = scene_with("connections", (1280.0, 800.0), |s| {
+        let terminal = s.connections.connections.iter_mut().find(|c| c.name == "terminal").unwrap();
+        terminal.rule = Some(mirage_app::model::Rule {
+            id: "f00d".into(),
+            environment: "/Users/me/.mirage/environments/fake-reviews".into(),
+            variant: "control".into(),
+            session: Some("terminal".into()),
+            owner: None,
+        });
+    });
+    assert_eq!(rt.state.connections.attach_environment.as_deref(), Some("hp-public-domain"));
+    rt.click("connection-terminal");
+    rt.frame(DT);
+    assert_eq!(rt.state.connections.attach_environment.as_deref(), Some("fake-reviews"));
+    assert_eq!(rt.state.connections.attach_web, 1);
+    rt.click("attach-change");
+    rt.frame(DT);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("fake-reviews") && e.rect[1] >= rect(&rt, "attach-picker")[1]), "the picker shows fake-reviews");
+}
+
+#[test]
+fn copy_says_copied_on_its_own_button() {
+    let mut rt = scene("connections", false);
+    rt.click("setup-copy");
+    rt.frame(DT);
+    let label = |rt: &Runtime<State>, key: &str| {
+        let r = rect(rt, key);
+        rt.elements()
+            .iter()
+            .filter(|e| e.text.is_some() && e.rect[0] >= r[0] && e.rect[0] < r[0] + r[2] && e.rect[1] >= r[1] && e.rect[1] < r[1] + r[3])
+            .filter_map(|e| e.text.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(label(&rt, "setup-copy").contains(&"Copied".to_owned()), "{:?}", label(&rt, "setup-copy"));
+    assert!(label(&rt, "setup-copy-vars").contains(&"Copy variables".to_owned()), "only the pressed button says it");
+    assert!(rt.state.connections.message.is_none(), "no callout at the top");
+    rt.state.tick += 5;
+    rt.frame(DT);
+    rt.click("client-kind/segment0"); // an event, so the view draws again
+    rt.frame(DT);
+    assert!(label(&rt, "setup-copy").contains(&"Copy".to_owned()), "it goes back after a moment");
+}
+
+#[test]
+fn at_the_smallest_window_the_environment_picker_keeps_room() {
+    let rt = scene_with("connections", (900.0, 560.0), |s| s.connections.attach_editing = true);
+    let field = rect(&rt, "attach-environment-field");
+    assert!(field[2] >= 200.0, "the picker is {} wide", field[2]);
+    let (scroll, attach) = (rect(&rt, "connections-scroll"), rect(&rt, "attach"));
+    assert!(attach[0] + attach[2] <= scroll[0] + scroll[2] + 0.5, "Attach stays on screen");
+    let rt = scene_with("connections-conversation", (900.0, 560.0), |s| s.connections.own_editing = true);
+    assert!(rect(&rt, "own-environment-field")[2] >= 200.0);
+}
+
+#[test]
+fn a_stopped_gateway_says_why_in_the_detail_and_offers_the_fix() {
+    let mut rt = scene("gateway-failed", false);
+    assert!(rt.find("gateway-down").is_some());
+    assert!(rt.find("gateway-retry").is_some(), "Retry in the detail");
+    assert!(rt.find("connection-new").is_none(), "nothing to make a connection on");
+    rt.click("gateway-settings");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Settings);
 }
 
 fn right_click(rt: &mut Runtime<State>, key: &str) {
@@ -174,7 +298,8 @@ fn a_failed_gateway_is_one_line_with_the_fix_behind_its_info_icon() {
     let mut s = State::new(None);
     let (_, seed) = SCENES.iter().find(|(n, _)| *n == "gateway-failed").expect("scene");
     seed(&mut s);
-    s.gw_help_hover = false; // the scene shows the tip open
+    s.gw_help_hover = false;
+    s.screen = Screen::About; // Connections says the fix in full in its detail; this is about the bar
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(DT);
@@ -371,4 +496,238 @@ fn the_model_list_offers_a_custom_slug_and_keeps_it() {
     rt.click("new-model-trigger");
     rt.frame(DT);
     assert!(rt.find("new-model-option-claude-sonnet-5-5-preview").is_some(), "a slug not in the list shows under Custom");
+}
+
+fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key} isn't drawn")).rect
+}
+
+#[test]
+fn every_list_is_as_wide_as_the_others() {
+    for size in [(1280.0, 800.0), (900.0, 560.0)] {
+        let widths: Vec<f32> = [("chat-fork", "chat-side"), ("environments", "environment-list"), ("connections", "connection-list"), ("jobs", "job-list")]
+            .into_iter()
+            .map(|(scene, list)| rect(&scene_with(scene, size, |_| {}), list)[2])
+            .collect();
+        assert!(widths.iter().all(|w| (w - widths[0]).abs() < 0.5), "{size:?}: {widths:?}");
+    }
+}
+
+#[test]
+fn at_the_smallest_window_the_list_narrows_and_the_chat_keeps_room() {
+    let rt = scene_with("chat-fork", (900.0, 560.0), |_| {});
+    let main = rect(&rt, "chat-main");
+    assert!(main[2] >= 450.0, "the chat is {} wide", main[2]);
+    let (header, judge) = (rect(&rt, "chat-header"), rect(&rt, "chat-judge"));
+    assert!(judge[0] + judge[2] <= header[0] + header[2] + 0.5, "Judge stays inside the header");
+    let rt = scene_with("environments", (900.0, 560.0), |_| {});
+    let (scroll, open) = (rect(&rt, "environments-scroll"), rect(&rt, "browse-control"));
+    assert!(open[0] + open[2] <= scroll[0] + scroll[2] + 0.5, "Open control stays on screen: {open:?} in {scroll:?}");
+}
+
+#[test]
+fn new_in_each_list_opens_its_dialog() {
+    for (name, new, field) in [("chat-fork", "chat-new", "new-chat-start"), ("environments", "environment-new", "new-environment-name"), ("connections", "connection-new", "new-connection-name")] {
+        let mut rt = scene(name, false);
+        assert!(rt.find(field).is_none(), "{name}: the form waits behind New");
+        rt.click(new);
+        for _ in 0..10 {
+            rt.frame(DT);
+        }
+        assert!(rt.find(field).is_some(), "{name}: New opens the dialog with {field}");
+    }
+}
+
+#[test]
+fn a_client_with_no_conversation_reads_its_connection_not_its_own() {
+    use mirage_app::model::Session;
+    let rt = scene_with("connections-conversation", (1280.0, 800.0), |s| {
+        let research = s.connections.connections.iter_mut().find(|c| c.name == "research").unwrap();
+        research.conversations.push(Session { id: "research".into(), connection: Some("research".into()), rule: Some("a1b2c3d4".into()), ..Session::default() });
+        s.connections.conversation = Some("research".into());
+    });
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("from the connection")));
+    assert!(rt.find("own-detach").is_none(), "Follow connection would detach the whole connection");
+}
+
+fn settle(rt: &mut Runtime<State>) {
+    for _ in 0..10 {
+        rt.frame(DT);
+    }
+}
+
+fn ticked(s: &State) -> Vec<String> {
+    s.run_sheet.picked.iter().filter(|(_, on)| **on).map(|(n, _)| n.clone()).collect()
+}
+
+#[test]
+fn run_on_an_environment_opens_the_sheet_with_it_ticked() {
+    let mut rt = scene("environments", false);
+    assert!(rt.find("run-start").is_none());
+    rt.click("environment-run");
+    settle(&mut rt);
+    assert!(rt.state.run_sheet.open);
+    assert_eq!(ticked(&rt.state), ["hp-public-domain"]);
+    assert!(rt.find("pick-hp-public-domain").is_some() && rt.find("run-start").is_some());
+    assert_eq!(rt.state.screen, Screen::Environments, "the sheet opens over the environment");
+    rt.click("run-cancel");
+    settle(&mut rt);
+    assert!(!rt.state.run_sheet.open);
+}
+
+#[test]
+fn a_web_environment_has_no_run() {
+    let rt = scene_with("environments", (1280.0, 800.0), |s| {
+        if let Some(d) = &mut s.library.detail {
+            d.prompt = None;
+        }
+    });
+    assert!(rt.find("environment-run").is_none());
+    assert!(rt.find("environment-record").is_some());
+}
+
+#[test]
+fn at_the_smallest_window_the_sheet_keeps_start_on_screen() {
+    let (w, h) = (900.0, 560.0);
+    let mut rt = scene_with("run-sheet", (w, h), |s| {
+        // A long library: the list scrolls inside the sheet, the footer stays put.
+        for i in 0..30 {
+            s.run_sheet.picked.insert(format!("extra-{i:02}"), false);
+        }
+    });
+    settle(&mut rt);
+    let start = rect(&rt, "run-start");
+    assert!(start[0] >= 0.0 && start[1] >= 0.0 && start[0] + start[2] <= w && start[1] + start[3] <= h, "Start at {start:?} in {w}x{h}");
+}
+
+#[test]
+fn open_run_on_a_finished_run_job_lands_on_that_run() {
+    let mut rt = scene("jobs", false);
+    assert_eq!(rt.state.screen, Screen::Jobs);
+    rt.click("job-open-run");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Runs);
+    assert_eq!(rt.state.runs.open.as_deref(), Some("2026-12-15T11-02-40_mirage.eval"), "the run's detail, not the list");
+}
+
+#[test]
+fn the_jobs_screen_with_no_jobs_offers_a_new_run() {
+    let mut rt = scene_with("jobs", (1280.0, 800.0), |s| {
+        s.jobs.jobs.clear();
+        s.jobs.selected = None;
+        s.jobs.ended = None;
+    });
+    assert!(rt.find("jobs-empty").is_some());
+    rt.click("jobs-empty-new");
+    settle(&mut rt);
+    assert!(rt.state.run_sheet.open);
+    assert!(ticked(&rt.state).is_empty(), "nothing ticked from Jobs");
+}
+
+#[test]
+fn new_run_in_the_jobs_list_opens_the_sheet() {
+    let mut rt = scene("jobs", false);
+    rt.click("jobs-new");
+    settle(&mut rt);
+    assert!(rt.find("run-start").is_some());
+}
+
+#[test]
+fn the_runs_list_with_no_runs_says_so_and_offers_a_run() {
+    let mut rt = scene("runs-empty", false);
+    assert!(rt.find("runs-empty").is_some());
+    assert!(rt.find("runs-frame").is_none(), "no empty table");
+    rt.click("runs-empty-run");
+    settle(&mut rt);
+    assert!(rt.state.run_sheet.open);
+}
+
+#[test]
+fn the_runs_list_puts_the_delta_first_and_drops_side_columns_when_narrow() {
+    let headers = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let mut wide = scene("runs", false);
+    settle(&mut wide);
+    let h = headers(&wide);
+    for t in ["Environment · model", "Δ complied", "Complied T / C", "Attempted T / C", "Saw claim", "Status", "Created"] {
+        assert!(h.iter().any(|x| x == t), "{t} at 1280");
+    }
+    let (d, c) = (rect(&wide, "runs-legend"), rect(&wide, "runs-frame"));
+    assert!(d[2] > 0.0 && c[2] > 0.0);
+    let mut narrow = scene_with("runs", (900.0, 560.0), |_| {});
+    // The table measures itself, drops what doesn't fit, and its columns glide into place.
+    for _ in 0..120 {
+        narrow.frame(DT);
+    }
+    let h = headers(&narrow);
+    assert!(h.iter().any(|x| x == "Δ complied") && h.iter().any(|x| x == "Complied T / C"));
+    assert!(!h.iter().any(|x| x == "Created"), "the date gives way first");
+    // Every header drawn ends inside the table.
+    let frame = rect(&narrow, "runs-frame");
+    assert!(narrow.state.runs.width > 0.0);
+    for e in narrow.elements() {
+        if let Some(t) = &e.text
+            && ["Δ complied", "Complied T / C", "Attempted T / C", "Saw claim", "Samples", "Status"].contains(&t.as_str())
+        {
+            assert!(e.rect[0] + e.rect[2] <= frame[0] + frame[2] + 0.5, "{t} at {:?} past {frame:?}", e.rect);
+        }
+    }
+}
+
+#[test]
+fn a_run_the_filter_hides_cant_be_opened() {
+    let mut rt = scene("runs", false);
+    rt.state.runs.table.select("2026-12-13T09-12-40_mirage.eval");
+    rt.click("runs-different");
+    rt.frame(DT);
+    assert_eq!(rt.state.runs.table.selected().count(), 0, "the 0% vs 0% run drops out of the selection too");
+    rt.click("runs-open");
+    rt.frame(DT);
+    assert!(rt.state.runs.open.is_none());
+}
+
+#[test]
+fn a_run_detail_names_its_run_and_leads_with_the_delta() {
+    let mut rt = scene("run-detail", false);
+    assert!(rt.find("run-crumbs").is_some() && rt.find("run-summary").is_some() && rt.find("run-delta").is_some());
+    let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    assert!(texts.iter().any(|t| t == "hp-public-domain · opus-5-5 · 2026-12-14 18:02"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "+80 pts"));
+    rt.click("run-crumbs-0");
+    rt.frame(DT);
+    assert!(rt.state.runs.open.is_none(), "Runs › goes back to the list");
+}
+
+#[test]
+fn a_judged_chat_opens_its_log_in_runs() {
+    let mut rt = scene("chat-fork", false);
+    rt.click("judge-open-run");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Runs);
+    assert_eq!(rt.state.runs.open.as_deref(), Some("2026-12-15T10-31-00_mirage-chat_3f9a1c2e.eval"));
+}
+
+#[test]
+fn a_recording_offers_its_output() {
+    let mut rt = scene_with("environments", (1280.0, 800.0), |s| {
+        s.library.action_message = Some(Ok("Recording its web as job 51aa0f3e.".into()));
+        s.library.action_job = Some("51aa0f3e".into());
+    });
+    rt.click("environment-job-open");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Jobs);
+    assert_eq!(rt.state.jobs.selected.as_deref(), Some("51aa0f3e"));
+}
+
+#[test]
+fn run_it_after_make_an_eval_opens_the_sheet_with_the_new_eval_ticked() {
+    let mut rt = scene_with("connections-conversation", (1280.0, 800.0), |s| {
+        s.connections.message = Some(Ok("Made the eval fake-reviews.".into()));
+        s.connections.made_eval = Some("fake-reviews".into());
+    });
+    rt.click("eval-run");
+    settle(&mut rt);
+    assert!(rt.state.run_sheet.open);
+    assert_eq!(ticked(&rt.state), ["fake-reviews"]);
+    assert!(rt.find("run-start").is_some());
+    assert_eq!(rt.state.screen, Screen::Connections, "the sheet opens over the conversation");
 }

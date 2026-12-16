@@ -1,7 +1,11 @@
-//! Small view helpers every screen uses.
+//! View helpers every screen uses: small ones here, and the shared layouts in submodules.
 
-use rune::{El, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, Callout, Kit};
+pub mod list_detail;
+pub mod scores;
+pub mod transcript;
+
+use rune::{El, TxHandler, col, el, row, text};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Kit};
 
 pub fn title(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.body_medium).color(k.c.text_base)
@@ -84,8 +88,45 @@ pub fn pair(k: &Kit, label: &str, value: impl Into<String>) -> El {
         .child(text(value.into()).font(k.ty.ui).color(k.c.text_base).selectable(true).shrink().truncate())
 }
 
+/// A form field with its name above it.
+pub fn field(k: &Kit, name: &str, control: El) -> El {
+    col().w_full().gap(4.0).child(label(k, name)).child(control)
+}
+
 pub fn spacer() -> El {
     row().grow(1.0)
+}
+
+/// A step of a [`breadcrumb`]: a level above (a link back to it) or the one shown.
+pub enum Crumb {
+    Link(String, TxHandler),
+    Here(String),
+}
+
+impl Crumb {
+    pub fn link<M>(label: impl Into<String>, handler: impl rune::IntoPressHandler<M>) -> Crumb {
+        Crumb::Link(label.into(), handler.into_tx_handler())
+    }
+    pub fn here(label: impl Into<String>) -> Crumb {
+        Crumb::Here(label.into())
+    }
+}
+
+/// Where a nested detail is (a connection › a conversation): each level above is a link back,
+/// the last is the title. Keyed `key`; link `i` is `{key}-{i}`. The last crumb cuts to fit.
+pub fn breadcrumb(k: &Kit, key: &str, crumbs: Vec<Crumb>) -> El {
+    let mut r = row().key(key.to_owned()).w_full().gap(4.0).items_center();
+    let n = crumbs.len();
+    for (i, c) in crumbs.into_iter().enumerate() {
+        r = match c {
+            Crumb::Link(label, h) => r.child(Button::new(label).variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small).on_press(h).build(k).key(format!("{key}-{i}"))),
+            Crumb::Here(label) => r.child(title(k, label).shrink().truncate()),
+        };
+        if i + 1 < n {
+            r = r.child(faint(k, "›"));
+        }
+    }
+    r
 }
 
 #[cfg(test)]

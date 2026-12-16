@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicU64;
 use rune::{PointerPress, TextEdit, Tx};
 use rune_kit::diff::DiffState;
 use rune_kit::shell::PaneState;
-use rune_kit::{AnsiLog, SelectState, TableState};
+use rune_kit::{AnsiLog, MenuState, SelectState, TableState};
 
 use crate::backend::Backend;
 use crate::backend::gateway::GatewayInfo;
@@ -23,13 +23,13 @@ pub enum Screen {
     Connections,
     Runs,
     Environments,
-    Launcher,
+    Jobs,
     Settings,
     About,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 7] = [Screen::Chat, Screen::Connections, Screen::Environments, Screen::Runs, Screen::Launcher, Screen::Settings, Screen::About];
+    pub const ALL: [Screen; 7] = [Screen::Chat, Screen::Connections, Screen::Environments, Screen::Runs, Screen::Jobs, Screen::Settings, Screen::About];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -37,7 +37,7 @@ impl Screen {
             Screen::Connections => "Connections",
             Screen::Runs => "Runs",
             Screen::Environments => "Environments",
-            Screen::Launcher => "Launcher",
+            Screen::Jobs => "Jobs",
             Screen::Settings => "Settings",
             Screen::About => "About",
         }
@@ -49,7 +49,7 @@ impl Screen {
             Screen::Connections => "nav-connections",
             Screen::Runs => "nav-runs",
             Screen::Environments => "nav-environments",
-            Screen::Launcher => "nav-launcher",
+            Screen::Jobs => "nav-jobs",
             Screen::Settings => "nav-settings",
             Screen::About => "nav-about",
         }
@@ -74,7 +74,9 @@ pub struct State {
     pub connections: ConnectionsScreen,
     pub runs: RunsScreen,
     pub library: LibraryScreen,
-    pub launcher: LauncherScreen,
+    pub jobs: JobsScreen,
+    /// The Run sheet, over whichever screen opened it.
+    pub run_sheet: RunSheet,
     pub settings: SettingsScreen,
 }
 
@@ -124,6 +126,8 @@ pub struct ChatScreen {
     pub new_web: usize,
     pub new_error: Option<String>,
     pub creating: bool,
+    /// The New chat dialog is open.
+    pub new_open: bool,
 }
 
 /// The connection list's entry for clients that name no connection: a rule there arms every session.
@@ -132,6 +136,8 @@ pub const EVERY_CLIENT: &str = "";
 pub struct ConnectionsScreen {
     pub status: Option<GatewayStatus>,
     pub connections: Vec<ConnectionRow>,
+    /// Every rule armed, to tell a conversation's own environment from its connection's.
+    pub rules: Vec<Rule>,
     /// The rule that arms every session, if any.
     pub everyone: Option<Rule>,
     /// Sessions that came in on no connection, most recent first.
@@ -140,33 +146,55 @@ pub struct ConnectionsScreen {
     pub selected: Option<String>,
     /// The connection row whose right-click menu is open ([`EVERY_CLIENT`] too), and where it opened.
     pub menu: Option<(String, PointerPress)>,
-    /// The conversation shown under it.
+    /// The connection header's ⋯ menu.
+    pub actions: MenuState,
+    /// The conversation drilled into: the detail shows it instead of its connection.
     pub conversation: Option<String>,
-    pub transcript: Option<Result<Vec<Turn>, String>>,
-    /// The web log of the conversation shown, else the connection's.
+    pub transcript: Option<Result<Vec<Message>, String>>,
+    /// The web log of the conversation shown.
     pub events: Vec<WebEvent>,
+    /// The conversation's view: 0 transcript, 1 web log.
+    pub tab: usize,
     pub error: Option<String>,
     pub loading: bool,
+    /// The New connection dialog is open, the name typed in it, and why Create failed.
+    pub new_open: bool,
     pub new_name: TextEdit,
-    /// The environment and web the connection's Attach uses.
+    pub new_error: Option<String>,
+    /// Tool calls in the transcript opened to show their result.
+    pub expanded: HashSet<String>,
+    /// The connection's environment picker: open, and what it holds (seeded from the selected
+    /// connection's rule each time one is selected).
+    pub attach_editing: bool,
     pub attach_environment: Option<String>,
     pub attach_pick: SelectState,
     pub attach_web: usize,
-    /// The same for one conversation.
+    /// The same for the conversation shown (seeded when it is selected).
+    pub own_editing: bool,
     pub own_environment: Option<String>,
     pub own_pick: SelectState,
     pub own_web: usize,
     /// Which of [`crate::screens::connections::CLIENTS`] the setup panel shows.
     pub client_kind: usize,
     pub setup: Option<Result<crate::backend::ClientSetup, String>>,
+    /// What was copied last (a Copy button's key, or `row:<connection>`) and on which tick, so
+    /// that button says "Copied" for a moment.
+    pub copied: Option<(String, u64)>,
     pub message: Option<Result<String, String>>,
+    /// The eval the last Make eval made, for the message's "Run it…".
+    pub made_eval: Option<String>,
     pub busy: bool,
-    /// Making an eval of the conversation shown.
+    /// The Make an eval dialog for the conversation shown: open, its fields (cleared when it
+    /// opens or the conversation changes) and why Make eval failed.
+    pub eval_open: bool,
+    /// Counts dialog openings and closings, so a reply for an earlier one doesn't clear a newer form.
+    pub eval_gen: u64,
     pub eval_name: TextEdit,
     pub eval_claim: TextEdit,
     pub eval_truth: TextEdit,
     /// 0: replay the conversation so far; 1: ask its last message fresh.
     pub eval_history: usize,
+    pub eval_error: Option<String>,
 }
 
 pub struct RunsScreen {
@@ -181,6 +209,10 @@ pub struct RunsScreen {
     pub detail: Option<Result<RunDetail, String>>,
     pub view_error: Option<String>,
     pub viewing: bool,
+    /// Tool calls in the run's transcripts opened to show their result.
+    pub expanded: HashSet<String>,
+    /// The table's width, as last laid out: the narrower it is, the fewer columns it shows.
+    pub width: f32,
 }
 
 pub struct LibraryScreen {
@@ -191,15 +223,24 @@ pub struct LibraryScreen {
     pub error: Option<String>,
     pub yaml: TextEdit,
     pub save_message: Option<Result<String, String>>,
+    /// The New environment dialog is open, the name typed in it, and why Create failed.
+    pub new_open: bool,
     pub new_name: TextEdit,
+    pub new_error: Option<String>,
+
     pub preview_url: Option<String>,
     pub preview: Option<Result<PagePreview, String>>,
     pub previewing: bool,
     pub diff: DiffState,
     pub action_message: Option<Result<String, String>>,
+    /// The job `action_message` is about (a recording), which it offers to open.
+    pub action_job: Option<String>,
 }
 
-pub struct LauncherScreen {
+/// The Run sheet's form: what `mirage run` takes.
+pub struct RunSheet {
+    pub open: bool,
+    /// Every environment in the library, ticked or not.
     pub picked: BTreeMap<String, bool>,
     pub models: TextEdit,
     pub epochs: TextEdit,
@@ -209,9 +250,14 @@ pub struct LauncherScreen {
     pub offline: bool,
     pub error: Option<String>,
     pub starting: bool,
+    /// Counts each opening and closing of the sheet, so a Start the engine answers after the
+    /// sheet closed (or reopened for another run) doesn't close or navigate the sheet now shown.
+    pub session: u64,
+}
+
+pub struct JobsScreen {
     pub jobs: Vec<Job>,
     pub jobs_error: Option<String>,
-    pub jobs_table: TableState,
     pub selected: Option<String>,
     pub log: AnsiLog,
     pub log_next: u64,
@@ -269,34 +315,48 @@ impl State {
                 new_web: 0,
                 new_error: None,
                 creating: false,
+                new_open: false,
             },
             connections: ConnectionsScreen {
                 status: None,
                 connections: Vec::new(),
+                rules: Vec::new(),
                 everyone: None,
                 loose: Vec::new(),
                 selected: None,
                 menu: None,
+                actions: MenuState::default(),
                 conversation: None,
                 transcript: None,
                 events: Vec::new(),
+                tab: 0,
                 error: None,
                 loading: false,
+                new_open: false,
                 new_name: TextEdit::new(""),
+                new_error: None,
+                expanded: HashSet::new(),
+                attach_editing: false,
                 attach_environment: None,
                 attach_pick: SelectState::default(),
                 attach_web: 0,
+                own_editing: false,
                 own_environment: None,
                 own_pick: SelectState::default(),
                 own_web: 0,
                 client_kind: 0,
                 setup: None,
+                copied: None,
                 message: None,
+                made_eval: None,
                 busy: false,
+                eval_open: false,
+                eval_gen: 0,
                 eval_name: TextEdit::new(""),
                 eval_claim: TextEdit::new(""),
                 eval_truth: TextEdit::new(""),
                 eval_history: 0,
+                eval_error: None,
             },
             runs: RunsScreen {
                 rows: Vec::new(),
@@ -309,6 +369,8 @@ impl State {
                 detail: None,
                 view_error: None,
                 viewing: false,
+                expanded: HashSet::new(),
+                width: 0.0,
             },
             library: LibraryScreen {
                 drafts: Default::default(),
@@ -317,14 +379,19 @@ impl State {
                 error: None,
                 yaml: TextEdit::new(""),
                 save_message: None,
+                new_open: false,
                 new_name: TextEdit::new(""),
+                new_error: None,
+
                 preview_url: None,
                 preview: None,
                 previewing: false,
                 diff: DiffState::new(Vec::new()),
                 action_message: None,
+                action_job: None,
             },
-            launcher: LauncherScreen {
+            run_sheet: RunSheet {
+                open: false,
                 picked: BTreeMap::new(),
                 models: TextEdit::new("haiku-5-5"),
                 epochs: TextEdit::new("1"),
@@ -334,9 +401,11 @@ impl State {
                 offline: false,
                 error: None,
                 starting: false,
+                session: 0,
+            },
+            jobs: JobsScreen {
                 jobs_error: None,
                 jobs: Vec::new(),
-                jobs_table: TableState::new(),
                 selected: None,
                 log: AnsiLog::with_max_lines(5000),
                 log_next: 0,
@@ -356,9 +425,9 @@ impl State {
     }
 
     pub fn use_settings_defaults(&mut self, settings: &Settings) {
-        self.launcher.epochs = TextEdit::new(settings.evals.epochs.to_string());
-        self.launcher.judge = TextEdit::new(settings.evals.judge.clone());
-        self.launcher.offline = !settings.web.record;
+        self.run_sheet.epochs = TextEdit::new(settings.evals.epochs.to_string());
+        self.run_sheet.judge = TextEdit::new(settings.evals.judge.clone());
+        self.run_sheet.offline = !settings.web.record;
     }
 
     pub fn backend(&self) -> Option<&Backend> {
@@ -412,9 +481,9 @@ impl State {
             |b| b.environments().and_then(|v| parse::<Vec<EnvironmentRow>>("environments", v)),
             |s, tx, r| match r {
                 Ok(rows) => {
-                    s.launcher.picked.retain(|name, _| rows.iter().any(|r| &r.name == name));
+                    s.run_sheet.picked.retain(|name, _| rows.iter().any(|r| &r.name == name));
                     for row in &rows {
-                        s.launcher.picked.entry(row.name.clone()).or_insert(false);
+                        s.run_sheet.picked.entry(row.name.clone()).or_insert(false);
                     }
                     let known = |n: &Option<String>| n.as_ref().is_some_and(|n| rows.iter().any(|r| &r.name == n));
                     if !known(&s.chat.new_environment) {
@@ -456,7 +525,7 @@ impl State {
                     crate::screens::environments::open(self, &name);
                 }
             }
-            Screen::Launcher => crate::screens::launcher::load_jobs(self),
+            Screen::Jobs => crate::screens::jobs::load_jobs(self),
             Screen::Settings => crate::screens::settings::load(self),
             Screen::About => {}
         }
@@ -468,7 +537,7 @@ impl State {
         let mut changed = self.refresh_gateway_info();
         match self.screen {
             Screen::Connections if self.tick.is_multiple_of(2) => crate::screens::connections::refresh(self),
-            Screen::Launcher if self.tick.is_multiple_of(3) => crate::screens::launcher::load_jobs(self),
+            Screen::Jobs if self.tick.is_multiple_of(3) => crate::screens::jobs::load_jobs(self),
             Screen::Chat if self.tick.is_multiple_of(10) => {
                 crate::screens::chat::load_list(self);
                 // The keys arrive after launch, so a list that failed for want of them is tried again.
