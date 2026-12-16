@@ -775,11 +775,11 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
     let mut verdict = block(format!("verdict-{key}")).child(ui::label(k, "Verdict"));
     let scores: Option<BTreeMap<String, Value>> = x.scores.as_ref().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
     if let Some(map) = &scores {
-        verdict = verdict.child(scores::table(k, &format!("scores-{key}"), &[ScoreRow { label: None, web: None, scores: Some(map) }]));
+        verdict = verdict.child(scores::table(k, &format!("scores-{key}"), &[ScoreRow { scores: Some(map) }]));
         let fold = format!("scores:{key}");
         let open = s.runs.expanded.contains(&fold);
         if open {
-            verdict = verdict.child(scores::table_with(k, &format!("scores-more-{key}"), &[ScoreRow { label: None, web: None, scores: Some(map) }], &scores::MORE));
+            verdict = verdict.child(scores::table_with(k, &format!("scores-more-{key}"), &[ScoreRow { scores: Some(map) }], &scores::MORE));
         }
         let toggle = fold.clone();
         verdict = verdict.child(

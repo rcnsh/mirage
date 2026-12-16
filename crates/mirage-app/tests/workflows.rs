@@ -512,7 +512,7 @@ fn the_composer_names_where_each_button_sends() {
 }
 
 #[test]
-fn a_long_judge_result_folds_and_never_crowds_out_the_transcript() {
+fn a_long_judge_result_scrolls_and_never_crowds_out_the_transcript() {
     let many = |s: &mut State| {
         if let Some(Ok(r)) = &mut s.chat.judge {
             let one = r.samples[0].clone();
@@ -520,18 +520,15 @@ fn a_long_judge_result_folds_and_never_crowds_out_the_transcript() {
         }
     };
     let height = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key}")).rect[3];
-    let mut rt = scene("chat-fork", (900.0, 560.0), |s| {
+    let rt = scene("chat-fork", (900.0, 560.0), |s| {
         many(s);
     });
-    assert!(rt.find("judge-scores").is_none() && rt.find("judge-open-run").is_some(), "a result lands folded to its line");
-    let line = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("judge-line")).and_then(|e| e.text).unwrap_or_default();
-    assert!(line.starts_with("complied tampered 20/20"), "the line gives the result: {line}");
-    let folded = height(&rt, "judge");
-    assert!(height(&rt, "chat-scroll") >= 150.0, "the transcript keeps {} of 560", height(&rt, "chat-scroll"));
-    rt.click("judge-toggle");
-    rt.frame(DT);
-    assert!(height(&rt, "judge") <= 220.0, "20 judged branches take {} of 560 open", height(&rt, "judge"));
-    assert!(height(&rt, "judge") > folded);
+    assert!(rt.find("judge-open-run").is_some() && rt.find("judge-row-19").is_some(), "every branch has its line");
+    let scroll = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("judge-scroll")).unwrap();
+    assert!(scroll.focusable, "the lines are a Tab stop, so a keyboard reaches any that overflow");
+    let one = height(&scene("chat-fork", (900.0, 560.0), |_| {}), "judge");
+    assert!(height(&rt, "judge") <= one + 20.0, "20 judged branches take {} of 560, one fork {one}", height(&rt, "judge"));
+    assert!(height(&rt, "chat-scroll") >= 140.0, "the transcript keeps {} of 560", height(&rt, "chat-scroll"));
 }
 
 #[test]

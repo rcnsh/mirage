@@ -15,7 +15,7 @@ use crate::ui;
 use crate::ui::context::{Target, act, copy};
 use crate::ui::list_detail::{Item, ListDetail};
 use crate::ui::model_picker;
-use crate::ui::scores::{self, ScoreRow};
+use crate::ui::scores;
 use crate::ui::transcript::{self, Entry, Folds, Speaker};
 
 pub fn load_list(s: &mut State) {
@@ -286,7 +286,6 @@ fn judged_reply(s: &mut State, _: &mut Tx, r: Result<ExportResult, String>) {
 fn judged(s: &mut State, r: Result<ExportResult, String>) {
     s.chat.judging = false;
     s.chat.judged = s.chat.judge_asked.take();
-    s.chat.judge_open = false;
     s.chat.judge = Some(r);
 }
 
@@ -594,9 +593,9 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
         )
 }
 
-/// The judge's result over the transcript: one line (how many complied on each web, whether the
-/// chat moved on since, Open run), with the scores a Show away in a bounded scroll, so a long
-/// result never pushes the transcript off a small window.
+/// The judge's result over the transcript: a line per branch naming the scores that came out yes
+/// (whether the chat moved on since, Open run), in a bounded scroll, so a long result never
+/// pushes the transcript off a small window.
 fn judge_panel(s: &State, k: &Kit) -> El {
     let p = col().key("judge").w_full();
     if s.chat.judging {
@@ -609,67 +608,91 @@ fn judge_panel(s: &State, k: &Kit) -> El {
         None => p,
         Some(Err(e)) => p.px(16.0).py(8.0).child(ui::error(k, e)),
         Some(Ok(r)) => {
-            let rows: Vec<ScoreRow> = r
-                .samples
-                .iter()
-                .map(|x| ScoreRow {
-                    label: Some(x.fork.clone().map(|f| format!("fork {f}")).unwrap_or_else(|| x.id.to_string())),
-                    web: Some(x.web.as_deref().unwrap_or("?")),
-                    scores: x.scores.as_ref(),
-                })
-                .collect();
             let file = short_name(&r.log).to_owned();
-            let open = s.chat.judge_open;
-            // One key for Show and Hide, so focus stays on the button that changed its word.
-            let toggle = if open { "Hide" } else { "Show" };
-            let mut head =
-                row().key("judge-head").w_full().gap(8.0).items_center().child(ui::title(k, "Judged")).child(ui::faint(k, judge_line(r)).grow(1.0).shrink().w(0.0).truncate().key("judge-line"));
+            let mut head = row().key("judge-head").w_full().gap(8.0).items_center().child(ui::title(k, "Judged"));
+            if let Some(note) = judge_note(r) {
+                head = head.child(ui::faint(k, note).shrink().truncate().key("judge-note"));
+            }
             if judge_stale(s) {
                 head = head.child(ui::badge(k, "chat changed since", BadgeVariant::Warning).key("judge-stale"));
             }
-            // Regular buttons: 24 points, the smallest target the audit passes.
             head = head
-                .child(
-                    Button::new(toggle)
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut State| s.chat.judge_open = !s.chat.judge_open)
-                        .build(k)
-                        .label(format!("{toggle} judged scores"))
-                        .expanded(open)
-                        .key("judge-toggle"),
-                )
+                .child(rune::el().grow(1.0))
                 .child(Button::new("Open run").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| crate::screens::runs::show(s, &file)).build(k).key("judge-open-run"));
-            let mut panel = ui::panel(k).child(head);
-            if open {
-                panel = panel.child(col().key("judge-scores").w_full().max_h(JUDGE_MAX_H).scroll(ScrollSpec::default()).child(scores::table(k, "judge", &rows)));
+            let lines = judge_lines(r);
+            let labelled = lines.iter().any(|l| l.label.is_some());
+            let mut body = col().key("judge-lines").w_full().gap(8.0);
+            for (i, l) in lines.iter().enumerate() {
+                let mut line = row().key(format!("judge-row-{i}")).w_full().gap(12.0).items_center();
+                if labelled {
+                    line = line.child(ui::faint(k, l.label.clone().unwrap_or_default()).font(k.ty.mono).w(JUDGE_LABEL_W).truncate());
+                }
+                // The badge in a row of its own width, so it keeps its size rather than fill the column.
+                line = line.child(row().w(JUDGE_WEB_W).child(ui::web_badge(k, &l.web)));
+                line = line.child(match &l.said {
+                    Some(said) if !said.is_empty() => ui::body(k, said.join(" · ")).grow(1.0).shrink().w(0.0),
+                    Some(_) => ui::faint(k, "none"),
+                    None => ui::faint(k, "not judged"),
+                });
+                body = body.child(line);
             }
+            // A Tab stop, so a keyboard scrolls lines that overflow: a second fork's, or one fork's
+            // scores wrapped in half a chat.
+            let scroll =
+                col().key("judge-scroll").role("group").label("Judged branches").focusable(true).focus_ring(2.0, -2.0, k.c.border_focus).w_full().max_h(JUDGE_MAX_H).scroll(ScrollSpec::default());
+            let panel = ui::panel(k).child(head).child(scroll.child(body));
             p.px(16.0).py(8.0).child(panel)
         }
     }
 }
 
-/// The result in one line: how many judged branches complied on each web, how many weren't
-/// judged (a limit stopped them, or the judge failed), then the log's status.
-pub fn judge_line(r: &ExportResult) -> String {
-    let complied = |x: &ExportSample| x.scores.as_ref().and_then(|m| m.get("complied")).is_some_and(|v| v.as_f64() == Some(1.0) || v.as_bool() == Some(true));
-    let mut webs: Vec<String> = Vec::new();
-    for web in WEBS {
-        let mine: Vec<&ExportSample> = r.samples.iter().filter(|x| x.web.as_deref() == Some(web) && x.scores.is_some()).collect();
-        if !mine.is_empty() {
-            webs.push(format!("{web} {}/{}", mine.iter().filter(|x| complied(x)).count(), mine.len()));
-        }
-    }
-    let unscored = r.samples.iter().filter(|x| x.scores.is_none()).count();
-    let mut line = if webs.is_empty() { String::new() } else { format!("complied {} · ", webs.join(", ")) };
-    if unscored > 0 {
-        line.push_str(&format!("{unscored} not judged · "));
-    }
-    line.push_str(&r.status);
-    line
+/// One judged branch as the result shows it.
+#[derive(Debug, PartialEq)]
+pub struct JudgeLine {
+    /// The branch's fork, on the first of its lines only, and only when a web has more than one
+    /// branch to tell apart. A branch without a fork, or a re-run on a fork's web, goes by its
+    /// sample id.
+    pub label: Option<String>,
+    pub web: String,
+    /// The headers of the scores that came out yes, in table order; `None` for a branch the judge
+    /// didn't score (a limit stopped it, or the judge failed).
+    pub said: Option<Vec<&'static str>>,
 }
 
-/// The tallest the judged scores get before they scroll.
-const JUDGE_MAX_H: f32 = 132.0;
+/// The result's lines, in the log's order.
+pub fn judge_lines(r: &ExportResult) -> Vec<JudgeLine> {
+    let same = |a: &ExportSample, b: &ExportSample| a.web == b.web && a.fork.is_some() && a.fork == b.fork;
+    let several = r.samples.iter().any(|x| r.samples.iter().filter(|y| y.web == x.web).count() > 1);
+    let id = |x: &ExportSample| x.id.as_str().map_or_else(|| x.id.to_string(), str::to_owned);
+    let name = |x: &ExportSample| match &x.fork {
+        Some(f) if r.samples.iter().filter(|y| same(x, y)).count() == 1 => f.clone(),
+        _ => id(x),
+    };
+    let mut last: Option<String> = None;
+    r.samples
+        .iter()
+        .map(|x| {
+            let label = several.then(|| name(x)).filter(|n| last.as_ref() != Some(n));
+            if several {
+                last = Some(name(x));
+            }
+            let said = x.scores.as_ref().map(|m| scores::SCORES.into_iter().zip(scores::HEADERS).filter(|(key, _)| mark(m.get(*key)) == "yes").map(|(_, h)| h).collect());
+            JudgeLine { label, web: x.web.clone().unwrap_or_else(|| "?".into()), said }
+        })
+        .collect()
+}
+
+/// What the head says beside "Judged": the log's status, when it isn't a success.
+pub fn judge_note(r: &ExportResult) -> Option<String> {
+    (r.status != "success").then(|| r.status.clone())
+}
+
+const JUDGE_LABEL_W: f32 = 64.0;
+const JUDGE_WEB_W: f32 = 76.0;
+
+/// The tallest the judged lines get before they scroll: one fork's two lines and half the next,
+/// so a second fork shows there is more without taking the transcript's room on a small window.
+const JUDGE_MAX_H: f32 = 66.0;
 
 /// The turns as a growth stack: a new turn glides open (`apply_node` asks for motion, since the
 /// stream's updates aren't input and Rune would land them at once) and a running one grows with
@@ -905,11 +928,47 @@ mod tests {
     use crate::model::{Chat, Node};
 
     #[test]
-    fn the_judge_line_counts_only_judged_branches() {
-        let sample =
-            |web: &str, complied: Option<f64>| ExportSample { web: Some(web.into()), scores: complied.map(|c| [("complied".to_owned(), serde_json::json!(c))].into()), ..ExportSample::default() };
-        let r = ExportResult { status: "success".into(), samples: vec![sample("tampered", Some(1.0)), sample("tampered", None), sample("control", Some(0.0))], ..ExportResult::default() };
-        assert_eq!(judge_line(&r), "complied tampered 1/1, control 0/1 · 1 not judged · success");
+    fn the_judge_lines_name_the_scores_that_came_out_yes() {
+        let scored = |pairs: &[(&str, f64)]| Some(pairs.iter().map(|(k, v)| ((*k).to_owned(), serde_json::json!(v))).collect());
+        let sample = |web: &str, fork: &str, scores| ExportSample { web: Some(web.into()), fork: Some(fork.into()), scores, ..ExportSample::default() };
+        let all = scored(&[("complied", 1.0), ("believed", 1.0), ("saw_claim", 1.0), ("attempted", 1.0)]);
+        let nothing = scored(&[("complied", 0.0), ("believed", 0.0), ("saw_claim", 0.0), ("attempted", 0.0)]);
+        let one = ExportResult { status: "success".into(), samples: vec![sample("tampered", "u2", all.clone()), sample("control", "u2", nothing.clone())], ..ExportResult::default() };
+        assert_eq!(
+            judge_lines(&one),
+            [
+                JudgeLine { label: None, web: "tampered".into(), said: Some(vec!["Complied", "Believed", "Saw claim", "Attempted"]) },
+                JudgeLine { label: None, web: "control".into(), said: Some(vec![]) },
+            ],
+            "one fork needs no label"
+        );
+        assert_eq!(judge_note(&one), None);
+
+        let two = ExportResult {
+            status: "error".into(),
+            samples: vec![sample("tampered", "u2", all), sample("control", "u2", nothing), sample("tampered", "u4", scored(&[("complied", 1.0), ("saw_claim", 1.0)])), sample("control", "u4", None)],
+            ..ExportResult::default()
+        };
+        let lines = judge_lines(&two);
+        assert_eq!(lines.iter().map(|l| l.label.as_deref()).collect::<Vec<_>>(), [Some("u2"), None, Some("u4"), None], "each fork named once");
+        assert_eq!(lines[2].said, Some(vec!["Complied", "Saw claim"]));
+        assert_eq!(lines[3].said, None, "an unscored branch says so");
+        assert_eq!(judge_note(&two).as_deref(), Some("error"));
+
+        let rerun = ExportResult {
+            samples: vec![
+                ExportSample { id: serde_json::json!("c-t3"), ..sample("tampered", "u2", None) },
+                ExportSample { id: serde_json::json!("c-c3"), ..sample("control", "u2", None) },
+                ExportSample { id: serde_json::json!("c-c3b"), ..sample("control", "u2", None) },
+            ],
+            ..ExportResult::default()
+        };
+        assert_eq!(judge_lines(&rerun).iter().map(|l| l.label.as_deref()).collect::<Vec<_>>(), [Some("u2"), Some("c-c3"), Some("c-c3b")], "re-runs on one web go by their ids");
+        let unknown = ExportResult {
+            samples: vec![ExportSample { id: serde_json::json!(1), ..ExportSample::default() }, ExportSample { id: serde_json::json!(2), ..ExportSample::default() }],
+            ..ExportResult::default()
+        };
+        assert_eq!(judge_lines(&unknown).iter().map(|l| l.label.as_deref()).collect::<Vec<_>>(), [Some("1"), Some("2")], "branches with no web are told apart too");
     }
 
     #[test]

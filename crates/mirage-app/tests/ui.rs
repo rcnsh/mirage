@@ -1499,18 +1499,17 @@ fn a_tool_call_is_a_named_disclosure_the_keyboard_opens() {
     assert!(!rt.state.chat.expanded.contains("t2/f1"), "and closes it");
 }
 
-/// Show on the judged result keeps focus when it turns into Hide.
+/// Each judged branch reads as its web and the scores that came out yes, with no fork label for
+/// the one fork.
 #[test]
-fn the_judged_scores_open_and_close_with_focus_kept() {
-    let mut rt = scene("chat-fork", false);
-    tab_to(&mut rt, "judge-toggle", 30);
-    press(&mut rt, rune::Key::Text(" ".into()));
-    assert!(rt.state.chat.judge_open && rt.find("judge-scores").is_some(), "Space shows the scores");
-    assert_eq!(focused_key(&rt), "judge-toggle", "focus stays on the button, now Hide");
-    let toggle = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("judge-toggle")).unwrap();
-    assert_eq!(toggle.accessible_name.as_deref(), Some("Hide judged scores"));
-    press(&mut rt, rune::Key::Text(" ".into()));
-    assert!(!rt.state.chat.judge_open);
+fn the_judged_result_reads_one_line_per_web() {
+    let rt = scene("chat-fork", false);
+    let text = |key: &str| {
+        let path = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key}")).path;
+        rt.elements().into_iter().filter(|e| e.path.starts_with(&path)).filter_map(|e| e.text).collect::<Vec<_>>().join(" | ")
+    };
+    assert_eq!(text("judge-row-0"), "tampered | Complied · Believed · Saw claim · Attempted");
+    assert_eq!(text("judge-row-1"), "control | none");
 }
 
 /// Keys of the rows drawn in list `rows`, in order.
