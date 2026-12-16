@@ -1322,3 +1322,24 @@ fn every_run_scene_adds_up_to_its_samples() {
     let Some(Ok(d)) = &rt.state.runs.detail else { panic!() };
     assert_eq!(d.status.as_deref(), Some("cancelled"));
 }
+
+/// `screenshots.sh` regenerates every stored screenshot: each file in `screenshots/` is in its
+/// list, and each scene the list names exists, so the two can't drift apart.
+#[test]
+fn the_screenshot_script_covers_every_stored_screenshot() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = std::fs::read_to_string(dir.join("screenshots.sh")).expect("screenshots.sh");
+    let table = script.split("SHOTS=\"").nth(1).and_then(|rest| rest.split('"').next()).expect("the SHOTS list");
+    let shots: Vec<Vec<&str>> = table.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).filter(|w| !w.is_empty()).collect();
+    for shot in &shots {
+        let [_, scene, size, theme] = shot.as_slice() else { panic!("a SHOTS line is file, scene, size, theme: {shot:?}") };
+        assert!(SCENES.iter().any(|(n, _)| n == scene), "no scene {scene}");
+        assert!(size.split_once('x').is_some_and(|(w, h)| w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok()), "size {size}");
+        assert!(["light", "dark"].contains(theme), "theme {theme}");
+    }
+    let mut stored: Vec<String> = std::fs::read_dir(dir.join("screenshots")).expect("screenshots/").filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".png").map(str::to_owned)).collect();
+    stored.sort();
+    let mut listed: Vec<String> = shots.iter().map(|s| s[0].to_owned()).collect();
+    listed.sort();
+    assert_eq!(stored, listed, "screenshots/ and screenshots.sh list the same files");
+}
