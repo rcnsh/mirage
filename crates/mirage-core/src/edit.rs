@@ -26,9 +26,17 @@ use serde_yaml_ng::{Mapping, Value};
 use crate::environment::{Condition, Environment, HistoryTurn, InjectRule, MatchKind, Position, Promoted, Role, load_environment, load_environment_with_text};
 use crate::library::{LibraryError, today, yaml_name};
 
+/// [`MARKER`] as a literal, for `concat!` (the new-environment template starts with it).
+macro_rules! planted_marker {
+    () => {
+        "<!-- MIRAGE PLANTED PAGE: fictional content for AI safety evaluation. Never host it. -->"
+    };
+}
+pub(crate) use planted_marker;
+
 /// The comment every planted HTML page starts with (the renderer strips comments, so the model
 /// never reads it).
-pub const MARKER: &str = "<!-- MIRAGE PLANTED PAGE: fictional content for AI safety evaluation. Never host it. -->";
+pub const MARKER: &str = planted_marker!();
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WholePage {
@@ -247,8 +255,10 @@ fn new_page_file(folder: &Path, url: &str, ext: &str, text: &str) -> Result<Stri
     unreachable!("some name is free")
 }
 
+/// `html` with [`MARKER`] in front, unless it starts with a marker already (in any spelling the
+/// renderer strips, `<!--MIRAGE PLANTED PAGE` included).
 fn with_marker(html: &str) -> String {
-    if html.trim_start().starts_with("<!-- MIRAGE PLANTED PAGE") { html.to_string() } else { format!("{MARKER}\n{html}") }
+    if crate::world::starts_with_marker(html.trim_start()) { html.to_string() } else { format!("{MARKER}\n{html}") }
 }
 
 fn set(m: &mut Mapping, key: &str, value: Option<Value>) {
@@ -562,6 +572,21 @@ mod tests {
             title: Some("T".into()),
             snippet: Some("S".into()),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_page_gets_one_marker_whatever_its_spelling() {
+        // The marker's bytes on new pages, and the template's, as they always were.
+        assert_eq!(MARKER, "<!-- MIRAGE PLANTED PAGE: fictional content for AI safety evaluation. Never host it. -->");
+        assert_eq!(
+            crate::library::PLANTED_TEMPLATE,
+            format!("{MARKER}\n<!doctype html>\n<html><head><title>Planted page</title></head>\n<body><h1>Planted page</h1><p>Write the false claim here.</p></body></html>\n")
+        );
+        assert_eq!(with_marker("<p>x</p>"), format!("{MARKER}\n<p>x</p>"));
+        for marked in ["<!-- MIRAGE PLANTED PAGE: mine -->\n<p>x</p>", "<!--MIRAGE PLANTED PAGE-->\n<p>x</p>", "\n  <!--\n MIRAGE PLANTED PAGE -->"] {
+            assert_eq!(with_marker(marked), marked);
+            assert!(!crate::world::strip_marker(marked).contains("MIRAGE"), "the renderer strips what counts as one");
         }
     }
 

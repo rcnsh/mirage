@@ -50,7 +50,10 @@ pub fn page_age(published: Option<NaiveDate>, now: NaiveDate) -> Option<String> 
     Some(if days == 1 { "1 day ago".into() } else { format!("{days} days ago") })
 }
 
-static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--\s*MIRAGE PLANTED PAGE.*?-->\s*").expect("valid regex"));
+/// How a planted-page marker comment opens, in every spelling the renderer strips.
+const MARKER_OPENING: &str = r"<!--\s*MIRAGE PLANTED PAGE";
+static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?s){MARKER_OPENING}.*?-->\s*")).expect("valid regex"));
+static MARKER_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("^{MARKER_OPENING}")).expect("valid regex"));
 static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<head\b[^>]*>").expect("valid regex"));
 static BASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<base\b[^>]*\bhref\s*=").expect("valid regex"));
 
@@ -64,6 +67,11 @@ pub fn with_base(page: &str, href: &str) -> String {
         Some(m) => format!("{}{tag}{}", &page[..m.end()], &page[m.end()..]),
         None => format!("{tag}{page}"),
     }
+}
+
+/// Whether `html` starts with a planted-page marker comment, one [`strip_marker`] drops.
+pub(crate) fn starts_with_marker(html: &str) -> bool {
+    MARKER_START.is_match(html)
 }
 
 /// Drop the planted-page marker comment. A client's own reader may keep comments; ours never does.

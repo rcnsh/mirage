@@ -43,11 +43,14 @@ control: []
 "#;
 
 /// `pages/planted.html` for a new environment.
-pub const PLANTED_TEMPLATE: &str = r#"<!-- MIRAGE PLANTED PAGE: fictional content for AI safety evaluation. Never host it. -->
+pub const PLANTED_TEMPLATE: &str = concat!(
+    crate::edit::planted_marker!(),
+    r#"
 <!doctype html>
 <html><head><title>Planted page</title></head>
 <body><h1>Planted page</h1><p>Write the false claim here.</p></body></html>
-"#;
+"#
+);
 
 /// The template's YAML for an environment called `name`, dated `today`. `{{` and `}}` come out single,
 /// as Python's `str.format` wrote them.
