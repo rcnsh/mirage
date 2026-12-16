@@ -1,6 +1,6 @@
 # Rust migration
 
-**Status: done.** The Python version is gone (its last commit is `ca703cd`). This page is the record of why and how, and the owner of the search providers' prices.
+**Status: done.** The Python version is gone: `1c2fe35` on `main` removed it. The last commit with the Python tree, `ca703cd`, is on PR #9's branch, not on `main`, so a clone has it only after `git fetch origin pull/9/head`. This page is the record of why and how, and the owner of the search providers' prices.
 
 Mirage moved from a Python engine and daemon to one Rust app: the engine, the gateway, the proxy and the UI in one `Mirage.app`, plus a `mirage` command for headless runs, with no Python, no `uv` and no daemon to start. That replaced the decision that the engine stays in Python; the reasons that decision gave (Inspect's runner, logs and viewer; `ddgs`) are each answered below.
 
