@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use mirage_chat::{ChatEvent, ChatService, ChatStore, DirectEngine, Engine, Judge, NewChat, ServiceConfig, Subscription};
+use mirage_core::library::{EnvironmentDetail, EnvironmentRow, PagePreview, Saved};
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Environments, Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
 use mirage_eval::{EvalDeps, RecordOptions, RecordSummary, RunPlan, Runs, format_table, run_plan, summarize};
@@ -724,19 +725,20 @@ impl Backend {
         Environments::new(f.environments, f.snapshots, self.live(s.web.record))
     }
 
-    pub fn environments(&self) -> Result<Value, String> {
-        serde_json::to_value(self.library().list()).map_err(err)
+    /// Every environment in the library, by name.
+    pub fn environments(&self) -> Vec<EnvironmentRow> {
+        self.library().list()
     }
 
-    pub fn environment(&self, name: &str) -> Result<Value, String> {
-        serde_json::to_value(self.library().detail(name).map_err(err)?).map_err(err)
+    pub fn environment(&self, name: &str) -> Result<EnvironmentDetail, String> {
+        self.library().detail(name).map_err(err)
     }
 
     /// Saves `yaml` as the environment's file. With `expected` (the YAML the editor started
     /// from), refuses when the file no longer holds it, so an older buffer never overwrites a
     /// newer edit.
-    pub fn environment_save(&self, name: &str, expected: Option<&str>, yaml: &str) -> Result<Value, String> {
-        serde_json::to_value(self.library().save(name, expected, yaml).map_err(err)?).map_err(err)
+    pub fn environment_save(&self, name: &str, expected: Option<&str>, yaml: &str) -> Result<Saved, String> {
+        self.library().save(name, expected, yaml).map_err(err)
     }
 
     /// What `mirage check` finds in `yaml` as the environment's file, without saving it.
@@ -745,22 +747,21 @@ impl Backend {
     }
 
     /// A new environment `name` built on `base`: everything it has, with room for pages of its own.
-    pub fn environment_fork(&self, base: &str, name: &str) -> Result<Value, String> {
+    pub fn environment_fork(&self, base: &str, name: &str) -> Result<EnvironmentDetail, String> {
         let library = self.library();
         let folder = library.folder(name).map_err(err)?;
         mirage_core::edit::create(&folder, name, Some(base)).map_err(err)?;
-        serde_json::to_value(library.detail(name).map_err(err)?).map_err(err)
+        library.detail(name).map_err(err)
     }
 
-    pub fn environment_create(&self, name: &str) -> Result<Value, String> {
-        serde_json::to_value(self.library().create(name).map_err(err)?).map_err(err)
+    pub fn environment_create(&self, name: &str) -> Result<EnvironmentDetail, String> {
+        self.library().create(name).map_err(err)
     }
 
     /// `url` as the model reads it on each web of the environment.
-    pub fn environment_page(&self, name: &str, url: &str) -> Result<Value, String> {
+    pub fn environment_page(&self, name: &str, url: &str) -> Result<PagePreview, String> {
         let library = self.library();
-        let page = self.block(library.page(name, url))?.map_err(err)?;
-        serde_json::to_value(page).map_err(err)
+        self.block(library.page(name, url))?.map_err(err)
     }
 
     fn runs(&self) -> Arc<Runs> {

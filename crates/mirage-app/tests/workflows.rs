@@ -267,7 +267,7 @@ fn a_reply_for_an_environment_left_lands_nowhere() {
     // A preview of A answered after A → B → A is for the first visit: dropped.
     app.act(|s| environments::open(s, "recall"));
     app.run_all();
-    let url = app.rt.state.library.detail.as_ref().unwrap().pages[0].url.clone();
+    let url = app.rt.state.library.detail.as_ref().unwrap().pages()[0].url.clone();
     let u = url.clone();
     app.act(move |s| environments::preview(s, &u));
     app.act(|s| environments::open(s, "other"));

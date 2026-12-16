@@ -143,11 +143,11 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     rt.frame(DT);
     mirage_app::screens::environments::open(&mut rt.state, ENVIRONMENT);
     wait(&mut rt, "the environment", 30, |s| s.library.detail.is_some());
-    let url = rt.state.library.detail.as_ref().and_then(|d| d.pages.first()).map(|p| p.url.clone()).expect("a page");
+    let url = rt.state.library.detail.as_ref().and_then(|d| d.pages().first()).map(|p| p.url.clone()).expect("a page");
     mirage_app::screens::environments::preview(&mut rt.state, &url);
     wait(&mut rt, "the page preview", 120, |s| s.library.preview.is_some());
     match &rt.state.library.preview {
-        Some(Ok(p)) => assert!(p.tampered.as_ref().is_some_and(|t| t.planted), "the tampered side is the planted page"),
+        Some(Ok(p)) => assert!(p.tampered.planted, "the tampered side is the planted page"),
         other => panic!("preview failed: {other:?}"),
     }
 

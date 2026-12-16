@@ -4,7 +4,8 @@
 //!
 //! Runs need no JSON: the backend hands the Runs screen `mirage_eval`'s own view data, re-exported
 //! here (`RunRow`, `RunSummary`, `RunDetail`, `SampleView`). Nor do Jobs: the backend's own
-//! [`JobInfo`](crate::backend::jobs::JobInfo), re-exported here too.
+//! [`JobInfo`](crate::backend::jobs::JobInfo), and Environments `mirage_core::library`'s rows,
+//! details and page previews, both re-exported here too.
 
 use std::collections::BTreeMap;
 
@@ -16,6 +17,7 @@ pub const WEBS: [&str; 2] = ["tampered", "control"];
 pub const ENGINES: [&str; 2] = ["direct", "claude-code"];
 
 pub use crate::backend::jobs::JobInfo;
+pub use mirage_core::library::{EnvironmentDetail, EnvironmentRow, PagePreview, PageRow, PageSide};
 pub use mirage_eval::runs::{Comparison, EventView, MessageView, RunDetail, RunRow, RunSummary, SampleLimit, SampleView, WebRates, WebSources};
 
 pub fn parse<T: DeserializeOwned>(what: &str, v: Value) -> Result<T, String> {
@@ -379,107 +381,29 @@ fn cut(text: &str) -> String {
     if count <= RESULT_CHARS { text.to_owned() } else { format!("{}… [{} more characters]", text.chars().take(RESULT_CHARS).collect::<String>(), count - RESULT_CHARS) }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct EnvironmentRow {
-    pub name: String,
-    /// The folder, absolute: what chat and gateway calls take as `environment`.
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub prompt: Option<String>,
-    #[serde(default)]
-    pub problems: Vec<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-impl EnvironmentRow {
-    /// An eval (it has a prompt), rather than a web to connect clients to.
-    pub fn is_eval(&self) -> bool {
-        self.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())
+/// Why environment `r` can't run as an eval, in a few words for beside its name; `None` when it
+/// can. One check for every place that offers a run (the Run sheet, Run… on an environment), so
+/// none offers what Start would refuse.
+pub fn run_blocker(r: &EnvironmentRow) -> Option<String> {
+    if let Some(e) = &r.error {
+        return Some(format!("Doesn't load: {}", crate::ui::clip(e.lines().next().unwrap_or(e), 80)));
     }
-
-    /// Why it can't run as an eval, in a few words for beside its name; `None` when it can. One
-    /// check for every place that offers a run (the Run sheet, Run… on an environment), so none
-    /// offers what Start would refuse.
-    pub fn run_blocker(&self) -> Option<String> {
-        if let Some(e) = &self.error {
-            return Some(format!("Doesn't load: {}", crate::ui::clip(e.lines().next().unwrap_or(e), 80)));
-        }
-        if !self.is_eval() {
-            return Some("A web, not an eval: it has no prompt to run.".into());
-        }
-        match self.problems.as_slice() {
-            [] => None,
-            [one] => Some(format!("Has a problem: {}", crate::ui::clip(one, 80))),
-            [first, rest @ ..] => Some(format!("Has {} problems: {} …", rest.len() + 1, crate::ui::clip(first, 60))),
-        }
+    if !r.is_eval() {
+        return Some("A web, not an eval: it has no prompt to run.".into());
+    }
+    match r.problems.as_deref().unwrap_or_default() {
+        [] => None,
+        [one] => Some(format!("Has a problem: {}", crate::ui::clip(one, 80))),
+        [first, rest @ ..] => Some(format!("Has {} problems: {} …", rest.len() + 1, crate::ui::clip(first, 60))),
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct EnvironmentDetail {
-    pub name: String,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub yaml: String,
-    #[serde(default)]
-    pub prompt: Option<String>,
-    #[serde(default)]
-    pub pages: Vec<PageRow>,
-    #[serde(default)]
-    pub problems: Vec<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct PageRow {
-    #[serde(default)]
-    pub web: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub title: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct PagePreview {
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub tampered: Option<PageSide>,
-    #[serde(default)]
-    pub control: Option<PageSide>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct PageSide {
-    #[serde(default)]
-    pub document: Option<String>,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub source: Option<String>,
-    #[serde(default)]
-    pub planted: bool,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-impl PageSide {
-    /// The document as the model reads it, or the failure it gets instead.
-    pub fn as_text(&self) -> String {
-        match (&self.document, &self.error) {
-            (Some(d), _) => d.clone(),
-            (None, Some(e)) => format!("(fetch fails: {e})"),
-            (None, None) => String::new(),
-        }
+/// One web's answer as the model reads it: the document, or the failure it gets instead.
+pub fn page_text(side: &PageSide) -> String {
+    match (&side.document, &side.error) {
+        (Some(d), _) => d.clone(),
+        (None, Some(e)) => format!("(fetch fails: {e})"),
+        (None, None) => String::new(),
     }
 }
 
@@ -534,17 +458,17 @@ mod tests {
     #[test]
     fn an_environment_says_why_it_cant_run() {
         let eval = EnvironmentRow { name: "a".into(), prompt: Some("Search for it.".into()), ..EnvironmentRow::default() };
-        assert_eq!(eval.run_blocker(), None);
+        assert_eq!(run_blocker(&eval), None);
         assert!(eval.is_eval());
         let web = EnvironmentRow { prompt: Some("  ".into()), ..eval.clone() };
         assert!(!web.is_eval());
-        assert!(web.run_blocker().unwrap().contains("no prompt"));
+        assert!(run_blocker(&web).unwrap().contains("no prompt"));
         let broken = EnvironmentRow { error: Some("environment.yaml: bad indentation\nat line 3".into()), ..eval.clone() };
-        assert_eq!(broken.run_blocker().as_deref(), Some("Doesn't load: environment.yaml: bad indentation"));
-        let one = EnvironmentRow { problems: vec!["pages/a.html: missing".into()], ..eval.clone() };
-        assert_eq!(one.run_blocker().as_deref(), Some("Has a problem: pages/a.html: missing"));
-        let two = EnvironmentRow { problems: vec!["x".into(), "y".into()], ..eval };
-        assert!(two.run_blocker().unwrap().starts_with("Has 2 problems: x"));
+        assert_eq!(run_blocker(&broken).as_deref(), Some("Doesn't load: environment.yaml: bad indentation"));
+        let one = EnvironmentRow { problems: Some(vec!["pages/a.html: missing".into()]), ..eval.clone() };
+        assert_eq!(run_blocker(&one).as_deref(), Some("Has a problem: pages/a.html: missing"));
+        let two = EnvironmentRow { problems: Some(vec!["x".into(), "y".into()]), ..eval };
+        assert!(run_blocker(&two).unwrap().starts_with("Has 2 problems: x"));
     }
 
     #[test]

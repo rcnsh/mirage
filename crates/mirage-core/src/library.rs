@@ -103,7 +103,7 @@ pub fn scaffold(folder: &Path, name: &str, today: NaiveDate) -> Result<(), Libra
 }
 
 /// One environment in the list. An environment that doesn't load has only `name`, `path` and `error`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct EnvironmentRow {
     /// The folder's name.
     pub name: String,
@@ -126,6 +126,13 @@ pub struct EnvironmentRow {
     pub error: Option<String>,
 }
 
+impl EnvironmentRow {
+    /// An eval (it has a prompt), rather than a web to connect clients to.
+    pub fn is_eval(&self) -> bool {
+        self.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())
+    }
+}
+
 /// Planted pages on each web.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct PageCounts {
@@ -146,6 +153,37 @@ pub struct EnvironmentDetail {
     pub error: Option<String>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub loaded: Option<Loaded>,
+}
+
+impl EnvironmentDetail {
+    /// Its prompt, when it loads.
+    pub fn prompt(&self) -> Option<&str> {
+        self.loaded.as_ref().map(|l| l.prompt.as_str())
+    }
+
+    /// Its planted pages, tampered web first; none when it doesn't load.
+    pub fn pages(&self) -> &[PageRow] {
+        self.loaded.as_ref().map_or(&[], |l| &l.pages)
+    }
+
+    /// What `mirage check` finds; nothing when it doesn't load (`error` says why).
+    pub fn problems(&self) -> &[String] {
+        self.loaded.as_ref().map_or(&[], |l| &l.problems)
+    }
+
+    /// The environment as the list shows it, page counts left out.
+    pub fn row(&self) -> EnvironmentRow {
+        EnvironmentRow {
+            name: self.name.clone(),
+            path: self.path.clone(),
+            id: self.loaded.as_ref().map(|l| l.id.clone()),
+            now: self.loaded.as_ref().map(|l| l.now.clone()),
+            prompt: self.prompt().map(str::to_owned),
+            pages: None,
+            problems: self.loaded.as_ref().map(|l| l.problems.clone()),
+            error: self.error.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -200,7 +238,7 @@ pub struct PagePreview {
 }
 
 /// One web's answer: a document, or the fetch error the model would get.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PageSide {
     /// The text the model reads.
     #[serde(skip_serializing_if = "Option::is_none")]

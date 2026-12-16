@@ -3,7 +3,7 @@
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Markdown, Menu, SegmentedControl, Spinner, TextInput};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::model::*;
 use crate::screens::{chat, jobs, run_sheet};
@@ -49,8 +49,8 @@ pub struct Checked {
 }
 
 /// The folder an environment's draft is kept under: two libraries can hold the same name.
-fn folder_of(s: &State, d: &EnvironmentDetail) -> String {
-    d.path.clone().unwrap_or_else(|| s.environment_path(&d.name))
+fn folder_of(d: &EnvironmentDetail) -> String {
+    d.path.clone()
 }
 
 /// The YAML the editor's text started from: what a save expects the file to hold.
@@ -74,7 +74,7 @@ fn stash(s: &mut State) {
     let Some(d) = s.library.detail.clone() else { return };
     let base = base(s).to_owned();
     if s.library.yaml.text != base {
-        let key = folder_of(s, &d);
+        let key = folder_of(&d);
         s.library.drafts.insert(key, Draft { text: s.library.yaml.text.clone(), base });
     }
 }
@@ -110,7 +110,7 @@ pub fn open(s: &mut State, name: &str) {
     let want = name.to_owned();
     s.net_for(
         |s| s.library.shown,
-        move |b| b.environment(&want).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
+        move |b| b.environment(&want),
         |s, _, r| match r {
             Ok(d) => arrive(s, d),
             Err(e) => s.library.error = Some(e),
@@ -141,7 +141,7 @@ pub fn web_changed(s: &mut State) {
 fn arrive(s: &mut State, d: EnvironmentDetail) {
     let first = s.library.detail.as_ref().map(|x| &x.name) != Some(&d.name);
     if first {
-        let key = folder_of(s, &d);
+        let key = folder_of(&d);
         let (text, base) = match s.library.drafts.remove(&key) {
             Some(draft) => (draft.text, draft.base),
             None => (d.yaml.clone(), d.yaml.clone()),
@@ -185,7 +185,7 @@ fn save(s: &mut State, then: Option<DiskAction>) {
     }
     let text = s.library.yaml.text.clone();
     let expected = base(s).to_owned();
-    let folder = s.library.detail.as_ref().map(|d| folder_of(s, d)).unwrap_or_default();
+    let folder = s.library.detail.as_ref().map(folder_of).unwrap_or_default();
     let ticket = s.library.shown;
     s.library.saving = true;
     let (target, written) = (name.clone(), text.clone());
@@ -210,7 +210,7 @@ fn save(s: &mut State, then: Option<DiskAction>) {
             s.library.save_message = Some(match r {
                 Ok(v) => {
                     s.library.base = Some(text.clone());
-                    let problems: Vec<String> = v.get("problems").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();
+                    let problems = v.problems;
                     if let Some(action) = then {
                         perform(s, action);
                     }
@@ -279,7 +279,7 @@ fn fork(s: &mut State) {
     let ticket = s.library.shown;
     let shown = base.clone();
     s.net(
-        move |b| b.environment_fork(&base, &name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
+        move |b| b.environment_fork(&base, &name),
         move |s, tx, r| match r {
             // Another environment is shown now: list the fork without taking the user to it.
             Ok(d) if s.library.shown != ticket => {
@@ -308,7 +308,7 @@ fn create(s: &mut State) {
         return;
     }
     s.net(
-        move |b| b.environment_create(&name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
+        move |b| b.environment_create(&name),
         |s, _, r| match r {
             Ok(d) => {
                 s.library.new_name = rune::TextEdit::new("");
@@ -340,7 +340,7 @@ pub fn preview(s: &mut State, url: &str) {
     let page = url.to_owned();
     s.net_for(
         |s| s.library.shown,
-        move |b| b.environment_page(&name, &page).and_then(|v| parse::<PagePreview>("page", v)),
+        move |b| b.environment_page(&name, &page),
         move |s, _, r| {
             if s.library.preview_url.as_deref() != Some(want.as_str()) {
                 return; // a slow preview for a page no longer shown
@@ -355,8 +355,7 @@ pub fn preview(s: &mut State, url: &str) {
 }
 
 pub fn set_diff(s: &mut State, p: &PagePreview) {
-    let side = |x: &Option<PageSide>| x.as_ref().map(PageSide::as_text).unwrap_or_default();
-    let mut diff = DiffState::new(vec![FileDiff::from_texts("control → tampered", &side(&p.control), &side(&p.tampered))]);
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("control → tampered", &page_text(&p.control), &page_text(&p.tampered))]);
     diff.set_mode(DiffMode::Split);
     s.library.diff = diff;
 }
@@ -435,8 +434,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         // Said in words as well as red, so it reads without its colour.
         if r.error.is_some() {
             item = item.trailing(ui::problem_mark(k, "doesn't load"));
-        } else if !r.problems.is_empty() {
-            item = item.trailing(ui::problem_mark(k, if r.problems.len() == 1 { "1 problem" } else { "problems" }));
+        } else if let Some(problems) = r.problems.as_ref().filter(|p| !p.is_empty()) {
+            item = item.trailing(ui::problem_mark(k, if problems.len() == 1 { "1 problem" } else { "problems" }));
         }
         ld = ld.item(item);
     }
@@ -458,7 +457,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
     menu = menu.item(act("Open", "environment-open", n(open)));
     // Offered only when it can run (the detail says why not); the one open with unsaved edits
     // asks first.
-    if r.run_blocker().is_none() {
+    if run_blocker(r).is_none() {
         // The one open with unsaved edits asks first; another runs as saved, as it shows nothing else.
         menu = menu.item(act("Run…", "environment-run", n(|s, n| if editing(s).as_deref() == Some(n) { on_saved(s, DiskAction::Run) } else { run_sheet::open(s, Some(n)) })));
     }
@@ -499,10 +498,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
         ))
         .separator()
         .item(copy("Copy name", "environment-copy-name", name));
-    if let Some(path) = &r.path {
-        menu = menu.item(copy("Copy folder path", "environment-copy-path", path.clone()));
-    }
-    Some(menu)
+    Some(menu.item(copy("Copy folder path", "environment-copy-path", r.path.clone())))
 }
 
 /// The New chat dialog on Chat, with `name` picked.
@@ -514,7 +510,7 @@ fn new_chat(s: &mut State, name: &str) {
 
 /// A planted page's right-click menu, while its environment is the one shown.
 pub fn page_menu(s: &State, environment: &str, url: &str, menu: Menu) -> Option<Menu> {
-    s.library.detail.as_ref().filter(|d| d.name == environment && s.library.selected.as_deref() == Some(environment) && d.pages.iter().any(|p| p.url == url))?;
+    s.library.detail.as_ref().filter(|d| d.name == environment && s.library.selected.as_deref() == Some(environment) && d.pages().iter().any(|p| p.url == url))?;
     let u = url.to_owned();
     Some(menu.item(act("Preview", "page-preview", move |s| preview(s, &u))).item(copy("Copy URL", "page-copy-url", url)).item(open_in_browser("Open the real page", "page-browse", url)))
 }
@@ -560,9 +556,9 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         return c.child(ui::muted(k, "Pick an environment on the left, or create one."));
     };
     // The detail as a library row, so it is held to the checks the Run sheet makes.
-    let as_row = EnvironmentRow { name: d.name.clone(), path: d.path.clone(), prompt: d.prompt.clone(), problems: d.problems.clone(), error: d.error.clone(), ..Default::default() };
+    let as_row = d.row();
     let eval = as_row.is_eval();
-    let blocker = as_row.run_blocker().filter(|_| eval);
+    let blocker = run_blocker(&as_row).filter(|_| eval);
     // The title line cuts its path to fit; the actions get a row of their own that wraps, so a
     // narrow window never pushes one off. Run… leads on an eval: it's what an edit is for.
     let mut actions = row().key("detail-actions").w_full().gap(8.0).items_center().flex_wrap();
@@ -586,7 +582,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     .items_center()
                     .child(ui::title(k, d.name.clone()).shrink().truncate())
                     .child(if eval { ui::badge(k, "eval", BadgeVariant::Accent) } else { ui::badge(k, "web", BadgeVariant::Subtle) })
-                    .child(ui::faint(k, d.path.clone().unwrap_or_default()).grow(1.0).shrink().w(0.0).truncate()),
+                    .child(ui::faint(k, d.path.clone()).grow(1.0).shrink().w(0.0).truncate()),
             )
             .child(actions)
             .children(blocker.map(|why| ui::faint(k, format!("Can't run yet. {why}")).wrap().key("detail-run-blocker")))
@@ -616,19 +612,19 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     // These are the saved file's problems; with unsaved edits, say so (Check reads the edits).
     let whose = if dirty(s) { "The saved file: " } else { "" };
-    if d.problems.is_empty() && d.error.is_none() {
+    if d.problems().is_empty() && d.error.is_none() {
         c = c.child(row().key("detail-problems").gap(6.0).items_center().child(ui::dot(k.c.success.icon)).child(ui::faint(k, format!("{whose}No problems."))));
     } else {
-        c = c.child(ui::warning(k, &format!("{whose}{}", d.problems.join("\n"))).key("detail-problems"));
+        c = c.child(ui::warning(k, &format!("{whose}{}", d.problems().join("\n"))).key("detail-problems"));
     }
     let mut pages = ui::panel(k).child(ui::title(k, "Pages"));
-    if d.pages.is_empty() {
+    if d.pages().is_empty() {
         pages = pages.child(ui::faint(k, "No planted pages."));
     }
     // One list a keyboard moves through, as every list is: Return previews a page, the Menu key
     // opens its menu.
     let mut rows = Rows::new("page-rows", "Pages").selected(b.preview_url.as_deref());
-    for (i, p) in d.pages.iter().enumerate() {
+    for (i, p) in d.pages().iter().enumerate() {
         let url = p.url.clone();
         let current = b.preview_url.as_deref() == Some(p.url.as_str());
         // The row says what its preview is doing, so a click shows progress where it was made.
@@ -645,8 +641,8 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .w_full()
             .gap(10.0)
             .items_center()
-            .child(col().w(80.0).child(ui::web_badge(k, &p.web)))
-            .child(col().w(70.0).child(ui::badge(k, p.kind.clone(), BadgeVariant::Subtle)))
+            .child(col().w(80.0).child(ui::web_badge(k, p.web.as_str())))
+            .child(col().w(70.0).child(ui::badge(k, p.kind, BadgeVariant::Subtle)))
             .child(text(p.url.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate());
         rows = rows.item(
             Item::new(p.url.clone(), format!("page-{i}"), p.url.clone())
@@ -857,15 +853,13 @@ fn preview_panel(s: &State, k: &Kit) -> El {
         None => p,
         Some(Err(e)) => p.child(ui::error(k, e)),
         Some(Ok(pv)) => {
-            let side = |web: &str, x: &Option<PageSide>| {
-                let mut c = ui::panel(k).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)).children(x.as_ref().map(|x| {
-                    let mut tags = row().gap(6.0).child(ui::faint(k, x.source.clone().unwrap_or_default()));
-                    if x.planted {
-                        tags = tags.child(ui::planted_badge(k));
-                    }
-                    tags
-                })));
-                let doc = x.as_ref().map(PageSide::as_text).unwrap_or_else(|| "(nothing)".into());
+            let side = |web: &str, x: &PageSide| {
+                let mut tags = row().gap(6.0).child(ui::faint(k, x.source.as_ref().and_then(Value::as_str).unwrap_or_default().to_owned()));
+                if x.planted {
+                    tags = tags.child(ui::planted_badge(k));
+                }
+                let mut c = ui::panel(k).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)).child(tags));
+                let doc = page_text(x);
                 // A Tab stop, so a keyboard scrolls the page (arrows, Page Up and Down).
                 c = c.child(
                     col()
@@ -897,8 +891,7 @@ mod tests {
         use crate::state::State;
         let mut s = State::new(None);
         s.library.selected = Some("a".into());
-        s.library.detail = Some(EnvironmentDetail { name: "a".into(), yaml: "prompt: x\n".into(), ..Default::default() });
-        s.library.detail.as_mut().unwrap().path = Some("/lib/a".into());
+        s.library.detail = Some(EnvironmentDetail { name: "a".into(), path: "/lib/a".into(), yaml: "prompt: x\n".into(), error: None, loaded: None });
         s.library.yaml = rune::TextEdit::new("prompt: edited\n");
         super::open(&mut s, "b");
         assert_eq!(s.library.drafts.get("/lib/a").map(|d| d.text.as_str()), Some("prompt: edited\n"), "kept under its folder");

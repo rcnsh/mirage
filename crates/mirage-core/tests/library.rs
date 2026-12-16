@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mirage_core::library::{Environments, LibraryError};
+use mirage_core::library::{EnvironmentRow, Environments, LibraryError};
 use mirage_core::testing::{PLANTED, recall};
 use serde_json::{Value, json};
 
@@ -62,6 +62,14 @@ fn environments_list_and_show_their_pages() {
     assert_eq!(planted["match"], "exact");
     assert!(planted["file"].as_str().unwrap().starts_with("pages/"), "{planted}");
     assert!(detail.get("error").is_none());
+
+    // The detail as the list shows it: the same environment, held to the same checks.
+    let detail = lib.detail("recall").unwrap();
+    let as_row = detail.row();
+    assert_eq!((as_row.pages, as_row.problems.as_deref()), (None, Some(detail.problems())));
+    assert_eq!(EnvironmentRow { pages: rows[0].pages, ..as_row }, rows[0]);
+    assert!(rows[0].is_eval() && detail.prompt().is_some_and(|p| !p.is_empty()));
+    assert_eq!(detail.pages().len(), pages.len());
 }
 
 #[test]
@@ -151,6 +159,9 @@ fn a_broken_environment_lists_with_its_error_and_others_still_show() {
     let detail = lib.detail("broken").unwrap();
     assert_eq!(detail.yaml, "- a\n"); // the YAML stays editable whatever shape it is in
     assert!(detail.error.is_some() && detail.loaded.is_none());
+    assert!(detail.pages().is_empty() && detail.problems().is_empty() && detail.prompt().is_none());
+    let as_row = detail.row();
+    assert!(!as_row.is_eval() && as_row.error.is_some() && as_row.problems.is_none());
 }
 
 #[test]

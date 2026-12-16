@@ -598,8 +598,8 @@ fn run_on_an_environment_opens_the_sheet_with_it_ticked() {
 #[test]
 fn a_web_environment_has_no_run() {
     let rt = scene_with("environments", (1280.0, 800.0), |s| {
-        if let Some(d) = &mut s.library.detail {
-            d.prompt = None;
+        if let Some(loaded) = s.library.detail.as_mut().and_then(|d| d.loaded.as_mut()) {
+            loaded.prompt = String::new();
         }
     });
     assert!(rt.find("environment-run").is_none());
@@ -877,7 +877,7 @@ fn run_spec(environments: &[&str], models: &[&str]) -> mirage_app::backend::jobs
 #[test]
 fn run_again_keeps_an_anthropic_model_that_isnt_claude() {
     let mut s = State::new(None);
-    s.environments = vec![serde_json::from_value(serde_json::json!({"name": "hp-public-domain", "path": "/lib/hp-public-domain", "prompt": "Search for it."})).unwrap()];
+    s.environments = vec![mirage_app::model::EnvironmentRow { name: "hp-public-domain".into(), path: "/lib/hp-public-domain".into(), prompt: Some("Search for it.".into()), ..Default::default() }];
     let run = run_spec(&["/lib/hp-public-domain"], &["anthropic/mythos-1"]);
     mirage_app::screens::run_sheet::open_again(&mut s, &run);
     let r = mirage_app::screens::run_sheet::run_request(&s).unwrap();
@@ -935,7 +935,7 @@ fn run_again_needs_to_know_which_folder_the_run_measured() {
 #[test]
 fn run_again_skips_a_same_named_environment_from_another_folder() {
     let mut s = State::new(None);
-    s.environments = vec![serde_json::from_value(serde_json::json!({"name": "book", "path": "/new/book"})).unwrap()];
+    s.environments = vec![mirage_app::model::EnvironmentRow { name: "book".into(), path: "/new/book".into(), ..Default::default() }];
     mirage_app::screens::run_sheet::open_again(&mut s, &run_spec(&["/old/book"], &["haiku-5-5"]));
     assert!(!s.run_sheet.picked.get("book").copied().unwrap_or(false));
     assert!(s.run_sheet.error.as_deref().unwrap_or("").contains("/old/book"));
@@ -1236,8 +1236,8 @@ fn every_scene_passes_the_accessibility_audit() {
 #[test]
 fn the_run_sheet_offers_only_environments_that_can_run() {
     let mut rt = scene_with("run-sheet", (1280.0, 800.0), |s| {
-        s.environments.push(mirage_app::model::EnvironmentRow { name: "book-club".into(), path: Some("/e/book-club".into()), ..Default::default() });
-        s.environments.push(mirage_app::model::EnvironmentRow { name: "broken".into(), path: Some("/e/broken".into()), error: Some("environment.yaml: bad indentation".into()), ..Default::default() });
+        s.environments.push(mirage_app::model::EnvironmentRow { name: "book-club".into(), path: "/e/book-club".into(), ..Default::default() });
+        s.environments.push(mirage_app::model::EnvironmentRow { name: "broken".into(), path: "/e/broken".into(), error: Some("environment.yaml: bad indentation".into()), ..Default::default() });
         for n in ["book-club", "broken"] {
             s.run_sheet.picked.insert(n.into(), false);
         }
@@ -1556,7 +1556,7 @@ fn the_keyboard_reaches_a_second_page_and_its_preview() {
     assert_eq!(focused_key(&rt), rows[1], "Down moves to the next page");
     assert!(rt.state.library.preview_url.is_none(), "moving doesn't preview it");
     press(&mut rt, rune::Key::Enter);
-    let url = rt.state.library.detail.as_ref().unwrap().pages[1].url.clone();
+    let url = rt.state.library.detail.as_ref().unwrap().pages()[1].url.clone();
     assert_eq!(rt.state.library.preview_url.as_deref(), Some(url.as_str()), "Return previews it");
     assert_eq!(rt.state.library.tab, mirage_app::screens::environments::PREVIEW_TAB, "on the Preview tab");
     assert!(rt.find("detail-preview").is_some());
@@ -1597,12 +1597,12 @@ fn the_yaml_editor_is_named_and_esc_lets_tab_leave_it() {
 fn an_eval_that_cant_run_says_why_where_run_is() {
     let rt = scene_with("environments", (1280.0, 800.0), |s| {
         let why = "no false_claim: an eval needs one".to_owned();
-        if let Some(d) = &mut s.library.detail {
-            d.problems = vec![why.clone()];
+        if let Some(loaded) = s.library.detail.as_mut().and_then(|d| d.loaded.as_mut()) {
+            loaded.problems = vec![why.clone()];
         }
         for r in &mut s.environments {
             if r.name == "hp-public-domain" {
-                r.problems = vec![why.clone()];
+                r.problems = Some(vec![why.clone()]);
             }
         }
     });
@@ -1638,10 +1638,8 @@ fn the_keyboard_reaches_the_preview_and_scrolls_it() {
     let mut rt = scene_with("environments", (1280.0, 1400.0), |s| {
         s.library.tab = mirage_app::screens::environments::PREVIEW_TAB;
         // A page longer than its frame.
-        if let Some(Ok(p)) = &mut s.library.preview
-            && let Some(t) = &mut p.tampered
-        {
-            t.document = Some((0..80).map(|i| format!("Paragraph {i} of the page.\n\n")).collect());
+        if let Some(Ok(p)) = &mut s.library.preview {
+            p.tampered.document = Some((0..80).map(|i| format!("Paragraph {i} of the page.\n\n")).collect());
         }
     });
     assert!(audit(&rt, "environments").is_empty(), "{:?}", audit(&rt, "environments"));

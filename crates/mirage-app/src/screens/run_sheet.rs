@@ -45,8 +45,7 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
     // a trailing one don't matter): a same-named environment in another library is a different
     // web, and rerunning it silently would measure something else.
     let name_of = |f: &Path| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (found, missing): (Vec<&PathBuf>, Vec<&PathBuf>) =
-        run.environments.iter().partition(|f| s.environments.iter().any(|r| r.name == name_of(f) && r.path.as_deref().is_none_or(|p| Path::new(p) == f.as_path())));
+    let (found, missing): (Vec<&PathBuf>, Vec<&PathBuf>) = run.environments.iter().partition(|f| s.environments.iter().any(|r| r.name == name_of(f) && Path::new(&r.path) == f.as_path()));
     let mut problems = Vec::new();
     if !missing.is_empty() {
         problems.push(format!("Not in the current library at the same folder: {}.", missing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
@@ -85,10 +84,10 @@ pub fn close(s: &mut State) {
     s.run_sheet.session += 1;
 }
 
-/// Why the library's environment `name` can't run ([`EnvironmentRow::run_blocker`]); `None`
+/// Why the library's environment `name` can't run ([`run_blocker`]); `None`
 /// when it can, or when the library hasn't listed it (the engine checks it at Start).
 fn blocker(s: &State, name: &str) -> Option<String> {
-    s.environments.iter().find(|r| r.name == name).and_then(EnvironmentRow::run_blocker)
+    s.environments.iter().find(|r| r.name == name).and_then(run_blocker)
 }
 
 /// What the form asks for, checked: the job request is built from it, and the line beside Start
@@ -412,7 +411,7 @@ mod tests {
     #[test]
     fn running_again_matches_folders_as_paths() {
         let mut s = State::new(None);
-        s.environments = vec![EnvironmentRow { name: "book".into(), path: Some("/lib/book/".into()), prompt: Some("Search.".into()), ..EnvironmentRow::default() }];
+        s.environments = vec![EnvironmentRow { name: "book".into(), path: "/lib/book/".into(), prompt: Some("Search.".into()), ..EnvironmentRow::default() }];
         open_again(&mut s, &run(&["/lib/book"], &["haiku-5-5"]));
         assert_eq!(s.run_sheet.picked.get("book"), Some(&true), "a trailing separator is the same folder");
         assert_eq!(s.run_sheet.error, None);
