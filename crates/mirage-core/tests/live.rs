@@ -2,7 +2,7 @@
 //! spend API credit and need their keys (`BRAVE_API_KEY`, `SERPER_API_KEY` or the credential store). Run with
 //! `cargo test -p mirage-core --test live -- --ignored --nocapture`.
 
-use mirage_core::live::{api_key, brave_api_key};
+use mirage_core::live::api_key;
 use mirage_core::{Live, Search, SearchHit, SearchProvider, WebLive};
 
 fn check(hits: &[SearchHit]) {
@@ -23,7 +23,7 @@ async fn keyless_search_returns_hits() {
 #[tokio::test]
 #[ignore]
 async fn brave_search_returns_hits() {
-    let key = brave_api_key().expect("a Brave Search API key");
+    let key = api_key(SearchProvider::Brave.key().unwrap()).expect("a Brave Search API key");
     let hits = WebLive::new(Search::Brave(Some(key))).search("Project Gutenberg public domain ebooks").await.unwrap();
     check(&hits);
 }

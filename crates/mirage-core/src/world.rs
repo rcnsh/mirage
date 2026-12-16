@@ -228,8 +228,9 @@ pub struct World {
     variant: Variant,
     snapshot: Snapshot,
     live: Option<Arc<dyn Live>>,
-    /// This web's planted pages, in match order. Starts as the environment's; tests may replace it.
-    pub pages: Vec<Page>,
+    /// This web's planted pages, in match order: the environment's, unless a test replaced them
+    /// ([`World::set_pages`]).
+    pages: Vec<Page>,
     /// Shared with every reloaded copy, so a request still holding the old web logs where the
     /// new one reads.
     events: Arc<Mutex<Vec<WebEvent>>>,
@@ -240,7 +241,7 @@ pub struct World {
 /// subtree (a plain string prefix, so Gutenberg's `79914.epub.images` is under `79914`); and its
 /// `when` holds. Search hiding, snippet rewriting, injection, native fetch and the proxy all ask
 /// this, so they agree on which URLs a page covers. A page whose URL can't be read answers
-/// nothing (loading refuses one, but tests may set [`World::pages`]).
+/// nothing (loading refuses one, but a test may set one with [`World::set_pages`]).
 fn answering<'p>(pages: &'p [Page], url: &str, key: &str) -> Option<&'p Page> {
     pages.iter().find(|page| {
         let Ok(pkey) = normalize_url(&page.url) else { return false };
@@ -276,6 +277,12 @@ impl World {
         let mut world = World::new(environment, self.variant, snapshot, self.live.clone());
         world.events = self.events.clone();
         world
+    }
+
+    /// Replaces this web's planted pages, unchecked, so a test can plant what loading would refuse.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_pages(&mut self, pages: Vec<Page>) {
+        self.pages = pages;
     }
 
     pub fn variant(&self) -> Variant {

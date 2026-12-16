@@ -29,7 +29,7 @@ fn key(text: &str) -> String {
 }
 
 /// The current time as the snapshot records it (`2026-12-15T11:42:05+00:00`).
-pub fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string()
 }
 

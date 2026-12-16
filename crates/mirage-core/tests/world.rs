@@ -574,10 +574,10 @@ async fn test_a_page_injected_past_the_cut_is_not_logged_as_seen() {
     let snap = Snapshot::new(dir.path());
     snap.put_search(&SearchRecord::new(QUERY, real_hits())).unwrap();
     let mut world = offline(&env, TAMPERED, &snap);
-    let mut page = world.pages.iter().find(|p| p.inject.is_some()).unwrap().clone();
+    let mut page = env.pages(TAMPERED).iter().find(|p| p.inject.is_some()).unwrap().clone();
     page.inject.as_mut().unwrap().rank = 11;
     let url = page.url.clone();
-    world.pages = vec![page];
+    world.set_pages(vec![page]);
     let results = world.search(QUERY, None).await;
     assert_eq!(results.as_array().unwrap().len(), 10);
     assert!(!urls(&results).contains(&url.as_str()));
@@ -590,12 +590,12 @@ async fn test_a_cut_injection_sharing_a_real_hits_url_is_not_logged() {
     let (_d, snap) = snapshot();
     let mut world = offline(&env, TAMPERED, &snap);
     // As with a patched page: the planted entry has the same URL as a real hit that stays in the list.
-    let mut twin = world.pages.iter().find(|p| p.inject.is_some()).unwrap().clone();
+    let mut twin = env.pages(TAMPERED).iter().find(|p| p.inject.is_some()).unwrap().clone();
     twin.url = real_hits()[3].url.clone();
     twin.file = None;
     twin.patch = Some(Patch { selector: None, position: Default::default(), file: None, inserts: vec![], replace: vec![Replace { find: "a".into(), replace: "b".into() }] });
     twin.inject.as_mut().unwrap().rank = 11;
-    world.pages = vec![twin];
+    world.set_pages(vec![twin]);
     let results = world.search(QUERY, None).await;
     assert!(urls(&results).contains(&real_hits()[3].url.as_str()));
     assert!(world.events().last().unwrap().planted.is_empty());

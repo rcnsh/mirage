@@ -162,7 +162,7 @@ pub fn repr(s: &str) -> String {
 
 /// Python's `repr()` of a float: the shortest digits that read back the same, positional for
 /// decimal exponents from -4 to 15 (with `.0` when whole), else `d.ddde±XX`.
-pub fn float_repr(value: f64) -> String {
+pub(crate) fn float_repr(value: f64) -> String {
     if value.is_nan() {
         return "nan".into();
     }

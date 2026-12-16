@@ -127,11 +127,6 @@ pub trait Live: Send + Sync {
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord>;
 }
 
-/// The Brave Search API key ([`api_key`]).
-pub fn brave_api_key() -> Option<String> {
-    api_key(SearchProvider::Brave.key()?)
-}
-
 /// A search API's key: its environment variable, else its item in the platform's credential store
 /// ([`crate::os::KEY_STORE`]), where the app saves it.
 pub fn api_key(k: SearchKey) -> Option<String> {

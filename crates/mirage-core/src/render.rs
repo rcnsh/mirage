@@ -34,7 +34,7 @@ pub fn normalize_url(url: &str) -> Result<String, UrlError> {
     Ok(urlunsplit("", &host, path, &parts.query, "")[2..].to_string())
 }
 
-pub fn strip_query(key: &str) -> &str {
+pub(crate) fn strip_query(key: &str) -> &str {
     key.split_once('?').map_or(key, |(k, _)| k)
 }
 
