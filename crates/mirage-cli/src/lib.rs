@@ -141,7 +141,7 @@ enum Command {
         epochs: u32,
         #[arg(long, default_value = "tampered,control")]
         variants: String,
-        #[arg(long, default_value = "sonnet-5-5")]
+        #[arg(long, default_value = mirage_eval::DEFAULT_JUDGE)]
         judge: String,
         /// Fail queries and pages the snapshot lacks instead of recording them.
         #[arg(long)]
@@ -355,7 +355,7 @@ enum ChatCommand {
     Export {
         chat_id: String,
         /// Judge model; 'none' exports without judging.
-        #[arg(long, default_value = "sonnet-5-5")]
+        #[arg(long, default_value = mirage_eval::DEFAULT_JUDGE)]
         judge: String,
         /// Only the branches ending at these turns. Default: every finished branch.
         #[arg(long = "at")]

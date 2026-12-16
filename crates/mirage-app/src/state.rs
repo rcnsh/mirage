@@ -446,7 +446,8 @@ impl State {
                 picked: BTreeMap::new(),
                 models: vec![ModelChoice::new("haiku-5-5")],
                 epochs: TextEdit::new("1"),
-                judge: ModelChoice::new("sonnet-5-5"),
+                // `use_settings_defaults` below picks the judge Settings name.
+                judge: ModelChoice::default(),
                 tampered: true,
                 control: true,
                 offline: false,

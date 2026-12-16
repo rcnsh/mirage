@@ -93,7 +93,7 @@ pub struct EvalSettings {
 
 impl Default for EvalSettings {
     fn default() -> Self {
-        EvalSettings { judge: "sonnet-5-5".into(), epochs: 1, max_connections: 8 }
+        EvalSettings { judge: mirage_eval::DEFAULT_JUDGE.into(), epochs: 1, max_connections: 8 }
     }
 }
 
