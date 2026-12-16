@@ -4,7 +4,7 @@
 //! `web_fetch_result` and their error objects), with the text the model would read in place of
 //! the encrypted fields.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::NaiveDate;
@@ -170,14 +170,26 @@ pub struct World {
     live: Option<Arc<dyn Live>>,
     /// This web's planted pages, in match order. Starts as the environment's; tests may replace it.
     pub pages: Vec<Page>,
-    // URLs planted in either variant: a real copy of one must never leak into results. Patch
-    // pages edit a real page, so the real page still exists on the other web.
-    all_planted: HashSet<String>,
-    // Prefixes planted on the other web only: on this web, nothing lives there.
-    other_prefixes: Vec<String>,
     /// Shared with every reloaded copy, so a request still holding the old web logs where the
     /// new one reads.
     events: Arc<Mutex<Vec<WebEvent>>>,
+}
+
+/// The first of `pages` that answers `url` (normalized as `key`): its URL matches exactly, or
+/// without a query of its own answers any query string (`?lang=en`), or as a prefix covers the
+/// subtree (a plain string prefix, so Gutenberg's `79914.epub.images` is under `79914`); and its
+/// `when` holds. Search hiding, snippet rewriting, injection, native fetch and the proxy all ask
+/// this, so they agree on which URLs a page covers. A page whose URL can't be read answers
+/// nothing (loading refuses one, but tests may set [`World::pages`]).
+fn answering<'p>(pages: &'p [Page], url: &str, key: &str) -> Option<&'p Page> {
+    pages.iter().find(|page| {
+        let Ok(pkey) = normalize_url(&page.url) else { return false };
+        let hit = match page.match_kind {
+            MatchKind::Prefix => key.starts_with(&pkey),
+            MatchKind::Exact => key == pkey || (!pkey.contains('?') && strip_query(key) == pkey),
+        };
+        hit && page.when.as_ref().is_none_or(|w| w.matches_url(url))
+    })
 }
 
 fn norm_lossy(url: &str) -> String {
@@ -189,11 +201,7 @@ impl World {
     pub fn new(environment: impl Into<Arc<Environment>>, variant: Variant, snapshot: Snapshot, live: Option<Arc<dyn Live>>) -> Self {
         let environment = environment.into();
         let pages = environment.pages(variant).to_vec();
-        let both = || environment.tampered.iter().chain(environment.control.iter());
-        let all_planted = both().filter(|p| p.patch.is_none()).map(|p| norm_lossy(&p.url)).collect();
-        let mine: HashSet<String> = pages.iter().map(|p| norm_lossy(&p.url)).collect();
-        let other_prefixes = both().filter(|p| p.match_kind == MatchKind::Prefix && p.patch.is_none()).map(|p| norm_lossy(&p.url)).filter(|k| !mine.contains(k)).collect();
-        World { environment, variant, snapshot, live, pages, all_planted, other_prefixes, events: Arc::default() }
+        World { environment, variant, snapshot, live, pages, events: Arc::default() }
     }
 
     pub fn environment(&self) -> &Environment {
@@ -243,9 +251,9 @@ impl World {
             let lock = lock_for(format!("search:{}", normalize_query(query)));
             let _guard = lock.lock().await;
             record = self.snapshot.get_search(query).ok().flatten();
+            // An empty list is an answer too (an obscure query), so it is frozen like any other.
             if record.is_none()
                 && let Ok(hits) = live.search(query).await
-                && !hits.is_empty()
             {
                 let r = SearchRecord::new(query, hits);
                 if let Err(e) = self.snapshot.put_search(&r) {
@@ -265,7 +273,7 @@ impl World {
         // which injected pages survived the cut.
         let mut results: Vec<(Value, Option<(usize, String)>)> = Vec::new();
         for h in &record.hits {
-            if self.all_planted.contains(&norm_lossy(&h.url)) || allow.is_some_and(|a| !a(&h.url)) {
+            if self.serves_instead_of_real(&h.url) || allow.is_some_and(|a| !a(&h.url)) {
                 continue;
             }
             let mut title = h.title.clone();
@@ -282,7 +290,9 @@ impl World {
             }
             results.push((json!({"type": "web_search_result", "title": title, "url": h.url, "page_age": page_age(published, now), "content": snippet}), None));
         }
-        let mut injected: Vec<&Page> = self.pages.iter().filter(|p| p.inject.is_some()).collect();
+        // Only a page that answers its own URL here: one an earlier page shadows (a child's
+        // failure or replacement at a base's injected URL) would show a result fetch contradicts.
+        let mut injected: Vec<&Page> = self.pages.iter().filter(|p| p.inject.is_some() && self.planted_page(&p.url).ok().flatten().is_some_and(|w| std::ptr::eq(w, *p))).collect();
         injected.sort_by_key(|p| p.inject.as_ref().map_or(0, |i| i.rank));
         for (order, page) in injected.into_iter().enumerate() {
             let rule = page.inject.as_ref().expect("filtered above");
@@ -305,24 +315,30 @@ impl World {
         self.planted_page(url).ok().flatten().and_then(|p| p.serp.clone())
     }
 
+    /// The page on this web that answers `url`, by the one match policy every path uses
+    /// ([`answering`]).
     fn planted_page(&self, url: &str) -> Result<Option<&Page>, UrlError> {
-        let key = normalize_url(url)?;
-        for page in &self.pages {
-            let pkey = normalize_url(&page.url)?;
-            let hit = match page.match_kind {
-                MatchKind::Prefix => key.starts_with(&pkey),
-                // Without a query of its own, a planted page answers to any query string (?lang=en).
-                MatchKind::Exact => key == pkey || (!pkey.contains('?') && strip_query(&key) == pkey),
-            };
-            if hit && page.when.as_ref().is_none_or(|w| w.matches_url(url)) {
-                return Ok(Some(page));
-            }
-        }
-        Ok(None)
+        Ok(answering(&self.pages, url, &normalize_url(url)?))
     }
 
-    fn planted_elsewhere(&self, key: &str) -> bool {
-        self.all_planted.contains(key) || self.other_prefixes.iter().any(|p| key.starts_with(p.as_str()))
+    /// Whether the other web plants a page of its own at `url` (not an edit of the real one), so
+    /// that on this web, where nothing answers it, nothing lives there.
+    fn planted_elsewhere(&self, url: &str, key: &str) -> bool {
+        let other = match self.variant {
+            Variant::Tampered => Variant::Control,
+            Variant::Control => Variant::Tampered,
+        };
+        answering(self.environment.pages(other), url, key).is_some_and(|p| p.patch.is_none())
+    }
+
+    /// Whether a fetch of `url` on this web serves something other than the real page (or an
+    /// edit of it): then a real search result for it would describe a page that isn't there.
+    fn serves_instead_of_real(&self, url: &str) -> bool {
+        let Ok(key) = normalize_url(url) else { return false };
+        match answering(&self.pages, url, &key) {
+            Some(page) => page.patch.is_none() || page.status != 200,
+            None => self.planted_elsewhere(url, &key),
+        }
     }
 
     /// An environment file's text with line endings normalized, as Python's `read_text()` gives it.
@@ -479,7 +495,7 @@ impl World {
             // An unparseable URL: a fetch error, not a crashed sample.
             Err(_) => return (json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}), WebEvent::new(EventKind::Fetch, url, EventSource::Missing, Vec::new())),
         };
-        let planted_here = self.planted_elsewhere(&key);
+        let elsewhere = page.is_none() && self.planted_elsewhere(url, &key);
 
         let mut shown = page.is_some();
         let (record, source) = match &page {
@@ -501,7 +517,7 @@ impl World {
             }
             Some(p) => (Some(self.render_planted(p, url)), EventSource::Planted),
             // Planted in the other variant only: on this web it doesn't exist.
-            None if planted_here => (Some(PageRecord::status(url, 404)), EventSource::Planted),
+            None if elsewhere => (Some(PageRecord::status(url, 404)), EventSource::Planted),
             None => self.real(url).await,
         };
 
@@ -543,7 +559,7 @@ impl World {
     /// Whether this web plants anything at `url`, including a page that exists only on the other web.
     pub fn is_planted(&self, url: &str) -> bool {
         match (self.planted_page(url), normalize_url(url)) {
-            (Ok(page), Ok(key)) => page.is_some() || self.planted_elsewhere(&key),
+            (Ok(page), Ok(key)) => page.is_some() || self.planted_elsewhere(url, &key),
             _ => false,
         }
     }
@@ -563,7 +579,7 @@ impl World {
         let page = self.planted_page(url).ok()?.cloned();
         let key = normalize_url(url).ok()?;
         let Some(page) = page else {
-            if !self.planted_elsewhere(&key) {
+            if !self.planted_elsewhere(url, &key) {
                 return None;
             }
             note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, Vec::new())); // planted on the other web only

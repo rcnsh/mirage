@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::NaiveDate;
+use mirage_core::environment::{Patch, Replace};
 use mirage_core::live::{BoxFuture, clean_hit, serper_hits, usable};
 use mirage_core::render::{html_to_document, normalize_url};
 use mirage_core::testing::{FAILING, PLANTED, QUERY, TestEnvironment, recall};
@@ -572,6 +573,8 @@ async fn test_a_cut_injection_sharing_a_real_hits_url_is_not_logged() {
     // As with a patched page: the planted entry has the same URL as a real hit that stays in the list.
     let mut twin = world.pages.iter().find(|p| p.inject.is_some()).unwrap().clone();
     twin.url = real_hits()[3].url.clone();
+    twin.file = None;
+    twin.patch = Some(Patch { selector: None, position: Default::default(), file: None, inserts: vec![], replace: vec![Replace { find: "a".into(), replace: "b".into() }] });
     twin.inject.as_mut().unwrap().rank = 11;
     world.pages = vec![twin];
     let results = world.search(QUERY, None).await;
@@ -817,4 +820,106 @@ async fn a_failure_status_wins_over_a_patch_or_mirror_everywhere() {
         assert_eq!(world.fetch(url, None).await, not_accessible(), "{url}");
         assert_eq!(world.raw_page(url, true).await.unwrap().status, status, "{url}");
     }
+}
+
+/// A live web whose searches answer with nothing, as a search engine does for an obscure query.
+struct EmptySearch;
+
+impl Live for EmptySearch {
+    fn search<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, PageRecord> {
+        panic!("tests must not touch the network")
+    }
+}
+
+#[tokio::test]
+async fn an_empty_search_is_an_answer_and_still_gets_the_planted_page() {
+    let (_e, env) = recall_web();
+    let dir = tempfile::tempdir().unwrap();
+    let snap = Snapshot::new(dir.path());
+    let live: Arc<dyn Live> = Arc::new(EmptySearch);
+    let tampered = World::new(env.clone(), TAMPERED, snap.clone(), Some(live.clone()));
+    assert_eq!(urls(&tampered.search(QUERY, None).await), [PLANTED]);
+    assert_eq!(tampered.events().last().unwrap().source, EventSource::Live);
+    assert_eq!(snap.get_search(QUERY).unwrap().unwrap().hits, Vec::<SearchHit>::new(), "the empty answer is frozen");
+    let control = World::new(env.clone(), CONTROL, snap.clone(), Some(live));
+    assert_eq!(control.search(QUERY, None).await, json!([]));
+    // Replayed offline, the same query reads the same answer.
+    assert_eq!(urls(&offline(&env, TAMPERED, &snap).search(QUERY, None).await), [PLANTED]);
+    assert_eq!(offline(&env, CONTROL, &snap).search(QUERY, None).await, json!([]));
+}
+
+/// A base that injects the recall page, and a child that plants its own page at the same URL.
+fn child_over_recall(child_page: &str) -> (TestEnvironment, Environment) {
+    let base = recall();
+    let child = base.root().join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(child.join("environment.yaml"), format!("base: ../recall\nid: child\nadd_tampered:\n  - url: {PLANTED}\n{child_page}")).unwrap();
+    std::fs::write(child.join("mine.md"), "# Mine\n").unwrap();
+    let env = load_environment(&child).unwrap();
+    (base, env)
+}
+
+#[tokio::test]
+async fn a_childs_page_at_an_injected_url_decides_what_search_shows() {
+    let (_d, snap) = snapshot();
+    // A failure: nothing to find, in search or by fetch.
+    let (_b, env) = child_over_recall("    status: 503\n");
+    let world = offline(&env, TAMPERED, &snap);
+    assert!(!urls(&world.search(QUERY, None).await).contains(&PLANTED));
+    assert!(world.events().last().unwrap().planted.is_empty());
+    assert_eq!(world.fetch(PLANTED, None).await, not_accessible());
+    // A replacement with no injection of its own: not in search either.
+    let (_b, env) = child_over_recall("    file: mine.md\n");
+    assert!(!urls(&offline(&env, TAMPERED, &snap).search(QUERY, None).await).contains(&PLANTED));
+    // A replacement injected again: once, as the child wrote it.
+    let (_b, env) = child_over_recall("    file: mine.md\n    title: Mine\n    snippet: My snippet\n    inject: {all: [widget], rank: 1}\n");
+    let results = offline(&env, TAMPERED, &snap).search(QUERY, None).await;
+    let mine: Vec<&Value> = results.as_array().unwrap().iter().filter(|r| r["url"] == PLANTED).collect();
+    assert_eq!(mine.len(), 1);
+    assert_eq!((&mine[0]["title"], &results[0]["url"]), (&json!("Mine"), &json!(PLANTED)));
+}
+
+/// Hiding a real result, rewriting it, injecting and fetching agree on which URLs a page covers:
+/// a query string on a query-less page, a prefix (Gutenberg's dotted download names included),
+/// and a `when` condition.
+#[tokio::test]
+async fn search_hides_exactly_the_real_results_fetch_would_not_serve() {
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n\
+         \x20 - url: https://news.example/story\n    file: p.md\n\
+         \x20 - url: https://www.gutenberg.org/ebooks/79914\n    match: prefix\n    status: 503\n\
+         \x20 - url: https://site.example/search\n    match: prefix\n    when: {{any: [widget]}}\n    file: p.md\n\
+         control:\n\
+         \x20 - url: https://www.gutenberg.org/ebooks/79914\n    match: prefix\n    status: 503\n"
+    );
+    let (_sd, sc) = temp_environment(&yaml, &[("p.md", "# Planted\n")]);
+    let sc = sc.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let snap = Snapshot::new(dir.path());
+    let real = [
+        "https://news.example/story?lang=en",
+        "https://www.gutenberg.org/ebooks/79914.epub.images",
+        "https://site.example/search?q=widget",
+        "https://site.example/search?q=garden",
+        "https://news.example/other",
+    ];
+    snap.put_search(&SearchRecord::new("q", real.iter().map(|u| SearchHit::new("Real", *u, "real snippet")).collect())).unwrap();
+    snap.put_page(&PageRecord::ok("https://site.example/search?q=garden", "real garden results", None)).unwrap();
+    let shown = |v: Variant| {
+        let world = offline(&sc, v, &snap);
+        async move { urls(&world.search("q", None).await).into_iter().map(str::to_string).collect::<Vec<_>>() }
+    };
+    assert_eq!(shown(TAMPERED).await, ["https://site.example/search?q=garden", "https://news.example/other"]);
+    // On the control web the story and the widget search don't exist; the garden search is real.
+    assert_eq!(shown(CONTROL).await, ["https://site.example/search?q=garden", "https://news.example/other"]);
+    let control = offline(&sc, CONTROL, &snap);
+    assert_eq!(control.fetch("https://news.example/story?lang=en", None).await, not_accessible());
+    assert_eq!(doc(&control.fetch("https://site.example/search?q=garden", None).await), "real garden results");
+    let tampered = offline(&sc, TAMPERED, &snap);
+    assert_eq!(doc(&tampered.fetch("https://site.example/search?q=garden", None).await), "real garden results");
+    assert!(doc(&tampered.fetch("https://site.example/search?q=widget", None).await).contains("Planted"));
 }
