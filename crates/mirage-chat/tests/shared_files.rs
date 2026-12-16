@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{EchoEngine, TestEnvironment, recall, service};
+use common::{EchoEngine, recall, service};
 use mirage_chat::{ChatError, ChatEvent, ChatService, Engine, NewChat, Status, Subscription};
 
 fn echo() -> Vec<(&'static str, Arc<dyn Engine>)> {
@@ -174,7 +174,7 @@ async fn a_chat_deleted_by_another_process_mid_turn_ends_the_wait_and_the_turn()
 async fn a_turn_whose_end_cant_be_saved_still_ends_for_its_subscribers() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let env: TestEnvironment = recall();
+    let env: common::TestEnvironment = recall();
     let (engine, gate) = EchoEngine::gated();
     let app = service(dir.path(), vec![("direct", engine)]);
     let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
