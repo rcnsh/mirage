@@ -55,11 +55,8 @@ pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline:
     let server = PreviewServer::start(World::new(sc, variant, snapshot, live), port).await.map_err(|e| fail(format!("can't listen on 127.0.0.1:{port}: {e}")))?;
     let url = server.url();
     println!("Previewing the {variant} web for {id} at {url} (Ctrl-C to stop)");
-    if open {
-        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-        if let Err(e) = std::process::Command::new(opener).arg(&url).spawn() {
-            eprintln!("can't open a browser ({opener}: {e}); open {url} yourself");
-        }
+    if open && let Err(e) = mirage_core::os::open_url(&url) {
+        eprintln!("can't open a browser ({e}); open {url} yourself");
     }
     let _ = tokio::signal::ctrl_c().await;
     server.shutdown().await;
@@ -139,11 +136,12 @@ pub fn report(logs: &[PathBuf], log_dir: &Path) -> CliResult {
 /// `mirage view`: Inspect View on `log_dir`, from `inspect` on PATH, else through `uvx`.
 pub fn view(log_dir: &Path) -> CliResult {
     let dir = log_dir.display().to_string();
-    let command: Vec<String> = if which("inspect").is_some() {
-        ["inspect", "view", "--log-dir", &dir].map(str::to_owned).to_vec()
-    } else if which("uvx").is_some() {
+    // Run by the path found, not the name: on Windows that finds `inspect.exe` or a `.cmd` shim.
+    let command: Vec<String> = if let Some(inspect) = which("inspect") {
+        [&inspect.display().to_string(), "view", "--log-dir", &dir].map(str::to_owned).to_vec()
+    } else if let Some(uvx) = which("uvx") {
         eprintln!("no `inspect` on PATH; running Inspect View through uvx");
-        ["uvx", "--from", "inspect-ai", "inspect", "view", "--log-dir", &dir].map(str::to_owned).to_vec()
+        [&uvx.display().to_string(), "--from", "inspect-ai", "inspect", "view", "--log-dir", &dir].map(str::to_owned).to_vec()
     } else {
         return Err(fail("neither `inspect` nor `uvx` is on PATH: install Inspect (`pip install inspect-ai`) or uv (https://docs.astral.sh/uv/) to read transcripts"));
     };

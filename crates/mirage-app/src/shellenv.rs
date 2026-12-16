@@ -1,7 +1,9 @@
 //! The environment the person's shell has. A Mac app opened from Finder, the Dock or a login
-//! item starts with almost no environment, but the shell's matters here: `ANTHROPIC_BASE_URL`
-//! and its credentials decide the default upstream and how models are called, and `PATH` is
-//! where `claude`, `inspect` and `uvx` live. So the app asks the login shell once at start.
+//! item starts with almost no environment, and a Linux app opened from a desktop launcher misses
+//! what the shell's startup files add, but the shell's matters here: `ANTHROPIC_BASE_URL` and its
+//! credentials decide the default upstream and how models are called, and `PATH` is where
+//! `claude`, `inspect` and `uvx` live. So the app asks the login shell once at start. Windows has
+//! no login shell to ask: an app there starts with the user's whole environment already.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -13,7 +15,11 @@ const MARKER: &str = "__MIRAGE_SHELL_ENV__";
 /// The login shell's environment (`$SHELL -ilc env`), or None when it can't be read within
 /// `timeout`. Its startup files run, so anything they print before the marker is skipped.
 pub fn login_shell_env(timeout: Duration) -> Option<HashMap<String, String>> {
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
+    if cfg!(windows) {
+        return None;
+    }
+    let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" };
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| fallback.into());
     shell_env(&shell, timeout)
 }
 
@@ -74,13 +80,13 @@ pub fn merge(process: HashMap<String, String>, shell: Option<HashMap<String, Str
     let mut env = process;
     let path = match (shell.get("PATH"), env.get("PATH")) {
         (Some(sp), Some(pp)) => {
-            let mut parts: Vec<&str> = sp.split(':').filter(|p| !p.is_empty()).collect();
-            for p in pp.split(':').filter(|p| !p.is_empty()) {
+            let mut parts: Vec<std::path::PathBuf> = std::env::split_paths(sp).filter(|p| !p.as_os_str().is_empty()).collect();
+            for p in std::env::split_paths(pp).filter(|p| !p.as_os_str().is_empty()) {
                 if !parts.contains(&p) {
                     parts.push(p);
                 }
             }
-            Some(parts.join(":"))
+            std::env::join_paths(parts).ok().map(|p| p.to_string_lossy().into_owned())
         }
         (Some(sp), None) => Some(sp.clone()),
         _ => None,
@@ -96,14 +102,7 @@ pub fn merge(process: HashMap<String, String>, shell: Option<HashMap<String, Str
 
 /// Whether `program` is on `env`'s `PATH` (or is a runnable path), and where.
 pub fn which(program: &str, env: &HashMap<String, String>) -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let runnable = |p: &std::path::Path| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if program.contains('/') {
-        let p = std::path::PathBuf::from(program);
-        return runnable(&p).then_some(p);
-    }
-    let path = env.get("PATH")?;
-    std::env::split_paths(path).map(|d| d.join(program)).find(|p| runnable(p))
+    mirage_core::os::which(program, env.get("PATH").map(std::ffi::OsStr::new))
 }
 
 #[cfg(test)]
@@ -115,6 +114,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_background_job_holding_the_pipe_doesnt_hold_up_the_read() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -137,6 +137,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_process_wins_and_path_gets_the_shells_entries_first() {
         let process = map(&[("PATH", "/usr/bin:/bin"), ("MIRAGE_HOME", "/tmp/m")]);
         let shell = map(&[("PATH", "/opt/homebrew/bin:/usr/bin"), ("MIRAGE_HOME", "/elsewhere"), ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")]);

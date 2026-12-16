@@ -127,7 +127,9 @@ impl Engine for GatewayClaudeCode {
         let engine = self.engine.read().unwrap_or_else(|e| e.into_inner()).clone();
         match engine {
             Some(engine) => engine.turn(ctx, on_message).await,
-            None => Err(TurnError::new("ClaudeCodeError", "the gateway isn't running, and Claude Code turns go through it: resume it from the menu bar, or fix its ports in Settings")),
+            None => {
+                Err(TurnError::new("ClaudeCodeError", format!("the gateway isn't running, and Claude Code turns go through it: resume it from {}, or fix its ports in Settings", crate::tray::TRAY)))
+            }
         }
     }
 }

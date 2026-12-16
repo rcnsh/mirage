@@ -169,9 +169,7 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
     let (bundle, node) = files.as_ref().map_or((None, None), |(b, n)| (Some(b.as_str()), Some(n.as_str())));
     let client = clientenv::client_env(&args.url, &session, proxy.as_deref(), node, bundle, existing).map_err(|e| CliError::bad_param("--session", e))?;
     if let Some((program, rest)) = args.command.split_first() {
-        use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new(program).args(rest).envs(&client).exec();
-        return Err(fail(format!("can't run {program}: {err}")));
+        return run_client(program, rest, &client).await;
     }
     if args.format == Format::Env {
         // Those lines hold variables only; Claude Code's settings go in a home of its own.
@@ -180,6 +178,30 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
     }
     println!("{}", clientenv::render(&client, args.format, &session));
     Ok(())
+}
+
+/// Runs the client with `env` added. On Unix it replaces this process (`exec`), so the client owns
+/// the terminal and its signals. Windows has no `exec`: the client runs as a child found on `PATH`
+/// (`claude.exe`, or npm's `claude.cmd`), Ctrl-C is left to it, and its exit code is this one's.
+async fn run_client(program: &str, rest: &[String], env: &indexmap::IndexMap<String, String>) -> CliResult {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(program).args(rest).envs(env).exec();
+        Err(fail(format!("can't run {program}: {err}")))
+    }
+    #[cfg(not(unix))]
+    {
+        let found = crate::util::which(program).unwrap_or_else(|| program.into());
+        // Holding a Ctrl-C listener keeps the console's Ctrl-C from ending this process under the client.
+        #[cfg(windows)]
+        let _ctrl_c = tokio::signal::windows::ctrl_c().map_err(|e| fail(format!("can't hand Ctrl-C to {program}: {e}")))?;
+        let status = tokio::process::Command::new(&found).args(rest).envs(env).status().await.map_err(|e| fail(format!("can't run {program}: {e}")))?;
+        match status.code() {
+            Some(0) => Ok(()),
+            code => Err(CliError::Quiet(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1))),
+        }
+    }
 }
 
 pub struct ServeArgs {

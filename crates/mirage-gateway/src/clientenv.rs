@@ -248,6 +248,8 @@ pub enum Format {
     Sh,
     /// `set -gx NAME 'value'` lines for fish.
     Fish,
+    /// `$env:NAME = 'value'` lines for PowerShell.
+    PowerShell,
     /// `{"session", "env", "claude_settings"}`: only `env` holds variables.
     Json,
     /// `NAME=value` lines, unquoted, and nothing else: the variables alone, for a client's own
@@ -271,9 +273,79 @@ fn fish_quote(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
+/// PowerShell's single quotes: nothing inside is special except the quote itself, doubled.
+/// PowerShell also reads the typographic single quotes as quotes, so those are doubled too.
+pub fn ps_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for c in value.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// The shell a copied command is written for: PowerShell on Windows, a POSIX shell elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Posix,
+    PowerShell,
+}
+
+impl Shell {
+    /// The shell a terminal on this platform runs.
+    pub const fn native() -> Shell {
+        if cfg!(windows) { Shell::PowerShell } else { Shell::Posix }
+    }
+
+    pub fn quote(self, value: &str) -> String {
+        match self {
+            Shell::Posix => sh_quote(value),
+            Shell::PowerShell => ps_quote(value),
+        }
+    }
+
+    /// `program` at the start of a command line: PowerShell runs a quoted path only after `&`.
+    pub fn program(self, program: &str) -> String {
+        match self {
+            Shell::Posix => sh_quote(program),
+            Shell::PowerShell if program.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) => program.into(),
+            Shell::PowerShell => format!("& {}", ps_quote(program)),
+        }
+    }
+
+    /// Sets `name` for the command that follows (`NAME=value cmd`); PowerShell has no such
+    /// prefix, so it sets the variable for the session (`$env:NAME = 'value'; cmd`).
+    pub fn prefix(self, name: &str, value: &str) -> String {
+        match self {
+            Shell::Posix => format!("{name}={} ", sh_quote(value)),
+            Shell::PowerShell => format!("$env:{name} = {}; ", ps_quote(value)),
+        }
+    }
+
+    /// The line that loads what `command` prints into this shell.
+    pub fn load(self, command: &str) -> String {
+        match self {
+            Shell::Posix => format!("eval \"$({command})\""),
+            Shell::PowerShell => format!("{command} | Out-String | Invoke-Expression"),
+        }
+    }
+
+    /// The `--format` of `mirage gateway env` this shell loads.
+    pub fn format(self) -> Format {
+        match self {
+            Shell::Posix => Format::Sh,
+            Shell::PowerShell => Format::PowerShell,
+        }
+    }
+}
+
 /// The variables as a shell script (with a hint on loading them and Claude Code's settings) or JSON.
 pub fn render(env: &IndexMap<String, String>, format: Format, session: &str) -> String {
-    let settings = sh_quote(&mirage_core::py::dumps(&claude_settings()));
+    let settings = mirage_core::py::dumps(&claude_settings());
     let mut lines: Vec<String> = match format {
         Format::Env => return env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"),
         Format::Json => {
@@ -290,7 +362,13 @@ pub fn render(env: &IndexMap<String, String>, format: Format, session: &str) -> 
             lines.push("# load with: eval \"$(mirage gateway env)\"".into());
             lines
         }
+        Format::PowerShell => {
+            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("$env:{k} = {}", ps_quote(v))).collect();
+            lines.push("# load with: mirage gateway env --format powershell | Out-String | Invoke-Expression".into());
+            lines.push(format!("# Claude Code: claude --settings {}", ps_quote(&settings)));
+            return lines.join("\n");
+        }
     };
-    lines.push(format!("# Claude Code: claude --settings {settings}"));
+    lines.push(format!("# Claude Code: claude --settings {}", sh_quote(&settings)));
     lines.join("\n")
 }

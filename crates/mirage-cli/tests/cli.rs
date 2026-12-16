@@ -171,6 +171,7 @@ fn view_says_what_to_install_when_neither_inspect_nor_uvx_is_there() {
 }
 
 #[test]
+#[cfg(unix)] // the fake inspect is a shell script
 fn view_runs_inspect_from_path() {
     use std::os::unix::fs::PermissionsExt;
     let ws = Workspace::new();

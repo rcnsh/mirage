@@ -160,6 +160,7 @@ fn a_turn_without_credentials_fails_as_the_turns_error() {
     assert!(sent.stderr.lines().last().unwrap().ends_with(" error"), "{}", sent.stderr);
 }
 
+#[cfg(unix)] // a shell script
 fn fake_claude(dir: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
@@ -177,6 +178,7 @@ fn fake_claude(dir: &Path) -> std::path::PathBuf {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_claude_code_turn_starts_a_gateway_in_the_process() {
     let ws = Workspace::new();
     let api = FakeApi::start();

@@ -85,15 +85,7 @@ pub fn env() -> HashMap<String, String> {
     mirage_gateway::home::process_env()
 }
 
+/// Where `program` is on this process's `PATH` ([`mirage_core::os::which`]).
 pub fn which(program: &str) -> Option<PathBuf> {
-    if program.contains('/') {
-        return Path::new(program).is_file().then(|| PathBuf::from(program));
-    }
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths).map(|dir| dir.join(program)).find(|p| is_executable(p))
-}
-
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    mirage_core::os::which(program, std::env::var_os("PATH").as_deref())
 }

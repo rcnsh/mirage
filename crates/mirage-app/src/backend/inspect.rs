@@ -119,16 +119,25 @@ fn spawn(log_dir: &Path, env: &HashMap<String, String>) -> Result<Running, Strin
     let cmd = command(log_dir, port, env)?;
     let mut command = Command::new(&cmd[0]);
     command.args(&cmd[1..]).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    // Its own process group, so stopping it also stops what `uvx` started.
+    // Its own process group, so stopping it also stops what `uvx` started. (On Windows
+    // `taskkill /T` follows the tree instead.)
+    #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let child = command.spawn().map_err(|e| format!("can't run {}: {e}", cmd[0]))?;
     Ok(Running { child, log_dir: log_dir.to_path_buf(), port, ready: false })
 }
 
-/// Ends the child's process group: TERM, then KILL if it lingers.
+/// Ends the child and what it started: asks first (TERM to its process group; on Windows
+/// `taskkill /T`, which asks the tree's windows to close), then forces it if it lingers.
 fn stop_group(child: &mut Child) {
-    let group = format!("-{}", child.id());
-    let _ = Command::new("/bin/kill").args(["-TERM", "--", &group]).status();
+    let id = child.id().to_string();
+    let signal = |force: bool| {
+        #[cfg(unix)]
+        let _ = Command::new("kill").args([if force { "-KILL" } else { "-TERM" }, "--", &format!("-{id}")]).status();
+        #[cfg(windows)]
+        let _ = Command::new("taskkill").args(if force { ["/T", "/F", "/PID", &id].as_slice() } else { ["/T", "/PID", &id].as_slice() }).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    };
+    signal(false);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(2) {
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -136,7 +145,8 @@ fn stop_group(child: &mut Child) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = Command::new("/bin/kill").args(["-KILL", "--", &group]).status();
+    signal(true);
+    let _ = child.kill();
     let _ = child.wait();
 }
 
@@ -149,6 +159,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn inspect_on_path_wins_over_uvx() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path();
@@ -170,6 +181,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn quitting_stops_a_viewer_still_starting_without_waiting_for_it() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();

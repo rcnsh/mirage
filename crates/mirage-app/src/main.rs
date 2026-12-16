@@ -9,6 +9,7 @@ fn main() -> ExitCode {
     // The bundle's executable is also the `mirage` command (`mirage_cli::wants_cli`), so a
     // downloaded Mirage.app has one without installing anything.
     if mirage_cli::wants_cli(std::env::args_os()) {
+        mirage_core::live::set_key_reader(mirage_app::settings::stored_key);
         return mirage_cli::main();
     }
     let tooling = std::env::args().skip(1).any(|a| TOOLING.iter().any(|t| a == *t || a.starts_with(&format!("{t}="))));

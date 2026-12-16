@@ -128,19 +128,6 @@ impl ClaudeCodeEngine {
     }
 }
 
-/// Whether `program` can be run: an executable file at a path, or a name found on `PATH`.
-fn which(program: &str, env: &HashMap<String, String>) -> bool {
-    fn runnable(p: &Path) -> bool {
-        use std::os::unix::fs::PermissionsExt;
-        p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    }
-    if program.contains('/') {
-        return runnable(Path::new(program));
-    }
-    let path = env.get("PATH").cloned().unwrap_or_default();
-    std::env::split_paths(&path).any(|dir| runnable(&dir.join(program)))
-}
-
 /// The last `keep` characters of `text`, trimmed.
 fn tail(text: &str, keep: usize) -> String {
     let text = text.trim();
@@ -156,9 +143,10 @@ impl Engine for ClaudeCodeEngine {
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
         let base = self.env.clone().unwrap_or_else(|| std::env::vars().collect());
-        if !which(&self.claude, &base) {
+        // Run by the path found: on Windows that is `claude.exe` or npm's `claude.cmd`.
+        let Some(claude) = mirage_core::os::which(&self.claude, base.get("PATH").map(std::ffi::OsStr::new)) else {
             return Err(error(format!("no `{}` on PATH: install Claude Code to use this engine", self.claude)));
-        }
+        };
         if ctx.unseen.len() > 1 {
             // The resumed session never saw the failed turn's messages; sending only the new one
             // would give the model a different conversation from the one the chat (and the judge) shows.
@@ -172,7 +160,7 @@ impl Engine for ClaudeCodeEngine {
         std::fs::create_dir_all(&self.workdir).map_err(|e| error(format!("can't make {}: {e}", self.workdir.display())))?;
 
         let cmd = self.command(&ctx);
-        let mut child = Command::new(&cmd[0])
+        let mut child = Command::new(&claude)
             .args(&cmd[1..])
             .current_dir(&self.workdir)
             .env_clear()

@@ -1,6 +1,8 @@
-//! The menu bar item: the gateway's status, Open Mirage, copy the `mirage claude` command,
-//! pause or resume the gateway, Settings…, Quit Mirage. Its icon (the logo's Horizon mark, as
-//! a template image macOS tints) dims while the gateway is paused or failed.
+//! The menu bar item (the notification area's icon on Windows, a StatusNotifierItem on Linux): the
+//! gateway's status, Open Mirage, copy the `mirage claude` command, pause or resume the gateway,
+//! Settings…, Quit Mirage. Its icon (the logo's Horizon mark: a template image macOS tints, and
+//! elsewhere the brand's steel, which reads on a light or a dark taskbar) dims while the gateway is
+//! paused or failed.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,6 +12,9 @@ use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use crate::backend::Backend;
 use crate::backend::gateway::{GatewayInfo, Phase};
 use crate::state::{Screen, State};
+
+/// Where the item lives, as messages name it.
+pub const TRAY: &str = if cfg!(target_os = "macos") { "the menu bar" } else { "the system tray" };
 
 /// The menu bar item; dropping it removes the icon.
 pub struct MenuBar {
@@ -56,12 +61,8 @@ pub fn open_window(app: &AppHandle<State>) {
 
 /// Puts `text` on the clipboard (works with no window open).
 pub(crate) fn copy(text: &str) {
-    use std::io::Write;
-    if let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()).spawn() {
-        if let Some(stdin) = child.stdin.as_mut() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
+    if let Err(e) = rune::clipboard::clipboard_write_formats(rune::ClipboardOffer::new().text(text)) {
+        eprintln!("mirage: couldn't copy: {e}");
     }
 }
 
@@ -100,7 +101,7 @@ impl MenuBar {
         match tray {
             Ok(t) => *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(t),
             Err(e) => {
-                eprintln!("mirage: no menu bar item: {e}");
+                eprintln!("mirage: no item in {TRAY}: {e}");
                 return None;
             }
         }
@@ -129,9 +130,16 @@ impl MenuBar {
 }
 
 /// The logo's Horizon mark (a peak over the water and its reflection in two strips, the lower one
-/// drifted), 44×44 (22 pt at 2×), as a template image; dimmed when the gateway isn't running.
+/// drifted), 44×44 (22 pt at 2×), as a template image on macOS; dimmed when the gateway isn't running.
 pub fn icon(running: bool) -> TrayIcon {
-    TrayIcon::rgba(SIZE, SIZE, glyph(if running { 1.0 } else { 0.35 })).template(true)
+    let mut px = glyph(if running { 1.0 } else { 0.35 });
+    if !cfg!(target_os = "macos") {
+        // Steel (#5A7894): no OS tints it, and black would vanish on a dark taskbar.
+        for p in px.chunks_mut(4) {
+            p[..3].copy_from_slice(&[0x5A, 0x78, 0x94]);
+        }
+    }
+    TrayIcon::rgba(SIZE, SIZE, px).template(cfg!(target_os = "macos"))
 }
 
 const SIZE: u32 = 44;
