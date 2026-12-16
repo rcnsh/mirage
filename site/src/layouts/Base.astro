@@ -11,6 +11,9 @@ const {
   noindex = false,
 } = Astro.props;
 const canonical = new URL(Astro.url.pathname, Astro.site);
+// The share image: public/og.png, drawn from og/og.html by og/render.sh.
+const shareImage = new URL("/og.png", Astro.site);
+const shareImageAlt = "The word mirage over its rippled reflection, with the line: A tampered web for testing models.";
 ---
 
 <!doctype html>
@@ -31,7 +34,13 @@ const canonical = new URL(Astro.url.pathname, Astro.site);
           <meta property="og:title" content={title} />
           <meta property="og:description" content={description} />
           <meta property="og:url" content={canonical} />
-          <meta name="twitter:card" content="summary" />
+          <meta property="og:image" content={shareImage} />
+          <meta property="og:image:width" content="1200" />
+          <meta property="og:image:height" content="630" />
+          <meta property="og:image:alt" content={shareImageAlt} />
+          <meta name="twitter:card" content="summary_large_image" />
+          <meta name="twitter:image" content={shareImage} />
+          <meta name="twitter:image:alt" content={shareImageAlt} />
           <meta name="twitter:title" content={title} />
           <meta name="twitter:description" content={description} />
         </>

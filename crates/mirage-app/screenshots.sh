@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Regenerates every stored screenshot in crates/mirage-app/screenshots/ from its scene
-# (src/scenes.rs: made-up data, no engine, no network), after building the app.
+# (src/scenes.rs: made-up data, no engine, no network), after building the app, and the copy of
+# the run view the website shows.
 #
 #   crates/mirage-app/screenshots.sh              # rewrites the stored screenshots
 #   crates/mirage-app/screenshots.sh --out DIR    # writes them to DIR instead, to compare
@@ -43,3 +44,9 @@ echo "$SHOTS" | while read -r file scene size theme; do
   "$app" --snap "$out/$file.png" --scene "$scene" --size "$size" --theme "$theme" --scale 1 --settle >/dev/null
   echo "$out/$file.png"
 done
+
+# The website shows the run view too (site/src/pages/index.astro), at twice the pixels.
+if [ "$out" = "$here/screenshots" ]; then
+  "$app" --snap "$root/site/src/assets/run-detail.png" --scene run-detail --size 1280x800 --theme light --scale 2 --settle >/dev/null
+  echo "$root/site/src/assets/run-detail.png"
+fi

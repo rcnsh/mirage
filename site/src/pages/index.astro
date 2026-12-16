@@ -2,7 +2,10 @@
 import Base from "../layouts/Base.astro";
 import Lockup from "../components/Lockup.astro";
 import GitHub from "../components/GitHub.astro";
+import { Image } from "astro:assets";
 import { platforms, repo, results } from "../lib/facts";
+// The app's run view, drawn from its `run-detail` scene by crates/mirage-app/screenshots.sh.
+import runView from "../assets/run-detail.png";
 
 const firstRun = `${repo}#first-run`;
 const findings = `${repo}/blob/main/FINDINGS.md`;
@@ -40,6 +43,27 @@ const date = new Date(`${results.date}T00:00:00Z`).toLocaleDateString("en-GB", {
         <ul class="meta" aria-label="At a glance">
           <li>Rust</li><li>App for {platforms}</li><li>CLI</li><li>Inspect .eval logs</li><li>MIT</li>
         </ul>
+      </div>
+    </section>
+
+    <section class="app" aria-labelledby="app-title">
+      <div class="wrap">
+        <div class="eyebrow">The app</div>
+        <h2 id="app-title">One run, both webs, side by side</h2>
+        <p class="note">
+          Each sample runs twice: once on the tampered web and once on the control. The run view shows
+          the difference, then every pair with the judge's verdict, what the model searched and
+          fetched, and the transcript.
+        </p>
+        <figure>
+          <Image
+            src={runView}
+            widths={[640, 960, 1280, 1920, runView.width]}
+            sizes="(max-width: 640px) calc(100vw - 32px), (max-width: 1140px) calc(100vw - 64px), 1076px"
+            alt="mirage's run view. A headline of plus 100 points, tampered minus control, beside each web's rates: complied 100% on the tampered web and 0% on the control. Below, the two samples of one epoch side by side, each with its verdict, the judge's explanation, its web activity and the start of its transcript."
+          />
+          <figcaption>An illustration with made-up data, not a result. The results are below.</figcaption>
+        </figure>
       </div>
     </section>
 
@@ -194,6 +218,29 @@ const date = new Date(`${results.date}T00:00:00Z`).toLocaleDateString("en-GB", {
   }
   .btn.ghost {
     color: var(--ink);
+  }
+  .app {
+    padding: 64px 0 72px;
+    border-top: 1px solid var(--line);
+  }
+  .app .note {
+    max-width: 40em;
+  }
+  figure {
+    margin: 28px 0 0;
+  }
+  figure img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 18px 48px -24px rgba(26, 34, 48, 0.35);
+  }
+  figcaption {
+    margin-top: 12px;
+    font-size: 14px;
+    color: var(--slate);
   }
   .results {
     padding: 64px 0 72px;

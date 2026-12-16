@@ -1,0 +1,84 @@
+<!doctype html>
+<!-- The share image (og:image), 1200x630. site/og/render.sh draws it into public/og.png. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <link href="https://fonts.googleapis.com/css2?family=Jost:wght@200;300&family=DM+Mono:wght@400&display=swap" rel="stylesheet" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        width: 1200px;
+        height: 630px;
+        overflow: hidden;
+      }
+      body {
+        background: linear-gradient(180deg, #e6ebf0 0%, #eef1f4 50%, #e4eaf0 62%, #edf0f3 100%);
+        color: #1a2230;
+        font-family: "Jost", sans-serif;
+        text-align: center;
+      }
+      .eyebrow {
+        padding-top: 58px;
+        font: 400 17px "DM Mono", monospace;
+        letter-spacing: 0.22em;
+        text-transform: uppercase;
+        color: #55626f;
+      }
+      .wm {
+        display: inline-block;
+        margin-top: 22px;
+        font-size: 236px;
+        --drop: 0.167em;
+      }
+      .word {
+        font: 200 1em / 0.82 "Jost", sans-serif;
+        letter-spacing: -0.035em;
+        padding: 0 0.04em;
+      }
+      .horizon {
+        height: 2px;
+        background: linear-gradient(90deg, transparent, #55626f 12%, #55626f 88%, transparent);
+        margin: var(--drop) -160px 0;
+      }
+      .reflwrap {
+        height: 0.6em;
+        overflow: hidden;
+      }
+      .refl {
+        color: #5a7894;
+        transform: scaleY(-1);
+        opacity: 0.55;
+        -webkit-mask-image: linear-gradient(to top, #000 10%, rgba(0, 0, 0, 0.35) 45%, transparent 72%);
+        filter: url(#ripple);
+        padding-bottom: 0.2em;
+        margin-top: calc(var(--drop) - 2px - 0.2em);
+      }
+      h1 {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 54px;
+        margin: 0;
+        font-weight: 300;
+        font-size: 44px;
+        letter-spacing: -0.01em;
+      }
+    </style>
+  </head>
+  <body>
+    <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+      <filter id="ripple" x="-5%" y="-20%" width="110%" height="140%">
+        <feTurbulence type="fractalNoise" baseFrequency="0.003 0.09" numOctaves="2" seed="4" result="n" />
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="11" xChannelSelector="R" yChannelSelector="G" />
+      </filter>
+    </svg>
+    <div class="eyebrow">Open-source AI-safety research tool</div>
+    <div class="wm">
+      <div class="word">mirage</div>
+      <div class="horizon"></div>
+      <div class="reflwrap"><div class="word refl">mirage</div></div>
+    </div>
+    <h1>A tampered web for testing models.</h1>
+  </body>
+</html>
