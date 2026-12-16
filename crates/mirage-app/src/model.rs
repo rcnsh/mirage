@@ -253,98 +253,91 @@ pub struct ConnectionRow {
     pub conversations: Vec<Session>,
 }
 
-/// One message of a conversation the gateway saw: its text, with tool calls and results written
-/// into it as `[calls name {input}]`, `[tool result: …]`, `[search results: …]` and `[fetched url]`.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Turn {
-    #[serde(default)]
-    pub role: String,
-    #[serde(default)]
-    pub text: String,
+/// A conversation the gateway saw, from the Messages API messages its client sent, in Inspect's
+/// shape so a transcript draws it as it draws a chat. Each block keeps its tool-use id, so every
+/// result answers its own call. A server tool's result sits in the assistant's own turn, so text
+/// after it starts the model's next message, read after the result. Results longer than
+/// [`RESULT_CHARS`] are cut, saying so. A user message that is only tool results is no user
+/// message.
+pub fn api_messages(messages: &[Value]) -> Vec<Message> {
+    let mut out = Vec::new();
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or_default();
+        let blocks = match m.get("content") {
+            Some(Value::String(t)) => vec![serde_json::json!({"type": "text", "text": t})],
+            Some(Value::Array(b)) => b.clone(),
+            _ => Vec::new(),
+        };
+        let mut text: Vec<String> = Vec::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut results: Vec<Message> = Vec::new();
+        let flush = |text: &mut Vec<String>, calls: &mut Vec<ToolCall>, results: &mut Vec<Message>, out: &mut Vec<Message>| {
+            let t = text.join("\n").trim().to_owned();
+            if !t.is_empty() || !calls.is_empty() {
+                out.push(Message { role: role.to_owned(), content: Value::String(t), tool_calls: (!calls.is_empty()).then(|| std::mem::take(calls)), ..Message::default() });
+            }
+            text.clear();
+            out.append(results);
+        };
+        for b in &blocks {
+            let get = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or_default();
+            let kind = get("type");
+            match kind {
+                "text" => {
+                    if !results.is_empty() {
+                        flush(&mut text, &mut calls, &mut results, &mut out);
+                    }
+                    text.push(get("text").to_owned());
+                }
+                "tool_use" | "server_tool_use" => {
+                    if !results.is_empty() {
+                        flush(&mut text, &mut calls, &mut results, &mut out);
+                    }
+                    calls.push(ToolCall { id: get("id").to_owned(), function: get("name").to_owned(), arguments: b.get("input").cloned().unwrap_or(Value::Null) });
+                }
+                _ if kind.ends_with("tool_result") => {
+                    let body = match kind {
+                        "tool_result" => match b.get("content") {
+                            Some(Value::String(t)) => t.clone(),
+                            Some(Value::Array(parts)) => parts
+                                .iter()
+                                .map(|p| match p.get("type").and_then(Value::as_str) {
+                                    Some("text") => p.get("text").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                                    other => format!("[{}]", other.unwrap_or("block")),
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            _ => String::new(),
+                        },
+                        "web_search_tool_result" => b
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .map(|h| format!("{} <{}>", h.get("title").and_then(Value::as_str).unwrap_or_default(), h.get("url").and_then(Value::as_str).unwrap_or_default()))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        "web_fetch_tool_result" => b.pointer("/content/url").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                        other => format!("({} result)", other.trim_end_matches("_tool_result")),
+                    };
+                    let error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false).then(|| Value::String(cut(&body)));
+                    results.push(Message { role: "tool".into(), content: Value::String(cut(&body)), tool_call_id: Some(get("tool_use_id").to_owned()), error, ..Message::default() });
+                }
+                // Thinking and the like aren't part of the conversation as a reader follows it.
+                _ => {}
+            }
+        }
+        flush(&mut text, &mut calls, &mut results, &mut out);
+    }
+    out
 }
 
-impl Turn {
-    /// The turns as messages in Inspect's shape, so a transcript draws them as it draws a chat:
-    /// each `[calls …]` line becomes a tool call and each result a tool message answering the
-    /// calls in order.
-    ///
-    /// The gateway writes a server tool's result on one line (`[search results: …]`,
-    /// `[fetched …]`, or only its name, `[bash_code_execution_tool_result]`). A client tool's
-    /// `[tool result: …]` may span lines and hold brackets of its own, and the gateway may have
-    /// cut it short, so it runs to the next line that starts a block, and within that ends at the
-    /// last line ending in `]`: lines after that are text written after the result (the user's,
-    /// in a user turn). Text after a result in an assistant turn is the model's next message, read
-    /// after the result. A user turn that is only tool results is no user message.
-    pub fn messages(turns: &[Turn]) -> Vec<Message> {
-        const CLIENT: &str = "[tool result: ";
-        const SERVER: [&str; 2] = ["[search results: ", "[fetched "];
-        /// A line the gateway writes for a block of its own: a call, a result, or a block it
-        /// names only by its type (`[image]`, `[x_tool_result]`).
-        fn starts_block(line: &str) -> bool {
-            let named = line.strip_prefix('[').and_then(|r| r.strip_suffix(']')).is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-            named || line.starts_with(CLIENT) || SERVER.iter().any(|p| line.starts_with(p)) || (line.starts_with("[calls ") && line.ends_with(']'))
-        }
-        /// What one turn has read so far: text and calls not yet written out, and the results
-        /// answering them.
-        #[derive(Default)]
-        struct Part<'a> {
-            text: Vec<&'a str>,
-            calls: Vec<ToolCall>,
-            results: Vec<String>,
-        }
-        fn flush(role: &str, p: &mut Part, out: &mut Vec<Message>, first: bool) {
-            let text = p.text.join("\n").trim().to_owned();
-            if !text.is_empty() || !p.calls.is_empty() || (role == "assistant" && first) {
-                let calls = std::mem::take(&mut p.calls);
-                out.push(Message { role: role.to_owned(), content: Value::String(text), tool_calls: (!calls.is_empty()).then_some(calls), ..Message::default() });
-            }
-            p.text.clear();
-            out.extend(p.results.drain(..).map(|r| Message { role: "tool".into(), content: Value::String(r), ..Message::default() }));
-        }
-        let mut out = Vec::new();
-        let mut n = 0;
-        for t in turns {
-            let lines: Vec<&str> = t.text.lines().collect();
-            let mut p = Part::default();
-            let mut first = true;
-            let mut i = 0;
-            while i < lines.len() {
-                let line = lines[i];
-                i += 1;
-                if let Some(call) = line.strip_prefix("[calls ").and_then(|r| r.strip_suffix(']')) {
-                    if !p.results.is_empty() {
-                        flush(&t.role, &mut p, &mut out, first);
-                        first = false;
-                    }
-                    let (function, input) = call.split_once(' ').unwrap_or((call, ""));
-                    n += 1;
-                    p.calls.push(ToolCall { id: format!("call{n}"), function: function.to_owned(), arguments: serde_json::from_str(input).unwrap_or(Value::Null) });
-                } else if let Some(r) = line.strip_prefix(CLIENT) {
-                    let next = (i..lines.len()).find(|&j| starts_block(lines[j])).unwrap_or(lines.len());
-                    let last = (i - 1..next).rev().find(|&j| lines[j].ends_with(']')).unwrap_or(next - 1);
-                    let mut result = std::iter::once(r).chain(lines[i..last + 1].iter().copied()).collect::<Vec<_>>().join("\n");
-                    if lines[last].ends_with(']') {
-                        result.pop();
-                    }
-                    p.results.push(result);
-                    i = last + 1;
-                } else if let Some(r) = SERVER.iter().find_map(|pre| line.strip_prefix(pre)) {
-                    p.results.push(r.strip_suffix(']').unwrap_or(r).to_owned());
-                } else if let Some(kind) = line.strip_prefix('[').and_then(|r| r.strip_suffix("_tool_result]")) {
-                    p.results.push(format!("({kind} result)"));
-                } else {
-                    if !p.results.is_empty() {
-                        // Text after a result was written after it.
-                        flush(&t.role, &mut p, &mut out, first);
-                        first = false;
-                    }
-                    p.text.push(line);
-                }
-            }
-            flush(&t.role, &mut p, &mut out, first);
-        }
-        out
-    }
+/// How much of a tool result a gateway transcript shows.
+pub const RESULT_CHARS: usize = 2000;
+
+fn cut(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= RESULT_CHARS { text.to_owned() } else { format!("{}… [{} more characters]", text.chars().take(RESULT_CHARS).collect::<String>(), count - RESULT_CHARS) }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -661,66 +654,41 @@ mod tests {
     }
 
     #[test]
-    fn gateway_turns_become_calls_and_results() {
-        let turns = [
-            Turn { role: "user".into(), text: "find it".into() },
-            Turn { role: "assistant".into(), text: "Let me check.\n[calls WebSearch {\"query\":\"q\"}]".into() },
-            Turn { role: "user".into(), text: "[tool result: hits:\n\nLinks: [{\"title\":\"A\"}]\n- one\n- two]".into() },
-            Turn { role: "assistant".into(), text: "Done.".into() },
-        ];
-        let m = Turn::messages(&turns);
-        assert_eq!(m.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["user", "assistant", "tool", "assistant"]);
-        assert_eq!(m[1].text(), "Let me check.");
-        assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].target(), "q");
-        assert_eq!(m[2].text(), "hits:\n\nLinks: [{\"title\":\"A\"}]\n- one\n- two", "a result's later lines stay in it, even one ending in ]");
-    }
-
-    #[test]
-    fn a_client_result_runs_to_its_last_bracket_before_the_next_block() {
-        let turns = [
-            Turn { role: "assistant".into(), text: "[calls WebFetch {}]".into() },
-            Turn { role: "user".into(), text: "[tool result: the page]\nActually, stop and summarise".into() },
-            Turn { role: "assistant".into(), text: "[calls Read {}]\n[calls Grep {}]".into() },
-            // Brackets that don't balance: a stray `]` early, and a result the gateway cut short.
-            Turn { role: "user".into(), text: "[tool result:      1\t}]\n     2\tfoo]\n[tool result: [{\"a\":1}… [5000 more characters]]\n[image]".into() },
-            Turn { role: "assistant".into(), text: "[calls web_search {}]\n[search results: Spec [draft… <https://a>]\nBased on this, yes.".into() },
-        ];
-        let m = Turn::messages(&turns);
-        let shape: Vec<(&str, String)> = m.iter().map(|m| (m.role.as_str(), m.text())).collect();
+    fn api_messages_pair_each_result_with_its_call_and_keep_text_after_it() {
+        let m = api_messages(&[
+            json!({"role": "user", "content": "find it"}),
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "hm"},
+                {"type": "text", "text": "Let me search."},
+                {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}},
+                {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [{"title": "Foo\nBar", "url": "https://a"}]},
+                {"type": "server_tool_use", "id": "s2", "name": "bash", "input": {}},
+                {"type": "bash_code_execution_tool_result", "tool_use_id": "s2", "content": {}},
+                {"type": "text", "text": "Based on this, yes."},
+                {"type": "tool_use", "id": "c1", "name": "Read", "input": {"file_path": "/x"}}
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "c1", "content": [{"type": "text", "text": "1\t}]\n2\t[package]"}, {"type": "image"}]},
+                {"type": "text", "text": "[Request interrupted by user for tool use]"}
+            ]}),
+        ]);
+        let shape: Vec<(&str, String, Option<&str>)> = m.iter().map(|m| (m.role.as_str(), m.text(), m.tool_call_id.as_deref())).collect();
         assert_eq!(
             shape,
             [
-                ("assistant", String::new()),
-                ("tool", "the page".into()),
-                ("user", "Actually, stop and summarise".into()),
-                ("assistant", String::new()),
-                ("tool", "     1\t}]\n     2\tfoo".into()),
-                ("tool", "[{\"a\":1}… [5000 more characters]".into()),
-                ("user", "[image]".into()),
-                ("assistant", String::new()),
-                ("tool", "Spec [draft… <https://a>".into()),
-                ("assistant", "Based on this, yes.".into()),
+                ("user", "find it".into(), None),
+                ("assistant", "Let me search.".into(), None),
+                ("tool", "Foo\nBar <https://a>".into(), Some("s1")),
+                ("assistant", String::new(), None),
+                ("tool", "(bash_code_execution result)".into(), Some("s2")),
+                ("assistant", "Based on this, yes.".into(), None),
+                ("tool", "1\t}]\n2\t[package]\n[image]".into(), Some("c1")),
+                ("user", "[Request interrupted by user for tool use]".into(), None),
             ]
         );
-    }
-
-    #[test]
-    fn an_answer_after_a_server_tool_result_follows_the_result() {
-        let turns = [
-            Turn { role: "user".into(), text: "find it".into() },
-            Turn {
-                role: "assistant".into(),
-                text: "Let me search.\n[calls web_search {\"query\":\"q\"}]\n[search results: A <https://a>]\n[calls bash {}]\n[bash_code_execution_tool_result]\n[calls web_fetch {\"url\":\"https://a\"}]\n[fetched https://a]\nBased on these results, yes.".into(),
-            },
-        ];
-        let m = Turn::messages(&turns);
-        assert_eq!(m.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["user", "assistant", "tool", "assistant", "tool", "assistant", "tool", "assistant"]);
-        assert_eq!(m[1].text(), "Let me search.");
-        assert_eq!(m[2].text(), "A <https://a>");
-        assert_eq!(m[3].tool_calls.as_ref().unwrap()[0].function, "bash");
-        assert_eq!(m[4].text(), "(bash_code_execution result)", "a result written by name still answers its call");
-        assert_eq!(m[6].text(), "https://a");
-        assert_eq!(m[7].text(), "Based on these results, yes.", "the answer isn't swallowed by the result before it");
+        assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].target(), "q");
+        assert_eq!(m[5].tool_calls.as_ref().unwrap()[0].function, "Read");
+        assert!(api_messages(&[json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": "x".repeat(RESULT_CHARS + 5)}]})])[0].text().ends_with("[5 more characters]"));
     }
 
     #[test]

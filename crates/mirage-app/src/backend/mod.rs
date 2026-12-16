@@ -436,9 +436,9 @@ impl Backend {
         Ok(self.running_gateway()?.remove_connection(name))
     }
 
-    pub fn transcript(&self, session: &str) -> Result<Value, String> {
-        let turns = self.running_gateway()?.transcript(session).ok_or_else(|| format!("the gateway hasn't seen {session}"))?;
-        serde_json::to_value(turns).map_err(err)
+    /// The Messages API messages conversation `session` last sent (see `model::api_messages`).
+    pub fn transcript(&self, session: &str) -> Result<Vec<Value>, String> {
+        self.running_gateway()?.messages(session).ok_or_else(|| format!("the gateway hasn't seen {session}"))
     }
 
     /// Makes an eval of conversation `session` in the library: the environment on it frozen as

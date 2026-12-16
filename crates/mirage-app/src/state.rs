@@ -150,7 +150,7 @@ pub struct ConnectionsScreen {
     pub actions: MenuState,
     /// The conversation drilled into: the detail shows it instead of its connection.
     pub conversation: Option<String>,
-    pub transcript: Option<Result<Vec<Turn>, String>>,
+    pub transcript: Option<Result<Vec<Message>, String>>,
     /// The web log of the conversation shown.
     pub events: Vec<WebEvent>,
     /// The conversation's view: 0 transcript, 1 web log.

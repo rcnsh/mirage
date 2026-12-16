@@ -514,6 +514,13 @@ impl Gateway {
         Some(messages.iter().map(|m| turn(m, 2000)).collect())
     }
 
+    /// The Messages API messages of the conversation `session` is having, as its client last sent
+    /// them, for a reader in process that draws them itself (the app's transcript). `None` for a
+    /// session not seen.
+    pub fn messages(&self, session: &str) -> Option<Vec<Value>> {
+        Some(self.state().sessions.get(session)?.messages.clone())
+    }
+
     /// The same, with every tool result whole: the history an eval promoted from the session replays.
     pub fn history(&self, session: &str) -> Option<Vec<Turn>> {
         let messages = self.state().sessions.get(session)?.messages.clone();

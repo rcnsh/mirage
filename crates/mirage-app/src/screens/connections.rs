@@ -49,7 +49,7 @@ pub fn refresh(s: &mut State) {
                 Some(c) => parse::<Vec<WebEvent>>("events", b.events_for(Some(c))?)?,
                 None => Vec::new(),
             };
-            let transcript = conversation.map(|c| b.transcript(&c).and_then(|v| parse::<Vec<Turn>>("transcript", v)));
+            let transcript = conversation.map(|c| b.transcript(&c).map(|v| crate::model::api_messages(&v)));
             Ok(Some((status, connections, rules, sessions, events, transcript)))
         },
         move |s, _, r| {
@@ -996,7 +996,7 @@ fn transcript_view(s: &State, k: &Kit) -> El {
         Some(Ok(t)) => {
             let planted = transcript::planted_in(&c.events);
             let folds = Folds { open: &c.expanded, slot: |s| &mut s.connections.expanded };
-            transcript::list(k, "transcript", transcript::entries("m", &Turn::messages(t), &planted), folds)
+            transcript::list(k, "transcript", transcript::entries("m", t, &planted), folds)
         }
     }
 }

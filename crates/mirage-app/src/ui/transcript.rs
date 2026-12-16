@@ -3,7 +3,7 @@
 //! behind a click) and marked when it read a planted page.
 //!
 //! Screens turn their messages (Inspect's shape; a gateway conversation's turns go through
-//! [`crate::model::Turn::messages`]) into [`Entry`]s with [`entries`], add what is theirs
+//! [`crate::model::api_messages`]) into [`Entry`]s with [`entries`], add what is theirs
 //! (badges, a switcher, Regenerate) to each, and draw them with [`entry`] or [`list`].
 
 use std::collections::{HashMap, HashSet};
