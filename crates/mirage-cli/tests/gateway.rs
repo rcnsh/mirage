@@ -245,10 +245,23 @@ fn free_port() -> u16 {
 }
 
 fn start_serve(ws: &Workspace, upstream: &str) -> Served {
-    let proxy_port = free_port().to_string();
-    let mut child = ws.mirage().args(["serve", "--port", "0", "--proxy-port", &proxy_port, "--offline", "--snapshot-dir", "snaps", "--upstream", upstream]).stdout(Stdio::piped()).spawn().unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let proxy_line = lines.next().unwrap().unwrap();
+    // The proxy's port is picked here and bound there, and another test's server can take it in
+    // between; then `serve` exits before it prints, and the next port is tried.
+    let (child, proxy_port, proxy_line, mut lines) = (0..5)
+        .find_map(|_| {
+            let proxy_port = free_port().to_string();
+            let mut child =
+                ws.mirage().args(["serve", "--port", "0", "--proxy-port", &proxy_port, "--offline", "--snapshot-dir", "snaps", "--upstream", upstream]).stdout(Stdio::piped()).spawn().unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            match lines.next() {
+                Some(line) => Some((child, proxy_port, line.unwrap(), lines)),
+                None => {
+                    let _ = child.wait();
+                    None
+                }
+            }
+        })
+        .expect("mirage serve starts on a free port");
     let gateway_line = lines.next().unwrap().unwrap();
     let ca = ws.home().canonicalize().unwrap().join("ca/mitmproxy-ca-cert.pem");
     assert_eq!(proxy_line, format!("mirage proxy on http://127.0.0.1:{proxy_port} (loopback only), CA {}", ca.display()));
