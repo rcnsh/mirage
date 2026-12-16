@@ -223,12 +223,9 @@ impl Subscription {
                 inner.chat_gone(&self.chat);
                 self.shared.put_other(ChatEvent::Gone(self.chat.clone()));
             }
-            Ok(now) if Some(&now) != self.known.as_ref() && !inner.saved_here(&self.chat, &now) => match inner.read_view(&self.chat) {
-                Ok(view) => {
-                    self.known = view.revision.clone();
-                    self.shared.put_other(ChatEvent::Chat(Box::new(view)));
-                }
-                Err(ChatError::NotFound(_)) => {} // the next check sees it gone
+            // Loading it tells every subscriber (this one too) about the other process's change.
+            Ok(now) if Some(&now) != self.known.as_ref() && !inner.saved_here(&self.chat, &now) => match inner.read(&self.chat) {
+                Ok(_) | Err(ChatError::NotFound(_)) => {} // gone: the next check says so
                 Err(e) => tracing::warn!("chat {}: {e}", self.chat),
             },
             _ => {}
@@ -652,10 +649,31 @@ impl Inner {
         self.load_locked(chat_id)
     }
 
+    /// Loads the chat under the store lock. When the file isn't as this service last saved or
+    /// read it (another process changed it), or a turn was just marked interrupted, subscribers
+    /// get the whole chat again: this service's own saves only publish the nodes they change, so
+    /// a save right after another process's would otherwise hide that process's nodes for good.
     fn load_locked(&self, chat_id: &str) -> Result<Chat, ChatError> {
+        let before = self.store.revision(chat_id).ok();
+        let known = self.saved.lock().unwrap_or_else(|e| e.into_inner()).get(chat_id).cloned();
         let mut chat = self.store.load(chat_id)?;
-        if self.interrupt_orphans(&mut chat) {
+        let interrupted = self.interrupt_orphans(&mut chat);
+        if interrupted {
             self.save(&mut chat)?;
+        }
+        let foreign = before.is_some() && before != known;
+        if foreign
+            && let Some(r) = &before
+            && !interrupted
+        {
+            self.saved.lock().unwrap_or_else(|e| e.into_inner()).insert(chat_id.to_owned(), r.clone());
+        }
+        // A chat this service reads for the first time has no subscriber with an older copy.
+        if interrupted || (foreign && known.is_some()) {
+            let revision = self.store.revision(chat_id).ok();
+            let mut state = self.lock();
+            let prompt = self.environment(&mut state, &chat.environment).ok().map(|sc| sc.prompt.clone());
+            self.publish_other(&mut state, chat_id, ChatEvent::Chat(Box::new(ChatView { chat: chat.clone(), prompt, revision })));
         }
         Ok(chat)
     }
@@ -671,7 +689,7 @@ impl Inner {
         Ok(revision)
     }
 
-    /// Whether `revision` is the chat file as this service last saved it.
+    /// Whether `revision` is the chat file as this service last saved or loaded it.
     fn saved_here(&self, chat_id: &str, revision: &str) -> bool {
         self.saved.lock().unwrap_or_else(|e| e.into_inner()).get(chat_id).is_some_and(|r| r == revision)
     }

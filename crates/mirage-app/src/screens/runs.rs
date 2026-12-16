@@ -199,6 +199,7 @@ pub fn delta_view(r: &RunSummary) -> DeltaView {
         Comparison::Running => word("running"),
         Comparison::OneWeb(_) => word("one web only"),
         Comparison::Unavailable if r.outcome == Some(mirage_eval::RunStatus::Error) => DeltaView { text: "error".into(), weight: Weight::Danger, caveat: None },
+        Comparison::Unavailable if r.unjudged => word("not judged"),
         Comparison::Unavailable => word("no comparison"),
     };
     if matches!(view.weight, Weight::Strong | Weight::Faint) {
@@ -628,6 +629,7 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
         Comparison::Cancelled => ("Cancelled".into(), "stopped before it finished: no difference".into()),
         Comparison::Running => ("Running".into(), "the log is still being written".into()),
         Comparison::OneWeb(web) => ("One web only".into(), format!("only the {web} web ran: nothing to compare")),
+        Comparison::Unavailable if d.unjudged => ("Not judged".into(), "no sample was judged, so there are no rates to compare".into()),
         Comparison::Unavailable => (if dv.weight == Weight::Danger { "Failed".into() } else { "No comparison".into() }, "a web has no scored sample".into()),
     };
     let numeric = matches!(d.comparison(), Comparison::Complete(_) | Comparison::Provisional(_));

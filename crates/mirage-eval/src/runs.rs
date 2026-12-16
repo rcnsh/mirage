@@ -89,6 +89,9 @@ pub struct RunSummary {
     /// How the run ended counting what was scored: `success` (every planned sample), `partial`, `error`
     /// (nothing scored) or `cancelled`. None for a log still being written.
     pub outcome: Option<RunStatus>,
+    /// Whether the log finished with no sample judged, failed or cut off (a chat exported without a judge):
+    /// its outcome is `success`, and it has no rates to compare.
+    pub unjudged: bool,
     /// Whether the comparison is provisional: a web scored fewer samples than planned, or the log isn't finished.
     pub provisional: bool,
     /// The chat it was exported from, for a chat export.
@@ -392,9 +395,12 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
     let status = serde_json::to_value(&log.status).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
     let scored: usize = cells.values().map(|c| c.n).sum();
     let planned: usize = cells.values().map(|c| c.planned).sum();
+    // A log nobody judged (a chat exported without a judge): nothing failed and nothing was cut off.
+    let unjudged = !samples.is_empty() && samples.iter().all(|s| s.error.is_none() && !s.metadata.contains_key("unscored") && s.scores.as_ref().is_none_or(|sc| !sc.contains_key(SCORER)));
     let outcome = match status.as_str() {
         "cancelled" => Some(RunStatus::Cancelled),
         "started" => None,
+        _ if unjudged => Some(RunStatus::Success),
         _ if scored == 0 => Some(RunStatus::Error),
         _ if scored < planned => Some(RunStatus::Partial),
         _ => Some(RunStatus::Success),
@@ -409,6 +415,7 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
         run_id: log.eval.run_id.clone(),
         provisional: outcome != Some(RunStatus::Success),
         outcome,
+        unjudged,
         status,
         chat: log.eval.metadata.as_ref().and_then(|m| m.get("chat")).cloned(),
         sample_count: samples.len(),

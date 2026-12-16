@@ -208,6 +208,10 @@ pub const LOCK: &str = ".edit.lock";
 /// same file while an update swaps the folder for a new copy. A folder with no name of its own
 /// keeps it inside.
 fn lock_path(folder: &Path) -> PathBuf {
+    // By the folder's real path, so the same folder reached through a symlink, or spelled another
+    // way, is one lock. While an update has the folder swapped out, its parent's real path does.
+    let real = folder.canonicalize().ok().or_else(|| Some(folder.parent()?.canonicalize().ok()?.join(folder.file_name()?)));
+    let folder = real.as_deref().unwrap_or(folder);
     match (folder.parent(), folder.file_name()) {
         (Some(parent), Some(name)) => parent.join(format!(".{}{LOCK}", name.to_string_lossy())),
         _ => folder.join(LOCK),

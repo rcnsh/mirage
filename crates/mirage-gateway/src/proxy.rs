@@ -187,7 +187,8 @@ impl Gateway {
                 return Some(ProxyReply { status: 502, content_type: "text/plain".into(), body: Vec::new(), content_length: 0 });
             }
         };
-        if get {
+        // Only a page the client can keep: a planted failure leaves nothing in its cache to go stale.
+        if get && page.status == 200 {
             self.note_fetch(session, url, &page.body);
         }
         let content_length = page.body.len();

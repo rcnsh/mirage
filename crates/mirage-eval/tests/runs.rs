@@ -187,6 +187,21 @@ async fn a_cancelled_pair_and_a_one_web_log_are_no_plain_comparison() {
     assert!(!row.provisional, "every planned sample was scored");
 }
 
+/// A log nobody judged (a chat exported without a judge) finished as intended: it isn't a failed run.
+#[tokio::test]
+async fn a_log_nobody_judged_is_not_a_failed_run() {
+    let dir = workspace();
+    let path = one_run(&dir).await;
+    let mut log = read_eval_log(&path, false).unwrap();
+    for sample in log.samples.as_mut().unwrap() {
+        sample.scores = None;
+    }
+    let row = summarize_log("chat.eval", &log);
+    assert!(row.unjudged);
+    assert_eq!(row.outcome, Some(mirage_eval::RunStatus::Success));
+    assert_eq!(row.comparison(), Comparison::Unavailable);
+}
+
 /// A turn that failed after it searched keeps what it read: the sample store holds the web log even with no score.
 #[tokio::test]
 async fn a_failed_turn_keeps_its_web_evidence() {

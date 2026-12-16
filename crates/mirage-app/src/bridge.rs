@@ -86,11 +86,14 @@ impl Pool {
     fn submit(self: &Arc<Self>, job: Job) {
         let mut st = self.lock();
         st.queue.push_back(job);
-        if st.idle > 0 {
+        // A worker counts as idle until it wakes and takes a job, so several calls queued back to
+        // back all see it: only as many as there are idle workers go to them, the rest get their own.
+        if st.queue.len() <= st.idle {
             drop(st);
             self.ready.notify_one();
             return;
         }
+        self.ready.notify_all();
         if st.threads >= self.max {
             return; // a running worker takes it next
         }
@@ -214,8 +217,9 @@ impl Bridge {
     pub fn run<R: Send + 'static>(&self, work: impl FnOnce(&Backend) -> Result<R, String> + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static) {
         let b = self.clone();
         let job: Job = Box::new(move |refused: Option<String>| {
+            // A call that panics still answers, and its worker lives to take the next one.
             let r = match refused {
-                None => work(&b.backend),
+                None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&b.backend))).unwrap_or_else(|_| Err("the call failed unexpectedly (it panicked); see the log".into())),
                 Some(why) => Err(why),
             };
             b.post(move |s, tx| {
@@ -357,6 +361,24 @@ mod tests {
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), None, "every call runs");
         }
         assert!(started.load(Ordering::SeqCst) <= 2, "{} threads for 20 calls", started.load(Ordering::SeqCst));
+    }
+
+    /// Calls queued back to back don't all count on the one idle worker: a quick call never waits
+    /// behind a slow one while the pool has room.
+    #[test]
+    fn a_quick_call_never_waits_behind_a_slow_one_for_the_one_idle_worker() {
+        let pool = Pool::new(4);
+        let (tx, rx) = mpsc::channel();
+        pool.submit(job(tx.clone()));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(100)); // its worker is idle now
+        let (release, held) = mpsc::channel::<()>();
+        pool.submit(Box::new(move |_| {
+            let _ = held.recv_timeout(Duration::from_secs(10));
+        }));
+        pool.submit(job(tx));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).expect("the quick call ran while the slow one was held"), None);
+        release.send(()).unwrap();
     }
 
     #[test]

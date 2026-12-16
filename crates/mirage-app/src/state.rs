@@ -555,7 +555,10 @@ impl State {
                 Ok(rows) => {
                     s.run_sheet.picked.retain(|name, _| rows.iter().any(|r| &r.name == name));
                     for row in &rows {
-                        s.run_sheet.picked.entry(row.name.clone()).or_insert(false);
+                        // One that can't run any more is drawn off and disabled, so its pick goes too:
+                        // left on, it would keep Start refusing with no checkbox to clear.
+                        let pick = s.run_sheet.picked.entry(row.name.clone()).or_insert(false);
+                        *pick &= row.run_blocker().is_none();
                     }
                     let known = |n: &Option<String>| n.as_ref().is_some_and(|n| rows.iter().any(|r| &r.name == n));
                     if !known(&s.chat.new_environment) {
