@@ -10,7 +10,7 @@ use mirage_app::app::view;
 use mirage_app::backend::{Backend, Options};
 use mirage_app::bridge::{Bridge, Held, Update};
 use mirage_app::scenes::SCENES;
-use mirage_app::screens::{connections, environments, settings};
+use mirage_app::screens::{chat, connections, environments, settings};
 use mirage_app::settings::Settings;
 use mirage_app::state::{Screen, State};
 use rune::{Env, Runtime};
@@ -438,4 +438,78 @@ fn a_used_connection_shows_its_conversations_before_its_setup() {
     assert!(rt.find("setup-hide").is_some() && rt.find("client-kind").is_some(), "a click away");
     let rt = scene("connections", (900.0, 560.0), |s| connections::select(s, "terminal"));
     assert!(rt.find("client-kind").is_some() && rt.find("setup-show").is_none(), "an unused connection shows how to start a client");
+}
+
+fn turn(id: &str, parent: Option<&str>, role: &str, web: Option<&str>, created: f64) -> mirage_app::model::Node {
+    mirage_app::model::Node { id: id.into(), parent: parent.map(Into::into), role: role.into(), web: web.map(Into::into), status: "done".into(), created, ..Default::default() }
+}
+
+/// A chat on one web, two replies deep, with the first reply picked to fork from.
+fn one_branch(s: &mut State) {
+    let mut nodes = std::collections::BTreeMap::new();
+    for (i, (id, parent, role)) in [("u1", None, "user"), ("a1", Some("u1"), "assistant"), ("u2", Some("a1"), "user"), ("a2", Some("u2"), "assistant")].into_iter().enumerate() {
+        nodes.insert(id.to_owned(), turn(id, parent, role, (role == "assistant").then_some("tampered"), i as f64));
+    }
+    for (child, parent) in [("a1", "u1"), ("u2", "a1"), ("a2", "u2")] {
+        nodes.get_mut(parent).unwrap().children.push(child.into());
+    }
+    s.chat.chat = Some(mirage_app::model::Chat { id: "c1".into(), web: "tampered".into(), nodes, ..Default::default() });
+    s.chat.selected = Some("c1".into());
+    s.chat.selected_tip = Some("a1".into());
+}
+
+fn cut(rt: &Runtime<State>, key: &str) -> bool {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key} isn't drawn")).text_cut
+}
+
+#[test]
+fn the_composer_names_where_each_button_sends() {
+    let rt = scene("chat-empty", (1280.0, 800.0), one_branch);
+    // Picking an earlier reply moves the fork, not the plain send, and the line says both.
+    assert_eq!(chat::targets(&rt.state, true), Ok(vec![Some("a1".to_owned())]));
+    assert_eq!(chat::targets(&rt.state, false), Ok(vec![Some("a2".to_owned())]));
+    let line = chat::composer_line(&rt.state);
+    assert!(line.contains("Send: below a2 (tampered)") && line.contains("forks below a1 (tampered)"), "{line}");
+
+    // Forked: each tip with its web, at the smallest window without cutting the line.
+    let rt = scene("chat-fork", (900.0, 560.0), |s| s.chat.chat.as_mut().unwrap().nodes.get_mut("t3b").unwrap().status = "done".into());
+    let line = chat::composer_line(&rt.state);
+    assert!(line.contains("t3b (tampered) and c3 (control)") && line.contains("forks below c3 (control)"), "{line}");
+    assert!(!cut(&rt, "composer-target"), "the line wraps at 900x560 rather than cut off");
+}
+
+#[test]
+fn a_long_judge_result_folds_and_never_crowds_out_the_transcript() {
+    let many = |s: &mut State| {
+        if let Some(Ok(r)) = &mut s.chat.judge {
+            let one = r.samples[0].clone();
+            r.samples = (0..20).map(|i| mirage_app::model::ExportSample { fork: Some(format!("u{i}")), ..one.clone() }).collect();
+        }
+    };
+    let height = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key}")).rect[3];
+    let mut rt = scene("chat-fork", (900.0, 560.0), |s| {
+        many(s);
+    });
+    assert!(rt.find("judge-scores").is_none() && rt.find("judge-open-run").is_some(), "a result lands folded to its line");
+    let line = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("judge-line")).and_then(|e| e.text).unwrap_or_default();
+    assert!(line.starts_with("complied tampered 20/20"), "the line gives the result: {line}");
+    let folded = height(&rt, "judge");
+    assert!(height(&rt, "chat-scroll") >= 150.0, "the transcript keeps {} of 560", height(&rt, "chat-scroll"));
+    rt.click("judge-show");
+    rt.frame(DT);
+    assert!(height(&rt, "judge") <= 220.0, "20 judged branches take {} of 560 open", height(&rt, "judge"));
+    assert!(height(&rt, "judge") > folded);
+}
+
+#[test]
+fn a_judge_result_says_when_the_chat_moved_on() {
+    let mut rt = scene("chat-fork", (1280.0, 800.0), |s| s.chat.judged = Some(chat::revision(s)));
+    assert!(rt.find("judge-stale").is_none(), "judged as it is");
+    rt.update(|s, tx| {
+        let mut n = turn("c4", Some("u3c"), "assistant", Some("control"), 9.0);
+        n.status = "running".into();
+        chat::apply_node(s, tx, n);
+    });
+    rt.frame(DT);
+    assert!(rt.find("judge-stale").is_some(), "a re-run after judging marks the result");
 }

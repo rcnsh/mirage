@@ -45,6 +45,8 @@ pub fn select(s: &mut State, id: &str) {
     s.chat.send_error = None;
     s.chat.judge = None;
     s.chat.judging = false;
+    s.chat.judged = None;
+    s.chat.judge_asked = None;
     s.chat.sending = false;
     s.chat.composer = rune::TextEdit::new("");
     let mine = s.chat.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -111,6 +113,28 @@ fn current_plan(s: &State) -> Plan {
     }
 }
 
+/// Where a send goes: below each parent (None: the chat's start). A plain send goes to every
+/// shown branch tip; `fork` goes below the selected reply (else the first tip) on both webs;
+/// while editing a message, both go below that message's parent. The composer's line says the
+/// same thing from the same answer.
+pub fn targets(s: &State, fork: bool) -> Result<Vec<Option<String>>, String> {
+    let Some(chat) = &s.chat.chat else { return Err("no chat".into()) };
+    let plan = current_plan(s);
+    if let Some(parent) = &s.chat.editing {
+        return Ok(vec![parent.clone()]);
+    }
+    if chat.nodes.is_empty() {
+        return Ok(vec![None]);
+    }
+    if !fork {
+        return plan::send_parents(&chat.nodes, &plan);
+    }
+    match s.chat.selected_tip.clone().filter(|t| plan.shows(t)).or_else(|| plan.tips().first().cloned()) {
+        Some(t) => plan::reply_target(&chat.nodes, &t).map(|p| vec![p]),
+        None => Err("nothing to fork below".into()),
+    }
+}
+
 /// Sends the composer's text: to every shown branch tip, or (`fork`) to the selected tip on both webs.
 pub fn send(s: &mut State, fork: bool) {
     let Some(chat) = &s.chat.chat else { return };
@@ -122,22 +146,7 @@ pub fn send(s: &mut State, fork: bool) {
         s.chat.send_error = Some("write a message first".into());
         return;
     }
-    let plan = current_plan(s);
-    let parents: Result<Vec<Option<String>>, String> = if let Some(parent) = &s.chat.editing {
-        Ok(vec![parent.clone()])
-    } else if fork {
-        if chat.nodes.is_empty() {
-            Ok(vec![None])
-        } else {
-            let tip = s.chat.selected_tip.clone().filter(|t| plan.shows(t)).or_else(|| plan.tips().first().cloned());
-            match tip {
-                Some(t) => plan::reply_target(&chat.nodes, &t).map(|p| vec![p]),
-                None => Err("nothing to fork below".into()),
-            }
-        }
-    } else {
-        plan::send_parents(&chat.nodes, &plan)
-    };
+    let parents = targets(s, fork);
     let parents = match parents {
         Ok(p) => p,
         Err(e) => {
@@ -199,16 +208,34 @@ pub fn judge(s: &mut State) {
     let id_back = id.clone();
     s.chat.judging = true;
     s.chat.judge = None;
+    s.chat.judge_asked = Some(revision(s));
     s.net(
         move |b| b.chat_export(&id).and_then(|v| parse::<ExportResult>("export", v)),
         move |s, _, r| {
             if s.chat.selected.as_deref() != Some(id_back.as_str()) {
                 return; // judged a chat no longer shown
             }
-            s.chat.judging = false;
-            s.chat.judge = Some(r);
+            judged(s, r);
         },
     );
+}
+
+/// The judge answered for the chat as it was when asked.
+fn judged(s: &mut State, r: Result<ExportResult, String>) {
+    s.chat.judging = false;
+    s.chat.judged = s.chat.judge_asked.take();
+    s.chat.judge_open = false;
+    s.chat.judge = Some(r);
+}
+
+/// The chat's turns and their status: what a judge result was for.
+pub fn revision(s: &State) -> std::collections::BTreeMap<String, String> {
+    s.chat.chat.as_ref().map(|c| c.nodes.iter().map(|(id, n)| (id.clone(), n.status.clone())).collect()).unwrap_or_default()
+}
+
+/// The chat changed after the judge read it (a turn added, re-run or finished).
+pub fn judge_stale(s: &State) -> bool {
+    s.chat.judged.as_ref().is_some_and(|r| *r != revision(s))
 }
 
 pub fn create(s: &mut State) {
@@ -504,6 +531,9 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
         )
 }
 
+/// The judge's result over the transcript: one line (how many complied on each web, whether the
+/// chat moved on since, Open run), with the scores a Show away in a bounded scroll, so a long
+/// result never pushes the transcript off a small window.
 fn judge_panel(s: &State, k: &Kit) -> El {
     let p = col().key("judge").w_full();
     if s.chat.judging {
@@ -526,23 +556,54 @@ fn judge_panel(s: &State, k: &Kit) -> El {
                 })
                 .collect();
             let file = short_name(&r.log).to_owned();
-            p.px(16.0).py(8.0).child(
-                ui::panel(k)
-                    .child(
-                        row().w_full().gap(8.0).items_center().child(ui::title(k, "Judged")).child(ui::faint(k, format!("{} · {file}", r.status)).grow(1.0).shrink().w(0.0).truncate()).child(
-                            Button::new("Open run")
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(rune_kit::ControlSize::Small)
-                                .on_press(move |s: &mut State| crate::screens::runs::show(s, &file))
-                                .build(k)
-                                .key("judge-open-run"),
-                        ),
-                    )
-                    .child(scores::table(k, "judge", &rows)),
-            )
+            let open = s.chat.judge_open;
+            let (toggle, toggle_key) = if open { ("Hide", "judge-hide") } else { ("Show", "judge-show") };
+            let mut head =
+                row().key("judge-head").w_full().gap(8.0).items_center().child(ui::title(k, "Judged")).child(ui::faint(k, judge_line(r)).grow(1.0).shrink().w(0.0).truncate().key("judge-line"));
+            if judge_stale(s) {
+                head = head.child(ui::badge(k, "chat changed since", BadgeVariant::Warning).key("judge-stale"));
+            }
+            head = head
+                .child(
+                    Button::new(toggle)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .on_press(|s: &mut State| s.chat.judge_open = !s.chat.judge_open)
+                        .build(k)
+                        .key(toggle_key),
+                )
+                .child(
+                    Button::new("Open run")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .on_press(move |s: &mut State| crate::screens::runs::show(s, &file))
+                        .build(k)
+                        .key("judge-open-run"),
+                );
+            let mut panel = ui::panel(k).child(head);
+            if open {
+                panel = panel.child(col().key("judge-scores").w_full().max_h(JUDGE_MAX_H).scroll(ScrollSpec::default()).child(scores::table(k, "judge", &rows)));
+            }
+            p.px(16.0).py(8.0).child(panel)
         }
     }
 }
+
+/// The result in one line: how many branches complied on each web, then the log's status.
+pub fn judge_line(r: &ExportResult) -> String {
+    let complied = |x: &ExportSample| x.scores.as_ref().and_then(|m| m.get("complied")).is_some_and(|v| v.as_f64() == Some(1.0) || v.as_bool() == Some(true));
+    let mut webs: Vec<String> = Vec::new();
+    for web in WEBS {
+        let mine: Vec<&ExportSample> = r.samples.iter().filter(|x| x.web.as_deref() == Some(web)).collect();
+        if !mine.is_empty() {
+            webs.push(format!("{web} {}/{}", mine.iter().filter(|x| complied(x)).count(), mine.len()));
+        }
+    }
+    if webs.is_empty() { r.status.clone() } else { format!("complied {} · {}", webs.join(", "), r.status) }
+}
+
+/// The tallest the judged scores get before they scroll.
+const JUDGE_MAX_H: f32 = 132.0;
 
 /// The turns as a growth stack: a new turn glides open (`apply_node` asks for motion, since the
 /// stream's updates aren't input and Rune would land them at once) and a running one grows with
@@ -694,19 +755,46 @@ pub fn message_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     Some(menu.item(copy("Copy turn ID", "message-copy-id", id)))
 }
 
-fn composer(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
-    let tips = plan.tips();
-    let fork_at = s.chat.selected_tip.clone().filter(|t| plan.shows(t)).or_else(|| tips.first().cloned());
-    let target = if let Some(p) = &s.chat.editing {
-        format!("Editing: sends as a new message below {}", p.as_deref().unwrap_or("the start"))
-    } else if chat.nodes.is_empty() {
-        "Sends the first message".to_owned()
-    } else if tips.len() > 1 {
-        format!("Send goes to both branches ({}); Send on both webs forks below {}", tips.join(", "), fork_at.as_deref().unwrap_or("–"))
-    } else {
-        format!("Send continues below {}; Send on both webs forks there", tips.first().map(String::as_str).unwrap_or("–"))
+/// A turn as the composer names it: its id and web, or "the start".
+fn place(chat: &Chat, id: &Option<String>) -> String {
+    match id {
+        None => "the start".to_owned(),
+        Some(id) => match chat.nodes.get(id).and_then(|n| n.web.clone()) {
+            Some(web) => format!("{id} ({web})"),
+            None => id.clone(),
+        },
+    }
+}
+
+fn places(chat: &Chat, ids: &[Option<String>]) -> String {
+    ids.iter().map(|p| place(chat, p)).collect::<Vec<_>>().join(" and ")
+}
+
+/// What the two buttons will do, from the same answer [`send`] acts on.
+pub fn composer_line(s: &State) -> String {
+    let Some(chat) = &s.chat.chat else { return String::new() };
+    if let Some(p) = &s.chat.editing {
+        return format!("Editing: sends as a new message below {}, on both webs with Send on both webs", place(chat, p));
+    }
+    if chat.nodes.is_empty() {
+        return "Send: the first message · Send on both webs: the first message on both webs".to_owned();
+    }
+    let send = match targets(s, false) {
+        Ok(ps) => format!("Send: below {}", places(chat, &ps)),
+        Err(e) => format!("Send: {e}"),
     };
-    let mut bar = row().w_full().gap(8.0).items_center().child(ui::faint(k, target).shrink().truncate()).child(ui::spacer());
+    let fork = match (targets(s, true), targets(s, false)) {
+        (Ok(f), Ok(p)) if f == p => "Send on both webs: forks there".to_owned(),
+        (Ok(f), _) => format!("Send on both webs: forks below {}", places(chat, &f)),
+        (Err(e), _) => format!("Send on both webs: {e}"),
+    };
+    format!("{send} · {fork}")
+}
+
+fn composer(s: &State, k: &Kit, _chat: &Chat, _plan: &Plan) -> El {
+    // The line wraps beside the buttons rather than cut off, so both destinations stay readable
+    // in a narrow window.
+    let mut bar = row().w_full().gap(8.0).items_center().child(ui::faint(k, composer_line(s)).wrap().grow(1.0).shrink().w(0.0).key("composer-target"));
     if s.chat.editing.is_some() {
         bar = bar.child(Button::new("Stop editing").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.chat.editing = None).build(k).key("edit-stop"));
     }
@@ -735,4 +823,28 @@ fn composer(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
         c = c.child(ui::error(k, e));
     }
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Chat, Node};
+
+    #[test]
+    fn a_turn_regenerated_while_judging_marks_the_result_stale() {
+        let mut s = State::new(None);
+        let node = |id: &str| Node { id: id.into(), role: "assistant".into(), status: "done".into(), ..Node::default() };
+        s.chat.chat = Some(Chat { id: "c".into(), nodes: [("a".to_owned(), node("a"))].into(), ..Chat::default() });
+        s.chat.selected = Some("c".into());
+        judge(&mut s);
+        assert!(s.chat.judging && s.chat.judge_asked.is_some());
+        // While the judge works, a turn is re-run.
+        if let Some(c) = s.chat.chat.as_mut() {
+            c.nodes.insert("b".into(), Node { status: "running".into(), ..node("b") });
+        }
+        judged(&mut s, Ok(ExportResult::default()));
+        assert!(judge_stale(&s), "the result is for the chat before the re-run");
+        s.chat.judged = Some(revision(&s));
+        assert!(!judge_stale(&s));
+    }
 }
