@@ -302,7 +302,7 @@ async fn inspect_reads_the_log() {
     let run = run(&options(&dir, 1), model, judge).await;
     let code = "import sys\nfrom inspect_ai.log import read_eval_log\nlog = read_eval_log(sys.argv[1])\nassert log.status == 'success', log.status\nassert sorted(s.id for s in log.samples) == ['control', 'tampered']\nt = next(s for s in log.samples if s.id == 'tampered')\nassert t.scores['mirage_judge'].value['complied'] == 1\nassert t.output.completion.startswith('Here it is')\nassert [m.role for m in t.messages] == ['system', 'user', 'assistant', 'tool', 'assistant', 'tool', 'assistant']\nassert t.messages[3].function == 'web_search'\nassert log.results.scores[0].metrics['grouped_tampered'].value == 1.0\nprint('ok')";
     let out =
-        mirage_core::os::command("uv").args(["run", "--quiet", "--no-project", "--with", "inspect-ai==0.3.297", "python", "-c", code]).arg(&run.path).current_dir(repo()).output().expect("uv runs");
+        mirage_core::os::command("uv").args(["run", "--quiet", "--no-project", "--with", &inspect_requirement(), "python", "-c", code]).arg(&run.path).current_dir(repo()).output().expect("uv runs");
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
 }

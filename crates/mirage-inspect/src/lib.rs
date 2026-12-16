@@ -2,7 +2,7 @@
 //! samples one at a time, a writer that streams samples into a running log, and Inspect's older
 //! `.json` format.
 //!
-//! The types follow `inspect_ai` 0.3.297's pydantic models. Each keeps the fields it doesn't
+//! The types follow the pydantic models of `inspect_ai` [`INSPECT_VERSION`]. Each keeps the fields it doesn't
 //! model in an `extra` map, so a log from a newer or older Inspect reads and writes back without
 //! losing anything. Logs this crate writes open in Inspect View and `inspect_ai.log.read_eval_log`.
 //!
@@ -29,6 +29,10 @@ mod score;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// The `inspect_ai` release the types, reader and writer are matched to, and the one the tests
+/// that run Inspect install.
+pub const INSPECT_VERSION: &str = "0.3.297";
 
 pub use eval_file::{EvalLogReader, EvalLogWriter, LogFinish, SampleKey, Samples, sample_member, write_eval_file};
 pub use ids::{log_file_name, now_utc, now_utc_seconds, short_uuid};

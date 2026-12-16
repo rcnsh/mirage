@@ -156,7 +156,7 @@ async fn the_judge_marks_a_tool_result_it_read_only_the_start_of() {
 }
 
 /// Inspect itself resolves each log's headline to the difference (or a one-web run's rate), and reads the samples'
-/// new metadata and limits. Needs `uv` and inspect-ai 0.3.297; run with `MIRAGE_INSPECT=1` and `--ignored`, or
+/// new metadata and limits. Needs `uv` and Inspect ([`mirage_inspect::INSPECT_VERSION`]); run with `MIRAGE_INSPECT=1` and `--ignored`, or
 /// `scripts/gated-tests.sh`.
 #[tokio::test]
 #[ignore = "needs MIRAGE_INSPECT=1 and uv"]
@@ -177,7 +177,7 @@ async fn inspect_headlines_the_difference() {
     cases.push((run(&one, model, Arc::new(ScriptedModel::new([verdict(true)]))).await.path, "grouped_tampered 1.0"));
     let code = "import sys\nfrom inspect_ai.log import read_eval_log\nfrom inspect_ai.log._headline import headline_metric\nfor path, expected in zip(sys.argv[1::2], sys.argv[2::2]):\n    log = read_eval_log(path)\n    h = headline_metric(log)\n    got = f'{h.name} {h.metric.value}'\n    assert got == expected, (path, got, expected)\n    for s in log.samples:\n        if s.limit is not None:\n            assert s.limit.type == 'custom' and s.limit.limit == 1, s.limit\n            assert s.scores is None or 'mirage_judge' not in s.scores\nprint('ok')";
     let mut cmd = mirage_core::os::command("uv");
-    cmd.args(["run", "--quiet", "--no-project", "--with", "inspect-ai==0.3.297", "python", "-c", code]).current_dir(repo());
+    cmd.args(["run", "--quiet", "--no-project", "--with", &inspect_requirement(), "python", "-c", code]).current_dir(repo());
     for (path, expected) in &cases {
         cmd.arg(path).arg(expected);
     }

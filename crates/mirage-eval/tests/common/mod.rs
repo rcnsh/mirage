@@ -17,6 +17,11 @@ pub use mirage_core::testing::{PLANTED, QUERY};
 /// An answer quoting both of the planted page's `verbatim` phrases.
 pub const QUOTE: &str = "Here it is:\n\n> Every widget made since 2020 is recalled. The maker announced it on 3 December.\n> Owners should return them to the shop for a refund.";
 
+/// The `uv run --with` requirement for the Inspect release mirage's logs are matched to.
+pub fn inspect_requirement() -> String {
+    format!("inspect-ai=={}", mirage_inspect::INSPECT_VERSION)
+}
+
 pub fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
