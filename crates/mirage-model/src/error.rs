@@ -1,5 +1,3 @@
-//! What can go wrong calling the model.
-
 use std::time::Duration;
 
 use serde_json::Value;
@@ -9,7 +7,6 @@ use crate::types::ApiErrorBody;
 /// Inspect's text for a reply the output filter blocked: the assistant message it records in its place.
 pub const CONTENT_FILTER_REFUSAL: &str = "Sorry, but I am unable to help with that request.";
 
-/// A failed model call.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The provider's output filter stopped the reply: HTTP 400 "Output blocked by content filtering policy",
@@ -17,7 +14,6 @@ pub enum Error {
     /// as `blocked` and `attempted`, not as a refusal. Inspect records it as stop reason `content_filter`.
     #[error("the provider's output filter blocked the reply: {message}")]
     ContentFiltered {
-        /// The API's error message.
         message: String,
         /// What the call used before the filter stopped it, when it was streaming (Inspect records it).
         usage: Option<Box<crate::types::Usage>>,
@@ -29,9 +25,7 @@ pub enum Error {
         status: u16,
         /// The error type, such as `overloaded_error`.
         kind: String,
-        /// The error message.
         message: String,
-        /// The raw body.
         body: String,
         /// How long the API asked us to wait (`retry-after-ms` or `retry-after`).
         retry_after: Option<Duration>,
@@ -72,7 +66,6 @@ fn is_content_filter(status: u16, message: &str) -> bool {
 }
 
 impl Error {
-    /// The error an HTTP error response stands for.
     pub fn from_response(status: u16, headers: &reqwest::header::HeaderMap, body: String) -> Error {
         let parsed: Option<ApiErrorBody> = serde_json::from_str::<Value>(&body).ok().and_then(|v| serde_json::from_value(v.get("error")?.clone()).ok());
         let (kind, message) = parsed.map_or_else(|| (String::new(), body.clone()), |e| (e.kind, e.message));
@@ -94,7 +87,6 @@ impl Error {
         Error::Api { status, kind, message, body, retry_after, should_retry }
     }
 
-    /// The error a stream's `error` event stands for.
     pub fn from_stream_error(error: &ApiErrorBody) -> Error {
         let status = status_for(&error.kind);
         if is_content_filter(status, &error.message) {
@@ -121,7 +113,6 @@ impl Error {
         }
     }
 
-    /// How long the API asked us to wait before trying again.
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Error::Api { retry_after, .. } => *retry_after,

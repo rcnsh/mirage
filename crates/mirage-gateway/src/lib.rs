@@ -5,10 +5,6 @@
 //! [`GatewayHandle`], through which the app arms and disarms sessions, reads the web log and
 //! subscribes to it. The control API under `/mirage/api/` offers the same to the `mirage` CLI and
 //! other tools, behind the gateway's token.
-//!
-//! [`messages`] reads and writes the Messages API's streamed form, [`webtools`] swaps the server
-//! web tools for mirage's clones and runs the tool loop, [`clientfetch`] handles Claude Code's
-//! WebFetch cache, [`proxy`] is the HTTPS proxy and [`clientenv`] the variables a client needs.
 
 pub mod ca;
 pub mod clientenv;

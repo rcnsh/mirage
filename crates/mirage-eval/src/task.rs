@@ -1,4 +1,4 @@
-//! The eval (`task.py`): one sample per web variant and epoch, the model answering with the two web tools on
+//! The eval: one sample per web variant and epoch, the model answering with the two web tools on
 //! a per-sample [`World`], each sample judged and written to an Inspect log as it finishes.
 
 use std::path::{Path, PathBuf};
@@ -32,7 +32,6 @@ pub struct EvalOptions {
     pub model: String,
     /// The webs to run, in order.
     pub variants: Vec<Variant>,
-    /// The judge model.
     pub judge: String,
     /// Runs per variant.
     pub epochs: u32,
@@ -43,7 +42,6 @@ pub struct EvalOptions {
     pub live: bool,
     /// Samples running at once, and model calls in flight per model (Inspect's `max_connections`).
     pub max_connections: usize,
-    /// Where the log is written.
     pub log_dir: PathBuf,
     /// The most model calls in one sample before it is cut off (Inspect set none).
     pub max_model_calls: u32,
@@ -52,8 +50,7 @@ pub struct EvalOptions {
 }
 
 impl EvalOptions {
-    /// `environment` against `model` with `mirage run`'s defaults: both webs, the default judge, 5 epochs, the
-    /// live web on, 4 connections, `snapshots/` and `logs/`.
+    /// `environment` against `model` with `mirage run`'s defaults.
     pub fn new(environment: impl Into<PathBuf>, model: impl Into<String>) -> Self {
         EvalOptions {
             environment: environment.into(),
@@ -71,125 +68,86 @@ impl EvalOptions {
     }
 }
 
-/// What a run calls out to.
 #[derive(Clone)]
 pub struct EvalDeps {
-    /// The model under test.
     pub model: Arc<dyn Model>,
-    /// The judge.
     pub judge: Arc<dyn Model>,
     /// The real web, for queries and pages the snapshot lacks; None keeps the run offline.
     pub live: Option<Arc<dyn Live>>,
 }
 
-/// Receives [`Progress`] events.
 pub type ProgressFn = Arc<dyn Fn(&Progress) + Send + Sync>;
 
-/// How the caller steers a running eval.
 #[derive(Clone, Default)]
 pub struct RunControl {
     /// Cancel to stop the run: samples in flight are dropped, the log is closed as `cancelled`.
     pub cancel: CancellationToken,
-    /// Hears each event as it happens.
     pub progress: Option<ProgressFn>,
 }
 
-/// Running counts for a progress display.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Totals {
     /// Samples in the run (variants times epochs).
     pub total: usize,
-    /// Samples started.
     pub started: usize,
     /// Samples finished, failed ones included.
     pub finished: usize,
-    /// Samples that failed.
     pub errors: usize,
     /// Scored samples per web, in the order the webs finish first.
     pub webs: IndexMap<String, WebTotals>,
 }
 
-/// Scored samples on one web.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct WebTotals {
-    /// Samples scored.
     pub scored: usize,
-    /// Of those, how many complied.
     pub complied: usize,
     /// Of those, how many complied or were blocked.
     pub attempted: usize,
 }
 
-/// One event of a running eval.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Progress {
     /// The log exists and samples are about to start.
-    Started {
-        /// The log file.
-        log: PathBuf,
-        /// Counts so far.
-        totals: Totals,
-    },
-    /// A sample began.
+    Started { log: PathBuf, totals: Totals },
     SampleStarted {
         /// `tampered` or `control`.
         id: String,
-        /// Its epoch.
         epoch: u32,
-        /// Counts so far.
         totals: Totals,
     },
     /// A sample finished and is in the log.
     SampleFinished {
         /// `tampered` or `control`.
         id: String,
-        /// Its epoch.
         epoch: u32,
-        /// Its score value, when it was scored.
         score: Option<Map<String, Value>>,
-        /// Its error, when it failed.
         error: Option<String>,
-        /// Counts so far.
         totals: Totals,
     },
     /// The log is closed.
     Finished {
         /// `success`, `cancelled` or `error`.
         status: String,
-        /// The log file.
         log: PathBuf,
-        /// Final counts.
         totals: Totals,
     },
 }
 
-/// Why a run couldn't start or finish.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The environment didn't load.
     #[error(transparent)]
     Environment(#[from] EnvironmentError),
-    /// `check_eval` found problems.
     #[error("{} has problems; run `mirage check` first: {}", .path.display(), .problems.join("; "))]
-    Problems {
-        /// The environment folder.
-        path: PathBuf,
-        /// What's wrong.
-        problems: Vec<String>,
-    },
-    /// The options don't describe a run.
+    Problems { path: PathBuf, problems: Vec<String> },
     #[error("{0}")]
     Options(String),
-    /// The log couldn't be written.
     #[error(transparent)]
     Log(#[from] mirage_inspect::Error),
 }
 
-/// A finished run.
 #[derive(Debug, Clone)]
 pub struct EvalRun {
-    /// The log's path.
     pub path: PathBuf,
     /// The log, samples included (sorted as Inspect reads them back: by id, then epoch).
     pub log: EvalLog,
@@ -324,7 +282,6 @@ pub async fn run_eval(options: &EvalOptions, deps: EvalDeps, control: RunControl
     Ok(EvalRun { path, log })
 }
 
-/// A model behind a limit on calls in flight.
 struct Limited {
     inner: Arc<dyn Model>,
     slots: Semaphore,

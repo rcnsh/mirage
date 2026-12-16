@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use mirage_core::edit::{self, PagePatch, WholePage};
 use mirage_core::library::LibraryError;
-use mirage_core::{Environments, Live, WebLive};
+use mirage_core::{Environments, Live, Search, WebLive};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -227,7 +227,7 @@ impl Server {
             }
             "fetch_real_page" => {
                 let url = text_arg(a, "url")?;
-                let record = WebLive::from_env().fetch(url).await;
+                let record = WebLive::new(Search::Keyless).fetch(url).await;
                 let html = record.html.unwrap_or_default();
                 let cut: String = html.chars().take(MAX_HTML).collect();
                 Ok(json!({"url": url, "status": record.status, "final_url": record.final_url, "html": cut, "truncated": html.chars().count() > MAX_HTML}))

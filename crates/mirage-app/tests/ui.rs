@@ -86,7 +86,6 @@ fn a_connection_shows_its_setup_its_conversations_and_the_one_picked() {
     for key in ["environment-panel", "setup-text", "conversations-panel", "conversation-panel", "transcript", "web-log"] {
         assert!(rt.find(key).is_some(), "{key}");
     }
-    // Picking the conversation again closes it.
     let id = rt.state.connections.conversation.clone().unwrap();
     rt.click(&format!("conversation-{id}"));
     rt.frame(DT);
@@ -255,7 +254,6 @@ fn about_carries_the_brave_search_attribution() {
 fn brave_search_asks_for_its_key_under_the_choice_and_stays_keyless_until_then() {
     let tall = (1280.0, 1600.0);
     let mut rt = scene_with("settings", tall, |_| {});
-    // Keyless by default: no Brave key field, and the Keys group holds only Anthropic's.
     assert!(rt.find("settings-brave-key").is_none());
     assert!(rt.find("settings-anthropic-key").is_some());
     rt.click("settings-search");
@@ -266,12 +264,10 @@ fn brave_search_asks_for_its_key_under_the_choice_and_stays_keyless_until_then()
     assert!(rt.find("settings-brave-key").is_some(), "the key field opens under the choice");
     assert!(rt.find("settings-brave-pending").is_some(), "and says search stays keyless until the key is saved");
     assert!(rt.find("settings-brave-get-key").is_some(), "with a link to get one");
-    // With the key in, the warning goes.
     let rt = scene_with("settings-brave", tall, |s| s.settings.keys.brave = true);
     assert!(rt.find("settings-brave-key").is_some());
     assert!(rt.find("settings-brave-pending").is_none());
     assert!(rt.find("settings-brave-get-key").is_none(), "no need for the link once there's a key");
-    // A key from the shell can't be removed here, and the screen says why.
     let rt = scene_with("settings-brave", tall, |s| s.settings.keys = mirage_app::screens::settings::KeyState { brave: true, brave_from_env: true, ..Default::default() });
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Set in your shell. Unset BRAVE_API_KEY to remove it.")));
 }

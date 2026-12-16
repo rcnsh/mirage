@@ -2506,6 +2506,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
  "wreq",
  "wreq-util",
 ]
@@ -2566,6 +2567,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "indexmap",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

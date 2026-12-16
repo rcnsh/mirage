@@ -13,7 +13,6 @@ use serde_json::json;
 
 const DT: f64 = 1.0 / 60.0;
 
-/// The app on `scene`, settled.
 fn app(scene: &str) -> Runtime<State> {
     let mut rt = build(None).headless_runtime((1280.0, 800.0), Env::new(false, 1.0));
     rt.frame(0.0);

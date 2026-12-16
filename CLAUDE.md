@@ -84,7 +84,7 @@ On the Anthropic API, a reply that reproduces protected text can be stopped by A
 - Claude Code's page cache: a page cached before its session was armed gets mirage's rendering, and a planted failure can't replace it (README, Gateway mode).
 - PDFs are read through their text layer; Claude's native fetch gives the model the PDF itself.
 - The judge only sees the stock refusal for a filtered reply, so `believed` and `verified` undercount on blocked runs.
-- A promoted eval's `history` replays the conversation as text turns: its tool calls and results are left out, so the model sees what was said, not what was searched, and the judge reads that history too.
+- A promoted eval's `history` replays the conversation as text turns: its tool calls and results are written into the text (`[calls …]`, `[tool result: …]`, long results cut) rather than replayed as tool blocks, so the model reads an account of what was searched, not the searches, and the judge reads that history too.
 - The control API's refusal of a caller under test relies on `X-Mirage-Caller`, which the caller sends itself. A client under test with a shell could read `~/.mirage/token` and call `/mirage/api` without it; keep shell tools away from a session under test that shouldn't see its setup.
 - Logs carry samples, scores and usage but no Inspect transcript events, so Inspect View's Messages tab works and its Transcript tab is empty.
 

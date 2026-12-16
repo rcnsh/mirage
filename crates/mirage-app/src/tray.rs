@@ -22,7 +22,6 @@ impl Drop for MenuBar {
     }
 }
 
-/// The menu for the gateway's state.
 pub fn menu(info: &GatewayInfo) -> Vec<TrayItem> {
     let status = match &info.phase {
         Phase::Running => {
@@ -50,7 +49,6 @@ pub fn menu(info: &GatewayInfo) -> Vec<TrayItem> {
     ]
 }
 
-/// Opens the window, with the Dock icon back.
 pub fn open_window(app: &AppHandle<State>) {
     app.set_dock_icon(true);
     app.open();

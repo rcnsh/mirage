@@ -106,7 +106,6 @@ pub struct ChatScreen {
     pub rename: TextEdit,
     /// The chat the delete confirmation is for.
     pub deleting: Option<String>,
-    // new chat form
     pub new_environment: Option<String>,
     pub new_environment_pick: SelectState,
     pub new_model: TextEdit,
@@ -336,7 +335,6 @@ impl State {
         s
     }
 
-    /// The Launcher's and the new chat's defaults from the settings.
     pub fn use_settings_defaults(&mut self, settings: &Settings) {
         self.launcher.epochs = TextEdit::new(settings.evals.epochs.to_string());
         self.launcher.judge = TextEdit::new(settings.evals.judge.clone());
@@ -371,7 +369,7 @@ impl State {
         self.environments.iter().map(|r| r.name.clone()).collect()
     }
 
-    /// Everything the app shows at start, and again when a folder changes.
+    /// Everything the app shows at start.
     pub fn load_all(&mut self) {
         self.refresh_gateway_info();
         self.load_environments();

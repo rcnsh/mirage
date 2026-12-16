@@ -21,27 +21,22 @@ pub struct ScriptedModel {
 }
 
 impl ScriptedModel {
-    /// A model that gives `replies` in order.
     pub fn new(replies: impl IntoIterator<Item = Response>) -> Self {
         Self::with_results(replies.into_iter().map(Ok))
     }
 
-    /// A model that gives `results` in order, errors included.
     pub fn with_results(results: impl IntoIterator<Item = Result<Response, Error>>) -> Self {
         ScriptedModel { script: Mutex::new(results.into_iter().collect()), requests: Mutex::default() }
     }
 
-    /// Adds a reply to the end of the script.
     pub fn push(&self, result: Result<Response, Error>) {
         self.script.lock().expect("script lock").push_back(result);
     }
 
-    /// Every request received so far, in order.
     pub fn requests(&self) -> Vec<Request> {
         self.requests.lock().expect("requests lock").clone()
     }
 
-    /// How many scripted replies are left.
     pub fn remaining(&self) -> usize {
         self.script.lock().expect("script lock").len()
     }

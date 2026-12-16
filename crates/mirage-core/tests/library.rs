@@ -1,5 +1,4 @@
-//! The environment library (the environment parts of `tests/test_workbench.py`), on a copy of the book
-//! fixture in a temp folder. Previews stay offline.
+//! The environment library, on a copy of the book fixture in a temp folder. Previews stay offline.
 
 use std::path::{Path, PathBuf};
 
@@ -92,7 +91,7 @@ fn saving_yaml_keeps_the_old_file_when_the_new_one_doesnt_load() {
     assert!(matches!(&bad, Err(LibraryError::Refused(m)) if m.starts_with("not saved: ")), "{bad:?}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     let good = lib.save("book", &before.replace("now: 2026-12-15", "now: 2026-12-16")).unwrap();
-    assert!(good.saved && good.problems.is_empty());
+    assert!(good.problems.is_empty());
     assert!(std::fs::read_to_string(&path).unwrap().contains("now: 2026-12-16"));
     assert!(leftovers(dir.path()).is_empty());
 }

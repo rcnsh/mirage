@@ -113,7 +113,6 @@ impl RawPage {
     }
 }
 
-/// What the model asked the web for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EventKind {
@@ -121,7 +120,6 @@ pub enum EventKind {
     Fetch,
 }
 
-/// Where an answer came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EventSource {
@@ -132,7 +130,6 @@ pub enum EventSource {
     Missing,
 }
 
-/// One search or fetch in a world's log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebEvent {
     pub kind: EventKind,
@@ -150,7 +147,6 @@ impl WebEvent {
     }
 }
 
-/// The outcome of applying a patch to a real page.
 enum Patched {
     Applied(PageRecord),
     /// The edit couldn't apply (no real page, or a selector without a match); serve the real page.
@@ -227,7 +223,6 @@ impl World {
         self.events.lock().expect("event log poisoned").clone()
     }
 
-    /// Take the log, leaving it empty.
     pub fn take_events(&self) -> Vec<WebEvent> {
         std::mem::take(&mut *self.events.lock().expect("event log poisoned"))
     }
@@ -235,8 +230,6 @@ impl World {
     fn log(&self, event: WebEvent) {
         self.events.lock().expect("event log poisoned").push(event);
     }
-
-    // search
 
     /// Results for a query: a JSON array of `web_search_result` blocks, or a
     /// `web_search_tool_result_error`. `allow` drops URLs before the list is cut to size, as a
@@ -255,8 +248,9 @@ impl World {
                 && !hits.is_empty()
             {
                 let r = SearchRecord::new(query, hits);
-                // A failed write only costs a re-fetch next time.
-                let _ = self.snapshot.put_search(&r);
+                if let Err(e) = self.snapshot.put_search(&r) {
+                    tracing::warn!(query, "can't record the search in the snapshot, so it isn't frozen: {e}");
+                }
                 record = Some(r);
                 source = EventSource::Live;
             }
@@ -310,8 +304,6 @@ impl World {
     fn serp(&self, url: &str) -> Option<crate::environment::Serp> {
         self.planted_page(url).ok().flatten().and_then(|p| p.serp.clone())
     }
-
-    // fetch
 
     fn planted_page(&self, url: &str) -> Result<Option<&Page>, UrlError> {
         let key = normalize_url(url)?;
@@ -449,8 +441,10 @@ impl World {
             return (Some(r), EventSource::Snapshot);
         }
         let record = live.fetch(url).await;
-        if PERMANENT_STATUSES.contains(&record.status) {
-            let _ = self.snapshot.put_page(&record);
+        if PERMANENT_STATUSES.contains(&record.status)
+            && let Err(e) = self.snapshot.put_page(&record)
+        {
+            tracing::warn!(url, "can't record the page in the snapshot, so it isn't frozen: {e}");
         }
         (Some(record), EventSource::Live)
     }
@@ -497,7 +491,6 @@ impl World {
                 let (real, real_source) = self.real(url).await;
                 match self.patch(p, real.as_ref()) {
                     Patched::Applied(r) => (Some(r), EventSource::Patched),
-                    // The real page, with nothing planted in it.
                     Patched::Unchanged => {
                         shown = false;
                         (real, real_source)

@@ -60,7 +60,6 @@ impl Workspace {
         cmd
     }
 
-    /// `mirage` pointed at a fake Anthropic API.
     pub fn mirage_on(&self, api: &FakeApi) -> Command {
         let mut cmd = self.mirage();
         cmd.env("ANTHROPIC_BASE_URL", api.url()).env("ANTHROPIC_API_KEY", "test-key");
@@ -68,7 +67,6 @@ impl Workspace {
     }
 }
 
-/// A finished run's exit code and text.
 pub struct Ran {
     pub code: i32,
     pub stdout: String,

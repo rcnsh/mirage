@@ -51,7 +51,6 @@ pub struct ClientSetup {
     pub claude_home: String,
 }
 
-/// How to start the engine.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Mirage's home (`MIRAGE_HOME`, else `~/.mirage`): settings, chats, the CA and the token.
@@ -67,14 +66,11 @@ pub struct Options {
 }
 
 impl Options {
-    /// The app's: `MIRAGE_HOME`, the repo found from the executable or the working directory,
-    /// the settings file, the shell's environment and the Keychain.
     pub fn from_env() -> Options {
         Options { home: mirage_home(&process_env()), repo: settings::find_repo(), settings: None, shell_env: true, keychain: true }
     }
 }
 
-/// The engine; cheap to clone.
 #[derive(Clone)]
 pub struct Backend(Arc<Inner>);
 
@@ -112,9 +108,11 @@ struct Inner {
     lifecycle: Mutex<()>,
     started: AtomicBool,
     closed: AtomicBool,
-    /// Calls running on the runtime from other threads; quitting waits for them (briefly)
-    /// before it stops the runtime, which would otherwise panic their timers.
+    /// Calls running on the runtime from other threads. Quitting waits for them before it stops
+    /// the runtime, which would otherwise panic their timers.
     in_flight: std::sync::atomic::AtomicUsize,
+    /// Ends the calls still in flight when quitting has waited long enough for them.
+    quitting: CancellationToken,
 }
 
 fn read<T: Clone>(lock: &RwLock<T>) -> T {
@@ -187,6 +185,7 @@ impl Backend {
             started: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             in_flight: Default::default(),
+            quitting: CancellationToken::new(),
         };
         let backend = Backend(Arc::new(inner));
         backend.spawn_maintenance();
@@ -288,14 +287,17 @@ impl Backend {
         if self.0.closed.load(Ordering::SeqCst) {
             return Err("Mirage is quitting".into());
         }
-        Ok(self.0.rt.block_on(f))
+        self.0.rt.block_on(async {
+            tokio::select! {
+                out = f => Ok(out),
+                () = self.0.quitting.cancelled() => Err("Mirage is quitting".into()),
+            }
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.0.lifecycle.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    // what it runs on
 
     pub fn home(&self) -> &Path {
         &self.0.home
@@ -338,8 +340,6 @@ impl Backend {
     fn live(&self, record: bool) -> Option<Arc<dyn Live>> {
         record.then(|| self.0.live.clone() as Arc<dyn Live>)
     }
-
-    // the gateway
 
     pub fn gateway_info(&self) -> GatewayInfo {
         self.0.gateway.info()
@@ -428,7 +428,6 @@ impl Backend {
         Ok(self.running_gateway()?.remove_connection(name))
     }
 
-    /// What a conversation has said so far.
     pub fn transcript(&self, session: &str) -> Result<Value, String> {
         let turns = self.running_gateway()?.transcript(session).ok_or_else(|| format!("the gateway hasn't seen {session}"))?;
         serde_json::to_value(turns).map_err(err)
@@ -509,8 +508,6 @@ impl Backend {
     pub fn env_command(&self) -> String {
         format!("{}mirage gateway env -- claude --settings '{{\"skipWebFetchPreflight\": true}}'", self.env_prefix())
     }
-
-    // chats
 
     fn chats(&self) -> ChatService {
         read(&self.0.chats)
@@ -620,12 +617,9 @@ impl Backend {
         Ok((self.chats().subscribe(id).map_err(err)?, epoch))
     }
 
-    /// The subscription's next events, waiting up to `timeout`.
     pub fn chat_events(&self, sub: &mut Subscription, timeout: Duration) -> Result<Vec<ChatEvent>, String> {
         self.block(sub.wait(timeout))
     }
-
-    // environments
 
     fn library(&self) -> Environments {
         let s = self.settings();
@@ -664,8 +658,6 @@ impl Backend {
         serde_json::to_value(page).map_err(err)
     }
 
-    // runs
-
     fn runs(&self) -> Arc<Runs> {
         read(&self.0.runs)
     }
@@ -688,8 +680,6 @@ impl Backend {
         self.0.inspect.open(&logs, &env)
     }
 
-    // jobs
-
     pub fn jobs(&self) -> Value {
         self.0.jobs.list()
     }
@@ -706,14 +696,13 @@ impl Backend {
         self.0.jobs.tail(id, from)
     }
 
-    /// Waits up to `timeout` for the job to change.
     pub fn wait_job(&self, changed: &mut tokio::sync::watch::Receiver<u64>, timeout: Duration) {
         let _ = self.block(async { tokio::time::timeout(timeout, changed.changed()).await });
     }
 
-    /// Starts a job from a Launcher or Builder request: `{"kind": "run", "environments": [names],
-    /// "models": [...], "epochs", "variants", "judge", "offline"}`, `{"kind": "record",
-    /// "environment": name}` or `{"kind": "preview", "environment": name, "web"}`. Returns the job.
+    /// Starts a job from a request: `{"kind": "run", "environments": [names], "models": [...],
+    /// "epochs", "variants", "judge", "offline"}`, `{"kind": "record", "environment": name}` or
+    /// `{"kind": "preview", "environment": name, "web"}`. Returns the job.
     pub fn start_job(&self, body: Value) -> Result<Value, String> {
         if self.0.closed.load(Ordering::SeqCst) {
             return Err("Mirage is quitting".into());
@@ -837,8 +826,6 @@ impl Backend {
         Ok(id)
     }
 
-    // settings
-
     /// Saves `new` and applies it: a changed port, upstream, snapshot folder or web mode restarts
     /// the gateway (unless it's paused), a changed folder reloads what reads it, and open at
     /// login goes to the OS. Returns what needs the user's attention, empty when nothing does.
@@ -927,8 +914,6 @@ impl Backend {
         Ok(())
     }
 
-    // quitting
-
     /// Stops jobs (an eval's log closes as cancelled), Inspect View and the gateway, then the
     /// runtime. Safe to call more than once.
     pub fn shutdown(&self) {
@@ -948,11 +933,17 @@ impl Backend {
         self.0.inspect.shutdown();
         self.0.claude.set(None);
         let _ = self.0.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), self.0.gateway.stop(Phase::Paused)).await });
-        // Streams wait at most half a second at a time; a long call (a judged export) is cut off.
-        let waited = std::time::Instant::now();
-        while self.0.in_flight.load(Ordering::SeqCst) > 0 && waited.elapsed() < Duration::from_secs(3) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // Calls about to finish get to; a long one (a judged export) is then told to stop, and
+        // returns before the runtime goes.
+        let idle_within = |limit: Duration| {
+            let waited = std::time::Instant::now();
+            while self.0.in_flight.load(Ordering::SeqCst) > 0 && waited.elapsed() < limit {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        idle_within(Duration::from_secs(3));
+        self.0.quitting.cancel();
+        idle_within(Duration::from_secs(2));
         if let Some(rt) = self.0.runtime.lock().unwrap_or_else(|e| e.into_inner()).take() {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
@@ -1081,6 +1072,24 @@ mod tests {
     }
 
     #[test]
+    fn quitting_ends_a_call_that_would_outlast_it() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let b = Backend::start(options(home.path(), repo.path())).unwrap();
+        wait_started(&b);
+        let call = std::thread::spawn({
+            let b = b.clone();
+            move || b.block(std::future::pending::<()>())
+        });
+        while b.0.in_flight.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        b.shutdown();
+        assert_eq!(call.join().unwrap().unwrap_err(), "Mirage is quitting");
+        assert_eq!(b.0.in_flight.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn a_busy_port_fails_with_the_port_and_a_new_port_recovers() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
@@ -1092,7 +1101,6 @@ mod tests {
         s.gateway.port = port;
         s.gateway.proxy_port = 0;
         s.gateway.upstream = "http://127.0.0.1:9".into();
-        // Paused: saving doesn't start it.
         assert!(b.apply_settings(s.clone()).unwrap().contains("paused"));
         assert!(b.start_gateway().unwrap_err().contains(&format!("port {port} is in use")));
         assert_eq!(b.gateway_info().phase, Phase::Failed(format!("port {port} is in use")));

@@ -1,5 +1,5 @@
-//! `tests/test_claude_code.py`: the Claude Code engine against a fake `claude` and an in-process
-//! gateway on loopback ports (it never reaches the network).
+//! The Claude Code engine against a fake `claude` and an in-process gateway on loopback ports (it
+//! never reaches the network).
 
 mod common;
 
@@ -281,8 +281,8 @@ async fn without_the_proxy_the_engine_refuses_to_run() {
 
 #[tokio::test]
 async fn the_shells_own_credentials_reach_claude_code() {
-    // The Rust client never copies a token into ANTHROPIC_API_KEY (Python's bridged key), so the
-    // shell's credentials pass through as they are.
+    // The Rust client never copies a token into ANTHROPIC_API_KEY, so the shell's credentials pass
+    // through as they are.
     let s = Setup::new().await;
     let mut env = shell(s.dir.path());
     env.insert("ANTHROPIC_AUTH_TOKEN".into(), "tok".into());

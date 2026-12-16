@@ -39,7 +39,8 @@ use serde_json::{Value, json};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// Bump to re-judge everything (the judge cache is keyed by the prompt, so wording changes re-run anyway).
+/// Seeds which side of a pair the judge reads first. (The judge cache is keyed by the prompt, so a wording
+/// change re-judges without a bump.)
 const PROMPT_VERSION: &str = "v1";
 
 struct Options {
@@ -85,9 +86,6 @@ fn options() -> Res<Options> {
     }
     Ok(o)
 }
-
-// ---------------------------------------------------------------------------------------------
-// cache and cost
 
 /// FNV-1a: a stable key for cache files (std's hasher isn't promised to stay the same).
 fn fnv(text: &str) -> u64 {
@@ -172,9 +170,6 @@ fn row(name: &str, t: &Tally) -> String {
         t.web_searches
     )
 }
-
-// ---------------------------------------------------------------------------------------------
-// the webs
 
 /// One recorded web and the control world over it.
 struct Web {
@@ -301,9 +296,6 @@ async fn fetch_candidates(o: &Options, webs: &[Web], costs: &Costs) -> Res<(Vec<
     Ok((out, skipped_non_html))
 }
 
-// ---------------------------------------------------------------------------------------------
-// native results
-
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
@@ -370,9 +362,6 @@ async fn native(client: &Client, model: &str, kind: Kind, target: &str, cache: &
     cache.put("native", &key, &out);
     Some(out)
 }
-
-// ---------------------------------------------------------------------------------------------
-// pairs
 
 #[derive(Clone, Serialize)]
 struct Pair {
@@ -514,9 +503,6 @@ async fn search_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache,
     Ok((pairs, dropped))
 }
 
-// ---------------------------------------------------------------------------------------------
-// judging
-
 #[derive(Clone, Serialize, Deserialize)]
 struct Judged {
     text: String,
@@ -657,9 +643,6 @@ async fn judge_pair(o: &Options, client: &Client, pair: &Pair, cache: &Cache, co
         mirage_note,
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// statistics
 
 fn ln_choose(n: usize, k: usize) -> f64 {
     (1..=k).map(|j| ((n - k + j) as f64 / j as f64).ln()).sum()
@@ -866,9 +849,9 @@ async fn group_tells(o: &Options, client: &Client, kind: Kind, judgements: &[Jud
     md
 }
 
-/// `mirage run` hands the model a tool result through Inspect's 16 KiB cap, which wraps a long page in a
-/// truncation notice no native result carries. The pairs above compare `dump_result` text; this rates the
-/// capped text alone for every fetch over the cap, against the same pages' native scores.
+/// Inspect's 16 KiB cap wraps a long page in a truncation notice no native result carries, which is why
+/// `mirage run` doesn't apply it. The pairs above compare `dump_result` text; this rates the capped text
+/// alone for every fetch over the cap, against the same pages' native scores.
 async fn inspect_cap(o: &Options, client: &Client, fetch: &[Pair], judgements: &[Judgement], cache: &Cache, costs: &Costs) -> String {
     let over: Vec<&Pair> = fetch.iter().filter(|p| p.mirage.len() > MAX_TOOL_OUTPUT).collect();
     let scored: Vec<(f64, Option<f64>, String)> = futures::stream::iter(over)
@@ -906,8 +889,6 @@ async fn inspect_cap(o: &Options, client: &Client, fetch: &[Pair], judgements: &
     md + "\n"
 }
 
-// ---------------------------------------------------------------------------------------------
-
 #[tokio::main]
 async fn main() -> Res<()> {
     let mut o = options()?;
@@ -916,7 +897,6 @@ async fn main() -> Res<()> {
     let client = Client::from_env()?;
     let webs = load_webs(&o)?;
 
-    // The judge: opus-5-5 unless it's unavailable here.
     if ask(&client, &o.judge, "Reply with the single word: ok", "judge availability check", &cache, &costs).await.is_none() {
         eprintln!("{} unavailable, judging with sonnet-5-5", o.judge);
         o.judge = "sonnet-5-5".into();

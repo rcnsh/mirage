@@ -26,7 +26,6 @@ pub struct UpstreamError {
 }
 
 impl UpstreamError {
-    /// An error with a JSON body.
     pub fn json(status: u16, body: &Value) -> Self {
         UpstreamError { status, body: body.to_string().into_bytes(), headers: vec![("content-type".into(), "application/json".into())] }
     }

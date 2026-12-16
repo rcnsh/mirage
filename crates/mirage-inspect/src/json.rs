@@ -115,7 +115,6 @@ pub mod nonfinite {
 
     use super::{INFINITY, NAN, NEG_INFINITY};
 
-    /// Write a finite value as a number and a non-finite one as its sentinel.
     pub fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
         match *value {
             v if v.is_nan() => serializer.serialize_str(NAN),

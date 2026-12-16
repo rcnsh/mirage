@@ -13,7 +13,6 @@ use crate::ui;
 
 const ON_CLOSE: [&str; 2] = ["Keep running", "Quit"];
 const UPSTREAM: [&str; 2] = ["Shell default", "Custom URL"];
-/// Where Brave Search API keys are made: sign up, pick a plan, create a key.
 const BRAVE_KEYS_URL: &str = "https://api-dashboard.search.brave.com/";
 /// [`SearchProvider::Keyless`], then [`SearchProvider::Brave`].
 const SEARCH: [&str; 2] = ["No key", "Brave Search API"];
@@ -28,7 +27,6 @@ pub struct KeyState {
 }
 
 pub struct SettingsScreen {
-    /// What's saved (and applied).
     pub saved: Settings,
     /// What should be saved: every switch as clicked, the text as last settled.
     pub want: Settings,
@@ -110,7 +108,6 @@ impl SettingsScreen {
         screen
     }
 
-    /// The form shows `s`.
     pub fn fill(&mut self, s: &Settings) {
         self.saved = s.clone();
         self.want = s.clone();
@@ -135,7 +132,6 @@ impl SettingsScreen {
         self.max_connections = TextEdit::new(s.evals.max_connections.to_string());
     }
 
-    /// The settings the form describes, or what's wrong with it.
     pub fn form(&self) -> Result<Settings, String> {
         let port = |what: &str, t: &TextEdit, zero_ok: bool| -> Result<u16, String> {
             let p: u16 = t.text.trim().parse().map_err(|_| format!("the {what} must be a number from 1 to 65535"))?;
@@ -182,7 +178,7 @@ impl SettingsScreen {
     }
 }
 
-/// What the engine knows that the form shows: key presence, the login item, default folders.
+/// What the engine knows that the form shows: key presence, default folders, the shell's upstream.
 pub fn refresh_from(screen: &mut SettingsScreen, b: &Backend) {
     let keys = b.keys();
     screen.keys = KeyState { anthropic: keys.anthropic.is_some(), brave: keys.brave.is_some(), brave_from_env: keys.brave_from_env, error: keys.error };
@@ -384,7 +380,6 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
             }
             let r = r.map(|()| {
                 let done = format!("{} {}.", kind.title(), if remove { "removed from the Keychain" } else { "saved in the Keychain" });
-                // With Brave chosen, what the key means for search.
                 match (kind, s.settings.brave, s.settings.keys.brave) {
                     (KeyKind::Brave, true, true) => format!("{done} Searches use Brave now."),
                     (KeyKind::Brave, true, false) => format!("{done} Searches run without a key until you add one."),
@@ -395,8 +390,6 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
         },
     );
 }
-
-// view
 
 pub fn view(s: &State, k: &Kit) -> El {
     let f = &s.settings;
@@ -423,7 +416,6 @@ fn text_field(k: &Kit, key: &str, label: &str, edit: &TextEdit, placeholder: Str
     Field::new().label(label).control(TextInput::new(edit).placeholder(placeholder).on_edit(on_edit).on_key_preview(apply_on_enter).build(k).key(key)).build(k)
 }
 
-/// Return in a settings field applies the form without waiting for the tick.
 fn apply_on_enter(s: &mut State, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
     if ev.key == rune::Key::Enter {
         apply(s);
@@ -432,8 +424,7 @@ fn apply_on_enter(s: &mut State, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
     false
 }
 
-/// One setting as System Settings lays it out: its name and a faint line on what it does on
-/// the left, its control on the right.
+/// One setting as System Settings lays it out.
 fn setting(k: &Kit, title: &str, detail: Option<String>, control: El) -> El {
     let mut words = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(text(title.to_owned()).font(k.ty.ui).color(k.c.text_base));
     if let Some(d) = detail {
@@ -442,7 +433,6 @@ fn setting(k: &Kit, title: &str, detail: Option<String>, control: El) -> El {
     row().w_full().gap(16.0).items_center().py(10.0).child(words).child(control)
 }
 
-/// The hairline between settings in a group.
 fn rule(k: &Kit) -> El {
     el().w_full().h(1.0).fill(k.c.border_weak)
 }
@@ -567,7 +557,6 @@ fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
     )
 }
 
-/// The key's row, then what saving it did and anything the Keychain said.
 fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
     let mut b = col().w_full().gap(8.0).child(key_row(f, k, kind));
     if kind == KeyKind::Brave && f.keys.brave_from_env {
@@ -599,7 +588,6 @@ fn keys(f: &SettingsScreen, k: &Kit) -> El {
     group(k, "Keys").child(key_block(f, k, KeyKind::Anthropic))
 }
 
-/// What the chosen search does, and whether it's in use.
 fn search_detail(f: &SettingsScreen) -> String {
     let what = if f.brave {
         "Closer to the results Claude's own web search sees. About 1,000 free searches a month, then $5 per 1,000."

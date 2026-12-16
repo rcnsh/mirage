@@ -62,7 +62,6 @@ impl Engine for EchoEngine {
     }
 }
 
-/// An engine whose every turn fails.
 pub struct BrokenEngine;
 
 #[async_trait]
@@ -86,7 +85,6 @@ pub fn edit(dir: &Path, chat_id: &str, f: impl FnOnce(&mut Chat)) {
     store.write(&chat).unwrap();
 }
 
-/// The text of each message of a node.
 pub fn texts(chat: &Chat, node_id: &str) -> Vec<String> {
     chat.nodes[node_id].chat_messages().iter().map(ChatMessage::text).collect()
 }

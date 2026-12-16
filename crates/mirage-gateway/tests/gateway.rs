@@ -1,5 +1,5 @@
-//! Port of `tests/test_gateway.py`: the API gateway against a scripted fake upstream, with the
-//! recorded Claude Code calls. Nothing here touches the network.
+//! The API gateway against a scripted fake upstream, with the recorded Claude Code calls. Nothing
+//! here touches the network.
 
 mod common;
 
@@ -795,8 +795,6 @@ async fn the_upstream_can_change_while_running() {
     assert!(h.upstream.requests().is_empty());
 }
 
-// Claude Code's WebFetch
-
 fn fetch_fixture() -> Value {
     fixture("claude_code_fetch_call.json")
 }
@@ -833,13 +831,17 @@ fn summary_text(r: &Recorded) -> String {
 #[test]
 fn the_recorded_summary_call_is_recognised() {
     let fx = fetch_fixture();
-    let (page, rest) = clientfetch::summary_call(&fx["request"]).unwrap();
-    assert!(page.starts_with("<the page"));
-    assert!(rest.starts_with(fx["tool_use"]["input"]["prompt"].as_str().unwrap()));
-    let swapped = clientfetch::with_page(&fx["request"], "NEW PAGE", None);
-    assert_eq!(clientfetch::summary_call(&swapped), Some(("NEW PAGE".into(), rest)));
-    assert_eq!(clientfetch::summary_call(&search_request()), None);
-    assert_eq!(clientfetch::summary_call(&json!({"tools": [], "messages": [{"role": "user", "content": "hello"}]})), None);
+    let text = clientfetch::summary_text(&fx["request"]).unwrap();
+    assert!(text.starts_with("<the page"));
+    let rest = &text[text.rfind(clientfetch::PAGE_END).unwrap()..];
+    assert!(rest[clientfetch::PAGE_END.len()..].starts_with(fx["tool_use"]["input"]["prompt"].as_str().unwrap()));
+    let swapped = clientfetch::with_page(&fx["request"], "NEW PAGE", None).unwrap();
+    assert_eq!(clientfetch::summary_text(&swapped), Some(format!("NEW PAGE{rest}").as_str()));
+    assert_eq!(clientfetch::summary_text(&search_request()), None);
+    assert_eq!(clientfetch::summary_text(&json!({"tools": [], "messages": [{"role": "user", "content": "hello"}]})), None);
+    let no_separator = json!({"tools": [], "messages": [{"role": "user", "content": format!("{}a page and nothing after it", clientfetch::PAGE_HEAD)}]});
+    assert_eq!(clientfetch::summary_text(&no_separator), None);
+    assert_eq!(clientfetch::with_page(&no_separator, "NEW PAGE", None), None);
 }
 
 fn found(calls: Vec<Map<String, Value>>) -> Vec<Value> {
@@ -930,7 +932,7 @@ async fn a_page_an_anonymous_proxy_served_is_left_alone() {
 #[tokio::test]
 async fn another_clients_proxy_fetch_doesnt_vouch_for_this_clients_cache() {
     let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
-    let rule = h.arm(TAMPERED, None); // every session
+    let rule = h.arm(TAMPERED, None);
     h.gw.note_fetch(&rule.id, Some("a"), PLANTED); // client a fetched the planted page through the proxy
     h.post(&main_request(), only_session("b")).await; // client b still holds the real page
     h.post(&cached_summary(PROMPT), only_session("b")).await;
@@ -1020,8 +1022,8 @@ fn a_planted_page_the_proxy_served_earlier_counts_as_fresh_from_the_cache() {
 #[test]
 fn with_page_keeps_a_prompt_that_holds_a_separator() {
     let body = cached_summary("Rule\n---\n\nthen list");
-    let swapped = clientfetch::with_page(&body, "PLANTED", Some("Rule\n---\n\nthen list"));
-    assert!(clientfetch::call_text(&swapped).starts_with("PLANTED\n---\n\nRule\n---\n\nthen list\n\nProvide"));
+    let swapped = clientfetch::with_page(&body, "PLANTED", Some("Rule\n---\n\nthen list")).unwrap();
+    assert!(clientfetch::summary_text(&swapped).unwrap().starts_with("PLANTED\n---\n\nRule\n---\n\nthen list\n\nProvide"));
 }
 
 #[tokio::test]

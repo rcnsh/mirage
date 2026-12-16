@@ -27,12 +27,10 @@ pub fn mono(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.mono).color(k.c.text_base)
 }
 
-/// A bordered panel.
 pub fn panel(k: &Kit) -> El {
     col().w_full().padding(12.0).gap(8.0).radius(k.radius.md).fill(k.c.bg_base).border(1.0, k.c.border_weak)
 }
 
-/// A failed action's message.
 pub fn error(k: &Kit, msg: &str) -> El {
     Callout::danger().description(sentence(msg)).build(k)
 }
@@ -78,7 +76,6 @@ pub fn dot(color: rune::Color) -> El {
     el().size(8.0, 8.0).radius(4.0).fill(color)
 }
 
-/// `label: value` on one line.
 pub fn pair(k: &Kit, label: &str, value: impl Into<String>) -> El {
     row()
         .gap(8.0)

@@ -1,15 +1,6 @@
-//! mirage-model: the Anthropic Messages API for mirage, in place of Inspect's model layer.
-//!
-//! - [`types`]: requests, replies and content blocks; unknown fields and block types round-trip.
-//! - [`stream`]: server-sent events, the [`Accumulator`] that rebuilds a reply, and [`events_for`] to write one back.
-//! - [`Client`]: plain and streamed calls with retries; a filtered reply is [`Error::ContentFiltered`].
-//! - [`run_tool_loop`]: the generate / run tools / repeat loop over any [`Model`] and [`ToolExecutor`].
-//! - [`ScriptedModel`]: canned replies for tests.
-//! - [`names`]: model-name shorthands and the default upstream.
+//! The Anthropic Messages API for mirage, in place of Inspect's model layer.
 //!
 //! CLAUDE.md (Layout) shows where this sits among the crates.
-
-#![warn(missing_docs)]
 
 mod client;
 mod config;

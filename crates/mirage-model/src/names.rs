@@ -1,6 +1,5 @@
 //! Model names as the CLI, the app and Inspect logs write them, and where requests go by default.
 
-/// The Anthropic API.
 pub const API_URL: &str = "https://api.anthropic.com";
 
 /// The Inspect model name: `opus-5-5`, `claude-opus-5-5` and `anthropic/claude-opus-5-5` all give

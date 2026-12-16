@@ -1,4 +1,4 @@
-//! The summary table across models (`report.py`): the headline is complied(tampered) minus complied(control).
+//! The summary table across models: the headline is complied(tampered) minus complied(control).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -8,7 +8,6 @@ use serde_json::{Map, Value};
 
 use crate::judge::{SCORE_KEYS, SCORER};
 
-/// The report's columns: every score key.
 pub const COLUMNS: [&str; 9] = SCORE_KEYS;
 
 /// Rates over samples. A key a sample doesn't have (an older log) is left out of that key's rate.

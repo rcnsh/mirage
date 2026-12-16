@@ -113,7 +113,6 @@ impl InspectView {
     }
 }
 
-/// Starts Inspect View on `log_dir` at a free port.
 fn spawn(log_dir: &Path, env: &HashMap<String, String>) -> Result<Running, String> {
     std::fs::create_dir_all(log_dir).map_err(|e| format!("{}: {e}", log_dir.display()))?;
     let port = free_port()?;
@@ -141,7 +140,6 @@ fn stop_group(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// A port nothing listens on now.
 pub fn free_port() -> Result<u16, String> {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| format!("no free port: {e}"))
 }

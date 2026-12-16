@@ -6,10 +6,7 @@
 //! ```
 //!
 //! Everything it writes goes to a temp `MIRAGE_HOME` (settings, chats, the CA, logs), the web is
-//! the recorded snapshot only (offline), and the gateway and proxy listen on free ports. It
-//! starts a chat, sends the environment's prompt, forks the next message onto both webs, previews a
-//! planted page, runs a one-epoch haiku eval from the Launcher, then moves the gateway to another
-//! port from Settings and checks it restarted there.
+//! the recorded snapshot only (offline), and the gateway and proxy listen on free ports.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -51,7 +48,6 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// `GET path` on the gateway with its control token; the status line and body.
 fn get(port: u16, path: &str, token: &str) -> std::io::Result<String> {
     let mut sock = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2))?;
     sock.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -87,7 +83,6 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     rt.frame(0.0);
     rt.frame(DT);
 
-    // The gateway runs on its port, and its control API answers.
     wait(&mut rt, "the gateway", 30, |s| s.gw.running());
     assert_eq!(rt.state.gw.port, first_port);
     let token = std::fs::read_to_string(home.path().join("token")).unwrap();
@@ -99,7 +94,6 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     let path = rt.state.environment_path(ENVIRONMENT);
     assert!(path.starts_with('/'), "the library gives an absolute folder: {path}");
 
-    // A chat on haiku: the environment's prompt, then a message forked onto both webs.
     rt.state.chat.new_environment = Some(ENVIRONMENT.into());
     rt.state.chat.new_model = rune::TextEdit::new("haiku-5-5");
     rt.frame(DT);
@@ -133,12 +127,10 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     assert!(cx > tx);
     assert!(rt.state.chat.send_error.is_none(), "{:?}", rt.state.chat.send_error);
 
-    // The Connections screen reads the running gateway.
     rt.click("nav-connections");
     wait(&mut rt, "gateway status", 30, |s| s.connections.status.is_some() && !s.connections.loading);
     assert!(rt.state.connections.error.is_none(), "{:?}", rt.state.connections.error);
 
-    // The Environments screen previews a planted page on both webs.
     rt.click("nav-environments");
     rt.frame(DT);
     mirage_app::screens::environments::open(&mut rt.state, ENVIRONMENT);
@@ -151,7 +143,6 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
         other => panic!("preview failed: {other:?}"),
     }
 
-    // A one-epoch haiku eval from the Launcher, its output streamed, then shown in Runs.
     rt.click("nav-launcher");
     rt.frame(DT);
     rt.state.launcher.picked.insert(ENVIRONMENT.into(), true);
@@ -172,7 +163,6 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     eprintln!("run {} {:?}: {:?}", run.file, run.status, run.webs.keys().collect::<Vec<_>>());
     assert_eq!(run.status.as_deref(), Some("success"));
 
-    // Settings moves the gateway to another port; it restarts there.
     rt.click("nav-settings");
     rt.frame(DT);
     let second_port = free_port();
@@ -186,7 +176,6 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     assert!(get(second_port, "/mirage/api/status", token.trim()).unwrap().starts_with("HTTP/1.1 200"));
     assert_eq!(Settings::load(home.path()).unwrap().gateway.port, second_port, "saved to settings.toml");
 
-    // Quitting stops the gateway and the proxy.
     let proxy = rt.state.gw.proxy_port.expect("a proxy");
     backend.shutdown();
     assert!(!listening(second_port) && !listening(proxy), "the ports close on quit");

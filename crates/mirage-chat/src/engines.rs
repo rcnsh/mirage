@@ -1,5 +1,5 @@
 //! Engines take one turn of a chat: given the history and a web, the model's reply with its tool
-//! calls (`engines.py`).
+//! calls.
 //!
 //! [`DirectEngine`] is mirage's tool clones on the model's API: the same tools, results, request
 //! config and recorded messages `mirage run` uses, so a chat turn and an eval sample see the same thing.
@@ -17,7 +17,6 @@ use serde_json::{Map, Value};
 /// Hears each message of a turn as it is added: an assistant message, or one tool result.
 pub type OnMessage<'a> = &'a (dyn Fn(ChatMessage) + Send + Sync);
 
-/// A finished turn.
 #[derive(Debug, Clone, Default)]
 pub struct Turn {
     /// The turn's messages, in order (each was also handed to `on_message`).
@@ -28,9 +27,7 @@ pub struct Turn {
     pub meta: Map<String, Value>,
 }
 
-/// What an engine gets for one turn.
 pub struct TurnContext {
-    /// The chat.
     pub chat_id: String,
     /// The assistant node this turn fills.
     pub node_id: String,
@@ -38,7 +35,6 @@ pub struct TurnContext {
     pub environment: String,
     /// An Inspect model name, such as `anthropic/claude-haiku-5-5`.
     pub model: String,
-    /// The chat's system prompt.
     pub system: String,
     /// The system prompt and the path, ending with the new user message.
     pub history: Vec<ChatMessage>,
@@ -58,18 +54,15 @@ pub struct TurnContext {
 pub struct TurnError {
     /// What failed, such as `ClaudeCodeError` or `ModelError`.
     pub kind: String,
-    /// What happened.
     pub message: String,
 }
 
 impl TurnError {
-    /// An error of `kind` saying `message`.
     pub fn new(kind: impl Into<String>, message: impl Into<String>) -> Self {
         TurnError { kind: kind.into(), message: message.into() }
     }
 }
 
-/// Takes one turn of a chat.
 #[async_trait]
 pub trait Engine: Send + Sync {
     /// Why this engine can't run `model` (an Inspect model name), or None when it can.
@@ -81,7 +74,6 @@ pub trait Engine: Send + Sync {
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError>;
 }
 
-/// Mirage's web tools on the model's API, through `mirage-model`'s tool loop.
 pub struct DirectEngine {
     model: Arc<dyn Model>,
     config: LoopConfig,
@@ -94,7 +86,6 @@ impl DirectEngine {
         DirectEngine { model, config: LoopConfig::default() }
     }
 
-    /// The same with other loop limits.
     pub fn with_config(model: Arc<dyn Model>, config: LoopConfig) -> Self {
         DirectEngine { model, config }
     }

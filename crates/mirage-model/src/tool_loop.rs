@@ -10,7 +10,6 @@ use crate::types::{Content, ContentBlock, Message, Request, Response, StopReason
 /// Something that answers Messages API requests: the real `Client`, or a `ScriptedModel` in tests.
 #[async_trait]
 pub trait Model: Send + Sync {
-    /// The complete reply to `request`.
     async fn generate(&self, request: &Request) -> Result<Response, Error>;
 }
 
@@ -30,7 +29,6 @@ pub struct ToolError {
 }
 
 impl ToolError {
-    /// An error saying `message`.
     pub fn new(message: impl Into<String>) -> Self {
         ToolError { message: message.into() }
     }
@@ -67,7 +65,6 @@ pub fn tool_result(call_id: &str, result: &Result<String, ToolError>) -> Content
     ContentBlock::ToolResult(ToolResultBlock { tool_use_id: call_id.to_owned(), content: Some(content), is_error: Some(is_error), extra: Default::default() })
 }
 
-/// When the loop gives up.
 #[derive(Clone, Debug)]
 pub struct LoopConfig {
     /// The most model calls in one loop. The Python direct engine cut a turn off at 40.
@@ -85,17 +82,13 @@ impl Default for LoopConfig {
     }
 }
 
-/// Why the loop ended.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LoopEnd {
     /// The model replied without calling a client tool; the reply's stop reason.
     Answered(Option<StopReason>),
     /// The provider's output filter blocked the reply (`Error::ContentFiltered`). The loop recorded Inspect's
     /// stock refusal as the assistant message, as Inspect does.
-    ContentFiltered {
-        /// The API's error message.
-        message: String,
-    },
+    ContentFiltered { message: String },
     /// `max_model_calls` was reached while the model was still calling tools.
     MaxModelCalls,
     /// `token_limit` was reached; the last reply's tool calls were not run (nor a paused turn continued).
@@ -116,7 +109,6 @@ impl LoopEnd {
     }
 }
 
-/// A finished loop.
 #[derive(Clone, Debug)]
 pub struct LoopOutcome {
     /// The messages the loop added, in order: each reply, and after each the tool results.
@@ -125,12 +117,10 @@ pub struct LoopOutcome {
     pub responses: Vec<Response>,
     /// The usage of all the calls together.
     pub usage: Usage,
-    /// Why it ended.
     pub end: LoopEnd,
 }
 
 impl LoopOutcome {
-    /// The last assistant message, if any.
     pub fn last_reply(&self) -> Option<&Message> {
         self.messages.iter().rev().find(|m| m.role == crate::types::Role::Assistant)
     }
@@ -140,12 +130,9 @@ impl LoopOutcome {
 #[derive(Debug, thiserror::Error)]
 #[error("{error}")]
 pub struct LoopError {
-    /// The failure.
     #[source]
     pub error: Box<Error>,
-    /// The messages added before it.
     pub messages: Vec<Message>,
-    /// The replies before it.
     pub responses: Vec<Response>,
 }
 

@@ -1,6 +1,6 @@
-//! Port of `tests/test_proxy.py`: what the HTTPS proxy answers, directly and through a running
-//! proxy (TLS interception included), plus its CA. Planted pages are answered before any
-//! connection to the site, so nothing here touches the network.
+//! What the HTTPS proxy answers, directly and through a running proxy (TLS interception
+//! included), plus its CA. Planted pages are answered before any connection to the site, so
+//! nothing here touches the network.
 
 mod common;
 
@@ -131,8 +131,6 @@ async fn a_get_vouches_for_the_clients_cache_and_a_head_does_not() {
     }
 }
 
-// through a running proxy
-
 struct Running {
     h: Harness,
     proxy: String,
@@ -178,7 +176,6 @@ async fn an_armed_session_gets_the_planted_page_over_tls() {
 async fn a_tunnel_keeps_the_session_its_connect_named() {
     let r = running(vec![]).await;
     r.h.gw.arm(book(), TAMPERED, Some("s1"), None).unwrap();
-    // A planted URL on a host that doesn't exist: answered without any DNS lookup.
     let client = r.client(Some("s1"));
     for _ in 0..2 {
         let resp = client.get(PLANTED).send().await.unwrap();
@@ -236,8 +233,6 @@ async fn shutdown_stops_both_servers() {
     assert!(tokio::net::TcpStream::connect(api).await.is_err());
     assert!(tokio::net::TcpStream::connect(proxy).await.is_err());
 }
-
-// the CA
 
 #[test]
 fn a_missing_ca_is_made_in_mitmproxys_files() {
@@ -345,7 +340,6 @@ async fn shutdown_ends_open_tunnels() {
     }
 }
 
-/// An environment with pages planted at IP-address hosts.
 fn ip_environment(dir: &std::path::Path) -> std::path::PathBuf {
     let root = dir.join("ip");
     std::fs::create_dir_all(&root).unwrap();

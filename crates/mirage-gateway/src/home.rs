@@ -7,10 +7,8 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-/// The Anthropic API.
 pub const API_URL: &str = "https://api.anthropic.com";
 
-/// The process environment as a map, for the functions here that read it.
 pub fn process_env() -> HashMap<String, String> {
     std::env::vars().collect()
 }
@@ -51,12 +49,10 @@ pub fn mirage_home(env: &HashMap<String, String>) -> PathBuf {
     resolve(&path)
 }
 
-/// The token file under a mirage home.
 pub fn token_path(home: &Path) -> PathBuf {
     home.join("token")
 }
 
-/// A new random control token (24 random bytes, URL-safe base64).
 pub fn new_token() -> String {
     URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>())
 }

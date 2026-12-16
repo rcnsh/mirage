@@ -12,10 +12,8 @@ use crate::model::*;
 use crate::state::{EVERY_CLIENT, State};
 use crate::ui;
 
-/// The kinds of client the setup panel shows.
 pub const CLIENTS: [&str; 3] = ["Terminal", "Claude Code", "T3 Code"];
 
-/// Connections, rules, loose sessions and the web log (and transcript) of what's shown.
 pub fn refresh(s: &mut State) {
     if s.connections.loading {
         return;
@@ -209,7 +207,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(col().key("connections-scroll").grow(1.0).shrink().w(0.0).h_full().min_h(0.0).scroll(ScrollSpec::default()).child(detail(s, k, layer)))
 }
 
-/// The environment a row reads: its own rule's, else (`inherited`) the default for every client.
 fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El {
     match (rule, inherited) {
         (Some(r), _) => row().gap(6.0).items_center().child(ui::web_badge(k, &r.variant)).child(ui::faint(k, short_name(&r.environment).to_owned()).shrink().truncate()),

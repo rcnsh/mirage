@@ -17,7 +17,6 @@ use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// The header that names a client's session to the gateway.
 pub const SESSION_HEADER: &str = "X-Mirage-Session";
 /// Proxy usernames that name no session, for clients that need some username to send.
 pub const ANONYMOUS_PROXY_USERS: [&str; 3] = ["", "mirage", "-"];
@@ -65,7 +64,6 @@ pub fn ensure_claude_home(mirage_home: &Path) -> std::io::Result<PathBuf> {
     Ok(home)
 }
 
-/// Why a session name was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionError {
     #[error("a session name takes letters, digits and . _ ~ - only: {0:?}")]
@@ -74,7 +72,6 @@ pub enum SessionError {
     Anonymous(String),
 }
 
-/// A fresh session name, `mirage-` and six hex digits.
 pub fn new_session() -> String {
     format!("mirage-{}", hex::encode(rand::random::<[u8; 3]>()))
 }
@@ -91,7 +88,6 @@ pub fn check_session(session: &str) -> Result<&str, SessionError> {
     Ok(session)
 }
 
-/// Whether a host name or address is this machine's loopback.
 pub fn is_loopback(host: Option<&str>) -> bool {
     let Some(host) = host.filter(|h| !h.is_empty()) else { return false };
     let host = host.trim_end_matches('.').to_lowercase();
@@ -179,7 +175,6 @@ pub fn with_session_header(existing: Option<&str>, session: &str) -> String {
 pub struct Existing<'a> {
     /// The client's `ANTHROPIC_CUSTOM_HEADERS`.
     pub headers: Option<&'a str>,
-    /// The client's `NO_PROXY` exclusions.
     pub no_proxy: Option<&'a str>,
 }
 
@@ -220,7 +215,6 @@ pub fn client_env(gateway_url: &str, session: &str, proxy: Option<&str>, ca_cert
     Ok(env)
 }
 
-/// How [`render`] writes the variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     /// `export NAME='value'` lines for sh, bash and zsh.
@@ -252,8 +246,7 @@ fn fish_quote(value: &str) -> String {
 
 /// The variables as a shell script (with a hint on loading them and Claude Code's settings) or JSON.
 pub fn render(env: &IndexMap<String, String>, format: Format, session: &str) -> String {
-    // As Python's json.dumps writes it, so the hint reads the same as before.
-    let settings = sh_quote(r#"{"skipWebFetchPreflight": true}"#);
+    let settings = sh_quote(&mirage_core::py::dumps(&claude_settings()));
     let mut lines: Vec<String> = match format {
         Format::Env => return env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"),
         Format::Json => {

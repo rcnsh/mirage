@@ -21,7 +21,6 @@ pub const API_VERSION: &str = "2026-10-21";
 /// The beta the API wants alongside an OAuth bearer token; the SDK adds it whenever it sends `ANTHROPIC_AUTH_TOKEN`.
 pub const OAUTH_BETA: &str = "oauth-2025-04-20";
 
-/// How the client proves who it is.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Auth {
     /// An API key, sent as `x-api-key`.
@@ -42,7 +41,6 @@ impl std::fmt::Debug for Auth {
     }
 }
 
-/// How long to wait between attempts.
 #[derive(Clone, Debug)]
 pub struct Backoff {
     /// The wait before the first retry; it doubles each time.
@@ -74,12 +72,10 @@ impl Backoff {
     }
 }
 
-/// Everything a `Client` needs.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     /// The API's base URL, without `/v1/messages`.
     pub base_url: String,
-    /// The credentials.
     pub auth: Auth,
     /// The `anthropic-version` header.
     pub api_version: String,
@@ -89,14 +85,11 @@ pub struct ClientConfig {
     pub max_retries: u32,
     /// The deadline for one attempt, the whole streamed reply included. Inspect's was 30 minutes.
     pub timeout: Duration,
-    /// The deadline for connecting.
     pub connect_timeout: Duration,
-    /// The waits between attempts.
     pub backoff: Backoff,
 }
 
 impl ClientConfig {
-    /// A config for `base_url` with `auth` and the default retries and timeouts.
     pub fn new(base_url: impl Into<String>, auth: Auth) -> Self {
         let betas = if matches!(auth, Auth::Bearer(_)) { vec![OAUTH_BETA.to_owned()] } else { vec![] };
         ClientConfig {
@@ -119,9 +112,6 @@ impl ClientConfig {
     /// The config the variables `var` looks up describe, with the precedence the Python version had:
     /// `ANTHROPIC_BASE_URL` (default the API); `ANTHROPIC_API_KEY` as `x-api-key` when set, else
     /// `ANTHROPIC_AUTH_TOKEN` as a bearer token (with the OAuth beta, as the SDK sends it).
-    ///
-    /// `bridge_proxy_auth` in `models.py` copied the token into `ANTHROPIC_API_KEY` only so Inspect would start;
-    /// Inspect still sent the token as a bearer, which is what this does without touching the environment.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, Error> {
         let set = |name: &str| var(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         let base_url = set("ANTHROPIC_BASE_URL").unwrap_or_else(|| API_URL.to_owned());
@@ -142,24 +132,20 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client set up from the environment (`ClientConfig::from_env`).
     pub fn from_env() -> Result<Client, Error> {
         Client::new(ClientConfig::from_env()?)
     }
 
-    /// A client with `config`.
     pub fn new(config: ClientConfig) -> Result<Client, Error> {
         url::Url::parse(&config.base_url).map_err(|e| Error::Config(format!("bad base URL {:?}: {e}", config.base_url)))?;
         let http = reqwest::Client::builder().connect_timeout(config.connect_timeout).build()?;
         Ok(Client { http, config: Arc::new(config) })
     }
 
-    /// The client's config.
     pub fn config(&self) -> &ClientConfig {
         &self.config
     }
 
-    /// The headers a call to `request` carries.
     pub fn headers(&self, request: &Request) -> HeaderMap {
         let mut headers = HeaderMap::new();
         let mut put = |name: &'static str, value: &str| {

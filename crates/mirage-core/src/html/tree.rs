@@ -8,7 +8,6 @@ use super::parser::Sink;
 
 pub(crate) type NodeId = usize;
 
-/// The root's id in every [`Document`].
 pub(crate) const ROOT: NodeId = 0;
 
 /// Tags Beautiful Soup closes as soon as they open.
@@ -89,7 +88,7 @@ pub(crate) struct Node {
     index: Cell<usize>,
 }
 
-/// A parsed page. Nodes live in an arena; detached nodes stay in it but are unreachable.
+/// Nodes live in an arena; detached nodes stay in it but are unreachable.
 #[derive(Debug, Clone)]
 pub(crate) struct Document {
     nodes: Vec<Node>,
@@ -150,7 +149,6 @@ impl Document {
         Some((parent, i))
     }
 
-    /// Whether any element comes before `id` among its siblings.
     pub(crate) fn has_previous_element_sibling(&self, id: NodeId) -> bool {
         self.index_in_parent(id).is_some_and(|(p, i)| self.nodes[p].children[..i].iter().any(|&c| self.element(c).is_some()))
     }
@@ -243,14 +241,12 @@ impl Document {
         id
     }
 
-    /// Insert `other`'s contents just before `target`.
     pub(crate) fn insert_before(&mut self, target: NodeId, other: &Document) {
         if let Some((p, i)) = self.index_in_parent(target) {
             self.insert_document(p, i, other);
         }
     }
 
-    /// Insert `other`'s contents just after `target`.
     pub(crate) fn insert_after(&mut self, target: NodeId, other: &Document) {
         if let Some((p, i)) = self.index_in_parent(target) {
             self.insert_document(p, i + 1, other);

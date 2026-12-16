@@ -30,7 +30,6 @@ impl Request {
         request
     }
 
-    /// Sets the system prompt.
     pub fn with_system(mut self, system: impl Into<System>) -> Request {
         self.system = Some(system.into());
         self
@@ -43,7 +42,6 @@ impl Request {
         self
     }
 
-    /// Appends a message.
     pub fn with_message(mut self, message: Message) -> Request {
         self.messages.push(message);
         self

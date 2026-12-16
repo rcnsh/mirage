@@ -17,7 +17,6 @@ use crate::store::{PageRecord, SearchHit};
 /// A boxed, sendable future, so [`Live`] can be used as `Arc<dyn Live>`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// How many results a search returns.
 pub const MAX_RESULTS: usize = 10;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -48,9 +47,8 @@ impl SearchProvider {
 }
 
 /// The search the environment picks, or why it can't work: an unknown `MIRAGE_SEARCH`, or
-/// `brave` with no key. The CLI checks this at start, so a bad setting fails once and says why
-/// rather than as every search coming back empty. Worked out once per process, so the Keychain
-/// is read (and may prompt) once.
+/// `brave` with no key, so a bad setting fails once and says why rather than as every search
+/// coming back empty. Worked out once per process, so the Keychain is read (and may prompt) once.
 pub fn check_search_env() -> Result<Search, String> {
     static CHECKED: std::sync::OnceLock<Result<Search, String>> = std::sync::OnceLock::new();
     CHECKED.get_or_init(search_from_env).clone()
@@ -66,7 +64,6 @@ fn search_from_env() -> Result<Search, String> {
     }
 }
 
-/// Why a live search failed.
 #[derive(Debug, thiserror::Error)]
 pub enum LiveError {
     #[error("no Brave Search API key (set BRAVE_API_KEY or add it to the Keychain)")]
@@ -186,7 +183,6 @@ fn brave_date(result: &serde_json::Value) -> Option<String> {
     ["%B %d, %Y", "%b %d, %Y", "%Y-%m-%d"].iter().find_map(|f| NaiveDate::parse_from_str(age, f).ok()).map(|d| d.to_string())
 }
 
-/// Search hits from a Brave web search response body.
 pub fn brave_hits(body: &serde_json::Value) -> Vec<SearchHit> {
     let results = body.pointer("/web/results").and_then(|r| r.as_array()).cloned().unwrap_or_default();
     results
@@ -246,9 +242,9 @@ impl WebLive {
         WebLive { client, search }
     }
 
-    /// The search [`check_search_env`] picks (keyless if it fails: callers check it first).
-    pub fn from_env() -> Self {
-        WebLive::new(check_search_env().unwrap_or(Search::Keyless))
+    /// With the search [`check_search_env`] picks, or why it can't work.
+    pub fn from_env() -> Result<Self, String> {
+        check_search_env().map(WebLive::new)
     }
 
     async fn brave_search(&self, key: Option<&str>, query: &str) -> Result<Vec<SearchHit>, LiveError> {

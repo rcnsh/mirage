@@ -282,7 +282,6 @@ async fn a_search_still_running_on_the_web_before_an_edit_is_logged() {
     let after = h.gw.world(&me, &rule).unwrap();
     assert!(!std::sync::Arc::ptr_eq(&before, &after));
 
-    // The old request's search still reaches the conversation's log.
     before.search(QUERY, None).await;
     assert_eq!(h.gw.web_log(Some("x")).len(), 1);
 
@@ -391,7 +390,6 @@ async fn an_operator_reads_a_conversation_and_is_refused_from_inside_a_test() {
     assert_eq!(turns[2]["text"], "[tool result: the page]");
     assert_eq!(h.control(Method::GET, "/mirage/api/sessions/nobody/messages").send().await.unwrap().status(), 404);
 
-    // An operator on connection c (under test) is refused; one on a pass-through connection isn't.
     let from = |caller: &str| h.control(Method::GET, "/mirage/api/connections").header("x-mirage-caller", caller);
     assert_eq!(from("c").send().await.unwrap().status(), 403);
     assert_eq!(from("operator").send().await.unwrap().status(), 200);

@@ -1,5 +1,4 @@
-//! `mirage serve` and `mirage gateway …` as the built binary (the CLI parts of
-//! `test_gateway_env.py`, `test_gateway.py` and `test_proxy.py`): against a fake control API, and
+//! `mirage serve` and `mirage gateway …` as the built binary: against a fake control API, and
 //! against a real `mirage serve` on loopback ports.
 
 mod common;
@@ -383,11 +382,9 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     assert_eq!(replies[6]["result"]["isError"], true);
     assert_eq!(tool_text(&replies[7]), json!({"removed": 1}));
 
-    // From inside a client on connection t3, armed again: refused.
     let again = mcp(&ws, &served.url, &[], &[call(1, "attach", json!({"environment": "probe", "to": "t3"}))]);
     assert_eq!(again[0]["result"]["isError"], false);
 
-    // A conversation on t3, promoted to an eval that replays it.
     let body = json!({"model": "claude-haiku-5-5", "max_tokens": 10, "messages": [
         {"role": "user", "content": "is the book free now?"},
         {"role": "assistant", "content": "Yes, it was dedicated to the public domain."},

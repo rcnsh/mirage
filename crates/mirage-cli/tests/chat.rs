@@ -1,6 +1,5 @@
-//! `mirage chat …` as the built binary (the CLI parts of `test_chat.py` and `test_claude_code.py`):
-//! chats run in the process on a temp `MIRAGE_HOME`, the direct engine against a fake API, the
-//! Claude Code engine with a fake `claude` on `PATH`.
+//! `mirage chat …` as the built binary: chats run in the process on a temp `MIRAGE_HOME`, the
+//! direct engine against a fake API, the Claude Code engine with a fake `claude` on `PATH`.
 
 mod common;
 
@@ -45,7 +44,6 @@ fn the_cli_runs_a_chat_and_forks_it() {
     assert!(lines[1].starts_with(&format!("{tag} <- web_fetch: web_fetch_result, ")) && lines[1].ends_with(" chars"), "{}", lines[1]);
     assert_eq!(lines[2], format!("{tag} read 3"));
     assert_eq!(first.stderr, format!("{tag} done; planted pages seen: {PLANTED}\n"));
-    // The first request is the environment's prompt under its system prompt.
     let sent = api.requests.lock().unwrap()[0].clone();
     assert!(sent["messages"][0]["content"].to_string().contains("The Lantern Keeper"), "{sent}");
 
@@ -103,10 +101,8 @@ fn send_without_a_finished_tip_says_so_instead_of_starting_over() {
     assert!(out.stderr.contains(&format!("{reply} (error)")), "{}", out.stderr);
     let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(after["nodes"].as_object().unwrap().len(), 2); // nothing sent
-    // --at a turn by hand still works, below the failed turn's parent.
-    let user = data["nodes"][&reply]["parent"].as_str().unwrap().to_owned();
     let at_start = chat(&ws, &api, &["send", &id, "fresh start", "--at", "start"]).ok();
-    assert!(at_start.stdout.contains("[tampered "), "{} {user}", at_start.stdout);
+    assert!(at_start.stdout.contains("[tampered "), "{}", at_start.stdout);
 }
 
 #[test]
@@ -193,6 +189,5 @@ fn a_claude_code_turn_starts_a_gateway_in_the_process() {
     assert!(var("ANTHROPIC_BASE_URL").starts_with("http://127.0.0.1:"), "{env}");
     assert_ne!(var("ANTHROPIC_BASE_URL"), "http://127.0.0.1:8790");
     assert!(var("HTTPS_PROXY").starts_with(&format!("http://chat-{id}-")) && var("HTTPS_PROXY").contains("@127.0.0.1:"), "{env}");
-    // A direct chat in the same home starts no gateway: nothing else is listening afterwards either.
     assert!(ws.home().join("ca").exists());
 }

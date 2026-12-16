@@ -44,7 +44,6 @@ impl SearchHit {
     }
 }
 
-/// A recorded query and its results.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchRecord {
     pub query: String,
@@ -84,13 +83,11 @@ impl PageRecord {
         PageRecord { url: url.into(), status, document: None, title: None, content_type: None, html: None, final_url: None, recorded_at: now_iso() }
     }
 
-    /// A 200 record with a document and title.
     pub fn ok(url: impl Into<String>, document: impl Into<String>, title: Option<String>) -> Self {
         PageRecord { document: Some(document.into()), title, ..PageRecord::status(url, 200) }
     }
 }
 
-/// Why a snapshot read or write failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("{}: {source}", path.display())]

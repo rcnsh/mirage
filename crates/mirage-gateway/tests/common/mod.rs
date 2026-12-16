@@ -58,7 +58,6 @@ pub fn snapshot_dir() -> TempDir {
     dir
 }
 
-/// Copy a directory tree.
 pub fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -71,8 +70,6 @@ pub fn copy_dir(from: &Path, to: &Path) {
         }
     }
 }
-
-// messages
 
 pub fn msg(content: Vec<Value>, stop: &str, usage: Option<Value>) -> Value {
     json!({
@@ -112,8 +109,6 @@ pub fn search_request() -> Value {
 pub fn read_sse(text: &str) -> Value {
     accumulate(sse_events(text).unwrap()).unwrap()
 }
-
-// the fake upstream
 
 pub enum Reply {
     Message(Value),
@@ -215,8 +210,6 @@ impl From<Value> for Reply {
     }
 }
 
-// the gateway
-
 pub struct Harness {
     pub gw: GatewayHandle,
     upstream_url: String,
@@ -254,7 +247,6 @@ pub async fn harness_with(replies: Vec<Reply>, tweak: impl FnOnce(&mut GatewayCo
 }
 
 impl Harness {
-    /// The fake upstream's URL.
     pub fn upstream_url(&self) -> &str {
         &self.upstream_url
     }
@@ -299,7 +291,6 @@ pub fn with_session(session: &str) -> Option<Vec<(String, String)>> {
     Some(h)
 }
 
-/// Only `x-mirage-session`.
 pub fn only_session(session: &str) -> Option<Vec<(String, String)>> {
     Some(vec![("x-mirage-session".into(), session.into()), ("content-type".into(), "application/json".into())])
 }

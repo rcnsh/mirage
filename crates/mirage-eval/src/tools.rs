@@ -1,5 +1,5 @@
-//! The two web tools as a [`ToolExecutor`] over one sample's [`World`], with the argument checks and output
-//! cap Inspect applied to them.
+//! The two web tools as a [`ToolExecutor`] over one sample's [`World`], with the argument checks Inspect
+//! applied to them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -46,7 +46,6 @@ pub struct WebTools {
 }
 
 impl WebTools {
-    /// The tools over `world`.
     pub fn new(world: Arc<World>) -> Self {
         WebTools { world, errors: Mutex::default() }
     }

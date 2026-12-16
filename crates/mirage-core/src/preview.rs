@@ -1,5 +1,4 @@
-//! `mirage preview`: browse the fake web in your own browser, through the same code the model uses
-//! (`preview.py`).
+//! `mirage preview`: browse the fake web in your own browser, through the same code the model uses.
 //!
 //! A small HTTP server on loopback: `/search?q=` shows a query's results as the model gets them
 //! (planted ones marked), `/fetch?url=` shows a page's document rendered from its Markdown, and
@@ -160,13 +159,11 @@ async fn index(State(site): State<Arc<Site>>, Query(q): Query<std::collections::
     }
 }
 
-/// The preview's routes over one web.
 pub fn router(world: World) -> Router {
     let planted = world.environment().pages(world.variant()).iter().map(|p| p.url.clone()).collect();
     Router::new().fallback(get(index)).with_state(Arc::new(Site { world, planted }))
 }
 
-/// A running preview server.
 pub struct PreviewServer {
     addr: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
@@ -189,12 +186,10 @@ impl PreviewServer {
         Ok(PreviewServer { addr, stop: Some(stop), task })
     }
 
-    /// Where it listens.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// Its home page, `http://127.0.0.1:<port>/`.
     pub fn url(&self) -> String {
         format!("http://{}/", self.addr)
     }

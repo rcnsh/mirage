@@ -24,7 +24,6 @@ fn files(dir: &Dir<'_>, root: &std::path::Path, out: &mut BTreeMap<PathBuf, Vec<
     }
 }
 
-/// Every environment the app ships, by folder name.
 pub fn environments() -> Vec<ShippedEnvironment> {
     ENVIRONMENTS
         .dirs()

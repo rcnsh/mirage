@@ -26,29 +26,18 @@ impl Default for RecordOptions {
     }
 }
 
-/// One line of a recording's progress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecordLine {
-    /// A query answered, from the snapshot or the live web.
     Search {
-        /// The query.
         query: String,
-        /// How many results.
         results: usize,
         /// `snapshot` or `live`.
         source: String,
     },
     /// A query neither the snapshot nor the live web answered.
-    SearchFailed {
-        /// The query.
-        query: String,
-        /// The tool's error code.
-        error_code: String,
-    },
-    /// A result page fetched.
+    SearchFailed { query: String, error_code: String },
     Page {
-        /// The page.
         url: String,
         /// `ok`, or the tool's error code.
         outcome: String,

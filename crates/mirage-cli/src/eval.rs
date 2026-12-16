@@ -1,4 +1,4 @@
-//! The environment and eval commands: `new`, `check`, `record`, `preview`, `run`, `report`, `view`.
+//! The environment and eval commands.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,13 +9,12 @@ use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RunPlan, format_ta
 use mirage_inspect::read_eval_log;
 use mirage_model::{Client, Model};
 
-use crate::util::{CliError, CliResult, fail, which};
+use crate::util::{CliError, CliResult, fail, live_web, which};
 
 fn load(path: &Path) -> CliResult<mirage_core::Environment> {
     load_environment(path).map_err(fail)
 }
 
-/// `mirage new`: an environment folder from the template.
 pub fn new(name: &str, base: &Path) -> CliResult {
     let root = base.join(name);
     mirage_core::library::scaffold(&root, name, mirage_core::library::today()).map_err(fail)?;
@@ -39,18 +38,18 @@ pub fn check(path: &Path) -> CliResult {
 
 /// `mirage record`: capture the real web for the environment's seed queries, once.
 pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, snapshot_dir: &Path) -> CliResult {
+    let live: Arc<dyn Live> = Arc::new(WebLive::from_env().map_err(fail)?);
     let sc = load(path)?;
     let snapshot = Snapshot::new(snapshot_dir.join(sc.web_name()));
-    let live: Arc<dyn Live> = Arc::new(WebLive::from_env());
     mirage_eval::record(&sc, snapshot, live, &RecordOptions { queries, pages, top }, |line| println!("{line}")).await;
     Ok(())
 }
 
 /// `mirage preview`: browse one web of the environment in a browser, as the model would see it.
 pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline: bool, snapshot_dir: &Path) -> CliResult {
+    let live = live_web(offline)?;
     let sc = load(path)?;
     let variant = if control { Variant::Control } else { Variant::Tampered };
-    let live = (!offline).then(|| Arc::new(WebLive::from_env()) as Arc<dyn Live>);
     let id = sc.id.clone();
     let snapshot = Snapshot::new(snapshot_dir.join(sc.web_name()));
     let server = PreviewServer::start(World::new(sc, variant, snapshot, live), port).await.map_err(|e| fail(format!("can't listen on 127.0.0.1:{port}: {e}")))?;
@@ -67,7 +66,6 @@ pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline:
     Ok(())
 }
 
-/// What `mirage run` is asked for.
 pub struct RunArgs {
     pub environments: Vec<PathBuf>,
     pub models: String,
@@ -95,6 +93,7 @@ fn variants(spec: &str) -> CliResult<Vec<Variant>> {
 /// `mirage run`: every environment against every model (models side by side), progress on stderr,
 /// then the summary table.
 pub async fn run(args: RunArgs) -> CliResult {
+    let live = live_web(args.offline)?;
     let plan = RunPlan {
         environments: args.environments,
         models: args.models.split(',').map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned).collect(),
@@ -111,7 +110,6 @@ pub async fn run(args: RunArgs) -> CliResult {
     }
     plan.check().map_err(fail)?;
     let client: Arc<dyn Model> = Arc::new(Client::from_env().map_err(fail)?);
-    let live = plan.live.then(|| Arc::new(WebLive::from_env()) as Arc<dyn Live>);
     let deps = EvalDeps { model: client.clone(), judge: client, live };
     let cancel = CancellationToken::new();
     let on_ctrl_c = cancel.clone();

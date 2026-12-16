@@ -1,5 +1,5 @@
 //! The Claude Code engine: each turn is a real `claude -p` run through the in-process gateway and
-//! proxy (`claude_code.py`).
+//! proxy.
 //!
 //! A turn resumes the session of the turn it follows with `--fork-session`, so every node gets a
 //! session of its own: a fork or a re-run never touches its parent's. Each run is a new process, so
@@ -27,11 +27,9 @@ use tokio::process::Command;
 
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
 
-/// The only tools Claude Code gets.
 pub const TOOLS: &str = "WebSearch,WebFetch";
 /// How much of claude's stderr a failed turn keeps, from the end.
 const STDERR_KEEP: usize = 4000;
-/// `json.dumps(CLAUDE_SETTINGS)` as the Python passed it to `--settings`.
 const SETTINGS: &str = r#"{"skipWebFetchPreflight": true}"#;
 
 static PUBLIC_ROOTS: LazyLock<String> = LazyLock::new(public_roots);
@@ -40,7 +38,6 @@ fn error(message: impl Into<String>) -> TurnError {
     TurnError::new("ClaudeCodeError", message)
 }
 
-/// Runs each turn as `claude -p` against a gateway in this process.
 pub struct ClaudeCodeEngine {
     gateway: Arc<Gateway>,
     gateway_url: String,
@@ -71,8 +68,7 @@ impl ClaudeCodeEngine {
         ClaudeCodeEngine { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), claude: "claude".into(), env: None }
     }
 
-    /// An engine on a running gateway, with the Python version's places under the mirage home:
-    /// `<home>/claude-code` to run in and `<home>/ca/clients` for the CA files.
+    /// An engine on a running gateway, with the Python version's places under the mirage home.
     pub fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
         Self::new(handle.gateway(), client_url(handle.addr()), home.join("claude-code"), home.join("ca").join("clients"))
     }
@@ -89,7 +85,6 @@ impl ClaudeCodeEngine {
         self
     }
 
-    /// Run in `workdir` instead.
     pub fn with_workdir(mut self, workdir: impl Into<PathBuf>) -> Self {
         self.workdir = workdir.into();
         self
@@ -263,7 +258,6 @@ struct Pending {
 /// blocks are gathered into one assistant message and handed on when the next message starts.
 pub struct StreamReader<'a> {
     on_message: OnMessage<'a>,
-    /// The messages so far.
     pub messages: Vec<ChatMessage>,
     /// The session id claude reported.
     pub session: Option<String>,
@@ -302,7 +296,6 @@ impl<'a> StreamReader<'a> {
         StreamReader { on_message, messages: Vec::new(), session: None, stop_reason: None, error: None, pending: None, names: HashMap::new() }
     }
 
-    /// Reads one event.
     pub fn feed(&mut self, event: &Map<String, Value>) {
         let empty = Map::new();
         let message = event.get("message").and_then(Value::as_object).unwrap_or(&empty);

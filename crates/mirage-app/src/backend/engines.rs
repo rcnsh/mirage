@@ -72,7 +72,6 @@ impl SearchLive {
         }
     }
 
-    /// The search in use.
     pub fn search(&self) -> Search {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).0.clone()
     }

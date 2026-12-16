@@ -1,4 +1,4 @@
-//! The logs Inspect itself wrote (`tests/fixtures/make_fixtures.py`) read, and survive a round trip.
+//! The logs Inspect itself wrote read, and survive a round trip.
 
 mod common;
 

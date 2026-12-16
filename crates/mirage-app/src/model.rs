@@ -15,8 +15,6 @@ pub fn parse<T: DeserializeOwned>(what: &str, v: Value) -> Result<T, String> {
     serde_json::from_value(v).map_err(|e| format!("{what}: unexpected shape: {e}"))
 }
 
-// chats
-
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct ChatSummary {
     pub id: String,
@@ -191,8 +189,6 @@ pub struct ExportSample {
     pub scores: Option<BTreeMap<String, Value>>,
 }
 
-// gateway
-
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct GatewayStatus {
     #[serde(default)]
@@ -266,8 +262,6 @@ pub struct Turn {
     pub text: String,
 }
 
-// workbench
-
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct EnvironmentRow {
     pub name: String,
@@ -313,7 +307,6 @@ pub struct PageRow {
     pub title: Option<String>,
 }
 
-/// `GET environments/{name}/page?url=`: the URL on each web.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct PagePreview {
     #[serde(default)]

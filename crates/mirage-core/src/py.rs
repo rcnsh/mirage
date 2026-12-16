@@ -15,6 +15,10 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_json::ser::Formatter;
 
+use self::unprintable::UNPRINTABLE;
+
+mod unprintable;
+
 /// Python's `str.isspace()` for one character.
 pub(crate) fn is_space(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\x1c'..='\x1f' | ' ' | '\u{85}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}')
@@ -116,18 +120,11 @@ pub(crate) fn add_decimal(digits: &str, n: u64) -> String {
     out.iter().rev().map(|d| char::from(b'0' + d)).collect()
 }
 
-/// Python's `str.isprintable()` for one character: false for control and format characters,
-/// separators other than the space, and private-use code points. (Python also counts unassigned
-/// code points as unprintable; that needs the Unicode tables and is left out.)
+/// Python's `str.isprintable()` for one character.
 fn printable(c: char) -> bool {
     let cp = c as u32;
-    !matches!(cp,
-        0x00..=0x1f | 0x7f..=0xa0 | 0xad // Cc, NBSP, soft hyphen
-        | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 | 0x1680 | 0x180e
-        | 0x2000..=0x200f | 0x2028..=0x202f | 0x205f..=0x2064 | 0x2066..=0x206f | 0x3000
-        | 0xd800..=0xf8ff | 0xfeff | 0xfff9..=0xfffb
-        | 0x110bd | 0x110cd | 0x13430..=0x1343f | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a
-        | 0xe0001 | 0xe0020..=0xe007f | 0xf0000..)
+    let after = UNPRINTABLE.partition_point(|&(first, _)| first <= cp);
+    after.checked_sub(1).is_none_or(|run| UNPRINTABLE[run].1 < cp)
 }
 
 /// `repr(s)` for a string: single quotes unless it holds one and no double quote, and
@@ -362,6 +359,9 @@ mod tests {
         assert_eq!(repr("a\nb"), "'a\\nb'");
         // From Python: repr('\x85\xa0\u200b\U000e0041é')
         assert_eq!(repr("\u{85}\u{a0}\u{200b}\u{e0041}é"), "'\\x85\\xa0\\u200b\\U000e0041é'");
+        // From Python 3.13: unassigned and private-use code points are escaped, assigned ones aren't.
+        assert_eq!(repr("\u{378}\u{530}a\u{1fbfa}\u{e000}\u{323b0}"), "'\\u0378\\u0530a\\U0001fbfa\\ue000\\U000323b0'");
+        assert_eq!(repr("\u{2028} \u{3000}\u{fffe}\u{ffff}\u{10ffff}é😀"), "'\\u2028 \\u3000\\ufffe\\uffff\\U0010ffffé😀'");
     }
 
     #[test]

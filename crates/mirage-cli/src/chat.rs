@@ -1,4 +1,4 @@
-//! `mirage chat`: chats from the terminal (`chat/cli.py`), run in this process on the chats in
+//! `mirage chat`: chats from the terminal, run in this process on the chats in
 //! `<mirage home>/chats`, the same files the app reads.
 //!
 //! Turns on the direct engine call the model with this process's Anthropic credentials. Turns on
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use mirage_chat::{ChatEvent, ChatService, ChatStore, ClaudeCodeEngine, DirectEngine, Engine, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError};
-use mirage_core::{Live, WebLive};
+use mirage_core::Live;
 use mirage_gateway::home::{default_upstream, mirage_home, new_token};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ScoreValue;
@@ -21,7 +21,7 @@ use tokio::sync::OnceCell;
 
 use mirage_core::py::{dumps as py_dumps, repr, value_str as py_value};
 
-use crate::util::{CliError, CliResult, env, fail, file_name};
+use crate::util::{CliError, CliResult, env, fail, file_name, live_web};
 
 /// The two webs, in the order a fork runs them.
 pub const WEBS: [&str; 2] = ["tampered", "control"];
@@ -31,7 +31,6 @@ pub const WEBS: [&str; 2] = ["tampered", "control"];
 pub struct EnvModel(Result<Client, String>);
 
 impl EnvModel {
-    /// The client from `ANTHROPIC_*`.
     pub fn from_env() -> Self {
         EnvModel(Client::from_env().map_err(|e| e.to_string()))
     }
@@ -94,7 +93,6 @@ impl Engine for LazyClaudeCode {
     }
 }
 
-/// Options every chat command shares.
 pub struct ChatOptions {
     pub snapshot_dir: PathBuf,
     pub offline: bool,
@@ -109,14 +107,14 @@ pub struct Chats {
 
 impl Chats {
     /// Open the chats. Call inside the tokio runtime the turns will run on.
-    pub fn open(options: &ChatOptions) -> Chats {
+    pub fn open(options: &ChatOptions) -> CliResult<Chats> {
         let home = mirage_home(&env());
-        let live = (!options.offline).then(|| Arc::new(WebLive::from_env()) as Arc<dyn Live>);
+        let live = live_web(options.offline)?;
         let model = Arc::new(EnvModel::from_env());
         let claude_code = Arc::new(LazyClaudeCode { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), engine: OnceCell::new(), handle: Mutex::new(None) });
         let engines: Vec<(String, Arc<dyn Engine>)> = vec![("direct".into(), Arc::new(DirectEngine::new(model.clone()))), ("claude-code".into(), claude_code.clone())];
         let service = ChatService::new(ServiceConfig { store: ChatStore::in_home(&home), snapshot_dir: options.snapshot_dir.clone(), live }, engines);
-        Chats { service, model, claude_code }
+        Ok(Chats { service, model, claude_code })
     }
 
     /// Stop the gateway a Claude Code turn started, if one did.
@@ -125,7 +123,6 @@ impl Chats {
     }
 }
 
-/// `mirage chat new`.
 pub fn new(chats: &Chats, environment: &Path, model: &str, engine: &str, web: &str, system: Option<String>, title: String) -> CliResult {
     let mut new = NewChat::new(environment, model).engine(engine).web(web);
     new.system = system;
@@ -137,7 +134,6 @@ pub fn new(chats: &Chats, environment: &Path, model: &str, engine: &str, web: &s
     Ok(())
 }
 
-/// `mirage chat list`: chats, newest first.
 pub fn list(chats: &Chats) {
     for c in chats.service.list() {
         let running = if c.running > 0 { format!(", {} running", c.running) } else { String::new() };
@@ -161,7 +157,6 @@ pub fn tips(nodes: &serde_json::Map<String, Value>) -> Vec<String> {
     found.iter().filter_map(|n| n["id"].as_str().map(str::to_owned)).collect()
 }
 
-/// What `mirage chat send` is asked for.
 pub struct SendArgs {
     pub chat_id: String,
     pub text: Option<String>,
@@ -207,7 +202,6 @@ pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
     Ok(())
 }
 
-/// `mirage chat regenerate`: run an assistant turn again, as a sibling on the same web.
 pub async fn regenerate(chats: &Chats, chat_id: &str, node_id: &str) -> CliResult {
     let mut stream = chats.service.subscribe(chat_id)?;
     let sibling = chats.service.regenerate(chat_id, node_id)?;
@@ -255,7 +249,6 @@ async fn follow(stream: &mut Subscription, mut waiting: HashSet<String>) {
     }
 }
 
-/// A message's text: its string content, or its text parts joined.
 fn text(message: &Value) -> String {
     match &message["content"] {
         Value::String(s) => s.clone(),
@@ -333,7 +326,6 @@ pub async fn export(chats: &Chats, chat_id: &str, judge: &str, leaves: &[String]
     Ok(())
 }
 
-/// `mirage chat rm`.
 pub fn rm(chats: &Chats, chat_id: &str) -> CliResult {
     chats.service.delete(chat_id)?;
     println!("deleted {chat_id}");

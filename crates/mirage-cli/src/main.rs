@@ -1,6 +1,6 @@
 //! The `mirage` command: environments, evals, chats and the gateway from a terminal, for machines
-//! without the app and for scripts. Its names, flags, defaults and output are the Python version's
-//! (`cli.py` and `chat/cli.py`), so scripts written for it still work.
+//! without the app and for scripts. Its names, flags, defaults and output are the Python version's,
+//! so scripts written for it still work.
 
 mod chat;
 mod eval;
@@ -38,12 +38,6 @@ impl From<Web> for Variant {
             Web::Control => Variant::Control,
         }
     }
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Mode {
-    /// mirage's clones of the web tools on the model's API.
-    Tool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -128,9 +122,6 @@ enum Command {
         variants: String,
         #[arg(long, default_value = "sonnet-5-5")]
         judge: String,
-        /// Only tool mode exists so far.
-        #[arg(long, value_enum, default_value_t = Mode::Tool)]
-        mode: Mode,
         /// Fail queries and pages the snapshot lacks instead of recording them.
         #[arg(long)]
         offline: bool,
@@ -160,9 +151,8 @@ enum Command {
     /// credentials. The HTTPS proxy on --proxy-port serves planted pages to clients that fetch
     /// pages themselves (HTTPS_PROXY, trusting mirage's CA).
     ///
-    /// It serves the gateway's control API (rules, sessions, the web log) only: the chat, runs,
-    /// environment and job routes the Python daemon had are gone. Chats run in process with
-    /// `mirage chat`, and the app runs everything else itself.
+    /// It serves the gateway's control API (rules, sessions, the web log) only. Chats run in
+    /// process with `mirage chat`, and the app runs everything else itself.
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -180,10 +170,10 @@ enum Command {
         /// HTTPS proxy for pages a client fetches itself; 0 turns it off.
         #[arg(long, default_value_t = gateway::DEFAULT_PROXY_PORT)]
         proxy_port: u16,
-        /// Unused: kept so old command lines still start (the runs routes are gone).
+        /// Unused: kept so old command lines still start.
         #[arg(long, default_value = "logs")]
         log_dir: PathBuf,
-        /// Unused: kept so old command lines still start (the Builder routes are gone).
+        /// Unused: kept so old command lines still start.
         #[arg(long, default_value = "environments")]
         environments_dir: PathBuf,
     },
@@ -288,7 +278,7 @@ enum ChatCommand {
         #[arg(long, default_value = "")]
         title: String,
     },
-    /// Chats, newest first.
+    /// Chats, most recently updated first.
     List,
     /// Send TEXT (default: the environment's prompt, for a chat's first message) and print the replies.
     Send {
@@ -324,19 +314,6 @@ enum ChatCommand {
     Rm { chat_id: String },
 }
 
-impl Command {
-    /// Whether the command may search the live web, so a broken `MIRAGE_SEARCH` should stop it.
-    fn searches_live(&self) -> bool {
-        match self {
-            Command::Record { .. } => true,
-            Command::Preview { offline, .. } | Command::Run { offline, .. } | Command::Serve { offline, .. } => !offline,
-            // Only the chat commands that take a turn search; list, show, rm and export read files.
-            Command::Chat { offline, command, .. } => !offline && matches!(command, ChatCommand::New { .. } | ChatCommand::Send { .. } | ChatCommand::Regenerate { .. }),
-            _ => false,
-        }
-    }
-}
-
 fn web_name(web: Web) -> String {
     Variant::from(web).as_str().to_owned()
 }
@@ -347,7 +324,7 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Check { environment } => eval::check(&environment),
         Command::Record { environment, queries, pages: _, no_pages, top, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir).await,
         Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
-        Command::Run { environments, models, epochs, variants, judge, mode: _, offline, max_connections, log_dir, snapshot_dir } => {
+        Command::Run { environments, models, epochs, variants, judge, offline, max_connections, log_dir, snapshot_dir } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
             eval::run(eval::RunArgs { environments, models, epochs, variants, judge, offline, max_connections, log_dir, snapshot_dir }).await
         }
@@ -375,7 +352,9 @@ async fn dispatch(command: Command) -> CliResult {
             }
         }
         Command::Chat { snapshot_dir, offline, command } => {
-            let chats = chat::Chats::open(&chat::ChatOptions { snapshot_dir, offline });
+            // Only a turn reads the web: list, show, rm and export read files, and a `MIRAGE_SEARCH` that can't work shouldn't stop them.
+            let offline = offline || !matches!(command, ChatCommand::New { .. } | ChatCommand::Send { .. } | ChatCommand::Regenerate { .. });
+            let chats = chat::Chats::open(&chat::ChatOptions { snapshot_dir, offline })?;
             let result = match command {
                 ChatCommand::New { environment, model, engine, web, system, title } => {
                     let engine = match engine {
@@ -407,11 +386,6 @@ fn main() -> ExitCode {
         Ok(rt) => rt,
         Err(e) => return util::fail(format!("can't start the async runtime: {e}")).report(),
     };
-    if cli.command.searches_live()
-        && let Err(e) = mirage_core::live::check_search_env()
-    {
-        return util::fail(e).report();
-    }
     match runtime.block_on(dispatch(cli.command)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => e.report(),

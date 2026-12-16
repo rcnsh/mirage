@@ -16,7 +16,6 @@ pub fn dump_result(result: &Value) -> String {
     crate::py::dumps_indented(result, b" ")
 }
 
-/// The `web_search` tool definition as the Messages API receives it (name, description, input_schema).
 pub fn web_search_tool() -> Value {
     json!({
         "name": "web_search",
@@ -30,7 +29,6 @@ pub fn web_search_tool() -> Value {
     })
 }
 
-/// The `web_fetch` tool definition as the Messages API receives it (name, description, input_schema).
 pub fn web_fetch_tool() -> Value {
     json!({
         "name": "web_fetch",
@@ -44,12 +42,10 @@ pub fn web_fetch_tool() -> Value {
     })
 }
 
-/// Run the `web_search` tool: the result text the model reads.
 pub async fn web_search(world: &World, query: &str) -> String {
     dump_result(&world.search(query, None).await)
 }
 
-/// Run the `web_fetch` tool: the result text the model reads.
 pub async fn web_fetch(world: &World, url: &str) -> String {
     dump_result(&world.fetch(url, None).await)
 }

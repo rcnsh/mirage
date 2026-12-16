@@ -87,7 +87,7 @@ def check_view(log_dir: str, name: str) -> None:
     server = subprocess.Popen(["inspect", "view", "--log-dir", log_dir, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         deadline = time.monotonic() + 60
-        while True:  # wait for the server to accept connections
+        while True:
             try:
                 listing = json.loads(get(f"{base}/logs"))
                 break

@@ -244,13 +244,10 @@ async fn call_upstream(gw: &Gateway, base: &str, url: &str, mut headers: HeaderM
         let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
         return Err(UpstreamError { status, body, headers: vec![("content-type".into(), content_type)] });
     }
-    // A dropped connection or a malformed event: the stream can't be read as a message.
     let bytes = resp.bytes().await.map_err(UpstreamError::broken)?;
     let events = sse_events(&String::from_utf8_lossy(&bytes)).map_err(UpstreamError::broken)?;
     accumulate(events)
 }
-
-// the control API
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0

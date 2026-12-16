@@ -19,7 +19,6 @@ use crate::html::{self, Document, NodeId, Selector};
 use crate::live::{LiveError, MAX_RESULTS, clean_hit, usable};
 use crate::store::SearchHit;
 
-/// One search engine's results page.
 struct Engine {
     name: &'static str,
     /// The results page URL for a query.

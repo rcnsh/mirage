@@ -59,13 +59,11 @@ macro_rules! open_enum {
 }
 pub(crate) use open_enum;
 
-/// Who sent a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     /// The user, including tool results.
     User,
-    /// The model.
     Assistant,
 }
 
@@ -76,15 +74,12 @@ pub struct Request {
     pub model: String,
     /// The most tokens the reply may use, thinking included.
     pub max_tokens: u32,
-    /// The conversation so far.
     pub messages: Vec<Message>,
-    /// The system prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<System>,
     /// Tool definitions. `Some(vec![])` and `None` are different on the wire, and Claude Code sends both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<Tool>>,
-    /// How the model may use the tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
     /// Sampling temperature. API version 2026-10-21 rejects it on current models; Inspect never sent it for mirage.
@@ -102,7 +97,6 @@ pub struct Request {
     /// Automatic prompt caching for the messages (`{"type": "ephemeral"}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<Value>,
-    /// Every other field, passed through as is.
     #[serde(flatten)]
     pub extra: Extra,
     /// Betas this request needs, sent in the `anthropic-beta` header rather than the body.
@@ -110,11 +104,9 @@ pub struct Request {
     pub betas: Vec<String>,
 }
 
-/// A system prompt: a string or text blocks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum System {
-    /// Plain text.
     Text(String),
     /// Content blocks (text, possibly with `cache_control`).
     Blocks(Vec<ContentBlock>),
@@ -132,30 +124,23 @@ impl From<String> for System {
     }
 }
 
-/// One message of the conversation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
-    /// Who sent it.
     pub role: Role,
-    /// What it says.
     pub content: Content,
-    /// Any other field, kept as sent.
     #[serde(flatten)]
     pub extra: Extra,
 }
 
 impl Message {
-    /// A user message with one text block's worth of text.
     pub fn user(text: impl Into<String>) -> Self {
         Message { role: Role::User, content: Content::Text(text.into()), extra: Extra::new() }
     }
 
-    /// An assistant message holding `blocks`.
     pub fn assistant(blocks: Vec<ContentBlock>) -> Self {
         Message { role: Role::Assistant, content: Content::Blocks(blocks), extra: Extra::new() }
     }
 
-    /// A user message holding `blocks`, such as tool results.
     pub fn user_blocks(blocks: Vec<ContentBlock>) -> Self {
         Message { role: Role::User, content: Content::Blocks(blocks), extra: Extra::new() }
     }
@@ -189,23 +174,17 @@ impl Message {
     }
 }
 
-/// A message's content: a string or blocks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Content {
-    /// Plain text.
     Text(String),
-    /// Content blocks.
     Blocks(Vec<ContentBlock>),
 }
 
 open_enum! {
-    /// One block of a message's content.
     #[derive(Clone, Debug, PartialEq)]
     pub enum ContentBlock {
-        /// Text.
         "text" => Text(TextBlock),
-        /// The model's thinking.
         "thinking" => Thinking(ThinkingBlock),
         /// Thinking the API returns encrypted.
         "redacted_thinking" => RedactedThinking(RedactedThinkingBlock),
@@ -215,20 +194,16 @@ open_enum! {
         "server_tool_use" => ServerToolUse(ToolUseBlock),
         /// A client tool's result.
         "tool_result" => ToolResult(ToolResultBlock),
-        /// A `web_search` server tool's result.
         "web_search_tool_result" => WebSearchToolResult(ServerToolResultBlock),
-        /// A `web_fetch` server tool's result.
         "web_fetch_tool_result" => WebFetchToolResult(ServerToolResultBlock),
     }
 }
 
 impl ContentBlock {
-    /// A text block.
     pub fn text(text: impl Into<String>) -> Self {
         ContentBlock::Text(TextBlock { text: text.into(), extra: Extra::new() })
     }
 
-    /// The block's `type` tag.
     pub fn kind(&self) -> &str {
         match self {
             ContentBlock::Text(_) => "text",
@@ -256,7 +231,6 @@ impl ContentBlock {
         })
     }
 
-    /// The fields the block doesn't name, mutably.
     pub fn extra_mut(&mut self) -> Option<&mut Extra> {
         Some(match self {
             ContentBlock::Text(b) => &mut b.extra,
@@ -270,10 +244,8 @@ impl ContentBlock {
     }
 }
 
-/// A text block.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextBlock {
-    /// The text.
     pub text: String,
     /// Other fields, such as `citations` and `cache_control`.
     #[serde(flatten)]
@@ -286,20 +258,16 @@ pub struct ThinkingBlock {
     /// The thinking text (summarised, or empty when the API omits it).
     #[serde(default)]
     pub thinking: String,
-    /// The signature that vouches for the thinking.
     #[serde(default)]
     pub signature: String,
-    /// Other fields.
     #[serde(flatten)]
     pub extra: Extra,
 }
 
-/// A redacted thinking block.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RedactedThinkingBlock {
     /// The encrypted thinking.
     pub data: String,
-    /// Other fields.
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -307,11 +275,8 @@ pub struct RedactedThinkingBlock {
 /// A tool call, to a client tool (`tool_use`) or a server tool (`server_tool_use`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolUseBlock {
-    /// The call's id, which its result names.
     pub id: String,
-    /// The tool's name.
     pub name: String,
-    /// The arguments.
     #[serde(default)]
     pub input: Value,
     /// Other fields, such as `caller`.
@@ -320,21 +285,16 @@ pub struct ToolUseBlock {
 }
 
 impl ToolUseBlock {
-    /// A call to `name` with `input`.
     pub fn new(id: impl Into<String>, name: impl Into<String>, input: Value) -> Self {
         ToolUseBlock { id: id.into(), name: name.into(), input, extra: Extra::new() }
     }
 }
 
-/// A client tool's result.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolResultBlock {
-    /// The call it answers.
     pub tool_use_id: String,
-    /// The result: a string or blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Content>,
-    /// Whether the tool failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
     /// Other fields, such as `cache_control`.
@@ -345,12 +305,10 @@ pub struct ToolResultBlock {
 /// A server tool's result (`web_search_tool_result`, `web_fetch_tool_result`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ServerToolResultBlock {
-    /// The call it answers.
     pub tool_use_id: String,
     /// The result as the API sent it: a list of results, a fetched document, or an error object.
     #[serde(default)]
     pub content: Value,
-    /// Other fields.
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -361,9 +319,7 @@ pub struct Tool {
     /// A server tool's versioned type, such as `web_search_20250305`. None for a client tool.
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// The name the model calls it by.
     pub name: String,
-    /// What the tool does, for the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// A client tool's arguments as JSON Schema.
@@ -381,7 +337,6 @@ impl Tool {
     }
 }
 
-/// How the model may use tools.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolChoice {
     /// `auto`, `any`, `tool` or `none`.
@@ -396,16 +351,13 @@ pub struct ToolChoice {
 }
 
 impl ToolChoice {
-    /// The model decides whether to call a tool.
     pub fn auto() -> Self {
         ToolChoice { kind: "auto".into(), name: None, extra: Extra::new() }
     }
 }
 
-/// A complete reply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Response {
-    /// The message id.
     #[serde(default)]
     pub id: String,
     /// Always `message`.
@@ -414,19 +366,15 @@ pub struct Response {
     /// Always `assistant`.
     #[serde(default = "assistant_role")]
     pub role: Role,
-    /// The model that answered.
     #[serde(default)]
     pub model: String,
-    /// What the model said and called.
     #[serde(default)]
     pub content: Vec<ContentBlock>,
-    /// Why the model stopped. None until a stream's `message_delta`.
+    /// None until a stream's `message_delta`.
     #[serde(default)]
     pub stop_reason: Option<StopReason>,
-    /// The stop sequence hit, if any.
     #[serde(default)]
     pub stop_sequence: Option<String>,
-    /// Tokens used.
     #[serde(default)]
     pub usage: Usage,
     /// Other fields, such as `container` or `stop_details`.
@@ -458,12 +406,10 @@ impl Response {
         }
     }
 
-    /// A reply that only says `text`.
     pub fn text_reply(text: impl Into<String>) -> Self {
         Response::new(vec![ContentBlock::text(text)], StopReason::EndTurn)
     }
 
-    /// A reply that calls client tools.
     pub fn tool_calls(calls: Vec<ToolUseBlock>) -> Self {
         Response::new(calls.into_iter().map(ContentBlock::ToolUse).collect(), StopReason::ToolUse)
     }
@@ -481,7 +427,6 @@ impl Response {
         })
     }
 
-    /// The reply as an assistant message for the next request.
     pub fn to_message(&self) -> Message {
         Message::assistant(self.content.clone())
     }
@@ -497,24 +442,17 @@ fn join_text(blocks: &[ContentBlock]) -> String {
         .collect()
 }
 
-/// Why the model stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StopReason {
-    /// It finished.
     EndTurn,
-    /// It hit `max_tokens`.
     MaxTokens,
-    /// It produced a stop sequence.
     StopSequence,
-    /// It called a tool.
     ToolUse,
     /// The API paused a long server-tool turn; send the reply back to continue.
     PauseTurn,
     /// The model declined (a streaming classifier stopped it).
     Refusal,
-    /// The context window filled up.
     ModelContextWindowExceeded,
-    /// A reason this crate doesn't know.
     Other(String),
 }
 
@@ -572,8 +510,6 @@ impl<'de> Deserialize<'de> for StopReason {
     }
 }
 
-/// Tokens a reply used.
-///
 /// A count the API sent as `null` reads as 0 (or None) and is written back as `null`, kept in `extra`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
@@ -581,9 +517,7 @@ pub struct Usage {
     pub input_tokens: u64,
     /// Output tokens, thinking included.
     pub output_tokens: u64,
-    /// Input tokens written to the cache.
     pub cache_creation_input_tokens: Option<u64>,
-    /// Input tokens read from the cache.
     pub cache_read_input_tokens: Option<u64>,
     /// Other fields, such as `server_tool_use` and `service_tier`, and counts sent as something other than a number.
     pub extra: Extra,
@@ -640,7 +574,6 @@ impl Usage {
         self.input_tokens + self.output_tokens + self.cache_creation_input_tokens.unwrap_or(0) + self.cache_read_input_tokens.unwrap_or(0)
     }
 
-    /// Adds another reply's counts to these.
     pub fn add(&mut self, other: &Usage) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
@@ -658,10 +591,8 @@ pub struct ApiErrorBody {
     /// The error's type, such as `overloaded_error`.
     #[serde(rename = "type", default)]
     pub kind: String,
-    /// What went wrong.
     #[serde(default)]
     pub message: String,
-    /// Other fields.
     #[serde(flatten)]
     pub extra: Extra,
 }

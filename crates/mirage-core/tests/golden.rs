@@ -35,7 +35,7 @@ fn without_time(s: &str) -> String {
 
 static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\(([^)\s]*)").unwrap());
 
-/// What a reader takes from a Markdown document: words, link targets, headings, list items and table cells.
+/// What a reader takes from a Markdown document.
 #[derive(Debug, PartialEq, Eq)]
 struct Structure {
     words: Vec<String>,
@@ -64,7 +64,6 @@ fn structure(doc: &str) -> Structure {
     s
 }
 
-/// A short account of how two documents differ, for the report.
 fn describe(want: &str, got: &str) -> String {
     let (a, b) = (structure(want), structure(got));
     let mut out = Vec::new();

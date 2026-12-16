@@ -40,7 +40,6 @@ const JOURNAL_CONFIG_UPDATES: &str = "_journal/config_updates/";
 /// Inspect's zstd level (zstandard's default).
 const ZSTD_LEVEL: i64 = 3;
 
-/// The member a sample is stored in.
 pub fn sample_member(id: &SampleId, epoch: u32) -> String {
     format!("samples/{id}_epoch_{epoch}.json")
 }
@@ -53,12 +52,10 @@ struct LogStart {
     plan: EvalPlan,
 }
 
-/// A sample member's key: the sample id and epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SampleKey {
     /// The sample id (typed from the summaries; an id they don't list is taken as a string).
     pub id: SampleId,
-    /// The epoch.
     pub epoch: u32,
     member: String,
 }
@@ -70,7 +67,6 @@ impl SampleKey {
         Some(Self { id: SampleId::Str(id.to_string()), epoch: epoch.parse().ok()?, member: member.to_string() })
     }
 
-    /// The zip member holding the sample.
     pub fn member(&self) -> &str {
         &self.member
     }
@@ -83,7 +79,6 @@ pub struct EvalLogReader<R: Read + Seek = BufReader<File>> {
 }
 
 impl EvalLogReader<BufReader<File>> {
-    /// Open a `.eval` file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let file = File::open(path).map_err(|e| Error::io(path, e))?;
@@ -92,7 +87,6 @@ impl EvalLogReader<BufReader<File>> {
 }
 
 impl<R: Read + Seek> EvalLogReader<R> {
-    /// Read a `.eval` log from any seekable source.
     pub fn new(reader: R) -> Result<Self> {
         let archive = ZipArchive::new(reader)?;
         let mut seen = HashSet::new();
@@ -105,12 +99,10 @@ impl<R: Read + Seek> EvalLogReader<R> {
         &self.names
     }
 
-    /// Whether the log has a member.
     pub fn has_member(&self, name: &str) -> bool {
         self.names.iter().any(|n| n == name)
     }
 
-    /// A member's decompressed bytes.
     pub fn member_bytes(&mut self, name: &str) -> Result<Vec<u8>> {
         let mut entry = match self.archive.by_name(name) {
             Ok(entry) => entry,
@@ -164,7 +156,6 @@ impl<R: Read + Seek> EvalLogReader<R> {
         Ok(by_key.into_values().collect())
     }
 
-    /// The epoch reductions, if the log has them.
     pub fn reductions(&mut self) -> Result<Option<Vec<EvalSampleReductions>>> {
         if self.has_member(REDUCTIONS_JSON) { self.member(REDUCTIONS_JSON).map(Some) } else { Ok(None) }
     }
@@ -183,7 +174,6 @@ impl<R: Read + Seek> EvalLogReader<R> {
         keys
     }
 
-    /// One sample.
     pub fn sample(&mut self, id: &SampleId, epoch: u32) -> Result<EvalSample> {
         self.member(&sample_member(id, epoch))
     }
@@ -235,18 +225,12 @@ impl<R: Read + Seek> Iterator for Samples<'_, R> {
     }
 }
 
-/// How an eval ended, for [`EvalLogWriter::finish`].
 #[derive(Debug, Clone)]
 pub struct LogFinish {
-    /// Final status.
     pub status: EvalStatus,
-    /// Timing and usage.
     pub stats: EvalStats,
-    /// Scores and metrics.
     pub results: Option<EvalResults>,
-    /// The error, if the eval failed.
     pub error: Option<EvalError>,
-    /// Epoch reductions.
     pub reductions: Option<Vec<EvalSampleReductions>>,
 }
 
@@ -291,12 +275,10 @@ impl EvalLogWriter {
         self
     }
 
-    /// The log's path.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The summaries of the samples written so far.
     pub fn summaries(&self) -> impl Iterator<Item = &EvalSampleSummary> {
         self.summaries.values()
     }
@@ -408,7 +390,6 @@ impl EvalLogWriter {
     }
 }
 
-/// Write a whole log as a `.eval` file in one go (samples from `log.samples`).
 pub fn write_eval_file(path: impl Into<PathBuf>, log: &EvalLog) -> Result<()> {
     let samples = log.samples.as_deref().unwrap_or_default();
     let start = LogStart { version: log.version, eval: log.eval.clone(), plan: log.plan.clone() };

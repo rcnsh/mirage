@@ -105,14 +105,13 @@ enum Simple {
 #[derive(Debug, Clone, Default)]
 struct Compound(Vec<Simple>);
 
-/// Compounds joined by combinators, left to right: `parts[i].0` joins `parts[i]` to the one before.
+/// Compounds joined by combinators, left to right: `rest[i].0` joins `rest[i]` to the one before.
 #[derive(Debug, Clone)]
 struct Complex {
     first: Compound,
     rest: Vec<(Combinator, Compound)>,
 }
 
-/// A parsed selector list.
 #[derive(Debug, Clone)]
 pub(crate) struct Selector(Vec<Complex>);
 

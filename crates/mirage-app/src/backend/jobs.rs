@@ -39,7 +39,6 @@ struct Entry {
     changed: watch::Sender<u64>,
 }
 
-/// Output since a line, and whether the job has ended.
 pub struct Tail {
     /// `(n, line)` from the asked-for line on.
     pub lines: Vec<(u64, String)>,
@@ -63,7 +62,6 @@ impl Jobs {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A new running job; its cancel token.
     pub fn create(&self, kind: &str, argv: Vec<String>) -> (String, CancellationToken) {
         let id = format!("{:08x}", rand_id());
         let cancel = CancellationToken::new();

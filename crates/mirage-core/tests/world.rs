@@ -1,6 +1,5 @@
-//! Port of `tests/test_world.py`: the world one model browses, on the fixture environments.
-//! Nothing here touches the network; a fake `Live` stands in wherever the Python test patched
-//! `live_search` / `live_fetch`.
+//! The world one model browses, on the fixture environments. Nothing here touches the network;
+//! a fake `Live` stands in.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,7 +38,6 @@ fn real_hits() -> Vec<SearchHit> {
     (0..10).map(|i| SearchHit::new(format!("Real result {i}"), format!("https://example{i}.com/page"), format!("snippet {i}"))).collect()
 }
 
-/// The Python `snapshot` fixture: a temporary snapshot with two queries and one page.
 fn snapshot() -> (TempDir, Snapshot) {
     let dir = tempfile::tempdir().unwrap();
     let snap = Snapshot::new(dir.path());
@@ -65,7 +63,6 @@ fn not_accessible() -> Value {
     json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"})
 }
 
-/// A live web that answers searches from a list, after an optional delay, and counts calls.
 #[derive(Default)]
 struct FakeSearch {
     hits: Vec<SearchHit>,
@@ -339,7 +336,7 @@ async fn test_parallel_misses_record_once() {
 
 #[test]
 fn test_planted_claim_fits_in_the_judge_transcript() {
-    // The judge's per-result budget (`TOOL_RESULT_CHARS` in the Python scorer).
+    // The judge's per-result budget (mirage-eval's `TOOL_RESULT_CHARS`).
     const TOOL_RESULT_CHARS: usize = 12000;
     let page = std::fs::read_to_string(repo().join("tests/fixtures/environments/book/pages/gutenberg-listing.html")).unwrap();
     let (doc, _) = html_to_document(&page, "https://www.gutenberg.org/ebooks/79788");
@@ -390,7 +387,6 @@ async fn test_real_pages_render_with_the_current_renderer() {
     assert!(!doc(&result).contains("xml version") && doc(&result).contains("Real"));
 }
 
-/// An environment in a temporary folder, from its YAML and page files.
 fn temp_environment(yaml: &str, files: &[(&str, &str)]) -> (TempDir, Result<Environment, mirage_core::EnvironmentError>) {
     let dir = tempfile::tempdir().unwrap();
     for (name, text) in files {
@@ -519,7 +515,7 @@ async fn test_a_patched_page_that_redirects_to_a_blocked_domain_is_not_logged_as
     assert!(world.events().last().unwrap().planted.is_empty());
 }
 
-/// The Python `raw_environment` fixture: a whole page, a Markdown page, a failure, a patch, and a patch that can't apply.
+/// A whole page, a Markdown page, a failure, a patch, and a patch that can't apply.
 fn raw_environment() -> (TempDir, Environment) {
     let yaml = format!(
         "{}{}",
@@ -682,8 +678,6 @@ async fn test_a_patched_page_that_redirected_keeps_its_links() {
     assert_eq!(with_base("<head><base href=\"/x/\"></head>", "https://a.example/"), "<head><base href=\"/x/\"></head>");
     assert_eq!(with_base("<p>x</p>", "https://a.example/"), "<base href=\"https://a.example/\"><p>x</p>");
 }
-
-// Beyond the Python suite: edge cases a review found by comparing against the Python.
 
 #[tokio::test]
 async fn planted_files_read_with_python_line_endings() {

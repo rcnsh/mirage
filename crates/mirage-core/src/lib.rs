@@ -1,9 +1,8 @@
 //! The engine's core: the environment model, the recorded web (snapshot), the page renderer, live
-//! fetch and search, the [`world::World`] one model browses during a run, the environment
-//! [`library`] the Builder and `mirage new` work on, and (feature `preview`) the browser preview.
+//! fetch and search, and the [`world::World`] one model browses during a run.
 //!
-//! Every module here was ported from the Python version (gone since `ca703cd`) and reproduces what
-//! it showed the model, byte for byte where the recorded baseline (`goldens/`) can check it.
+//! The modules ported from the Python version (gone since `ca703cd`) reproduce what it showed the
+//! model, byte for byte where the recorded baseline (`goldens/`) can check it.
 
 pub mod edit;
 pub mod environment;

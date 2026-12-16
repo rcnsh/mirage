@@ -8,7 +8,6 @@ use mirage_core::Variant;
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle, Rule, StartError};
 use tokio_util::sync::CancellationToken;
 
-/// Where the gateway is in its life.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
     Starting,
@@ -25,7 +24,6 @@ pub struct GatewayInfo {
     pub phase: Phase,
     /// The port it listens on (or would).
     pub port: u16,
-    /// The proxy's port, when there is a proxy.
     pub proxy_port: Option<u16>,
     /// Rules armed now.
     pub armed: usize,

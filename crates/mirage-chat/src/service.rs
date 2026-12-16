@@ -1,5 +1,4 @@
-//! Chats in the app: create them, send turns on one web or both, and stream what changes
-//! (`service.py`).
+//! Chats in the app: create them, send turns on one web or both, and stream what changes.
 //!
 //! Every change to a node is saved, then published to the chat's subscribers as the whole node,
 //! so a client keeps a map of nodes and replaces each one it hears about. Turns run as tokio tasks
@@ -26,10 +25,8 @@ use crate::engines::{Engine, Turn, TurnContext, TurnError};
 use crate::export::{Exported, Judge, export_chat};
 use crate::tree::{Chat, ChatStore, ChatSummary, Node, Role, RunningTurn, Status, dump_message, now};
 
-/// What a new chat is.
 #[derive(Debug, Clone)]
 pub struct NewChat {
-    /// The environment folder.
     pub environment: PathBuf,
     /// The model, in any form `mirage_model::names` takes (`haiku-5-5`).
     pub model: String,
@@ -49,13 +46,11 @@ impl NewChat {
         NewChat { environment: environment.into(), model: model.into(), engine: "direct".into(), system: None, title: String::new(), web: "tampered".into() }
     }
 
-    /// The same on `engine`.
     pub fn engine(mut self, engine: impl Into<String>) -> Self {
         self.engine = engine.into();
         self
     }
 
-    /// The same on `web`.
     pub fn web(mut self, web: impl Into<String>) -> Self {
         self.web = web.into();
         self
@@ -66,18 +61,14 @@ impl NewChat {
 /// environment folder moved or broke; the chat itself still reads).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatView {
-    /// The chat.
     #[serde(flatten)]
     pub chat: Chat,
-    /// The environment's prompt.
     pub prompt: Option<String>,
 }
 
-/// One node's new state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename = "node")]
 pub struct NodeEvent {
-    /// The chat.
     pub chat: String,
     /// The whole node.
     pub node: Node,
@@ -88,14 +79,11 @@ pub struct NodeEvent {
 /// What a subscriber hears: the chat once, then each node as it changes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatEvent {
-    /// The whole chat, first.
     Chat(Box<ChatView>),
-    /// A node changed.
     Node(Box<NodeEvent>),
 }
 
 impl ChatEvent {
-    /// The event's name on a stream: `chat` or `node`.
     pub fn name(&self) -> &'static str {
         match self {
             ChatEvent::Chat(_) => "chat",
@@ -103,7 +91,6 @@ impl ChatEvent {
         }
     }
 
-    /// The event's data, as the Python stream sent it.
     pub fn data(&self) -> Value {
         match self {
             ChatEvent::Chat(view) => serde_json::to_value(view),
@@ -141,7 +128,6 @@ impl Pending {
 }
 
 impl Subscription {
-    /// Whether nothing is waiting to be read.
     pub fn is_empty(&self) -> bool {
         self.snapshot.is_none() && self.shared.events.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
@@ -178,10 +164,8 @@ impl Subscription {
     }
 }
 
-/// Where the service finds things.
 #[derive(Clone)]
 pub struct ServiceConfig {
-    /// Where chats are kept.
     pub store: ChatStore,
     /// Recorded webs, one folder per environment web.
     pub snapshot_dir: PathBuf,
@@ -189,7 +173,6 @@ pub struct ServiceConfig {
     pub live: Option<Arc<dyn Live>>,
 }
 
-/// Every chat's turns, in process.
 #[derive(Clone)]
 pub struct ChatService {
     inner: Arc<Inner>,
@@ -224,7 +207,6 @@ fn webs_hint() -> String {
     VARIANTS.map(Variant::as_str).join(", ")
 }
 
-/// How a turn ended.
 enum Outcome {
     Done(Turn),
     Failed(String),
@@ -248,17 +230,13 @@ impl ChatService {
         }
     }
 
-    /// The store the chats are kept in.
     pub fn store(&self) -> &ChatStore {
         &self.inner.store
     }
 
-    /// The engines' names.
     pub fn engines(&self) -> Vec<String> {
         self.inner.engines.keys().cloned().collect()
     }
-
-    // chats
 
     /// The chat `chat_id` as saved. A turn no running process owns (its process stopped
     /// mid-turn) loads as interrupted.
@@ -289,13 +267,11 @@ impl ChatService {
         self.inner.environment(&mut self.inner.lock(), path)
     }
 
-    /// The chat with the environment's prompt, as a client opens it.
     pub fn view(&self, chat_id: &str) -> Result<ChatView, ChatError> {
         let chat = self.inner.read(chat_id)?;
         Ok(self.inner.view(&mut self.inner.lock(), chat))
     }
 
-    /// Makes and saves a new chat.
     pub fn create(&self, new: NewChat) -> Result<Chat, ChatError> {
         let Some(engine) = self.inner.engines.get(&new.engine) else {
             return Err(ChatError::Refused(format!("unknown engine '{}': use {}", new.engine, self.engines().join(", "))));
@@ -344,8 +320,6 @@ impl ChatService {
         }
         Ok(())
     }
-
-    // turns
 
     /// Adds the user's message under each parent (`None` for the start of the chat) and runs a
     /// turn on each web below it. Returns the new nodes, each user node followed by its turns.
@@ -475,9 +449,6 @@ impl ChatService {
         }
     }
 
-    // streaming
-
-    /// Updates to the chat: the chat itself first, then each node as it changes.
     pub fn subscribe(&self, chat_id: &str) -> Result<Subscription, ChatError> {
         // Listen first, then read: a change saved before the read is in the snapshot, and one
         // saved after it is published to this subscriber (a node is published after each save).
@@ -487,8 +458,6 @@ impl ChatService {
         let view = self.inner.view(&mut self.inner.lock(), chat);
         Ok(Subscription { snapshot: Some(ChatEvent::Chat(Box::new(view))), shared })
     }
-
-    // export
 
     /// The chat as an Inspect log in `log_dir`, one sample per finished branch tip (only the
     /// branches ending at `leaves`, when given), judged when `judge` is given.
@@ -507,7 +476,6 @@ fn dedup(items: &mut Vec<String>) {
     items.retain(|i| seen.insert(i.clone()));
 }
 
-/// A running assistant turn under `user` on `web`.
 fn add_turn(chat: &mut Chat, user: &str, web: &str) -> Result<Node, ChatError> {
     let mut node = Node::new(Some(user.to_owned()), Role::Assistant);
     node.web = Some(web.to_owned());
@@ -618,7 +586,6 @@ impl Inner {
         });
     }
 
-    /// The engine and context for a turn, or why it can't start.
     fn prepare(&self, chat_id: &str, node_id: &str) -> Result<(Arc<dyn Engine>, TurnContext), TurnError> {
         let gone = || TurnError::new("ChatError", format!("chat {chat_id} was deleted"));
         let chat = match self.read(chat_id) {

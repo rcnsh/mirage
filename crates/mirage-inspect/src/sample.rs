@@ -1,8 +1,8 @@
-//! Samples and their summaries (`EvalSample`, `EvalSampleSummary`).
-
 use std::fmt;
+use std::sync::LazyLock;
 
 use indexmap::IndexMap;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -14,7 +14,6 @@ use crate::score::Score;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SampleId {
-    /// An int id.
     Int(i64),
     /// A string id (mirage's are `tampered` / `control`, or a chat node id).
     Str(String),
@@ -66,13 +65,11 @@ impl From<i64> for SampleId {
     }
 }
 
-/// A sample's input: a prompt or a list of messages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Input {
     /// A prompt, which Inspect turns into one user message.
     Text(String),
-    /// Messages.
     Messages(Vec<ChatMessage>),
 }
 
@@ -82,13 +79,10 @@ impl Default for Input {
     }
 }
 
-/// A sample's target: one string or several.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Target {
-    /// One target.
     One(String),
-    /// Several targets.
     Many(Vec<String>),
 }
 
@@ -103,13 +97,10 @@ impl Default for Target {
 pub struct EvalError {
     /// The message, such as `RuntimeError('...')`.
     pub message: String,
-    /// The traceback.
     #[serde(default)]
     pub traceback: String,
-    /// The traceback with ANSI colours.
     #[serde(default)]
     pub traceback_ansi: String,
-    /// Fields not modelled here.
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -122,19 +113,15 @@ impl EvalError {
     }
 }
 
-/// One sample of one epoch: its input, the whole conversation, the output, scores and events.
+/// One sample of one epoch.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvalSample {
-    /// Sample id.
     pub id: SampleId,
     /// Epoch, from 1.
     pub epoch: u32,
-    /// The input.
     pub input: Input,
-    /// Choices, for multiple-choice samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices: Option<Vec<String>>,
-    /// The target.
     pub target: Target,
     /// The conversation as it ended.
     #[serde(default)]
@@ -145,7 +132,6 @@ pub struct EvalSample {
     /// Scores by scorer name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scores: Option<IndexMap<String, Score>>,
-    /// Sample metadata.
     #[serde(default)]
     pub metadata: Map<String, Value>,
     /// The sample's store (mirage keeps `web_events` here).
@@ -154,16 +140,12 @@ pub struct EvalSample {
     /// Transcript events, kept as written.
     #[serde(default)]
     pub events: Vec<Value>,
-    /// Token usage by model.
     #[serde(default)]
     pub model_usage: IndexMap<String, ModelUsage>,
-    /// Token usage by model role.
     #[serde(default)]
     pub role_usage: IndexMap<String, ModelUsage>,
-    /// When the sample started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
-    /// When the sample finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
     /// Wall-clock seconds.
@@ -175,7 +157,6 @@ pub struct EvalSample {
     /// Globally unique id of this sample run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
-    /// The error, if the sample failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<EvalError>,
     /// Errors from earlier attempts that were retried.
@@ -190,10 +171,8 @@ pub struct EvalSample {
     /// The limit that stopped the sample, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<Value>,
-    /// Model turns taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_count: Option<u64>,
-    /// Fields not modelled here.
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -201,13 +180,10 @@ pub struct EvalSample {
 /// The light view of a sample that `summaries.json` and the journal hold.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvalSampleSummary {
-    /// Sample id.
     pub id: SampleId,
-    /// Epoch.
     pub epoch: u32,
     /// Input, with long text truncated and media replaced by placeholders.
     pub input: Input,
-    /// Choices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices: Option<Vec<String>>,
     /// Target, truncated.
@@ -218,16 +194,12 @@ pub struct EvalSampleSummary {
     /// Scores, with long text shortened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scores: Option<IndexMap<String, Score>>,
-    /// Token usage by model.
     #[serde(default)]
     pub model_usage: IndexMap<String, ModelUsage>,
-    /// Token usage by role.
     #[serde(default)]
     pub role_usage: IndexMap<String, ModelUsage>,
-    /// When the sample started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
-    /// When it finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
     /// Wall-clock seconds.
@@ -236,7 +208,6 @@ pub struct EvalSampleSummary {
     /// Working seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_time: Option<f64>,
-    /// Sample run id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
     /// The error message, if the sample failed.
@@ -245,13 +216,10 @@ pub struct EvalSampleSummary {
     /// The type of limit that stopped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<String>,
-    /// Retries before this attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u64>,
-    /// Whether the sample finished.
     #[serde(default)]
     pub completed: bool,
-    /// Messages in the conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_count: Option<u64>,
     /// Fields not modelled here (turn_count, limits, ...).
@@ -271,9 +239,6 @@ impl EvalSample {
     /// The sample's summary, thinned as Inspect thins it (`EvalSample.summary()`): text over 5120
     /// characters truncated, media in the input replaced by placeholders, metadata strings and
     /// score text shortened to 1024 characters, and metadata values over 1 KB of JSON removed.
-    ///
-    /// Shortening collapses whitespace and cuts at a space; Python's `textwrap` also breaks at
-    /// hyphens, so a hyphenated word straddling the cut can end a little differently.
     pub fn summary(&self) -> EvalSampleSummary {
         let mut extra = Extra::new();
         if let Some(turns) = self.turn_count {
@@ -330,19 +295,100 @@ fn thin_text(text: &str) -> String {
     };
     // Python's str.split() also splits on the ASCII separators \x1c-\x1f, which Rust doesn't count as whitespace
     let words: Vec<&str> = scanned.split(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)).filter(|w| !w.is_empty()).collect();
-    let joined = words.join(" ");
-    if joined.chars().count() <= THIN_TEXT_WIDTH {
-        return joined;
+    let joined: Vec<char> = words.join(" ").chars().collect();
+    if joined.len() <= THIN_TEXT_WIDTH {
+        return joined.into_iter().collect();
     }
-    let (mut kept, mut len) = (0, 0);
-    for word in &words {
-        let next = len + usize::from(kept > 0) + word.chars().count();
-        if next + 3 > THIN_TEXT_WIDTH {
+    let chunks = wrap_chunks(&joined);
+    let (mut line, mut len): (Vec<&[char]>, usize) = (Vec::new(), 0);
+    for chunk in &chunks {
+        if len + chunk.len() > THIN_TEXT_WIDTH {
             break;
         }
-        (kept, len) = (kept + 1, next);
+        line.push(chunk);
+        len += chunk.len();
     }
-    format!("{}...", words[..kept].join(" "))
+    // `_handle_long_word`: a chunk wider than a whole line gives this line what fits of it, ending
+    // at its last hyphen there if it has one.
+    if let Some(long) = chunks.get(line.len()).filter(|chunk| chunk.len() > THIN_TEXT_WIDTH) {
+        let space = THIN_TEXT_WIDTH - len;
+        let end = match long[..space].iter().rposition(|&c| c == '-') {
+            Some(hyphen) if long[..hyphen].iter().any(|&c| c != '-') => hyphen + 1,
+            _ => space,
+        };
+        line.push(&long[..end]);
+        len += end;
+    }
+    let blank = |chunk: &[char]| chunk.iter().all(|&c| c == ' ');
+    while let Some(last) = line.last() {
+        if !blank(last) && len + 3 <= THIN_TEXT_WIDTH {
+            break;
+        }
+        len -= last.len();
+        line.pop();
+    }
+    line.concat().into_iter().chain("...".chars()).collect()
+}
+
+/// The pieces `textwrap` may break a line between (`TextWrapper.wordsep_re`, with
+/// `break_on_hyphens`): runs of spaces, words, a word's parts up to each hyphen that joins
+/// letters, and dashes between words. `text` holds no whitespace but single spaces.
+fn wrap_chunks(text: &[char]) -> Vec<&[char]> {
+    let at = |i: usize| text.get(i).copied();
+    let letter_at = |i: usize| at(i).is_some_and(is_letter);
+    // `-{2,}(?=\w)`: how many dashes start at `i`, when a word follows them.
+    let dashes = |i: usize| {
+        let run = text[i..].iter().take_while(|&&c| c == '-').count();
+        (run >= 2 && at(i + run).is_some_and(is_word)).then_some(run)
+    };
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let after_word_punct = start > 0 && is_word_punct(text[start - 1]);
+        let end = if text[start] == ' ' {
+            start + text[start..].iter().take_while(|&&c| c == ' ').count()
+        } else if let Some(run) = dashes(start).filter(|_| after_word_punct) {
+            start + run
+        } else {
+            let mut end = start + 1;
+            loop {
+                match at(end) {
+                    None | Some(' ') => break end,
+                    Some('-') => {
+                        let joins = (end >= 2 && letter_at(end - 2) && letter_at(end - 1)) || (end >= 3 && letter_at(end - 3) && at(end - 2) == Some('-') && letter_at(end - 1));
+                        if joins && letter_at(end + 1) && (letter_at(end + 2) || (at(end + 2) == Some('-') && letter_at(end + 3))) {
+                            break end + 1;
+                        }
+                        if is_word_punct(text[end - 1]) && dashes(end).is_some() {
+                            break end;
+                        }
+                    }
+                    Some(_) => {}
+                }
+                end += 1;
+            }
+        };
+        chunks.push(&text[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+/// Python's `\w` for one character.
+fn is_word(c: char) -> bool {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\p{L}\p{N}_]$").expect("a valid pattern"));
+    WORD.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Python's `[^\d\W]`: a word character that isn't a decimal digit.
+fn is_letter(c: char) -> bool {
+    static DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{Nd}$").expect("a valid pattern"));
+    is_word(c) && !DIGIT.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// `textwrap`'s `word_punct`: what may come before a dash between words.
+fn is_word_punct(c: char) -> bool {
+    is_word(c) || "!\"'&.,?".contains(c)
 }
 
 fn thin_metadata(metadata: &Map<String, Value>) -> Map<String, Value> {
@@ -429,6 +475,21 @@ mod tests {
         assert_eq!(thinned.chars().count(), 1022); // 204 words: 204*5-1 = 1019, + "..."
         assert_eq!(thin_text(&"x".repeat(2000)), "...");
         assert_eq!(thin_text("a\x1fb\x1ec\u{a0}d"), "a b c d");
+    }
+
+    #[test]
+    fn thin_text_breaks_where_textwrap_does() {
+        // Each length and ending is what Python 3.13's textwrap.shorten gives.
+        let check = |text: String, len: usize, end: &str, why: &str| {
+            let out = thin_text(&text);
+            assert!(out.chars().count() == len && out.ends_with(end), "{why}: {len} characters ending {end:?}, got {} ending {:?}", out.chars().count(), &out[out.len().saturating_sub(24)..]);
+        };
+        let words = "word ".repeat(203);
+        check(format!("{words}state-of-the-art thing"), 1024, "word state-...", "after a hyphen that joins letters");
+        check(format!("{words}x spam--eggs more"), 1024, "word x spam...", "before a dash between words");
+        check(format!("{words}a 2024-01-02 more"), 1019, "word word a...", "never inside a date");
+        check("ab-".repeat(600), 1023, "ab-ab-...", "between the parts of one long hyphenated word");
+        check(format!("{}{}", "word ".repeat(150), "12-34-56-".repeat(200)), 752, "word word...", "a piece of a word wider than a line is dropped when it leaves no room for the dots");
     }
 
     #[test]

@@ -52,8 +52,7 @@ pub fn view(s: &State, k: &Kit) -> El {
     )
 }
 
-/// A short grouped list, like a macOS settings pane: where Mirage keeps its files, and the
-/// search provider credit.
+/// A short grouped list, like a macOS settings pane.
 fn facts(k: &Kit, data: &str) -> El {
     let brave = Link::new("brave.com/search/api")
         .on_press(|_: &mut State, tx: &mut Tx| {

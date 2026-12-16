@@ -1,5 +1,5 @@
 //! Inspect itself reads the logs this crate writes, and Inspect View lists and serves them.
-//! Needs `uv` and the repo's Python environment, so it runs only with `MIRAGE_INSPECT=1`.
+//! Needs `uv`, so it runs only with `MIRAGE_INSPECT=1`.
 
 mod common;
 
@@ -56,7 +56,6 @@ fn inspect_reads_rust_written_logs_and_inspect_view_serves_them() {
     let eval = build::spec();
     let samples = build::samples();
 
-    // a finished log, written as a run writes it
     let path = dir.path().join(eval.log_file_name());
     let mut writer = EvalLogWriter::create(&path, eval.clone(), build::plan()).unwrap();
     for sample in &samples {
@@ -70,7 +69,6 @@ fn inspect_reads_rust_written_logs_and_inspect_view_serves_them() {
     let want = expected(&path, "success", &eval.task, &samples, metrics, &[]);
     check(&["log", path.to_str().unwrap(), want.to_str().unwrap()]);
 
-    // a log still running: start.json and the journal, no header
     let running_dir = tempfile::tempdir().unwrap();
     let running = running_dir.path().join("running.eval");
     let mut writer = EvalLogWriter::create(&running, eval.clone(), build::plan()).unwrap();
@@ -81,8 +79,8 @@ fn inspect_reads_rust_written_logs_and_inspect_view_serves_them() {
     let want = expected(&running, "started", &eval.task, &samples[..3], Value::Null, &[]);
     check(&["log", running.to_str().unwrap(), want.to_str().unwrap()]);
 
-    // an Inspect log rewritten by Rust (events are compared by the round-trip tests instead:
-    // Inspect rehydrates them from their pools when it reads)
+    // events are compared by the round-trip tests instead: Inspect rehydrates them from their pools
+    // when it reads
     let original = read_eval_log(fixture("basic.eval"), false).unwrap();
     let rewritten = dir.path().join("rewritten.eval");
     write_eval_log(&rewritten, &original).unwrap();

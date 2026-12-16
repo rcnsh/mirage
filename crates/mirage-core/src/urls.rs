@@ -6,7 +6,7 @@
 
 use std::net::IpAddr;
 
-/// A URL that `urlsplit` rejects (bad port, malformed IPv6 host).
+/// A malformed IPv6 host, which `urlsplit` rejects, or a bad port, which `SplitUrl::port` does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlError(pub String);
 
@@ -50,7 +50,6 @@ const USES_NETLOC: &[&str] = &[
 ];
 const USES_PARAMS: &[&str] = &["", "ftp", "hdl", "prospero", "http", "imap", "https", "shttp", "rtsp", "rtsps", "rtspu", "sip", "sips", "mms", "sftp", "tel"];
 
-/// `urlsplit`'s five parts.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SplitUrl {
     pub scheme: String,

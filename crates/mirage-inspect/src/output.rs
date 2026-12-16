@@ -1,5 +1,3 @@
-//! Model output and token usage (`ModelOutput`, `ChatCompletionChoice`, `ModelUsage`).
-
 use std::ops::AddAssign;
 
 use serde::{Deserialize, Serialize};
@@ -7,21 +5,15 @@ use serde_json::{Map, Value};
 
 use crate::message::{AssistantMessage, Extra};
 
-/// Why generation stopped.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
-    /// The model finished its turn.
     Stop,
-    /// The output hit the token limit.
     MaxTokens,
     /// The input and output hit the model's context length.
     ModelLength,
-    /// The model stopped to call tools.
     ToolCalls,
-    /// The provider's content filter stopped the output.
     ContentFilter,
-    /// Not known.
     #[default]
     Unknown,
     /// A reason this version doesn't know, kept as written.
@@ -29,13 +21,11 @@ pub enum StopReason {
     Other(String),
 }
 
-/// One completion choice.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatCompletionChoice {
     /// The assistant message (written with `"role": "assistant"`, as Inspect does).
     #[serde(with = "assistant_with_role")]
     pub message: AssistantMessage,
-    /// Why generation stopped.
     #[serde(default)]
     pub stop_reason: StopReason,
     /// Fields not modelled here (stop details, logprobs, ...).
@@ -46,7 +36,6 @@ pub struct ChatCompletionChoice {
 /// What a model returned for one generate call; a sample's `output` is its last one.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelOutput {
-    /// The model name.
     #[serde(default)]
     pub model: String,
     /// The completion choices (one, for the models mirage uses).
@@ -55,16 +44,13 @@ pub struct ModelOutput {
     /// The first choice's text.
     #[serde(default)]
     pub completion: String,
-    /// Token usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ModelUsage>,
     /// Seconds the call took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<f64>,
-    /// Provider metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
-    /// The error, when generation failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Fields not modelled here (response_id, input_context_tokens, ...).
@@ -97,16 +83,12 @@ pub struct ModelUsage {
     /// Input tokens (not counting cache reads and writes).
     #[serde(default)]
     pub input_tokens: u64,
-    /// Output tokens.
     #[serde(default)]
     pub output_tokens: u64,
-    /// All tokens.
     #[serde(default)]
     pub total_tokens: u64,
-    /// Input tokens written to the prompt cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens_cache_write: Option<u64>,
-    /// Input tokens read from the prompt cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens_cache_read: Option<u64>,
     /// Reasoning tokens (part of the output).
@@ -115,7 +97,6 @@ pub struct ModelUsage {
     /// Cost in dollars, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_cost: Option<f64>,
-    /// Fields not modelled here.
     #[serde(flatten)]
     pub extra: Extra,
 }

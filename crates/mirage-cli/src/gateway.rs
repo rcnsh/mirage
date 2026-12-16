@@ -2,10 +2,9 @@
 //! gateway's control API: the app's, or `mirage serve`'s.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
-use mirage_core::{Live, Variant, WebLive};
+use mirage_core::Variant;
 use mirage_gateway::clientenv::{self, Existing, Format};
 use mirage_gateway::home::{default_upstream, load_token, mirage_home, token_path};
 use mirage_gateway::{Gateway, GatewayConfig, StartError, TOKEN_HEADER};
@@ -14,16 +13,14 @@ use serde_json::{Value, json};
 
 use mirage_core::py::repr;
 
-use crate::util::{CliError, CliResult, env, fail, file_name, resolve};
+use crate::util::{CliError, CliResult, env, fail, file_name, live_web, resolve};
 
 /// Where `mirage gateway` looks for a gateway unless told.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8790";
-/// The gateway's default port.
 pub const DEFAULT_PORT: u16 = 8790;
-/// The proxy's default port.
 pub const DEFAULT_PROXY_PORT: u16 = 8791;
 
-/// Calls to a running gateway's control API (`control.py`).
+/// Calls to a running gateway's control API.
 pub struct Control {
     url: String,
     token: String,
@@ -83,14 +80,12 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// `mirage gateway arm`.
 pub async fn arm(url: &str, environment: &Path, variant: Variant, session: Option<&str>) -> CliResult {
     let rule = Control::new(url)?.arm(environment, variant, session).await?;
     println!("armed {}: {variant} web of {} for {}", s(&rule, "id"), environment.display(), session.unwrap_or("every session"));
     Ok(())
 }
 
-/// `mirage gateway disarm`.
 pub async fn disarm(url: &str, rule_id: Option<&str>) -> CliResult {
     let path = rule_id.map_or_else(|| "rules".to_owned(), |id| format!("rules/{id}"));
     let result = Control::new(url)?.call(Method::DELETE, &path, None).await?;
@@ -121,7 +116,6 @@ pub async fn status(url: &str) -> CliResult {
     Ok(())
 }
 
-/// What `mirage gateway env` is asked for.
 pub struct EnvArgs {
     pub url: String,
     pub session: Option<String>,
@@ -188,7 +182,6 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
     Ok(())
 }
 
-/// What `mirage serve` is asked for.
 pub struct ServeArgs {
     pub host: String,
     pub port: u16,
@@ -200,6 +193,7 @@ pub struct ServeArgs {
 
 /// `mirage serve`: the gateway and its HTTPS proxy until Ctrl-C, or until one of them stops.
 pub async fn serve(args: ServeArgs) -> CliResult {
+    let live = live_web(args.offline)?;
     let vars = env();
     let home = mirage_home(&vars);
     let token = load_token(&home, &vars, true).map_err(|e| fail(format!("can't make the control token in {}: {e}", home.display())))?.unwrap_or_default();
@@ -209,7 +203,7 @@ pub async fn serve(args: ServeArgs) -> CliResult {
     config.port = args.port;
     config.proxy_port = (args.proxy_port != 0).then_some(args.proxy_port);
     config.upstream = args.upstream.clone().unwrap_or_else(|| default_upstream(&vars, args.port));
-    config.live = (!args.offline).then(|| Arc::new(WebLive::from_env()) as Arc<dyn Live>);
+    config.live = live;
     let upstream = config.upstream.clone();
     let handle = match Gateway::start(config).await {
         Ok(handle) => handle,

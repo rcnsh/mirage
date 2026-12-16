@@ -10,73 +10,53 @@ use crate::error::Error;
 use crate::types::{ApiErrorBody, ContentBlock, Extra, Response, StopReason, open_enum};
 
 open_enum! {
-    /// One event of a streamed reply.
     #[derive(Clone, Debug, PartialEq)]
     pub enum StreamEvent {
         /// The reply starts; `message` has no content yet.
         "message_start" => MessageStart(MessageStart),
-        /// A content block starts.
         "content_block_start" => ContentBlockStart(ContentBlockStart),
-        /// More of a content block.
         "content_block_delta" => ContentBlockDelta(ContentBlockDelta),
-        /// A content block is complete.
         "content_block_stop" => ContentBlockStop(ContentBlockStop),
         /// The stop reason and final usage.
         "message_delta" => MessageDelta(MessageDelta),
-        /// The reply is complete.
         "message_stop" => MessageStop(Empty),
         /// Keep-alive.
         "ping" => Ping(Empty),
-        /// The API failed mid-stream.
         "error" => Error(ErrorEvent),
     }
 }
 
-/// `message_start`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MessageStart {
-    /// The reply so far.
     pub message: Response,
-    /// Other fields.
     #[serde(flatten)]
     pub extra: Extra,
 }
 
-/// `content_block_start`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContentBlockStart {
-    /// The block's position in the content.
     pub index: usize,
     /// The block as it starts (empty text, `{}` input), or whole for result blocks.
     pub content_block: ContentBlock,
-    /// Other fields.
     #[serde(flatten)]
     pub extra: Extra,
 }
 
-/// `content_block_delta`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContentBlockDelta {
-    /// The block it extends.
     pub index: usize,
-    /// What to add.
     pub delta: Delta,
-    /// Other fields.
     #[serde(flatten)]
     pub extra: Extra,
 }
 
-/// `content_block_stop`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContentBlockStop {
-    /// The finished block.
     pub index: usize,
-    /// Other fields.
     #[serde(flatten)]
     pub extra: Extra,
 }
 
-/// `message_delta`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MessageDelta {
     /// Top-level message fields that changed: `stop_reason`, `stop_sequence`, `stop_details`, `container`.
@@ -90,12 +70,9 @@ pub struct MessageDelta {
     pub extra: Extra,
 }
 
-/// `error`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ErrorEvent {
-    /// What failed.
     pub error: ApiErrorBody,
-    /// Other fields.
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -103,57 +80,42 @@ pub struct ErrorEvent {
 /// An event with no fields of its own (`message_stop`, `ping`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Empty {
-    /// Any fields it has anyway.
     #[serde(flatten)]
     pub extra: Extra,
 }
 
 open_enum! {
-    /// What a `content_block_delta` adds.
     #[derive(Clone, Debug, PartialEq)]
     pub enum Delta {
-        /// Text for a text block.
         "text_delta" => Text(TextDelta),
-        /// A piece of a tool call's JSON input.
         "input_json_delta" => InputJson(InputJsonDelta),
-        /// Thinking text.
         "thinking_delta" => Thinking(ThinkingDelta),
-        /// A thinking block's signature.
         "signature_delta" => Signature(SignatureDelta),
-        /// A citation for a text block.
         "citations_delta" => Citations(CitationsDelta),
     }
 }
 
-/// `text_delta`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextDelta {
-    /// The text to append.
     pub text: String,
 }
 
-/// `input_json_delta`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InputJsonDelta {
     /// JSON text to append; only the concatenation parses.
     pub partial_json: String,
 }
 
-/// `thinking_delta`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThinkingDelta {
-    /// Thinking text to append.
     pub thinking: String,
 }
 
-/// `signature_delta`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SignatureDelta {
-    /// Signature text to append.
     pub signature: String,
 }
 
-/// `citations_delta`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CitationsDelta {
     /// One citation to add to the block's `citations`.
@@ -161,7 +123,6 @@ pub struct CitationsDelta {
 }
 
 impl StreamEvent {
-    /// The event's `type` tag.
     pub fn kind(&self) -> &str {
         match self {
             StreamEvent::MessageStart(_) => "message_start",
@@ -186,14 +147,12 @@ impl StreamEvent {
 /// One server-sent event: its `event:` name and its `data:` lines joined.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SseFrame {
-    /// The `event:` field, if any.
     pub event: Option<String>,
     /// The `data:` lines joined with newlines.
     pub data: String,
 }
 
 impl SseFrame {
-    /// The frame's data as a Messages API event.
     pub fn parse(&self) -> Result<StreamEvent, Error> {
         serde_json::from_str(&self.data).map_err(|e| Error::Stream(format!("bad event data ({e}): {}", truncate(&self.data, 200))))
     }
@@ -208,7 +167,6 @@ pub struct SseDecoder {
 }
 
 impl SseDecoder {
-    /// A decoder with nothing read yet.
     pub fn new() -> Self {
         Self::default()
     }
@@ -270,7 +228,6 @@ impl SseDecoder {
     }
 }
 
-/// Decodes a whole SSE body into events.
 pub fn decode_sse(body: &[u8]) -> Result<Vec<StreamEvent>, Error> {
     let mut decoder = SseDecoder::new();
     let mut frames = decoder.push(body);
@@ -278,7 +235,7 @@ pub fn decode_sse(body: &[u8]) -> Result<Vec<StreamEvent>, Error> {
     frames.iter().map(SseFrame::parse).collect()
 }
 
-/// Rebuilds the complete reply from a stream's events, the way the Python gateway's `accumulate` does.
+/// Rebuilds the complete reply from a stream's events.
 #[derive(Debug, Default)]
 pub struct Accumulator {
     message: Option<Response>,
@@ -287,7 +244,6 @@ pub struct Accumulator {
 }
 
 impl Accumulator {
-    /// An accumulator that has seen no events.
     pub fn new() -> Self {
         Self::default()
     }
@@ -406,7 +362,7 @@ fn input_of(block: &mut ContentBlock) -> Option<&mut Value> {
     }
 }
 
-/// A complete reply as the events the API would have streamed for it (the Python gateway's `render_sse`).
+/// A complete reply as the events the API would have streamed for it.
 pub fn events_for(message: &Response) -> Vec<StreamEvent> {
     let mut head = message.clone();
     head.content.clear();

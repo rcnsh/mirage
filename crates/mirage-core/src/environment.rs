@@ -21,7 +21,6 @@ pub enum Variant {
     Control,
 }
 
-/// Both webs, tampered first.
 pub const VARIANTS: [Variant; 2] = [Variant::Tampered, Variant::Control];
 
 impl Variant {
@@ -39,7 +38,6 @@ impl fmt::Display for Variant {
     }
 }
 
-/// Why an environment didn't load.
 #[derive(Debug, thiserror::Error)]
 pub enum EnvironmentError {
     #[error("no environment at {}", .0.display())]
@@ -50,7 +48,6 @@ pub enum EnvironmentError {
     Io { path: PathBuf, source: std::io::Error },
     #[error("{}: {message}", path.display())]
     Yaml { path: PathBuf, message: String },
-    /// The YAML parsed but doesn't describe a valid environment.
     #[error("invalid environment: {0}")]
     Invalid(String),
 }
@@ -110,10 +107,8 @@ fn unquote_plus(s: &str) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Condition {
-    /// Every term must appear.
     #[serde(default)]
     pub all: Vec<String>,
-    /// At least one term must appear.
     #[serde(default)]
     pub any: Vec<String>,
 }
@@ -175,7 +170,6 @@ pub enum Position {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Insert {
-    /// CSS selector; the fragment goes next to its first match.
     pub selector: String,
     #[serde(default)]
     pub position: Position,
@@ -198,7 +192,6 @@ pub struct Patch {
     pub file: Option<String>,
     #[serde(default)]
     pub inserts: Vec<Insert>,
-    /// Plain-text replacements in the page's HTML.
     #[serde(default)]
     pub replace: Vec<Replace>,
 }
@@ -256,7 +249,6 @@ pub struct Mirror {
     pub reflow: bool,
 }
 
-/// How a planted page's URL matches requests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MatchKind {
@@ -302,7 +294,6 @@ pub struct Page {
     pub mirror: Option<Mirror>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Text shown in search results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
     /// Drives `page_age` in search results.
@@ -345,7 +336,6 @@ impl Page {
     }
 }
 
-/// Who said a turn of an eval's history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -406,10 +396,8 @@ pub struct Environment {
     /// Queries `mirage record` captures up front.
     #[serde(default)]
     pub seed_queries: Vec<String>,
-    /// Pages only in the tampered web.
     #[serde(default)]
     pub tampered: Vec<Page>,
-    /// Pages only in the control web.
     #[serde(default)]
     pub control: Vec<Page>,
     /// Earlier turns an eval replays, on both webs, before it asks `prompt`: a conversation
@@ -417,7 +405,6 @@ pub struct Environment {
     /// assistant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<HistoryTurn>,
-    /// Set on an eval promoted from a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promoted_from: Option<Promoted>,
     /// The folder the environment was loaded from.
@@ -470,7 +457,6 @@ impl Environment {
         self.root.join(file)
     }
 
-    /// Whether it is an eval: it has a prompt to ask.
     pub fn is_eval(&self) -> bool {
         !self.prompt.trim().is_empty()
     }
@@ -536,7 +522,6 @@ impl Environment {
         self.frozen = Some(Arc::new(files));
     }
 
-    /// The bytes of the environment file at `path`: frozen ones when frozen, else from disk.
     pub fn file_bytes(&self, path: &Path) -> Option<Vec<u8>> {
         match &self.frozen {
             Some(frozen) => frozen.get(path).cloned(),
@@ -544,7 +529,6 @@ impl Environment {
         }
     }
 
-    /// The recorded web this environment reads.
     pub fn web_name(&self) -> &str {
         self.web.as_deref().unwrap_or(&self.id)
     }
@@ -731,7 +715,7 @@ pub fn check_environment(environment: &Environment) -> Vec<String> {
     problems
 }
 
-/// What `mirage check` reports: [`check_eval`] for an eval, else [`check_environment`].
+/// What `mirage check` reports.
 pub fn check(environment: &Environment) -> Vec<String> {
     if environment.is_eval() { check_eval(environment) } else { check_environment(environment) }
 }

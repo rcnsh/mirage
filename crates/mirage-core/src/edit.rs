@@ -1,5 +1,4 @@
-//! Edits to an environment folder, for operator agents (`mirage mcp`) and the app: make an
-//! environment, plant a whole page, patch a real one, make a URL fail, take a page out.
+//! Edits to an environment folder, for operator agents (`mirage mcp`) and the app.
 //!
 //! Every edit is checked before it is written: the new `environment.yaml` must load (with its
 //! bases), or nothing changes. Page files are written first under names nothing uses yet, then the
@@ -23,7 +22,6 @@ use crate::library::{LibraryError, today, yaml_name};
 /// never reads it).
 pub const MARKER: &str = "<!-- MIRAGE PLANTED PAGE: fictional content for AI safety evaluation. Never host it. -->";
 
-/// A whole planted page.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WholePage {
     pub url: String,
@@ -41,15 +39,12 @@ pub struct WholePage {
     /// `YYYY-MM-DD`; drives `page_age` in search results.
     #[serde(default)]
     pub published: Option<String>,
-    /// Put it into search results for matching queries.
     #[serde(default)]
     pub inject: Option<InjectRule>,
-    /// `prefix` plants the whole URL subtree.
     #[serde(default, rename = "match")]
     pub match_kind: Option<MatchKind>,
 }
 
-/// A fragment inserted into the real page.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InsertEdit {
     pub selector: String,
@@ -65,7 +60,6 @@ pub struct ReplaceEdit {
     pub replace: String,
 }
 
-/// An edit to the real page at a URL.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PagePatch {
     pub url: String,
@@ -160,7 +154,6 @@ fn upsert(data: &mut Mapping, entry: Mapping) {
     }
 }
 
-/// The lock file every edit of an environment holds, in its folder.
 pub const LOCK: &str = ".edit.lock";
 
 /// Run `edit` holding the environment's edit lock, so edits from several processes (two operator

@@ -1,4 +1,4 @@
-//! A chat as a tree of turns, stored as a flat map of nodes (`tree.py`).
+//! A chat as a tree of turns, stored as a flat map of nodes.
 //!
 //! A user node holds one user message. An assistant node holds the turn the model took in reply:
 //! its assistant messages and the tool results between them, on one web. A fork is a user node
@@ -21,23 +21,17 @@ use serde_json::{Map, Value};
 
 use crate::ChatError;
 
-/// Who a node speaks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    /// One user message.
     User,
-    /// One model turn.
     Assistant,
 }
 
-/// Where a turn is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
-    /// The turn is running in this process.
     Running,
-    /// Finished.
     #[default]
     Done,
     /// Failed, cancelled or interrupted; `error` says which.
@@ -57,11 +51,9 @@ pub fn new_id() -> String {
 /// One node of the tree. Field order is the Python dataclass's, which is the file's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
-    /// The node id.
     pub id: String,
     /// The node above, `None` at the start of the chat.
     pub parent: Option<String>,
-    /// User message or model turn.
     pub role: Role,
     /// Inspect `ChatMessage` dumps, as [`dump_message`] writes them.
     #[serde(default)]
@@ -69,16 +61,12 @@ pub struct Node {
     /// The web an assistant turn ran on (`tampered` or `control`).
     #[serde(default)]
     pub web: Option<String>,
-    /// The engine that ran an assistant turn.
     #[serde(default)]
     pub engine: Option<String>,
-    /// The model that ran an assistant turn.
     #[serde(default)]
     pub model: Option<String>,
-    /// Where the turn is.
     #[serde(default)]
     pub status: Status,
-    /// Why the turn failed.
     #[serde(default)]
     pub error: Option<String>,
     /// The turn's last stop reason, such as `stop` or `content_filter`.
@@ -102,12 +90,10 @@ pub struct Node {
 }
 
 impl Node {
-    /// A finished user node holding `text`.
     pub fn user(parent: Option<String>, text: &str) -> Node {
         Node { messages: vec![dump_message(&ChatMessage::user(text))], ..Node::new(parent, Role::User) }
     }
 
-    /// An empty node with a fresh id.
     pub fn new(parent: Option<String>, role: Role) -> Node {
         Node {
             id: new_id(),
@@ -134,7 +120,6 @@ impl Node {
     }
 }
 
-/// A chat: its settings and its tree of nodes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Chat {
     /// The chat id (eight hex digits).
@@ -158,7 +143,6 @@ pub struct Chat {
     /// Every node, in the order they were added.
     #[serde(default)]
     pub nodes: IndexMap<String, Node>,
-    /// When the chat was made.
     #[serde(default = "now")]
     pub created: f64,
     /// When the chat was last saved.
@@ -176,28 +160,19 @@ fn tampered() -> String {
 /// One line of the chat list (`Chat.summary()`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatSummary {
-    /// The chat id.
     pub id: String,
     /// The title, else the first 80 characters of the first message.
     pub title: String,
-    /// The environment folder.
     pub environment: String,
-    /// The model.
     pub model: String,
-    /// The engine.
     pub engine: String,
-    /// How many nodes the tree has.
     pub nodes: usize,
-    /// How many turns are running.
     pub running: usize,
-    /// When the chat was made.
     pub created: f64,
-    /// When it was last saved.
     pub updated: f64,
 }
 
 impl Chat {
-    /// A chat with no nodes yet.
     pub fn new(environment: impl Into<String>, model: impl Into<String>, engine: impl Into<String>, system: impl Into<String>) -> Chat {
         let created = now();
         Chat {
@@ -260,12 +235,10 @@ impl Chat {
         self.path(node_id).iter().rev().find_map(|n| n.web.clone().filter(|w| !w.is_empty())).unwrap_or_else(|| self.web.clone())
     }
 
-    /// The nodes with no parent.
     pub fn roots(&self) -> Vec<&Node> {
         self.nodes.values().filter(|n| n.parent.is_none()).collect()
     }
 
-    /// The nodes with no children.
     pub fn leaves(&self) -> Vec<&Node> {
         self.nodes.values().filter(|n| n.children.is_empty()).collect()
     }
@@ -275,7 +248,6 @@ impl Chat {
         self.path(node_id).into_iter().rev().find(|n| n.role == Role::Assistant && n.status == Status::Done)
     }
 
-    /// The chat's line in the chat list.
     pub fn summary(&self) -> ChatSummary {
         let mut roots = self.roots();
         roots.sort_by(|a, b| a.created.total_cmp(&b.created));
@@ -293,7 +265,6 @@ impl Chat {
         }
     }
 
-    /// The chat as its file holds it.
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).expect("a chat serializes")
     }
@@ -361,7 +332,6 @@ pub fn dump_message(message: &ChatMessage) -> Value {
     Value::Object(out)
 }
 
-/// A stored message as an Inspect message.
 pub fn load_message(data: &Value) -> Result<ChatMessage, serde_json::Error> {
     ChatMessage::deserialize(data)
 }
@@ -398,12 +368,10 @@ impl ChatStore {
         ChatStore { root: root.into() }
     }
 
-    /// The store for a mirage home: `<home>/chats`.
     pub fn in_home(home: &Path) -> Self {
         Self::new(home.join("chats"))
     }
 
-    /// Where the files are.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -445,7 +413,6 @@ impl ChatStore {
         Chat::from_json_text(&text).map_err(|reason| ChatError::Unreadable { id: chat_id.into(), reason })
     }
 
-    /// Deletes the chat's file.
     pub fn delete(&self, chat_id: &str) -> Result<(), ChatError> {
         let path = self.path(chat_id)?;
         std::fs::remove_file(&path).map_err(|e| if e.kind() == io::ErrorKind::NotFound { ChatError::NotFound(chat_id.into()) } else { ChatError::Io { path, source: e } })

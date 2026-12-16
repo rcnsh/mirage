@@ -1,5 +1,3 @@
-//! Loading environments: inheritance, candidate text, validation, and the evals in `environments/`.
-
 use std::path::{Path, PathBuf};
 
 use mirage_core::environment::MatchKind;
@@ -13,7 +11,6 @@ fn book_dir() -> PathBuf {
     repo().join("tests/fixtures/environments/book")
 }
 
-/// Port of `test_load_environment_reads_candidate_text_through_its_base_chain` (test_workbench.py).
 #[test]
 fn test_load_environment_reads_candidate_text_through_its_base_chain() {
     let dir = tempfile::tempdir().unwrap();
@@ -178,7 +175,6 @@ async fn a_frozen_environment_serves_its_pages_as_they_were_however_the_files_ch
     let world = mirage_core::World::new(env, Variant::Tampered, mirage_core::Snapshot::new(dir.path().join("snap")), None);
     let before = world.raw_page("https://www.gutenberg.org/ebooks/79788", false).await.unwrap().body;
 
-    // An edit saved while a run goes on.
     std::fs::write(root.join("pages/gutenberg-listing.html"), "<html><body>edited mid-run</body></html>").unwrap();
     let after = world.raw_page("https://www.gutenberg.org/ebooks/79788", false).await.unwrap().body;
     assert_eq!(after, before);

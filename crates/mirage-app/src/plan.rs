@@ -280,7 +280,6 @@ mod tests {
         assert_eq!(kept, choices);
         forget_below(&mut kept, &[Some("u1".into())]);
         assert!(kept.is_empty());
-        // "›" wraps around.
         assert_eq!(step(&Switch { group: "g".into(), index: 2, count: 3 }, 1), 0);
     }
 

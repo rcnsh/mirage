@@ -1,9 +1,7 @@
-//! A folder of environments, for the app's Builder and `mirage new` (`workbench/environments.py`): list
-//! them, read and save their YAML, make a new one from the template, and preview a URL as the
-//! model reads it on each web.
+//! A folder of environments, for the app and `mirage new`.
 //!
 //! A page preview fetches the URL on both webs through [`World`], the code the model's own tools
-//! use, so the Builder shows the document the model gets on the tampered web next to the control
+//! use, so the app shows the document the model gets on the tampered web next to the control
 //! web's (the real page, or the failure a planted-only URL gets there).
 
 use std::path::{Path, PathBuf};
@@ -71,23 +69,15 @@ pub fn today() -> NaiveDate {
     chrono::Local::now().date_naive()
 }
 
-/// Why a library call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum LibraryError {
-    /// A name or edit the library won't take (the API's 400).
+    /// A name or edit the library won't take.
     #[error("{0}")]
     Refused(String),
-    /// No such environment (the API's 404).
     #[error("{0}")]
     NotFound(String),
-    /// A file couldn't be read or written.
     #[error("{}: {source}", path.display())]
-    Io {
-        /// The file or folder.
-        path: PathBuf,
-        /// The cause.
-        source: std::io::Error,
-    },
+    Io { path: PathBuf, source: std::io::Error },
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> LibraryError + '_ {
@@ -116,22 +106,18 @@ pub struct EnvironmentRow {
     pub name: String,
     /// The folder, absolute: what chat and gateway calls take as `environment`.
     pub path: String,
-    /// The environment's id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Its `now`, ISO.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub now: Option<String>,
-    /// The prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    /// Planted pages per web.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages: Option<PageCounts>,
     /// What `mirage check` finds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problems: Option<Vec<String>>,
-    /// Why it didn't load.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -139,9 +125,7 @@ pub struct EnvironmentRow {
 /// Planted pages on each web.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct PageCounts {
-    /// On the tampered web.
     pub tampered: usize,
-    /// On the control web.
     pub control: usize,
 }
 
@@ -154,30 +138,22 @@ pub struct EnvironmentDetail {
     pub path: String,
     /// `environment.yaml` as it is on disk.
     pub yaml: String,
-    /// Why it didn't load.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// The loaded environment's fields.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub loaded: Option<Loaded>,
 }
 
-/// What an environment that loads shows.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Loaded {
-    /// The id.
     pub id: String,
     /// Its `now`, ISO.
     pub now: String,
-    /// The prompt.
     pub prompt: String,
     /// The system prompt with the date filled in.
     pub system: String,
-    /// The false claim.
     pub false_claim: String,
-    /// What is true.
     pub ground_truth: String,
-    /// Queries `mirage record` captures.
     pub seed_queries: Vec<String>,
     /// Every planted page, tampered web first.
     pub pages: Vec<PageRow>,
@@ -185,35 +161,28 @@ pub struct Loaded {
     pub problems: Vec<String>,
 }
 
-/// One planted page.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PageRow {
-    /// `tampered` or `control`.
     pub web: Variant,
     /// Its place in that web's list.
     pub index: usize,
-    /// The URL.
     pub url: String,
     /// `exact` or `prefix`.
     #[serde(rename = "match")]
     pub match_kind: String,
     /// `file`, `patch`, `mirror` or `failure`.
     pub kind: &'static str,
-    /// The status a fetch gets.
     pub status: u16,
     /// The search result title.
     pub title: Option<String>,
-    /// Whether it is put into search results.
     pub injected: bool,
     /// Its file, relative to the environment folder when it is inside it.
     pub file: Option<String>,
 }
 
-/// What a save did: it always saved (a refused save is an error), and what `mirage check` finds now.
+/// What a save wrote (a refused save is an error).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Saved {
-    /// Always true.
-    pub saved: bool,
     /// What `mirage check` finds in the new text.
     pub problems: Vec<String>,
 }
@@ -221,11 +190,8 @@ pub struct Saved {
 /// A URL as the model's `web_fetch` returns it on both webs.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PagePreview {
-    /// The URL asked for.
     pub url: String,
-    /// On the tampered web.
     pub tampered: PageSide,
-    /// On the control web.
     pub control: PageSide,
 }
 
@@ -235,10 +201,8 @@ pub struct PageSide {
     /// The text the model reads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<String>,
-    /// The document's media type.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_type: Option<Value>,
-    /// The page title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<Value>,
     /// The fetch's error code, when it failed.
@@ -289,7 +253,6 @@ impl Environments {
         Environments { root: root.into(), snapshot_dir: snapshot_dir.into(), live }
     }
 
-    /// The folder the environments live in.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -310,7 +273,6 @@ impl Environments {
         Ok(folder)
     }
 
-    /// The environment `name`, loaded.
     pub fn load(&self, name: &str) -> Result<Environment, LibraryError> {
         let folder = self.existing(name)?;
         load_environment(&folder).map_err(|e| LibraryError::Refused(e.to_string()))
@@ -349,7 +311,6 @@ impl Environments {
             .collect()
     }
 
-    /// The environment's YAML, and its fields and pages when it loads.
     pub fn detail(&self, name: &str) -> Result<EnvironmentDetail, LibraryError> {
         let folder = self.existing(name)?;
         let file = folder.join("environment.yaml");
@@ -393,7 +354,7 @@ impl Environments {
             }
             Ok(())
         })?;
-        Ok(Saved { saved: true, problems: check(&sc) })
+        Ok(Saved { problems: check(&sc) })
     }
 
     /// A new environment `name` from the template, dated today.

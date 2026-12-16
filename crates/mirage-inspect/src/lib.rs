@@ -18,8 +18,6 @@
 //! # Ok::<(), mirage_inspect::Error>(())
 //! ```
 
-#![warn(missing_docs)]
-
 mod eval_file;
 mod ids;
 pub mod json;
@@ -45,18 +43,10 @@ pub use output::{ChatCompletionChoice, ModelOutput, ModelUsage, StopReason};
 pub use sample::{EvalError, EvalSample, EvalSampleSummary, Input, SampleId, Target};
 pub use score::{Score, ScoreValue};
 
-/// Errors reading or writing a log.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// A file couldn't be read or written.
     #[error("{path}: {source}")]
-    Io {
-        /// The file.
-        path: PathBuf,
-        /// The cause.
-        source: std::io::Error,
-    },
-    /// The zip container is broken.
+    Io { path: PathBuf, source: std::io::Error },
     #[error("zip: {0}")]
     Zip(#[from] zip::result::ZipError),
     /// A member (or a `.json` log) isn't the JSON Inspect writes.
@@ -64,24 +54,14 @@ pub enum Error {
     Member {
         /// The member name, or the file for a `.json` log.
         member: String,
-        /// The cause.
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// A member the operation needs is missing.
     #[error("the log has no {0}")]
     MissingMember(String),
-    /// The zip has neither `header.json` nor `_journal/start.json`.
     #[error("not an Inspect log: no header.json or _journal/start.json")]
     NotALog,
-    /// A sample was written twice.
     #[error("sample {id} epoch {epoch} is already in the log")]
-    DuplicateSample {
-        /// Sample id.
-        id: String,
-        /// Epoch.
-        epoch: u32,
-    },
-    /// The file is neither `.eval` nor `.json`.
+    DuplicateSample { id: String, epoch: u32 },
     #[error("{0}: not an Inspect log file (.eval or .json)")]
     UnknownFormat(PathBuf),
 }
@@ -92,7 +72,6 @@ impl Error {
     }
 }
 
-/// Result with this crate's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Read a log (`.eval` or `.json`). With `header_only` the samples are skipped (a `.json` log is

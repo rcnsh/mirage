@@ -1,4 +1,4 @@
-//! Edge cases a review found against the Python reference (`src/mirage/chat`).
+//! Edge cases a review found against the Python reference.
 
 mod common;
 
@@ -21,8 +21,7 @@ impl Engine for PanicEngine {
     }
 }
 
-/// A panicking engine still ends its turn as an error (`_run` catches every exception), so
-/// `wait` returns and the branch can go on.
+/// A panicking engine still ends its turn as an error, so `wait` returns and the branch can go on.
 #[tokio::test]
 async fn a_panicking_turn_still_finishes() {
     let dir = tempfile::tempdir().unwrap();
@@ -35,7 +34,7 @@ async fn a_panicking_turn_still_finishes() {
     assert_eq!(node.status, Status::Error);
 }
 
-/// `leaves: []` exports every branch, as `ends = [...] if leaves else chat.leaves()` does.
+/// `leaves: []` exports every branch, as in the Python version.
 #[tokio::test]
 async fn export_with_empty_leaves_exports_every_branch() {
     let dir = tempfile::tempdir().unwrap();

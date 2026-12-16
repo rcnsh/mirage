@@ -31,7 +31,6 @@ impl ShippedEnvironment {
     }
 }
 
-/// What [`sync`] did to each shipped environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
     /// Copied in for the first time.

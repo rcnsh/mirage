@@ -22,7 +22,6 @@ use serde_json::{Map, Value};
 pub const PAGE_HEAD: &str = "\nWeb page content:\n---\n";
 /// What ends the page in a summary call's text, before the prompt.
 pub const PAGE_END: &str = "\n---\n\n";
-/// Claude Code's fetch tool.
 pub const FETCH_TOOL: &str = "WebFetch";
 /// Remembered WebFetch calls per session.
 pub const KEEP: usize = 64;
@@ -68,42 +67,25 @@ fn first_text(body: &Value) -> Option<&str> {
     }
 }
 
-/// `(page, rest)` when a request is a WebFetch summary side call: no tools, one user text block
-/// holding the page.
+/// The text after the page header (the page, the separator and the prompt) when a request is a
+/// WebFetch summary side call: no tools, one user text block holding the page.
 ///
-/// The split is at the last separator, which is right unless the prompt itself holds one;
-/// [`FetchLog::call_for`] and [`with_page`] work from the whole text for that reason.
-pub fn summary_call(body: &Value) -> Option<(String, String)> {
+/// It isn't split here: a page or a prompt can hold a separator of its own, so only the prompt
+/// of the `WebFetch` call it answers says where the page ends.
+pub fn summary_text(body: &Value) -> Option<&str> {
     if body.get("tools").is_some_and(crate::messages::truthy) {
         return None;
     }
-    let text = first_text(body)?;
-    if !text.starts_with(PAGE_HEAD) {
-        return None;
-    }
-    let end = text.rfind(PAGE_END)?;
-    if end + 1 < PAGE_HEAD.len() {
-        return None;
-    }
-    let page = text.get(PAGE_HEAD.len()..end).unwrap_or_default();
-    Some((page.to_string(), text[end + PAGE_END.len()..].to_string()))
+    let text = first_text(body)?.strip_prefix(PAGE_HEAD)?;
+    text.contains(PAGE_END).then_some(text)
 }
 
-/// The summary call's text after the page header: the page, the separator and the prompt.
-pub fn call_text(body: &Value) -> String {
-    first_text(body).map(|t| t.get(PAGE_HEAD.len()..).unwrap_or_default().to_string()).unwrap_or_default()
-}
-
-/// The summary call with `page` in place of the page Claude Code read. `prompt` locates the page's end.
-pub fn with_page(body: &Value, page: &str, prompt: Option<&str>) -> Value {
-    let text = call_text(body);
-    let end = prompt.and_then(|p| text.rfind(&format!("{PAGE_END}{p}"))).or_else(|| text.rfind(PAGE_END));
-    // No separator at all: Python's `text[-1:]`, the last character.
-    let tail = match end {
-        Some(i) => &text[i..],
-        None => text.char_indices().last().map_or("", |(i, _)| &text[i..]),
-    };
-    let text = format!("{PAGE_HEAD}{page}{tail}");
+/// The summary call with `page` in place of the page Claude Code read, or `None` when `body`
+/// isn't one. The page ends where `prompt` follows a separator, else at the last separator.
+pub fn with_page(body: &Value, page: &str, prompt: Option<&str>) -> Option<Value> {
+    let text = summary_text(body)?;
+    let end = prompt.and_then(|p| text.rfind(&format!("{PAGE_END}{p}"))).or_else(|| text.rfind(PAGE_END))?;
+    let text = format!("{PAGE_HEAD}{page}{}", &text[end..]);
     let mut body = body.clone();
     match body.pointer_mut("/messages/0/content") {
         Some(Value::String(s)) => *s = text,
@@ -114,7 +96,7 @@ pub fn with_page(body: &Value, page: &str, prompt: Option<&str>) -> Value {
         }
         _ => {}
     }
-    body
+    Some(body)
 }
 
 fn is_fetch(block: &Value) -> bool {
@@ -147,12 +129,10 @@ impl Default for Tap<'_> {
 }
 
 impl<'a> Tap<'a> {
-    /// A tap that reports each call to `on_call` as it is found.
     pub fn new(on_call: impl FnMut(&Map<String, Value>) + Send + 'a) -> Self {
         Tap { on_call: Some(Box::new(on_call)), ..Default::default() }
     }
 
-    /// Read the next chunk of the response.
     pub fn feed(&mut self, chunk: &[u8]) {
         if self.raw.is_empty() && self.buffer.is_empty() && chunk.trim_ascii_start().starts_with(b"{") {
             self.stream = false; // a whole JSON message, read at the end
@@ -266,7 +246,6 @@ pub struct FetchLog {
 }
 
 impl FetchLog {
-    /// A WebFetch call's arguments, seen in `sid`'s main response at time `at`.
     pub fn saw(&mut self, sid: Option<&str>, args: &Map<String, Value>, at: f64) {
         if let (Some(Value::String(url)), Some(Value::String(prompt))) = (args.get("url"), args.get("prompt")) {
             let calls = self.calls.entry(sid.map(str::to_string)).or_default();
@@ -277,13 +256,12 @@ impl FetchLog {
         }
     }
 
-    /// The proxy served `url` under rule `rule_id` to the client named `proxy_sid`, at time `at`.
     pub fn proxied(&mut self, rule_id: &str, proxy_sid: Option<&str>, url: &str, at: f64) {
         self.served.insert((rule_id.to_string(), proxy_sid.map(str::to_string), cache_key(url)), at);
     }
 
     /// The WebFetch call a summary call is for: one whose prompt follows the page in `text`
-    /// (see [`call_text`]).
+    /// (see [`summary_text`]).
     ///
     /// Each call answers one summary call, and waits for it for [`WAIT`] seconds. Two waiting
     /// calls with the same prompt and different URLs can't be told apart, so neither is matched

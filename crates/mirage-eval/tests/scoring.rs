@@ -1,4 +1,4 @@
-//! Port of `tests/test_scoring.py`: verdict parsing, the report table, model names and `verbatim`.
+//! Verdict parsing, the report table, model names and `verbatim`.
 
 use std::path::Path;
 

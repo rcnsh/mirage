@@ -73,7 +73,6 @@ fn chat_from(nodes: Vec<(String, Value)>) -> Chat {
     for (id, v) in &nodes {
         map.insert(id.clone(), v.clone());
     }
-    // children from parents
     for (id, v) in &nodes {
         if let Some(p) = v.get("parent").and_then(Value::as_str)
             && let Some(Value::Array(kids)) = map.get_mut(p).and_then(|n| n.get_mut("children"))

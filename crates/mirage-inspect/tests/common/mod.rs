@@ -31,7 +31,6 @@ fn same_after_typing<T: DeserializeOwned + Serialize>(raw: &Value, what: &str) {
     }
 }
 
-/// Every JSON member of a `.eval` log reads into its type and writes back identical.
 pub fn assert_members_round_trip(path: &Path) {
     let mut reader = EvalLogReader::open(path).unwrap();
     let names = reader.member_names().to_vec();
@@ -57,14 +56,12 @@ pub fn assert_members_round_trip(path: &Path) {
     }
 }
 
-/// A `.json` log reads into an `EvalLog` and writes back identical.
 pub fn assert_json_log_round_trips(path: &Path) {
     let raw: Value = json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     same_after_typing::<EvalLog>(&raw, &path.display().to_string());
 }
 
-/// Read a log, write it as `.eval`, read that, and check the two logs hold the same data. The
-/// summaries the writer makes must equal the ones Inspect wrote.
+/// The summaries the writer makes must equal the ones Inspect wrote.
 pub fn assert_rewrite_preserves(path: &Path) {
     let original = read_eval_log(path, false).unwrap();
     let dir = tempfile::tempdir().unwrap();

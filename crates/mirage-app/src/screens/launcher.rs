@@ -25,7 +25,6 @@ pub fn load_jobs(s: &mut State) {
     );
 }
 
-/// The run request from the form, or what's wrong with the form.
 pub fn run_request(s: &State) -> Result<Value, String> {
     let l = &s.launcher;
     let environments: Vec<&String> = l.picked.iter().filter(|(_, on)| **on).map(|(name, _)| name).collect();

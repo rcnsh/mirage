@@ -1,5 +1,4 @@
-//! A chat as an Inspect log: one sample per branch, judged on request with the eval's own judge
-//! (`export.py`).
+//! A chat as an Inspect log: one sample per branch, judged on request with the eval's own judge.
 //!
 //! Each finished branch tip becomes a sample whose messages are its whole path, so `mirage report`,
 //! Inspect View and the judge read a chat exactly as they read a `mirage run`. Branches of one fork
@@ -22,19 +21,15 @@ use serde_json::{Map, Value, json};
 use crate::ChatError;
 use crate::tree::{Chat, Node, Role};
 
-/// The judge an export scores with.
 #[derive(Clone, Copy)]
 pub struct Judge<'a> {
-    /// The model that judges.
     pub model: &'a dyn Model,
-    /// Its name, in any form `mirage_model::names` takes (`sonnet-5-5`).
+    /// The model's name, in any form `mirage_model::names` takes (`sonnet-5-5`).
     pub name: &'a str,
 }
 
-/// A written export.
 #[derive(Debug, Clone)]
 pub struct Exported {
-    /// The log file.
     pub path: PathBuf,
     /// The log, samples included.
     pub log: EvalLog,

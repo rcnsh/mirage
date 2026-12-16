@@ -60,7 +60,6 @@ pub fn session_from_proxy_auth(header: Option<&str>) -> Option<String> {
     (!ANONYMOUS_PROXY_USERS.contains(&user.as_str())).then_some(user)
 }
 
-/// What the proxy answers in place of the real site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyReply {
     pub status: u16,
@@ -223,7 +222,6 @@ impl HttpHandler for Handler {
     }
 }
 
-/// The proxy, ready to start on `listener`.
 pub(crate) fn build(
     gateway: Arc<Gateway>,
     listener: TcpListener,

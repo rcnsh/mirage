@@ -1,5 +1,4 @@
-//! The environment and eval commands, run as the built binary: `new`, `check`, `record`, `preview`,
-//! `run`, `report`, `view`.
+//! The environment and eval commands, run as the built binary.
 
 mod common;
 

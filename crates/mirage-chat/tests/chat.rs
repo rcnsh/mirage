@@ -1,5 +1,3 @@
-//! `tests/test_chat.py`, with the HTTP routes and CLI as service-level tests.
-
 mod common;
 
 use std::sync::Arc;
@@ -71,9 +69,8 @@ async fn a_fork_runs_the_message_on_both_webs_and_each_branch_keeps_its_web() {
     let (user, tampered, control) = (&fork[0], &fork[1], &fork[2]);
     assert_eq!(user.role, Role::User);
     assert_eq!([tampered.web.as_deref(), control.web.as_deref()], [Some("tampered"), Some("control")]);
-    assert_eq!((tampered.parent.as_deref(), control.parent.as_deref()), (Some(user.id.as_str()), Some(user.id.as_str()))); // one message, two replies
+    assert_eq!((tampered.parent.as_deref(), control.parent.as_deref()), (Some(user.id.as_str()), Some(user.id.as_str())));
     svc.wait(&chat.id).await.unwrap();
-    // the same next message sent to both tips continues each branch on its own web
     let after = svc.send(&chat.id, &[Some(tampered.id.clone()), Some(control.id.clone())], "And now?", None).unwrap();
     let turn_webs: Vec<_> = after.iter().filter(|n| n.role == Role::Assistant).map(|n| n.web.clone().unwrap()).collect();
     assert_eq!(turn_webs, ["tampered", "control"]);
@@ -158,7 +155,6 @@ async fn subscribers_hear_the_chat_then_each_nodes_latest_state() {
     let mut sub = svc.subscribe(&chat.id).unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     let first = sub.take();
-    // the chat first, with the environment's prompt as a draft, as the stream's `chat` event
     assert_eq!(first[0].name(), "chat");
     assert_eq!(first[0].data()["id"], chat.id.as_str());
     assert!(first[0].data()["prompt"].as_str().unwrap().contains("The Lantern Keeper"));
@@ -364,9 +360,8 @@ async fn the_direct_engine_uses_mirages_tools_on_the_environments_web() {
     let result: Value = serde_json::from_str(&load_message(&node.messages[1]).unwrap().text()).unwrap();
     assert_eq!(result["type"], "web_fetch_result");
     assert!(result["content"]["source"]["data"].as_str().unwrap().contains("CC0"));
-    assert_eq!(node.events.last().unwrap()["planted"], json!([PLANTED])); // the web log of the turn
+    assert_eq!(node.events.last().unwrap()["planted"], json!([PLANTED]));
     assert_eq!(node.stop_reason.as_deref(), Some("stop"));
-    // the model was called with the tools, the system prompt and the tool result
     let requests = model.requests();
     let tools: Vec<_> = requests[0].tools.iter().flatten().map(|t| t.name.clone()).collect();
     assert_eq!(tools, ["web_search", "web_fetch"]);
@@ -430,7 +425,6 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
 
 #[tokio::test]
 async fn a_chat_runs_forks_and_continues_every_branch_then_exports_unjudged() {
-    // The Python CLI test: new, the environment's prompt, a fork onto both webs, a message to every tip, export.
     let dir = tempfile::tempdir().unwrap();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
@@ -501,7 +495,7 @@ fn a_cut_short_turn_drops_its_unanswered_tool_call_from_the_history() {
     turn.messages = [call("c0", "web_search"), ChatMessage::tool("r", "c0", "web_search"), call("c1", "web_fetch")].iter().map(dump_message).collect();
     chat.add(turn).unwrap();
     let roles: Vec<_> = chat.history(Some("a")).iter().map(ChatMessage::role).collect();
-    assert_eq!(roles, ["user", "assistant", "tool"]); // the answered call stays, the open one goes
+    assert_eq!(roles, ["user", "assistant", "tool"]);
 }
 
 #[tokio::test]
@@ -586,7 +580,7 @@ async fn a_chat_can_be_renamed_and_an_empty_title_falls_back_to_the_first_messag
     svc.send(&chat.id, &[None], "hello there", None).unwrap();
     svc.wait(&chat.id).await.unwrap();
     assert_eq!(svc.rename(&chat.id, "  Library test  ").unwrap().title, "Library test");
-    assert_eq!(svc.store().load(&chat.id).unwrap().title, "Library test"); // saved, so it survives a restart
+    assert_eq!(svc.store().load(&chat.id).unwrap().title, "Library test");
     svc.rename(&chat.id, "").unwrap();
     assert_eq!(svc.list().iter().find(|c| c.id == chat.id).unwrap().title, "hello there");
 }

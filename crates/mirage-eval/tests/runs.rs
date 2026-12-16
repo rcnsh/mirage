@@ -1,5 +1,4 @@
-//! Port of the Runs tests in `tests/test_workbench.py`: per-log summaries per web, sample listings, logs that
-//! can't be read, and older logs.
+//! The Runs tests: per-log summaries per web, sample listings, logs that can't be read, and older logs.
 
 mod common;
 

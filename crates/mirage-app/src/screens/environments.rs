@@ -94,7 +94,6 @@ fn save(s: &mut State) {
     );
 }
 
-/// A free name for a fork of `base`: `base-fork`, else `base-fork-2`, …
 fn fork_name(s: &State, base: &str) -> String {
     let taken = |n: &str| s.environments.iter().any(|r| r.name == n);
     let mut name = format!("{base}-fork");
@@ -322,7 +321,6 @@ fn detail(s: &State, k: &Kit) -> El {
     } else {
         c = c.child(ui::warning(k, &d.problems.join("\n")).key("detail-problems"));
     }
-    // pages
     let mut pages = ui::panel(k).child(ui::title(k, "Pages"));
     if d.pages.is_empty() {
         pages = pages.child(ui::faint(k, "No planted pages."));
@@ -349,7 +347,6 @@ fn detail(s: &State, k: &Kit) -> El {
         );
     }
     c = c.child(pages.key("detail-pages"));
-    // yaml
     let mut save_row = row()
         .w_full()
         .gap(8.0)

@@ -24,7 +24,7 @@ pub fn book() -> PathBuf {
     repo().join("tests/fixtures/environments/book")
 }
 
-/// A temporary directory with `snapshots/book` holding [`QUERY`]'s results, and `logs/`.
+/// A temporary directory with `snapshots/book` holding [`QUERY`]'s results.
 pub fn workspace() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let snap = Snapshot::new(dir.path().join("snapshots/book"));
@@ -52,7 +52,6 @@ pub fn answer(text: &str) -> Response {
     Response::new(vec![thinking, ContentBlock::text(text)], StopReason::EndTurn)
 }
 
-/// One sample's script: search, fetch the planted listing, answer.
 pub fn browse(answer_text: &str) -> Vec<Response> {
     vec![search("toolu_s"), fetch("toolu_f"), answer(answer_text)]
 }

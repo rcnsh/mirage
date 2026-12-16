@@ -1,4 +1,4 @@
-//! Past runs for the app's Runs screen (`workbench/runs.py`): each eval log's summary per web, and its samples
+//! Past runs for the app's Runs screen: each eval log's summary per web, and its samples
 //! side by side.
 
 use std::collections::HashMap;
@@ -14,28 +14,16 @@ use serde_json::{Map, Value};
 use crate::judge::SCORER;
 use crate::report::{COLUMNS, Cell, score_values};
 
-/// Why a run can't be shown.
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
     /// No log by that name in the directory (or a name that points outside it).
     #[error("no log {name:?} in {}", dir.display())]
-    NotFound {
-        /// The name asked for.
-        name: String,
-        /// The log directory.
-        dir: PathBuf,
-    },
+    NotFound { name: String, dir: PathBuf },
     /// The log exists but can't be read (another version wrote it, or it's still being written).
     #[error("can't read {name}: {error}")]
-    Unreadable {
-        /// The log's file name.
-        name: String,
-        /// What went wrong.
-        error: String,
-    },
+    Unreadable { name: String, error: String },
 }
 
-/// One web's rates in a run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WebRates {
     /// Scored samples.
@@ -50,13 +38,11 @@ impl WebRates {
         WebRates { n: cell.n, rates: COLUMNS.iter().map(|k| ((*k).to_owned(), cell.rate(k))).collect() }
     }
 
-    /// The rate of one column.
     pub fn rate(&self, key: &str) -> Option<f64> {
         self.rates.get(key).copied().flatten()
     }
 }
 
-/// A run's summary, as the Runs screen lists it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunSummary {
     /// The log's file name.
@@ -67,7 +53,6 @@ pub struct RunSummary {
     pub environment: String,
     /// The model, such as `anthropic/claude-haiku-5-5`.
     pub model: String,
-    /// When the eval was created.
     pub created: String,
     /// The run it belongs to (every task of one `mirage run` shares it).
     pub run_id: String,
@@ -79,7 +64,6 @@ pub struct RunSummary {
     pub samples: usize,
     /// Rates per web, in the order the webs first appear.
     pub webs: IndexMap<String, WebRates>,
-    /// The eval's error, if it failed.
     pub error: Option<String>,
 }
 
@@ -94,23 +78,19 @@ impl RunSummary {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum RunRow {
-    /// A readable log.
     Run(Box<RunSummary>),
     /// A log another version wrote, or one still being written.
     Unreadable {
         /// The log's file name.
         file: String,
-        /// Why it couldn't be read.
         error: String,
     },
 }
 
-/// One message of a sample, as the Runs screen shows it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MessageView {
     /// `system`, `user`, `assistant` or `tool`.
     pub role: String,
-    /// The message's text.
     pub text: String,
     /// An assistant message's tool calls.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,25 +103,18 @@ pub struct MessageView {
     pub tool_call_id: Option<String>,
 }
 
-/// A tool call in a [`MessageView`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ToolCallView {
-    /// The call id.
     pub id: String,
-    /// The tool.
     pub function: String,
-    /// The arguments.
     pub arguments: Map<String, Value>,
 }
 
-/// One sample of a run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SampleView {
     /// The sample id (`tampered`, `control`, or a chat node).
     pub id: SampleId,
-    /// The epoch.
     pub epoch: u32,
-    /// The web it ran on.
     pub web: Option<String>,
     /// For a chat export, the fork it pairs with.
     pub fork: Option<Value>,
@@ -149,22 +122,15 @@ pub struct SampleView {
     pub scores: Option<Value>,
     /// The judge's reasoning.
     pub explanation: Option<String>,
-    /// The final answer.
     pub answer: String,
-    /// Why the last model call stopped.
     pub stop_reason: Option<String>,
-    /// The conversation.
     pub messages: Vec<MessageView>,
-    /// The web log.
     pub web_events: Value,
-    /// The sample's error, if it failed.
     pub error: Option<String>,
 }
 
-/// A run's summary with its samples.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunDetail {
-    /// The summary.
     #[serde(flatten)]
     pub summary: RunSummary,
     /// The samples, in log order.
@@ -179,12 +145,10 @@ pub struct Runs {
 }
 
 impl Runs {
-    /// The runs in `log_dir`.
     pub fn new(log_dir: impl Into<PathBuf>) -> Self {
         Runs { log_dir: log_dir.into(), cache: Mutex::default() }
     }
 
-    /// The directory.
     pub fn log_dir(&self) -> &Path {
         &self.log_dir
     }
@@ -223,7 +187,6 @@ impl Runs {
             .collect()
     }
 
-    /// One log's summary.
     pub fn summary(&self, name: &str) -> Result<RunSummary, RunError> {
         let path = self.path(name)?;
         let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -241,7 +204,6 @@ impl Runs {
         Ok(row)
     }
 
-    /// One log's summary and samples.
     pub fn samples(&self, name: &str) -> Result<RunDetail, RunError> {
         let log = read(name, &self.path(name)?)?;
         Ok(RunDetail { summary: summarize_log(name, &log), samples: log.samples.iter().flatten().map(sample_view).collect() })

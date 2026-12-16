@@ -1,6 +1,5 @@
-//! Port of the gateway parts of `tests/test_gateway_env.py`: the variables `mirage gateway env`
-//! gives a client, the CA files, the token and the default upstream. The command itself is the
-//! CLI crate's.
+//! The variables `mirage gateway env` gives a client, the CA files, the token and the default
+//! upstream. The command itself is the CLI crate's.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -163,7 +162,7 @@ fn the_ca_files_keep_what_the_client_already_trusts() {
     let expected: Vec<String> = ["ROOT1", "ROOT2", "CORP", "NODEX", "MIRAGE"].iter().map(|n| pem(n)).collect();
     assert_eq!(std::fs::read_to_string(&bundle).unwrap(), expected.join("\n") + "\n");
     assert_eq!(std::fs::read_to_string(&node).unwrap(), format!("{}\n{}\n", pem("NODEX"), pem("MIRAGE")));
-    assert_eq!(ca_files(Path::new(&mirage), &roots, &out, &existing).unwrap(), (bundle.clone(), node)); // stable
+    assert_eq!(ca_files(Path::new(&mirage), &roots, &out, &existing).unwrap(), (bundle.clone(), node));
     let other = write(d, "OTHER.pem", &format!("{}\n", pem("OTHER")));
     let (other_bundle, _) = ca_files(Path::new(&other), &roots, &out, &existing).unwrap();
     assert_ne!(other_bundle, bundle); // another gateway's CA gets its own file
@@ -226,8 +225,6 @@ fn serve_upstream_follows_the_shell() {
     // A shell already pointed at the gateway would loop.
     assert_eq!(default_upstream(&env(&[("ANTHROPIC_BASE_URL", "http://localhost:8790")]), 8790), API_URL);
 }
-
-// the control token
 
 #[test]
 fn the_token_file_is_made_once_and_private() {

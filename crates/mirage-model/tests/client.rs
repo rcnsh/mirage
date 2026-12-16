@@ -13,7 +13,6 @@ use mirage_model::stream::StreamEvent;
 use mirage_model::{Accumulator, Auth, Backoff, Client, ClientConfig, Error, LoopConfig, LoopEnd, Message, Request, events_for, run_tool_loop};
 use serde_json::{Value, json};
 
-/// A reply the fake API gives.
 struct Canned {
     status: u16,
     headers: Vec<(&'static str, String)>,

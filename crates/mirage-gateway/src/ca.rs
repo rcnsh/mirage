@@ -2,10 +2,9 @@
 //! Python gateway's CA trust this one.
 //!
 //! An existing `mitmproxy-ca.pem` (mitmproxy writes a PKCS#1 RSA key followed by the certificate)
-//! is loaded as it is. When there is none, a CA is made the way mitmproxy makes one: RSA 2048,
-//! `CN=mitmproxy, O=mitmproxy`, valid from two days ago for ten years, and written to the same
-//! file names, so the Python gateway can load it too. mitmproxy's `.p12` and `dhparam` files are
-//! for installing the CA on devices and aren't written.
+//! is loaded as it is. When there is none, a CA is made the way mitmproxy makes one and written
+//! to the same file names. mitmproxy's `.p12` and `dhparam` files are for installing the CA on
+//! devices and aren't written.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -20,14 +19,12 @@ use rcgen::string::Ia5String;
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_RSA_SHA256, RsaKeySize, SanType, SerialNumber};
 use regex::Regex;
 
-/// The CA's key and certificate, in one file (what mitmproxy loads).
 pub const CA_KEY_AND_CERT: &str = "mitmproxy-ca.pem";
 /// The CA's certificate alone: what clients trust.
 pub const CA_CERT: &str = "mitmproxy-ca-cert.pem";
 /// The certificate again, under the name some systems want for an import.
 pub const CA_CERT_CER: &str = "mitmproxy-ca-cert.cer";
 
-/// Why the CA couldn't be loaded or made.
 #[derive(Debug, thiserror::Error)]
 pub enum CaError {
     #[error("{path}: {source}")]
@@ -38,12 +35,10 @@ pub enum CaError {
     Generate(#[from] rcgen::Error),
 }
 
-/// Where the CA lives under a mirage home.
 pub fn ca_dir(home: &Path) -> PathBuf {
     home.join("ca")
 }
 
-/// A loaded CA: the signer for leaf certificates and the certificate file clients trust.
 pub struct Ca {
     pub issuer: Issuer<'static, KeyPair>,
     pub cert_path: PathBuf,
@@ -92,7 +87,6 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> CaError + '_ {
     move |source| CaError::Io { path: path.to_path_buf(), source }
 }
 
-/// Load the CA in `dir`, making one (and the directory) if there is none.
 pub fn load_or_create(dir: &Path) -> Result<Ca, CaError> {
     let path = dir.join(CA_KEY_AND_CERT);
     if !path.exists() {
@@ -155,9 +149,9 @@ fn create(dir: &Path) -> Result<(), CaError> {
     Ok(())
 }
 
-/// Signs a certificate for each host a client connects to, as mitmproxy does: the host as the
-/// common name and as the one subject alternative name, an IP address SAN for an IP host and a
-/// DNS SAN otherwise (a client checking an IP host against a DNS SAN refuses the handshake).
+/// Signs a certificate for each host a client connects to: the host as the common name and as
+/// the one subject alternative name, an IP address SAN for an IP host and a DNS SAN otherwise
+/// (a client checking an IP host against a DNS SAN refuses the handshake).
 pub struct Authority {
     issuer: Issuer<'static, KeyPair>,
     private_key: rustls::pki_types::PrivateKeyDer<'static>,
@@ -169,7 +163,6 @@ pub struct Authority {
 const CACHE_SIZE: usize = 1000;
 
 impl Authority {
-    /// An authority signing with `ca`.
     pub fn new(ca: Ca) -> Self {
         let private_key = rustls::pki_types::PrivatePkcs8KeyDer::from(ca.issuer.key().serialize_der()).into();
         Authority { issuer: ca.issuer, private_key, provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()), cache: Mutex::new(HashMap::new()) }

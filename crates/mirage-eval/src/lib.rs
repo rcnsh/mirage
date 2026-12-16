@@ -1,20 +1,5 @@
-//! mirage-eval: runs an environment as an eval and reads the results back, in place of Inspect's task, scorer and
-//! log tooling, ported from the Python version's `task.py`, `scorer.py`, `report.py` and `workbench/runs.py`. Logs
-//! are Inspect `.eval` files that Inspect View and `inspect_ai.log` read.
-//!
-//! - [`run_eval`]: one environment on one model, every variant for every epoch, judged and logged as samples finish;
-//!   [`run_plan`]: several environments on several models, as `mirage run` and the app's Launcher start them.
-//! - [`judge`]: the judge prompt, transcript rendering, verdict parsing and the deterministic scores;
-//!   [`judge_sample`] scores one finished sample (chat export reuses it).
-//! - [`web_turn`]: one turn of a model on mirage's web, recorded as Inspect records it; an eval
-//!   sample and a Direct chat turn are both one.
-//! - [`convert`]: the translation between Messages API messages and Inspect's, both ways.
-//! - [`report`]: the summary table across logs; [`runs`]: per-log summaries and samples for the Runs screen.
-//! - [`record`](record::record): capture an environment's seed queries into its snapshot.
-//!
-//! CLAUDE.md (Layout) shows where this sits among the crates.
-
-#![warn(missing_docs)]
+//! Runs an environment as an eval and reads the results back, in place of Inspect's task, scorer and log tooling.
+//! Logs are Inspect `.eval` files that Inspect View and `inspect_ai.log` read.
 
 pub mod convert;
 pub mod judge;

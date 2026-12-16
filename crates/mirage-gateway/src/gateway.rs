@@ -27,9 +27,7 @@ use crate::clientfetch::{self, FetchLog};
 use crate::home::{API_URL, resolve, token_path};
 use crate::webtools::{MAX_ITERATIONS, WebBackend};
 
-/// The header a client names its session in.
 pub const SESSION_HEADER: &str = "x-mirage-session";
-/// The header the control API's token goes in.
 pub const TOKEN_HEADER: &str = "x-mirage-token";
 /// The connection an operator tool runs on, if it runs on one: the control API refuses it while
 /// that connection is under test ([`Gateway::under_test`]).
@@ -49,7 +47,6 @@ pub struct Rule {
     pub owner: Option<String>,
 }
 
-/// Who a request is from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
 pub struct Who {
     /// The connection the client was launched with: `X-Mirage-Session`, or the proxy's username.
@@ -75,9 +72,7 @@ impl Who {
 pub struct Session {
     /// The conversation's id, else the connection's name.
     pub id: String,
-    /// The connection it came in on, if any.
     pub connection: Option<String>,
-    /// The client's own conversation id, if it sends one.
     pub conversation: Option<String>,
     /// The client's user agent.
     pub client: String,
@@ -162,7 +157,6 @@ pub struct WebLogEntry {
     pub event: WebEvent,
     /// The session ([`Who::key`]) whose web it was.
     pub session: Option<String>,
-    /// The connection that session came in on.
     pub connection: Option<String>,
     pub rule: String,
 }
@@ -182,7 +176,6 @@ pub struct ConnectionRow {
     pub name: String,
     /// Saved (made in the app or with the API), not just seen.
     pub saved: bool,
-    /// The rule that arms it, if any.
     pub rule: Option<Rule>,
     /// Its conversations, most recent first, each with the rule that applies to it.
     pub conversations: Vec<SessionRow>,
@@ -199,18 +192,14 @@ pub struct Status {
     /// The CA a client must trust to use the proxy.
     pub ca_cert: Option<String>,
     pub rules: Vec<Rule>,
-    /// How many sessions the gateway has seen.
     pub sessions: usize,
-    /// Where it records the real pages and searches its sessions read.
     pub snapshot_dir: String,
 }
 
-/// Why a rule couldn't be armed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct ArmError(pub String);
 
-/// Why the gateway couldn't start.
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error("the gateway needs a non-empty control token")]
@@ -223,7 +212,6 @@ pub enum StartError {
     Proxy(String),
 }
 
-/// How to run a gateway.
 #[derive(Clone)]
 pub struct GatewayConfig {
     /// Where the API gateway listens. The proxy always listens on 127.0.0.1.
@@ -250,7 +238,6 @@ pub struct GatewayConfig {
 }
 
 impl GatewayConfig {
-    /// A gateway on 127.0.0.1:8790 with its proxy on 8791, sending requests to the API, offline.
     pub fn new(token: impl Into<String>, home: impl Into<PathBuf>, snapshot_dir: impl Into<PathBuf>) -> Self {
         GatewayConfig {
             host: "127.0.0.1".into(),
@@ -307,7 +294,6 @@ fn saved_path(home: &Path) -> PathBuf {
     home.join("gateway.json")
 }
 
-/// The gateway's shared state and logic, used by both servers and by embedders.
 pub struct Gateway {
     /// Itself, for work that outlives a call (recording a page after the proxy passed it on).
     me: std::sync::Weak<Gateway>,
@@ -384,7 +370,6 @@ fn first_prompt(body: &Value) -> String {
     String::new()
 }
 
-/// A rule id: eight hex digits.
 fn rule_id() -> String {
     hex::encode(rand::random::<[u8; 4]>())
 }
@@ -449,7 +434,6 @@ impl Gateway {
         }
     }
 
-    /// The control API's token.
     pub fn token(&self) -> &str {
         &self.token
     }
@@ -459,7 +443,6 @@ impl Gateway {
         token_path(&self.home)
     }
 
-    /// Where requests go now.
     pub fn upstream(&self) -> String {
         self.state().upstream.clone()
     }
@@ -481,7 +464,6 @@ impl Gateway {
         s.ca_cert = Some(ca_cert);
     }
 
-    /// The gateway's state, as `/mirage/api/status` reports it.
     pub fn status(&self) -> Status {
         let s = self.state();
         Status {
@@ -494,8 +476,6 @@ impl Gateway {
             snapshot_dir: self.snapshot_dir.display().to_string(),
         }
     }
-
-    // sessions and rules
 
     /// Count a request from `who` (no key: an untagged client, not tracked).
     pub(crate) fn note(&self, who: &Who, user_agent: &str, body: &Value) {
@@ -555,8 +535,6 @@ impl Gateway {
             session.served += 1;
         }
     }
-
-    // connections
 
     /// Save a connection named `name` (see [`crate::clientenv::check_session`]); saving one that
     /// exists changes nothing.
@@ -744,7 +722,6 @@ impl Gateway {
         claimed
     }
 
-    /// Whether the web of any conversation in `a` plants something at `url`.
     pub(crate) fn planted_for_any(&self, a: &Ambiguous, url: &str) -> bool {
         a.conversations.iter().any(|c| {
             let who = Who { connection: Some(a.connection.clone()), conversation: Some(c.clone()) };
@@ -752,8 +729,6 @@ impl Gateway {
             self.rule_for(&who).is_some_and(|rule| self.world(&who, &rule).map_or(true, |w| w.is_planted(url)))
         })
     }
-
-    // worlds and the web log
 
     /// The web `who` browses under `rule`, made on first use: its own, or the one lent to the rule.
     ///
@@ -837,8 +812,6 @@ impl Gateway {
         }
     }
 
-    // Claude Code's WebFetch
-
     pub(crate) fn saw_fetch(&self, sid: Option<&str>, args: &Map<String, Value>) {
         self.state().fetches.saw(sid, args, clientfetch::now());
     }
@@ -852,10 +825,10 @@ impl Gateway {
     /// put in; `None` when it should go as it is.
     pub(crate) async fn cached_page(&self, who: &Who, rule: &Rule, body: &Value) -> Option<Value> {
         let sid = who.key();
-        clientfetch::summary_call(body)?;
+        let text = clientfetch::summary_text(body)?;
         let found = {
             let mut s = self.state();
-            let found = s.fetches.call_for(sid, &clientfetch::call_text(body), clientfetch::now())?;
+            let found = s.fetches.call_for(sid, text, clientfetch::now())?;
             if s.fetches.fresh(&rule.id, sid, &found) {
                 return None;
             }
@@ -866,7 +839,7 @@ impl Gateway {
         let result = world.planted_fetch(&found.url).await;
         self.publish(sid, &rule.id);
         let page = result?.pointer("/content/source/data")?.as_str()?.to_string();
-        Some(clientfetch::with_page(body, &page, Some(&found.prompt)))
+        clientfetch::with_page(body, &page, Some(&found.prompt))
     }
 }
 
@@ -879,7 +852,6 @@ pub struct Lease {
 }
 
 impl Lease {
-    /// The rule the session is armed with.
     pub fn rule(&self) -> &Rule {
         &self.rule
     }
@@ -1089,22 +1061,18 @@ impl GatewayHandle {
         self.gateway.clone()
     }
 
-    /// Where the API gateway listens.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// The API gateway's URL (`http://127.0.0.1:8790`).
     pub fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
 
-    /// Where the HTTPS proxy listens, when one runs.
     pub fn proxy_addr(&self) -> Option<SocketAddr> {
         self.proxy_addr
     }
 
-    /// The CA certificate clients must trust to use the proxy.
     pub fn ca_cert(&self) -> Option<PathBuf> {
         self.gateway.proxy().1
     }

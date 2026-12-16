@@ -16,20 +16,17 @@ use mirage_model::{Error as ModelError, LoopConfig, LoopEnd, Message, Model, Req
 use crate::convert::{api_messages, assistant_message, content_filtered_output, model_output, tool_messages};
 use crate::tools::{WebTools, web_tools};
 
-/// A finished turn.
 #[derive(Debug)]
 pub struct WebTurn {
     /// The messages the turn added, as Inspect records them (each was also handed to `on_message`).
     pub messages: Vec<ChatMessage>,
     /// The output Inspect records for the last model call; None when no call returned.
     pub output: Option<ModelOutput>,
-    /// Each model call's reply, in order.
     pub responses: Vec<Response>,
     /// Why the turn ended, or why it failed. The messages before a failure are kept.
     pub end: Result<LoopEnd, TurnFailure>,
 }
 
-/// Why a turn failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TurnFailure {
     /// A model call failed (after the client's retries).
@@ -141,7 +138,6 @@ impl Model for Recorder<'_> {
     }
 }
 
-/// The text a panic was raised with.
 fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
     panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str)).unwrap_or("panicked")
 }

@@ -44,7 +44,6 @@ async fn record_fills_the_snapshot_with_seed_queries_and_top_pages() {
     assert_eq!(heard.last().unwrap(), "search failed: 'nothing at all' (unavailable)");
     assert!(snapshot.get_search(&environment.seed_queries[0]).unwrap().is_some());
 
-    // A second recording reads the snapshot and fetches nothing new.
     let before = web.fetches.lock().unwrap().len();
     let again = record(&environment, snapshot, web.clone(), &RecordOptions { top: 1, ..Default::default() }, |_| {}).await;
     assert!(matches!(&again[0], RecordLine::Search { source, .. } if source == "snapshot"));

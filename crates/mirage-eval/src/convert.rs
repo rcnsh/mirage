@@ -153,8 +153,6 @@ pub fn tool_messages(results: &Message, calls: &HashMap<String, String>, error_k
         .collect()
 }
 
-// Inspect messages back into the Messages API: the other direction, for a history sent again.
-
 /// What Inspect's Anthropic provider sends for an empty message or text.
 const NO_CONTENT: &str = "(no content)";
 
@@ -186,7 +184,6 @@ pub fn api_messages(history: &[ChatMessage]) -> (Option<System>, Vec<Message>) {
             ChatMessage::User(m) => Message { role: Role::User, content: user_content(&m.content), extra: Default::default() },
             ChatMessage::Assistant(m) => Message::assistant(assistant_blocks(&m.content, m.tool_calls.as_deref().unwrap_or_default())),
             ChatMessage::Tool(m) if m.tool_call_id.as_deref().is_some_and(|id| calls.contains(id)) => Message::user_blocks(vec![tool_result_block(m)]),
-            // A result whose call is gone reads as text.
             ChatMessage::Tool(m) => Message::user(orphan_text(m)),
         };
         match out.last_mut() {

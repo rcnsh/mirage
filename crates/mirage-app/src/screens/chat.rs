@@ -13,8 +13,6 @@ use crate::plan::{self, Plan};
 use crate::state::State;
 use crate::ui;
 
-// actions
-
 pub fn load_list(s: &mut State) {
     s.net(
         |b| b.chat_list().and_then(|v| parse::<Vec<ChatSummary>>("chats", v)),
@@ -240,8 +238,6 @@ pub fn create(s: &mut State) {
     );
 }
 
-// the chat list's right-click menu
-
 pub fn open_rename(s: &mut State, id: &str) {
     let title = s.chat.list.iter().find(|c| c.id == id).map(|c| c.title.clone()).unwrap_or_default();
     s.chat.rename = rune::TextEdit::new(&title);
@@ -308,8 +304,6 @@ pub fn delete(s: &mut State) {
         },
     );
 }
-
-// view
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     row().key("chat-screen").w_full().h_full().min_h(0.0).child(sidebar(s, k, layer)).child(col().key("chat-main").grow(1.0).shrink().h_full().min_h(0.0).child(main(s, k)))

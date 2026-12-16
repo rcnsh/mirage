@@ -33,7 +33,7 @@ fn resolve(value: &mut Value, attachments: &Map<String, Value>) {
     }
 }
 
-/// `value` without nulls, empty `metadata`, and the keys in `drop`, for comparing what was written.
+/// `value` without nulls and the keys in `drop`, for comparing what was written.
 fn clean(value: &Value, drop: &[&str]) -> Value {
     match value {
         Value::Object(map) => Value::Object(map.iter().filter(|(k, v)| !v.is_null() && !drop.contains(&k.as_str())).map(|(k, v)| (k.clone(), clean(v, drop))).collect()),
@@ -77,8 +77,8 @@ fn replies_convert_as_inspect_recorded_them() {
                 }
             }
             let logged: Vec<&Value> = whole["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant").collect();
-            // A filtered reply has no API reply to convert: Inspect records its stock refusal. Its usage (known when
-            // the filter stops a stream) isn't something mirage-model's error carries, so it's left out here.
+            // A filtered reply has no API reply to convert: Inspect records its stock refusal. Inspect also records
+            // the usage a stopped stream reported, which `content_filtered_output` doesn't, so it's left out here.
             let filtered = sample.output.stop_reason() == Some(&StopReason::ContentFilter);
             if filtered {
                 let error = sample.output.error.clone().unwrap();

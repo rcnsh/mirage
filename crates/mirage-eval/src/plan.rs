@@ -11,7 +11,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::task::{EvalDeps, EvalOptions, Progress, ProgressFn, RunControl, run_eval};
 
-/// What to run.
 #[derive(Debug, Clone)]
 pub struct RunPlan {
     /// Environment folders, run in order.
@@ -20,13 +19,10 @@ pub struct RunPlan {
     pub models: Vec<String>,
     /// The webs to run, in order.
     pub variants: Vec<Variant>,
-    /// The judge model.
     pub judge: String,
     /// Runs per variant.
     pub epochs: u32,
-    /// Where the recorded webs are kept.
     pub snapshot_dir: PathBuf,
-    /// Where the logs are written.
     pub log_dir: PathBuf,
     /// Whether what the snapshot lacks is recorded from the real web (the live web itself is
     /// [`EvalDeps::live`]).
@@ -35,14 +31,12 @@ pub struct RunPlan {
     pub max_connections: usize,
 }
 
-/// How a plan ended.
 #[derive(Debug, Default)]
 pub struct PlanOutcome {
     /// Every log written, finished or cancelled.
     pub logs: Vec<EvalLog>,
     /// Whether an environment on a model couldn't run (each was reported as a line).
     pub failed: bool,
-    /// Whether the run was stopped.
     pub cancelled: bool,
 }
 

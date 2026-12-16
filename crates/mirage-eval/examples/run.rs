@@ -1,4 +1,4 @@
-//! A real run through the Rust runner until `mirage-cli` wires it up:
+//! A real run through the runner, without the CLI:
 //!
 //! ```sh
 //! cargo run -p mirage-eval --example run -- environments/hp-public-domain -m haiku-5-5 --epochs 2 \

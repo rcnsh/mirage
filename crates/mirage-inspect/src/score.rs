@@ -9,7 +9,6 @@ use crate::message::Extra;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ScoreValue {
-    /// `true` / `false`.
     Bool(bool),
     /// An int or a float (kept as written).
     Number(Number),
@@ -31,7 +30,6 @@ impl ScoreValue {
         }
     }
 
-    /// The dict, for a dict value.
     pub fn as_dict(&self) -> Option<&Map<String, Value>> {
         match self {
             Self::Dict(map) => Some(map),
@@ -73,18 +71,13 @@ impl From<&str> for ScoreValue {
     }
 }
 
-/// One scorer's verdict on a sample.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Score {
-    /// The value.
     pub value: ScoreValue,
-    /// The answer that was scored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
-    /// Why the scorer gave this value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
-    /// Free-form metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
     /// Edits made to the score after the fact (Inspect always writes the list).
@@ -96,7 +89,6 @@ pub struct Score {
 }
 
 impl Score {
-    /// A score with only a value.
     pub fn new(value: impl Into<ScoreValue>) -> Self {
         Self { value: value.into(), answer: None, explanation: None, metadata: None, history: Vec::new(), extra: Extra::new() }
     }

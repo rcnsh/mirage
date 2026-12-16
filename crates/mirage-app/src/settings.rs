@@ -7,25 +7,21 @@ use std::path::{Path, PathBuf};
 use mirage_core::{Search, SearchProvider};
 use serde::{Deserialize, Serialize};
 
-/// The Keychain service both keys live under.
 pub const KEYCHAIN_SERVICE: &str = "mirage";
-/// The Keychain account of the Anthropic API key.
 pub const ANTHROPIC_ACCOUNT: &str = "anthropic-api-key";
-/// The Keychain account of the Brave Search API key (the same one `mirage record` reads).
+/// The same Keychain account `mirage record` reads.
 pub const BRAVE_ACCOUNT: &str = "brave-search-api-key";
 
 /// The gateway's and proxy's default ports.
 pub const DEFAULT_PORT: u16 = 8790;
 pub const DEFAULT_PROXY_PORT: u16 = 8791;
 
-/// What closing the window does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OnClose {
     /// Hide the window; the gateway keeps running in the menu bar.
     #[default]
     KeepRunning,
-    /// Quit Mirage.
     Quit,
 }
 
@@ -33,7 +29,6 @@ pub enum OnClose {
 #[serde(default)]
 pub struct General {
     pub on_close: OnClose,
-    /// Show the Dock icon while the window is closed.
     pub dock_while_closed: bool,
     /// What the person asked for; the OS login item is the truth, and Settings shows that.
     pub open_at_login: bool,
@@ -122,7 +117,6 @@ pub struct Folders {
     pub logs: PathBuf,
 }
 
-/// The settings file under a mirage home.
 pub fn settings_path(home: &Path) -> PathBuf {
     home.join("settings.toml")
 }
@@ -213,7 +207,6 @@ pub fn check_upstream(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The two API keys and where each came from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keys {
     pub anthropic: Option<String>,
@@ -224,7 +217,6 @@ pub struct Keys {
     pub error: Option<String>,
 }
 
-/// Which key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyKind {
     Anthropic,

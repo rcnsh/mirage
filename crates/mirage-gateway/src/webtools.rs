@@ -35,14 +35,12 @@ pub const MAX_ITERATIONS: usize = 25;
 
 const RESULT_TYPES: [&str; 2] = ["web_search_tool_result", "web_fetch_tool_result"];
 
-/// Which of the two web tools a declaration is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
     Search,
     Fetch,
 }
 
-/// A server web tool as a request declares it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebTool {
     pub kind: ToolKind,
@@ -52,7 +50,6 @@ pub struct WebTool {
 }
 
 impl WebTool {
-    /// A tool with no limits.
     pub fn new(kind: ToolKind) -> Self {
         WebTool { kind, max_uses: None, allowed_domains: Vec::new(), blocked_domains: Vec::new() }
     }
@@ -60,8 +57,8 @@ impl WebTool {
     /// The tool's domain lists, as the native tool reads them: subdomains count, a path narrows.
     pub fn allows(&self, url: &str) -> bool {
         let target = if url.contains("//") { url.to_string() } else { format!("//{url}") };
-        // Python's version reads only the host and path, so a bad port isn't refused here: the
-        // fetch runs and fails as url_not_accessible, as the model would see it.
+        // Only the host and path are read, so a bad port isn't refused here: the fetch runs and
+        // fails as url_not_accessible, as the model would see it.
         let Ok(parts) = urlsplit(&target, "") else { return false };
         let host = parts.hostname().unwrap_or_default().to_lowercase();
         let path = if parts.path.is_empty() { "/" } else { parts.path.as_str() };
@@ -378,9 +375,7 @@ fn usage_total(iterations: &[Value], counts: &Map<String, Value>) -> Value {
 
 /// The web a served turn reads: a [`World`] in the gateway, a stand-in in tests.
 pub trait WebBackend: Send + Sync {
-    /// `World::search`.
     fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value>;
-    /// `World::fetch`.
     fn fetch<'a>(&'a self, url: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value>;
 }
 

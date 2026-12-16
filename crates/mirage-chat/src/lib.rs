@@ -1,15 +1,4 @@
-//! mirage-chat: chats with a model on a tampered web, as a tree of turns (the Python
-//! `src/mirage/chat/`, minus its HTTP API and CLI, which the app replaces by calling this in process).
-//!
-//! - [`tree`]: the chat tree and [`ChatStore`], the same JSON files as the Python (`~/.mirage/chats`).
-//! - [`ChatService`]: create, send, fork, regenerate, cancel and subscribe; turns run as tokio tasks.
-//! - [`engines`]: the [`Engine`] trait and [`DirectEngine`], mirage's web tools on the model's API.
-//! - [`claude_code`]: [`ClaudeCodeEngine`], a real `claude -p` per turn through the in-process gateway.
-//! - [`export`]: a chat as an Inspect `.eval` log, one sample per branch, judged on request.
-//!
-//! CLAUDE.md (Layout) shows where this sits among the crates.
-
-#![warn(missing_docs)]
+//! Chats with a model on a tampered web, as a tree of turns.
 
 pub mod claude_code;
 pub mod engines;
@@ -25,7 +14,6 @@ pub use export::{Exported, Judge, branch_samples, export_chat, fork_point};
 pub use service::{ChatEvent, ChatService, ChatView, NewChat, NodeEvent, ServiceConfig, Subscription};
 pub use tree::{Chat, ChatStore, ChatSummary, Node, Role, Status};
 
-/// Why a chat request failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {
     /// A request the chat can't take: an unknown node, web or engine, an empty message, a send
@@ -35,26 +23,12 @@ pub enum ChatError {
     /// No such chat (or an id that isn't one).
     #[error("no chat {0}")]
     NotFound(String),
-    /// A chat file this version can't read.
     #[error("chat {id} can't be read: {reason}")]
-    Unreadable {
-        /// The chat id.
-        id: String,
-        /// What's wrong with the file.
-        reason: String,
-    },
-    /// A file couldn't be read or written.
+    Unreadable { id: String, reason: String },
     #[error("{}: {source}", path.display())]
-    Io {
-        /// The file.
-        path: PathBuf,
-        /// The cause.
-        source: std::io::Error,
-    },
-    /// The chat's environment didn't load.
+    Io { path: PathBuf, source: std::io::Error },
     #[error(transparent)]
     Environment(#[from] mirage_core::EnvironmentError),
-    /// The export's log couldn't be written.
     #[error(transparent)]
     Log(#[from] mirage_inspect::Error),
 }
