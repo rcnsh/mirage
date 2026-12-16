@@ -238,7 +238,7 @@ async fn control_api_reports_status_rules_and_the_web_log() {
     let rule = h.arm(TAMPERED, Some("s1"));
     h.ask(&search_request(), with_session("s1")).await;
     let status: Value = h.control(Method::GET, "/mirage/api/status").send().await.unwrap().json().await.unwrap();
-    assert_eq!(keys(&status), ["ca_cert", "live", "proxy", "rules", "sessions", "upstream"]);
+    assert_eq!(keys(&status), ["ca_cert", "live", "proxy", "rules", "sessions", "snapshot_dir", "upstream"]);
     assert_eq!(status["sessions"], 1);
     assert_eq!(status["live"], false);
     assert_eq!(status["rules"][0]["id"], rule.id.as_str());

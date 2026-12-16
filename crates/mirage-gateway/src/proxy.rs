@@ -110,8 +110,12 @@ impl Gateway {
                 Ok(who) => who,
                 Err(a) => {
                     // Two conversations on different webs asked for this URL at once, and the
-                    // proxy sees only their connection: fail the fetch rather than hand one of
-                    // them the other's page.
+                    // proxy sees only their connection. When neither web plants it, every
+                    // answer is the real page: let it through. Else fail the fetch rather than
+                    // hand one of them the other's page.
+                    if !self.planted_for_any(&a, url) {
+                        return None;
+                    }
                     tracing::warn!(connection = %a.connection, conversations = ?a.conversations, url, "two conversations on different webs fetched this URL at once; give each its own connection");
                     let body = format!(
                         "mirage: conversations {} on connection {} are on different webs and fetched this URL at once; give each its own connection\n",

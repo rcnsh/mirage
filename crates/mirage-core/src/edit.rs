@@ -224,7 +224,15 @@ pub fn create(folder: &Path, name: &str, base: Option<&str>) -> Result<(), Libra
         load_environment(parent.join(base)).map_err(|e| refused(format!("base {base}: {e}")))?;
         text = format!("base: {}\nid: {id}\n", yaml_name(&format!("../{base}")));
     }
-    std::fs::create_dir_all(folder.join("pages")).map_err(io(folder))?;
+    // Made in one step, so two creates of one name can't both write it or delete the other's.
+    if let Some(parent) = folder.parent() {
+        std::fs::create_dir_all(parent).map_err(io(parent))?;
+    }
+    match std::fs::create_dir(folder) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(refused(format!("{} already exists", folder.display()))),
+        r => r.map_err(io(folder))?,
+    }
+    std::fs::create_dir(folder.join("pages")).map_err(io(folder))?;
     let file = folder.join("environment.yaml");
     std::fs::write(&file, text).map_err(io(&file))?;
     if let Err(e) = load_environment(folder) {
