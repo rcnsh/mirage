@@ -196,7 +196,7 @@ pub fn tampered(k: &Kit) -> Tone {
     if k.dark { Tone { bg: c(0xE4E7EB), fg: c(GRAPHITE), border: c(0xE4E7EB) } } else { Tone { bg: c(INK), fg: c(SURFACE), border: c(INK) } }
 }
 
-/// The control web: an outlined steel chip (its reflection), its letters in [`STEEL_TEXT`].
+/// The control web: an outlined steel chip (its reflection), its letters in `STEEL_TEXT`.
 pub fn control(k: &Kit) -> Tone {
     if k.dark { Tone { bg: Color::TRANSPARENT, fg: c(PALE), border: c(0x8A929C) } } else { Tone { bg: Color::TRANSPARENT, fg: c(STEEL_TEXT), border: c(STEEL) } }
 }

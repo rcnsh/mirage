@@ -363,7 +363,7 @@ pub fn poll(s: &mut State) {
 /// pause mid-word doesn't restart the gateway on half a port. Return applies at once.
 const QUIET_TICKS: u32 = 3;
 
-/// Every tick while the screen shows: text that has sat [`QUIET_TICKS`] applies, or, if it
+/// Every tick while the screen shows: text that has sat `QUIET_TICKS` applies, or, if it
 /// doesn't make sense, says why. True when the screen changed.
 pub fn settle(s: &mut State) -> bool {
     let form = s.settings.form();

@@ -6,7 +6,7 @@
 //! `ddgs` gets from `primp`). Of `ddgs`'s engines, only Yahoo answers reliably (December 2026):
 //! DuckDuckGo's HTML endpoint challenges, Mojeek refuses, Brave's HTML page wraps every link in
 //! a `/go/v1/` redirect, and Bing and Google are disabled in `ddgs` itself. Another engine is one
-//! more entry in [`ENGINES`].
+//! more entry in `ENGINES`.
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,7 +29,7 @@ struct Engine {
 
 const ENGINES: &[Engine] = &[Engine { name: "Yahoo", url: yahoo_url, parse: yahoo_hits }];
 
-/// Keyless search across [`ENGINES`], starting with the last one that answered.
+/// Keyless search across `ENGINES`, starting with the last one that answered.
 pub struct Keyless {
     client: wreq::Client,
     start: AtomicUsize,
