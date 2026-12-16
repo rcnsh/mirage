@@ -88,8 +88,10 @@ fn env_prints_only_shell_on_stdout() {
     let native = run(gateway(&ws, &control.url()).args(["env", "--session", "t1"])).ok();
     let line = if cfg!(windows) { format!("$env:ANTHROPIC_BASE_URL = '{}/c/t1'\n", control.url()) } else { format!("export ANTHROPIC_BASE_URL={}/c/t1\n", control.url()) };
     assert!(native.stdout.contains(&line), "{}", native.stdout);
-    let bundle = out.stdout.lines().find_map(|l| l.strip_prefix("export SSL_CERT_FILE=")).unwrap();
-    assert_eq!(Path::new(bundle).parent().unwrap(), ws.home().canonicalize().unwrap().join("ca/clients"));
+    // sh-quoted where the path needs it (a Windows path's backslashes do), and compared canonical on
+    // both sides, since Windows' canonical form has a `\\?\` prefix the printed path lacks.
+    let bundle = out.stdout.lines().find_map(|l| l.strip_prefix("export SSL_CERT_FILE=")).unwrap().trim_matches('\'');
+    assert_eq!(Path::new(bundle).parent().unwrap().canonicalize().unwrap(), ws.home().canonicalize().unwrap().join("ca").join("clients"));
     assert!(std::fs::read_to_string(bundle).unwrap().ends_with("MIRAGE\n-----END CERTIFICATE-----\n"));
 }
 
