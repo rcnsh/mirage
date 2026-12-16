@@ -490,6 +490,6 @@ fn mcp_remove_page_names_which_rule_at_a_shared_url() {
     assert!(refusal.contains("2 pages") && refusal.contains("exact") && refusal.contains("prefix"), "the choices are listed: {refusal}");
     assert_eq!(replies[4]["result"]["isError"], true, "{:?}", replies[4]);
     assert_eq!(tool_text(&replies[5]), json!({"removed": url, "match": "prefix"}));
-    let left = mirage_core::load_environment(&ws.home().join("environments/shared")).unwrap();
+    let left = mirage_core::load_environment(ws.home().join("environments/shared")).unwrap();
     assert_eq!(left.tampered.iter().map(|p| p.match_kind).collect::<Vec<_>>(), [mirage_core::environment::MatchKind::Exact], "only the prefix went: {}", yaml());
 }
