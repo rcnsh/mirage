@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use rune::{AppSpec, Chrome, Cx, El, Tx, row, text};
+use rune::{Anim, AppSpec, Chrome, Cx, El, Tx, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, Kit, Placement, Tooltip, TooltipAppearance, TooltipStyle};
 
@@ -34,7 +34,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     ui::context::view(s, &k, &mut layer);
     screens::run_sheet::view(s, &k, &mut layer);
     let main = rune::col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(gateway_bar(s, &k, &mut layer)).child(rune::col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
-    let title = text(s.screen.title()).key("title").font(theme::display(fk.ty.ui_medium)).color(fk.c.text_base).truncate();
+    // The title snaps to the new screen's name: springing its frame between names of different
+    // widths made it slide and squash on every switch.
+    let title = text(s.screen.title()).key("title").font(theme::display(fk.ty.ui_medium)).color(fk.c.text_base).truncate().frame_motion(Anim::INSTANT);
     let split = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &fk))
         .toolbar(Toolbar::new().center(title).label(s.screen.title()))
