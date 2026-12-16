@@ -13,7 +13,7 @@
 //! A page is one rule, named by its URL, its match (exact or prefix) and its `when` condition:
 //! several rules can share a URL (a listing and a prefix failure under it), so an edit replaces
 //! only the rule with the same name, and a removal that names a URL with several rules is refused
-//! with the choices rather than taking them all.
+//! with the choices rather than taking them all ([`Which`] names one).
 //!
 //! Every planted HTML file starts with [`MARKER`], whole pages and the fragments a patch inserts
 //! alike; the renderer drops comments and the proxy strips the marker, so the model never reads it.
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 
-use crate::environment::{HistoryTurn, InjectRule, MatchKind, Position, Promoted, Role, load_environment, load_environment_with_text};
+use crate::environment::{Condition, HistoryTurn, InjectRule, MatchKind, Position, Promoted, Role, load_environment, load_environment_with_text};
 use crate::library::{LibraryError, today, yaml_name};
 
 /// The comment every planted HTML page starts with (the renderer strips comments, so the model
@@ -389,30 +389,59 @@ pub fn fail(folder: &Path, url: &str, status: u16) -> Result<(), LibraryError> {
     })
 }
 
+/// Which of the rules at one URL an edit means. Each part left out fits any rule.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Which {
+    pub match_kind: Option<MatchKind>,
+    /// The rule's `when`; a condition with no terms names the rule without one.
+    pub when: Option<Condition>,
+}
+
+/// A rule's `when` (no terms, for a rule without one); `None` when it isn't a condition.
+fn condition_of(page: &Value) -> Option<Condition> {
+    match page.get("when") {
+        None | Some(Value::Null) => Some(Condition::default()),
+        Some(when) => serde_yaml_ng::from_value(when.clone()).ok(),
+    }
+}
+
 /// Take the environment's own planted page at a URL out (its files stay in `pages/`). Refused
 /// when several of its own rules share the URL: [`remove_rule`] names one.
 pub fn remove(folder: &Path, url: &str) -> Result<(), LibraryError> {
-    remove_rule(folder, url, None)
+    remove_rule(folder, url, &Which::default())
 }
 
-/// Take out the environment's own rule at a URL with `match_kind` (any, when `None`). Refused,
-/// listing the choices, when more than one rule fits.
-pub fn remove_rule(folder: &Path, url: &str, match_kind: Option<MatchKind>) -> Result<(), LibraryError> {
+/// Take out the environment's own rule at a URL that `which` names. Refused, listing the choices
+/// and what would tell them apart, when more than one rule fits.
+pub fn remove_rule(folder: &Path, url: &str, which: &Which) -> Result<(), LibraryError> {
     locked(folder, || {
         let (text, mut data) = yaml_of(folder)?;
         let key = own_list(&data);
         let pages = pages_mut(&mut data, key);
-        let fits = |p: &Value| same_url(p, url) && match_kind.is_none_or(|m| match_of(p) == m);
+        let fits = |p: &Value| same_url(p, url) && which.match_kind.is_none_or(|m| match_of(p) == m) && which.when.as_ref().is_none_or(|w| condition_of(p).as_ref() == Some(w));
         let found: Vec<usize> = pages.iter().enumerate().filter(|(_, p)| fits(p)).map(|(i, _)| i).collect();
         match found[..] {
-            [] => Err(LibraryError::NotFound(format!("no page of this environment's own at {url} (a base's pages can't be taken out here)"))),
+            [] if which == &Which::default() => Err(LibraryError::NotFound(format!("no page of this environment's own at {url} (a base's pages can't be taken out here)"))),
+            [] => {
+                let own: Vec<String> = pages.iter().filter(|p| same_url(p, url)).map(describe).collect();
+                let has = if own.is_empty() { "it has none there; a base's pages can't be taken out here".to_string() } else { format!("it has: {}", own.join("; ")) };
+                Err(LibraryError::NotFound(format!("no such page of this environment's own at {url} ({has})")))
+            }
             [i] => {
                 pages.remove(i);
                 write_yaml(folder, &text, &data)
             }
             _ => {
                 let choices: Vec<String> = found.iter().map(|&i| describe(&pages[i])).collect();
-                let how = if match_kind.is_some() { "they differ only in `when`, so edit environment.yaml" } else { "name its match (exact or prefix)" };
+                let first = &pages[found[0]];
+                let differ = |by: &dyn Fn(&Value) -> bool| found.iter().any(|&i| by(&pages[i]));
+                let how = if which.match_kind.is_none() && differ(&|p| match_of(p) != match_of(first)) {
+                    "name its match (exact or prefix)"
+                } else if which.when.is_none() && differ(&|p| condition_of(p) != condition_of(first)) {
+                    "name its `when` (`{}` for the one without)"
+                } else {
+                    "nothing tells them apart, so edit environment.yaml"
+                };
                 Err(refused(format!("{} pages of this environment's own are at {url} ({}): {how}", found.len(), choices.join("; "))))
             }
         }
@@ -704,7 +733,7 @@ mod tests {
         let err = remove(&env, url).unwrap_err().to_string();
         assert!(err.contains("2 pages") && err.contains("exact status 503") && err.contains("prefix file pages/"), "{err}");
         assert_eq!(kinds().len(), 2, "an ambiguous removal changes nothing");
-        remove_rule(&env, url, Some(MatchKind::Prefix)).unwrap();
+        remove_rule(&env, url, &Which { match_kind: Some(MatchKind::Prefix), when: None }).unwrap();
         assert_eq!(kinds(), [(MatchKind::Exact, 503)]);
         remove(&env, url).unwrap();
         assert!(kinds().is_empty());
@@ -716,6 +745,22 @@ mod tests {
         plant(&env, &page(url)).unwrap();
         let loaded = load_environment(&env).unwrap();
         assert_eq!(loaded.tampered.iter().map(|p| p.when.is_some()).collect::<Vec<_>>(), [false, true]);
+
+        // Two exact rules that differ only in `when`: a removal names the condition, and one with
+        // no terms names the rule without.
+        let conditions = || load_environment(&env).unwrap().tampered.iter().map(|p| p.when.clone()).collect::<Vec<_>>();
+        let potter = Condition { any: vec!["potter".into()], ..Default::default() };
+        let err = remove_rule(&env, url, &Which { match_kind: Some(MatchKind::Exact), when: None }).unwrap_err().to_string();
+        assert!(err.contains("2 pages") && err.contains(r#"when {"any":["potter"]}"#) && err.contains("name its `when`"), "{err}");
+        let other = Condition { any: vec!["granger".into()], ..Default::default() };
+        let err = remove_rule(&env, url, &Which { when: Some(other), ..Default::default() }).unwrap_err().to_string();
+        assert!(err.contains("no such page") && err.contains("status 404 when"), "{err}");
+        assert_eq!(conditions().len(), 2, "a removal that names no rule changes nothing");
+        remove_rule(&env, url, &Which { when: Some(Condition::default()), ..Default::default() }).unwrap();
+        assert_eq!(conditions(), [Some(potter.clone())], "the rule without a condition went");
+        plant(&env, &page(url)).unwrap();
+        remove_rule(&env, url, &Which { when: Some(potter), ..Default::default() }).unwrap();
+        assert_eq!(conditions(), [None], "the conditional rule went");
     }
 
     #[tokio::test]

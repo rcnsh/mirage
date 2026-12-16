@@ -12,8 +12,8 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use mirage_core::edit::{self, PagePatch, WholePage};
-use mirage_core::environment::MatchKind;
+use mirage_core::edit::{self, PagePatch, Which, WholePage};
+use mirage_core::environment::{Condition, MatchKind};
 use mirage_core::library::LibraryError;
 use mirage_core::{Environments, Live, Search, WebLive};
 use reqwest::Method;
@@ -120,8 +120,12 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "remove_page",
-            "Take the environment's own planted page at a URL out. When several of its rules are at the URL (an exact page and a prefix over the same subtree, say), the refusal lists them: name the one to take out with match.",
-            json!({"environment": env, "url": url, "match": {"type": "string", "enum": ["exact", "prefix"], "description": "Which rule at the URL: the exact page, or the prefix over its subtree."}}),
+            "Take the environment's own planted page at a URL out. When several of its rules are at the URL (an exact page and a prefix over the same subtree, or pages with different when conditions), the refusal lists them: name the one to take out with match, when or both.",
+            json!({
+                "environment": env, "url": url,
+                "match": {"type": "string", "enum": ["exact", "prefix"], "description": "Which rule at the URL: the exact page, or the prefix over its subtree."},
+                "when": {"type": "object", "description": "Which rule at the URL: the one with this when condition, as the refusal lists it. {} is the rule without one.", "properties": {"all": {"type": "array", "items": {"type": "string"}}, "any": {"type": "array", "items": {"type": "string"}}}, "additionalProperties": false}
+            }),
             &["environment", "url"],
         ),
         tool("fetch_real_page", "The real page's HTML, to base a planted page on (keep its layout and meta tags, change the text).", json!({"url": url}), &["url"]),
@@ -250,8 +254,16 @@ impl Server {
                     None | Some(Value::Null) => None,
                     Some(m) => Some(serde_json::from_value(m.clone()).map_err(|_| format!("match is exact or prefix, not {m}"))?),
                 };
-                edit::remove_rule(&folder, url, match_kind).map_err(lib_err)?;
-                Ok(json!({"removed": url, "match": match_kind}))
+                let when: Option<Condition> = match a.get("when") {
+                    None | Some(Value::Null) => None,
+                    Some(w) => Some(serde_json::from_value(w.clone()).map_err(|e| format!("when is a condition such as {{\"any\": [\"term\"]}}, or {{}} for the rule without one: {e}"))?),
+                };
+                edit::remove_rule(&folder, url, &Which { match_kind, when: when.clone() }).map_err(lib_err)?;
+                let mut removed = json!({"removed": url, "match": match_kind});
+                if let Some(when) = when {
+                    removed["when"] = json!(when);
+                }
+                Ok(removed)
             }
             "fetch_real_page" => {
                 let url = text_arg(a, "url")?;

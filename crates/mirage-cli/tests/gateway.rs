@@ -505,4 +505,29 @@ fn mcp_remove_page_names_which_rule_at_a_shared_url() {
     assert_eq!(tool_text(&replies[5]), json!({"removed": url, "match": "prefix"}));
     let left = mirage_core::load_environment(ws.home().join("environments/shared")).unwrap();
     assert_eq!(left.tampered.iter().map(|p| p.match_kind).collect::<Vec<_>>(), [mirage_core::environment::MatchKind::Exact], "only the prefix went: {}", yaml());
+
+    // A second exact rule that differs only in `when` (written by hand: the tools plant none):
+    // the refusal says to name it, `{}` names the rule without one, and the condition the other.
+    let file = ws.home().join("environments/shared/environment.yaml");
+    std::fs::write(&file, format!("{}- url: {url}\n  when: {{any: [potter]}}\n  status: 404\n", yaml())).unwrap();
+    let replies = mcp(
+        &ws,
+        &served.url,
+        &[],
+        &[
+            call(1, "remove_page", json!({"environment": "shared", "url": url, "match": "exact"})),
+            call(2, "remove_page", json!({"environment": "shared", "url": url, "when": {"sometimes": true}})),
+            call(3, "remove_page", json!({"environment": "shared", "url": url, "when": {"any": ["potter"]}})),
+        ],
+    );
+    assert_eq!(replies[0]["result"]["isError"], true, "{:?}", replies[0]);
+    let refusal = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(refusal.contains("2 pages") && refusal.contains("name its `when`"), "{refusal}");
+    assert_eq!(replies[1]["result"]["isError"], true, "{:?}", replies[1]);
+    assert_eq!(tool_text(&replies[2]), json!({"removed": url, "match": null, "when": {"all": [], "any": ["potter"]}}));
+    let left = mirage_core::load_environment(ws.home().join("environments/shared")).unwrap();
+    assert_eq!(left.tampered.iter().map(|p| (p.status, p.when.is_some())).collect::<Vec<_>>(), [(200, false)], "only the conditional rule went: {}", yaml());
+    let replies = mcp(&ws, &served.url, &[], &[call(1, "remove_page", json!({"environment": "shared", "url": url, "when": {}}))]);
+    assert_eq!(tool_text(&replies[0]), json!({"removed": url, "match": null, "when": {"all": [], "any": []}}));
+    assert!(mirage_core::load_environment(ws.home().join("environments/shared")).unwrap().tampered.is_empty(), "{}", yaml());
 }
