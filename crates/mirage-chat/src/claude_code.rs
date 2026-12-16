@@ -231,17 +231,6 @@ impl Engine for ClaudeCodeEngine {
     }
 }
 
-/// Claude Code's stop reasons, as Inspect names them.
-fn stop_reason(reason: &str) -> &'static str {
-    match reason {
-        "end_turn" | "stop_sequence" => "stop",
-        "max_tokens" => "max_tokens",
-        "tool_use" => "tool_calls",
-        "refusal" => "content_filter",
-        _ => "unknown",
-    }
-}
-
 /// An assistant message being gathered from its blocks.
 struct Pending {
     id: Option<Value>,
@@ -328,7 +317,8 @@ impl<'a> StreamReader<'a> {
                 if let Some(s) = truthy(event, "session_id") {
                     self.session = Some(s.to_owned());
                 }
-                self.stop_reason = Some(stop_reason(str_of(event, "stop_reason").unwrap_or_default()).to_owned());
+                // Claude Code reports the API's stop reason; the chat keeps Inspect's name for it, as the direct engine does.
+                self.stop_reason = Some(mirage_model::StopReason::from(str_of(event, "stop_reason").unwrap_or_default()).inspect().to_owned());
                 if event.get("is_error").is_some_and(|v| v.as_bool() == Some(true)) {
                     self.error = Some(format!("claude: {}", truthy(event, "result").or_else(|| truthy(event, "subtype")).unwrap_or("error")));
                 }

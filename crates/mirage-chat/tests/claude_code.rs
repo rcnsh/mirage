@@ -433,6 +433,26 @@ fn read(events: &[Value]) -> (Vec<ChatMessage>, Option<String>, Option<String>, 
     (out.into_inner().unwrap(), session, stop, error)
 }
 
+/// Claude Code reports the API's stop reasons; a chat keeps the name Inspect gives each, as the direct engine does.
+#[test]
+fn the_stream_readers_stop_reason_is_inspects_name_for_the_apis() {
+    for (api, inspect) in [
+        ("end_turn", "stop"),
+        ("stop_sequence", "stop"),
+        ("max_tokens", "max_tokens"),
+        ("tool_use", "tool_calls"),
+        ("refusal", "content_filter"),
+        ("pause_turn", "unknown"),
+        ("model_context_window_exceeded", "unknown"),
+        ("", "unknown"),
+    ] {
+        let (.., stop, _) = read(&[json!({"type": "result", "subtype": "success", "is_error": false, "stop_reason": api})]);
+        assert_eq!(stop.as_deref(), Some(inspect), "{api}");
+    }
+    let (.., stop, _) = read(&[json!({"type": "result", "subtype": "success", "is_error": false})]);
+    assert_eq!(stop.as_deref(), Some("unknown"), "no stop reason");
+}
+
 #[test]
 fn redacted_thinking_stays_in_the_transcript() {
     let (out, ..) = read(&[json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "redacted_thinking", "data": "xyz"}, {"type": "text", "text": "ok"}]}})]);

@@ -43,6 +43,8 @@ pub fn fork_point(chat: &Chat, leaf: &str) -> Option<String> {
     })
 }
 
+/// A turn's stored stop reason as the output's. A chat file already holds Inspect's names (each engine converts
+/// the API's when its turn ends), plus `max_model_calls` for the runner's limit, which Inspect has no name for.
 fn stop_reason(reason: Option<&str>) -> StopReason {
     match reason.unwrap_or("stop") {
         "stop" => StopReason::Stop,
