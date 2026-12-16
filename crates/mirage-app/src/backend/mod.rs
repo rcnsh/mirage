@@ -454,7 +454,7 @@ impl Backend {
         let gateway = self.running_gateway()?;
         let rule = gateway.sessions().into_iter().find(|r| r.session.id == session).and_then(|r| r.rule).ok_or_else(|| format!("no environment is attached to {session}"))?;
         let source = gateway.rules().into_iter().find(|r| r.id == rule).map(|r| r.environment).ok_or("the rule on that conversation went away")?;
-        let turns: Vec<mirage_core::HistoryTurn> = serde_json::from_value(serde_json::to_value(gateway.history(session).unwrap_or_default()).map_err(err)?).map_err(err)?;
+        let turns = gateway.history(session).unwrap_or_default().into_iter().map(history_turn).collect::<Result<Vec<_>, _>>()?;
         let (past, prompt) = mirage_core::edit::split_conversation(&turns).ok_or("the conversation has no user message to ask")?;
         let library = self.library();
         library.folder(name).map_err(err)?;
@@ -1061,6 +1061,17 @@ impl Backend {
     }
 }
 
+/// A turn of a conversation the gateway kept, as an eval's history replays it: a client's
+/// message is a user's or an assistant's, and any other can't be replayed.
+fn history_turn(t: mirage_gateway::Turn) -> Result<mirage_core::HistoryTurn, String> {
+    let role = match t.role.as_str() {
+        "user" => mirage_core::Role::User,
+        "assistant" => mirage_core::Role::Assistant,
+        other => return Err(format!("unknown variant `{other}`, expected `user` or `assistant`")),
+    };
+    Ok(mirage_core::HistoryTurn { role, text: t.text })
+}
+
 /// The search `settings` and the keys pick. Before the keys are read, a chosen search that needs
 /// one waits for it (its searches fail and nothing is recorded) rather than recording keyless
 /// results the user didn't choose.
@@ -1211,6 +1222,14 @@ mod tests {
         assert_eq!(b.search(), Search::Keyless, "a saved key doesn't keep Brave on once Yahoo (no key) is picked");
         assert_eq!(b.gateway_info().phase, Phase::Paused, "no restart");
         b.shutdown();
+    }
+
+    #[test]
+    fn a_conversations_turns_replay_as_an_evals_history() {
+        let turn = |role: &str| mirage_gateway::Turn { role: role.into(), text: "hi".into() };
+        assert_eq!(history_turn(turn("assistant")).unwrap(), mirage_core::HistoryTurn { role: mirage_core::Role::Assistant, text: "hi".into() });
+        assert_eq!(history_turn(turn("user")).unwrap().role, mirage_core::Role::User);
+        assert!(history_turn(turn("system")).unwrap_err().contains("`system`"));
     }
 
     #[test]
