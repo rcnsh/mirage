@@ -9,9 +9,10 @@ use base64::engine::general_purpose::STANDARD as B64;
 use mirage_core::os::resolve;
 use mirage_core::urls::urlsplit;
 use mirage_gateway::clientenv::{Existing, Format, ca_files, claude_settings, client_env, connection_in_url, connection_url, is_loopback, new_session, render};
-use mirage_gateway::home::{API_URL, default_upstream, load_token, mirage_home, token_path};
+use mirage_gateway::home::{default_upstream, load_token, mirage_home, token_path};
 use mirage_gateway::proxy::session_from_proxy_auth;
 use mirage_gateway::{Gateway, GatewayConfig, StartError};
+use mirage_model::names::API_URL;
 use serde_json::{Value, json};
 
 const GW: &str = "http://127.0.0.1:8790";

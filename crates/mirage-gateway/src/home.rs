@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-
-pub const API_URL: &str = "https://api.anthropic.com";
+use mirage_model::names::API_URL;
 
 pub fn process_env() -> HashMap<String, String> {
     std::env::vars().collect()
