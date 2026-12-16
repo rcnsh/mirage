@@ -29,28 +29,35 @@ pub const CONVERSATION_TABS: [&str; 2] = ["Transcript", "Web log"];
 /// How long a Copy button reads "Copied", in ticks (seconds).
 const COPIED_TICKS: u64 = 2;
 
+/// Reads the gateway's lists, and the conversation shown (its web log, and its transcript while
+/// that tab shows). One call takes them all, from one gateway.
 pub fn refresh(s: &mut State) {
+    follow_gateway(s);
     if s.connections.loading {
         return;
     }
     s.connections.loading = true;
     let (selected, conversation) = (s.connections.selected.clone(), s.connections.conversation.clone());
-    let asked = (selected, conversation.clone());
+    let asked = (selected.clone(), conversation.clone());
+    let transcript = s.connections.tab == 0;
+    let used_before = selected.as_deref().map(|n| conversation_count(s, n));
     s.net(
         move |b| {
             if !b.gateway_info().running() {
                 return Ok(None); // the detail says why
             }
-            let status = parse::<GatewayStatus>("status", b.gateway_status()?)?;
+            // The status carries the rules, so they aren't asked for again.
+            let status = b.gateway_status()?;
+            let rules = parse::<Vec<Rule>>("rules", status.get("rules").cloned().unwrap_or_default())?;
+            let status = parse::<GatewayStatus>("status", status)?;
             let connections = parse::<Vec<ConnectionRow>>("connections", b.connections()?)?;
-            let rules = parse::<Vec<Rule>>("rules", b.rules()?)?;
             let sessions = parse::<Vec<Session>>("sessions", b.sessions()?)?;
-            // Only the conversation level shows a web log.
+            // Only the conversation level shows a web log (and marks planted pages in its transcript).
             let events = match &conversation {
                 Some(c) => parse::<Vec<WebEvent>>("events", b.events_for(Some(c))?)?,
                 None => Vec::new(),
             };
-            let transcript = conversation.map(|c| b.transcript(&c).map(|v| crate::model::api_messages(&v)));
+            let transcript = conversation.filter(|_| transcript).map(|c| b.transcript(&c).map(|v| crate::model::api_messages(&v)));
             Ok(Some((status, connections, rules, sessions, events, transcript)))
         },
         move |s, _, r| {
@@ -84,9 +91,13 @@ pub fn refresh(s: &mut State) {
                     }
                     c.error = None;
                     if c.selected.is_none() {
-                        c.selected = Some(c.connections.first().map_or_else(|| EVERY_CLIENT.to_owned(), |x| x.name.clone()));
-                        seed_attach(s);
-                        load_setup(s);
+                        let first = c.connections.first().map_or_else(|| EVERY_CLIENT.to_owned(), |x| x.name.clone());
+                        shown(s, &first);
+                    } else if let (Some(name), Some(0)) = (s.connections.selected.clone(), used_before)
+                        && conversation_count(s, &name) > 0
+                    {
+                        // Its first client just arrived: the conversations come first now.
+                        s.connections.setup_folded = true;
                     }
                 }
                 Err(e) => c.error = Some(e),
@@ -103,17 +114,46 @@ pub fn refresh(s: &mut State) {
     );
 }
 
+/// How many conversations connection `name` has had.
+fn conversation_count(s: &State, name: &str) -> usize {
+    let c = &s.connections;
+    if name == EVERY_CLIENT { c.loose.len() } else { c.connections.iter().find(|x| x.name == name).map_or(0, |x| x.conversations.len()) }
+}
+
+/// The setup names the gateway's port (and its proxy's): when the gateway moved or stopped, the
+/// one shown is out of date, so it goes and is asked for again.
+fn follow_gateway(s: &mut State) {
+    let now = (s.gw.port, s.gw.proxy_port, s.gw.running());
+    let c = &mut s.connections;
+    if c.setup_gateway == Some(now) {
+        return;
+    }
+    let first = c.setup_gateway.is_none();
+    c.setup_gateway = Some(now);
+    if !first && c.selected.is_some() {
+        load_setup(s);
+    }
+}
+
 /// Shows connection `name` ([`EVERY_CLIENT`] for clients with none), at the connection level.
 pub fn select(s: &mut State, name: &str) {
+    shown(s, name);
+    refresh(s);
+}
+
+/// Puts connection `name` on screen, with its own forms and setup, without asking the gateway
+/// for its lists.
+fn shown(s: &mut State, name: &str) {
     let c = &mut s.connections;
     c.selected = Some(name.to_owned());
     c.actions = MenuState::default();
     c.message = None;
     c.made_eval = None;
     leave_conversation_state(s);
+    // A connection a client has used shows its conversations first, and its setup a click away.
+    s.connections.setup_folded = conversation_count(s, name) > 0;
     seed_attach(s);
     load_setup(s);
-    refresh(s);
 }
 
 /// Drills into conversation `id` of the connection shown.
@@ -225,19 +265,15 @@ fn conversation_rule(s: &State, id: &str) -> Option<(Rule, bool)> {
     }
 }
 
+/// Asks for the selected connection's setup, dropping the one shown: Copy waits for it, so it
+/// never copies another connection's lines or an old port.
 fn load_setup(s: &mut State) {
+    s.connections.setup_for.bump();
+    s.connections.setup = None;
     let Some(name) = s.connections.selected.clone().filter(|n| n != EVERY_CLIENT) else {
-        s.connections.setup = None;
         return;
     };
-    s.net(
-        move |b| b.client_setup(&name),
-        |s, _, r| {
-            if s.connections.selected.as_deref() == r.as_ref().ok().map(|x| x.connection.as_str()) || r.is_err() {
-                s.connections.setup = Some(r);
-            }
-        },
-    );
+    s.net_for(|s| s.connections.setup_for, move |b| b.client_setup(&name), |s, _, r| s.connections.setup = Some(r));
 }
 
 fn done(s: &mut State, r: Result<String, String>) {
@@ -425,9 +461,10 @@ fn just_copied(s: &State, what: &str) -> bool {
 /// Copies connection `name`'s setup for client `kind` (an index into [`CLIENTS`]) without
 /// selecting it: the right-click and ⋯ menus' Copy items. The connection's row says "Copied".
 fn copy_setup(s: &mut State, name: String, kind: usize) {
+    let asked = name.clone();
     s.net(
         move |b| b.client_setup(&name),
-        move |s, _, r| match r {
+        move |s, tx, r| match r {
             Ok(x) => {
                 let text = match kind {
                     0 => x.claude,
@@ -437,7 +474,8 @@ fn copy_setup(s: &mut State, name: String, kind: usize) {
                 };
                 copy(s, text, format!("row:{}", x.connection));
             }
-            Err(e) => s.connections.message = Some(Err(e)),
+            // Not on the detail: it may show another connection.
+            Err(e) => s.show_notice(tx, format!("Couldn't copy {asked}'s setup: {e}")),
         },
     );
 }
@@ -468,6 +506,9 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     ld = ld.item(entry("connection-every-client".into(), EVERY_CLIENT, "Default".into(), conversations(c.loose.len()), c.everyone.as_ref(), None));
     if c.new_open {
         new_dialog(s, k, layer);
+    }
+    if let Some(name) = &c.removing {
+        remove_dialog(s, k, layer, name);
     }
     let detail = detail(s, k, layer);
     ld.detail_scrolls("connections-scroll", detail).build(k)
@@ -501,6 +542,49 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .child(Button::new("Create").variant(ButtonVariant::Contrast).on_press(|s: &mut State| create(s)).build(k).key("new-connection")),
         )
         .on_close(|s: &mut State| s.connections.new_open = false)
+        .build(k, layer);
+}
+
+/// Asks before Remove: the connection's conversations, the environments attached to it and to
+/// them, and their web logs all go, and none of it comes back.
+fn remove_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str) {
+    let c = &s.connections;
+    let conversations = c.connections.iter().find(|x| x.name == name).map(|x| x.conversations.clone()).unwrap_or_default();
+    let own = conversations.iter().filter(|x| x.rule.is_some()).count();
+    let attached = c.connections.iter().find(|x| x.name == name).is_some_and(|x| x.rule.is_some());
+    let mut goes = vec![match conversations.len() {
+        0 => "It has no conversations yet.".to_owned(),
+        1 => "Its conversation and that conversation's web log go with it.".to_owned(),
+        n => format!("Its {n} conversations and their web logs go with it."),
+    }];
+    if attached || own > 0 {
+        goes.push("So do the environments attached to it and to its conversations (the environments stay in the library).".to_owned());
+    }
+    goes.push("A client still started with it makes it again, empty, on its next request.".to_owned());
+    let gone = name.to_owned();
+    Dialog::new("remove-connection-dialog", format!("Remove {name}?"))
+        .open(true)
+        .body_padded(true)
+        .width(440.0)
+        .fit()
+        .description(goes.join(" "))
+        .footer(
+            row()
+                .gap(8.0)
+                .child(ui::spacer())
+                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.connections.removing = None).build(k).key("remove-connection-cancel"))
+                .child(
+                    Button::new("Remove")
+                        .variant(ButtonVariant::Danger)
+                        .on_press(move |s: &mut State| {
+                            s.connections.removing = None;
+                            remove(s, gone.clone())
+                        })
+                        .build(k)
+                        .key("remove-connection-confirm"),
+                ),
+        )
+        .on_close(|s: &mut State| s.connections.removing = None)
         .build(k, layer);
 }
 
@@ -545,9 +629,9 @@ fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Ru
     }
     if !every {
         let gone = name.to_owned();
-        menu = menu.separator().item(MenuItem::new("Remove").key(format!("{prefix}connection-remove")).danger(true).on_select(move |s: &mut State| {
+        menu = menu.separator().item(MenuItem::new("Remove…").key(format!("{prefix}connection-remove")).danger(true).on_select(move |s: &mut State| {
             close(s);
-            remove(s, gone.clone())
+            s.connections.removing = Some(gone.clone());
         }));
     }
     menu
@@ -772,14 +856,21 @@ fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule
 
 fn setup_panel(s: &State, k: &Kit, conversations: &[Session]) -> El {
     let c = &s.connections;
-    let mut p = ui::panel(k)
-        .key("setup-panel")
-        .child(ui::title(k, "Connect a client"))
-        .child(SegmentedControl::new(&CLIENTS, Some(c.client_kind)).label("Client").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.client_kind = i).build(k).key("client-kind"));
+    let selected = c.selected.clone().unwrap_or_default();
+    let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, "Connect a client")).child(ui::spacer());
+    if !conversations.is_empty() {
+        let (label, key) = if c.setup_folded { ("Show setup", "setup-show") } else { ("Hide setup", "setup-hide") };
+        head = head.child(Button::new(label).variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.connections.setup_folded = !s.connections.setup_folded).build(k).key(key));
+    }
+    let mut p = ui::panel(k).key("setup-panel").child(head);
+    if c.setup_folded && !conversations.is_empty() {
+        return p.child(connection_status(k, &selected, conversations));
+    }
+    p = p.child(SegmentedControl::new(&CLIENTS, Some(c.client_kind)).label("Client").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.client_kind = i).build(k).key("client-kind"));
     let setup = match &c.setup {
-        None => return p.child(ui::faint(k, "Loading…")),
+        Some(Ok(x)) if x.connection == selected => x.clone(),
         Some(Err(e)) => return p.child(ui::error(k, e)),
-        Some(Ok(x)) => x.clone(),
+        _ => return p.child(ui::faint(k, "Loading…").key("setup-loading")),
     };
     let (lead, body, note, extra) = match c.client_kind {
         0 => (
@@ -1018,8 +1109,18 @@ fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, con
     body = body.child(web);
 
     // Transcript or web log, one at a time, in the page's own scroll.
-    body = body
-        .child(SegmentedControl::new(&CONVERSATION_TABS, Some(c.tab)).label("Show").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| s.connections.tab = i).build(k).key("conversation-tabs"));
+    body = body.child(
+        SegmentedControl::new(&CONVERSATION_TABS, Some(c.tab))
+            .label("Show")
+            .as_tabs()
+            .fit()
+            .on_pick(|s: &mut State, i, _: &mut Tx| {
+                s.connections.tab = i;
+                refresh(s);
+            })
+            .build(k)
+            .key("conversation-tabs"),
+    );
     body = body.child(if c.tab == 0 { transcript_view(s, k) } else { web_log(s, k) });
     if c.eval_open {
         eval_dialog(s, k, layer, x.id.clone());

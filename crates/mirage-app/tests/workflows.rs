@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use mirage_app::app::view;
 use mirage_app::backend::{Backend, Options};
 use mirage_app::bridge::{Bridge, Held, Update};
-use mirage_app::screens::{environments, settings};
+use mirage_app::scenes::SCENES;
+use mirage_app::screens::{connections, environments, settings};
 use mirage_app::settings::Settings;
 use mirage_app::state::{Screen, State};
 use rune::{Env, Runtime};
@@ -315,4 +316,126 @@ fn a_preview_opens_where_it_can_be_seen() {
         app.click("environment-tabs/segments/segment0");
         assert!(app.rt.find("yaml").is_some(), "and the editor is a tab away");
     }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Connections on a running gateway (on free local ports, no proxy) with connections `a` and `b`.
+fn connections_app() -> App {
+    let mut settings = Settings::default();
+    settings.gateway.port = free_port();
+    settings.gateway.proxy_port = 0;
+    let mut app = App::new(settings, (1280.0, 800.0), Screen::Connections);
+    app.backend.start_gateway().unwrap();
+    for name in ["a", "b"] {
+        app.backend.connection_add(name).unwrap();
+    }
+    app.act(|s| {
+        s.refresh_gateway_info();
+        s.enter(Screen::Connections);
+    });
+    app.run_all();
+    assert!(app.rt.state.gw.running(), "{:?}", app.rt.state.gw);
+    app
+}
+
+fn setup_of(app: &App) -> Option<Result<mirage_app::backend::ClientSetup, String>> {
+    app.rt.state.connections.setup.clone()
+}
+
+#[test]
+fn copy_waits_for_the_selected_connections_setup() {
+    let mut app = connections_app();
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    assert!(matches!(setup_of(&app), Some(Ok(x)) if x.connection == "a"));
+    assert!(app.rt.find("setup-copy").is_some());
+    // A is slow, B quick: while B loads nothing can be copied, and A's late answer (even a
+    // failure) lands nowhere.
+    app.act(|s| connections::select(s, "b"));
+    let slow_a = app.held.len() - 1;
+    app.act(|s| connections::select(s, "a"));
+    app.act(|s| connections::select(s, "b"));
+    assert!(app.rt.find("setup-copy").is_none(), "no Copy while B's setup loads");
+    assert!(app.rt.find("setup-loading").is_some());
+    let quick_b = app.held.len() - 1;
+    app.run(quick_b);
+    assert!(matches!(setup_of(&app), Some(Ok(x)) if x.connection == "b"));
+    app.held.refuse(slow_a, "the worker stopped");
+    app.deliver();
+    app.run_all();
+    assert!(matches!(setup_of(&app), Some(Ok(x)) if x.connection == "b"), "{:?}", setup_of(&app));
+}
+
+#[test]
+fn a_gateway_on_another_port_gets_a_new_setup() {
+    let mut app = connections_app();
+    app.act(|s| connections::select(s, "b"));
+    app.run_all();
+    let first = app.rt.state.gw.port;
+    assert!(matches!(setup_of(&app), Some(Ok(x)) if x.base_url.contains(&format!(":{first}/"))));
+    let mut moved = app.backend.settings();
+    moved.gateway.port = free_port();
+    let second = moved.gateway.port;
+    app.backend.apply_settings(moved).unwrap();
+    // The ticker notices the gateway moved, and Connections asks again with B still selected.
+    app.act(|s| {
+        s.on_tick();
+        s.on_tick();
+    });
+    assert!(app.rt.find("setup-copy").is_none(), "the old port can't be copied while the new setup loads");
+    app.run_all();
+    assert_eq!(app.rt.state.gw.port, second);
+    assert!(matches!(setup_of(&app), Some(Ok(x)) if x.connection == "b" && x.base_url.contains(&format!(":{second}/"))), "{:?}", setup_of(&app));
+}
+
+#[test]
+fn remove_asks_first() {
+    let mut app = connections_app();
+    let (x, y) = app.rt.find("connection-a").expect("its row");
+    app.rt.secondary_down(x, y);
+    app.rt.secondary_up(x, y);
+    for _ in 0..30 {
+        app.rt.frame(DT);
+    }
+    app.click("menu-connection-remove");
+    assert_eq!(app.rt.state.connections.removing.as_deref(), Some("a"));
+    assert!(app.held.is_empty(), "nothing is removed yet");
+    assert!(app.texts().iter().any(|t| t == "Remove a?"), "{:?}", app.texts());
+    app.click("remove-connection-cancel");
+    assert!(app.rt.state.connections.removing.is_none());
+    app.run_all();
+    assert!(app.rt.state.connections.connections.iter().any(|c| c.name == "a"), "Cancel keeps it");
+    app.act(|s| s.connections.removing = Some("a".into()));
+    app.click("remove-connection-confirm");
+    app.run_all();
+    assert!(!app.rt.state.connections.connections.iter().any(|c| c.name == "a"));
+}
+
+/// A scene, changed by `edit` before its first frame.
+fn scene(name: &str, size: (f32, f32), edit: impl FnOnce(&mut State)) -> Runtime<State> {
+    let mut s = State::new(None);
+    let (_, seed) = SCENES.iter().find(|(n, _)| *n == name).expect("scene");
+    seed(&mut s);
+    edit(&mut s);
+    let mut rt = Runtime::new(s, view, size, Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.frame(DT);
+    rt
+}
+
+#[test]
+fn a_used_connection_shows_its_conversations_before_its_setup() {
+    let mut rt = scene("connections", (900.0, 560.0), |s| connections::select(s, "research"));
+    assert!(rt.find("setup-text").is_none(), "folded once a client has used it");
+    let (_, list_y) = rt.find("conversations-panel").expect("conversations");
+    let panel = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("conversations-panel")).unwrap().rect;
+    assert!(panel[1] < 560.0, "the conversations start on screen at 900x560, at {list_y}");
+    rt.click("setup-show");
+    rt.frame(DT);
+    assert!(rt.find("setup-hide").is_some() && rt.find("client-kind").is_some(), "a click away");
+    let rt = scene("connections", (900.0, 560.0), |s| connections::select(s, "terminal"));
+    assert!(rt.find("client-kind").is_some() && rt.find("setup-show").is_none(), "an unused connection shows how to start a client");
 }

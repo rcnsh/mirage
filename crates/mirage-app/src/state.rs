@@ -171,7 +171,20 @@ pub struct ConnectionsScreen {
     pub own_web: usize,
     /// Which of [`crate::screens::connections::CLIENTS`] the setup panel shows.
     pub client_kind: usize,
+    /// The selected connection's setup; None while it loads (no Copy then, so nothing stale is
+    /// copied).
     pub setup: Option<Result<crate::backend::ClientSetup, String>>,
+    /// Moves on when the connection shown or the gateway it is set up for changes, so a setup
+    /// asked for before lands nowhere.
+    pub setup_for: Generation,
+    /// The gateway the setup was made for (port, proxy port, running).
+    pub setup_gateway: Option<(u16, Option<u16>, bool)>,
+    /// The setup panel is folded to one line: a client has used the connection, so its
+    /// conversations matter more than how to start one. Set when a used connection is selected or
+    /// first used.
+    pub setup_folded: bool,
+    /// The connection Remove is asking about.
+    pub removing: Option<String>,
     /// What was copied last (a Copy button's key, or `row:<connection>`) and on which tick, so
     /// that button says "Copied" for a moment.
     pub copied: Option<(String, u64)>,
@@ -352,6 +365,10 @@ impl State {
                 own_web: 0,
                 client_kind: 0,
                 setup: None,
+                setup_for: Generation::default(),
+                setup_gateway: None,
+                setup_folded: false,
+                removing: None,
                 copied: None,
                 message: None,
                 made_eval: None,
