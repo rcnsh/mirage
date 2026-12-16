@@ -22,6 +22,7 @@ use crate::ui::Crumb;
 use crate::ui::context::{self, Target, act, copy};
 use crate::ui::scores::{self, ScoreRow};
 use crate::ui::transcript::{self, Folds};
+use mirage_model::names;
 
 pub fn load(s: &mut State) {
     if s.runs.loading {
@@ -313,7 +314,7 @@ pub fn view(s: &State, k: &Kit) -> El {
                     let rate = |web: &str, key: &str| pct(r.webs.get(web).and_then(|w| w.rate(key)));
                     match col {
                         "environment" => plain(format!("{}{}", r.environment, if r.chat.is_some() { " (chat)" } else { "" }), style.font, style.text),
-                        "model" => plain(short_model(&r.model).to_owned(), style.mono, style.muted),
+                        "model" => plain(names::short(&r.model).to_owned(), style.mono, style.muted),
                         "delta" => {
                             let d = delta_view(r);
                             let (font, color) = match d.weight {
@@ -470,7 +471,7 @@ fn detail(s: &State, k: &Kit) -> El {
     let here = match &s.runs.detail {
         Some(Ok(d)) => {
             let r = &d.summary;
-            let mut t = format!("{} · {}", if r.environment.is_empty() { &file } else { &r.environment }, short_model(&r.model));
+            let mut t = format!("{} · {}", if r.environment.is_empty() { &file } else { &r.environment }, names::short(&r.model));
             if !r.created.is_empty() {
                 t.push_str(&format!(" · {}", short_time(&r.created)));
             }

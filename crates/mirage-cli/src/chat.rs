@@ -137,7 +137,7 @@ pub fn new(chats: &Chats, environment: &Path, model: &str, engine: &str, web: &s
 pub fn list(chats: &Chats) {
     for c in chats.service.list() {
         let running = if c.running > 0 { format!(", {} running", c.running) } else { String::new() };
-        let model = c.model.strip_prefix("anthropic/claude-").unwrap_or(&c.model);
+        let model = mirage_model::names::short(&c.model);
         println!("{}  {}  {model}  {} nodes{running}  {}", c.id, file_name(&c.environment), c.node_count, repr(&c.title));
     }
 }

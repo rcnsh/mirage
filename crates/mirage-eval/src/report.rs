@@ -143,7 +143,7 @@ impl Measure {
     /// What tells this apart from `others` sharing its row label.
     fn label(&self, others: &[&Measure]) -> String {
         let mut parts = Vec::new();
-        let short = |s: &str| s.strip_prefix("anthropic/claude-").unwrap_or(s).to_owned();
+        let short = |s: &str| mirage_model::names::short(s).to_owned();
         if others.iter().any(|o| o.judge != self.judge) {
             parts.push(format!("judge {}", self.judge.as_deref().map_or_else(|| "?".to_owned(), short)));
         }
@@ -175,7 +175,7 @@ pub fn summarize(logs: &[EvalLog]) -> Table {
             .map(str::to_owned)
             .or_else(|| log.eval.metadata.as_ref().and_then(|m| m.get("environment")).and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_else(|| log.eval.task.clone());
-        let model = log.eval.model.strip_prefix("anthropic/claude-").unwrap_or(&log.eval.model);
+        let model = mirage_model::names::short(&log.eval.model);
         let row = rows.entry((format!("{environment}  {model}"), Measure::of(log))).or_default();
         for (web, cell) in web_cells(log) {
             row.entry(web).or_default().merge(cell);

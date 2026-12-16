@@ -18,6 +18,13 @@ pub fn api_id(name: &str) -> Option<String> {
     inspect_name(name).strip_prefix("anthropic/").map(str::to_owned)
 }
 
+/// The name a person writes for `name`, as the CLI and the app show it: `anthropic/claude-opus-5-5`
+/// gives `opus-5-5`. Any other form is kept as it is, `anthropic/x` included (`x` alone would read
+/// back as `anthropic/claude-x`), so [`inspect_name`] of the short name is the model again.
+pub fn short(name: &str) -> &str {
+    name.strip_prefix("anthropic/claude-").unwrap_or(name)
+}
+
 /// Whether Inspect opts a model into thinking-block binding (`thinking-binding-controls-2026-08-01`, adaptive
 /// thinking with `drop_block`), following its capability table: Claude 5.5 Opus, Sonnet and Haiku, Fable and
 /// Mythos from 5.1, any later release, and any `claude-` name it can't place.
@@ -49,6 +56,16 @@ pub fn binds_thinking(api_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_names_read_back_as_the_model() {
+        for (name, shown) in
+            [("anthropic/claude-opus-5-5", "opus-5-5"), ("opus-5-5", "opus-5-5"), ("claude-opus-5-5", "claude-opus-5-5"), ("anthropic/x", "anthropic/x"), ("openai/gpt-x", "openai/gpt-x")]
+        {
+            assert_eq!(short(name), shown);
+            assert_eq!(inspect_name(short(name)), inspect_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn model_names() {

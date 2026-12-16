@@ -372,10 +372,6 @@ pub fn short_name(path: &str) -> &str {
     path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-pub fn short_model(m: &str) -> &str {
-    m.strip_prefix("anthropic/claude-").or_else(|| m.strip_prefix("anthropic/")).unwrap_or(m)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

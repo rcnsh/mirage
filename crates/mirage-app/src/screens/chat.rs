@@ -17,6 +17,7 @@ use crate::ui::list_detail::{Item, ListDetail};
 use crate::ui::model_picker;
 use crate::ui::scores;
 use crate::ui::transcript::{self, Entry, Folds, Speaker};
+use mirage_model::names;
 
 pub fn load_list(s: &mut State) {
     s.net(
@@ -411,7 +412,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     for c in &s.chat.list {
         let id = c.id.clone();
         let title = if c.title.trim().is_empty() { "(new chat)".to_owned() } else { c.title.clone() };
-        let mut meta = format!("{} · {}", short_name(&c.environment), short_model(&c.model));
+        let mut meta = format!("{} · {}", short_name(&c.environment), names::short(&c.model));
         if c.running > 0 {
             meta.push_str(&format!(" · {} running", c.running));
         }
@@ -580,7 +581,7 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
                 .shrink()
                 .w(0.0)
                 .child(ui::title(k, title).truncate())
-                .child(ui::faint(k, format!("{} · {} · {} · starts on {} · {}", short_name(&chat.environment), short_model(&chat.model), chat.engine, chat.web, chat.id)).truncate()),
+                .child(ui::faint(k, format!("{} · {} · {} · starts on {} · {}", short_name(&chat.environment), names::short(&chat.model), chat.engine, chat.web, chat.id)).truncate()),
         )
         .child(ui::faint(k, s.chat.stream.label()))
         .child(

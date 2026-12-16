@@ -15,6 +15,7 @@ use crate::state::{Screen, State};
 use crate::ui;
 use crate::ui::context::{self, Target, act, copy};
 use crate::ui::list_detail::{Item, ListDetail};
+use mirage_model::names;
 use rune::{El, col, row, text};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, LogView, Menu, MenuItem};
 
@@ -126,7 +127,7 @@ pub fn subject(j: &JobInfo) -> String {
 fn about(j: &JobInfo) -> String {
     match &j.spec {
         JobSpec::Run(r) => {
-            let models = r.models.iter().map(|m| short_model(m).to_owned()).collect::<Vec<_>>().join(", ");
+            let models = r.models.iter().map(|m| names::short(m).to_owned()).collect::<Vec<_>>().join(", ");
             format!("run · {models} · {} epoch{}", r.epochs, if r.epochs == 1 { "" } else { "s" })
         }
         JobSpec::Preview { web, .. } => format!("preview · {web} web"),
