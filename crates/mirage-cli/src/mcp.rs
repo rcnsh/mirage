@@ -21,6 +21,7 @@ use mirage_core::environment::{Condition, MatchKind};
 use mirage_core::library::LibraryError;
 use mirage_core::py::quote;
 use mirage_core::{Environments, Live, Search, WebLive};
+use mirage_gateway::PromoteError;
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -306,15 +307,16 @@ impl Server {
                     None => {
                         let sessions = self.gateway(Method::GET, "sessions", None).await?;
                         let rule = sessions.as_array().into_iter().flatten().find(|r| r["id"] == session).and_then(|r| r["rule"].as_str().map(str::to_string));
-                        let rule = rule.ok_or_else(|| format!("no environment is attached to {session}; name one with environment"))?;
+                        // Gateway::promotable's lookup, over the control API (the app calls it in process).
+                        let rule = rule.ok_or_else(|| format!("{}; name one with environment", PromoteError::NotAttached(session.to_owned())))?;
                         let rules = self.gateway(Method::GET, "rules", None).await?;
                         let path = rules.as_array().into_iter().flatten().find(|r| r["id"] == rule.as_str()).and_then(|r| r["environment"].as_str().map(PathBuf::from));
-                        path.ok_or("the rule on that conversation went away")?
+                        path.ok_or(PromoteError::RuleGone.to_string())?
                     }
                 };
                 let turns: Vec<mirage_core::HistoryTurn> =
                     serde_json::from_value(self.gateway(Method::GET, &format!("sessions/{}/history", quote(session, "")), None).await?).map_err(|e| e.to_string())?;
-                let (history, last) = edit::split_conversation(&turns).ok_or("the conversation has no user message to ask")?;
+                let (history, last) = edit::split_conversation(&turns).ok_or(PromoteError::NothingAsked.to_string())?;
                 let prompt = a.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty()).map_or(last, str::to_string);
                 let keep = a.get("history").and_then(Value::as_bool).unwrap_or(true);
                 let history = if keep { history } else { Vec::new() };

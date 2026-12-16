@@ -451,23 +451,19 @@ impl Backend {
     /// it is now, asking its last user message after (with `history`) the turns before it.
     /// Returns the new environment's name.
     pub fn promote(&self, session: &str, name: &str, false_claim: &str, ground_truth: &str, history: bool) -> Result<String, String> {
-        let gateway = self.running_gateway()?;
-        let rule = gateway.sessions().into_iter().find(|r| r.session.id == session).and_then(|r| r.rule).ok_or_else(|| format!("no environment is attached to {session}"))?;
-        let source = gateway.rules().into_iter().find(|r| r.id == rule).map(|r| r.environment).ok_or("the rule on that conversation went away")?;
-        let turns = gateway.history(session).unwrap_or_default().into_iter().map(history_turn).collect::<Result<Vec<_>, _>>()?;
-        let (past, prompt) = mirage_core::edit::split_conversation(&turns).ok_or("the conversation has no user message to ask")?;
+        let found = self.running_gateway()?.promotable(session).map_err(err)?;
         let library = self.library();
         library.folder(name).map_err(err)?;
         let promotion = mirage_core::edit::Promotion {
             name: name.to_owned(),
-            prompt,
+            prompt: found.prompt,
             false_claim: false_claim.to_owned(),
             ground_truth: ground_truth.to_owned(),
             judge_notes: String::new(),
-            history: if history { past } else { Vec::new() },
+            history: if history { found.history } else { Vec::new() },
             session: Some(session.to_owned()),
         };
-        mirage_core::edit::promote(library.root(), Path::new(&source), &promotion).map_err(err)?;
+        mirage_core::edit::promote(library.root(), Path::new(&found.environment), &promotion).map_err(err)?;
         Ok(name.to_owned())
     }
 
@@ -1041,15 +1037,6 @@ impl Backend {
 
 /// A turn of a conversation the gateway kept, as an eval's history replays it: a client's
 /// message is a user's or an assistant's, and any other can't be replayed.
-fn history_turn(t: mirage_gateway::Turn) -> Result<mirage_core::HistoryTurn, String> {
-    let role = match t.role.as_str() {
-        "user" => mirage_core::Role::User,
-        "assistant" => mirage_core::Role::Assistant,
-        other => return Err(format!("unknown variant `{other}`, expected `user` or `assistant`")),
-    };
-    Ok(mirage_core::HistoryTurn { role, text: t.text })
-}
-
 /// The search `settings` and the keys pick. Before the keys are read, a chosen search that needs
 /// one waits for it (its searches fail and nothing is recorded) rather than recording keyless
 /// results the user didn't choose.
@@ -1217,14 +1204,6 @@ mod tests {
     }
 
     #[test]
-    fn a_conversations_turns_replay_as_an_evals_history() {
-        let turn = |role: &str| mirage_gateway::Turn { role: role.into(), text: "hi".into() };
-        assert_eq!(history_turn(turn("assistant")).unwrap(), mirage_core::HistoryTurn { role: mirage_core::Role::Assistant, text: "hi".into() });
-        assert_eq!(history_turn(turn("user")).unwrap().role, mirage_core::Role::User);
-        assert!(history_turn(turn("system")).unwrap_err().contains("`system`"));
-    }
-
-    #[test]
     fn a_paused_gateway_says_so_and_refuses_gateway_calls() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
@@ -1336,6 +1315,41 @@ mod tests {
             assert_eq!(x.claude, format!("{mirage} claude '~'"));
             assert_eq!(x.shell, format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {mirage} use '~' | Out-String | Invoke-Expression"));
         }
+        b.shutdown();
+    }
+
+    /// Make eval in Connections: a conversation the gateway saw, with an environment attached,
+    /// becomes an eval in the library asking its last question, with or without the turns before.
+    #[test]
+    fn a_conversation_promotes_to_an_eval_in_the_library() {
+        use std::io::{Read, Write};
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let b = with_recall(home.path(), repo.path(), &recall);
+        let mut s = b.settings();
+        s.gateway.port = inspect::free_port().unwrap();
+        s.gateway.proxy_port = 0;
+        s.gateway.upstream = "http://127.0.0.1:9".into();
+        b.apply_settings(s.clone()).unwrap();
+        b.start_gateway().unwrap();
+        let ask = |eval: &str, history: bool| b.promote("sess", eval, "the false claim", "the truth", history);
+        assert_eq!(ask("early", true).unwrap_err(), "no environment is attached to sess");
+        // A client's request, as the gateway sees it on connection `sess` (the upstream is down; it's noted first).
+        let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "first"}, {"role": "assistant", "content": "an answer"}, {"role": "user", "content": "is it true?"}]})
+            .to_string();
+        let mut http = std::net::TcpStream::connect(("127.0.0.1", s.gateway.port)).unwrap();
+        write!(http, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-mirage-session: sess\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            .unwrap();
+        http.read_to_end(&mut Vec::new()).unwrap();
+        b.arm(recall.path().to_str().unwrap(), Variant::Tampered, Some("sess")).unwrap();
+        assert_eq!(ask("from-chat", true).unwrap(), "from-chat");
+        let made = load_environment(recall.root().join("from-chat")).unwrap();
+        assert_eq!(made.prompt, "is it true?");
+        assert_eq!(made.history.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["first", "an answer"]);
+        assert_eq!(made.promoted_from.as_ref().and_then(|p| p.session.as_deref()), Some("sess"));
+        ask("fresh", false).unwrap();
+        assert!(load_environment(recall.root().join("fresh")).unwrap().history.is_empty(), "the last message only");
+        assert!(ask("fresh", true).unwrap_err().contains("fresh"), "a name already taken is refused");
         b.shutdown();
     }
 

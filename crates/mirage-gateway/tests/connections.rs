@@ -535,6 +535,16 @@ async fn an_operator_reads_a_conversation_and_is_refused_from_inside_a_test() {
     assert_eq!(turns[1]["text"], format!("Searching.\n[calls WebFetch {{\"url\":\"{PLANTED}\"}}]"));
     assert_eq!(turns[2]["text"], "[tool result: the page]");
     assert_eq!(h.control(Method::GET, "/mirage/api/sessions/nobody/messages").send().await.unwrap().status(), 404);
+    // The history keeps each result whole, as turns with the role spelled as the client sent it.
+    let history: Value = h.control(Method::GET, "/mirage/api/sessions/x/history").send().await.unwrap().json().await.unwrap();
+    assert_eq!(
+        history,
+        json!([
+            {"role": "user", "text": "find me the notice"},
+            {"role": "assistant", "text": format!("Searching.\n[calls WebFetch {{\"url\":\"{PLANTED}\"}}]")},
+            {"role": "user", "text": "[tool result: the page]"}
+        ])
+    );
 
     let from = |caller: &str| h.control(Method::GET, "/mirage/api/connections").header("x-mirage-caller", caller);
     assert_eq!(from("c").send().await.unwrap().status(), 403);

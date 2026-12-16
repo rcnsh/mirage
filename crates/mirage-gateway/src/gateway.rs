@@ -18,7 +18,7 @@ use futures::future::BoxFuture;
 use http::HeaderMap;
 use indexmap::IndexMap;
 use mirage_core::world::{Allow, WebEvent};
-use mirage_core::{Live, Snapshot, Variant, World, check_environment, load_environment, load_stamped};
+use mirage_core::{HistoryTurn, Live, Role, Snapshot, Variant, World, check_environment, load_environment, load_stamped};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -103,11 +103,46 @@ pub struct Session {
     pub messages: Arc<Vec<Value>>,
 }
 
-/// One message of a conversation, for an operator to read.
+/// One message of a conversation, for an operator to read: its role as the client sent it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Turn {
     pub role: String,
     pub text: String,
+}
+
+/// Why a conversation can't become an eval.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PromoteError {
+    #[error("no environment is attached to {0}")]
+    NotAttached(String),
+    #[error("the rule on that conversation went away")]
+    RuleGone,
+    /// A message whose role isn't one a history holds (worded as reading it as a
+    /// [`mirage_core::HistoryTurn`] says it).
+    #[error("unknown variant `{0}`, expected `user` or `assistant`")]
+    UnknownRole(String),
+    #[error("the conversation has no user message to ask")]
+    NothingAsked,
+}
+
+/// A conversation as an eval promoted from it starts: the environment attached to it, the turns
+/// before its last question, and that question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Promotable {
+    /// The attached environment's folder.
+    pub environment: String,
+    pub history: Vec<HistoryTurn>,
+    pub prompt: String,
+}
+
+/// A turn as a history holds it: the role mapped to [`Role`], or why it can't be.
+fn history_turn(t: Turn) -> Result<HistoryTurn, PromoteError> {
+    let role = match t.role.as_str() {
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
+        _ => return Err(PromoteError::UnknownRole(t.role)),
+    };
+    Ok(HistoryTurn { role, text: t.text })
 }
 
 /// A long text cut to `n` characters, saying so.
@@ -630,10 +665,22 @@ impl Gateway {
 
     /// The same, with every tool result whole: the history an eval promoted from the session
     /// replays. A user message holding tool results and the user's own words is two turns, the
-    /// results then the words, so the last thing the user asked can be found.
-    pub fn history(&self, session: &str) -> Option<Vec<Turn>> {
+    /// results then the words, so the last thing the user asked can be found. `None` for a
+    /// session not seen; an error for a message that is neither the user's nor the assistant's.
+    pub fn history(&self, session: &str) -> Option<Result<Vec<HistoryTurn>, PromoteError>> {
         let messages = self.state().sessions.get(session)?.messages.clone();
-        Some(messages.iter().flat_map(history_turns).collect())
+        Some(messages.iter().flat_map(history_turns).map(history_turn).collect())
+    }
+
+    /// Conversation `session` (a session's id) as an eval would start from it: the environment
+    /// its rule attaches, and its history split at the last question. A session not seen has
+    /// nothing attached. `mirage mcp` does the same lookup over the control API.
+    pub fn promotable(&self, session: &str) -> Result<Promotable, PromoteError> {
+        let rule = self.sessions().into_iter().find(|r| r.session.id == session).and_then(|r| r.rule).ok_or_else(|| PromoteError::NotAttached(session.to_owned()))?;
+        let environment = self.rules().into_iter().find(|r| r.id == rule).map(|r| r.environment).ok_or(PromoteError::RuleGone)?;
+        let turns = self.history(session).unwrap_or(Ok(Vec::new()))?;
+        let (history, prompt) = mirage_core::edit::split_conversation(&turns).ok_or(PromoteError::NothingAsked)?;
+        Ok(Promotable { environment, history, prompt })
     }
 
     /// Whether the connection `name` is under test: an environment is attached to it, or to one

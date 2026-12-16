@@ -341,7 +341,9 @@ async fn control(gw: &Gateway, req: Request) -> Response {
             let id = &p["/mirage/api/sessions/".len()..p.len() - "/history".len()];
             let id = url::form_urlencoded::parse(id.as_bytes()).next().map_or_else(|| id.to_string(), |(k, _)| k.into_owned());
             match gw.history(&id) {
-                Some(turns) => json_response(200, &turns),
+                Some(Ok(turns)) => json_response(200, &turns),
+                // A message neither the user's nor the assistant's: no history holds it.
+                Some(Err(e)) => json_response(422, &json!({"error": e.to_string()})),
                 None => json_response(404, &json!({"error": format!("no session {id}")})),
             }
         }
