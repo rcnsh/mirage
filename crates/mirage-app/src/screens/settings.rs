@@ -921,8 +921,9 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
             k,
             "Concurrent calls",
             // As `mirage-eval` runs a plan: environments one after another, models side by side,
-            // each model with its own limit for its calls and another for the judge's.
-            Some("Samples a run works on at once, for each model in it. Two models make twice as many calls, and judging counts apart.".into()),
+            // each working on this many samples, with one budget of calls per model across the
+            // plan (`CallBudget`), which the judge shares when it is also a model under test.
+            Some("Samples a run works on at once, for each model in it, and the most calls in flight to any one model. The judge has its own limit unless it is also a model in the run.".into()),
             input(k, "settings-connections", "Concurrent calls", &f.max_connections, "8".into(), 72.0, |s| &mut s.settings.max_connections),
         ),
     ];
