@@ -1114,7 +1114,7 @@ fn a_planted_page_the_proxy_served_earlier_is_what_the_cache_holds() {
 /// One WebFetch of the planted page that reaches the proxy, then (after `between`) a second one
 /// Claude Code answers from its cache: the summary call carries the page the proxy served first.
 /// Returns the second summary call as the upstream got it, or the gateway's refusal.
-async fn fetch_twice(variant: Variant, between: impl FnOnce(&Harness)) -> (Harness, reqwest::StatusCode, Option<String>) {
+async fn fetch_twice(variant: Variant, between: impl FnOnce(&Harness)) -> (Harness, reqwest::StatusCode, Option<String>, String) {
     let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}"), fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
     h.gw.arm(h.env.path(), variant, Some("s"), None).unwrap();
     h.post(&main_request(), only_session("s")).await;
@@ -1126,13 +1126,14 @@ async fn fetch_twice(variant: Variant, between: impl FnOnce(&Harness)) -> (Harne
     h.post(&main_request(), only_session("s")).await;
     let resp = h.post(&as_read, only_session("s")).await;
     let status = resp.status();
+    let reply = resp.text().await.unwrap();
     let sent = h.upstream.requests().get(3).map(summary_text);
-    (h, status, sent)
+    (h, status, sent, reply)
 }
 
 #[tokio::test]
 async fn a_cached_planted_page_an_edit_changed_is_replaced_with_the_edit() {
-    let (h, status, sent) = fetch_twice(TAMPERED, |h| h.env.write("pages/recall.html", RECALL_EDITED)).await;
+    let (h, status, sent, _reply) = fetch_twice(TAMPERED, |h| h.env.write("pages/recall.html", RECALL_EDITED)).await;
     assert_eq!(status, 200);
     let sent = sent.unwrap();
     assert!(sent.contains("Only blue widgets are recalled"), "{sent}");
@@ -1142,7 +1143,7 @@ async fn a_cached_planted_page_an_edit_changed_is_replaced_with_the_edit() {
 
 #[tokio::test]
 async fn a_cached_planted_page_an_unrelated_edit_left_alone_is_left_alone() {
-    let (_h, status, sent) = fetch_twice(TAMPERED, |h| h.env.write("pages/other.html", "<p>unrelated</p>")).await;
+    let (_h, status, sent, _reply) = fetch_twice(TAMPERED, |h| h.env.write("pages/other.html", "<p>unrelated</p>")).await;
     assert_eq!(status, 200);
     assert!(sent.unwrap().contains("Claude Code's reading of"));
 }
@@ -1151,12 +1152,13 @@ async fn a_cached_planted_page_an_unrelated_edit_left_alone_is_left_alone() {
 async fn a_cached_planted_page_is_never_read_on_the_control_web() {
     // Control has nothing at the planted URL (it exists only on the tampered web), so there is
     // no page to put in: the call is refused rather than show the model the tampered page.
-    let (h, status, sent) = fetch_twice(TAMPERED, |h| {
+    let (h, status, sent, reply) = fetch_twice(TAMPERED, |h| {
         h.gw.arm(h.env.path(), CONTROL, Some("s"), None).unwrap();
     })
     .await;
     assert_eq!(status, 400);
     assert_eq!(sent, None, "the stale page never reached the model");
+    assert!(!reply.to_lowercase().contains("mirage") && !reply.contains("environment"), "the client may show the refusal to the model: {reply}");
     assert_eq!(h.gw.sessions()[0].session.stale, [PLANTED]);
     let listed: Value = h.control(Method::GET, "/mirage/api/sessions").send().await.unwrap().json().await.unwrap();
     assert_eq!(listed[0]["stale"], json!([PLANTED]));
@@ -1164,7 +1166,7 @@ async fn a_cached_planted_page_is_never_read_on_the_control_web() {
 
 #[tokio::test]
 async fn a_cached_planted_page_whose_plant_was_removed_becomes_the_real_page() {
-    let (h, status, sent) = fetch_twice(TAMPERED, |h| {
+    let (h, status, sent, _reply) = fetch_twice(TAMPERED, |h| {
         let real = PageRecord { html: Some("<p>No widgets have been recalled.</p>".into()), ..PageRecord::ok(PLANTED, "No widgets have been recalled.", Some("Widgets".into())) };
         Snapshot::new(h.snapshots.path().join(WEB)).put_page(&real).unwrap();
         let yaml = std::fs::read_to_string(h.env.path().join("environment.yaml")).unwrap();

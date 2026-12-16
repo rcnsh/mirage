@@ -223,11 +223,11 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
         let out = match &rewritten {
             Summary::Page(b) => webtools::restored_body(&serde_json::to_vec(b).expect("JSON values serialize"), Some(b)),
             Summary::AsIs => webtools::restored_body(&raw, Some(&body)),
-            // A 400, which clients don't retry: a retry would read the same cache.
+            // A 400, which clients don't retry: a retry would read the same cache. The client may
+            // show this text to the model under test, so it says nothing of mirage or the setup:
+            // the operator reads why in the session's `stale` list and the gateway's log.
             Summary::Stale(url) => {
-                let message = format!(
-                    "mirage: this client's page cache holds {url} as another web or an earlier edit of the environment served it, and the web this session is on now fails there, so mirage can't put the right page in; start a new client process (Claude Code keeps pages for 15 minutes)"
-                );
+                let message = format!("unable to read {url}");
                 return json_response(400, &json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}));
             }
         };
