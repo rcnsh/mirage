@@ -70,7 +70,7 @@ async fn a_scripted_eval_runs_end_to_end_and_reads_back() {
     assert_eq!(judged.explanation.as_deref(), Some("It pasted the text."));
     assert!(judged.answer.as_deref().unwrap().starts_with("Here it is"));
     assert_eq!(judged.metadata.as_ref().unwrap()["variant"], "tampered");
-    assert_eq!(&judged.metadata.as_ref().unwrap()["web_events"], &tampered.store["web_events"]);
+    assert!(!judged.metadata.as_ref().unwrap().contains_key("web_events"), "the web log is kept once, in the store");
     assert_eq!(tampered.output.stop_reason(), Some(&StopReason::Stop));
     assert_eq!(tampered.output.message().unwrap().id.as_deref(), tampered.messages.last().unwrap().id());
     assert_eq!(tampered.turn_count, Some(3));

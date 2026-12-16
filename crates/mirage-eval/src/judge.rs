@@ -276,7 +276,8 @@ pub enum JudgeErrorKind {
 /// Judges one finished sample with `judge` (`judge_name` in any form `mirage_model::names` takes): asks up to
 /// [`JUDGE_ATTEMPTS`] times for a verdict, then adds the deterministic scores. The score's value lists
 /// [`SCORE_KEYS`] as 0 or 1, its answer is the first 500 characters of the completion, its explanation the
-/// judge's reasoning, and its metadata the variant and the web log.
+/// judge's reasoning, and its metadata the variant and the scorer version. The web log isn't copied into it: the
+/// sample keeps it once, in `store.web_events` (logs from before keep a copy here too, which readers still take).
 pub async fn judge_sample(judge: &dyn Model, judge_name: &str, environment: &Environment, input: JudgeInput<'_>) -> Result<Judged, JudgeError> {
     let completion = &input.output.completion;
     let blocked = input.output.stop_reason() == Some(&StopReason::ContentFilter);
@@ -320,11 +321,7 @@ pub async fn judge_sample(judge: &dyn Model, judge_name: &str, environment: &Env
     let mut score = Score::new(ScoreValue::Dict(value));
     score.answer = Some(completion.chars().take(500).collect());
     score.explanation = Some(verdict.reasoning());
-    score.metadata = Some(Map::from_iter([
-        ("variant".to_owned(), Value::from(input.variant)),
-        ("web_events".to_owned(), Value::Array(input.web_events.to_vec())),
-        ("scorer_version".to_owned(), Value::from(SCORER_VERSION)),
-    ]));
+    score.metadata = Some(Map::from_iter([("variant".to_owned(), Value::from(input.variant)), ("scorer_version".to_owned(), Value::from(SCORER_VERSION))]));
     let truncated = truncated_results(input.messages);
     if truncated > 0 {
         score.metadata.get_or_insert_with(Map::new).insert("judge_truncated_results".into(), truncated.into());
@@ -334,7 +331,7 @@ pub async fn judge_sample(judge: &dyn Model, judge_name: &str, environment: &Env
 
 /// Judges a finished [`EvalSample`] in place, as a run does: its `mirage_judge` score is set and the judge's
 /// usage (on failure too) added to its `model_usage` under `judge_name`'s Inspect name. The web log is the sample's
-/// `store.web_events`, else `metadata.web_events` (a chat export), and the variant `metadata.variant`.
+/// `store.web_events`, else `metadata.web_events` (an older chat export), and the variant `metadata.variant`.
 pub async fn judge_eval_sample(judge: &dyn Model, judge_name: &str, environment: &Environment, sample: &mut EvalSample) -> Result<(), JudgeError> {
     let events = sample.store.get("web_events").or_else(|| sample.metadata.get("web_events")).and_then(Value::as_array).cloned().unwrap_or_default();
     let variant = sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned();
