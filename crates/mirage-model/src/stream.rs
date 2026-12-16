@@ -158,12 +158,16 @@ impl SseFrame {
     }
 }
 
-/// Splits a byte stream into server-sent events. Chunks may break anywhere, even inside a UTF-8 character.
+/// Splits a byte stream into server-sent events. Chunks may break anywhere, even inside a UTF-8
+/// character or between the CR and LF of a line end. Lines end in LF, CRLF or a lone CR, as the
+/// SSE spec allows.
 #[derive(Debug, Default)]
 pub struct SseDecoder {
     buf: Vec<u8>,
     frame: SseFrame,
     has_data: bool,
+    /// The last chunk ended in a CR, so an LF that starts the next one belongs to that line end.
+    after_cr: bool,
 }
 
 impl SseDecoder {
@@ -173,18 +177,32 @@ impl SseDecoder {
 
     /// Reads `chunk` and returns the events it completed.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseFrame> {
+        let chunk = match chunk.split_first() {
+            Some((b'\n', rest)) if self.after_cr => rest,
+            _ => chunk,
+        };
+        if !chunk.is_empty() {
+            self.after_cr = false;
+        }
         self.buf.extend_from_slice(chunk);
         let mut frames = Vec::new();
-        while let Some(end) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.buf.drain(..=end).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if let Some(frame) = self.line(&String::from_utf8_lossy(&line)) {
-                frames.push(frame);
-            }
+        let mut start = 0;
+        while let Some(at) = self.buf[start..].iter().position(|&b| b == b'\n' || b == b'\r') {
+            let end = start + at;
+            let next = match (self.buf[end], self.buf.get(end + 1)) {
+                (b'\r', Some(b'\n')) => end + 2,
+                (b'\r', None) => {
+                    // The line ends here, and the LF of a CRLF may come in the next chunk.
+                    self.after_cr = true;
+                    end + 1
+                }
+                _ => end + 1,
+            };
+            let line = String::from_utf8_lossy(&self.buf[start..end]).into_owned();
+            frames.extend(self.line(&line));
+            start = next;
         }
+        self.buf.drain(..start);
         frames
     }
 
@@ -202,6 +220,10 @@ impl SseDecoder {
 
     fn line(&mut self, line: &str) -> Option<SseFrame> {
         if line.is_empty() {
+            if !self.has_data {
+                // An event with no data isn't dispatched, and its name doesn't carry over.
+                self.frame.event = None;
+            }
             return self.has_data.then(|| self.take());
         }
         if line.starts_with(':') {
@@ -477,6 +499,40 @@ mod tests {
             assert_eq!(frames[0], SseFrame { event: Some("ping".into()), data: "{\"type\":\"ping\"}".into() });
             assert_eq!(frames[1].parse().unwrap().kind(), "message_stop");
         }
+    }
+
+    #[test]
+    fn decodes_every_line_end_split_anywhere() {
+        let lf = "event: ping\ndata: {\"type\":\"ping\"}\n\n: comment\n\nevent: message_stop\ndata: {\"type\":\n";
+        for line_end in ["\n", "\r\n", "\r"] {
+            let body = lf.replace('\n', line_end);
+            let body = body.as_bytes();
+            for split in 0..body.len() {
+                let mut d = SseDecoder::new();
+                let mut frames = d.push(&body[..split]);
+                frames.extend(d.push(&body[split..]));
+                frames.extend(d.push(format!("data: \"message_stop\"}}{line_end}{line_end}").as_bytes()));
+                assert_eq!(frames.len(), 2, "{line_end:?} split at {split}");
+                assert_eq!(frames[0], SseFrame { event: Some("ping".into()), data: "{\"type\":\"ping\"}".into() });
+                assert_eq!(frames[1].parse().unwrap().kind(), "message_stop");
+            }
+        }
+        // A CR ends its line at once, without waiting to see whether an LF follows.
+        let mut d = SseDecoder::new();
+        assert_eq!(d.push(b"data: {\"type\":\"ping\"}\r\r").len(), 1);
+        // A CRLF split across chunks is one line end, not two (which would end an event early).
+        let mut d = SseDecoder::new();
+        assert!(d.push(b"data: {\"a\":\r").is_empty());
+        assert!(d.push(b"").is_empty());
+        assert!(d.push(b"\ndata: 1}\r\n").is_empty());
+        assert_eq!(d.push(b"\r\n").pop().map(|f| f.data), Some("{\"a\":\n1}".into()));
+    }
+
+    #[test]
+    fn an_event_without_data_names_nothing_after_it() {
+        let mut d = SseDecoder::new();
+        let frames = d.push(b"event: ping\n\ndata: {\"type\":\"message_stop\"}\n\n");
+        assert_eq!(frames, [SseFrame { event: None, data: "{\"type\":\"message_stop\"}".into() }]);
     }
 
     #[test]

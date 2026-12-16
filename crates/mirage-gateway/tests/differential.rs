@@ -68,10 +68,6 @@ const EXPECTED: &[(&str, Stage, Verdict)] = &[
     ("error-without-error-object", Accumulate, Differs),
     // input_json_delta on a text block: the gateway fails the stream (502), mirage-model ignores it.
     ("json-delta-on-text-block", Accumulate, Differs),
-    // Lines ended by a lone CR: the gateway splits them (as Python's universal newlines and the
-    // SSE spec do); mirage-model reads the whole body as one line.
-    ("lone-cr-line-ends", Decode, Differs),
-    ("lone-cr-line-ends", Accumulate, Differs),
     ("malformed-json", Accumulate, ErrorText),
     // An mcp_tool_use block's streamed input: the gateway fails the stream (only tool_use and
     // server_tool_use may take input_json_delta), mirage-model rebuilds it.
@@ -98,10 +94,10 @@ const EXPECTED: &[(&str, Stage, Verdict)] = &[
     ("tool-use-missing-id", Render, Differs),
     // An unknown event before message_start: the gateway fails the stream, mirage-model ignores it.
     ("unknown-event-before-start", Accumulate, Differs),
-    ("webfetch-lone-cr-line-ends", Decode, Differs),
-    ("webfetch-lone-cr-line-ends", Accumulate, ErrorText),
-    // The tap: mirage-model's decoder joins an event's `data:` lines and reads a last event
-    // without its blank line; the tap parses each line alone and drops an unfinished event.
+    // The tap: mirage-model's decoder splits lines at a lone CR, joins an event's `data:` lines
+    // and reads a last event without its blank line; the tap splits only at LF, parses each
+    // line alone and drops an unfinished event.
+    ("webfetch-lone-cr-line-ends", Tap, Differs),
     ("webfetch-multi-line-data", Tap, Differs),
     ("webfetch-without-final-blank-line", Tap, Differs),
 ];
@@ -114,7 +110,7 @@ const EXPECTED: &[(&str, Stage, Verdict)] = &[
 /// The gateway keeps the order the upstream sent, and writes `message_start`'s `content`,
 /// `stop_reason` and `stop_sequence` last. Only these, which end in the same error on both
 /// sides, come out the same.
-const KEY_ORDER_SAME: &[&str] = &["empty-body", "no-message-start", "stops-early", "webfetch-multi-line-data", "webfetch-without-final-blank-line"];
+const KEY_ORDER_SAME: &[&str] = &["empty-body", "no-message-start", "stops-early", "webfetch-lone-cr-line-ends", "webfetch-multi-line-data", "webfetch-without-final-blank-line"];
 
 // --- building streams ---
 
