@@ -12,7 +12,15 @@
 //! A running log has no `header.json`: readers take the header from `_journal/start.json` and
 //! the summaries from the journal. Each flush closes the zip (writing its central directory) and
 //! atomically replaces the log file with it, so the file on disk is always a valid zip, as
-//! Inspect does it.
+//! Inspect does it. A whole log written at once ([`write_eval_file`]) is published only when it is
+//! complete, so a rewrite that fails leaves the file it would have replaced as it was.
+//!
+//! Each flush copies the whole archive, so flushing after every sample costs time and disk
+//! writes that grow with the square of the sample count. The writer flushes after every sample
+//! until the log holds twenty, then whenever the samples since the last flush reach a twentieth of
+//! the log (`CHECKPOINT_PARTS`), which keeps the copying in proportion to the log's size. A runner
+//! that cancels still finishes the log, so only a killed process loses the unflushed samples.
+//! `cargo run --release -p mirage-inspect --example checkpoint_bench` measures it.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -39,6 +47,11 @@ const JOURNAL_CONFIG_UPDATES: &str = "_journal/config_updates/";
 
 /// Inspect's zstd level (zstandard's default).
 const ZSTD_LEVEL: i64 = 3;
+
+/// A running log on disk is at most `1 / CHECKPOINT_PARTS` of its samples behind the writer: a
+/// flush waits until the samples since the last one are that fraction of the log, so up to this
+/// many samples every one is flushed as it finishes.
+const CHECKPOINT_PARTS: usize = 20;
 
 pub fn sample_member(id: &SampleId, epoch: u32) -> String {
     format!("samples/{id}_epoch_{epoch}.json")
@@ -253,9 +266,10 @@ pub struct LogFinish {
 /// Writes a `.eval` log while the eval runs: samples as they finish, then the results.
 ///
 /// The log file exists from [`create`](Self::create) on and is a readable `started` log after
-/// every flush; [`finish`](Self::finish) makes it final. Dropping the writer without finishing
-/// leaves the last flushed state, like an interrupted Inspect run. The writer is synchronous;
-/// a concurrent runner shares it behind a mutex.
+/// every flush; [`finish`](Self::finish) makes it final. Samples are flushed as they finish until
+/// the log holds twenty, then in batches of a twentieth of the log (see the module docs).
+/// Dropping the writer without finishing leaves the last flushed state, like an interrupted
+/// Inspect run. The writer is synchronous; a concurrent runner shares it behind a mutex.
 pub struct EvalLogWriter {
     path: PathBuf,
     zip: Option<ZipWriter<File>>,
@@ -264,28 +278,34 @@ pub struct EvalLogWriter {
     pending: Vec<EvalSampleSummary>,
     journal_count: u32,
     flush_every: usize,
+    /// Whether flushes replace the file on disk. A whole log written at once is staged and
+    /// published only by `finish`.
+    live: bool,
 }
 
 impl EvalLogWriter {
     /// Start a log at `path` (Inspect names it with [`EvalSpec::log_file_name`]), creating its
     /// directory, and write `_journal/start.json`, so the file is a readable `started` log at once.
     pub fn create(path: impl Into<PathBuf>, eval: EvalSpec, plan: EvalPlan) -> Result<Self> {
-        Self::start(path.into(), LogStart { version: crate::LOG_SCHEMA_VERSION, eval, plan })
+        Self::start(path.into(), LogStart { version: crate::LOG_SCHEMA_VERSION, eval, plan }, true)
     }
 
-    fn start(path: PathBuf, start: LogStart) -> Result<Self> {
+    fn start(path: PathBuf, start: LogStart, live: bool) -> Result<Self> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
         }
         let temp = tempfile::tempfile().map_err(|e| Error::io(&path, e))?;
-        let mut writer = Self { path, zip: Some(ZipWriter::new(temp)), start, summaries: IndexMap::new(), pending: Vec::new(), journal_count: 0, flush_every: 1 };
+        let mut writer = Self { path, zip: Some(ZipWriter::new(temp)), start, summaries: IndexMap::new(), pending: Vec::new(), journal_count: 0, flush_every: 1, live };
         let start = json::to_vec(&writer.start).map_err(|e| Error::Member { member: START_JSON.into(), source: Box::new(e) })?;
         writer.put(START_JSON, &start)?;
-        writer.snapshot(false)?;
+        if live {
+            writer.snapshot(false)?;
+        }
         Ok(writer)
     }
 
-    /// Flush to disk after every `n` samples instead of every one (Inspect's `log_buffer`).
+    /// Flush to disk after at least every `n` samples instead of every one (Inspect's
+    /// `log_buffer`). A log past twenty samples may wait longer, as above.
     pub fn flush_every(mut self, n: usize) -> Self {
         self.flush_every = n.max(1);
         self
@@ -311,16 +331,17 @@ impl EvalLogWriter {
         let summary = sample.summary();
         self.summaries.insert(key, summary.clone());
         self.pending.push(summary);
-        if self.pending.len() >= self.flush_every {
+        if self.pending.len() >= self.flush_every && self.pending.len() * CHECKPOINT_PARTS >= self.summaries.len() {
             self.flush()?;
         }
         Ok(())
     }
 
-    /// Journal the pending summaries and replace the file on disk with the current state.
+    /// Journal the pending summaries and replace the file on disk with the current state (a
+    /// staged whole log is only journalled; `finish` publishes it).
     pub fn flush(&mut self) -> Result<()> {
         self.journal_pending()?;
-        self.snapshot(false)
+        if self.live { self.snapshot(false) } else { Ok(()) }
     }
 
     /// Write the summaries, reductions and header, and close the log.
@@ -424,10 +445,13 @@ impl EvalLogWriter {
     }
 }
 
+/// Write a whole log as `.eval`. It is built in a temporary file and replaces `path` only once
+/// it is complete: a log that fails to write (a duplicate sample, a full disk) leaves the file
+/// at `path` as it was.
 pub fn write_eval_file(path: impl Into<PathBuf>, log: &EvalLog) -> Result<()> {
     let samples = log.samples.as_deref().unwrap_or_default();
     let start = LogStart { version: log.version, eval: log.eval.clone(), plan: log.plan.clone() };
-    let mut writer = EvalLogWriter::start(path.into(), start)?.flush_every(samples.len().max(1));
+    let mut writer = EvalLogWriter::start(path.into(), start, false)?.flush_every(samples.len().max(1));
     for sample in samples {
         writer.write_sample(sample)?;
     }

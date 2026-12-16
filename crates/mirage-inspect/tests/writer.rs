@@ -3,7 +3,7 @@
 mod common;
 
 use common::build;
-use mirage_inspect::{Error, EvalLogReader, EvalLogWriter, EvalStatus, SampleId, read_eval_log};
+use mirage_inspect::{Error, EvalLogReader, EvalLogWriter, EvalStatus, SampleId, read_eval_log, write_eval_log};
 
 #[test]
 fn a_running_log_is_readable_after_each_flush_and_final_after_finish() {
@@ -86,4 +86,49 @@ fn samples_read_back_in_inspects_order_with_typed_ids() {
     let mut reader = EvalLogReader::open(&path).unwrap();
     let lazily: Vec<SampleId> = reader.samples().map(|s| s.unwrap().id).collect();
     assert_eq!(lazily, want);
+}
+
+#[test]
+fn a_failed_whole_log_rewrite_leaves_the_old_file_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("whole.eval");
+    let mut writer = EvalLogWriter::create(&path, build::spec(), build::plan()).unwrap();
+    for sample in &build::samples() {
+        writer.write_sample(sample).unwrap();
+    }
+    writer.finish(build::finish()).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let mut log = read_eval_log(&path, false).unwrap();
+    let samples = log.samples.as_mut().unwrap();
+    samples.push(samples[0].clone());
+    assert!(matches!(write_eval_log(&path, &log), Err(Error::DuplicateSample { .. })));
+
+    assert!(std::fs::read(&path).unwrap() == before, "the good log is untouched");
+    assert_eq!(read_eval_log(&path, true).unwrap().status, EvalStatus::Success);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temp files left beside the log");
+}
+
+#[test]
+fn a_long_log_is_flushed_in_proportion_to_its_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.eval");
+    let mut writer = EvalLogWriter::create(&path, build::spec(), build::plan()).unwrap();
+    let on_disk = || EvalLogReader::open(&path).unwrap().sample_keys().len();
+    let mut flushes = 0;
+    let mut last = 0;
+    for n in 1..=100usize {
+        writer.write_sample(&mirage_inspect::EvalSample { id: SampleId::Int(n as i64), ..build::broken(1) }).unwrap();
+        let flushed = on_disk();
+        if n <= 20 {
+            assert_eq!(flushed, n, "every sample of a short log is flushed as it finishes");
+        } else {
+            assert!(flushed * 20 >= n * 19, "{flushed} of {n} on disk: more than a twentieth behind");
+        }
+        flushes += usize::from(flushed != last);
+        last = flushed;
+    }
+    assert!(flushes < 60, "{flushes} flushes for 100 samples");
+    writer.finish(build::finish()).unwrap();
+    assert_eq!(read_eval_log(&path, false).unwrap().samples.unwrap().len(), 100, "finish writes the rest");
 }
