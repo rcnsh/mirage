@@ -18,25 +18,6 @@ pub fn api_id(name: &str) -> Option<String> {
     inspect_name(name).strip_prefix("anthropic/").map(str::to_owned)
 }
 
-/// Where the gateway sends requests unless told: the endpoint the shell's credentials are for.
-///
-/// `base_url` is the shell's `ANTHROPIC_BASE_URL`. Claude Code turns and gateway clients started from
-/// the shell carry its credentials, and a local proxy's token is no good at the API (401). The shell's
-/// base URL is skipped when it is the gateway itself (a shell set up by `mirage gateway env`), which would loop.
-pub fn default_upstream(base_url: Option<&str>, own_port: u16) -> String {
-    let base = base_url.unwrap_or("").trim().trim_end_matches('/');
-    if base.is_empty() {
-        return API_URL.to_owned();
-    }
-    if let Ok(url) = url::Url::parse(base) {
-        let host = url.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']');
-        if url.port() == Some(own_port) && matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") {
-            return API_URL.to_owned();
-        }
-    }
-    base.to_owned()
-}
-
 /// Whether Inspect opts a model into thinking-block binding (`thinking-binding-controls-2026-08-01`, adaptive
 /// thinking with `drop_block`), following its capability table: Claude 5.5 Opus, Sonnet and Haiku, Fable and
 /// Mythos from 5.1, any later release, and any `claude-` name it can't place.
@@ -84,16 +65,6 @@ mod tests {
         assert_eq!(api_id("anthropic/claude-sonnet-5-5").as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(api_id("openai/gpt-x"), None);
         assert_eq!(api_id(&inspect_name("opus-5-5")).as_deref(), Some("claude-opus-5-5"));
-    }
-
-    #[test]
-    fn default_upstream_follows_the_shell_unless_it_is_the_gateway() {
-        assert_eq!(default_upstream(None, 8790), API_URL);
-        assert_eq!(default_upstream(Some("  "), 8790), API_URL);
-        assert_eq!(default_upstream(Some("http://127.0.0.1:8317/"), 8790), "http://127.0.0.1:8317");
-        assert_eq!(default_upstream(Some("http://localhost:8790"), 8790), API_URL);
-        assert_eq!(default_upstream(Some("http://[::1]:8790/"), 8790), API_URL);
-        assert_eq!(default_upstream(Some("https://proxy.example:8790"), 8790), "https://proxy.example:8790");
     }
 
     // The expectations are what inspect_ai 0.3.297's named_claude_capabilities(...).binding says.
