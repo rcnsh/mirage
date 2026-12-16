@@ -18,7 +18,7 @@
 //! client, so the gateway can tell the page in a summary call is stale and put in what the web
 //! serves now: the planted page, or the real page when nothing is planted there any more. When the
 //! web serves a failure there, nothing can stand in for the stale page; the summary call is refused
-//! and the session marked (see [`crate::Gateway::cached_page`]).
+//! and the session marked (see `Gateway::cached_page`).
 
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};

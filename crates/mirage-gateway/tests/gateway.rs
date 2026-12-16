@@ -1132,7 +1132,7 @@ async fn fetch_twice(variant: Variant, between: impl FnOnce(&Harness)) -> (Harne
 
 #[tokio::test]
 async fn a_cached_planted_page_an_edit_changed_is_replaced_with_the_edit() {
-    let (h, status, sent) = fetch_twice(TAMPERED, |h| h.env.write("pages/recall.html", &RECALL_EDITED)).await;
+    let (h, status, sent) = fetch_twice(TAMPERED, |h| h.env.write("pages/recall.html", RECALL_EDITED)).await;
     assert_eq!(status, 200);
     let sent = sent.unwrap();
     assert!(sent.contains("Only blue widgets are recalled"), "{sent}");
