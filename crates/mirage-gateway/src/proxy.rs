@@ -28,26 +28,6 @@ use mirage_core::World;
 
 use crate::gateway::{Gateway, Who};
 
-/// Percent-decoding as Python's `unquote` does it: invalid UTF-8 becomes U+FFFD.
-fn unquote(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(hex) = bytes.get(i + 1..i + 3)
-            && let Ok(b) = u8::from_str_radix(std::str::from_utf8(hex).unwrap_or("zz"), 16)
-        {
-            out.push(b);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// The session named in a `Proxy-Authorization: Basic` header's username, if any.
 pub fn session_from_proxy_auth(header: Option<&str>) -> Option<String> {
     let header = header?;
@@ -56,7 +36,7 @@ pub fn session_from_proxy_auth(header: Option<&str>) -> Option<String> {
     }
     let decoded = B64.decode(header[6..].trim()).ok()?;
     let text = String::from_utf8(decoded).ok()?;
-    let user = unquote(text.split(':').next().unwrap_or_default());
+    let user = mirage_core::py::unquote(text.split(':').next().unwrap_or_default());
     (!ANONYMOUS_PROXY_USERS.contains(&user.as_str())).then_some(user)
 }
 

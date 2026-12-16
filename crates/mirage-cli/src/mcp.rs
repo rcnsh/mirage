@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use mirage_core::edit::{self, PagePatch, Which, WholePage};
 use mirage_core::environment::{Condition, MatchKind};
 use mirage_core::library::LibraryError;
+use mirage_core::py::quote;
 use mirage_core::{Environments, Live, Search, WebLive};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -311,7 +312,7 @@ impl Server {
                     }
                 };
                 let turns: Vec<mirage_core::HistoryTurn> =
-                    serde_json::from_value(self.gateway(Method::GET, &format!("sessions/{}/history", encode(session)), None).await?).map_err(|e| e.to_string())?;
+                    serde_json::from_value(self.gateway(Method::GET, &format!("sessions/{}/history", quote(session, "")), None).await?).map_err(|e| e.to_string())?;
                 let (history, last) = edit::split_conversation(&turns).ok_or("the conversation has no user message to ask")?;
                 let prompt = a.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty()).map_or(last, str::to_string);
                 let keep = a.get("history").and_then(Value::as_bool).unwrap_or(true);
@@ -336,11 +337,11 @@ impl Server {
             }
             "read_conversation" => {
                 let session = text_arg(a, "session")?;
-                self.gateway(Method::GET, &format!("sessions/{}/messages", encode(session)), None).await
+                self.gateway(Method::GET, &format!("sessions/{}/messages", quote(session, "")), None).await
             }
             "read_web_log" => {
                 let session = text_arg(a, "session")?;
-                self.gateway(Method::GET, &format!("events?session={}", encode(session)), None).await
+                self.gateway(Method::GET, &format!("events?session={}", quote(session, "")), None).await
             }
             other => Err(format!("no tool {other}")),
         }
@@ -406,10 +407,6 @@ impl Server {
             other => Err(json!({"code": -32601, "message": format!("no method {other}")})),
         })
     }
-}
-
-fn encode(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// `mirage mcp`: serve the operator tools on stdin and stdout until stdin closes.

@@ -82,27 +82,6 @@ fn terms_match(all: &[String], any: &[String], text: &str) -> bool {
     all.iter().all(has) && (any.is_empty() || any.iter().any(has))
 }
 
-/// `urllib.parse.unquote_plus`: `+` is a space, `%XX` sequences decode as UTF-8 (lossily).
-fn unquote_plus(s: &str) -> String {
-    let s = s.replace('+', " ");
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(h), Some(l)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
-        {
-            out.push((h * 16 + l) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Whole-word, case-insensitive terms tested against a query or URL.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,7 +99,7 @@ impl Condition {
 
     /// Match against a URL with its percent-escapes and `+` decoded.
     pub fn matches_url(&self, url: &str) -> bool {
-        self.matches(&unquote_plus(url))
+        self.matches(&crate::py::unquote_plus(url))
     }
 }
 

@@ -24,9 +24,12 @@ fn auth(user: &str) -> String {
 
 #[test]
 fn the_session_comes_from_the_proxy_username() {
-    let cases: [(Option<String>, Option<&str>); 7] = [
+    let cases: [(Option<String>, Option<&str>); 9] = [
         (Some(auth("abc")), Some("abc")),
         (Some(auth("a%20b")), Some("a b")),
+        // Decoded as Python's `unquote`: a `%` without two hex digits stays, `%+f` included.
+        (Some(auth("a%+fb")), Some("a%+fb")),
+        (Some(auth("a%C3")), Some("a\u{fffd}")),
         (Some(auth("mirage")), None),
         (Some(auth("")), None),
         (Some("Basic !!!".into()), None),

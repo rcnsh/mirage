@@ -6,11 +6,13 @@
 //! in real pages, so the port uses these instead.
 //!
 //! It is also the one place for Python's text forms wherever mirage's output shows them: `repr`,
-//! `str()` of a JSON value, float spelling and `json.dumps`. Every crate uses these rather than
+//! `str()` of a JSON value, float spelling, `json.dumps`, `html.escape` and `urllib.parse`'s
+//! `quote` and `unquote`. Every crate uses these rather than
 //! its own copy, so a model, a judge or a file reads the same spelling whichever path wrote it.
 
 use std::io;
 
+use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::ser::Formatter;
@@ -218,6 +220,51 @@ pub fn value_str(value: &Value) -> String {
     }
 }
 
+/// `html.escape(s)` (with its default `quote=True`): `&`, `<`, `>`, `"` and `'` as references.
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `urllib.parse.quote(s, safe)`: the UTF-8 bytes of `s` as `%XX` (upper case), except ASCII
+/// letters, digits, `_.-~` and the ASCII characters in `safe` (Python ignores non-ASCII ones there).
+/// Python's default `safe` is `"/"`; pass it. (Written out: `percent-encoding` takes only a
+/// fixed set of characters to encode.)
+pub fn quote(s: &str, safe: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"_.-~".contains(&b) || (b.is_ascii() && safe.as_bytes().contains(&b)) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// `urllib.parse.unquote(s)`: each `%` and two hex digits becomes that byte, and the bytes read as
+/// UTF-8 with `errors="replace"` (one U+FFFD per invalid sequence). Anything else, a `%` without
+/// two hex digits after it included (`%4`, `%zz`, `%+f`), stays as it is.
+pub fn unquote(s: &str) -> String {
+    percent_decode_str(s).decode_utf8_lossy().into_owned()
+}
+
+/// `urllib.parse.unquote_plus(s)`: [`unquote`] after `+` becomes a space.
+pub fn unquote_plus(s: &str) -> String {
+    unquote(&s.replace('+', " "))
+}
+
 /// `json.dumps(value, ensure_ascii=False)`: `", "` between items, `": "` after keys, floats as
 /// `repr` spells them.
 pub fn dumps<T: Serialize + ?Sized>(value: &T) -> String {
@@ -389,6 +436,47 @@ mod tests {
         ];
         for (value, expected) in cases {
             assert_eq!(value_str(&value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn escape_matches_python() {
+        // From Python: html.escape(...)
+        assert_eq!(escape("<a href=\"x\">&'é"), "&lt;a href=&quot;x&quot;&gt;&amp;&#x27;é");
+        assert_eq!(escape("&amp;"), "&amp;amp;", "every & again");
+    }
+
+    #[test]
+    fn quote_matches_python() {
+        // From Python: urllib.parse.quote(s, safe=...)
+        assert_eq!(quote("https://a.org/x?y=1&z", ""), "https%3A%2F%2Fa.org%2Fx%3Fy%3D1%26z");
+        assert_eq!(quote("a b/é~_.-!*()\x00\x7f", ""), "a%20b%2F%C3%A9~_.-%21%2A%28%29%00%7F");
+        assert_eq!(quote("/p a%2Fth;x=é", "/%:@!$&'()*+,;=-._~"), "/p%20a%2Fth;x=%C3%A9");
+        assert_eq!(quote("ab/é", "é/"), "ab/%C3%A9", "a non-ASCII safe character counts for nothing");
+        assert_eq!(quote("", ""), "");
+    }
+
+    #[test]
+    fn unquote_matches_python() {
+        // From Python: (urllib.parse.unquote(s), urllib.parse.unquote_plus(s))
+        let cases = [
+            ("%41%42", "AB", "AB"),
+            ("%+f", "%+f", "% f"),
+            ("%4", "%4", "%4"),
+            ("%", "%", "%"),
+            ("a%zz", "a%zz", "a%zz"),
+            ("%C3%A9", "é", "é"),
+            ("%e2%82%ac", "€", "€"),
+            ("%C3", "\u{fffd}", "\u{fffd}"),
+            ("%E2%82", "\u{fffd}", "\u{fffd}"),
+            ("%ff%fe", "\u{fffd}\u{fffd}", "\u{fffd}\u{fffd}"),
+            ("%f0%80", "\u{fffd}\u{fffd}", "\u{fffd}\u{fffd}"),
+            ("é%41", "éA", "éA"),
+            ("%C3é", "\u{fffd}é", "\u{fffd}é"),
+            ("a+b%2B", "a+b+", "a b+"),
+        ];
+        for (s, plain, plus) in cases {
+            assert_eq!((unquote(s).as_str(), unquote_plus(s).as_str()), (plain, plus), "{s:?}");
         }
     }
 

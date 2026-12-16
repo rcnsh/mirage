@@ -342,19 +342,6 @@ impl FetchLog {
 
 const PATH_SAFE: &str = "/%:@!$&'()*+,;=-._~";
 
-/// Python's `urllib.parse.quote(s, safe)`: UTF-8 bytes outside the safe set as `%XX`.
-fn quote(s: &str, safe: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || b"_.-~".contains(&b) || (b.is_ascii() && safe.as_bytes().contains(&b)) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// The URL as Claude Code's cache tells pages apart: exact, except that it fetches `http://`
 /// over `https://`.
 ///
@@ -378,8 +365,8 @@ pub fn cache_key(url: &str) -> String {
     if let Some(p) = port.filter(|p| *p != 80 && *p != 443) {
         netloc.push_str(&format!(":{p}"));
     }
-    let path = quote(&without_dots(if u.path.is_empty() { "/" } else { &u.path }), PATH_SAFE);
-    urlunsplit(&scheme, &netloc, &path, &quote(&u.query, &format!("{PATH_SAFE}?")), "")
+    let path = mirage_core::py::quote(&without_dots(if u.path.is_empty() { "/" } else { &u.path }), PATH_SAFE);
+    urlunsplit(&scheme, &netloc, &path, &mirage_core::py::quote(&u.query, &format!("{PATH_SAFE}?")), "")
 }
 
 /// RFC 3986 dot-segment removal: `/a/../b` is `/b`, and `/a/./` is `/a/`.

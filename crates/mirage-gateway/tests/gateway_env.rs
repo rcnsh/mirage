@@ -29,7 +29,7 @@ fn the_env_names_one_session_to_the_gateway_and_the_proxy() {
     assert!(!e.contains_key("ANTHROPIC_CUSTOM_HEADERS"), "the base URL names the session");
     let proxy = url::Url::parse(&e["HTTPS_PROXY"]).unwrap();
     // Clients decode the URL's username before they send it.
-    let user = percent_decode(proxy.username());
+    let user = mirage_core::py::unquote(proxy.username());
     let password = proxy.password().unwrap();
     let auth = format!("Basic {}", B64.encode(format!("{user}:{password}")));
     assert_eq!(session_from_proxy_auth(Some(&auth)).as_deref(), Some("my-test.1~a"));
@@ -39,10 +39,6 @@ fn the_env_names_one_session_to_the_gateway_and_the_proxy() {
     assert!(e["NO_PROXY"].split(',').any(|h| h == "127.0.0.1")); // API calls to the gateway never go through the proxy
     assert_eq!(e["NODE_EXTRA_CA_CERTS"], "/ca.pem");
     assert!(!e.contains_key("SSL_CERT_FILE")); // no bundle given
-}
-
-fn percent_decode(s: &str) -> String {
-    url::form_urlencoded::parse(format!("x={}", s.replace('+', "%2B")).as_bytes()).next().unwrap().1.into_owned()
 }
 
 #[test]

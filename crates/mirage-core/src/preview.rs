@@ -15,6 +15,7 @@ use regex::Regex;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+use crate::py::{escape, quote};
 use crate::world::World;
 
 const STYLE: &str = r#"
@@ -27,60 +28,6 @@ a { color: var(--accent); } .muted { color: var(--muted); font-size: 14px; }
 pre { white-space: pre-wrap; word-break: break-word; font-size: 13px; }
 .doc img { max-width: 100%; }
 "#;
-
-/// HTML-escape text for an element or a quoted attribute (Python's `html.escape`).
-pub fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Percent-encode everything but unreserved characters (Python's `quote(s, safe="")`).
-pub fn quote(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || b"_.-~".contains(&b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-/// Undo [`escape`] (and the numeric references a Markdown renderer writes) in an attribute value.
-fn unescape(text: &str) -> String {
-    static REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(#[0-9]+|#[xX][0-9a-fA-F]+|amp|lt|gt|quot|apos);").expect("valid regex"));
-    REF.replace_all(text, |c: &regex::Captures| {
-        let name = &c[1];
-        let code = if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
-            u32::from_str_radix(hex, 16).ok()
-        } else if let Some(dec) = name.strip_prefix('#') {
-            dec.parse().ok()
-        } else {
-            None
-        };
-        match (name, code.and_then(char::from_u32)) {
-            (_, Some(ch)) => ch.to_string(),
-            ("amp", _) => "&".into(),
-            ("lt", _) => "<".into(),
-            ("gt", _) => ">".into(),
-            ("quot", _) => "\"".into(),
-            ("apos", _) => "'".into(),
-            _ => c[0].to_owned(),
-        }
-    })
-    .into_owned()
-}
 
 struct Site {
     world: World,
@@ -119,7 +66,7 @@ impl Site {
             let title = if s("title").is_empty() { url } else { s("title") };
             items.push_str(&format!(
                 "<div class=\"hit\"><a href=\"/fetch?url={}\">{}</a>{tag}<div class=\"muted\">{}{age}</div><div>{}</div></div>",
-                quote(url),
+                quote(url, ""),
                 escape(title),
                 escape(url),
                 escape(s("content")),
@@ -134,7 +81,7 @@ impl Site {
         static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"href="(https?://[^"]+)""#).expect("valid regex"));
         let result = self.world.fetch(url, None).await;
         let (other, label) = if raw { ("", "rendered") } else { ("&raw=1", "exactly what the model reads") };
-        let head = format!("<p class=\"muted\">{} · <a href=\"/fetch?url={}{other}\">{label}</a></p>", escape(url), quote(url));
+        let head = format!("<p class=\"muted\">{} · <a href=\"/fetch?url={}{other}\">{label}</a></p>", escape(url), quote(url, ""));
         if result.get("type").and_then(Value::as_str) != Some("web_fetch_result") {
             let code = result.get("error_code").and_then(Value::as_str).unwrap_or("unknown");
             return self.page(url, &format!("{head}<p>Fetch failed: {}</p>", escape(code)), "");
@@ -146,7 +93,7 @@ impl Site {
         let body = FRONT_MATTER.replace(text, "");
         let mut rendered = String::new();
         pulldown_cmark::html::push_html(&mut rendered, pulldown_cmark::Parser::new_ext(&body, pulldown_cmark::Options::ENABLE_TABLES | pulldown_cmark::Options::ENABLE_STRIKETHROUGH));
-        let rendered = LINK.replace_all(&rendered, |c: &regex::Captures| format!("href=\"/fetch?url={}\"", quote(&unescape(&c[1]))));
+        let rendered = LINK.replace_all(&rendered, |c: &regex::Captures| format!("href=\"/fetch?url={}\"", quote(&crate::html::unescape(&c[1]), "")));
         self.page(url, &format!("{head}<div class=\"doc\">{rendered}</div>"), "")
     }
 }
@@ -205,12 +152,12 @@ impl PreviewServer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
-    fn quoting_and_escaping() {
-        assert_eq!(quote("https://a.org/x?y=1&z"), "https%3A%2F%2Fa.org%2Fx%3Fy%3D1%26z");
-        assert_eq!(escape("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#x27;");
-        assert_eq!(unescape("a&amp;b&#39;c&#x41;&nope;"), "a&b'cA&nope;");
+    fn a_rendered_link_reads_back_as_its_url() {
+        let url = "https://a.org/x?y=1&z='2'&w=%41";
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(&format!("[t]({url})")));
+        let href = html.split("href=\"").nth(1).and_then(|h| h.split('"').next()).unwrap();
+        assert_eq!(crate::html::unescape(href), url, "{html}");
     }
 }

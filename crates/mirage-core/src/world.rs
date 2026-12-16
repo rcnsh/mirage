@@ -54,17 +54,12 @@ static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--\s*MIRAGE
 static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<head\b[^>]*>").expect("valid regex"));
 static BASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<base\b[^>]*\bhref\s*=").expect("valid regex"));
 
-/// Python's `html.escape(s, quote=True)`.
-fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;")
-}
-
 /// `page` with `<base href>` set to `href`, unless it names its own base already.
 pub fn with_base(page: &str, href: &str) -> String {
     if BASE.is_match(page) {
         return page.to_string();
     }
-    let tag = format!("<base href=\"{}\">", escape_html(href));
+    let tag = format!("<base href=\"{}\">", crate::py::escape(href));
     match HEAD.find(page) {
         Some(m) => format!("{}{tag}{}", &page[..m.end()], &page[m.end()..]),
         None => format!("{tag}{page}"),
@@ -522,7 +517,7 @@ impl World {
         }
         let template = self.read(&mirror.template)?;
         if is_html_file(&mirror.template) {
-            let paras: String = PARAGRAPHS.split(&text).filter(|p| !crate::py::strip(p).is_empty()).map(|p| format!("<p>{}</p>\n", escape_html(crate::py::strip(p)))).collect();
+            let paras: String = PARAGRAPHS.split(&text).filter(|p| !crate::py::strip(p).is_empty()).map(|p| format!("<p>{}</p>\n", crate::py::escape(crate::py::strip(p)))).collect();
             return Some((template.replace("{text}", &paras), true));
         }
         Some((template.replace("{text}", crate::py::strip(&text)), false))
