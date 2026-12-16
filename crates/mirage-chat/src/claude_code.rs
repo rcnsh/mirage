@@ -69,7 +69,8 @@ impl ClaudeCodeEngine {
         ClaudeCodeEngine { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), claude: "claude".into(), env: None }
     }
 
-    /// An engine on a running gateway, with the Python version's places under the mirage home.
+    /// An engine on a running gateway, with Claude Code working in `<home>/claude-code` and its CA
+    /// files in `<home>/ca/clients`.
     pub fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
         Self::new(handle.gateway(), client_url(handle.addr()), home.join("claude-code"), home.join("ca").join("clients"))
     }
@@ -200,7 +201,7 @@ impl Engine for ClaudeCodeEngine {
             if line.trim_ascii().is_empty() {
                 continue;
             }
-            // Bytes, as the Python read them: a line that isn't UTF-8 JSON is kept for the error, not fatal.
+            // Read as bytes: a line that isn't UTF-8 JSON is kept for the error, not fatal.
             match serde_json::from_slice::<Value>(&line) {
                 Ok(Value::Object(event)) => reader.feed(&event),
                 Ok(_) => {}

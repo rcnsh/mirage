@@ -86,8 +86,7 @@ fn tips<'c>(chat: &'c Chat, leaves: Option<&[String]>) -> Vec<&'c Node> {
     tips
 }
 
-/// One sample per branch tip, as the Python export's replay solver left them: the path as input
-/// and messages, the last reply as the output, and the branch's web log. A tip that ended on a
+/// One sample per branch tip: the path as input and messages, the last reply as the output, and the branch's web log. A tip that ended on a
 /// call limit is kept with the limit (`limit`, and `unscored` in its metadata), and
 /// [`export_chat`] doesn't judge it: it has no final answer.
 pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample> {

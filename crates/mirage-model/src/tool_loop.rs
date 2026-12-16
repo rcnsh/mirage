@@ -1,5 +1,5 @@
 //! The tool loop: call the model, run the client tools it calls, send the results back, until it answers.
-//! It does what Inspect's `generate(tool_calls="loop")` and the Python direct chat engine did for mirage.
+//! It does what Inspect's `generate(tool_calls="loop")` does, for eval samples and Direct chat turns alike.
 
 use std::sync::Arc;
 
@@ -82,7 +82,7 @@ pub fn tool_result(call_id: &str, result: &Result<String, ToolError>) -> Content
 
 #[derive(Clone, Debug)]
 pub struct LoopConfig {
-    /// The most model calls in one loop. The Python direct engine cut a turn off at 40.
+    /// The most model calls in one loop: 40 by default, where Direct chat turns have always been cut off.
     pub max_model_calls: u32,
     /// Send Inspect's cache breakpoints with each call (`Request::with_cache_breakpoints`). The messages the loop
     /// keeps and reports are left unmarked.

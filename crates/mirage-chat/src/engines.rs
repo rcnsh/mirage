@@ -80,7 +80,7 @@ pub struct DirectEngine {
 
 impl DirectEngine {
     /// Turns answered by `model` (the API client, or a `ScriptedModel` in tests), cut off after
-    /// 40 model calls as the Python engine was.
+    /// [`LoopConfig::default`]'s 40 model calls.
     pub fn new(model: Arc<dyn Model>) -> Self {
         DirectEngine { model }
     }

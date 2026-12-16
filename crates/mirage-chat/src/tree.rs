@@ -5,9 +5,9 @@
 //! with two assistant children, one per web; re-running a turn adds a sibling. The history a turn
 //! sees is the chat's system prompt plus every node's messages from the root down.
 //!
-//! The files are the Python version's: one JSON file per chat, written as Python's `json.dumps`
-//! writes it, with messages kept as the dicts Inspect's `model_dump` gives. A chat either version
-//! wrote loads in the other, and one loaded and saved unchanged keeps its bytes.
+//! One JSON file per chat, written as Python's `json.dumps` writes it, with messages kept as the
+//! dicts Inspect's `model_dump` gives: the format chats have always had, so every saved chat still
+//! loads, and one loaded and saved unchanged keeps its bytes.
 
 use std::collections::HashSet;
 use std::io;
@@ -48,7 +48,7 @@ pub fn new_id() -> String {
     hex::encode(rand::random::<[u8; 4]>())
 }
 
-/// One node of the tree. Field order is the Python dataclass's, which is the file's.
+/// One node of the tree. Field order is the file's, as every saved chat has it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub id: String,
