@@ -59,7 +59,7 @@ pub fn run_request(s: &State) -> Result<Value, String> {
 }
 
 /// Starts the run; once the engine has the job, the sheet closes on the Jobs screen with it
-/// selected.
+/// selected (unless it was cancelled meanwhile).
 fn start(s: &mut State) {
     if s.run_sheet.starting {
         return; // a double click starts one run
@@ -78,6 +78,8 @@ fn start(s: &mut State) {
         |s, _, r| {
             s.run_sheet.starting = false;
             match r {
+                // Cancelled while it started: the run goes on, but the screen stays where it is.
+                Ok(job) if !s.run_sheet.open => s.jobs.jobs.insert(0, job),
                 Ok(job) => {
                     close(s);
                     crate::screens::jobs::show(s, job);

@@ -38,6 +38,14 @@ pub fn load(s: &mut State) {
 pub fn refilter(s: &mut State) {
     let only = s.runs.different_only;
     s.runs.visible = s.runs.rows.iter().enumerate().filter(|(_, r)| !only || r.differs()).map(|(i, _)| i).collect();
+    // A selected run the filter hides would still be what Open opens.
+    if s.runs.table.selected().any(|f| !visible_file(s, f)) {
+        s.runs.table.clear_selection();
+    }
+}
+
+fn visible_file(s: &State, file: &str) -> bool {
+    s.runs.visible.iter().any(|&i| s.runs.rows.get(i).is_some_and(|r| r.file == file))
 }
 
 pub fn open(s: &mut State, file: &str) {
@@ -118,7 +126,7 @@ pub fn view(s: &State, k: &Kit) -> El {
     if s.runs.rows.is_empty() && !s.runs.loading && s.runs.error.is_none() {
         return empty(k);
     }
-    let selected = s.runs.table.selected().next().map(str::to_owned);
+    let selected = s.runs.table.selected().find(|f| visible_file(s, f)).map(str::to_owned);
     let mut top = row()
         .w_full()
         .gap(12.0)

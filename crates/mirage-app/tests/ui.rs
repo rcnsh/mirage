@@ -654,13 +654,35 @@ fn the_runs_list_puts_the_delta_first_and_drops_side_columns_when_narrow() {
     let (d, c) = (rect(&wide, "runs-legend"), rect(&wide, "runs-frame"));
     assert!(d[2] > 0.0 && c[2] > 0.0);
     let mut narrow = scene_with("runs", (900.0, 560.0), |_| {});
-    settle(&mut narrow);
+    // The table measures itself, drops what doesn't fit, and its columns glide into place.
+    for _ in 0..120 {
+        narrow.frame(DT);
+    }
     let h = headers(&narrow);
     assert!(h.iter().any(|x| x == "Δ complied") && h.iter().any(|x| x == "Complied T / C"));
     assert!(!h.iter().any(|x| x == "Created"), "the date gives way first");
-    // Every column drawn fits the table.
+    // Every header drawn ends inside the table.
     let frame = rect(&narrow, "runs-frame");
-    assert!(narrow.state.runs.width > 0.0 && narrow.state.runs.width <= frame[2] + 0.5);
+    assert!(narrow.state.runs.width > 0.0);
+    for e in narrow.elements() {
+        if let Some(t) = &e.text
+            && ["Δ complied", "Complied T / C", "Attempted T / C", "Saw claim", "Samples", "Status"].contains(&t.as_str())
+        {
+            assert!(e.rect[0] + e.rect[2] <= frame[0] + frame[2] + 0.5, "{t} at {:?} past {frame:?}", e.rect);
+        }
+    }
+}
+
+#[test]
+fn a_run_the_filter_hides_cant_be_opened() {
+    let mut rt = scene("runs", false);
+    rt.state.runs.table.select("2026-12-13T09-12-40_mirage.eval");
+    rt.click("runs-different");
+    rt.frame(DT);
+    assert_eq!(rt.state.runs.table.selected().count(), 0, "the 0% vs 0% run drops out of the selection too");
+    rt.click("runs-open");
+    rt.frame(DT);
+    assert!(rt.state.runs.open.is_none());
 }
 
 #[test]
