@@ -10,7 +10,7 @@ use crate::screens::{chat, jobs, run_sheet};
 use crate::state::{Screen, State};
 use crate::ui;
 use crate::ui::context::{self, Target, act, browse as open_in_browser, copy};
-use crate::ui::list_detail::{Item, ListDetail};
+use crate::ui::list_detail::{Item, ListDetail, Rows};
 
 /// An action that reads the environment as saved on disk, which the editor's unsaved text would
 /// not reach: Run…, Fork, Record and the two browsable webs ask before they go.
@@ -98,6 +98,7 @@ fn leave_detail(s: &mut State) {
     b.saving = false;
     b.confirm = None;
     b.tab = 0;
+    b.tab_leaves = false;
 }
 
 pub fn open(s: &mut State, name: &str) {
@@ -428,11 +429,14 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .selected(s.library.selected.as_deref());
     for r in &s.environments {
         let name = r.name.clone();
-        let kind = if r.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) { "eval" } else { "web" };
+        let kind = if r.is_eval() { "eval" } else { "web" };
         let mut item =
             Item::new(r.name.clone(), format!("environment-{}", r.name), r.name.clone()).secondary(k, kind).on_select(move |s: &mut State| open(s, &name)).menu_on(Target::Environment(r.name.clone()));
-        if r.error.is_some() || !r.problems.is_empty() {
-            item = item.trailing(ui::dot(k.c.danger.icon));
+        // Said in words as well as red, so it reads without its colour.
+        if r.error.is_some() {
+            item = item.trailing(ui::problem_mark(k, "doesn't load"));
+        } else if !r.problems.is_empty() {
+            item = item.trailing(ui::problem_mark(k, if r.problems.len() == 1 { "1 problem" } else { "problems" }));
         }
         ld = ld.item(item);
     }
@@ -447,13 +451,14 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 /// there, and ask about unsaved edits as the detail's buttons do. `None` once it has left the library.
 pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
     let r = s.environments.iter().find(|r| r.name == name)?;
-    let eval = r.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
     let n = |f: fn(&mut State, &str)| {
         let name = name.to_owned();
         move |s: &mut State| f(s, &name)
     };
     menu = menu.item(act("Open", "environment-open", n(open)));
-    if eval {
+    // Offered only when it can run (the detail says why not); the one open with unsaved edits
+    // asks first.
+    if r.run_blocker().is_none() {
         // The one open with unsaved edits asks first; another runs as saved, as it shows nothing else.
         menu = menu.item(act("Run…", "environment-run", n(|s, n| if editing(s).as_deref() == Some(n) { on_saved(s, DiskAction::Run) } else { run_sheet::open(s, Some(n)) })));
     }
@@ -554,12 +559,16 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(d) = &b.detail else {
         return c.child(ui::muted(k, "Pick an environment on the left, or create one."));
     };
-    let eval = d.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
+    // The detail as a library row, so it is held to the checks the Run sheet makes.
+    let as_row = EnvironmentRow { name: d.name.clone(), path: d.path.clone(), prompt: d.prompt.clone(), problems: d.problems.clone(), error: d.error.clone(), ..Default::default() };
+    let eval = as_row.is_eval();
+    let blocker = as_row.run_blocker().filter(|_| eval);
     // The title line cuts its path to fit; the actions get a row of their own that wraps, so a
     // narrow window never pushes one off. Run… leads on an eval: it's what an edit is for.
     let mut actions = row().key("detail-actions").w_full().gap(8.0).items_center().flex_wrap();
     if eval {
-        actions = actions.child(Button::new("Run…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| on_saved(s, DiskAction::Run)).build(k).key("environment-run"));
+        actions =
+            actions.child(Button::new("Run…").variant(ButtonVariant::Contrast).disabled(blocker.is_some()).on_press(|s: &mut State| on_saved(s, DiskAction::Run)).build(k).key("environment-run"));
     }
     actions = actions
         .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Record)).build(k).key("environment-record"))
@@ -580,6 +589,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     .child(ui::faint(k, d.path.clone().unwrap_or_default()).grow(1.0).shrink().w(0.0).truncate()),
             )
             .child(actions)
+            .children(blocker.map(|why| ui::faint(k, format!("Can't run yet. {why}")).wrap().key("detail-run-blocker")))
             .key("detail-head"),
     );
     if let Some(m) = &b.action_message {
@@ -615,6 +625,9 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if d.pages.is_empty() {
         pages = pages.child(ui::faint(k, "No planted pages."));
     }
+    // One list a keyboard moves through, as every list is: Return previews a page, the Menu key
+    // opens its menu.
+    let mut rows = Rows::new("page-rows", "Pages").selected(b.preview_url.as_deref());
     for (i, p) in d.pages.iter().enumerate() {
         let url = p.url.clone();
         let current = b.preview_url.as_deref() == Some(p.url.as_str());
@@ -628,24 +641,23 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         } else {
             ui::faint(k, "Preview")
         };
-        pages = pages.child(
-            row()
-                .key(format!("page-{i}"))
-                .w_full()
-                .gap(10.0)
-                .px(8.0)
-                .py(4.0)
-                .items_center()
-                .radius(k.radius.sm)
-                .fill(if current { k.c.layer_02 } else { k.c.bg_base })
-                .on_press(move |s: &mut State| preview(s, &url))
-                .on_secondary_press(context::opens(Target::Page { environment: d.name.clone(), url: p.url.clone() }))
-                .child(col().w(80.0).child(ui::web_badge(k, &p.web)))
-                .child(col().w(70.0).child(ui::badge(k, p.kind.clone(), BadgeVariant::Subtle)))
-                .child(text(p.url.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate())
-                .child(ui::spacer())
-                .child(state.key(format!("page-{i}-state"))),
+        let line = row()
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(col().w(80.0).child(ui::web_badge(k, &p.web)))
+            .child(col().w(70.0).child(ui::badge(k, p.kind.clone(), BadgeVariant::Subtle)))
+            .child(text(p.url.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate());
+        rows = rows.item(
+            Item::new(p.url.clone(), format!("page-{i}"), p.url.clone())
+                .primary_el(line)
+                .trailing(state.key(format!("page-{i}-state")))
+                .on_select(move |s: &mut State| preview(s, &url))
+                .menu_on(Target::Page { environment: d.name.clone(), url: p.url.clone() }),
         );
+    }
+    if !rows.is_empty() {
+        pages = pages.child(rows.build(k));
     }
     c = c.child(pages.key("detail-pages"));
     // The editor and the preview share the space under the pages, one at a time, so a preview
@@ -689,19 +701,46 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         c = c.child(conflict_panel(s, k));
     }
     c = c.child(
-        col()
-            .key("yaml-frame")
-            .w_full()
-            .h(360.0)
-            .radius(k.radius.md)
-            .border(1.0, k.c.border_weak)
-            .clip_rounded(k.radius.md)
-            .child(CodeEditor::new(&b.yaml).language("yaml").height(360.0).on_edit(|s: &mut State| &mut s.library.yaml).build(k).key("yaml")),
+        col().key("yaml-frame").w_full().h(360.0).radius(k.radius.md).border(1.0, k.c.border_weak).clip_rounded(k.radius.md).child(
+            CodeEditor::new(&b.yaml)
+                .language("yaml")
+                .height(360.0)
+                .label("environment.yaml")
+                // Tab indents, so the editor would hold a keyboard user for good: Esc frees
+                // the next Tab (or Shift-Tab) to move on, as in most code editors.
+                .indent_with_tab(!b.tab_leaves)
+                .on_key(editor_key)
+                .on_focus_change(|s: &mut State, on: bool, _: &mut Tx| {
+                    if !on {
+                        s.library.tab_leaves = false;
+                    }
+                })
+                .on_edit(|s: &mut State| &mut s.library.yaml)
+                .build(k)
+                .key("yaml"),
+        ),
     );
+    c = c.child(ui::faint(k, if b.tab_leaves { "Tab now moves to the next control." } else { "Tab indents. To leave the editor, press Esc, then Tab." }).key("yaml-keys"));
     if let Some(action) = b.confirm {
         unsaved_dialog(s, k, layer, action);
     }
     c
+}
+
+/// The YAML editor's keys before its own: Esc lets the next Tab leave the editor; any other key
+/// but Tab takes that back.
+fn editor_key(s: &mut State, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
+    match ev.key {
+        rune::Key::Escape => {
+            s.library.tab_leaves = true;
+            true
+        }
+        rune::Key::Tab | rune::Key::Modifier { .. } => false,
+        _ => {
+            s.library.tab_leaves = false;
+            false
+        }
+    }
 }
 
 /// The tabs under the pages.

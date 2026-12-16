@@ -256,6 +256,8 @@ pub struct LibraryScreen {
     pub conflict_diff: DiffState,
     /// Under the pages: 0 the editor, 1 the page preview.
     pub tab: usize,
+    /// Esc was pressed in the YAML editor: its next Tab moves focus on instead of indenting.
+    pub tab_leaves: bool,
     /// The New environment dialog is open, the name typed in it, and why Create failed.
     pub new_open: bool,
     pub new_name: TextEdit,
@@ -422,6 +424,7 @@ impl State {
                 confirm: None,
                 conflict_diff: DiffState::new(Vec::new()),
                 tab: 0,
+                tab_leaves: false,
                 new_open: false,
                 new_name: TextEdit::new(""),
                 new_error: None,

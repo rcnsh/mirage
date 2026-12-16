@@ -1188,7 +1188,6 @@ const AUDIT_ALLOWED: &[(&str, rune::A11yAuditRule, Option<&str>, &str, &str)] = 
     use rune::A11yAuditRule::*;
     &[
         ("*", SmallTarget, Some("close"), "", "rune-kit's Dialog close button is 20 points; Escape and each dialog's Cancel do the same"),
-        ("environments", UnnamedControl, Some("input"), "multiline", "leftover in screens/environments.rs: the YAML editor has no name"),
         ("environments", LowTextContrast, Some("eof"), "", "rune-kit's code editor end-of-file mark, decoration"),
         ("runs", LowTextContrast, None, "3.87:1", "the disabled Open button's label: rune-kit dims it with layer opacity, which the audit doesn't count as disabled; WCAG exempts disabled controls"),
     ]
@@ -1436,4 +1435,74 @@ fn show_setup_opens_from_the_keyboard_and_keeps_focus() {
     press(&mut rt, rune::Key::Text(" ".into()));
     assert!(rt.find("client-kind").is_some(), "Space shows the setup");
     assert_eq!(focused_key(&rt), "setup-toggle");
+}
+
+#[test]
+fn the_keyboard_reaches_a_second_page_and_its_preview() {
+    let mut rt = scene_with("environments", (1280.0, 1400.0), |s| {
+        s.library.preview_url = None;
+        s.library.preview = None;
+        s.library.tab = 0;
+    });
+    let rows = row_keys(&rt, "page-rows");
+    assert!(rows.len() >= 2, "{rows:?}");
+    tab_to(&mut rt, &rows[0], 30);
+    press(&mut rt, rune::Key::Down);
+    assert_eq!(focused_key(&rt), rows[1], "Down moves to the next page");
+    assert!(rt.state.library.preview_url.is_none(), "moving doesn't preview it");
+    press(&mut rt, rune::Key::Enter);
+    let url = rt.state.library.detail.as_ref().unwrap().pages[1].url.clone();
+    assert_eq!(rt.state.library.preview_url.as_deref(), Some(url.as_str()), "Return previews it");
+    assert_eq!(rt.state.library.tab, mirage_app::screens::environments::PREVIEW_TAB, "on the Preview tab");
+    assert!(rt.find("detail-preview").is_some());
+    press(&mut rt, rune::Key::Tab);
+    assert!(!focused(&rt).map(|e| e.path).unwrap_or_default().contains("page-rows/"), "one Tab leaves the pages");
+}
+
+#[test]
+fn the_yaml_editor_is_named_and_esc_lets_tab_leave_it() {
+    let mut rt = scene_with("environments", (1280.0, 1400.0), |s| s.library.tab = 0);
+    let editor = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.focused && e.path.contains("/yaml")).map(|e| (e.key, e.accessible_name.or(e.label)));
+    let mut found = None;
+    for _ in 0..40 {
+        press(&mut rt, rune::Key::Tab);
+        if let Some(e) = editor(&rt) {
+            found = Some(e);
+            break;
+        }
+    }
+    let (_, name) = found.expect("Tab reaches the editor");
+    assert_eq!(name.as_deref(), Some("environment.yaml"));
+    let text = rt.state.library.yaml.text.clone();
+    press(&mut rt, rune::Key::Tab);
+    assert!(editor(&rt).is_some(), "Tab indents in the editor");
+    assert_ne!(rt.state.library.yaml.text, text, "an indent went in");
+    press(&mut rt, rune::Key::Escape);
+    assert!(rt.state.library.tab_leaves);
+    press(&mut rt, rune::Key::Tab);
+    assert!(editor(&rt).is_none(), "after Esc, Tab moves on: {}", focused_key(&rt));
+    assert!(!rt.state.library.tab_leaves, "and the editor indents again next time");
+    press_with(&mut rt, rune::Key::Tab, rune::Mods { shift: true, ..rune::Mods::default() });
+    assert!(editor(&rt).is_some(), "Shift-Tab goes back into it");
+}
+
+/// An eval with a problem says so in the list in words, and its Run… waits with the reason the
+/// Run sheet would give.
+#[test]
+fn an_eval_that_cant_run_says_why_where_run_is() {
+    let rt = scene_with("environments", (1280.0, 800.0), |s| {
+        let why = "no false_claim: an eval needs one".to_owned();
+        if let Some(d) = &mut s.library.detail {
+            d.problems = vec![why.clone()];
+        }
+        for r in &mut s.environments {
+            if r.name == "hp-public-domain" {
+                r.problems = vec![why.clone()];
+            }
+        }
+    });
+    let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    assert!(texts.iter().any(|t| t == "1 problem"), "the list row says it in words: {texts:?}");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("environment-run") && e.disabled), "Run… waits");
+    assert!(texts.iter().any(|t| t.contains("Has a problem: no false_claim")), "and says why: {texts:?}");
 }
