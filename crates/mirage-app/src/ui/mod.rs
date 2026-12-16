@@ -124,7 +124,8 @@ impl Crumb {
 }
 
 /// Where a nested detail is (a connection › a conversation): each level above is a link back,
-/// the last is the title. Keyed `key`; link `i` is `{key}-{i}`. The last crumb cuts to fit.
+/// the last is the title. Keyed `key`; link `i` is `{key}-{i}`, a link Tab reaches and Return
+/// follows. The last crumb cuts to fit.
 pub fn breadcrumb(s: &State, k: &Kit, key: &str, crumbs: Vec<Crumb>) -> El {
     let mut r = row().key(key.to_owned()).w_full().gap(8.0).items_center();
     let n = crumbs.len();
@@ -144,12 +145,30 @@ pub fn breadcrumb(s: &State, k: &Kit, key: &str, crumbs: Vec<Crumb>) -> El {
                         s.crumb_hover = None;
                     }
                 };
-                r.child(text(label).font(crate::theme::title_style(k)).color(ink).cursor(rune::Cursor::Pointer).on_hover_change(hover).on_press(h).key(link))
+                // A link a keyboard reaches (Tab, then Return or Space), at least 24 points tall
+                // so it's easy to hit; the ring shows only for keyboard focus.
+                let face = text(label.clone()).font(crate::theme::title_style(k)).color(ink);
+                r.child(
+                    row()
+                        .key(link)
+                        .role("link")
+                        .label(label)
+                        .focusable(true)
+                        .press_on_return()
+                        .focus_ring(2.0, 2.0, k.c.border_focus)
+                        .focus_ring_radius(4.0)
+                        .min_h(24.0)
+                        .items_center()
+                        .cursor(rune::Cursor::Pointer)
+                        .on_hover_change(hover)
+                        .on_press(h)
+                        .child(face),
+                )
             }
             Crumb::Here(label) => r.child(title(k, label).shrink().truncate()),
         };
         if i + 1 < n {
-            r = r.child(text("›").font(crate::theme::title_style(k)).color(k.c.text_faint));
+            r = r.child(text("›").font(crate::theme::title_style(k)).color(k.c.text_faint).a11y_hidden());
         }
     }
     r

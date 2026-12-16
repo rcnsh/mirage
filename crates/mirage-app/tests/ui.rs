@@ -1057,3 +1057,110 @@ fn settings_opened_from_elsewhere_keeps_the_tab_with_a_bad_value() {
     assert_eq!(rt.state.settings.tab, Tab::Models, "the field to fix stays in sight");
     assert!(rt.find("settings-epochs").is_some());
 }
+
+// Keyboard: every list is one Tab stop, arrows move between its rows, Return opens one, and the
+// Menu key opens its menu. These start with no pointer input at all.
+
+fn press(rt: &mut Runtime<State>, key: rune::Key) {
+    press_with(rt, key, rune::Mods::default());
+}
+
+fn press_with(rt: &mut Runtime<State>, key: rune::Key, mods: rune::Mods) {
+    rt.key(rune::KeyEvent { key, mods });
+    for _ in 0..3 {
+        rt.frame(DT);
+    }
+}
+
+fn focused(rt: &Runtime<State>) -> Option<rune::ElementInfo> {
+    rt.elements().into_iter().find(|e| e.focused)
+}
+
+fn focused_key(rt: &Runtime<State>) -> String {
+    focused(rt).and_then(|e| e.key).unwrap_or_default()
+}
+
+/// Presses Tab until `key` has focus; panics after `limit` presses with the keys it passed.
+fn tab_to(rt: &mut Runtime<State>, key: &str, limit: usize) {
+    let mut seen = Vec::new();
+    for _ in 0..limit {
+        press(rt, rune::Key::Tab);
+        let now = focused_key(rt);
+        if now == key {
+            return;
+        }
+        seen.push(now);
+    }
+    panic!("Tab never reached {key}: {seen:?}");
+}
+
+#[test]
+fn the_keyboard_reaches_a_second_job_and_its_detail() {
+    let mut rt = scene("jobs", false);
+    assert_eq!(rt.state.jobs.selected.as_deref(), Some("9c1d22ab"));
+    tab_to(&mut rt, "job-9c1d22ab", 8);
+    assert!(focused(&rt).is_some_and(|e| e.focus_visible), "the focused row shows a ring");
+    press(&mut rt, rune::Key::Down);
+    assert_eq!(focused_key(&rt), "job-51aa0f3e", "Down moves to the next row");
+    assert_eq!(rt.state.jobs.selected.as_deref(), Some("9c1d22ab"), "moving doesn't open it yet");
+    press(&mut rt, rune::Key::Enter);
+    assert_eq!(rt.state.jobs.selected.as_deref(), Some("51aa0f3e"), "Return opens it");
+    let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    assert!(texts.iter().any(|t| t == "record"), "the detail is the recording's: {texts:?}");
+    assert_eq!(focused_key(&rt), "job-51aa0f3e", "focus stays on the row it opened");
+}
+
+#[test]
+fn the_keyboard_reaches_a_second_connection_and_a_control_in_its_detail() {
+    let mut rt = scene("connections", false);
+    let first = rt.state.connections.selected.clone().expect("a connection is selected");
+    tab_to(&mut rt, &format!("connection-{first}"), 8);
+    press(&mut rt, rune::Key::Down);
+    press(&mut rt, rune::Key::Enter);
+    let second = rt.state.connections.selected.clone().expect("still one selected");
+    assert_ne!(second, first, "Return on the next row selects it");
+    press(&mut rt, rune::Key::Tab);
+    let f = focused(&rt).expect("Tab goes on into the detail");
+    assert!(f.path.contains("connections-scroll"), "focus is in the detail: {:?} at {}", f.key, f.path);
+}
+
+#[test]
+fn the_menu_key_opens_a_focused_rows_menu() {
+    let mut rt = scene("jobs", false);
+    tab_to(&mut rt, "job-9c1d22ab", 8);
+    press_with(&mut rt, rune::Key::Function(10), rune::Mods { shift: true, ..rune::Mods::default() });
+    assert_eq!(menu_target(&rt), Some(Target::Job("9c1d22ab".into())), "Shift+F10 opens the row's menu");
+    press(&mut rt, rune::Key::Escape);
+    assert_eq!(menu_target(&rt), None);
+    assert_eq!(focused_key(&rt), "job-9c1d22ab", "closing the menu puts focus back on the row");
+}
+
+#[test]
+fn every_list_is_one_tab_stop() {
+    for (scene_name, row) in [("jobs", "job-9c1d22ab"), ("environments", "environment-hp-public-domain"), ("chat-fork", "chat-row-3f9a1c2e")] {
+        let mut rt = scene(scene_name, false);
+        tab_to(&mut rt, row, 12);
+        press(&mut rt, rune::Key::Tab);
+        let next = focused(&rt).map(|e| e.path).unwrap_or_default();
+        assert!(!next.contains("-rows/"), "{scene_name}: one Tab leaves the list, got {next}");
+    }
+}
+
+#[test]
+fn closing_the_run_sheet_puts_focus_back_on_what_opened_it() {
+    let mut rt = scene("jobs", false);
+    tab_to(&mut rt, "jobs-new", 6);
+    press(&mut rt, rune::Key::Text(" ".into()));
+    assert!(rt.state.run_sheet.open, "Space on New run… opens the sheet");
+    press(&mut rt, rune::Key::Escape);
+    assert!(!rt.state.run_sheet.open);
+    assert_eq!(focused_key(&rt), "jobs-new", "focus goes back to New run…");
+}
+
+#[test]
+fn the_keyboard_goes_back_from_a_run_to_the_list() {
+    let mut rt = scene("run-detail", false);
+    tab_to(&mut rt, "run-crumbs-0", 6);
+    press(&mut rt, rune::Key::Enter);
+    assert!(rt.state.runs.open.is_none(), "Return on Runs › goes back to the list");
+}
