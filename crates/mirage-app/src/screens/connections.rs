@@ -33,7 +33,8 @@ pub fn refresh(s: &mut State) {
         return;
     }
     s.connections.loading = true;
-    let conversation = s.connections.conversation.clone();
+    let (selected, conversation) = (s.connections.selected.clone(), s.connections.conversation.clone());
+    let asked = (selected, conversation.clone());
     s.net(
         move |b| {
             if !b.gateway_info().running() {
@@ -51,9 +52,15 @@ pub fn refresh(s: &mut State) {
             let transcript = conversation.map(|c| b.transcript(&c).and_then(|v| parse::<Vec<Turn>>("transcript", v)));
             Ok(Some((status, connections, rules, sessions, events, transcript)))
         },
-        |s, _, r| {
+        move |s, _, r| {
             let c = &mut s.connections;
             c.loading = false;
+            // The selection changed while this ran (a click, a removal): its transcript and log
+            // are another conversation's, so ask again for what is shown now.
+            if (c.selected.clone(), c.conversation.clone()) != asked {
+                refresh(s);
+                return;
+            }
             match r {
                 Ok(None) => {
                     c.status = None;
@@ -198,11 +205,13 @@ fn conversation_rule(s: &State, id: &str) -> Option<(Rule, bool)> {
     let x = conversations_of(s).into_iter().find(|x| x.id == id)?;
     let rule_id = x.rule?;
     let connection = selected_rule(s);
-    let own_guess = Some(&rule_id) != connection.as_ref().map(|r| &r.id) && Some(&rule_id) != c.everyone.as_ref().map(|r| &r.id);
+    // Its own: a rule that is neither the connection's nor the default. (A client that names no
+    // conversation is listed under its connection's name, so the connection's rule names it too.)
+    let own = Some(&rule_id) != connection.as_ref().map(|r| &r.id) && Some(&rule_id) != c.everyone.as_ref().map(|r| &r.id);
     match c.rules.iter().find(|r| r.id == rule_id) {
-        Some(r) => Some((r.clone(), r.session.as_deref() == Some(id))),
+        Some(r) => Some((r.clone(), own)),
         // Rules load with the connections, so this is a rule that just changed: name what we can.
-        None => connection.filter(|r| r.id == rule_id).or_else(|| c.everyone.clone().filter(|r| r.id == rule_id)).map(|r| (r, own_guess)),
+        None => connection.filter(|r| r.id == rule_id).or_else(|| c.everyone.clone().filter(|r| r.id == rule_id)).map(|r| (r, own)),
     }
 }
 

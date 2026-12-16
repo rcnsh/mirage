@@ -537,3 +537,15 @@ fn new_in_each_list_opens_its_dialog() {
         assert!(rt.find(field).is_some(), "{name}: New opens the dialog with {field}");
     }
 }
+
+#[test]
+fn a_client_with_no_conversation_reads_its_connection_not_its_own() {
+    use mirage_app::model::Session;
+    let rt = scene_with("connections-conversation", (1280.0, 800.0), |s| {
+        let research = s.connections.connections.iter_mut().find(|c| c.name == "research").unwrap();
+        research.conversations.push(Session { id: "research".into(), connection: Some("research".into()), rule: Some("a1b2c3d4".into()), ..Session::default() });
+        s.connections.conversation = Some("research".into());
+    });
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("from the connection")));
+    assert!(rt.find("own-detach").is_none(), "Follow connection would detach the whole connection");
+}
