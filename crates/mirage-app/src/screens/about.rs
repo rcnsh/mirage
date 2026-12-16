@@ -1,4 +1,5 @@
-//! About: the logo, what Mirage is, and the Brave Search attribution its free credit asks for.
+//! About: the logo, what Mirage is, the search in use, and the Brave Search attribution its free
+//! credit asks for.
 
 use std::sync::OnceLock;
 
@@ -47,13 +48,13 @@ pub fn view(s: &State, k: &Kit) -> El {
                     .max_w(WIDTH)
                     .mt(16.0),
             )
-            .child(facts(k, &data_folder(s)).mt(32.0))
+            .child(facts(k, &data_folder(s), crate::screens::settings::search_in_use(s)).mt(32.0))
             .child(Button::new("Open Settings…").variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.enter(Screen::Settings)).build(k).key("about-settings").mt(20.0)),
     )
 }
 
 /// A short grouped list, like a macOS settings pane.
-fn facts(k: &Kit, data: &str) -> El {
+fn facts(k: &Kit, data: &str, search: &str) -> El {
     let brave = Link::new("brave.com/search/api")
         .on_press(|_: &mut State, tx: &mut Tx| {
             let _ = tx.open_url("https://brave.com/search/api/");
@@ -69,6 +70,9 @@ fn facts(k: &Kit, data: &str) -> El {
         .border(1.0, k.c.border_weak)
         .child(fact(k, "Data", text(data.to_owned()).font(k.ty.mono).color(k.c.text_base).selectable(true)))
         .child(el().w_full().h(1.0).fill(k.c.border_weak))
+        .child(fact(k, "Search", text(search.to_owned()).font(k.ty.ui).color(k.c.text_base)).key("about-search"))
+        .child(el().w_full().h(1.0).fill(k.c.border_weak))
+        // Shown whichever search is picked: snapshots recorded through Brave keep being served.
         .child(fact(k, "Search results by Brave Search API", brave).key("brave-attribution"))
 }
 

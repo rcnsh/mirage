@@ -285,6 +285,22 @@ fn about_carries_the_brave_search_attribution() {
 }
 
 #[test]
+fn about_names_the_search_in_use() {
+    let shows = |rt: &Runtime<State>, name: &str| rt.elements().iter().any(|e| e.text.as_deref() == Some(name));
+    let rt = scene("about", false);
+    assert!(shows(&rt, "Yahoo"), "the default");
+    let serper = |s: &mut State| s.settings.saved.web.search = mirage_core::SearchProvider::Serper;
+    let rt = scene_with("about", (1280.0, 800.0), serper);
+    assert!(shows(&rt, "Yahoo"), "Google is chosen but has no key, so Yahoo answers");
+    let rt = scene_with("about", (1280.0, 800.0), |s| {
+        serper(s);
+        s.settings.keys.serper = true;
+    });
+    assert!(shows(&rt, "Google (via Serper)"));
+    assert!(rt.find("brave-attribution").is_some(), "the Brave credit stays");
+}
+
+#[test]
 fn brave_search_asks_for_its_key_under_the_choice_and_stays_keyless_until_then() {
     let tall = (1280.0, 1600.0);
     let mut rt = scene_with("settings", tall, |_| {});

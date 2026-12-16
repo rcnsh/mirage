@@ -53,6 +53,19 @@ fn search_choice(p: SearchProvider) -> &'static SearchChoice {
     SEARCHES.iter().find(|c| c.provider == p).expect("every provider has a choice")
 }
 
+/// The search that answers now, by its name in the list: the engine's, or with no engine (a
+/// scene) the saved choice when its key is set, else keyless.
+pub fn search_in_use(s: &State) -> &'static str {
+    let p = match s.backend() {
+        Some(b) => b.search().provider(),
+        None => {
+            let chosen = s.settings.saved.web.search;
+            if KeyKind::for_search(chosen).is_none_or(|k| s.settings.keys.set(k)) { chosen } else { SearchProvider::Keyless }
+        }
+    };
+    search_choice(p).name
+}
+
 /// What a key in the Keychain looks like to the screen (never the key itself).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyState {
