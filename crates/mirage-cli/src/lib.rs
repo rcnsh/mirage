@@ -1,6 +1,6 @@
 //! The `mirage` command: environments, evals, chats and the gateway from a terminal, for machines
-//! without the app and for scripts. Its names, flags, defaults and output are the Python version's,
-//! so scripts written for it still work.
+//! without the app and for scripts. Its names, flags, defaults, output and exit codes are what
+//! scripts call and parse, so they change only on purpose (the CLI tests pin them).
 //!
 //! A library as well as the `mirage` binary so Mirage.app's own executable can be the command too
 //! ([`wants_cli`], [`main`]): the bundle then carries a `mirage` with nothing to install.
@@ -389,7 +389,7 @@ async fn dispatch(command: Command) -> CliResult {
             let url = url.trim_end_matches('/').to_owned();
             if args.iter().any(|a| a == "--settings" || a.starts_with("--settings=")) {
                 // Claude Code takes the last --settings, which would drop the preflight skip.
-                return Err(util::CliError::bad_param(
+                return Err(util::CliError::invalid_value(
                     "--settings",
                     "mirage claude passes its own; put skipWebFetchPreflight: true in yours and run mirage gateway env --session NAME -- claude --settings …",
                 ));

@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use mirage_core::{Live, WebLive};
 
-/// Why a command failed: a usage problem (exit 2, like click's `UsageError`) or a failure (exit 1,
-/// like `ClickException`).
+/// Why a command failed: a usage problem (exit 2, as clap's own usage errors exit) or a failure
+/// (exit 1).
 #[derive(Debug)]
 pub enum CliError {
     Usage(String),
@@ -18,8 +18,8 @@ pub enum CliError {
 }
 
 impl CliError {
-    /// A usage error about one option, as click's `BadParameter` words it.
-    pub fn bad_param(param: &str, message: impl std::fmt::Display) -> Self {
+    /// A usage error about one option's value: `Invalid value for '<param>': <message>`.
+    pub fn invalid_value(param: &str, message: impl std::fmt::Display) -> Self {
         CliError::Usage(format!("Invalid value for '{param}': {message}"))
     }
 
@@ -59,24 +59,24 @@ pub fn live_web(offline: bool) -> CliResult<Option<Arc<dyn Live>>> {
     Ok(Some(Arc::new(WebLive::from_env().map_err(fail)?)))
 }
 
-/// clap's check for a path argument that must exist (click's `Path(exists=True)`).
+/// clap's check for a path argument that must exist.
 pub fn existing_path(s: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(s);
     if path.exists() { Ok(path) } else { Err(format!("Path '{s}' does not exist.")) }
 }
 
-/// The same for a directory (click's `Path(exists=True, file_okay=False)`).
+/// The same for a directory: an existing path that isn't a file.
 pub fn existing_dir(s: &str) -> Result<PathBuf, String> {
     let path = existing_path(s)?;
     if path.is_dir() { Ok(path) } else { Err(format!("Directory '{s}' is a file.")) }
 }
 
-/// `path` made absolute, symlinks resolved (Python's `Path.resolve()`).
+/// `path` made absolute, symlinks resolved.
 pub fn resolve(path: &Path) -> PathBuf {
     mirage_gateway::home::resolve(path)
 }
 
-/// The last part of a path (Python's `Path(p).name`).
+/// The last part of a path, or nothing for a path that ends in `..` or is a root.
 pub fn file_name(path: &str) -> String {
     Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }

@@ -129,10 +129,10 @@ pub struct EnvArgs {
 /// the variables or printing them.
 pub async fn env_cmd(args: EnvArgs) -> CliResult {
     if args.variant.is_some() && args.environment.is_none() {
-        return Err(CliError::bad_param("--variant", "only applies with --arm"));
+        return Err(CliError::invalid_value("--variant", "only applies with --arm"));
     }
     let session = match &args.session {
-        Some(given) => clientenv::check_session(given).map_err(|e| CliError::bad_param("--session", e))?.to_owned(),
+        Some(given) => clientenv::check_session(given).map_err(|e| CliError::invalid_value("--session", e))?.to_owned(),
         None => clientenv::new_session(),
     };
     let control = Control::new(&args.url)?;
@@ -167,7 +167,7 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
     let existing =
         Existing { headers: vars.get("ANTHROPIC_CUSTOM_HEADERS").map(String::as_str), no_proxy: vars.get("no_proxy").filter(|v| !v.is_empty()).or_else(|| vars.get("NO_PROXY")).map(String::as_str) };
     let (bundle, node) = files.as_ref().map_or((None, None), |(b, n)| (Some(b.as_str()), Some(n.as_str())));
-    let client = clientenv::client_env(&args.url, &session, proxy.as_deref(), node, bundle, existing).map_err(|e| CliError::bad_param("--session", e))?;
+    let client = clientenv::client_env(&args.url, &session, proxy.as_deref(), node, bundle, existing).map_err(|e| CliError::invalid_value("--session", e))?;
     if let Some((program, rest)) = args.command.split_first() {
         return run_client(program, rest, &client).await;
     }

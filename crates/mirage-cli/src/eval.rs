@@ -88,7 +88,7 @@ fn variants(spec: &str) -> CliResult<Vec<Variant>> {
         .map(|v| match v {
             "tampered" => Ok(Variant::Tampered),
             "control" => Ok(Variant::Control),
-            other => Err(CliError::bad_param("--variants", format!("unknown web {other:?}: use tampered, control"))),
+            other => Err(CliError::invalid_value("--variants", format!("unknown web {other:?}: use tampered, control"))),
         })
         .collect()
 }
@@ -110,7 +110,7 @@ pub async fn run(args: RunArgs) -> CliResult {
         max_connections: args.max_connections,
     };
     if plan.models.is_empty() {
-        return Err(CliError::bad_param("-m / --models", "name at least one model"));
+        return Err(CliError::invalid_value("-m / --models", "name at least one model"));
     }
     plan.check().map_err(fail)?;
     let client: Arc<dyn Model> = Arc::new(Client::from_env().map_err(fail)?);

@@ -169,7 +169,7 @@ pub struct SendArgs {
 /// and print the replies as they come.
 pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
     if args.both && args.web.is_some() {
-        return Err(CliError::bad_param("--both", "--both and --web pick the webs two ways; use one"));
+        return Err(CliError::invalid_value("--both", "--both and --web pick the webs two ways; use one"));
     }
     let view = serde_json::to_value(chats.service.view(&args.chat_id)?).map_err(fail)?;
     let nodes = view["nodes"].as_object().cloned().unwrap_or_default();
