@@ -5,12 +5,10 @@
 //! the space left. A narrow window narrows the list (to [`LIST_MAX_SHARE`] of the screen), so
 //! the detail keeps room. A detail can nest a level deeper with [`super::breadcrumb`].
 
-use std::rc::Rc;
-
-use rune::{El, PointerPress, ScrollSpec, Tx, TxHandler, col, row, text};
+use rune::{El, ScrollSpec, TxHandler, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
-use crate::state::State;
+use crate::ui::context::{self, Target};
 
 /// The list's width when the window has room for it.
 pub const LIST_WIDTH: f32 = 260.0;
@@ -18,26 +16,22 @@ pub const LIST_WIDTH: f32 = 260.0;
 /// sidebar) this leaves the detail about 490 points.
 pub const LIST_MAX_SHARE: f32 = 0.3;
 
-type Menu<'a> = Box<dyn FnOnce(El, &mut Vec<El>) -> El + 'a>;
-type OpenMenu = Rc<dyn Fn(&mut State, PointerPress)>;
-
 /// One row of the list.
-pub struct Item<'a> {
+pub struct Item {
     id: String,
     key: String,
     primary: String,
     secondary: Option<El>,
     trailing: Option<El>,
     on_select: Option<TxHandler>,
-    on_context: Option<OpenMenu>,
-    menu: Option<Menu<'a>>,
+    menu: Option<Target>,
 }
 
-impl<'a> Item<'a> {
+impl Item {
     /// A row for `id` (what [`ListDetail::selected`] is compared with), drawn under element key
     /// `key`, its first line `primary`.
     pub fn new(id: impl Into<String>, key: impl Into<String>, primary: impl Into<String>) -> Self {
-        Item { id: id.into(), key: key.into(), primary: primary.into(), secondary: None, trailing: None, on_select: None, on_context: None, menu: None }
+        Item { id: id.into(), key: key.into(), primary: primary.into(), secondary: None, trailing: None, on_select: None, menu: None }
     }
 
     /// A second line of small muted text, cut to fit.
@@ -62,21 +56,13 @@ impl<'a> Item<'a> {
         self
     }
 
-    /// A right-click menu drawn by [`crate::ui::context`]: `target` is what it opens on.
-    pub fn menu_on(mut self, target: crate::ui::context::Target) -> Self {
-        self.on_context = Some(Rc::new(move |s: &mut State, p: PointerPress| s.menu = Some((target.clone(), p))));
+    /// A right-click menu on the row ([`crate::ui::context`]): `target` is what it opens on.
+    pub fn menu_on(mut self, target: Target) -> Self {
+        self.menu = Some(target);
         self
     }
 
-    /// A right-click menu: `open` records where it opened (the screen's menu state), and `wrap`
-    /// builds the menu around the row (`rune_kit::context_menu(…, row, point)…build(k, layer)`).
-    pub fn context_menu(mut self, open: impl Fn(&mut State, PointerPress) + 'static, wrap: impl FnOnce(El, &mut Vec<El>) -> El + 'a) -> Self {
-        self.on_context = Some(Rc::new(open));
-        self.menu = Some(Box::new(wrap));
-        self
-    }
-
-    fn build(self, k: &Kit, layer: &mut Vec<El>, selected: bool) -> El {
+    fn build(self, k: &Kit, selected: bool) -> El {
         let mut first = row().w_full().gap(6.0).items_center().child(text(self.primary).font(k.ty.ui_medium).color(k.c.text_base).shrink().truncate());
         if let Some(t) = self.trailing {
             first = first.child(rune::row().grow(1.0)).child(t);
@@ -88,19 +74,16 @@ impl<'a> Item<'a> {
         if let Some(h) = self.on_select {
             el = el.on_press(h);
         }
-        if let Some(open) = self.on_context {
-            el = el.on_secondary_press(move |s: &mut State, p: PointerPress, _: &mut Tx| open(s, p));
+        if let Some(target) = self.menu {
+            el = el.on_secondary_press(context::opens(target));
         }
-        match self.menu {
-            Some(wrap) => wrap(el, layer),
-            None => el,
-        }
+        el
     }
 }
 
 /// The list and the detail, side by side. Every key is the screen's, so tests and the live test
 /// keep finding what they did.
-pub struct ListDetail<'a> {
+pub struct ListDetail {
     key: String,
     list_key: String,
     title: Option<String>,
@@ -108,12 +91,12 @@ pub struct ListDetail<'a> {
     new_label: String,
     notices: Vec<El>,
     empty: Option<String>,
-    items: Vec<Item<'a>>,
+    items: Vec<Item>,
     selected: Option<String>,
     detail: Option<(String, El, bool)>,
 }
 
-impl<'a> ListDetail<'a> {
+impl ListDetail {
     /// `key` names the whole screen, `list_key` the list's frame.
     pub fn new(key: impl Into<String>, list_key: impl Into<String>) -> Self {
         ListDetail { key: key.into(), list_key: list_key.into(), title: None, new: None, new_label: "New".into(), notices: Vec::new(), empty: None, items: Vec::new(), selected: None, detail: None }
@@ -149,12 +132,12 @@ impl<'a> ListDetail<'a> {
         self
     }
 
-    pub fn item(mut self, item: Item<'a>) -> Self {
+    pub fn item(mut self, item: Item) -> Self {
         self.items.push(item);
         self
     }
 
-    pub fn items(mut self, items: impl IntoIterator<Item = Item<'a>>) -> Self {
+    pub fn items(mut self, items: impl IntoIterator<Item = Item>) -> Self {
         self.items.extend(items);
         self
     }
@@ -178,7 +161,7 @@ impl<'a> ListDetail<'a> {
         self
     }
 
-    pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
+    pub fn build(self, k: &Kit) -> El {
         let mut list = col().key(format!("{}-rows", self.list_key)).w_full().gap(2.0);
         for n in self.notices {
             list = list.child(n);
@@ -190,7 +173,7 @@ impl<'a> ListDetail<'a> {
         }
         for item in self.items {
             let selected = self.selected.as_deref() == Some(item.id.as_str());
-            list = list.child(item.build(k, layer, selected));
+            list = list.child(item.build(k, selected));
         }
         let mut frame = col().key(self.list_key.clone()).w(LIST_WIDTH).max_w_frac(LIST_MAX_SHARE).h_full().min_h(0.0).fill(k.c.bg_base).border(1.0, k.c.border_weak);
         if self.title.is_some() || self.new.is_some() {

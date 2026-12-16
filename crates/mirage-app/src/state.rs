@@ -104,8 +104,6 @@ pub struct ChatScreen {
     pub stream_gen: Arc<AtomicU64>,
     pub judging: bool,
     pub judge: Option<Result<ExportResult, String>>,
-    /// The chat row whose right-click menu is open, and where it opened.
-    pub menu: Option<(String, PointerPress)>,
     /// The chat the rename dialog is for, and the title being typed.
     pub renaming: Option<String>,
     pub rename: TextEdit,
@@ -147,8 +145,6 @@ pub struct ConnectionsScreen {
     pub loose: Vec<Session>,
     /// The connection shown ([`EVERY_CLIENT`] for clients with none).
     pub selected: Option<String>,
-    /// The connection row whose right-click menu is open ([`EVERY_CLIENT`] too), and where it opened.
-    pub menu: Option<(String, PointerPress)>,
     /// The connection header's ⋯ menu.
     pub actions: MenuState,
     /// The conversation drilled into: the detail shows it instead of its connection.
@@ -302,7 +298,6 @@ impl State {
                 stream_gen: Arc::new(AtomicU64::new(0)),
                 judging: false,
                 judge: None,
-                menu: None,
                 renaming: None,
                 rename: TextEdit::new(""),
                 deleting: None,
@@ -328,7 +323,6 @@ impl State {
                 everyone: None,
                 loose: Vec::new(),
                 selected: None,
-                menu: None,
                 actions: MenuState::default(),
                 conversation: None,
                 transcript: None,

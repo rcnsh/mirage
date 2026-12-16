@@ -29,7 +29,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Connections => screens::connections::view(s, &k, &mut layer),
         Screen::Runs => screens::runs::view(s, &k),
         Screen::Environments => screens::environments::view(s, &k, &mut layer),
-        Screen::Jobs => screens::jobs::view(s, &k, &mut layer),
+        Screen::Jobs => screens::jobs::view(s, &k),
         Screen::Settings => screens::settings::view(s, &k),
         Screen::About => screens::about::view(s, &k),
     };

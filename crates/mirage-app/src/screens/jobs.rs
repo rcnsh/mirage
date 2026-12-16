@@ -136,7 +136,7 @@ fn status_badge(k: &Kit, status: &str) -> El {
     ui::badge(k, status.to_owned(), variant)
 }
 
-pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn view(s: &State, k: &Kit) -> El {
     let l = &s.jobs;
     let mut ld =
         ListDetail::new("jobs", "job-list").title("Jobs").new_action("jobs-new", |s: &mut State| run_sheet::open(s, None)).new_label("New run…").empty("No jobs yet.").selected(l.selected.as_deref());
@@ -149,7 +149,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             Item::new(j.id.clone(), format!("job-{}", j.id), subject(j)).secondary(k, about(j)).trailing(status_badge(k, &j.status)).on_select(move |s: &mut State| select(s, &id)).menu_on(target),
         );
     }
-    ld.detail("job-detail", detail(s, k)).build(k, layer)
+    ld.detail("job-detail", detail(s, k)).build(k)
 }
 
 /// A job's right-click menu: what its detail pane offers, plus running it again and copying its
@@ -169,7 +169,7 @@ pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     menu = menu.separator().item(copy("Copy command", "job-copy-command", command_line(&j.argv))).item(copy("Copy job ID", "job-copy-id", j.id.clone()));
     if j.running() {
         let id = j.id.clone();
-        menu = menu.separator().item(act("Cancel", "job-cancel-menu", move |s| cancel(s, id.clone())).danger(true));
+        menu = menu.separator().item(act("Cancel", "job-cancel", move |s| cancel(s, id.clone())).danger(true));
     }
     Some(menu)
 }

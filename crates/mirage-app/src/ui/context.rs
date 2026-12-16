@@ -1,9 +1,9 @@
-//! Right-click menus on what isn't a list row: a job, an environment, a run, a conversation, a
-//! planted page, a tool call or a chat message. The element only records what was clicked
-//! ([`opens`]) into [`State::menu`]; [`view`] draws the one open menu into the overlay layer, with
-//! the items the owning screen gives for it. One slot for the whole app, because one menu is open
-//! at a time and a transcript's calls show on three screens. (The chat and connection lists keep
-//! their own menus, built around the row.)
+//! Every right-click menu in the app: on a chat, connection, job, environment, run, conversation,
+//! planted page, tool call or chat turn. The element only records what was clicked ([`opens`], or
+//! [`super::list_detail::Item::menu_on`] for a list row) into [`State::menu`]; [`view`] draws the
+//! one open menu into the overlay layer, with the items the owning screen gives for it. One slot
+//! for the whole app, because one menu is open at a time and a transcript's calls show on three
+//! screens.
 
 use rune::{El, PointerPress, Tx};
 use rune_kit::{Kit, Menu, MenuItem, context_menu};
@@ -14,6 +14,10 @@ use crate::state::State;
 /// What a menu is open on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
+    /// A chat in the list, by id.
+    Chat(String),
+    /// A gateway connection, by name ([`crate::state::EVERY_CLIENT`] for the default).
+    Connection(String),
     /// A job, by id.
     Job(String),
     /// An environment in the library, by name.
@@ -36,7 +40,7 @@ pub fn opens(target: Target) -> impl Fn(&mut State, PointerPress, &mut Tx) + 'st
 }
 
 /// An item's key: `menu-` and `key`, which no row's key starts with.
-fn key(key: &str) -> String {
+pub fn key(key: &str) -> String {
     format!("menu-{key}")
 }
 
@@ -90,6 +94,8 @@ fn open_menu(s: &State) -> Option<Menu> {
     let (target, at) = s.menu.as_ref()?;
     let menu = context_menu("context-menu", rune::col(), Some(*at)).on_close(|s: &mut State| s.menu = None);
     match target {
+        Target::Chat(id) => chat::chat_menu(s, id, menu),
+        Target::Connection(name) => connections::connection_menu(s, name, menu),
         Target::Job(id) => jobs::menu(s, id, menu),
         Target::Environment(name) => environments::menu(s, name, menu),
         Target::Run(file) => runs::menu(s, file, menu),

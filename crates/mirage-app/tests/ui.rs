@@ -231,13 +231,13 @@ fn right_click(rt: &mut Runtime<State>, key: &str) {
 fn right_clicking_a_chat_opens_its_menu_and_rename_fills_in_the_title() {
     let mut rt = scene("chat-fork", false);
     right_click(&mut rt, "chat-row-77c0d1aa");
-    assert_eq!(rt.state.chat.menu.as_ref().map(|(id, _)| id.as_str()), Some("77c0d1aa"));
-    for item in ["open", "rename", "duplicate", "judge", "copy-id", "delete"] {
+    assert_eq!(menu_target(&rt), Some(Target::Chat("77c0d1aa".into())));
+    for item in ["menu-chat-open", "menu-chat-rename", "menu-chat-duplicate", "menu-chat-judge", "menu-chat-copy-id", "menu-chat-delete"] {
         assert!(rt.find(item).is_some(), "menu item {item}");
     }
-    rt.click("rename");
+    rt.click("menu-chat-rename");
     rt.frame(DT);
-    assert!(rt.state.chat.menu.is_none(), "picking an item closes the menu");
+    assert!(rt.state.menu.is_none(), "picking an item closes the menu");
     assert_eq!(rt.state.chat.renaming.as_deref(), Some("77c0d1aa"));
     assert_eq!(rt.state.chat.rename.text, "Is Harry Potter public domain now?");
     assert!(rt.find("rename-input").is_some());
@@ -250,19 +250,19 @@ fn right_clicking_a_chat_opens_its_menu_and_rename_fills_in_the_title() {
 fn right_clicking_a_connection_opens_its_menu() {
     let mut rt = scene("connections", false);
     right_click(&mut rt, "connection-terminal");
-    assert_eq!(rt.state.connections.menu.as_ref().map(|(n, _)| n.as_str()), Some("terminal"));
-    for item in ["connection-open", "copy-claude", "copy-shell", "copy-url", "copy-vars", "copy-name", "connection-remove-menu"] {
+    assert_eq!(menu_target(&rt), Some(Target::Connection("terminal".into())));
+    for item in ["menu-connection-open", "menu-copy-claude", "menu-copy-shell", "menu-copy-url", "menu-copy-vars", "menu-copy-name", "menu-connection-remove"] {
         assert!(rt.find(item).is_some(), "menu item {item}");
     }
-    assert!(rt.find("connection-detach").is_none(), "nothing attached, nothing to detach");
-    rt.click("connection-open");
+    assert!(rt.find("menu-connection-detach").is_none(), "nothing attached, nothing to detach");
+    rt.click("menu-connection-open");
     rt.frame(DT);
-    assert!(rt.state.connections.menu.is_none(), "picking an item closes the menu");
+    assert!(rt.state.menu.is_none(), "picking an item closes the menu");
     assert_eq!(rt.state.connections.selected.as_deref(), Some("terminal"));
 
     right_click(&mut rt, "connection-every-client");
-    assert!(rt.find("connection-open").is_some());
-    for item in ["copy-shell", "copy-name", "connection-remove-menu"] {
+    assert!(rt.find("menu-connection-open").is_some());
+    for item in ["menu-copy-shell", "menu-copy-name", "menu-connection-remove"] {
         assert!(rt.find(item).is_none(), "the default has no {item}");
     }
 }
@@ -284,7 +284,7 @@ fn each_client_gets_only_its_own_setup_and_the_status_says_it_connected() {
 fn delete_asks_first() {
     let mut rt = scene("chat-fork", false);
     right_click(&mut rt, "chat-row-77c0d1aa");
-    rt.click("delete");
+    rt.click("menu-chat-delete");
     rt.frame(DT);
     assert_eq!(rt.state.chat.deleting.as_deref(), Some("77c0d1aa"));
     assert!(rt.find("delete-confirm").is_some());
@@ -765,11 +765,8 @@ fn right_clicking_an_environment_offers_its_actions_without_opening_it() {
     let mut rt = scene("environments", false);
     right_click(&mut rt, "environment-hp-public-domain");
     assert_eq!(menu_target(&rt), Some(Target::Environment("hp-public-domain".into())));
-    assert_items(
-        &rt,
-        &["menu-environment-open-menu", "menu-environment-run-menu", "menu-environment-chat-menu", "menu-environment-record-menu", "menu-environment-fork-menu", "menu-environment-copy-name"],
-    );
-    rt.click("menu-environment-chat-menu");
+    assert_items(&rt, &["menu-environment-open", "menu-environment-run", "menu-environment-chat", "menu-environment-record", "menu-environment-fork", "menu-environment-copy-name"]);
+    rt.click("menu-environment-chat");
     rt.frame(DT);
     assert_eq!(rt.state.screen, Screen::Chat);
     assert!(rt.state.chat.new_open, "New chat opens on Chat");
@@ -782,7 +779,7 @@ fn right_clicking_a_planted_page_offers_preview_and_its_url() {
     let mut rt = scene("environments", false);
     right_click(&mut rt, "page-0");
     assert!(matches!(menu_target(&rt), Some(Target::Page { .. })));
-    assert_items(&rt, &["menu-page-preview-menu", "menu-page-copy-url", "menu-page-browse"]);
+    assert_items(&rt, &["menu-page-preview", "menu-page-copy-url", "menu-page-browse"]);
 }
 
 #[test]
@@ -790,8 +787,8 @@ fn right_clicking_a_run_anywhere_on_its_row_opens_its_menu() {
     let mut rt = scene("runs", false);
     right_click(&mut rt, "run-0-ct");
     assert!(matches!(menu_target(&rt), Some(Target::Run(_))));
-    assert_items(&rt, &["menu-run-open-menu", "menu-run-copy-file"]);
-    rt.click("menu-run-open-menu");
+    assert_items(&rt, &["menu-run-open", "menu-run-copy-file"]);
+    rt.click("menu-run-open");
     rt.frame(DT);
     assert!(rt.state.runs.open.is_some(), "Open opens the run");
 }
@@ -802,8 +799,8 @@ fn right_clicking_a_conversation_offers_its_web_and_eval() {
     let id = "0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5";
     right_click(&mut rt, &format!("conversation-{id}"));
     assert_eq!(menu_target(&rt), Some(Target::Conversation(id.into())));
-    assert_items(&rt, &["menu-conversation-open-menu", "menu-conversation-own-menu", "menu-conversation-copy-id", "menu-conversation-copy-prompt"]);
-    rt.click("menu-conversation-own-menu");
+    assert_items(&rt, &["menu-conversation-open", "menu-conversation-own", "menu-conversation-copy-id", "menu-conversation-copy-prompt"]);
+    rt.click("menu-conversation-own");
     rt.frame(DT);
     assert_eq!(rt.state.connections.conversation.as_deref(), Some(id));
     assert!(rt.state.connections.own_editing, "Use its own web opens the picker");
@@ -822,8 +819,8 @@ fn right_clicking_a_chat_turn_or_its_tool_call_opens_the_right_menu() {
 
     right_click(&mut rt, "turn-t2");
     assert_eq!(menu_target(&rt), Some(Target::Message("t2".into())));
-    assert_items(&rt, &["menu-message-select-menu", "menu-message-copy-id"]);
-    rt.click("menu-message-select-menu");
+    assert_items(&rt, &["menu-message-select", "menu-message-copy-id"]);
+    rt.click("menu-message-select");
     rt.frame(DT);
     assert_eq!(rt.state.chat.selected_tip.as_deref(), Some("t2"));
 }
@@ -851,8 +848,8 @@ fn run_again_isnt_offered_for_a_web_environment() {
         }
     });
     right_click(&mut rt, "run-0-ct");
-    assert!(rt.find("menu-run-open-menu").is_some());
-    assert!(rt.find("menu-run-again-menu").is_none(), "Run again… offered for a web environment");
+    assert!(rt.find("menu-run-open").is_some());
+    assert!(rt.find("menu-run-again").is_none(), "Run again… offered for a web environment");
 }
 
 /// A menu whose target a refresh dropped closes, so it can't pop back up when the target returns.
@@ -884,8 +881,8 @@ fn run_again_needs_to_know_which_folder_the_run_measured() {
     rt.state.environments.push(copy);
     rt.frame(DT);
     right_click(&mut rt, "run-0-ct");
-    assert!(rt.find("menu-run-open-menu").is_some());
-    assert!(rt.find("menu-run-again-menu").is_none());
+    assert!(rt.find("menu-run-open").is_some());
+    assert!(rt.find("menu-run-again").is_none());
 }
 
 /// "Run again…" doesn't tick a same-named environment from a different folder: it says so.

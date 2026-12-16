@@ -273,7 +273,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.library.new_open {
         new_dialog(s, k, layer);
     }
-    ld.detail_scrolls("environments-scroll", detail(s, k)).build(k, layer)
+    ld.detail_scrolls("environments-scroll", detail(s, k)).build(k)
 }
 
 /// An environment's right-click menu: what its detail offers. Open, Run… and New chat leave the
@@ -285,16 +285,16 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
         let name = name.to_owned();
         move |s: &mut State| f(s, &name)
     };
-    menu = menu.item(act("Open", "environment-open-menu", n(open)));
+    menu = menu.item(act("Open", "environment-open", n(open)));
     if eval {
-        menu = menu.item(act("Run…", "environment-run-menu", n(|s, n| run_sheet::open(s, Some(n)))));
+        menu = menu.item(act("Run…", "environment-run", n(|s, n| run_sheet::open(s, Some(n)))));
     }
     menu = menu
-        .item(act("New chat on it…", "environment-chat-menu", n(new_chat)))
+        .item(act("New chat on it…", "environment-chat", n(new_chat)))
         .separator()
         .item(act(
             "Record its web",
-            "environment-record-menu",
+            "environment-record",
             n(|s, n| {
                 open(s, n);
                 record(s)
@@ -302,7 +302,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
         ))
         .item(act(
             "Open tampered web",
-            "environment-tampered-menu",
+            "environment-tampered",
             n(|s, n| {
                 open(s, n);
                 browse(s, "tampered")
@@ -310,7 +310,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
         ))
         .item(act(
             "Open control web",
-            "environment-control-menu",
+            "environment-control",
             n(|s, n| {
                 open(s, n);
                 browse(s, "control")
@@ -318,7 +318,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
         ))
         .item(act(
             "Fork",
-            "environment-fork-menu",
+            "environment-fork",
             n(|s, n| {
                 open(s, n);
                 fork(s)
@@ -343,7 +343,7 @@ fn new_chat(s: &mut State, name: &str) {
 pub fn page_menu(s: &State, environment: &str, url: &str, menu: Menu) -> Option<Menu> {
     s.library.detail.as_ref().filter(|d| d.name == environment && s.library.selected.as_deref() == Some(environment) && d.pages.iter().any(|p| p.url == url))?;
     let u = url.to_owned();
-    Some(menu.item(act("Preview", "page-preview-menu", move |s| preview(s, &u))).item(copy("Copy URL", "page-copy-url", url)).item(open_in_browser("Open the real page", "page-browse", url)))
+    Some(menu.item(act("Preview", "page-preview", move |s| preview(s, &u))).item(copy("Copy URL", "page-copy-url", url)).item(open_in_browser("Open the real page", "page-browse", url)))
 }
 
 /// The New environment dialog: a name, then Create.

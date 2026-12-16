@@ -252,10 +252,10 @@ fn library_folder<'a>(s: &'a State, id: &str) -> Option<&'a EnvironmentRow> {
 pub fn menu(s: &State, file: &str, mut menu: Menu) -> Option<Menu> {
     let r = s.runs.rows.iter().find(|r| r.file == file)?;
     let f = file.to_owned();
-    menu = menu.item(act("Open", "run-open-menu", move |s| open(s, &f)));
+    menu = menu.item(act("Open", "run-open", move |s| open(s, &f)));
     if let Some(env) = r.environment.as_deref().and_then(|e| library_folder(s, e)).filter(|x| x.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())).map(|x| x.name.clone()) {
         let model = r.model.clone();
-        menu = menu.item(act("Run again…", "run-again-menu", move |s| {
+        menu = menu.item(act("Run again…", "run-again", move |s| {
             run_sheet::open(s, Some(&env));
             if let Some(m) = &model {
                 s.run_sheet.models = rune::TextEdit::new(m.clone());
@@ -264,7 +264,7 @@ pub fn menu(s: &State, file: &str, mut menu: Menu) -> Option<Menu> {
     }
     if let Some(id) = r.chat.as_ref().and_then(Value::as_str) {
         let id = id.to_owned();
-        menu = menu.item(act("Open its chat", "run-chat-menu", move |s| {
+        menu = menu.item(act("Open its chat", "run-chat", move |s| {
             s.enter(Screen::Chat);
             chat::select(s, &id)
         }));
