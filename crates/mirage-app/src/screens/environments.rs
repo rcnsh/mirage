@@ -118,13 +118,10 @@ fn fork(s: &mut State) {
         move |b| b.environment_fork(&base, &name).and_then(|v| parse::<EnvironmentDetail>("environment", v)),
         |s, _, r| match r {
             Ok(d) => {
+                s.load_environments();
+                open(s, &d.name);
                 s.library.action_message = Some(Ok(format!("Made {}, built on the one you had open. Its own pages go first.", d.name)));
                 s.library.action_job = None;
-                let name = d.name.clone();
-                s.load_environments();
-                s.library.detail = None;
-                s.library.yaml = rune::TextEdit::new("");
-                open(s, &name);
             }
             Err(e) => {
                 s.library.action_message = Some(Err(e));
@@ -147,13 +144,10 @@ fn create(s: &mut State) {
                 s.library.new_name = rune::TextEdit::new("");
                 s.library.new_open = false;
                 s.library.new_error = None;
+                s.load_environments();
+                open(s, &d.name);
                 s.library.action_message = Some(Ok(format!("Created {}.", d.name)));
                 s.library.action_job = None;
-                let name = d.name.clone();
-                s.load_environments();
-                s.library.detail = None;
-                s.library.yaml = rune::TextEdit::new("");
-                open(s, &name);
             }
             Err(e) => {
                 s.library.new_error = Some(e);
@@ -198,9 +192,13 @@ fn record(s: &mut State) {
     let Some(name) = s.library.selected.clone() else {
         return;
     };
+    let shown = name.clone();
     s.net(
         move |b| b.start_job(json!({"kind": "record", "environment": name})).and_then(|v| parse::<Job>("job", v)),
-        |s, _, r| match r {
+        move |s, _, r| match r {
+            // Another environment is shown now: the recording is on Jobs, not this one's message.
+            Ok(j) if s.library.selected.as_deref() != Some(shown.as_str()) => crate::screens::jobs::add(s, j),
+            Err(e) if s.library.selected.as_deref() != Some(shown.as_str()) => s.notice = Some(format!("Recording {shown} didn't start: {e}")),
             Ok(j) => {
                 s.library.action_message = Some(Ok(format!("Recording its web as job {}.", j.id)));
                 s.library.action_job = Some(j.id);
@@ -220,12 +218,18 @@ fn browse(s: &mut State, web: &'static str) {
     };
     s.library.action_message = Some(Ok(format!("Starting the {web} preview…")));
     s.library.action_job = None;
+    let shown = name.clone();
     s.net(
         move |b| {
             let job = parse::<Job>("job", b.start_job(json!({"kind": "preview", "environment": name, "web": web}))?)?;
             job.url.ok_or_else(|| "the preview gave no address".to_owned())
         },
-        |s, tx, r| match r {
+        move |s, tx, r| match r {
+            Ok(url) if s.library.selected.as_deref() != Some(shown.as_str()) => {
+                // Another environment is shown now: open the browser, leave its message alone.
+                let _ = tx.open_url(&url);
+            }
+            Err(_) if s.library.selected.as_deref() != Some(shown.as_str()) => {}
             Ok(url) => {
                 s.library.action_message = Some(Ok(format!("Preview at {url}")));
                 if let Err(e) = tx.open_url(&url) {

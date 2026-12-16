@@ -89,8 +89,9 @@ fn started(s: &mut State, session: u64, r: Result<Job, String>) {
     }
     match r {
         // Closed while it started: the run goes on, but the screen stays where it is.
-        Ok(job) if !current => s.jobs.jobs.insert(0, job),
-        Err(_) if !current => {}
+        Ok(job) if !current => crate::screens::jobs::add(s, job),
+        // Its sheet is gone, so the error goes where any screen shows it.
+        Err(e) if !current => s.notice = Some(format!("The run didn't start: {e}")),
         Ok(job) => {
             close(s);
             crate::screens::jobs::show(s, job);

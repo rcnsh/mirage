@@ -31,11 +31,16 @@ pub fn load_jobs(s: &mut State) {
 /// Goes to the Jobs screen with `job` selected (one just started elsewhere).
 pub fn show(s: &mut State, job: Job) {
     let id = job.id.clone();
-    if !s.jobs.jobs.iter().any(|j| j.id == id) {
-        s.jobs.jobs.insert(0, job);
-    }
+    add(s, job);
     s.enter(Screen::Jobs);
     select(s, &id);
+}
+
+/// Lists a job the engine just started, unless a refresh already listed it.
+pub fn add(s: &mut State, job: Job) {
+    if !s.jobs.jobs.iter().any(|j| j.id == job.id) {
+        s.jobs.jobs.insert(0, job);
+    }
 }
 
 /// Goes to the Jobs screen with the job `id` selected.

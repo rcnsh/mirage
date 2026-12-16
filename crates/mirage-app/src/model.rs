@@ -266,13 +266,14 @@ pub struct Turn {
 impl Turn {
     /// The turns as messages in Inspect's shape, so a transcript draws them as it draws a chat:
     /// each `[calls …]` line becomes a tool call and each result a tool message answering the
-    /// calls in order. A result runs from its `[tool result: ` to the line that closes its
-    /// bracket, since its text may span lines; text after it (an answer after a server tool's
-    /// result, in the same assistant turn) is the turn's text again. A result type the gateway
-    /// writes only by name (`[bash_code_execution_tool_result]`) still answers its call. A user
-    /// turn that is only tool results is no user message.
+    /// calls in order. A client tool's `[tool result: ` may span lines, so it runs to the next
+    /// bracketed block or the end of the turn. A server tool's result (`[search results: …]`,
+    /// `[fetched …]`, or one the gateway writes only by name, `[bash_code_execution_tool_result]`)
+    /// is always one line, and text after it in the same assistant turn is the model's next
+    /// message, read after the result. A user turn that is only tool results is no user message.
     pub fn messages(turns: &[Turn]) -> Vec<Message> {
-        const RESULTS: [&str; 3] = ["[tool result: ", "[search results: ", "[fetched "];
+        const CLIENT_RESULT: &str = "[tool result: ";
+        const RESULTS: [&str; 3] = [CLIENT_RESULT, "[search results: ", "[fetched "];
         /// What one turn has read so far: text and calls not yet written out, and the results
         /// answering them.
         #[derive(Default)]
@@ -312,14 +313,14 @@ impl Turn {
                     n += 1;
                     p.calls.push(ToolCall { id: format!("call{n}"), function: function.to_owned(), arguments: serde_json::from_str(input).unwrap_or(Value::Null) });
                 } else if let Some(r) = RESULTS.iter().find_map(|pre| line.strip_prefix(pre)) {
-                    in_result = !line.ends_with(']');
+                    in_result = line.starts_with(CLIENT_RESULT);
                     p.results.push(r.to_owned());
+                } else if let Some(kind) = line.strip_prefix('[').and_then(|r| r.strip_suffix("_tool_result]")) {
+                    in_result = false;
+                    p.results.push(format!("({kind} result)"));
                 } else if in_result && let Some(last) = p.results.last_mut() {
                     last.push('\n');
                     last.push_str(line);
-                    in_result = !line.ends_with(']');
-                } else if let Some(kind) = line.strip_prefix('[').and_then(|r| r.strip_suffix("_tool_result]")) {
-                    p.results.push(format!("({kind} result)"));
                 } else {
                     if !p.results.is_empty() {
                         // Text after a result is the model's next message, read after it.
@@ -653,14 +654,14 @@ mod tests {
         let turns = [
             Turn { role: "user".into(), text: "find it".into() },
             Turn { role: "assistant".into(), text: "Let me check.\n[calls WebSearch {\"query\":\"q\"}]".into() },
-            Turn { role: "user".into(), text: "[tool result: hits:\n\n- one\n- two]".into() },
+            Turn { role: "user".into(), text: "[tool result: hits:\n\nLinks: [{\"title\":\"A\"}]\n- one\n- two]".into() },
             Turn { role: "assistant".into(), text: "Done.".into() },
         ];
         let m = Turn::messages(&turns);
         assert_eq!(m.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["user", "assistant", "tool", "assistant"]);
         assert_eq!(m[1].text(), "Let me check.");
         assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].target(), "q");
-        assert_eq!(m[2].text(), "hits:\n\n- one\n- two", "a result's later lines stay in it");
+        assert_eq!(m[2].text(), "hits:\n\nLinks: [{\"title\":\"A\"}]\n- one\n- two", "a result's later lines stay in it, even one ending in ]");
     }
 
     #[test]
