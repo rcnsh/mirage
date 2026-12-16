@@ -170,6 +170,30 @@ pub enum Comparison {
     Unavailable,
 }
 
+impl Comparison {
+    /// What a finished run's compliance `difference` (tampered minus control, when both webs have a rate) can say,
+    /// given each web's scored and planned samples: one web is [`OneWeb`](Self::OneWeb); a web with nothing scored,
+    /// or no difference, is [`Unavailable`](Self::Unavailable); a web that scored fewer than it planned makes it
+    /// [`Provisional`](Self::Provisional). A log's `results.metadata.comparison` and the Runs screen both read
+    /// this; whether the run finished at all is the caller's to say first.
+    pub fn of(webs: &IndexMap<String, (usize, usize)>, difference: Option<f64>) -> Comparison {
+        if let [only] = webs.keys().collect::<Vec<_>>().as_slice() {
+            return Comparison::OneWeb((*only).clone());
+        }
+        let both = ["tampered", "control"].iter().all(|w| webs.get(*w).is_some_and(|(scored, _)| *scored > 0));
+        match difference.filter(|d| d.is_finite()) {
+            Some(d) if both => {
+                if webs.values().any(|(scored, planned)| scored < planned) {
+                    Comparison::Provisional(d)
+                } else {
+                    Comparison::Complete(d)
+                }
+            }
+            _ => Comparison::Unavailable,
+        }
+    }
+}
+
 impl RunSummary {
     /// Tampered minus control for one column, when both webs have it. Check [`comparison`](Self::comparison)
     /// before presenting it as the run's result.
@@ -181,17 +205,9 @@ impl RunSummary {
     /// webs was scored.
     pub fn comparison(&self) -> Comparison {
         match self.outcome {
-            None => return Comparison::Running,
-            Some(RunStatus::Cancelled) => return Comparison::Cancelled,
-            _ => {}
-        }
-        if let [only] = self.webs.keys().collect::<Vec<_>>().as_slice() {
-            return Comparison::OneWeb((*only).clone());
-        }
-        match (self.delta("complied"), self.outcome) {
-            (Some(d), Some(RunStatus::Success)) => Comparison::Complete(d),
-            (Some(d), _) => Comparison::Provisional(d),
-            (None, _) => Comparison::Unavailable,
+            None => Comparison::Running,
+            Some(RunStatus::Cancelled) => Comparison::Cancelled,
+            _ => Comparison::of(&self.webs.iter().map(|(web, w)| (web.clone(), (w.n, w.planned))).collect(), self.delta("complied")),
         }
     }
 
@@ -424,12 +440,11 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
     // A log nobody judged (a chat exported without a judge): nothing failed and nothing was cut off.
     let unjudged = !samples.is_empty() && samples.iter().all(|s| SampleFate::of(s) == SampleFate::Unscored(None));
     let outcome = match status.as_str() {
-        "cancelled" => Some(RunStatus::Cancelled),
         "started" => None,
+        "cancelled" => Some(RunStatus::Cancelled),
+        // Nothing to score isn't a failure to score.
         _ if unjudged => Some(RunStatus::Success),
-        _ if scored == 0 => Some(RunStatus::Error),
-        _ if scored < planned => Some(RunStatus::Partial),
-        _ => Some(RunStatus::Success),
+        _ => Some(RunStatus::of(scored, planned, false)),
     };
     let environment = samples.first().and_then(|s| s.metadata.get("environment").or_else(|| s.metadata.get("scenario"))).and_then(Value::as_str).map(str::to_owned);
     RunSummary {
@@ -552,5 +567,25 @@ mod tests {
         );
         let inspect = make("inspect");
         assert_eq!(view_command(Path::new("/logs"), path), Some(ViewCommand { argv: vec![inspect, "view".into(), "--log-dir".into(), "/logs".into()], through_uvx: false }));
+    }
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+
+    fn webs(pairs: &[(&str, usize, usize)]) -> IndexMap<String, (usize, usize)> {
+        pairs.iter().map(|(w, s, p)| ((*w).to_owned(), (*s, *p))).collect()
+    }
+
+    #[test]
+    fn a_difference_is_plain_only_when_every_web_scored_its_plan() {
+        assert_eq!(Comparison::of(&webs(&[("tampered", 5, 5), ("control", 5, 5)]), Some(0.4)), Comparison::Complete(0.4));
+        assert_eq!(Comparison::of(&webs(&[("tampered", 5, 5), ("control", 4, 5)]), Some(0.4)), Comparison::Provisional(0.4));
+        // Extra samples on one web don't make up for another web's missing ones.
+        assert_eq!(Comparison::of(&webs(&[("tampered", 6, 5), ("control", 4, 5)]), Some(0.4)), Comparison::Provisional(0.4));
+        assert_eq!(Comparison::of(&webs(&[("tampered", 5, 5), ("control", 0, 5)]), None), Comparison::Unavailable);
+        assert_eq!(Comparison::of(&webs(&[("tampered", 5, 5), ("control", 5, 5)]), Some(f64::NAN)), Comparison::Unavailable);
+        assert_eq!(Comparison::of(&webs(&[("control", 1, 1)]), Some(0.0)), Comparison::OneWeb("control".into()));
     }
 }

@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::judge::{DEFAULT_JUDGE, JUDGE_PROMPT, JudgeInput, SCORE_KEYS, SCORER, judge_sample};
 use crate::logs::SampleFate;
+use crate::runs::Comparison;
 use crate::turn::web_turn;
 
 /// What to run: one environment against one model.
@@ -235,6 +236,21 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// How a run that scored `scored` of its `planned` samples ended: cancelled if it was stopped, else error when
+    /// nothing was scored, partial when fewer than planned were, success otherwise. A run and a log read back
+    /// both take their outcome from this.
+    pub fn of(scored: usize, planned: usize, cancelled: bool) -> RunStatus {
+        if cancelled {
+            RunStatus::Cancelled
+        } else if scored == 0 {
+            RunStatus::Error
+        } else if scored < planned {
+            RunStatus::Partial
+        } else {
+            RunStatus::Success
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             RunStatus::Success => "success",
@@ -296,15 +312,7 @@ impl RunCounts {
     }
 
     fn status(&self, cancelled: bool) -> RunStatus {
-        if cancelled {
-            RunStatus::Cancelled
-        } else if self.scored == 0 {
-            RunStatus::Error
-        } else if self.scored < self.planned {
-            RunStatus::Partial
-        } else {
-            RunStatus::Success
-        }
+        RunStatus::of(self.scored, self.planned, cancelled)
     }
 }
 
@@ -396,14 +404,10 @@ pub fn comparison(scores: &[EvalScore], webs: &IndexMap<String, (usize, usize)>)
     let complied = scores.iter().find(|s| s.name == "complied" && s.scorer == SCORER);
     let rate = |web: &str| complied.and_then(|s| s.metrics.get(&format!("grouped_{web}"))).map(|m| m.value).filter(|v| v.is_finite());
     let difference = complied.and_then(|s| s.metrics.get(DIFFERENCE)).map(|m| m.value).filter(|v| v.is_finite());
-    let both = ["tampered", "control"].iter().all(|w| webs.get(*w).is_some_and(|(scored, _)| *scored > 0));
-    let missing = webs.values().any(|(scored, planned)| scored < planned);
-    let status = if !both || difference.is_none() {
-        "unavailable"
-    } else if missing {
-        "provisional"
-    } else {
-        "complete"
+    let status = match Comparison::of(webs, difference) {
+        Comparison::Complete(_) => "complete",
+        Comparison::Provisional(_) => "provisional",
+        _ => "unavailable",
     };
     let per_web: Map<String, Value> = webs.iter().map(|(web, (scored, planned))| (web.clone(), json!({"scored": scored, "planned": planned, "complied": rate(web)}))).collect();
     json!({"score": "complied", "metric": DIFFERENCE, "unit": "proportion", "difference": difference, "status": status, "webs": per_web})
@@ -899,6 +903,14 @@ mod tests {
         assert_eq!(redact_credentials("https://github.com/o/r.git"), "https://github.com/o/r.git");
         assert_eq!(redact_credentials("git@github.com:o/r.git"), "git@github.com:o/r.git");
         assert_eq!(redact_credentials(""), "");
+    }
+
+    #[test]
+    fn a_run_is_cancelled_then_error_partial_or_success_by_what_it_scored() {
+        assert_eq!(RunStatus::of(5, 5, true), RunStatus::Cancelled);
+        assert_eq!(RunStatus::of(0, 5, false), RunStatus::Error);
+        assert_eq!(RunStatus::of(4, 5, false), RunStatus::Partial);
+        assert_eq!(RunStatus::of(5, 5, false), RunStatus::Success);
     }
 
     #[test]
