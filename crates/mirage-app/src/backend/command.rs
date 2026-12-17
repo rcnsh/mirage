@@ -97,14 +97,14 @@ pub(super) fn mirage_program(env: &HashMap<String, String>, exe: Option<&Path>) 
     if ours { "mirage".into() } else { Shell::native().program(&exe.display().to_string()) }
 }
 
-#[cfg(test)]
+// Its one test needs a POSIX shell script, so the module is Unix's: elsewhere its imports would go unused.
+#[cfg(all(test, unix))]
 mod tests {
     use mirage_gateway::clientenv;
 
     use super::*;
 
     #[test]
-    #[cfg(unix)]
     fn the_command_is_mirage_when_the_path_runs_this_app_else_its_executable() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
