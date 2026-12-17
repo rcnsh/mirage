@@ -287,9 +287,9 @@ enum GatewayCommand {
         #[arg(long, group = "target")]
         connection: Option<String>,
         /// A conversation (Claude Code's session id). Without --on it is attached on the
-        /// connection the conversation was first seen on; one not yet seen on a connection
-        /// applies on any connection until its next request, which places it on that request's
-        /// connection.
+        /// connection the conversation was first seen on; one unseen, or first seen on no
+        /// connection, applies on any connection until its next request, which places it on
+        /// that request's connection.
         #[arg(long, group = "target")]
         conversation: Option<String>,
         /// The connection the --conversation is on.

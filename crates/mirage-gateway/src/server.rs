@@ -395,9 +395,7 @@ async fn session_history(State(gw): State<Arc<Gateway>>, method: Method, uri: Ur
 
 async fn arm(State(gw): State<Arc<Gateway>>, body: Body) -> Response {
     let raw = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
-    // The rule as the rules list has it, so the answer says what the gateway took the target as.
-    let armed = blocking(&gw, move |gw| arm_from(gw, &raw).map(|rule| gw.rule_rows().into_iter().find(|row| row.rule.id == rule.id).map_or_else(|| json!(rule), |row| json!(row)))).await;
-    match armed {
+    match blocking(&gw, move |gw| arm_from(gw, &raw)).await {
         Ok(rule) => json_response(201, &rule),
         Err(e) => json_response(400, &json!({"error": e})),
     }
@@ -457,8 +455,9 @@ async fn blocking<T: Send + 'static>(gw: &Arc<Gateway>, f: impl FnOnce(&Gateway)
 /// `POST /mirage/api/rules`: `{"environment": path, "variant": "tampered" | "control", "session":
 /// name | null, "target": target}`. With `target` ([`Target`]'s shape), the rule targets exactly
 /// that, and `session`, which may be left out, must be its name. Without it, `session` is a name
-/// alone, read from what the gateway has seen.
-fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::Rule, String> {
+/// alone, read from what the gateway has seen. The answer is the rule as the rules list has it, so
+/// it says what the gateway took the target as.
+fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::RuleRow, String> {
     let data: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let data = data.as_object().ok_or("the body must be a JSON object")?;
     let environment = data.get("environment").ok_or("missing environment")?;
@@ -488,11 +487,13 @@ fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::Rule, String> {
             })?)
         }
     };
-    let Some(target) = target else { return gw.arm(environment, variant, session.as_str(), None).map_err(|e| e.0) };
-    if data.contains_key("session") && session.as_str() != target.name() {
+    if let Some(target) = &target
+        && data.contains_key("session")
+        && session.as_str() != target.name()
+    {
         return Err(format!("session {session} and target {} name different targets; give target alone", json!(target)));
     }
-    gw.arm_target(environment, variant, &target).map_err(|e| e.0)
+    gw.arm_row(environment, variant, session.as_str(), target.as_ref()).map_err(|e| e.0)
 }
 
 /// `GET /mirage/api/targets?name=<name>`: what `name` could name, as [`Gateway::readings`]

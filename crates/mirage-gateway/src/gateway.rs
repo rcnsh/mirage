@@ -483,7 +483,7 @@ impl Gateway {
     /// the name targets is read from what the gateway has seen ([`Target`]). `owner` marks a rule
     /// mirage armed for itself. [`arm_target`](Self::arm_target) says what it targets instead.
     pub fn arm(&self, environment: impl AsRef<Path>, variant: Variant, target: Option<&str>, owner: Option<&str>) -> Result<Rule, ArmError> {
-        self.arm_with(environment.as_ref(), variant, Aim::Name(target), owner, None)
+        self.arm_with(environment.as_ref(), variant, Aim::Name(target), owner, None).map(|row| row.rule)
     }
 
     /// Arm `target` with one web of the environment at `environment`: the rule targets exactly
@@ -491,7 +491,21 @@ impl Gateway {
     /// target ([`Target`]).
     pub fn arm_target(&self, environment: impl AsRef<Path>, variant: Variant, target: &Target) -> Result<Rule, ArmError> {
         target.check().map_err(ArmError)?;
-        self.arm_with(environment.as_ref(), variant, Aim::Target(target), None, None)
+        self.arm_with(environment.as_ref(), variant, Aim::Target(target), None, None).map(|row| row.rule)
+    }
+
+    /// [`arm_target`](Self::arm_target), or [`arm`](Self::arm) by `name` alone when `target` is
+    /// `None`, answered with the rule as the rules list has it: what it targets is read in the
+    /// step that armed it, so the answer is what was stored.
+    pub(crate) fn arm_row(&self, environment: impl AsRef<Path>, variant: Variant, name: Option<&str>, target: Option<&Target>) -> Result<RuleRow, ArmError> {
+        let aim = match target {
+            Some(target) => {
+                target.check().map_err(ArmError)?;
+                Aim::Target(target)
+            }
+            None => Aim::Name(name),
+        };
+        self.arm_with(environment.as_ref(), variant, aim, None, None)
     }
 
     /// What `name` could name as the gateway knows it now: a connection, and a conversation on
@@ -503,22 +517,23 @@ impl Gateway {
 
     /// [`arm`](Self::arm), and in the same step the web lent to the rule, if one is: no request
     /// the rule applies to can make a web of its own first.
-    fn arm_with(&self, path: &Path, variant: Variant, aim: Aim<'_>, owner: Option<&str>, lent: Option<Arc<World>>) -> Result<Rule, ArmError> {
+    fn arm_with(&self, path: &Path, variant: Variant, aim: Aim<'_>, owner: Option<&str>, lent: Option<Arc<World>>) -> Result<RuleRow, ArmError> {
         let sc = load_environment(path).map_err(|e| ArmError(e.to_string()))?;
         let problems = check_environment(&sc);
         if !problems.is_empty() {
             return Err(ArmError(format!("{} has problems: {}", path.display(), problems.join("; "))));
         }
-        let (rule, save) = {
+        let (row, save) = {
             let mut s = self.state();
             let rule = s.routing.arm(rule_id(), resolve(path).display().to_string(), variant, aim, owner);
             if let Some(world) = lent {
                 s.lent.insert(rule.id.clone(), world);
             }
-            (rule, self.save(&mut s))
+            let target = s.routing.target(&rule);
+            (RuleRow { rule, target }, self.save(&mut s))
         };
         self.write(save);
-        Ok(rule)
+        Ok(row)
     }
 
     /// Remove one rule, or every rule a user armed (`None`). Rules a running chat turn owns stay.
@@ -680,7 +695,7 @@ impl Gateway {
     /// lent: never saved, never listed.
     pub fn lend(self: &Arc<Self>, environment: impl AsRef<Path>, world: Arc<World>, connection: &str, owner: &str) -> Result<Lease, ArmError> {
         let target = Target::Connection { name: connection.to_string() };
-        let rule = self.arm_with(environment.as_ref(), world.variant(), Aim::Target(&target), Some(owner), Some(world))?;
+        let rule = self.arm_with(environment.as_ref(), world.variant(), Aim::Target(&target), Some(owner), Some(world))?.rule;
         Ok(Lease { gateway: self.clone(), rule })
     }
 

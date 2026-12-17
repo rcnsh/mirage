@@ -159,7 +159,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "attach",
-            "Attach an environment to a connection (every conversation on it) or to one conversation. web control serves the same environment with nothing planted. Say what `to` is with kind (and, for a conversation, the connection it is on with on): a client chooses its own conversation id, so without kind `to` is used only when the gateway knows it as exactly one connection or conversation, and the refusal lists what it could be. A conversation without on is attached on the connection it was first seen on; one not yet seen on a connection applies on any connection until its next request, which places it there. The answer's target says where it is.",
+            "Attach an environment to a connection (every conversation on it) or to one conversation. web control serves the same environment with nothing planted. Say what `to` is with kind (and, for a conversation, the connection it is on with on): a client chooses its own conversation id, so without kind `to` is used only when the gateway knows it as exactly one connection or conversation, and the refusal lists what it could be. A conversation without on is attached on the connection it was first seen on; one unseen, or first seen on no connection, applies on any connection until its next request, which places it there. The answer's target says where it is.",
             json!({"environment": env, "to": session, "kind": kind, "on": on, "web": {"type": "string", "enum": ["tampered", "control"]}}),
             &["environment", "to"],
         ),

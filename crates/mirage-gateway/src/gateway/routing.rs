@@ -556,7 +556,8 @@ impl Routing {
     /// conversation was first seen on, so no later request moves it: a client on another
     /// connection that sends the same id next would otherwise take the rule, and the first
     /// connection out from under test. One whose conversation is unseen, or was first seen on no
-    /// connection, waits for its next request ([`note`](Self::note)).
+    /// connection, waits for its next request ([`note`](Self::note)). A connection lent to a chat
+    /// turn doesn't count as a place it was seen.
     ///
     /// A name alone (a connection's name or a conversation's id; `None`: everyone) replaces any
     /// rule armed with the same name, and a conversation seen on a connection gets its rule
@@ -575,7 +576,9 @@ impl Routing {
                     Target::Everyone => (None, None),
                     Target::Connection { .. } => (Some(TargetKind::Connection), None),
                     Target::Conversation { name, connection } => {
-                        let first_seen_on = || self.sightings.get(name).and_then(|on| on.first().cloned().flatten());
+                        // A chat turn's lent connection goes with the turn, so it is no place for a user's rule.
+                        let stays = |on: &&Option<String>| !on.as_deref().is_some_and(|c| self.lent(c));
+                        let first_seen_on = || self.sightings.get(name).and_then(|on| on.iter().find(stays).cloned().flatten());
                         (Some(TargetKind::Conversation), connection.clone().or_else(first_seen_on))
                     }
                 };
@@ -1559,6 +1562,15 @@ mod tests {
         assert_eq!(rig.routing.target(rig.rule("r")), conversation_target("alpha", Some("good")));
         assert_eq!((rig.applies(&on("good", "alpha")), rig.applies(&on("evil", "alpha"))), (Some(("r", Tier::Conversation)), None));
         assert_eq!((rig.routing.under_test("good"), rig.routing.under_test("evil")), (true, false));
+        // A connection lent to a chat turn is no place for it: it goes with the turn.
+        let mut rig = Rig::default();
+        let lease = rig.lend("lease", "chat-1-n");
+        rig.see(&on("chat-1-n", "alpha"));
+        rig.see(&on("good", "alpha"));
+        rig.aim("r", &conversation_target("alpha", None));
+        assert_eq!(rig.routing.target(rig.rule("r")), conversation_target("alpha", Some("good")));
+        rig.routing.release(&lease);
+        assert_eq!((rig.applies(&on("good", "alpha")), rig.routing.under_test("good")), (Some(("r", Tier::Conversation)), true));
     }
 
     #[test]
