@@ -165,9 +165,13 @@ impl ToolCall {
 /// A chat exported as an Inspect log and judged: where the log went, its status, and each branch's scores.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExportResult {
+    /// The log's full path: the log folder may change after.
     pub log: String,
     pub status: mirage_inspect::EvalStatus,
     pub samples: Vec<ExportSample>,
+    /// The chat's turns and their status as exported, which the result is of: the chat shown
+    /// has moved on from it once they differ.
+    pub turns: BTreeMap<String, mirage_chat::Status>,
 }
 
 /// One exported branch.

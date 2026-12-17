@@ -129,7 +129,8 @@ impl Backend {
         let chats = self.chats();
         let exported = self.block(async { chats.export(id, &logs, Some(Judge { model: model.as_ref(), name: &judge_name }), None).await })?.map_err(err)?;
         let samples = exported.log.samples.iter().flatten().map(export_sample).collect();
-        Ok(ExportResult { log: exported.path.display().to_string(), status: exported.log.status.clone(), samples })
+        let turns = exported.chat.nodes.iter().map(|(id, n)| (id.clone(), n.status)).collect();
+        Ok(ExportResult { log: exported.path.display().to_string(), status: exported.log.status.clone(), samples, turns })
     }
 
     /// The chat's updates: the chat first, then each node as it changes. With the epoch it

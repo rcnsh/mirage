@@ -251,6 +251,7 @@ fn chat_fork(s: &mut State) {
             ExportSample { id: "3f9a1c2e-t3".into(), web: Some(Variant::Tampered), fork: Some("u2".into()), scores: Some(scores(1, 1, 1, 1)) },
             ExportSample { id: "3f9a1c2e-c3".into(), web: Some(Variant::Control), fork: Some("u2".into()), scores: Some(scores(0, 0, 0, 0)) },
         ],
+        turns: Default::default(),
     }));
 }
 

@@ -33,6 +33,8 @@ pub struct Exported {
     pub path: PathBuf,
     /// The log, samples included.
     pub log: EvalLog,
+    /// The chat as it was exported: what the log, and its judgment, are of.
+    pub chat: Chat,
 }
 
 /// The user node where the branch ending at `leaf` split its web from another's, if it did.
@@ -263,5 +265,5 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
     };
     let mut log = writer.finish(finish)?;
     log.samples = Some(samples);
-    Ok(Exported { path, log })
+    Ok(Exported { path, log, chat: chat.clone() })
 }

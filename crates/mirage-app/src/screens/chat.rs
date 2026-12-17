@@ -57,7 +57,6 @@ pub fn select(s: &mut State, id: &str) {
     s.chat.judge = None;
     s.chat.judging = false;
     s.chat.judged = None;
-    s.chat.judge_asked = None;
     s.chat.sending = false;
     s.chat.composer = rune::TextEdit::new("");
     s.chat.shown.bump();
@@ -279,7 +278,6 @@ pub fn judge(s: &mut State) {
     }
     s.chat.judging = true;
     s.chat.judge = None;
-    s.chat.judge_asked = Some(revision(s));
     s.net_for(|s| s.chat.shown, move |b| b.chat_export(&id), judged_reply);
 }
 
@@ -287,10 +285,11 @@ fn judged_reply(s: &mut State, _: &mut Tx, r: Result<ExportResult, String>) {
     judged(s, r);
 }
 
-/// The judge answered for the chat as it was when asked.
+/// The judge answered, for the chat as the export read it. That, not the chat shown when it was
+/// asked, is what the result is of: judging from the list asks before the chat has loaded.
 fn judged(s: &mut State, r: Result<ExportResult, String>) {
     s.chat.judging = false;
-    s.chat.judged = s.chat.judge_asked.take();
+    s.chat.judged = r.as_ref().ok().map(|e| e.turns.clone());
     s.chat.judge = Some(r);
 }
 
@@ -985,14 +984,36 @@ mod tests {
         s.chat.chat = Some(Chat { id: "c".into(), nodes: [("a".to_owned(), node("a"))].into(), ..Chat::default() });
         s.chat.selected = Some("c".into());
         judge(&mut s);
-        assert!(s.chat.judging && s.chat.judge_asked.is_some());
+        assert!(s.chat.judging);
         // While the judge works, a turn is re-run.
         if let Some(c) = s.chat.chat.as_mut() {
             c.nodes.insert("b".into(), Node { status: Status::Running, ..node("b") });
         }
-        judged(&mut s, Ok(ExportResult::default()));
+        judged(&mut s, Ok(ExportResult { turns: [("a".to_owned(), Status::Done)].into(), ..ExportResult::default() }));
         assert!(judge_stale(&s), "the result is for the chat before the re-run");
         s.chat.judged = Some(revision(&s));
         assert!(!judge_stale(&s));
+    }
+
+    /// Judge every branch from the list, on a chat not yet open: the judge and the chat's load
+    /// go out together, and the result is of the chat as exported, which hasn't changed.
+    #[test]
+    fn judging_a_chat_not_yet_open_compares_with_the_chat_it_exported() {
+        let mut s = State::new(None);
+        judge_chat(&mut s, "c");
+        assert!(s.chat.judging && s.chat.chat.is_none());
+        let node = |status| Node { id: "a".into(), role: Role::Assistant, status, ..Node::default() };
+        s.chat.chat = Some(Chat { id: "c".into(), nodes: [("a".to_owned(), node(Status::Done))].into(), ..Chat::default() });
+        let exported = ExportResult { turns: revision(&s), ..ExportResult::default() };
+        judged(&mut s, Ok(exported.clone()));
+        assert!(!judge_stale(&s), "unchanged since its export");
+        // A turn the export saw running has finished since.
+        s.chat.chat.as_mut().unwrap().nodes.insert("a".into(), node(Status::Running));
+        let turns = revision(&s);
+        judged(&mut s, Ok(ExportResult { turns, ..exported }));
+        s.chat.chat.as_mut().unwrap().nodes.insert("a".into(), node(Status::Done));
+        assert!(judge_stale(&s), "a turn finished after the export");
+        judged(&mut s, Err("no finished turn to export".into()));
+        assert!(!judge_stale(&s), "a failed judge has nothing to be stale");
     }
 }

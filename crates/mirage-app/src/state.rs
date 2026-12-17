@@ -122,9 +122,8 @@ pub struct ChatScreen {
     pub shown: Generation,
     pub judging: bool,
     pub judge: Option<Result<ExportResult, String>>,
-    /// The chat as it was when the judge was asked (each turn's status), so the result can say
-    /// when the chat changed after it: the one being judged now, then the one shown.
-    pub judge_asked: Option<BTreeMap<String, Status>>,
+    /// The chat's turns and their status as the shown result exported it, so the result can say
+    /// when the chat changed after it.
     pub judged: Option<BTreeMap<String, Status>>,
     /// The chat the rename dialog is for, and the title being typed.
     pub renaming: Option<String>,
@@ -352,7 +351,6 @@ impl State {
                 shown: Generation::default(),
                 judging: false,
                 judge: None,
-                judge_asked: None,
                 judged: None,
                 renaming: None,
                 rename: TextEdit::new(""),
