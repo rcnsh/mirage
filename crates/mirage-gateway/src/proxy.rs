@@ -169,7 +169,14 @@ impl Gateway {
         };
         // Only a page the client can keep: a planted failure leaves nothing in its cache to go stale.
         if get && page.status == 200 {
-            self.note_fetch(session, url, &page.body);
+            // In `served.json` before the page goes out, written off the proxy's workers.
+            let save = self.noted_fetch(session, url, &page.body);
+            match self.arc() {
+                Some(gw) if save.is_some() => {
+                    let _ = tokio::task::spawn_blocking(move || gw.write_served(save)).await;
+                }
+                _ => self.write_served(save),
+            }
         }
         let content_length = page.body.len();
         Some(ProxyReply { status: page.status, content_type: page.content_type, body: if get { page.body } else { Vec::new() }, content_length })

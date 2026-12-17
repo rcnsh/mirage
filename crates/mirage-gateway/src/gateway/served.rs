@@ -84,14 +84,15 @@ pub(super) fn load_served(home: &Path, now: f64) -> impl Iterator<Item = ((Optio
 }
 
 impl Gateway {
-    /// The served pages as `served.json` keeps them, when persisting, without those that lapsed.
+    /// The served pages as `served.json` keeps them, when persisting. Those that lapsed are
+    /// dropped here, from memory too, so neither grows with every client the gateway has had.
     pub(super) fn save_served(&self, s: &mut State, now: f64) -> Option<PendingServed> {
+        s.fetches.served.retain(|_, v| !lapsed(v.at, now));
         if !self.keep_served {
             return None;
         }
         s.served_saves += 1;
-        let mut pages: Vec<Page> =
-            s.fetches.served.iter().filter(|(_, v)| !lapsed(v.at, now)).map(|((client, url), v)| Page { client: client.clone(), url: url.clone(), at: v.at, digest: v.digest.clone() }).collect();
+        let mut pages: Vec<Page> = s.fetches.served.iter().map(|((client, url), v)| Page { client: client.clone(), url: url.clone(), at: v.at, digest: v.digest.clone() }).collect();
         pages.sort_by(|a, b| a.at.total_cmp(&b.at));
         Some(PendingServed { seq: s.served_saves, text: serde_json::to_string_pretty(&File { pages }).expect("JSON values serialize") + "\n" })
     }
@@ -99,7 +100,7 @@ impl Gateway {
     /// Writes a snapshot [`save_served`](Self::save_served) took, unless a newer one is already
     /// written or tried (it holds this one's pages too). A failure is logged and kept as
     /// [`GatewayProblem::ServedNotSaved`] until a later write lands.
-    pub(super) fn write_served(&self, save: Option<PendingServed>) {
+    pub(crate) fn write_served(&self, save: Option<PendingServed>) {
         let Some(save) = save else { return };
         let mut written = self.served_written.lock().unwrap_or_else(|e| e.into_inner());
         if save.seq <= written.seq {

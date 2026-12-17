@@ -741,13 +741,17 @@ impl Gateway {
     /// `served.json` when this returns, so the proxy calls it before the page goes out and a
     /// restart still knows the client holds it ([`served`]).
     pub fn note_fetch(&self, proxy_sid: Option<&str>, url: &str, body: &[u8]) {
-        let now = clientfetch::now();
-        let save = {
-            let mut s = self.state();
-            s.fetches.proxied(proxy_sid, url, body, now);
-            self.save_served(&mut s, now)
-        };
+        let save = self.noted_fetch(proxy_sid, url, body);
         self.write_served(save);
+    }
+
+    /// [`note_fetch`](Self::note_fetch) without the write: what to write, for a caller on the
+    /// runtime to hand to a blocking thread ([`served::PendingServed`]).
+    pub(crate) fn noted_fetch(&self, proxy_sid: Option<&str>, url: &str, body: &[u8]) -> Option<served::PendingServed> {
+        let now = clientfetch::now();
+        let mut s = self.state();
+        s.fetches.proxied(proxy_sid, url, body, now);
+        self.save_served(&mut s, now)
     }
 
     /// What to do with a WebFetch summary call (see [`crate::clientfetch`]): send it as it is,
