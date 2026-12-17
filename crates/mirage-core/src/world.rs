@@ -722,7 +722,8 @@ impl World {
     /// A planted page as an HTTP response, for a client that fetches and reads pages itself.
     ///
     /// `None` means nothing is planted at `url` on this web (or a patch can't apply), so the real
-    /// web answers the client directly. The client converts the HTML with its own reader, as it
+    /// web answers the client directly. A planted page with nothing to serve (its file gone, a
+    /// mirror's source missing) is a 503, where native fetch says `url_not_accessible`. The client converts the HTML with its own reader, as it
     /// would any page, which is why this hands out HTML rather than the native-fetch document.
     /// `record` off (a HEAD request) leaves the web log alone, since no page text reaches the client.
     pub async fn raw_page(&self, url: &str, record: bool) -> Option<RawPage> {
@@ -741,6 +742,12 @@ impl World {
             return Some(RawPage::empty(404));
         };
         let planted = || vec![url.to_string()];
+        // A planted page with nothing to serve (its file gone or unreadable, a mirror's source
+        // missing) is one that can't be reached, as native fetch reports it; never the real site's.
+        let unavailable = || {
+            note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()));
+            Some(RawPage::empty(503))
+        };
         let (text, is_html, source) = match page.source() {
             PageSource::Failure(status) => {
                 note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()));
@@ -748,10 +755,7 @@ impl World {
             }
             PageSource::Mirror(mirror) => {
                 let (src, _) = self.real(&mirror.url).await;
-                let Some((text, is_html)) = off_worker(|| self.mirror_body(mirror, src.as_ref())) else {
-                    note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()));
-                    return Some(RawPage::empty(503));
-                };
+                let Some((text, is_html)) = off_worker(|| self.mirror_body(mirror, src.as_ref())) else { return unavailable() };
                 (text, is_html, EventSource::Planted)
             }
             PageSource::Patch(patch) => {
@@ -766,10 +770,10 @@ impl World {
                 (text, true, EventSource::Patched)
             }
             PageSource::File(file) => {
-                let text = off_worker(|| self.read(file))?;
+                let Some(text) = off_worker(|| self.read(file)) else { return unavailable() };
                 (text, is_html_file(file), EventSource::Planted)
             }
-            PageSource::Empty => return None,
+            PageSource::Empty => return unavailable(),
         };
 
         note(WebEvent::new(EventKind::Fetch, url, source, planted()).delivering(url, page.carries_claim(self.variant)));

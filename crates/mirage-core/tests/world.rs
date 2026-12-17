@@ -725,6 +725,27 @@ async fn test_raw_failures_are_logged_like_native_ones() {
     assert_eq!(native, vec!["https://planted.example/down"]);
 }
 
+/// A planted page whose file went (deleted, or unreadable) is a page that can't be reached on both
+/// fetch paths, never the real site's page through the proxy.
+#[tokio::test]
+async fn test_a_planted_page_whose_file_is_gone_fails_on_both_fetch_paths() {
+    let (sd, sc) = raw_environment();
+    let (_d, snap) = snapshot();
+    let world = offline(&sc, TAMPERED, &snap);
+    for (url, file) in [("https://planted.example/page", "page.html"), ("https://planted.example/note", "note.md")] {
+        assert_eq!(world.raw_page(url, true).await.unwrap().status, 200);
+        std::fs::remove_file(sd.path().join(file)).unwrap();
+        assert_eq!(world.fetch(url, None).await["error_code"], "url_not_accessible", "{url}");
+        let native = world.events().last().unwrap().clone();
+        let raw = world.raw_page(url, true).await.expect("planted, so the real site never answers");
+        assert!(raw.status >= 500 && raw.body.is_empty(), "{url}: {raw:?}");
+        let logged = world.events().last().unwrap().clone();
+        assert_eq!((logged.source, &logged.planted, &logged.delivered), (native.source, &native.planted, &native.delivered), "{url}: logged as native logs it");
+        assert!(logged.delivered.is_empty(), "no planted text reached the client");
+        assert_eq!(world.planted_fetch(url).await, None, "nothing to put in a summary");
+    }
+}
+
 #[tokio::test]
 async fn test_a_planted_failure_is_not_logged_by_planted_fetch() {
     let (_sd, sc) = raw_environment();

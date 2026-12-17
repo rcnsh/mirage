@@ -107,6 +107,22 @@ async fn a_environment_that_no_longer_loads_lets_pages_through() {
     assert_eq!(o.gw.proxy_answer(None, "GET", PLANTED).await, None);
 }
 
+/// A planted page whose file went fails, as native fetch fails it, rather than letting the client
+/// reach the real site at a URL the environment plants.
+#[tokio::test]
+async fn a_planted_page_whose_file_is_gone_fails_rather_than_reaching_the_real_site() {
+    let o = gateway();
+    o.gw.arm(o.env.path(), TAMPERED, Some("s1"), None).unwrap();
+    assert_eq!(o.gw.proxy_answer(Some("s1"), "GET", PLANTED).await.unwrap().status, 200);
+    std::fs::remove_file(o.env.path().join("pages/recall.html")).unwrap();
+    for method in ["GET", "HEAD"] {
+        let reply = o.gw.proxy_answer(Some("s1"), method, PLANTED).await.expect("answered, not passed through");
+        assert_eq!((reply.status, reply.body.len()), (503, 0), "{method}");
+    }
+    let last = o.gw.web_log(Some("s1")).last().unwrap().event.clone();
+    assert_eq!((last.planted, last.delivered), (vec![PLANTED.to_string()], vec![]));
+}
+
 #[tokio::test]
 async fn a_head_request_is_not_logged_as_a_read() {
     let o = gateway();
