@@ -1,4 +1,10 @@
 //! The Messages API's streamed (SSE) form: rebuild a message from events, and write one back out.
+//!
+//! The gateway reads a stream with mirage-model's SSE decoder and gives an `error` event mirage-model's
+//! status for its type, but rebuilds the message ([`accumulate`]) and writes it back ([`render_sse`]) with
+//! its own code, on JSON as it came. mirage-model's typed message can't keep the order the API sent its
+//! fields in, and it rebuilds an `error` event without the `request_id` beside it, so swapping would change
+//! the bytes of every reply a client gets. `tests/messages.rs` pins those bytes.
 
 use mirage_model::status_for;
 use mirage_model::stream::SseDecoder;

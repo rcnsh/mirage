@@ -1131,8 +1131,8 @@ fn text_stream_events() -> Vec<Value> {
     ]
 }
 
-// What the gateway's own decoder read from each of these before it took mirage-model's
-// (`tests/differential.rs` compared the two over them); only a bare `data` line reads differently.
+// What the gateway's own decoder read from each of these before it took mirage-model's; only a
+// bare `data` line reads differently.
 #[test]
 fn an_upstream_stream_decodes_to_the_events_it_carries() {
     let events = text_stream_events();
