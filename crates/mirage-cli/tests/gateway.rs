@@ -796,7 +796,13 @@ fn mirage_codex_starts_codex_on_the_connection_with_its_base_url_as_arguments() 
 #[test]
 fn mirage_codex_refuses_arguments_that_set_the_base_url_themselves() {
     let (ws, control) = setup();
-    for args in [&["-c", "openai_base_url=\"http://127.0.0.1:1/v1\""][..], &["exec", "--config=openai_base_url=x", "hi"][..]] {
+    for args in [
+        &["-c", "openai_base_url=\"http://127.0.0.1:1/v1\""][..],
+        &["exec", "--config=openai_base_url=x", "hi"][..],
+        // Codex reads `-c=key=value` as `-c key=value`, and its later value would win.
+        &["exec", "-c=openai_base_url=\"https://api.openai.com/v1\"", "hi"][..],
+        &["-c= openai_base_url=x"][..],
+    ] {
         let out = run(ws.mirage().env("MIRAGE_TOKEN", "t").args(["codex", "c1", "--url", &control.url(), "--"]).args(args));
         assert_eq!(out.code, 2, "{args:?}");
         assert!(out.stderr.contains("mirage codex sets openai_base_url itself"), "{}", out.stderr);

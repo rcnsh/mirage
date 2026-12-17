@@ -117,13 +117,36 @@ impl Codex {
         format!("{CODEX_BASE_URL_KEY} = {}", self.toml_url())
     }
 
-    /// Whether Codex's own arguments `args` set the base URL too (`-c openai_base_url=…` or
-    /// `--config`, the value apart or joined on), which would leave it open which one Codex uses.
+    /// Whether Codex's own arguments `args` set the base URL too, which would leave it open
+    /// which one Codex uses: the later value wins, and the user's bypasses the gateway.
+    ///
+    /// Each argument is read as Codex's parser (clap) reads its `-c, --config <key=value>`
+    /// option, in every form it takes (checked against Codex CLI 0.177.4): the value is the next
+    /// argument (`-c V`, `--config V`), or joined on (`-cV`, `--config=V`), and a short option's
+    /// joined value may start with an `=` that isn't part of it (`-c=V`). Codex then takes the
+    /// key as what stands before the value's first `=`, without the spaces around it, so
+    /// `-c= openai_base_url = x` sets it too. A key in quotes is another key to Codex, which
+    /// refuses it itself.
+    ///
+    /// clap also lets short options share a dash (`-xc=V`). Codex has none today that could
+    /// stand before `c` and still run (`-h` and `-V` end it), but one added later would open the
+    /// same hole, so a `c` after other letters is read as the option too: refusing an argument
+    /// Codex would read otherwise costs a clear error, and missing one costs the session its web.
     pub fn set_by(args: &[String]) -> bool {
         let sets = |value: &str| value.split('=').next().is_some_and(|key| key.trim() == CODEX_BASE_URL_KEY);
-        args.iter().enumerate().any(|(i, arg)| match arg.as_str() {
-            "-c" | "--config" => args.get(i + 1).is_some_and(|value| sets(value)),
-            arg => arg.strip_prefix("--config=").or_else(|| arg.strip_prefix("-c").filter(|_| !arg.starts_with("--"))).is_some_and(sets),
+        args.iter().enumerate().any(|(i, arg)| {
+            let next = || args.get(i + 1).is_some_and(|value| sets(value));
+            match arg.strip_prefix("--") {
+                Some("config") => next(),
+                Some(long) => long.strip_prefix("config=").is_some_and(sets),
+                None => arg.strip_prefix('-').is_some_and(|shorts| {
+                    let options = shorts.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(shorts.len());
+                    shorts[..options].match_indices('c').any(|(at, _)| match &shorts[at + 1..] {
+                        "" => next(),
+                        joined => sets(joined.strip_prefix('=').unwrap_or(joined)),
+                    })
+                }),
+            }
         })
     }
 }

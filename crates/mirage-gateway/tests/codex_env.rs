@@ -55,6 +55,15 @@ fn arguments_that_set_the_base_url_themselves_are_told_apart() {
         args(&["--config=openai_base_url=\"x\""]),
         args(&["-copenai_base_url=x"]),
         args(&["-c", " openai_base_url = \"x\""]),
+        // A short option's joined value may start with an `=`, which Codex's parser takes off.
+        args(&["-c=openai_base_url=x"]),
+        args(&["exec", "-c=openai_base_url=\"https://api.openai.com/v1\"", "hi"]),
+        args(&["-c= openai_base_url=x"]),
+        args(&["-c= openai_base_url = x"]),
+        // Short options that share a dash, should Codex ever have one to put before `c`.
+        args(&["-xc", "openai_base_url=x"]),
+        args(&["-xcopenai_base_url=x"]),
+        args(&["-xc=openai_base_url=x"]),
     ] {
         assert!(Codex::set_by(&sets), "{sets:?}");
     }
@@ -64,6 +73,19 @@ fn arguments_that_set_the_base_url_themselves_are_told_apart() {
         args(&["-c", "model_providers.x.base_url=\"http://elsewhere\""]),
         args(&["--color", "never", "-C", "/tmp"]),
         args(&["-c"]),
+        args(&["-c=model=openai_base_url=x"]),
+        // Only the first `=` after the option is the parser's: this one's key is empty, which Codex refuses.
+        args(&["-c==openai_base_url=x"]),
+        // A key in quotes is another key to Codex, which refuses it.
+        args(&["-c", "\"openai_base_url\"=x"]),
+        args(&["-c='openai_base_url'=x"]),
+        // Options that only look like it.
+        args(&["--configure=openai_base_url=x"]),
+        args(&["--color=openai_base_url=x"]),
+        args(&["-C", "openai_base_url=x"]),
+        args(&["-C=openai_base_url=x"]),
+        args(&["-", "openai_base_url=x"]),
+        args(&["--", "openai_base_url=x"]),
     ] {
         assert!(!Codex::set_by(&leaves), "{leaves:?}");
     }
