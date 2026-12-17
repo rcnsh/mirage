@@ -15,7 +15,7 @@ use mirage_inspect::{
     ChatMessage, EvalError, EvalLog, EvalLogWriter, EvalSample, EvalSampleLimit, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, StopReason, Target, UserMessage, now_utc,
     now_utc_seconds, short_uuid,
 };
-use mirage_model::names::{api_id, inspect_name};
+use mirage_model::names::{inspect_name, resolve};
 use mirage_model::{LoopConfig, LoopEnd, Model, ModelProvenance, Request, Response};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -33,7 +33,8 @@ use crate::turn::web_turn;
 pub struct EvalOptions {
     /// The environment folder, as given (the log's `task_args.environment`).
     pub environment: PathBuf,
-    /// The model, in any form `mirage_model::names` takes (`haiku-5-5`, `anthropic/claude-haiku-5-5`).
+    /// The model, in any form `mirage_model::names` takes (`haiku-5-5`, `anthropic/claude-haiku-5-5`,
+    /// `gpt-6-luna`).
     pub model: String,
     /// The webs to run, in order, each once.
     pub variants: Vec<Variant>,
@@ -78,9 +79,7 @@ impl EvalOptions {
     pub fn check(&self) -> Result<(), String> {
         check_settings(&self.variants, self.epochs, self.max_connections, self.max_model_calls)?;
         for name in [&self.model, &self.judge] {
-            if api_id(name).is_none() {
-                return Err(format!("{name}: only Anthropic models can be run and judge"));
-            }
+            resolve(name).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -365,7 +364,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     }
     let model_name = inspect_name(&options.model);
     let judge_name = inspect_name(&options.judge);
-    let model_id = api_id(&options.model).expect("checked");
+    let (_, model_id) = resolve(&options.model).expect("checked");
     let deps = deps.pinned();
     let budget = deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(options.max_connections)));
 
@@ -459,6 +458,10 @@ impl Model for Limited {
     fn provenance(&self) -> ModelProvenance {
         self.inner.provenance()
     }
+
+    fn provenance_for(&self, model: &str) -> ModelProvenance {
+        self.inner.provenance_for(model)
+    }
 }
 
 struct SampleContext {
@@ -529,7 +532,7 @@ impl SampleContext {
             });
         }
         messages.push(ChatMessage::User(UserMessage { id: Some(short_uuid()), content: environment.prompt.clone().into(), source: Some("input".into()), ..Default::default() }));
-        let turn = web_turn(&self.model, &self.model_id, world.clone(), &messages, &self.loop_config, &mut |_| {}).await;
+        let turn = web_turn(&self.model, &self.model_name, world.clone(), &messages, &self.loop_config, &mut |_| {}).await;
         messages.extend(turn.messages);
         let responses = turn.responses;
         let mut metadata = Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("environment".to_owned(), Value::from(environment.id.as_str()))]);

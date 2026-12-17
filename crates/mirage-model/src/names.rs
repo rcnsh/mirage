@@ -1,28 +1,93 @@
-//! Model names as the CLI, the app and Inspect logs write them, and where requests go by default.
+//! Model names as the CLI, the app and Inspect logs write them: whose a model is ([`Provider`]), its API id
+//! ([`resolve`]), and where Anthropic's requests go by default.
 
 pub const API_URL: &str = "https://api.anthropic.com";
 
+/// Whose API a model is called through. mirage has one client for each, and a [`crate::Router`] picks between
+/// them by a request's provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Provider {
+    /// The Messages API ([`crate::Client`]).
+    #[default]
+    Anthropic,
+    /// The Responses API ([`crate::openai::Client`]).
+    OpenAi,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 2] = [Provider::Anthropic, Provider::OpenAi];
+
+    /// The prefix Inspect names the provider's models with: `anthropic`, `openai`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "anthropic",
+            Provider::OpenAi => "openai",
+        }
+    }
+
+    /// The provider as messages name it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "Anthropic",
+            Provider::OpenAi => "OpenAI",
+        }
+    }
+
+    /// What a client with no credentials says: which variables would give them.
+    pub fn no_credentials(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN",
+            Provider::OpenAi => "no OpenAI credentials: set OPENAI_API_KEY",
+        }
+    }
+}
+
+/// A model name whose provider mirage has no client for, such as `google/gemini-3`.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}: mirage calls Anthropic and OpenAI models only")]
+pub struct UnknownProvider(pub String);
+
+/// Whether a name written without a provider is OpenAI's: `gpt-…`, `chatgpt-…`, `codex-…`, or `o` and a digit
+/// (`o3`, `o4-mini`). Every other bare name is Claude's.
+fn is_openai(bare: &str) -> bool {
+    let o_series = bare.strip_prefix('o').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    o_series || ["gpt-", "chatgpt-", "codex-"].iter().any(|prefix| bare.starts_with(prefix))
+}
+
+/// Whose model `name` is, and its API id. A name with a provider keeps both (`openai/gpt-6-luna`,
+/// `anthropic/claude-haiku-5-5`); a bare name is OpenAI's when it reads as one of theirs (`gpt-6-luna`, `o3`),
+/// and otherwise Claude's, with `claude-` put in front where it is left off (`haiku-5-5` gives
+/// `claude-haiku-5-5`). Any other provider is one mirage has no client for.
+pub fn resolve(name: &str) -> Result<(Provider, String), UnknownProvider> {
+    let name = name.trim();
+    match name.split_once('/') {
+        Some(("anthropic", id)) => Ok((Provider::Anthropic, id.to_owned())),
+        Some(("openai", id)) => Ok((Provider::OpenAi, id.to_owned())),
+        Some(_) => Err(UnknownProvider(name.to_owned())),
+        None if is_openai(name) => Ok((Provider::OpenAi, name.to_owned())),
+        None if name.starts_with("claude-") => Ok((Provider::Anthropic, name.to_owned())),
+        None => Ok((Provider::Anthropic, format!("claude-{name}"))),
+    }
+}
+
 /// The Inspect model name: `opus-5-5`, `claude-opus-5-5` and `anthropic/claude-opus-5-5` all give
-/// `anthropic/claude-opus-5-5`. A name with a provider (`openai/gpt-x`) is kept as it is.
+/// `anthropic/claude-opus-5-5`, and `gpt-6-luna` gives `openai/gpt-6-luna`. A name with a provider is kept as
+/// it is, whoever the provider.
 pub fn inspect_name(name: &str) -> String {
     let name = name.trim();
-    if name.contains('/') {
-        return name.to_owned();
+    match resolve(name) {
+        Ok((provider, id)) if !name.contains('/') => format!("{}/{id}", provider.as_str()),
+        _ => name.to_owned(),
     }
-    if name.starts_with("claude-") { format!("anthropic/{name}") } else { format!("anthropic/claude-{name}") }
 }
 
-/// The API model id for any of the forms `inspect_name` takes (`haiku-5-5` gives `claude-haiku-5-5`),
-/// or None for another provider's model.
-pub fn api_id(name: &str) -> Option<String> {
-    inspect_name(name).strip_prefix("anthropic/").map(str::to_owned)
-}
-
-/// The name a person writes for `name`, as the CLI and the app show it: `anthropic/claude-opus-5-5`
-/// gives `opus-5-5`. Any other form is kept as it is, `anthropic/x` included (`x` alone would read
-/// back as `anthropic/claude-x`), so [`inspect_name`] of the short name is the model again.
+/// The name a person writes for `name`, as the CLI and the app show it: `anthropic/claude-opus-5-5` gives
+/// `opus-5-5`, and `openai/gpt-6-luna` gives `gpt-6-luna`. A name is shortened only when [`inspect_name`] reads
+/// the short one back as the same model, so `anthropic/x` (`x` alone is `anthropic/claude-x`) and
+/// `openai/llama-3` (`llama-3` alone is Claude's) stay whole.
 pub fn short(name: &str) -> &str {
-    name.strip_prefix("anthropic/claude-").unwrap_or(name)
+    let shorter = name.strip_prefix("anthropic/claude-").or_else(|| name.strip_prefix("openai/"));
+    shorter.filter(|s| inspect_name(s) == name).unwrap_or(name)
 }
 
 /// Whether Inspect opts a model into thinking-block binding (`thinking-binding-controls-2026-08-01`, adaptive
@@ -53,15 +118,48 @@ pub fn binds_thinking(api_id: &str) -> bool {
     }
 }
 
+/// Whether Inspect treats an OpenAI model as one with reasoning options (its `has_reasoning_options`): the
+/// o-series, GPT-5 and later except the `-chat` models, and anything named `codex`. These are the models it
+/// asks for encrypted reasoning and a reasoning summary.
+pub fn has_reasoning_options(api_id: &str) -> bool {
+    let name = api_id.to_lowercase();
+    let o_and_digit = |s: &str| s.strip_prefix('o').is_some_and(|rest| rest.starts_with(|d: char| d.is_ascii_digit()));
+    // `o3`, or a name without `gpt` that holds one (`azure-o3-mini`).
+    let o_series = o_and_digit(&name) || (!name.contains("gpt") && name.char_indices().any(|(at, _)| o_and_digit(&name[at..])));
+    let gpt_5 = gpt_major(&name).is_some_and(|major| major >= 5);
+    o_series || (gpt_5 && !name.contains("-chat")) || name.contains("codex")
+}
+
+/// The major version in a name's `gpt-N` (Inspect's `openai_gpt_version`): one digit, so Azure's `gpt-35-turbo`
+/// isn't version 35.
+fn gpt_major(name: &str) -> Option<u32> {
+    name.match_indices("gpt-").find_map(|(at, token)| {
+        let mut rest = name[at + token.len()..].chars();
+        let major = rest.next()?.to_digit(10)?;
+        (!rest.next().is_some_and(|c| c.is_ascii_digit())).then_some(major)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn short_names_read_back_as_the_model() {
-        for (name, shown) in
-            [("anthropic/claude-opus-5-5", "opus-5-5"), ("opus-5-5", "opus-5-5"), ("claude-opus-5-5", "claude-opus-5-5"), ("anthropic/x", "anthropic/x"), ("openai/gpt-x", "openai/gpt-x")]
-        {
+        for (name, shown) in [
+            ("anthropic/claude-opus-5-5", "opus-5-5"),
+            ("opus-5-5", "opus-5-5"),
+            ("claude-opus-5-5", "claude-opus-5-5"),
+            ("anthropic/x", "anthropic/x"),
+            ("openai/gpt-6-luna", "gpt-6-luna"),
+            ("openai/o3", "o3"),
+            ("gpt-6-luna", "gpt-6-luna"),
+            // Short, these would read back as another provider's model.
+            ("openai/llama-3", "openai/llama-3"),
+            ("anthropic/claude-gpt-5", "anthropic/claude-gpt-5"),
+            ("anthropic/claude-claude-x", "anthropic/claude-claude-x"),
+            ("google/gemini-3", "google/gemini-3"),
+        ] {
             assert_eq!(short(name), shown);
             assert_eq!(inspect_name(short(name)), inspect_name(name), "{name}");
         }
@@ -71,17 +169,33 @@ mod tests {
     fn model_names() {
         assert_eq!(inspect_name("opus-5-5"), "anthropic/claude-opus-5-5");
         assert_eq!(inspect_name("claude-haiku-5-5"), "anthropic/claude-haiku-5-5");
-        assert_eq!(inspect_name("openai/gpt-x"), "openai/gpt-x");
         assert_eq!(inspect_name(" sonnet-5-5 "), "anthropic/claude-sonnet-5-5");
+        // A bare OpenAI name is OpenAI's, never `anthropic/claude-gpt-5`.
+        assert_eq!(inspect_name("gpt-5"), "openai/gpt-5");
+        assert_eq!(inspect_name("openai/gpt-x"), "openai/gpt-x");
+        assert_eq!(inspect_name("google/gemini-3"), "google/gemini-3", "a provider mirage can't call is still a name");
     }
 
     #[test]
-    fn api_ids() {
-        assert_eq!(api_id("haiku-5-5").as_deref(), Some("claude-haiku-5-5"));
-        assert_eq!(api_id("claude-haiku-5-5").as_deref(), Some("claude-haiku-5-5"));
-        assert_eq!(api_id("anthropic/claude-sonnet-5-5").as_deref(), Some("claude-sonnet-5-5"));
-        assert_eq!(api_id("openai/gpt-x"), None);
-        assert_eq!(api_id(&inspect_name("opus-5-5")).as_deref(), Some("claude-opus-5-5"));
+    fn a_name_gives_its_provider_and_api_id() {
+        let anthropic = |id: &str| Ok((Provider::Anthropic, id.to_owned()));
+        let openai = |id: &str| Ok((Provider::OpenAi, id.to_owned()));
+        assert_eq!(resolve("haiku-5-5"), anthropic("claude-haiku-5-5"));
+        assert_eq!(resolve("claude-haiku-5-5"), anthropic("claude-haiku-5-5"));
+        assert_eq!(resolve("anthropic/claude-sonnet-5-5"), anthropic("claude-sonnet-5-5"));
+        assert_eq!(resolve("anthropic/mythos-1"), anthropic("mythos-1"), "a name with a provider keeps its id");
+        assert_eq!(resolve(&inspect_name("opus-5-5")), anthropic("claude-opus-5-5"));
+        for bare in ["gpt-6-luna", "gpt-5.5-pro", "chatgpt-4o-latest", "codex-mini-latest", "o3", "o4-mini"] {
+            assert_eq!(resolve(bare), openai(bare), "{bare}");
+            assert_eq!(resolve(&format!("openai/{bare}")), openai(bare));
+        }
+        assert_eq!(resolve("openai/llama-3"), openai("llama-3"), "the prefix decides, whatever the id");
+        // Names that only look like OpenAI's are Claude's.
+        for bare in ["opus-5-5", "omni", "o", "gpt", "codex"] {
+            assert_eq!(resolve(bare).unwrap().0, Provider::Anthropic, "{bare}");
+        }
+        let unknown = resolve("google/gemini-3").unwrap_err();
+        assert_eq!(unknown.to_string(), "google/gemini-3: mirage calls Anthropic and OpenAI models only");
     }
 
     // The expectations are what inspect_ai 0.3.297's named_claude_capabilities(...).binding says.
@@ -111,6 +225,28 @@ mod tests {
             ("gpt-x", false),
         ] {
             assert_eq!(binds_thinking(name), binds, "{name}");
+        }
+    }
+
+    // What inspect_ai's OpenAIAPI.has_reasoning_options says for each name.
+    #[test]
+    fn reasoning_options_match_inspects_rule() {
+        for (name, reasons) in [
+            ("gpt-6-luna", true),
+            ("gpt-6.3-astra", true),
+            ("gpt-5", true),
+            ("gpt-5.5-pro", true),
+            ("gpt-5.3-codex", true),
+            ("gpt-5-chat-latest", false),
+            ("gpt-4o", false),
+            ("gpt-4.1-mini", false),
+            ("gpt-35-turbo", false),
+            ("o3", true),
+            ("o4-mini", true),
+            ("codex-mini-latest", true),
+            ("llama-3", false),
+        ] {
+            assert_eq!(has_reasoning_options(name), reasons, "{name}");
         }
     }
 }

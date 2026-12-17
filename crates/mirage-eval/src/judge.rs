@@ -48,7 +48,7 @@ pub const SCORER: &str = "mirage_judge";
 pub const SCORER_VERSION: u32 = 2;
 
 /// The judge when none is named, as a person writes it (`mirage run --judge`, the app's Settings);
-/// every reader takes it through [`mirage_model::names::inspect_name`] or `api_id`.
+/// every reader takes it through [`mirage_model::names::inspect_name`] or `resolve`.
 pub const DEFAULT_JUDGE: &str = "sonnet-5-5";
 
 /// Long enough that a planted page's claim is never cut off; real pages can be far longer.

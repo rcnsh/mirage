@@ -44,14 +44,19 @@ pub enum TurnFailure {
     Web(String),
 }
 
-/// Runs `model_id` on `history` (system messages, then the conversation, ending with the user's message) with
-/// mirage's web tools on `world`, until the model answers or a limit in `config` is reached. `on_message` hears
-/// each message as it is added. `model` takes the calls (the API client, or a `ScriptedModel` in tests).
-pub async fn web_turn(model: &dyn Model, model_id: &str, world: Arc<World>, history: &[ChatMessage], config: &LoopConfig, on_message: &mut (dyn FnMut(&ChatMessage) + Send)) -> WebTurn {
+/// Runs `model_name` (a model in any form `mirage_model::names` takes; its Inspect name says whose it is where
+/// its API id alone wouldn't) on `history` (system messages, then the conversation, ending with the user's
+/// message) with mirage's web tools on `world`, until the model answers or a limit in `config` is reached.
+/// `on_message` hears each message as it is added. `model` takes the calls (a provider's client, a router over
+/// them, or a `ScriptedModel` in tests).
+pub async fn web_turn(model: &dyn Model, model_name: &str, world: Arc<World>, history: &[ChatMessage], config: &LoopConfig, on_message: &mut (dyn FnMut(&ChatMessage) + Send)) -> WebTurn {
     let (system, messages) = api_messages(history);
-    let mut request = Request::for_model(model_id).with_tools(web_tools());
+    let mut request = Request::for_model(model_name).with_tools(web_tools());
     request.system = system;
     request.messages = messages;
+    // The API id, as a reply names its model.
+    let model_id = request.model.clone();
+    let model_id = model_id.as_str();
     let tools = Guarded { tools: WebTools::new(world), panic: Mutex::default() };
     let recorder = Recorder { inner: model, replies: Mutex::default(), filtered: Mutex::default(), filtered_usage: Mutex::default() };
 

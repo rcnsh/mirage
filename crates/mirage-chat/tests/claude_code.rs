@@ -407,8 +407,12 @@ async fn cancelling_a_turn_stops_claude_and_disarms_its_session() {
 async fn only_claude_models_run_on_claude_code() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let refused = svc.create(NewChat::new(s.env.path(), "openai/gpt-5").engine("claude-code"));
-    assert!(matches!(refused, Err(ChatError::Refused(m)) if m.contains("Claude models only")));
+    // Another provider's model, named with its provider or bare, and a provider mirage doesn't know.
+    for model in ["openai/gpt-5", "gpt-6-luna", "google/gemini-x"] {
+        let refused = svc.create(NewChat::new(s.env.path(), model).engine("claude-code"));
+        assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("Claude models only") && m.contains(model)), "{model}: {:?}", refused.err());
+    }
+    assert!(svc.create(NewChat::new(s.env.path(), "haiku-5-5").engine("claude-code")).is_ok());
 }
 
 #[tokio::test]

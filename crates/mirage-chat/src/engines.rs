@@ -3,6 +3,8 @@
 //!
 //! [`DirectEngine`] is mirage's tool clones on the model's API: the same tools, results, request
 //! config and recorded messages `mirage run` uses, so a chat turn and an eval sample see the same thing.
+//! It runs any model mirage has a client for (`mirage_model::names::resolve`), on whichever of them the
+//! model it is given holds.
 
 use std::sync::Arc;
 
@@ -10,7 +12,7 @@ use async_trait::async_trait;
 use mirage_core::World;
 use mirage_eval::{TurnFailure, web_turn};
 use mirage_inspect::ChatMessage;
-use mirage_model::names::api_id;
+use mirage_model::names::resolve;
 use mirage_model::{LoopConfig, Model};
 use serde_json::{Map, Value};
 
@@ -85,7 +87,7 @@ pub struct DirectEngine {
 }
 
 impl DirectEngine {
-    /// Turns answered by `model` (the API client, or a `ScriptedModel` in tests), cut off after
+    /// Turns answered by `model` (a provider's client, a router over them, or a `ScriptedModel` in tests), cut off after
     /// [`LoopConfig::default`]'s 40 model calls.
     pub fn new(model: Arc<dyn Model>) -> Self {
         DirectEngine { model }
@@ -95,12 +97,14 @@ impl DirectEngine {
 #[async_trait]
 impl Engine for DirectEngine {
     fn check_model(&self, model: &str) -> Option<String> {
-        api_id(model).is_none().then(|| format!("the direct engine runs Anthropic models only, not '{model}'"))
+        resolve(model).err().map(|e| format!("the direct engine can't run it: {e}"))
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
-        let model_id = api_id(&ctx.model).ok_or_else(|| TurnError::new("ChatError", format!("the direct engine runs Anthropic models only, not '{}'", ctx.model)))?;
-        let turn = web_turn(&*self.model, &model_id, ctx.world.clone(), &ctx.history, &LoopConfig::default(), &mut |m| on_message(m.clone())).await;
+        if let Some(refused) = self.check_model(&ctx.model) {
+            return Err(TurnError::new("ChatError", refused));
+        }
+        let turn = web_turn(&*self.model, &ctx.model, ctx.world.clone(), &ctx.history, &LoopConfig::default(), &mut |m| on_message(m.clone())).await;
         match turn.end {
             Ok(end) => Ok(Turn { messages: turn.messages, stop_reason: Some(end.stop_reason().to_owned()), meta: Map::new() }),
             Err(e @ TurnFailure::Model(_)) => Err(TurnError::new("ModelError", e.to_string())),

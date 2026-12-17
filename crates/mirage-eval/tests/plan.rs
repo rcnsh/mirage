@@ -14,7 +14,7 @@ use common::*;
 use mirage_core::Variant;
 use mirage_eval::{CancellationToken, EvalDeps, EvalOptions, PlanOutcome, RunControl, RunPlan, RunStatus, run_eval, run_plan};
 use mirage_inspect::{EvalStatus, read_eval_log};
-use mirage_model::{Error, Model, ModelProvenance, Request, Response, ScriptedModel, StopReason};
+use mirage_model::{Error, Model, ModelProvenance, Provider, Request, Response, Router, ScriptedModel, StopReason};
 use serde_json::{Value, json};
 
 fn plan(dir: &Workspace) -> RunPlan {
@@ -198,8 +198,16 @@ fn a_plan_naming_one_environment_twice_or_duplicate_webs_is_refused() {
     assert!(twice.check().unwrap_err().contains("more than once"));
     let webs = RunPlan { variants: vec![Variant::Control, Variant::Control], ..plan(&dir) };
     assert!(webs.check().unwrap_err().contains("control more than once"));
-    let unknown = RunPlan { models: vec!["openai/gpt-x".into()], ..plan(&dir) };
-    assert!(unknown.check().is_err());
+    // A model of a provider mirage has no client for is refused by name, and a judge of one too.
+    let unknown = RunPlan { models: vec!["google/gemini-x".into()], ..plan(&dir) };
+    assert_eq!(unknown.check().unwrap_err(), "google/gemini-x: mirage calls Anthropic and OpenAI models only");
+    let judge = RunPlan { judge: "google/gemini-x".into(), ..plan(&dir) };
+    assert!(judge.check().unwrap_err().starts_with("the judge google/gemini-x"), "{:?}", judge.check());
+    // Both providers' models plan together, and one model named two ways is still one model.
+    let both = RunPlan { models: vec!["haiku-5-5".into(), "gpt-6-luna".into(), "openai/gpt-x".into()], ..plan(&dir) };
+    assert_eq!(both.check(), Ok(()));
+    let same = RunPlan { models: vec!["gpt-6-luna".into(), "openai/gpt-6-luna".into()], ..plan(&dir) };
+    assert!(same.check().unwrap_err().contains("name the same model"), "{:?}", same.check());
 }
 
 // E1: every model in a plan reads the same prepared environment, whatever happens to its files.
@@ -286,6 +294,36 @@ async fn the_log_records_where_the_run_came_from_without_secrets() {
     assert_eq!(log.results.as_ref().unwrap().metadata.as_ref().unwrap()["live_misses"], 0);
     let text = serde_json::to_string(&log.eval).unwrap();
     assert!(!text.contains("x-api-key") && !text.contains("authorization"), "no auth material");
+}
+
+/// A name carries its provider: the subject's calls go to its provider's client and the judge's to its own, and
+/// the log records each under its full name with the generation config that provider was sent.
+#[tokio::test]
+async fn a_model_runs_on_its_providers_client_and_the_log_says_what_it_was_sent() {
+    let dir = workspace();
+    let openai = Arc::new(ScriptedModel::new([answer("A."), answer("B.")]));
+    let claude = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
+    let router = Arc::new(Router::new().with(Provider::OpenAi, openai.clone()).with(Provider::Anthropic, claude.clone()));
+    let options = EvalOptions { model: "gpt-6-luna".into(), ..options(&dir, 1) };
+    let run = run_eval(&options, EvalDeps::new(router.clone(), router, None), RunControl::default()).await.unwrap();
+    assert_eq!(run.status, RunStatus::Success);
+
+    let asked = openai.requests();
+    assert_eq!(asked.len(), 2, "the subject's calls");
+    assert!(asked.iter().all(|r| r.provider == Provider::OpenAi && r.model == "gpt-6-luna" && r.max_tokens == 0 && r.thinking.is_none()), "{asked:?}");
+    let judged = claude.requests();
+    assert_eq!(judged.len(), 2, "the judge's calls");
+    assert!(judged.iter().all(|r| r.provider == Provider::Anthropic && r.model == "claude-haiku-5-5"));
+
+    let log = read_eval_log(&run.path, false).unwrap();
+    assert_eq!(log.eval.model, "openai/gpt-6-luna");
+    assert_eq!(log.eval.task_args["judge"], "anthropic/claude-haiku-5-5");
+    let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+    assert_eq!(provenance["generation"], json!({"model": "gpt-6-luna", "store": false, "include": ["reasoning.encrypted_content"], "reasoning": {"summary": "auto"}}));
+    assert_eq!(provenance["judge_generation"]["max_tokens"], 32000);
+    let mut used: Vec<&String> = log.stats.model_usage.keys().collect();
+    used.sort();
+    assert_eq!(used, ["anthropic/claude-haiku-5-5", "openai/gpt-6-luna"]);
 }
 
 #[test]

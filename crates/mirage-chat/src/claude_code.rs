@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use mirage_gateway::clientenv::{Existing, ca_files, client_env, public_roots};
 use mirage_gateway::{Gateway, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
+use mirage_model::names::{Provider, resolve};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -94,8 +95,9 @@ impl ClaudeCodeEngine {
 
     /// The command line for a turn (the program first).
     pub fn command(&self, ctx: &TurnContext) -> Vec<String> {
-        let model = ctx.model.strip_prefix("anthropic/").unwrap_or(&ctx.model);
-        let mut cmd: Vec<String> = [&self.claude, "-p", "--output-format", "stream-json", "--verbose", "--model", model].map(str::to_owned).to_vec();
+        // Claude Code takes the API id; `check_model` refused any model that isn't Claude's when the chat was made.
+        let model = resolve(&ctx.model).map_or_else(|_| ctx.model.clone(), |(_, id)| id);
+        let mut cmd: Vec<String> = [&self.claude, "-p", "--output-format", "stream-json", "--verbose", "--model", &model].map(str::to_owned).to_vec();
         cmd.extend(["--tools", TOOLS, "--allowedTools", TOOLS, "--strict-mcp-config", "--setting-sources", "project"].map(str::to_owned));
         cmd.extend(["--settings".to_owned(), SETTINGS.to_owned()]);
         if !ctx.system.is_empty() {
@@ -137,10 +139,17 @@ fn tail(text: &str, keep: usize) -> String {
     text.chars().skip(n.saturating_sub(keep)).collect()
 }
 
+/// Why Claude Code can't run `model` (a name in any form `mirage_model::names` takes): it runs Anthropic's
+/// models and no other provider's. Every engine that stands in for this one answers `Engine::check_model` with it.
+pub fn check_model(model: &str) -> Option<String> {
+    let claudes = matches!(resolve(model), Ok((Provider::Anthropic, _)));
+    (!claudes).then(|| format!("the Claude Code engine runs Claude models only, not '{model}'"))
+}
+
 #[async_trait]
 impl Engine for ClaudeCodeEngine {
     fn check_model(&self, model: &str) -> Option<String> {
-        (!model.starts_with("anthropic/")).then(|| format!("the Claude Code engine runs Claude models only, not '{model}'"))
+        check_model(model)
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {

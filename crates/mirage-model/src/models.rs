@@ -1,16 +1,22 @@
 //! The models a set of credentials can use (`GET /v1/models`), for pickers.
 //!
-//! An API key, a Claude Code OAuth token and a local subscription proxy all answer the same route.
-//! A proxy may list other providers' models too (`owned_by` other than `anthropic`, with ids that
-//! can still start `claude-`), so those are dropped here rather than by name.
+//! For Anthropic's models, an API key, a Claude Code OAuth token and a local subscription proxy all answer the
+//! same route. A proxy may list other providers' models too (`owned_by` other than `anthropic`, with ids that
+//! can still start `claude-`), so those are dropped here rather than by name. OpenAI's list is read and cut
+//! down in [`crate::openai`], and comes here as models that say they are OpenAI's.
 
 use serde::Deserialize;
+
+use crate::names::Provider;
 
 /// One model from `/v1/models`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ModelInfo {
     /// The API id, such as `claude-sonnet-5-5`.
     pub id: String,
+    /// Whose model it is. No list says, so each client's does: Anthropic's unless [`of`](Self::of) says otherwise.
+    #[serde(skip)]
+    pub provider: Provider,
     #[serde(default)]
     pub display_name: String,
     /// RFC 3339; a proxy may leave it out.
@@ -34,11 +40,19 @@ pub(crate) struct Page {
 
 impl ModelInfo {
     pub fn new(id: &str, display_name: &str, created_at: Option<&str>) -> ModelInfo {
-        ModelInfo { id: id.into(), display_name: display_name.into(), created_at: created_at.map(Into::into), line: None, owned_by: None }
+        ModelInfo { id: id.into(), provider: Provider::Anthropic, display_name: display_name.into(), created_at: created_at.map(Into::into), line: None, owned_by: None }
     }
 
-    pub(crate) fn is_anthropic(&self) -> bool {
-        self.owned_by.as_deref().is_none_or(|o| o == "anthropic")
+    /// This model as `provider`'s.
+    pub fn of(mut self, provider: Provider) -> ModelInfo {
+        self.provider = provider;
+        self
+    }
+
+    /// Whether the list it came from says it is its provider's own: a proxy on Anthropic's route names who owns
+    /// each model, and OpenAI's models reach here already chosen.
+    pub(crate) fn is_its_providers(&self) -> bool {
+        self.provider != Provider::Anthropic || self.owned_by.as_deref().is_none_or(|o| o == "anthropic")
     }
 
     /// The display name, else the id.
@@ -46,19 +60,28 @@ impl ModelInfo {
         if self.display_name.trim().is_empty() { &self.id } else { &self.display_name }
     }
 
-    /// The name mirage writes for it (`sonnet-5-5` for `claude-sonnet-5-5`), as `mirage run -m` takes it.
+    /// The name mirage writes for it (`sonnet-5-5` for `claude-sonnet-5-5`, `gpt-6-luna` as it is), as
+    /// `mirage run -m` takes it.
     pub fn short(&self) -> &str {
-        self.id.strip_prefix("claude-").unwrap_or(&self.id)
+        match self.provider {
+            Provider::Anthropic => self.id.strip_prefix("claude-").unwrap_or(&self.id),
+            Provider::OpenAi => &self.id,
+        }
     }
 
-    /// The family: `line` when sent, else the id's first word (`claude-opus-5-5` → `opus`) or, for
-    /// the old order (`claude-3-5-sonnet-…`), its first word after the version.
+    /// The family, which a picker shows the newest of. For Claude: `line` when sent, else the id's first word
+    /// (`claude-opus-5-5` → `opus`) or, for the old order (`claude-3-5-sonnet-…`), its first word after the
+    /// version. For GPT: the word after the version (`gpt-6.3-astra` → `astra`, `gpt-5.4-mini` → `mini`), and
+    /// `gpt` for a model with none (`gpt-5.5`, `gpt-4o`).
     pub fn family(&self) -> String {
         if let Some(line) = self.line.as_deref().filter(|l| !l.trim().is_empty()) {
             return line.trim().to_lowercase();
         }
-        let rest = self.id.strip_prefix("claude-").unwrap_or(&self.id);
-        rest.split('-').find(|p| p.chars().next().is_some_and(|c| c.is_ascii_alphabetic())).unwrap_or(rest).to_lowercase()
+        let (rest, unnamed) = match self.provider {
+            Provider::Anthropic => (self.id.strip_prefix("claude-").unwrap_or(&self.id), None),
+            Provider::OpenAi => self.id.strip_prefix("gpt-").map_or((self.id.as_str(), None), |rest| (rest, Some("gpt"))),
+        };
+        rest.split('-').find(|p| p.chars().next().is_some_and(|c| c.is_ascii_alphabetic())).or(unnamed).unwrap_or(rest).to_lowercase()
     }
 }
 
@@ -71,15 +94,15 @@ pub struct ModelList {
 
 impl ModelList {
     pub fn new(mut models: Vec<ModelInfo>) -> ModelList {
-        models.retain(ModelInfo::is_anthropic);
+        models.retain(ModelInfo::is_its_providers);
         // Newest first; models with no date go last, by id descending, which puts a family's
         // higher version first (`opus-5-5`, `opus-5`, `opus-4-8`).
         models.sort_by(|a, b| b.created_at.is_some().cmp(&a.created_at.is_some()).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| b.id.cmp(&a.id)));
-        models.dedup_by(|a, b| a.id == b.id);
+        models.dedup_by(|a, b| a.id == b.id && a.provider == b.provider);
         let mut list = ModelList::default();
         let mut seen = Vec::new();
         for m in models {
-            let family = m.family();
+            let family = (m.provider, m.family());
             if seen.contains(&family) {
                 list.older.push(m);
             } else {
@@ -102,10 +125,11 @@ impl ModelList {
         self.latest.iter().chain(&self.older)
     }
 
-    /// The model `name` names in any form mirage takes (`sonnet-5-5`, `claude-sonnet-5-5`, `anthropic/claude-sonnet-5-5`).
+    /// The model `name` names in any form mirage takes (`sonnet-5-5`, `claude-sonnet-5-5`,
+    /// `anthropic/claude-sonnet-5-5`, `gpt-6-luna`).
     pub fn find(&self, name: &str) -> Option<&ModelInfo> {
-        let id = crate::names::api_id(name)?;
-        self.iter().find(|m| m.id == id)
+        let (provider, id) = crate::names::resolve(name).ok()?;
+        self.iter().find(|m| m.provider == provider && m.id == id)
     }
 }
 

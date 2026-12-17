@@ -1,6 +1,6 @@
 # Recordings
 
-Recordings of live traffic: what Anthropic's API, Claude Code and a search engine sent. They live here together, whether one crate's tests read them or several (the last column). Each JSON file's `_note` and the HTML file's opening comment say the same in brief. They were trimmed by hand, so a test that needs a field they dropped needs a new recording.
+Recordings of live traffic: what Anthropic's API, OpenAI's API, Claude Code, Codex and a search engine sent. They live here together, whether one crate's tests read them or several (the last column). Each JSON file's `_note` and the HTML file's opening comment say the same in brief. They were trimmed by hand, so a test that needs a field they dropped needs a new recording.
 
 | file | what it is | where it came from | read by |
 |---|---|---|---|
@@ -9,3 +9,4 @@ Recordings of live traffic: what Anthropic's API, Claude Code and a search engin
 | `claude_code_fetch_call.json` | Claude Code's WebFetch: the main conversation's tool call, and the side call that summarises the fetched page. | Claude Code 2.1.346 through a logging proxy; added in `2a6ad0f`. Credentials and device id removed, page text trimmed. | `mirage-gateway` (`tests/gateway.rs`) |
 | `yahoo_search.html` | Four results from a Yahoo results page, which keyless search parses. | `search.yahoo.com/search?p=lantern+keeper+novel`, December 2026; added in `2e8a6dd`. Tracking attributes and images removed. | `mirage-core` (`keyless.rs`) |
 
+| `openai_responses.json` | OpenAI's Responses API on a two-round `web.run` tool loop: the namespace tool as the API echoes it (`tools`), the loop streamed (`streamed`: each round's `input` and SSE body) and unstreamed (`plain`: each round's `input` and response), and two streams Codex read, with reasoning items, a `commentary` message and a `custom_tool_call` (`codex_streams`). | The OpenAI API, `gpt-6-luna`, 2026-12-18 (`tools`, `streamed`, `plain`); Codex CLI 0.177.4 through a logging proxy (`codex_streams`). No headers or keys were kept. The responses' echo of `tools` emptied, `prompt_cache_key` removed, `encrypted_content` cut to 120 characters, the search result's text to 240, and Codex's streams to two deltas of each kind. | `mirage-model` (`tests/openai.rs`, `tests/openai_client.rs`, `tests/live.rs`) |
