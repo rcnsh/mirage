@@ -455,6 +455,19 @@ mod tests {
     }
 
     #[test]
+    fn on_close_is_stored_by_name() {
+        for (on_close, stored) in [(OnClose::KeepRunning, "keep-running"), (OnClose::Quit, "quit")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Settings::default();
+            s.general.on_close = on_close;
+            s.save(dir.path()).unwrap();
+            let text = std::fs::read_to_string(settings_path(dir.path())).unwrap();
+            assert!(text.contains(&format!("on_close = \"{stored}\"")), "{text}");
+            assert_eq!(Settings::load(dir.path()).unwrap().general.on_close, on_close);
+        }
+    }
+
+    #[test]
     fn settings_round_trip_through_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Settings::default();
