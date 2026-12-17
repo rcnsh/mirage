@@ -177,11 +177,14 @@ impl SseDecoder {
 
     /// Reads `chunk` and returns the events it completed.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseFrame> {
+        // Any byte ends the wait for a CRLF's LF, the LF itself included: judged on the chunk as it
+        // came, or a chunk that is only that LF would leave the next line's LF to be dropped too.
+        let arrived = !chunk.is_empty();
         let chunk = match chunk.split_first() {
             Some((b'\n', rest)) if self.after_cr => rest,
             _ => chunk,
         };
-        if !chunk.is_empty() {
+        if arrived {
             self.after_cr = false;
         }
         self.buf.extend_from_slice(chunk);
@@ -528,6 +531,11 @@ mod tests {
         assert!(d.push(b"").is_empty());
         assert!(d.push(b"\ndata: 1}\r\n").is_empty());
         assert_eq!(d.push(b"\r\n").pop().map(|f| f.data), Some("{\"a\":\n1}".into()));
+        // A chunk that is only that LF uses the wait up: the LF after it is a line end of its own.
+        let mut d = SseDecoder::new();
+        assert!(d.push(b"data: {}\r").is_empty());
+        assert!(d.push(b"\n").is_empty());
+        assert_eq!(d.push(b"\n").pop().map(|f| f.data), Some("{}".into()));
     }
 
     #[test]
