@@ -1,9 +1,10 @@
 //! What differs between macOS, Linux and Windows, in one place so no crate grows its own copy:
 //! finding a program on `PATH`, starting a process that inherits nothing but its standard streams
-//! ([`command`]), binding a chosen port while a child may briefly hold it ([`listen`]), a resolved
-//! path without Windows' `\\?\` prefix ([`canonical`], and [`resolve`] for one that may not
-//! exist yet), replacing a file in one step ([`write_atomic`], [`write_private`], [`write_new`]),
-//! opening a URL in the browser, and what the platform's credential store is called.
+//! ([`command`]), ending a child with everything it started ([`spawn_group`]), binding a chosen
+//! port while a child may briefly hold it ([`listen`]), a resolved path without Windows' `\\?\`
+//! prefix ([`canonical`], and [`resolve`] for one that may not exist yet), replacing a file in one
+//! step ([`write_atomic`], [`write_private`], [`write_new`]), opening a URL in the browser, and
+//! what the platform's credential store is called.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -225,6 +226,113 @@ pub fn command(program: impl AsRef<OsStr>) -> std::process::Command {
     command
 }
 
+/// Starts `command` as an async child that ends together with everything it started, and hands
+/// back the [`Group`] that ends them. A client mirage runs for one chat turn is started here: its
+/// program is often a launcher (npm's `claude` and `codex` are Node scripts that run the real
+/// program as a child, and on Windows a `.cmd` shim runs through `cmd.exe`), so killing the one
+/// process mirage started would leave the real one running after its turn.
+///
+/// The child is also killed when its handle is dropped (tokio's `kill_on_drop`), and reaped as
+/// any tokio child is: by `wait`, or by the runtime after a drop.
+///
+/// A group here is not the terminal's: a signal the terminal sends this process (Ctrl-C, a
+/// closed window) no longer reaches the child by itself, so a caller that can be interrupted
+/// drops the group when it is.
+pub fn spawn_group(command: std::process::Command) -> std::io::Result<(tokio::process::Child, Group)> {
+    #[cfg(unix)]
+    let command = {
+        let mut command = command;
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command
+    };
+    let child = tokio::process::Command::from(command).kill_on_drop(true).spawn()?;
+    let group = Group::of(&child);
+    Ok((child, group))
+}
+
+/// A child and every process it started ([`spawn_group`]), all killed when this drops: when the
+/// child has exited as much as when it hasn't, since what it started may run on.
+///
+/// On Unix it is the child's process group (the child leads one of its own), killed with
+/// `SIGKILL`. A process that leaves the group (one that starts a session of its own, as a daemon
+/// does) isn't reached. The group's id is the child's pid, which the system keeps for as long as
+/// any process is in the group, so a drop after the child is reaped signals the processes it
+/// left or no one.
+///
+/// On Windows it is a job the child is put in, which kills its processes when its last handle
+/// closes (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Windows can only add a process to a job once it
+/// runs, so one the child starts in the moment before that is outside the job; a job that can't
+/// be made is logged, and the child alone is killed, as tokio does it.
+#[derive(Debug)]
+pub struct Group {
+    #[cfg(unix)]
+    id: Option<libc::pid_t>,
+    #[cfg(windows)]
+    _job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl Group {
+    #[cfg(unix)]
+    fn of(child: &tokio::process::Child) -> Group {
+        // A pid that doesn't fit is no group's: 0 would name this process's own.
+        Group { id: child.id().and_then(|id| libc::pid_t::try_from(id).ok()).filter(|id| *id > 1) }
+    }
+
+    #[cfg(windows)]
+    fn of(child: &tokio::process::Child) -> Group {
+        let job = child.raw_handle().map(job_of).transpose().unwrap_or_else(|e| {
+            tracing::warn!("can't put a child process in a job, so only it is killed when it is stopped, not what it starts: {e}");
+            None
+        });
+        Group { _job: job }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn of(_: &tokio::process::Child) -> Group {
+        Group {}
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            // SAFETY: a plain system call, on a group id that is this child's alone (above). It
+            // fails harmlessly when the group is empty.
+            unsafe { libc::killpg(id, libc::SIGKILL) };
+        }
+    }
+}
+
+/// A new job that kills its processes when its handle closes, with `process` in it.
+#[cfg(windows)]
+fn job_of(process: std::os::windows::io::RawHandle) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    // SAFETY: no security attributes and no name: a new job of this process's own.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a handle the call above just made, which nothing else owns or closes.
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    // SAFETY: the limits are plain integers, so zeroes are a valid value (no limit set).
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+    // SAFETY: `limits` is the struct this information class takes, and `size` its size.
+    if unsafe { SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation, std::ptr::from_ref(&limits).cast(), size) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both handles are open: the job's is owned here, the process's by its `Child`.
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(job)
+}
+
 /// How long [`listen`] waits for a busy port to come free.
 pub const LISTEN_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -341,6 +449,81 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(again.is_ok(), "the child kept port {port}: {:?}", again.err());
+    }
+
+    /// A child that started a process of its own, which would write a file a second later, as a
+    /// launcher starts the program it is for: ending the group ends both.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn ending_a_group_ends_what_its_child_started() {
+        use tokio::io::AsyncBufReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        let mut launcher = command("sh");
+        launcher.arg("-c").arg(r#"(sleep 1; : > "$0") & echo started; wait"#).arg(&late).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
+        let (mut child, group) = spawn_group(launcher).unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).await.unwrap();
+        assert_eq!(line, "started\n");
+        drop(group);
+        assert!(!child.wait().await.unwrap().success(), "the child is killed, and reaped all the same");
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!late.exists(), "what the child started ran on");
+    }
+
+    /// A child that exits by itself keeps its exit code, and what it left running ends with the group.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_group_whose_child_has_exited_ends_what_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        let null = std::process::Stdio::null;
+        let mut launcher = command("sh");
+        launcher.arg("-c").arg(r#"(sleep 1; : > "$0") & exit 3"#).arg(&late).stdin(null()).stdout(null()).stderr(null());
+        let (mut child, group) = spawn_group(launcher).unwrap();
+        assert_eq!(child.wait().await.unwrap().code(), Some(3));
+        drop(group);
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!late.exists(), "what the child left ran on");
+    }
+
+    /// The child is the group's leader, so the group's signal reaches no process of this one's:
+    /// the test's own process and its other children are in another group.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_group_is_the_childs_own() {
+        let mut sleeper = command("sleep");
+        sleeper.arg("30").stdin(std::process::Stdio::null());
+        let (child, group) = spawn_group(sleeper).unwrap();
+        let pid = libc::pid_t::try_from(child.id().unwrap()).unwrap();
+        // SAFETY: plain system calls that read a process's group.
+        let (theirs, ours) = unsafe { (libc::getpgid(pid), libc::getpgrp()) };
+        assert_eq!(theirs, pid);
+        assert_ne!(theirs, ours);
+        drop(group);
+    }
+
+    /// A `.cmd` shim runs in `cmd.exe`, which here starts another `cmd.exe` that would write a
+    /// file a few seconds later: closing the job ends that one too.
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn ending_a_group_ends_what_its_child_started() {
+        let dir = tempfile::tempdir().unwrap();
+        // `%~dp0` is the script's own folder.
+        std::fs::write(dir.path().join("inner.cmd"), "@echo off\r\nping -n 4 127.0.0.1 > nul\r\necho late > \"%~dp0late.txt\"\r\n").unwrap();
+        std::fs::write(dir.path().join("outer.cmd"), "@echo off\r\necho started > \"%~dp0started.txt\"\r\ncmd /c \"%~dp0inner.cmd\"\r\n").unwrap();
+        let mut launcher = command(dir.path().join("outer.cmd"));
+        launcher.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let (child, group) = spawn_group(launcher).unwrap();
+        let start = std::time::Instant::now();
+        while !dir.path().join("started.txt").exists() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20), "the shim never started");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        drop(group);
+        drop(child);
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        assert!(!dir.path().join("late.txt").exists(), "what the shim started ran on");
     }
 
     #[test]

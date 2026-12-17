@@ -7,8 +7,9 @@
 //! is named ([`session`]) and the web lent to it for as long as it runs ([`Setup::lend`]); the
 //! child itself ([`run`]): started from a cleared environment, given the prompt on stdin, its
 //! stdout read a line at a time as JSON events, whatever else it printed kept for the error, and
-//! killed if the turn's future is dropped (a cancelled turn); and the wait for the pages the
-//! proxy is still recording into the turn's web ([`settle`]).
+//! killed with every process it started when the turn ends or its future is dropped (a cancelled
+//! turn), so nothing of it is left on a connection whose lease is gone; and the wait for the
+//! pages the proxy is still recording into the turn's web ([`settle`]).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -165,21 +166,16 @@ impl Exit {
 }
 
 /// Runs `client` to its end, handing each JSON object it prints on a line of stdout to `event`.
-/// Dropping the future kills the client. An error is why it couldn't be started, read or waited
-/// for, worded for the turn's error.
+/// Nothing of the client outlives the run: however it ends, and when the future is dropped, the
+/// client and every process it started are killed (`mirage_core::os::spawn_group`). An error is
+/// why it couldn't be started, read or waited for, worded for the turn's error.
 pub(crate) async fn run(client: Client<'_>, mut event: impl FnMut(&Map<String, Value>)) -> Result<Exit, String> {
     let name = client.name;
-    let mut child = tokio::process::Command::from(mirage_core::os::command(client.program))
-        .args(client.args)
-        .current_dir(client.workdir)
-        .env_clear()
-        .envs(client.env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("can't start {}: {e}", client.given))?;
+    let mut command = mirage_core::os::command(client.program);
+    command.args(client.args).current_dir(client.workdir).env_clear().envs(client.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The program is often a launcher that runs the real client as its child, so the turn holds
+    // the whole group: dropped with this future or at its end, it kills every process of it.
+    let (mut child, group) = mirage_core::os::spawn_group(command).map_err(|e| format!("can't start {}: {e}", client.given))?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
@@ -216,6 +212,9 @@ pub(crate) async fn run(client: Client<'_>, mut event: impl FnMut(&Map<String, V
         }
     }
     let status = child.wait().await.map_err(|e| format!("waiting for {name}: {e}"))?;
+    // The client has exited and is reaped; anything it left running ends here, before the turn's
+    // lease does, since a process still on the connection would then be forwarded untested.
+    drop(group);
     writer.abort();
     let err = tail(&String::from_utf8_lossy(&errors.await.unwrap_or_default()), STDERR_KEEP);
     let detail = [err, tail(&other.join("\n"), STDERR_KEEP)].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| "no output".into());

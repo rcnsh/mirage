@@ -317,3 +317,46 @@ fn a_codex_turn_starts_a_gateway_in_the_process() {
     let cwd = std::fs::read_to_string(ws.path().join("cwd")).unwrap();
     assert_eq!(std::path::Path::new(cwd.trim()), ws.home().join("codex").canonicalize().unwrap());
 }
+
+/// A turn's client runs in a process group of its own, so a signal sent to `mirage` (the
+/// terminal's Ctrl-C) no longer reaches it by itself: `mirage chat send` cancels the turn, which
+/// ends the client and the program its launcher started, saves the turn as cancelled and exits 130.
+#[test]
+#[cfg(unix)] // shell scripts, and SIGINT through `kill`
+fn interrupting_a_send_stops_the_turns_client() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let dir = ws.path().display().to_string();
+    let bin = ws.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // The launcher's program reads its prompt, then waits to be let on (or half a minute).
+    let real = format!("#!/bin/sh\ncat > /dev/null\n: > \"{dir}/started\"\ni=0\nwhile [ ! -e \"{dir}/open\" ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done\n: > \"{dir}/late\"\n");
+    let launcher = format!("#!/bin/sh\n\"{dir}/real\" \"$@\"\nexit $?\n");
+    for (path, script) in [(ws.path().join("real"), real), (bin.join("claude"), launcher)] {
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let env = recall();
+    let created = run(ws.mirage_on(&api).env("PATH", &path).args(["chat", "--offline", "new", env.path().to_str().unwrap(), "-m", "haiku-5-5", "--engine", "claude-code"])).ok();
+    let id = created.stdout.trim().to_owned();
+    let send = ws.mirage_on(&api).env("PATH", &path).args(["chat", "--offline", "send", &id]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let start = std::time::Instant::now();
+    while !ws.path().join("started").exists() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "the client never started");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(mirage_core::os::command("kill").args(["-INT", &send.id().to_string()]).status().unwrap().success());
+    let out = send.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // Let on, a program still running would go on; either way nothing is left waiting.
+    std::fs::write(ws.path().join("open"), "").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!ws.path().join("late").exists(), "the client's program outlived the interrupted send\n{stderr}");
+    assert_eq!(out.status.code(), Some(130), "{stderr}");
+    assert!(stderr.contains("error: cancelled"), "{stderr}");
+    let chat: Value = serde_json::from_str(&std::fs::read_to_string(chat_file(&ws, &id)).unwrap()).unwrap();
+    let turn = chat["nodes"].as_object().unwrap().values().find(|n| n["role"] == "assistant").unwrap();
+    assert_eq!((turn["status"].as_str(), turn["error"].as_str()), (Some("error"), Some("cancelled")), "{turn}");
+}

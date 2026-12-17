@@ -195,25 +195,84 @@ pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
     };
     let webs: Option<Vec<String>> = if args.both { Some(VARIANTS.iter().map(|v| v.as_str().to_owned()).collect()) } else { args.web.map(|w| vec![w]) };
     let mut stream = chats.service.subscribe(&args.chat_id)?;
+    let stop = Stop::listen();
     let created = chats.service.send(&args.chat_id, &at, &text, webs.as_deref())?;
     let turns = created.iter().filter(|n| n.role == mirage_chat::Role::Assistant).map(|n| n.id.clone()).collect();
-    follow(&mut stream, turns).await
+    follow(chats, &args.chat_id, &mut stream, turns, stop).await
 }
 
 pub async fn regenerate(chats: &Chats, chat_id: &str, node_id: &str) -> CliResult {
     let mut stream = chats.service.subscribe(chat_id)?;
+    let stop = Stop::listen();
     let sibling = chats.service.regenerate(chat_id, node_id)?;
-    follow(&mut stream, HashSet::from([sibling.id])).await
+    follow(chats, chat_id, &mut stream, HashSet::from([sibling.id]), stop).await
+}
+
+/// This process being asked to stop: Ctrl-C, and on Unix `SIGTERM` and a closed terminal
+/// (`SIGHUP`) too.
+///
+/// A turn's client (Claude Code, Codex) runs in a process group of its own
+/// (`mirage_core::os::spawn_group`), so the terminal's Ctrl-C reaches this process and not the
+/// client: left to the signal's default, this process would end and the client run on. Listening
+/// takes the default's place from then on, so it starts before the turns do, and what is asked
+/// is carried out by cancelling them ([`follow`]).
+struct Stop {
+    #[cfg(unix)]
+    signals: Vec<tokio::signal::unix::Signal>,
+}
+
+impl Stop {
+    fn listen() -> Stop {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            // One that can't be listened for keeps its default, which ends the process as before.
+            Stop { signals: [SignalKind::interrupt(), SignalKind::terminate(), SignalKind::hangup()].into_iter().filter_map(|kind| signal(kind).ok()).collect() }
+        }
+        #[cfg(not(unix))]
+        Stop {}
+    }
+
+    /// Until the process is next asked to stop.
+    async fn asked(&mut self) {
+        // Whichever comes first; with none to listen for, never.
+        #[cfg(unix)]
+        std::future::poll_fn(|cx| if self.signals.iter_mut().any(|signal| signal.poll_recv(cx).is_ready()) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }).await;
+        // Windows gives the console's Ctrl-C to the client as well, which shares the console.
+        #[cfg(not(unix))]
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// Print each turn's messages as they arrive, until every one has finished. A turn whose end
 /// couldn't be saved, or the chat being deleted (here or by another process), ends the wait with
 /// an error rather than leave it waiting for a save that will never come.
-async fn follow(stream: &mut Subscription, mut waiting: HashSet<String>) -> CliResult {
+///
+/// Asked to stop, it cancels the turns it waits for and goes on until each has ended (as an
+/// error, `cancelled`, with its client stopped), then exits 130, as an interrupted `mirage run`
+/// does. Asked again, it stops waiting: what still runs ends with the process.
+async fn follow(chats: &Chats, chat_id: &str, stream: &mut Subscription, mut waiting: HashSet<String>, mut stop: Stop) -> CliResult {
     let mut printed: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut unsaved = Vec::new();
+    let mut stopping = false;
     while !waiting.is_empty() {
-        for event in stream.next().await {
+        let events = tokio::select! {
+            events = stream.next() => events,
+            () = stop.asked() => {
+                if stopping {
+                    return Err(CliError::Quiet(130));
+                }
+                stopping = true;
+                for turn in &waiting {
+                    // One that just ended has nothing to cancel, and says how it ended below.
+                    let _ = chats.service.cancel(chat_id, turn);
+                }
+                continue;
+            }
+        };
+        for event in events {
             let event = match event {
                 ChatEvent::Node(event) => event,
                 ChatEvent::Gone(chat) => return Err(fail(format!("chat {chat} was deleted"))),
@@ -256,7 +315,10 @@ async fn follow(stream: &mut Subscription, mut waiting: HashSet<String>) -> CliR
             }
         }
     }
-    if unsaved.is_empty() { Ok(()) } else { Err(fail(format!("turns {} ended but couldn't be saved", unsaved.join(", ")))) }
+    if !unsaved.is_empty() {
+        return Err(fail(format!("turns {} ended but couldn't be saved", unsaved.join(", "))));
+    }
+    if stopping { Err(CliError::Quiet(130)) } else { Ok(()) }
 }
 
 fn text(message: &Value) -> String {

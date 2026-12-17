@@ -663,6 +663,53 @@ async fn cancelling_a_turn_stops_codex_and_ends_its_lease() {
     assert!(!s.dir.path().join("fake/calls/0/script").exists(), "codex outlived its cancelled turn");
 }
 
+/// A `codex` that is a launcher running the real program as its child, as npm's `bin/codex.js`
+/// runs the native Codex (and `codex.cmd` goes through `cmd.exe` on Windows): cancelling the turn
+/// ends the program too, which would otherwise run on with no rule on its connection.
+#[tokio::test]
+async fn cancelling_a_turn_stops_the_program_a_launcher_started() {
+    let s = Setup::new().await;
+    s.fake.gate();
+    let launcher = s.dir.path().join("launcher");
+    // Not `exec`: the fake is the launcher's child, as the native Codex is node's.
+    std::fs::write(&launcher, format!("#!/bin/sh\n\"{}\" \"$@\"\nexit $?\n", s.fake.program().display())).unwrap();
+    make_executable(&launcher);
+    let svc = s.service(s.engine().with_codex(launcher.display().to_string()));
+    let chat = svc.create(s.new_chat()).unwrap();
+    let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
+    s.fake.wait_started(1).await;
+    assert_eq!(s.handle.rules().len(), 1);
+    svc.cancel(&chat.id, &reply.id).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
+    assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("cancelled")));
+    assert!(s.handle.rules().is_empty(), "the lease is gone");
+    // Opened, a program still running goes on past its gate.
+    s.fake.open();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!s.dir.path().join("fake/calls/0/script").exists(), "codex outlived its cancelled turn, and its lease");
+}
+
+/// A launcher that ends normally is waited for as any client is: its exit code and what the
+/// program printed are the turn's.
+#[tokio::test]
+async fn a_launchers_turn_ends_as_the_programs_does() {
+    let s = Setup::new().await;
+    let launcher = s.dir.path().join("launcher");
+    std::fs::write(&launcher, format!("#!/bin/sh\n\"{}\" \"$@\"\nexit $?\n", s.fake.program().display())).unwrap();
+    make_executable(&launcher);
+    let svc = s.service(s.engine().with_codex(launcher.display().to_string()));
+    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
+    let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
+    assert_eq!((node.status, node.meta["codex_session"].as_str()), (Status::Done, Some("S-0")), "{:?}", node.error);
+    s.fake.script(&[thread(), Event(json!({"type": "turn.started"}))], 3);
+    let again = svc.regenerate(&chat_id, &reply).unwrap();
+    svc.wait(&chat_id).await.unwrap();
+    let node = svc.chat(&chat_id).unwrap().nodes[&again.id].clone();
+    assert_eq!(node.status, Status::Error);
+    assert!(node.error.as_deref().is_some_and(|e| e.contains("codex exited with 3")), "{:?}", node.error);
+}
+
 #[tokio::test]
 async fn only_openai_models_run_on_codex() {
     let s = Setup::new().await;
