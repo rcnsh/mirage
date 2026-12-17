@@ -807,10 +807,17 @@ fn block_line(line: &str) -> String {
 }
 
 /// Text with what Markdown marks inside a line respelled: `[text](url)` and `<url>` as numbered
-/// links, a link that isn't to the web (`mailto:`) as its text, `![alt](src)` as its alt text,
-/// and emphasis as plain text (the renderer writes a literal `*` or `_` with a backslash, so a
-/// bare `*` is always a mark). Code in backticks is left as it is.
+/// links, a link that isn't to the web (`mailto:`) as its text, `![alt](src)` as a numbered link
+/// to the picture, named `Image: <alt>` (`Image` alone when it has no description), and emphasis
+/// as plain text (the renderer writes a literal `*` or `_` with a backslash, so a bare `*` is
+/// always a mark). Code in backticks is left as it is.
 fn inline(text: &str, links: &mut Vec<String>, host: &str) -> String {
+    respelled(text, links, host, false)
+}
+
+/// [`inline`], for text that is or isn't (`in_link`) a link's own text. A picture inside a link
+/// is the link's text, by its description, since a link holds no other link.
+fn respelled(text: &str, links: &mut Vec<String>, host: &str, in_link: bool) -> String {
     let chars: Vec<char> = text.chars().collect();
     let (mut out, mut i) = (String::with_capacity(text.len()), 0);
     while i < chars.len() {
@@ -821,10 +828,14 @@ fn inline(text: &str, links: &mut Vec<String>, host: &str) -> String {
             && let Some((label, target, end)) = link_at(&chars, open)
         {
             // A link's text is one run of words, however the page broke its lines.
-            let label = inline(&label, links, host).split_whitespace().collect::<Vec<_>>().join(" ");
+            let label = respelled(&label, links, host, true).split_whitespace().collect::<Vec<_>>().join(" ");
             // A link with nothing to read (a picture without a description) is named for what it is.
             let named = if label.is_empty() { "Image" } else { &label };
-            out.push_str(&if image || !is_web_url(&target) { label.clone() } else { numbered(links, host, target, named) });
+            out.push_str(&match (image, is_web_url(&target)) {
+                (true, true) if !in_link => numbered(links, host, target, &if label.is_empty() { "Image".to_string() } else { format!("Image: {label}") }),
+                (true, _) | (false, false) => label.clone(),
+                (false, true) => numbered(links, host, target, named),
+            });
             i = end;
         } else if c == '<'
             && let Some(target) = autolink(&chars[i..])
@@ -970,13 +981,21 @@ mod tests {
             &mut links,
             "docs.example",
         );
-        assert_eq!(line, "See 【0†the guide】, 【1†Rust (game)†en.wikipedia.org】, logo, 【2†badge†x.example】, mail, 【0†again】, 【3†https://y.example/a_b†y.example】 and [not a link] (x).");
-        assert_eq!(inline("[![](https://docs.example/cover.jpg)](https://docs.example/read)", &mut Vec::new(), "docs.example"), "【0†Image】");
-        assert_eq!(links, ["https://docs.example/guide", "https://en.wikipedia.org/wiki/Rust_(video_game)", "https://x.example/", "https://y.example/a_b"]);
+        assert_eq!(
+            line,
+            "See 【0†the guide】, 【1†Rust (game)†en.wikipedia.org】, 【2†Image: logo】, 【3†badge†x.example】, mail, 【0†again】, 【4†https://y.example/a_b†y.example】 and [not a link] (x)."
+        );
+        assert_eq!(links, ["https://docs.example/guide", "https://en.wikipedia.org/wiki/Rust_(video_game)", "https://docs.example/l.png", "https://x.example/", "https://y.example/a_b"]);
+        // A picture is a link to itself, saying where it is kept when that is another host; one inside a
+        // link is that link's text, and one that isn't on the web (a `data:` picture) is its description.
+        let picture = |markdown: &str| inline(markdown, &mut Vec::new(), "docs.example");
+        assert_eq!(picture("![](https://cdn.example/a.png) ![Visa](https://docs.example/visa.svg)"), "【0†Image†cdn.example】 【1†Image: Visa】");
+        assert_eq!(picture("[![](https://docs.example/cover.jpg)](https://docs.example/read)"), "【0†Image】");
+        assert_eq!(picture("![chart](data:image/png;base64,AAAA)"), "chart");
         // A link's text may run over lines; a bracket in one paragraph never pairs with another's.
         assert_eq!(
             inline("[EPUB3\n★ Recommended](https://docs.example/e \"Download\")\n\n[a\n\nb](https://docs.example/x)", &mut links, "docs.example"),
-            "【4†EPUB3 ★ Recommended】\n\n[a\n\nb](https://docs.example/x)"
+            "【5†EPUB3 ★ Recommended】\n\n[a\n\nb](https://docs.example/x)"
         );
     }
 
