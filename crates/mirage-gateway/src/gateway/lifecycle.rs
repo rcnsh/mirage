@@ -39,8 +39,14 @@ impl Gateway {
     /// `mirage_core::os::listen` has given it half a second to come free). The proxy
     /// listens on loopback only, whatever `host` says: an open forward proxy that decrypts TLS
     /// and serves planted pages must never be reachable from another machine.
+    ///
+    /// The saved file is read last (`Gateway::new`), once both ports are bound and the CA is loaded:
+    /// reading it can move a damaged `gateway.json` aside, and a start that then failed would take
+    /// the report of that move with it.
     pub async fn start(config: GatewayConfig) -> Result<GatewayHandle, StartError> {
-        let gateway = Gateway::new(&config)?;
+        if config.token.is_empty() {
+            return Err(StartError::NoToken);
+        }
         let bind = |addr: String| async move { mirage_core::os::listen(&addr).await.map_err(|source| StartError::Bind { addr, source }) };
         let host = if config.host.contains(':') && !config.host.starts_with('[') { format!("[{}]", config.host) } else { config.host.clone() };
         let listener = bind(format!("{host}:{}", config.port)).await?;
@@ -53,11 +59,14 @@ impl Gateway {
                 // Non-blocking already, as the proxy needs it.
                 let listener = mirage_core::os::listen(&at).await.and_then(tokio::net::TcpListener::into_std).map_err(failed)?;
                 let proxy_addr = listener.local_addr().map_err(failed)?;
-                gateway.set_proxy(format!("http://127.0.0.1:{}", proxy_addr.port()), ca.cert_path.clone());
                 Some((listener, proxy_addr, ca))
             }
             None => None,
         };
+        let gateway = Gateway::new(&config)?;
+        if let Some((_, proxy_addr, ca)) = &proxy {
+            gateway.set_proxy(format!("http://127.0.0.1:{}", proxy_addr.port()), ca.cert_path.clone());
+        }
 
         let (shutdown, signal) = watch::channel(false);
         let (stop_tx, stopped) = watch::channel(None);

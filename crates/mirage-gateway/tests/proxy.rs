@@ -228,6 +228,28 @@ async fn a_busy_port_is_reported() {
 }
 
 #[tokio::test]
+async fn a_start_that_fails_leaves_a_damaged_gateway_json_for_the_one_that_works() {
+    // Reading the saved file moves a damaged one aside. A start that then failed on a busy port
+    // would drop the gateway that knew, and the next start would find no file and report nothing.
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let snapshots = snapshot_dir();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("gateway.json"), "{ not json").unwrap();
+    let mut c = config("https://upstream.test", snapshots.path(), home.path());
+    c.persist = true;
+    c.proxy_port = Some(port);
+    assert!(matches!(Gateway::start(c.clone()).await, Err(StartError::Bind { .. })));
+    assert_eq!(std::fs::read_to_string(home.path().join("gateway.json")).unwrap(), "{ not json", "untouched by the failed start");
+
+    c.proxy_port = Some(0);
+    let gw = Gateway::start(c).await.unwrap();
+    let problems = gw.problems();
+    assert!(matches!(problems.as_slice(), [mirage_gateway::GatewayProblem::MovedAside { .. }]), "{problems:?}");
+    gw.shutdown().await;
+}
+
+#[tokio::test]
 async fn shutdown_stops_both_servers() {
     let r = running(vec![]).await;
     let (api, proxy) = (r.h.gw.addr(), r.h.gw.proxy_addr().unwrap());
