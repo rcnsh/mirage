@@ -3,6 +3,7 @@
 pub mod claude_code;
 pub mod engines;
 pub mod export;
+mod harness;
 pub mod service;
 pub mod tree;
 
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 pub use claude_code::{ClaudeCodeEngine, StreamReader};
 pub use engines::{DirectEngine, Engine, OnMessage, Turn, TurnContext, TurnError};
 pub use export::{Exported, Judge, branch_samples, export_chat, fork_point};
+pub use harness::Harness;
 pub use service::{ChatEvent, ChatService, ChatView, NewChat, NodeEvent, ServiceConfig, Subscription, UnsavedTurn};
 pub use tree::{Chat, ChatStore, ChatSummary, Node, Role, Status};
 

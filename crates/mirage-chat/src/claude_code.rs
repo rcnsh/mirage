@@ -12,84 +12,72 @@
 //! memory), and an empty working directory.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use mirage_gateway::clientenv::{Existing, ca_files, client_env, public_roots};
+use mirage_gateway::clientenv::{Existing, client_env};
 use mirage_gateway::{Gateway, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
 use serde_json::{Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
+use crate::engines::{CLAUDE_CODE, Engine, OnMessage, Turn, TurnContext, TurnError};
+use crate::harness::{self, Client, Harness, Setup};
+
+pub use crate::harness::client_url;
 
 pub const TOOLS: &str = "WebSearch,WebFetch";
-/// How much of claude's stderr a failed turn keeps, from the end.
-const STDERR_KEEP: usize = 4000;
-/// How long a finished turn waits for the real pages the proxy is still recording into its web.
-const SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 const SETTINGS: &str = r#"{"skipWebFetchPreflight": true}"#;
 
-static PUBLIC_ROOTS: LazyLock<String> = LazyLock::new(public_roots);
-
 fn error(message: impl Into<String>) -> TurnError {
-    TurnError::new("ClaudeCodeError", message)
+    TurnError::new(ClaudeCodeEngine::ERROR, message)
+}
+
+impl Harness for ClaudeCodeEngine {
+    const NAME: &'static str = CLAUDE_CODE;
+    const ERROR: &'static str = "ClaudeCodeError";
+
+    fn model_problem(model: &str) -> Option<String> {
+        check_model(model)
+    }
+
+    fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
+        ClaudeCodeEngine::for_gateway(handle, home)
+    }
 }
 
 pub struct ClaudeCodeEngine {
-    gateway: Arc<Gateway>,
-    gateway_url: String,
-    workdir: PathBuf,
-    ca_dir: PathBuf,
-    claude: String,
-    env: Option<HashMap<String, String>>,
-}
-
-/// The URL a client on this machine reaches a server bound to `addr` at: a wildcard bind is
-/// reached on the loopback of its own family.
-pub fn client_url(addr: SocketAddr) -> String {
-    let ip = addr.ip();
-    let host = if ip.is_unspecified() {
-        if ip.is_ipv6() { "[::1]".to_owned() } else { "127.0.0.1".to_owned() }
-    } else if ip.is_ipv6() {
-        format!("[{ip}]")
-    } else {
-        ip.to_string()
-    };
-    format!("http://{host}:{}", addr.port())
+    setup: Setup,
 }
 
 impl ClaudeCodeEngine {
     /// An engine on `gateway`, which clients reach at `gateway_url`. Claude Code runs in `workdir`
     /// (made when needed) and the CA files it trusts are written to `ca_dir`.
     pub fn new(gateway: Arc<Gateway>, gateway_url: impl Into<String>, workdir: impl Into<PathBuf>, ca_dir: impl Into<PathBuf>) -> Self {
-        ClaudeCodeEngine { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), claude: "claude".into(), env: None }
+        ClaudeCodeEngine { setup: Setup { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), program: "claude".into(), env: None } }
     }
 
     /// An engine on a running gateway, with Claude Code working in `<home>/claude-code` and its CA
     /// files in `<home>/ca/clients`.
     pub fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
-        Self::new(handle.gateway(), client_url(handle.addr()), home.join("claude-code"), home.join("ca").join("clients"))
+        ClaudeCodeEngine { setup: Setup::for_gateway(handle, home, "claude-code", "claude") }
     }
 
     /// Run this `claude` (a name on `PATH` or a path) instead of `claude`.
     pub fn with_claude(mut self, claude: impl Into<String>) -> Self {
-        self.claude = claude.into();
+        self.setup.program = claude.into();
         self
     }
 
     /// Start Claude Code from `env` instead of this process's environment.
     pub fn with_env(mut self, env: HashMap<String, String>) -> Self {
-        self.env = Some(env);
+        self.setup.env = Some(env);
         self
     }
 
     pub fn with_workdir(mut self, workdir: impl Into<PathBuf>) -> Self {
-        self.workdir = workdir.into();
+        self.setup.workdir = workdir.into();
         self
     }
 
@@ -97,7 +85,7 @@ impl ClaudeCodeEngine {
     pub fn command(&self, ctx: &TurnContext) -> Vec<String> {
         // Claude Code takes the API id; `check_model` refused any model that isn't Claude's when the chat was made.
         let model = resolve(&ctx.model).map_or_else(|_| ctx.model.clone(), |(_, id)| id);
-        let mut cmd: Vec<String> = [&self.claude, "-p", "--output-format", "stream-json", "--verbose", "--model", &model].map(str::to_owned).to_vec();
+        let mut cmd: Vec<String> = [&self.setup.program, "-p", "--output-format", "stream-json", "--verbose", "--model", &model].map(str::to_owned).to_vec();
         cmd.extend(["--tools", TOOLS, "--allowedTools", TOOLS, "--strict-mcp-config", "--setting-sources", "project"].map(str::to_owned));
         cmd.extend(["--settings".to_owned(), SETTINGS.to_owned()]);
         if !ctx.system.is_empty() {
@@ -114,29 +102,21 @@ impl ClaudeCodeEngine {
     /// Claude Code authenticates as it would in this process's shell (its login, or the shell's
     /// `ANTHROPIC_*` credentials); the gateway passes that through to its upstream.
     pub fn environment(&self, session: &str) -> Result<HashMap<String, String>, TurnError> {
-        let (Some(proxy), Some(ca_cert)) = self.gateway.proxy() else {
+        let base = self.setup.base_env();
+        let Some(proxy) = self.setup.proxy(&base).map_err(error)? else {
             return Err(error("the Claude Code engine needs the HTTPS proxy for WebFetch; start the gateway with its proxy"));
         };
-        let base = self.env.clone().unwrap_or_else(|| std::env::vars().collect());
-        let (bundle, node_ca) = ca_files(&ca_cert, &PUBLIC_ROOTS, &self.ca_dir, &base).map_err(|e| error(format!("can't write the CA files to {}: {e}", self.ca_dir.display())))?;
         let existing = Existing {
             headers: base.get("ANTHROPIC_CUSTOM_HEADERS").map(String::as_str),
             // Only the gateway is exempt: an inherited exclusion (NO_PROXY=*, a planted host) would
             // let WebFetch reach the real site instead of the turn's web.
             no_proxy: None,
         };
-        let extra = client_env(&self.gateway_url, session, Some(&proxy), Some(&node_ca.display().to_string()), Some(&bundle.display().to_string()), existing).map_err(|e| error(e.to_string()))?;
+        let extra = client_env(&self.setup.gateway_url, session, Some(&proxy.url), Some(&proxy.node_ca), Some(&proxy.bundle), existing).map_err(|e| error(e.to_string()))?;
         let mut env = base;
         env.extend(extra);
         Ok(env)
     }
-}
-
-/// The last `keep` characters of `text`, trimmed.
-fn tail(text: &str, keep: usize) -> String {
-    let text = text.trim();
-    let n = text.chars().count();
-    text.chars().skip(n.saturating_sub(keep)).collect()
 }
 
 /// Why Claude Code can't run `model` (a name in any form `mirage_model::names` takes): it runs Anthropic's
@@ -153,10 +133,9 @@ impl Engine for ClaudeCodeEngine {
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
-        let base = self.env.clone().unwrap_or_else(|| std::env::vars().collect());
-        // Run by the path found: on Windows that is `claude.exe` or npm's `claude.cmd`.
-        let Some(claude) = mirage_core::os::which(&self.claude, mirage_core::os::path_in(&base)) else {
-            return Err(error(format!("no `{}` on PATH: install Claude Code to use this engine", self.claude)));
+        let base = self.setup.base_env();
+        let Some(claude) = self.setup.program_in(&base) else {
+            return Err(error(format!("no `{}` on PATH: install Claude Code to use this engine", self.setup.program)));
         };
         if ctx.unseen.len() > 1 {
             // The resumed session never saw the failed turn's messages; sending only the new one
@@ -164,79 +143,26 @@ impl Engine for ClaudeCodeEngine {
             return Err(error("a turn above this one failed or was cut short, so Claude Code's session lacks it; regenerate that turn, or send below the last finished one"));
         }
         let prompt = ctx.history.last().map(ChatMessage::text).unwrap_or_default();
-        let session = format!("chat-{}-{}", ctx.chat_id, ctx.node_id);
+        let session = harness::session(&ctx);
         let env = self.environment(&session)?;
         // The gateway and the proxy serve this turn's web and log into it until the turn ends, however it ends.
-        let lease = self.gateway.lend(&ctx.environment, ctx.world.clone(), &session, &format!("chat {}", ctx.chat_id)).map_err(|e| error(e.0))?;
-        std::fs::create_dir_all(&self.workdir).map_err(|e| error(format!("can't make {}: {e}", self.workdir.display())))?;
+        let lease = self.setup.lend(&ctx, &session).map_err(error)?;
 
         let cmd = self.command(&ctx);
-        let mut child = tokio::process::Command::from(mirage_core::os::command(&claude))
-            .args(&cmd[1..])
-            .current_dir(&self.workdir)
-            .env_clear()
-            .envs(&env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| error(format!("can't start {}: {e}", self.claude)))?;
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let writer = tokio::spawn(async move {
-            // claude may quit before reading its prompt; its exit code and stderr say why.
-            let _ = stdin.write_all(prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        });
-        let errors = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf).await;
-            buf
-        });
-
         let mut reader = StreamReader::new(on_message);
-        let mut other: Vec<String> = Vec::new(); // anything on stdout that isn't an event, kept for the error
-        let mut stdout = BufReader::new(stdout);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            match stdout.read_until(b'\n', &mut line).await {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) => return Err(error(format!("reading claude's output: {e}"))),
-            }
-            if line.trim_ascii().is_empty() {
-                continue;
-            }
-            // Read as bytes: a line that isn't UTF-8 JSON is kept for the error, not fatal.
-            match serde_json::from_slice::<Value>(&line) {
-                Ok(Value::Object(event)) => reader.feed(&event),
-                Ok(_) => {}
-                Err(_) => other.push(String::from_utf8_lossy(&line).trim().to_owned()),
-            }
-        }
+        let client = Client { name: "claude", given: &self.setup.program, program: &claude, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt };
+        let exit = harness::run(client, |event| reader.feed(event)).await.map_err(error)?;
         reader.flush();
-        let status = child.wait().await.map_err(|e| error(format!("waiting for claude: {e}")))?;
-        // Real pages the model read through the proxy land in the web's log once mirage has
-        // recorded them too; the turn's log is saved when it returns, so wait for them a while,
-        // and say so when some never came.
-        let unlogged = lease.settle(SETTLE).await;
-        writer.abort();
-        let err = tail(&String::from_utf8_lossy(&errors.await.unwrap_or_default()), STDERR_KEEP);
-        if reader.error.is_some() || !status.success() {
-            let detail = [err, tail(&other.join("\n"), STDERR_KEEP)].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| "no output".into());
-            let code = status.code().map_or_else(|| status.to_string(), |c| c.to_string());
-            return Err(error(reader.error.take().unwrap_or_else(|| format!("claude exited with {code}: {detail}"))));
+        let mut meta = Map::new();
+        harness::settle(&lease, &mut meta).await;
+        if reader.error.is_some() || !exit.status.success() {
+            return Err(error(reader.error.take().unwrap_or_else(|| format!("claude exited with {}: {}", exit.code(), exit.detail))));
         }
         let Some(claude_session) = reader.session.clone() else { return Err(error("claude reported no session id")) };
-        let mut meta = Map::from_iter([("claude_session".to_owned(), Value::from(claude_session)), ("mirage_session".to_owned(), Value::from(session))]);
-        if unlogged > 0 {
-            tracing::warn!("{unlogged} real pages were still being recorded when the turn ended; its web log lacks them");
-            meta.insert("unlogged_fetches".to_owned(), Value::from(unlogged));
-        }
-        Ok(Turn { messages: reader.messages, stop_reason: reader.stop_reason, meta })
+        // The session's ids first, as chats have always kept them.
+        let mut ids = Map::from_iter([("claude_session".to_owned(), Value::from(claude_session)), ("mirage_session".to_owned(), Value::from(session))]);
+        ids.append(&mut meta);
+        Ok(Turn { messages: reader.messages, stop_reason: reader.stop_reason, meta: ids })
     }
 }
 
