@@ -2,71 +2,87 @@
 //! `<mirage home>/chats`, the same files the app reads.
 //!
 //! Turns on the direct engine call the model with this process's credentials for its provider
-//! ([`crate::models`]). Turns on the Claude Code engine need a gateway and proxy, so the first such
-//! turn starts one in this process on free loopback ports; nothing listens otherwise.
+//! ([`crate::models`]). Turns on the Claude Code and Codex engines need a gateway and proxy, so
+//! the first such turn starts one in this process on free loopback ports, for both engines;
+//! nothing listens otherwise.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use mirage_chat::{ChatEvent, ChatService, ChatStore, ClaudeCodeEngine, DirectEngine, Engine, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError};
+use mirage_chat::{
+    ChatEvent, ChatService, ChatStore, ClaudeCodeEngine, CodexEngine, DirectEngine, Engine, Harness, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError,
+};
 use mirage_core::{Live, VARIANTS};
-use mirage_gateway::home::{default_upstream, mirage_home, new_token, process_env};
+use mirage_gateway::home::{default_openai_upstream, default_upstream, mirage_home, new_token, process_env};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ScoreValue;
 use mirage_model::Router;
 use serde_json::Value;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 
 use mirage_core::py::{dumps as py_dumps, repr, value_str as py_value};
 
 use crate::util::{CliError, CliResult, fail, file_name, live_web};
 
-/// The Claude Code engine on a gateway this process starts the first time a turn needs it.
-struct LazyClaudeCode {
+/// The gateway this process starts the first time a client engine's turn needs one: one gateway
+/// and proxy for Claude Code's turns and Codex's alike, each API on its own upstream.
+struct LazyGateway {
     home: PathBuf,
     snapshot_dir: PathBuf,
     live: Option<Arc<dyn Live>>,
-    engine: OnceCell<ClaudeCodeEngine>,
     handle: Mutex<Option<GatewayHandle>>,
 }
 
-impl LazyClaudeCode {
-    async fn engine(&self) -> Result<&ClaudeCodeEngine, TurnError> {
-        self.engine
-            .get_or_try_init(|| async {
-                let vars = process_env();
-                // A token of its own: nothing outside this process calls its control API.
-                let mut config = GatewayConfig::new(new_token(), &self.home, &self.snapshot_dir);
-                config.port = 0;
-                config.proxy_port = Some(0);
-                config.upstream = default_upstream(&vars, 0);
-                config.live = self.live.clone();
-                let handle = Gateway::start(config).await.map_err(|e| TurnError::new("ClaudeCodeError", format!("can't start the gateway: {e}")))?;
-                let engine = ClaudeCodeEngine::for_gateway(&handle, &self.home);
-                *self.handle.lock().expect("gateway slot poisoned") = Some(handle);
-                Ok(engine)
-            })
-            .await
+impl LazyGateway {
+    /// What `engine` runs its client on: the gateway, started if no turn needed one before.
+    async fn engine<E: Harness>(&self) -> Result<E, String> {
+        let mut slot = self.handle.lock().await;
+        if slot.is_none() {
+            let vars = process_env();
+            // A token of its own: nothing outside this process calls its control API.
+            let mut config = GatewayConfig::new(new_token(), &self.home, &self.snapshot_dir);
+            config.port = 0;
+            config.proxy_port = Some(0);
+            config.upstream = default_upstream(&vars, 0);
+            config.openai_upstream = default_openai_upstream(&vars, 0);
+            config.live = self.live.clone();
+            *slot = Some(Gateway::start(config).await.map_err(|e| format!("can't start the gateway: {e}"))?);
+        }
+        Ok(E::for_gateway(slot.as_ref().expect("just started"), &self.home))
     }
 
     async fn shutdown(&self) {
-        let handle = self.handle.lock().expect("gateway slot poisoned").take();
+        let handle = self.handle.lock().await.take();
         if let Some(handle) = handle {
             handle.shutdown().await;
         }
     }
 }
 
+/// A client engine (Claude Code, Codex) made on the gateway the first time one of its turns
+/// runs. It answers for its models before then, so a chat can be made with nothing listening.
+struct Lazy<E> {
+    gateway: Arc<LazyGateway>,
+    engine: OnceCell<E>,
+}
+
+impl<E: Harness> Lazy<E> {
+    fn on(gateway: &Arc<LazyGateway>) -> Arc<Self> {
+        Arc::new(Lazy { gateway: gateway.clone(), engine: OnceCell::new() })
+    }
+}
+
 #[async_trait]
-impl Engine for LazyClaudeCode {
+impl<E: Harness> Engine for Lazy<E> {
     fn check_model(&self, model: &str) -> Option<String> {
-        mirage_chat::claude_code::check_model(model)
+        E::model_problem(model)
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
-        self.engine().await?.turn(ctx, on_message).await
+        let engine = self.engine.get_or_try_init(|| self.gateway.engine::<E>()).await.map_err(|e| TurnError::new(E::ERROR, e))?;
+        engine.turn(ctx, on_message).await
     }
 }
 
@@ -75,13 +91,13 @@ pub struct ChatOptions {
     pub offline: bool,
 }
 
-/// The chat service on the mirage home's chats, with both engines.
+/// The chat service on the mirage home's chats, with every engine.
 pub struct Chats {
     service: ChatService,
     /// Every provider's client, each made when a turn or a judge first calls it: a chat that never calls a
     /// model (listing, showing) needs no credentials.
     model: Arc<Router>,
-    claude_code: Arc<LazyClaudeCode>,
+    gateway: Arc<LazyGateway>,
 }
 
 impl Chats {
@@ -90,16 +106,19 @@ impl Chats {
         let home = mirage_home(&process_env());
         let live = live_web(options.offline)?;
         let model = Arc::new(crate::models::router());
-        let claude_code = Arc::new(LazyClaudeCode { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), engine: OnceCell::new(), handle: Mutex::new(None) });
-        let engines: Vec<(String, Arc<dyn Engine>)> =
-            vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone()))), (mirage_chat::engines::CLAUDE_CODE.into(), claude_code.clone())];
+        let gateway = Arc::new(LazyGateway { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), handle: Mutex::new(None) });
+        let engines: Vec<(String, Arc<dyn Engine>)> = vec![
+            (mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone()))),
+            (ClaudeCodeEngine::NAME.into(), Lazy::<ClaudeCodeEngine>::on(&gateway)),
+            (CodexEngine::NAME.into(), Lazy::<CodexEngine>::on(&gateway)),
+        ];
         let service = ChatService::new(ServiceConfig { store: ChatStore::in_home(&home), snapshot_dir: options.snapshot_dir.clone(), live }, engines);
-        Ok(Chats { service, model, claude_code })
+        Ok(Chats { service, model, gateway })
     }
 
-    /// Stop the gateway a Claude Code turn started, if one did.
+    /// Stop the gateway a client engine's turn started, if one did.
     pub async fn close(&self) {
-        self.claude_code.shutdown().await;
+        self.gateway.shutdown().await;
     }
 }
 

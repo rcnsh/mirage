@@ -265,3 +265,55 @@ fn a_claude_code_turn_starts_a_gateway_in_the_process() {
     assert!(var("HTTPS_PROXY").starts_with(&format!("http://chat-{id}-")) && var("HTTPS_PROXY").contains("@127.0.0.1:"), "{env}");
     assert!(ws.home().join("ca").exists());
 }
+
+#[cfg(unix)] // a shell script
+fn fake_codex(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let events = [
+        r#"{"type":"thread.started","thread_id":"S-1"}"#,
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"From Codex.","phase":"final_answer"}}"#,
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":3}}"#,
+    ];
+    let script = format!("#!/bin/sh\nenv > \"{0}/env\"\nprintf '%s\\n' \"$@\" > \"{0}/argv\"\npwd -P > \"{0}/cwd\"\ncat > /dev/null\ncat <<'EOF'\n{1}\nEOF\n", dir.display(), events.join("\n"));
+    let path = bin.join("codex");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+#[test]
+#[cfg(unix)]
+fn a_codex_turn_starts_a_gateway_in_the_process() {
+    let ws = Workspace::new();
+    let bin = fake_codex(ws.path());
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let env = recall();
+    let new = |model: &str| run(ws.mirage().env("PATH", &path).args(["chat", "--offline", "new", env.path().to_str().unwrap(), "-m", model, "--engine", "codex"]));
+    // Codex runs OpenAI's models, and the chat is refused before anything starts.
+    let refused = new("haiku-5-5");
+    assert!(refused.code != 0 && refused.stderr.contains("the Codex engine runs OpenAI models only, not 'anthropic/claude-haiku-5-5'"), "{}", refused.stderr);
+    let id = new("gpt-6-luna").ok().stdout.trim().to_owned();
+    let sent = run(ws.mirage().env("PATH", &path).args(["chat", "--offline", "send", &id])).ok();
+    assert!(sent.stdout.trim_end().ends_with("From Codex."), "{}\n{}", sent.stdout, sent.stderr);
+    assert!(sent.stderr.trim_end().ends_with(" done"), "{}", sent.stderr);
+    let shown = run(ws.mirage().args(["chat", "show", &id])).ok();
+    assert!(shown.stdout.lines().next().unwrap().ends_with("openai/gpt-6-luna  (codex)"), "{}", shown.stdout);
+
+    // Codex was on the gateway this process started, by its arguments and its variables, in a
+    // folder of mirage's own.
+    let env = std::fs::read_to_string(ws.path().join("env")).unwrap();
+    let var = |name: &str| env.lines().find_map(|l| l.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("no {name} in\n{env}")).to_owned();
+    let connection = var("MIRAGE_CONNECTION");
+    assert!(connection.starts_with("http://127.0.0.1:") && connection.contains(&format!("/c/chat-{id}-")), "{env}");
+    assert_eq!(var("OPENAI_BASE_URL"), format!("{connection}/openai/v1"));
+    assert!(var("HTTPS_PROXY").starts_with(&format!("http://chat-{id}-")), "{env}");
+    let argv = std::fs::read_to_string(ws.path().join("argv")).unwrap();
+    let args: Vec<&str> = argv.lines().collect();
+    assert_eq!((args[0], args[args.len() - 1]), ("exec", "-"));
+    assert!(args.contains(&"--ignore-user-config") && args.contains(&format!("openai_base_url=\"{connection}/openai/v1\"").as_str()), "{argv}");
+    let cwd = std::fs::read_to_string(ws.path().join("cwd")).unwrap();
+    assert_eq!(std::path::Path::new(cwd.trim()), ws.home().join("codex").canonicalize().unwrap());
+}

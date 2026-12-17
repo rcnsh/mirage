@@ -95,6 +95,8 @@ enum EngineKind {
     Direct,
     /// Real Claude Code runs through a gateway this process starts.
     ClaudeCode,
+    /// Real Codex runs (`codex exec`) through a gateway this process starts.
+    Codex,
 }
 
 #[derive(Subcommand)]
@@ -404,10 +406,10 @@ enum ChatCommand {
     New {
         #[arg(value_parser = existing_dir)]
         environment: PathBuf,
-        /// A Claude model (sonnet-5-5) or, on the direct engine, an OpenAI model (gpt-6-luna).
+        /// A Claude model (sonnet-5-5) or, on the direct and codex engines, an OpenAI model (gpt-6-luna).
         #[arg(short = 'm', long, default_value = "sonnet-5-5")]
         model: String,
-        /// direct: mirage's web tools on the model's API. claude-code: real Claude Code runs through a gateway.
+        /// direct: mirage's web tools on the model's API. claude-code, codex: real Claude Code or Codex runs through a gateway.
         #[arg(long, value_enum, default_value_t = EngineKind::Direct)]
         engine: EngineKind,
         /// The web turns run on until you fork.
@@ -534,6 +536,7 @@ async fn dispatch(command: Command) -> CliResult {
                     let engine = match engine {
                         EngineKind::Direct => mirage_chat::engines::DIRECT,
                         EngineKind::ClaudeCode => mirage_chat::engines::CLAUDE_CODE,
+                        EngineKind::Codex => mirage_chat::CODEX,
                     };
                     chat::new(&chats, &environment, &model, engine, &web_name(web), system, title)
                 }
