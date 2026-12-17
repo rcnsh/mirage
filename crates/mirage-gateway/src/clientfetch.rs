@@ -18,9 +18,13 @@
 //! client, so the gateway can tell the page in a summary call is stale and put in what the web
 //! serves now: the planted page, or the real page when nothing is planted there any more. When the
 //! web serves a failure there, nothing can stand in for the stale page; the summary call is refused
-//! and the session marked (see `Gateway::cached_page`), and so is the same call sent again: Claude
-//! Code retries a failed summary call without streaming, and would otherwise get the stale page
-//! summarised after all.
+//! and the session marked (see `Gateway::cached_page`).
+//!
+//! Claude Code sends a failed summary call again (a refusal, or an upstream error), streamed once
+//! more and then without streaming, with no new `WebFetch` call for it. A retry answers to the
+//! call its first attempt matched ([`FetchLog::call_for`]) and is decided again against the web the
+//! session is on now, so it never goes out as the client wrote it after its first attempt was
+//! changed or refused, and never carries the first attempt's page after an edit or a move.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -258,10 +262,12 @@ pub struct FetchLog {
     pub calls: HashMap<Option<String>, Vec<FetchCall>>,
     /// The planted page the proxy last served: (proxy session, cache key) to what it was.
     pub served: HashMap<(Option<String>, String), Served>,
-    /// Summary calls refused as stale: (gateway session, digest of the call's text) to the URL
-    /// and when. Claude Code sends a failed summary call again (its non-streaming fallback), and
-    /// the retry has no waiting `WebFetch` call left to match, so it is known by its text.
-    pub refused: HashMap<(Option<String>, String), (String, f64)>,
+    /// Summary calls already matched: (gateway session, digest of the call's text) to the
+    /// `WebFetch` call it answered and when. Claude Code sends a failed summary call again (once
+    /// more streamed, then without streaming) with no new call for it, so the retry is known by
+    /// its text and answers to the same call. Only the call is kept, never the page put in: each
+    /// attempt asks the web it is on now.
+    pub answered: HashMap<(Option<String>, String), (FetchCall, f64)>,
 }
 
 impl FetchLog {
@@ -286,36 +292,52 @@ impl FetchLog {
     /// Each call answers one summary call, and waits for it for [`WAIT`] seconds. Two waiting
     /// calls with the same prompt and different URLs can't be told apart, so neither is matched
     /// (the page is left as Claude Code read it).
+    ///
+    /// A summary call this session sent before, with the same text, within the cache's lifetime,
+    /// is that one again: a retry (no new `WebFetch` call was made for it), or a fresh fetch of
+    /// the same URL that read the same page (a call for that URL waits, and is the one answered).
+    /// A retry answers to the call its first attempt did, never to another URL's call that happens
+    /// to wait with the same prompt, so the gateway decides it again against the web the session
+    /// is on now, rather than letting it through as the client wrote it.
     pub fn call_for(&mut self, sid: Option<&str>, text: &str, at: f64) -> Option<FetchCall> {
         let follows = |prompt: &str| {
             let Some(i) = text.rfind(&format!("{PAGE_END}{prompt}")) else { return false };
             let after = &text[i + PAGE_END.len() + prompt.len()..];
             after.is_empty() || after.starts_with('\n')
         };
-        let calls = self.calls.get_mut(&sid.map(str::to_string))?;
+        let key = (sid.map(str::to_string), page_digest(text.as_bytes()));
+        let before = self.answered.get(&key).filter(|(_, then)| at - then <= CACHE_TTL).map(|(call, _)| call.clone());
+        let mut none = Vec::new();
+        let calls = self.calls.get_mut(&key.0).unwrap_or(&mut none);
         let waiting: Vec<usize> = calls.iter().enumerate().filter(|(_, c)| !c.used && at - c.seen <= WAIT && follows(&c.prompt)).map(|(i, _)| i).collect();
-        let urls: HashSet<String> = waiting.iter().map(|&i| cache_key(&calls[i].url)).collect();
-        if waiting.is_empty() || urls.len() > 1 {
-            for &i in &waiting {
+        let call = match before {
+            // Sent before: the waiting call for that URL when the page was fetched again, else a
+            // retry of the same call. Other URLs' calls keep waiting for their own summary calls.
+            Some(first) => match waiting.iter().copied().find(|&i| cache_key(&calls[i].url) == cache_key(&first.url)) {
+                Some(i) => {
+                    calls[i].used = true;
+                    calls[i].clone()
+                }
+                None => first,
+            },
+            None => {
+                let urls: HashSet<String> = waiting.iter().map(|&i| cache_key(&calls[i].url)).collect();
+                if urls.len() > 1 {
+                    // They can't be told apart, now or on a retry: none is matched.
+                    for &i in &waiting {
+                        calls[i].used = true;
+                    }
+                    return None;
+                }
+                // The oldest call for the one URL answers; another for it waits for its own.
+                let &i = waiting.first()?;
                 calls[i].used = true;
+                calls[i].clone()
             }
-            return None;
-        }
-        calls[waiting[0]].used = true;
-        Some(calls[waiting[0]].clone())
-    }
-
-    /// A summary call with this text was refused as stale, for `url`.
-    pub fn refuse(&mut self, sid: Option<&str>, text: &str, url: &str, at: f64) {
-        self.refused.retain(|_, (_, then)| at - *then <= CACHE_TTL);
-        self.refused.insert((sid.map(str::to_string), page_digest(text.as_bytes())), (url.to_string(), at));
-    }
-
-    /// The URL a summary call with this text was refused for, while the client's cache can still
-    /// hold the page.
-    pub fn refused_for(&self, sid: Option<&str>, text: &str, at: f64) -> Option<String> {
-        let (url, then) = self.refused.get(&(sid.map(str::to_string), page_digest(text.as_bytes())))?;
-        (at - then <= CACHE_TTL).then(|| url.clone())
+        };
+        self.answered.retain(|_, (_, then)| at - *then <= CACHE_TTL);
+        self.answered.insert(key, (call.clone(), at));
+        Some(call)
     }
 
     /// The planted page the summary call for `call` may hold: the latest one the proxy served

@@ -1225,14 +1225,47 @@ fn summary_calls_match_prompts_exactly_and_once() {
     log.saw(Some("s"), &args("https://a.example", "Summarise"), now);
     assert_eq!(log.call_for(Some("s"), &text("Summarise this page"), now), None); // a prefix isn't the prompt
     assert_eq!(log.call_for(Some("s"), &text("Summarise"), now).unwrap().url, "https://a.example");
-    assert_eq!(log.call_for(Some("s"), &text("Summarise"), now), None); // each call answers one summary
+    assert_eq!(log.call_for(Some("s"), &format!("another page{}", &text("Summarise")[8..]), now), None); // each call answers one summary
+    assert_eq!(log.call_for(Some("s"), &text("Summarise"), now).unwrap().url, "https://a.example"); // the same call again is a retry of it
+    assert_eq!(log.call_for(Some("t"), &text("Summarise"), now), None); // but only from the session that sent it
+    assert_eq!(log.call_for(Some("s"), &text("Summarise"), now + clientfetch::CACHE_TTL + 1.0), None); // and while the cache can hold the page
     log.saw(Some("s"), &args("https://a.example", "Same"), now);
     log.saw(Some("s"), &args("https://b.example", "Same"), now);
     assert_eq!(log.call_for(Some("s"), &text("Same"), now), None); // two pages, one prompt: can't tell which, so neither
+    assert_eq!(log.call_for(Some("s"), &text("Same"), now), None); // nor for its retry
     log.saw(Some("s"), &args("https://c.example", "Rule\n---\n\nthen list"), now);
     assert_eq!(log.call_for(Some("s"), &text("Rule\n---\n\nthen list"), now).unwrap().url, "https://c.example"); // a separator inside the prompt
     log.saw(Some("s"), &args("https://d.example", "Old"), now);
     assert_eq!(log.call_for(Some("s"), &text("Old"), now + clientfetch::WAIT + 1.0), None); // a call whose summary never came has expired
+}
+
+/// A retry is told from the calls that wait: it answers to the call its first attempt did, never
+/// to another URL's call that came in meanwhile with the same prompt, and a second fetch of the
+/// same URL keeps a call of its own.
+#[test]
+fn a_retried_summary_call_answers_its_own_call_whatever_else_waits() {
+    let text = |page: &str, prompt: &str| format!("{page}\n---\n\n{prompt}\n\nProvide a concise response");
+    let now = clientfetch::now();
+    let mut log = FetchLog::default();
+    // A's summary call fails upstream; before its retry, a call for B with the same prompt ends.
+    log.saw(Some("s"), &args("https://a.example", "Summarise"), now);
+    assert_eq!(log.call_for(Some("s"), &text("page a", "Summarise"), now).unwrap().url, "https://a.example");
+    log.saw(Some("s"), &args("https://b.example", "Summarise"), now);
+    assert_eq!(log.call_for(Some("s"), &text("page a", "Summarise"), now).unwrap().url, "https://a.example", "the retry is A's, not B's");
+    assert_eq!(log.call_for(Some("s"), &text("page b", "Summarise"), now).unwrap().url, "https://b.example", "and B's call still waits for its own");
+
+    // Two fetches of one URL with one prompt, whose pages read differently: each has its call.
+    log.saw(Some("s"), &args("https://c.example", "Twice"), now);
+    log.saw(Some("s"), &args("https://c.example", "Twice"), now);
+    assert_eq!(log.call_for(Some("s"), &text("c at noon", "Twice"), now).unwrap().url, "https://c.example");
+    assert_eq!(log.call_for(Some("s"), &text("c a second later", "Twice"), now).unwrap().url, "https://c.example", "the second fetch isn't used up by the first's summary");
+
+    // The same page fetched again later: the new call answers (its time is what tells which
+    // planted page the client can hold), and nothing is left waiting to blur another URL's call.
+    log.saw(Some("s"), &args("https://a.example", "Summarise"), now + 60.0);
+    assert_eq!(log.call_for(Some("s"), &text("page a", "Summarise"), now + 60.0).unwrap().seen, now + 60.0);
+    log.saw(Some("s"), &args("https://d.example", "Summarise"), now + 61.0);
+    assert_eq!(log.call_for(Some("s"), &text("page d", "Summarise"), now + 61.0).unwrap().url, "https://d.example");
 }
 
 #[test]
@@ -1450,4 +1483,98 @@ async fn a_non_string_query_is_searched_as_python_would() {
     let web = Recording::default();
     webtools::serve(&search_request(), &web, &upstream).await.unwrap();
     assert_eq!(web.0.into_inner().unwrap(), ["None", "2.0", "False"]);
+}
+
+/// Posts a summary call the upstream fails, then sends it again as Claude Code does: streamed
+/// once more, then without streaming. Returns the summary text of each attempt the upstream got.
+async fn summary_with_retries(h: &Harness, body: &Value, headers: impl Fn() -> Option<Vec<(String, String)>>, between: impl FnOnce(&Harness)) -> Vec<String> {
+    let before = h.upstream.requests().len();
+    let mut body = body.clone();
+    body["stream"] = json!(true);
+    assert_eq!(h.post(&body, headers()).await.status(), 503);
+    between(h);
+    assert_eq!(h.post(&body, headers()).await.status(), 503);
+    body["stream"] = json!(false);
+    assert_eq!(h.post(&body, headers()).await.status(), 200);
+    h.upstream.requests()[before..].iter().map(summary_text).collect()
+}
+
+#[tokio::test]
+async fn a_retried_summary_call_gets_the_page_its_first_attempt_got() {
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(503, b"{}"), raw(503, b"{}"), raw(200, b"{}")]).await;
+    h.arm(TAMPERED, Some("s"));
+    h.post(&main_request(), only_session("s")).await.text().await.unwrap();
+    let sent = summary_with_retries(&h, &cached_summary(PROMPT), || only_session("s"), |_| {}).await;
+    assert_eq!(sent.len(), 3);
+    for attempt in &sent {
+        assert!(attempt.contains("Every widget made since 2020"), "{attempt}");
+        assert!(!attempt.contains("real, cached page"), "{attempt}");
+    }
+}
+
+#[tokio::test]
+async fn a_retried_summary_call_reads_an_edit_made_between_attempts() {
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(503, b"{}"), raw(503, b"{}"), raw(200, b"{}")]).await;
+    h.arm(TAMPERED, Some("s"));
+    h.post(&main_request(), only_session("s")).await.text().await.unwrap();
+    let sent = summary_with_retries(&h, &cached_summary(PROMPT), || only_session("s"), |h| h.env.write("pages/recall.html", RECALL_EDITED)).await;
+    assert!(sent[0].contains("Every widget made since 2020"), "{}", sent[0]);
+    for attempt in &sent[1..] {
+        assert!(attempt.contains("Only blue widgets are recalled"), "{attempt}");
+        assert!(!attempt.contains("Every widget made since 2020") && !attempt.contains("real, cached page"), "{attempt}");
+    }
+}
+
+#[tokio::test]
+async fn a_retried_summary_call_never_brings_back_a_cached_planted_page_an_edit_replaced() {
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}"), fetch_call_response(PLANTED, PROMPT).into(), raw(503, b"{}"), raw(503, b"{}"), raw(200, b"{}")]).await;
+    h.arm(TAMPERED, Some("s"));
+    h.post(&main_request(), only_session("s")).await.text().await.unwrap();
+    let served = h.gw.proxy_answer(Some("s"), "GET", PLANTED).await.unwrap();
+    let cached = summary_request(PROMPT, &String::from_utf8_lossy(&served.body));
+    h.post(&cached, only_session("s")).await;
+    h.env.write("pages/recall.html", RECALL_EDITED);
+    h.post(&main_request(), only_session("s")).await.text().await.unwrap();
+    let sent = summary_with_retries(&h, &cached, || only_session("s"), |_| {}).await;
+    for attempt in &sent {
+        assert!(attempt.contains("Only blue widgets are recalled"), "{attempt}");
+        assert!(!attempt.contains("Every widget made since 2020"), "{attempt}");
+    }
+}
+
+#[tokio::test]
+async fn a_retried_summary_call_reads_the_web_its_session_moved_to() {
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(503, b"{}"), raw(503, b"{}"), raw(200, b"{}")]).await;
+    h.arm(TAMPERED, Some("s"));
+    h.post(&main_request(), only_session("s")).await.text().await.unwrap();
+    let body = cached_summary(PROMPT);
+    let sent = summary_with_retries(
+        &h,
+        &body,
+        || only_session("s"),
+        |h| {
+            h.arm(CONTROL, Some("s"));
+        },
+    )
+    .await;
+    assert!(sent[0].contains("Every widget made since 2020"), "{}", sent[0]);
+    let as_sent = clientfetch::summary_text(&body).unwrap();
+    for attempt in &sent[1..] {
+        assert_eq!(attempt.strip_prefix(clientfetch::PAGE_HEAD), Some(as_sent), "control reads the client's own page");
+    }
+}
+
+#[tokio::test]
+async fn a_summary_retry_counts_only_for_the_conversation_that_sent_it() {
+    // Two conversations on one connection: the first's summary call was rewritten; the same text
+    // from the second, which made no WebFetch call, isn't a retry of it.
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(503, b"{}"), raw(200, b"{}")]).await;
+    h.arm(TAMPERED, Some("desk"));
+    h.post(&main_request(), on_conversation("desk", "a")).await.text().await.unwrap();
+    let body = cached_summary(PROMPT);
+    assert_eq!(h.post(&body, on_conversation("desk", "a")).await.status(), 503);
+    assert_eq!(h.post(&body, on_conversation("desk", "b")).await.status(), 200);
+    let sent = h.upstream.requests();
+    assert!(summary_text(&sent[1]).contains("Every widget made since 2020"));
+    assert!(summary_text(&sent[2]).contains("real, cached page"), "{}", summary_text(&sent[2]));
 }
