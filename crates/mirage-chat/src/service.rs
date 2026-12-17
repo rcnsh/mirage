@@ -468,8 +468,8 @@ impl ChatService {
             self.inner.store.delete(chat_id)?;
             ids
         };
-        // A turn of this process finds its chat gone and stops saving; another process's turns
-        // do the same once they next save.
+        // This process's turns stop now; another process's turns notice the file gone within
+        // `POLL`, or at their next save, and stop too.
         let mut state = self.inner.lock();
         for id in ids {
             if let Some((_, token)) = state.tasks.get(&id) {
@@ -926,6 +926,17 @@ impl Inner {
         Ok((engine, ctx))
     }
 
+    /// Returns once the chat file is gone (deleted by any process), looking every [`POLL`].
+    async fn until_deleted(self: &Arc<Self>, chat_id: &str) {
+        loop {
+            tokio::time::sleep(POLL).await;
+            let id = chat_id.to_owned();
+            if self.blocking(move |inner| matches!(inner.store.revision(&id), Err(ChatError::NotFound(_)))).await {
+                return;
+            }
+        }
+    }
+
     async fn run(self: &Arc<Self>, chat_id: &str, node_id: &str, cancel: CancellationToken, added: mpsc::UnboundedSender<Added>) -> (Outcome, Option<Arc<World>>) {
         let (c, n) = (chat_id.to_owned(), node_id.to_owned());
         // The turn's environment is frozen, so its digest is worked out once.
@@ -948,6 +959,9 @@ impl Inner {
                         }
                     },
                     () = cancel.cancelled() => Outcome::Cancelled,
+                    // Another process deleting the chat would otherwise be noticed only at the
+                    // turn's next save, or by a subscriber, and a waiting model may not save again.
+                    () = self.until_deleted(chat_id) => Outcome::Cancelled,
                 };
                 (outcome, Some(world))
             }

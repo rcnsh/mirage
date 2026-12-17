@@ -364,3 +364,26 @@ async fn a_reload_reaches_a_late_subscriber_before_the_turns_that_followed_it() 
     assert_eq!(shown, saved.nodes.values().map(|n| (n.id.clone(), n.status)).collect());
     assert!(sub.wait(Duration::from_millis(1200)).await.is_empty(), "the subscriber is up to date");
 }
+
+/// With no subscriber looking at the file and the model not answering, a turn still notices
+/// its chat was deleted by another process and stops.
+#[tokio::test]
+async fn a_turn_stops_when_another_process_deletes_its_chat_with_no_one_watching() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let (engine, _gate) = EchoEngine::gated(); // never opened: the model never answers
+    let app = service(dir.path(), vec![("direct", engine.clone())]);
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let running = app.send(&chat.id, &[None], "hi", None).unwrap()[1].id.clone();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.calls().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn started");
+    service(dir.path(), vec![]).delete(&chat.id).unwrap(); // `mirage chat rm` in another terminal
+    tokio::time::timeout(Duration::from_secs(3), app.wait(&chat.id)).await.expect("the turn stops once its chat is gone").unwrap();
+    assert!(!app.is_running(&running));
+    assert!(matches!(app.chat(&chat.id), Err(ChatError::NotFound(_))), "nothing saved it back");
+}
