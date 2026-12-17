@@ -371,3 +371,17 @@ async fn a_judge_shared_by_every_model_stays_within_the_budget() {
     assert!(peaks["claude-sonnet-5-5"] <= 2, "sonnet answers and judges every model: {peaks:?}");
     assert!(peaks["claude-haiku-5-5"] <= 2, "{peaks:?}");
 }
+
+#[tokio::test]
+async fn the_budget_is_each_models_whichever_provider_it_is_called_through() {
+    let dir = workspace();
+    // A GPT model answers and judges, beside a Claude model it also judges: one budget for all its calls.
+    let plan = RunPlan { models: vec!["gpt-6-luna".into(), "haiku-5-5".into()], judge: "openai/gpt-6-luna".into(), epochs: 3, max_connections: 2, ..plan(&dir) };
+    let peak = Arc::new(Peak::default());
+    let router = Arc::new(Router::new().with(Provider::OpenAi, peak.clone()).with(Provider::Anthropic, peak.clone()));
+    let outcome = run_quietly(&plan, router.clone(), router, CancellationToken::new()).await;
+    assert_eq!(outcome.status(), RunStatus::Success);
+    let peaks = peak.peak.lock().unwrap();
+    assert_eq!(peaks["gpt-6-luna"], 2, "it reaches the budget and stays within it: {peaks:?}");
+    assert!(peaks["claude-haiku-5-5"] <= 2, "{peaks:?}");
+}

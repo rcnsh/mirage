@@ -1,4 +1,4 @@
-//! The eval: one sample per web variant and epoch, the model answering with the two web tools on
+//! The eval: one sample per web variant and epoch, the model answering with its provider's web tools on
 //! a per-sample [`World`], each sample judged and written to an Inspect log as it finishes.
 //! The log's spec and provenance are built in `spec.rs`, its results in `results.rs`.
 
@@ -10,6 +10,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use futures::StreamExt;
 use indexmap::IndexMap;
+use mirage_core::tools::openai::Browser;
 use mirage_core::{Environment, EnvironmentError, Live, Snapshot, VARIANTS, Variant, World, check_eval, load_environment};
 use mirage_inspect::{
     ChatMessage, EvalError, EvalLog, EvalLogWriter, EvalSample, EvalSampleLimit, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, StopReason, Target, UserMessage, now_utc,
@@ -532,7 +533,8 @@ impl SampleContext {
             });
         }
         messages.push(ChatMessage::User(UserMessage { id: Some(short_uuid()), content: environment.prompt.clone().into(), source: Some("input".into()), ..Default::default() }));
-        let turn = web_turn(&self.model, &self.model_name, world.clone(), &messages, &self.loop_config, &mut |_| {}).await;
+        // A sample is one conversation: its `web.run` state starts new and ends with it.
+        let turn = web_turn(&self.model, &self.model_name, world.clone(), &messages, Browser::default(), &self.loop_config, &mut |_| {}).await;
         messages.extend(turn.messages);
         let responses = turn.responses;
         let mut metadata = Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("environment".to_owned(), Value::from(environment.id.as_str()))]);

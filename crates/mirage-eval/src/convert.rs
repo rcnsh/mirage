@@ -1,6 +1,13 @@
-//! The translation between Messages API messages and Inspect's, both ways, as `inspect_ai`'s Anthropic provider
-//! (0.3.297) does it: a reply as Inspect records it (`model_output_from_message`) and what its tool loop records
-//! for each tool result, and an Inspect history as the provider sends it to the API (`resolve_chat_input`).
+//! The translation between a model's messages and Inspect's, both ways: a reply as Inspect records it and what
+//! its tool loop records for each tool result, and an Inspect history as it is sent to the API again.
+//!
+//! Every reply is Messages-shaped, whichever provider answered (`mirage_model`), and each provider's is recorded
+//! as `inspect_ai`'s own provider for it (0.3.297) records one. A Claude reply's is here, as the Anthropic
+//! provider does it (`model_output_from_message`, and `resolve_chat_input` going back); an OpenAI reply's is
+//! [`openai`]. What both share (usage, the output around a message, tool results, user and system messages) is
+//! here too.
+
+pub mod openai;
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,7 +15,7 @@ use mirage_inspect::{
     AssistantMessage, ChatCompletionChoice, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ModelOutput, ModelUsage, StopReason, ToolCall, ToolCallError, ToolMessage, short_uuid,
 };
 use mirage_model::types::{Content as ApiContent, RedactedThinkingBlock, System, ThinkingBlock, ToolResultBlock};
-use mirage_model::{CONTENT_FILTER_REFUSAL, ContentBlock, Message, Response, Role, ToolUseBlock, Usage};
+use mirage_model::{CONTENT_FILTER_REFUSAL, ContentBlock, Message, Provider, Response, Role, ToolUseBlock, Usage};
 use serde_json::{Map, Value};
 
 /// Fields of a reply the Anthropic SDK models itself; every other top-level field lands in Inspect's
@@ -57,12 +64,16 @@ fn stop_details(details: Option<&Value>) -> Option<Value> {
     Some(Value::Object(out.as_object()?.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect()))
 }
 
-/// The assistant message Inspect records for a reply. Content is always a list: thinking becomes a redacted
-/// reasoning part holding the signature (its summary is the thinking text), redacted thinking a redacted part
-/// holding the data, and text a text part; client tool calls become `tool_calls`. With tools in the request,
-/// `<result>` tags are stripped from text, as Inspect does. Server tool blocks are left out (mirage serves its
-/// tools on the client).
-pub fn assistant_message(response: &Response, has_tools: bool) -> AssistantMessage {
+/// The assistant message Inspect records for a reply from `provider`'s API. An OpenAI reply's is
+/// [`openai`]'s. A Claude reply's content is always a list: thinking becomes a redacted reasoning part holding
+/// the signature (its summary is the thinking text), redacted thinking a redacted part holding the data, and
+/// text a text part; client tool calls become `tool_calls`. With tools in the request, `<result>` tags are
+/// stripped from text, as Inspect does. Server tool blocks are left out (mirage serves its tools on the
+/// client).
+pub fn assistant_message(response: &Response, provider: Provider, has_tools: bool) -> AssistantMessage {
+    if provider == Provider::OpenAi {
+        return openai::assistant_message(response);
+    }
     let mut content = Vec::new();
     let mut calls: Option<Vec<ToolCall>> = None;
     for block in &response.content {
@@ -157,11 +168,13 @@ pub fn tool_messages(results: &Message, calls: &HashMap<String, String>, error_k
 /// What Inspect's Anthropic provider sends for an empty message or text.
 const NO_CONTENT: &str = "(no content)";
 
-/// A chat history as the Messages API takes it, as Inspect's Anthropic provider converts it
+/// A chat history as a request to `provider`'s API holds it, as Inspect's Anthropic provider converts one
 /// (`resolve_chat_input`): system messages become the system prompt, tool results become user
 /// messages of `tool_result` blocks, reasoning becomes the thinking blocks it came from, and
-/// consecutive user messages are merged.
-pub fn api_messages(history: &[ChatMessage]) -> (Option<System>, Vec<Message>) {
+/// consecutive user messages are merged. An assistant message is the reply it records, so one sent
+/// again is what the model sent: for Claude its text, thinking and calls, and for an OpenAI model
+/// the output items it was ([`openai`]).
+pub fn api_messages(history: &[ChatMessage], provider: Provider) -> (Option<System>, Vec<Message>) {
     let calls: HashSet<&str> = history
         .iter()
         .filter_map(|m| match m {
@@ -183,7 +196,10 @@ pub fn api_messages(history: &[ChatMessage]) -> (Option<System>, Vec<Message>) {
                 continue;
             }
             ChatMessage::User(m) => Message { role: Role::User, content: user_content(&m.content), extra: Default::default() },
-            ChatMessage::Assistant(m) => Message::assistant(assistant_blocks(&m.content, m.tool_calls.as_deref().unwrap_or_default())),
+            ChatMessage::Assistant(m) => Message::assistant(match provider {
+                Provider::Anthropic => assistant_blocks(&m.content, m.tool_calls.as_deref().unwrap_or_default()),
+                Provider::OpenAi => openai::assistant_blocks(m),
+            }),
             ChatMessage::Tool(m) if m.tool_call_id.as_deref().is_some_and(|id| calls.contains(id)) => Message::user_blocks(vec![tool_result_block(m)]),
             ChatMessage::Tool(m) => Message::user(orphan_text(m)),
         };
@@ -320,7 +336,7 @@ mod tests {
             serde_json::from_value(json!({"input_tokens": 2, "output_tokens": 10, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 40, "output_tokens_details": {"thinking_tokens": 7}}))
                 .unwrap();
         reply.extra.insert("context_management".into(), Value::Null);
-        let message = assistant_message(&reply, true);
+        let message = assistant_message(&reply, Provider::Anthropic, true);
         let value = serde_json::to_value(&message).unwrap();
         assert_eq!(value["content"], json!([{"type": "reasoning", "reasoning": "sig", "summary": "", "redacted": true}, {"type": "text", "text": "Looking it up."}]));
         assert_eq!(value["tool_calls"], json!([{"id": "toolu_1", "function": "web_search", "arguments": {"query": "q"}, "type": "function"}]));
@@ -346,7 +362,7 @@ mod tests {
     #[test]
     fn redacted_thinking_keeps_its_data_and_no_tool_calls_means_none() {
         let reply = Response::new(vec![ContentBlock::RedactedThinking(RedactedThinkingBlock { data: "enc".into(), ..Default::default() })], ApiStop::EndTurn);
-        let value = serde_json::to_value(assistant_message(&reply, false)).unwrap();
+        let value = serde_json::to_value(assistant_message(&reply, Provider::Anthropic, false)).unwrap();
         assert_eq!(value["content"], json!([{"type": "reasoning", "reasoning": "enc", "redacted": true}]));
         assert!(value.get("tool_calls").is_none());
     }
@@ -391,7 +407,7 @@ mod tests {
             ..Default::default()
         };
         let history = vec![ChatMessage::system("sys"), ChatMessage::user("hi"), ChatMessage::Assistant(assistant), ChatMessage::Tool(failed), ChatMessage::user("more")];
-        let (system, messages) = api_messages(&history);
+        let (system, messages) = api_messages(&history, Provider::Anthropic);
         assert_eq!(system, Some(System::Text("sys".into())));
         let wire = serde_json::to_value(&messages).unwrap();
         assert_eq!(
@@ -414,7 +430,7 @@ mod tests {
     #[test]
     fn a_result_without_its_call_reads_as_text() {
         let orphan = ChatMessage::tool("found", "gone", "web_search");
-        let (_, messages) = api_messages(&[ChatMessage::user("hi"), orphan]);
+        let (_, messages) = api_messages(&[ChatMessage::user("hi"), orphan], Provider::Anthropic);
         assert_eq!(serde_json::to_value(&messages).unwrap(), json!([{"role": "user", "content": "hi\n[Tool result for web_search]\nfound"}]));
     }
 
@@ -432,11 +448,11 @@ mod tests {
             ApiStop::ToolUse,
         );
         let results = Message::user_blocks(vec![tool_result("toolu_1", &Ok("found".into())), tool_result("toolu_2", &Err("Found 1 validation errors".into()))]);
-        let assistant = assistant_message(&reply, true);
+        let assistant = assistant_message(&reply, Provider::Anthropic, true);
         let calls = HashMap::from([("toolu_1".to_owned(), "web_search".to_owned()), ("toolu_2".to_owned(), "web_fetch".to_owned())]);
         let mut history = vec![ChatMessage::user("hi"), ChatMessage::Assistant(assistant)];
         history.extend(tool_messages(&results, &calls, &HashMap::new()));
-        let (_, sent) = api_messages(&history);
+        let (_, sent) = api_messages(&history, Provider::Anthropic);
         assert_eq!(serde_json::to_value(&sent[1].content).unwrap(), serde_json::to_value(&reply.content).unwrap());
         // A result's text survives; an error's message is sent as a bare string, as Inspect sends it.
         assert_eq!(

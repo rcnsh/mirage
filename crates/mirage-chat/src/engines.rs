@@ -4,12 +4,15 @@
 //! [`DirectEngine`] is mirage's tool clones on the model's API: the same tools, results, request
 //! config and recorded messages `mirage run` uses, so a chat turn and an eval sample see the same thing.
 //! It runs any model mirage has a client for (`mirage_model::names::resolve`), on whichever of them the
-//! model it is given holds.
+//! model it is given holds, each with its provider's tools: Claude's `web_search` and `web_fetch`, or
+//! `web.run` for an OpenAI model, whose state between turns it keeps in the turn's `meta`
+//! ([`WEB_RUN_STATE`]).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use mirage_core::World;
+use mirage_core::tools::openai::Browser;
 use mirage_eval::{TurnFailure, web_turn};
 use mirage_inspect::ChatMessage;
 use mirage_model::names::resolve;
@@ -86,6 +89,12 @@ pub struct DirectEngine {
     model: Arc<dyn Model>,
 }
 
+/// The key a Direct turn's `meta` keeps the conversation's `web.run` state under (`mirage_core`'s
+/// `Browser`: the call count, and the URL each reference id the model was given names). Only an OpenAI
+/// model's turns have any: the model refers back to a result of an earlier turn by its id (`turn0search0`),
+/// so the state goes from each turn to the next. Claude's tools keep none, and its turns' `meta` is empty.
+pub const WEB_RUN_STATE: &str = "web_run";
+
 impl DirectEngine {
     /// Turns answered by `model` (a provider's client, a router over them, or a `ScriptedModel` in tests), cut off after
     /// [`LoopConfig::default`]'s 40 model calls.
@@ -104,9 +113,17 @@ impl Engine for DirectEngine {
         if let Some(refused) = self.check_model(&ctx.model) {
             return Err(TurnError::new("ChatError", refused));
         }
-        let turn = web_turn(&*self.model, &ctx.model, ctx.world.clone(), &ctx.history, &LoopConfig::default(), &mut |m| on_message(m.clone())).await;
+        // The conversation's `web.run` state, as the turn this one follows left it. A chat saved before the state
+        // was kept, or a first turn, starts a new one.
+        let browser: Browser = ctx.meta.get(WEB_RUN_STATE).and_then(|state| serde_json::from_value(state.clone()).ok()).unwrap_or_default();
+        let turn = web_turn(&*self.model, &ctx.model, ctx.world.clone(), &ctx.history, browser, &LoopConfig::default(), &mut |m| on_message(m.clone())).await;
+        // Saved with this turn's node, so each branch below it carries on from here and none changes another's.
+        let mut meta = Map::new();
+        if turn.browser != Browser::default() {
+            meta.insert(WEB_RUN_STATE.to_owned(), serde_json::to_value(&turn.browser).unwrap_or(Value::Null));
+        }
         match turn.end {
-            Ok(end) => Ok(Turn { messages: turn.messages, stop_reason: Some(end.stop_reason().to_owned()), meta: Map::new() }),
+            Ok(end) => Ok(Turn { messages: turn.messages, stop_reason: Some(end.stop_reason().to_owned()), meta }),
             Err(e @ TurnFailure::Model(_)) => Err(TurnError::new("ModelError", e.to_string())),
             Err(e @ TurnFailure::Web(_)) => Err(TurnError::new("WebError", e.to_string())),
         }

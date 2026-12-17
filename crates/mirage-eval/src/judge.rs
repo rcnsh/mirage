@@ -296,7 +296,7 @@ pub async fn judge_sample(judge: &dyn Model, judge_name: &str, environment: &Env
         };
         replies += 1;
         usage += &convert::usage(&reply.usage);
-        let text = convert::assistant_message(&reply, false).content.text();
+        let text = convert::assistant_message(&reply, request.provider, false).content.text();
         match parse_verdict(&text) {
             Ok(v) => {
                 verdict = Some(v);
