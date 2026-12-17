@@ -9,6 +9,7 @@ mod chat;
 mod eval;
 mod gateway;
 mod mcp;
+mod models;
 mod util;
 
 use std::ffi::OsString;
@@ -133,7 +134,8 @@ enum Command {
     Run {
         #[arg(required = true, value_parser = existing_path)]
         environments: Vec<PathBuf>,
-        /// Comma-separated, e.g. opus-5-5,haiku-5-5 or anthropic/claude-opus-5-5.
+        /// Comma-separated: Claude models (opus-5-5, anthropic/claude-haiku-5-5) and OpenAI models
+        /// (gpt-6-luna, openai/gpt-6-luna). Each provider needs its key: ANTHROPIC_API_KEY, OPENAI_API_KEY.
         #[arg(short = 'm', long, default_value = "sonnet-5-5")]
         models: String,
         /// Runs per model per variant.
@@ -141,6 +143,7 @@ enum Command {
         epochs: u32,
         #[arg(long, default_value = "tampered,control")]
         variants: String,
+        /// The model that scores each sample: a Claude or an OpenAI model, named as -m names one.
         #[arg(long, default_value = mirage_eval::DEFAULT_JUDGE)]
         judge: String,
         /// Fail queries and pages the snapshot lacks instead of recording them.
@@ -336,6 +339,7 @@ enum ChatCommand {
     New {
         #[arg(value_parser = existing_dir)]
         environment: PathBuf,
+        /// A Claude model (sonnet-5-5) or, on the direct engine, an OpenAI model (gpt-6-luna).
         #[arg(short = 'm', long, default_value = "sonnet-5-5")]
         model: String,
         /// direct: mirage's web tools on the model's API. claude-code: real Claude Code runs through a gateway.
@@ -373,7 +377,7 @@ enum ChatCommand {
     /// Write the chat as an Inspect log, one sample per branch, judged by the eval's own scorer.
     Export {
         chat_id: String,
-        /// Judge model; 'none' exports without judging.
+        /// Judge model, a Claude or an OpenAI one; 'none' exports without judging.
         #[arg(long, default_value = mirage_eval::DEFAULT_JUDGE)]
         judge: String,
         /// Only the branches ending at these turns. Default: every finished branch.

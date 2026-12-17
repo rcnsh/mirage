@@ -1,9 +1,9 @@
 //! `mirage chat`: chats from the terminal, run in this process on the chats in
 //! `<mirage home>/chats`, the same files the app reads.
 //!
-//! Turns on the direct engine call the model with this process's Anthropic credentials. Turns on
-//! the Claude Code engine need a gateway and proxy, so the first such turn starts one in this
-//! process on free loopback ports; nothing listens otherwise.
+//! Turns on the direct engine call the model with this process's credentials for its provider
+//! ([`crate::models`]). Turns on the Claude Code engine need a gateway and proxy, so the first such
+//! turn starts one in this process on free loopback ports; nothing listens otherwise.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -15,33 +15,13 @@ use mirage_core::{Live, VARIANTS};
 use mirage_gateway::home::{default_upstream, mirage_home, new_token, process_env};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ScoreValue;
-use mirage_model::{Client, Model, Request, Response};
+use mirage_model::Router;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use mirage_core::py::{dumps as py_dumps, repr, value_str as py_value};
 
 use crate::util::{CliError, CliResult, fail, file_name, live_web};
-
-/// The Anthropic client the environment describes, or why there is none, as a [`Model`]: a chat
-/// that never calls the model (listing, showing) needs no credentials.
-pub struct EnvModel(Result<Client, String>);
-
-impl EnvModel {
-    pub fn from_env() -> Self {
-        EnvModel(Client::from_env().map_err(|e| e.to_string()))
-    }
-}
-
-#[async_trait]
-impl Model for EnvModel {
-    async fn generate(&self, request: &Request) -> Result<Response, mirage_model::Error> {
-        match &self.0 {
-            Ok(client) => client.generate(request).await,
-            Err(e) => Err(mirage_model::Error::Config(e.clone())),
-        }
-    }
-}
 
 /// The Claude Code engine on a gateway this process starts the first time a turn needs it.
 struct LazyClaudeCode {
@@ -82,7 +62,7 @@ impl LazyClaudeCode {
 #[async_trait]
 impl Engine for LazyClaudeCode {
     fn check_model(&self, model: &str) -> Option<String> {
-        (!model.starts_with("anthropic/")).then(|| format!("the Claude Code engine runs Claude models only, not '{model}'"))
+        mirage_chat::claude_code::check_model(model)
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
@@ -98,7 +78,9 @@ pub struct ChatOptions {
 /// The chat service on the mirage home's chats, with both engines.
 pub struct Chats {
     service: ChatService,
-    model: Arc<EnvModel>,
+    /// Every provider's client, each made when a turn or a judge first calls it: a chat that never calls a
+    /// model (listing, showing) needs no credentials.
+    model: Arc<Router>,
     claude_code: Arc<LazyClaudeCode>,
 }
 
@@ -107,7 +89,7 @@ impl Chats {
     pub fn open(options: &ChatOptions) -> CliResult<Chats> {
         let home = mirage_home(&process_env());
         let live = live_web(options.offline)?;
-        let model = Arc::new(EnvModel::from_env());
+        let model = Arc::new(crate::models::router());
         let claude_code = Arc::new(LazyClaudeCode { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), engine: OnceCell::new(), handle: Mutex::new(None) });
         let engines: Vec<(String, Arc<dyn Engine>)> =
             vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone()))), (mirage_chat::engines::CLAUDE_CODE.into(), claude_code.clone())];
