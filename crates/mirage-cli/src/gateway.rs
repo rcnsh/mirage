@@ -7,6 +7,7 @@ use std::time::Duration;
 use mirage_core::Variant;
 use mirage_gateway::clientenv::{self, Existing, Format};
 use mirage_gateway::home::{default_openai_upstream, default_upstream, load_token, mirage_home, process_env, token_path};
+use mirage_gateway::upstream::{CHATGPT_CODEX_URL, OpenAiUpstream, Origin};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayProblem, StartError, TOKEN_HEADER, Target};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -178,14 +179,26 @@ pub async fn disarm(url: &str, rule_id: Option<&str>) -> CliResult {
     Ok(())
 }
 
+/// The gateway's OpenAI upstream as `serve` and `status` print it: its URL, and for the shell's
+/// `OPENAI_BASE_URL`, which takes requests with an API key only, where the rest go. One chosen
+/// on purpose takes every request, so its URL says it all.
+fn openai_upstream_line(url: &str, origin: Option<Origin>) -> String {
+    match origin {
+        Some(Origin::Shell) => format!("{url} for an API key (the shell's OPENAI_BASE_URL), {CHATGPT_CODEX_URL} for a ChatGPT sign-in"),
+        // No origin: a gateway from before there was one, which sent every request there.
+        Some(Origin::Chosen) | None => url.to_owned(),
+    }
+}
+
 /// `mirage gateway status`: rules, then the sessions the gateway has seen.
 pub async fn status(url: &str) -> CliResult {
     let control = Control::new(url)?;
     let info = control.call(Method::GET, "status", None).await?;
     println!("upstream {}", s(&info, "upstream"));
-    // Only when one is set: without one, OpenAI requests go to OpenAI's own hosts.
+    // Only when the gateway has one: without one, OpenAI requests go to OpenAI's own hosts.
     if let Some(openai) = info.get("openai_upstream").and_then(Value::as_str) {
-        println!("openai upstream {openai}");
+        let origin = info.get("openai_upstream_origin").and_then(|origin| serde_json::from_value::<Origin>(origin.clone()).ok());
+        println!("openai upstream {}", openai_upstream_line(openai, origin));
     }
     // Read as the gateway's own type, so each says what it is; a kind this build doesn't know
     // (a newer gateway) is printed as the gateway sent it.
@@ -364,7 +377,9 @@ pub async fn serve(args: ServeArgs) -> CliResult {
     config.port = args.port;
     config.proxy_port = (args.proxy_port != 0).then_some(args.proxy_port);
     config.upstream = args.upstream.clone().unwrap_or_else(|| default_upstream(&vars, args.port));
-    config.openai_upstream = args.openai_upstream.clone().or_else(|| default_openai_upstream(&vars, args.port));
+    // The flag is an upstream chosen on purpose, which takes every OpenAI request; the shell's
+    // takes requests with an API key only (`mirage_gateway::upstream`).
+    config.openai_upstream = args.openai_upstream.as_deref().map(OpenAiUpstream::chosen).or_else(|| default_openai_upstream(&vars, args.port));
     config.live = live;
     let upstream = config.upstream.clone();
     let openai_upstream = config.openai_upstream.clone();
@@ -381,7 +396,7 @@ pub async fn serve(args: ServeArgs) -> CliResult {
     let host = if args.host.contains(':') { format!("[{}]", args.host) } else { args.host.clone() };
     // Before the gateway's own line, which stays the last: scripts wait for it and read no further.
     if let Some(openai) = &openai_upstream {
-        println!("mirage gateway's OpenAI requests (/openai/v1) -> {openai}");
+        println!("mirage gateway's OpenAI requests (/openai/v1) -> {}", openai_upstream_line(openai.url(), Some(openai.origin())));
     }
     println!("mirage gateway on http://{host}:{} -> {upstream}", handle.addr().port());
     let stopped = tokio::select! {

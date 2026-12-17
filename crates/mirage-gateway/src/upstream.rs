@@ -1,11 +1,20 @@
 //! Where a request goes: each API's upstream, and the check every request passes before it is
 //! sent there.
 //!
-//! An Anthropic API request goes to the gateway's upstream with its path as it came. An OpenAI
-//! API request, whose path is under [`OPENAI_PREFIX`], goes to OpenAI: `chatgpt.com`'s Codex
-//! backend when it carries a ChatGPT sign-in (`chatgpt-account-id`), `api.openai.com` otherwise,
-//! or the one upstream set for them ([`openai_url`]). So the path a client was given decides
-//! whose host its credentials reach, never the other API's.
+//! An Anthropic API request goes to the gateway's upstream with its path as the gateway read it
+//! ([`crate::path`]). An OpenAI API request, whose path is under [`OPENAI_PREFIX`], goes to
+//! OpenAI: `chatgpt.com`'s Codex backend when it carries a ChatGPT sign-in
+//! (`chatgpt-account-id`), `api.openai.com` otherwise, or the one upstream the gateway has for
+//! them ([`OpenAiUpstream`], [`openai_url`]). So the path a client was given decides whose host
+//! its credentials reach, never the other API's.
+//!
+//! An upstream the gateway was given on purpose takes every OpenAI request. One it only found in
+//! the shell (`OPENAI_BASE_URL`) takes requests with an API key and never a ChatGPT sign-in's:
+//! that variable is where the shell's API key goes, and Codex itself ignores it, so without
+//! mirage a ChatGPT sign-in's token only ever reaches `chatgpt.com`. With mirage in between it
+//! must go nowhere else unasked, least of all to an LLM router or a logging proxy the variable
+//! was set for. Which of the two an upstream is, is kept here ([`OpenAiUpstream`]) and nowhere
+//! else: whoever starts a gateway says how it came by the URL, and [`openai_url`] alone reads it.
 //!
 //! A client given the wrong path would still send its key to the wrong provider (Codex pointed at
 //! `<gateway>/v1` would hand an OpenAI key to `api.anthropic.com`), so [`misdirected`] refuses a
@@ -34,20 +43,72 @@ pub struct OutsideBase {
     pub path: String,
 }
 
+/// How the gateway came by its OpenAI upstream, which says whose requests it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    /// Set on purpose (`mirage serve --openai-upstream`, the app's setting): it takes every
+    /// OpenAI request, a ChatGPT sign-in's included.
+    Chosen,
+    /// The shell's `OPENAI_BASE_URL`: it takes requests with an API key, and a ChatGPT sign-in's
+    /// go to [`CHATGPT_CODEX_URL`] as they would with no upstream at all.
+    Shell,
+}
+
+/// The one upstream the gateway has for OpenAI API requests: a base URL as OpenAI clients are
+/// given (`https://api.openai.com/v1`), to which the rest of a request's path is added, and how
+/// the gateway came by it ([`Origin`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAiUpstream {
+    url: String,
+    origin: Origin,
+}
+
+impl OpenAiUpstream {
+    fn new(url: &str, origin: Origin) -> OpenAiUpstream {
+        OpenAiUpstream { url: url.trim().trim_end_matches('/').to_owned(), origin }
+    }
+
+    /// An upstream someone set on purpose, which takes every OpenAI request.
+    pub fn chosen(url: &str) -> OpenAiUpstream {
+        OpenAiUpstream::new(url, Origin::Chosen)
+    }
+
+    /// The shell's `OPENAI_BASE_URL`, which takes requests with an API key only.
+    pub fn shell(url: &str) -> OpenAiUpstream {
+        OpenAiUpstream::new(url, Origin::Shell)
+    }
+
+    /// The base URL, without a slash at its end.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    /// The base URL when a request with `headers` goes here: always for a chosen upstream, and
+    /// for the shell's unless the request carries a ChatGPT sign-in.
+    pub fn takes(&self, headers: &HeaderMap) -> Option<&str> {
+        (self.origin == Origin::Chosen || !headers.contains_key(CHATGPT_ACCOUNT_HEADER)).then_some(self.url.as_str())
+    }
+}
+
 /// Where the OpenAI API request for `path` (the gateway's reading of it, [`crate::path::normal`],
 /// [`OPENAI_PREFIX`] included) and `query` goes. The path is added as it is given, so the path
 /// the gateway decided by is the one the upstream is sent.
 ///
-/// `configured` is the gateway's OpenAI upstream, when one is set
-/// ([`crate::GatewayConfig::openai_upstream`]): a base URL as OpenAI clients are given
-/// (`https://api.openai.com/v1`), which takes every request. Without one, a request with a
-/// ChatGPT sign-in goes to [`CHATGPT_CODEX_URL`] and any other to [`OPENAI_API_URL`]:
-/// `/openai/v1/responses` is `https://chatgpt.com/backend-api/codex/responses` for the first and
+/// `configured` is the gateway's OpenAI upstream, when it has one
+/// ([`crate::GatewayConfig::openai_upstream`]), and the request goes there when that upstream
+/// takes it ([`OpenAiUpstream::takes`]). Otherwise a request with a ChatGPT sign-in goes to
+/// [`CHATGPT_CODEX_URL`] and any other to [`OPENAI_API_URL`]: `/openai/v1/responses` is
+/// `https://chatgpt.com/backend-api/codex/responses` for the first and
 /// `https://api.openai.com/v1/responses` for the second.
-pub fn openai_url(configured: Option<&str>, headers: &HeaderMap, path: &str, query: Option<&str>) -> Result<String, OutsideBase> {
+pub fn openai_url(configured: Option<&OpenAiUpstream>, headers: &HeaderMap, path: &str, query: Option<&str>) -> Result<String, OutsideBase> {
     let query = query.map(|q| format!("?{q}")).unwrap_or_default();
     let under_base = path.strip_prefix(OPENAI_BASE_PATH).filter(|rest| rest.is_empty() || rest.starts_with('/'));
-    let base = match configured {
+    let base = match configured.and_then(|upstream| upstream.takes(headers)) {
         Some(base) => base,
         None if headers.contains_key(CHATGPT_ACCOUNT_HEADER) => CHATGPT_CODEX_URL,
         None => return Ok(format!("{OPENAI_API_URL}{}{query}", path.strip_prefix(OPENAI_PREFIX).unwrap_or(path))),
@@ -137,12 +198,36 @@ mod tests {
     }
 
     #[test]
-    fn a_set_upstream_takes_every_openai_request() {
-        for headers in [headers(&[]), headers(&[("chatgpt-account-id", "a")])] {
-            assert_eq!(openai_url(Some("http://127.0.0.1:9/v1/"), &headers, "/openai/v1/responses/compact", Some("a=b")).unwrap(), "http://127.0.0.1:9/v1/responses/compact?a=b");
-            assert_eq!(openai_url(Some("http://127.0.0.1:9/v1"), &headers, "/openai/v1", None).unwrap(), "http://127.0.0.1:9/v1");
-            assert!(openai_url(Some("http://127.0.0.1:9/v1"), &headers, "/openai/other", None).is_err());
+    fn a_chosen_upstream_takes_every_openai_request() {
+        let chosen = OpenAiUpstream::chosen(" http://127.0.0.1:9/v1/ ");
+        assert_eq!((chosen.url(), chosen.origin()), ("http://127.0.0.1:9/v1", Origin::Chosen));
+        for headers in [headers(&[]), headers(&[("authorization", "Bearer sk-proj-1")]), headers(&[("chatgpt-account-id", "a")])] {
+            assert_eq!(openai_url(Some(&chosen), &headers, "/openai/v1/responses/compact", Some("a=b")).unwrap(), "http://127.0.0.1:9/v1/responses/compact?a=b");
+            assert_eq!(openai_url(Some(&chosen), &headers, "/openai/v1", None).unwrap(), "http://127.0.0.1:9/v1");
+            assert!(openai_url(Some(&chosen), &headers, "/openai/other", None).is_err());
         }
+    }
+
+    /// Codex ignores `OPENAI_BASE_URL`, so a ChatGPT sign-in's token only ever goes to
+    /// chatgpt.com: the shell's variable, where its API key goes, must not send it elsewhere.
+    #[test]
+    fn the_shells_upstream_takes_api_keys_and_never_a_chatgpt_sign_in() {
+        let shell = OpenAiUpstream::shell("https://llm-router.example/api/v1/");
+        assert_eq!((shell.url(), shell.origin()), ("https://llm-router.example/api/v1", Origin::Shell));
+        let chatgpt = headers(&[("authorization", "Bearer eyJ-chatgpt-token"), ("chatgpt-account-id", "acct")]);
+        assert_eq!(shell.takes(&chatgpt), None);
+        assert_eq!(openai_url(Some(&shell), &chatgpt, "/openai/v1/responses", None).unwrap(), "https://chatgpt.com/backend-api/codex/responses");
+        assert_eq!(openai_url(Some(&shell), &chatgpt, "/openai/v1/alpha/search", Some("a=b")).unwrap(), "https://chatgpt.com/backend-api/codex/alpha/search?a=b");
+        assert_eq!(openai_url(Some(&shell), &chatgpt, "/openai/v2/x", None), Err(OutsideBase { path: "/openai/v2/x".into() }), "as with no upstream at all");
+        // An API key, or a token that says nothing of whose it is, goes where the shell's key goes.
+        for headers in [headers(&[("authorization", "Bearer sk-proj-1")]), headers(&[("authorization", "Bearer router-token")]), headers(&[])] {
+            assert_eq!(shell.takes(&headers), Some("https://llm-router.example/api/v1"));
+            assert_eq!(openai_url(Some(&shell), &headers, "/openai/v1/responses", None).unwrap(), "https://llm-router.example/api/v1/responses");
+        }
+        // The same URL, chosen, takes the sign-in too.
+        let chosen = OpenAiUpstream::chosen(shell.url());
+        assert_eq!(openai_url(Some(&chosen), &chatgpt, "/openai/v1/responses", None).unwrap(), "https://llm-router.example/api/v1/responses");
+        assert_ne!(chosen, shell);
     }
 
     #[test]

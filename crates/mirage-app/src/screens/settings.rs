@@ -163,8 +163,9 @@ pub struct SettingsScreen {
     pub default_folders: Option<Folders>,
     /// Where the shell default sends requests.
     pub shell_upstream: String,
-    /// Where an empty OpenAI upstream sends OpenAI API requests when the shell names one
-    /// (`OPENAI_BASE_URL`); `None` when each goes to OpenAI's own host for its sign-in.
+    /// Where an empty OpenAI upstream sends OpenAI API requests with an API key when the shell
+    /// names one (`OPENAI_BASE_URL`); `None` when each goes to OpenAI's own host for its sign-in,
+    /// as a ChatGPT sign-in's do either way.
     pub shell_openai_upstream: Option<String>,
     /// The providers whose models can't be called now, each with why (`Backend::uncredentialed`):
     /// its key's row says so.
@@ -314,7 +315,7 @@ pub fn refresh_from(screen: &mut SettingsScreen, b: &Backend) {
     screen.default_folders = Some(Settings::default().folders(b.repo(), b.home()));
     let env = b.env();
     screen.shell_upstream = mirage_gateway::home::default_upstream(&env, screen.saved.gateway.port);
-    screen.shell_openai_upstream = mirage_gateway::home::default_openai_upstream(&env, screen.saved.gateway.port);
+    screen.shell_openai_upstream = mirage_gateway::home::default_openai_upstream(&env, screen.saved.gateway.port).map(|shell| shell.url().to_owned());
 }
 
 /// Entering the screen: the saved settings (unless the form has edits) and what the engine knows.
@@ -817,13 +818,14 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
 /// What the OpenAI upstream's field shows while it is empty: the form a URL there takes.
 const OPENAI_UPSTREAM_EXAMPLE: &str = "https://api.openai.com/v1";
 
-/// What an empty OpenAI upstream means now, under its field: the shell's, when it names one,
-/// else OpenAI's own host for each request's sign-in.
+/// What the OpenAI upstream's field means now, under it. A URL there takes every OpenAI request.
+/// Empty, a ChatGPT sign-in's go to chatgpt.com whatever the shell says, and an API key's to the
+/// shell's `OPENAI_BASE_URL` when it names one, else to api.openai.com.
 fn openai_upstream_detail(f: &SettingsScreen) -> String {
     let form = "A base URL ending /v1.";
     match &f.shell_openai_upstream {
-        _ if !f.openai_upstream.text.trim().is_empty() => format!("{form} Empty uses the default."),
-        Some(shell) => format!("{form} Empty uses your shell's OPENAI_BASE_URL, now {shell}."),
+        _ if !f.openai_upstream.text.trim().is_empty() => format!("{form} Every OpenAI request goes here, a ChatGPT sign-in's too. Empty uses the default."),
+        Some(shell) => format!("{form} Empty sends an API key's requests to your shell's OPENAI_BASE_URL, now {shell}, and a ChatGPT sign-in's to chatgpt.com."),
         None => format!("{form} Empty uses OpenAI's own hosts: chatgpt.com for a ChatGPT sign-in, api.openai.com for an API key."),
     }
 }

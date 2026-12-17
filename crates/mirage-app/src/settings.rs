@@ -47,9 +47,10 @@ pub struct GatewaySettings {
     pub proxy_port: u16,
     /// Where Anthropic API requests go on to. Empty: the shell's `ANTHROPIC_BASE_URL` if set, else the API.
     pub upstream: String,
-    /// Where OpenAI API requests go on to, as a base URL a client is given (ending `/v1`). Empty:
-    /// the shell's `OPENAI_BASE_URL` if set, else OpenAI's own hosts, by each request's sign-in.
-    /// A file from before the setting has none, which reads as empty.
+    /// Where every OpenAI API request goes on to, a ChatGPT sign-in's included, as a base URL a
+    /// client is given (ending `/v1`). Empty: a ChatGPT sign-in's go to chatgpt.com, and an API
+    /// key's to the shell's `OPENAI_BASE_URL` if set, else api.openai.com. A file from before
+    /// the setting has none, which reads as empty.
     pub openai_upstream: String,
     pub start_on_open: bool,
 }

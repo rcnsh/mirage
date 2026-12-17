@@ -199,8 +199,10 @@ fn bound_for(gw: &Gateway, api: Api, parts: &Parts) -> Result<(String, String), 
         }
         Api::OpenAi => {
             let configured = gw.openai_upstream();
-            let url = openai_url(configured.as_deref(), &parts.headers, parts.uri.path(), parts.uri.query()).map_err(|e| error(api, 404, &e.to_string()))?;
-            let upstream = configured.unwrap_or_else(|| url.split('?').next().unwrap_or_default().to_string());
+            let url = openai_url(configured.as_ref(), &parts.headers, parts.uri.path(), parts.uri.query()).map_err(|e| error(api, 404, &e.to_string()))?;
+            // The gateway's own upstream when this request goes there, else the URL itself.
+            let own = configured.as_ref().and_then(|upstream| upstream.takes(&parts.headers));
+            let upstream = own.unwrap_or_else(|| url.split('?').next().unwrap_or_default()).to_string();
             (upstream, url)
         }
     };
@@ -617,4 +619,48 @@ async fn readings(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
     let name = url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "name").map(|(_, v)| v.into_owned()).filter(|n| !n.is_empty());
     let Some(name) = name else { return json_response(400, &json!({"error": "give the name to read: ?name=<name>"})) };
     json_response(200, &json!({"readings": gw.readings(&name), "name": name}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GatewayConfig;
+    use crate::upstream::OpenAiUpstream;
+
+    /// Where a request is bound, decided as [`forward`] decides it and without sending it.
+    fn bound(gw: &Gateway, target: &str, headers: &[(&'static str, &'static str)]) -> (String, String) {
+        let mut request = http::Request::post(target);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let (parts, ()) = request.body(()).unwrap().into_parts();
+        bound_for(gw, Api::of_path(parts.uri.path()), &parts).unwrap_or_else(|refused| panic!("{target} is refused with {}", refused.status()))
+    }
+
+    /// Codex ignores `OPENAI_BASE_URL`, so without mirage a ChatGPT sign-in's token only ever
+    /// goes to chatgpt.com. With the shell's variable as the gateway's upstream it went wherever
+    /// that names, a router or a logging proxy among them.
+    #[test]
+    fn a_chatgpt_sign_in_is_bound_for_chatgpt_unless_an_upstream_was_chosen_for_it() {
+        const ROUTER: &str = "https://llm-router.example/api/v1";
+        let home = tempfile::tempdir().unwrap();
+        let mut config = GatewayConfig::new("token", home.path(), home.path().join("snapshots"));
+        config.openai_upstream = Some(OpenAiUpstream::shell(ROUTER));
+        let gw = Gateway::new(&config).unwrap();
+        let chatgpt = [("authorization", "Bearer eyJ-chatgpt-token"), ("chatgpt-account-id", "acct")];
+        let key = [("authorization", "Bearer sk-proj-abc")];
+
+        // The shell's upstream: the API key goes where the shell's key goes, the sign-in to chatgpt.com.
+        assert_eq!(bound(&gw, "/openai/v1/responses?a=b", &chatgpt), ("https://chatgpt.com/backend-api/codex/responses".to_owned(), "https://chatgpt.com/backend-api/codex/responses?a=b".to_owned()));
+        assert_eq!(bound(&gw, "/openai/v1/alpha/search", &chatgpt).1, "https://chatgpt.com/backend-api/codex/alpha/search");
+        assert_eq!(bound(&gw, "/openai/v1/responses?a=b", &key), (ROUTER.to_owned(), format!("{ROUTER}/responses?a=b")));
+        // The same upstream chosen on purpose takes both.
+        gw.set_openai_upstream(Some(OpenAiUpstream::chosen(ROUTER)));
+        assert_eq!(bound(&gw, "/openai/v1/responses", &chatgpt), (ROUTER.to_owned(), format!("{ROUTER}/responses")));
+        assert_eq!(bound(&gw, "/openai/v1/responses", &key).1, format!("{ROUTER}/responses"));
+        // And with none, each goes to OpenAI's own host for it, as before.
+        gw.set_openai_upstream(None);
+        assert_eq!(bound(&gw, "/openai/v1/responses", &chatgpt).1, "https://chatgpt.com/backend-api/codex/responses");
+        assert_eq!(bound(&gw, "/openai/v1/responses", &key).1, "https://api.openai.com/v1/responses");
+    }
 }

@@ -593,7 +593,11 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     assert_eq!(rt.state.settings.want.gateway.openai_upstream, "");
     // What empty means follows the shell.
     let rt = scene_with("settings-gateway", (1280.0, 800.0), |s| s.settings.shell_openai_upstream = Some("http://127.0.0.1:4000/v1".into()));
-    assert!(texts(&rt).iter().any(|t| t.contains("Empty uses your shell's OPENAI_BASE_URL, now http://127.0.0.1:4000/v1.")), "{:?}", texts(&rt));
+    // The shell's takes an API key's requests only: a ChatGPT sign-in's never go there unasked.
+    let shell = "Empty sends an API key's requests to your shell's OPENAI_BASE_URL, now http://127.0.0.1:4000/v1, and a ChatGPT sign-in's to chatgpt.com.";
+    assert!(texts(&rt).iter().any(|t| t.contains(shell)), "{:?}", texts(&rt));
+    let rt = scene_with("settings-gateway", (1280.0, 800.0), |s| s.settings.openai_upstream = rune::TextEdit::new("http://127.0.0.1:4000/v1"));
+    assert!(texts(&rt).iter().any(|t| t.contains("Every OpenAI request goes here, a ChatGPT sign-in's too.")), "{:?}", texts(&rt));
 }
 
 /// The Connections head says where the gateway sends what it doesn't answer, the OpenAI
@@ -608,6 +612,14 @@ fn the_connections_head_shows_the_openai_upstream_when_set() {
         }
     });
     assert_eq!(head(&rt), "upstream https://api.anthropic.com · OpenAI http://127.0.0.1:4000/v1");
+    // The shell's is shown as what it takes: a ChatGPT sign-in's requests don't go there.
+    let rt = scene_with("connections", (1280.0, 800.0), |s| {
+        if let Some(status) = &mut s.connections.status {
+            status.openai_upstream = Some("http://127.0.0.1:4000/v1".into());
+            status.openai_upstream_origin = Some(mirage_gateway::upstream::Origin::Shell);
+        }
+    });
+    assert_eq!(head(&rt), "upstream https://api.anthropic.com · OpenAI API keys http://127.0.0.1:4000/v1");
 }
 
 #[test]

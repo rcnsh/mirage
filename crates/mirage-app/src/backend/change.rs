@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use mirage_core::SearchProvider;
 use mirage_gateway::home::{default_openai_upstream, default_upstream};
+use mirage_gateway::upstream::OpenAiUpstream;
 
 use super::LOGIN_ITEMS;
 use super::gateway::{GatewayFailure, Phase};
@@ -41,16 +42,19 @@ pub struct Served {
     /// Where Anthropic API requests go on to: the custom URL, else the endpoint the shell's
     /// credentials are for.
     pub upstream: String,
-    /// Where OpenAI API requests go on to: the custom URL, else the shell's `OPENAI_BASE_URL`.
-    /// `None`, with neither, is OpenAI's own hosts, picked by each request's sign-in.
-    pub openai_upstream: Option<String>,
+    /// Where OpenAI API requests go on to: the custom URL, chosen on purpose, which takes them
+    /// all, else the shell's `OPENAI_BASE_URL`, which takes those with an API key and never a
+    /// ChatGPT sign-in's. `None`, with neither, is OpenAI's own hosts, picked by each request's
+    /// sign-in.
+    pub openai_upstream: Option<OpenAiUpstream>,
     pub web: Web,
 }
 
 /// The settings as the engine acts on them, one field per part that runs on them (and per
 /// [`Reaction`]). Two settings that resolve alike are the same to the engine: an empty folder
-/// and its default written out, or the shell's upstream (either API's) and the same URL as a
-/// custom one.
+/// and its default written out, or the shell's Anthropic upstream and the same URL as a custom
+/// one. The shell's OpenAI upstream and the same URL as a custom one are two things: the custom
+/// one was chosen, so it takes a ChatGPT sign-in's requests too ([`OpenAiUpstream`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
     pub open_at_login: bool,
@@ -75,7 +79,7 @@ impl Resolved {
         let port = settings.gateway.port;
         let custom = |url: &str| Some(url.trim().trim_end_matches('/')).filter(|url| !url.is_empty()).map(str::to_owned);
         let upstream = custom(&settings.gateway.upstream).unwrap_or_else(|| default_upstream(env, port));
-        let openai_upstream = custom(&settings.gateway.openai_upstream).or_else(|| default_openai_upstream(env, port));
+        let openai_upstream = custom(&settings.gateway.openai_upstream).map(|url| OpenAiUpstream::chosen(&url)).or_else(|| default_openai_upstream(env, port));
         Resolved {
             open_at_login: settings.general.open_at_login,
             search: settings.web.search,
@@ -394,14 +398,13 @@ mod tests {
     #[test]
     fn a_setting_that_resolves_to_what_it_was_asks_for_nothing() {
         let home = std::env::home_dir().expect("a home folder").join("mirage-logs").display().to_string();
-        let same: [(&str, Change); 9] = [
+        let same: [(&str, Change); 8] = [
             ("the default log folder, typed", |s| s.folders.logs = format!("{REPO}/logs")),
             ("the default log folder, relative", |s| s.folders.logs = "logs".into()),
             ("the default snapshot folder, typed", |s| s.folders.snapshots = format!("{REPO}/snapshots")),
             ("the default library, typed", |s| s.folders.environments = format!("{HOME}/environments")),
             ("spaces around a folder", |s| s.folders.logs = format!("  {REPO}/logs ")),
             ("the shell's upstream, as a custom URL", |s| s.gateway.upstream = format!("{SHELL}/")),
-            ("the shell's OpenAI upstream, as a custom URL", |s| s.gateway.openai_upstream = format!(" {OPENAI_SHELL}/ ")),
             ("a blank OpenAI upstream", |s| s.gateway.openai_upstream = "  ".into()),
             ("no change", |_| {}),
         ];
@@ -437,13 +440,20 @@ mod tests {
 
     /// OpenAI's upstream resolves the same way, to one more answer: with no custom URL and none
     /// in the shell there is no one upstream, and each request goes to OpenAI's host for its
-    /// sign-in.
+    /// sign-in. A custom URL is chosen on purpose and the shell's isn't, which decides whether a
+    /// ChatGPT sign-in's requests go there.
     #[test]
     fn the_openai_upstream_is_the_custom_url_else_the_shells_else_none() {
         let mut s = Settings::default();
-        assert_eq!(resolved(&s).gateway.openai_upstream.as_deref(), Some(OPENAI_SHELL), "the shell's OPENAI_BASE_URL");
+        assert_eq!(resolved(&s).gateway.openai_upstream, Some(OpenAiUpstream::shell(OPENAI_SHELL)), "the shell's OPENAI_BASE_URL, for API keys only");
         s.gateway.openai_upstream = " https://example.test/openai/v1/ ".into();
-        assert_eq!(resolved(&s).gateway.openai_upstream.as_deref(), Some("https://example.test/openai/v1"), "a custom URL wins, less its trailing slash");
+        assert_eq!(resolved(&s).gateway.openai_upstream, Some(OpenAiUpstream::chosen("https://example.test/openai/v1")), "a custom URL wins, less its trailing slash");
+        // The shell's URL typed in as a custom one is chosen from then on: it now takes a ChatGPT
+        // sign-in's requests, so the gateway restarts on it.
+        let mut typed = Settings::default();
+        typed.gateway.openai_upstream = format!(" {OPENAI_SHELL}/ ");
+        assert_eq!(resolved(&typed).gateway.openai_upstream, Some(OpenAiUpstream::chosen(OPENAI_SHELL)));
+        assert_eq!(plan(&resolved(&Settings::default()), &resolved(&typed), &Phase::Running, false), [(Reaction::Gateway, When::Now)]);
         assert_eq!(resolved(&s).gateway.upstream, SHELL, "and leaves Anthropic's alone");
         let none = Resolved::of(&Settings::default(), Some(Path::new(REPO)), Path::new(HOME), &HashMap::new());
         assert_eq!(none.gateway.openai_upstream, None, "OpenAI's own hosts");

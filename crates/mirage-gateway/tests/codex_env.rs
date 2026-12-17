@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use mirage_gateway::clientenv::{CONNECTION_VARIABLE, Codex, Existing, Format, Shell, client_env, codex_env, connection_in_url, openai_base_url, render_codex, toml_string};
 use mirage_gateway::home::default_openai_upstream;
+use mirage_gateway::upstream::OpenAiUpstream;
 use serde_json::{Value, json};
 
 const GW: &str = "http://127.0.0.1:8790";
@@ -150,8 +151,9 @@ fn the_typed_arguments_reach_a_program_as_the_arguments() {
 fn the_openai_upstream_follows_the_shell_unless_that_is_this_gateway() {
     assert_eq!(default_openai_upstream(&env(&[]), 8790), None, "OpenAI's own hosts");
     assert_eq!(default_openai_upstream(&env(&[("OPENAI_BASE_URL", " ")]), 8790), None);
-    assert_eq!(default_openai_upstream(&env(&[("OPENAI_BASE_URL", "http://127.0.0.1:8317/v1/")]), 8790).as_deref(), Some("http://127.0.0.1:8317/v1"));
-    assert_eq!(default_openai_upstream(&env(&[("OPENAI_BASE_URL", "https://api.openai.com/v1")]), 8790).as_deref(), Some("https://api.openai.com/v1"));
+    // It is the shell's, never a chosen one: it takes API keys only (`upstream.rs`).
+    assert_eq!(default_openai_upstream(&env(&[("OPENAI_BASE_URL", "http://127.0.0.1:8317/v1/")]), 8790), Some(OpenAiUpstream::shell("http://127.0.0.1:8317/v1")));
+    assert_eq!(default_openai_upstream(&env(&[("OPENAI_BASE_URL", "https://api.openai.com/v1")]), 8790), Some(OpenAiUpstream::shell("https://api.openai.com/v1")));
     // A shell set up for a Codex client of this gateway would send the gateway's requests back to it.
     for own in ["http://127.0.0.1:8790/c/research/openai/v1", "http://localhost:8790/openai/v1"] {
         assert_eq!(default_openai_upstream(&env(&[("OPENAI_BASE_URL", own)]), 8790), None, "{own}");

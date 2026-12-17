@@ -7,6 +7,7 @@ mod common;
 use common::*;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use mirage_core::{PageRecord, Role, Snapshot, Variant, World};
+use mirage_gateway::upstream::{OpenAiUpstream, Origin};
 use mirage_gateway::{Api, Target, Who};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -22,7 +23,7 @@ struct Both {
 /// ending `/v1`, as OpenAI clients are given) answers OpenAI API requests.
 async fn both(anthropic: Vec<Reply>, openai: Vec<Reply>) -> Both {
     let (fake, url) = FakeUpstream::start(openai).await;
-    let h = harness_with(anthropic, |config| config.openai_upstream = Some(format!("{url}/v1"))).await;
+    let h = harness_with(anthropic, |config| config.openai_upstream = Some(OpenAiUpstream::chosen(&format!("{url}/v1")))).await;
     Both { h, openai: fake }
 }
 
@@ -735,7 +736,7 @@ async fn a_lease_keeps_what_its_searches_read_until_it_is_taken_or_ends() {
 async fn the_gateways_own_errors_on_openai_paths_are_in_openais_envelope() {
     // No upstream listens where OpenAI requests are sent.
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let h = harness_with(vec![], |config| config.openai_upstream = Some(format!("http://{closed}/v1"))).await;
+    let h = harness_with(vec![], |config| config.openai_upstream = Some(OpenAiUpstream::chosen(&format!("http://{closed}/v1")))).await;
     let down = h.post_raw("/openai/v1/responses", b"{\"input\": \"hi\"}".to_vec(), None).await;
     assert_eq!(down.status(), 502);
     let error: Value = down.json().await.unwrap();
@@ -763,11 +764,38 @@ async fn the_status_reports_each_apis_upstream() {
     let h = &b.h;
     let status = async || h.control(Method::GET, "/mirage/api/status").send().await.unwrap().json::<Value>().await.unwrap();
     let set = h.gw.openai_upstream().unwrap();
-    assert!(set.ends_with("/v1"));
-    assert_eq!((status().await["upstream"].as_str(), status().await["openai_upstream"].as_str()), (Some(h.upstream_url()), Some(set.as_str())));
+    assert!(set.url().ends_with("/v1"));
+    assert_eq!((status().await["upstream"].as_str(), status().await["openai_upstream"].as_str()), (Some(h.upstream_url()), Some(set.url())));
+    assert_eq!(status().await["openai_upstream_origin"], "chosen", "set on purpose: it takes every OpenAI request");
     h.gw.set_openai_upstream(None);
-    assert!(status().await.get("openai_upstream").is_none(), "left out: OpenAI's own hosts");
-    h.gw.set_openai_upstream(Some("http://127.0.0.1:9/v1/"));
+    assert!(status().await.get("openai_upstream").is_none() && status().await.get("openai_upstream_origin").is_none(), "left out: OpenAI's own hosts");
+    // The shell's is reported as the shell's, since a ChatGPT sign-in's requests don't go there.
+    h.gw.set_openai_upstream(Some(OpenAiUpstream::shell("http://127.0.0.1:9/v1/")));
     h.gw.set_upstream("http://127.0.0.1:10/");
-    assert_eq!((h.gw.status().upstream.as_str(), h.gw.status().openai_upstream.as_deref()), ("http://127.0.0.1:10", Some("http://127.0.0.1:9/v1")));
+    assert_eq!(
+        (h.gw.status().upstream.as_str(), h.gw.status().openai_upstream.as_deref(), h.gw.status().openai_upstream_origin),
+        ("http://127.0.0.1:10", Some("http://127.0.0.1:9/v1"), Some(Origin::Shell))
+    );
+    assert_eq!((status().await["openai_upstream"].as_str(), status().await["openai_upstream_origin"].as_str()), (Some("http://127.0.0.1:9/v1"), Some("shell")));
+}
+
+/// The shell's `OPENAI_BASE_URL` is where the shell's API key goes. Codex ignores it, so a
+/// ChatGPT sign-in's token reaches chatgpt.com and nothing else unless an upstream was chosen
+/// for it. Where a ChatGPT sign-in is bound with the shell's upstream is `server.rs`'s and
+/// `upstream.rs`'s own tests, which decide it without sending: here that would be a request to
+/// chatgpt.com.
+#[tokio::test]
+async fn the_shells_upstream_gets_api_keys_and_a_chosen_one_a_chatgpt_sign_in_too() {
+    let key = vec![("authorization".to_string(), "Bearer sk-proj-abc".to_string())];
+    let chatgpt = vec![("authorization".to_string(), "Bearer eyJ-chatgpt-token".to_string()), ("chatgpt-account-id".to_string(), "acct".to_string())];
+    let (shell, url) = FakeUpstream::start(vec![ok()]).await;
+    let h = harness_with(vec![], |config| config.openai_upstream = Some(OpenAiUpstream::shell(&format!("{url}/v1")))).await;
+    assert_eq!(h.post_raw("/c/desk/openai/v1/responses", b"{\"input\": \"hi\"}".to_vec(), Some(key.clone())).await.status(), 200);
+    assert_eq!((shell.last().uri.as_str(), &shell.last().headers["authorization"]), ("/v1/responses", &HeaderValue::from_static("Bearer sk-proj-abc")));
+
+    let b = both(vec![], vec![ok(), ok()]).await;
+    assert_eq!(b.h.post_raw("/c/desk/openai/v1/responses", b"{\"input\": \"hi\"}".to_vec(), Some(chatgpt)).await.status(), 200);
+    assert_eq!((b.openai.last().uri.as_str(), &b.openai.last().headers["chatgpt-account-id"]), ("/v1/responses", &HeaderValue::from_static("acct")));
+    assert_eq!(b.h.post_raw("/c/desk/openai/v1/responses", b"{\"input\": \"hi\"}".to_vec(), Some(key)).await.status(), 200);
+    assert_eq!(b.openai.requests().len(), 2);
 }

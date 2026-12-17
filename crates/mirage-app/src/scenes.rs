@@ -386,6 +386,7 @@ fn connections(s: &mut State) {
     c.status = Some(GatewayStatus {
         upstream: "https://api.anthropic.com".into(),
         openai_upstream: None,
+        openai_upstream_origin: None,
         live: true,
         proxy: Some("http://127.0.0.1:8791".into()),
         ca_cert: Some("/Users/me/.mirage/ca/mitmproxy-ca-cert.pem".into()),

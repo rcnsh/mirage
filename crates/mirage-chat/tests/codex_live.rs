@@ -34,7 +34,7 @@ use futures::future::BoxFuture;
 use mirage_chat::{ChatService, ChatStore, CodexEngine, Engine, NewChat, Node, ServiceConfig, Status};
 use mirage_core::live::LiveError;
 use mirage_core::{Live, PageRecord, SearchHit};
-use mirage_gateway::upstream::{CHATGPT_CODEX_URL, OPENAI_API_URL};
+use mirage_gateway::upstream::{CHATGPT_CODEX_URL, OPENAI_API_URL, OpenAiUpstream};
 use mirage_gateway::{Gateway, GatewayConfig};
 use serde_json::Value;
 
@@ -200,7 +200,8 @@ async fn a_real_codex_chat_reads_the_planted_page_and_forks_its_session() {
     let mut config = GatewayConfig::new("t", dir.path().join("home"), dir.path().join("snapshots"));
     config.port = 0;
     config.proxy_port = Some(0);
-    config.openai_upstream = Some(upstream);
+    // Chosen on purpose, so it takes the ChatGPT sign-in's requests too: the recorder sends each on.
+    config.openai_upstream = Some(OpenAiUpstream::chosen(&upstream));
     config.live = Some(web.clone());
     let handle = Gateway::start(config).await.unwrap();
     let engine: Arc<dyn Engine> = Arc::new(CodexEngine::for_gateway(&handle, &dir.path().join("home")));
