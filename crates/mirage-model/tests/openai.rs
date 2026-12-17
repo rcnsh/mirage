@@ -315,6 +315,37 @@ fn a_stream_cut_short_or_failed_is_an_error() {
     assert!(matches!(streamed(&failed, 4096), Err(e @ Error::Api { status: 429, .. }) if e.is_retryable()));
 }
 
+/// An error that names no code is known by its type, so a bad request stops instead of being retried as the
+/// server's fault; a numeric code is the status it stands for; one that says nothing is the server's.
+#[test]
+fn an_error_event_without_a_code_is_read_by_its_type() {
+    let event = |error: Value| format!("event: error\ndata: {error}\n\n");
+    let typed = event(json!({"type": "error", "error": {"type": "invalid_request_error", "code": null, "message": "Invalid value for input.", "param": "input"}}));
+    match streamed(&typed, 4096) {
+        Err(e @ Error::Api { status: 400, .. }) => assert!(!e.is_retryable() && e.to_string().contains("invalid_request_error"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    let numbered = event(json!({"type": "error", "code": 429, "message": "Slow down."}));
+    assert!(matches!(streamed(&numbered, 4096), Err(e @ Error::Api { status: 429, .. }) if e.is_retryable()));
+    let bare = event(json!({"type": "error", "code": null, "message": "Something went wrong."}));
+    assert!(matches!(streamed(&bare, 4096), Err(e @ Error::Api { status: 500, .. }) if e.is_retryable()));
+}
+
+/// An item that names no `output_index` never takes the place of one that did.
+#[test]
+fn an_item_without_an_index_comes_after_the_ones_before_it() {
+    let item = |index: Option<u64>, text: &str| {
+        let mut event = json!({"type": "response.output_item.done", "item": message(json!([{"type": "output_text", "text": text}]))[0]});
+        if let Some(index) = index {
+            event["output_index"] = index.into();
+        }
+        event
+    };
+    let done = json!({"type": "response.completed", "response": {"id": "resp_1", "model": MODEL, "status": "completed", "output": []}});
+    let sse: String = [item(Some(1), "one "), item(None, "two"), done].iter().map(|event| format!("data: {event}\n\n")).collect();
+    assert_eq!(streamed(&sse, 64).unwrap().text(), "one two");
+}
+
 #[test]
 fn an_empty_last_event_takes_the_items_the_stream_finished() {
     // Some endpoints send the items only as they finish, and an empty `output` at the end.

@@ -242,12 +242,15 @@ mod tests {
             assert!(req.thinking.is_none() && req.betas.is_empty() && req.cache_control.is_none(), "nothing of Claude's");
             assert_eq!(Value::Object(req.extra), json!({"include": ["reasoning.encrypted_content"], "store": false, "reasoning": {"summary": "auto"}}));
         }
-        // A model without reasoning options is asked for none; one named by its provider alone is still OpenAI's.
-        for name in ["gpt-4.1", "openai/llama-3"] {
-            let req = Request::for_model(name);
-            assert_eq!(req.provider, Provider::OpenAi, "{name}");
-            assert_eq!(Value::Object(req.extra), json!({"include": [], "store": false}), "{name}");
-        }
+        // A model without reasoning options is asked for none.
+        let req = Request::for_model("gpt-4.1");
+        assert_eq!(req.provider, Provider::OpenAi);
+        assert_eq!(Value::Object(req.extra), json!({"include": [], "store": false}));
+        // One named by its provider alone is still OpenAI's, and a name Inspect can't place gets what the
+        // current frontier model gets.
+        let req = Request::for_model("openai/llama-3");
+        assert_eq!(req.provider, Provider::OpenAi);
+        assert_eq!(Value::Object(req.extra), json!({"include": ["reasoning.encrypted_content"], "store": false, "reasoning": {"summary": "auto"}}));
         assert_eq!(Request::for_model("openai/llama-3").model, "llama-3");
         assert_eq!(Request::for_model("haiku-5-5").provider, Provider::Anthropic);
     }

@@ -91,12 +91,19 @@ fn usage(raw: &Value) -> Usage {
 /// An error the API reports inside a 200: a `failed` response's `error`, or an `error` event mid-stream (`error`
 /// is whichever object holds its `code` and `message`). Its code stands for a status, which decides whether the
 /// call is tried again: `rate_limit_exceeded` and `server_error` are, as Inspect retries them, and anything
-/// else (a policy block, a bad request) stops.
+/// else (a policy block, a bad request) stops. An error with no code is known by its `type`
+/// (`invalid_request_error`), a numeric code is the status itself, and one that says nothing about itself is
+/// taken for the server's.
 pub(super) fn failure(error: &Value) -> Error {
-    let code = error["code"].as_str().unwrap_or("server_error");
-    let status = match code {
-        "rate_limit_exceeded" => 429,
-        "server_error" => 500,
+    // An `error` event's own `type` is `error`, which says nothing.
+    let kind = error["type"].as_str().filter(|kind| *kind != "error");
+    let number = error["code"].as_u64().and_then(|code| u16::try_from(code).ok()).filter(|code| (400..600).contains(code));
+    let named = error["code"].as_str().or(kind);
+    let code = named.unwrap_or(if number.is_some() { "error" } else { "server_error" });
+    let status = match (code, number) {
+        (_, Some(status)) if named.is_none() => status,
+        ("rate_limit_exceeded", _) => 429,
+        ("server_error", _) => 500,
         _ => 400,
     };
     let message = error["message"].as_str().unwrap_or_default().to_owned();

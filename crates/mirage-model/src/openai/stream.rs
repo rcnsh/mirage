@@ -33,7 +33,9 @@ impl Accumulator {
         let event: Value = serde_json::from_str(&frame.data).map_err(|e| Error::Stream(format!("bad event data ({e}): {}", frame.data.chars().take(200).collect::<String>())))?;
         match event["type"].as_str().or(frame.event.as_deref()).unwrap_or_default() {
             "response.output_item.done" => {
-                let index = event["output_index"].as_u64().unwrap_or(self.items.len() as u64);
+                // An item that names no place comes after every item so far, never over one of them.
+                let next = self.items.keys().next_back().map_or(0, |last| last + 1);
+                let index = event["output_index"].as_u64().unwrap_or(next);
                 self.items.insert(index, event["item"].clone());
             }
             "response.completed" | "response.incomplete" | "response.failed" => self.response = Some(event["response"].clone()),

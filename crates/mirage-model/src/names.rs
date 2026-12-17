@@ -47,22 +47,26 @@ impl Provider {
 #[error("{0}: mirage calls Anthropic and OpenAI models only")]
 pub struct UnknownProvider(pub String);
 
-/// Whether a name written without a provider is OpenAI's: `gpt-…`, `chatgpt-…`, `codex-…`, or `o` and a digit
-/// (`o3`, `o4-mini`). Every other bare name is Claude's.
+/// Whether a name written without a provider is OpenAI's: `gpt-…`, `chatgpt-…`, `codex-…`, `o` and a digit
+/// (`o3`, `o4-mini`), or a fine-tune of one (`ft:gpt-4.1-mini:org::id`), in any case (`GPT-5`). Every other
+/// bare name is Claude's.
 fn is_openai(bare: &str) -> bool {
-    let o_series = bare.strip_prefix('o').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
-    o_series || ["gpt-", "chatgpt-", "codex-"].iter().any(|prefix| bare.starts_with(prefix))
+    let name = bare.to_ascii_lowercase();
+    let name = name.strip_prefix("ft:").unwrap_or(&name);
+    let o_series = name.strip_prefix('o').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    o_series || ["gpt-", "chatgpt-", "codex-"].iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Whose model `name` is, and its API id. A name with a provider keeps both (`openai/gpt-6-luna`,
 /// `anthropic/claude-haiku-5-5`); a bare name is OpenAI's when it reads as one of theirs (`gpt-6-luna`, `o3`),
 /// and otherwise Claude's, with `claude-` put in front where it is left off (`haiku-5-5` gives
-/// `claude-haiku-5-5`). Any other provider is one mirage has no client for.
+/// `claude-haiku-5-5`). Any other provider is one mirage has no client for, and so is a provider with no
+/// model after it (`openai/`), which no API could be asked for.
 pub fn resolve(name: &str) -> Result<(Provider, String), UnknownProvider> {
     let name = name.trim();
-    match name.split_once('/') {
-        Some(("anthropic", id)) => Ok((Provider::Anthropic, id.to_owned())),
-        Some(("openai", id)) => Ok((Provider::OpenAi, id.to_owned())),
+    match name.split_once('/').map(|(provider, id)| (provider, id.trim())) {
+        Some(("anthropic", id)) if !id.is_empty() => Ok((Provider::Anthropic, id.to_owned())),
+        Some(("openai", id)) if !id.is_empty() => Ok((Provider::OpenAi, id.to_owned())),
         Some(_) => Err(UnknownProvider(name.to_owned())),
         None if is_openai(name) => Ok((Provider::OpenAi, name.to_owned())),
         None if name.starts_with("claude-") => Ok((Provider::Anthropic, name.to_owned())),
@@ -120,14 +124,20 @@ pub fn binds_thinking(api_id: &str) -> bool {
 
 /// Whether Inspect treats an OpenAI model as one with reasoning options (its `has_reasoning_options`): the
 /// o-series, GPT-5 and later except the `-chat` models, and anything named `codex`. These are the models it
-/// asks for encrypted reasoning and a reasoning summary.
+/// asks for encrypted reasoning and a reasoning summary. A name Inspect can't place (a codename before a
+/// release, `chat-latest`) it takes for the current frontier model, so that has them too (its
+/// `is_latest_model`); a name that says it generates no text (`text-embedding-3`) doesn't.
 pub fn has_reasoning_options(api_id: &str) -> bool {
+    /// What Inspect reads as a model that isn't a language model.
+    const NOT_GENERATIVE: [&str; 7] = ["embedding", "whisper", "dall-e", "tts", "moderation", "image-1", "sora"];
     let name = api_id.to_lowercase();
     let o_and_digit = |s: &str| s.strip_prefix('o').is_some_and(|rest| rest.starts_with(|d: char| d.is_ascii_digit()));
     // `o3`, or a name without `gpt` that holds one (`azure-o3-mini`).
     let o_series = o_and_digit(&name) || (!name.contains("gpt") && name.char_indices().any(|(at, _)| o_and_digit(&name[at..])));
     let gpt_5 = gpt_major(&name).is_some_and(|major| major >= 5);
-    o_series || (gpt_5 && !name.contains("-chat")) || name.contains("codex")
+    let placed = gpt_5 || o_series || ["gpt", "codex", "deep-research"].iter().any(|token| name.contains(token));
+    let latest = !placed && !NOT_GENERATIVE.iter().any(|token| name.contains(token));
+    o_series || ((gpt_5 || latest) && !name.contains("-chat")) || name.contains("codex")
 }
 
 /// The major version in a name's `gpt-N` (Inspect's `openai_gpt_version`): one digit, so Azure's `gpt-35-turbo`
@@ -190,6 +200,15 @@ mod tests {
             assert_eq!(resolve(&format!("openai/{bare}")), openai(bare));
         }
         assert_eq!(resolve("openai/llama-3"), openai("llama-3"), "the prefix decides, whatever the id");
+        // A fine-tune's id and a name in capitals are OpenAI's too, sent as written.
+        for bare in ["ft:gpt-4.1-mini:acme::abc123", "GPT-5", "O3"] {
+            assert_eq!(resolve(bare), openai(bare), "{bare}");
+        }
+        assert_eq!(resolve("openai/ gpt-5"), openai("gpt-5"), "space around an id isn't part of it");
+        // A provider alone names no model.
+        for empty in ["openai/", "anthropic/", "openai/  "] {
+            assert_eq!(resolve(empty).unwrap_err().0, empty.trim(), "{empty}");
+        }
         // Names that only look like OpenAI's are Claude's.
         for bare in ["opus-5-5", "omni", "o", "gpt", "codex"] {
             assert_eq!(resolve(bare).unwrap().0, Provider::Anthropic, "{bare}");
@@ -244,7 +263,15 @@ mod tests {
             ("o3", true),
             ("o4-mini", true),
             ("codex-mini-latest", true),
-            ("llama-3", false),
+            // A name it can't place is the current frontier model's.
+            ("llama-3", true),
+            ("chat-latest", true),
+            ("my-deployment", true),
+            ("computer-use-preview", true),
+            ("text-embedding-3-large", false),
+            ("whisper-1", false),
+            ("o3-deep-research", true),
+            ("deep-research-preview", false),
         ] {
             assert_eq!(has_reasoning_options(name), reasons, "{name}");
         }
