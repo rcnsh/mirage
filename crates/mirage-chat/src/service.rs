@@ -5,7 +5,8 @@
 //! on the runtime the service was made on; what they do to the chat file (which waits on the
 //! store's lock, another process's too) runs on its blocking threads, so a slow or locked store
 //! never stalls the runtime's other tasks. A turn's messages are saved one by one, in the order the
-//! engine added them, and its end after the last of them.
+//! engine added them, and its end after the last of them; a message whose save failed goes with
+//! the turn's next save, so the file never skips one.
 //!
 //! The chat file is shared with other processes (the app, each `mirage chat` command), whose
 //! changes this service never publishes. Each chat file has a [revision](ChatService::revision),
@@ -830,13 +831,14 @@ impl Inner {
                 (Outcome::Failed(format!("panic: {why}")), None)
             });
             // The turn's sender is gone with it, so this ends once the last message is saved.
-            if let Err(e) = saver.await {
+            let unsaved = saver.await.unwrap_or_else(|e| {
                 tracing::error!("chat {chat_id} turn {node_id}: saving its messages stopped: {e}");
-            }
+                Vec::new()
+            });
             let (c, n) = (chat_id.clone(), node_id.clone());
             if let Err(e) = tokio::task::spawn_blocking({
                 let inner = inner.clone();
-                move || inner.finish(&c, &n, outcome, world.as_deref())
+                move || inner.finish(&c, &n, outcome, &unsaved, world.as_deref())
             })
             .await
             {
@@ -849,20 +851,23 @@ impl Inner {
     }
 
     /// Saves each message the turn adds, in the order it added them, one save per message.
-    async fn save_messages(self: Arc<Self>, chat_id: String, node_id: String, mut queue: mpsc::UnboundedReceiver<Added>) {
+    /// Messages whose save failed (a full or briefly read-only disk) go with the next save, so
+    /// the file never skips one; those still unsaved when the turn ends are returned, for its end
+    /// to save.
+    async fn save_messages(self: Arc<Self>, chat_id: String, node_id: String, mut queue: mpsc::UnboundedReceiver<Added>) -> Vec<Added> {
+        let mut unsaved = Vec::new();
         while let Some(added) = queue.recv().await {
-            let (c, n) = (chat_id.clone(), node_id.clone());
-            // A failed save leaves the message out of the file; the turn goes on, and its end says.
-            let _ = self
-                .blocking(move |inner| {
-                    inner.update_turn(&c, &n, |node| {
-                        node.messages.push(dump_message(&added.message));
-                        node.events = added.events;
-                        node.environment_digest = Some(added.digest);
-                    })
+            unsaved.push(added);
+            let (c, n, batch) = (chat_id.clone(), node_id.clone(), std::mem::take(&mut unsaved));
+            unsaved = self
+                .blocking(move |inner| match inner.update_turn(&c, &n, |node| add_messages(node, &batch)) {
+                    // A deleted chat's turn is stopping: nothing of it is saved again.
+                    Ok(()) | Err(ChatError::NotFound(_)) => Vec::new(),
+                    Err(_) => batch,
                 })
                 .await;
         }
+        unsaved
     }
 
     fn prepare(&self, chat_id: &str, node_id: &str) -> Result<(Arc<dyn Engine>, TurnContext), TurnError> {
@@ -930,11 +935,13 @@ impl Inner {
         }
     }
 
-    /// Saves how the turn ended. The caller drops its running mark after this. An end that can't
-    /// be saved still reaches subscribers: as `Gone` when the chat was deleted, else as
-    /// [`ChatEvent::Unsaved`], so no one waits for a node that will never change again.
-    fn finish(&self, chat_id: &str, node_id: &str, outcome: Outcome, world: Option<&World>) {
+    /// Saves how the turn ended, with the messages whose saves failed (`unsaved`). The caller
+    /// drops its running mark after this. An end that can't be saved still reaches subscribers:
+    /// as `Gone` when the chat was deleted, else as [`ChatEvent::Unsaved`], so no one waits for a
+    /// node that will never change again.
+    fn finish(&self, chat_id: &str, node_id: &str, outcome: Outcome, unsaved: &[Added], world: Option<&World>) {
         let saved = self.update_turn(chat_id, node_id, |node| {
+            add_messages(node, unsaved);
             match outcome {
                 Outcome::Done(turn) => {
                     node.stop_reason = turn.stop_reason;
@@ -963,6 +970,15 @@ impl Inner {
             let event = UnsavedTurn { chat: chat_id.to_owned(), node: node_id.to_owned(), error: format!("the turn ended but couldn't be saved: {e}") };
             self.publish_other(&mut state, chat_id, ChatEvent::Unsaved(Box::new(event)));
         }
+    }
+}
+
+/// Appends `added` to the turn's messages, with the web log as it was at the last of them.
+fn add_messages(node: &mut Node, added: &[Added]) {
+    node.messages.extend(added.iter().map(|a| dump_message(&a.message)));
+    if let Some(last) = added.last() {
+        node.events = last.events.clone();
+        node.environment_digest = Some(last.digest.clone());
     }
 }
 

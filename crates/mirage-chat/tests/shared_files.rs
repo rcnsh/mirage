@@ -269,3 +269,60 @@ fn a_store_locked_elsewhere_holds_up_only_the_saves() {
     assert_eq!(heard.recv_timeout(Duration::from_secs(10)).expect("the runtime stalled on the store's lock"), "an unrelated task ran while the store was locked");
     assert_eq!(heard.recv_timeout(Duration::from_secs(10)).expect("the turn ends once the lock is free"), "done");
 }
+
+/// Makes the chat folder read-only, adds a message, waits for its save to fail, makes the folder
+/// writable again, then adds a second message (when `second`) and ends, failing when `fails`.
+#[cfg(unix)]
+struct ReadOnlyWhileSaying {
+    chats: std::path::PathBuf,
+    second: bool,
+    fails: bool,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl Engine for ReadOnlyWhileSaying {
+    async fn turn(&self, ctx: mirage_chat::TurnContext, on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
+        use std::os::unix::fs::PermissionsExt;
+        let first = mirage_inspect::ChatMessage::assistant("said while the disk was read-only", Some(ctx.model.clone()));
+        std::fs::set_permissions(&self.chats, std::fs::Permissions::from_mode(0o555)).unwrap();
+        on_message(first.clone());
+        tokio::time::sleep(Duration::from_millis(500)).await; // its save fails meanwhile
+        std::fs::set_permissions(&self.chats, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut messages = vec![first];
+        if self.second {
+            let second = mirage_inspect::ChatMessage::assistant("said once it was writable", Some(ctx.model.clone()));
+            on_message(second.clone());
+            messages.push(second);
+        }
+        if self.fails {
+            return Err(mirage_chat::TurnError::new("ModelError", "down"));
+        }
+        Ok(mirage_chat::Turn { messages, stop_reason: Some("stop".into()), meta: Default::default() })
+    }
+}
+
+/// A message whose save failed (a full or briefly read-only disk) is saved with the turn's next
+/// save, a later message's or its end, in the order the turn added them, whether the turn then
+/// finishes or fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_whose_save_failed_is_saved_with_the_next_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let chats = dir.path().join("chats");
+    let engine = |second, fails| Arc::new(ReadOnlyWhileSaying { chats: chats.clone(), second, fails }) as Arc<dyn Engine>;
+    let cases = [(true, false, Status::Done), (false, false, Status::Done), (false, true, Status::Error)];
+    for (second, fails, status) in cases {
+        let app = service(dir.path(), vec![("direct", engine(second, fails))]);
+        let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+        let node = turn(&app, &chat.id, "hi").await;
+        let saved = &app.chat(&chat.id).unwrap().nodes[&node];
+        let texts: Vec<_> = saved.messages.iter().map(|m| m["content"].as_str().unwrap_or_default().to_owned()).collect();
+        let mut expected = vec!["said while the disk was read-only"];
+        if second {
+            expected.push("said once it was writable");
+        }
+        assert_eq!((saved.status, texts), (status, expected.iter().map(|s| (*s).to_owned()).collect()), "second message {second}, fails {fails}");
+    }
+}
