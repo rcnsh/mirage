@@ -127,3 +127,79 @@ pub(super) fn first_prompt(body: &Value) -> String {
     }
     String::new()
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_long_text_is_cut_and_says_how_much_went() {
+        assert_eq!(cut("abc", 3), "abc");
+        assert_eq!(cut("abcdé", 3), "abc… [2 more characters]");
+    }
+
+    #[test]
+    fn a_message_reads_as_one_turn_of_text() {
+        let m = json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "hmm"},
+            {"type": "text", "text": "Looking."},
+            {"type": "server_tool_use", "name": "web_search", "input": {"query": "q"}},
+            {"type": "web_search_tool_result", "content": [{"title": "T", "url": "https://x.org"}]},
+            {"type": "web_fetch_tool_result", "content": {"url": "https://y.org"}},
+            {"type": "image"}
+        ]});
+        let t = turn(&m, 10);
+        assert_eq!(t.role, "assistant");
+        assert_eq!(t.text, "Looking.\n[calls web_search {\"query\":\"q\"}]\n[search results: T <https://x.org>]\n[fetched https://y.org]\n[image]");
+        let result = json!({"role": "user", "content": [{"type": "tool_result", "content": [{"type": "text", "text": "0123456789abc"}]}]});
+        assert_eq!(turn(&result, 10).text, "[tool result: 0123456789… [3 more characters]]");
+        assert_eq!(turn(&json!({"role": "user", "content": "plain"}), 10).text, "plain");
+    }
+
+    #[test]
+    fn a_users_words_after_tool_results_are_a_turn_of_their_own() {
+        let both = json!({"role": "user", "content": [
+            {"type": "tool_result", "content": "page"},
+            {"type": "text", "text": "<system-reminder>x</system-reminder>"},
+            {"type": "text", "text": "now answer"}
+        ]});
+        let turns = history_turns(&both);
+        assert_eq!(turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["[tool result: page]\n<system-reminder>x</system-reminder>", "now answer"]);
+        // Only words, or only results: one turn.
+        assert_eq!(history_turns(&json!({"role": "user", "content": [{"type": "text", "text": "hi"}]})).len(), 1);
+        assert_eq!(history_turns(&json!({"role": "user", "content": [{"type": "tool_result", "content": "page"}]})).len(), 1);
+        // An assistant message is never split.
+        assert_eq!(history_turns(&json!({"role": "assistant", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "<b>"}]})).len(), 1);
+    }
+
+    #[test]
+    fn a_history_holds_only_users_and_assistants() {
+        assert_eq!(history_turn(Turn { role: "assistant".into(), text: "a".into() }), Ok(HistoryTurn { role: Role::Assistant, text: "a".into() }));
+        assert_eq!(history_turn(Turn { role: "system".into(), text: "s".into() }), Err(PromoteError::UnknownRole("system".into())));
+    }
+
+    #[test]
+    fn the_first_prompt_skips_tagged_context() {
+        let body = json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "<system-reminder>ctx</system-reminder>"}, {"type": "text", "text": "the question"}]},
+            {"role": "user", "content": "later"}
+        ]});
+        assert_eq!(first_prompt(&body), "the question");
+        assert_eq!(first_prompt(&json!({"messages": [{"role": "user", "content": "x".repeat(300)}]})).chars().count(), 200);
+        assert_eq!(first_prompt(&json!({"messages": [{"role": "assistant", "content": "no"}]})), "");
+    }
+
+    #[test]
+    fn a_side_call_is_a_one_message_call_without_client_tools_from_a_named_conversation() {
+        let claude = Who { connection: Some("c".into()), conversation: Some("x".into()) };
+        let one = |tools: serde_json::Value| json!({"messages": [{"role": "user", "content": "q"}], "tools": tools});
+        assert!(side_call(&claude, &one(json!([]))));
+        assert!(side_call(&claude, &one(json!([{"type": "web_search_20250305", "name": "web_search"}]))));
+        assert!(!side_call(&claude, &one(json!([{"name": "Bash", "input_schema": {}}]))), "the main loop sends its tools");
+        assert!(!side_call(&Who::connection(Some("c")), &one(json!([]))), "a client naming no conversation is on its latest");
+        let two = json!({"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]});
+        assert!(!side_call(&claude, &two));
+    }
+}
