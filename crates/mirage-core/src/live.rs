@@ -11,7 +11,7 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use regex::Regex;
 
-use crate::render::html_to_document;
+use crate::render::{html_to_document, is_html};
 use crate::store::{PageRecord, SearchHit};
 
 /// A boxed, sendable future, so [`Live`] can be used as `Arc<dyn Live>`.
@@ -436,7 +436,7 @@ impl WebLive {
         if status != 200 {
             return with_type(PageRecord::status(url, status));
         }
-        if ctype == "text/html" || ctype == "application/xhtml+xml" {
+        if is_html(&ctype) {
             let Ok(html) = r.text().await else { return PageRecord::status(url, 0) };
             let (doc, title) = html_to_document(&html, &final_url);
             return with_type(PageRecord { html: Some(html), final_url: Some(final_url), ..PageRecord::ok(url, doc, title) });

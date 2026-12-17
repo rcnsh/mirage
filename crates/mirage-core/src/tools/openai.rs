@@ -78,7 +78,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::render::normalize_url;
+use crate::render::{is_html, normalize_url};
 use crate::urls::{urlsplit, urlunsplit};
 use crate::world::{Document, Fetched, ShownHit, World};
 
@@ -547,8 +547,10 @@ impl Page {
     fn of(document: &Document, asked: &str, respelled: bool) -> Page {
         let redirected = document.final_url.as_deref().filter(|to| !to.is_empty() && !same_page(to, asked)).map(str::to_string);
         let host = urlsplit(redirected.as_deref().unwrap_or(asked), "").map(|u| u.netloc.to_lowercase()).unwrap_or_default();
-        let (text, links) = if document.media_type == "text/html" { html_lines(&document.text, &host) } else { (document.text.lines().map(|line| line.trim_end().to_string()).collect(), Vec::new()) };
-        let title = header_title(&document.text).filter(|_| document.media_type == "text/html").or(document.title.as_deref()).unwrap_or_default().to_string();
+        // Whatever the renderer turned into its document form, XHTML included, not `text/html` alone.
+        let html = is_html(&document.media_type);
+        let (text, links) = if html { html_lines(&document.text, &host) } else { (document.text.lines().map(|line| line.trim_end().to_string()).collect(), Vec::new()) };
+        let title = header_title(&document.text).filter(|_| html).or(document.title.as_deref()).unwrap_or_default().to_string();
         let (mut lines, mut passages) = chunks(text);
         if respelled && redirected.is_none() {
             lines.insert(0, format!("URL: {asked}"));

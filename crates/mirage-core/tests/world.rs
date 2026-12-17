@@ -2154,6 +2154,26 @@ async fn web_run_says_where_a_page_redirected_to() {
     assert_eq!(opened.split_inclusive('\n').nth(2), recorded.split_inclusive('\n').nth(2), "and no line for the address, as recorded");
 }
 
+/// A page served as XHTML is rendered as an HTML page is, so a view shows it as one: its own
+/// title, its text respelled, and no document header.
+#[tokio::test]
+async fn web_run_shows_an_xhtml_page_as_an_html_page() {
+    let (_e, _d, world) = run_web();
+    let xhtml = "https://xhtml.example/";
+    let record = PageRecord { html: Some(EXAMPLE_HTML.into()), final_url: Some(xhtml.into()), content_type: Some("application/xhtml+xml; charset=utf-8".into()), ..PageRecord::ok(xhtml, "d", None) };
+    world.snapshot().put_page(&record).unwrap();
+    let html = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": EXAMPLE}]})).await;
+    let opened = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": xhtml}]})).await;
+    assert_eq!(opened, respelled(&html, &[(EXAMPLE, xhtml), ("Content type: text/html", "Content type: application/xhtml+xml")]));
+    assert!(
+        opened.starts_with("Example Domain (https://xhtml.example/)\n")
+            && opened.ends_with(
+                "Total lines: 1\nL0: This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\n"
+            ),
+        "{opened}"
+    );
+}
+
 /// A long page is shown a budget's worth at a time, in whole passages: from the top, around a
 /// line, or where a pattern matches.
 #[tokio::test]
