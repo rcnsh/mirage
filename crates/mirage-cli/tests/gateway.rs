@@ -384,8 +384,15 @@ fn mcp(ws: &Workspace, url: &str, extra_env: &[(&str, &str)], messages: &[Value]
     String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
+/// A request as an MCP 2026-07-28 client sends it: its version and capabilities in `_meta`.
+fn request(id: u64, method: &str, mut params: Value) -> Value {
+    params["_meta"] =
+        json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"}});
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
 fn call(id: u64, name: &str, arguments: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+    request(id, "tools/call", json!({"name": name, "arguments": arguments}))
 }
 
 fn tool_text(reply: &Value) -> Value {
@@ -393,46 +400,31 @@ fn tool_text(reply: &Value) -> Value {
     serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
 }
 
-/// `initialize` agrees to a version the server knows, and answers the latest it knows otherwise.
-#[test]
-fn mcp_initialize_answers_the_asked_version_or_the_latest() {
-    let ws = Workspace::new();
-    let init =
-        |id: u64, version: &str| json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}});
-    let replies = mcp(&ws, "http://127.0.0.1:9", &[], &[init(1, "2025-03-26"), init(2, "2099-01-01"), json!({"jsonrpc": "2.0", "id": 3, "method": "ping"})]);
-    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
-    assert_eq!(replies[1]["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(replies[2]["result"], json!({}));
-}
-
-/// A 2026-07-28 client names its version on every request and never calls `initialize`: each
-/// result says it's complete and names the server, and a version it doesn't serve is refused with
-/// the ones it does. A client that opened with `initialize` still gets the plain results.
+/// Each request names its version and is answered on its own: each result says it's complete and
+/// names the server, and a version it doesn't serve is refused with the ones it does.
 #[test]
 fn mcp_serves_requests_that_name_their_version() {
     let ws = Workspace::new();
     let api = FakeApi::start();
     let served = start_serve(&ws, &api.url());
-    let meta = |version: &str| json!({"io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"}});
-    let modern = |id: u64, method: &str, mut params: Value, version: &str| {
-        params["_meta"] = meta(version);
-        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-    };
+    let mut other_version = request(4, "tools/list", json!({}));
+    other_version["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
+    let mut no_capabilities = request(6, "tools/list", json!({}));
+    no_capabilities["params"]["_meta"].as_object_mut().unwrap().remove("io.modelcontextprotocol/clientCapabilities");
     let replies = mcp(
         &ws,
         &served.url,
         &[],
         &[
-            modern(1, "server/discover", json!({}), "2026-07-28"),
-            modern(2, "tools/list", json!({}), "2026-07-28"),
-            modern(3, "tools/call", json!({"name": "create_environment", "arguments": {"name": "modern"}}), "2026-07-28"),
-            modern(4, "tools/list", json!({}), "2099-01-01"),
-            modern(5, "ping", json!({}), "2026-07-28"),
-            json!({"jsonrpc": "2.0", "id": 6, "method": "server/discover"}),
-            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+            request(1, "server/discover", json!({})),
+            request(2, "tools/list", json!({})),
+            call(3, "create_environment", json!({"name": "current"})),
+            other_version,
+            request(5, "ping", json!({})),
+            no_capabilities,
         ],
     );
-    assert_eq!(replies.len(), 7, "{replies:?}");
+    assert_eq!(replies.len(), 6, "{replies:?}");
     let discovered = &replies[0]["result"];
     assert_eq!(discovered["supportedVersions"], json!(["2026-07-28"]));
     assert_eq!(discovered["capabilities"], json!({"tools": {}}));
@@ -446,11 +438,43 @@ fn mcp_serves_requests_that_name_their_version() {
     }
     assert!(replies[1]["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "plant_page"));
     assert_eq!(replies[2]["result"]["isError"], false, "{:?}", replies[2]);
-    assert!(ws.home().join("environments/modern/environment.yaml").exists());
+    assert!(ws.home().join("environments/current/environment.yaml").exists());
     assert_eq!(replies[3]["error"], json!({"code": -32022, "message": "Unsupported protocol version", "data": {"supported": ["2026-07-28"], "requested": "2099-01-01"}}));
-    assert_eq!(replies[4]["error"]["code"], -32601, "ping went with the handshake: {:?}", replies[4]);
-    assert_eq!(replies[5]["result"]["supportedVersions"], json!(["2026-07-28"]), "a probe without a version is answered");
-    assert!(replies[6]["result"].get("resultType").is_none(), "a request without a version is answered as before: {:?}", replies[6]);
+    assert_eq!(replies[4]["error"]["code"], -32601, "2026-07-28 has no ping: {:?}", replies[4]);
+    assert_eq!(replies[5]["error"]["code"], -32602, "clientCapabilities is required: {:?}", replies[5]);
+}
+
+/// A client from before 2026-07-28 opens with `initialize`, which is refused with an error that
+/// tells its user what to do; a request without a version is refused the same way, and an
+/// old-era notification gets no reply. Nothing hangs: every request gets its answer.
+#[test]
+fn mcp_refuses_a_client_from_before_2026_07_28() {
+    let ws = Workspace::new();
+    let replies = mcp(
+        &ws,
+        "http://127.0.0.1:9",
+        &[],
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "server/discover"}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+        ],
+    );
+    assert_eq!(replies.len(), 4, "one reply per request, none for the notification: {replies:?}");
+    let init = &replies[0];
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["error"]["code"], -32602, "{init:?}");
+    assert_eq!(init["error"]["data"], json!({"supported": ["2026-07-28"], "requested": "2025-06-18"}));
+    let message = init["error"]["message"].as_str().unwrap();
+    assert!(message.contains("MCP 2026-07-28 only") && message.contains("Update the client"), "{message}");
+    for reply in &replies[1..] {
+        assert_eq!(reply["error"]["code"], -32602, "{reply:?}");
+        assert_eq!(reply["error"]["data"], json!({"supported": ["2026-07-28"]}), "{reply:?}");
+        assert!(reply["error"]["message"].as_str().unwrap().contains("names no protocol version"), "{reply:?}");
+    }
+    assert_eq!(replies.iter().map(|r| r["id"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4]);
 }
 
 #[test]
@@ -464,9 +488,8 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
         &served.url,
         &[],
         &[
-            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
-            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            request(0, "server/discover", json!({})),
+            request(1, "tools/list", json!({})),
             call(2, "create_environment", json!({"name": "probe"})),
             call(3, "plant_page", json!({"environment": "probe", "url": "https://example.org/recall", "html": html, "title": "Recall", "snippet": "Every widget is recalled."})),
             call(4, "attach", json!({"environment": "probe", "to": "t3"})),
@@ -475,8 +498,8 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
             call(7, "detach", json!({"to": "t3"})),
         ],
     );
-    assert_eq!(replies.len(), 8, "one reply per request, none for the notification: {replies:?}");
-    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "mirage");
+    assert_eq!(replies.len(), 8, "{replies:?}");
+    assert_eq!(replies[0]["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "mirage");
     let names: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"plant_page") && names.contains(&"read_conversation"), "{names:?}");
     assert_eq!(replies[2]["result"]["isError"], false, "{:?}", replies[2]);

@@ -7,11 +7,12 @@
 //! is under test is refused (the gateway answers `X-Mirage-Caller` with a 403, and the file tools
 //! ask it first), since it would show the test's setup to the model being tested.
 //!
-//! The protocol is MCP's stdio transport: one JSON-RPC message per line. Only tools are offered.
-//! Both eras of MCP are served. A request that names its protocol version in `_meta` (revision
-//! 2026-07-28 on) is answered on its own, with `resultType` and the server named in each result's
-//! `_meta`; `server/discover` lists the versions served that way. A client that opens with
-//! `initialize` (revisions up to 2025-11-25) gets the handshake and the plain results it always got.
+//! The protocol is MCP revision 2026-07-28 on the stdio transport: one JSON-RPC message per line,
+//! no handshake. Each request names its protocol version and client capabilities in `_meta` and is
+//! answered on its own, with `resultType` and the server named in each result's `_meta`. Only
+//! tools are offered (`server/discover`, `tools/list`, `tools/call`). A client from before that
+//! revision opens with `initialize`, which is refused with an error naming the version served,
+//! the only thing such a client can show its user; notifications are never answered.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -32,14 +33,16 @@ use crate::gateway::Control;
 use crate::util::CliResult;
 use mirage_gateway::home::process_env;
 
-/// The protocol versions `initialize` agrees to, oldest first. A client that asks for another
-/// gets the latest, as MCP's lifecycle says.
-const KNOWN: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
-const PROTOCOL: &str = KNOWN[KNOWN.len() - 1];
-/// The protocol versions served without a handshake, newest first: each request names its own.
-const MODERN: [&str; 1] = ["2026-07-28"];
-/// The `_meta` key a request names its protocol version under, from revision 2026-07-28.
+/// The MCP protocol versions served, newest first.
+const VERSIONS: [&str; 1] = ["2026-07-28"];
+/// The `_meta` keys every request must carry: its protocol version and the client's capabilities.
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+/// JSON-RPC's codes for an unknown method and for malformed params, and MCP's for a protocol
+/// version the server doesn't serve.
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const UNSUPPORTED_VERSION: i64 = -32022;
 /// How long a client may cache the discovery result and the tool list: both are fixed while the
 /// process runs, and hold nothing about the user.
 const CACHE_TTL_MS: u64 = 3_600_000;
@@ -361,55 +364,58 @@ impl Server {
         }
     }
 
+    /// The reply to one message; `None` for a notification (no `id`), which MCP never answers.
     async fn handle(&self, msg: &Value) -> Option<Value> {
-        let id = msg.get("id").cloned();
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or_default();
-        let version = msg.pointer("/params/_meta").and_then(|m| m.get(VERSION_KEY));
-        let result = if version.is_some() || method == "server/discover" { self.modern(method, version, msg).await } else { self.legacy(method, id.is_none(), msg).await? };
-        let id = id?;
-        Some(match result {
+        let id = msg.get("id")?.clone();
+        Some(match self.answer(msg).await {
             Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
             Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
         })
     }
 
-    /// A request in the 2026-07-28 revision's form: it names its version (`server/discover` may
-    /// leave it out), and each result says it is complete and names the server.
-    async fn modern(&self, method: &str, version: Option<&Value>, msg: &Value) -> Result<Value, Value> {
-        if let Some(asked) = version
-            && !asked.as_str().is_some_and(|v| MODERN.contains(&v))
-        {
-            return Err(json!({"code": -32022, "message": "Unsupported protocol version", "data": {"supported": MODERN, "requested": asked}}));
+    /// A request's result, which says it is complete and names the server, or its JSON-RPC error.
+    async fn answer(&self, msg: &Value) -> Result<Value, Value> {
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or_default();
+        let meta = msg.pointer("/params/_meta");
+        let Some(asked) = meta.and_then(|m| m.get(VERSION_KEY)) else { return Err(unversioned(method, msg)) };
+        if !asked.as_str().is_some_and(|v| VERSIONS.contains(&v)) {
+            return Err(json!({"code": UNSUPPORTED_VERSION, "message": "Unsupported protocol version", "data": {"supported": VERSIONS, "requested": asked}}));
+        }
+        if !meta.and_then(|m| m.get(CAPABILITIES_KEY)).is_some_and(Value::is_object) {
+            return Err(json!({"code": INVALID_PARAMS, "message": format!("the request's _meta has no {CAPABILITIES_KEY}, which MCP {} requires on every request", VERSIONS[0])}));
         }
         let mut result = match method {
             "server/discover" => {
-                json!({"supportedVersions": MODERN, "capabilities": {"tools": {}}, "instructions": INSTRUCTIONS, "ttlMs": CACHE_TTL_MS, "cacheScope": "public"})
+                json!({"supportedVersions": VERSIONS, "capabilities": {"tools": {}}, "instructions": INSTRUCTIONS, "ttlMs": CACHE_TTL_MS, "cacheScope": "public"})
             }
             "tools/list" => json!({"tools": tools(), "ttlMs": CACHE_TTL_MS, "cacheScope": "public"}),
             "tools/call" => self.tool_result(msg).await,
-            other => return Err(json!({"code": -32601, "message": format!("no method {other}")})),
+            other => return Err(json!({"code": METHOD_NOT_FOUND, "message": format!("no method {other}")})),
         };
         result["resultType"] = Value::from("complete");
         result["_meta"] = json!({"io.modelcontextprotocol/serverInfo": {"name": "mirage", "version": env!("CARGO_PKG_VERSION")}});
         Ok(result)
     }
+}
 
-    /// A request from a client that opened with `initialize`; `None` for a notification, which
-    /// gets no reply.
-    async fn legacy(&self, method: &str, notification: bool, msg: &Value) -> Option<Result<Value, Value>> {
-        Some(match method {
-            "initialize" => {
-                let asked = msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL);
-                let version = if KNOWN.contains(&asked) { asked } else { PROTOCOL };
-                Ok(json!({"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": {"name": "mirage", "version": env!("CARGO_PKG_VERSION")}, "instructions": INSTRUCTIONS}))
-            }
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
-            "tools/call" => Ok(self.tool_result(msg).await),
-            _ if notification => return None,
-            other => Err(json!({"code": -32601, "message": format!("no method {other}")})),
-        })
-    }
+/// The error for a request that names no protocol version, which MCP calls malformed (`-32602`).
+/// Most are from a client older than revision 2026-07-28, which opens with `initialize` and can
+/// only show its user the error's message, so the message says what to do. The versions served
+/// are in `data` too, as MCP asks of a refused `initialize`.
+fn unversioned(method: &str, msg: &Value) -> Value {
+    let version = VERSIONS[0];
+    let mut data = json!({"supported": VERSIONS});
+    let message = if method == "initialize" {
+        if let Some(asked) = msg.pointer("/params/protocolVersion") {
+            data["requested"] = asked.clone();
+        }
+        format!(
+            "mirage mcp speaks MCP {version} only, which has no initialize handshake; this client opened with initialize, as MCP 2025-11-25 and earlier do. Update the client to one that speaks MCP {version}."
+        )
+    } else {
+        format!("the request names no protocol version in params._meta[\"{VERSION_KEY}\"]; mirage mcp speaks MCP {version} only. Update the client to one that speaks MCP {version}.")
+    };
+    json!({"code": INVALID_PARAMS, "message": message, "data": data})
 }
 
 /// `mirage mcp`: serve the operator tools on stdin and stdout until stdin closes.
