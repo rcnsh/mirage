@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn the_menu_follows_the_gateway() {
-        let mut info = GatewayInfo { phase: Phase::Running, port: 8790, proxy_port: Some(8791), armed: 2, upstream: String::new() };
+        let mut info = GatewayInfo { phase: Phase::Running, armed: 2, ..GatewayInfo::starting(8790, Some(8791)) };
         let ids = |items: &[TrayItem]| items.iter().filter_map(|i| if let TrayItem::Action { id, .. } = i { Some(id.clone()) } else { None }).collect::<Vec<_>>();
         let m = menu(&info);
         assert_eq!(ids(&m), ["status", "open", "copy-env", "pause", "settings", "quit"]);

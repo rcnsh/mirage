@@ -352,6 +352,86 @@ fn connections_app() -> App {
     app
 }
 
+/// The app with the gateway started (free local ports, no proxy) on whatever `gateway.json`
+/// `prepare` leaves in the home.
+fn gateway_app_on(prepare: impl FnOnce(&Path)) -> App {
+    let mut settings = Settings::default();
+    settings.gateway.port = free_port();
+    settings.gateway.proxy_port = 0;
+    let mut app = App::new(settings, (1280.0, 800.0), Screen::About);
+    prepare(app.home());
+    app.backend.start_gateway().unwrap();
+    app.act(|s| {
+        s.on_tick();
+    });
+    assert!(app.rt.state.gw.running(), "{:?}", app.rt.state.gw);
+    app
+}
+
+const PROBLEM_ROWS: [&str; 3] = ["gw-moved-0", "gw-not-saving", "gw-save-failed"];
+
+#[test]
+fn a_healthy_gateway_json_shows_no_problem() {
+    let app = gateway_app_on(|home| std::fs::write(home.join("gateway.json"), r#"{"connections": [{"name": "a", "created": 0.0}]}"#).unwrap());
+    assert_eq!(app.rt.state.gw.problems, []);
+    for key in PROBLEM_ROWS {
+        assert!(app.rt.find(key).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn a_damaged_gateway_json_says_where_it_went_until_dismissed_across_restarts() {
+    let mut app = gateway_app_on(|home| std::fs::write(home.join("gateway.json"), "{ not json").unwrap());
+    let [mirage_gateway::GatewayProblem::MovedAside { moved_to, .. }] = app.rt.state.gw.problems.as_slice() else { panic!("{:?}", app.rt.state.gw.problems) };
+    let moved_to = moved_to.clone();
+    assert_eq!(std::fs::read_to_string(&moved_to).unwrap(), "{ not json");
+    assert!(app.rt.find("gw-moved-0").is_some());
+    assert!(app.texts().iter().any(|t| t.contains(&moved_to) && t.contains("started without them")), "{:?}", app.texts());
+    // A restart (a new port) starts a gateway that finds nothing wrong; the row stays until the
+    // user dismisses it.
+    let mut moved = app.backend.settings();
+    moved.gateway.port = free_port();
+    app.backend.apply_settings(moved).unwrap();
+    app.act(|s| {
+        s.on_tick();
+    });
+    assert!(app.rt.state.gw.running());
+    assert!(app.rt.find("gw-moved-0").is_some(), "kept across the restart");
+    app.click("gw-moved-0-dismiss");
+    app.act(|s| {
+        s.on_tick();
+    });
+    assert!(app.rt.find("gw-moved-0").is_none(), "dismissed for good");
+}
+
+#[test]
+fn a_gateway_json_that_cant_be_moved_says_changes_arent_saved() {
+    // A folder in its place: unreadable as a file and immovable by a hard link everywhere, root included.
+    let app = gateway_app_on(|home| std::fs::create_dir_all(home.join("gateway.json").join("inside")).unwrap());
+    assert!(matches!(app.rt.state.gw.problems.as_slice(), [mirage_gateway::GatewayProblem::NotSaving { .. }]), "{:?}", app.rt.state.gw.problems);
+    assert!(app.rt.find("gw-not-saving").is_some());
+    assert!(app.rt.find("gw-not-saving-dismiss").is_none(), "it lasts while it is so");
+    assert!(app.texts().iter().any(|t| t.contains("won't save changes")), "{:?}", app.texts());
+}
+
+#[test]
+fn a_failed_save_shows_until_a_later_one_lands() {
+    let mut app = gateway_app_on(|_| {});
+    let file = app.home().join("gateway.json");
+    std::fs::create_dir_all(file.join("inside")).unwrap(); // nothing can replace a folder with a file in it
+    app.backend.connection_add("a").unwrap();
+    app.act(|s| {
+        s.on_tick();
+    });
+    assert!(app.rt.find("gw-save-failed").is_some(), "{:?}", app.rt.state.gw.problems);
+    std::fs::remove_dir_all(&file).unwrap();
+    app.backend.connection_add("b").unwrap();
+    app.act(|s| {
+        s.on_tick();
+    });
+    assert!(app.rt.find("gw-save-failed").is_none(), "{:?}", app.rt.state.gw.problems);
+}
+
 fn setup_of(app: &App) -> Option<Result<mirage_app::backend::ClientSetup, String>> {
     app.rt.state.connections.setup.clone()
 }

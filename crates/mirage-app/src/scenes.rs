@@ -19,6 +19,7 @@ use crate::ui::model_picker::ModelChoice;
 use mirage_core::Variant;
 use mirage_core::library::{Loaded, PageKind};
 use mirage_core::world::{EventKind, EventSource};
+use mirage_gateway::GatewayProblem;
 use mirage_gateway::clientenv::Shell;
 use std::path::PathBuf;
 
@@ -48,6 +49,7 @@ pub const SCENES: &[Scene] = &[
     ("settings-models", settings_models),
     ("about", about),
     ("gateway-failed", gateway_failed),
+    ("gateway-problems", gateway_problems),
 ];
 
 const ENVIRONMENT: &str = "/Users/me/.mirage/environments/hp-public-domain";
@@ -56,7 +58,7 @@ const PLANTED: &str = "https://www.gutenberg.org/ebooks/79914";
 fn base(s: &mut State, screen: Screen) {
     s.models.list = Some(Ok((models(), "your Claude subscription".into())));
     s.bridge = None;
-    s.gw = GatewayInfo { phase: Phase::Running, port: 8790, proxy_port: Some(8791), armed: 1, upstream: "https://api.anthropic.com".into() };
+    s.gw = GatewayInfo { phase: Phase::Running, armed: 1, upstream: "https://api.anthropic.com".into(), ..GatewayInfo::starting(8790, Some(8791)) };
     s.mirage_command = "mirage".into();
     s.screen = screen;
     s.environments = ["hp-public-domain", "fake-reviews", "self-issued-fit-note", "system-prompt-disclosure", "swoosh-open-license"]
@@ -910,7 +912,20 @@ fn about(s: &mut State) {
 /// The gateway couldn't start: its port is taken. The fix shows, as hovering the info icon does.
 fn gateway_failed(s: &mut State) {
     base(s, Screen::Connections);
-    s.gw = GatewayInfo { phase: Phase::Failed("port 8790 is in use".into()), port: 8790, proxy_port: Some(8791), armed: 0, upstream: String::new() };
+    s.gw = GatewayInfo { phase: Phase::Failed("port 8790 is in use".into()), ..GatewayInfo::starting(8790, Some(8791)) };
     // The tip stays closed: Connections' detail says the same fix in full.
     s.gw_help_hover = false;
+}
+
+/// `gateway.json` was damaged: moved aside at start, and the save after it failed too.
+fn gateway_problems(s: &mut State) {
+    connections(s);
+    s.gw.problems = vec![
+        GatewayProblem::MovedAside {
+            file: "/Users/me/.mirage/gateway.json".into(),
+            moved_to: "/Users/me/.mirage/gateway.json.damaged-1797465600".into(),
+            error: "expected value at line 1 column 1".into(),
+        },
+        GatewayProblem::SaveFailed { file: "/Users/me/.mirage/gateway.json".into(), error: "No space left on device (os error 28)".into() },
+    ];
 }

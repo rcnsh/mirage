@@ -45,6 +45,8 @@ The Run sheet opens from Run… on an environment, New run… on Jobs or Run an 
 
 The bar at the top of every screen shows the gateway in one line: `running on :8790 · proxy :8791`, `paused`, or `not running: port 8790 is in use`. When it isn't running, hovering its ⓘ shows the fix, and the bar has Retry (or Resume) and a link to Settings.
 
+Under that line the bar says when your saved connections and rules (`~/.mirage/gateway.json`) are in trouble, with the error and the paths. When the file couldn't be read, the gateway moves it aside to `gateway.json.damaged-<seconds>` and starts without them: the bar says where it went and how to get them back (quit Mirage, repair it and move it back), until you press Dismiss; a restart in between doesn't clear it. When it couldn't be moved either, nothing you change is saved, and when a save fails, changes since the last one are lost at the next restart or quit: those lines stay for as long as it is so (until you move the file out of the way and reopen Mirage, or until a later save lands).
+
 ## Settings
 
 Four tabs, each holding what uses it. Saved to `~/.mirage/settings.toml`:
@@ -148,7 +150,7 @@ crates/mirage-app/screenshots.sh
 target/debug/mirage-app --list-scenes      # every scene, stored or not
 ```
 
-Its `SHOTS` list is the one record of each stored file's scene, size and theme, and a test fails when `screenshots/` holds a file the list doesn't name or the list names a scene that doesn't exist. `screenshots/` keeps one per screen, the forked chat in dark mode, Connections while the gateway has failed (`gateway-failed.png`), and one per Settings tab: `settings.png` (General), `settings-gateway.png`, `settings-brave.png` (Web, with Brave Search picked before its key, `1280x1000` to show the whole tab) and `settings-models.png`. `environments.png` (`1280x900`) is taller so it shows the whole screen. Other scenes aren't stored, such as a run with blocked replies (`run-detail-blocked`), one with unscored samples (`run-detail-partial`) and a one-web run (`run-detail-one-web`); render one with `target/debug/mirage-app --snap <file> --scene <scene> --size 1280x800 --theme light --scale 1 --settle`.
+Its `SHOTS` list is the one record of each stored file's scene, size and theme, and a test fails when `screenshots/` holds a file the list doesn't name or the list names a scene that doesn't exist. `screenshots/` keeps one per screen, the forked chat in dark mode, Connections while the gateway has failed (`gateway-failed.png`), and one per Settings tab: `settings.png` (General), `settings-gateway.png`, `settings-brave.png` (Web, with Brave Search picked before its key, `1280x1000` to show the whole tab) and `settings-models.png`. `environments.png` (`1280x900`) is taller so it shows the whole screen. Other scenes aren't stored, such as a run with blocked replies (`run-detail-blocked`), one with unscored samples (`run-detail-partial`) a one-web run (`run-detail-one-web`) and the gateway bar with a moved-aside `gateway.json` and a failing save (`gateway-problems`); render one with `target/debug/mirage-app --snap <file> --scene <scene> --size 1280x800 --theme light --scale 1 --settle`.
 
 ## Rune pin
 

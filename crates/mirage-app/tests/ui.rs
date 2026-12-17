@@ -335,6 +335,26 @@ fn a_running_gateway_shows_its_ports_and_no_fix() {
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("running on :8790 · proxy :8791 · 1 rule armed")));
     assert!(rt.find("gw-help").is_none());
     assert!(rt.find("gw-resume").is_none());
+    for key in ["gw-moved-0", "gw-not-saving", "gw-save-failed"] {
+        assert!(rt.find(key).is_none(), "{key}: nothing is wrong");
+    }
+}
+
+#[test]
+fn a_moved_aside_file_can_be_dismissed_and_a_failing_save_stays() {
+    let mut rt = scene("gateway-problems", false);
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    assert!(texts(&rt).iter().any(|t| t.contains("moved the file to /Users/me/.mirage/gateway.json.damaged-1797465600")), "{:?}", texts(&rt));
+    assert!(rt.find("gw-save-failed").is_some());
+    let (_, bar_y) = rt.find("gw-status").unwrap();
+    let (_, moved_y) = rt.find("gw-moved-0").unwrap();
+    let (_, screen_y) = rt.find("screen").unwrap();
+    assert!(bar_y < moved_y && moved_y < screen_y, "under the gateway line, above the screen");
+    rt.click("gw-moved-0-dismiss");
+    rt.frame(DT);
+    assert!(rt.find("gw-moved-0").is_none(), "dismissed");
+    assert!(rt.find("gw-save-failed").is_some(), "saving still fails, so that stays");
+    assert!(rt.find("gw-save-failed-dismiss").is_none(), "and can't be dismissed");
 }
 
 #[test]

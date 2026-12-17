@@ -69,6 +69,8 @@ pub struct State {
     pub mirage_command: String,
     /// The pointer is on the top bar's info icon, so its tip shows.
     pub gw_help_hover: bool,
+    /// Where each moved-aside `gateway.json` the user dismissed from the top bar went.
+    pub gw_dismissed: HashSet<String>,
     /// The breadcrumb link under the pointer (its key), which brightens.
     pub crumb_hover: Option<String>,
     /// The right-click menu open on a job, environment, run, conversation, page, call or message
@@ -322,6 +324,7 @@ impl State {
             bridge,
             gw,
             gw_help_hover: false,
+            gw_dismissed: HashSet::new(),
             crumb_hover: None,
             menu: None,
             notice: None,

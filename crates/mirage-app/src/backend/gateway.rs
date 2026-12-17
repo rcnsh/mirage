@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex, RwLock};
 
-use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle, Rule, StartError};
+use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle, GatewayProblem, Rule, StartError};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,11 +27,15 @@ pub struct GatewayInfo {
     /// Rules armed now.
     pub armed: usize,
     pub upstream: String,
+    /// What went wrong with `gateway.json`: every file a start since launch moved aside (each is
+    /// over once it happened, so the bar lets the user dismiss it), then what the running gateway
+    /// reports now (saving off, a failed save), which lasts while it is so.
+    pub problems: Vec<GatewayProblem>,
 }
 
 impl GatewayInfo {
     pub fn starting(port: u16, proxy_port: Option<u16>) -> GatewayInfo {
-        GatewayInfo { phase: Phase::Starting, port, proxy_port, armed: 0, upstream: String::new() }
+        GatewayInfo { phase: Phase::Starting, port, proxy_port, armed: 0, upstream: String::new(), problems: Vec::new() }
     }
 
     pub fn running(&self) -> bool {
@@ -77,6 +81,9 @@ pub struct Supervisor {
     watcher: Mutex<Option<CancellationToken>>,
     /// The user's rules while no gateway runs (paused, failed, between restarts), to arm on the next start.
     kept: Arc<Mutex<Vec<Rule>>>,
+    /// Each `gateway.json` a start since launch moved aside, kept across restarts: the gateway
+    /// that moved it reports it only while it runs.
+    moved: Mutex<Vec<GatewayProblem>>,
 }
 
 fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
@@ -85,15 +92,24 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 
 impl Supervisor {
     pub fn new(port: u16, proxy_port: Option<u16>) -> Supervisor {
-        Supervisor { slot: Arc::default(), gateway: Arc::default(), info: Arc::new(RwLock::new(GatewayInfo::starting(port, proxy_port))), watcher: Mutex::new(None), kept: Arc::default() }
+        Supervisor {
+            slot: Arc::default(),
+            gateway: Arc::default(),
+            info: Arc::new(RwLock::new(GatewayInfo::starting(port, proxy_port))),
+            watcher: Mutex::new(None),
+            kept: Arc::default(),
+            moved: Mutex::default(),
+        }
     }
 
-    /// The state now; `armed` and `upstream` are read from the gateway.
+    /// The state now; `armed`, `upstream` and the problems that last are read from the gateway.
     pub fn info(&self) -> GatewayInfo {
         let mut info = self.info.read().unwrap_or_else(|e| e.into_inner()).clone();
+        info.problems = lock(&self.moved).clone();
         if let Some(g) = self.gateway() {
             info.armed = g.rules().len();
             info.upstream = g.upstream();
+            info.problems.extend(g.problems().into_iter().filter(|p| !matches!(p, GatewayProblem::MovedAside { .. })));
         }
         info
     }
@@ -115,16 +131,17 @@ impl Supervisor {
             Ok(h) => h,
             Err(e) => {
                 let why = start_error(&e);
-                *write(&self.info) = GatewayInfo { phase: Phase::Failed(why.clone()), port, proxy_port, armed: 0, upstream };
+                *write(&self.info) = GatewayInfo { phase: Phase::Failed(why.clone()), upstream, ..GatewayInfo::starting(port, proxy_port) };
                 return Err(why);
             }
         };
+        lock(&self.moved).extend(handle.gateway().problems().into_iter().filter(|p| matches!(p, GatewayProblem::MovedAside { .. })));
         for r in rearm {
             let _ = handle.arm(&r.environment, r.variant, r.session.as_deref(), None);
         }
         lock(&self.kept).clear();
         on_started(&handle);
-        let info = GatewayInfo { phase: Phase::Running, port: handle.addr().port(), proxy_port: handle.proxy_addr().map(|a| a.port()), armed: 0, upstream };
+        let info = GatewayInfo { phase: Phase::Running, upstream, ..GatewayInfo::starting(handle.addr().port(), handle.proxy_addr().map(|a| a.port())) };
         *write(&self.gateway) = Some(handle.gateway());
         *self.slot.lock().await = Some(handle);
         *write(&self.info) = info;

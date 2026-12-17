@@ -16,6 +16,7 @@ use crate::settings::OnClose;
 use crate::state::{Screen, State};
 use crate::theme;
 use crate::ui;
+use mirage_gateway::GatewayProblem;
 
 /// Wide enough for the longest screen name ("Environments") at the default text size.
 const TITLE_WIDTH: f32 = 160.0;
@@ -92,7 +93,7 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if failed {
         line = line.child(Button::new("Settings").variant(ButtonVariant::Ghost).on_press(|s: &mut State| screens::settings::open(s, screens::settings::Tab::Gateway)).build(k).key("gw-settings"));
     }
-    let mut bar = rune::col().key("gw-bar").w_full().px(16.0).py(8.0).gap(6.0).fill(k.c.bg_base).border(1.0, k.c.border_weak).child(line);
+    let mut bar = rune::col().key("gw-bar").w_full().px(16.0).py(8.0).gap(6.0).fill(k.c.bg_base).border(1.0, k.c.border_weak).child(line).children(problem_rows(s, k));
     if let Some(n) = &s.notice {
         bar = bar.child(
             row()
@@ -105,6 +106,53 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
     bar
+}
+
+/// What went wrong with `gateway.json`, a row each under the gateway line. A file moved aside is
+/// over once it happened, so its row has Dismiss, like a notice; saving off or failing lasts while
+/// it is so, so its row stays until the gateway reports it no more.
+fn problem_rows(s: &State, k: &Kit) -> Vec<El> {
+    let mut rows = Vec::new();
+    let mut moved = 0;
+    for p in &s.gw.problems {
+        let text = problem_text(p);
+        match p {
+            GatewayProblem::MovedAside { moved_to, .. } => {
+                let key = format!("gw-moved-{moved}");
+                moved += 1;
+                if s.gw_dismissed.contains(moved_to) {
+                    continue;
+                }
+                let dismissed = moved_to.clone();
+                let dismiss = Button::new("Dismiss").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| {
+                    s.gw_dismissed.insert(dismissed.clone());
+                });
+                rows.push(
+                    row().key(key.clone()).w_full().gap(8.0).items_center().child(rune::col().grow(1.0).shrink().child(ui::warning(k, &text))).child(dismiss.build(k).key(format!("{key}-dismiss"))),
+                );
+            }
+            GatewayProblem::NotSaving { .. } => rows.push(row().key("gw-not-saving").w_full().child(ui::error(k, &text))),
+            GatewayProblem::SaveFailed { .. } => rows.push(row().key("gw-save-failed").w_full().child(ui::error(k, &text))),
+        }
+    }
+    rows
+}
+
+/// What a `gateway.json` problem means for the user, and what they can do about it.
+fn problem_text(p: &GatewayProblem) -> String {
+    match p {
+        GatewayProblem::MovedAside { file, moved_to, error } => format!(
+            "Mirage couldn't read your saved connections and rules ({error}), so it started without them and moved the file to {moved_to}. To get them back, quit Mirage, repair that file and move it back to {file}, replacing what was saved since."
+        ),
+        GatewayProblem::NotSaving { file, error, move_error } => format!(
+            "Mirage couldn't read your saved connections and rules from {file} ({error}) or move the file aside ({move_error}), so it started without them and won't save changes. Move that file out of the way, then quit and reopen Mirage."
+        ),
+        GatewayProblem::SaveFailed { file, error } => {
+            format!(
+                "Mirage couldn't save your connections and rules to {file} ({error}), so changes since its last save are lost when the gateway restarts or Mirage quits. It tries again with your next change."
+            )
+        }
+    }
 }
 
 /// The dot's colour, the status, and when it isn't running, how to fix it.
@@ -222,14 +270,20 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
                 };
                 let just_started = now && !started;
                 started = now;
-                ticker.post(move |s, _| {
+                ticker.post(move |s, tx| {
                     if just_started {
                         s.load_all();
                         if let Some(b) = s.backend().cloned() {
                             screens::settings::refresh_from(&mut s.settings, &b);
                         }
                     }
-                    s.on_tick() || just_started
+                    let problems = s.gw.problems.len();
+                    let changed = s.on_tick();
+                    if s.gw.problems.len() != problems {
+                        // A problem row comes or goes under the gateway line: glide, as a notice does.
+                        tx.animated();
+                    }
+                    changed || just_started
                 });
             }
         });
