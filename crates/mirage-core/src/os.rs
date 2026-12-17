@@ -155,11 +155,16 @@ fn temp_beside(path: &Path, private: bool, bytes: &[u8]) -> std::io::Result<temp
     Ok(tmp)
 }
 
-/// Renames `tmp` over `path`; on failure the temp file goes when `tmp` drops.
+/// Renames `tmp` over `path`, removing the temp file when the rename fails.
+///
+/// The temp file is kept before the rename, not after: on Windows `keep` clears the file's
+/// temporary attribute by its path, which is gone once it is renamed (and the attribute would
+/// otherwise stay on the renamed file).
 fn replace(tmp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
-    let tmp = tmp.into_temp_path();
-    std::fs::rename(&tmp, path)?;
-    tmp.keep().map(drop).map_err(|e| e.error)
+    let tmp = tmp.into_temp_path().keep().map_err(|e| e.error)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Opens `url` in the default browser.
