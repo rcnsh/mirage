@@ -882,10 +882,12 @@ fn autolink(chars: &[char]) -> Option<String> {
     Some(chars[1..close].iter().collect::<String>()).filter(|target| is_web_url(target))
 }
 
+/// The furthest a link's text, its address or its title runs.
+const FAR: usize = 2048;
+
 /// The Markdown link whose `[` is at `open`: its text, its target, and where it ends. Its text
 /// stays within a paragraph and its target on a line, so a stray bracket isn't read as one.
 fn link_at(chars: &[char], open: usize) -> Option<(String, String, usize)> {
-    const FAR: usize = 2048;
     let (mut depth, mut close) = (0usize, None);
     for (i, &c) in chars.iter().enumerate().skip(open).take(FAR) {
         match c {
@@ -902,26 +904,63 @@ fn link_at(chars: &[char], open: usize) -> Option<(String, String, usize)> {
         }
     }
     let close = close.filter(|&close| chars.get(close + 1) == Some(&'('))?;
-    let (mut depth, mut target_end, mut end) = (0usize, None, None);
-    for (i, &c) in chars.iter().enumerate().skip(close + 1).take(FAR) {
+    let (target, end) = target_at(chars, close + 1)?;
+    Some((chars[open + 1..close].iter().collect(), target, end))
+}
+
+/// The target of a link whose `(` is at `open`, and where the link ends: the form the renderer
+/// writes (`convert` in `markdown.rs`), read back. That is the address as the page gave it,
+/// then for a link with a title a space and the title in double quotes, each `"` in it written
+/// `\"`, then `)`. The renderer escapes nothing in the address, so the address is found by what
+/// it can't hold rather than by Markdown's rules:
+///
+/// - It may hold spaces, so a space alone doesn't end it. A space and a `"` start a title when
+///   the next bare `"` is the one before the `)`, which is the only way the renderer writes one,
+///   and whatever the title holds (a `)`, a line break) is the title's.
+/// - It may hold brackets (`…/Rust_(video_game)`), so it ends at the `)` that closes every `(`
+///   since the link's own. Where a `(` in it never closes, no `)` on the line does that, and it
+///   ends at the first `)`, which is before the next link's text begins (`](`).
+///
+/// It stays on a line.
+fn target_at(chars: &[char], open: usize) -> Option<(String, usize)> {
+    let target = |end: usize| chars[open + 1..end].iter().collect::<String>();
+    let (mut depth, mut first) = (0usize, None);
+    for (i, &c) in chars.iter().enumerate().skip(open).take(FAR) {
         match c {
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    end = Some(i);
-                    break;
+                    return Some((target(i), i + 1));
+                }
+                first = first.or(Some(i));
+            }
+            ' ' if chars.get(i + 1) == Some(&'"') => {
+                if let Some(end) = title_end(chars, i + 2) {
+                    return Some((target(i), end));
                 }
             }
-            '\n' => return None,
-            // A space ends the target; a title may follow it.
-            ' ' if target_end.is_none() => target_end = Some(i),
+            '\n' => break,
+            // The next link's text ends here: this one's address was over before it began.
+            ']' if chars.get(i + 1) == Some(&'(') => break,
             _ => {}
         }
     }
-    let end = end?;
-    let target: String = chars[close + 2..target_end.unwrap_or(end)].iter().collect();
-    Some((chars[open + 1..close].iter().collect(), target, end + 1))
+    first.map(|close| (target(close), close + 1))
+}
+
+/// Where a link ends whose title's text starts at `start`: after the `)` that follows the
+/// title's closing quote, the first `"` with no backslash before it. `None` when that quote
+/// isn't followed by `)` (the `"` at `start - 1` opened no title) or the paragraph ends first.
+fn title_end(chars: &[char], start: usize) -> Option<usize> {
+    for (i, &c) in chars.iter().enumerate().skip(start).take(FAR) {
+        match c {
+            '"' if chars[i - 1] != '\\' => return (chars.get(i + 1) == Some(&')')).then_some(i + 2),
+            '\n' if chars[i - 1] == '\n' => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -999,6 +1038,42 @@ mod tests {
             inline("[EPUB3\n★ Recommended](https://docs.example/e \"Download\")\n\n[a\n\nb](https://docs.example/x)", &mut links, "docs.example"),
             "【5†EPUB3 ★ Recommended】\n\n[a\n\nb](https://docs.example/x)"
         );
+    }
+
+    /// Whatever the renderer writes for a link is read back as that link: `markdown.rs` writes
+    /// the address as the page gave it, then a title in quotes, and escapes only the title's `"`.
+    #[test]
+    fn a_links_target_is_read_back_as_the_renderer_wrote_it() {
+        let read = |markdown: &str| {
+            let mut links = Vec::new();
+            (inline(markdown, &mut links, "docs.example"), links)
+        };
+        // A space is part of the address, not its end.
+        assert_eq!(
+            read("Get [the report](https://docs.example/annual report.html) now (it is long)."),
+            ("Get 【0†the report】 now (it is long).".to_string(), vec!["https://docs.example/annual report.html".to_string()])
+        );
+        // A title is the quoted text before the closing bracket, whatever it holds.
+        for title in [r#""Step 1) read""#, r#""say \"hi\") now""#, r#""a (b""#, "\"two\nlines\"", r#""""#] {
+            assert_eq!(read(&format!("Or [the FAQ](https://docs.example/faq {title}) first.")), ("Or 【0†the FAQ】 first.".to_string(), vec!["https://docs.example/faq".to_string()]), "{title}");
+        }
+        assert_eq!(read(r#"![chart](https://docs.example/c (1).png "Fig. 1) sales")"#), ("【0†Image: chart】".to_string(), vec!["https://docs.example/c (1).png".to_string()]));
+        // Brackets that pair are the address's, with or without a title after them.
+        assert_eq!(
+            read(r#"[a](https://docs.example/a_(b)) and [c](https://docs.example/c_(d) "T")."#),
+            ("【0†a】 and 【1†c】.".to_string(), vec!["https://docs.example/a_(b)".to_string(), "https://docs.example/c_(d)".to_string()])
+        );
+        // One that never closes ends at the first `)`, and the links after it keep their numbers and titles.
+        assert_eq!(
+            read(r#"And [Rust (game](https://docs.example/Rust_(game), then [the last](https://docs.example/last "Last"). The end."#),
+            ("And 【0†Rust (game】, then 【1†the last】. The end.".to_string(), vec!["https://docs.example/Rust_(game".to_string(), "https://docs.example/last".to_string()])
+        );
+        // Quoted words after a link are the page's text, and a quote that opens no title is the address's.
+        assert_eq!(read(r#"[a](https://docs.example/a) said "hi") twice"#).0, r#"【0†a】 said "hi") twice"#);
+        assert_eq!(read(r#"[a](https://docs.example/a "b c) d"#), (r#"【0†a】 d"#.to_string(), vec![r#"https://docs.example/a "b c"#.to_string()]));
+        // A target stays on its line, and a title in its paragraph.
+        assert_eq!(read("[a](https://docs.example/a\nb)").0, "[a](https://docs.example/a\nb)");
+        assert_eq!(read("[a](https://docs.example/a \"b\n\nc\")").0, "[a](https://docs.example/a \"b\n\nc\")");
     }
 
     #[test]

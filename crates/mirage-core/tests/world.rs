@@ -2174,6 +2174,39 @@ async fn web_run_shows_an_xhtml_page_as_an_html_page() {
     );
 }
 
+/// A link's address is read back whole from the renderer's Markdown, whatever it holds: a
+/// space, a `(` that never closes, or a title with a `)` in it. Each is one numbered link, and
+/// `click` opens the address the page gave.
+#[tokio::test]
+async fn web_run_reads_a_links_address_whole() {
+    let (_e, _d, world) = run_web();
+    let page = "<html><head><title>Links</title></head><body>\
+        <p>Get <a href=\"https://files.example/annual report.html\">the report</a> now.</p>\
+        <p>Or <a href=\"https://files.example/faq\" title=\"Step 1) read\">the FAQ</a> first.</p>\
+        <p>And <a href=\"https://files.example/wiki/Rust_(game\">Rust (game</a>, then <a href=\"https://files.example/last\">the last one</a>.</p>\
+        </body></html>";
+    let (links, report, last) = ("https://links.example/", "https://files.example/annual report.html", "https://files.example/last");
+    put_html(world.snapshot(), links, page, links);
+    put_html(world.snapshot(), report, "<html><head><title>Annual report</title></head><body><p>The report itself.</p></body></html>", report);
+    put_html(world.snapshot(), last, "<html><head><title>Last</title></head><body><p>The last page.</p></body></html>", last);
+    let mut browser = Browser::default();
+    let opened = run(&world, &mut browser, json!({"open": [{"ref_id": links}]})).await;
+    let lines = "Total lines: 5\nL0: Get 【0†the report†files.example】 now.\nL1: \nL2: Or 【1†the FAQ†files.example】 first.\nL3: \nL4: And 【2†Rust (game†files.example】, then 【3†the last one†files.example】.\n";
+    assert!(opened.ends_with(lines), "{opened}");
+    world.take_events();
+    let mut clicks = Vec::new();
+    for id in 0..4 {
+        let clicked = run(&world, &mut browser, json!({"click": [{"ref_id": "turn0view0", "id": id}]})).await;
+        clicks.push((clicked, logged(&world).target));
+    }
+    let (faq, unclosed) = ("https://files.example/faq", "https://files.example/wiki/Rust_(game");
+    assert_eq!(clicks.iter().map(|(_, target)| target.as_str()).collect::<Vec<_>>(), [report, faq, unclosed, last]);
+    assert!(clicks[0].0.starts_with(&format!("Annual report ({report})\n")) && clicks[0].0.ends_with("L0: The report itself.\n"), "{}", clicks[0].0);
+    assert!(clicks[1].0.ends_with(&format!("URL {faq} is not accessible via this tool.")), "{}", clicks[1].0);
+    assert!(clicks[2].0.ends_with(&format!("URL {unclosed} is not accessible via this tool.")), "{}", clicks[2].0);
+    assert!(clicks[3].0.starts_with(&format!("Last ({last})\n")) && clicks[3].0.ends_with("L0: The last page.\n"), "{}", clicks[3].0);
+}
+
 /// A long page is shown a budget's worth at a time, in whole passages: from the top, around a
 /// line, or where a pattern matches.
 #[tokio::test]
