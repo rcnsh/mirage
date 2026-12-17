@@ -35,6 +35,12 @@ impl StopReason {
             StopReason::Other(s) => s,
         }
     }
+
+    /// The reason a log spells `name`, read as a log is: a name this version doesn't know is kept
+    /// as written.
+    pub fn named(name: &str) -> StopReason {
+        StopReason::deserialize(Value::from(name)).unwrap_or_else(|_| StopReason::Other(name.to_owned()))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -177,6 +183,7 @@ mod tests {
         let reasons = [StopReason::Stop, StopReason::MaxTokens, StopReason::ModelLength, StopReason::ToolCalls, StopReason::ContentFilter, StopReason::Unknown, StopReason::Other("refusal".into())];
         for reason in reasons {
             assert_eq!(serde_json::to_value(&reason).unwrap(), reason.as_str());
+            assert_eq!(StopReason::named(reason.as_str()), reason, "named reads what as_str writes");
         }
     }
 

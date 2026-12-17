@@ -36,17 +36,10 @@ pub fn stop_reason(response: &Response) -> StopReason {
 }
 
 /// Inspect's stop reason for an API one, as Inspect's Anthropic provider maps it: `refusal` is
-/// `content_filter`, and a reason it doesn't map is `unknown`. The names are the ones
-/// [`mirage_model::StopReason::inspect`] gives.
+/// `content_filter`, and a reason it doesn't map is `unknown`. The mapping is
+/// [`mirage_model::StopReason::inspect`]'s, read as a typed reason.
 pub fn inspect_stop_reason(reason: &mirage_model::StopReason) -> StopReason {
-    use mirage_model::StopReason as Api;
-    match reason {
-        Api::EndTurn | Api::StopSequence => StopReason::Stop,
-        Api::ToolUse => StopReason::ToolCalls,
-        Api::MaxTokens => StopReason::MaxTokens,
-        Api::Refusal => StopReason::ContentFilter,
-        Api::PauseTurn | Api::ModelContextWindowExceeded | Api::Other(_) => StopReason::Unknown,
-    }
+    StopReason::named(reason.inspect())
 }
 
 /// A reply's `stop_details` as Inspect records them (`message_stop_details`, then `collect_stop_details`): the
