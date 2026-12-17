@@ -447,8 +447,6 @@ impl Backend {
     }
 }
 
-/// A turn of a conversation the gateway kept, as an eval's history replays it: a client's
-/// message is a user's or an assistant's, and any other can't be replayed.
 /// The search `settings` and the keys pick. Before the keys are read, a chosen search that needs
 /// one waits for it (its searches fail and nothing is recorded) rather than recording keyless
 /// results the user didn't choose.
