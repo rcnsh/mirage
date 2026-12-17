@@ -38,13 +38,13 @@ impl mirage_core::Live for NoWeb {
     }
 }
 
-/// The Claude Code engine for tests that start no Claude Code turn: a turn fails.
-struct NoClaudeCode;
+/// The Claude Code or Codex engine for tests that start no turn of that client's: a turn fails.
+struct NoClient;
 
 #[async_trait::async_trait]
-impl mirage_chat::Engine for NoClaudeCode {
+impl mirage_chat::Engine for NoClient {
     async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
-        Err(mirage_chat::TurnError::new("ClaudeCodeError", "these tests have no Claude Code"))
+        Err(mirage_chat::TurnError::new("ClientError", "these tests have no client to run"))
     }
 }
 
@@ -61,7 +61,8 @@ fn offline() -> Outside {
             }))
         }),
         web: Arc::new(|_| Arc::new(NoWeb)),
-        claude_code: Arc::new(|_, _, _| Arc::new(NoClaudeCode)),
+        claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
+        codex: Arc::new(|_, _, _| Arc::new(NoClient)),
         listen: Listen::InProcess,
         credentials: rune::credentials::Credentials::memory(),
         login_item: Arc::new(MemoryLoginItem::default()),

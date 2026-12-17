@@ -12,7 +12,7 @@ use mirage_model::Model;
 use serde_json::Value;
 
 use super::change::Web;
-use super::engines::{GatewayEngine, ProviderModels, SearchLive, SettingsModel};
+use super::engines::{ClientEngines, ProviderModels, SearchLive, SettingsModel};
 use super::{Backend, err, read, write};
 use crate::model::{ExportResult, ExportSample};
 
@@ -42,7 +42,7 @@ impl Backend {
     pub(super) fn replace_chats(&self, web: &Web) {
         let chats = {
             let _enter = self.0.rt.enter();
-            make_chats(self.home(), web, &self.0.model, &self.0.live, &self.0.claude)
+            make_chats(self.home(), web, &self.0.model, &self.0.live, &self.0.clients)
         };
         write(&self.0.chats, chats);
         self.0.chat_epoch.fetch_add(1, Ordering::SeqCst);
@@ -155,13 +155,12 @@ fn export_sample(s: &mirage_inspect::EvalSample) -> ExportSample {
 }
 
 /// The chat service on `web`, with the engines a chat can name: Direct on the app's model (every
-/// provider's models, each on its own client), and Claude Code through the gateway. The engine
-/// list is here and nowhere else: another gateway engine (Codex's) is one more entry, its
-/// [`GatewayEngine`] beside `claude`.
-pub(super) fn make_chats(home: &Path, web: &Web, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, claude: &Arc<GatewayEngine>) -> ChatService {
+/// provider's models, each on its own client), and the real clients through the gateway
+/// ([`ClientEngines`]: Claude Code and Codex). The engine list is here and nowhere else.
+pub(super) fn make_chats(home: &Path, web: &Web, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, clients: &ClientEngines) -> ChatService {
     let live = web.record.then(|| live.clone() as Arc<dyn Live>);
-    let engines: Vec<(String, Arc<dyn Engine>)> =
-        vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>))), (mirage_chat::engines::CLAUDE_CODE.into(), claude.clone() as Arc<dyn Engine>)];
+    let direct: (String, Arc<dyn Engine>) = (mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>)));
+    let engines: Vec<_> = std::iter::once(direct).chain(clients.named()).collect();
     ChatService::new(ServiceConfig { store: ChatStore::in_home(home), snapshot_dir: web.snapshots.clone(), live }, engines)
 }
 

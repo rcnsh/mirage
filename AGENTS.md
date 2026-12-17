@@ -118,6 +118,6 @@ Each fact lives in one file; every other file links to it instead of restating i
 
 ## Not built yet
 
-The hosted `web_search` tool, Chat Completions, and Codex as an operator (`docs/gateway.md`). The Codex chat engine in the app: `mirage_chat::CodexEngine` and `mirage chat new --engine codex` are built, and the app's chats still offer the direct and Claude Code engines only.
+The hosted `web_search` tool, Chat Completions, and Codex as an operator (`docs/gateway.md`). `mirage run` through a client (Claude Code, Codex) rather than the API.
 
 Later: promoting a mirage chat (not a gateway conversation) to an eval, a findings timeline.

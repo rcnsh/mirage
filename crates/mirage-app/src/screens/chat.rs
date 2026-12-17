@@ -2,6 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
+use mirage_chat::CODEX;
 use mirage_chat::ChatEvent;
 use mirage_chat::engines::{CLAUDE_CODE, DIRECT};
 use mirage_core::Variant;
@@ -309,16 +310,18 @@ pub enum ChatEngine {
     #[default]
     Direct,
     ClaudeCode,
+    Codex,
 }
 
 /// Labelled with the engine's name, as chats record it.
 impl Choice for ChatEngine {
-    const ALL: &'static [ChatEngine] = &[ChatEngine::Direct, ChatEngine::ClaudeCode];
+    const ALL: &'static [ChatEngine] = &[ChatEngine::Direct, ChatEngine::ClaudeCode, ChatEngine::Codex];
 
     fn label(self) -> &'static str {
         match self {
             ChatEngine::Direct => DIRECT,
             ChatEngine::ClaudeCode => CLAUDE_CODE,
+            ChatEngine::Codex => CODEX,
         }
     }
 }

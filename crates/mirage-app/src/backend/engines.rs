@@ -13,15 +13,17 @@
 //! do while it runs.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use mirage_chat::{Engine, OnMessage, Turn, TurnContext, TurnError};
+use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine, Harness, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit};
+use mirage_gateway::GatewayHandle;
 use mirage_model::{Model, ModelList, ModelProvenance, Provider, Request, Response, Router};
 
-use super::outside::{ModelCalls, Models, Web};
+use super::outside::{ClientEngine, ModelCalls, Models, Web};
 use crate::settings::{KeyKind, Keys};
 
 /// The model every model call goes through, whichever provider's model it names: a router over
@@ -206,11 +208,13 @@ impl Live for SearchLive {
     }
 }
 
-/// An engine whose turns run through the gateway (Claude Code's, which calls the API on a
-/// connection the gateway lends the turn), on whichever gateway runs now. The engine's
-/// [`Outside`](super::Outside) makes a new one for each gateway that starts; a turn while none
-/// runs fails and says why.
+/// An engine whose turns run through the gateway (Claude Code's or Codex's, a real client that
+/// calls its API on a connection the gateway lends the turn), on whichever gateway runs now. The
+/// engine's [`Outside`](super::Outside) makes a new one for each gateway that starts; a turn
+/// while none runs fails and says why.
 pub struct GatewayEngine {
+    /// The engine's name, as chats record it.
+    name: &'static str,
     /// The client whose turns these are, as the failure names it.
     client: &'static str,
     /// The error type a turn fails with while no gateway runs: the engine's own.
@@ -221,13 +225,48 @@ pub struct GatewayEngine {
 }
 
 impl GatewayEngine {
-    /// The holder for Claude Code's engine.
-    pub fn claude_code() -> GatewayEngine {
-        GatewayEngine { client: "Claude Code", error: "ClaudeCodeError", check: mirage_chat::claude_code::check_model, engine: RwLock::new(None) }
+    /// The holder for `E`'s engine, whose client a failure calls `client`.
+    pub fn of<E: Harness>(client: &'static str) -> GatewayEngine {
+        GatewayEngine { name: E::NAME, client, error: E::ERROR, check: E::model_problem, engine: RwLock::new(None) }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
     }
 
     pub fn set(&self, engine: Option<Arc<dyn Engine>>) {
         *self.engine.write().unwrap_or_else(|e| e.into_inner()) = engine;
+    }
+}
+
+/// The chat engines whose turns run through the gateway, each with the function that makes its
+/// engine for a gateway that starts: Claude Code's and Codex's. They are set together when a
+/// gateway starts and let go together when it stops, so no turn of either runs on a gateway that
+/// is gone. Another client's engine is one more entry in [`ClientEngines::new`].
+pub struct ClientEngines(Vec<(Arc<GatewayEngine>, ClientEngine)>);
+
+impl ClientEngines {
+    pub fn new(claude_code: ClientEngine, codex: ClientEngine) -> ClientEngines {
+        ClientEngines(vec![(Arc::new(GatewayEngine::of::<ClaudeCodeEngine>("Claude Code")), claude_code), (Arc::new(GatewayEngine::of::<CodexEngine>("Codex")), codex)])
+    }
+
+    /// Each engine under the name chats record, for the chat service.
+    pub fn named(&self) -> impl Iterator<Item = (String, Arc<dyn Engine>)> + '_ {
+        self.0.iter().map(|(holder, _)| (holder.name().to_owned(), holder.clone() as Arc<dyn Engine>))
+    }
+
+    /// Lets every engine go: a turn started from here on fails saying the gateway isn't running.
+    pub fn clear(&self) {
+        for (holder, _) in &self.0 {
+            holder.set(None);
+        }
+    }
+
+    /// Makes every engine for the gateway behind `handle`.
+    pub fn start(&self, handle: &GatewayHandle, home: &Path, env: &HashMap<String, String>) {
+        for (holder, make) in &self.0 {
+            holder.set(Some(make(handle, home, env)));
+        }
     }
 }
 

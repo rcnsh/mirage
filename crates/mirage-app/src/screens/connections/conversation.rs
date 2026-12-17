@@ -159,32 +159,10 @@ pub(super) fn client_of(x: &Conversation) -> &'static str {
     }
 }
 
-/// The searches a conversation made under an environment that mirage didn't answer: `None` when
-/// there are none. Each read the real web inside a test, so it is said as a warning.
-pub(super) fn unserved_of(x: &Conversation) -> Option<Unserved> {
-    let n = x.unserved;
-    (n > 0).then(|| Unserved {
-        tag: if n == 1 { "1 search read the real web".to_owned() } else { format!("{n} searches read the real web") },
-        why: format!(
-            "{} from this conversation went to OpenAI's search service while an environment was attached: mirage didn't answer {}, so {} read the real web, not the environment's. Don't compare its answers with a conversation that searched the environment's web.",
-            if n == 1 { "1 search".to_owned() } else { format!("{n} searches") },
-            if n == 1 { "it" } else { "them" },
-            if n == 1 { "it" } else { "they" },
-        ),
-    })
-}
-
 /// The client beside a conversation's id: which it is, then the user agent it sent, when it
 /// sent one.
 fn client_line(x: &Conversation) -> String {
     if x.client.is_empty() { client_of(x).to_owned() } else { format!("{} · {}", client_of(x), x.client) }
-}
-
-/// [`unserved_of`]'s words: the tag on the conversation's row, and the line on its level.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Unserved {
-    pub tag: String,
-    pub why: String,
 }
 
 /// What the gateway can say of a conversation it has no row for, in the words its row, its
@@ -264,9 +242,6 @@ pub(super) fn conversations_panel(k: &Kit, conversations: &[ConversationRow], un
         let mut tags = row().gap(6.0).items_center();
         if x.own_rule() {
             tags = tags.child(ui::badge(k, "own environment", BadgeVariant::Warning));
-        }
-        if let Some(unserved) = unserved_of(seen) {
-            tags = tags.child(ui::badge(k, unserved.tag, BadgeVariant::Warning));
         }
         tags = tags.child(ui::faint(k, format!("{} · {} requests · {} served", client_of(seen), seen.requests, seen.served)).shrink().truncate());
         let trailing = row().gap(8.0).items_center().child(ui::mono(k, short_id(&seen.id))).child(ui::faint(k, "›").a11y_hidden());
@@ -391,9 +366,6 @@ pub(super) fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut bo
         );
     if let Some(m) = message(s, k) {
         body = body.child(m);
-    }
-    if let Some(unserved) = unserved_of(&x.conversation) {
-        body = body.child(ui::warning(k, &unserved.why).key("conversation-unserved"));
     }
 
     // The web it reads, in the same pattern as the connection's: the tier is the gateway's answer.

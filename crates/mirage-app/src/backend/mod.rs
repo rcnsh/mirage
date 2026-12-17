@@ -47,10 +47,10 @@ use tokio_util::sync::CancellationToken;
 use crate::settings::{self, Folders, KeyKind, Keys, Settings};
 use crate::shellenv;
 use change::{Reaction, Resolved, When};
-use engines::{GatewayEngine, SearchLive, SettingsModel};
+use engines::{ClientEngines, SearchLive, SettingsModel};
 use gateway::{Phase, Supervisor};
 use jobs::Jobs;
-use outside::{ClaudeCode, Executable, ShellEnv};
+use outside::{Executable, ShellEnv};
 
 pub use change::{Failure, Outcome, Status};
 pub use chats::CHAT_CHANGED;
@@ -98,12 +98,9 @@ struct Inner {
     search_sync: Mutex<()>,
     /// The keys have been read from the credential store.
     keys_loaded: AtomicBool,
-    /// The chat engines whose turns run through the gateway, each on whichever gateway runs now.
-    /// Claude Code's is the one there is: another client's (Codex's) is one more holder here,
-    /// with the function that makes its engine below, set and cleared wherever this one is.
-    claude: Arc<GatewayEngine>,
-    /// Makes the Claude Code engine for each gateway that starts.
-    claude_code: ClaudeCode,
+    /// The chat engines whose turns run through the gateway (Claude Code's and Codex's), each on
+    /// whichever gateway runs now, with what makes it for each gateway that starts.
+    clients: ClientEngines,
     /// Where the API keys are kept.
     credentials: Credentials,
     login_item: Arc<dyn LoginItem>,
@@ -177,13 +174,13 @@ impl Backend {
                 Err(e) => (Settings::default(), Some(format!("{e}. Mirage is using the defaults; changing a setting here replaces the file."))),
             },
         };
-        let Outside { models, web, claude_code, listen, credentials, login_item, env, shell_env, executable } = outside;
+        let Outside { models, web, claude_code, codex, listen, credentials, login_item, env, shell_env, executable } = outside;
         let program = mirage_program(&env, command::resolved(&executable).ok().as_deref());
         // No key is read yet: until the credential store answers, each provider's calls go
         // where the environment's credentials for it say.
         let model = Arc::new(SettingsModel::new(models, &Keys::default(), &env));
         let live = Arc::new(SearchLive::new(web, search_for(&settings, &Keys::default(), false)));
-        let claude = Arc::new(GatewayEngine::claude_code());
+        let clients = ClientEngines::new(claude_code, codex);
         let runs_on = Resolved::of(&settings, options.repo.as_deref(), &options.home, &env);
         // Copy in the environments the app ships before anything lists the library.
         if let Err(e) = mirage_core::shipped::sync(&runs_on.environments, &shipped::environments()) {
@@ -191,7 +188,7 @@ impl Backend {
         }
         let chats = {
             let _enter = rt.enter();
-            make_chats(&options.home, &runs_on.chats, &model, &live, &claude)
+            make_chats(&options.home, &runs_on.chats, &model, &live, &clients)
         };
         let inner = Inner {
             runtime: Mutex::new(Some(runtime)),
@@ -206,8 +203,7 @@ impl Backend {
             live,
             search_sync: Mutex::new(()),
             keys_loaded: AtomicBool::new(false),
-            claude,
-            claude_code,
+            clients,
             credentials,
             login_item,
             executable,
@@ -549,7 +545,7 @@ impl Backend {
             let _ = tokio::time::timeout(Duration::from_secs(5), jobs.idle()).await;
         });
         self.0.inspect.shutdown();
-        self.0.claude.set(None);
+        self.0.clients.clear();
         let _ = self.0.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), self.0.gateway.stop(Phase::Paused)).await });
         // Calls about to finish get to; a long one (a judged export) is then told to stop, and
         // returns before the runtime goes.
@@ -681,7 +677,7 @@ mod tests {
 
     use super::gateway::GatewayFailure;
     use super::jobs::{JobInfo, JobRequest, JobStatus};
-    use super::outside::Models;
+    use super::outside::{ClientEngine, Models};
     use super::runs::search_line;
     use super::*;
     use crate::settings::KeySource;
@@ -707,13 +703,14 @@ mod tests {
         }
     }
 
-    /// The Claude Code engine for a test that starts no Claude Code turn: a turn fails.
-    struct NoClaudeCode;
+    /// The Claude Code or Codex engine for a test that starts no turn of that client's: a turn
+    /// fails.
+    struct NoClient;
 
     #[async_trait::async_trait]
-    impl Engine for NoClaudeCode {
+    impl Engine for NoClient {
         async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
-            Err(mirage_chat::TurnError::new("ClaudeCodeError", "this test has no Claude Code"))
+            Err(mirage_chat::TurnError::new("ClientError", "this test has no client to run"))
         }
     }
 
@@ -741,7 +738,8 @@ mod tests {
         Outside {
             models: answered_per_provider(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default())),
             web: Arc::new(|_| Arc::new(NoWeb)),
-            claude_code: Arc::new(|_, _, _| Arc::new(NoClaudeCode)),
+            claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
+            codex: Arc::new(|_, _, _| Arc::new(NoClient)),
             listen: Listen::InProcess,
             credentials: Credentials::memory(),
             login_item: Arc::new(MemoryLoginItem::default()),
@@ -1205,7 +1203,7 @@ mod tests {
         let environment = mirage_core::testing::recall();
         let (open, gate) = tokio::sync::watch::channel(false);
         let engine: Arc<dyn Engine> = Arc::new(Gated(gate));
-        let claude_code: ClaudeCode = Arc::new(move |_, _, _| engine.clone());
+        let claude_code: ClientEngine = Arc::new(move |_, _, _| engine.clone());
         let b = start(home.path(), repo.path(), Outside { listen: Listen::Ports, claude_code, ..offline() });
         let old_port = serve(&b);
         let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", None).unwrap().chat.id;
@@ -1244,6 +1242,55 @@ mod tests {
         let ended = settled(&b, &chat);
         let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
         assert!(turn.error.as_deref().is_some_and(|e| e.contains("the gateway isn't running")), "{:?}", turn.error);
+        b.shutdown();
+    }
+
+    /// A chat engine whose turn answers with its own name, so a test reads which engine ran.
+    struct Named(&'static str);
+
+    #[async_trait::async_trait]
+    impl Engine for Named {
+        async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
+            Ok(mirage_chat::Turn { messages: vec![], stop_reason: Some(self.0.into()), meta: Default::default() })
+        }
+    }
+
+    /// A Codex chat is offered beside a Claude Code one: each runs on the engine the outside
+    /// gave for its client once a gateway serves, and refuses a model that isn't its provider's
+    /// before any turn.
+    #[test]
+    fn a_codex_chat_runs_on_the_codex_engine_and_a_claude_code_chat_on_claude_codes() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let environment = mirage_core::testing::recall();
+        let environment = environment.path().to_str().unwrap();
+        let outside = Outside { listen: Listen::Ports, claude_code: Arc::new(|_, _, _| Arc::new(Named("claude code ran"))), codex: Arc::new(|_, _, _| Arc::new(Named("codex ran"))), ..offline() };
+        let b = start(home.path(), repo.path(), outside);
+        serve(&b);
+        for (engine, model, ran) in [(mirage_chat::CODEX, "gpt-6-luna", "codex ran"), (mirage_chat::engines::CLAUDE_CODE, "haiku-5-5", "claude code ran")] {
+            let chat = b.chat_create(environment, model, engine, "tampered", None).unwrap().chat.id;
+            b.chat_send(&chat, None, &[None], "hi", None).unwrap();
+            let ended = settled(&b, &chat);
+            let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
+            assert_eq!((turn.status, turn.stop_reason.as_deref()), (mirage_chat::Status::Done, Some(ran)), "{engine}: {:?}", turn.error);
+        }
+        let refused = b.chat_create(environment, "haiku-5-5", mirage_chat::CODEX, "tampered", None).unwrap_err();
+        assert!(refused.contains("OpenAI models only"), "{refused}");
+        let refused = b.chat_create(environment, "gpt-6-luna", mirage_chat::engines::CLAUDE_CODE, "tampered", None).unwrap_err();
+        assert!(refused.contains("gpt-6-luna"), "{refused}");
+        b.shutdown();
+    }
+
+    /// While the gateway is paused there is no Codex engine either: a turn fails saying why.
+    #[test]
+    fn a_codex_turn_needs_the_gateway() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let environment = mirage_core::testing::recall();
+        let b = start(home.path(), repo.path(), offline());
+        let chat = b.chat_create(environment.path().to_str().unwrap(), "gpt-6-luna", mirage_chat::CODEX, "tampered", None).unwrap().chat.id;
+        b.chat_send(&chat, None, &[None], "hi", None).unwrap();
+        let ended = settled(&b, &chat);
+        let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
+        assert!(turn.error.as_deref().is_some_and(|e| e.contains("the gateway isn't running, and Codex turns go through it")), "{:?}", turn.error);
         b.shutdown();
     }
 
@@ -1686,7 +1733,7 @@ mod tests {
 
     impl HeldStart {
         /// The engine's Claude Code part: a start passes through until one is armed.
-        fn claude_code(self: &Arc<Self>) -> ClaudeCode {
+        fn claude_code(self: &Arc<Self>) -> ClientEngine {
             let held = self.clone();
             Arc::new(move |_, _, _| {
                 let armed = held.0.lock().unwrap().take();
@@ -1694,7 +1741,7 @@ mod tests {
                     arrived.send(()).unwrap();
                     let _ = let_go.recv();
                 }
-                Arc::new(NoClaudeCode)
+                Arc::new(NoClient)
             })
         }
 
@@ -1841,7 +1888,7 @@ mod tests {
         let (open, gate) = tokio::sync::watch::channel(false);
         let engine: Arc<dyn Engine> = Arc::new(Gated(gate));
         let starts = Arc::new(AtomicUsize::new(0));
-        let claude_code: ClaudeCode = Arc::new({
+        let claude_code: ClientEngine = Arc::new({
             let starts = starts.clone();
             move |_, _, _| {
                 starts.fetch_add(1, Ordering::SeqCst);

@@ -147,15 +147,15 @@ impl Backend {
                 return Err(why);
             }
         };
-        let (claude, make, home, env) = (self.0.claude.clone(), self.0.claude_code.clone(), self.home().to_path_buf(), self.env());
-        claude.set(None);
-        self.block(self.0.gateway.start(config, |handle| claude.set(Some(make(handle, &home, &env))))).map_err(quitting)?
+        let (clients, home, env) = (&self.0.clients, self.home().to_path_buf(), self.env());
+        clients.clear();
+        self.block(self.0.gateway.start(config, |handle| clients.start(handle, &home, &env))).map_err(quitting)?
     }
 
     /// Stops the gateway until [`start_gateway`](Self::start_gateway).
     pub fn pause_gateway(&self) {
         let _lock = self.lock();
-        self.0.claude.set(None);
+        self.0.clients.clear();
         let _ = self.block(self.0.gateway.stop(Phase::Paused));
     }
 

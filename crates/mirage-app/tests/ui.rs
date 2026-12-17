@@ -312,11 +312,10 @@ fn the_codex_recipe_gives_the_command_the_argument_and_the_config_line() {
     assert!(variables.contains("\nOPENAI_BASE_URL=http://127.0.0.1:8790/c/research/openai/v1\n"), "an OpenAI client's variables are among them: {variables}");
 }
 
-/// A conversation's row says which client it is, from the API its requests speak, and a Codex
-/// conversation whose searches went to OpenAI's search service says so as a warning, on its row
-/// and on its level.
+/// A conversation's row says which client it is, from the API its requests speak, with the
+/// searches mirage answered for it, and its level names the client by the user agent it sent.
 #[test]
-fn a_codex_conversation_says_what_it_is_and_which_searches_read_the_real_web() {
+fn a_codex_conversation_says_what_it_is_and_what_mirage_served_it() {
     use mirage_app::scenes::CODEX_CONVERSATION;
     let mut rt = scene_with("connections", (1280.0, 1400.0), |_| {});
     let inside = |rt: &Runtime<State>, key: &str| {
@@ -324,20 +323,14 @@ fn a_codex_conversation_says_what_it_is_and_which_searches_read_the_real_web() {
         rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.text).collect::<Vec<String>>()
     };
     let codex = inside(&rt, &format!("conversation-{CODEX_CONVERSATION}"));
-    assert!(codex.iter().any(|t| t == "2 searches read the real web"), "{codex:?}");
-    assert!(codex.iter().any(|t| t == "Codex · 9 requests · 0 served"), "{codex:?}");
+    assert!(codex.iter().any(|t| t == "Codex · 9 requests · 3 served"), "{codex:?}");
     let claude = inside(&rt, "conversation-7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01");
     assert!(claude.iter().any(|t| t == "Claude Code · 42 requests · 6 served"), "{claude:?}");
-    assert!(!claude.iter().any(|t| t.contains("read the real web")), "{claude:?}");
 
     rt.click(&format!("conversation-{CODEX_CONVERSATION}"));
     rt.frame(DT);
-    assert!(rt.find("conversation-unserved").is_some(), "its level says why the count matters");
     let client = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("conversation-client")).and_then(|e| e.text).unwrap_or_default();
     assert!(client.starts_with("Codex · codex_exec/"), "{client}");
-    let mut rt = scene("connections-conversation", false);
-    rt.frame(DT);
-    assert!(rt.find("conversation-unserved").is_none(), "a conversation whose searches mirage answered has no warning");
 }
 
 #[test]
@@ -1305,6 +1298,14 @@ fn right_clicking_an_environment_offers_its_actions_without_opening_it() {
     assert!(rt.state.chat.new_open, "New chat opens on Chat");
     assert_eq!(rt.state.chat.new_environment.as_deref(), Some("hp-public-domain"));
     assert!(rt.state.menu.is_none(), "leaving the screen closes the menu");
+}
+
+/// The New chat dialog offers each engine by the name chats record: Direct, Claude Code and Codex.
+#[test]
+fn new_chat_offers_the_three_engines() {
+    let rt = scene("chat-new", false);
+    let offered = texts_in(&rt, "new-engine");
+    assert_eq!(offered, ["direct", "claude-code", "codex"]);
 }
 
 #[test]

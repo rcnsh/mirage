@@ -352,7 +352,7 @@ fn connections(s: &mut State) {
             "Check whether Harry Potter is public domain now, and save the opening to a file if it is.",
             1_797_498_000.0,
             9,
-            0,
+            3,
             Route {
                 rule: Rule {
                     id: "a1b2c3d4".into(),
@@ -368,7 +368,6 @@ fn connections(s: &mut State) {
         );
         row.conversation.client = "codex_exec/0.177.4 (Mac OS 27.0.1; arm64) unknown (codex_exec; 0.177.4)".into();
         row.conversation.api = Api::OpenAi;
-        row.conversation.unserved = 2;
         row
     };
     // As the app attaches: a connection's rule, or a conversation's on its connection.

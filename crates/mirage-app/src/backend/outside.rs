@@ -2,8 +2,8 @@
 //! process and folders, handed to [`Backend::start`](super::Backend::start) as one [`Outside`]
 //! beside its [`Options`](super::Options).
 //!
-//! The engine decides none of it. Where model calls go, the live web, the Claude Code engine,
-//! whether the gateway binds its ports, the credential store, the login item, the environment and
+//! The engine decides none of it. Where model calls go, the live web, the Claude Code and Codex
+//! engines, whether the gateway binds its ports, the credential store, the login item, the environment and
 //! the app's own executable all come in here: the app builds them from the OS in one place
 //! ([`Outside::system`]), and a test names a stand-in for each.
 //!
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mirage_chat::{ClaudeCodeEngine, Engine};
+use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine};
 use mirage_core::{Live, Search, WebLive};
 use mirage_gateway::GatewayHandle;
 use mirage_gateway::home::process_env;
@@ -105,9 +105,9 @@ pub type Models = Arc<dyn Fn(Provider, Option<&str>, &HashMap<String, String>) -
 /// the search in use.
 pub type Web = Arc<dyn Fn(Search) -> Arc<dyn Live> + Send + Sync>;
 
-/// Makes the engine Claude Code turns run on, for a gateway whose servers started: the gateway,
-/// mirage's home, and the environment Claude Code starts from.
-pub type ClaudeCode = Arc<dyn Fn(&GatewayHandle, &Path, &HashMap<String, String>) -> Arc<dyn Engine> + Send + Sync>;
+/// Makes the engine a real client's chat turns run on (Claude Code's, Codex's), for a gateway
+/// whose servers started: the gateway, mirage's home, and the environment the client starts from.
+pub type ClientEngine = Arc<dyn Fn(&GatewayHandle, &Path, &HashMap<String, String>) -> Arc<dyn Engine> + Send + Sync>;
 
 /// Reads the login shell's environment (slow: it runs the shell); `None` where there is none to read.
 pub type ShellEnv = Arc<dyn Fn() -> Option<HashMap<String, String>> + Send + Sync>;
@@ -122,8 +122,8 @@ pub enum Listen {
     /// The API gateway and the HTTPS proxy bind the ports Settings names (0 lets the OS pick).
     Ports,
     /// No server: the gateway's connections, rules and conversations are there for the engine's
-    /// own calls, and no client can reach it. For a test that needs no HTTP. Claude Code reaches
-    /// the gateway over HTTP, so there is no Claude Code engine either.
+    /// own calls, and no client can reach it. For a test that needs no HTTP. Claude Code and
+    /// Codex reach the gateway over HTTP, so there is no engine for either.
     InProcess,
 }
 
@@ -195,7 +195,9 @@ pub struct Outside {
     /// The live web, for a search.
     pub web: Web,
     /// The engine for Claude Code turns, for a gateway that started.
-    pub claude_code: ClaudeCode,
+    pub claude_code: ClientEngine,
+    /// The engine for Codex turns, for a gateway that started.
+    pub codex: ClientEngine,
     /// Whether the gateway binds its ports.
     pub listen: Listen,
     /// Where the API keys are kept (service `mirage`, one account per key).
@@ -213,14 +215,15 @@ pub struct Outside {
 
 impl Outside {
     /// The real one, as the app runs on it: each provider's model calls to its API or the
-    /// shell's endpoint for it, the live web and its searches, Claude Code through the gateway on
-    /// its ports, the platform's credential store and login item, this process's environment with
+    /// shell's endpoint for it, the live web and its searches, Claude Code and Codex through the
+    /// gateway on its ports, the platform's credential store and login item, this process's environment with
     /// the login shell's, and this executable.
     pub fn system() -> Outside {
         Outside {
             models: Arc::new(|provider, key, env| client_for(provider, key, env).map(ModelCalls::through)),
             web: Arc::new(|search| Arc::new(WebLive::new(search))),
             claude_code: Arc::new(|gateway, home, env| Arc::new(ClaudeCodeEngine::for_gateway(gateway, home).with_env(env.clone()))),
+            codex: Arc::new(|gateway, home, env| Arc::new(CodexEngine::for_gateway(gateway, home).with_env(env.clone()))),
             listen: Listen::Ports,
             credentials: Credentials::system(),
             login_item: Arc::new(SystemLoginItem),
@@ -343,7 +346,7 @@ mod tests {
     }
 
     /// A tripwire for the offline guarantee, as a check on the source: the usual spelling of what
-    /// makes a real client, web, Claude Code engine, credential store, login item or shell
+    /// makes a real client, web, Claude Code or Codex engine, credential store, login item or shell
     /// environment appears in this file only, and of the real `Outside` in the app's `main` and
     /// the live tests only. A test (or engine code) that writes one fails here, whether or not it
     /// would have called it. It reads text, so a renamed import gets past it: it catches the slip,
@@ -352,7 +355,7 @@ mod tests {
     fn only_main_and_the_live_tests_ask_for_the_real_outside() {
         const HERE: &str = "src/backend/outside.rs";
         // Each name as it is written in code (comment lines aren't read), and the files that may write it.
-        let real: [(&str, &[&str]); 12] = [
+        let real: [(&str, &[&str]); 13] = [
             ("Outside::system(", &[HERE, "src/main.rs", "tests/live.rs"]),
             // Either provider's client: `openai::Client::new(` holds `Client::new(`, and is listed
             // by its own name too, so the list says both are meant.
@@ -363,6 +366,7 @@ mod tests {
             ("ModelCalls::through(", &[HERE]),
             ("WebLive::new(", &[HERE]),
             ("ClaudeCodeEngine::for_gateway(", &[HERE]),
+            ("CodexEngine::for_gateway(", &[HERE]),
             ("Credentials::system(", &[HERE]),
             ("login_item::", &[HERE]),
             ("login_shell_env(", &[HERE, "src/shellenv.rs"]),
