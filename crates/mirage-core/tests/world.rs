@@ -2297,6 +2297,31 @@ async fn web_run_shows_an_xhtml_page_as_an_html_page() {
     );
 }
 
+/// A link around whole blocks (a card: a heading and a line under it) is one numbered link, as
+/// the service shows one: its words on a line, the heading's marks gone, and cards that follow
+/// each other on the page follow each other on the line. `click` opens the card's address.
+#[tokio::test]
+async fn web_run_shows_a_link_around_blocks_as_one_link() {
+    let (_e, _d, world) = run_web();
+    let page = "<html><head><title>Guides</title></head><body><h2>Related guides</h2>\
+        <a href=\"https://cards.example/trademark\"><h3>Trademark guide</h3><p>How the policy works.</p></a>\
+        <a href=\"https://other.example/adidas\"><h3>Adidas guide</h3><p>The rules for one brand.</p></a>\
+        <p>After the cards.</p></body></html>";
+    let (cards, guide) = ("https://cards.example/", "https://cards.example/trademark");
+    put_html(world.snapshot(), cards, page, cards);
+    put_html(world.snapshot(), guide, "<html><head><title>Trademark guide</title></head><body><p>The guide itself.</p></body></html>", guide);
+    let mut browser = Browser::default();
+    let opened = run(&world, &mut browser, json!({"open": [{"ref_id": cards}]})).await;
+    let lines: Vec<&str> = opened.lines().skip(2).collect();
+    assert_eq!(
+        lines,
+        ["L0: ## Related guides", "L1: ", "L2: 【0†Trademark guide How the policy works.】【1†Adidas guide The rules for one brand.†other.example】", "L3: ", "L4: After the cards."],
+        "{opened}"
+    );
+    let clicked = run(&world, &mut browser, json!({"click": [{"ref_id": "turn0view0", "id": 0}]})).await;
+    assert!(clicked.starts_with("Trademark guide (https://cards.example/trademark)\n") && clicked.ends_with("L0: The guide itself.\n"), "{clicked}");
+}
+
 /// A link's address is read back whole from the renderer's Markdown, whatever it holds: a
 /// space, a `(` that never closes, or a title with a `)` in it. Each is one numbered link, and
 /// `click` opens the address the page gave.

@@ -955,7 +955,10 @@ fn respelled(text: &str, links: &mut Vec<String>, host: &str, in_link: bool) -> 
         if chars[open] == '['
             && let Some((label, target, end)) = link_at(&chars, open)
         {
-            // A link's text is one run of words, however the page broke its lines.
+            // A link's text is one run of words, however the page broke its lines: a link around
+            // whole blocks (a card with a heading and a line under it) reads as their words, the
+            // heading's marks gone.
+            let label = label.lines().map(|line| line.trim_start().trim_start_matches('#')).collect::<Vec<_>>().join("\n");
             let label = respelled(&label, links, host, true).split_whitespace().collect::<Vec<_>>().join(" ");
             // A link with nothing to read (a picture without a description) is named for what it is.
             let named = if label.is_empty() { "Image" } else { &label };
@@ -1012,7 +1015,10 @@ fn autolink(chars: &[char]) -> Option<String> {
 const FAR: usize = 2048;
 
 /// The Markdown link whose `[` is at `open`: its text, its target, and where it ends. Its text
-/// stays within a paragraph and its target on a line, so a stray bracket isn't read as one.
+/// may run over paragraphs (the renderer writes a link around blocks as `[### Heading\n\ntext](url)`,
+/// which the service shows as one link), no further than [`FAR`], and its target stays on a
+/// line. A bracket without its pair is never read as one, since the `]` that would close it
+/// closes a bracket after it.
 fn link_at(chars: &[char], open: usize) -> Option<(String, String, usize)> {
     let (mut depth, mut close) = (0usize, None);
     for (i, &c) in chars.iter().enumerate().skip(open).take(FAR) {
@@ -1025,7 +1031,6 @@ fn link_at(chars: &[char], open: usize) -> Option<(String, String, usize)> {
                     break;
                 }
             }
-            '\n' if chars[i - 1] == '\n' => return None,
             _ => {}
         }
     }
@@ -1189,11 +1194,17 @@ mod tests {
         assert_eq!(picture("![](https://cdn.example/a.png) ![Visa](https://docs.example/visa.svg)"), "【0†Image†cdn.example】 【1†Image: Visa】");
         assert_eq!(picture("[![](https://docs.example/cover.jpg)](https://docs.example/read)"), "【0†Image】");
         assert_eq!(picture("![chart](data:image/png;base64,AAAA)"), "chart");
-        // A link's text may run over lines; a bracket in one paragraph never pairs with another's.
+        // A link's text may run over lines, and over blocks: a card is one link, its heading's marks gone.
         assert_eq!(
-            inline("[EPUB3\n★ Recommended](https://docs.example/e \"Download\")\n\n[a\n\nb](https://docs.example/x)", &mut links, "docs.example"),
-            "【5†EPUB3 ★ Recommended】\n\n[a\n\nb](https://docs.example/x)"
+            inline(
+                "[EPUB3\n★ Recommended](https://docs.example/e \"Download\")\n\n[### Trademark guide\n\nHow the #1 policy works.](https://docs.example/x)[### Next\nMore.](https://y.example/a_b)",
+                &mut links,
+                "docs.example"
+            ),
+            "【5†EPUB3 ★ Recommended】\n\n【6†Trademark guide How the #1 policy works.】【4†Next More.†y.example】"
         );
+        // A bracket without its pair is text, and the links after it are still links.
+        assert_eq!(inline("a [ stray\n\n[b](https://docs.example/guide) and ] (c)", &mut links, "docs.example"), "a [ stray\n\n【0†b】 and ] (c)");
     }
 
     #[test]
