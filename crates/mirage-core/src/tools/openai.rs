@@ -873,9 +873,8 @@ fn header_title(document: &str) -> Option<&str> {
 /// (its title is in the view's first line) and the Markdown is respelled the service's way:
 /// a link is `【<number>†<text>】`, with `†<host>` when it leaves `host`, numbered by URL in
 /// page order; a picture is a link to it named `Image: <alt>` (`respelled`); emphasis is plain
-/// text; a list item is indented under
-/// `*`; a table row is its cells between ` | `; a rule is `* * *`; a code block is indented in
-/// backticks.
+/// text; a list item is indented under `*`; a table row is its cells between ` | `; a rule is
+/// `* * *`; a code block is indented in backticks.
 fn html_lines(document: &str, host: &str) -> (Vec<String>, Vec<String>) {
     let body = FRONT_MATTER.replace(document, "");
     let (mut lines, mut links): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
