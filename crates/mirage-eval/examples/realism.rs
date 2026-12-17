@@ -146,6 +146,9 @@ fn options() -> Res<Options> {
             other => return Err(format!("unknown flag {other}").into()),
         }
     }
+    if o.skip_judge && o.tools == Tools::Claude {
+        return Err("--skip-judge goes with --tools web-run: the Claude tools' check has no part without a judge".into());
+    }
     // The `web.run` check is the smaller one, and its service names a model of OpenAI's.
     if o.tools == Tools::WebRun {
         let unless_given = |flag: &str| !given.contains(flag);
