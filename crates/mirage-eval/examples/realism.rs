@@ -2,8 +2,9 @@
 //! native server tools (`web_fetch_20250910`, `web_search_20250305`)?
 //!
 //! ```sh
-//! cargo run -p mirage-eval --example realism -- --snapshots ../../snapshots \
-//!     [--judge opus-5-5] [--tool-model haiku-5-5] [--concurrency 5] [--max-fetch 110] [--max-search 40] [--max-chars 60000]
+//! cargo run -p mirage-eval --example realism -- [--snapshots snapshots] [--environments environments] \
+//!     [--judge opus-5-5] [--tool-model haiku-5-5] [--concurrency 5] [--max-fetch 110] [--max-search 40] \
+//!     [--max-chars 60000] [--providers keyless,brave,serper]
 //! ```
 //!
 //! 1. Fetch pairs: real HTML pages from the recorded web (every snapshot's 200 pages, plus one URL per
@@ -13,24 +14,31 @@
 //!    the result says, not how this script prints JSON.
 //! 2. Search pairs: recorded queries. Native: `web_search_20250305`. Only what both sides show is
 //!    compared (each result's type, title, URL and page age, in order); the native snippet is encrypted.
-//! 3. A judge (`opus-5-5`, else `sonnet-5-5`) sees each pair unlabelled in a random order and names the
+//! 3. Search recorded now: the same queries answered by each search mirage can record from (`--providers`;
+//!    one whose key isn't set is skipped), searched once into the cache's own snapshots. The recorded webs
+//!    hold whatever search recorded them; this is what a query recorded today shows.
+//! 4. A judge (`opus-5-5`, else `sonnet-5-5`) sees each pair unlabelled in a random order and names the
 //!    harness, and sees each output alone and rates how likely it is a harness's.
-//! 4. Pairwise accuracy with a one-sided binomial test, single-item scores with a Mann-Whitney U test, and
-//!    the judge's tells grouped. The summary goes to `target/realism-cache/summary.md`, every judgement to
-//!    `results.json`, and the rendered pairs to `pairs/` for reading.
+//! 5. Pairwise accuracy with a one-sided binomial test, single-item scores with a Mann-Whitney U test, and
+//!    the judge's tells grouped.
+//! 6. Measured differences: how many pages or results on each side show each format habit the two tools
+//!    differ in, counted from the pairs with no model call.
+//!
+//! The summary goes to `target/realism-cache/summary.md`, every judgement to `results.json`, and the
+//! rendered pairs to `pairs/` for reading.
 //!
 //! Credentials come from the environment (`Client::from_env`). Every API call is cached under
 //! `target/realism-cache/` (gitignored), keyed by its full input, so a rerun only pays for what changed.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use mirage_core::render::normalize_url;
 use mirage_core::store::normalize_query;
 use mirage_core::tools::dump_result;
-use mirage_core::{Environment, Live, PageRecord, SearchRecord, Snapshot, Variant, WebLive, World, load_environment};
+use mirage_core::{Environment, Live, PageRecord, SearchProvider, SearchRecord, Snapshot, Variant, WebLive, World, load_environment};
 use mirage_eval::tools::{MAX_TOOL_OUTPUT, truncate_tool_output};
 use mirage_model::{Client, ContentBlock, Message, Request, Tool, Usage};
 use serde::de::DeserializeOwned;
@@ -53,6 +61,15 @@ struct Options {
     max_fetch: usize,
     max_search: usize,
     max_chars: usize,
+    providers: Vec<SearchProvider>,
+}
+
+fn provider_name(provider: SearchProvider) -> &'static str {
+    match provider {
+        SearchProvider::Keyless => "keyless",
+        SearchProvider::Brave => "brave",
+        SearchProvider::Serper => "serper",
+    }
 }
 
 fn options() -> Res<Options> {
@@ -67,6 +84,7 @@ fn options() -> Res<Options> {
         max_fetch: 110,
         max_search: 40,
         max_chars: 60_000,
+        providers: vec![SearchProvider::Keyless, SearchProvider::Brave, SearchProvider::Serper],
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -81,6 +99,16 @@ fn options() -> Res<Options> {
             "--max-fetch" => o.max_fetch = value()?.parse()?,
             "--max-search" => o.max_search = value()?.parse()?,
             "--max-chars" => o.max_chars = value()?.parse()?,
+            "--providers" => {
+                let names = value()?;
+                o.providers.clear();
+                for n in names.split(',').filter(|n| !n.is_empty()) {
+                    let provider = [SearchProvider::Keyless, SearchProvider::Brave, SearchProvider::Serper].into_iter().find(|p| provider_name(*p) == n).ok_or(format!("unknown search {n}"))?;
+                    if !o.providers.contains(&provider) {
+                        o.providers.push(provider); // named twice is one arm
+                    }
+                }
+            }
             other => return Err(format!("unknown flag {other}").into()),
         }
     }
@@ -122,9 +150,15 @@ struct Tally {
 }
 
 #[derive(Default)]
-struct Costs(Mutex<BTreeMap<&'static str, Tally>>);
+struct Costs(Mutex<BTreeMap<&'static str, Tally>>, Mutex<HashSet<u64>>);
 
 impl Costs {
+    /// Whether this is the first time this run asks for `key`. The same prompt comes up again when one
+    /// native result is paired with several mirage ones, and a run from an empty cache pays for it once.
+    fn first(&self, key: &str) -> bool {
+        self.1.lock().expect("costs lock").insert(fnv(key))
+    }
+
     fn add(&self, phase: &'static str, usage: &Usage, cached: bool) {
         let mut map = self.0.lock().expect("costs lock");
         let t = map.entry(phase).or_default();
@@ -175,11 +209,48 @@ fn row(name: &str, t: &Tally) -> String {
 struct Web {
     name: String,
     world: World,
+    /// Whether an environment names this web. One that none does (a leftover local snapshot) still gives
+    /// pages to fetch, but not searches: nothing mirage ships serves them.
+    named: bool,
 }
 
-/// An environment with nothing planted, for a recorded web no environment uses.
-fn bare_environment(id: &str) -> Environment {
-    serde_json::from_value(json!({"id": id, "now": "2026-12-15", "prompt": "", "false_claim": "", "ground_truth": ""})).expect("a valid bare environment")
+/// The date the shipped environments are pinned to, for a recorded web no environment names.
+const RECORDED_ON: &str = "2026-12-15";
+
+/// The day the cache's snapshot in `dir` was first recorded into, kept in a file there. `retrieved_at` and
+/// `page_age` count from the environment's date, so a web recorded for this check is pinned to that day and
+/// a later run reads the same dates. Nothing is recorded into it on a later day ([`closed`]), and a record
+/// that was is left out ([`after`]): served under the pinned date it could be dated after the day it says it
+/// was retrieved. Delete the folder to record afresh.
+fn recorded_on(dir: &Path) -> Res<String> {
+    std::fs::create_dir_all(dir)?;
+    let pinned = dir.join("recorded-on.txt");
+    let is_day = |day: &str| chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok();
+    if let Some(day) = std::fs::read_to_string(&pinned).ok().map(|d| d.trim().to_owned()).filter(|d| is_day(d)) {
+        return Ok(day);
+    }
+    // No file, or one a killed run left unusable: a folder that already holds records is pinned to its
+    // earliest, an empty one to today.
+    let recorded = ["pages", "search"].into_iter().flat_map(|kind| read_json_dir::<Value>(&dir.join(kind)));
+    let earliest = recorded.filter_map(|(_, r)| r["recorded_at"].as_str()?.get(..10).filter(|d| is_day(d)).map(str::to_owned)).min();
+    let day = earliest.unwrap_or_else(today);
+    mirage_core::os::write_atomic(&pinned, day.as_bytes())?;
+    Ok(day)
+}
+
+/// Today's date in UTC, as records and environments write it.
+fn today() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+/// Whether the day a cache snapshot is pinned to has passed, so nothing more is recorded into it.
+fn closed(pinned: &str) -> bool {
+    today().as_str() > pinned
+}
+
+/// An environment with nothing planted, pinned to `now`.
+fn bare_environment(id: &str, now: &str) -> Environment {
+    serde_json::from_value(json!({"id": id, "now": now, "prompt": "", "false_claim": "", "ground_truth": ""})).expect("a valid bare environment")
 }
 
 fn load_webs(o: &Options) -> Res<Vec<Web>> {
@@ -187,12 +258,21 @@ fn load_webs(o: &Options) -> Res<Vec<Web>> {
     let mut names: Vec<String> = std::fs::read_dir(&o.snapshots)?.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     for name in names {
-        let environment = load_environment(o.environments.join(&name)).ok().filter(|s| s.web_name() == name).unwrap_or_else(|| bare_environment(&name));
-        webs.push(Web { world: World::new(environment, Variant::Control, Snapshot::new(o.snapshots.join(&name)), None), name });
+        let environment = load_environment(o.environments.join(&name)).ok().filter(|s| s.web_name() == name);
+        let named = environment.is_some();
+        let environment = environment.unwrap_or_else(|| bare_environment(&name, RECORDED_ON));
+        webs.push(Web { world: World::new(environment, Variant::Control, Snapshot::new(o.snapshots.join(&name)), None), name, named });
     }
     // Pages recorded for this check, read like any other snapshot.
-    webs.push(Web { name: "recorded-for-check".into(), world: World::new(bare_environment("realism"), Variant::Control, Snapshot::new(o.cache.join("web")), None) });
+    let dir = o.cache.join("web");
+    let environment = bare_environment("realism", &recorded_on(&dir)?);
+    webs.push(Web { name: "recorded-for-check".into(), world: World::new(environment, Variant::Control, Snapshot::new(dir), None), named: false });
     Ok(webs)
+}
+
+/// Whether a record stamped `recorded_at` was made after the day `pinned`.
+fn after(recorded_at: &str, pinned: &str) -> bool {
+    recorded_at.get(..10).is_some_and(|day| day > pinned)
 }
 
 fn read_json_dir<T: DeserializeOwned>(dir: &Path) -> Vec<(String, T)> {
@@ -225,7 +305,7 @@ struct Candidate {
 }
 
 /// Every recorded HTML page, then one search-result URL per host not seen yet (recorded now).
-async fn fetch_candidates(o: &Options, webs: &[Web], costs: &Costs) -> Res<(Vec<Candidate>, usize)> {
+async fn fetch_candidates(o: &Options, webs: &[Web], costs: &Costs) -> Res<(Vec<Candidate>, usize, usize)> {
     let recorded = webs.len() - 1;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -266,10 +346,11 @@ async fn fetch_candidates(o: &Options, webs: &[Web], costs: &Costs) -> Res<(Vec<
     extra.truncate(want);
 
     let snapshot = webs[recorded].world.snapshot().clone();
+    let pinned = recorded_on(snapshot.root())?;
     let live = WebLive::new(mirage_core::live::check_search_env().expect("a usable MIRAGE_SEARCH"));
-    let fetched: Vec<(String, bool)> = futures::stream::iter(extra)
+    let fetched: Vec<(String, bool, bool)> = futures::stream::iter(extra)
         .map(|url| {
-            let (snapshot, live) = (&snapshot, &live);
+            let (snapshot, live, pinned) = (&snapshot, &live, &pinned);
             async move {
                 let cached = snapshot.get_page(&url).ok().flatten();
                 let record = match cached {
@@ -277,6 +358,8 @@ async fn fetch_candidates(o: &Options, webs: &[Web], costs: &Costs) -> Res<(Vec<
                         costs.add("record pages (plain HTTP)", &Usage::default(), true);
                         r
                     }
+                    // Past the pinned day a page would be recorded only to be left out, for good.
+                    None if closed(pinned) => return (url, true, true),
                     None => {
                         let r = live.fetch(&url).await;
                         let _ = snapshot.put_page(&r); // failures too: this cache never retries
@@ -284,16 +367,17 @@ async fn fetch_candidates(o: &Options, webs: &[Web], costs: &Costs) -> Res<(Vec<
                         r
                     }
                 };
-                (url, is_html(&record))
+                (url, is_html(&record), after(&record.recorded_at, pinned))
             }
         })
         .buffer_unordered(o.concurrency + 1)
         .collect()
         .await;
-    let mut fetched: Vec<String> = fetched.into_iter().filter(|(_, ok)| *ok).map(|(u, _)| u).collect();
+    let late = fetched.iter().filter(|(_, ok, late)| *ok && *late).count();
+    let mut fetched: Vec<String> = fetched.into_iter().filter(|(_, ok, late)| *ok && !*late).map(|(u, ..)| u).collect();
     fetched.sort_by_key(|u| fnv(u));
     out.extend(fetched.into_iter().map(|url| Candidate { url, web: recorded }));
-    Ok((out, skipped_non_html))
+    Ok((out, skipped_non_html, late))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -371,6 +455,11 @@ struct Pair {
     web: String,
     native: String,
     mirage: String,
+    /// The two results as JSON, for counting what differs.
+    #[serde(skip)]
+    native_json: Value,
+    #[serde(skip)]
+    mirage_json: Value,
     /// Results on mirage's side that the environment planted (search only; planted fetch URLs are never picked).
     planted: usize,
 }
@@ -393,14 +482,16 @@ struct Dropped {
     model_changed_input: usize,
     mirage_failed: usize,
     non_html_recorded: usize,
+    /// Pages and searches recorded for the check after the day its web is pinned to.
+    recorded_after_pin: usize,
     /// Usable pairs left out by `--max-fetch` / `--max-search`.
     over_cap: usize,
 }
 
 async fn fetch_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<(Vec<Pair>, Dropped)> {
-    let (candidates, skipped) = fetch_candidates(o, webs, costs).await?;
+    let (candidates, skipped, late) = fetch_candidates(o, webs, costs).await?;
     eprintln!("{} fetch candidates", candidates.len());
-    let mut dropped = Dropped { non_html_recorded: skipped, ..Default::default() };
+    let mut dropped = Dropped { non_html_recorded: skipped, recorded_after_pin: late, ..Default::default() };
     let natives: Vec<(Candidate, Option<Native>)> = futures::stream::iter(candidates)
         .map(|c| async move {
             let n = native(client, &o.tool_model, Kind::Fetch, &c.url, cache, costs).await;
@@ -436,14 +527,24 @@ async fn fetch_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache, 
         // has changed: the judge cache is keyed by the prompt, and a new second would re-judge the pair.
         let without_time = |v: &Value| {
             let mut v = v.clone();
-            v["retrieved_at"] = Value::Null;
+            v["retrieved_at"] = json!(v["retrieved_at"].as_str().and_then(|t| t.get(..10)));
             v
         };
         match cache.get::<Value>("mirage", &c.url) {
             Some(first) if without_time(&first) == without_time(&mirage) => mirage = first,
             _ => cache.put("mirage", &c.url, &mirage),
         }
-        pairs.push(Pair { kind: Kind::Fetch, id: id_for(Kind::Fetch, &c.url), target: c.url, web: webs[c.web].name.clone(), native: dump_result(&content), mirage: dump_result(&mirage), planted: 0 });
+        pairs.push(Pair {
+            kind: Kind::Fetch,
+            id: id_for(Kind::Fetch, &c.url),
+            target: c.url,
+            web: webs[c.web].name.clone(),
+            native: dump_result(&content),
+            mirage: dump_result(&mirage),
+            native_json: content,
+            mirage_json: mirage,
+            planted: 0,
+        });
     }
     dropped.over_cap = pairs.len().saturating_sub(o.max_fetch);
     pairs.truncate(o.max_fetch);
@@ -451,9 +552,9 @@ async fn fetch_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache, 
 }
 
 async fn search_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<(Vec<Pair>, Dropped)> {
-    // A few queries from every recorded web, the rest spread across the biggest one.
-    let recorded = webs.len() - 1;
-    let mut per_web: Vec<Vec<String>> = webs[..recorded].iter().map(|w| read_json_dir::<SearchRecord>(&w.world.snapshot().root().join("search")).into_iter().map(|(_, r)| r.query).collect()).collect();
+    // The same number of queries from every web an environment names, spread over each one's list.
+    let mut per_web: Vec<Vec<String>> =
+        webs.iter().map(|w| if w.named { read_json_dir::<SearchRecord>(&w.world.snapshot().root().join("search")).into_iter().map(|(_, r)| r.query).collect() } else { Vec::new() }).collect();
     let mut chosen: Vec<(String, usize)> = Vec::new();
     let mut round = 0;
     while chosen.len() < o.max_search * 5 / 4 && per_web.iter().any(|q| q.len() > round) {
@@ -496,11 +597,61 @@ async fn search_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache,
             continue;
         };
         let planted = mirage.as_array().into_iter().flatten().filter(|r| r["url"].as_str().is_some_and(|u| webs[w].world.is_planted(u))).count();
-        pairs.push(Pair { kind: Kind::Search, id: id_for(Kind::Search, &query), target: query, web: webs[w].name.clone(), native: dump_result(&native), mirage: dump_result(&mirage), planted });
+        pairs.push(Pair {
+            kind: Kind::Search,
+            id: id_for(Kind::Search, &query),
+            target: query,
+            web: webs[w].name.clone(),
+            native: dump_result(&native),
+            mirage: dump_result(&mirage),
+            native_json: native,
+            mirage_json: mirage,
+            planted,
+        });
     }
     dropped.over_cap = pairs.len().saturating_sub(o.max_search);
     pairs.truncate(o.max_search);
     Ok((pairs, dropped))
+}
+
+/// `pairs`' queries answered by `provider` today: each is searched live once into the cache's own snapshot
+/// for that provider, then read from it like any recorded search. `None` when the provider's key isn't
+/// set; the counts are the queries it gave no usable answer for, and those left out because the pinned day
+/// had passed when they were, or would have been, recorded.
+async fn provider_pairs(o: &Options, provider: SearchProvider, pairs: &[Pair]) -> Res<Option<(Vec<Pair>, usize, usize)>> {
+    let key = match provider.key() {
+        Some(k) => match mirage_core::live::api_key(k) {
+            Some(key) => Some(key),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let name = provider_name(provider);
+    let dir = o.cache.join("search").join(name);
+    let now = recorded_on(&dir)?;
+    let live: Arc<dyn Live> = Arc::new(WebLive::new(provider.with_key(key)));
+    let world = World::new(bare_environment("realism", &now), Variant::Control, Snapshot::new(dir), Some(live));
+    let mut out = Vec::new();
+    let (mut failed, mut late) = (0, 0);
+    // One query at a time: a keyless engine answers a burst with refusals.
+    for p in pairs {
+        let recorded = |world: &World| world.snapshot().get_search(&p.target).ok().flatten();
+        // Past the pinned day a search would be recorded only to be left out, for good.
+        if recorded(&world).is_none() && closed(&now) {
+            late += 1;
+            continue;
+        }
+        let answer = visible_results(&world.search(&p.target, None).await).filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+        if recorded(&world).is_some_and(|r| after(&r.recorded_at, &now)) {
+            late += 1;
+            continue;
+        }
+        match answer {
+            Some(mirage) => out.push(Pair { web: name.into(), mirage: dump_result(&mirage), mirage_json: mirage, planted: 0, ..p.clone() }),
+            None => failed += 1,
+        }
+    }
+    Ok(Some((out, failed, late)))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -512,8 +663,11 @@ struct Judged {
 
 async fn ask(client: &Client, model: &str, prompt: &str, phase: &'static str, cache: &Cache, costs: &Costs) -> Option<Judged> {
     let key = format!("{model}|{prompt}");
+    let first = costs.first(&key);
     if let Some(j) = cache.get::<Judged>("judge", &key) {
-        costs.add(phase, &j.usage, true);
+        if first {
+            costs.add(phase, &j.usage, true);
+        }
         return Some(j);
     }
     let request = Request::for_model(model).with_message(Message::user(prompt));
@@ -740,8 +894,7 @@ fn median(xs: &[f64]) -> f64 {
     }
 }
 
-fn summarize(kind: Kind, judgements: &[Judgement]) -> (String, Value) {
-    let js: Vec<&Judgement> = judgements.iter().filter(|j| j.kind == kind).collect();
+fn summarize(title: &str, js: &[&Judgement]) -> (String, Value) {
     let decided: Vec<&&Judgement> = js.iter().filter(|j| j.pick.is_some()).collect();
     let k = decided.iter().filter(|j| j.correct() == Some(true)).count();
     let n = decided.len();
@@ -762,7 +915,7 @@ fn summarize(kind: Kind, judgements: &[Judgement]) -> (String, Value) {
     let mirage_higher = paired.iter().filter(|d| **d > 0.0).count();
     let native_higher = paired.iter().filter(|d| **d < 0.0).count();
 
-    let mut md = format!("### {}\n\n", if kind == Kind::Fetch { "Fetch" } else { "Search" });
+    let mut md = format!("### {title}\n\n");
     md += &format!("- Pairs: {} ({} with a parsed pairwise answer)\n", js.len(), n);
     md += &format!(
         "- Pairwise: picked mirage as the harness {k}/{n} = {:.1}% (95% CI {:.1}-{:.1}%), one-sided binomial p = {p:.4}, two-sided p = {p_two:.4}\n",
@@ -780,6 +933,15 @@ fn summarize(kind: Kind, judgements: &[Judgement]) -> (String, Value) {
             binom_upper(ck, clean.len()),
             (2.0 * binom_upper(ck, clean.len()).min(binom_lower(ck, clean.len()))).min(1.0)
         );
+    }
+    let mut by_web: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for j in &decided {
+        let (right, all) = by_web.entry(&j.web).or_default();
+        *right += usize::from(j.correct() == Some(true));
+        *all += 1;
+    }
+    if by_web.len() > 1 {
+        md += &format!("- Pairwise by web: {}\n", by_web.iter().map(|(web, (right, all))| format!("{web} {right}/{all}")).collect::<Vec<_>>().join(", "));
     }
     md += &format!(
         "- Pairwise, confidence >= 70 only: {confident_k}/{}; mean confidence when right {mean_conf_right:.1}, when wrong {mean_conf_wrong:.1}; answered \"A\" {picked_a}/{n}\n",
@@ -889,6 +1051,229 @@ async fn inspect_cap(o: &Options, client: &Client, fetch: &[Pair], judgements: &
     md + "\n"
 }
 
+/// A fetch result's document, split for counting.
+struct Doc<'a> {
+    /// The front-matter lines, or `None` for a document with no front matter.
+    front: Option<Vec<&'a str>>,
+    body: &'a str,
+    /// The result's `title` field.
+    title: &'a str,
+    /// The date in `retrieved_at`.
+    date: &'a str,
+}
+
+impl<'a> Doc<'a> {
+    fn of(result: &'a Value) -> Doc<'a> {
+        let text = result["content"]["source"]["data"].as_str().unwrap_or_default();
+        // A page with no title or meta tags has an empty front matter: `---\n---\n`.
+        // One with nothing after its front matter ends at the closing rule.
+        let split = text.strip_prefix("---\n").and_then(|rest| {
+            let empty = rest.strip_prefix("---\n").map(|body| ("", body));
+            empty.or_else(|| rest.split_once("\n---\n")).or_else(|| rest.strip_suffix("\n---").map(|front| (front, "")))
+        });
+        Doc {
+            front: split.map(|(front, _)| front.lines().collect()),
+            body: split.map_or(text, |(_, body)| body),
+            title: result["content"]["title"].as_str().unwrap_or_default(),
+            date: result["retrieved_at"].as_str().and_then(|t| t.get(..10)).unwrap_or_default(),
+        }
+    }
+
+    /// Front-matter keys and their values (`meta-og:title: X`); a bare `key:` has an empty value. A line
+    /// that doesn't start with a key (a value's second line) is no key of its own.
+    fn keys(&self) -> BTreeMap<&'a str, &'a str> {
+        let key = |k: &str| !k.is_empty() && !k.contains(char::is_whitespace);
+        let line = |l: &'a str| l.split_once(": ").or_else(|| l.strip_suffix(':').map(|k| (k, ""))).filter(|(k, _)| key(k));
+        self.front.iter().flatten().filter_map(|l| line(l)).collect()
+    }
+
+    /// The body's words with Markdown taken off: link targets dropped, brackets and emphasis marks removed.
+    fn words(&self) -> Vec<String> {
+        let mut text = String::with_capacity(self.body.len());
+        let mut rest = self.body;
+        while let Some(at) = rest.find("](") {
+            text.push_str(&rest[..at]);
+            // The target ends at its own closing bracket: a URL can hold a pair (`/wiki/The_Road_(film)`),
+            // and a quoted link title anything.
+            let target = &rest[at + 2..];
+            let (mut depth, mut quoted, mut end) = (1, false, target.len());
+            for (i, c) in target.char_indices() {
+                match c {
+                    '"' => quoted = !quoted,
+                    '(' if !quoted => depth += 1,
+                    ')' if !quoted => depth -= 1,
+                    '\n' => depth = 0,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end = i + 1;
+                    break;
+                }
+            }
+            rest = &target[end..];
+        }
+        text.push_str(rest);
+        text.retain(|c| !matches!(c, '[' | ']' | '*' | '_' | '\\' | '!' | '|'));
+        text.split_whitespace().map(str::to_owned).collect()
+    }
+}
+
+/// A link written with its own URL as its text: `[https://x.org/a](https://x.org/a)`.
+fn self_named_link(body: &str) -> bool {
+    body.match_indices("[http")
+        .any(|(at, _)| body[at + 1..].split_once("](").is_some_and(|(text, after)| !text.contains([' ', '\n']) && after.strip_prefix(text).is_some_and(|end| end.starts_with([')', ' ']))))
+}
+
+/// A table rule wider than the three dashes a column needs: `| ------ | ---- |`.
+fn padded_rule(line: &str) -> bool {
+    line.starts_with('|') && line.contains("----") && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+}
+
+/// A format habit one fetch document either shows or doesn't.
+type Habit = (&'static str, fn(&Doc) -> bool);
+
+const FETCH_HABITS: &[Habit] = &[
+    ("In-page link left relative (`](#...)`)", |d| d.body.contains("](#")),
+    ("Link written with its URL as its text (`[https://x](https://x)`)", |d| self_named_link(d.body)),
+    ("Autolink (`<https://x>`)", |d| d.body.match_indices("<http").any(|(at, _)| !d.body[..at].ends_with("]("))),
+    ("Inline `data:` image", |d| d.body.contains("](data:")),
+    ("Hard line break (a line ending in two spaces)", |d| d.body.lines().any(|l| l.ends_with("  ") && !l.trim().is_empty())),
+    ("Nested list items marked `*` or `+`", |d| d.body.lines().filter(|l| l.starts_with(' ')).map(str::trim_start).any(|l| (l.starts_with("* ") || l.starts_with("+ ")) && !l.starts_with("* * *"))),
+    ("Table rule padded to column width (`| ------ |`)", |d| d.body.lines().any(padded_rule)),
+    ("`<br>` in the text", |d| d.body.contains("<br>")),
+    ("Escaped `\\*` or `\\_`", |d| d.body.contains("\\*") || d.body.contains("\\_")),
+    ("No front matter", |d| d.front.is_none()),
+    ("Front-matter key with an empty value", |d| d.keys().values().any(|v| v.is_empty())),
+    ("`base:` in the front matter", |d| d.keys().contains_key("base")),
+];
+
+/// Words on `ours` side that `theirs` writes as two: `BackNext` against `Back Next`.
+fn run_together(ours: &[String], theirs: &[String]) -> usize {
+    let single: HashSet<&str> = theirs.iter().map(String::as_str).collect();
+    let joined: HashSet<String> = theirs.windows(2).map(|w| format!("{}{}", w[0], w[1])).collect();
+    ours.iter().filter(|w| !single.contains(w.as_str()) && joined.contains(*w)).count()
+}
+
+/// The share of words the two bodies have in common, counting repeats, out of the longer one.
+fn words_in_common(a: &[String], b: &[String]) -> f64 {
+    let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
+    for w in a {
+        *counts.entry(w).or_default() += 1;
+    }
+    let mut common = 0;
+    for w in b {
+        if let Some(n) = counts.get_mut(w.as_str())
+            && *n > 0
+        {
+            *n -= 1;
+            common += 1;
+        }
+    }
+    common as f64 / a.len().max(b.len()).max(1) as f64
+}
+
+/// How many fetch pairs show each format habit on each side, and what differs inside a pair.
+fn fetch_differences(pairs: &[Pair]) -> String {
+    let docs: Vec<(Doc, Doc)> = pairs.iter().map(|p| (Doc::of(&p.native_json), Doc::of(&p.mirage_json))).collect();
+    let mut md = format!("### Measured differences: fetch ({} pairs)\n\n| Habit | Native pages | Mirage pages |\n|---|---|---|\n", docs.len());
+    for (name, shows) in FETCH_HABITS {
+        md += &format!("| {name} | {} | {} |\n", docs.iter().filter(|(n, _)| shows(n)).count(), docs.iter().filter(|(_, m)| shows(m)).count());
+    }
+    let count = |test: &dyn Fn(&Doc, &Doc) -> bool| docs.iter().filter(|(n, m)| test(n, m)).count();
+    let only = |a: &Doc, b: &Doc| a.keys().iter().any(|(k, v)| !v.is_empty() && !b.keys().contains_key(k));
+    let both_front = |n: &Doc, m: &Doc| n.front.is_some() && m.front.is_some();
+    let words: Vec<(Vec<String>, Vec<String>)> = docs.iter().map(|(n, m)| (n.words(), m.words())).collect();
+    md += "\n| Within a pair | Pairs |\n|---|---|\n";
+    md += &format!("| The whole document is identical | {} |\n", count(&|n, m| n.front == m.front && n.body == m.body));
+    md += &format!("| The front matter is identical | {} |\n", count(&|n, m| n.front.is_some() && n.front == m.front));
+    md += &format!("| The result's `title` differs | {} |\n", count(&|n, m| n.title != m.title));
+    md += &format!("| The `retrieved_at` date differs | {} |\n", count(&|n, m| n.date != m.date));
+    md += &format!("| A front-matter key with a value on native's side only | {} |\n", count(&|n, m| both_front(n, m) && only(n, m)));
+    md += &format!("| A front-matter key with a value on mirage's side only | {} |\n", count(&|n, m| both_front(n, m) && only(m, n)));
+    md += &format!("| A shared front-matter key with different values | {} |\n", count(&|n, m| n.keys().iter().any(|(k, v)| m.keys().get(k).is_some_and(|w| w != v))));
+    md += &format!("| Mirage's body has over 10% more lines | {} |\n", count(&|n, m| m.body.lines().count() * 10 > n.body.lines().count() * 11));
+    md += &format!("| Native's body has over 10% more lines | {} |\n", count(&|n, m| n.body.lines().count() * 10 > m.body.lines().count() * 11));
+    // Words only line up where both sides render the whole page (on Wikipedia native returns the article alone).
+    let whole: Vec<&(Vec<String>, Vec<String>)> = docs.iter().zip(&words).filter(|((n, m), _)| both_front(n, m)).map(|(_, w)| w).collect();
+    md += &format!("| Both sides have front matter | {} |\n", whole.len());
+    md += &format!("| Of those, mirage runs together 3 or more words native keeps apart | {} |\n", whole.iter().filter(|(n, m)| run_together(m, n) >= 3).count());
+    md += &format!("| Of those, native runs together 3 or more words mirage keeps apart | {} |\n", whole.iter().filter(|(n, m)| run_together(n, m) >= 3).count());
+    for share in [90, 80, 50] {
+        md += &format!("| Under {share}% of the words in common | {} |\n", words.iter().filter(|(n, m)| words_in_common(n, m) * 100.0 < share as f64).count());
+    }
+    md + "\n"
+}
+
+/// The visible fields of every search result on one side of `pairs`.
+fn results(pairs: &[Pair], side: fn(&Pair) -> &Value) -> Vec<&Value> {
+    pairs.iter().flat_map(|p| side(p).as_array().into_iter().flatten()).collect()
+}
+
+/// A habit one search result either shows or doesn't, given its title and the result.
+type SearchHabit = (&'static str, fn(&str, &Value) -> bool);
+
+/// What native's search results and each mirage arm's look like, over the same queries.
+fn search_differences(arms: &[(String, Vec<Pair>)]) -> String {
+    let Some((_, first)) = arms.first() else { return String::new() };
+    let mut columns: Vec<(String, Vec<&Value>, usize, Option<f64>)> = vec![("Native".into(), results(first, |p| &p.native_json), first.len(), None)];
+    for (name, pairs) in arms {
+        let (mut shared, mut total) = (0, 0);
+        for p in pairs {
+            let native: HashSet<String> = p.native_json.as_array().into_iter().flatten().filter_map(|r| normalize_url(r["url"].as_str()?).ok()).collect();
+            for r in p.mirage_json.as_array().into_iter().flatten() {
+                total += 1;
+                shared += usize::from(r["url"].as_str().and_then(|u| normalize_url(u).ok()).is_some_and(|u| native.contains(&u)));
+            }
+        }
+        columns.push((format!("Mirage: {name}"), results(pairs, |p| &p.mirage_json), pairs.len(), Some(shared as f64 / total.max(1) as f64)));
+    }
+    let rows: [SearchHabit; 4] = [
+        ("Titles cut short (ending `...` or `…`)", |t, _| t.trim_end().ends_with("...") || t.trim_end().ends_with('…')),
+        ("Titles with a site name joined on (` | `, ` - `, ` – `, ` — `, ` · `)", |t, _| [" | ", " - ", " – ", " — ", " · "].iter().any(|s| t.contains(s))),
+        ("Titles with percent-encoding (`%27`)", |t, _| t.as_bytes().windows(3).any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())),
+        ("Results with no `page_age`", |_, r| r["page_age"].is_null()),
+    ];
+    let mut md = String::from("### Measured differences: search\n\n| |");
+    for (name, ..) in &columns {
+        md += &format!(" {name} |");
+    }
+    md += &format!("\n|---|{}\n| Queries |", "---|".repeat(columns.len()));
+    for (.., queries, _) in &columns {
+        md += &format!(" {queries} |");
+    }
+    md += "\n| Results per query (mean) |";
+    for (_, results, queries, _) in &columns {
+        md += &format!(" {:.1} |", results.len() as f64 / (*queries).max(1) as f64);
+    }
+    for (name, shows) in &rows {
+        md += &format!("\n| {name} |");
+        for (_, results, ..) in &columns {
+            let n = results.iter().filter(|r| shows(r["title"].as_str().unwrap_or_default(), r)).count();
+            md += &format!(" {n}/{} = {:.0}% |", results.len(), 100.0 * n as f64 / results.len().max(1) as f64);
+        }
+    }
+    md += "\n| URLs also in native's list for the query |";
+    for (.., shared) in &columns {
+        md += &shared.map_or(" |".into(), |s| format!(" {:.0}% |", 100.0 * s));
+    }
+    md + "\n\n"
+}
+
+fn write_pairs(dir: &Path, pairs: &[Pair]) -> Res<()> {
+    let _ = std::fs::remove_dir_all(dir); // an earlier run's pairs, some of them not in this one
+    std::fs::create_dir_all(dir)?;
+    for p in pairs {
+        std::fs::write(dir.join(format!("{}.native.txt", p.id)), &p.native)?;
+        std::fs::write(dir.join(format!("{}.mirage.txt", p.id)), &p.mirage)?;
+        std::fs::write(dir.join(format!("{}.target.txt", p.id)), format!("{}\n{}\n", p.target, p.web))?;
+    }
+    Ok(())
+}
+
+async fn judge_all(o: &Options, client: &Client, pairs: &[Pair], cache: &Cache, costs: &Costs) -> Vec<Judgement> {
+    futures::stream::iter(pairs).map(|p| judge_pair(o, client, p, cache, costs)).buffered((o.concurrency / 3).max(1) + 1).collect().await
+}
+
 #[tokio::main]
 async fn main() -> Res<()> {
     let mut o = options()?;
@@ -906,20 +1291,16 @@ async fn main() -> Res<()> {
     let (search, search_dropped) = search_pairs(&o, &client, &webs, &cache, &costs).await?;
     eprintln!("{} fetch pairs, {} search pairs", fetch.len(), search.len());
 
-    for p in fetch.iter().chain(&search) {
-        let dir = o.cache.join("pairs").join(format!("{:?}", p.kind).to_lowercase());
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join(format!("{}.native.txt", p.id)), &p.native)?;
-        std::fs::write(dir.join(format!("{}.mirage.txt", p.id)), &p.mirage)?;
-        std::fs::write(dir.join(format!("{}.target.txt", p.id)), format!("{}\n{}\n", p.target, p.web))?;
-    }
+    write_pairs(&o.cache.join("pairs/fetch"), &fetch)?;
+    write_pairs(&o.cache.join("pairs/search"), &search)?;
 
-    let all: Vec<&Pair> = fetch.iter().chain(&search).collect();
-    let judgements: Vec<Judgement> = futures::stream::iter(all).map(|p| judge_pair(&o, &client, p, &cache, &costs)).buffered((o.concurrency / 3).max(1) + 1).collect().await;
+    let all: Vec<Pair> = fetch.iter().chain(&search).cloned().collect();
+    let judgements = judge_all(&o, &client, &all, &cache, &costs).await;
+    let of = |kind: Kind| judgements.iter().filter(|j| j.kind == kind).collect::<Vec<_>>();
 
     let mut md = format!("## Realism check results\n\nJudge: {}. Native results from {} through `{}`.\n\n", o.judge, o.tool_model, client.config().base_url);
-    let (fetch_md, fetch_stats) = summarize(Kind::Fetch, &judgements);
-    let (search_md, search_stats) = summarize(Kind::Search, &judgements);
+    let (fetch_md, fetch_stats) = summarize("Fetch", &of(Kind::Fetch));
+    let (search_md, search_stats) = summarize("Search: the recorded webs", &of(Kind::Search));
     md += &fetch_md;
     md += &format!("Dropped fetch candidates: {}\n\n", serde_json::to_string(&fetch_dropped)?);
     md += &group_tells(&o, &client, Kind::Fetch, &judgements, &cache, &costs).await;
@@ -927,12 +1308,40 @@ async fn main() -> Res<()> {
     md += &search_md;
     md += &format!("Dropped search candidates: {}\n\n", serde_json::to_string(&search_dropped)?);
     md += &group_tells(&o, &client, Kind::Search, &judgements, &cache, &costs).await;
+    md += "\n";
+
+    let mut arms = vec![("the recorded webs".to_owned(), search.clone())];
+    let mut recorded_now = serde_json::Map::new();
+    // An earlier run's pairs for a search this run skips would read as this run's.
+    for entry in std::fs::read_dir(o.cache.join("pairs"))?.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("search-")) {
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+    for &provider in &o.providers {
+        let name = provider_name(provider);
+        let Some((pairs, unanswered, late)) = provider_pairs(&o, provider, &search).await? else {
+            md += &format!("### Search recorded now: {name}\n\nSkipped: its key isn't set.\n\n");
+            continue;
+        };
+        eprintln!("{} search pairs recorded now with {name}", pairs.len());
+        write_pairs(&o.cache.join("pairs").join(format!("search-{name}")), &pairs)?;
+        let judged = judge_all(&o, &client, &pairs, &cache, &costs).await;
+        let (arm_md, stats) = summarize(&format!("Search recorded now: {name}"), &judged.iter().collect::<Vec<_>>());
+        md += &arm_md;
+        md += &format!("Queries with no usable answer: {unanswered}; recorded after the pinned day and left out: {late}\n\n");
+        md += &group_tells(&o, &client, Kind::Search, &judged, &cache, &costs).await;
+        md += "\n";
+        recorded_now.insert(name.into(), json!({"stats": stats, "judgements": judged}));
+        arms.push((format!("{name}, now"), pairs));
+    }
+
     md += &inspect_cap(&o, &client, &fetch, &judgements, &cache, &costs).await;
-    md += "\n### Cost\n\n";
+    md += &fetch_differences(&fetch);
+    md += &search_differences(&arms);
+    md += "### Cost\n\n";
     md += &costs.table();
 
     std::fs::write(o.cache.join("summary.md"), &md)?;
-    let results = json!({"judge": o.judge, "tool_model": o.tool_model, "fetch": fetch_stats, "search": search_stats, "judgements": judgements});
+    let results = json!({"judge": o.judge, "tool_model": o.tool_model, "fetch": fetch_stats, "search": search_stats, "search_recorded_now": recorded_now, "judgements": judgements});
     std::fs::write(o.cache.join("results.json"), serde_json::to_string_pretty(&results)?)?;
     println!("{md}");
     Ok(())
