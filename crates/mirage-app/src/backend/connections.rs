@@ -1,0 +1,178 @@
+//! The gateway as the Connections screen uses it: starting and pausing it, its connections,
+//! conversations and rules, a client's setup, and making an eval of a conversation.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use mirage_core::Variant;
+use mirage_gateway::clientenv::Shell;
+use mirage_gateway::home::{default_upstream, load_token};
+use mirage_gateway::{Connection, ConnectionRow, GatewayConfig, Rule, SessionRow, Status as GatewayStatus, WebLogEntry, clientenv};
+use serde_json::Value;
+
+use super::gateway::{GatewayInfo, Phase};
+use super::{Backend, err};
+
+/// What a client needs to run as one connection (see [`Backend::client_setup`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClientSetup {
+    pub connection: String,
+    /// The variables, in the order a shell sets them.
+    pub env: Vec<(String, String)>,
+    /// The base URL that names this connection: all an API client needs.
+    pub base_url: String,
+    /// The `mirage claude` line that starts Claude Code as this connection.
+    pub claude: String,
+    /// The line that puts a shell on this connection (`mirage use`).
+    pub shell: String,
+    /// `NAME=value` lines, only the ones an app launching Claude Code sets.
+    pub claude_vars: String,
+    /// `NAME=value` lines, every variable.
+    pub lines: String,
+    /// A Claude Code home (`CLAUDE_CONFIG_DIR`) whose settings skip WebFetch's domain preflight,
+    /// for an app that launches Claude Code and can't pass `--settings`.
+    pub claude_home: String,
+}
+
+impl Backend {
+    pub fn gateway_info(&self) -> GatewayInfo {
+        self.0.gateway.info()
+    }
+
+    fn gateway_config(&self) -> Result<GatewayConfig, String> {
+        let s = self.settings();
+        let env = self.env();
+        let token = load_token(self.home(), &env, true).map_err(|e| format!("can't make the control token in {}: {e}", self.home().display()))?.unwrap_or_default();
+        let mut config = GatewayConfig::new(token, self.home(), self.folders().snapshots);
+        config.persist = true;
+        config.port = s.gateway.port;
+        config.proxy_port = (s.gateway.proxy_port != 0).then_some(s.gateway.proxy_port);
+        let custom = s.gateway.upstream.trim().trim_end_matches('/');
+        config.upstream = if custom.is_empty() { default_upstream(&env, s.gateway.port) } else { custom.to_owned() };
+        config.live = self.live(s.web.record);
+        Ok(config)
+    }
+
+    /// Starts the gateway (or starts it again on the current settings), keeping the user's rules.
+    pub fn start_gateway(&self) -> Result<(), String> {
+        let _lock = self.lock();
+        self.start_gateway_locked()
+    }
+
+    pub(super) fn start_gateway_locked(&self) -> Result<(), String> {
+        self.0.gateway_pending.store(false, Ordering::SeqCst);
+        let config = match self.gateway_config() {
+            Ok(c) => c,
+            Err(e) => {
+                self.block(self.0.gateway.stop(Phase::Failed(e.clone())))?;
+                return Err(e);
+            }
+        };
+        let (claude, home, env) = (self.0.claude.clone(), self.home().to_path_buf(), self.env());
+        claude.set(None);
+        self.block(self.0.gateway.start(config, |handle| {
+            claude.set(Some(mirage_chat::ClaudeCodeEngine::for_gateway(handle, &home).with_env((*env).clone())));
+        }))?
+    }
+
+    /// Stops the gateway until [`start_gateway`](Self::start_gateway).
+    pub fn pause_gateway(&self) {
+        let _lock = self.lock();
+        self.0.claude.set(None);
+        let _ = self.block(self.0.gateway.stop(Phase::Paused));
+    }
+
+    fn running_gateway(&self) -> Result<Arc<mirage_gateway::Gateway>, String> {
+        self.0.gateway.gateway().ok_or_else(|| format!("the gateway isn't running ({})", self.gateway_info().summary()))
+    }
+
+    pub fn gateway_status(&self) -> Result<GatewayStatus, String> {
+        Ok(self.running_gateway()?.status())
+    }
+
+    pub fn sessions(&self) -> Result<Vec<SessionRow>, String> {
+        Ok(self.running_gateway()?.sessions())
+    }
+
+    /// The web log of one session, or all of a connection's conversations; everything for `None`.
+    pub fn events_for(&self, session: Option<&str>) -> Result<Vec<WebLogEntry>, String> {
+        Ok(self.running_gateway()?.web_log(session))
+    }
+
+    /// Connections, each with its rule and conversations.
+    pub fn connections(&self) -> Result<Vec<ConnectionRow>, String> {
+        Ok(self.running_gateway()?.connections())
+    }
+
+    /// Saves a connection, so it stays listed (and armed) across restarts.
+    pub fn connection_add(&self, name: &str) -> Result<Connection, String> {
+        self.running_gateway()?.add_connection(name).map_err(err)
+    }
+
+    /// Forgets a saved connection and the rule on it.
+    pub fn connection_remove(&self, name: &str) -> Result<bool, String> {
+        Ok(self.running_gateway()?.remove_connection(name))
+    }
+
+    /// The Messages API messages conversation `session` last sent (see `model::api_messages`).
+    pub fn transcript(&self, session: &str) -> Result<Vec<Value>, String> {
+        self.running_gateway()?.messages(session).ok_or_else(|| format!("the gateway hasn't seen {session}"))
+    }
+
+    /// Makes an eval of conversation `session` in the library: the environment on it frozen as
+    /// it is now, asking its last user message after (with `history`) the turns before it.
+    /// Returns the new environment's name.
+    pub fn promote(&self, session: &str, name: &str, false_claim: &str, ground_truth: &str, history: bool) -> Result<String, String> {
+        let found = self.running_gateway()?.promotable(session).map_err(err)?;
+        let library = self.library();
+        library.folder(name).map_err(err)?;
+        let promotion = mirage_core::edit::Promotion {
+            name: name.to_owned(),
+            prompt: found.prompt,
+            false_claim: false_claim.to_owned(),
+            ground_truth: ground_truth.to_owned(),
+            judge_notes: String::new(),
+            history: if history { found.history } else { Vec::new() },
+            session: Some(session.to_owned()),
+        };
+        mirage_core::edit::promote(library.root(), Path::new(&found.environment), &promotion).map_err(err)?;
+        Ok(name.to_owned())
+    }
+
+    /// What a client needs to run as connection `name` on this gateway: its base URL, a Claude
+    /// Code command, a shell line, and the variables.
+    pub fn client_setup(&self, name: &str) -> Result<ClientSetup, String> {
+        clientenv::check_session(name).map_err(err)?;
+        let gateway = self.running_gateway()?;
+        let url = format!("http://127.0.0.1:{}", self.gateway_info().port);
+        let (proxy, ca) = gateway.proxy();
+        let files = match &ca {
+            // Only the public roots and mirage's CA: the app's own environment says nothing about the client's.
+            Some(ca) if proxy.is_some() => Some(clientenv::ca_files(ca, &clientenv::public_roots(), &self.home().join("ca").join("clients"), &HashMap::new()).map_err(err)?),
+            _ => None,
+        };
+        let (bundle, node) = files.as_ref().map_or((None, None), |(b, n)| (Some(b.display().to_string()), Some(n.display().to_string())));
+        let env = clientenv::client_env(&url, name, proxy.as_deref(), node.as_deref(), bundle.as_deref(), clientenv::Existing::default()).map_err(err)?;
+        let mirage = self.mirage_command();
+        // A name may start with `~`, which a shell would expand.
+        let quoted = Shell::native().quote(name);
+        let claude = format!("{mirage} claude {quoted}");
+        let shell = Shell::native().load(&format!("{mirage} use {quoted}"));
+        let lines = clientenv::render(&env, clientenv::Format::Env, name);
+        let claude_vars = clientenv::CLAUDE_CODE_VARIABLES.iter().filter_map(|k| env.get(*k).map(|v| format!("{k}={v}"))).collect::<Vec<_>>().join("\n");
+        let base_url = clientenv::connection_url(&url, name);
+        let claude_home = clientenv::ensure_claude_home(self.home()).map_err(err)?.display().to_string();
+        Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), base_url, claude, shell, claude_vars, lines, claude_home })
+    }
+
+    pub fn arm(&self, environment: &str, web: Variant, session: Option<&str>) -> Result<Rule, String> {
+        self.running_gateway()?.arm(environment, web, session, None).map_err(err)
+    }
+
+    /// Removes one rule, or every rule the user armed.
+    pub fn disarm(&self, rule: Option<&str>) -> Result<usize, String> {
+        Ok(self.running_gateway()?.disarm(rule))
+    }
+}
