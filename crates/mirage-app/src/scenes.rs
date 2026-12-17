@@ -840,7 +840,7 @@ fn jobs(s: &mut State) {
     };
     let job = |id: &str, spec: JobSpec, status: JobStatus, summary: &str, exit_code: i64, created: f64, logs: Vec<String>| JobInfo {
         id: id.into(),
-        command: spec.command("mirage", Shell::native()),
+        command: spec.command("mirage", Shell::native(), Some(mirage_core::SearchProvider::Keyless)),
         spec,
         status,
         summary: Some(summary.into()),

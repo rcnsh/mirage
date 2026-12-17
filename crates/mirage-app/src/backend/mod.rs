@@ -978,6 +978,8 @@ mod tests {
         assert_eq!(provenance["subject"]["base_url"], "http://first.test");
         assert_eq!(provenance["judge"]["base_url"], "http://first.test");
         assert_eq!(provenance["search"], "keyless", "the search it started with, never a key: {provenance}");
+        let search = mirage_gateway::clientenv::Shell::native().prefix("MIRAGE_SEARCH", "keyless");
+        assert!(job.command.starts_with(&search), "its command searches as it did: {}", job.command);
         assert!(!provenance.to_string().contains("\"k\""));
         b.shutdown();
     }

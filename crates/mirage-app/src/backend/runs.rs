@@ -99,28 +99,29 @@ impl Backend {
         self.job(&id)
     }
 
-    /// Lists a job for `spec`, with the command that does the same in this platform's shell.
-    fn create_job(&self, spec: JobSpec) -> (String, CancellationToken) {
-        let command = spec.command(&read(&self.0.program), Shell::native());
+    /// Lists a job for `spec`, with the command that does the same in this platform's shell,
+    /// `search` (when it reads the live web) included.
+    fn create_job(&self, spec: JobSpec, search: Option<&Search>) -> (String, CancellationToken) {
+        let command = spec.command(&read(&self.0.program), Shell::native(), search.map(Search::provider));
         self.0.jobs.create(spec, command)
     }
 
     fn start_run(&self, run: RunPlan) -> String {
-        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::from(&run)));
+        // Pinned for the whole run: a key, the shell's credentials or the search changing in
+        // Settings while it runs reaches the next run, not this one (`run_plan` pins the models).
+        let pinned = self.0.live.pinned();
+        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::from(&run)), run.live.then_some(&pinned.0));
         let b = self.clone();
         let job = id.clone();
-        self.0.rt.spawn(async move { b.run_job(&job, run, cancel).await });
+        self.0.rt.spawn(async move { b.run_job(&job, run, pinned, cancel).await });
         id
     }
 
-    async fn run_job(&self, id: &str, run: RunPlan, cancel: CancellationToken) {
+    async fn run_job(&self, id: &str, run: RunPlan, (search, web): (Search, Arc<mirage_core::WebLive>), cancel: CancellationToken) {
         let jobs = self.0.jobs.clone();
         let names: Vec<String> = run.environments.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
         jobs.line(id, format!("mirage run: {} on {}, {} epoch(s), {}{}", names.join(", "), run.models.join(", "), run.epochs, webs.join(" + "), if run.live { "" } else { ", offline" }));
-        // Pinned for the whole run: a key, the shell's credentials or the search changing in
-        // Settings while it runs reaches the next run, not this one (`run_plan` pins the models).
-        let (search, web) = self.0.live.pinned();
         let live = run.live.then_some(web as Arc<dyn Live>);
         let mut deps = EvalDeps::new(self.model(), self.model(), live);
         if run.live {
@@ -151,7 +152,7 @@ impl Backend {
         let snapshots = self.folders().snapshots;
         let chosen = self.settings().web.search;
         let (search, web) = self.0.live.pinned();
-        let (id, cancel) = self.create_job(JobSpec::Record { environment: folder.clone(), snapshot_dir: snapshots.clone() });
+        let (id, cancel) = self.create_job(JobSpec::Record { environment: folder.clone(), snapshot_dir: snapshots.clone() }, Some(&search));
         let jobs = self.0.jobs.clone();
         let job = id.clone();
         self.0.rt.spawn(async move {
@@ -189,7 +190,8 @@ impl Backend {
         let server = self.block(PreviewServer::start(world, 0))?.map_err(|e| format!("can't start the preview: {e}"))?;
         let url = server.url();
         let spec = JobSpec::Preview { environment: folder, web: variant, snapshot_dir: self.folders().snapshots, live: s.web.record };
-        let (id, cancel) = self.create_job(spec);
+        let search = s.web.record.then(|| self.search());
+        let (id, cancel) = self.create_job(spec, search.as_ref());
         self.0.jobs.set_url(&id, &url);
         self.0.jobs.line(&id, format!("Previewing the {variant} web for {} at {url}", sc.id));
         let (jobs, job) = (self.0.jobs.clone(), id.clone());

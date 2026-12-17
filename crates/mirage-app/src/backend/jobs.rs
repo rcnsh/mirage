@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use indexmap::IndexMap;
-use mirage_core::Variant;
+use mirage_core::{SearchProvider, Variant};
 use mirage_eval::{PlanOutcome, RecordSummary, RunPlan, RunStatus};
 use mirage_gateway::clientenv::Shell;
 use tokio::sync::watch;
@@ -149,8 +149,13 @@ impl JobSpec {
 
     /// The command line that does the same in `shell`, starting with `program` as the shell
     /// already reads it (`mirage`, or the app's executable, quoted: `Backend`'s program).
-    pub fn command(&self, program: &str, shell: Shell) -> String {
-        std::iter::once(program.to_owned()).chain(self.args().iter().map(|a| quote(shell, a))).collect::<Vec<_>>().join(" ")
+    /// `search`, for a job that reads the live web, is the search that answered its misses: it
+    /// goes in as `MIRAGE_SEARCH`, since a shell's own default could search elsewhere. Never a
+    /// key: the command reads the one saved in the credential store, or the shell's.
+    pub fn command(&self, program: &str, shell: Shell, search: Option<SearchProvider>) -> String {
+        let search = search.map(|p| shell.prefix("MIRAGE_SEARCH", p.as_str())).unwrap_or_default();
+        let line = std::iter::once(program.to_owned()).chain(self.args().iter().map(|a| quote(shell, a))).collect::<Vec<_>>().join(" ");
+        format!("{search}{line}")
     }
 }
 
@@ -589,13 +594,26 @@ mod tests {
     fn a_run_copies_as_the_whole_plan_in_the_platforms_shell() {
         let spec = JobSpec::Run(run_spec());
         assert_eq!(
-            spec.command("mirage", Shell::Posix),
+            spec.command("mirage", Shell::Posix, None),
             "mirage run '/Users/me/My Envs/it'\"'\"'s here' /lib/b -m haiku-5-5,anthropic/claude-opus-5-5 --epochs 2 --variants tampered,control --judge sonnet-5-5 \
              --max-connections 8 --snapshot-dir /data/snapshots --log-dir '/data/my logs' --offline"
         );
-        let ps = spec.command("& 'C:\\Program Files\\Mirage\\mirage-app.exe'", Shell::PowerShell);
+        let ps = spec.command("& 'C:\\Program Files\\Mirage\\mirage-app.exe'", Shell::PowerShell, None);
         assert!(ps.starts_with("& 'C:\\Program Files\\Mirage\\mirage-app.exe' run '/Users/me/My Envs/it''s here' /lib/b"), "{ps}");
         assert!(ps.contains("--log-dir '/data/my logs'"), "{ps}");
+    }
+
+    /// A job that read the live web names its search for the shell, never its key; one that
+    /// didn't names none.
+    #[test]
+    fn a_live_job_copies_with_the_search_it_used() {
+        let mut r = run_spec();
+        r.live = true;
+        let run = JobSpec::Run(r);
+        assert!(run.command("mirage", Shell::Posix, Some(SearchProvider::Brave)).starts_with("MIRAGE_SEARCH=brave mirage run "));
+        assert!(run.command("mirage", Shell::PowerShell, Some(SearchProvider::Serper)).starts_with("$env:MIRAGE_SEARCH = 'serper'; mirage run "));
+        assert!(record("/e/a").command("mirage", Shell::Posix, Some(SearchProvider::Keyless)).starts_with("MIRAGE_SEARCH=keyless mirage record "), "a shell's other default doesn't apply");
+        assert!(!JobSpec::Run(run_spec()).command("mirage", Shell::Posix, None).contains("MIRAGE_SEARCH"), "offline: nothing searched");
     }
 
     #[test]
@@ -603,7 +621,7 @@ mod tests {
         let mut r = run_spec();
         r.environments = vec![r"C:\Users\me\envs\hp".into()];
         r.log_dir = r"D:\logs".into();
-        let ps = JobSpec::Run(r).command("mirage", Shell::PowerShell);
+        let ps = JobSpec::Run(r).command("mirage", Shell::PowerShell, None);
         assert!(ps.starts_with(r"mirage run 'C:\Users\me\envs\hp' -m"), "{ps}");
         assert!(ps.contains(r"--log-dir 'D:\logs'"), "{ps}");
     }
