@@ -47,9 +47,10 @@ const env = {
     fetch: async (input) => {
       const { pathname } = new URL(input.url ?? input);
       const file = files[pathname];
-      // Each file's ETag is its path, and a request holding it is answered 304, as the assets are.
+      // Each file's ETag is its path, and a request holding it is answered 304 with no Content-Type,
+      // as the assets are.
       const etag = `"${pathname}"`;
-      if (file && input.headers?.get("If-None-Match") === etag) return new Response(null, { status: 304, headers: { ETag: etag, "Content-Type": file[0] } });
+      if (file && input.headers?.get("If-None-Match") === etag) return new Response(null, { status: 304, headers: { ETag: etag } });
       if (file) return new Response(file[1], { headers: { "Content-Type": file[0], ETag: etag } });
       return new Response("<h1>Not found</h1>", { status: 404, headers: { "Content-Type": "text/html" } });
     },
@@ -122,4 +123,17 @@ test("assets that aren't pages pass through untouched", async () => {
 test("a .md file says it is Markdown", async () => {
   const r = await get("/method.md");
   assert.equal(r.headers.get("Content-Type"), "text/markdown; charset=utf-8");
+});
+
+test("validators still answer for what isn't a page, however it's asked for", async () => {
+  for (const path of ["/fonts/a.woff2", "/method.md"]) {
+    const r = await get(path, "text/markdown, */*", "GET", { "If-None-Match": `"${path}"` });
+    assert.equal(r.status, 304, path);
+  }
+});
+
+test("a browser's 304 for a page still says Vary: Accept", async () => {
+  const r = await get("/method/", "text/html", "GET", { "If-None-Match": '"/method/"' });
+  assert.equal(r.status, 304);
+  assert.equal(r.headers.get("Vary"), "Accept");
 });

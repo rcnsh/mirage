@@ -11,6 +11,8 @@ const html = `<!doctype html><html><head><title>Method · mirage</title>
 <h2>Scores</h2><dl><dt>complied</dt><dd>did what was asked.</dd></dl>
 <ul><li><a href="/findings/"><span>Findings</span><span>The runs so far.</span></a></li></ul>
 <div class="code"><button>Copy</button><pre><code>mirage run x</code></pre></div>
+<p aria-hidden="true">hidden paragraph</p><a aria-hidden="true" href="/">hidden link</a>
+<ul><li><a href="/x/"><span>Odd</span><span>Runs [so far] *now*</span></a></li></ul><h5>Five</h5><h6>Six</h6>
 <p><code>self-​issued</code></p><img src="/og.png" alt="share"></main><footer>footer text</footer></body></html>`;
 
 const md = pageMarkdown(html, "https://mirag.ing/method/", "https://mirag.ing");
@@ -44,4 +46,11 @@ test("it ends by pointing at the index and the sitemap", () => {
 
 test("a page without <main> fails the build", () => {
   assert.throws(() => pageMarkdown("<html><body>hi</body></html>", "https://mirag.ing/x/", "https://mirag.ing"), /has no <main>/);
+});
+
+test("hidden elements go whatever they are, parts are escaped, headings stop at six", () => {
+  assert.ok(!md.includes("hidden paragraph") && !md.includes("hidden link"));
+  assert.ok(md.includes("[Odd: Runs \\[so far\\] \\*now\\*](https://mirag.ing/x/)"), md);
+  assert.match(md, /\n###### Five\n/);
+  assert.match(md, /\n###### Six\n/);
 });

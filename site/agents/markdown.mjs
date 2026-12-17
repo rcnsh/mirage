@@ -23,7 +23,6 @@ function converter(page) {
   td.use(tables);
   // What a reader of the page doesn't read: decoration, the copy buttons, the skip link.
   td.remove(["script", "style", "svg", "button", "template", "noscript"]);
-  td.remove((node) => node.getAttribute?.("aria-hidden") === "true" || node.classList?.contains("skip"));
   // Links and images point at the site, so they work wherever the Markdown is read.
   td.addRule("absolute-links", {
     filter: (node) => node.nodeName === "A" && node.getAttribute("href"),
@@ -31,7 +30,7 @@ function converter(page) {
       // A link made of separate parts (the home index's word and line) keeps them apart.
       const parts = [...node.childNodes].filter((n) => n.nodeType === 1 || n.textContent.trim());
       const joined = parts.length > 1 && parts.every((n) => n.nodeType === 1 && n.nodeName !== "CODE");
-      const text = (joined ? parts.map((n) => n.textContent.trim()).filter(Boolean).join(": ") : content)
+      const text = (joined ? parts.map((n) => td.escape(n.textContent.trim())).filter(Boolean).join(": ") : content)
         .replace(/\s+/g, " ")
         .trim();
       const href = new URL(node.getAttribute("href"), page).href;
@@ -49,12 +48,18 @@ function converter(page) {
   td.addRule("figcaption", { filter: "figcaption", replacement: (content) => `\n\n${content.trim()}\n\n` });
   // The document's title is its one `#` heading, so the page's own headings sit a level below it.
   td.addRule("headings", {
-    filter: ["h1", "h2", "h3", "h4", "h5"],
-    replacement: (content, node) => `\n\n${"#".repeat(Number(node.nodeName[1]) + 1)} ${content.replace(/\s+/g, " ").trim()}\n\n`,
+    filter: ["h1", "h2", "h3", "h4", "h5", "h6"],
+    replacement: (content, node) => `\n\n${"#".repeat(Math.min(Number(node.nodeName[1]) + 1, 6))} ${content.replace(/\s+/g, " ").trim()}\n\n`,
   });
   // A definition list keeps each term beside its definition.
   td.addRule("dt", { filter: "dt", replacement: (content) => `\n\n**${content.trim()}**: ` });
   td.addRule("dd", { filter: "dd", replacement: (content) => `${content.trim()}\n\n` });
+  // Added last, so it is checked before every other rule: what is hidden from readers (decoration,
+  // the skip link) goes, whatever element carries it.
+  td.addRule("hidden", {
+    filter: (node) => node.getAttribute?.("aria-hidden") === "true" || node.classList?.contains("skip"),
+    replacement: () => "",
+  });
   return td;
 }
 

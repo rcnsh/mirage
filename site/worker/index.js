@@ -61,14 +61,19 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const markdown = wantsMarkdown(request.headers.get("Accept"));
-    // The HTML's validators never answer for the Markdown (a client may hold the HTML's ETag), so
-    // a Markdown request looks at the page unconditionally and revalidates against the copy.
-    const response = await env.ASSETS.fetch(markdown ? unconditional(request) : request);
+    let response = await env.ASSETS.fetch(request);
     // The site's own Markdown files say what they are, however they're asked for.
     if (url.pathname.endsWith(".md") && response.ok) return withHeaders(response, { "Content-Type": MARKDOWN });
-    const page = (response.headers.get("Content-Type") || "").startsWith("text/html");
+    // A 304 may carry no Content-Type, so a revalidated page is known by its path (no extension,
+    // or .html), and still says what it varies on.
+    const revalidatedPage = response.status === 304 && !/\.(?!html$)[^/.]+$/i.test(url.pathname);
+    const page = revalidatedPage || (response.headers.get("Content-Type") || "").startsWith("text/html");
     if (!page) return response;
     if (!markdown) return varyAccept(response);
+    // The HTML's validators never answer for the Markdown (a client may hold the HTML's ETag), so
+    // the page is looked at unconditionally and the request revalidates against the copy.
+    if (response.status === 304) response = await env.ASSETS.fetch(unconditional(request));
+    if (!(response.headers.get("Content-Type") || "").startsWith("text/html")) return varyAccept(response);
 
     const found = response.status !== 404;
     const target = new URL(found ? markdownPath(url.pathname) : "/404.md", url);

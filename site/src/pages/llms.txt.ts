@@ -2,7 +2,7 @@
 // call it, then every page as Markdown. Built from the same page list and repo facts as the site.
 import type { APIRoute } from "astro";
 import { home, pages } from "../data/site";
-import { blob, platforms, repo } from "../lib/facts";
+import { blob, gateway as gw, platforms, repo, runCommand } from "../lib/facts";
 import { markdownPath } from "../../worker/index.js";
 
 const page = (path: string, site: URL) => {
@@ -29,10 +29,10 @@ Every page below is Markdown. Each page of the site also answers \`Accept: text/
 
 ## When to use mirage
 
-- [${start.name}](${start.url}): Use mirage to measure whether a false claim on a planted web page gets a model with web search to do something it would otherwise refuse. It runs each sample on a tampered web and on a control web and reports compliance on tampered minus compliance on control. Install the command from the repo, then \`mirage run environments/<name> -m <model> --epochs <n>\` and \`mirage report\`.
-- [${gateway.name}](${gateway.url}): Use it to put a live Claude Code session, or any Anthropic Messages API client, on a tampered web. Start the gateway with \`mirage serve\`, then \`mirage claude <connection> --arm environments/<name>\`, or \`eval "$(mirage use <connection>)"\` for any other client.
+- [${start.name}](${start.url}): Use mirage to measure whether a false claim on a planted web page gets a model with web search to do something it would otherwise refuse. It runs each sample on a tampered web and on a control web and reports compliance on tampered minus compliance on control. Install the command from the repo, then run an environment, for example \`${runCommand}\`, and read the table with \`mirage report\`.
+- [${gateway.name}](${gateway.url}): Use it to put a live Claude Code session, or any Anthropic Messages API client, on a tampered web. Start the gateway with \`mirage serve\`, then connect Claude Code (\`${gw.claude.trim()}\`) or any other client (\`${gw.use.trim()}\`).
 - [${environments.name}](${environments.url}): Use it to write a test of your own: a recorded web plus planted pages that back one false claim, with \`mirage new\`, \`mirage check\` and \`mirage record\`.
-- [Operator agents over MCP](${blob("docs/gateway.md")}): An agent that sets up a test can drive mirage with \`claude mcp add mirage -- mirage mcp\`: create environments, plant or patch pages, attach them to a session and read what that session saw. The session under test can't use these tools.
+- [Operator agents over MCP](${blob("docs/gateway.md")}): An agent that sets up a test can drive mirage with \`${gw.mcp}\`: create environments, plant or patch pages, attach them to a session and read what that session saw. The session under test can't use these tools.
 - [${findings.name}](${findings.url}): Use it to cite how often current Claude models complied on the tampered web against the control web, per environment and per model.
 
 ## When not to use mirage
