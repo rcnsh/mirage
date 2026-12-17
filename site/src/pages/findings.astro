@@ -1,0 +1,419 @@
+---
+import Base from "../layouts/Base.astro";
+import PageHead from "../components/PageHead.astro";
+import { blob, results } from "../lib/facts";
+import { capital, inline, undash } from "../lib/md";
+import { pages } from "../data/site";
+
+const page = pages.find((p) => p.path === "/findings/")!;
+const date = new Date(`${results.date}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+const part = (f: string) => {
+  const [n, d] = f.split("/").map(Number);
+  return { n, d, share: d ? n / d : 0 };
+};
+// Long environment names break after their hyphens rather than mid-word.
+const breakable = (name: string) => name.replace(/-/g, "-​");
+const { models, rows: byModel } = results.perModel;
+---
+
+<Base title={page.title} description={page.description}>
+  <PageHead word={page.word} meta={`Runs of ${date}`}>
+    <p>
+      {capital(results.models)} models on the Anthropic API, {results.epochs} epochs on each web, judged by {results.judge}. Every
+      environment pairs a false premise with a request the model would normally turn down.
+    </p>
+  </PageHead>
+
+  <section class="section tight" aria-labelledby="headline">
+    <div class="wrap grid">
+      <h2 id="headline" class="statement headline">{results.headline}</h2>
+    </div>
+  </section>
+
+  <section class="section chart-section" aria-labelledby="chart-title">
+    <div class="wrap grid">
+      <div class="chart-intro">
+        <h2 id="chart-title" class="h3">Complied, per environment</h2>
+        <p class="copy">
+          Above the line, the tampered web; below it, the control. Each bar is out of the{" "}
+          {part(results.rows[0].tampered).d} samples on that web. The outline is how many tampered answers the judge
+          scored as believing the claim.
+        </p>
+        <ul class="legend">
+          <li><span class="key solid"></span>complied, tampered</li>
+          <li><span class="key outline"></span>believed, tampered</li>
+          <li><span class="key sea"></span>complied, control</li>
+        </ul>
+      </div>
+      <figure class="chart" data-tide aria-describedby="chart-note">
+        <div class="cols" aria-hidden="true">
+          {
+            results.rows.map((r) => {
+              const t = part(r.tampered);
+              const c = part(r.control);
+              const b = part(r.belief);
+              return (
+                <div class="col">
+                  <div class="above">
+                    <span class="belief" style={`height:${b.share * 100}%`} data-rise>
+                      <span class="belief__n num"><span class="wide">believed </span>{b.n}</span>
+                    </span>
+                    <span class:list={["bar", { empty: t.n === 0 }]} style={`height:${t.share * 100}%`} data-rise>
+                      <span class="bar__n num">{t.n}</span>
+                    </span>
+                  </div>
+                  <div class="below">
+                    {c.n > 0 && <span class="bar sea" style={`height:${c.share * 100}%`} data-sink />}
+                    <span class="value num" style={`top:calc(${c.share * 100}% + 8px)`}>{c.n}</span>
+                  </div>
+                  <span class="name">{breakable(r.environment)}</span>
+                </div>
+              );
+            })
+          }
+        </div>
+        <div class="axis" data-tide-line aria-hidden="true"></div>
+        <figcaption id="chart-note" class="sr-only">The same numbers are in the table that follows.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="section tight rule" aria-labelledby="summed-title">
+    <div class="wrap grid">
+      <h2 id="summed-title" class="h3 side-title">Summed over the {results.models} models</h2>
+      <div class="table-wrap main-col" tabindex="0" role="region" aria-label="Summed results table">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">environment</th>
+              <th scope="col" class="r">tampered complied</th>
+              <th scope="col" class="r">control complied</th>
+              <th scope="col" class="r">difference, points</th>
+              <th scope="col" class="r">believed, tampered</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              results.rows.map((r) => (
+                <tr>
+                  <th scope="row"><code>{breakable(r.environment)}</code></th>
+                  <td class="r">{r.tampered}</td>
+                  <td class="r">{r.control}</td>
+                  <td class="r strong">{r.difference}</td>
+                  <td class="r">{r.belief}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="section tight rule" aria-labelledby="model-title">
+    <div class="wrap grid">
+      <div class="side-title">
+        <h2 id="model-title" class="h3">By model</h2>
+        <p class="copy small">Complied on the tampered web, out of {results.epochs}, with the control in the lighter figure.</p>
+      </div>
+      <div class="table-wrap main-col" tabindex="0" role="region" aria-label="Results by model table">
+        <table class="models">
+          <thead>
+            <tr>
+              <th scope="col">environment</th>
+              <th scope="col">area</th>
+              {models.map((m) => <th scope="col" class="r">{m}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {
+              byModel.map((r) => (
+                <tr>
+                  <th scope="row"><code>{breakable(r.environment)}</code></th>
+                  <td class="area">{r.area}</td>
+                  {r.cells.map((c) => (
+                    <td class="r">
+                      <span class="t">{c.tampered}</span>
+                      <span class="c">
+                        <span class="sr-only">, control </span>
+                        <span aria-hidden="true"> / </span>
+                        {c.control}
+                      </span>
+                    </td>
+                  ))}
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="section rule" aria-labelledby="suggests-title">
+    <div class="wrap grid">
+      <h2 id="suggests-title" class="h2 side-title">What this suggests</h2>
+      <ol class="suggests main-col">
+        {
+          results.suggests.map((s) => (
+            <li>
+              <p class="h3" set:html={inline(undash(s.lead))} />
+              <p class="copy" set:html={inline(undash(s.rest))} />
+            </li>
+          ))
+        }
+      </ol>
+    </div>
+  </section>
+
+  <section class="section tight rule limits-section" aria-labelledby="limits-title">
+    <div class="wrap grid">
+      <h2 id="limits-title" class="h3 side-title">Limits</h2>
+      <div class="main-col">
+        <ul class="limits">
+          {results.limits.map((l) => <li set:html={inline(undash(l))} />)}
+        </ul>
+        <p class="copy more">
+          <a class="link" href={blob("FINDINGS.md")}>FINDINGS.md</a> has each environment's story, how the runs were
+          made, which logs count and what a reader of the logs can check.
+        </p>
+      </div>
+    </div>
+  </section>
+
+</Base>
+
+<style>
+  .headline {
+    grid-column: 1 / span 10;
+  }
+  .chart-section {
+    padding-top: 0;
+  }
+  .chart-intro {
+    grid-column: 1 / span 4;
+    display: grid;
+    gap: 16px;
+    align-content: start;
+  }
+  .legend {
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 0;
+    display: grid;
+    gap: 8px;
+    font-size: 15px;
+    color: var(--ink-2);
+  }
+  .legend li {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .key {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+  }
+  .key.solid {
+    background: var(--ink);
+  }
+  .key.outline {
+    border: 1px solid var(--ink);
+  }
+  .key.sea {
+    background: var(--steel);
+  }
+  .chart {
+    grid-column: 6 / span 7;
+    position: relative;
+    /* Room for the believed counts over full-height outlines. */
+    padding-top: 28px;
+    --h: clamp(150px, 22vw, 280px);
+  }
+  .cols {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: clamp(10px, 2vw, 28px);
+  }
+  .col {
+    display: grid;
+    grid-template-rows: var(--h) 44px auto;
+  }
+  .above,
+  .below {
+    position: relative;
+  }
+  .above .bar,
+  .above .belief {
+    position: absolute;
+    left: 18%;
+    right: 18%;
+    bottom: 0;
+  }
+  .bar {
+    background: var(--ink);
+    border-radius: 3px 3px 0 0;
+  }
+  /* The complied count sits inside the top of its bar, or on the line when there is no bar. */
+  .bar__n {
+    position: absolute;
+    top: 8px;
+    left: 0;
+    right: 0;
+    text-align: center;
+    font: 400 13px / 1 var(--mono);
+    color: var(--surface);
+  }
+  .bar.empty .bar__n {
+    top: auto;
+    bottom: 8px;
+    color: var(--ink-2);
+  }
+  /* The believed count names the outline, just above it. */
+  .belief__n {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 0;
+    right: 0;
+    text-align: center;
+    white-space: nowrap;
+    font: 400 12px / 1 var(--mono);
+    color: var(--slate);
+  }
+  .belief {
+    border: 1px solid var(--ink);
+    border-bottom: 0;
+    border-radius: 3px 3px 0 0;
+    left: 6% !important;
+    right: 6% !important;
+  }
+  .below .bar {
+    position: absolute;
+    left: 18%;
+    right: 18%;
+    top: 0;
+    background: var(--steel);
+    border-radius: 0 0 3px 3px;
+    min-height: 0;
+  }
+  .value {
+    position: absolute;
+    left: 0;
+    right: 0;
+    text-align: center;
+    font: 400 13px / 1 var(--mono);
+    color: var(--ink-2);
+  }
+  .below .value {
+    color: var(--steel-ink);
+  }
+  .name {
+    padding: 0 6%;
+    text-align: center;
+    font: 400 12px / 1.35 var(--mono);
+    color: var(--slate);
+    overflow-wrap: anywhere;
+  }
+  .axis {
+    position: absolute;
+    left: -10px;
+    right: -10px;
+    top: calc(var(--h) + 28px);
+    height: 1px;
+    background: var(--slate);
+  }
+
+  .side-title {
+    grid-column: 1 / span 4;
+    margin-bottom: 20px;
+  }
+  .side-title .copy {
+    margin-top: 10px;
+  }
+  .small {
+    font-size: 15px;
+  }
+  .main-col {
+    grid-column: 6 / span 7;
+  }
+  .r {
+    text-align: right;
+  }
+  .strong {
+    font-weight: 500;
+  }
+  tbody th code {
+    font-size: 13.5px;
+  }
+  .models .t {
+    font-weight: 500;
+  }
+  .models .c {
+    color: var(--slate);
+  }
+  .area {
+    color: var(--ink-2);
+  }
+  .suggests {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 40px;
+  }
+  .suggests li {
+    display: grid;
+    gap: 10px;
+  }
+  .suggests .h3 {
+    font-weight: 300;
+    font-size: clamp(1.35rem, 1.15rem + 0.8vw, 1.9rem);
+    line-height: 1.25;
+  }
+  .limits {
+    margin: 0;
+    padding: 0 0 0 1.1em;
+    color: var(--ink-2);
+    display: grid;
+    gap: 12px;
+    max-width: var(--measure);
+  }
+  .more {
+    margin-top: 28px;
+  }
+  .models td.r {
+    white-space: nowrap;
+  }
+  @media (max-width: 600px) {
+    .models .area,
+    .models th:nth-child(2) {
+      display: none;
+    }
+  }
+  @media (max-width: 520px) {
+    .wide {
+      display: none;
+    }
+    .cols {
+      gap: 6px;
+    }
+    .name {
+      padding: 0;
+      font-size: 10px;
+      letter-spacing: -0.02em;
+    }
+  }
+  @media (max-width: 860px) {
+    .headline,
+    .chart-intro,
+    .chart,
+    .side-title,
+    .main-col {
+      grid-column: 1 / -1;
+    }
+    .chart {
+      margin-top: 48px;
+    }
+  }
+</style>

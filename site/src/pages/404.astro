@@ -1,30 +1,92 @@
 ---
 import Base from "../layouts/Base.astro";
+import Arrow from "../components/Arrow.astro";
+import { pages } from "../data/site";
 ---
 
-<Base title="Not found · mirage" noindex>
-  <main>
-    <img src="/mark.svg" width="56" height="56" alt="" />
-    <h1>Not found</h1>
-    <a href="/">Back to mirage</a>
-  </main>
+<Base title="Not found · mirage" description="There is no page at this address." noindex>
+  <section class="lost" aria-labelledby="lost-title">
+    <div class="sky">
+      <div class="wrap">
+        <h1 id="lost-title" class="title">Page not found</h1>
+        <p class="copy">There is no page at this address. It may have moved.</p>
+      </div>
+    </div>
+    <div class="line" aria-hidden="true"></div>
+    <div class="sea">
+      <div class="echo" aria-hidden="true"><span data-echo="404"></span></div>
+      <div class="wrap">
+        <a class="btn solid" href="/">Back to mirage <Arrow /></a>
+        <ul class="others">
+          {pages.map((p) => <li><a class="link" href={p.path}>{p.label ?? p.word}</a></li>)}
+        </ul>
+      </div>
+    </div>
+  </section>
 </Base>
 
 <style>
-  main {
-    min-height: 100dvh;
+  .lost {
+    min-height: min(calc(100dvh - var(--header)), 820px);
     display: grid;
-    place-content: center;
-    justify-items: center;
-    gap: 0.75rem;
-    padding: 2rem 1rem;
+    grid-template-rows: 1fr 1px auto;
+    background: var(--sea);
   }
-  h1 {
+  .sky {
+    display: flex;
+    align-items: flex-end;
+    padding: clamp(40px, 12vh, 200px) 0 clamp(28px, 4vh, 56px);
+    background: linear-gradient(180deg, var(--ground), var(--sky));
+  }
+  .title {
+    font-size: clamp(2rem, 1.2rem + 3vw, 3.8rem);
+    font-weight: 300;
+    line-height: 1.05;
+    letter-spacing: -0.025em;
+    max-width: 14em;
+    margin-bottom: 14px;
+  }
+  .line {
+    background: linear-gradient(90deg, transparent, var(--slate) 10%, var(--slate) 90%, transparent);
+  }
+  .sea {
+    position: relative;
+    overflow: hidden;
+    padding-bottom: 64px;
+  }
+  /* The reflection of a word that isn't there. */
+  .echo {
+    font: 200 clamp(150px, 36vw, 460px) / 0.82 var(--sans);
+    letter-spacing: -0.04em;
+    color: var(--steel);
+    opacity: 0.5;
+    height: 0.6em;
+    overflow: hidden;
+    text-align: center;
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, transparent 90%);
+    mask-image: linear-gradient(to bottom, #000 0%, transparent 90%);
+  }
+  .echo span::before {
+    content: attr(data-echo);
+    display: inline-block;
+    scale: 1 -1;
+    margin-top: -0.16em;
+    filter: url(#ripple);
+  }
+  .sea .wrap {
+    position: relative;
+    margin-top: -0.1em;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 20px 32px;
+  }
+  .others {
+    list-style: none;
     margin: 0;
-    font-weight: 200;
-    font-size: 2.5rem;
-  }
-  a {
-    color: var(--steel-ink);
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 22px;
   }
 </style>

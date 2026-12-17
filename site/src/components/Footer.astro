@@ -1,0 +1,145 @@
+---
+import { pages } from "../data/site";
+import { repo, blob } from "../lib/facts";
+---
+
+<footer class="foot">
+  <div class="wrap">
+    <div class="sign" aria-hidden="true">
+      <div class="sign__word">mirage</div>
+      <div class="sign__line"></div>
+      <div class="sign__echo" data-echo="mirage"></div>
+    </div>
+    <div class="grid cols">
+      <nav class="col pages" aria-label="Footer">
+        <p class="tag">Pages</p>
+        <ul>
+          <li><a href="/">Home</a></li>
+          {pages.map((p) => <li><a href={p.path}>{p.label ?? p.word}</a></li>)}
+        </ul>
+      </nav>
+      <div class="col">
+        <p class="tag">In the repo</p>
+        <ul>
+          <li><a href={repo}>Source on GitHub</a></li>
+          <li><a href={blob("FINDINGS.md")}>FINDINGS.md</a></li>
+          <li><a href={blob("docs/environments.md")}>Writing environments</a></li>
+          <li><a href={blob("docs/gateway.md")}>Gateway mode</a></li>
+          <li><a href={blob("docs/realism-check.md")}>Realism check</a></li>
+        </ul>
+      </div>
+      <div class="col note">
+        <p class="tag">Planted pages</p>
+        <p>
+          This site never shows or hosts a planted page. Pages you plant stay on your machine, and reach
+          only the model and judge you configure.
+        </p>
+      </div>
+      <div class="col small">
+        <p>MIT licensed. Set in Jost and DM Mono.</p>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<style>
+  .foot {
+    position: relative;
+    margin-top: 0;
+    background: var(--sea);
+    color: var(--ink-2);
+    padding: clamp(56px, 4rem + 3vw, 120px) 0 40px;
+    overflow: hidden;
+  }
+  .sign {
+    font-size: clamp(64px, 14vw, 200px);
+    margin-bottom: clamp(16px, 3vw, 40px);
+  }
+  .sign__word {
+    font: 200 1em / 0.82 var(--sans);
+    letter-spacing: -0.035em;
+    color: var(--ink);
+    margin-left: -0.04em;
+  }
+  .sign__line {
+    height: 1px;
+    margin: 0.167em calc(-1 * var(--gutter)) 0;
+    background: linear-gradient(90deg, var(--slate), var(--slate) 70%, transparent);
+  }
+  .sign__echo {
+    height: 0.5em;
+    overflow: hidden;
+    color: var(--steel);
+    opacity: 0.5;
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, transparent 90%);
+    mask-image: linear-gradient(to bottom, #000 0%, transparent 90%);
+  }
+  .sign__echo::before {
+    content: attr(data-echo);
+    display: block;
+    font: 200 1em / 0.82 var(--sans);
+    letter-spacing: -0.035em;
+    margin-left: -0.04em;
+    scale: 1 -1;
+    margin-top: calc(0.167em - 1px - 0.2em);
+    padding-bottom: 0.2em;
+    filter: url(#ripple);
+  }
+  .cols {
+    row-gap: 32px;
+    padding-top: 8px;
+  }
+  .col {
+    grid-column: span 3;
+  }
+  .col.note {
+    grid-column: span 4;
+  }
+  .col.small {
+    grid-column: span 2;
+    align-self: end;
+    font-size: 14px;
+    color: var(--slate);
+  }
+  .tag {
+    margin-bottom: 12px;
+  }
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  li a {
+    display: inline-block;
+    padding: 4px 0;
+    text-decoration: none;
+    font-size: 1rem;
+    color: var(--ink-2);
+    background: linear-gradient(currentColor 0 0) left 85% / 0% 1px no-repeat;
+    transition: background-size 0.4s var(--ease-out), color 0.3s;
+  }
+  @media (hover: hover) {
+    li a:hover {
+      color: var(--ink);
+      background-size: 100% 1px;
+    }
+  }
+  li a:focus-visible {
+    background-size: 100% 1px;
+  }
+  .note p:last-child {
+    font-size: 1rem;
+    max-width: 24rem;
+  }
+  @media (max-width: 860px) {
+    .col,
+    .col.note,
+    .col.small {
+      grid-column: span 3;
+    }
+    .col.note,
+    .col.small {
+      grid-column: 1 / -1;
+    }
+  }
+</style>

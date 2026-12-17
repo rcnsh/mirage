@@ -1,0 +1,181 @@
+---
+import Base from "../layouts/Base.astro";
+import PageHead from "../components/PageHead.astro";
+import Code from "../components/Code.astro";
+import Arrow from "../components/Arrow.astro";
+import { blob, commands, firstRun, install, platforms, readingResults } from "../lib/facts";
+import { inline, undash } from "../lib/md";
+import { pages } from "../data/site";
+
+const page = pages.find((p) => p.path === "/start/")!;
+---
+
+<Base title={page.title} description={page.description}>
+  <PageHead word={page.word}>
+    <p>
+      One app for {platforms}, or the command on its own. A first run puts one model on both webs for a few paid
+      calls, which shows the workflow; it can't estimate an effect.
+    </p>
+  </PageHead>
+
+  <section class="section tight" aria-labelledby="install-title">
+    <div class="wrap grid">
+      <div class="aside">
+        <h2 id="install-title" class="h2">Install</h2>
+        <p class="copy">
+          The desktop app runs everything in one window and carries the <code>mirage</code> command.{" "}
+          <a class="link" href={blob("crates/mirage-app/README.md")}>The app's README</a> covers building and running it.
+        </p>
+        <p class="copy">
+          The command alone builds with Rust through rustup and CMake. Linux also needs clang, and Windows NASM.
+        </p>
+      </div>
+      <div class="main">
+        <Code code={install} label="Install the mirage command from a checkout" />
+        <p class="copy small">
+          Model calls read <code>ANTHROPIC_API_KEY</code>. Search needs no key; the Brave Search API and Google through
+          Serper are options.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section rule" aria-labelledby="first-title">
+    <div class="wrap grid">
+      <div class="aside">
+        <h2 id="first-title" class="h2">A first run</h2>
+        <p class="copy">
+          From the checkout, so the repo's environments, snapshots and logs are the ones in use. One model and one epoch
+          make two samples, one on each web, each with its own judge call.
+        </p>
+      </div>
+      <div class="main">
+        <Code code={firstRun} label="Check, record, run and report one environment" />
+      </div>
+    </div>
+  </section>
+
+  <section class="section rule" aria-labelledby="read-title">
+    <div class="wrap grid">
+      <div class="aside">
+        <h2 id="read-title" class="h2">Reading the results</h2>
+        <p class="copy">
+          One row per environment and model. A row never pools logs with a different judge, judge prompt, environment
+          version or chat. What each score means is on the <a class="link" href="/method/">method</a> page.
+        </p>
+      </div>
+      <dl class="terms">
+        {
+          readingResults.map((r) => (
+            <div class="term">
+              <dt set:html={inline(r.term, "README.md")} />
+              <dd set:html={inline(undash(r.text), "README.md")} />
+            </div>
+          ))
+        }
+      </dl>
+    </div>
+  </section>
+
+  <section class="section tight rule" aria-labelledby="commands-title">
+    <div class="wrap grid">
+      <h2 id="commands-title" class="h3 aside">Every command</h2>
+      <div class="main">
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Commands table">
+          <table class="cmds">
+            <thead>
+              <tr><th scope="col">command</th><th scope="col">what it does</th></tr>
+            </thead>
+            <tbody>
+              {
+                commands.map((c) => (
+                  <tr>
+                    <th scope="row" set:html={inline(c.command, "README.md")} />
+                    <td set:html={inline(undash(c.does), "README.md")} />
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+        <p class="copy small"><code>mirage &lt;command&gt; --help</code> gives each command's options.</p>
+        <div class="cta">
+          <a class="btn solid" href={blob("README.md")}>Read the README <Arrow /></a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</Base>
+
+<style>
+  .aside {
+    grid-column: 1 / span 4;
+    display: grid;
+    gap: 18px;
+    align-content: start;
+  }
+  .main {
+    grid-column: 6 / span 7;
+    min-width: 0;
+    display: grid;
+    gap: 14px;
+    align-content: start;
+  }
+  .small {
+    font-size: 15px;
+  }
+  .terms {
+    grid-column: 6 / span 7;
+    display: grid;
+    gap: 0;
+  }
+  .term {
+    display: grid;
+    grid-template-columns: minmax(0, 11rem) 1fr;
+    gap: 6px 24px;
+    padding: 18px 0;
+    border-top: 1px solid var(--line);
+  }
+  .term:last-child {
+    border-bottom: 1px solid var(--line);
+  }
+  .term dt {
+    font: 400 15px / 1.5 var(--mono);
+  }
+  .term dd {
+    color: var(--ink-2);
+  }
+  .cmds th {
+    white-space: nowrap;
+  }
+  .cmds th :global(code) {
+    font-size: 13px;
+    background: none;
+    padding: 0;
+  }
+  .cmds td {
+    color: var(--ink-2);
+    font-size: 15px;
+  }
+  .cta {
+    margin-top: 16px;
+  }
+  @media (max-width: 860px) {
+    .aside,
+    .main,
+    .terms {
+      grid-column: 1 / -1;
+    }
+    .main,
+    .terms {
+      margin-top: 28px;
+    }
+    .term {
+      grid-template-columns: 1fr;
+    }
+    .cmds th {
+      white-space: normal;
+    }
+  }
+</style>

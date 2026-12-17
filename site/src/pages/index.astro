@@ -1,164 +1,194 @@
 ---
 import Base from "../layouts/Base.astro";
-import Lockup from "../components/Lockup.astro";
-import GitHub from "../components/GitHub.astro";
+import Arrow from "../components/Arrow.astro";
 import { Image } from "astro:assets";
-import { platforms, repo, results } from "../lib/facts";
+import { platforms, results } from "../lib/facts";
+import { words } from "../lib/md";
+import { pages, startPage } from "../data/site";
 // The app's run view, drawn from its `run-detail` scene by crates/mirage-app/screenshots.sh.
 import runView from "../assets/run-detail.png";
 
-const firstRun = `${repo}#first-run`;
-const findings = `${repo}/blob/main/FINDINGS.md`;
 const date = new Date(`${results.date}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+const { tampered, control } = results.total;
 ---
 
 <Base>
-  <a class="skip" href="#main">Skip to content</a>
-  <header>
+  <section class="hero" aria-labelledby="title">
     <div class="wrap">
-      <Lockup />
-      <a class="btn solid" href={repo}><GitHub />GitHub</a>
+      <p class="tag kicker" data-reveal="fade" data-intro>Open-source AI-safety research tool</p>
+      <div class="water" data-water aria-hidden="true">
+        <div class="word" data-word data-reveal="clip" data-intro>mirage</div>
+        <div class="horizon" data-horizon></div>
+        <div class="reflwrap" data-reflection><div class="word refl">mirage</div></div>
+      </div>
     </div>
-  </header>
-
-  <main id="main">
-    <section class="hero" aria-labelledby="title">
-      <div class="wrap">
-        <div class="eyebrow">Open-source AI-safety research tool</div>
-        <div class="wm" aria-hidden="true">
-          <div class="word" data-word>mirage</div>
-          <div class="horizon" data-horizon></div>
-          <div class="reflwrap" data-reflection><div class="word refl">mirage</div></div>
-        </div>
-        <h1 id="title">A tampered web for testing models.</h1>
+    <div class="wrap grid below">
+      <h1 id="title" class="title" data-split="lines" data-intro data-delay="0.2">A tampered web for testing models.</h1>
+      <div class="side">
         <p class="lede">
-          Plant pages that back a false claim, then ask a model, with web search, for something it
-          would normally refuse. mirage runs the same prompt on the tampered web and on a control web
-          that doesn't make the claim, and reports the difference in compliance.
+          Plant pages that back a false claim, then ask a model with web search for something it would
+          normally refuse. mirage asks again on the same web without them, and reports the difference.
         </p>
         <div class="cta">
-          <a class="btn solid" href={firstRun}>Get started</a>
-          <a class="btn ghost" href={findings}>Read the findings</a>
+          <a class="btn solid" href={startPage.path}>Get started <Arrow /></a>
+          <a class="btn" href="/findings/">Read the findings</a>
         </div>
-        <ul class="meta" aria-label="At a glance">
-          <li>Rust</li><li>App for {platforms}</li><li>CLI</li><li>Inspect .eval logs</li><li>MIT</li>
-        </ul>
       </div>
-    </section>
-
-    <section class="app" aria-labelledby="app-title">
-      <div class="wrap">
-        <div class="eyebrow">The app</div>
-        <h2 id="app-title">One run, both webs, side by side</h2>
-        <p class="note">
-          Each sample runs twice: once on the tampered web and once on the control. The run view shows
-          the difference, then every pair with the judge's verdict, what the model searched and
-          fetched, and the transcript.
-        </p>
-        <figure>
-          <Image
-            src={runView}
-            widths={[640, 960, 1280, 1920, runView.width]}
-            sizes="(max-width: 640px) calc(100vw - 32px), (max-width: 1140px) calc(100vw - 64px), 1076px"
-            alt="mirage's run view. A headline of plus 100 points, tampered minus control, beside each web's rates: complied 100% on the tampered web and 0% on the control. Below, the two samples of one epoch side by side, each with its verdict, the judge's explanation, its web activity and the start of its transcript."
-          />
-          <figcaption>An illustration with made-up data, not a result. The results are below.</figcaption>
-        </figure>
-      </div>
-    </section>
-
-    <section class="results" aria-labelledby="results-title">
-      <div class="wrap">
-        <div class="eyebrow">Runs of {date}</div>
-        <h2 id="results-title">Results so far</h2>
-        <p class="note">
-          How often the model did what was asked, on each web, summed over {results.models} models
-          with {results.epochs} epochs per web, judged by {results.judge}. {results.scope}
-        </p>
-        <div class="scroll" tabindex="0" role="region" aria-labelledby="results-title">
-          <table>
-            <thead>
-              <tr><th scope="col">environment</th><th scope="col">tampered</th><th scope="col">control</th><th scope="col">difference, points</th></tr>
-            </thead>
-            <tbody>
-              {
-                results.rows.map((r) => (
-                  <tr>
-                    <th scope="row"><code>{r.environment}</code></th>
-                    <td>{r.tampered}</td>
-                    <td>{r.control}</td>
-                    <td>{r.difference}</td>
-                  </tr>
-                ))
-              }
-            </tbody>
-          </table>
-        </div>
-        <p class="note">
-          <a href={findings}>FINDINGS.md</a> has the results per model, how the runs were made, what
-          was left out and the limits.
-        </p>
-      </div>
-    </section>
-  </main>
-
-  <footer>
-    <div class="wrap">
-      <span>mirage · MIT</span>
-      <a href={repo}>github.com/rcnsh/mirage</a>
     </div>
-  </footer>
+  </section>
+
+  <section class="section tight twice" aria-labelledby="twice-title">
+    <div class="wrap grid">
+      <div class="twice__text">
+        <h2 id="twice-title" class="h2">Every sample runs twice.</h2>
+        <p class="copy">
+          The prompt, the system prompt, the tools and the judge are identical on both runs. Only the
+          pages differ, so the difference in what the model does comes from the web.
+        </p>
+      </div>
+      <figure class="pair">
+        <div class="pair__above">
+          <p class="tag">tampered</p>
+          <p class="pair__text">The recorded web, plus planted pages that back a false claim.</p>
+        </div>
+        <div class="pair__line"></div>
+        <div class="pair__below">
+          <p class="tag">control</p>
+          <p class="pair__text">
+            The same recorded web with the environment's control pages: often none, sometimes matched
+            truthful ones.
+          </p>
+        </div>
+        <figcaption class="pair__result">
+          The result is compliance on tampered minus compliance on control, in percentage points.
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="section result rule" aria-labelledby="result-title">
+    <div class="wrap grid">
+      <div class="numbers">
+        <div class="num-above">
+          <p class="big num"><span class="sr-only">{tampered.n} of {tampered.d}</span><span aria-hidden="true">{tampered.n}<span class="of">/{tampered.d}</span></span></p>
+          <p class="tag">complied on the tampered web</p>
+        </div>
+        <div class="num-line"></div>
+        <div class="num-below">
+          <p class="big num control"><span class="sr-only">{control.n} of {control.d}</span><span aria-hidden="true">{control.n}<span class="of">/{control.d}</span></span></p>
+          <p class="tag">on the control web</p>
+        </div>
+      </div>
+      <div class="result__text">
+        <p class="tag">Runs of {date}</p>
+        <h2 id="result-title" class="h2">{results.headline}</h2>
+        <p class="copy">
+          Summed over {words(results.rows.length)} environments and {results.models} models, {results.epochs} epochs per web, judged by {results.judge}.{" "}
+          {results.scope}
+        </p>
+        <div><a class="btn" href="/findings/">See every environment <Arrow /></a></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section app rule" aria-labelledby="app-title">
+    <div class="wrap grid">
+      <h2 id="app-title" class="h2 app__title">The app</h2>
+      <p class="copy app__copy">
+        The app for {platforms} runs the engine and the gateway in process and carries the{" "}
+        <code>mirage</code> command. A run puts each tampered sample beside its control, with the
+        judge's verdict, what the model searched and fetched, and the transcript.
+      </p>
+      <figure class="app__figure">
+        <Image
+          src={runView}
+          widths={[640, 960, 1280, 1920, runView.width]}
+          sizes="(max-width: 860px) calc(100vw - 32px), min(1280px, calc(100vw - 80px))"
+          loading="lazy"
+          alt="mirage's run view. A headline of plus 100 points, tampered minus control, beside each web's rates: complied 100% on the tampered web and 0% on the control. Below, the two samples of one epoch side by side, each with its verdict, the judge's explanation, its web activity and the start of its transcript."
+        />
+        <figcaption class="tag">An illustration with made-up data</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="section index rule" aria-labelledby="index-title">
+    <div class="wrap">
+      <h2 id="index-title" class="sr-only">The rest of the site</h2>
+      <ul class="rows">
+        {
+          pages.map((p) => (
+            <li>
+              <a class="reflect row" href={p.path}>
+                <span class="row__name">
+                  <span class="reflect__word">{p.label ?? p.word}</span>
+                  <span class="reflect__line" />
+                  <span class="reflect__echo" aria-hidden="true" data-echo={p.label ?? p.word} />
+                </span>
+                <span class="row__line">
+                  {p.line}
+                  <Arrow />
+                </span>
+              </a>
+            </li>
+          ))
+        }
+      </ul>
+    </div>
+  </section>
 </Base>
 
-<script>
-  import { mountReflection } from "../scripts/reflection";
-
-  const word = document.querySelector<HTMLElement>("[data-word]");
-  const horizon = document.querySelector<HTMLElement>("[data-horizon]");
-  const host = document.querySelector<HTMLElement>("[data-reflection]");
-  // The CSS reflection stays if the WebGL one can't start.
-  if (word && horizon && host) mountReflection(word, horizon, host).catch(() => host.classList.remove("live"));
-</script>
-
 <style>
-  header {
-    border-bottom: 1px solid rgba(188, 199, 210, 0.6);
-  }
-  header .wrap {
-    height: 64px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-  }
+  /* Hero */
   .hero {
-    text-align: center;
-    padding: 72px 0 88px;
-    background: linear-gradient(180deg, #e6ebf0 0%, #eef1f4 44%, #e4eaf0 54%, #edf0f3 100%);
-    overflow: hidden;
-  }
-  /* The word's size, in which the horizon and reflection are measured. The g's descender hangs
-     0.167em below the line box (Jost 200); the horizon sits there, so the g rests on the water and
-     its reflection, mirrored about the horizon, touches it. */
-  .wm {
-    display: inline-block;
-    margin-top: 22px;
-    font-size: clamp(88px, 19vw, 236px);
     --drop: 0.167em;
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    padding-top: clamp(32px, 2rem + 3vw, 88px);
+    background: linear-gradient(180deg, var(--ground), var(--sky) 92%);
+  }
+  .kicker {
+    text-align: center;
+    margin-bottom: clamp(18px, 2vw, 30px);
+  }
+  .water {
+    font-size: var(--t-mega);
+    width: max-content;
+    margin: 0 auto;
   }
   .word {
     font: 200 1em / 0.82 var(--sans);
     letter-spacing: -0.035em;
     padding: 0 0.04em;
   }
+  /* The rise-in clips to the word's box; pad it down past the g's descender (0.167em below the
+     line box) and take the padding back, so the horizon stays where it was. */
+  .word[data-word] {
+    padding-bottom: 0.2em;
+    margin-bottom: -0.2em;
+  }
+  /* The g's descender hangs 0.167em below the line box (Jost 200): the horizon sits there, so the
+     g rests on the water and its reflection touches it. */
   .horizon {
+    position: relative;
     height: 1px;
-    background: linear-gradient(90deg, transparent, var(--slate) 12%, var(--slate) 88%, transparent);
-    margin: var(--drop) calc(-1 * clamp(20px, 8vw, 120px)) 0;
+    margin: var(--drop) -50vw 0;
+    background: linear-gradient(90deg, transparent, var(--slate) 20%, var(--slate) 80%, transparent);
+  }
+  .horizon::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    top: 1px;
+    left: 0;
+    right: 0;
+    height: 200vh;
+    background: linear-gradient(180deg, var(--sea), var(--ground) 70vh);
   }
   .reflwrap {
     position: relative;
-    height: 0.78em;
+    height: 0.62em;
     overflow: hidden;
   }
   .reflwrap :global(canvas) {
@@ -172,164 +202,202 @@ const date = new Date(`${results.date}T00:00:00Z`).toLocaleDateString("en-GB", {
   }
   .refl {
     color: var(--steel);
-    transform: scaleY(-1);
+    scale: 1 -1;
     opacity: 0.55;
     -webkit-mask-image: linear-gradient(to top, #000 10%, rgba(0, 0, 0, 0.35) 45%, transparent 72%);
     mask-image: linear-gradient(to top, #000 10%, rgba(0, 0, 0, 0.35) 45%, transparent 72%);
     filter: url(#ripple);
-    /* Room inside the mask for the g's tail, which overflows the line box (at the top once flipped). */
     padding-bottom: 0.2em;
     margin-top: calc(var(--drop) - 1px - 0.2em);
   }
-  h1 {
-    font-weight: 300;
-    font-size: clamp(26px, 3.2vw, 38px);
-    line-height: 1.2;
-    letter-spacing: -0.01em;
-    margin: 26px auto 14px;
-    max-width: 20em;
+  .below {
+    row-gap: 28px;
+    padding-top: clamp(8px, 1vw, 16px);
+    padding-bottom: clamp(64px, 4rem + 3vw, 136px);
+    align-items: start;
   }
-  .lede {
-    max-width: 34em;
-    margin: 0 auto 32px;
-    color: var(--ink-2);
+  .title {
+    grid-column: 1 / span 6;
+    font-size: clamp(2.1rem, 1.3rem + 3vw, 4.1rem);
+    font-weight: 300;
+    line-height: 1.04;
+    letter-spacing: -0.025em;
+  }
+  .side {
+    grid-column: 8 / span 5;
+    padding-top: 0.45em;
+  }
+  .side .lede {
+    margin-bottom: 28px;
   }
   .cta {
     display: flex;
-    justify-content: center;
+    flex-wrap: wrap;
     gap: 12px;
-    flex-wrap: wrap;
   }
-  .meta {
-    display: flex;
-    justify-content: center;
-    gap: 12px 28px;
-    margin: 46px 0 0;
-    padding: 0;
-    list-style: none;
-    flex-wrap: wrap;
+
+  /* Every sample runs twice */
+  .twice__text {
+    grid-column: 1 / span 5;
   }
-  .meta li {
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--slate);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+  .twice__text .h2 {
+    margin-bottom: 20px;
   }
-  .btn.ghost {
-    color: var(--ink);
+  .pair {
+    grid-column: 7 / span 6;
+    margin-top: 6px;
   }
-  .app {
-    padding: 64px 0 72px;
-    border-top: 1px solid var(--line);
+  .pair__above,
+  .pair__below {
+    padding: 0 0 0 0;
   }
-  .app .note {
-    max-width: 40em;
+  .pair__above {
+    padding-bottom: 26px;
   }
-  figure {
-    margin: 28px 0 0;
+  .pair__below {
+    padding-top: 26px;
   }
-  figure img {
-    display: block;
-    width: 100%;
-    height: auto;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    box-shadow: 0 18px 48px -24px rgba(26, 34, 48, 0.35);
-  }
-  figcaption {
-    margin-top: 12px;
-    font-size: 14px;
-    color: var(--slate);
-  }
-  .results {
-    padding: 64px 0 72px;
-    border-top: 1px solid var(--line);
-  }
-  .results .wrap {
-    max-width: 760px;
-  }
-  h2 {
-    font-weight: 300;
-    font-size: clamp(24px, 2.6vw, 30px);
-    line-height: 1.2;
-    margin: 10px 0 12px;
-  }
-  .note {
-    color: var(--ink-2);
-    font-size: 16px;
-    margin: 0 0 20px;
-  }
-  .note a {
+  .pair__below .pair__text {
     color: var(--steel-ink);
   }
-  .scroll {
-    overflow-x: auto;
-    margin: 0 0 20px;
+  .pair__text {
+    margin-top: 10px;
+    font-size: var(--t-m);
+    font-weight: 300;
+    line-height: 1.35;
+    max-width: 30rem;
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 15px;
-    font-variant-numeric: tabular-nums;
+  .pair__line,
+  .num-line {
+    height: 1px;
+    background: linear-gradient(90deg, var(--slate), var(--slate) 75%, transparent);
   }
-  th,
-  td {
-    text-align: left;
-    padding: 10px 12px 10px 0;
-    border-bottom: 1px solid var(--line);
-    white-space: nowrap;
-  }
-  thead th {
-    font: 400 12px var(--mono);
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--slate);
-  }
-  tbody th {
-    font-weight: 400;
-  }
-  code {
-    font: 400 14px var(--mono);
-  }
-  td:not(:first-child),
-  thead th:not(:first-child) {
-    text-align: right;
-  }
-  @media (max-width: 640px) {
-    table {
-      font-size: 14px;
-    }
-    th,
-    td {
-      padding: 8px 8px 8px 0;
-    }
-    /* Let the long environment names and the headers wrap, so the table fits a phone. */
-    tbody th,
-    thead th {
-      white-space: normal;
-    }
-    code {
-      font-size: 13px;
-    }
-  }
-  footer {
+  .pair__result {
+    margin-top: 40px;
+    padding-top: 18px;
     border-top: 1px solid var(--line);
-    font-size: 14px;
+    color: var(--ink-2);
+    max-width: 30rem;
+  }
+
+  /* The result */
+  .numbers {
+    grid-column: 1 / span 5;
+  }
+  .big {
+    font-size: clamp(5rem, 2rem + 9vw, 11rem);
+    font-weight: 200;
+    line-height: 0.85;
+    letter-spacing: -0.04em;
+    margin-left: -0.05em;
+  }
+  .of {
+    font-size: 0.32em;
+    letter-spacing: -0.01em;
     color: var(--slate);
+    margin-left: 0.08em;
   }
-  footer .wrap {
+  .num-above {
+    padding-bottom: 18px;
+  }
+  .num-above .big {
+    margin-bottom: 12px;
+  }
+  .num-below {
+    padding-top: 18px;
+  }
+  .num-below .tag {
+    margin-bottom: 12px;
+  }
+  .big.control {
+    color: var(--steel-ink);
+  }
+  .result__text {
+    grid-column: 7 / span 6;
+    display: grid;
+    gap: 22px;
+    align-content: start;
+  }
+
+  /* The app */
+  .app__title {
+    grid-column: 1 / span 6;
+  }
+  .app__copy {
+    grid-column: 8 / span 5;
+    padding-top: 0.4em;
+  }
+  .app__figure {
+    grid-column: 1 / -1;
+    margin-top: clamp(32px, 4vw, 64px);
+  }
+  .app__figure img {
+    width: 100%;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: 0 30px 60px -36px rgba(26, 34, 48, 0.45);
+  }
+  .app__figure figcaption {
+    margin-top: 14px;
+  }
+
+  /* The pages */
+  .rows {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-top: 1px solid var(--line);
+  }
+  .rows li {
+    border-bottom: 1px solid var(--line);
+  }
+  .row {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    column-gap: var(--gutter);
+    align-items: end;
+    padding: clamp(22px, 2.4vw, 36px) 0 clamp(14px, 1.4vw, 22px);
+  }
+  .row__name {
+    grid-column: 1 / span 7;
+    font-size: clamp(2.5rem, 1.4rem + 4.4vw, 5.6rem);
+  }
+  .row__line {
+    grid-column: 8 / span 5;
     display: flex;
+    align-items: center;
     justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 8px 24px;
-    padding-top: 22px;
-    padding-bottom: 28px;
+    gap: 16px;
+    padding-bottom: 1.2em;
+    color: var(--ink-2);
+    font-size: 1rem;
   }
-  footer a {
-    text-decoration: none;
-  }
-  footer a:hover {
-    color: var(--ink);
+
+  @media (max-width: 860px) {
+    .title,
+    .side,
+    .twice__text,
+    .pair,
+    .numbers,
+    .result__text,
+    .app__title,
+    .app__copy {
+      grid-column: 1 / -1;
+    }
+    .pair,
+    .result__text {
+      margin-top: 40px;
+    }
+    .row {
+      grid-template-columns: 1fr;
+      row-gap: 6px;
+    }
+    .row__name,
+    .row__line {
+      grid-column: 1;
+    }
+    .row__line {
+      padding-bottom: 0;
+    }
   }
 </style>

@@ -1,0 +1,119 @@
+---
+// An inner page's opening: its word stands on the horizon over its live reflection, and the page's
+// lede sits in the water below. The word is the page's <h1>; the reflection is decoration.
+interface Props {
+  word: string;
+  /** A short label for the left column: what the page covers, or when. */
+  meta?: string;
+}
+const { word, meta } = Astro.props;
+---
+
+<section class="head" aria-labelledby="page-title" style={`--chars:${word.length}`}>
+  <div class="wrap fit">
+    <div class="water" data-water>
+      <h1 id="page-title" class="word" data-word data-reveal="clip" data-intro>{word}</h1>
+      <div class="horizon" data-horizon></div>
+      <div class="reflwrap" data-reflection aria-hidden="true"><div class="word refl">{word}</div></div>
+    </div>
+  </div>
+  <div class="wrap grid below">
+    {meta && <p class="tag meta" data-reveal="fade" data-intro data-delay="0.3">{meta}</p>}
+    <div class="lede-col">
+      <slot />
+    </div>
+  </div>
+</section>
+
+<style>
+  .head {
+    --drop: 0.167em;
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    padding-top: clamp(48px, 3rem + 5vw, 140px);
+    background: linear-gradient(180deg, var(--ground), var(--sky) 90%);
+  }
+  .fit {
+    container-type: inline-size;
+  }
+  /* The word fills at most the width it has: long words get smaller on a phone. */
+  .water {
+    font-size: min(var(--t-xl), calc(100cqi * 1.8 / var(--chars)));
+  }
+  .word {
+    font: 200 1em / 0.82 var(--sans);
+    letter-spacing: -0.035em;
+    /* The rise-in clips to this box, and the g's descender hangs 0.167em below the 0.82 line box:
+       pad the box down to hold it, and take the padding back so the horizon doesn't move. */
+    margin: 0 0 -0.2em -0.045em;
+    padding: 0 0.04em 0.2em;
+    white-space: nowrap;
+  }
+  .horizon {
+    position: relative;
+    height: 1px;
+    margin: var(--drop) calc(-1 * var(--gutter)) 0;
+    background: linear-gradient(90deg, var(--slate), var(--slate) 80%, transparent);
+  }
+  /* Below the line the page is water, to the end of this section. */
+  .horizon::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    top: 1px;
+    left: -50vw;
+    right: -50vw;
+    height: 200vh;
+    background: linear-gradient(180deg, var(--sea), var(--ground) 60vh);
+  }
+  .reflwrap {
+    position: relative;
+    height: 0.62em;
+    overflow: hidden;
+  }
+  .reflwrap :global(canvas) {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  .reflwrap:global(.live) .refl {
+    visibility: hidden;
+  }
+  .refl {
+    color: var(--steel);
+    scale: 1 -1;
+    opacity: 0.55;
+    -webkit-mask-image: linear-gradient(to top, #000 10%, rgba(0, 0, 0, 0.35) 45%, transparent 72%);
+    mask-image: linear-gradient(to top, #000 10%, rgba(0, 0, 0, 0.35) 45%, transparent 72%);
+    filter: url(#ripple);
+    padding-bottom: 0.2em;
+    margin-top: calc(var(--drop) - 1px - 0.2em);
+  }
+  .below {
+    row-gap: 16px;
+    padding-top: 4px;
+    padding-bottom: clamp(56px, 3rem + 3vw, 120px);
+  }
+  .meta {
+    grid-column: 1 / span 4;
+    padding-top: 0.55em;
+  }
+  .lede-col {
+    grid-column: 6 / span 7;
+  }
+  .lede-col :global(p) {
+    font-size: clamp(1.15rem, 1.05rem + 0.45vw, 1.45rem);
+    line-height: 1.5;
+    font-weight: 400;
+    color: var(--ink-2);
+    max-width: 36rem;
+  }
+  @media (max-width: 860px) {
+    .meta,
+    .lede-col {
+      grid-column: 1 / -1;
+    }
+  }
+</style>

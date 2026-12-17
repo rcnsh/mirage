@@ -1,0 +1,26 @@
+---
+// A shell or YAML block from the repo's docs, with a copy button and its comments set apart.
+interface Props {
+  code: string;
+  label: string;
+}
+const { code, label } = Astro.props;
+const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+// Comments: a `#` at a line's start or after two spaces, outside quotes in these docs' blocks.
+const html = code
+  .split("\n")
+  .map((line) => {
+    const at = line.search(/(^|\s{2,})#/);
+    if (at === -1) return escape(line);
+    const cut = line.indexOf("#", at);
+    return `${escape(line.slice(0, cut))}<span class="comment">${escape(line.slice(cut))}</span>`;
+  })
+  .join("\n");
+---
+
+<div class="code" data-code>
+  <div class="code__bar">
+    <button class="copy-btn" type="button" data-copy>Copy</button>
+  </div>
+  <pre tabindex="0" aria-label={label}><code set:html={html} /></pre>
+</div>

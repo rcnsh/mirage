@@ -1,0 +1,246 @@
+---
+import Lockup from "./Lockup.astro";
+import GitHub from "./GitHub.astro";
+import { navPages, startPage, pages } from "../data/site";
+import { repo } from "../lib/facts";
+
+const here = Astro.url.pathname.endsWith("/") ? Astro.url.pathname : `${Astro.url.pathname}/`;
+const current = (path: string) => (here === path ? "page" : undefined);
+---
+
+<header class="top" data-top>
+  <div class="wrap bar">
+    <Lockup />
+    <nav class="nav" aria-label="Main">
+      <ul>
+        {
+          navPages.map((p) => (
+            <li>
+              <a class="draw" href={p.path} aria-current={current(p.path)}>
+                {p.label ?? p.word}
+              </a>
+            </li>
+          ))
+        }
+      </ul>
+    </nav>
+    <div class="actions">
+      <a class="btn solid small start" href={startPage.path} aria-current={current(startPage.path)}>{startPage.label ?? startPage.word}</a>
+      <a class="gh" href={repo} aria-label="mirage on GitHub"><GitHub /></a>
+      <button class="menu-btn" type="button" aria-expanded="false" aria-controls="menu" data-menu-open>Menu</button>
+    </div>
+  </div>
+</header>
+
+<div class="menu" id="menu" role="dialog" aria-modal="true" aria-label="Menu" hidden data-menu>
+  <div class="menu__sky">
+    <div class="wrap menu__bar">
+      <Lockup />
+      <button class="menu-btn" type="button" data-menu-close>Close</button>
+    </div>
+    <nav aria-label="Pages">
+      <ul class="menu__list">
+        {
+          pages.map((p) => (
+            <li>
+              <a href={p.path} aria-current={current(p.path)}>
+                <span class="menu__word">{p.label ?? p.word}</span>
+              </a>
+            </li>
+          ))
+        }
+      </ul>
+    </nav>
+  </div>
+  <div class="menu__line" aria-hidden="true"></div>
+  <div class="menu__sea wrap">
+    <a class="gh-text" href={repo}><GitHub /> github.com/rcnsh/mirage</a>
+  </div>
+</div>
+
+<style>
+  .top {
+    position: sticky;
+    top: 0;
+    z-index: var(--z-header);
+    background: var(--ground);
+    border-bottom: 1px solid transparent;
+    transition: translate 0.6s var(--ease-out), border-color 0.4s;
+  }
+  :global(html.scrolled) .top {
+    border-bottom-color: var(--line);
+  }
+  :global(html.frame-away) .top {
+    translate: 0 -100%;
+  }
+  .bar {
+    height: var(--header);
+    display: flex;
+    align-items: center;
+    gap: 24px;
+  }
+  .nav {
+    margin-left: auto;
+  }
+  .nav ul {
+    display: flex;
+    gap: 30px;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  /* The horizon line draws under a nav word; the current page keeps it. */
+  .draw {
+    position: relative;
+    display: inline-block;
+    padding: 8px 0;
+    font-size: 0.97rem;
+    text-decoration: none;
+    color: var(--ink-2);
+  }
+  .draw::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 4px;
+    height: 1px;
+    background: currentColor;
+    scale: 0 1;
+    transform-origin: 0 50%;
+    transition: scale 0.5s var(--ease-out);
+  }
+  @media (hover: hover) {
+    .draw:hover {
+      color: var(--ink);
+    }
+    .draw:hover::after {
+      scale: 1 1;
+    }
+    .draw[aria-current="page"]:hover {
+      color: var(--steel-ink);
+    }
+    .draw[aria-current="page"]:hover::after {
+      scale: 1 2;
+    }
+  }
+  .draw:focus-visible::after,
+  .draw[aria-current="page"]::after {
+    scale: 1 1;
+  }
+  .draw[aria-current="page"] {
+    color: var(--ink);
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .gh {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    color: var(--ink-2);
+    transition: color 0.3s, background 0.3s;
+  }
+  .gh :global(svg) {
+    width: 20px;
+    height: 20px;
+  }
+  @media (hover: hover) {
+    .gh:hover {
+      color: var(--ink);
+      background: var(--surface);
+    }
+  }
+  .menu-btn {
+    display: none;
+    min-height: 40px;
+    padding: 8px 16px;
+    border: 1px solid var(--ink);
+    border-radius: 999px;
+    font-size: 0.95rem;
+  }
+  @media (max-width: 960px) {
+    .nav,
+    .start {
+      display: none;
+    }
+    .actions {
+      margin-left: auto;
+    }
+    .menu-btn {
+      display: inline-flex;
+      align-items: center;
+    }
+  }
+
+  .menu {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-menu);
+    display: grid;
+    grid-template-rows: auto 1px 1fr;
+    background: var(--ground);
+    overflow-y: auto;
+  }
+  .menu[hidden] {
+    display: none;
+  }
+  .menu__bar {
+    height: var(--header);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .menu__bar .menu-btn {
+    display: inline-flex;
+    align-items: center;
+  }
+  .menu__list {
+    list-style: none;
+    margin: 0;
+    padding: 28px var(--gutter) 28px;
+  }
+  /* overflow hides the word before it rises in; the bottom padding keeps g and y's descenders
+     inside that box, and the negative margin keeps the list's rhythm. */
+  .menu__list a {
+    display: block;
+    overflow: hidden;
+    padding: 2px 0 0.24em;
+    margin-bottom: -0.16em;
+    text-decoration: none;
+    font: 200 clamp(2.6rem, 11vw, 4.5rem) / 1.08 var(--sans);
+    letter-spacing: -0.03em;
+    color: var(--ink);
+  }
+  .menu__word {
+    display: inline-block;
+  }
+  .menu__list a[aria-current="page"] {
+    color: var(--steel-ink);
+  }
+  .menu__line {
+    background: linear-gradient(90deg, transparent, var(--slate) 10%, var(--slate) 90%, transparent);
+  }
+  .menu__sea {
+    background: var(--sea);
+    padding-top: 28px;
+    padding-bottom: 40px;
+  }
+  .gh-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    font-family: var(--mono);
+    font-size: 14px;
+    color: var(--ink-2);
+  }
+  .gh-text :global(svg) {
+    width: 18px;
+    height: 18px;
+  }
+</style>

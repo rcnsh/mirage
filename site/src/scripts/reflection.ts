@@ -1,9 +1,14 @@
+import { gsap } from "gsap";
 import { Mesh, Program, Renderer, Texture, Triangle } from "ogl";
 
-// The wordmark's reflection, drawn with WebGL: the real word is rendered into a texture mirrored
-// at the horizon, and the shader ripples it sideways (more the deeper it is), breaks it into
-// drifting bands like the Horizon mark's strips, and fades it out. The CSS reflection stays in the
-// page as the fallback and is hidden once this draws.
+// A word's reflection, drawn with WebGL: the real word is rendered into a texture mirrored at the
+// horizon, and the shader ripples it sideways (more the deeper it is), breaks it into drifting
+// bands like the Horizon mark's strips, and fades it out. The CSS reflection stays in the page as
+// the fallback and is hidden once this draws.
+//
+// The water is the site's one driver: time keeps it moving at rest, and `stir` (scroll speed, set
+// by motion/water.ts) roughens it for a moment, then it settles.
+// It runs on gsap's ticker, the site's one clock, and only while it is on screen.
 
 const vertex = /* glsl */ `
 attribute vec2 position;
@@ -20,6 +25,7 @@ precision highp float;
 uniform sampler2D tMap;
 uniform float uTime;
 uniform float uAspect;
+uniform float uStir;
 uniform vec3 uColor;
 uniform float uOpacity;
 varying vec2 vUv;
@@ -29,14 +35,15 @@ float hash(float n) { return fract(sin(n) * 43758.5453); }
 void main() {
   float d = 1.0 - vUv.y;
   float t = uTime;
+  float stir = 1.0 + 2.6 * uStir;
 
   float swell = sin(d * 38.0 - t * 1.1) * 0.6 + sin(d * 91.0 + t * 1.7) * 0.4;
-  float ripple = swell * (0.0015 + 0.012 * d);
+  float ripple = swell * (0.0015 + 0.012 * d) * stir;
 
   float rows = 22.0;
   float band = floor(d * rows);
   float drift = (hash(band) - 0.5) * 0.016 * smoothstep(0.12, 0.9, d)
-              * (0.6 + 0.4 * sin(t * 0.6 + band * 1.7));
+              * (0.6 + 0.4 * sin(t * 0.6 + band * 1.7)) * stir;
 
   vec2 st = vec2(vUv.x + (ripple + drift) / uAspect * 3.0, d * (1.0 + 0.02 * sin(t * 0.8)));
   float a = texture2D(tMap, st).a;
@@ -50,29 +57,43 @@ void main() {
 }
 `;
 
-// The page's --steel (Base.astro), as the shader's RGB.
+// The page's --steel (tokens.css), as the shader's RGB.
 function steel(): [number, number, number] {
   const hex = getComputedStyle(document.documentElement).getPropertyValue("--steel").trim().replace("#", "");
   const n = parseInt(hex.length === 3 ? [...hex].map((h) => h + h).join("") : hex, 16);
   return Number.isNaN(n) ? [0x5a / 255, 0x78 / 255, 0x94 / 255] : [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
 }
 
-export async function mountReflection(word: HTMLElement, horizon: HTMLElement, host: HTMLElement) {
+export interface Reflection {
+  /** Roughen the water, 0 to 1; it eases back by itself. */
+  stir(amount: number): void;
+  /** Measure again: a transform on an ancestor moved the word without resizing anything. */
+  refresh(): void;
+  destroy(): void;
+}
+
+/**
+ * Draws `word`'s reflection about `horizon` into `host`. Resolves to null when WebGL can't start,
+ * leaving the CSS reflection in place.
+ */
+export async function mountReflection(word: HTMLElement, horizon: HTMLElement, host: HTMLElement): Promise<Reflection | null> {
   const motion = matchMedia("(prefers-reduced-motion: reduce)");
   let still = motion.matches;
   const style = getComputedStyle(word);
-  const text = word.textContent ?? "";
+  const text = word.textContent?.trim() ?? "";
   await document.fonts.load(`${style.fontWeight} 100px ${style.fontFamily}`);
+  if (!host.isConnected) return null;
 
   let renderer: Renderer;
   try {
     renderer = new Renderer({ dpr: Math.min(devicePixelRatio, 2), alpha: true, premultipliedAlpha: true });
   } catch {
-    return;
+    return null;
   }
   const gl = renderer.gl;
-  if (!gl) return;
+  if (!gl) return null;
   gl.clearColor(0, 0, 0, 0);
+  gl.canvas.setAttribute("aria-hidden", "true");
   host.appendChild(gl.canvas);
 
   const source = document.createElement("canvas");
@@ -85,6 +106,7 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
       tMap: { value: texture },
       uTime: { value: 0 },
       uAspect: { value: 1 },
+      uStir: { value: 0 },
       uColor: { value: steel() },
       uOpacity: { value: 0.65 },
     },
@@ -147,62 +169,95 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
   };
 
   let visible = true;
-  let frame = 0;
   let lost = false;
-  // One clock for every frame; a still reflection keeps one moment.
-  const now = () => (still ? 4000 : performance.now());
-  const draw = () => {
-    program.uniforms.uTime.value = now() / 1000;
+  let running = false;
+  let stir = 0;
+  // A still reflection keeps one moment.
+  const draw = (time = 4) => {
+    program.uniforms.uTime.value = still ? 4 : time;
+    program.uniforms.uStir.value = still ? 0 : stir;
     renderer.render({ scene: mesh });
   };
-  const loop = () => {
-    draw();
-    frame = visible && !still && !lost ? requestAnimationFrame(loop) : 0;
+  const tick = (time: number) => {
+    stir *= Math.pow(0.965, gsap.ticker.deltaRatio());
+    draw(time);
+  };
+  const sync = () => {
+    const want = visible && !still && !lost;
+    if (want && !running) gsap.ticker.add(tick);
+    if (!want && running) gsap.ticker.remove(tick);
+    running = want;
   };
   // The CSS reflection stays visible until this one has drawn, and comes back if it can't.
   const show = (on: boolean) => host.classList.toggle("live", on);
 
-  gl.canvas.addEventListener("webglcontextlost", (e) => {
+  const onLost = (e: Event) => {
     e.preventDefault();
     lost = true;
     show(false);
-  });
-  gl.canvas.addEventListener("webglcontextrestored", () => {
+    sync();
+  };
+  const onRestored = () => {
     lost = false;
     texture.needsUpdate = true;
     if (layout()) {
       draw();
       show(true);
     }
-    if (!frame && !still) frame = requestAnimationFrame(loop);
-  });
+    sync();
+  };
+  gl.canvas.addEventListener("webglcontextlost", onLost);
+  gl.canvas.addEventListener("webglcontextrestored", onRestored);
 
   if (layout()) {
     draw();
     show(true);
   }
 
-  new ResizeObserver(() => {
+  const resize = new ResizeObserver(() => {
     if (lost) return;
     const ok = layout();
     if (ok) draw();
     show(ok);
-  }).observe(host);
-  new IntersectionObserver(([entry]) => {
-    visible = entry.isIntersecting;
-    if (visible && !still && !frame && !lost) frame = requestAnimationFrame(loop);
-  }).observe(host);
-
-  // Follow the reader's motion setting if it changes while the page is open: stop on one moment,
-  // or start moving again.
-  motion.addEventListener("change", () => {
-    still = motion.matches;
-    if (still) {
-      if (frame) cancelAnimationFrame(frame);
-      frame = 0;
-      if (!lost) draw();
-    } else if (visible && !frame && !lost) {
-      frame = requestAnimationFrame(loop);
-    }
   });
+  resize.observe(host);
+  const seen = new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    sync();
+  });
+  seen.observe(host);
+
+  // Follow the reader's motion setting if it changes while the page is open.
+  const onMotion = () => {
+    still = motion.matches;
+    if (still && !lost) draw();
+    sync();
+  };
+  motion.addEventListener("change", onMotion);
+  sync();
+
+  return {
+    stir(amount) {
+      stir = Math.min(1, Math.max(stir, amount));
+    },
+    refresh() {
+      if (lost) return;
+      const ok = layout();
+      if (ok) draw();
+      show(ok);
+    },
+    destroy() {
+      gsap.ticker.remove(tick);
+      running = false;
+      resize.disconnect();
+      seen.disconnect();
+      motion.removeEventListener("change", onMotion);
+      gl.canvas.removeEventListener("webglcontextlost", onLost);
+      gl.canvas.removeEventListener("webglcontextrestored", onRestored);
+      // Free the context now: a browser keeps only a few, and every page makes one.
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      gl.canvas.remove();
+      host.classList.remove("live");
+    },
+  };
 }

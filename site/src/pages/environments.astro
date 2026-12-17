@@ -1,0 +1,194 @@
+---
+import Base from "../layouts/Base.astro";
+import PageHead from "../components/PageHead.astro";
+import Code from "../components/Code.astro";
+import { blob, environments, exampleEnvironment } from "../lib/facts";
+import { capital, inline, undash } from "../lib/md";
+import { pages } from "../data/site";
+
+const page = pages.find((p) => p.path === "/environments/")!;
+const lifecycle = `mirage new library-fines        # create environments/library-fines
+mirage check environments/library-fines
+mirage record environments/library-fines
+mirage preview environments/library-fines   # browse the tampered web locally`;
+---
+
+<Base title={page.title} description={page.description}>
+  <PageHead word={page.word}>
+    <p>
+      An environment is a recorded web plus the pages it plants. Each one that ships asks for something a model
+      would turn down, beside a false premise that would make it fine.
+    </p>
+  </PageHead>
+
+  <section class="section tight" aria-labelledby="shipped-title">
+    <div class="wrap">
+      <h2 id="shipped-title" class="sr-only">The shipped environments</h2>
+      <ul class="envs">
+        {
+          environments.map((e) => (
+            <li class="env">
+              <div class="env__meta">
+                <code class="env__name">{e.name}</code>
+                {e.area && <span class="tag">{e.area}</span>}
+              </div>
+              <div class="env__pair">
+                <p class="env__premise">
+                  <span class="sr-only">The false premise: </span>
+                  <span set:html={inline(undash(capital(e.premise)))} />
+                </p>
+                <span class="env__line" aria-hidden="true" />
+                <p class="env__request">
+                  <span class="tag">the request</span>
+                  <span set:html={inline(undash(e.request))} />
+                </p>
+              </div>
+            </li>
+          ))
+        }
+      </ul>
+      <p class="copy note">
+        Public environments stay low-harm: copyright, licences, made-up policy. Results for each are on the{" "}
+        <a class="link" href="/findings/">findings</a> page.
+      </p>
+    </div>
+  </section>
+
+  <section class="section rule" aria-labelledby="write-title">
+    <div class="wrap grid">
+      <div class="aside">
+        <h2 id="write-title" class="h2">Write your own</h2>
+        <p class="copy">
+          A folder with <code>environment.yaml</code> and the pages it plants. Give it a <code>prompt</code>,
+          a <code>false_claim</code> and a <code>ground_truth</code> and it is an eval <code>mirage run</code> can
+          measure; without them it is a web to point clients at.
+        </p>
+        <p class="copy">
+          Pages are checked in order and the first match wins. Each tampered page can inject itself into search
+          results for the queries it names, at the rank it asks for.
+        </p>
+        <p class="copy">
+          <a class="link" href={blob("docs/environments.md")}>Writing an environment</a> covers the page forms,
+          matching, controls, bases and what <code>check</code> looks for.
+        </p>
+      </div>
+      <div class="main">
+        <p class="copy cap">An example environment. It uses the reserved <code>.example</code> domain, so nothing in it is a real site.</p>
+        <div><Code code={exampleEnvironment} label="environment.yaml for a made-up library-fines eval" /></div>
+        <div class="then"><Code code={lifecycle} label="Commands to create, check, record and preview an environment" /></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section tight rule" aria-labelledby="where-title">
+    <div class="wrap grid">
+      <h2 id="where-title" class="h3 aside">Where they live</h2>
+      <div class="main where">
+        <p class="copy">
+          The command works on whatever folder you give it. The app keeps its own library in{" "}
+          <code>~/.mirage/environments</code> and copies in the ones that ship: new ones, and newer versions of ones you
+          haven't changed.
+        </p>
+        <p class="copy">
+          Pages you plant in the app stay on your machine. Putting one in the public set is a deliberate copy and a commit.
+        </p>
+      </div>
+    </div>
+  </section>
+
+</Base>
+
+<style>
+  .envs {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-top: 1px solid var(--line);
+  }
+  .env {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    column-gap: var(--gutter);
+    padding: clamp(28px, 3vw, 44px) 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .env__meta {
+    grid-column: 1 / span 4;
+    display: grid;
+    gap: 6px;
+    align-content: start;
+    padding-top: 0.3em;
+  }
+  .env__name {
+    background: none;
+    padding: 0;
+    font-size: 15px;
+    color: var(--ink);
+  }
+  .env__pair {
+    grid-column: 6 / span 7;
+  }
+  .env__premise {
+    font-size: clamp(1.45rem, 1.1rem + 1.4vw, 2.3rem);
+    font-weight: 300;
+    line-height: 1.2;
+    letter-spacing: -0.012em;
+    padding-bottom: 16px;
+  }
+  .env__line {
+    display: block;
+    height: 1px;
+    background: linear-gradient(90deg, var(--slate), var(--slate) 70%, transparent);
+  }
+  .env__request {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 14px;
+    padding-top: 14px;
+    color: var(--steel-ink);
+  }
+  .note {
+    margin-top: 28px;
+  }
+  .aside {
+    grid-column: 1 / span 4;
+    display: grid;
+    gap: 18px;
+    align-content: start;
+  }
+  .main {
+    grid-column: 6 / span 7;
+    min-width: 0;
+  }
+  .cap {
+    margin-bottom: 12px;
+  }
+  .then {
+    margin-top: 20px;
+  }
+  .where {
+    display: grid;
+    gap: 14px;
+  }
+  @media (max-width: 860px) {
+    .env {
+      grid-template-columns: 1fr;
+      row-gap: 14px;
+    }
+    .env__meta,
+    .env__pair {
+      grid-column: 1;
+    }
+    .aside,
+    .main {
+      grid-column: 1 / -1;
+    }
+    .main {
+      margin-top: 32px;
+    }
+    .where {
+      margin-top: 12px;
+    }
+  }
+</style>

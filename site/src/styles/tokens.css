@@ -1,0 +1,59 @@
+/* The Reflection brand (AGENTS.md, site/): silver and blue-grey, Jost and DM Mono. */
+
+@font-face {
+  font-family: "Jost";
+  src: url("/fonts/jost-200_500-normal.woff2") format("woff2");
+  font-weight: 200 500;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "DM Mono";
+  src: url("/fonts/dm-mono-400-normal.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  /* Above the horizon */
+  --ground: #edf0f3;
+  --sky: #e6ebf0;
+  --surface: #f8fafb;
+  /* Below it */
+  --sea: #e2e8ee;
+  /* Ink */
+  --ink: #1a2230;
+  --ink-2: #323e4c;
+  --slate: #55626f;
+  --mist: #bcc7d2;
+  --line: #d2dae2;
+  --steel: #5a7894;
+  /* Steel dark enough for text and fills behind text: 5.2:1 on the ground. */
+  --steel-ink: #4a6681;
+
+  --sans: "Jost", system-ui, -apple-system, sans-serif;
+  --mono: "DM Mono", ui-monospace, Menlo, monospace;
+
+  /* Fluid type, 390 px to 1440 px */
+  --t-mega: clamp(96px, 27vw, 236px);
+  --t-xl: clamp(3.6rem, 1.6rem + 8.2vw, 9.5rem);
+  --t-l: clamp(1.7rem, 1.25rem + 1.9vw, 2.85rem);
+  --t-m: clamp(1.25rem, 1.1rem + 0.6vw, 1.6rem);
+  --t-body: 1.125rem;
+  --t-s: 0.875rem;
+  --t-xs: 0.75rem;
+
+  --gutter: clamp(16px, 0.6rem + 1.8vw, 40px);
+  --measure: 38rem;
+  --radius: 10px;
+  --header: 68px;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-soft: cubic-bezier(0.215, 0.61, 0.355, 1);
+
+  --z-header: 50;
+  --z-menu: 60;
+}

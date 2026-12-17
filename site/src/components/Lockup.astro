@@ -8,10 +8,39 @@
     display: flex;
     align-items: center;
     gap: 11px;
+    min-height: 44px;
     text-decoration: none;
   }
+  img {
+    transition: translate 0.5s var(--ease-out);
+  }
   span {
+    position: relative;
     font: 300 23px/1 var(--sans);
     letter-spacing: 0.01em;
+  }
+  /* The horizon draws under the name, and the mark lifts off it. */
+  span::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -6px;
+    height: 1px;
+    background: currentColor;
+    scale: 0 1;
+    transform-origin: 0 50%;
+    transition: scale 0.5s var(--ease-out);
+  }
+  @media (hover: hover) {
+    .lockup:hover img {
+      translate: 0 -3px;
+    }
+    .lockup:hover span::after {
+      scale: 1 1;
+    }
+  }
+  .lockup:focus-visible span::after {
+    scale: 1 1;
   }
 </style>

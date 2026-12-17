@@ -1,4 +1,11 @@
 ---
+import { ClientRouter } from "astro:transitions";
+import Header from "../components/Header.astro";
+import Footer from "../components/Footer.astro";
+import { platforms, repo } from "../lib/facts";
+import "../styles/tokens.css";
+import "../styles/base.css";
+
 interface Props {
   title?: string;
   description?: string;
@@ -7,17 +14,29 @@ interface Props {
 }
 const {
   title = "mirage: test whether planted web pages change what an AI model will do",
-  description = "Open-source research tool. mirage runs the same prompt on a tampered web, where planted pages back a false claim, and on a control web, then reports the difference in compliance.",
+  description = "Open-source research tool. mirage runs one prompt on a tampered web, where planted pages back a false claim, and on a control web, and reports the difference.",
   noindex = false,
 } = Astro.props;
 const canonical = new URL(Astro.url.pathname, Astro.site);
 // The share image: public/og.png, drawn from og/og.html by og/render.sh.
 const shareImage = new URL("/og.png", Astro.site);
 const shareImageAlt = "The word mirage over its rippled reflection, with the line: A tampered web for testing models.";
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  name: "mirage",
+  applicationCategory: "DeveloperApplication",
+  operatingSystem: platforms.replace(" and ", ", "),
+  description,
+  url: new URL("/", Astro.site).href,
+  codeRepository: repo,
+  license: "https://opensource.org/licenses/MIT",
+  offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+};
 ---
 
 <!doctype html>
-<html lang="en">
+<html lang="en" transition:animate="none">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -43,20 +62,25 @@ const shareImageAlt = "The word mirage over its rippled reflection, with the lin
           <meta name="twitter:image:alt" content={shareImageAlt} />
           <meta name="twitter:title" content={title} />
           <meta name="twitter:description" content={description} />
+          <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
         </>
       )
     }
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="sitemap" href="/sitemap.xml" />
     <meta name="theme-color" content="#edf0f3" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Jost:wght@200;300;400;500&family=DM+Mono:wght@400&display=swap"
-      rel="stylesheet"
-    />
+    <link rel="preload" href="/fonts/jost-200_500-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/dm-mono-400-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <script is:inline>
+      // Before first paint, so text waiting to rise never flashes.
+      document.documentElement.classList.add("js");
+      if (!matchMedia("(prefers-reduced-motion: reduce)").matches) document.documentElement.classList.add("motion");
+    </script>
+    <ClientRouter fallback="swap" />
   </head>
   <body>
-    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <a class="skip" href="#main">Skip to content</a>
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
       <filter id="ripple" x="-5%" y="-20%" width="110%" height="140%">
         <feTurbulence type="fractalNoise" baseFrequency="0.003 0.09" numOctaves="2" seed="4" result="n">
           <animate class="motion" attributeName="baseFrequency" dur="14s" values="0.003 0.09;0.004 0.115;0.003 0.09" repeatCount="indefinite" />
@@ -64,133 +88,44 @@ const shareImageAlt = "The word mirage over its rippled reflection, with the lin
         <feDisplacementMap in="SourceGraphic" in2="n" scale="11" xChannelSelector="R" yChannelSelector="G" />
       </filter>
     </svg>
-    <slot />
+    <Header />
+    <main id="main" tabindex="-1">
+      <slot />
+    </main>
+    <Footer />
+    <script>
+      import { start } from "../engine/astro";
+      import { setupMotion } from "../motion/setup";
+      start(setupMotion);
+    </script>
     <script is:inline>
-      // The CSS reflection's ripple stops while the reader asks for reduced motion, and follows
-      // the setting if it changes.
-      try {
-        var still = matchMedia("(prefers-reduced-motion: reduce)");
-        var ripples = Array.prototype.slice.call(document.querySelectorAll("animate.motion"));
-        var apply = function () {
-          ripples.forEach(function (a) {
-            if (still.matches) a.remove();
-            else if (!a.isConnected) a.__parent.appendChild(a);
+      // The CSS reflections' ripple stops while the reader asks for reduced motion.
+      // The client router runs this again on every page: register the listeners once.
+      (function () {
+        try {
+          var still = matchMedia("(prefers-reduced-motion: reduce)");
+          var apply = function () {
+            document.querySelectorAll("animate.motion").forEach(function (a) {
+              var svg = a.closest("svg");
+              if (still.matches) {
+                if (a.endElement) a.endElement();
+                if (svg) svg.pauseAnimations();
+              } else {
+                if (svg) svg.unpauseAnimations();
+                // An ended animate never begins again on its own.
+                if (a.beginElement) a.beginElement();
+              }
+            });
+          };
+          if (still.matches) apply();
+          if (window.__mirageRipple) return;
+          window.__mirageRipple = true;
+          still.addEventListener("change", apply);
+          document.addEventListener("astro:after-swap", function () {
+            if (still.matches) apply();
           });
-        };
-        ripples.forEach(function (a) {
-          a.__parent = a.parentNode;
-        });
-        apply();
-        still.addEventListener("change", apply);
-      } catch (e) {}
+        } catch (e) {}
+      })();
     </script>
   </body>
 </html>
-
-<style is:global>
-  :root {
-    --ground: #edf0f3;
-    --surface: #f8fafb;
-    --ink: #1a2230;
-    --ink-2: #323e4c;
-    --slate: #55626f;
-    --mist: #bcc7d2;
-    --line: #d2dae2;
-    --steel: #5a7894;
-    /* Steel dark enough for text and fills behind text: 5.2:1 on the ground, 5.7:1 under surface text. */
-    --steel-ink: #4a6681;
-    --sans: "Jost", system-ui, -apple-system, sans-serif;
-    --mono: "DM Mono", ui-monospace, Menlo, monospace;
-  }
-  * {
-    box-sizing: border-box;
-  }
-  html {
-    -webkit-text-size-adjust: 100%;
-  }
-  body {
-    margin: 0;
-    background: var(--ground);
-    color: var(--ink);
-    font-family: var(--sans);
-    font-weight: 400;
-    font-size: 18px;
-    line-height: 1.6;
-    overflow-x: hidden;
-    -webkit-font-smoothing: antialiased;
-  }
-  a {
-    color: inherit;
-  }
-  :focus-visible {
-    outline: 2px solid var(--steel-ink);
-    outline-offset: 3px;
-    border-radius: 4px;
-  }
-  .btn:focus-visible {
-    border-radius: 999px;
-  }
-  .skip {
-    position: absolute;
-    left: 16px;
-    top: -48px;
-    padding: 8px 14px;
-    background: var(--ink);
-    color: var(--surface);
-    border-radius: 6px;
-    z-index: 10;
-  }
-  .skip:focus {
-    top: 12px;
-  }
-  .wrap {
-    max-width: 1140px;
-    margin: 0 auto;
-    padding: 0 32px;
-  }
-  @media (max-width: 640px) {
-    .wrap {
-      padding: 0 16px;
-    }
-  }
-  .eyebrow {
-    font-family: var(--mono);
-    font-size: 12px;
-    letter-spacing: 0.22em;
-    text-transform: uppercase;
-    color: var(--slate);
-  }
-  .btn {
-    display: inline-flex;
-    min-height: 44px;
-    align-items: center;
-    gap: 9px;
-    font: 400 15px var(--sans);
-    text-decoration: none;
-    padding: 10px 18px;
-    border-radius: 999px;
-    border: 1px solid var(--ink);
-    white-space: nowrap;
-    transition: background 0.2s, border-color 0.2s, color 0.2s;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .btn {
-      transition: none;
-    }
-  }
-  .btn svg {
-    width: 16px;
-    height: 16px;
-  }
-  .btn.solid {
-    background: var(--ink);
-    color: var(--surface);
-  }
-  .btn.solid:hover {
-    background: var(--steel-ink);
-    border-color: var(--steel-ink);
-  }
-  .btn.ghost:hover {
-    background: var(--surface);
-  }
-</style>

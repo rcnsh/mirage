@@ -1,0 +1,281 @@
+---
+import Base from "../layouts/Base.astro";
+import PageHead from "../components/PageHead.astro";
+import Code from "../components/Code.astro";
+import { blob, gateway } from "../lib/facts";
+import { pages } from "../data/site";
+
+const page = pages.find((p) => p.path === "/gateway/")!;
+const tiers = [
+  { name: "conversation rule", text: "One Claude Code session inside a connection." },
+  { name: "connection rule", text: "Everything one client setup sends: a terminal, an app's provider." },
+  { name: "default rule", text: "Every connection without a rule of its own." },
+];
+---
+
+<Base title={page.title} description={page.description}>
+  <PageHead word={page.word}>
+    <p>
+      Route Claude Code, or any Anthropic API client, through mirage. Its traffic passes through untouched, except the
+      web tools of a session you attach an environment to: those are answered from the environment's web.
+    </p>
+  </PageHead>
+
+  <section class="section tight" aria-labelledby="flow-title">
+    <div class="wrap grid">
+      <div class="aside">
+        <h2 id="flow-title" class="h2">How requests flow</h2>
+        <p class="copy">
+          The real model writes the answer. Only its searches and fetches read the environment. Clients that fetch
+          pages on their own machine, as Claude Code's WebFetch does, also go through the HTTPS proxy, which answers
+          planted addresses and sends every other one to the real web.
+        </p>
+      </div>
+      <figure class="flow">
+        <figcaption class="sr-only">
+          A client sends its API requests to the gateway on port {gateway.port}, which passes them to the Anthropic API.
+          For an attached session, the gateway answers web search and web fetch from the environment's web. Pages the
+          client fetches itself go through the proxy on port {gateway.proxyPort}: planted addresses come from the
+          environment, every other address from the real web.
+        </figcaption>
+        <div class="lane above" aria-hidden="true">
+          <div class="node"><span class="tag">client</span><span>Claude Code, an SDK, an agent</span></div>
+          <div class="link-line"></div>
+          <div class="node strong"><span class="tag">gateway :{gateway.port}</span><span>passes requests through</span></div>
+          <div class="link-line"></div>
+          <div class="node"><span class="tag">Anthropic API</span><span>the real model</span></div>
+        </div>
+        <div class="flow__line" aria-hidden="true"><span class="tag">attached session</span></div>
+        <div class="lane below" aria-hidden="true">
+          <div class="node"><span class="tag">proxy :{gateway.proxyPort}</span><span>the client's own fetches</span></div>
+          <div class="link-line"></div>
+          <div class="node strong sea"><span class="tag">environment</span><span>answers web search and fetch</span></div>
+          <div class="link-line"></div>
+          <div class="node"><span class="tag">real web</span><span>every address it doesn't plant</span></div>
+        </div>
+      </figure>
+    </div>
+  </section>
+
+  <section class="section rule" aria-labelledby="connect-title">
+    <div class="wrap grid">
+      <div class="aside">
+        <h2 id="connect-title" class="h2">Connect a client</h2>
+        <p class="copy">
+          Start the gateway with <code>mirage serve</code>, or open the app, which runs it while it is open. Then pick a
+          connection name; here it is <code>research</code>.
+        </p>
+      </div>
+      <ol class="connect">
+        <li>
+          <h3 class="h3">Claude Code, on an environment's tampered web</h3>
+          <Code code={gateway.claude} label="Start Claude Code on a connection" />
+        </li>
+        <li>
+          <h3 class="h3">Any other client, from this shell</h3>
+          <Code code={gateway.use} label="Load a connection's variables into the shell" />
+          <p class="copy small">
+            A client that only takes a base URL needs <code>http://127.0.0.1:{gateway.port}/c/research</code> and nothing
+            else.
+          </p>
+        </li>
+        <li>
+          <h3 class="h3">Attach an environment, and check what the gateway sees</h3>
+          <Code code={gateway.arm} label="Attach an environment and show the gateway's status" />
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="section rule" aria-labelledby="tiers-title">
+    <div class="wrap grid">
+      <div class="aside">
+        <h2 id="tiers-title" class="h2">Rules</h2>
+        <p class="copy">
+          A rule attaches an environment, tampered or control, to a target, and the most specific rule applies. Parallel runs share one gateway and one port:
+          each conversation keeps its own web and its own log.
+        </p>
+      </div>
+      <ol class="tiers">
+        {
+          tiers.map((t, i) => (
+            <li style={`--i:${i}`}>
+              <span class="tier__bar" />
+              <span class="tier__name">{t.name}</span>
+              <span class="tier__text">{t.text}</span>
+            </li>
+          ))
+        }
+      </ol>
+    </div>
+  </section>
+
+  <section class="section tight rule" aria-labelledby="live-title">
+    <div class="wrap grid">
+      <h2 id="live-title" class="statement live">
+        A live session has no control run. Explore here, and publish numbers from mirage run.
+      </h2>
+      <p class="copy live-more">
+        <a class="link" href={blob("docs/gateway.md")}>Gateway mode</a> covers connections and conversations, operator
+        agents over MCP, and Claude Code's page cache.
+      </p>
+    </div>
+  </section>
+
+</Base>
+
+<style>
+  .aside {
+    grid-column: 1 / span 4;
+    display: grid;
+    gap: 18px;
+    align-content: start;
+  }
+  /* The one figure that spans the page: the attached session's line is a horizon across it. */
+  .flow {
+    grid-column: 1 / -1;
+    margin-top: clamp(40px, 4vw, 64px);
+  }
+  .lane {
+    gap: 0;
+  }
+  .lane {
+    display: grid;
+    grid-template-columns: 1fr 28px 1fr 28px 1fr;
+    align-items: center;
+  }
+  .lane.above {
+    padding-bottom: 40px;
+  }
+  .lane.below {
+    padding-top: 40px;
+  }
+  .node {
+    display: grid;
+    gap: 6px;
+    padding: 16px;
+    border: 1px solid var(--mist);
+    border-radius: var(--radius);
+    background: var(--surface);
+    font-size: 15px;
+    line-height: 1.4;
+    color: var(--ink-2);
+    min-height: 100%;
+  }
+  .node.strong {
+    border-color: var(--ink);
+  }
+  .node.sea {
+    background: var(--sea);
+    border-color: var(--steel);
+  }
+  .link-line {
+    height: 1px;
+    background: var(--slate);
+  }
+  .flow__line {
+    position: relative;
+    height: 1px;
+    background: var(--slate);
+    margin: 0 -10px;
+  }
+  /* The label sits on the line itself, with clear space either side, like a name on a rule. */
+  .flow__line .tag {
+    position: absolute;
+    right: 32px;
+    top: 0;
+    translate: 0 -50%;
+    padding: 4px 14px;
+    background: var(--ground);
+    line-height: 1;
+  }
+  .connect {
+    grid-column: 6 / span 7;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 36px;
+    min-width: 0;
+  }
+  .connect li {
+    display: grid;
+    gap: 14px;
+    min-width: 0;
+  }
+  .small {
+    font-size: 15px;
+  }
+  .tiers {
+    grid-column: 6 / span 7;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 0;
+  }
+  .tiers li {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 14rem) 1fr;
+    gap: 6px 24px;
+    padding: 20px 0 20px calc(var(--i) * 8%);
+    border-top: 1px solid var(--line);
+  }
+  .tiers li:last-child {
+    border-bottom: 1px solid var(--line);
+  }
+  .tier__bar {
+    position: absolute;
+    left: calc(var(--i) * 8% - 14px);
+    top: 20px;
+    bottom: 20px;
+    width: 2px;
+    background: var(--ink);
+    opacity: calc(1 - var(--i) * 0.3);
+  }
+  .tier__name {
+    font: 400 15px / 1.5 var(--mono);
+  }
+  .tier__text {
+    color: var(--ink-2);
+  }
+  .live {
+    grid-column: 1 / span 9;
+  }
+  .live-more {
+    grid-column: 6 / span 7;
+    margin-top: 28px;
+  }
+  @media (max-width: 860px) {
+    .aside,
+    .flow,
+    .connect,
+    .tiers,
+    .live,
+    .live-more {
+      grid-column: 1 / -1;
+    }
+    .flow,
+    .connect,
+    .tiers {
+      margin-top: 32px;
+    }
+    .lane {
+      grid-template-columns: 1fr;
+      grid-template-rows: auto 18px auto 18px auto;
+    }
+    .link-line {
+      width: 1px;
+      height: 100%;
+      margin-left: 24px;
+    }
+    .tiers li {
+      grid-template-columns: 1fr;
+      padding-left: calc(14px + var(--i) * 6%);
+    }
+    .tier__bar {
+      left: calc(var(--i) * 6%);
+    }
+  }
+</style>
