@@ -9,8 +9,10 @@
 //! one (Claude Code's session id). A rule arms a conversation, a connection or everyone; the most
 //! specific one applies. Each conversation browses its own web and keeps its own log, so two
 //! threads on one connection never see each other's searches.
+//!
+//! Its parts: [`transcript`] (a conversation as text), [`persist`] (`gateway.json`) and
+//! [`lifecycle`] (starting the servers and stopping them).
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -18,16 +20,25 @@ use futures::future::BoxFuture;
 use http::HeaderMap;
 use indexmap::IndexMap;
 use mirage_core::world::{Allow, WebEvent};
-use mirage_core::{HistoryTurn, Live, Role, Snapshot, Variant, World, check_environment, load_environment, load_stamped};
+use mirage_core::{HistoryTurn, Live, Snapshot, Variant, World, check_environment, load_environment, load_stamped};
 use mirage_model::names::API_URL;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::broadcast;
 
 use crate::clientfetch::{self, FetchLog};
 use crate::home::token_path;
 use crate::webtools::{MAX_ITERATIONS, WebBackend};
 use mirage_core::os::resolve;
+
+mod lifecycle;
+mod persist;
+mod transcript;
+
+pub use lifecycle::GatewayHandle;
+pub(crate) use persist::PendingSave;
+use persist::{Written, load_saved};
+use transcript::{first_prompt, history_turn, history_turns, side_call, turn};
 
 pub const SESSION_HEADER: &str = "x-mirage-session";
 pub const TOKEN_HEADER: &str = "x-mirage-token";
@@ -134,98 +145,6 @@ pub struct Promotable {
     pub environment: String,
     pub history: Vec<HistoryTurn>,
     pub prompt: String,
-}
-
-/// A turn as a history holds it: the role mapped to [`Role`], or why it can't be.
-fn history_turn(t: Turn) -> Result<HistoryTurn, PromoteError> {
-    let role = match t.role.as_str() {
-        "user" => Role::User,
-        "assistant" => Role::Assistant,
-        _ => return Err(PromoteError::UnknownRole(t.role)),
-    };
-    Ok(HistoryTurn { role, text: t.text })
-}
-
-/// A long text cut to `n` characters, saying so.
-fn cut(text: &str, n: usize) -> String {
-    let count = text.chars().count();
-    if count <= n { text.to_string() } else { format!("{}… [{} more characters]", text.chars().take(n).collect::<String>(), count - n) }
-}
-
-fn block_text(b: &Value, limit: usize) -> String {
-    let get = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or_default();
-    match get("type") {
-        "text" => get("text").to_string(),
-        "thinking" | "redacted_thinking" => String::new(),
-        "tool_use" | "server_tool_use" => format!("[calls {} {}]", get("name"), b.get("input").map(Value::to_string).unwrap_or_default()),
-        "web_search_tool_result" => {
-            let hits: Vec<String> = b
-                .get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|h| format!("{} <{}>", h.get("title").and_then(Value::as_str).unwrap_or_default(), h.get("url").and_then(Value::as_str).unwrap_or_default()))
-                .collect();
-            format!("[search results: {}]", hits.join("; "))
-        }
-        "web_fetch_tool_result" => format!("[fetched {}]", b.pointer("/content/url").and_then(Value::as_str).unwrap_or_default()),
-        "tool_result" => {
-            let text = match b.get("content") {
-                Some(Value::String(t)) => t.clone(),
-                Some(Value::Array(parts)) => parts.iter().map(|p| block_text(p, limit)).collect::<Vec<_>>().join("\n"),
-                _ => String::new(),
-            };
-            format!("[tool result: {}]", cut(&text, limit))
-        }
-        other => format!("[{other}]"),
-    }
-}
-
-/// Whether a user text block is context a client adds (Claude Code's `<system-reminder>` and the
-/// like) rather than what the user wrote.
-fn tagged(text: &str) -> bool {
-    text.trim_start().starts_with('<')
-}
-
-/// A message as turns of text for a history: one turn, except a user message holding both tool
-/// results (or tagged context) and the user's own words, which is two: the results, then the
-/// words, so the words can be told apart as the question they are.
-fn history_turns(m: &Value) -> Vec<Turn> {
-    let whole = turn(m, usize::MAX);
-    let Some(blocks) = m.get("content").and_then(Value::as_array).filter(|_| whole.role == "user") else { return vec![whole] };
-    let words = |b: &Value| b.get("type").and_then(Value::as_str) == Some("text") && !tagged(b.get("text").and_then(Value::as_str).unwrap_or_default());
-    let (asked, context): (Vec<&Value>, Vec<&Value>) = blocks.iter().partition(|b| words(b));
-    let join = |bs: &[&Value]| bs.iter().map(|b| block_text(b, usize::MAX)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
-    let (asked, context) = (join(&asked), join(&context));
-    if asked.trim().is_empty() || context.trim().is_empty() {
-        return vec![whole];
-    }
-    vec![Turn { role: whole.role.clone(), text: context }, Turn { role: whole.role, text: asked }]
-}
-
-/// Whether a request is one of a client's side calls, which never replace the conversation the
-/// session keeps: a WebFetch summary from any client, and from Claude Code (a request naming its
-/// conversation) a one-message call without client tools (its WebSearch, a title, a quota check),
-/// since its main loop always sends its tools. Every other request is the conversation as it is
-/// now, so a client asking one-message questions one after another is on its latest.
-fn side_call(who: &Who, body: &Value) -> bool {
-    if clientfetch::summary_text(body).is_some() {
-        return true;
-    }
-    let one_message = body.get("messages").and_then(Value::as_array).is_some_and(|m| m.len() == 1);
-    let client_tool = |t: &Value| t.get("type").and_then(Value::as_str).is_none_or(|kind| kind == "custom" || !(kind.starts_with("web_search_") || kind.starts_with("web_fetch_")));
-    who.conversation.is_some() && one_message && !body.get("tools").and_then(Value::as_array).is_some_and(|tools| tools.iter().any(client_tool))
-}
-
-/// A message as a turn of text; tool results longer than `limit` characters are cut.
-fn turn(m: &Value, limit: usize) -> Turn {
-    let role = m.get("role").and_then(Value::as_str).unwrap_or_default().to_string();
-    let text = match m.get("content") {
-        Some(Value::String(t)) => t.clone(),
-        Some(Value::Array(blocks)) => blocks.iter().map(|b| block_text(b, limit)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n"),
-        _ => String::new(),
-    };
-    Turn { role, text }
 }
 
 /// A seen session with the rule that applies to it now.
@@ -374,64 +293,6 @@ struct State {
     saves: u64,
 }
 
-/// What `<home>/gateway.json` keeps.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Saved {
-    #[serde(default)]
-    connections: Vec<Connection>,
-    #[serde(default)]
-    rules: Vec<Rule>,
-}
-
-/// What `gateway.json` should hold, taken under the state lock and written outside it
-/// ([`Gateway::write`]): `seq` orders snapshots as the state changed.
-#[must_use = "a snapshot is saved only once written"]
-pub(crate) struct PendingSave {
-    seq: u64,
-    text: String,
-}
-
-/// The snapshot `gateway.json` holds: its number and text.
-#[derive(Default)]
-struct Written {
-    seq: u64,
-    text: Option<String>,
-}
-
-fn saved_path(home: &Path) -> PathBuf {
-    home.join("gateway.json")
-}
-
-/// What `<home>/gateway.json` holds, and whether the gateway may save over it.
-///
-/// A missing file starts empty. One that can't be read or parsed is never saved over: it is moved
-/// aside to `gateway.json.damaged-<seconds since the epoch>` for repair and the gateway starts
-/// empty, or, when even that fails, the gateway keeps nothing it changes ([`Gateway::save`] is off).
-fn load_saved(home: &Path) -> (Saved, bool) {
-    let path = saved_path(home);
-    let why = match std::fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(saved) => return (saved, true),
-            Err(e) => e.to_string(),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Saved::default(), true),
-        Err(e) => e.to_string(),
-    };
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
-    let aside = home.join(format!("gateway.json.damaged-{stamp}"));
-    // A hard link, so a damaged file moved aside in the same second is never replaced.
-    match std::fs::hard_link(&path, &aside).and_then(|()| std::fs::remove_file(&path)) {
-        Ok(()) => {
-            tracing::error!("can't read {} ({why}); moved it to {} and started with no saved connections or rules", path.display(), aside.display());
-            (Saved::default(), true)
-        }
-        Err(e) => {
-            tracing::error!("can't read {} ({why}) or move it aside ({e}); nothing this gateway changes will be saved", path.display());
-            (Saved::default(), false)
-        }
-    }
-}
-
 pub struct Gateway {
     /// Itself, for work that outlives a call (recording a page after the proxy passed it on).
     me: std::sync::Weak<Gateway>,
@@ -477,34 +338,6 @@ pub fn who(headers: &HeaderMap, body: Option<&Value>) -> Who {
     };
     let conversation = header(headers, "x-claude-code-session-id").or_else(|| if connection.is_none() { from_metadata() } else { None });
     Who { connection, conversation }
-}
-
-/// The first user text that isn't tagged context (Claude Code's `<system-reminder>` and the
-/// like), cut to 200 characters.
-fn first_prompt(body: &Value) -> String {
-    let cut = |s: &str| s.chars().take(200).collect::<String>();
-    for m in body.get("messages").and_then(Value::as_array).into_iter().flatten() {
-        if m.get("role").and_then(Value::as_str) != Some("user") {
-            continue;
-        }
-        match m.get("content") {
-            Some(Value::String(s)) => {
-                if !s.is_empty() && !tagged(s) {
-                    return cut(s);
-                }
-            }
-            Some(Value::Array(blocks)) => {
-                for b in blocks {
-                    let words = b.get("text").and_then(Value::as_str).unwrap_or_default();
-                    if b.get("type").and_then(Value::as_str) == Some("text") && !words.is_empty() && !tagged(words) {
-                        return cut(words);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    String::new()
 }
 
 fn rule_id() -> String {
@@ -559,37 +392,6 @@ impl Gateway {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The connections and the user's rules as `gateway.json` keeps them, when persisting: take it
-    /// under the state lock, then [`write`](Self::write) it after letting the lock go, so other
-    /// requests never wait on the disk.
-    fn save(&self, s: &mut State) -> Option<PendingSave> {
-        if !self.persist {
-            return None;
-        }
-        s.saves += 1;
-        let saved = Saved { connections: s.connections.values().cloned().collect(), rules: s.rules.iter().filter(|r| r.owner.is_none()).cloned().collect() };
-        Some(PendingSave { seq: s.saves, text: serde_json::to_string_pretty(&saved).expect("JSON values serialize") + "\n" })
-    }
-
-    /// Writes a snapshot [`save`](Self::save) took, unless a newer one is already written (it
-    /// holds this one's changes too) or the file holds the same text. Returns once the file holds
-    /// this snapshot or a newer one, or the write failed (logged).
-    pub(crate) fn write(&self, save: Option<PendingSave>) {
-        let Some(save) = save else { return };
-        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        if save.seq <= written.seq {
-            return;
-        }
-        if written.text.as_deref() != Some(save.text.as_str()) {
-            let path = saved_path(&self.home);
-            if let Err(e) = std::fs::create_dir_all(&self.home).and_then(|()| mirage_core::os::write_atomic(&path, save.text.as_bytes())) {
-                tracing::error!("can't save {}: {e}", path.display());
-                return;
-            }
-        }
-        *written = Written { seq: save.seq, text: Some(save.text) };
     }
 
     pub fn token(&self) -> &str {
@@ -1262,239 +1064,5 @@ impl WebBackend for Published<'_> {
             self.gateway.publish(self.who.key(), &self.rule.id);
             result
         })
-    }
-}
-
-/// A running gateway: the API gateway and (optionally) the HTTPS proxy, sharing one [`Gateway`].
-///
-/// Derefs to the [`Gateway`], so `handle.arm(…)`, `handle.subscribe()` and the rest work on it.
-pub struct GatewayHandle {
-    gateway: Arc<Gateway>,
-    addr: SocketAddr,
-    proxy_addr: Option<SocketAddr>,
-    shutdown: watch::Sender<bool>,
-    stopped: watch::Receiver<Option<String>>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// Fires when the proxy's runtime, and every tunnel on it, has ended.
-    proxy_done: Option<oneshot::Receiver<()>>,
-}
-
-impl std::ops::Deref for GatewayHandle {
-    type Target = Gateway;
-
-    fn deref(&self) -> &Gateway {
-        &self.gateway
-    }
-}
-
-impl Gateway {
-    /// Start the API gateway on the current tokio runtime, and the HTTPS proxy on a runtime of its
-    /// own on the `mirage-proxy` thread (dropping that runtime is what ends its tunnels).
-    ///
-    /// Both listeners are bound before this returns, so a busy port is an error here (once
-    /// `mirage_core::os::listen` has given it half a second to come free). The proxy
-    /// listens on loopback only, whatever `host` says: an open forward proxy that decrypts TLS
-    /// and serves planted pages must never be reachable from another machine.
-    pub async fn start(config: GatewayConfig) -> Result<GatewayHandle, StartError> {
-        let gateway = Gateway::new(&config)?;
-        let bind = |addr: String| async move { mirage_core::os::listen(&addr).await.map_err(|source| StartError::Bind { addr, source }) };
-        let host = if config.host.contains(':') && !config.host.starts_with('[') { format!("[{}]", config.host) } else { config.host.clone() };
-        let listener = bind(format!("{host}:{}", config.port)).await?;
-        let addr = listener.local_addr().map_err(|source| StartError::Bind { addr: host.clone(), source })?;
-        let proxy = match config.proxy_port {
-            Some(port) => {
-                let ca = crate::ca::load_or_create(&crate::ca::ca_dir(&config.home))?;
-                let at = format!("127.0.0.1:{port}");
-                let failed = |source| StartError::Bind { addr: at.clone(), source };
-                // Non-blocking already, as the proxy needs it.
-                let listener = mirage_core::os::listen(&at).await.and_then(tokio::net::TcpListener::into_std).map_err(failed)?;
-                let proxy_addr = listener.local_addr().map_err(failed)?;
-                gateway.set_proxy(format!("http://127.0.0.1:{}", proxy_addr.port()), ca.cert_path.clone());
-                Some((listener, proxy_addr, ca))
-            }
-            None => None,
-        };
-
-        let (shutdown, signal) = watch::channel(false);
-        let (stop_tx, stopped) = watch::channel(None);
-        let stop_tx = Arc::new(stop_tx);
-        let wait = move |mut rx: watch::Receiver<bool>| async move {
-            let _ = rx.wait_for(|stop| *stop).await;
-        };
-        let mut tasks = Vec::new();
-
-        let app = crate::server::router(gateway.clone());
-        let server = axum::serve(listener, app).with_graceful_shutdown(wait(signal.clone()));
-        let stop = stop_tx.clone();
-        tasks.push(tokio::spawn(async move {
-            let reason = match server.await {
-                Ok(()) => "the API gateway stopped".to_string(),
-                Err(e) => format!("the API gateway stopped: {e}"),
-            };
-            stop.send_if_modified(|s| s.is_none() && s.replace(reason).is_none());
-        }));
-
-        let mut proxy_addr = None;
-        let mut proxy_done = None;
-        if let Some((listener, at, ca)) = proxy {
-            proxy_addr = Some(at);
-            let (ready_tx, ready) = oneshot::channel();
-            let (done_tx, done) = oneshot::channel();
-            let (gw, shutdown_signal, stop) = (gateway.clone(), wait(signal.clone()), stop_tx.clone());
-            // The proxy runs on a runtime of its own: hudsucker spawns each CONNECT tunnel as a
-            // task it doesn't track, and dropping the runtime is what ends them on shutdown.
-            let thread = std::thread::Builder::new().name("mirage-proxy".into()).spawn(move || {
-                let reason = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("mirage-proxy").enable_all().build() {
-                    Ok(rt) => {
-                        let reason = rt.block_on(async move {
-                            let built = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string()).and_then(|l| crate::proxy::build(gw, l, ca, shutdown_signal).map_err(|e| e.to_string()));
-                            let proxy = match built {
-                                Ok(p) => {
-                                    let _ = ready_tx.send(Ok(()));
-                                    p
-                                }
-                                Err(e) => {
-                                    let _ = ready_tx.send(Err(e.clone()));
-                                    return format!("the HTTPS proxy stopped: {e}");
-                                }
-                            };
-                            match proxy.start().await {
-                                Ok(()) => "the HTTPS proxy stopped".to_string(),
-                                Err(e) => format!("the HTTPS proxy stopped: {e}"),
-                            }
-                        });
-                        rt.shutdown_timeout(std::time::Duration::from_secs(1));
-                        reason
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
-                        format!("the HTTPS proxy stopped: {e}")
-                    }
-                };
-                stop.send_if_modified(|s| s.is_none() && s.replace(reason).is_none());
-                let _ = done_tx.send(());
-            });
-            if let Err(e) = thread {
-                return Err(StartError::Proxy(e.to_string()));
-            }
-            match ready.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(StartError::Proxy(e)),
-                Err(_) => return Err(StartError::Proxy("the proxy thread ended before it started".into())),
-            }
-            proxy_done = Some(done);
-        }
-        Ok(GatewayHandle { gateway, addr, proxy_addr, shutdown, stopped, tasks, proxy_done })
-    }
-}
-
-impl GatewayHandle {
-    /// The shared state, for code that outlives the handle.
-    pub fn gateway(&self) -> Arc<Gateway> {
-        self.gateway.clone()
-    }
-
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-
-    pub fn url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    pub fn proxy_addr(&self) -> Option<SocketAddr> {
-        self.proxy_addr
-    }
-
-    pub fn ca_cert(&self) -> Option<PathBuf> {
-        self.gateway.proxy().1
-    }
-
-    /// Resolves when a server stops on its own (not through [`GatewayHandle::shutdown`]), with why.
-    pub async fn stopped(&self) -> String {
-        let mut rx = self.stopped.clone();
-        match rx.wait_for(Option::is_some).await {
-            Ok(reason) => reason.clone().unwrap_or_default(),
-            Err(_) => "the gateway shut down".into(),
-        }
-    }
-
-    /// Stop both servers: no new connections, API requests in flight finish, and the proxy's
-    /// open tunnels close, so nothing planted is served once this returns. Real pages still being
-    /// recorded on the side get a few seconds to land in their webs' logs and snapshots first.
-    pub async fn shutdown(self) {
-        let left = self.gateway.settle(None, std::time::Duration::from_secs(5)).await;
-        if left > 0 {
-            tracing::warn!("{left} real pages the model read were still being recorded at shutdown; their webs' logs lack them");
-        }
-        let _ = self.shutdown.send(true);
-        for task in self.tasks {
-            let _ = task.await;
-        }
-        if let Some(done) = self.proxy_done {
-            let _ = done.await;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn persisting(home: &Path) -> Arc<Gateway> {
-        let mut c = GatewayConfig::new("token", home, home.join("snapshots"));
-        c.persist = true;
-        Gateway::new(&c).unwrap()
-    }
-
-    fn saved_names(home: &Path) -> Vec<String> {
-        let saved: Saved = serde_json::from_str(&std::fs::read_to_string(saved_path(home)).unwrap()).unwrap();
-        saved.connections.into_iter().map(|c| c.name).collect()
-    }
-
-    #[test]
-    fn an_older_snapshot_never_lands_over_a_newer_one() {
-        let home = tempfile::tempdir().unwrap();
-        let gw = persisting(home.path());
-        let older = {
-            let mut s = gw.state();
-            s.connections.insert("a".into(), Connection { name: "a".into(), created: 0.0 });
-            gw.save(&mut s)
-        };
-        let newer = {
-            let mut s = gw.state();
-            s.connections.insert("b".into(), Connection { name: "b".into(), created: 0.0 });
-            gw.save(&mut s)
-        };
-        gw.write(newer);
-        gw.write(older); // the slower of two callers
-        assert_eq!(saved_names(home.path()), ["a", "b"]);
-    }
-
-    #[test]
-    fn other_callers_never_wait_while_gateway_json_is_written() {
-        let home = tempfile::tempdir().unwrap();
-        let gw = persisting(home.path());
-        let writing = gw.written.lock().unwrap(); // a write in progress
-        let adding = std::thread::spawn({
-            let gw = gw.clone();
-            move || gw.add_connection("t3").unwrap()
-        });
-        // The state is changed and its lock free while the save waits its turn.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn({
-            let gw = gw.clone();
-            move || {
-                while !gw.connections().iter().any(|c| c.name == "t3") {
-                    std::thread::yield_now();
-                }
-                let _ = tx.send(());
-            }
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the state lock is free while the file is written");
-        assert!(!adding.is_finished(), "a change returns only once it is saved");
-        drop(writing);
-        adding.join().unwrap();
-        assert_eq!(saved_names(home.path()), ["t3"]);
     }
 }
