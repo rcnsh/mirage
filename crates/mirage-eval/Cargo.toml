@@ -26,4 +26,6 @@ tokio-util.workspace = true
 # The realism example dates its report.
 chrono.workspace = true
 mirage-core = { workspace = true, features = ["testing"] }
+# The realism example asks OpenAI's search service what `web.run` answers.
+reqwest.workspace = true
 tempfile.workspace = true
