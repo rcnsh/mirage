@@ -1549,17 +1549,42 @@ mod tests {
         b.apply_settings(s).unwrap()
     }
 
-    /// What a settings change put off lands under the lifecycle lock, the one a send takes to
-    /// start a turn: while it lands no send goes through, so no turn starts between its look at
-    /// the running turns and the chat service it replaces or the gateway it restarts.
+    /// The two calls that start a chat turn: a message sent, and a turn regenerated.
+    #[derive(Clone, Copy, Debug)]
+    enum TurnStart {
+        Send,
+        Regenerate,
+    }
+
+    impl TurnStart {
+        /// Starts a second turn in `chat`, whose first turn is `first`: a message sent below the
+        /// chat's root, or `first` regenerated.
+        fn start(self, b: &Backend, chat: &str, first: &str) -> Result<(), String> {
+            match self {
+                TurnStart::Send => b.chat_send(chat, None, &[None], "two", None).map(|_| ()),
+                TurnStart::Regenerate => b.chat_regenerate(chat, first).map(|_| ()),
+            }
+        }
+    }
+
+    /// What a settings change put off lands under the lifecycle lock, the one a send and a
+    /// regenerate take to start a turn: while it lands neither goes through, so no turn starts
+    /// between its look at the running turns and the chat service it replaces or the gateway it
+    /// restarts.
     ///
     /// The landing is held inside its gateway restart ([`HeldStart`]), so the test knows it is
-    /// under way. A send made then has to wait, and that it does can only be seen by nothing
+    /// under way. A turn started then has to wait, and that it does can only be seen by nothing
     /// coming of it for a while: a second here. The wait decides nothing for an engine that
-    /// holds the lock (its send cannot come through, however long the machine takes), and one
-    /// that doesn't lets the send through in milliseconds.
+    /// holds the lock (its turn cannot start, however long the machine takes), and one that
+    /// doesn't lets the turn start in milliseconds.
     #[test]
-    fn put_off_work_lands_under_the_lock_a_send_takes() {
+    fn put_off_work_lands_under_the_lock_a_turn_start_takes() {
+        for how in [TurnStart::Send, TurnStart::Regenerate] {
+            put_off_work_lands_before(how);
+        }
+    }
+
+    fn put_off_work_lands_before(how: TurnStart) {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let env = mirage_core::testing::recall();
         let (allow, allowed) = tokio::sync::watch::channel(0);
@@ -1568,10 +1593,11 @@ mod tests {
         let b = with_recall(home.path(), repo.path(), &env, Outside { models: answered_by(model), listen: Listen::Ports, claude_code: start.claude_code(), ..offline() });
         serve(&b);
         let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", None).unwrap().chat.id;
-        b.chat_send(&chat, None, &[None], "one", None).unwrap();
+        let sent = b.chat_send(&chat, None, &[None], "one", None).unwrap();
+        let first = sent.iter().find(|n| n.role == mirage_chat::Role::Assistant).expect("a send starts a turn").id.clone();
         // A new snapshot folder while the turn runs: the chat service and the gateway wait for it.
         let put_off = Outcome::from([(Reaction::Web, Status::Done), (Reaction::Chats, Status::PutOff), (Reaction::Gateway, Status::PutOff)]);
-        assert_eq!(move_snapshots(&b, home.path(), "second"), put_off);
+        assert_eq!(move_snapshots(&b, home.path(), "second"), put_off, "{how:?}");
         let (epoch, landed) = (b.chat_epoch(), b.landed());
 
         // The turn ends, and what was put off starts to land: the chat service, then the gateway,
@@ -1579,25 +1605,27 @@ mod tests {
         let (arrival, let_go) = start.arm();
         allow.send(1).unwrap();
         arrival.recv_timeout(Duration::from_secs(60)).expect("the put-off work lands when the turn ends");
-        assert_eq!((b.chat_epoch(), b.landed()), (epoch + 1, landed), "the chat service is replaced, and the landing is still under way");
-        let (sending, sent) = std::sync::mpsc::channel();
-        let (id, sender) = (chat.clone(), b.clone());
-        let send = std::thread::spawn(move || sending.send(sender.chat_send(&id, None, &[None], "two", None).map(|_| ())));
-        assert!(sent.recv_timeout(Duration::from_secs(1)).is_err(), "a send went through while put-off work was landing");
+        assert_eq!((b.chat_epoch(), b.landed()), (epoch + 1, landed), "{how:?}: the chat service is replaced, and the landing is still under way");
+        let (starting, started) = std::sync::mpsc::channel();
+        let (id, starter) = (chat.clone(), b.clone());
+        let second = std::thread::spawn(move || starting.send(how.start(&starter, &id, &first)));
+        assert!(started.recv_timeout(Duration::from_secs(1)).is_err(), "{how:?}: a turn started while put-off work was landing");
 
-        // Let go, the landing finishes, and only then the send starts its turn.
+        // Let go, the landing finishes, and only then the second turn starts.
         let_go.send(()).unwrap();
-        assert_eq!(b.wait_landed(landed, Duration::from_secs(60)), Some(landed + 1));
+        assert_eq!(b.wait_landed(landed, Duration::from_secs(60)), Some(landed + 1), "{how:?}");
         let all_done = Outcome::from([(Reaction::Web, Status::Done), (Reaction::Chats, Status::Done), (Reaction::Gateway, Status::Done)]);
-        assert_eq!(b.settings_outcome(), all_done);
-        sent.recv_timeout(Duration::from_secs(60)).expect("the send follows the landing").unwrap();
-        send.join().unwrap().unwrap();
-        // Its turn runs on the service the engine keeps, which counts it: the next change waits for it.
-        assert_eq!(move_snapshots(&b, home.path(), "third"), put_off);
+        assert_eq!(b.settings_outcome(), all_done, "{how:?}");
+        started.recv_timeout(Duration::from_secs(60)).expect("the turn starts after the landing").unwrap();
+        second.join().unwrap().unwrap();
+        // It runs on the service the engine keeps, which counts it: the next change waits for it.
+        assert_eq!(move_snapshots(&b, home.path(), "third"), put_off, "{how:?}");
         allow.send(2).unwrap();
-        assert_eq!(b.wait_landed(landed + 1, Duration::from_secs(60)), Some(landed + 2));
-        assert_eq!((b.chat_epoch(), b.settings_outcome()), (epoch + 2, all_done));
-        assert!(settled(&b, &chat).nodes.values().all(|n| n.status == mirage_chat::Status::Done), "both turns finished on the service they started on");
+        assert_eq!(b.wait_landed(landed + 1, Duration::from_secs(60)), Some(landed + 2), "{how:?}");
+        assert_eq!((b.chat_epoch(), b.settings_outcome()), (epoch + 2, all_done), "{how:?}");
+        let chat = settled(&b, &chat);
+        assert_eq!(chat.nodes.values().filter(|n| n.role == mirage_chat::Role::Assistant).count(), 2, "{how:?}: two turns");
+        assert!(chat.nodes.values().all(|n| n.status == mirage_chat::Status::Done), "{how:?}: both turns finished on the service they started on");
         b.shutdown();
     }
 
