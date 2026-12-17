@@ -68,7 +68,7 @@ Four tabs, each holding what uses it. Saved to `~/.mirage/settings.toml`:
 | Models | Eval defaults: judge model, epochs, concurrent calls (samples a run works on at once for each model, and the cap on calls in flight to any one model across the whole run, the judge's included) | `sonnet-5-5`, 1, 8 |
 | Models | Log folder (empty: the repo checkout's `logs/`, or `~/.mirage/logs` with no checkout) | Empty |
 
-There is no Save button. A switch or a segment applies when you click it; a text field applies when you press Return, after about three seconds without typing, when you switch tabs or leave the screen, and when Mirage quits. A value that doesn't make sense shows why and isn't applied, and the tab stays open on it. Keys are the exception: Save key and Remove write the credential store only when pressed.
+There is no Save button. A switch or a segment applies when you click it; a text field applies when you press Return, after about three seconds without typing, when you switch tabs or leave the screen, and when Mirage quits. A value that doesn't make sense shows why and isn't applied, and its tab stays open on it; one on another tab (a bad value in the settings file) holds nothing back but itself, so you can reach it. Keys are the exception: Save key and Remove write the credential store only when pressed.
 
 A changed port, upstream, snapshot folder or web mode restarts the gateway; the rules you armed carry over as they are (the gateway reads them back from `gateway.json`), and a paused gateway stays paused. Chats switch to a new snapshot folder or web mode once their running turns finish. A changed search needs no restart.
 

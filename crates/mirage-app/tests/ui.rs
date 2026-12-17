@@ -444,6 +444,40 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     assert!(matches!(rt.state.settings.message, Some(Err(_))));
 }
 
+/// A bad value keeps only its own tab: one loaded from the settings file (epochs 0, on Models)
+/// doesn't hold General, so the tab that fixes it can be reached, from this screen or another.
+#[test]
+fn a_bad_value_on_another_tab_doesnt_keep_you_off_it() {
+    use mirage_app::screens::settings::{SettingsScreen, Tab, open, pick_tab};
+    let mut saved = mirage_app::settings::Settings::default();
+    saved.evals.epochs = 0;
+    let mut rt = scene_with("settings", (1280.0, 800.0), |s| s.settings = SettingsScreen::new(&saved));
+    assert_eq!(rt.state.settings.tab, Tab::General);
+    rt.click("settings-tabs/segments/segment3");
+    rt.frame(DT);
+    assert_eq!(rt.state.settings.tab, Tab::Models, "the tab with the bad value opens");
+    assert!(rt.find("settings-epochs").is_some());
+    assert!(matches!(&rt.state.settings.message, Some(Err(e)) if e.contains("epochs")), "{:?}", rt.state.settings.message);
+    // On its own tab, the bad value keeps it, as a value typed wrong there does.
+    pick_tab(&mut rt.state, Tab::Gateway);
+    assert_eq!(rt.state.settings.tab, Tab::Models);
+    // With a wrong port on Gateway as well, both tabs keep themselves, whichever the form names.
+    rt.state.settings.port = rune::TextEdit::new("87x");
+    pick_tab(&mut rt.state, Tab::Web);
+    assert_eq!(rt.state.settings.tab, Tab::Models, "the port's error comes first, but the epochs are this tab's");
+    rt.state.settings.epochs = rune::TextEdit::new("2");
+    pick_tab(&mut rt.state, Tab::Gateway);
+    assert_eq!(rt.state.settings.tab, Tab::Gateway);
+    rt.state.settings.epochs = rune::TextEdit::new("0");
+    pick_tab(&mut rt.state, Tab::Web);
+    assert_eq!(rt.state.settings.tab, Tab::Gateway);
+    // Coming from another screen, a bad value elsewhere doesn't hold the tab asked for.
+    rt.state.settings.port = rune::TextEdit::new("8790");
+    rt.state.enter(mirage_app::state::Screen::About);
+    open(&mut rt.state, Tab::Models);
+    assert_eq!(rt.state.settings.tab, Tab::Models);
+}
+
 #[test]
 fn about_carries_the_brave_search_attribution() {
     let rt = scene("about", false);

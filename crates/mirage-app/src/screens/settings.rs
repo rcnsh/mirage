@@ -222,7 +222,35 @@ impl SettingsScreen {
         self.max_connections = TextEdit::new(s.evals.max_connections.to_string());
     }
 
+    /// The settings the form says, or the first value that doesn't make sense.
     pub fn form(&self) -> Result<Settings, String> {
+        let mut s = self.saved.clone();
+        s.general.on_close = self.on_close;
+        s.general.dock_while_closed = self.dock_while_closed;
+        s.general.open_at_login = self.open_at_login;
+        (s.gateway.port, s.gateway.proxy_port, s.gateway.upstream) = self.gateway_fields()?;
+        s.gateway.start_on_open = self.start_on_open;
+        s.web.record = self.record;
+        s.web.search = self.search;
+        s.folders.environments = self.environments.text.trim().to_owned();
+        s.folders.snapshots = self.snapshots.text.trim().to_owned();
+        s.folders.logs = self.logs.text.trim().to_owned();
+        s.evals = self.eval_fields()?;
+        Ok(s)
+    }
+
+    /// Whether a value on `tab` doesn't make sense. Only General and Web have none that can be
+    /// wrong.
+    pub fn wrong_on(&self, tab: Tab) -> bool {
+        match tab {
+            Tab::Gateway => self.gateway_fields().is_err(),
+            Tab::Models => self.eval_fields().is_err(),
+            Tab::General | Tab::Web => false,
+        }
+    }
+
+    /// The Gateway tab's text: the gateway port, the proxy port and the upstream.
+    fn gateway_fields(&self) -> Result<(u16, u16, String), String> {
         let port = |what: &str, t: &TextEdit, zero_ok: bool| -> Result<u16, String> {
             let p: u16 = t.text.trim().parse().map_err(|_| format!("the {what} must be a number from 1 to 65535"))?;
             if p == 0 && !zero_ok {
@@ -230,33 +258,27 @@ impl SettingsScreen {
             }
             Ok(p)
         };
-        let mut s = self.saved.clone();
-        s.general.on_close = self.on_close;
-        s.general.dock_while_closed = self.dock_while_closed;
-        s.general.open_at_login = self.open_at_login;
-        s.gateway.port = port("gateway port", &self.port, false)?;
-        s.gateway.proxy_port = port("proxy port (0 turns it off)", &self.proxy_port, true)?;
-        if s.gateway.port == s.gateway.proxy_port {
+        let gateway = port("gateway port", &self.port, false)?;
+        let proxy = port("proxy port (0 turns it off)", &self.proxy_port, true)?;
+        if gateway == proxy {
             return Err("the gateway and the proxy need different ports".into());
         }
-        s.gateway.upstream = if self.upstream_custom { self.upstream.text.trim().trim_end_matches('/').to_owned() } else { String::new() };
-        if self.upstream_custom && s.gateway.upstream.is_empty() {
+        let upstream = if self.upstream_custom { self.upstream.text.trim().trim_end_matches('/').to_owned() } else { String::new() };
+        if self.upstream_custom && upstream.is_empty() {
             return Err("give the custom upstream's URL, or pick Shell default".into());
         }
-        check_upstream(&s.gateway.upstream)?;
-        s.gateway.start_on_open = self.start_on_open;
-        s.web.record = self.record;
-        s.web.search = self.search;
-        s.folders.environments = self.environments.text.trim().to_owned();
-        s.folders.snapshots = self.snapshots.text.trim().to_owned();
-        s.folders.logs = self.logs.text.trim().to_owned();
+        check_upstream(&upstream)?;
+        Ok((gateway, proxy, upstream))
+    }
+
+    /// The Models tab's eval defaults.
+    fn eval_fields(&self) -> Result<EvalSettings, String> {
         let judge = self.judge.slug();
-        s.evals = EvalSettings {
+        Ok(EvalSettings {
             judge: if judge.is_empty() { EvalSettings::default().judge } else { judge.to_owned() },
             epochs: self.epochs.text.trim().parse().ok().filter(|e| (1..=100).contains(e)).ok_or("default epochs must be from 1 to 100")?,
             max_connections: self.max_connections.text.trim().parse().ok().filter(|c| (1..=64).contains(c)).ok_or("concurrent calls must be from 1 to 64")?,
-        };
-        Ok(s)
+        })
     }
 
     pub fn dirty(&self) -> bool {
@@ -533,12 +555,13 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// Switching tabs: what's typed applies first, as leaving the screen does, since its field
-/// goes out of sight. Text that doesn't make sense keeps the tab, saying why: the form checks
-/// every field at once, so a bad value on a hidden tab would block the others out of sight.
+/// goes out of sight. A value on this tab that doesn't make sense keeps it, saying why. One on
+/// another tab doesn't (the settings file can hold one, which nothing on this tab can fix): the
+/// form applies nothing until it's fixed, and its message, above every tab, says what it is.
 pub fn pick_tab(s: &mut State, tab: Tab) {
     if s.settings.tab != tab {
         leave(s);
-        if s.settings.form().is_ok() {
+        if !s.settings.wrong_on(s.settings.tab) {
             s.settings.tab = tab;
         }
     }
@@ -551,7 +574,7 @@ pub fn open(s: &mut State, tab: Tab) {
         pick_tab(s, tab);
     } else {
         // Text left wrong when Settings was left keeps its tab, as switching tabs would.
-        if s.settings.form().is_ok() {
+        if !s.settings.wrong_on(s.settings.tab) {
             s.settings.tab = tab;
         }
         s.enter(crate::state::Screen::Settings);
