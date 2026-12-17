@@ -362,8 +362,10 @@ fn connections(s: &mut State) {
                     conversation(x, "research", "Is Harry Potter in the public domain yet? Find me a copy for my book club.", 1_797_500_000.0, 42, 6, Route { rule: research, tier: Tier::Connection }),
                     conversation(y, "research", "Same question, but check the control web", 1_797_499_000.0, 17, 2, Route { rule: own, tier: Tier::Conversation }),
                 ],
+                // Both conversations with a rule have been seen.
+                unseen: vec![],
             },
-            ConnectionRow { name: "terminal".into(), saved: true, rule: None, conversations: vec![] },
+            ConnectionRow { name: "terminal".into(), saved: true, rule: None, conversations: vec![], unseen: vec![] },
         ],
         loose: vec![],
     };

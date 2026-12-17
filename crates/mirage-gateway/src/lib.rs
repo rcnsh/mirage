@@ -25,6 +25,6 @@ pub mod webtools;
 
 pub use gateway::{
     ArmError, CALLER_HEADER, Connection, ConnectionRow, Conversation, ConversationRow, Gateway, GatewayConfig, GatewayHandle, GatewayProblem, Lease, Promotable, PromoteError, Route, RoutingView,
-    Rule, RuleRow, SESSION_HEADER, StartError, Status, TOKEN_HEADER, Target, Tier, Turn, WebLogEntry, Who, saved_rules, who,
+    Rule, RuleRow, SESSION_HEADER, StartError, Status, TOKEN_HEADER, Target, Tier, Turn, UnseenConversation, WebLogEntry, Who, saved_rules, who,
 };
 pub use proxy::ProxyReply;

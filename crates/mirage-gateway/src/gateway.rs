@@ -52,7 +52,7 @@ pub(crate) use persist::PendingSave;
 pub use persist::{GatewayProblem, saved_rules};
 use persist::{Written, load_saved};
 use routing::Routing;
-pub use routing::{Connection, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, RuleRow, SESSION_HEADER, Target, Tier, Who, who};
+pub use routing::{Connection, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, RuleRow, SESSION_HEADER, Target, Tier, UnseenConversation, Who, who};
 use transcript::{first_prompt, history_turn, history_turns, side_call, turn};
 
 pub const TOKEN_HEADER: &str = "x-mirage-token";
@@ -463,15 +463,17 @@ impl Gateway {
     }
 
     /// Saved connections, then ones only seen in requests or targeted by a rule, each with its
-    /// connection rule and its conversations. Connections mirage lent to its own turns aren't
-    /// listed.
+    /// connection rule, its conversations, and its conversations that have a rule of their own
+    /// and no row among them ([`UnseenConversation`]). Connections mirage lent to its own turns
+    /// aren't listed.
     pub fn connections(&self) -> Vec<ConnectionRow> {
         self.state().routing.connections()
     }
 
     /// The default rule, every connection with its conversations, and the conversations on no
     /// connection, each conversation with the rule that applies to it and its tier: one read, so
-    /// nothing in it disagrees with anything else in it.
+    /// nothing in it disagrees with anything else in it. Every rule a user armed is in it, a
+    /// conversation's whether or not the conversation has a row.
     pub fn routing(&self) -> RoutingView {
         self.state().routing.view()
     }

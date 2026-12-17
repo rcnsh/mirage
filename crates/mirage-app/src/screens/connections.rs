@@ -10,6 +10,13 @@
 //! reads, its transcript or web log, and "Make an eval…". The forms on each level are seeded from
 //! what is selected when it is selected, so nothing typed or picked for one shows under another.
 //!
+//! A conversation's own environment is saved with its connection, so it applies there whether or
+//! not the gateway lists the conversation (after a start it hasn't seen it yet). Such a
+//! conversation is listed after the ones seen, saying what the gateway knows of it; its level has
+//! the web it reads and Detach, which removes that rule by its id, and nothing that attaches: a
+//! name attaches to wherever a conversation of that name is seen at that moment, which for this
+//! one is nowhere, or another connection.
+//!
 //! This file holds the list and a connection's level; `setup` how a client connects,
 //! `conversation` a conversation's level, and `eval` the Make an eval dialog.
 
@@ -30,7 +37,7 @@ mod eval;
 mod setup;
 
 pub use conversation::{ConversationTab, conversation_menu, select_conversation};
-use conversation::{conversation_level, conversations_panel, leave_conversation_state};
+use conversation::{conversation_level, conversations_panel, leave_conversation_state, unseen_level};
 pub use eval::EvalHistory;
 use eval::run_new_eval;
 pub use setup::ClientKind;
@@ -47,7 +54,9 @@ pub fn refresh(s: &mut State) {
     s.connections.loading = true;
     let (selected, conversation) = (s.connections.selected.clone(), s.connections.conversation.clone());
     let asked = (selected.clone(), conversation.clone());
-    let transcript = s.connections.tab == ConversationTab::Transcript;
+    // A conversation the gateway has no row for has no transcript to ask for.
+    let unseen = conversation.as_deref().is_some_and(|id| unseen_row(s, id).is_some());
+    let transcript = !unseen && s.connections.tab == ConversationTab::Transcript;
     let used_before = selected.as_deref().map(|n| conversation_count(s, n));
     s.net(
         move |b| {
@@ -105,6 +114,7 @@ pub fn refresh(s: &mut State) {
             if let Some(id) = s.connections.conversation.clone()
                 && s.connections.status.is_some()
                 && conversation_row(s, &id).is_none()
+                && unseen_row(s, &id).is_none()
             {
                 leave_conversation_state(s);
             }
@@ -112,16 +122,28 @@ pub fn refresh(s: &mut State) {
     );
 }
 
-/// The conversations of connection `name` ([`EVERY_CLIENT`]: those on no connection), most
-/// recent first.
+/// The conversations of connection `name` ([`EVERY_CLIENT`]: those on no connection) seen since
+/// the gateway started, most recent first.
 fn conversations_on<'a>(s: &'a State, name: &str) -> &'a [ConversationRow] {
     let routing = &s.connections.routing;
     if name == EVERY_CLIENT { &routing.loose } else { routing.connection(name).map_or(&[], |x| &x.conversations) }
 }
 
-/// How many conversations connection `name` has had.
+/// The conversations of connection `name` that have an environment of their own and no row among
+/// the ones seen. A client that names no connection has none: such a rule is on a connection.
+fn unseen_on<'a>(s: &'a State, name: &str) -> &'a [UnseenConversation] {
+    s.connections.routing.connection(name).map_or(&[], |x| &x.unseen)
+}
+
+/// How many conversations connection `name` has had since the gateway started.
 fn conversation_count(s: &State, name: &str) -> usize {
     conversations_on(s, name).len()
+}
+
+/// Whether connection `name` has a conversation to list, seen or not: its conversations come
+/// before its setup.
+fn has_conversations(s: &State, name: &str) -> bool {
+    conversation_count(s, name) > 0 || !unseen_on(s, name).is_empty()
 }
 
 /// Shows connection `name` ([`EVERY_CLIENT`] for clients with none), at the connection level.
@@ -140,7 +162,7 @@ fn shown(s: &mut State, name: &str) {
     c.made_eval = None;
     leave_conversation_state(s);
     // A connection a client has used shows its conversations first, and its setup a click away.
-    s.connections.setup_folded = conversation_count(s, name) > 0;
+    s.connections.setup_folded = has_conversations(s, name);
     seed_attach(s);
     load_setup(s);
 }
@@ -182,14 +204,26 @@ fn selected_inherits(s: &State) -> Option<Route> {
     c.routing.inherited(c.selected.as_deref().filter(|name| *name != EVERY_CLIENT))
 }
 
-/// The selected connection's conversations, most recent first.
+/// The selected connection's conversations seen since the gateway started, most recent first.
 fn conversations_of(s: &State) -> &[ConversationRow] {
     s.connections.selected.as_deref().map_or(&[], |name| conversations_on(s, name))
+}
+
+/// The selected connection's conversations with an environment of their own and no row among
+/// the ones seen.
+fn unseen_of(s: &State) -> &[UnseenConversation] {
+    s.connections.selected.as_deref().map_or(&[], |name| unseen_on(s, name))
 }
 
 /// Conversation `id` of the selected connection, with the rule it reads and that rule's tier.
 fn conversation_row<'a>(s: &'a State, id: &str) -> Option<&'a ConversationRow> {
     conversations_of(s).iter().find(|x| x.conversation.id == id)
+}
+
+/// Conversation `id` of the selected connection, where the gateway knows it only by the
+/// environment attached to it. A seen conversation of that id comes first.
+fn unseen_row<'a>(s: &'a State, id: &str) -> Option<&'a UnseenConversation> {
+    conversation_row(s, id).is_none().then(|| unseen_of(s).iter().find(|x| x.id == id)).flatten()
 }
 
 /// What is on screen when an action is asked for: the connection and the conversation shown. An
@@ -370,9 +404,9 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
 /// them, and their web logs all go, and none of it comes back.
 fn remove_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str) {
     let conversations = conversations_on(s, name);
-    // Rules that go with it: its own, and its conversations' own. One a conversation only
-    // inherits (the default rule) stays.
-    let own = conversations.iter().filter(|x| x.own_rule()).count();
+    // Rules that go with it: its own, and its conversations' own, seen or not. One a conversation
+    // only inherits (the default rule) stays.
+    let own = conversations.iter().filter(|x| x.own_rule()).count() + unseen_on(s, name).len();
     let attached = rule_on(s, name).is_some();
     let mut goes = vec![match conversations.len() {
         0 => "It has no conversations yet.".to_owned(),
@@ -495,6 +529,9 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(x) = c.conversation.as_deref().and_then(|id| conversation_row(s, id)) {
         return conversation_level(s, k, layer, body, &selected, x);
     }
+    if let Some(x) = c.conversation.as_deref().and_then(|id| unseen_row(s, id)) {
+        return unseen_level(s, k, body, &selected, x);
+    }
     let every = selected == EVERY_CLIENT;
     let rule = selected_rule(s);
 
@@ -517,9 +554,9 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let inherited = if every { None } else { c.routing.default.as_ref() };
     body = body.child(environment_panel(s, k, layer, rule, inherited, (!every).then(|| selected.clone())));
     if !every {
-        body = body.child(setup_panel(s, k, conversations));
+        body = body.child(setup_panel(s, k, conversations, has_conversations(s, &selected)));
     }
-    body.child(conversations_panel(k, conversations, every))
+    body.child(conversations_panel(k, conversations, unseen_of(s), every))
 }
 
 /// The detail while the gateway isn't running: why, and the way to fix it.

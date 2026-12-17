@@ -147,7 +147,12 @@ fn tools() -> Vec<Value> {
             &["environment", "url"],
         ),
         tool("fetch_real_page", "The real page's HTML, to base a planted page on (keep its layout and meta tags, change the text).", json!({"url": url}), &["url"]),
-        tool("list_connections", "Connections, the environment attached to each, and their conversations (with the first prompt, and the rule that applies).", json!({}), &[]),
+        tool(
+            "list_connections",
+            "Connections, the environment attached to each, and their conversations (with the first prompt, and the rule that applies). A connection's unseen lists conversations with an environment of their own there that the gateway has no conversation entry for: none has made a request since the gateway started, unless its seen_elsewhere is true (another conversation holds its id, so the gateway can't tell). Nothing of them can be read, and detach takes one's environment off.",
+            json!({}),
+            &[],
+        ),
         tool(
             "attach",
             "Attach an environment to a connection (every conversation on it) or to one conversation. web control serves the same environment with nothing planted.",

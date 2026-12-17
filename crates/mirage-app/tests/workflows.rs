@@ -597,6 +597,51 @@ fn detaching_from_another_connections_menu_says_nothing_under_the_one_shown() {
     assert_eq!(app.rt.state.connections.message, None, "b's answer isn't news about a");
 }
 
+/// A conversation's environment that a restart brings back is on the screen before the
+/// conversation makes another request, and its button detaches it: on the gateway and in
+/// `gateway.json`.
+#[test]
+fn a_conversations_environment_shows_after_a_restart_and_detaches_before_it_is_seen_again() {
+    let env = mirage_core::testing::recall();
+    let saved = serde_json::json!({
+        "connections": [{"name": "a", "created": 0.0}],
+        "rules": [{"id": "r1", "environment": env.path(), "variant": "control", "session": "x", "owner": null, "connection": "a"}],
+    });
+    let mut app = gateway_app_on(|home| std::fs::write(home.join("gateway.json"), saved.to_string()).unwrap());
+    assert_eq!(app.backend.gateway_status().unwrap().rules.len(), 1, "the rule is live");
+    app.act(|s| s.enter(Screen::Connections));
+    app.run_all();
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    let a = app.rt.state.connections.routing.connection("a").expect("a is listed").clone();
+    assert_eq!((a.conversations.len(), a.unseen.iter().map(|u| (u.id.as_str(), u.rule.id.as_str())).collect::<Vec<_>>()), (0, vec![("x", "r1")]));
+    assert!(app.rt.find("conversation-x").is_some(), "its row shows under a");
+    assert!(app.texts().iter().any(|t| t == "Not seen since the gateway started"), "{:?}", app.texts());
+    assert!(app.rt.find("connection-status").is_some() && app.texts().iter().any(|t| t.starts_with("Waiting for the first request on a")), "no client has used a yet: {:?}", app.texts());
+
+    app.click("conversation-x");
+    app.run_all();
+    assert_eq!(app.rt.state.connections.conversation.as_deref(), Some("x"));
+    // The gateway has no transcript for it, so none is asked for: asking is refused ("the gateway
+    // hasn't seen x"), and the refusal would be kept as this conversation's transcript.
+    assert_eq!(app.rt.state.connections.tab, connections::ConversationTab::Transcript, "the tab that asks for one");
+    assert_eq!(app.rt.state.connections.transcript, None, "no transcript is asked of a conversation the gateway hasn't seen");
+    assert_eq!(app.rt.state.connections.error, None);
+    assert!(app.rt.find("transcript").is_none() && app.rt.find("conversation-unseen").is_some());
+    for key in ["own-change", "own-picker", "own-attach", "eval-open"] {
+        assert!(app.rt.find(key).is_none(), "{key}: nothing here attaches");
+    }
+    app.click("own-detach");
+    app.run_all();
+    assert!(app.backend.gateway_status().unwrap().rules.is_empty(), "the rule went");
+    assert!(mirage_gateway::saved_rules(app.home()).is_empty(), "and from gateway.json");
+    assert!(app.rt.find("conversation-x").is_none(), "its row goes with it");
+    let state = &app.rt.state.connections;
+    assert_eq!((state.selected.as_deref(), state.conversation.as_deref()), (Some("a"), None), "back on its connection");
+    assert_eq!(state.message, Some(Ok("Detached: that conversation reads the real web.".into())));
+    assert!(state.routing.connection("a").is_some_and(|a| a.unseen.is_empty()));
+}
+
 #[test]
 fn an_attach_that_failed_after_moving_on_says_so_where_it_can_be_seen() {
     let mut app = connections_app();

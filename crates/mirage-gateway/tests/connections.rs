@@ -635,6 +635,38 @@ async fn a_session_id_in_the_path_reads_that_conversation() {
     assert_eq!(empty.json::<Value>().await.unwrap(), json!({"error": "no control route GET /mirage/api/sessions//messages"}));
 }
 
+/// A conversation's rule a restart brings back is listed under its connection before the
+/// conversation makes another request, and the conversation takes its place once it does.
+#[tokio::test]
+async fn the_control_api_lists_a_conversations_rule_before_the_conversation_is_seen_again() {
+    let env = mirage_core::testing::recall();
+    let saved = json!({
+        "connections": [{"name": "c", "created": 1.0}],
+        "rules": [{"id": "r1", "environment": env.path(), "variant": "control", "session": "x", "owner": null, "connection": "c"}],
+    });
+    let h = harness_with(searched(), |c| {
+        c.persist = true;
+        std::fs::write(c.home.join("gateway.json"), saved.to_string()).unwrap();
+    })
+    .await;
+    let get = |path: &'static str| {
+        let request = h.control(Method::GET, path);
+        async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let rows = get("/mirage/api/connections").await;
+    assert_eq!(rows[0]["name"], "c");
+    assert_eq!(rows[0]["conversations"], json!([]));
+    assert_eq!(rows[0]["unseen"], json!([{"id": "x", "connection": "c", "rule": "r1", "tier": "conversation", "seen_elsewhere": false}]));
+    assert_eq!(get("/mirage/api/sessions").await, json!([]), "sessions are the conversations seen");
+    assert_eq!(h.control(Method::GET, "/mirage/api/connections").header("x-mirage-caller", "c").send().await.unwrap().status(), 403, "c is under test");
+
+    // Seen again, it is one of the connection's conversations, reading the same rule.
+    h.ask(&search_request(), on("c", "x")).await;
+    let rows = get("/mirage/api/connections").await;
+    assert_eq!(rows[0].get("unseen"), None);
+    assert_eq!((&rows[0]["conversations"][0]["id"], &rows[0]["conversations"][0]["rule"], &rows[0]["conversations"][0]["tier"]), (&json!("x"), &json!("r1"), &json!("conversation")));
+}
+
 #[tokio::test]
 async fn an_operator_reads_a_conversation_and_is_refused_from_inside_a_test() {
     let h = harness(searched()).await;

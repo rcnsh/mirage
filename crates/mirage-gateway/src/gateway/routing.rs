@@ -238,6 +238,45 @@ impl Serialize for ConversationRow {
     }
 }
 
+/// A conversation with a rule of its own placed on a connection, and no row among that
+/// connection's conversations. Its rule is saved with its connection, so it applies there, and
+/// puts that connection under test, whether or not the conversation has a row.
+///
+/// The gateway keeps one row per conversation id ([`Who::key`]), under the connection the id was
+/// first seen on, so a missing row means one of two things, which `seen_elsewhere` tells apart.
+///
+/// The control API lists it under its connection's `unseen` as `id`, `connection`, `rule` (the
+/// rule's id), `tier` and `seen_elsewhere`: the keys a seen conversation has for the first four,
+/// and none of what a seen one counts (`first_seen`, `requests` and the rest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnseenConversation {
+    /// The conversation's id.
+    pub id: String,
+    /// The connection its rule is placed on.
+    pub connection: String,
+    /// Its own rule, which answers it at [`Tier::Conversation`].
+    pub rule: Rule,
+    /// `false`: nothing has made a request under this id since the gateway started, so this
+    /// conversation hasn't. `true`: the id has a row that isn't this connection's (it was first
+    /// seen on another connection, on none, or as a connection's name), which counts every
+    /// request under the id, so the gateway can't tell whether this conversation has made any.
+    pub seen_elsewhere: bool,
+}
+
+impl Serialize for UnseenConversation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            id: &'a str,
+            connection: &'a str,
+            rule: &'a str,
+            tier: Tier,
+            seen_elsewhere: bool,
+        }
+        Wire { id: &self.id, connection: &self.connection, rule: &self.rule.id, tier: Tier::Conversation, seen_elsewhere: self.seen_elsewhere }.serialize(serializer)
+    }
+}
+
 /// A named connection: what a client is launched with (`mirage gateway env --session NAME`), and
 /// what an environment is attached to for every conversation on it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -257,12 +296,21 @@ pub struct ConnectionRow {
     pub saved: bool,
     /// The connection rule: the one attached to the connection itself.
     pub rule: Option<Rule>,
-    /// Its conversations, most recent first, each with the rule that applies to it.
+    /// Its conversations seen since the gateway started, most recent first, each with the rule
+    /// that applies to it.
     pub conversations: Vec<ConversationRow>,
+    /// Its conversations that have a rule of their own placed here and no row in
+    /// `conversations`, in the order their rules were armed. Left out of the control API's row
+    /// when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<UnseenConversation>,
 }
 
 /// Everything the gateway routes, read at one moment: no rule, connection or conversation in it
-/// is from before or after any other.
+/// is from before or after any other. Every rule a user armed is in it: the default rule, a
+/// connection's on its row (a rule armed for a name nothing has been seen under reads as a
+/// connection's, so it has a row of that name), and a conversation's with its conversation,
+/// whether that has a row ([`ConversationRow`]) or not ([`UnseenConversation`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RoutingView {
     /// The default rule, when one is armed.
@@ -517,11 +565,33 @@ impl Routing {
         rows
     }
 
-    /// Saved connections, then ones only seen in requests, then ones only a user's rule targets,
-    /// each with its connection rule and its conversations. Connections lent to mirage's own
-    /// turns aren't listed.
+    /// Saved connections, then ones only seen in requests, then ones only a user's rule targets
+    /// or is placed on, each with its connection rule, its conversations, and its conversations
+    /// that have a rule of their own and no row. Connections lent to mirage's own turns aren't
+    /// listed.
     pub(crate) fn connections(&self) -> Vec<ConnectionRow> {
         self.connection_rows(&self.conversations())
+    }
+
+    /// The conversations with a user's rule of their own placed on connection `name` and no row
+    /// among its conversations, in the order their rules were armed.
+    ///
+    /// Requests under a conversation id are all counted in the one row kept under that id, so
+    /// the row is this connection's conversation's only when it names both; any other row under
+    /// the id leaves the gateway unable to tell ([`UnseenConversation::seen_elsewhere`]).
+    fn unseen_on(&self, name: &str) -> Vec<UnseenConversation> {
+        let unseen = |r: &Rule| {
+            let Stored::Placed { conversation, connection } = r.stored() else { return None };
+            if connection != name {
+                return None;
+            }
+            let row = self.conversations.get(conversation);
+            if row.is_some_and(|x| x.conversation.as_deref() == Some(conversation) && x.connection.as_deref() == Some(name)) {
+                return None;
+            }
+            Some(UnseenConversation { id: conversation.to_string(), connection: name.to_string(), rule: r.clone(), seen_elsewhere: row.is_some() })
+        };
+        self.rules.iter().filter(|r| !r.lent()).filter_map(unseen).collect()
     }
 
     fn connection_rows(&self, conversations: &[ConversationRow]) -> Vec<ConnectionRow> {
@@ -529,7 +599,8 @@ impl Routing {
         let seen = self.conversations.values().filter_map(|x| x.connection.clone());
         let targeted = self.rules.iter().filter(|r| !r.lent()).filter_map(|r| match self.target(r) {
             Target::Connection { name } => Some(name),
-            Target::Everyone | Target::Conversation { .. } => None,
+            Target::Conversation { connection, .. } => connection,
+            Target::Everyone => None,
         });
         for name in seen.chain(targeted) {
             if !self.lent(&name) && !names.iter().any(|(n, _)| *n == name) {
@@ -541,14 +612,16 @@ impl Routing {
             .map(|(name, saved)| ConnectionRow {
                 rule: self.rules.iter().find(|r| matches!(r.stored(), Stored::Named(n) if n == name)).cloned(),
                 conversations: conversations.iter().filter(|x| x.conversation.connection.as_deref() == Some(name.as_str())).cloned().collect(),
+                unseen: self.unseen_on(&name),
                 name,
                 saved,
             })
             .collect()
     }
 
-    /// The default rule, every connection with its conversations, and the conversations on no
-    /// connection: all of it as it is at this moment.
+    /// The default rule, every connection with its conversations (those with a row, and those
+    /// with a rule of their own and none), and the conversations on no connection: all of it as
+    /// it is at this moment.
     pub(crate) fn view(&self) -> RoutingView {
         let conversations = self.conversations();
         RoutingView {
@@ -753,6 +826,134 @@ mod tests {
         assert_eq!(rig.routing.target(rig.rule("for-c")), Target::Connection { name: "c".into() });
         assert!(rig.routing.conversations().iter().all(|x| !x.own_rule()), "neither row has a rule of its own to detach");
         assert_eq!(rig.routing.view().connection("c").and_then(|c| c.rule.as_ref()).map(|r| r.id.as_str()), Some("for-c"));
+    }
+
+    /// Every rule a user armed is in the view, whether or not its conversation has been seen
+    /// since the gateway started.
+    #[test]
+    fn the_view_shows_a_conversations_rule_before_the_conversation_is_seen_again() {
+        let mut rig = Rig::default();
+        rig.see(&on("c", "x"));
+        rig.see(&on("c", "y"));
+        rig.see(&on("has space", "z"));
+        rig.see(&loose("m"));
+        rig.arm("for-x", Some("x"));
+        rig.arm("for-z", Some("z"));
+        rig.arm("for-m", Some("m"));
+        rig.arm("for-unseen", Some("unseen"));
+        let before = rig.routing.view();
+        assert!(before.connections.iter().all(|c| c.unseen.is_empty()), "each is seen, and has its row");
+
+        let mut again = rig.restarted();
+        let unseen = |rig: &Rig, connection: &str| rig.routing.view().connection(connection).map(|c| c.unseen.iter().map(|u| (u.id.clone(), u.rule.id.clone())).collect::<Vec<_>>());
+        let view = again.routing.view();
+        // A placed rule is under its connection, which is listed for it even when it was never
+        // saved; an unplaced one reads as a connection's, so it has a row of its name.
+        let names: Vec<(&str, bool)> = view.connections.iter().map(|c| (c.name.as_str(), c.saved)).collect();
+        assert_eq!(names, [("c", true), ("has space", false), ("m", false), ("unseen", false)]);
+        let c = view.connection("c").unwrap();
+        assert_eq!((c.rule.as_ref(), c.conversations.len()), (None, 0));
+        assert_eq!(c.unseen, [UnseenConversation { id: "x".into(), connection: "c".into(), rule: again.rule("for-x").clone(), seen_elsewhere: false }]);
+        assert_eq!(unseen(&again, "has space"), Some(vec![("z".to_string(), "for-z".to_string())]));
+        for name in ["m", "unseen"] {
+            let row = view.connection(name).unwrap();
+            assert_eq!((row.rule.as_ref().map(|r| r.id.clone()), row.unseen.len()), (Some(format!("for-{name}")), 0), "{name}");
+        }
+        assert_eq!(view.loose, []);
+        // Each rule a user armed is in the view exactly once.
+        let mut shown: Vec<String> = view.connections.iter().flat_map(|c| c.rule.iter().map(|r| r.id.clone()).chain(c.unseen.iter().map(|u| u.rule.id.clone()))).collect();
+        shown.sort();
+        assert_eq!(shown, ["for-m", "for-unseen", "for-x", "for-z"]);
+        assert_eq!(again.routing.connections(), view.connections, "the listing has the same rows");
+        assert!(again.routing.under_test("c") && again.routing.under_test("has space"));
+
+        // The control API lists it under `unseen`, with none of what a seen conversation counts.
+        let rows = serde_json::to_value(again.routing.connections()).unwrap();
+        assert_eq!(rows[0]["unseen"], json!([{"id": "x", "connection": "c", "rule": "for-x", "tier": "conversation", "seen_elsewhere": false}]));
+        assert_eq!(rows[0]["conversations"], json!([]));
+        assert_eq!(rows[2].get("unseen"), None, "left out where there are none");
+        assert!(serde_json::to_value(again.routing.conversations()).unwrap().as_array().unwrap().is_empty(), "the sessions listed are the ones seen");
+
+        // Another conversation on the connection leaves it unseen; its own request makes it seen.
+        again.see(&on("c", "y"));
+        assert_eq!(unseen(&again, "c").map(|u| u.len()), Some(1));
+        again.see(&on("c", "x"));
+        let view = again.routing.view();
+        let c = view.connection("c").unwrap();
+        assert_eq!(c.unseen, []);
+        assert_eq!(c.conversations.iter().map(|x| (x.conversation.id.as_str(), x.own_rule())).collect::<Vec<_>>(), [("x", true), ("y", false)]);
+
+        // Detaching an unseen conversation's rule takes its row, and its connection out from
+        // under test.
+        assert_eq!(again.routing.disarm(Some("for-z")), 1);
+        assert_eq!(again.routing.view().connection("has space"), None, "nothing else names it");
+        assert!(!again.routing.under_test("has space"));
+        // Removing a connection takes its unseen conversations' rules with it.
+        let mut removed = rig.restarted();
+        assert!(removed.routing.remove_connection("c").found);
+        assert_eq!(removed.rule_ids(), ["for-z", "for-m", "for-unseen"]);
+    }
+
+    /// The gateway keeps one row per conversation id, under whatever the id was first seen on.
+    /// A conversation's rule placed on another connection stays listed there, and says the id
+    /// has a row elsewhere: every request under the id is counted in that row, so the gateway
+    /// can't tell whether the rule's own conversation has made any.
+    #[test]
+    fn a_rule_whose_conversations_id_has_a_row_elsewhere_stays_listed_and_says_so() {
+        let mut rig = Rig::default();
+        rig.see(&on("c", "x"));
+        let rule = rig.arm("for-x", Some("x"));
+        assert_eq!(rule.connection.as_deref(), Some("c"));
+        let listed = |rig: &Rig| rig.routing.view().connection("c").map(|c| (c.conversations.len(), c.unseen.clone()));
+        let unseen = |seen_elsewhere: bool| vec![UnseenConversation { id: "x".into(), connection: "c".into(), rule: rule.clone(), seen_elsewhere }];
+
+        // First seen on another connection, on none, or as a connection's own name.
+        for first in [on("d", "x"), loose("x"), only("x")] {
+            let mut again = rig.restarted();
+            assert_eq!(listed(&again), Some((0, unseen(false))), "{first:?}: nothing under the id yet");
+            again.see(&first);
+            assert_eq!(listed(&again), Some((0, unseen(true))), "{first:?}");
+            // Its own requests are served its rule and counted in the other row, so nothing changes.
+            again.see(&on("c", "x"));
+            assert_eq!(again.applies(&on("c", "x")), Some(("for-x", Tier::Conversation)), "{first:?}");
+            assert_eq!(listed(&again), Some((0, unseen(true))), "{first:?}: still no row of its own");
+            assert_eq!(again.routing.conversation("x").map(|x| (x.connection.clone(), x.requests)), Some((first.connection.clone(), 2)), "{first:?}");
+            assert!(again.routing.under_test("c"), "{first:?}");
+            let rows = serde_json::to_value(again.routing.connections()).unwrap();
+            assert_eq!(rows[0]["unseen"], json!([{"id": "x", "connection": "c", "rule": "for-x", "tier": "conversation", "seen_elsewhere": true}]), "{first:?}");
+        }
+        // The other connection's conversation of that id has the row, and reads its own tiers.
+        let mut again = rig.restarted();
+        again.see(&on("d", "x"));
+        let view = again.routing.view();
+        let d = view.connection("d").unwrap();
+        assert_eq!((d.conversations.iter().map(|x| (x.conversation.id.as_str(), x.own_rule())).collect::<Vec<_>>(), d.unseen.len()), (vec![("x", false)], 0));
+
+        // A saved rule placed on the connection it is named after: the row under that name is
+        // the connection's own client, which names no conversation, so the rule stays listed.
+        let saved = json!({"rules": [{"id": "r1", "environment": "/environments/recall", "variant": "tampered", "session": "c", "owner": null, "connection": "c"}]});
+        let mut odd = Rig { routing: Routing::restored(serde_json::from_value(saved).unwrap()), now: 0.0 };
+        odd.see(&only("c"));
+        let view = odd.routing.view();
+        let c = view.connection("c").unwrap();
+        assert_eq!((c.conversations.len(), c.unseen.iter().map(|u| (u.id.as_str(), u.seen_elsewhere)).collect::<Vec<_>>()), (1, vec![("c", true)]));
+    }
+
+    /// A chat turn's rule is mirage's own: it is never listed for a user to detach, wherever it
+    /// is placed.
+    #[test]
+    fn a_lent_rule_is_never_listed_as_an_unseen_conversations() {
+        let mut rig = Rig::default();
+        rig.see(&on("d", "turn"));
+        let lent = rig.lend("turn-rule", "turn");
+        assert_eq!(lent.connection.as_deref(), Some("d"), "armed after a conversation of its name was seen on d, it is placed there");
+        // d is removed, which leaves a lent rule, and is used again: no row holds a conversation "turn".
+        rig.routing.remove_connection("d");
+        rig.see(&on("d", "y"));
+        assert_eq!(rig.rule_ids(), ["turn-rule"]);
+        let view = rig.routing.view();
+        let d = view.connection("d").unwrap();
+        assert_eq!((d.conversations.len(), d.unseen.clone()), (1, vec![]));
     }
 
     #[test]

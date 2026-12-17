@@ -98,11 +98,14 @@ pub(super) fn copy_setup(s: &mut State, name: String, kind: ClientKind) {
     );
 }
 
-pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow]) -> El {
+/// How a client connects, and whether one has. `folds` says the connection has conversations to
+/// list (seen, or known by an environment of their own), which come first: the setup folds behind
+/// a button.
+pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow], folds: bool) -> El {
     let c = &s.connections;
     let selected = c.selected.clone().unwrap_or_default();
     let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, "Connect a client")).child(ui::spacer());
-    if !conversations.is_empty() {
+    if folds {
         // One key for Show and Hide, so focus stays on the button that changed its word.
         let label = if c.setup_folded { "Show setup" } else { "Hide setup" };
         head = head.child(
@@ -110,7 +113,7 @@ pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow])
         );
     }
     let mut p = ui::panel(k).key("setup-panel").child(head);
-    if c.setup_folded && !conversations.is_empty() {
+    if c.setup_folded && folds {
         return p.child(connection_status(k, &selected, conversations));
     }
     p = p.child(choice::segmented(c.client_kind).label("Client").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.client_kind = ClientKind::at(i)).build(k).key("client-kind"));

@@ -4,7 +4,7 @@
 use rune::{El, Tx, col, row, text};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu};
 
-use crate::model::{ConversationRow, Tier};
+use crate::model::{ConversationRow, Tier, UnseenConversation, short_name};
 use crate::state::{EVERY_CLIENT, State};
 use crate::ui;
 use crate::ui::Crumb;
@@ -16,7 +16,7 @@ use mirage_core::WebEvent;
 use mirage_core::world::EventSource;
 
 use super::eval::{clear_eval, eval_dialog, open_eval};
-use super::{Level, conversation_row, detach, message, reading, refresh, seed_from, selected_inherits, shown_now, web_picker};
+use super::{Level, conversation_row, detach, message, reading, refresh, seed_from, selected_inherits, shown_now, unseen_row, web_picker};
 
 /// The conversation level's two views.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,6 +115,16 @@ impl Fallback {
             Fallback::RealWeb => "Now reads the real web.",
         }
     }
+
+    /// What Detach says of a conversation the gateway has no row for: its row goes with its
+    /// environment, so the answer shows under its connection and names what it was about.
+    fn detached(&self) -> &'static str {
+        match self {
+            Fallback::Connection => "Detached: that conversation follows the connection.",
+            Fallback::Default => "Detached: that conversation follows the default for every client.",
+            Fallback::RealWeb => "Detached: that conversation reads the real web.",
+        }
+    }
 }
 
 fn prompt_of(x: &ConversationRow) -> String {
@@ -122,14 +132,66 @@ fn prompt_of(x: &ConversationRow) -> String {
     if prompt.trim().is_empty() { "(no prompt yet)".to_owned() } else { prompt.replace('\n', " ") }
 }
 
-pub(super) fn conversations_panel(k: &Kit, conversations: &[ConversationRow], every: bool) -> El {
+/// What the gateway can say of a conversation it has no row for, in the words its row, its
+/// breadcrumb and its level use. The gateway keeps one row per conversation id: with none under
+/// the id, this conversation hasn't made a request; with one that belongs to another
+/// conversation, its requests are counted there, and the gateway can't tell whether it has.
+struct Unseen {
+    /// In place of a first prompt.
+    title: &'static str,
+    /// Beside its id, in place of a client.
+    note: &'static str,
+    /// Why its level has only Detach.
+    why: &'static str,
+}
+
+impl Unseen {
+    fn of(x: &UnseenConversation) -> Unseen {
+        if x.seen_elsewhere {
+            Unseen {
+                title: "Shares its id with a listed conversation",
+                note: "its requests can't be told from that conversation's",
+                why: "A conversation with the same id is already listed, and the gateway keeps one conversation per id, so it can't tell whether this one has made a request, and has no transcript or web log for it. Its environment is still attached to it on this connection. You can detach it here; it can't be changed from here.",
+            }
+        } else {
+            Unseen {
+                title: "Not seen since the gateway started",
+                note: "no request since the gateway started",
+                why: "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request. You can detach it here, and change it once the conversation is seen again.",
+            }
+        }
+    }
+}
+
+/// The row of a conversation with an environment of its own that the gateway has no row for:
+/// what it reads in place of the counts a seen one has, and the same key and way in.
+fn unseen_item(k: &Kit, x: &UnseenConversation) -> Item {
+    let id = x.id.clone();
+    let title = Unseen::of(x).title;
+    let tags = row()
+        .gap(6.0)
+        .items_center()
+        .child(ui::badge(k, "own environment", BadgeVariant::Warning))
+        .child(ui::web_badge(k, x.rule.variant.as_str()))
+        .child(ui::faint(k, short_name(&x.rule.environment).to_owned()).shrink().truncate());
+    let trailing = row().gap(8.0).items_center().child(ui::mono(k, short_id(&x.id))).child(ui::faint(k, "›").a11y_hidden());
+    Item::new(x.id.clone(), format!("conversation-{}", x.id), title)
+        .primary_el(text(title).font(k.ty.ui).color(k.c.text_muted).shrink().truncate())
+        .trailing(trailing)
+        .secondary_el(tags)
+        .on_select(move |s: &mut State| select_conversation(s, &id))
+        .menu_on(Target::Conversation(x.id.clone()))
+}
+
+pub(super) fn conversations_panel(k: &Kit, conversations: &[ConversationRow], unseen: &[UnseenConversation], every: bool) -> El {
     let p = ui::panel(k).key("conversations-panel").child(ui::title(k, "Conversations"));
-    if conversations.is_empty() {
+    if conversations.is_empty() && unseen.is_empty() {
         let empty = if every { "None yet. A client that names no connection shows up here." } else { "None yet. Start a client with this connection and send it a message." };
         return p.child(ui::faint(k, empty).wrap());
     }
     // One list a keyboard moves through, as every list is (Tab enters it, arrows move, Return
-    // opens a conversation, the Menu key opens its menu).
+    // opens a conversation, the Menu key opens its menu). The ones seen come first, most recent
+    // first; then the ones only an environment of their own names.
     let rows = conversations.iter().map(|x| {
         let seen = &x.conversation;
         let id = seen.id.clone();
@@ -146,13 +208,14 @@ pub(super) fn conversations_panel(k: &Kit, conversations: &[ConversationRow], ev
             .on_select(move |s: &mut State| select_conversation(s, &id))
             .menu_on(Target::Conversation(seen.id.clone()))
     });
+    let rows = rows.chain(unseen.iter().map(|x| unseen_item(k, x)));
     p.child(Rows::new("conversation-rows", "Conversations").boxed().items(rows).build(k))
 }
 
 /// A conversation's right-click menu: what its level offers, which each item opens first so its
 /// result shows there. `None` once the connection shown no longer lists it.
 pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
-    let x = conversation_row(s, id)?;
+    let Some(x) = conversation_row(s, id) else { return unseen_menu(s, id, menu) };
     let own_rule = x.route.as_ref().filter(|_| x.own_rule()).map(|r| r.rule.id.clone());
     let at = |f: fn(&mut State)| {
         let id = id.to_owned();
@@ -184,8 +247,47 @@ pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     Some(menu)
 }
 
+/// The right-click menu of a conversation the gateway has no row for: Open, Detach and its id.
+/// Nothing in it attaches, and there is nothing said to make an eval of or copy.
+fn unseen_menu(s: &State, id: &str, menu: Menu) -> Option<Menu> {
+    let x = unseen_row(s, id)?;
+    let (open, rule) = (id.to_owned(), x.rule.id.clone());
+    let menu = menu.item(act("Open", "conversation-open", move |s| select_conversation(s, &open))).item(act("Detach environment", "conversation-detach", move |s| {
+        let then = Fallback::of(s).detached().to_owned();
+        detach(s, shown_now(s), Some(rule.clone()), then)
+    }));
+    Some(menu.separator().item(context::copy("Copy conversation ID", "conversation-copy-id", x.id.clone())))
+}
+
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
+}
+
+/// The level of a conversation the gateway has no row for: the web its own environment gives it,
+/// Detach, and why there is nothing else. Detach removes that rule by its id. Nothing here
+/// attaches: attaching goes by name, to wherever a conversation of that name is seen at that
+/// moment, which for this one is nowhere, or another connection.
+pub(super) fn unseen_level(s: &State, k: &Kit, mut body: El, connection: &str, x: &UnseenConversation) -> El {
+    let say = Unseen::of(x);
+    let crumbs = vec![Crumb::link(connection.to_owned(), |s: &mut State| leave_conversation(s)), Crumb::here(say.title)];
+    body = body
+        .child(row().key("conversation-head").w_full().gap(8.0).items_center().child(col().grow(1.0).shrink().w(0.0).child(ui::breadcrumb(s, k, "conversation-crumbs", crumbs))))
+        .child(row().w_full().gap(8.0).items_center().child(ui::mono(k, x.id.clone()).selectable(true).shrink().truncate()).child(ui::faint(k, say.note).shrink().truncate()));
+    if let Some(m) = message(s, k) {
+        body = body.child(m);
+    }
+    let rule = x.rule.id.clone();
+    let button = Button::new("Detach")
+        .variant(ButtonVariant::Ghost)
+        .on_press(move |s: &mut State| {
+            let then = Fallback::of(s).detached().to_owned();
+            detach(s, shown_now(s), Some(rule.clone()), then)
+        })
+        .build(k)
+        .key("own-detach");
+    let head = row().w_full().gap(8.0).items_center().child(ui::title(k, "Web")).child(ui::spacer()).child(button);
+    let web = ui::panel(k).key("conversation-web").child(head).child(reading(k, "Reads", Some(&x.rule), "its own").key("own-current"));
+    body.child(web).child(ui::faint(k, say.why).wrap().key("conversation-unseen"))
 }
 
 /// A conversation, a level under its connection: the web it reads, what it said or fetched, and

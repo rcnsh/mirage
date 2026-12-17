@@ -664,6 +664,199 @@ fn a_conversation_on_the_default_rule_says_so_and_its_connection_goes_without_th
     assert!(texts(&rt).iter().any(|t| t.contains(goes)), "research's own rule and its conversation's go with it");
 }
 
+const UNSEEN: &str = "5b2c8d17-9a40-4e6f-b3c1-7d8e9f0a1b2c";
+
+/// The connections scene after a gateway restart: `research` as the gateway lists it with a
+/// conversation that has an environment of its own and hasn't made a request since.
+fn with_unseen(s: &mut State) {
+    unseen_on_research(s, false);
+}
+
+/// The same, where the conversation's id has a row that isn't this conversation's (one on another
+/// connection sent the same id), so the gateway can't tell whether this one made a request.
+fn with_unseen_sharing_its_id(s: &mut State) {
+    unseen_on_research(s, true);
+}
+
+fn unseen_on_research(s: &mut State, seen_elsewhere: bool) {
+    use mirage_app::model::{Rule, UnseenConversation};
+    let rule = Rule {
+        id: "c9d0e1f2".into(),
+        environment: "/Users/me/.mirage/environments/fake-reviews".into(),
+        variant: mirage_core::Variant::Control,
+        session: Some(UNSEEN.into()),
+        owner: None,
+        connection: Some("research".into()),
+    };
+    let research = s.connections.routing.connections.iter_mut().find(|c| c.name == "research").unwrap();
+    research.unseen.push(UnseenConversation { id: UNSEEN.into(), connection: "research".into(), rule, seen_elsewhere });
+}
+
+/// Every key the screen gives a control that attaches an environment to a conversation. None of
+/// them shows for a conversation the gateway has no row for: attaching goes by name, to wherever
+/// a conversation of that name is seen at that moment, which for this one is nowhere, or another
+/// connection.
+const ATTACHES: [&str; 5] = ["own-change", "own-picker", "own-attach", "own-environment", "eval-open"];
+
+/// A conversation's own environment is attached before the conversation is seen again, so the
+/// screen lists the conversation with it: after the ones seen, saying it hasn't been seen, with
+/// what it reads and the button that detaches it, and nothing that attaches.
+#[test]
+fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_how_to_detach_it() {
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let mut rt = scene_with("connections", (1280.0, 1400.0), with_unseen);
+    let rows = row_keys(&rt, "conversation-rows");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[2], format!("conversation-{UNSEEN}"), "after the conversations seen");
+    let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(rows[2].as_str())).unwrap();
+    let inside: Vec<String> = rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.text).collect();
+    for say in ["Not seen since the gateway started", "own environment", "control", "fake-reviews", "5b2c8d17"] {
+        assert!(inside.iter().any(|t| t == say), "{say}: {inside:?}");
+    }
+    assert!(!inside.iter().any(|t| t.contains("requests")), "no counts of requests it never made: {inside:?}");
+    assert!(texts(&rt).iter().any(|t| t == "2 conversations"), "the count is of conversations seen: {:?}", texts(&rt));
+
+    rt.click(&rows[2]);
+    rt.frame(DT);
+    assert_eq!(rt.state.connections.conversation.as_deref(), Some(UNSEEN));
+    for key in ["conversation-crumbs", "conversation-web", "own-current", "own-detach", "conversation-unseen"] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    for key in ["conversation-tabs", "transcript", "web-log"] {
+        assert!(rt.find(key).is_none(), "{key}: nothing of it has been seen");
+    }
+    for key in ATTACHES {
+        assert!(rt.find(key).is_none(), "{key}: nothing here attaches");
+    }
+    let shown = texts(&rt);
+    for say in ["its own", "fake-reviews", "Detach", "no request since the gateway started"] {
+        assert!(shown.iter().any(|t| t == say), "{say}: {shown:?}");
+    }
+    let why = "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request. You can detach it here, and change it once the conversation is seen again.";
+    assert!(shown.iter().any(|t| t == why), "{shown:?}");
+
+    // A picker left open on a conversation that was seen doesn't show here either.
+    let rt = scene_with("connections", (1280.0, 1400.0), |s| {
+        with_unseen(s);
+        s.connections.conversation = Some(UNSEEN.into());
+        s.connections.own_editing = true;
+    });
+    assert!(rt.find("own-detach").is_some());
+    for key in ATTACHES {
+        assert!(rt.find(key).is_none(), "{key}: nothing here attaches");
+    }
+
+    // Its environment goes with its connection, and Remove… says so.
+    let rt = scene_with("connections", (1280.0, 800.0), |s| {
+        with_unseen(s);
+        let routing = &mut s.connections.routing;
+        let unseen = std::mem::take(&mut routing.connections.iter_mut().find(|c| c.name == "research").unwrap().unseen);
+        routing.connections.iter_mut().find(|c| c.name == "terminal").unwrap().unseen = unseen;
+        s.connections.removing = Some("terminal".into());
+    });
+    assert!(texts(&rt).iter().any(|t| t.contains("So do the environments attached to it and to its conversations")), "{:?}", texts(&rt));
+}
+
+/// Where the conversation's id has a row that isn't this conversation's, the gateway can't tell
+/// whether this one made a request, so its row and its level say that and not that it hasn't.
+#[test]
+fn a_conversation_that_shares_its_id_with_a_listed_one_says_what_the_gateway_cant_tell() {
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let mut rt = scene_with("connections", (1280.0, 1400.0), with_unseen_sharing_its_id);
+    let key = format!("conversation-{UNSEEN}");
+    let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key.as_str())).unwrap();
+    let inside: Vec<String> = rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.text).collect();
+    for say in ["Shares its id with a listed conversation", "own environment", "control", "fake-reviews", "5b2c8d17"] {
+        assert!(inside.iter().any(|t| t == say), "{say}: {inside:?}");
+    }
+
+    rt.click(&key);
+    rt.frame(DT);
+    assert_eq!(rt.state.connections.conversation.as_deref(), Some(UNSEEN));
+    assert!(rt.find("own-detach").is_some());
+    for key in ATTACHES {
+        assert!(rt.find(key).is_none(), "{key}: nothing here attaches");
+    }
+    let shown = texts(&rt);
+    let why = "A conversation with the same id is already listed, and the gateway keeps one conversation per id, so it can't tell whether this one has made a request, and has no transcript or web log for it. Its environment is still attached to it on this connection. You can detach it here; it can't be changed from here.";
+    for say in ["Shares its id with a listed conversation", "its requests can't be told from that conversation's", "its own", "Detach", why] {
+        assert!(shown.iter().any(|t| t == say), "{say}: {shown:?}");
+    }
+    for claim in ["Not seen since the gateway started", "hasn't made a request", "no request since"] {
+        assert!(!shown.iter().any(|t| t.contains(claim)), "{claim}: the gateway can't say that of it: {shown:?}");
+    }
+}
+
+/// Its menu opens it, detaches its environment and copies its id. Nothing in it attaches, and
+/// there is nothing said to make an eval of or copy.
+#[test]
+fn right_clicking_a_conversation_not_seen_offers_detach_and_nothing_that_attaches() {
+    for sharing in [false, true] {
+        let mut rt = scene_with("connections", (1280.0, 1400.0), |s| unseen_on_research(s, sharing));
+        right_click(&mut rt, &format!("conversation-{UNSEEN}"));
+        assert_eq!(menu_target(&rt), Some(Target::Conversation(UNSEEN.into())));
+        let items: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k.starts_with("menu-conversation-")).collect();
+        assert_eq!(items, ["menu-conversation-open", "menu-conversation-detach", "menu-conversation-copy-id"], "sharing {sharing}");
+        rt.click("menu-conversation-open");
+        rt.frame(DT);
+        assert_eq!(rt.state.connections.conversation.as_deref(), Some(UNSEEN));
+        assert!(rt.find("own-detach").is_some());
+        assert!(!rt.state.connections.own_editing);
+    }
+}
+
+/// The row of a conversation not seen is one of the list's rows to the keyboard, and the button
+/// that detaches its environment is a Tab away once it is open. Tab reaches nothing that attaches.
+#[test]
+fn the_keyboard_reaches_a_conversation_not_seen_and_its_detach() {
+    let mut rt = scene_with("connections", (1280.0, 1400.0), with_unseen);
+    let rows = row_keys(&rt, "conversation-rows");
+    tab_to(&mut rt, &rows[0], 40);
+    press(&mut rt, rune::Key::End);
+    assert_eq!(focused_key(&rt), format!("conversation-{UNSEEN}"), "End moves to the last row");
+    assert!(focused(&rt).is_some_and(|e| e.focus_visible));
+    press_with(&mut rt, rune::Key::Function(10), rune::Mods { shift: true, ..rune::Mods::default() });
+    assert_eq!(menu_target(&rt), Some(Target::Conversation(UNSEEN.into())), "Shift+F10 opens its menu");
+    press(&mut rt, rune::Key::Escape);
+    press(&mut rt, rune::Key::Enter);
+    assert_eq!(rt.state.connections.conversation.as_deref(), Some(UNSEEN), "Return opens it");
+    tab_to(&mut rt, "own-detach", 20);
+    let detach = focused(&rt).expect("Tab reaches the button that detaches it");
+    assert_eq!(detach.accessible_name.or(detach.label).as_deref(), Some("Detach"));
+
+    // Every stop Tab makes from there, once round.
+    let mut stops = Vec::new();
+    for _ in 0..80 {
+        press(&mut rt, rune::Key::Tab);
+        let at = focused(&rt).expect("Tab stays in the window");
+        stops.push((at.key.clone().unwrap_or_default(), at.accessible_name.or(at.label).unwrap_or_default()));
+        if at.key.as_deref() == Some("own-detach") {
+            break;
+        }
+    }
+    assert_eq!(stops.last().map(|(key, _)| key.as_str()), Some("own-detach"), "Tab comes back round: {stops:?}");
+    for (key, name) in &stops {
+        assert!(!ATTACHES.contains(&key.as_str()), "{key}: nothing here attaches: {stops:?}");
+        assert!(!["Attach", "Change…", "Use its own web…", "Make an eval…"].contains(&name.as_str()), "{name}: nothing here attaches: {stops:?}");
+    }
+}
+
+#[test]
+fn a_conversation_not_seen_passes_the_accessibility_audit_in_the_list_and_open() {
+    for dark in [false, true] {
+        for size in [(1280.0, 800.0), (900.0, 560.0)] {
+            for (open, sharing) in [(false, false), (true, false), (false, true), (true, true)] {
+                let rt = scene_in("connections", dark, size, |s| {
+                    unseen_on_research(s, sharing);
+                    s.connections.conversation = open.then(|| UNSEEN.to_owned());
+                });
+                assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
+                assert!(audit(&rt, "connections").is_empty(), "dark {dark} {size:?} open {open} sharing {sharing}: {:?}", audit(&rt, "connections"));
+            }
+        }
+    }
+}
+
 fn settle(rt: &mut Runtime<State>) {
     for _ in 0..10 {
         rt.frame(DT);
