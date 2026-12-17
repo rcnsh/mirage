@@ -17,8 +17,19 @@ use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::model_picker::{self, ModelChoice};
 
-const ON_CLOSE: [&str; 2] = ["Keep running", "Quit"];
 const UPSTREAM: [&str; 2] = ["Shell default", "Custom URL"];
+
+/// What closing the window does, as Settings offers it.
+impl Choice for OnClose {
+    const ALL: &'static [OnClose] = &[OnClose::KeepRunning, OnClose::Quit];
+
+    fn label(self) -> &'static str {
+        match self {
+            OnClose::KeepRunning => "Keep running",
+            OnClose::Quit => "Quit",
+        }
+    }
+}
 
 /// The screen's tabs, in the order the segmented control shows them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,7 +114,7 @@ pub struct SettingsScreen {
     pub saved: Settings,
     /// What should be saved: every switch as clicked, the text as last settled.
     pub want: Settings,
-    pub on_close: usize,
+    pub on_close: OnClose,
     pub dock_while_closed: bool,
     pub open_at_login: bool,
     pub port: TextEdit,
@@ -154,7 +165,7 @@ impl SettingsScreen {
             tab: Tab::General,
             saved: s.clone(),
             want: s.clone(),
-            on_close: 0,
+            on_close: OnClose::KeepRunning,
             dock_while_closed: false,
             open_at_login: false,
             port: TextEdit::new(""),
@@ -193,10 +204,7 @@ impl SettingsScreen {
     pub fn fill(&mut self, s: &Settings) {
         self.saved = s.clone();
         self.want = s.clone();
-        self.on_close = match s.general.on_close {
-            OnClose::KeepRunning => 0,
-            OnClose::Quit => 1,
-        };
+        self.on_close = s.general.on_close;
         self.dock_while_closed = s.general.dock_while_closed;
         self.open_at_login = s.general.open_at_login;
         self.port = TextEdit::new(s.gateway.port.to_string());
@@ -223,7 +231,7 @@ impl SettingsScreen {
             Ok(p)
         };
         let mut s = self.saved.clone();
-        s.general.on_close = if self.on_close == 1 { OnClose::Quit } else { OnClose::KeepRunning };
+        s.general.on_close = self.on_close;
         s.general.dock_while_closed = self.dock_while_closed;
         s.general.open_at_login = self.open_at_login;
         s.gateway.port = port("gateway port", &self.port, false)?;
@@ -361,7 +369,7 @@ pub fn pending(s: &State) -> Option<Settings> {
 fn toggled(s: &mut State) {
     let f = &mut s.settings;
     let w = &mut f.want;
-    w.general.on_close = if f.on_close == 1 { OnClose::Quit } else { OnClose::KeepRunning };
+    w.general.on_close = f.on_close;
     w.general.dock_while_closed = f.dock_while_closed;
     w.general.open_at_login = f.open_at_login;
     w.gateway.start_on_open = f.start_on_open;
@@ -624,11 +632,11 @@ fn general(f: &SettingsScreen, k: &Kit) -> Vec<El> {
             k,
             "When the window closes",
             None,
-            SegmentedControl::new(&ON_CLOSE, Some(f.on_close))
+            choice::segmented(f.on_close)
                 .label("When the window closes")
                 .width(Some(240.0))
                 .on_pick(|s: &mut State, i, _: &mut Tx| {
-                    s.settings.on_close = i;
+                    s.settings.on_close = OnClose::at(i);
                     toggled(s);
                 })
                 .build(k)
