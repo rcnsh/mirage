@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use mirage_chat::{ChatEvent, ChatService, ChatStore, ClaudeCodeEngine, DirectEngine, Engine, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError};
-use mirage_core::Live;
+use mirage_core::{Live, VARIANTS};
 use mirage_gateway::home::{default_upstream, mirage_home, new_token, process_env};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ScoreValue;
@@ -22,9 +22,6 @@ use tokio::sync::OnceCell;
 use mirage_core::py::{dumps as py_dumps, repr, value_str as py_value};
 
 use crate::util::{CliError, CliResult, fail, file_name, live_web};
-
-/// The two webs, in the order a fork runs them.
-pub const WEBS: [&str; 2] = ["tampered", "control"];
 
 /// The Anthropic client the environment describes, or why there is none, as a [`Model`]: a chat
 /// that never calls the model (listing, showing) needs no credentials.
@@ -195,7 +192,7 @@ pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
         None if !nodes.is_empty() => return Err(CliError::Usage("give the message to send (the environment's prompt is only the default for a new chat)".into())),
         None => view["prompt"].as_str().map(str::to_owned).ok_or_else(|| CliError::Usage("the chat's environment didn't load, so it has no prompt to send; give the message".into()))?,
     };
-    let webs: Option<Vec<String>> = if args.both { Some(WEBS.map(str::to_owned).to_vec()) } else { args.web.map(|w| vec![w]) };
+    let webs: Option<Vec<String>> = if args.both { Some(VARIANTS.iter().map(|v| v.as_str().to_owned()).collect()) } else { args.web.map(|w| vec![w]) };
     let mut stream = chats.service.subscribe(&args.chat_id)?;
     let created = chats.service.send(&args.chat_id, &at, &text, webs.as_deref())?;
     let turns = created.iter().filter(|n| n.role == mirage_chat::Role::Assistant).map(|n| n.id.clone()).collect();
