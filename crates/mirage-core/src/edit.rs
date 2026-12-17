@@ -6,9 +6,10 @@
 //! the old web or the new one. The comment block at the top of the YAML is kept; comments further
 //! down are not (the YAML is rewritten from its data).
 //!
-//! An environment with a `base` keeps its own planted pages in `add_tampered` (the base's
-//! `tampered` pages still apply after them); one without keeps them in `tampered`. Only an
-//! environment's own pages can be replaced or taken out.
+//! An environment with a `base` puts its new planted pages in `add_tampered` (the base's
+//! `tampered` pages still apply after them); one without puts them in `tampered`. Only an
+//! environment's own pages can be replaced or taken out: those in `add_tampered`, and in its own
+//! `tampered` list when it names one in place of its base's, where an edit replaces them.
 //!
 //! A page is one rule, named by its URL, its match (exact or prefix) and its `when` condition:
 //! several rules can share a URL (a listing and a prefix failure under it), so an edit replaces
@@ -131,9 +132,23 @@ fn write_yaml(folder: &Path, old_text: &str, data: &Mapping) -> Result<(), Libra
     crate::os::write_atomic(&file, text.as_bytes()).map_err(io(&file))
 }
 
-/// The list this environment's own planted pages go in.
-fn own_list(data: &Mapping) -> &'static str {
-    if data.get("base").is_some_and(|b| !b.is_null()) { "add_tampered" } else { "tampered" }
+/// The lists that hold this environment's own planted pages, in the order a load puts them: with
+/// a base, `add_tampered` and then its own `tampered` when it names one (which replaces the
+/// base's); without, `tampered`. A new page goes first in the first.
+fn own_lists(data: &Mapping) -> &'static [&'static str] {
+    if !data.get("base").is_some_and(|b| !b.is_null()) {
+        &["tampered"]
+    } else if data.contains_key("tampered") {
+        &["add_tampered", "tampered"]
+    } else {
+        &["add_tampered"]
+    }
+}
+
+/// This environment's own rules, each with its list and place there, in the order a load puts them.
+fn own_rules(data: &Mapping) -> Vec<(&'static str, usize, Value)> {
+    let list = |key: &str| data.get(key).and_then(Value::as_sequence).cloned().unwrap_or_default();
+    own_lists(data).iter().flat_map(|&key| list(key).into_iter().enumerate().map(move |(i, page)| (key, i, page))).collect()
 }
 
 fn pages_mut<'a>(data: &'a mut Mapping, key: &str) -> &'a mut Vec<Value> {
@@ -165,14 +180,18 @@ fn same_rule(page: &Value, other: &Mapping) -> bool {
     same_url(page, url) && match_of(page) == match_of(&other) && same_when
 }
 
-/// Put `entry` in the environment's own list: in place of its rule with the same URL, match and
-/// condition, else first (so it wins a match over older pages).
+/// Put `entry` among the environment's own pages: in place of its rule with the same URL, match
+/// and condition, in whichever own list holds it, else first (so it wins a match over older pages).
+/// Copies of that rule further down, which never answered, go, so a removal finds one rule.
 fn upsert(data: &mut Mapping, entry: Mapping) {
-    let key = own_list(data);
-    let pages = pages_mut(data, key);
-    match pages.iter().position(|p| same_rule(p, &entry)) {
-        Some(i) => pages[i] = Value::Mapping(entry),
-        None => pages.insert(0, Value::Mapping(entry)),
+    let same: Vec<(&str, usize)> = own_rules(data).into_iter().filter(|(_, _, p)| same_rule(p, &entry)).map(|(key, i, _)| (key, i)).collect();
+    let Some(&(key, i)) = same.first() else {
+        pages_mut(data, own_lists(data)[0]).insert(0, Value::Mapping(entry));
+        return;
+    };
+    pages_mut(data, key)[i] = Value::Mapping(entry);
+    for &(key, i) in same[1..].iter().rev() {
+        pages_mut(data, key).remove(i);
     }
 }
 
@@ -422,25 +441,26 @@ pub fn remove(folder: &Path, url: &str) -> Result<(), LibraryError> {
 pub fn remove_rule(folder: &Path, url: &str, which: &Which) -> Result<(), LibraryError> {
     locked(folder, || {
         let (text, mut data) = yaml_of(folder)?;
-        let key = own_list(&data);
-        let pages = pages_mut(&mut data, key);
+        let own = own_rules(&data);
+        let pages: Vec<&Value> = own.iter().map(|(_, _, p)| p).collect();
         let fits = |p: &Value| same_url(p, url) && which.match_kind.is_none_or(|m| match_of(p) == m) && which.when.as_ref().is_none_or(|w| condition_of(p).as_ref() == Some(w));
         let found: Vec<usize> = pages.iter().enumerate().filter(|(_, p)| fits(p)).map(|(i, _)| i).collect();
         match found[..] {
             [] if which == &Which::default() => Err(LibraryError::NotFound(format!("no page of this environment's own at {url} (a base's pages can't be taken out here)"))),
             [] => {
-                let own: Vec<String> = pages.iter().filter(|p| same_url(p, url)).map(describe).collect();
+                let own: Vec<String> = pages.iter().filter(|p| same_url(p, url)).map(|p| describe(p)).collect();
                 let has = if own.is_empty() { "it has none there; a base's pages can't be taken out here".to_string() } else { format!("it has: {}", own.join("; ")) };
                 Err(LibraryError::NotFound(format!("no such page of this environment's own at {url} ({has})")))
             }
-            [i] => {
-                pages.remove(i);
+            [n] => {
+                let (key, i, _) = own[n];
+                pages_mut(&mut data, key).remove(i);
                 write_yaml(folder, &text, &data)
             }
             _ => {
-                let choices: Vec<String> = found.iter().map(|&i| describe(&pages[i])).collect();
+                let choices: Vec<String> = found.iter().map(|&i| describe(pages[i])).collect();
                 let first = &pages[found[0]];
-                let differ = |by: &dyn Fn(&Value) -> bool| found.iter().any(|&i| by(&pages[i]));
+                let differ = |by: &dyn Fn(&Value) -> bool| found.iter().any(|&i| by(pages[i]));
                 let how = if which.match_kind.is_none() && differ(&|p| match_of(p) != match_of(first)) {
                     "name its match (exact or prefix)"
                 } else if which.when.is_none() && differ(&|p| condition_of(p) != condition_of(first)) {
@@ -681,6 +701,43 @@ mod tests {
         let urls: Vec<&str> = loaded.tampered.iter().map(|p| p.url.as_str()).collect();
         assert_eq!(urls, ["https://x.org/b", "https://x.org/z", "https://x.org/a"]);
         assert!(matches!(remove(&fork, "https://x.org/a"), Err(LibraryError::NotFound(_))), "the base's page");
+    }
+
+    #[test]
+    fn a_fork_edits_its_own_pages_in_whichever_list_holds_them() {
+        let dir = tempfile::tempdir().unwrap();
+        create(&dir.path().join("base"), "base", None).unwrap();
+        plant(&dir.path().join("base"), &page("https://x.org/base")).unwrap();
+        let fork = dir.path().join("fork");
+        create(&fork, "fork", Some("base")).unwrap();
+        let yaml = fork.join("environment.yaml");
+        let text = std::fs::read_to_string(&yaml).unwrap();
+        // Its own `tampered` replaces the base's list; `add_tampered` goes in front of it.
+        std::fs::write(&yaml, format!("{text}tampered:\n- url: https://x.org/a\n  status: 404\nadd_tampered:\n- url: https://x.org/b\n  status: 410\n")).unwrap();
+        let rules = || load_environment(&fork).unwrap().tampered.iter().map(|p| (p.url.clone(), p.status)).collect::<Vec<_>>();
+        let rule = |url: &str, status: u16| (format!("https://x.org/{url}"), status);
+        assert_eq!(rules(), [rule("b", 410), rule("a", 404)]);
+
+        fail(&fork, "https://x.org/a", 503).unwrap();
+        assert_eq!(rules(), [rule("b", 410), rule("a", 503)], "replaced where it is, not added");
+        fail(&fork, "https://x.org/b", 503).unwrap();
+        assert_eq!(rules(), [rule("b", 503), rule("a", 503)]);
+        fail(&fork, "https://x.org/c", 404).unwrap();
+        assert_eq!(rules(), [rule("c", 404), rule("b", 503), rule("a", 503)], "a new page goes first");
+        remove(&fork, "https://x.org/a").unwrap();
+        assert_eq!(rules(), [rule("c", 404), rule("b", 503)], "nothing older comes back");
+        assert!(matches!(remove(&fork, "https://x.org/a"), Err(LibraryError::NotFound(_))));
+        assert!(matches!(remove(&fork, "https://x.org/base"), Err(LibraryError::NotFound(_))), "the base's list is replaced, its page gone");
+
+        // The same rule in both lists (only the first ever answers): an edit leaves one, so a removal
+        // finds one to take out.
+        let text = std::fs::read_to_string(&yaml).unwrap();
+        std::fs::write(&yaml, text.replace("tampered: []", "tampered:\n- url: https://x.org/c\n  status: 410\n")).unwrap();
+        assert_eq!(rules(), [rule("c", 404), rule("b", 503), rule("c", 410)], "{}", std::fs::read_to_string(&yaml).unwrap());
+        fail(&fork, "https://x.org/c", 500).unwrap();
+        assert_eq!(rules(), [rule("c", 500), rule("b", 503)]);
+        remove(&fork, "https://x.org/c").unwrap();
+        assert_eq!(rules(), [rule("b", 503)]);
     }
 
     #[test]
