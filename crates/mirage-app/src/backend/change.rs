@@ -133,6 +133,10 @@ impl Reaction {
         match self {
             // A turn keeps the service it started on, so the new one waits for the last to end.
             Reaction::Chats if busy => When::OnceIdle,
+            // The engine hasn't brought the gateway up yet: it is waiting for the login shell's
+            // environment, which can name the upstream, and starts or pauses the gateway on the
+            // settings as they are once it has it.
+            Reaction::Gateway if *phase == Phase::Starting => When::AtStart,
             // Resume starts it on the settings as they are then.
             Reaction::Gateway if *phase == Phase::Paused => When::OnResume,
             // A Claude Code turn runs through the gateway and its proxy.
@@ -150,6 +154,8 @@ pub enum When {
     OnceIdle,
     /// When the paused gateway is resumed.
     OnResume,
+    /// When the engine finishes starting, which starts the gateway or leaves it paused.
+    AtStart,
 }
 
 /// What a change from `old` (what each part runs on) to `new` asks for, and when each reaction
@@ -327,35 +333,40 @@ mod tests {
     }
 
     /// A new snapshot folder or web mode: what starts from here reads it at once, the chat
-    /// service waits for its running turns, and the gateway for those and for Resume.
+    /// service waits for its running turns, and the gateway for those, for Resume, or for the
+    /// engine to finish starting.
     #[test]
     fn a_new_web_waits_for_running_turns_and_for_resume() {
         use Reaction::{Chats, Gateway, Web};
-        use When::{Now, OnResume, OnceIdle};
+        use When::{AtStart, Now, OnResume, OnceIdle};
         let webs: [Change; 2] = [|s| s.folders.snapshots = "/elsewhere/snapshots".into(), |s| s.web.record = false];
         for change in webs {
-            for up in [Phase::Starting, Phase::Running, failed()] {
+            for up in [Phase::Running, failed()] {
                 assert_eq!(asks(change, &up, false), [(Web, Now), (Chats, Now), (Gateway, Now)], "{up:?}, idle");
                 assert_eq!(asks(change, &up, true), [(Web, Now), (Chats, OnceIdle), (Gateway, OnceIdle)], "{up:?}, busy");
             }
-            assert_eq!(asks(change, &Phase::Paused, false), [(Web, Now), (Chats, Now), (Gateway, OnResume)], "paused, idle");
-            assert_eq!(asks(change, &Phase::Paused, true), [(Web, Now), (Chats, OnceIdle), (Gateway, OnResume)], "paused, busy");
+            for (held, when) in [(Phase::Paused, OnResume), (Phase::Starting, AtStart)] {
+                assert_eq!(asks(change, &held, false), [(Web, Now), (Chats, Now), (Gateway, when)], "{held:?}, idle");
+                assert_eq!(asks(change, &held, true), [(Web, Now), (Chats, OnceIdle), (Gateway, when)], "{held:?}, busy");
+            }
         }
     }
 
-    /// The gateway's own settings restart it and nothing else: now, once chat turns finish, or
-    /// at Resume, which comes first for a paused one whatever chats run.
+    /// The gateway's own settings restart it and nothing else: now, once chat turns finish, at
+    /// Resume, or when the engine finishes starting. The last two come first whatever chats run:
+    /// no turn runs through a gateway that isn't up.
     #[test]
     fn the_gateways_ports_and_upstream_restart_it_alone() {
-        use When::{Now, OnResume, OnceIdle};
+        use When::{AtStart, Now, OnResume, OnceIdle};
         let gateway: [Change; 4] = [|s| s.gateway.port = 9000, |s| s.gateway.proxy_port = 9001, |s| s.gateway.proxy_port = 0, |s| s.gateway.upstream = "https://api.anthropic.com".into()];
         for (n, change) in gateway.into_iter().enumerate() {
-            for up in [Phase::Starting, Phase::Running, failed()] {
+            for up in [Phase::Running, failed()] {
                 assert_eq!(asks(change, &up, false), [(Reaction::Gateway, Now)], "setting {n}, {up:?}, idle");
                 assert_eq!(asks(change, &up, true), [(Reaction::Gateway, OnceIdle)], "setting {n}, {up:?}, busy");
             }
             for busy in [false, true] {
                 assert_eq!(asks(change, &Phase::Paused, busy), [(Reaction::Gateway, OnResume)], "setting {n}, paused, busy {busy}");
+                assert_eq!(asks(change, &Phase::Starting, busy), [(Reaction::Gateway, AtStart)], "setting {n}, starting, busy {busy}");
             }
         }
     }

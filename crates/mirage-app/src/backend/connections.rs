@@ -70,18 +70,25 @@ impl Backend {
             Ok(()) => Status::Done,
             Err(why) => Status::Failed(Failure::Gateway(why.clone())),
         };
+        self.settle_gateway(status, false);
+        started
+    }
+
+    /// Records what became of the gateway restart the latest settings change asked for, where
+    /// it asked for one, and tells the screens when that reads differently. A restart that was
+    /// done stays done unless `even_done`: a later Resume that fails is no part of that change.
+    pub(super) fn settle_gateway(&self, status: Status, even_done: bool) {
         let settled = {
             let mut outcome = self.0.outcome.write().unwrap_or_else(|e| e.into_inner());
-            let waited = outcome.of(Reaction::Gateway).is_some_and(|was| *was != Status::Done && *was != status);
-            if waited {
+            let moved = outcome.of(Reaction::Gateway).is_some_and(|was| *was != status && (even_done || *was != Status::Done));
+            if moved {
                 outcome.set(Reaction::Gateway, status);
             }
-            waited
+            moved
         };
         if settled {
             self.0.landed.bump();
         }
-        started
     }
 
     /// Stops what runs and starts a gateway on `on`. Call it holding the lifecycle lock.

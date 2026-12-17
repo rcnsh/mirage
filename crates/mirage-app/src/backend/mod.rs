@@ -238,12 +238,18 @@ impl Backend {
             // gateway starts on (at once, or on Resume) and never reads as a change of settings.
             let mut life = self.lock();
             write(&self.0.env, Arc::new(shellenv::merge((*self.env()).clone(), shell)));
-            if self.settings().gateway.start_on_open {
-                let _ = self.start_gateway_as_set(&mut life);
+            let became = if self.settings().gateway.start_on_open {
+                match self.start_gateway_as_set(&mut life) {
+                    Ok(()) => Status::Done,
+                    Err(why) => Status::Failed(Failure::Gateway(why)),
+                }
             } else {
                 life.runs_on.gateway = self.resolved().gateway;
                 let _ = self.block(self.0.gateway.stop(Phase::Paused));
-            }
+                Status::WaitingForResume
+            };
+            // A change made while the engine waited for the shell left the gateway to this.
+            self.settle_gateway(became, true);
         }
         self.refresh_program();
         let env = self.env();
@@ -287,6 +293,10 @@ impl Backend {
                 When::Now => self.carry_out(reaction, &new),
                 When::OnceIdle => Status::PutOff,
                 When::OnResume => Status::WaitingForResume,
+                // The engine's start does it, and says what became of it then
+                // (`startup`): until it has, this is what it is about to do.
+                When::AtStart if self.settings().gateway.start_on_open => Status::Done,
+                When::AtStart => Status::WaitingForResume,
             };
             // Tried counts as followed, done or not: a failed restart is tried again by Retry
             // (or the next change to its settings), and Resume starts on the settings as they
@@ -1729,6 +1739,66 @@ mod tests {
             assert_eq!((info.phase, info.upstream.as_str()), (Phase::Running, DOWN), "start on open {start_on_open}");
             b.shutdown();
         }
+    }
+
+    /// An engine whose start waits for the login shell until the sender says so; the shell then
+    /// names [`DOWN`] as the upstream.
+    fn starting(home: &Path, repo: &Path, start_on_open: bool, outside: Outside) -> (Backend, std::sync::mpsc::Sender<()>) {
+        let (shell_answers, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let shell_env: ShellEnv = Arc::new(move || {
+            let _ = held.lock().unwrap().recv();
+            Some(HashMap::from([("ANTHROPIC_BASE_URL".to_owned(), DOWN.to_owned())]))
+        });
+        let mut o = options(home, repo);
+        o.settings.as_mut().unwrap().gateway.start_on_open = start_on_open;
+        (Backend::start(o, Outside { env: HashMap::new(), shell_env, ..outside }).unwrap(), shell_answers)
+    }
+
+    /// A gateway setting changed while the engine still waits for the login shell starts nothing
+    /// on the upstream the process came with. The engine's start brings the gateway up on the
+    /// settings as they are then, or leaves it paused, and the change's outcome says which.
+    #[test]
+    fn a_gateway_change_while_the_engine_starts_is_left_to_its_start() {
+        for start_on_open in [false, true] {
+            let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (b, shell_answers) = starting(home.path(), repo.path(), start_on_open, offline());
+            let mut s = b.settings();
+            s.gateway.port = 18790;
+            let becomes = Outcome::from([(Reaction::Gateway, if start_on_open { Status::Done } else { Status::WaitingForResume })]);
+            assert_eq!(b.apply_settings(s).unwrap(), becomes, "start on open {start_on_open}");
+            assert_eq!(b.gateway_info().phase, Phase::Starting, "start on open {start_on_open}: nothing starts before the shell has answered");
+            shell_answers.send(()).unwrap();
+            wait_started(&b);
+            let phase = if start_on_open { Phase::Running } else { Phase::Paused };
+            assert_eq!((b.gateway_info().phase, b.settings_outcome()), (phase, becomes), "start on open {start_on_open}");
+            if !start_on_open {
+                b.start_gateway().unwrap();
+            }
+            let info = b.gateway_info();
+            assert_eq!((info.port, info.upstream.as_str()), (18790, DOWN), "start on open {start_on_open}: on the changed port and the shell's upstream");
+            b.shutdown();
+        }
+    }
+
+    /// When that start fails, the outcome of the change that left the gateway to it says so.
+    #[test]
+    fn a_gateway_change_while_the_engine_starts_says_when_the_start_failed() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let (b, shell_answers) = starting(home.path(), repo.path(), true, Outside { listen: Listen::Ports, ..offline() });
+        let mut s = b.settings();
+        s.gateway.port = port;
+        s.gateway.proxy_port = 0;
+        assert_eq!(b.apply_settings(s).unwrap(), Outcome::from([(Reaction::Gateway, Status::Done)]));
+        let landed = b.landed();
+        shell_answers.send(()).unwrap();
+        wait_started(&b);
+        let failed = GatewayFailure::PortInUse(port);
+        assert_eq!(b.gateway_info().phase, Phase::Failed(failed.clone()));
+        assert_eq!((b.settings_outcome(), b.landed()), (Outcome::from([(Reaction::Gateway, Status::Failed(Failure::Gateway(failed)))]), landed + 1));
+        b.shutdown();
     }
 
     /// A Claude Code chat on `environment` with a turn running until the gate opens, on a served gateway.
