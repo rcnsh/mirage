@@ -58,11 +58,12 @@ fn promote(s: &mut State, session: String) {
     s.connections.busy = true;
     s.connections.eval_error = None;
     let opening = s.connections.eval_gen;
+    let from = super::shown_now(s);
     // Only the form is guarded, not the whole reply (so not `net_for`): an eval made for a dialog
     // since closed still clears `busy`, reloads the library and says it was made.
     s.net(
         move |b| b.promote(&session, &name, &claim, &truth, history),
-        move |s, _, r| {
+        move |s, tx, r| {
             s.connections.busy = false;
             match r {
                 Ok(name) => {
@@ -71,8 +72,13 @@ fn promote(s: &mut State, session: String) {
                         clear_eval(s);
                     }
                     s.load_environments();
-                    s.connections.message = Some(Ok(format!("Made the eval {name}, frozen from this conversation's web.")));
-                    s.connections.made_eval = Some(name);
+                    if super::shown_now(s) == from {
+                        s.connections.message = Some(Ok(format!("Made the eval {name}, frozen from this conversation's web.")));
+                        s.connections.made_eval = Some(name);
+                    } else {
+                        // The conversation it came from is no longer shown: say so where it can be seen.
+                        s.show_notice(tx, format!("Made the eval {name}, frozen from {}'s web.", super::named(&from)));
+                    }
                 }
                 Err(e) => {
                     if s.connections.eval_gen == opening {

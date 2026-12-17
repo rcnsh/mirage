@@ -192,8 +192,36 @@ fn conversation_row<'a>(s: &'a State, id: &str) -> Option<&'a ConversationRow> {
     conversations_of(s).iter().find(|x| x.conversation.id == id)
 }
 
-fn done(s: &mut State, r: Result<String, String>) {
+/// What is on screen when an action is asked for: the connection and the conversation shown. An
+/// action's answer belongs to it, not to whatever shows when the answer comes.
+pub(super) type Shown = (Option<String>, Option<String>);
+
+pub(super) fn shown_now(s: &State) -> Shown {
+    (s.connections.selected.clone(), s.connections.conversation.clone())
+}
+
+/// What `shown` names, for a notice that lands away from it.
+pub(super) fn named(shown: &Shown) -> String {
+    match shown {
+        (_, Some(conversation)) => format!("conversation {conversation}"),
+        (Some(name), None) if name != EVERY_CLIENT => name.clone(),
+        _ => "the default".into(),
+    }
+}
+
+/// An attach or detach asked for while `from` was shown has its answer. While `from` is still on
+/// screen it goes in the banner there; once the user has moved on, a success says nothing (the
+/// list shows what each one reads) and a failure goes to the app's notice, naming what it was for,
+/// so neither reads as news about what shows now.
+fn done(s: &mut State, tx: &mut Tx, from: Shown, r: Result<String, String>) {
     s.connections.busy = false;
+    if shown_now(s) != from {
+        if let Err(e) = r {
+            s.show_notice(tx, format!("Couldn't change what {} reads: {e}", named(&from)));
+        }
+        refresh(s);
+        return;
+    }
     if r.is_ok() {
         s.connections.attach_editing = false;
         s.connections.own_editing = false;
@@ -258,13 +286,16 @@ fn attach(s: &mut State, environment: Option<String>, web: Variant, target: Opti
     }
     s.connections.busy = true;
     let path = s.environment_path(&name);
-    s.net(move |b| b.arm(&path, web, target.as_deref()).map(|_| format!("{name} ({web} web) attached.")), |s, _, r| done(s, r));
+    let from = shown_now(s);
+    s.net(move |b| b.arm(&path, web, target.as_deref()).map(|_| format!("{name} ({web} web) attached.")), move |s, tx, r| done(s, tx, from, r));
 }
 
-/// Detaches `rule`; `then` says what the target reads afterwards.
+/// Detaches `rule`; `then` says what the target reads afterwards. A rule the gateway no longer
+/// has (another operator, or a client's `mirage gateway disarm`, got there first) says so instead.
 fn detach(s: &mut State, rule: Option<String>, then: String) {
     let Some(rule) = rule else { return };
-    s.net(move |b| b.disarm(Some(&rule)).map(|_| then), |s, _, r| done(s, r));
+    let from = shown_now(s);
+    s.net(move |b| b.disarm(Some(&rule)).map(|removed| if removed == 0 { "It was already detached; nothing changed.".into() } else { then }), move |s, tx, r| done(s, tx, from, r));
 }
 
 /// What a connection reads once its own rule is gone: the default rule's web, else the real web.

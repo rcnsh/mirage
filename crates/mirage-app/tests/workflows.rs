@@ -554,6 +554,58 @@ fn remove_asks_first() {
     assert!(!app.rt.state.connections.routing.connections.iter().any(|c| c.name == "a"));
 }
 
+#[test]
+fn a_detach_answered_after_moving_on_says_nothing_under_the_next_connection() {
+    let mut app = connections_app();
+    let env = mirage_core::testing::recall();
+    app.backend.arm(env.path().to_str().unwrap(), mirage_core::Variant::Tampered, Some("a")).unwrap();
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    app.click("detach");
+    let detaching = app.held.len() - 1;
+    app.act(|s| connections::select(s, "b"));
+    app.run(detaching);
+    app.run_all();
+    assert_eq!(app.rt.state.connections.selected.as_deref(), Some("b"));
+    assert_eq!(app.rt.state.connections.message, None, "A's answer isn't news about B");
+    assert!(app.backend.gateway_status().unwrap().rules.is_empty(), "A's environment did go");
+    // Back on A, its list entry and panel say what it reads; no old banner waits there either.
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    assert_eq!(app.rt.state.connections.message, None);
+}
+
+#[test]
+fn an_attach_that_failed_after_moving_on_says_so_where_it_can_be_seen() {
+    let mut app = connections_app();
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    app.act(|s| s.connections.attach_environment = Some("no-such-environment".into()));
+    app.click("attach");
+    let attaching = app.held.len() - 1;
+    app.act(|s| connections::select(s, "b"));
+    app.run(attaching);
+    app.run_all();
+    assert_eq!(app.rt.state.connections.message, None, "A's failure isn't B's");
+    assert!(!app.rt.state.connections.busy);
+    let notice = app.rt.state.notice.clone().unwrap_or_default();
+    assert!(notice.starts_with("Couldn't change what a reads"), "{notice}");
+}
+
+#[test]
+fn detaching_an_environment_already_gone_says_so() {
+    let mut app = connections_app();
+    let env = mirage_core::testing::recall();
+    app.backend.arm(env.path().to_str().unwrap(), mirage_core::Variant::Tampered, Some("a")).unwrap();
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    app.backend.disarm(None).unwrap(); // an operator detached it meanwhile
+    app.click("detach");
+    app.run_all();
+    let message = app.rt.state.connections.message.clone();
+    assert!(matches!(&message, Some(Ok(m)) if m.contains("already detached")), "{message:?}");
+}
+
 /// A scene, changed by `edit` before its first frame.
 fn scene(name: &str, size: (f32, f32), edit: impl FnOnce(&mut State)) -> Runtime<State> {
     let mut s = State::new(None);
