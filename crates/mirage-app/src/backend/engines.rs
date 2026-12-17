@@ -81,6 +81,10 @@ impl Model for SettingsModel {
     fn provenance(&self) -> ModelProvenance {
         self.current().map_or_else(|_| ModelProvenance::unknown(), |calls| calls.model.provenance())
     }
+
+    fn provenance_for(&self, model: &str) -> ModelProvenance {
+        self.current().map_or_else(|_| ModelProvenance::unknown(), |calls| calls.model.provenance_for(model))
+    }
 }
 
 /// A model with no credentials: every call fails saying why.
@@ -157,7 +161,7 @@ impl GatewayClaudeCode {
 #[async_trait]
 impl Engine for GatewayClaudeCode {
     fn check_model(&self, model: &str) -> Option<String> {
-        (!model.starts_with("anthropic/")).then(|| format!("the Claude Code engine runs Claude models only, not '{model}'"))
+        mirage_chat::claude_code::check_model(model)
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
