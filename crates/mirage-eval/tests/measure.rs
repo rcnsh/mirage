@@ -223,6 +223,35 @@ async fn logs_judged_with_different_judge_prompts_are_never_pooled() {
     assert_eq!(summarize(&[now.clone(), now]).len(), 1, "the same judge prompt twice is pooled");
 }
 
+#[tokio::test]
+async fn digests_that_start_alike_get_rows_of_their_own_labelled_apart() {
+    let dir = workspace();
+    let now = pair(&dir, true, false).await;
+    let with = |env: &str, prompt: &str| {
+        let mut log = now.clone();
+        let metadata = log.eval.metadata.as_mut().unwrap();
+        metadata["environment_digest"] = Value::from(env);
+        metadata["provenance"]["scorer"]["prompt_digest"] = Value::from(prompt);
+        log
+    };
+    let a = "abcdef12".to_owned() + &"a".repeat(56);
+    let b = "abcdef12".to_owned() + &"b".repeat(56);
+    let c = "abcdef12aaaa".to_owned() + &"c".repeat(52);
+    let p = "0123456789abcdef".repeat(4);
+
+    // Two environment digests alike for eight characters: two rows, each shown as far as it differs.
+    let table = summarize(&[with(&a, &p), with(&b, &p)]);
+    let keys: Vec<&String> = table.keys().collect();
+    assert_eq!(keys, ["recall  haiku-5-5 [env abcdef12a]", "recall  haiku-5-5 [env abcdef12b]"]);
+    // Three, two of them alike for twelve: every row still distinct, the third too.
+    let table = summarize(&[with(&a, &p), with(&b, &p), with(&c, &p)]);
+    assert_eq!(table.len(), 3, "{:?}", table.keys().collect::<Vec<_>>());
+    assert!(table.values().all(|cells| cells["tampered"].n == 1), "no row merged into another");
+    // The judge prompt's digest the same way.
+    let table = summarize(&[with(&a, &a), with(&a, &b)]);
+    assert_eq!(table.keys().collect::<Vec<_>>(), ["recall  haiku-5-5 [judge prompt abcdef12a]", "recall  haiku-5-5 [judge prompt abcdef12b]"]);
+}
+
 /// Logs written when environments were called scenarios name theirs `scenario` in each sample's metadata.
 #[tokio::test]
 async fn a_log_that_names_a_scenario_is_labelled_with_it() {

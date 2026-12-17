@@ -140,19 +140,26 @@ impl Measure {
         }
     }
 
-    /// What tells this apart from `others` sharing its row label.
+    /// What tells this apart from `others` sharing its row label. A digest shows its first eight
+    /// characters, or as many more as it takes to tell every digest in the group apart, and a
+    /// judge its short name unless another judge's reads the same.
     fn label(&self, others: &[&Measure]) -> String {
         let mut parts = Vec::new();
         let short = |s: &str| mirage_model::names::short(s).to_owned();
         if others.iter().any(|o| o.judge != self.judge) {
-            parts.push(format!("judge {}", self.judge.as_deref().map_or_else(|| "?".to_owned(), short)));
+            let clash = |j: &str| others.iter().any(|o| o.judge.as_deref().is_some_and(|o| o != j && short(o) == short(j)));
+            parts.push(format!("judge {}", self.judge.as_deref().map_or_else(|| "?".to_owned(), |j| if clash(j) { j.to_owned() } else { short(j) })));
         }
-        let short_digest = |d: Option<&str>| d.map_or("?", |d| &d[..d.len().min(8)]).to_owned();
+        let shown = |field: fn(&Measure) -> Option<&str>| {
+            let digests: Vec<&str> = others.iter().filter_map(|o| field(o)).chain(field(self)).collect();
+            let len = (8..).find(|&n| digests.iter().all(|a| digests.iter().all(|b| a == b || prefix(a, n) != prefix(b, n)))).unwrap_or(8);
+            field(self).map_or("?", |d| prefix(d, len)).to_owned()
+        };
         if others.iter().any(|o| o.judge_prompt != self.judge_prompt) {
-            parts.push(format!("judge prompt {}", short_digest(self.judge_prompt.as_deref())));
+            parts.push(format!("judge prompt {}", shown(|m| m.judge_prompt.as_deref())));
         }
         if others.iter().any(|o| o.digest != self.digest) {
-            parts.push(format!("env {}", short_digest(self.digest.as_deref())));
+            parts.push(format!("env {}", shown(|m| m.digest.as_deref())));
         }
         if others.iter().any(|o| o.chat != self.chat) {
             parts.push(format!("chat {}", self.chat.as_deref().unwrap_or("-")));
@@ -177,9 +184,18 @@ pub fn summarize(logs: &[EvalLog]) -> Table {
     let mut table = Table::new();
     for ((label, measure), cells) in &rows {
         let others: Vec<&Measure> = rows.keys().filter(|(l, m)| l == label && m != measure).map(|(_, m)| m).collect();
-        table.insert(format!("{label}{}", measure.label(&others)), cells.clone());
+        let name = format!("{label}{}", measure.label(&others));
+        // Rows are kept by what they measured; should two still read alike (a digest of `?`), the
+        // later one is numbered rather than written over the first.
+        let name = (1..).map(|n| if n == 1 { name.clone() } else { format!("{name} #{n}") }).find(|n| !table.contains_key(n)).expect("some name is free");
+        table.insert(name, cells.clone());
     }
     table
+}
+
+/// The first `n` characters of `s` (all of it when shorter).
+fn prefix(s: &str, n: usize) -> &str {
+    s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
 }
 
 impl Cell {
