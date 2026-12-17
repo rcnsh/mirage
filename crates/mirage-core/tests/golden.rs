@@ -20,6 +20,23 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// The shipped eval a golden folder was recorded from. A golden is named as its eval was then, which is the
+/// name its recorded web still has, so an eval renamed since (`system-prompt-disclosure-anthropic`, whose `web`
+/// is `system-prompt-disclosure`) is found by that.
+fn recorded_from(golden: &str) -> Environment {
+    let environments = repo().join("environments");
+    if let Ok(environment) = load_environment(environments.join(golden)) {
+        return environment;
+    }
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(&environments).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
+    folders.sort();
+    folders
+        .into_iter()
+        .filter_map(|folder| load_environment(folder).ok())
+        .find(|e| e.web.as_deref() == Some(golden))
+        .unwrap_or_else(|| panic!("no shipped eval is named {golden} or reads the web recorded as {golden}"))
+}
+
 fn lines(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path).unwrap_or_default().lines().map(|l| serde_json::from_str(l).expect("golden lines are JSON")).collect()
 }
@@ -112,7 +129,7 @@ async fn replays_the_python_goldens() {
 
     for name in &names {
         let dir = Path::new(&goldens).join(name);
-        let environment: Arc<Environment> = Arc::new(load_environment(repo().join("environments").join(name)).unwrap());
+        let environment: Arc<Environment> = Arc::new(recorded_from(name));
         let snapshot = Snapshot::new(Path::new(&snapshots).join(environment.web_name()));
         let world = |v: Variant| World::new(environment.clone(), v, snapshot.clone(), None);
 
