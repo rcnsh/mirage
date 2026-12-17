@@ -358,18 +358,20 @@ async fn no_route(method: Method, uri: Uri) -> Response {
     json_response(404, &json!({"error": format!("no control route {method} {}", uri.path())}))
 }
 
-/// The path segment at `index` (0 is the empty one before the first `/`), as the client sent it.
-/// Routing matched it, so it is there.
-fn raw_segment(uri: &Uri, index: usize) -> String {
-    uri.path().split('/').nth(index).unwrap_or_default().to_owned()
+/// The name in the path segment at `index` (0 is the empty one before the first `/`),
+/// percent-decoded. Every name the control API takes in its path (a session id, a connection, a
+/// rule id) is read here, so a name it lists is one it can be given back: a client names its
+/// connection and conversation with any header value, and `mirage mcp` percent-encodes them. A
+/// name mirage makes ([`crate::clientenv::check_session`], a hex rule id) has nothing to decode.
+fn segment(uri: &Uri, index: usize) -> String {
+    let raw = uri.path().split('/').nth(index).unwrap_or_default();
+    percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned()
 }
 
-/// A session id from its path segment (`/mirage/api/sessions/{id}/…`), percent-decoded: a session
-/// id is any string a client names its conversation with, and `mirage mcp` percent-encodes it.
-/// `None` for an empty segment, which names no session and no route.
+/// A session id from its path segment (`/mirage/api/sessions/{id}/…`). `None` for an empty
+/// segment, which names no session and no route.
 fn session_id(uri: &Uri) -> Option<String> {
-    let raw = raw_segment(uri, 4);
-    (!raw.is_empty()).then(|| percent_encoding::percent_decode_str(&raw).decode_utf8_lossy().into_owned())
+    Some(segment(uri, 4)).filter(|id| !id.is_empty())
 }
 
 async fn session_messages(State(gw): State<Arc<Gateway>>, method: Method, uri: Uri) -> Response {
@@ -402,10 +404,9 @@ async fn disarm_all(State(gw): State<Arc<Gateway>>) -> Response {
     json_response(200, &json!({"removed": blocking(&gw, |gw| gw.disarm(None)).await}))
 }
 
-/// A rule id as the path has it: ids are hex, so nothing in one is encoded.
 async fn disarm_one(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
     // `/mirage/api/rules/{id}`
-    let id = raw_segment(&uri, 4);
+    let id = segment(&uri, 4);
     let rule = id.clone();
     if blocking(&gw, move |gw| gw.disarm(Some(&rule))).await == 0 {
         return json_response(404, &json!({"error": format!("no rule {id}")}));
@@ -423,11 +424,9 @@ async fn add_connection(State(gw): State<Arc<Gateway>>, body: Body) -> Response 
     }
 }
 
-/// A connection name as the path has it: a saved name needs no encoding
-/// ([`crate::clientenv::check_session`]).
 async fn remove_connection(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
     // `/mirage/api/connections/{name}`
-    let name = raw_segment(&uri, 4);
+    let name = segment(&uri, 4);
     let named = name.clone();
     if !blocking(&gw, move |gw| gw.remove_connection(&named)).await {
         return json_response(404, &json!({"error": format!("no connection {name}")}));

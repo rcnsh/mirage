@@ -1596,3 +1596,31 @@ async fn an_armed_turn_with_a_streamed_mcp_tool_call_reaches_the_client() {
     let reply = h.ask(&request, only_session("s")).await;
     assert_eq!(reply["content"], json!([{"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "lookup", "server_name": "s", "input": {"q": "recall"}}]));
 }
+
+#[tokio::test]
+async fn every_listed_connection_can_be_removed_by_its_percent_encoded_name() {
+    // A client may name its connection with any header value; the saved-name rule covers only
+    // the names mirage makes. The control API takes each name percent-encoded, as it takes
+    // session ids, so a name it lists is one it can remove.
+    let h = harness(vec![raw(200, b"{}"), raw(200, b"{}")]).await;
+    h.post(&main_request(), only_session("desk one")).await;
+    h.post(&main_request(), only_session("a/b%c")).await;
+    h.gw.add_connection("saved").unwrap();
+    let listed: Vec<String> = h.gw.connections().into_iter().map(|c| c.name).collect();
+    for name in ["desk one", "a/b%c", "saved"] {
+        assert!(listed.iter().any(|n| n == name), "{name} in {listed:?}");
+    }
+    for path in ["desk%20one", "a%2Fb%25c", "saved"] {
+        let reply = h.control(Method::DELETE, &format!("/mirage/api/connections/{path}")).send().await.unwrap();
+        assert_eq!(reply.status(), 200, "{path}: {}", reply.text().await.unwrap());
+    }
+    assert!(h.gw.connections().is_empty());
+    let gone = h.control(Method::DELETE, "/mirage/api/connections/desk%20one").send().await.unwrap();
+    assert_eq!(gone.status(), 404);
+    assert_eq!(gone.json::<Value>().await.unwrap()["error"], "no connection desk one", "the error names the connection, not its encoding");
+    // Rule ids are read the same way.
+    let rule = h.arm(TAMPERED, Some("s"));
+    let encoded: String = rule.id.bytes().map(|b| format!("%{b:02X}")).collect();
+    assert_eq!(h.control(Method::DELETE, &format!("/mirage/api/rules/{encoded}")).send().await.unwrap().status(), 200);
+    assert!(h.gw.rules().is_empty());
+}
