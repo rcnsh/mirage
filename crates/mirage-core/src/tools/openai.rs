@@ -47,7 +47,11 @@
 //!   shows the passages from the top, or around `lineno` (a third of the budget before it), and
 //!   a `find` shows the passages that match, then their neighbours. Tokens are estimated
 //!   (`tokens`), since counting them needs the model's vocabulary. Each page of a call gets
-//!   the whole budget; whether the service shares one between them wasn't recorded.
+//!   the whole budget; whether the service shares one between them wasn't recorded. What the
+//!   service does with text that has nowhere to cut it wasn't recorded either: here a line of
+//!   over about four thousand characters is cut, at a space where one is near and inside the
+//!   run of letters where none is (`unbroken`), and no text counts for less than a token per
+//!   eight characters, so such a page still comes a budget at a time.
 //! - **`Crawled:`** has no source in mirage. A result's is drawn from the ages the recordings
 //!   showed, by a digest of its URL, and is never older than its `Published:`.
 //! - **Results** show the snippet mirage has. The service often appends a passage of the page,
@@ -491,10 +495,15 @@ fn search_result(hit: &ShownHit, id: &str, now: NaiveDate) -> String {
 
 /// An estimate of how many tokens the model reads `text` as, fitted to the recordings' real
 /// counts (within a few percent on a page of prose or of links): a word is a little over one,
-/// and digits, punctuation and other scripts each count for part of one.
+/// and digits, punctuation and other scripts each count for part of one. A word is one however
+/// long and a space is none, which holds for text people wrote and not for a run of letters or
+/// of spaces with no end, so no text counts for less than a token per [`DENSEST`] characters.
 fn tokens(text: &str) -> usize {
-    let (mut thousandths, mut in_word) = (0usize, false);
+    /// The most characters a token stands for: about twice what prose runs to.
+    const DENSEST: usize = 8;
+    let (mut thousandths, mut in_word, mut chars) = (0usize, false, 0usize);
     for c in text.chars() {
+        chars += 1;
         let letter = c.is_ascii_alphabetic();
         thousandths += match c {
             _ if letter && !in_word => 1156,
@@ -507,7 +516,7 @@ fn tokens(text: &str) -> usize {
         };
         in_word = letter;
     }
-    thousandths.div_ceil(1000)
+    thousandths.div_ceil(1000).max(chars / DENSEST)
 }
 
 /// A URL as the service spells the address of a page it opens: `https`, and no fragment.
@@ -664,7 +673,8 @@ const PASSAGE: usize = 512;
 /// blank line where two meet, so a view's lines are the page's blocks with a blank line between
 /// those in one passage and none between passages. Blocks (runs of lines between blank ones) are
 /// packed in order; a heading after other text starts a passage; a paragraph too long for one
-/// is cut at sentence ends, and any other block too long, at line ends.
+/// is cut at sentence ends, and any other block too long, at line ends. No line is left longer
+/// than [`unbroken`] leaves one, so every passage costs a view a bounded part of its budget.
 fn chunks(lines: Vec<String>) -> (Vec<String>, Vec<usize>) {
     let size = |block: &[String]| block.iter().map(|line| line.chars().count() + 1).sum::<usize>();
     let heading = |block: &[String]| block.first().is_some_and(|line| line.starts_with('#'));
@@ -676,11 +686,11 @@ fn chunks(lines: Vec<String>) -> (Vec<String>, Vec<usize>) {
             blocks.extend(sentences(paragraph).into_iter().map(|part| (vec![part], true)));
         } else {
             let mut part: Vec<String> = Vec::new();
-            for line in block {
+            for line in block.iter().flat_map(|line| unbroken(line)) {
                 if !part.is_empty() && size(&part) + line.chars().count() + 1 > PASSAGE {
                     blocks.push((std::mem::take(&mut part), true));
                 }
-                part.push(line.clone());
+                part.push(line);
             }
             blocks.push((part, true));
         }
@@ -704,13 +714,32 @@ fn chunks(lines: Vec<String>) -> (Vec<String>, Vec<usize>) {
     (out, starts)
 }
 
+/// The most text kept whole on one line: a few thousand characters.
+const UNBROKEN: usize = 8 * PASSAGE;
+
+/// A line as the lines a view shows it in: itself, short of one with more than [`UNBROKEN`]
+/// characters, which is cut so a page that is one endless line still comes a budget's worth at
+/// a time. It is cut at the first space past that many characters, which is dropped as a line's
+/// end is, or with no space in the next [`PASSAGE`] characters, in the middle of the run, where
+/// nothing is dropped.
+fn unbroken(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let (mut parts, mut start) = (Vec::new(), 0);
+    while chars.len() - start > UNBROKEN {
+        let from = start + UNBROKEN;
+        let space = chars[from + 1..].iter().take(PASSAGE).position(|&c| c == ' ').map(|at| from + 1 + at);
+        parts.push(chars[start..space.unwrap_or(from)].iter().collect::<String>());
+        start = space.map_or(from, |space| space + 1);
+    }
+    parts.push(chars[start..].iter().collect::<String>());
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
 /// A long paragraph as passages: its sentences, packed up to [`PASSAGE`] characters each. One
-/// sentence is one passage however long (the service showed lines of 1,500 characters), short
-/// of text with no sentences at all, which is cut at a space every few thousand characters so a
-/// page that is one endless line still comes a budget's worth at a time.
+/// sentence is one passage though it is longer (the service showed lines of 1,500 characters),
+/// up to what [`unbroken`] keeps on a line.
 fn sentences(paragraph: &str) -> Vec<String> {
-    /// The most text kept whole with no sentence end in it.
-    const UNBROKEN: usize = 8 * PASSAGE;
     let chars: Vec<char> = paragraph.chars().collect();
     let ends_sentence = |i: usize| {
         let closers = chars[..i].iter().rev().take_while(|c| matches!(c, '"' | '\'' | ')' | '”' | '’')).count();
@@ -718,11 +747,6 @@ fn sentences(paragraph: &str) -> Vec<String> {
     };
     let (mut parts, mut start, mut cut) = (Vec::new(), 0, None);
     for i in 0..chars.len() {
-        if chars[i] == ' ' && cut.is_none() && i - start > UNBROKEN {
-            parts.push(chars[start..i].iter().collect::<String>());
-            start = i + 1;
-            continue;
-        }
         if !ends_sentence(i) {
             continue;
         }
@@ -741,8 +765,7 @@ fn sentences(paragraph: &str) -> Vec<String> {
         start = end + 1;
     }
     parts.push(chars[start..].iter().collect::<String>());
-    parts.retain(|part| !part.is_empty());
-    parts
+    parts.iter().flat_map(|part| unbroken(part)).collect()
 }
 
 /// The header the renderer puts on an HTML page's document: `---`, a line per key, `---`.
@@ -1153,6 +1176,27 @@ mod tests {
         let endless = sentences(&long(4000, "word"));
         assert!(endless.len() > 3 && endless.iter().all(|part| !part.is_empty() && part.chars().count() < 9 * PASSAGE), "{}", endless.len());
         assert_eq!(endless.join(" "), long(4000, "word"));
+    }
+
+    /// Text with nowhere to cut it (no sentence, no space, no line end) is still cut and still
+    /// counted, wherever on a page it is.
+    #[test]
+    fn a_run_with_no_end_is_cut_and_counted() {
+        let letters = "word".repeat(5000);
+        let cut = unbroken(&letters);
+        assert_eq!((cut.len(), cut.concat() == letters, cut.iter().map(|part| part.chars().count()).max()), (5, true, Some(UNBROKEN)));
+        // A space within reach is where the cut falls, and a line short enough is left alone.
+        let spaced = format!("{} {}", "a".repeat(UNBROKEN + 100), "b".repeat(100));
+        assert_eq!(unbroken(&spaced), ["a".repeat(UNBROKEN + 100), "b".repeat(100)]);
+        assert_eq!(unbroken("short line"), ["short line"]);
+        // After a sentence, and as one line of a block (a code block, a plain-text page).
+        assert!(sentences(&format!("A sentence. {letters}")).iter().all(|part| part.chars().count() <= UNBROKEN));
+        let (lines, starts) = chunks(vec!["first line".into(), letters.clone(), "last line".into()]);
+        assert_eq!((lines.len(), starts.len(), lines.concat() == format!("first line{letters}last line")), (7, 7, true));
+        assert!(lines.iter().all(|line| line.chars().count() <= UNBROKEN));
+        // Each such line is a few hundred tokens, as is a run of spaces, so a budget holds a few of them.
+        assert_eq!((tokens(&cut[0]), tokens(&" ".repeat(UNBROKEN))), (UNBROKEN / 8, UNBROKEN / 8));
+        assert_eq!(tokens("word"), 2, "a word still rounds up from a little over one");
     }
 
     #[test]

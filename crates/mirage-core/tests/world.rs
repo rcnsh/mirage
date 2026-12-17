@@ -2235,6 +2235,35 @@ async fn web_run_reads_a_links_address_whole() {
     assert!(clicks[3].0.starts_with(&format!("Last ({last})\n")) && clicks[3].0.ends_with("L0: The last page.\n"), "{}", clicks[3].0);
 }
 
+/// A page that is one endless run of letters, with no space to cut it at, still comes a
+/// budget's worth at a time, and all of it can be read.
+#[tokio::test]
+async fn web_run_shows_a_page_with_no_spaces_a_part_at_a_time() {
+    let (_e, _d, world) = run_web();
+    let endless = "https://endless.example/";
+    let letters = "word".repeat(50_000);
+    put_html(world.snapshot(), endless, &format!("<html><head><title>Endless</title></head><body><p>{letters}</p></body></html>"), endless);
+    let mut browser = Browser::default();
+    // A view's lines after the two that head it, each with its number.
+    let lines = |text: &str| -> Vec<(usize, String)> { text.lines().skip(2).map(|line| line[1..].split_once(": ").unwrap()).map(|(n, text)| (n.parse().unwrap(), text.to_owned())).collect() };
+    let top = run(&world, &mut browser, json!({"open": [{"ref_id": endless}], "response_length": "short"})).await;
+    let total: usize = top.lines().nth(1).unwrap().rsplit_once("Total lines: ").unwrap().1.parse().unwrap();
+    assert!(total > 30, "cut into lines: {total}");
+    assert!((4_000..40_000).contains(&top.chars().count()), "a short answer's worth, not the page: {}", top.chars().count());
+    assert_eq!(lines(&top).iter().map(|(n, _)| *n).collect::<Vec<_>>(), (0..lines(&top).len()).collect::<Vec<_>>());
+    let long = run(&world, &mut browser, json!({"open": [{"ref_id": "turn0view0"}], "response_length": "long"})).await;
+    assert!(top.chars().count() < long.chars().count() && long.chars().count() < 80_000, "{}", long.chars().count());
+    // Read on from where each view ended, the whole page comes, letter for letter.
+    let (mut read, mut next) = (String::new(), 0);
+    while next < total {
+        let view = lines(&run(&world, &mut browser, json!({"open": [{"ref_id": "turn0view0", "lineno": next}], "response_length": "long"})).await);
+        read.extend(view.iter().filter(|(n, _)| *n >= next).map(|(_, text)| text.as_str()));
+        next = view.last().unwrap().0 + 1;
+    }
+    assert!(read == letters, "{} letters read back", read.len());
+    assert_eq!(world.events().len(), 1, "one page, read once");
+}
+
 /// A long page is shown a budget's worth at a time, in whole passages: from the top, around a
 /// line, or where a pattern matches.
 #[tokio::test]
