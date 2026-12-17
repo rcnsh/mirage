@@ -107,12 +107,6 @@ fn differs(r: &RunRow) -> bool {
     r.summary().and_then(|r| r.delta("complied")).is_some_and(|d| d.abs() > 1e-9)
 }
 
-/// Opens a run's detail from anywhere: Jobs' Open run, a chat's judged log.
-pub fn show(s: &mut State, file: &str) {
-    s.enter(Screen::Runs);
-    open(s, file);
-}
-
 /// The columns past environment, model, Δ, complied and scored, in the order they give way when
 /// the table narrows (the last goes first): id, title, width. Attempted carries the T/C key in its
 /// header, as complied and scored do. What a narrow table drops never hides a warning: those are

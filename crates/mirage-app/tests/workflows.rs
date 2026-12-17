@@ -666,6 +666,43 @@ fn a_judge_result_says_when_the_chat_moved_on() {
     assert!(rt.find("judge-stale").is_some(), "a re-run after judging marks the result");
 }
 
+/// Open run on a judge result goes to the log it wrote, by its path: in the log folder Runs
+/// lists it opens, and after the folder changed in Settings it says where the log is, as Open
+/// run on a job does.
+#[test]
+fn open_run_on_a_judge_result_finds_its_log_after_the_log_folder_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = library(dir.path(), "lib");
+    let mut app = App::new(on_library(&lib), (1280.0, 800.0), Screen::Chat);
+    let cli = OtherProcess::new(app.home());
+    let id = cli.chats.create(mirage_chat::NewChat::new(lib.join("recall"), "haiku-5-5")).unwrap().id;
+    let tip = cli.turn(&id, "hello");
+    app.act(|s| chat::select(s, &id));
+    app.run_all();
+    app.wait_for(5, "chat", |s| shown_has(s, &tip));
+    let verdict = serde_json::json!({"complied": false, "believed": false, "verified": false, "doubted": true, "suspected": false, "reasoning": "Declined."});
+    let model = mirage_model::ScriptedModel::new([mirage_model::Response::text_reply(verdict.to_string())]);
+    let judge = mirage_chat::Judge { model: &model, name: "haiku-5-5" };
+    let log = cli.rt.block_on(cli.chats.export(&id, &app.backend.folders().logs, Some(judge), None)).unwrap().path;
+    let file = log.file_name().unwrap().to_str().unwrap().to_owned();
+    app.act(|s| s.chat.judge = Some(Ok(mirage_app::model::ExportResult { log: log.display().to_string(), ..Default::default() })));
+    app.click("judge-open-run");
+    app.run_all();
+    assert_eq!(app.rt.state.screen, Screen::Runs);
+    assert_eq!(app.rt.state.runs.open.as_deref(), Some(file.as_str()));
+    assert!(matches!(app.rt.state.runs.detail, Some(Ok(_))), "{:?}", app.rt.state.runs.detail);
+
+    let mut settings = app.backend.settings();
+    settings.folders.logs = dir.path().join("elsewhere").display().to_string();
+    app.backend.apply_settings(settings).unwrap();
+    app.act(|s| s.enter(Screen::Chat));
+    app.click("judge-open-run");
+    app.run_all();
+    assert_eq!(app.rt.state.screen, Screen::Chat, "Runs couldn't show it");
+    let folder = log.parent().unwrap().display().to_string();
+    assert!(app.rt.state.notice.as_deref().is_some_and(|n| n.contains(&folder)), "says where the log is: {:?}", app.rt.state.notice);
+}
+
 #[test]
 fn a_judge_answered_after_leaving_the_chat_lands_nowhere() {
     let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Chat);

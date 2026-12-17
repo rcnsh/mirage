@@ -93,10 +93,10 @@ fn cancel(s: &mut State, id: String) {
     );
 }
 
-/// The run a finished run job wrote, in Runs: its detail when it wrote one log, else the list
-/// (a run of several environments or models writes one log each). Runs lists the log folder in
-/// Settings, so a run whose logs went to another folder (the setting changed since) says where
-/// they are instead.
+/// The run behind `logs` (a finished run job's, or a judged chat's export), in Runs: its detail
+/// for one log, else the list (a run of several environments or models writes one log each).
+/// Runs lists the log folder in Settings, so logs that went to another folder (the setting
+/// changed since) say where they are instead.
 pub fn open_run(s: &mut State, tx: &mut rune::Tx, logs: &[PathBuf]) {
     if let Some(here) = s.backend().map(|b| b.folders().logs)
         && let Some(away) = elsewhere(logs, &here)

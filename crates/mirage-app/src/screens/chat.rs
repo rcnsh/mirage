@@ -612,7 +612,8 @@ fn judge_panel(s: &State, k: &Kit) -> El {
         None => p,
         Some(Err(e)) => p.px(16.0).py(8.0).child(ui::error(k, e)),
         Some(Ok(r)) => {
-            let file = short_name(&r.log).to_owned();
+            // By its path, as a job's Open run: the log folder Runs lists may have changed since.
+            let log = vec![std::path::PathBuf::from(&r.log)];
             let mut head = row().key("judge-head").w_full().gap(8.0).items_center().child(ui::title(k, "Judged"));
             if let Some(note) = judge_note(r) {
                 head = head.child(ui::faint(k, note).shrink().truncate().key("judge-note"));
@@ -622,7 +623,7 @@ fn judge_panel(s: &State, k: &Kit) -> El {
             }
             head = head
                 .child(rune::el().grow(1.0))
-                .child(Button::new("Open run").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| crate::screens::runs::show(s, &file)).build(k).key("judge-open-run"));
+                .child(Button::new("Open run").variant(ButtonVariant::Neutral).on_press(move |s: &mut State, tx: &mut Tx| crate::screens::jobs::open_run(s, tx, &log)).build(k).key("judge-open-run"));
             let lines = judge_lines(r);
             let labelled = lines.iter().any(|l| l.label.is_some());
             let mut body = col().key("judge-lines").w_full().gap(8.0);
