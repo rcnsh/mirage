@@ -189,7 +189,16 @@ export const gateway = {
   claude: need(connect[0], "the mirage claude block", "docs/gateway.md"),
   use: need(connect[1], "the mirage use block", "docs/gateway.md"),
   arm: need(connect[2], "the arm block", "docs/gateway.md"),
+  /** How an operator agent gets mirage's MCP tools. */
+  mcp: need(gatewayDoc.match(/Add it to a separate agent \(`([^`]+)`\)/), "the mirage mcp command", "docs/gateway.md")[1],
 };
+
+/** The `mirage run` line of the README's first run, without its comment. */
+export const runCommand = need(
+  firstRun.split("\n").find((l) => /^mirage run /.test(l)),
+  "the mirage run line of the first-run block",
+  "README.md",
+).replace(/\s+#.*$/, "");
 
 const fetchAlone = need(
   realismDoc.match(/mirage's fetch output scores the same as native output \(mean harness score ([\d.]+) against ([\d.]+), AUC ([\d.]+)/),

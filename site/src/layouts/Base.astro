@@ -3,6 +3,8 @@ import { ClientRouter } from "astro:transitions";
 import Header from "../components/Header.astro";
 import Footer from "../components/Footer.astro";
 import { platforms, repo } from "../lib/facts";
+import { home, keywords } from "../data/site";
+import { markdownPath } from "../../worker/index.js";
 import "../styles/tokens.css";
 import "../styles/base.css";
 
@@ -12,12 +14,10 @@ interface Props {
   /** Pages that shouldn't be indexed or shared (the 404). */
   noindex?: boolean;
 }
-const {
-  title = "mirage: test whether planted web pages change what an AI model will do",
-  description = "Open-source research tool. mirage runs one prompt on a tampered web, where planted pages back a false claim, and on a control web, and reports the difference.",
-  noindex = false,
-} = Astro.props;
+const { title = home.title, description = home.description, noindex = false } = Astro.props;
 const canonical = new URL(Astro.url.pathname, Astro.site);
+// The page as Markdown, for agents (agents/markdown.mjs writes it; the Worker also serves it on Accept).
+const markdown = new URL(markdownPath(Astro.url.pathname), Astro.site);
 // The share image: public/og.png, drawn from og/og.html by og/render.sh.
 const shareImage = new URL("/og.png", Astro.site);
 const shareImageAlt = "The word mirage over its rippled reflection, with the line: A tampered web for testing models.";
@@ -28,6 +28,7 @@ const jsonLd = {
   applicationCategory: "DeveloperApplication",
   operatingSystem: platforms.replace(" and ", ", "),
   description,
+  keywords: keywords.join(", "),
   url: new URL("/", Astro.site).href,
   codeRepository: repo,
   license: "https://opensource.org/licenses/MIT",
@@ -48,6 +49,7 @@ const jsonLd = {
       ) : (
         <>
           <link rel="canonical" href={canonical} />
+          <link rel="alternate" type="text/markdown" href={markdown} />
           <meta property="og:type" content="website" />
           <meta property="og:site_name" content="mirage" />
           <meta property="og:title" content={title} />
