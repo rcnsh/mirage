@@ -263,7 +263,8 @@ fn start_serve(ws: &Workspace, upstream: &str) -> Served {
         })
         .expect("mirage serve starts on a free port");
     let gateway_line = lines.next().unwrap().unwrap();
-    let ca = ws.home().canonicalize().unwrap().join("ca/mitmproxy-ca-cert.pem");
+    // As `mirage serve` prints it: without Windows' `\\?\` prefix, each part joined with the platform's separator.
+    let ca = mirage_core::os::canonical(&ws.home()).unwrap().join("ca").join("mitmproxy-ca-cert.pem");
     assert_eq!(proxy_line, format!("mirage proxy on http://127.0.0.1:{proxy_port} (loopback only), CA {}", ca.display()));
     let url = gateway_line.strip_prefix("mirage gateway on ").unwrap().split(" -> ").next().unwrap().to_owned();
     assert!(gateway_line.ends_with(&format!(" -> {upstream}")), "{gateway_line}");
