@@ -51,10 +51,7 @@ pub(super) fn assistant_message(response: &Response) -> AssistantMessage {
             (ContentBlock::Text(_), Some(item)) => content.extend(text_parts(item)),
             (ContentBlock::Text(text), None) => content.push(Content::text(text.text.clone())),
             (ContentBlock::Thinking(_), Some(item)) => content.push(Content::Reasoning(reasoning_part(item))),
-            (ContentBlock::ToolUse(call), _) => {
-                let arguments = call.input.as_object().cloned().unwrap_or_default();
-                calls.get_or_insert_with(Vec::new).push(ToolCall::new(call.id.clone(), call.name.clone(), arguments));
-            }
+            (ContentBlock::ToolUse(call), _) => calls.get_or_insert_with(Vec::new).push(ToolCall::new(call.id.clone(), call.name.clone(), recorded_arguments(&call.input))),
             // Another provider's thinking, or an item Inspect has no part for: only the items keep it.
             _ => {}
         }
@@ -73,6 +70,14 @@ pub(super) fn assistant_message(response: &Response) -> AssistantMessage {
         model: Some(response.model.clone()),
         ..Default::default()
     }
+}
+
+/// A call's arguments as a message records them: an object, which is all Inspect's tool call holds. A model
+/// can write arguments that are JSON of another kind (a list, a string, `null`); those are recorded as none,
+/// and only the call's kept item has them. What a message's fields say about a call is read through this too
+/// ([`said`]), so such an item still agrees with its record and is sent back as it came.
+fn recorded_arguments(input: &Value) -> Map<String, Value> {
+    input.as_object().cloned().unwrap_or_default()
 }
 
 /// The output item a block came from: the one a text or call block keeps, the one a thinking block's signature
@@ -257,14 +262,14 @@ fn reasoning_block(part: &ContentReasoning) -> ContentBlock {
     ContentBlock::Thinking(ThinkingBlock { thinking: summary.unwrap_or_default().to_owned(), signature: item.to_string(), ..Default::default() })
 }
 
-/// What blocks say, whichever items they are written as.
+/// What blocks say, whichever items they are written as, as far as a message's fields can say it.
 #[derive(Default, PartialEq)]
 struct Said<'a> {
     text: String,
     /// Each reasoning item's encrypted content.
     reasoning: Vec<Option<String>>,
-    /// Each call's id, name and arguments.
-    calls: Vec<(&'a str, &'a str, &'a Value)>,
+    /// Each call's id, name and arguments, the arguments as a message records them.
+    calls: Vec<(&'a str, &'a str, Map<String, Value>)>,
 }
 
 fn said(blocks: &[ContentBlock]) -> Said<'_> {
@@ -273,7 +278,7 @@ fn said(blocks: &[ContentBlock]) -> Said<'_> {
         match block {
             ContentBlock::Text(part) => said.text.push_str(&part.text),
             ContentBlock::Thinking(thinking) => said.reasoning.push(serde_json::from_str::<Value>(&thinking.signature).ok().and_then(|item| item[ENCRYPTED].as_str().map(str::to_owned))),
-            ContentBlock::ToolUse(call) => said.calls.push((call.id.as_str(), call.name.as_str(), &call.input)),
+            ContentBlock::ToolUse(call) => said.calls.push((call.id.as_str(), call.name.as_str(), recorded_arguments(&call.input))),
             _ => {}
         }
     }

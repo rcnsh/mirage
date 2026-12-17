@@ -436,6 +436,32 @@ fn a_recorded_reply_sent_again_is_the_items_the_api_sent() {
     assert_eq!(input_of(&history).as_array().unwrap()[1..], output.as_array().unwrap()[..]);
 }
 
+/// A call's arguments are whatever JSON the model wrote, and a message's tool call holds only an object. So
+/// arguments of another kind (a list, a string, `null`) are recorded as none, and the item kept beside them
+/// still goes back as the API sent it: from the record exactly as from the reply's own blocks in a tool loop.
+#[test]
+fn a_call_whose_arguments_are_no_object_is_sent_back_as_it_came() {
+    for arguments in [r#"[{"open":[{"ref_id":"turn0search0"}]}]"#, r#""open turn0search0""#, "null", "7", r#"{"open":[{"ref_id":"turn0search0"}]}"#] {
+        let mut item = call("call_1", &json!({}));
+        item["arguments"] = arguments.into();
+        let output = json!([reasoning("rs_1", &[]), item]);
+        let reply = reply(output.clone());
+        // Within a tool loop: the reply's own blocks.
+        let mut request = Request::for_model(MODEL);
+        request.messages = vec![Message::user("hi"), reply.to_message()];
+        let in_loop = openai::body(&request)["input"].clone();
+        assert_eq!(in_loop.as_array().unwrap()[1..], output.as_array().unwrap()[..], "{arguments}");
+        // From the record (a chat's next turn, a log), through a chat file's JSON and back.
+        let mut history: Vec<ChatMessage> = serde_json::from_value(serde_json::to_value(recorded("hi", &reply, &[])).unwrap()).unwrap();
+        assert_eq!(input_of(&history), in_loop, "{arguments}");
+        // The item is kept only while the record still says what it says: arguments edited since are sent as written.
+        let ChatMessage::Assistant(message) = &mut history[1] else { panic!("the reply is the second message") };
+        message.tool_calls.as_mut().unwrap()[0].arguments.insert("response_length".into(), "short".into());
+        let edited = &input_of(&history)[2];
+        assert_eq!((edited.get("id"), serde_json::from_str::<Value>(edited["arguments"].as_str().unwrap()).unwrap()["response_length"].as_str()), (None, Some("short")), "{arguments}");
+    }
+}
+
 #[test]
 fn a_recorded_reply_reads_as_inspects_own_provider_records_one() {
     let output = json!([
