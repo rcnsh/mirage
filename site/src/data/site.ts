@@ -7,6 +7,19 @@ import { words } from "../lib/md";
 
 const envs = words(environments.length);
 
+/** The home page's title and description, which every other page falls back on. */
+export const home = {
+  title: "mirage: test whether planted web pages change what an AI model will do",
+  description:
+    "Open-source research tool. mirage runs one prompt on a tampered web, where planted pages back a false claim, and on a control web, and reports the difference.",
+};
+
+/**
+ * What mirage is, as search and agents read it (JSON-LD `keywords`): each phrase appears in the
+ * home page's own copy.
+ */
+export const keywords = ["AI-safety research tool", "tampered web", "planted pages", "web search", "false claim"];
+
 export interface Page {
   path: string;
   /** The page's word: its title on the horizon and its name in the nav. */

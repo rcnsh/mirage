@@ -59,8 +59,9 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --no-fail-fast
 
-  # The website (site/), built as `npm run deploy` builds it, so a broken build shows here rather
-  # than at deploy. Nothing is deployed.
+  # The website (site/), built and assembled as `npm run deploy` builds it, so a broken build shows
+  # here rather than at deploy, then tested: the Worker's Markdown negotiation, the Markdown copies
+  # and llms.txt, run in workerd. Nothing is deployed.
   site:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -76,4 +77,4 @@ jobs:
           cache: npm
           cache-dependency-path: site/package-lock.json
       - run: npm ci
-      - run: npm run build
+      - run: npm test
