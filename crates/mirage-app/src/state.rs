@@ -183,8 +183,8 @@ pub struct ConnectionsScreen {
     pub own_environment: Option<String>,
     pub own_pick: SelectState,
     pub own_web: Variant,
-    /// Which of [`crate::screens::connections::CLIENTS`] the setup panel shows.
-    pub client_kind: usize,
+    /// Which client's recipe the setup panel shows.
+    pub client_kind: crate::screens::connections::ClientKind,
     /// The selected connection's setup; None while it loads (no Copy then, so nothing stale is
     /// copied).
     pub setup: Option<Result<crate::backend::ClientSetup, String>>,
@@ -387,7 +387,7 @@ impl State {
                 own_environment: None,
                 own_pick: SelectState::default(),
                 own_web: Variant::Tampered,
-                client_kind: 0,
+                client_kind: Default::default(),
                 setup: None,
                 setup_for: Generation::default(),
                 setup_gateway: None,

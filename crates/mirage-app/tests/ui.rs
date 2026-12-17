@@ -2,6 +2,7 @@
 
 use mirage_app::app::view;
 use mirage_app::scenes::SCENES;
+use mirage_app::screens::connections::ClientKind;
 use mirage_app::screens::settings::{KeyState, Tab};
 use mirage_app::settings::{KeyKind, KeySource};
 use mirage_app::state::{Screen, State};
@@ -276,10 +277,10 @@ fn each_client_gets_only_its_own_setup_and_the_status_says_it_connected() {
     assert!(rt.find("setup-text").is_some());
     assert!(rt.find("setup-vars").is_some(), "Claude Code also offers its variables for apps that launch it");
     assert!(rt.find("connection-status").is_some());
-    for kind in 1..4 {
+    for kind in [ClientKind::Terminal, ClientKind::ApiSdk, ClientKind::AnyClient] {
         let rt = scene_with("connections", (1280.0, 800.0), |s| s.connections.client_kind = kind);
-        assert!(rt.find("setup-text").is_some(), "client {kind}");
-        assert!(rt.find("setup-vars").is_none(), "client {kind} shows one thing to copy");
+        assert!(rt.find("setup-text").is_some(), "client {kind:?}");
+        assert!(rt.find("setup-vars").is_none(), "client {kind:?} shows one thing to copy");
     }
 }
 

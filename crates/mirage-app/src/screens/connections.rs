@@ -33,7 +33,7 @@ pub use conversation::{ConversationTab, conversation_menu, select_conversation};
 use conversation::{conversation_level, conversations_panel, leave_conversation_state};
 pub use eval::EvalHistory;
 use eval::run_new_eval;
-pub use setup::CLIENTS;
+pub use setup::ClientKind;
 use setup::{copy, copy_setup, follow_gateway, just_copied, load_setup, setup_panel};
 
 /// Reads the gateway's lists, and the conversation shown (its web log, and its transcript while
@@ -390,9 +390,12 @@ fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El
 fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Rule>, close: fn(&mut State)) -> Menu {
     let every = name == EVERY_CLIENT;
     if !every {
-        for (kind, (key, label)) in
-            [("copy-claude", "Copy Claude Code command"), ("copy-shell", "Copy terminal command"), ("copy-url", "Copy base URL"), ("copy-vars", "Copy variables")].into_iter().enumerate()
-        {
+        for (kind, key, label) in [
+            (ClientKind::ClaudeCode, "copy-claude", "Copy Claude Code command"),
+            (ClientKind::Terminal, "copy-shell", "Copy terminal command"),
+            (ClientKind::ApiSdk, "copy-url", "Copy base URL"),
+            (ClientKind::AnyClient, "copy-vars", "Copy variables"),
+        ] {
             let name = name.to_owned();
             menu = menu.item(MenuItem::new(label).key(format!("{prefix}{key}")).on_select(move |s: &mut State| {
                 close(s);

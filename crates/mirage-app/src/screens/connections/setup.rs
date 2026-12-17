@@ -2,14 +2,36 @@
 //! client has used it yet.
 
 use rune::{El, ScrollSpec, Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl};
+use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::model::SessionRow;
 use crate::state::{EVERY_CLIENT, State};
 use crate::ui;
+use crate::ui::choice::{self, Choice};
 
-/// The clients the setup panel has a recipe for, each with only what that client needs.
-pub const CLIENTS: [&str; 4] = ["Claude Code", "Terminal", "API / SDK", "Any client"];
+/// The clients the setup panel has a recipe for, each with only what that client needs, in the
+/// order its control shows them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClientKind {
+    #[default]
+    ClaudeCode,
+    Terminal,
+    ApiSdk,
+    AnyClient,
+}
+
+impl Choice for ClientKind {
+    const ALL: &'static [ClientKind] = &[ClientKind::ClaudeCode, ClientKind::Terminal, ClientKind::ApiSdk, ClientKind::AnyClient];
+
+    fn label(self) -> &'static str {
+        match self {
+            ClientKind::ClaudeCode => "Claude Code",
+            ClientKind::Terminal => "Terminal",
+            ClientKind::ApiSdk => "API / SDK",
+            ClientKind::AnyClient => "Any client",
+        }
+    }
+}
 
 /// How long a Copy button reads "Copied", in ticks (seconds).
 const COPIED_TICKS: u64 = 2;
@@ -54,19 +76,19 @@ pub(super) fn just_copied(s: &State, what: &str) -> bool {
     s.connections.copied.as_ref().is_some_and(|(w, t)| w == what && s.tick <= t + COPIED_TICKS)
 }
 
-/// Copies connection `name`'s setup for client `kind` (an index into [`CLIENTS`]) without
+/// Copies connection `name`'s setup for client `kind` without
 /// selecting it: the right-click and ⋯ menus' Copy items. The connection's row says "Copied".
-pub(super) fn copy_setup(s: &mut State, name: String, kind: usize) {
+pub(super) fn copy_setup(s: &mut State, name: String, kind: ClientKind) {
     let asked = name.clone();
     s.net(
         move |b| b.client_setup(&name),
         move |s, tx, r| match r {
             Ok(x) => {
                 let text = match kind {
-                    0 => x.claude,
-                    1 => x.shell,
-                    2 => x.base_url,
-                    _ => x.lines,
+                    ClientKind::ClaudeCode => x.claude,
+                    ClientKind::Terminal => x.shell,
+                    ClientKind::ApiSdk => x.base_url,
+                    ClientKind::AnyClient => x.lines,
                 };
                 copy(s, text, format!("row:{}", x.connection));
             }
@@ -91,14 +113,14 @@ pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[SessionRow]) -> E
     if c.setup_folded && !conversations.is_empty() {
         return p.child(connection_status(k, &selected, conversations));
     }
-    p = p.child(SegmentedControl::new(&CLIENTS, Some(c.client_kind)).label("Client").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.client_kind = i).build(k).key("client-kind"));
+    p = p.child(choice::segmented(c.client_kind).label("Client").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.client_kind = ClientKind::at(i)).build(k).key("client-kind"));
     let setup = match &c.setup {
         Some(Ok(x)) if x.connection == selected => x.clone(),
         Some(Err(e)) => return p.child(ui::error(k, e)),
         _ => return p.child(ui::faint(k, "Loading…").key("setup-loading")),
     };
     let (lead, body, note, extra) = match c.client_kind {
-        0 => (
+        ClientKind::ClaudeCode => (
             "Run this in a terminal",
             setup.claude.clone(),
             "Each Claude Code conversation shows up under Conversations, and can be given its own environment.",
@@ -110,14 +132,16 @@ pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[SessionRow]) -> E
                 setup.claude_vars.clone(),
             )),
         ),
-        1 => ("Run this in a terminal, then start any client there", setup.shell.clone(), "Keep that terminal for the client: other tools in it would fetch through mirage's proxy too.", None),
-        2 => (
+        ClientKind::Terminal => {
+            ("Run this in a terminal, then start any client there", setup.shell.clone(), "Keep that terminal for the client: other tools in it would fetch through mirage's proxy too.", None)
+        }
+        ClientKind::ApiSdk => (
             "Use this as the client's base URL",
             setup.base_url.clone(),
             "ANTHROPIC_BASE_URL, or base_url in an Anthropic SDK; nothing else. The gateway answers the server web_search and web_fetch tools itself. A client that fetches pages itself also needs the proxy: see Any client.",
             None,
         ),
-        _ => (
+        ClientKind::AnyClient => (
             "Set these in the client's environment",
             setup.lines.clone(),
             "One per line, for an app's settings or a .env file, plus the credentials the client already uses. Claude Code also needs skipWebFetchPreflight: true: pass it with --settings, or set CLAUDE_CONFIG_DIR to the Claude home named under Claude Code.",
@@ -138,7 +162,7 @@ pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[SessionRow]) -> E
     // Each Copy button says "Copied" itself, keyed by what it copies (the client too, so
     // switching clients doesn't carry the word over).
     let copy_button = |label: &str, key: &'static str, text: String| {
-        let what = format!("{key}:{}:{}", c.client_kind, setup.connection);
+        let what = format!("{key}:{}:{}", c.client_kind.index(), setup.connection);
         let label = if just_copied(s, &what) { "Copied".to_owned() } else { label.to_owned() };
         Button::new(label).variant(ButtonVariant::Neutral).on_press(move |s: &mut State| copy(s, text.clone(), what.clone())).build(k).key(key)
     };

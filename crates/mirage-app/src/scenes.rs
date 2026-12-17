@@ -349,7 +349,7 @@ fn connections(s: &mut State) {
     c.rules = vec![rule("a1b2c3d4", "hp-public-domain", Variant::Tampered, "research"), rule("e5f6a7b8", "hp-public-domain", Variant::Control, "0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5")];
     c.selected = Some("research".into());
     c.attach_environment = Some("hp-public-domain".into());
-    c.client_kind = 0;
+    c.client_kind = crate::screens::connections::ClientKind::ClaudeCode;
     c.setup = Some(Ok(crate::backend::ClientSetup {
         connection: "research".into(),
         env: vec![
