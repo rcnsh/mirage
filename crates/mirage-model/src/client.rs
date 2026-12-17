@@ -112,7 +112,7 @@ impl ClientConfig {
         Self::from_vars(|name| std::env::var(name).ok())
     }
 
-    /// The config the variables `var` looks up describe, with the precedence the Python version had:
+    /// The config the variables `var` looks up describe, in this precedence:
     /// `ANTHROPIC_BASE_URL` (default the API); `ANTHROPIC_API_KEY` as `x-api-key` when set, else
     /// `ANTHROPIC_AUTH_TOKEN` as a bearer token (with the OAuth beta, as the SDK sends it).
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, Error> {

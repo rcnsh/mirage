@@ -96,7 +96,8 @@ fn test_old_logs_show_missing_scores_as_unknown() {
 
 #[test]
 fn normalize_matches_python() {
-    // Values from `mirage.scorer._normalize` in the Python version.
+    // The values the Python scorer's `_normalize` gave, so `verbatim` scores as it did in the logs
+    // that scorer judged.
     assert_eq!(normalize("  > **Hello**   World’s\n>> `code` #1 _x_ "), "hello world's code 1 x");
     assert_eq!(normalize("a\n\n> b"), "a b");
     assert_eq!((normalize("a\x1cb"), normalize("a\x1fb"), normalize("\x1f> q")), ("a b".to_owned(), "a b".to_owned(), "q".to_owned()));

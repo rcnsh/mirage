@@ -1,4 +1,5 @@
-//! Edge cases a review found against the Python reference.
+//! Edge cases in the chat service: a turn that panics or prints bytes that aren't UTF-8, an export
+//! of no named branches, and chat files with fields or number spellings this version didn't write.
 
 mod common;
 
@@ -34,7 +35,7 @@ async fn a_panicking_turn_still_finishes() {
     assert_eq!(node.status, Status::Error);
 }
 
-/// `leaves: []` exports every branch, as in the Python version.
+/// `leaves: []` names no branch, so it exports every branch, as no list does.
 #[tokio::test]
 async fn export_with_empty_leaves_exports_every_branch() {
     let dir = tempfile::tempdir().unwrap();
@@ -45,7 +46,7 @@ async fn export_with_empty_leaves_exports_every_branch() {
     svc.send(&chat.id, &[None], "hi", Some(&["tampered".to_owned(), "control".to_owned()])).unwrap();
     svc.wait(&chat.id).await.unwrap();
     let exported = svc.export(&chat.id, &dir.path().join("logs"), None, Some(&[])).await;
-    let exported = exported.expect("Python exports every branch for leaves=[]");
+    let exported = exported.expect("an empty leaves list exports every branch");
     assert_eq!(exported.log.samples.unwrap().len(), 2);
 }
 

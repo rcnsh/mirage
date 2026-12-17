@@ -120,7 +120,7 @@ fn a_variants_own_page_list_replaces_its_bases_even_when_empty() {
 }
 
 #[test]
-fn invalid_pages_are_refused_with_the_python_messages() {
+fn invalid_pages_are_refused_saying_what_is_wrong() {
     let head = "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\n";
     let cases = [
         ("tampered:\n  - url: https://x.org\n", "page https://x.org: a 200 page needs a file, a patch or a mirror"),
