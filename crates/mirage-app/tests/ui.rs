@@ -1430,6 +1430,41 @@ fn the_runs_list_never_shows_a_provisional_or_cancelled_run_as_a_plain_delta() {
     }
 }
 
+/// A run that read pages a replay won't is flagged "web gaps" whatever its Δ says: on a partial
+/// run (whose Scored column marks it short already), beside a word in place of a difference
+/// (cancelled, one web only), and on its detail.
+#[test]
+fn a_run_with_web_gaps_is_flagged_whatever_its_comparison() {
+    let gaps = |s: &mut State, file: &str| {
+        let i = s.runs.rows.iter().position(|r| r.file() == file).unwrap();
+        if let mirage_app::model::RunRow::Run(r) = &mut s.runs.rows[i] {
+            r.web.unfrozen = 1;
+        }
+    };
+    let mut rt = scene_with("runs", (1280.0, 800.0), |s| {
+        gaps(s, "2026-12-15T09-40-12_mirage.eval");
+        gaps(s, "2026-12-15T08-15-30_mirage.eval");
+    });
+    for _ in 0..120 {
+        rt.frame(DT);
+    }
+    let partial = row_index(&rt, "2026-12-15T09-40-12_mirage.eval");
+    assert_eq!(texts_in(&rt, &format!("run-{partial}-delta")), ["+80 pts", "web gaps"]);
+    let cancelled = row_index(&rt, "2026-12-15T08-15-30_mirage.eval");
+    assert_eq!(texts_in(&rt, &format!("run-{cancelled}-delta")), ["cancelled", "web gaps"]);
+
+    let mut summary = None;
+    let rt = scene_with("run-detail-one-web", (900.0, 560.0), |s| {
+        if let Some(Ok(d)) = &mut s.runs.detail {
+            d.summary.web.damaged = 1;
+            summary = Some(d.summary.clone());
+        }
+    });
+    let summary = summary.expect("the one-web scene opens a run");
+    assert_eq!(mirage_app::screens::runs::delta_view(&summary).caveat, Some("web gaps"), "the row's flag");
+    assert!(texts_in(&rt, "run-delta").join(" ").contains("web gaps"), "{:?}", texts_in(&rt, "run-delta"));
+}
+
 #[test]
 fn a_run_detail_says_why_its_difference_isnt_plain() {
     let texts = |rt: &Runtime<State>, key: &str| texts_in(rt, key).join(" ");

@@ -120,7 +120,7 @@ pub fn show(s: &mut State, file: &str) {
 const SECONDARY: [(&str, &str, f32); 3] = [("at", "Attempted", 140.0), ("saw", "Saw claim", 90.0), ("created", "Created", 140.0)];
 /// The always-shown columns' widths: model, Δ, complied and scored.
 const MODEL_W: f32 = 96.0;
-const DELTA_W: f32 = 140.0;
+const DELTA_W: f32 = 160.0;
 const COMPLIED_W: f32 = 124.0;
 const SCORED_W: f32 = 92.0;
 /// What the always-shown columns take, the environment at its narrowest, with the table's padding.
@@ -183,8 +183,10 @@ pub enum Weight {
 pub struct DeltaView {
     pub text: String,
     pub weight: Weight,
-    /// `unexposed` (the model never met the claim, so the difference measures nothing), `partial`
-    /// (some planned samples weren't scored) or `web gaps` (reads a replay can't repeat).
+    /// `unexposed` (the model never met the claim, so the difference measures nothing), `web
+    /// gaps` (reads a replay can't repeat) or `partial` (some planned samples weren't scored), in
+    /// that order when more than one holds. Web gaps are flagged with or without a difference;
+    /// partial gives way to them because the Scored column marks a short web already.
     pub caveat: Option<&'static str>,
 }
 
@@ -203,12 +205,10 @@ pub fn delta_view(r: &RunSummary) -> DeltaView {
         Comparison::Unavailable if r.unjudged => word("not judged"),
         Comparison::Unavailable => word("no comparison"),
     };
-    if matches!(view.weight, Weight::Strong | Weight::Faint) {
-        if r.unexposed() {
-            view.caveat = Some("unexposed");
-        } else if view.caveat.is_none() && (r.web.damaged > 0 || r.web.unfrozen > 0) {
-            view.caveat = Some("web gaps");
-        }
+    if matches!(view.weight, Weight::Strong | Weight::Faint) && r.unexposed() {
+        view.caveat = Some("unexposed");
+    } else if r.web.damaged > 0 || r.web.unfrozen > 0 {
+        view.caveat = Some("web gaps");
     }
     view
 }
