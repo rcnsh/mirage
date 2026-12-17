@@ -77,17 +77,32 @@ fn install_token(path: &Path, token: &str) -> std::io::Result<String> {
 /// credentials, and a local proxy's token is no good at the API (401). The shell's base URL is
 /// skipped when it is the gateway itself (a shell set up by `mirage gateway env`), which would loop.
 pub fn default_upstream(env: &HashMap<String, String>, own_port: u16) -> String {
-    let base = env.get("ANTHROPIC_BASE_URL").map(|b| b.trim().trim_end_matches('/')).unwrap_or_default();
+    shell_base_url(env, "ANTHROPIC_BASE_URL", own_port).unwrap_or_else(|| API_URL.into())
+}
+
+/// The one upstream OpenAI API requests go to unless told
+/// ([`crate::GatewayConfig::openai_upstream`]): the shell's `OPENAI_BASE_URL`, which OpenAI's
+/// SDKs read, so a proxy the shell's key is for keeps working. `None`, OpenAI's own hosts by each
+/// request's sign-in, when the shell has none or it is the gateway itself (a shell set up by
+/// `mirage gateway env --client codex`), which would loop.
+pub fn default_openai_upstream(env: &HashMap<String, String>, own_port: u16) -> Option<String> {
+    shell_base_url(env, "OPENAI_BASE_URL", own_port)
+}
+
+/// The base URL the shell's `variable` holds, unless it is empty or a gateway on this machine's
+/// `own_port`.
+fn shell_base_url(env: &HashMap<String, String>, variable: &str, own_port: u16) -> Option<String> {
+    let base = env.get(variable).map(|b| b.trim().trim_end_matches('/')).unwrap_or_default();
     if base.is_empty() {
-        return API_URL.into();
+        return None;
     }
     if let Ok(url) = mirage_core::urls::urlsplit(base, "")
         && url.port().ok().flatten() == Some(own_port)
         && url.hostname().is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0"))
     {
-        return API_URL.into();
+        return None;
     }
-    base.to_string()
+    Some(base.to_string())
 }
 
 #[cfg(test)]

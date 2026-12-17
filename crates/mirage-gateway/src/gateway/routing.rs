@@ -36,6 +36,67 @@ use serde_json::Value;
 pub const SESSION_HEADER: &str = "x-mirage-session";
 /// The header Claude Code names its conversation in.
 const CONVERSATION_HEADER: &str = "x-claude-code-session-id";
+/// The header Codex names its session in on `/responses`: the root thread's id, and a new one
+/// for a fork.
+const CODEX_SESSION_HEADER: &str = "session-id";
+/// Codex's metadata for a turn, as JSON. Its `session_id` is the same session, on every request.
+const CODEX_TURN_HEADER: &str = "x-codex-turn-metadata";
+/// The header Codex adds to a request it makes beside the conversation (compaction, review,
+/// memory), with the name of what makes it.
+const CODEX_SIDE_HEADER: &str = "x-openai-subagent";
+
+/// Which API a request speaks: Anthropic's, or OpenAI's (the Responses API and what Codex calls
+/// beside it). A client says which in its base URL's path: one under
+/// [`OPENAI_PREFIX`](crate::clientenv::OPENAI_PREFIX) is OpenAI's, and every other is Anthropic's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Api {
+    #[default]
+    Anthropic,
+    OpenAi,
+}
+
+impl Api {
+    /// The API a request for `path` speaks, `path` being what is left once the connection's
+    /// prefix is off.
+    pub fn of_path(path: &str) -> Api {
+        match path.strip_prefix(crate::clientenv::OPENAI_PREFIX) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => Api::OpenAi,
+            _ => Api::Anthropic,
+        }
+    }
+
+    /// Who a request of this API is from: the connection in `X-Mirage-Session` for both, and the
+    /// conversation where each API's clients name it ([`who`] for Anthropic's).
+    ///
+    /// Codex names its session in the `session-id` header on `/responses` and in the body's `id`
+    /// on `/alpha/search`, which carries no such header; `x-codex-turn-metadata`'s `session_id`
+    /// is the same id, read when neither is there. A fork is a new session, so a new
+    /// conversation. A client that sends none of them is its connection, as an Anthropic client
+    /// that names no conversation is.
+    pub fn who(self, headers: &HeaderMap, body: Option<&Value>) -> Who {
+        match self {
+            Api::Anthropic => who(headers, body),
+            Api::OpenAi => {
+                let named = |v: &Value| v.as_str().filter(|id| !id.is_empty()).map(str::to_string);
+                let from_body = || named(body?.get("id")?);
+                let from_turn = || named(serde_json::from_str::<Value>(&header(headers, CODEX_TURN_HEADER)?).ok()?.get("session_id")?);
+                let conversation = header(headers, CODEX_SESSION_HEADER).or_else(from_body).or_else(from_turn);
+                Who { connection: header(headers, SESSION_HEADER), conversation }
+            }
+        }
+    }
+
+    pub(crate) fn is_anthropic(&self) -> bool {
+        *self == Api::Anthropic
+    }
+}
+
+/// Whether an OpenAI request is one Codex makes beside the conversation (compaction, review,
+/// memory): it carries `x-openai-subagent`, and what it sends is never the conversation so far.
+pub(crate) fn codex_side_call(headers: &HeaderMap) -> bool {
+    headers.contains_key(CODEX_SIDE_HEADER)
+}
 
 /// A rule: one web of an environment, attached to a target.
 ///
@@ -218,7 +279,8 @@ pub struct RuleRow {
 pub struct Who {
     /// The connection the client was launched with: `X-Mirage-Session`, or the proxy's username.
     pub connection: Option<String>,
-    /// The conversation inside it, where the client names one: Claude Code's session id.
+    /// The conversation inside it, where the client names one: Claude Code's session id, or
+    /// Codex's.
     pub conversation: Option<String>,
 }
 
@@ -239,8 +301,8 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()).map(str::to_string)
 }
 
-/// Who a request is from: the connection in `X-Mirage-Session`, and the conversation in Claude
-/// Code's `X-Claude-Code-Session-Id`.
+/// Who an Anthropic API request is from ([`Api::who`] reads either API's): the connection in
+/// `X-Mirage-Session`, and the conversation in Claude Code's `X-Claude-Code-Session-Id`.
 ///
 /// A client with no connection may name its conversation in `metadata.user_id`'s `session_id`
 /// instead. One with a connection isn't split on it: side calls (a WebFetch summary) carry no
@@ -279,10 +341,29 @@ pub struct Conversation {
     /// restarts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stale: Vec<String>,
-    /// The latest main request's messages: the conversation so far, as the client sent it.
+    /// Searches it made under a rule that mirage didn't answer, so OpenAI's search service did
+    /// (Codex's `/alpha/search`): each one read the real web inside a test. Left out of the
+    /// control API's row when there are none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unserved: u64,
+    /// The API `messages` is in the shape of: the latest main request's. Left out of the control
+    /// API's row for Anthropic's.
+    #[serde(skip_serializing_if = "Api::is_anthropic")]
+    pub api: Api,
+    /// The latest main request's conversation so far, as the client sent it: a Messages API
+    /// request's `messages`, or a Responses API request's `input` items (`api` says which).
     /// Shared, so listing conversations never copies a long history.
     #[serde(skip)]
     pub messages: Arc<Vec<Value>>,
+    /// That request's `instructions`, when it is a Responses API request with some. No reader
+    /// shows them: a conversation's turns leave the system prompt out, as they do a Messages
+    /// request's `system`.
+    #[serde(skip)]
+    pub instructions: Option<Arc<str>>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Conversation {
@@ -745,6 +826,20 @@ impl Routing {
     /// placed on it, seen yet or not.
     pub(crate) fn under_test(&self, name: &str) -> bool {
         self.rules.iter().any(|r| r.placed_on() == Some(name)) || self.applies(&Who::connection(Some(name))).is_some() || self.on_connection(name).any(|x| self.applies(&x.who()).is_some())
+    }
+
+    /// Whether a rule applies to `who`, or could apply to a conversation on its connection that
+    /// `who` doesn't name: what a request whose conversation can't be read (its body, which may
+    /// name it, can't be) is asked before it is let through unread. A conversation's rule placed
+    /// on another connection can't; one on no connection yet, or armed by a name alone, could be
+    /// any conversation's.
+    pub(crate) fn may_apply(&self, who: &Who) -> bool {
+        let unnamed = |r: &Rule| match r.stored() {
+            Stored::Placed { connection, .. } => who.connection.as_deref() == Some(connection),
+            Stored::Waiting(_) | Stored::Named(_) => true,
+            Stored::Everyone | Stored::Connection(_) => false,
+        };
+        self.applies(who).is_some() || (who.conversation.is_none() && self.rules.iter().any(unnamed))
     }
 
     /// Whether `name` is a connection mirage lent to one of its own turns: never saved, never listed.

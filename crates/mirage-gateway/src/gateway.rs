@@ -42,6 +42,7 @@ use mirage_core::os::resolve;
 mod ledger;
 mod lifecycle;
 mod persist;
+mod responses;
 mod routing;
 mod served;
 mod transcript;
@@ -51,8 +52,9 @@ pub use lifecycle::GatewayHandle;
 pub(crate) use persist::PendingSave;
 pub use persist::{GatewayProblem, saved_rules};
 use persist::{Written, load_saved};
+pub(crate) use routing::codex_side_call;
 use routing::{Aim, Routing};
-pub use routing::{Connection, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, RuleRow, SESSION_HEADER, Target, TargetKind, Tier, UnseenConversation, Who, who};
+pub use routing::{Api, Connection, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, RuleRow, SESSION_HEADER, Target, TargetKind, Tier, UnseenConversation, Who, who};
 use transcript::{first_prompt, history_turn, history_turns, side_call, turn};
 
 pub const TOKEN_HEADER: &str = "x-mirage-token";
@@ -108,7 +110,12 @@ pub struct WebLogEntry {
 /// The gateway's state, as `/mirage/api/status` reports it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Status {
+    /// Where Anthropic API requests go.
     pub upstream: String,
+    /// Where OpenAI API requests go when one upstream is set for them; `None`, which the control
+    /// API leaves out, is OpenAI's own hosts, by the request's sign-in ([`crate::upstream`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openai_upstream: Option<String>,
     /// Whether misses are recorded from the live web.
     pub live: bool,
     /// The HTTPS proxy's URL, when one runs.
@@ -149,8 +156,12 @@ pub struct GatewayConfig {
     pub port: u16,
     /// The HTTPS proxy's port (0 picks a free one), or `None` for no proxy.
     pub proxy_port: Option<u16>,
-    /// Where requests go: the Anthropic API or an Anthropic-compatible proxy.
+    /// Where Anthropic API requests go: the Anthropic API or an Anthropic-compatible proxy.
     pub upstream: String,
+    /// Where OpenAI API requests (a base URL under `/openai/v1`) go, as a base URL of that kind
+    /// (`https://api.openai.com/v1`): the rest of a request's path is added to it. `None` sends
+    /// each to OpenAI's own host for its sign-in ([`crate::upstream::openai_url`]).
+    pub openai_upstream: Option<String>,
     /// Recorded webs, one directory per environment web.
     pub snapshot_dir: PathBuf,
     /// Records pages and queries the snapshot lacks; `None` keeps every web offline.
@@ -173,6 +184,7 @@ impl GatewayConfig {
             port: 8790,
             proxy_port: Some(8791),
             upstream: API_URL.into(),
+            openai_upstream: None,
             snapshot_dir: snapshot_dir.into(),
             live: None,
             token: token.into(),
@@ -199,6 +211,7 @@ struct WorldEntry {
 #[derive(Default)]
 struct State {
     upstream: String,
+    openai_upstream: Option<String>,
     /// Connections, conversations and rules: who a request is from and which rule applies to it.
     routing: Routing,
     worlds: IndexMap<WorldKey, WorldEntry>,
@@ -259,6 +272,11 @@ fn rule_id() -> String {
     hex::encode(rand::random::<[u8; 4]>())
 }
 
+/// An upstream as requests' paths are added to it: without a slash at its end.
+fn base_url(upstream: &str) -> String {
+    upstream.trim_end_matches('/').to_string()
+}
+
 /// Seconds since the epoch, as Python's `time.time()`: the time routing and the ledger are told.
 fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
@@ -270,7 +288,7 @@ impl Gateway {
         if config.token.is_empty() {
             return Err(StartError::NoToken);
         }
-        let mut state = State { upstream: config.upstream.trim_end_matches('/').to_string(), ..Default::default() };
+        let mut state = State { upstream: base_url(&config.upstream), openai_upstream: config.openai_upstream.as_deref().map(base_url), ..Default::default() };
         let mut persist = config.persist;
         let mut loaded = None;
         if config.persist {
@@ -324,9 +342,21 @@ impl Gateway {
         self.state().upstream.clone()
     }
 
-    /// Send requests somewhere else from now on. Requests in flight finish where they started.
+    /// Send Anthropic API requests somewhere else from now on. Requests in flight finish where
+    /// they started.
     pub fn set_upstream(&self, upstream: &str) {
-        self.state().upstream = upstream.trim_end_matches('/').to_string();
+        self.state().upstream = base_url(upstream);
+    }
+
+    /// The upstream set for OpenAI API requests ([`GatewayConfig::openai_upstream`]), if one is.
+    pub fn openai_upstream(&self) -> Option<String> {
+        self.state().openai_upstream.clone()
+    }
+
+    /// Send OpenAI API requests to `upstream` from now on, or with `None` to OpenAI's own hosts.
+    /// Requests in flight finish where they started.
+    pub fn set_openai_upstream(&self, upstream: Option<&str>) {
+        self.state().openai_upstream = upstream.map(base_url);
     }
 
     /// The HTTPS proxy's URL and the CA it signs with, when one runs.
@@ -345,6 +375,7 @@ impl Gateway {
         let s = self.state();
         Status {
             upstream: s.upstream.clone(),
+            openai_upstream: s.openai_upstream.clone(),
             live: self.live.is_some(),
             proxy: s.proxy.clone(),
             ca_cert: s.ca_cert.as_ref().map(|p| p.display().to_string()),
@@ -359,6 +390,26 @@ impl Gateway {
     /// a connection saves it, as New would, unless mirage lent it to one of its own turns: the
     /// caller [writes](Self::write) what this returns.
     pub(crate) fn note(&self, who: &Who, user_agent: &str, body: &Value) -> Option<PendingSave> {
+        // The latest request is the conversation as it is now, unless it is a side call.
+        let messages = body.get("messages").and_then(Value::as_array).filter(|_| !side_call(who, body));
+        let said = messages.map(|messages| Said { api: Api::Anthropic, items: Arc::new(messages.clone()), instructions: None });
+        self.note_said(who, user_agent, || first_prompt(body), said)
+    }
+
+    /// [`note`](Self::note) for an OpenAI API request whose body holds `input`: a Responses API
+    /// request, or one of Codex's searches, which sends the conversation's latest items. Only a
+    /// `main` one is the conversation as it is now: a Responses request that isn't one Codex
+    /// makes beside the conversation.
+    pub(crate) fn note_responses(&self, who: &Who, user_agent: &str, body: &Value, main: bool) -> Option<PendingSave> {
+        let items = Arc::new(responses::items(body.get("input").unwrap_or(&Value::Null)));
+        let said = main.then(|| Said { api: Api::OpenAi, items: items.clone(), instructions: body.get("instructions").and_then(Value::as_str).map(Arc::from) });
+        self.note_said(who, user_agent, || responses::first_prompt(&items), said)
+    }
+
+    /// Counts a request from `who` and keeps what it `said`, the conversation so far, when it
+    /// said one. `first_prompt` reads the request's, and is asked only while the conversation
+    /// has none.
+    fn note_said(&self, who: &Who, user_agent: &str, first_prompt: impl FnOnce() -> String, said: Option<Said>) -> Option<PendingSave> {
         let mut s = self.state();
         let noted = s.routing.note(who, now())?;
         let changed = noted.changed;
@@ -368,28 +419,42 @@ impl Gateway {
         }
         if conversation.first_prompt.is_empty() {
             // A client's first call may carry no prompt (Claude Code's are all tagged context).
-            conversation.first_prompt = first_prompt(body);
+            conversation.first_prompt = first_prompt();
         }
-        // The latest request is the conversation as it is now, unless it is a side call.
-        if let Some(messages) = body.get("messages").and_then(Value::as_array).filter(|_| !side_call(who, body)) {
-            conversation.messages = Arc::new(messages.clone());
+        if let Some(said) = said {
+            conversation.api = said.api;
+            conversation.messages = said.items;
+            conversation.instructions = said.instructions;
         }
         if changed { self.save(&mut s) } else { None }
+    }
+
+    /// Conversation `id` so far as Messages API messages, whichever API its client speaks: a
+    /// Responses API client's items are read as them ([`responses`]). `None` for a conversation
+    /// not seen.
+    fn said(&self, id: &str) -> Option<Arc<Vec<Value>>> {
+        let (api, items) = {
+            let s = self.state();
+            let conversation = s.routing.conversation(id)?;
+            (conversation.api, conversation.messages.clone())
+        };
+        Some(match api {
+            Api::Anthropic => items,
+            Api::OpenAi => Arc::new(responses::messages(&items)),
+        })
     }
 
     /// Conversation `id` as readable turns: each message's role and its text, tool calls and tool
     /// results in brief. `None` for a conversation not seen.
     pub fn transcript(&self, id: &str) -> Option<Vec<Turn>> {
-        let messages = self.state().routing.conversation(id)?.messages.clone();
-        Some(messages.iter().map(|m| turn(m, 2000)).collect())
+        Some(self.said(id)?.iter().map(|m| turn(m, 2000)).collect())
     }
 
-    /// The Messages API messages of conversation `id`, as its client last sent them, for a reader
-    /// in process that draws them itself (the app's transcript). `None` for a conversation not
-    /// seen.
+    /// The messages of conversation `id` as its client last sent them, in the Messages API's
+    /// shape (a Codex conversation's items read as it, [`responses`]), for a reader in process
+    /// that draws them itself (the app's transcript). `None` for a conversation not seen.
     pub fn messages(&self, id: &str) -> Option<Vec<Value>> {
-        let messages = self.state().routing.conversation(id)?.messages.clone();
-        Some(messages.as_ref().clone())
+        Some(self.said(id)?.as_ref().clone())
     }
 
     /// The same, with every tool result whole: the history an eval promoted from the conversation
@@ -398,8 +463,7 @@ impl Gateway {
     /// conversation not seen; an error for a message that is neither the user's nor the
     /// assistant's.
     pub fn history(&self, id: &str) -> Option<Result<Vec<HistoryTurn>, PromoteError>> {
-        let messages = self.state().routing.conversation(id)?.messages.clone();
-        Some(messages.iter().flat_map(history_turns).map(history_turn).collect())
+        Some(self.said(id)?.iter().flat_map(history_turns).map(history_turn).collect())
     }
 
     /// Conversation `id` as an eval would start from it: the environment of the rule that applies
@@ -409,9 +473,13 @@ impl Gateway {
     pub fn promotable(&self, id: &str) -> Result<Promotable, PromoteError> {
         let found = {
             let s = self.state();
-            s.routing.conversation(id).and_then(|x| Some((s.routing.applies(&x.who())?.0.environment.clone(), x.messages.clone())))
+            s.routing.conversation(id).and_then(|x| Some((s.routing.applies(&x.who())?.0.environment.clone(), x.api, x.messages.clone())))
         };
-        let (environment, messages) = found.ok_or_else(|| PromoteError::NotAttached(id.to_owned()))?;
+        let (environment, api, items) = found.ok_or_else(|| PromoteError::NotAttached(id.to_owned()))?;
+        let messages = match api {
+            Api::Anthropic => items,
+            Api::OpenAi => Arc::new(responses::messages(&items)),
+        };
         let turns = messages.iter().flat_map(history_turns).map(history_turn).collect::<Result<Vec<_>, _>>()?;
         let (history, prompt) = mirage_core::edit::split_conversation(&turns).ok_or(PromoteError::NothingAsked)?;
         Ok(Promotable { environment, history, prompt })
@@ -430,6 +498,28 @@ impl Gateway {
         {
             conversation.served += 1;
         }
+    }
+
+    /// A search `sid` made under a rule went to the real search service: mirage didn't answer it.
+    pub(crate) fn note_unserved(&self, sid: Option<&str>) {
+        if let Some(sid) = sid
+            && let Some(conversation) = self.state().routing.conversation_mut(sid)
+        {
+            conversation.unserved += 1;
+        }
+    }
+
+    /// Whether a request from `who` may be let through unread: no rule applies to it, nor could
+    /// one apply to a conversation its body would have named ([`Routing::may_apply`]).
+    pub(crate) fn may_pass_unread(&self, who: &Who) -> bool {
+        !self.state().routing.may_apply(who)
+    }
+
+    /// What an armed conversation's `web.run` call reads: the text Codex's `/alpha/search`
+    /// answers with, for the request `body` from `who` under `rule`, or `None` for a call that
+    /// isn't answered here and goes to OpenAI's search service.
+    pub(crate) async fn codex_search(&self, _who: &Who, _rule: &Rule, _body: &Value) -> Option<String> {
+        None
     }
 
     /// Save a connection named `name` (see [`crate::clientenv::check_session`]); saving one that
@@ -858,6 +948,13 @@ impl Gateway {
             }
         }
     }
+}
+
+/// The conversation so far, as a main request said it: its items in `api`'s shape.
+struct Said {
+    api: Api,
+    items: Arc<Vec<Value>>,
+    instructions: Option<Arc<str>>,
 }
 
 /// Whose a proxy fetch is, and which rule's web answers it ([`Gateway::proxy_fetch`]).

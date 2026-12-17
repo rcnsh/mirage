@@ -18,6 +18,7 @@ use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[allow(unused_imports)] // each test file uses some of these
 pub use mirage_core::testing::{PLANTED, QUERY};
 /// The recorded web of [`recall`], the environment the tests arm.
 pub const WEB: &str = "recall";

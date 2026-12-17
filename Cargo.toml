@@ -68,6 +68,8 @@ tokio-util = "0.7"
 # mirage-gateway
 time = "0.3"
 webpki-root-certs = "1"
+# Reading a request body Codex compressed. The version `zip` already brings.
+zstd = { version = "0.14", default-features = false }
 
 # mirage-core: keyless search (`keyless.rs`). Search engines refuse a client whose TLS handshake
 # isn't a browser's, so these send Chrome's. They build BoringSSL, which needs `cmake`. Release

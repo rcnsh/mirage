@@ -1,5 +1,7 @@
 //! Gateway mode: a local Anthropic Messages API gateway that serves an armed session the fake
 //! web, and an HTTPS proxy that serves planted pages to clients that fetch pages themselves.
+//! The same gateway takes OpenAI API clients (Codex) under `/openai/v1` ([`openai`]), each API
+//! with its own upstream ([`upstream`]).
 //!
 //! [`Gateway::start`] runs the API gateway on the current tokio runtime and the proxy on a runtime
 //! of its own, and returns a [`GatewayHandle`], through which the app arms and disarms rules, reads what
@@ -19,12 +21,14 @@ pub mod clientfetch;
 mod gateway;
 pub mod home;
 pub mod messages;
+pub mod openai;
 pub mod proxy;
 mod server;
+pub mod upstream;
 pub mod webtools;
 
 pub use gateway::{
-    ArmError, CALLER_HEADER, Connection, ConnectionRow, Conversation, ConversationRow, Gateway, GatewayConfig, GatewayHandle, GatewayProblem, Lease, Promotable, PromoteError, Route, RoutingView,
+    Api, ArmError, CALLER_HEADER, Connection, ConnectionRow, Conversation, ConversationRow, Gateway, GatewayConfig, GatewayHandle, GatewayProblem, Lease, Promotable, PromoteError, Route, RoutingView,
     Rule, RuleRow, SESSION_HEADER, StartError, Status, TOKEN_HEADER, Target, TargetKind, Tier, Turn, UnseenConversation, WebLogEntry, Who, saved_rules, who,
 };
 pub use proxy::ProxyReply;
