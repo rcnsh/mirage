@@ -14,7 +14,7 @@ const { word, meta } = Astro.props;
     <div class="water" data-water>
       <h1 id="page-title" class="word" data-word data-reveal="clip" data-intro>{word}</h1>
       <div class="horizon" data-horizon></div>
-      <div class="reflwrap" data-reflection aria-hidden="true"><div class="word refl">{word}</div></div>
+      <div class="reflwrap" data-reflection data-reveal="mirror" data-intro aria-hidden="true"><div class="word refl">{word}</div></div>
     </div>
   </div>
   <div class="wrap grid below">

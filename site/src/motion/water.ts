@@ -1,8 +1,7 @@
 // Every [data-water] block on a page (the home wordmark, an inner page's word) gets its live
 // reflection. The water is the one thing that moves at rest; scrolling stirs it, and it settles on
 // its own. The pointer leaves it alone.
-import { gsap } from "gsap";
-import { ease, onPage, onScroll, prefersReducedMotion } from "../engine";
+import { onPage, onScroll, prefersReducedMotion } from "../engine";
 import { mountReflection, type Reflection } from "../scripts/reflection";
 
 export function startWater() {
@@ -28,7 +27,6 @@ export function startWater() {
       const horizon = block.querySelector<HTMLElement>("[data-horizon]");
       const host = block.querySelector<HTMLElement>("[data-reflection]");
       if (!word || !horizon || !host) return;
-      if (!prefersReducedMotion()) gsap.from(host, { autoAlpha: 0, duration: 1.6, delay: 0.35, ease: ease.out });
       mountReflection(word, horizon, host)
         .then((r) => {
           if (!r) return;

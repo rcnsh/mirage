@@ -1,6 +1,8 @@
 // Declarative motion through data attributes:
 //   data-split="lines|words"   masked text rises into place (SplitText), on scroll or with the intro
-//   data-reveal="up|fade|clip"  a block rises, fades, or is uncovered from its baseline
+//   data-reveal="up|fade|clip|mirror"
+//                               a block rises, fades, is uncovered upward from its baseline (clip),
+//                               or downward from its top edge (mirror: a reflection under a clip)
 //   data-intro                  plays with the page's intro instead of on scroll
 //   data-delay="0.2"            extra delay, in seconds
 // Nothing here runs under reduced motion, and the CSS keeps content visible without JS.
@@ -51,9 +53,16 @@ function splitTween(el: HTMLElement, isIntro: boolean) {
 function blockTween(el: HTMLElement, paused: boolean) {
   const kind = el.dataset.reveal || "up";
   const delay = parseFloat(el.dataset.delay || "0");
+  const clipped = kind === "clip" || kind === "mirror";
   const from: gsap.TweenVars =
-    kind === "fade" ? { autoAlpha: 0 } : kind === "clip" ? { clipPath: "inset(100% 0% 0% 0%)", autoAlpha: 1 } : { y: 36, autoAlpha: 0 };
-  const to: gsap.TweenVars = kind === "clip" ? { clipPath: "inset(0% 0% 0% 0%)" } : {};
+    kind === "fade"
+      ? { autoAlpha: 0 }
+      : kind === "clip"
+        ? { clipPath: "inset(100% 0% 0% 0%)", autoAlpha: 1 }
+        : kind === "mirror"
+          ? { clipPath: "inset(0% 0% 100% 0%)", autoAlpha: 1 }
+          : { y: 36, autoAlpha: 0 };
+  const to: gsap.TweenVars = clipped ? { clipPath: "inset(0% 0% 0% 0%)" } : {};
   gsap.set(el, { visibility: "visible" });
   return gsap.fromTo(el, from, {
     ...to,
@@ -64,7 +73,7 @@ function blockTween(el: HTMLElement, paused: boolean) {
     delay,
     paused,
     // GSAP reads a clearProps key even when it is undefined: only set it when it means something.
-    ...(kind === "clip" ? { clearProps: "clipPath" } : {}),
+    ...(clipped ? { clearProps: "clipPath" } : {}),
     scrollTrigger: paused ? undefined : { trigger: el, start: "top 92%", once: true },
   });
 }
