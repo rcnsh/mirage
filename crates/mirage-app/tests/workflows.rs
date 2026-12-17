@@ -850,11 +850,11 @@ fn a_conversations_environment_shows_after_a_restart_and_detaches_before_it_is_s
     app.run_all();
     let a = app.rt.state.connections.routing.connection("a").expect("a is listed").clone();
     assert_eq!((a.conversations.len(), a.unseen.iter().map(|u| (u.id.as_str(), u.rule.id.as_str())).collect::<Vec<_>>()), (0, vec![("x", "r1")]));
-    assert!(app.rt.find("conversation-x").is_some(), "its row shows under a");
+    assert!(app.rt.find("unseen-r1").is_some(), "its row shows under a, by its rule");
     assert!(app.texts().iter().any(|t| t == "Not seen since the gateway started"), "{:?}", app.texts());
     assert!(app.rt.find("connection-status").is_some() && app.texts().iter().any(|t| t.starts_with("Waiting for the first request on a")), "no client has used a yet: {:?}", app.texts());
 
-    app.click("conversation-x");
+    app.click("unseen-r1");
     app.run_all();
     assert_eq!(app.rt.state.connections.conversation.as_deref(), Some("x"));
     // The gateway has no transcript for it, so none is asked for: asking is refused ("the gateway
@@ -870,7 +870,7 @@ fn a_conversations_environment_shows_after_a_restart_and_detaches_before_it_is_s
     app.run_all();
     assert!(app.backend.gateway_status().unwrap().rules.is_empty(), "the rule went");
     assert!(mirage_gateway::saved_rules(app.home()).is_empty(), "and from gateway.json");
-    assert!(app.rt.find("conversation-x").is_none(), "its row goes with it");
+    assert!(app.rt.find("unseen-r1").is_none(), "its row goes with it");
     let state = &app.rt.state.connections;
     assert_eq!((state.selected.as_deref(), state.conversation.as_deref()), (Some("a"), None), "back on its connection");
     assert_eq!(state.message, Some(Ok("Detached: that conversation reads the real web.".into())));

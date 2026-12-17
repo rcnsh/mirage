@@ -673,6 +673,10 @@ fn a_conversation_on_the_default_rule_says_so_and_its_connection_goes_without_th
 }
 
 const UNSEEN: &str = "5b2c8d17-9a40-4e6f-b3c1-7d8e9f0a1b2c";
+/// The id of the rule that names it, which its row, its menu and its level go by: a conversation
+/// the gateway has seen can carry the same id.
+const UNSEEN_RULE: &str = "c9d0e1f2";
+const UNSEEN_ROW: &str = "unseen-c9d0e1f2";
 
 /// The connections scene after a gateway restart: `research` as the gateway lists it with a
 /// conversation that has an environment of its own and hasn't made a request since.
@@ -695,7 +699,7 @@ fn unseen_on_research(s: &mut State, seen_elsewhere: bool) {
 /// The rule of the unseen conversation, as the app attaches it: on `connection`, or on none.
 fn unseen_rule(connection: Option<&str>) -> mirage_app::model::Rule {
     mirage_app::model::Rule {
-        id: "c9d0e1f2".into(),
+        id: UNSEEN_RULE.into(),
         environment: "/Users/me/.mirage/environments/fake-reviews".into(),
         variant: mirage_core::Variant::Control,
         session: Some(UNSEEN.into()),
@@ -713,7 +717,7 @@ fn a_conversation_attached_on_no_connection_is_listed_under_default() {
         s.connections.routing.waiting.push(mirage_app::model::UnseenConversation { id: UNSEEN.into(), connection: None, rule: unseen_rule(None), seen_elsewhere: false });
         mirage_app::screens::connections::select(s, mirage_app::state::EVERY_CLIENT);
     });
-    let row = format!("conversation-{UNSEEN}");
+    let row = UNSEEN_ROW.to_owned();
     assert!(rt.find(&row).is_some(), "listed under Default");
     assert!(rt.find("connection-research").is_some());
     rt.click(&row);
@@ -738,7 +742,7 @@ fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_h
     let mut rt = scene_with("connections", (1280.0, 1400.0), with_unseen);
     let rows = row_keys(&rt, "conversation-rows");
     assert_eq!(rows.len(), 3, "{rows:?}");
-    assert_eq!(rows[2], format!("conversation-{UNSEEN}"), "after the conversations seen");
+    assert_eq!(rows[2], UNSEEN_ROW.to_owned(), "after the conversations seen");
     let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(rows[2].as_str())).unwrap();
     let inside: Vec<String> = rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.text).collect();
     for say in ["Not seen since the gateway started", "own environment", "control", "fake-reviews", "5b2c8d17"] {
@@ -770,6 +774,7 @@ fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_h
     let rt = scene_with("connections", (1280.0, 1400.0), |s| {
         with_unseen(s);
         s.connections.conversation = Some(UNSEEN.into());
+        s.connections.unseen = Some(UNSEEN_RULE.into());
         s.connections.own_editing = true;
     });
     assert!(rt.find("own-detach").is_some());
@@ -794,7 +799,7 @@ fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_h
 fn a_conversation_that_shares_its_id_with_a_listed_one_says_what_the_gateway_cant_tell() {
     let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let mut rt = scene_with("connections", (1280.0, 1400.0), with_unseen_sharing_its_id);
-    let key = format!("conversation-{UNSEEN}");
+    let key = UNSEEN_ROW.to_owned();
     let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key.as_str())).unwrap();
     let inside: Vec<String> = rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.text).collect();
     for say in ["Shares its id with a listed conversation", "own environment", "control", "fake-reviews", "5b2c8d17"] {
@@ -824,8 +829,8 @@ fn a_conversation_that_shares_its_id_with_a_listed_one_says_what_the_gateway_can
 fn right_clicking_a_conversation_not_seen_offers_detach_and_nothing_that_attaches() {
     for sharing in [false, true] {
         let mut rt = scene_with("connections", (1280.0, 1400.0), |s| unseen_on_research(s, sharing));
-        right_click(&mut rt, &format!("conversation-{UNSEEN}"));
-        assert_eq!(menu_target(&rt), Some(Target::Conversation(UNSEEN.into())));
+        right_click(&mut rt, UNSEEN_ROW);
+        assert_eq!(menu_target(&rt), Some(Target::Unseen(UNSEEN_RULE.into())));
         let items: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k.starts_with("menu-conversation-")).collect();
         assert_eq!(items, ["menu-conversation-open", "menu-conversation-detach", "menu-conversation-copy-id"], "sharing {sharing}");
         rt.click("menu-conversation-open");
@@ -836,6 +841,49 @@ fn right_clicking_a_conversation_not_seen_offers_detach_and_nothing_that_attache
     }
 }
 
+/// A conversation the gateway has seen on the connection can carry the id a rule there names
+/// for another conversation (the connection's own client, where its conversation is named like
+/// the connection). The two are two rows: each opens its own level and its own menu, and the
+/// unseen one's rule can be detached.
+#[test]
+fn a_conversation_not_seen_and_a_seen_one_of_the_same_id_are_two_rows() {
+    let shared = |s: &mut State| {
+        use mirage_app::model::UnseenConversation;
+        let research = s.connections.routing.connections.iter_mut().find(|c| c.name == "research").unwrap();
+        let id = research.conversations[0].conversation.id.clone();
+        let mut rule = unseen_rule(Some("research"));
+        rule.session = Some(id.clone());
+        research.unseen.push(UnseenConversation { id, connection: Some("research".into()), rule, seen_elsewhere: true });
+    };
+    let mut rt = scene_with("connections", (1280.0, 1400.0), shared);
+    assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
+    let id = rt.state.connections.routing.connection("research").unwrap().conversations[0].conversation.id.clone();
+    let seen = format!("conversation-{id}");
+
+    right_click(&mut rt, UNSEEN_ROW);
+    assert_eq!(menu_target(&rt), Some(Target::Unseen(UNSEEN_RULE.into())));
+    let items: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k.starts_with("menu-conversation-")).collect();
+    assert_eq!(items, ["menu-conversation-open", "menu-conversation-detach", "menu-conversation-copy-id"]);
+    rt.click("menu-conversation-open");
+    rt.frame(DT);
+    assert_eq!((rt.state.connections.conversation.as_deref(), rt.state.connections.unseen.as_deref()), (Some(id.as_str()), Some(UNSEEN_RULE)));
+    assert!(rt.find("own-detach").is_some() && rt.find("conversation-unseen").is_some() && rt.find("conversation-tabs").is_none(), "its own level, not the seen one's");
+
+    let mut rt = scene_with("connections", (1280.0, 1400.0), shared);
+    rt.click(UNSEEN_ROW);
+    rt.frame(DT);
+    assert!(rt.find("conversation-unseen").is_some() && rt.find("conversation-tabs").is_none());
+
+    let mut rt = scene_with("connections", (1280.0, 1400.0), shared);
+    rt.click(&seen);
+    rt.frame(DT);
+    assert_eq!((rt.state.connections.conversation.as_deref(), rt.state.connections.unseen.as_deref()), (Some(id.as_str()), None));
+    assert!(rt.find("conversation-tabs").is_some() && rt.find("conversation-unseen").is_none(), "the seen one's level");
+    let mut rt = scene_with("connections", (1280.0, 1400.0), shared);
+    right_click(&mut rt, &seen);
+    assert_eq!(menu_target(&rt), Some(Target::Conversation(id)));
+}
+
 /// The row of a conversation not seen is one of the list's rows to the keyboard, and the button
 /// that detaches its environment is a Tab away once it is open. Tab reaches nothing that attaches.
 #[test]
@@ -844,10 +892,10 @@ fn the_keyboard_reaches_a_conversation_not_seen_and_its_detach() {
     let rows = row_keys(&rt, "conversation-rows");
     tab_to(&mut rt, &rows[0], 40);
     press(&mut rt, rune::Key::End);
-    assert_eq!(focused_key(&rt), format!("conversation-{UNSEEN}"), "End moves to the last row");
+    assert_eq!(focused_key(&rt), UNSEEN_ROW.to_owned(), "End moves to the last row");
     assert!(focused(&rt).is_some_and(|e| e.focus_visible));
     press_with(&mut rt, rune::Key::Function(10), rune::Mods { shift: true, ..rune::Mods::default() });
-    assert_eq!(menu_target(&rt), Some(Target::Conversation(UNSEEN.into())), "Shift+F10 opens its menu");
+    assert_eq!(menu_target(&rt), Some(Target::Unseen(UNSEEN_RULE.into())), "Shift+F10 opens its menu");
     press(&mut rt, rune::Key::Escape);
     press(&mut rt, rune::Key::Enter);
     assert_eq!(rt.state.connections.conversation.as_deref(), Some(UNSEEN), "Return opens it");
@@ -880,6 +928,7 @@ fn a_conversation_not_seen_passes_the_accessibility_audit_in_the_list_and_open()
                 let rt = scene_in("connections", dark, size, |s| {
                     unseen_on_research(s, sharing);
                     s.connections.conversation = open.then(|| UNSEEN.to_owned());
+                    s.connections.unseen = open.then(|| UNSEEN_RULE.to_owned());
                 });
                 assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
                 assert!(audit(&rt, "connections").is_empty(), "dark {dark} {size:?} open {open} sharing {sharing}: {:?}", audit(&rt, "connections"));

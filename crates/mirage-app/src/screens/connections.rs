@@ -40,7 +40,7 @@ mod conversation;
 mod eval;
 mod setup;
 
-pub use conversation::{ConversationTab, conversation_menu, select_conversation};
+pub use conversation::{ConversationTab, conversation_menu, select_conversation, select_unseen, unseen_menu};
 use conversation::{conversation_level, conversations_panel, leave_conversation_state, unseen_level};
 pub use eval::EvalHistory;
 use eval::run_new_eval;
@@ -59,8 +59,7 @@ pub fn refresh(s: &mut State) {
     let (selected, conversation) = (s.connections.selected.clone(), s.connections.conversation.clone());
     let asked = (selected.clone(), conversation.clone());
     // A conversation the gateway has no row for has no transcript to ask for.
-    let unseen = conversation.as_deref().is_some_and(|id| unseen_row(s, id).is_some());
-    let transcript = !unseen && s.connections.tab == ConversationTab::Transcript;
+    let transcript = s.connections.unseen.is_none() && s.connections.tab == ConversationTab::Transcript;
     let used_before = selected.as_deref().map(|n| conversation_count(s, n));
     s.net(
         move |b| {
@@ -117,10 +116,16 @@ pub fn refresh(s: &mut State) {
             // its transcript isn't asked for again and its eval form doesn't linger.
             if let Some(id) = s.connections.conversation.clone()
                 && s.connections.status.is_some()
-                && conversation_row(s, &id).is_none()
-                && unseen_row(s, &id).is_none()
             {
-                leave_conversation_state(s);
+                let seen = conversation_row(s, &id).and_then(|x| x.route.as_ref().filter(|_| x.own_rule())).map(|r| r.rule.id.clone());
+                match s.connections.unseen.clone() {
+                    Some(_) if unseen_shown(s).is_some() => {}
+                    // Seen again: its row has taken the unseen one's place, with the same rule.
+                    Some(rule) if seen.as_deref() == Some(rule.as_str()) => s.connections.unseen = None,
+                    Some(_) => leave_conversation_state(s),
+                    None if conversation_row(s, &id).is_none() => leave_conversation_state(s),
+                    None => {}
+                }
             }
         },
     );
@@ -226,10 +231,16 @@ fn conversation_row<'a>(s: &'a State, id: &str) -> Option<&'a ConversationRow> {
     conversations_of(s).iter().find(|x| x.conversation.id == id)
 }
 
-/// Conversation `id` of the selected connection, where the gateway knows it only by the
-/// environment attached to it. A seen conversation of that id comes first.
-fn unseen_row<'a>(s: &'a State, id: &str) -> Option<&'a UnseenConversation> {
-    conversation_row(s, id).is_none().then(|| unseen_of(s).iter().find(|x| x.id == id)).flatten()
+/// The conversation of the selected connection that rule `rule` names and the gateway has no
+/// row for. It goes by the rule and not by the conversation's id, which a conversation the
+/// gateway has seen can share.
+fn unseen_row<'a>(s: &'a State, rule: &str) -> Option<&'a UnseenConversation> {
+    unseen_of(s).iter().find(|x| x.rule.id == rule)
+}
+
+/// The unseen conversation drilled into, while the gateway still lists it.
+fn unseen_shown(s: &State) -> Option<&UnseenConversation> {
+    s.connections.unseen.as_deref().and_then(|rule| unseen_row(s, rule))
 }
 
 /// What is on screen when an action is asked for: the connection and the conversation shown. An
@@ -532,11 +543,12 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         return body.child(ui::muted(k, "Pick a connection on the left, or make one."));
     };
     let conversations = conversations_of(s);
-    if let Some(x) = c.conversation.as_deref().and_then(|id| conversation_row(s, id)) {
+    if c.unseen.is_some() {
+        if let Some(x) = unseen_shown(s) {
+            return unseen_level(s, k, body, &selected, x);
+        }
+    } else if let Some(x) = c.conversation.as_deref().and_then(|id| conversation_row(s, id)) {
         return conversation_level(s, k, layer, body, &selected, x);
-    }
-    if let Some(x) = c.conversation.as_deref().and_then(|id| unseen_row(s, id)) {
-        return unseen_level(s, k, body, &selected, x);
     }
     let every = selected == EVERY_CLIENT;
     let rule = selected_rule(s);

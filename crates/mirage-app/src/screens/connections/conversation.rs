@@ -39,8 +39,21 @@ impl Choice for ConversationTab {
 
 /// Drills into conversation `id` of the connection shown.
 pub fn select_conversation(s: &mut State, id: &str) {
+    open(s, id, None);
+}
+
+/// Drills into the conversation rule `rule` names on the connection shown, which the gateway
+/// has no row for.
+pub fn select_unseen(s: &mut State, rule: &str) {
+    if let Some(id) = unseen_row(s, rule).map(|x| x.id.clone()) {
+        open(s, &id, Some(rule));
+    }
+}
+
+fn open(s: &mut State, id: &str, unseen: Option<&str>) {
     let c = &mut s.connections;
     c.conversation = Some(id.to_owned());
+    c.unseen = unseen.map(str::to_owned);
     c.transcript = None;
     c.expanded.clear();
     c.events.clear();
@@ -63,6 +76,7 @@ fn leave_conversation(s: &mut State) {
 pub(super) fn leave_conversation_state(s: &mut State) {
     let c = &mut s.connections;
     c.conversation = None;
+    c.unseen = None;
     c.transcript = None;
     c.expanded.clear();
     c.events.clear();
@@ -174,9 +188,10 @@ impl Unseen {
 }
 
 /// The row of a conversation with an environment of its own that the gateway has no row for:
-/// what it reads in place of the counts a seen one has, and the same key and way in.
+/// what it reads in place of the counts a seen one has. Its key, its menu and its way in go by
+/// its rule, since a conversation the gateway has seen can carry the same id on this connection.
 fn unseen_item(k: &Kit, x: &UnseenConversation) -> Item {
-    let id = x.id.clone();
+    let rule = x.rule.id.clone();
     let title = Unseen::of(x).title;
     let tags = row()
         .gap(6.0)
@@ -185,12 +200,12 @@ fn unseen_item(k: &Kit, x: &UnseenConversation) -> Item {
         .child(ui::web_badge(k, x.rule.variant.as_str()))
         .child(ui::faint(k, short_name(&x.rule.environment).to_owned()).shrink().truncate());
     let trailing = row().gap(8.0).items_center().child(ui::mono(k, short_id(&x.id))).child(ui::faint(k, "›").a11y_hidden());
-    Item::new(x.id.clone(), format!("conversation-{}", x.id), title)
+    Item::new(format!("unseen-{rule}"), format!("unseen-{rule}"), title)
         .primary_el(text(title).font(k.ty.ui).color(k.c.text_muted).shrink().truncate())
         .trailing(trailing)
         .secondary_el(tags)
-        .on_select(move |s: &mut State| select_conversation(s, &id))
-        .menu_on(Target::Conversation(x.id.clone()))
+        .on_select(move |s: &mut State| select_unseen(s, &rule))
+        .menu_on(Target::Unseen(x.rule.id.clone()))
 }
 
 pub(super) fn conversations_panel(k: &Kit, conversations: &[ConversationRow], unseen: &[UnseenConversation], every: bool) -> El {
@@ -225,7 +240,7 @@ pub(super) fn conversations_panel(k: &Kit, conversations: &[ConversationRow], un
 /// A conversation's right-click menu: what its level offers, which each item opens first so its
 /// result shows there. `None` once the connection shown no longer lists it.
 pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
-    let Some(x) = conversation_row(s, id) else { return unseen_menu(s, id, menu) };
+    let x = conversation_row(s, id)?;
     let own_rule = x.route.as_ref().filter(|_| x.own_rule()).map(|r| r.rule.id.clone());
     let at = |f: fn(&mut State)| {
         let id = id.to_owned();
@@ -257,12 +272,13 @@ pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     Some(menu)
 }
 
-/// The right-click menu of a conversation the gateway has no row for: Open, Detach and its id.
-/// Nothing in it attaches, and there is nothing said to make an eval of or copy.
-fn unseen_menu(s: &State, id: &str, menu: Menu) -> Option<Menu> {
-    let x = unseen_row(s, id)?;
-    let (open, rule) = (id.to_owned(), x.rule.id.clone());
-    let menu = menu.item(act("Open", "conversation-open", move |s| select_conversation(s, &open))).item(act("Detach environment", "conversation-detach", move |s| {
+/// The right-click menu of the conversation rule `rule` names, which the gateway has no row
+/// for: Open, Detach and its id. Nothing in it attaches, and there is nothing said to make an
+/// eval of or copy. `None` once the connection shown no longer lists it.
+pub fn unseen_menu(s: &State, rule: &str, menu: Menu) -> Option<Menu> {
+    let x = unseen_row(s, rule)?;
+    let (open, rule) = (rule.to_owned(), rule.to_owned());
+    let menu = menu.item(act("Open", "conversation-open", move |s| select_unseen(s, &open))).item(act("Detach environment", "conversation-detach", move |s| {
         let then = Fallback::of(s).detached().to_owned();
         detach(s, shown_now(s), Some(rule.clone()), then)
     }));

@@ -26,6 +26,9 @@ pub enum Target {
     Run(String),
     /// A gateway conversation of the connection shown, by id.
     Conversation(String),
+    /// A conversation of the connection shown that the gateway has no row for, by the id of the
+    /// rule that names it.
+    Unseen(String),
     /// A planted page of an environment, by URL.
     Page { environment: String, url: String },
     /// A tool call in a transcript.
@@ -100,6 +103,7 @@ fn open_menu(s: &State) -> Option<Menu> {
         Target::Environment(name) => environments::menu(s, name, menu),
         Target::Run(file) => runs::menu(s, file, menu),
         Target::Conversation(id) => connections::conversation_menu(s, id, menu),
+        Target::Unseen(rule) => connections::unseen_menu(s, rule, menu),
         Target::Page { environment, url } => environments::page_menu(s, environment, url, menu),
         Target::Call { function, target, result } => Some(call_menu(function, target, result.as_deref(), menu)),
         Target::Message(id) => chat::message_menu(s, id, menu),

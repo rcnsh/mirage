@@ -157,6 +157,10 @@ pub struct ConnectionsScreen {
     pub actions: MenuState,
     /// The conversation drilled into: the detail shows it instead of its connection.
     pub conversation: Option<String>,
+    /// The id of the rule that names the conversation drilled into, when the gateway has no row
+    /// for it. A conversation the gateway has seen can carry the same id, so the id alone doesn't
+    /// say which of the two is open.
+    pub unseen: Option<String>,
     pub transcript: Option<Result<Vec<Message>, String>>,
     /// The web log of the conversation shown.
     pub events: Vec<WebLogEntry>,
@@ -370,6 +374,7 @@ impl State {
                 selected: None,
                 actions: MenuState::default(),
                 conversation: None,
+                unseen: None,
                 transcript: None,
                 events: Vec::new(),
                 tab: Default::default(),
