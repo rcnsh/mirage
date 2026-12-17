@@ -795,6 +795,25 @@ fn two_searches_named_for_one_script_keep_ids_of_their_own() {
 }
 
 #[test]
+fn a_made_up_id_is_never_given_twice() {
+    // An id Codex gave is one the reader made up for an earlier repeat.
+    let call = |id: &str| json!({"type": "item.completed", "item": {"id": "i", "type": "web_search", "call_id": id, "query": "q", "action": {"type": "search", "query": "q"}, "results": []}});
+    let (out, ..) = read(vec![(vec![], call("x")), (vec![], call("x")), (vec![], call("x-2")), (vec![], call("x")), (vec![], call("x-2"))]);
+    let ids: Vec<String> = out
+        .iter()
+        .filter_map(|message| match message {
+            ChatMessage::Assistant(m) => Some(m.tool_calls.as_ref().unwrap()[0].id.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut unique = ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), ids.len(), "{ids:?}");
+    assert_eq!(ids[..2], ["x", "x-2"], "a first use keeps Codex's id, and a repeat its suffix");
+}
+
+#[test]
 fn commentary_with_no_call_after_it_is_a_message_of_its_own() {
     let (out, ..) = read(vec![(vec![], event(said("Thinking it over.", "commentary"))), (vec![], event(said("Here it is.", "final_answer"))), (vec![], event(completed()))]);
     let texts: Vec<String> = out.iter().map(ChatMessage::text).collect();

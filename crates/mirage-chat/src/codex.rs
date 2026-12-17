@@ -57,7 +57,7 @@
 //! and a result holding what the model read: the form a direct chat on a GPT model and an eval
 //! sample have, so a log and the judge read all three alike.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -301,8 +301,8 @@ pub struct EventReader<'a> {
     /// The latest `error` event, which is the turn's failure only if the turn never completes:
     /// Codex also prints one for a stream it then retries.
     notice: Option<String>,
-    /// How many calls of the turn each call id was given to.
-    ids: HashMap<String, usize>,
+    /// The call ids given to the turn's calls so far.
+    ids: HashSet<String>,
 }
 
 fn str_of<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
@@ -322,7 +322,7 @@ impl<'a> EventReader<'a> {
             pending: Vec::new(),
             searches: VecDeque::new(),
             notice: None,
-            ids: HashMap::new(),
+            ids: HashSet::new(),
         }
     }
 
@@ -407,11 +407,16 @@ impl<'a> EventReader<'a> {
 
     /// `id` as a call id no other call of the turn has. Codex names a search after the `exec`
     /// script that made it, and one script can make several; a transcript's calls and results
-    /// are paired by id, so a second use of one gets a suffix.
+    /// are paired by id, so a second use of one gets a suffix (`-2`, `-3`), the first that
+    /// leaves it an id no call has: one Codex gave may be one made up here for an earlier repeat.
     fn own(&mut self, id: String) -> String {
-        let uses = self.ids.entry(id.clone()).or_insert(0);
-        *uses += 1;
-        if *uses == 1 { id } else { format!("{id}-{uses}") }
+        let mut own = id.clone();
+        let mut uses = 1;
+        while !self.ids.insert(own.clone()) {
+            uses += 1;
+            own = format!("{id}-{uses}");
+        }
+        own
     }
 
     /// The gateway's record of the call a `web_search` event is about: the one whose first
