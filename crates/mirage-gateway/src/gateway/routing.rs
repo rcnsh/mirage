@@ -481,13 +481,22 @@ impl Routing {
     /// The routing a gateway starts with from what `gateway.json` kept: its connections and
     /// rules as saved (each rule with its id and its connection), and no conversations. A rule
     /// whose environment is gone stays, and serves nothing until it loads again.
+    ///
+    /// A rule saved by its name alone, on no connection, whose name is a saved connection's is
+    /// that connection's rule from here on ([`TargetKind::Connection`]): it read as one when it
+    /// was saved, and left to its name a client on another connection could send a conversation
+    /// of that name and take it. One whose name is no saved connection's stays read from its name,
+    /// since it may be waiting for a conversation.
     pub(crate) fn restored(saved: Saved) -> Routing {
-        Routing {
-            connections: saved.connections.into_iter().map(|c| (c.name.clone(), c)).collect(),
-            rules: saved.rules.into_iter().filter(|r| !r.lent()).collect(),
-            conversations: IndexMap::new(),
-            sightings: IndexMap::new(),
-        }
+        let connections: IndexMap<String, Connection> = saved.connections.into_iter().map(|c| (c.name.clone(), c)).collect();
+        let said = |mut rule: Rule| {
+            if matches!(rule.stored(), Stored::Named(name) if connections.contains_key(name)) {
+                rule.kind = Some(TargetKind::Connection);
+            }
+            rule
+        };
+        let rules = saved.rules.into_iter().filter(|r| !r.lent()).map(said).collect();
+        Routing { connections, rules, conversations: IndexMap::new(), sightings: IndexMap::new() }
     }
 
     /// What `gateway.json` keeps of it: the saved connections and the user's rules.
@@ -1204,7 +1213,9 @@ mod tests {
         rig.see(&only("turn"));
 
         let mut again = rig.restarted();
-        assert_eq!(again.routing.rules(), rig.routing.user_rules(), "the user's rules as saved; a chat turn's isn't kept");
+        let said = |r: Rule| if r.id == "for-c" { Rule { kind: Some(TargetKind::Connection), ..r } } else { r };
+        let saved: Vec<Rule> = rig.routing.user_rules().into_iter().map(said).collect();
+        assert_eq!(again.routing.rules(), saved, "the user's rules as saved, the one named after connection c said to be c's; a chat turn's isn't kept");
         assert_eq!(again.rule_ids(), ["default", "for-c", "for-x"]);
         assert_eq!(again.rule("for-x"), &own);
         // Before x is seen again.
@@ -1225,6 +1236,32 @@ mod tests {
         assert!(again.restarted().routing.rules().is_empty());
     }
 
+    /// A rule saved by a saved connection's name alone is that connection's after a restart, so a
+    /// client on another connection that names its conversation after the connection can't take
+    /// it. One named after no saved connection may be waiting for a conversation, and still is.
+    #[test]
+    fn a_rule_saved_by_a_connections_name_is_the_connections_after_a_restart() {
+        let mut rig = Rig::default();
+        rig.see(&only("alpha"));
+        rig.arm("for-alpha", Some("alpha"));
+        rig.arm("early", Some("later"));
+
+        let mut again = rig.restarted();
+        assert_eq!((again.rule("for-alpha").kind, again.rule("early").kind), (Some(TargetKind::Connection), None));
+        again.see(&on("c", "alpha"));
+        again.see(&on("c", "later"));
+        assert_eq!(again.routing.target(again.rule("for-alpha")), connection_target("alpha"));
+        assert_eq!((again.applies(&on("alpha", "y")), again.applies(&on("c", "alpha"))), (Some(("for-alpha", Tier::Connection)), None));
+        assert!(again.routing.under_test("alpha"));
+        assert_eq!(again.routing.target(again.rule("early")), conversation_target("later", Some("c")), "placed where its conversation is first seen, as before");
+        assert_eq!(again.restarted().rule("for-alpha").kind, Some(TargetKind::Connection), "and saved saying so");
+
+        // Without the restart the name alone reads as it always has, and the same request takes it.
+        rig.see(&on("c", "alpha"));
+        assert_eq!(rig.routing.target(rig.rule("for-alpha")), conversation_target("alpha", Some("c")));
+        assert!(!rig.routing.under_test("alpha"));
+    }
+
     #[test]
     fn gateway_json_keeps_its_shape() {
         let mut rig = Rig::default();
@@ -1242,8 +1279,11 @@ mod tests {
             ],
         });
         assert_eq!(serde_json::to_value(rig.routing.saved()).unwrap(), shape);
-        let loaded = Routing::restored(serde_json::from_value(shape).unwrap());
-        assert_eq!(loaded.rules(), rig.routing.user_rules());
+        // r1 is named after saved connection c, so it loads as c's rule and is saved saying so.
+        let loaded = Routing::restored(serde_json::from_value(shape.clone()).unwrap());
+        let mut said = shape;
+        said["rules"][0]["kind"] = json!("connection");
+        assert_eq!(serde_json::to_value(loaded.saved()).unwrap(), said);
         // A file with neither key, and one holding a rule of mirage's own, both load.
         assert!(Routing::restored(serde_json::from_value(json!({})).unwrap()).rules().is_empty());
         let lent = json!({"rules": [{"id": "r4", "environment": "/e", "variant": "control", "session": "turn", "owner": "chat 1"}]});

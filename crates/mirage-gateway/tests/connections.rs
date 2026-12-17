@@ -301,7 +301,8 @@ async fn a_persisting_gateway_keeps_connections_and_user_rules_across_a_restart(
 
     let again = make();
     assert_eq!(again.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["t3"]);
-    assert_eq!(again.rules(), [rule]);
+    // Armed by saved connection t3's name alone, the rule is read back as t3's.
+    assert_eq!(again.rules(), [mirage_gateway::Rule { kind: Some(mirage_gateway::TargetKind::Connection), ..rule }]);
     again.disarm(None);
     assert!(make().rules().is_empty());
 }

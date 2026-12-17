@@ -235,9 +235,11 @@ mod tests {
         seen(&gw, "c", "x");
         let own = gw.arm(env.path(), Control, Some("x"), None).unwrap();
         assert_eq!(own.connection.as_deref(), Some("c"), "a conversation seen on c");
-        let rules = vec![own.clone(), gw.arm(env.path(), Tampered, Some("c"), None).unwrap(), gw.arm(env.path(), Tampered, None, None).unwrap()];
+        let mut rules = vec![own.clone(), gw.arm(env.path(), Tampered, Some("c"), None).unwrap(), gw.arm(env.path(), Tampered, None, None).unwrap()];
         gw.arm(env.path(), Tampered, Some("turn"), Some("chat 1")).unwrap(); // mirage's own: not kept
         drop(gw);
+        // Armed by saved connection c's name alone, it is read back as c's rule.
+        rules[1].kind = Some(crate::gateway::TargetKind::Connection);
 
         assert_eq!(saved_rules(home.path()), rules, "what a reader with no gateway running is told");
         let again = persisting(home.path());
