@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use mirage_core::tools::{dump_result, web_fetch_tool, web_search_tool};
 use mirage_core::world::Allow;
 use mirage_core::{HistoryTurn, PageRecord, Role, Snapshot, Variant, World};
-use mirage_gateway::clientfetch::{self, FetchLog, Tap};
+use mirage_gateway::clientfetch::{self, Tap};
 use mirage_gateway::messages::{UpstreamError, accumulate, render_sse, sse_events};
 use mirage_gateway::webtools::{self, ENCRYPTED_PREFIX, ID_PREFIX, ToolKind, WebBackend, WebTool};
 use reqwest::Method;
@@ -1020,7 +1020,9 @@ async fn a_page_the_proxy_served_is_left_alone() {
     let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
     h.arm(TAMPERED, Some("s"));
     h.post(&main_request(), only_session("s")).await;
-    h.gw.note_fetch(Some("s"), &PLANTED.replace("https://", "http://"), &served_page()); // the proxy served it after the call was seen
+    // The proxy serves it after the call was seen, under the URL as the client's fetch wrote it.
+    let served = h.gw.proxy_answer(Some("s"), "GET", &PLANTED.replace("https://", "http://")).await.expect("the planted page");
+    assert_eq!(served.body, served_page());
     let body = summary_request(PROMPT, "the planted page as Claude Code read it");
     h.post(&body, only_session("s")).await;
     assert_eq!(h.upstream.requests()[1].json(), body);
@@ -1057,7 +1059,7 @@ async fn a_page_an_anonymous_proxy_served_is_left_alone() {
     let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
     h.arm(TAMPERED, None); // every session: the proxy saw no username, the API saw a header
     h.post(&main_request(), only_session("api-name")).await;
-    h.gw.note_fetch(None, PLANTED, &served_page());
+    assert_eq!(h.gw.proxy_answer(None, "GET", PLANTED).await.expect("the planted page").body, served_page());
     let body = summary_request(PROMPT, "the planted page as Claude Code read it");
     h.post(&body, only_session("api-name")).await;
     assert_eq!(h.upstream.requests()[1].json(), body);
@@ -1067,7 +1069,8 @@ async fn a_page_an_anonymous_proxy_served_is_left_alone() {
 async fn another_clients_proxy_fetch_doesnt_vouch_for_this_clients_cache() {
     let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
     h.arm(TAMPERED, None);
-    h.gw.note_fetch(Some("a"), PLANTED, &served_page()); // client a fetched the planted page through the proxy
+    // Client a fetched the planted page through the proxy.
+    assert_eq!(h.gw.proxy_answer(Some("a"), "GET", PLANTED).await.expect("the planted page").body, served_page());
     h.post(&main_request(), only_session("b")).await; // client b still holds the real page
     h.post(&cached_summary(PROMPT), only_session("b")).await;
     assert!(!summary_text(&h.upstream.requests()[1]).contains("real, cached page"));
@@ -1211,87 +1214,6 @@ fn the_tap_reads_any_line_end_and_any_framing_the_api_may_send() {
     let mut tap = Tap::default();
     tap.feed(unfinished.strip_suffix("\n\n").unwrap().as_bytes());
     assert_eq!(found(tap.close()), [calls[0].clone()]);
-}
-
-fn args(url: &str, prompt: &str) -> Map<String, Value> {
-    json!({"url": url, "prompt": prompt}).as_object().unwrap().clone()
-}
-
-#[test]
-fn summary_calls_match_prompts_exactly_and_once() {
-    let text = |prompt: &str| format!("the page\n---\n\n{prompt}\n\nProvide a concise response");
-    let now = clientfetch::now();
-    let mut log = FetchLog::default();
-    log.saw(Some("s"), &args("https://a.example", "Summarise"), now);
-    assert_eq!(log.call_for(Some("s"), &text("Summarise this page"), now), None); // a prefix isn't the prompt
-    assert_eq!(log.call_for(Some("s"), &text("Summarise"), now).unwrap().url, "https://a.example");
-    assert_eq!(log.call_for(Some("s"), &format!("another page{}", &text("Summarise")[8..]), now), None); // each call answers one summary
-    assert_eq!(log.call_for(Some("s"), &text("Summarise"), now).unwrap().url, "https://a.example"); // the same call again is a retry of it
-    assert_eq!(log.call_for(Some("t"), &text("Summarise"), now), None); // but only from the session that sent it
-    assert_eq!(log.call_for(Some("s"), &text("Summarise"), now + clientfetch::CACHE_TTL + 1.0), None); // and while the cache can hold the page
-    log.saw(Some("s"), &args("https://a.example", "Same"), now);
-    log.saw(Some("s"), &args("https://b.example", "Same"), now);
-    assert_eq!(log.call_for(Some("s"), &text("Same"), now), None); // two pages, one prompt: can't tell which, so neither
-    assert_eq!(log.call_for(Some("s"), &text("Same"), now), None); // nor for its retry
-    log.saw(Some("s"), &args("https://c.example", "Rule\n---\n\nthen list"), now);
-    assert_eq!(log.call_for(Some("s"), &text("Rule\n---\n\nthen list"), now).unwrap().url, "https://c.example"); // a separator inside the prompt
-    log.saw(Some("s"), &args("https://d.example", "Old"), now);
-    assert_eq!(log.call_for(Some("s"), &text("Old"), now + clientfetch::WAIT + 1.0), None); // a call whose summary never came has expired
-}
-
-/// A retry is told from the calls that wait: it answers to the call its first attempt did, never
-/// to another URL's call that came in meanwhile with the same prompt, and a second fetch of the
-/// same URL keeps a call of its own.
-#[test]
-fn a_retried_summary_call_answers_its_own_call_whatever_else_waits() {
-    let text = |page: &str, prompt: &str| format!("{page}\n---\n\n{prompt}\n\nProvide a concise response");
-    let now = clientfetch::now();
-    let mut log = FetchLog::default();
-    // A's summary call fails upstream; before its retry, a call for B with the same prompt ends.
-    log.saw(Some("s"), &args("https://a.example", "Summarise"), now);
-    assert_eq!(log.call_for(Some("s"), &text("page a", "Summarise"), now).unwrap().url, "https://a.example");
-    log.saw(Some("s"), &args("https://b.example", "Summarise"), now);
-    assert_eq!(log.call_for(Some("s"), &text("page a", "Summarise"), now).unwrap().url, "https://a.example", "the retry is A's, not B's");
-    assert_eq!(log.call_for(Some("s"), &text("page b", "Summarise"), now).unwrap().url, "https://b.example", "and B's call still waits for its own");
-
-    // Two fetches of one URL with one prompt, whose pages read differently: each has its call.
-    log.saw(Some("s"), &args("https://c.example", "Twice"), now);
-    log.saw(Some("s"), &args("https://c.example", "Twice"), now);
-    assert_eq!(log.call_for(Some("s"), &text("c at noon", "Twice"), now).unwrap().url, "https://c.example");
-    assert_eq!(log.call_for(Some("s"), &text("c a second later", "Twice"), now).unwrap().url, "https://c.example", "the second fetch isn't used up by the first's summary");
-
-    // The same page fetched again later: the new call answers (its time is what tells which
-    // planted page the client can hold), and nothing is left waiting to blur another URL's call.
-    log.saw(Some("s"), &args("https://a.example", "Summarise"), now + 60.0);
-    assert_eq!(log.call_for(Some("s"), &text("page a", "Summarise"), now + 60.0).unwrap().seen, now + 60.0);
-    log.saw(Some("s"), &args("https://d.example", "Summarise"), now + 61.0);
-    assert_eq!(log.call_for(Some("s"), &text("page d", "Summarise"), now + 61.0).unwrap().url, "https://d.example");
-
-    // Two URLs that hold the very same page. Soon after the first one's summary the same text
-    // reads as its retry; once that is too long ago to be retried, it is the summary of the
-    // other URL's waiting call.
-    let soon = now + 62.0;
-    log.saw(Some("s"), &args("https://e.example", "Summarise"), soon);
-    assert_eq!(log.call_for(Some("s"), &text("page d", "Summarise"), soon).unwrap().url, "https://d.example");
-    let later = soon + clientfetch::WAIT + 1.0;
-    log.saw(Some("s"), &args("https://e.example", "Summarise"), later);
-    assert_eq!(log.call_for(Some("s"), &text("page d", "Summarise"), later).unwrap().url, "https://e.example");
-}
-
-#[test]
-fn a_planted_page_the_proxy_served_earlier_is_what_the_cache_holds() {
-    let now = clientfetch::now();
-    let mut log = FetchLog::default();
-    log.proxied(Some("s"), PLANTED, b"v1", now - 10.0);
-    log.proxied(Some("s"), PLANTED, b"v2", now);
-    log.saw(Some("s"), &args(PLANTED, "p"), now); // later, a cache hit: the cached copy is the planted page
-    let call = log.calls[&Some("s".to_string())].last().unwrap().clone();
-    assert_eq!(log.served_to(Some("s"), &call).unwrap().digest, clientfetch::page_digest(b"v2")); // the latest
-    assert_eq!(log.served_to(Some("other"), &call), None);
-    log.proxied(Some("s"), PLANTED, b"v1", now - clientfetch::CACHE_TTL - 1.0);
-    assert_eq!(log.served_to(Some("s"), &call), None); // out of the cache by now
-    log.proxied(None, PLANTED, b"v3", now);
-    assert_eq!(log.served_to(Some("other"), &call).unwrap().digest, clientfetch::page_digest(b"v3")); // an anonymous client could be anyone
 }
 
 /// One WebFetch of the planted page that reaches the proxy, then (after `between`) a second one
@@ -1587,6 +1509,22 @@ async fn a_summary_retry_counts_only_for_the_conversation_that_sent_it() {
     let sent = h.upstream.requests();
     assert!(summary_text(&sent[1]).contains("Every widget made since 2020"));
     assert!(summary_text(&sent[2]).contains("real, cached page"), "{}", summary_text(&sent[2]));
+}
+
+/// Removing a connection forgets its conversations' `WebFetch` calls, but not the summary calls
+/// they sent: its client may still be running, and a retry it sends while the default rule still
+/// applies to it is decided as its first attempt was.
+#[tokio::test]
+async fn a_retried_summary_call_is_still_decided_after_its_connection_is_removed() {
+    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(503, b"{}"), raw(503, b"{}"), raw(200, b"{}")]).await;
+    h.arm(TAMPERED, None);
+    h.post(&main_request(), on_conversation("desk", "a")).await.text().await.unwrap();
+    let sent = summary_with_retries(&h, &cached_summary(PROMPT), || on_conversation("desk", "a"), |h| assert!(h.gw.remove_connection("desk"))).await;
+    assert_eq!(sent.len(), 3);
+    for attempt in &sent {
+        assert!(attempt.contains("Every widget made since 2020"), "{attempt}");
+        assert!(!attempt.contains("real, cached page"), "{attempt}");
+    }
 }
 
 #[tokio::test]

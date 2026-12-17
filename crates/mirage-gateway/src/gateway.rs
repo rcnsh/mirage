@@ -1,21 +1,29 @@
-//! The gateway's shared state: its routing, each conversation's web, and the web log.
+//! The gateway's shared state: its routing, its WebFetch ledger, each conversation's web, and the
+//! web log.
 //!
 //! One [`Gateway`] backs both servers (the API gateway and the HTTPS proxy), so they share
 //! rules, worlds and the log. [`Gateway::start`] runs both and returns a [`GatewayHandle`].
 //!
-//! Who a request is from, what a rule targets and which rule applies is [`routing`]'s: this file
-//! asks it, under the one lock that also guards the webs and the WebFetch calls, so a connection
-//! is removed, a request noted and a lent web given back in one step each. Each conversation
-//! browses its own web and keeps its own log, so two threads on one connection never see each
-//! other's searches.
+//! Who a request is from, what a rule targets and which rule applies is [`routing`]'s. Which
+//! `WebFetch` call a proxy fetch or a summary call answers, and what a client's page cache holds,
+//! is the [`ledger`]'s. This file asks them, under the one lock that also guards the webs, so a
+//! connection is removed, a request noted and a lent web given back in one step each. Each
+//! question a server puts the ledger is answered in one hold of that lock, but for a proxy fetch
+//! that conversations on different webs all wait on, which takes a second
+//! ([`Gateway::proxy_fetch`]). The lock is never held while a web is read or a file written. It
+//! is also where the clock is read ([`now`]): routing and the ledger take the time as an
+//! argument. Each conversation browses its own web and keeps its own log, so two threads on one
+//! connection never see each other's searches.
 //!
-//! Its parts: [`routing`] (connections, conversations, rules and their targets), [`transcript`]
-//! (a conversation as text), [`persist`] (`gateway.json`), [`served`] (`served.json`: the planted
-//! pages clients may hold in their WebFetch cache) and [`lifecycle`] (starting the servers and
+//! Its parts: [`routing`] (connections, conversations, rules and their targets), [`ledger`]
+//! (WebFetch calls, what answered each, and what each client's cache holds), [`transcript`] (a
+//! conversation as text), [`persist`] (`gateway.json`), [`served`] (`served.json`: the ledger's
+//! served pages, kept across a restart) and [`lifecycle`] (starting the servers and
 //! stopping them).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use indexmap::IndexMap;
@@ -26,17 +34,19 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
 
-use crate::clientfetch::{self, FetchLog};
+use crate::clientfetch;
 use crate::home::token_path;
 use crate::webtools::{MAX_ITERATIONS, WebBackend};
 use mirage_core::os::resolve;
 
+mod ledger;
 mod lifecycle;
 mod persist;
 mod routing;
 mod served;
 mod transcript;
 
+use ledger::{Holds, Ledger, Pairing, Routed, SummaryCall};
 pub use lifecycle::GatewayHandle;
 pub(crate) use persist::PendingSave;
 pub use persist::{GatewayProblem, saved_rules};
@@ -194,7 +204,9 @@ struct State {
     worlds: IndexMap<WorldKey, WorldEntry>,
     /// Webs lent to a rule ([`Gateway::lend`]): every conversation it applies to browses that one web.
     lent: std::collections::HashMap<String, Arc<World>>,
-    fetches: FetchLog,
+    /// The WebFetch calls seen, what answered each, and what each client's page cache holds.
+    /// A persisting gateway keeps its served pages in `served.json` ([`served`]).
+    ledger: Ledger,
     /// Real pages being recorded on the side ([`Gateway::observing`]), by the rule whose web logs them.
     observing: std::collections::HashMap<String, usize>,
     proxy: Option<String>,
@@ -247,6 +259,11 @@ fn rule_id() -> String {
     hex::encode(rand::random::<[u8; 4]>())
 }
 
+/// Seconds since the epoch, as Python's `time.time()`: the time routing and the ledger are told.
+fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
 impl Gateway {
     /// A gateway's state without its servers (see [`Gateway::start`]).
     pub fn new(config: &GatewayConfig) -> Result<Arc<Self>, StartError> {
@@ -261,7 +278,7 @@ impl Gateway {
             persist = !matches!(problem, Some(GatewayProblem::NotSaving { .. }));
             loaded = problem;
             state.routing = Routing::restored(saved);
-            state.fetches.served.extend(served::load_served(&config.home, clientfetch::now()));
+            state.ledger.restore(now(), served::load_served(&config.home));
         }
         Ok(Arc::new_cyclic(|me| Gateway {
             me: me.clone(),
@@ -288,15 +305,6 @@ impl Gateway {
 
     pub(crate) fn arc(&self) -> Option<Arc<Gateway>> {
         self.me.upgrade()
-    }
-
-    /// Whether `who`'s model just asked to fetch `url`: a `WebFetch` call for it streamed past
-    /// within the last [`clientfetch::WAIT`] seconds.
-    pub fn asked_for(&self, who: &Who, url: &str) -> bool {
-        let now = clientfetch::now();
-        let key = clientfetch::cache_key(url);
-        let s = self.state();
-        s.fetches.calls.get(&who.key().map(str::to_string)).is_some_and(|calls| calls.iter().any(|c| now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == key))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -352,7 +360,7 @@ impl Gateway {
     /// caller [writes](Self::write) what this returns.
     pub(crate) fn note(&self, who: &Who, user_agent: &str, body: &Value) -> Option<PendingSave> {
         let mut s = self.state();
-        let noted = s.routing.note(who, clientfetch::now())?;
+        let noted = s.routing.note(who, now())?;
         let changed = noted.changed;
         let conversation = noted.conversation;
         if noted.first {
@@ -430,7 +438,7 @@ impl Gateway {
         crate::clientenv::check_session(name).map_err(|e| ArmError(e.to_string()))?;
         let (c, save) = {
             let mut s = self.state();
-            let c = s.routing.add_connection(name, clientfetch::now());
+            let c = s.routing.add_connection(name, now());
             (c, self.save(&mut s))
         };
         self.write(save);
@@ -438,14 +446,16 @@ impl Gateway {
     }
 
     /// Forget a connection, saved or only seen: its saved entry, the conversations seen on it with
-    /// their webs and logs, and the user's rules on it or on those conversations. Returns whether
-    /// there was anything. A client still running on it shows up again with its next request.
+    /// their webs, logs and WebFetch calls, and the user's rules on it or on those conversations.
+    /// Returns whether there was anything. A client still running on it shows up again with its
+    /// next request, and a summary call it sends again is still known for the call it answered
+    /// (the ledger's `forget`).
     pub fn remove_connection(&self, name: &str) -> bool {
         let (found, save) = {
             let mut s = self.state();
             let removed = s.routing.remove_connection(name);
             s.worlds.retain(|_, e| e.connection.as_deref() != Some(name));
-            s.fetches.calls.retain(|sid, _| !sid.as_ref().is_some_and(|sid| removed.conversations.contains(sid)));
+            s.ledger.forget(&removed.conversations);
             (removed.found, self.save(&mut s))
         };
         self.write(save);
@@ -531,95 +541,78 @@ impl Gateway {
         self.state().routing.conversations()
     }
 
-    /// Who the proxy is serving: `user` (the proxy URL's username) is a connection, and the
-    /// conversation is the one of its conversations that just asked to fetch `url` (the gateway
-    /// saw the WebFetch call stream past), else its only conversation.
-    pub fn proxy_who(&self, user: Option<&str>, url: &str) -> Who {
-        self.proxy_pick(user, url, false).unwrap_or_else(|_| Who::connection(user))
-    }
-
-    /// [`Gateway::proxy_who`] for a fetch the proxy is about to answer: the call it pairs with is
-    /// marked, so the next fetch of the same URL pairs with another conversation's call.
+    /// Whose a proxy fetch of `url` is, and which rule's web answers it: the one question the
+    /// proxy asks. `connection` is the proxy URL's username (`None`: an anonymous client), which
+    /// is all the proxy sees. The conversation is the ledger's answer ([`Ledger::pair`]), given
+    /// the conversations routing has seen on that connection and the rule that applies to each.
+    /// A fetch that hands over a page (`takes`: a `GET`) is paired with the call it is for; a
+    /// `HEAD` is paired with none.
     ///
-    /// Calls pair first in, first out among conversations that read the same web for the URL,
-    /// so each gets its fetch in its log. When conversations on different webs (different
-    /// rules) are both waiting on the URL, the proxy can't tell whose fetch this is: the
-    /// connection is all it sees. That is [`Ambiguous`], never a guess. A fetch after every call
-    /// is paired (a retry, a redirect back) goes with the latest call.
-    pub(crate) fn proxy_claim(&self, user: Option<&str>, url: &str) -> Result<Who, Ambiguous> {
-        self.proxy_pick(user, url, true)
+    /// It is answered in one hold of the lock ([`Gateway::paired_fetch`]), so routing and the
+    /// ledger are read at one moment. A `GET` that conversations on different webs all wait on
+    /// takes a second hold ([`Gateway::contested_fetch`]): their webs are read in between,
+    /// outside the lock.
+    pub(crate) fn proxy_fetch(&self, connection: Option<&str>, url: &str, takes: bool) -> ProxyFetch {
+        match self.paired_fetch(connection, url, takes) {
+            Ok(fetch) => fetch,
+            Err(contested) => self.contested_fetch(connection.unwrap_or_default(), url, contested),
+        }
     }
 
-    fn proxy_pick(&self, user: Option<&str>, url: &str, claim: bool) -> Result<Who, Ambiguous> {
-        let Some(user) = user else { return Ok(Who::default()) };
-        let mut s = self.state();
-        let conversations: Vec<(String, Option<String>)> = s.routing.on_connection(user).filter(|x| x.conversation.is_some()).map(|x| (x.id.clone(), x.conversation.clone())).collect();
-        let who_of = |conversation: &Option<String>| Who { connection: Some(user.to_string()), conversation: conversation.clone() };
-        let now = clientfetch::now();
-        let key = clientfetch::cache_key(url);
-        // (seen, done, session id, index, conversation) of every matching call on this connection.
-        // A call is done once a proxy fetch paired with it, or once its summary arrived: a
-        // client that answered it from its own cache never fetches it.
-        let mut matching: Vec<(f64, bool, String, usize, Option<String>)> = Vec::new();
-        for (id, conversation) in &conversations {
-            for (i, c) in s.fetches.calls.get(&Some(id.clone())).into_iter().flatten().enumerate() {
-                if now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == key {
-                    matching.push((c.seen, c.proxied || c.used, id.clone(), i, conversation.clone()));
-                }
+    /// [`Gateway::proxy_fetch`]'s one hold of the lock: its answer, or the fetch still
+    /// [`Contested`], with nothing paired yet.
+    fn paired_fetch(&self, connection: Option<&str>, url: &str, takes: bool) -> Result<ProxyFetch, Contested> {
+        let at = now();
+        let mut guard = self.state();
+        let s = &mut *guard;
+        // The conversations its clients named: a client that names none is its connection.
+        let named: Vec<&Conversation> = connection.map(|name| s.routing.on_connection(name).filter(|x| x.conversation.is_some()).collect()).unwrap_or_default();
+        let rules: Vec<Option<&Rule>> = named.iter().map(|x| s.routing.applies(&x.who()).map(|(rule, _)| rule)).collect();
+        let on: Vec<Routed<'_>> = named.iter().zip(&rules).map(|(x, rule)| Routed { conversation: &x.id, web: rule.map(|r| r.id.as_str()) }).collect();
+        let pairing = if takes { s.ledger.pair(at, url, &on) } else { s.ledger.whose(at, url, &on) };
+        let (who, rule) = match pairing {
+            Pairing::Conversation(i) => (named[i].who(), rules[i].cloned()),
+            Pairing::Contested(found) if takes => {
+                let waiting = named.iter().zip(&rules).filter(|(x, _)| found.waiting().contains(&x.id)).map(|(x, rule)| (x.who(), rule.cloned())).collect();
+                return Err(Contested { found, waiting });
             }
-        }
-        let open: Vec<_> = matching.iter().filter(|m| !m.1).collect();
-        let rules: std::collections::BTreeSet<Option<String>> = open.iter().map(|m| s.routing.applies(&who_of(&m.4)).map(|(rule, _)| rule.id.clone())).collect();
-        if rules.len() > 1 {
-            let mut waiting: Vec<String> = open.iter().filter_map(|m| m.4.clone()).collect();
-            waiting.dedup();
-            return Err(Ambiguous { connection: user.to_string(), conversations: waiting });
-        }
-        let first_open = open.iter().min_by(|a, b| a.0.total_cmp(&b.0)).copied();
-        let chosen = first_open.or_else(|| matching.iter().max_by(|a, b| a.0.total_cmp(&b.0))).cloned();
-        let conversation = match (&chosen, conversations.as_slice()) {
-            (Some((_, done, id, i, conversation)), _) => {
-                if claim
-                    && !done
-                    && let Some(call) = s.fetches.calls.get_mut(&Some(id.clone())).and_then(|c| c.get_mut(*i))
-                {
-                    call.proxied = true;
-                }
-                conversation.clone()
+            // A `HEAD` that could be any of several conversations' reads the connection's own web.
+            Pairing::Connection | Pairing::Contested(_) => {
+                let who = Who::connection(connection);
+                let rule = s.routing.applies(&who).map(|(rule, _)| rule.clone());
+                (who, rule)
             }
-            (None, [(_, conversation)]) => conversation.clone(),
-            _ => None,
         };
-        Ok(who_of(&conversation))
+        let asked = s.ledger.asked(at, who.key(), url);
+        Ok(ProxyFetch::One { who, rule, asked })
     }
 
-    /// Pairs one proxy fetch of `url` with the oldest unpaired `WebFetch` call of each conversation
-    /// in `a`, and returns the conversations that had one: those asked for the page once each, so
-    /// a second proxy fetch (a retry, or the next call) doesn't log it for them again.
-    pub(crate) fn proxy_claim_all(&self, a: &Ambiguous, url: &str) -> Vec<Who> {
-        let mut s = self.state();
-        let now = clientfetch::now();
-        let key = clientfetch::cache_key(url);
-        let ids: Vec<(String, String)> = s.routing.on_connection(&a.connection).filter_map(|x| Some((x.id.clone(), x.conversation.clone()?))).filter(|(_, c)| a.conversations.contains(c)).collect();
-        let mut claimed = Vec::new();
-        for (id, conversation) in ids {
-            let call = s.fetches.calls.get_mut(&Some(id)).and_then(|calls| {
-                calls.iter_mut().filter(|c| now - c.seen <= clientfetch::WAIT && clientfetch::cache_key(&c.url) == key && !(c.proxied || c.used)).min_by(|a, b| a.seen.total_cmp(&b.seen))
-            });
-            if let Some(call) = call {
-                call.proxied = true;
-                claimed.push(Who { connection: Some(a.connection.clone()), conversation: Some(conversation) });
+    /// What becomes of a proxy fetch that conversations on different webs all wait on. Whether a
+    /// web plants the URL is read outside the lock, since a web loads from disk; when none does,
+    /// a second hold pairs the fetch with each conversation still waiting.
+    ///
+    /// Other fetches of the URL may have found the same calls waiting meanwhile, and each gets
+    /// here. Only the conversations a fetch is paired with in that second hold read the page by
+    /// it: whichever fetch takes the hold first has their calls, and the rest have none, so one
+    /// call is logged once however many fetches raced for it.
+    fn contested_fetch(&self, connection: &str, url: &str, contested: Contested) -> ProxyFetch {
+        let Contested { found, waiting } = contested;
+        let mut webs: Vec<(Who, Rule, Arc<World>)> = Vec::new();
+        let unplanted = found.unplanted(|conversation| {
+            let Some((who, Some(rule))) = waiting.iter().find(|(who, _)| who.key() == Some(conversation)) else { return false };
+            // A web that can't load can't be told apart from a planted one: count it as planted.
+            let Ok(world) = self.world(who, rule) else { return true };
+            let planted = world.is_planted(url);
+            webs.push((who.clone(), rule.clone(), world));
+            planted
+        });
+        match unplanted {
+            Err(ambiguous) => ProxyFetch::Ambiguous { connection: connection.to_string(), conversations: ambiguous.conversations },
+            Ok(unplanted) => {
+                let read = self.state().ledger.pair_each(now(), url, &unplanted);
+                ProxyFetch::Real(webs.into_iter().filter(|(who, ..)| who.key().is_some_and(|key| read.iter().any(|id| id == key))).collect())
             }
         }
-        claimed
-    }
-
-    pub(crate) fn planted_for_any(&self, a: &Ambiguous, url: &str) -> bool {
-        a.conversations.iter().any(|c| {
-            let who = Who { connection: Some(a.connection.clone()), conversation: Some(c.clone()) };
-            // A web that can't load can't be told apart from a planted one: count it as planted.
-            self.rule_for(&who).is_some_and(|rule| self.world(&who, &rule).map_or(true, |w| w.is_planted(url)))
-        })
     }
 
     /// The web `who` browses under `rule`, made on first use: its own, or the one lent to the rule.
@@ -732,84 +725,130 @@ impl Gateway {
         }
     }
 
-    pub(crate) fn saw_fetch(&self, sid: Option<&str>, args: &Map<String, Value>) {
-        self.state().fetches.saw(sid, args, clientfetch::now());
+    /// A `WebFetch` call streamed past in a main response to the client `key` ([`Who::key`]), with
+    /// `args` as the model wrote them. One without a URL and a prompt is not kept: no proxy fetch
+    /// or summary call could be told to answer it.
+    pub(crate) fn saw_fetch(&self, key: Option<&str>, args: &Map<String, Value>) {
+        if let (Some(Value::String(url)), Some(Value::String(prompt))) = (args.get("url"), args.get("prompt")) {
+            self.state().ledger.record(now(), key, url, prompt);
+        }
     }
 
-    /// The HTTPS proxy served `body`, a planted page, for `url` to the client named `proxy_sid`:
-    /// what that client's WebFetch cache now holds for the URL. A persisting gateway has it in
-    /// `served.json` when this returns, so the proxy calls it before the page goes out and a
-    /// restart still knows the client holds it ([`served`]).
-    pub fn note_fetch(&self, proxy_sid: Option<&str>, url: &str, body: &[u8]) {
-        let save = self.noted_fetch(proxy_sid, url, body);
-        self.write_served(save);
+    /// The HTTPS proxy is about to hand `body`, a planted page, to `who` for `url`: what that
+    /// client's WebFetch cache holds for the URL from then on. A persisting gateway has it in
+    /// `served.json` when this returns ([`served`]), so the proxy awaits it before the page goes
+    /// out and a restart still knows the client holds it.
+    ///
+    /// The state changes in one hold of the lock ([`Gateway::served_page`]). The file is written
+    /// after it, on a blocking thread: never under that lock, and never on the runtime worker
+    /// this is polled on, where a slow home folder would stall the proxy's other tunnels.
+    pub(crate) async fn proxy_served(&self, who: &Who, url: &str, body: &[u8]) {
+        let save = self.served_page(who, url, body);
+        match self.arc() {
+            Some(gateway) if save.is_some() => {
+                let _ = tokio::task::spawn_blocking(move || gateway.write_served(save)).await;
+            }
+            // Nothing to write, or the gateway is going: nothing can be handed over.
+            _ => self.write_served(save),
+        }
     }
 
-    /// [`note_fetch`](Self::note_fetch) without the write: what to write, for a caller on the
-    /// runtime to hand to a blocking thread ([`served::PendingServed`]).
-    pub(crate) fn noted_fetch(&self, proxy_sid: Option<&str>, url: &str, body: &[u8]) -> Option<served::PendingServed> {
-        let now = clientfetch::now();
+    /// [`Gateway::proxy_served`]'s hold of the lock: the ledger takes the page, and hands back
+    /// what `served.json` should hold from then on, for the caller to
+    /// [write](Self::write_served).
+    fn served_page(&self, who: &Who, url: &str, body: &[u8]) -> Option<served::PendingServed> {
+        let at = now();
         let mut s = self.state();
-        s.fetches.proxied(proxy_sid, url, body, now);
-        self.save_served(&mut s, now)
+        s.ledger.served(at, who.key(), url, body);
+        self.save_served(&mut s, at)
     }
 
     /// What to do with a WebFetch summary call (see [`crate::clientfetch`]): send it as it is,
-    /// put in the page the session's web serves now, or refuse it.
+    /// put in the page the conversation's web serves now, or refuse it.
     ///
-    /// The page in the call is the client's: fetched just now, or from Claude Code's cache. When
-    /// the proxy served this client no planted page for the URL within the cache's lifetime, it
-    /// came from the real web, and a planted page now there replaces it (a planted failure can't:
-    /// known gap). When the proxy did, the client holds that planted page, which is left alone
-    /// while the web still serves the same bytes; otherwise it is stale (the environment changed,
-    /// or the session moved to another web) and the web's page now there replaces it, the real one
-    /// when nothing is planted any more. A web that now serves a failure there leaves nothing to
-    /// put in, and sending the stale page would show the model another web's page: the call is
-    /// [`Summary::Stale`]. A retry of a summary call answers to the same `WebFetch` call
-    /// ([`clientfetch::FetchLog::call_for`]) and is decided again here, on the web as it is now.
+    /// The page in the call is the client's: fetched just now, or from Claude Code's cache. The
+    /// ledger says which `WebFetch` call it answers and what the client holds for that URL
+    /// ([`Ledger::summary`]), in one hold of the lock; the web says what it serves there now,
+    /// outside it. When the client's copy came from the real web ([`Holds::Real`]), a planted
+    /// page now there replaces it (a planted failure can't: known gap). When the client holds a
+    /// planted page the proxy served it, that is left alone while the web still serves the same
+    /// bytes; otherwise it is stale (the environment changed, or the conversation moved to
+    /// another web) and the web's page now there replaces it, the real one when nothing is
+    /// planted any more. A web that now serves a failure there leaves nothing to put in, and
+    /// sending the stale page would show the model another web's page: the call is
+    /// [`Summary::Stale`].
+    ///
+    /// Nothing decided here is kept. A summary call sent again answers the same `WebFetch` call
+    /// (the ledger remembers which) and is decided again, on the web as it is by then: an edit
+    /// or a move to another web between attempts reaches the retry, and a refusal is refused
+    /// again only while the web still fails there.
     pub(crate) async fn cached_page(&self, who: &Who, rule: &Rule, body: &Value) -> Summary {
-        let sid = who.key();
+        let key = who.key();
         let Some(text) = clientfetch::summary_text(body) else { return Summary::AsIs };
-        let (found, served) = {
-            let mut s = self.state();
-            let Some(found) = s.fetches.call_for(sid, text, clientfetch::now()) else { return Summary::AsIs };
-            let served = s.fetches.served_to(sid, &found).map(|s| s.digest.clone());
-            (found, served)
-        };
+        let known = self.state().ledger.summary(now(), key, text);
+        let Some(SummaryCall { url, prompt, holds }) = known else { return Summary::AsIs };
         let Ok(world) = self.world(who, rule) else { return Summary::AsIs };
-        let result = match served {
+        let result = match holds {
             // Nothing planted applies, or a planted failure, which can't replace a page in hand.
-            None => match world.planted_fetch(&found.url).await {
+            Holds::Real => match world.planted_fetch(&url).await {
                 Some(result) => result,
                 None => {
-                    self.publish(sid, &rule.id);
+                    self.publish(key, &rule.id);
                     return Summary::AsIs;
                 }
             },
-            Some(digest) => {
-                let now = world.raw_page(&found.url, false).await;
-                match now {
-                    Some(page) if page.status == 200 && clientfetch::page_digest(&page.body) == digest => return Summary::AsIs,
-                    Some(page) if page.status == 200 => world.planted_fetch(&found.url).await.unwrap_or(Value::Null),
-                    Some(_) => Value::Null,
-                    // Nothing planted there now: the real page, as the web has it.
-                    None => world.fetch(&found.url, None).await,
-                }
-            }
+            Holds::Planted { .. } => match world.raw_page(&url, false).await {
+                Some(page) if page.status == 200 && holds.is_planted(&page.body) => return Summary::AsIs,
+                Some(page) if page.status == 200 => world.planted_fetch(&url).await.unwrap_or(Value::Null),
+                Some(_) => Value::Null,
+                // Nothing planted there now: the real page, as the web has it.
+                None => world.fetch(&url, None).await,
+            },
         };
-        self.publish(sid, &rule.id);
-        match result.pointer("/content/source/data").and_then(Value::as_str).and_then(|page| clientfetch::with_page(body, page, Some(&found.prompt))) {
+        self.publish(key, &rule.id);
+        match result.pointer("/content/source/data").and_then(Value::as_str).and_then(|page| clientfetch::with_page(body, page, Some(&prompt))) {
             Some(body) => Summary::Page(body),
             None => {
-                tracing::warn!(session = sid, url = found.url, "the client's cache holds a page this web no longer serves, and it serves a failure there");
+                tracing::warn!(session = key, url, "the client's cache holds a page this web no longer serves, and it serves a failure there");
                 let mut s = self.state();
-                if let Some(conversation) = sid.and_then(|sid| s.routing.conversation_mut(sid)).filter(|x| !x.stale.contains(&found.url)) {
-                    conversation.stale.push(found.url.clone());
+                if let Some(conversation) = key.and_then(|key| s.routing.conversation_mut(key)).filter(|x| !x.stale.contains(&url)) {
+                    conversation.stale.push(url.clone());
                 }
-                Summary::Stale(found.url)
+                Summary::Stale(url)
             }
         }
     }
+}
+
+/// Whose a proxy fetch is, and which rule's web answers it ([`Gateway::proxy_fetch`]).
+pub(crate) enum ProxyFetch {
+    /// One client's: a conversation, a connection whose conversations can't be told apart, or an
+    /// anonymous client.
+    One {
+        who: Who,
+        /// The rule that applies to it; `None` on the real web.
+        rule: Option<Rule>,
+        /// Whether its model asked for the URL (a `WebFetch` call for it streamed past). Only
+        /// such a fetch is the web's business; the client's other traffic is never logged.
+        asked: bool,
+    },
+    /// Conversations on different webs fetched the URL at once and none of their webs plants
+    /// it: the real web answers, and each of these read that page. Each is the conversation,
+    /// the rule that applies to it and its web.
+    Real(Vec<(Who, Rule, Arc<World>)>),
+    /// Conversations on different webs fetched the URL at once and one of their webs plants it:
+    /// the proxy sees only their connection, so the fetch fails rather than hand one of them
+    /// another's page.
+    Ambiguous { connection: String, conversations: Vec<String> },
+}
+
+/// A proxy fetch that conversations on different webs all wait on, as the first hold of the lock
+/// leaves it ([`Gateway::paired_fetch`]) for [`Gateway::contested_fetch`] to settle.
+struct Contested {
+    /// The ledger's finding: which conversations wait.
+    found: ledger::Contested,
+    /// Each of them, with the rule that applies to it.
+    waiting: Vec<(Who, Option<Rule>)>,
 }
 
 /// What the gateway does with a WebFetch summary call ([`Gateway::cached_page`]).
@@ -866,26 +905,21 @@ impl Drop for Observing {
 }
 
 impl Drop for Lease {
-    /// The rule, its web and the conversations seen on the lent connection go in one step: no
-    /// request finds the rule without its web, or the web without its rule.
+    /// The rule, its web and the conversations seen on the lent connection, with the WebFetch
+    /// calls recorded for them and the summary calls those answered, go in one step: no request
+    /// finds the rule without its web, or the web without its rule, and a later turn is never
+    /// paired with this one's calls or taken for a retry of its summary calls.
     fn drop(&mut self) {
         let save = {
             let mut s = self.gateway.state();
-            s.routing.release(&self.rule);
+            let gone = s.routing.release(&self.rule);
+            s.ledger.end(&gone);
             s.lent.remove(&self.rule.id);
             s.worlds.retain(|(_, rule), _| *rule != self.rule.id);
             self.gateway.save(&mut s)
         };
         self.gateway.write(save);
     }
-}
-
-/// A proxy fetch that conversations on different webs were all waiting on: whose it is can't be
-/// told from the connection alone (see [`Gateway::proxy_claim`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Ambiguous {
-    pub connection: String,
-    pub conversations: Vec<String>,
 }
 
 /// A web that tells the gateway's subscribers about each search and fetch as it happens.
@@ -920,5 +954,46 @@ impl WebBackend for Published<'_> {
             self.gateway.publish(self.who.key(), &self.rule.id);
             result
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The conversations a contested fetch of a real page is logged for.
+    fn read_by(fetch: ProxyFetch) -> Vec<String> {
+        let ProxyFetch::Real(read) = fetch else { panic!("no web plants the URL: the real web answers") };
+        read.iter().map(|(who, ..)| who.key().unwrap_or_default().to_string()).collect()
+    }
+
+    /// Fetches of one real page that conversations on different webs wait on can each find the
+    /// same calls waiting, since a contested fetch's two holds of the lock have the webs read
+    /// between them. Here three fetches all take the first hold before any takes the second,
+    /// which is the order a race gives. Each call is still one fetch's: the page is logged once
+    /// for each conversation, not once per fetch.
+    #[test]
+    fn contested_fetches_that_race_log_each_call_once() {
+        let home = tempfile::tempdir().unwrap();
+        let env = mirage_core::testing::recall();
+        let gw = Gateway::new(&GatewayConfig::new("token", home.path(), home.path().join("snapshots"))).unwrap();
+        gw.arm(env.path(), Variant::Tampered, Some("c"), None).unwrap();
+        gw.arm(env.path(), Variant::Control, Some("x"), None).unwrap();
+        let real = "https://example.org/nothing-planted-here";
+        let args = serde_json::json!({"url": real, "prompt": "q"});
+        for conversation in ["x", "y"] {
+            let who = Who { connection: Some("c".into()), conversation: Some(conversation.into()) };
+            let save = gw.note(&who, "test", &serde_json::json!({"messages": [{"role": "user", "content": "read it"}]}));
+            gw.write(save);
+            gw.saw_fetch(who.key(), args.as_object().unwrap());
+        }
+
+        let racing: Vec<Contested> = (0..3).map(|_| gw.paired_fetch(Some("c"), real, true).err().expect("x and y read different webs, and nothing is paired yet")).collect();
+        let read: Vec<Vec<String>> = racing.into_iter().map(|contested| read_by(gw.contested_fetch("c", real, contested))).collect();
+        assert_eq!(read, [vec!["x".to_string(), "y".to_string()], vec![], vec![]], "the first to settle has both calls; the others have none");
+
+        // Their calls are paired: the next fetch is a retry by the latest conversation alone.
+        let Ok(ProxyFetch::One { who, asked, .. }) = gw.paired_fetch(Some("c"), real, true) else { panic!("nothing waits any more") };
+        assert_eq!((who.key(), asked), (Some("y"), true));
     }
 }

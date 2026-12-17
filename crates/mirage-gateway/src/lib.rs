@@ -10,6 +10,8 @@
 //! conversation, a connection or everyone. Which rule applies to a request, and at which tier
 //! ([`Tier`]), is decided in one module (`gateway/routing.rs`): callers read its answers
 //! ([`Target`], [`Route`], [`RoutingView`]) and never work them out from a [`Rule`]'s fields.
+//! Which `WebFetch` call a fetch through the proxy or a summary call answers, and what a client's
+//! page cache holds, is decided in another (`gateway/ledger.rs`).
 
 pub mod ca;
 pub mod clientenv;

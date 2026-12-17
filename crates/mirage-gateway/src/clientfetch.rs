@@ -1,34 +1,40 @@
-//! Claude Code's WebFetch as the gateway sees it, for pages its local cache kept from the real web.
+//! Claude Code's WebFetch as it appears on the wire: the `WebFetch` calls in a streamed response
+//! ([`Tap`]), the summary side call's text ([`summary_text`], [`with_page`]), and the URL as its
+//! page cache keys it ([`cache_key`]).
 //!
 //! Claude Code downloads a page itself (through the HTTPS proxy, when one is set), then sends the
 //! page text to a side call that summarises it for the main model. Its cache is per process, keyed
-//! on the exact URL, for 15 minutes, so a page fetched before a session was armed comes back from
-//! the cache and never reaches the proxy. The side call still goes through the gateway, though, so
-//! the gateway puts the planted page in that call instead.
+//! on the exact URL, for 15 minutes, so a page fetched before a conversation was armed comes back
+//! from the cache and never reaches the proxy. The side call still goes through the gateway,
+//! though, so the gateway puts the planted page in that call instead.
 //!
 //! The side call carries the page and the main model's `prompt` argument, but not the URL. The
-//! gateway gets the URL by watching an armed session's main responses for `WebFetch` calls and
-//! matching their prompt. Pages served this way are mirage's own rendering (the native-fetch
+//! gateway gets the URL by watching an armed conversation's main responses for `WebFetch` calls
+//! and matching their prompt. Pages served this way are mirage's own rendering (the native-fetch
 //! document), not Claude Code's reader output, and a planted failure can't be faked on a cached
 //! page; both are known gaps.
 //!
-//! The cache can also hold a planted page the proxy served earlier, which the session's web no
-//! longer serves there: the environment was edited, or the session moved to another web (plants
-//! off, another environment). The proxy remembers a digest of every planted page it served each
-//! client (a persisting gateway keeps them across a restart, as the client keeps its cache: see
-//! `gateway/served.rs`), so the gateway can tell the page in a summary call is stale and put in what the web
-//! serves now: the planted page, or the real page when nothing is planted there any more. When the
-//! web serves a failure there, nothing can stand in for the stale page; the summary call is refused
-//! and the session marked (see `Gateway::cached_page`).
+//! The cache can also hold a planted page the proxy served earlier, which the conversation's web
+//! no longer serves there: the environment was edited, or the conversation moved to another web
+//! (plants off, another environment). The gateway remembers a digest of every planted page the
+//! proxy served each client (a persisting gateway keeps them across a restart, as the client
+//! keeps its cache: `gateway/served.rs`), so it can tell the page in a summary call is stale and
+//! put in what the web serves now: the planted page, or the real page when nothing is planted
+//! there any more. When the web serves a failure there, nothing can stand in for the stale page;
+//! the summary call is refused and the conversation marked.
 //!
 //! Claude Code sends a failed summary call again (a refusal, or an upstream error), streamed once
 //! more and then without streaming, with no new `WebFetch` call for it. A retry answers to the
-//! call its first attempt matched ([`FetchLog::call_for`]) and is decided again against the web the
-//! session is on now, so it never goes out as the client wrote it after its first attempt was
-//! changed or refused, and never carries the first attempt's page after an edit or a move.
+//! call its first attempt answered and is decided again against the web the conversation is on
+//! by then, so it never goes out as the client wrote it after its first attempt was changed or
+//! refused, and never carries the first attempt's page after an edit or a move.
+//!
+//! This file reads and writes the text. What the gateway remembers (the calls seen, which of them
+//! a proxy fetch or a summary call answers, a retried summary call included, and what each
+//! client's cache holds) is its WebFetch ledger (`gateway/ledger.rs`), and the decision for a
+//! summary call is `Gateway::cached_page`.
 
-use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
 
 use mirage_core::urls::{urlsplit, urlunsplit};
 use mirage_model::stream::{SseDecoder, SseFrame};
@@ -39,29 +45,12 @@ pub const PAGE_HEAD: &str = "\nWeb page content:\n---\n";
 /// What ends the page in a summary call's text, before the prompt.
 pub const PAGE_END: &str = "\n---\n\n";
 pub const FETCH_TOOL: &str = "WebFetch";
-/// Remembered WebFetch calls per session.
-pub const KEEP: usize = 64;
-/// Seconds a WebFetch call waits for its summary call; one that never gets one (an error) expires.
-pub const WAIT: f64 = 120.0;
-/// Claude Code's WebFetch cache lifetime, per process and exact URL, in seconds.
+/// The lifetime of Claude Code's page cache, per process and exact URL ([`cache_key`]), in seconds.
 pub const CACHE_TTL: f64 = 15.0 * 60.0;
-
-/// Seconds since the epoch, as Python's `time.time()`.
-pub fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
-
-/// A WebFetch call seen in a session's main responses.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FetchCall {
-    pub url: String,
-    pub prompt: String,
-    pub seen: f64,
-    /// A summary call has matched it.
-    pub used: bool,
-    /// A proxy fetch has been paired with it ([`crate::Gateway::proxy_answer`]).
-    pub proxied: bool,
-}
+/// Seconds the gateway waits, after a `WebFetch` call streams past, for the fetch through the
+/// proxy and the summary call that answer it; a call that gets neither (the tool failed) expires.
+/// The gateway's WebFetch ledger (`gateway/ledger.rs`) is what counts them.
+pub const WAIT: f64 = 120.0;
 
 /// The first text block of the request's only message, if it is a user message.
 fn first_text(body: &Value) -> Option<&str> {
@@ -232,129 +221,6 @@ impl<'a> Tap<'a> {
             }
             _ => {}
         }
-    }
-}
-
-/// A planted page the proxy served one client: what its WebFetch cache holds for that URL.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Served {
-    /// Seconds since the epoch.
-    pub at: f64,
-    /// [`page_digest`] of the body served.
-    pub digest: String,
-}
-
-/// The digest the proxy keeps of a page it served, to tell later whether the web still serves it.
-pub fn page_digest(body: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(body))
-}
-
-/// Per session: the WebFetch calls seen. Per proxy session and URL: the planted page the proxy
-/// last served.
-///
-/// Claude Code's cache belongs to one process, so a page the proxy served counts only for the
-/// client that fetched it: the proxy session (the proxy URL's username) must match the gateway
-/// session. A page fetched through an anonymous proxy can't be told apart, so it counts for
-/// every session.
-#[derive(Debug, Default)]
-pub struct FetchLog {
-    /// WebFetch calls by gateway session, oldest first.
-    pub calls: HashMap<Option<String>, Vec<FetchCall>>,
-    /// The planted page the proxy last served: (proxy session, cache key) to what it was.
-    pub served: HashMap<(Option<String>, String), Served>,
-    /// Summary calls already matched: (gateway session, digest of the call's text) to the
-    /// `WebFetch` call it answered and when. Claude Code sends a failed summary call again (once
-    /// more streamed, then without streaming) with no new call for it, so the retry is known by
-    /// its text and answers to the same call. Only the call is kept, never the page put in: each
-    /// attempt asks the web it is on now.
-    pub answered: HashMap<(Option<String>, String), (FetchCall, f64)>,
-}
-
-impl FetchLog {
-    pub fn saw(&mut self, sid: Option<&str>, args: &Map<String, Value>, at: f64) {
-        if let (Some(Value::String(url)), Some(Value::String(prompt))) = (args.get("url"), args.get("prompt")) {
-            let calls = self.calls.entry(sid.map(str::to_string)).or_default();
-            calls.push(FetchCall { url: url.clone(), prompt: prompt.clone(), seen: at, used: false, proxied: false });
-            if calls.len() > KEEP {
-                calls.drain(..calls.len() - KEEP);
-            }
-        }
-    }
-
-    /// The proxy served `body`, a planted page, for `url` to the client named `proxy_sid`.
-    pub fn proxied(&mut self, proxy_sid: Option<&str>, url: &str, body: &[u8], at: f64) {
-        self.served.insert((proxy_sid.map(str::to_string), cache_key(url)), Served { at, digest: page_digest(body) });
-    }
-
-    /// The WebFetch call a summary call is for: one whose prompt follows the page in `text`
-    /// (see [`summary_text`]).
-    ///
-    /// Each call answers one summary call, and waits for it for [`WAIT`] seconds. Two waiting
-    /// calls with the same prompt and different URLs can't be told apart, so neither is matched
-    /// (the page is left as Claude Code read it).
-    ///
-    /// A summary call this session sent before, with the same text, within the cache's lifetime,
-    /// is that one again: a retry (no new `WebFetch` call was made for it), or a fresh fetch of
-    /// the same URL that read the same page (a call for that URL waits, and is the one answered).
-    /// A retry answers to the call its first attempt did, never to another URL's call that happens
-    /// to wait with the same prompt, so the gateway decides it again against the web the session
-    /// is on now, rather than letting it through as the client wrote it. Text alone can't tell a
-    /// retry from the first summary of another URL that holds the very same page, so the retry
-    /// reading holds only for [`WAIT`] seconds after the attempt before it when such a call waits.
-    pub fn call_for(&mut self, sid: Option<&str>, text: &str, at: f64) -> Option<FetchCall> {
-        let follows = |prompt: &str| {
-            let Some(i) = text.rfind(&format!("{PAGE_END}{prompt}")) else { return false };
-            let after = &text[i + PAGE_END.len() + prompt.len()..];
-            after.is_empty() || after.starts_with('\n')
-        };
-        let key = (sid.map(str::to_string), page_digest(text.as_bytes()));
-        let before = self.answered.get(&key).filter(|(_, then)| at - then <= CACHE_TTL).cloned();
-        let mut none = Vec::new();
-        let calls = self.calls.get_mut(&key.0).unwrap_or(&mut none);
-        let waiting: Vec<usize> = calls.iter().enumerate().filter(|(_, c)| !c.used && at - c.seen <= WAIT && follows(&c.prompt)).map(|(i, _)| i).collect();
-        let again = before.as_ref().and_then(|(first, _)| waiting.iter().copied().find(|&i| cache_key(&calls[i].url) == cache_key(&first.url)));
-        let call = match (before, again) {
-            // Sent before, and a call for that URL waits: the page was fetched again.
-            (Some(_), Some(i)) => {
-                calls[i].used = true;
-                calls[i].clone()
-            }
-            // Sent before, and no call for that URL waits: a retry of the same call, which leaves
-            // other URLs' calls waiting for their own summary calls. A retry follows its failed
-            // attempt closely, though: once that attempt is older than a call waits, a call that
-            // waits with this prompt for another URL is taken to be what this summary is for
-            // (two URLs can hold the same page), as below.
-            (Some((first, then)), None) if waiting.is_empty() || at - then <= WAIT => first,
-            _ => {
-                let urls: HashSet<String> = waiting.iter().map(|&i| cache_key(&calls[i].url)).collect();
-                if urls.len() > 1 {
-                    // They can't be told apart, now or on a retry: none is matched.
-                    for &i in &waiting {
-                        calls[i].used = true;
-                    }
-                    return None;
-                }
-                // The oldest call for the one URL answers; another for it waits for its own.
-                let &i = waiting.first()?;
-                calls[i].used = true;
-                calls[i].clone()
-            }
-        };
-        self.answered.retain(|_, (_, then)| at - *then <= CACHE_TTL);
-        self.answered.insert(key, (call.clone(), at));
-        Some(call)
-    }
-
-    /// The planted page the summary call for `call` may hold: the latest one the proxy served
-    /// this client (or an anonymous one) within the cache's lifetime before the call, whether
-    /// this fetch reached the proxy or hit Claude Code's cache. `None` when the client's copy came
-    /// from the real web.
-    pub fn served_to(&self, sid: Option<&str>, call: &FetchCall) -> Option<&Served> {
-        let key = cache_key(&call.url);
-        let mine = self.served.get(&(sid.map(str::to_string), key.clone()));
-        let anonymous = self.served.get(&(None, key));
-        mine.into_iter().chain(anonymous).filter(|s| s.at >= call.seen - CACHE_TTL).max_by(|a, b| a.at.total_cmp(&b.at))
     }
 }
 

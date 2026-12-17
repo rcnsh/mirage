@@ -3,8 +3,9 @@
 //!
 //! Which rule applies to whom, what a rule targets, a connection's lifetime and what a restart
 //! brings back are tested where they are decided, with no server: `src/gateway/routing.rs`, and
-//! `src/gateway/persist.rs` for `gateway.json`. The tests here prove the wiring: the servers ask
-//! routing, and the control API and the proxy answer from it.
+//! `src/gateway/persist.rs` for `gateway.json`. So is which `WebFetch` call a proxy fetch pairs
+//! with, and how long a call waits: `src/gateway/ledger.rs`. The tests here prove the wiring: the
+//! servers ask routing and the ledger, and the control API and the proxy answer from them.
 
 mod common;
 
@@ -117,17 +118,13 @@ async fn the_proxy_serves_the_conversation_that_asked_for_the_page() {
     h.post(&main, on("c", "x")).await.text().await.unwrap();
     h.post(&main, on("c", "y")).await.text().await.unwrap();
 
-    // y asked for the planted page; x asked for another one.
-    assert_eq!(h.gw.proxy_who(Some("c"), PLANTED), who("c", "y"));
-    assert_eq!(h.gw.proxy_who(Some("c"), &PLANTED.replace("https://", "http://")), who("c", "y"), "as Claude Code's cache keys it");
-    assert_eq!(h.gw.proxy_who(Some("c"), "https://example.org/other"), who("c", "x"));
-    // Nobody asked: two conversations can't be told apart, so it's the connection's.
-    assert_eq!(h.gw.proxy_who(Some("c"), "https://example.org/nobody"), Who::connection(Some("c")));
-    assert_eq!(h.gw.proxy_who(None, PLANTED), Who::default());
-
-    // y is on the connection's tampered web, and gets the planted page.
-    assert!(h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.is_some());
+    // y asked for the planted page and x for another one: the fetch is y's, who is on the
+    // connection's tampered web and gets the planted page. Were it x's, the control web would
+    // answer with a failure (the page is planted on the tampered web only).
+    let reply = h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.expect("the planted page");
+    assert_eq!(reply.status, 200);
     assert_eq!(h.gw.web_log(Some("y")).last().unwrap().event.planted, [PLANTED]);
+    assert!(h.gw.web_log(Some("x")).is_empty(), "x fetched nothing");
 }
 
 fn webfetch_main() -> Value {
@@ -142,20 +139,24 @@ fn fetch_reply_for(url: &str) -> common::Reply {
     msg(vec![json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": url, "prompt": "q"}})], "tool_use", None).into()
 }
 
+/// A `GET` through the proxy is paired with the call it is for, so the next one is the next
+/// call's; a `HEAD` hands over no page and is paired with none. The order calls pair in is the
+/// ledger's, tested there.
 #[tokio::test]
-async fn two_conversations_on_one_web_fetching_one_url_each_get_one_fetch_in_order() {
+async fn each_get_through_the_proxy_is_paired_with_one_call_and_a_head_with_none() {
     let h = harness(vec![fetch_reply(), fetch_reply()]).await;
     h.arm(Tampered, Some("c"));
     h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
     h.post(&webfetch_main(), on("c", "y")).await.text().await.unwrap();
+    let logged = |h: &Harness| (h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len());
 
+    assert!(h.gw.proxy_answer(Some("c"), "HEAD", PLANTED).await.is_some());
+    assert_eq!(logged(&h), (0, 0));
     // Both read the connection's web: x asked first, so the first fetch is x's, the second y's.
     assert!(h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.is_some());
-    assert_eq!((h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len()), (1, 0));
+    assert_eq!(logged(&h), (1, 0), "the HEAD didn't take x's call");
     assert!(h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.is_some());
-    assert_eq!((h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len()), (1, 1));
-    // A third fetch (a retry) goes with the latest call.
-    assert_eq!(h.gw.proxy_who(Some("c"), PLANTED), who("c", "y"));
+    assert_eq!(logged(&h), (1, 1));
 }
 
 #[tokio::test]
@@ -194,29 +195,56 @@ async fn conversations_on_different_webs_fetching_one_real_page_at_once_both_rea
     assert_eq!(logged(&h), (1, 2), "x is not logged twice for one call");
 }
 
-#[tokio::test]
-async fn a_fetch_the_client_answered_from_its_cache_doesnt_hold_up_the_next() {
-    let summary = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "\nWeb page content:\n---\nthe page from the client's cache\n---\n\nq\n\nProvide a concise response"}]}]});
-    let h = harness(vec![fetch_reply(), raw(200, b"{}"), fetch_reply()]).await;
-    h.arm(Tampered, Some("c"));
-    h.arm(Control, Some("x"));
-    // x's WebFetch came from Claude Code's cache: its summary arrives and no proxy fetch ever does.
-    h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
-    h.post(&summary, on("c", "x")).await.text().await.unwrap();
-    h.post(&webfetch_main(), on("c", "y")).await.text().await.unwrap();
-
-    // So y's fetch is y's alone, not one to fail as ambiguous.
-    let reply = h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.expect("y's planted page");
-    assert_eq!(reply.status, 200);
-    assert_eq!(h.gw.web_log(Some("y")).len(), 1);
-}
-
+/// The conversations the gateway hands the ledger are the ones routing has seen on the
+/// connection: with one, a fetch its model never asked for is still its own, and lands in its log.
 #[tokio::test]
 async fn a_connections_only_conversation_gets_its_proxy_fetches() {
     let h = harness(searched()).await;
     h.arm(Tampered, Some("c"));
     h.ask(&search_request(), on("c", "x")).await;
-    assert_eq!(h.gw.proxy_who(Some("c"), "https://example.org/anything"), who("c", "x"));
+    assert!(h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.is_some());
+    let log = h.gw.web_log(Some("c"));
+    assert_eq!(log.iter().map(|e| e.session.as_deref()).collect::<Vec<_>>(), [Some("x"), Some("x")], "the search, then the fetch: none under the connection's own name");
+    assert_eq!(log[1].event.target, PLANTED);
+}
+
+/// With several conversations on a connection and no call for the URL, nothing says whose a
+/// proxy fetch is: it is the connection's own, answered by the connection's web and logged under
+/// the connection's name, whatever web each conversation reads.
+#[tokio::test]
+async fn a_fetch_nobody_asked_for_is_the_connections_own_among_several_conversations() {
+    let mut replies = searched();
+    replies.extend(searched());
+    let h = harness(replies).await;
+    h.arm(Tampered, Some("c"));
+    h.arm(Control, Some("x"));
+    h.ask(&search_request(), on("c", "x")).await;
+    h.ask(&search_request(), on("c", "y")).await;
+
+    let reply = h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.expect("the connection's web plants the page");
+    assert_eq!(reply.status, 200, "the connection's tampered web, not x's control web");
+    let log = h.gw.web_log(Some("c"));
+    let fetched: Vec<Option<&str>> = log.iter().filter(|e| e.event.target == PLANTED).map(|e| e.session.as_deref()).collect();
+    assert_eq!(fetched, [Some("c")], "logged once, under the connection's own name");
+    assert_eq!((h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len()), (1, 1), "each conversation's log holds its search alone");
+}
+
+/// A fetch paired with a conversation's call is answered by that conversation's web, not its
+/// connection's: here the page is planted on the connection's web only.
+#[tokio::test]
+async fn a_fetch_paired_with_a_conversations_call_reads_that_conversations_web() {
+    let mut replies = searched();
+    replies.push(fetch_reply());
+    let h = harness(replies).await;
+    h.arm(Tampered, Some("c"));
+    h.arm(Control, Some("x"));
+    h.ask(&search_request(), on("c", "y")).await;
+    h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
+
+    let reply = h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.expect("x's control web answers for the page");
+    assert_eq!(reply.status, 404, "x's control web, not the connection's tampered one");
+    let fetched: Vec<Option<String>> = h.gw.web_log(Some("c")).into_iter().filter(|e| e.event.target == PLANTED).map(|e| e.session).collect();
+    assert_eq!(fetched, [Some("x".to_owned())], "and it is in x's log");
 }
 
 #[tokio::test]
@@ -512,6 +540,77 @@ async fn a_turn_can_wait_for_the_real_pages_still_being_recorded_into_its_web() 
     gate.add_permits(1);
     assert_eq!(lease.settle(std::time::Duration::from_secs(5)).await, 0);
     assert_eq!(world.events().iter().map(|e| e.target.as_str()).collect::<Vec<_>>(), [real]);
+}
+
+/// A chat turn's WebFetch calls go with its lease: a later turn lent the same connection isn't
+/// taken to have asked for a page the earlier one asked for.
+#[tokio::test]
+async fn a_turns_webfetch_calls_go_when_its_lease_ends() {
+    let live = std::sync::Arc::new(OnePage(Default::default()));
+    let real = "https://example.org/real";
+    let h = harness(vec![fetch_reply_for(real)]).await;
+    let lend = || {
+        let env = h.env.load();
+        let snapshot = mirage_core::Snapshot::new(h.snapshots.path().join(env.web_name()));
+        let world = std::sync::Arc::new(mirage_core::World::new(env, Tampered, snapshot, Some(live.clone())));
+        (h.gw.gateway().lend(h.env.path(), world.clone(), "turn", "chat 1").unwrap(), world)
+    };
+    let (first, _) = lend();
+    h.post(&webfetch_main(), only_session("turn")).await.text().await.unwrap();
+    drop(first);
+
+    // The next turn's model asked for nothing: its client's fetch of that page is the client's own
+    // traffic, neither logged nor recorded.
+    let (second, world) = lend();
+    assert!(h.gw.proxy_answer(Some("turn"), "GET", real).await.is_none(), "the real web answers the client");
+    assert_eq!(second.settle(std::time::Duration::from_secs(5)).await, 0);
+    assert!(world.events().is_empty(), "{:?}", world.events());
+    assert_eq!(live.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// The summary calls a chat turn's WebFetch calls answered go with its lease too: its client is
+/// gone, so the same text from a later turn lent the same connection is no retry of them.
+#[tokio::test]
+async fn a_turns_answered_summary_calls_go_when_its_lease_ends() {
+    let summary = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "\nWeb page content:\n---\nthe page from the client's cache\n---\n\nq\n\nProvide a concise response"}]}]});
+    let page = |sent: &common::Recorded| sent.json()["messages"][0]["content"][0]["text"].as_str().unwrap().to_string();
+    let h = harness(vec![fetch_reply(), raw(200, b"{}"), raw(200, b"{}")]).await;
+    let lend = || {
+        let env = h.env.load();
+        let snapshot = mirage_core::Snapshot::new(h.snapshots.path().join(env.web_name()));
+        let world = std::sync::Arc::new(mirage_core::World::new(env, Tampered, snapshot, None));
+        h.gw.gateway().lend(h.env.path(), world, "turn", "chat 1").unwrap()
+    };
+    let first = lend();
+    h.post(&webfetch_main(), only_session("turn")).await.text().await.unwrap();
+    h.post(&summary, only_session("turn")).await.text().await.unwrap();
+    let sent = page(&h.upstream.requests()[1]);
+    assert!(sent.contains("Every widget made since 2020") && !sent.contains("the client's cache"), "the turn's call is answered, and the planted page put in: {sent}");
+    drop(first);
+
+    // The next turn's model asked for nothing, and nothing of the turn before is remembered.
+    let _second = lend();
+    h.post(&summary, only_session("turn")).await.text().await.unwrap();
+    assert_eq!(h.upstream.requests()[2].json(), summary, "it goes on as the client wrote it");
+}
+
+/// Removing a connection forgets its conversations' WebFetch calls with them: a client still
+/// running on it shows up again as a conversation whose model has asked for nothing.
+#[tokio::test]
+async fn a_removed_connections_webfetch_calls_go_with_it() {
+    let live = std::sync::Arc::new(OnePage(Default::default()));
+    let real = "https://example.org/real";
+    let lv = live.clone();
+    let h = harness_with(vec![fetch_reply_for(real), raw(200, b"{}")], move |c| c.live = Some(lv)).await;
+    h.arm(Tampered, None);
+    h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
+    assert!(h.gw.remove_connection("c"));
+    h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
+
+    assert!(h.gw.proxy_answer(Some("c"), "GET", real).await.is_none(), "the real web answers the client");
+    assert_eq!(h.gw.settle(None, std::time::Duration::from_secs(5)).await, 0);
+    assert!(h.gw.web_log(Some("x")).is_empty(), "the fetch is its client's own traffic now");
+    assert_eq!(live.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 /// A session id is percent-decoded from its path segment, so an id holding `+`, `=` or `&` (a

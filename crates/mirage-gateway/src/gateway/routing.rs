@@ -400,12 +400,14 @@ impl Routing {
     }
 
     /// Ends a lent rule: it goes, and so do the conversations seen on the connection it was lent
-    /// for, whose client went with the turn.
-    pub(crate) fn release(&mut self, rule: &Rule) {
+    /// for, whose client went with the turn. Returns the ids of those conversations, whose
+    /// WebFetch calls go too.
+    pub(crate) fn release(&mut self, rule: &Rule) -> Vec<String> {
         self.rules.retain(|r| r.id != rule.id);
-        if let Some(name) = rule.session.as_deref() {
-            self.conversations.retain(|id, x| id != name && x.connection.as_deref() != Some(name));
-        }
+        let Some(name) = rule.session.as_deref() else { return Vec::new() };
+        let gone: Vec<String> = self.conversations.iter().filter(|(id, x)| *id == name || x.connection.as_deref() == Some(name)).map(|(id, _)| id.clone()).collect();
+        self.conversations.retain(|id, _| !gone.contains(id));
+        gone
     }
 
     /// The rules, in the order they were armed.
@@ -954,7 +956,7 @@ mod tests {
         rig.see(&on("turn", "claude-session"));
         rig.see(&on("other", "y"));
 
-        rig.routing.release(&lent);
+        assert_eq!(rig.routing.release(&lent), ["claude-session"], "the conversations that go with it");
         assert!(rig.routing.rules().is_empty());
         assert_eq!(rig.routing.conversations().iter().map(|x| x.conversation.id.as_str()).collect::<Vec<_>>(), ["y"], "its conversations go with it; other connections keep theirs");
         // Named by a client once the turn is over, it is a connection like any other.
