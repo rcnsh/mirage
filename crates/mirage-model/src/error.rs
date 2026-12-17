@@ -46,15 +46,20 @@ pub enum Error {
     Config(String),
 }
 
-/// The HTTP status the API uses for each error type, for errors that arrive inside a stream.
+/// The HTTP status the API documents for each error type, for errors that arrive inside a stream.
+/// `api_error`, and a type the API adds later, is a 500. The status decides whether the call is
+/// retried ([`Error::is_retryable`]): a billing or conflict error stops, a timeout is tried again.
 pub fn status_for(kind: &str) -> u16 {
     match kind {
         "invalid_request_error" => 400,
         "authentication_error" => 401,
+        "billing_error" => 402,
         "permission_error" => 403,
         "not_found_error" => 404,
+        "conflict_error" => 409,
         "request_too_large" => 413,
         "rate_limit_error" => 429,
+        "timeout_error" => 504,
         "overloaded_error" => 529,
         _ => 500,
     }
@@ -133,19 +138,19 @@ mod tests {
     }
 
     #[test]
-    fn error_types_have_the_statuses_the_gateway_gave_them() {
+    fn error_types_have_the_statuses_the_api_documents() {
         let table = [
             ("invalid_request_error", 400),
             ("authentication_error", 401),
+            ("billing_error", 402),
             ("permission_error", 403),
             ("not_found_error", 404),
+            ("conflict_error", 409),
             ("request_too_large", 413),
             ("rate_limit_error", 429),
-            ("overloaded_error", 529),
             ("api_error", 500),
-            ("billing_error", 500),
-            ("conflict_error", 500),
-            ("timeout_error", 500),
+            ("timeout_error", 504),
+            ("overloaded_error", 529),
             ("", 500),
             ("brand_new_error", 500),
         ];

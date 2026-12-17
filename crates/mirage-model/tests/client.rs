@@ -121,6 +121,33 @@ async fn an_overloaded_error_mid_stream_retries_the_whole_call() {
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
+/// A reply that breaks off with an `error` event of `kind`, then (if the client asks again) a whole one.
+fn error_mid_stream_then_whole(kind: &str) -> Vec<Canned> {
+    let mut broken = events_for(&message("partial"));
+    broken.truncate(3);
+    broken.push(serde_json::from_value(json!({"type": "error", "error": {"type": kind, "message": "stopped"}})).unwrap());
+    vec![sse_reply(&broken), sse_reply(&events_for(&message("whole")))]
+}
+
+#[tokio::test]
+async fn a_billing_or_conflict_error_mid_stream_stops_at_once() {
+    for (kind, status) in [("billing_error", 402), ("conflict_error", 409)] {
+        let (client, seen) = fake_api(error_mid_stream_then_whole(kind), 3).await;
+        match client.create_streamed(&request()).await {
+            Err(Error::Api { status: s, kind: k, .. }) => assert_eq!((s, k.as_str()), (status, kind)),
+            other => panic!("{kind}: {other:?}"),
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "{kind} was retried");
+    }
+}
+
+#[tokio::test]
+async fn a_timeout_error_mid_stream_retries_the_whole_call() {
+    let (client, seen) = fake_api(error_mid_stream_then_whole("timeout_error"), 3).await;
+    assert_eq!(client.create_streamed(&request()).await.unwrap().text(), "whole");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn a_stream_that_stops_early_is_retried() {
     let mut cut = events_for(&message("partial"));

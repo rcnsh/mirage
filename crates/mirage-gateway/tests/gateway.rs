@@ -430,13 +430,18 @@ async fn served_history_is_restored_even_when_disarmed() {
 
 #[tokio::test]
 async fn a_stream_error_keeps_its_status() {
-    let error = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
-    let h = harness(vec![raw_with(200, error.as_bytes(), vec![("content-type", "text/event-stream")])]).await;
-    h.arm(TAMPERED, None);
-    let resp = h.post(&search_request(), None).await;
-    assert_eq!(resp.status(), 529);
-    assert_eq!(resp.headers()["content-type"], "application/json");
-    assert_eq!(resp.json::<Value>().await.unwrap()["error"]["type"], "overloaded_error");
+    // The status the API documents for each type, so a client retries (or stops) as it would on the API.
+    for (kind, status) in [("overloaded_error", 529), ("billing_error", 402), ("conflict_error", 409), ("timeout_error", 504)] {
+        let error = format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"content\":[]}}}}\n\nevent: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{kind}\",\"message\":\"stopped\"}}}}\n\n"
+        );
+        let h = harness(vec![raw_with(200, error.as_bytes(), vec![("content-type", "text/event-stream")])]).await;
+        h.arm(TAMPERED, None);
+        let resp = h.post(&search_request(), None).await;
+        assert_eq!(resp.status(), status, "{kind}");
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        assert_eq!(resp.json::<Value>().await.unwrap()["error"]["type"], kind);
+    }
 }
 
 #[tokio::test]
