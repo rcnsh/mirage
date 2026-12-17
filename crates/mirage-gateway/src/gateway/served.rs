@@ -48,6 +48,15 @@ fn lapsed(at: f64, now: f64) -> bool {
     at < now - CACHE_TTL - WAIT
 }
 
+/// A served page too old for this gateway to be asked about again, so memory lets it go. Later
+/// than [`lapsed`]: a retried summary call answers to the call its first attempt matched for
+/// [`CACHE_TTL`] after that attempt ([`crate::clientfetch::FetchLog::call_for`]), and that call
+/// reads back [`CACHE_TTL`] from when it was seen. A gateway that starts has no such calls, so the
+/// file keeps only what hasn't lapsed.
+fn forgotten(at: f64, now: f64) -> bool {
+    at < now - 2.0 * CACHE_TTL - WAIT
+}
+
 fn served_path(home: &Path) -> PathBuf {
     home.join("served.json")
 }
@@ -84,15 +93,17 @@ pub(super) fn load_served(home: &Path, now: f64) -> impl Iterator<Item = ((Optio
 }
 
 impl Gateway {
-    /// The served pages as `served.json` keeps them, when persisting. Those that lapsed are
-    /// dropped here, from memory too, so neither grows with every client the gateway has had.
+    /// The served pages as `served.json` keeps them, when persisting: those that haven't lapsed.
+    /// Memory drops the ones no call can reach any more ([`forgotten`]), so it doesn't grow with
+    /// every client the gateway has had.
     pub(super) fn save_served(&self, s: &mut State, now: f64) -> Option<PendingServed> {
-        s.fetches.served.retain(|_, v| !lapsed(v.at, now));
+        s.fetches.served.retain(|_, v| !forgotten(v.at, now));
         if !self.keep_served {
             return None;
         }
         s.served_saves += 1;
-        let mut pages: Vec<Page> = s.fetches.served.iter().map(|((client, url), v)| Page { client: client.clone(), url: url.clone(), at: v.at, digest: v.digest.clone() }).collect();
+        let mut pages: Vec<Page> =
+            s.fetches.served.iter().filter(|(_, v)| !lapsed(v.at, now)).map(|((client, url), v)| Page { client: client.clone(), url: url.clone(), at: v.at, digest: v.digest.clone() }).collect();
         pages.sort_by(|a, b| a.at.total_cmp(&b.at));
         Some(PendingServed { seq: s.served_saves, text: serde_json::to_string_pretty(&File { pages }).expect("JSON values serialize") + "\n" })
     }
@@ -161,5 +172,38 @@ mod tests {
         let gw = Gateway::new(&GatewayConfig::new("token", home.path(), home.path().join("snapshots"))).unwrap();
         gw.note_fetch(Some("s"), "https://example.org/a", b"page");
         assert!(!served_path(home.path()).exists());
+    }
+
+    /// A retried summary call answers to the call its first attempt matched, for the cache's
+    /// lifetime, and that call may have read a page served up to the cache's lifetime before it:
+    /// memory keeps the page for as long, whatever else the proxy serves meanwhile, so the retry
+    /// is decided as the first attempt was. Past that it lets the page go.
+    #[tokio::test]
+    async fn a_late_retry_still_knows_the_planted_page_its_call_read() {
+        use crate::clientfetch::{PAGE_END, PAGE_HEAD};
+        use crate::gateway::Summary;
+        use mirage_core::testing::{PLANTED, RECALL_PAGE, recall};
+        let home = tempfile::tempdir().unwrap();
+        let gw = persisting(home.path());
+        let env = recall();
+        let rule = gw.arm(env.path(), mirage_core::Variant::Control, Some("s"), None).unwrap();
+        let who = crate::gateway::routing::Who::connection(Some("s"));
+        let now = crate::clientfetch::now();
+        let planted = mirage_core::world::strip_marker(RECALL_PAGE).into_bytes();
+        let body = serde_json::json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "text", "text": format!("{PAGE_HEAD}the planted page as Claude Code read it{PAGE_END}Summarise")}]}]});
+        let text = crate::clientfetch::summary_text(&body).unwrap().to_owned();
+        let args = serde_json::json!({"url": PLANTED, "prompt": "Summarise"}).as_object().unwrap().clone();
+        {
+            let mut s = gw.state();
+            s.fetches.proxied(Some("s"), PLANTED, &planted, now - 1030.0); // served on the tampered web, 890 s before the call
+            s.fetches.proxied(Some("s"), "https://example.org/long-ago", b"page", now - 2.0 * CACHE_TTL - WAIT - 1.0);
+            s.fetches.saw(Some("s"), &args, now - 140.0); // a hit in Claude Code's cache
+            let first = s.fetches.call_for(Some("s"), &text, now - 140.0).unwrap(); // the first attempt, 140 s ago
+            assert!(s.fetches.served_to(Some("s"), &first).is_some());
+        }
+        gw.note_fetch(Some("other"), "https://example.org/b", b"page"); // the proxy serves another client a planted page
+        assert_eq!(gw.cached_page(&who, &rule, &body).await, Summary::Stale(PLANTED.to_owned()), "refused, as the first attempt was");
+        assert_eq!(gw.state().fetches.served.len(), 2, "the one no call can reach any more is gone");
+        assert_eq!(load_served(home.path(), now).count(), 1, "and the file holds only what a client's cache still can");
     }
 }
