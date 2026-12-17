@@ -387,3 +387,23 @@ async fn a_turn_stops_when_another_process_deletes_its_chat_with_no_one_watching
     assert!(!app.is_running(&running));
     assert!(matches!(app.chat(&chat.id), Err(ChatError::NotFound(_))), "nothing saved it back");
 }
+
+/// A send made from a copy of the chat is refused once another process has saved over that copy,
+/// and adds nothing; one made from the current copy goes ahead.
+#[tokio::test]
+async fn a_send_from_a_copy_another_process_saved_over_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let app = service(dir.path(), echo());
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let seen = app.revision(&chat.id).unwrap();
+    let cli = service(dir.path(), echo());
+    turn(&cli, &chat.id, "from the cli").await;
+    let before = app.chat(&chat.id).unwrap().nodes.len();
+    let stale = app.send_at(&chat.id, Some(&seen), &[None], "from the app", None);
+    assert!(matches!(stale, Err(ChatError::Changed(_))), "{stale:?}");
+    assert_eq!(app.chat(&chat.id).unwrap().nodes.len(), before, "nothing was added");
+    let now = app.revision(&chat.id).unwrap();
+    app.send_at(&chat.id, Some(&now), &[None], "from the app", None).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), app.wait(&chat.id)).await.unwrap().unwrap();
+}

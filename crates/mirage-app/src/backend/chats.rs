@@ -92,20 +92,19 @@ impl Backend {
 
     /// Sends `text` below each of `parents`. With `seen` (the revision the screen's copy came
     /// with), refuses with [`CHAT_CHANGED`] when the file moved on since: the parents were worked
-    /// out from a chat another process has changed, so they may no longer be where Send goes.
+    /// out from a chat another process has changed, so they may no longer be where Send goes. The
+    /// service compares the revision under the store's lock ([`ChatService::send_at`]), so a save
+    /// by another process can't fall between the check and the send.
     ///
     /// Starting a turn takes the backend lock, so a gateway restart (under the same lock) never
     /// falls between its check for running turns and the restart.
     pub fn chat_send(&self, id: &str, seen: Option<&str>, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Vec<mirage_chat::Node>, String> {
         let _lock = self.lock();
         let _enter = self.0.rt.enter();
-        let chats = self.chats();
-        if let Some(seen) = seen
-            && chats.revision(id).map_err(err)? != seen
-        {
-            return Err(CHAT_CHANGED.into());
-        }
-        chats.send(id, parents, text, webs).map_err(err)
+        self.chats().send_at(id, seen, parents, text, webs).map_err(|e| match e {
+            mirage_chat::ChatError::Changed(_) => CHAT_CHANGED.to_owned(),
+            e => err(e),
+        })
     }
 
     pub fn chat_regenerate(&self, id: &str, node: &str) -> Result<mirage_chat::Node, String> {

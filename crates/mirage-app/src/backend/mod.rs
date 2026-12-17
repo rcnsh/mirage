@@ -1005,4 +1005,34 @@ mod tests {
         assert!(b.start_job(none).unwrap_err().contains("environment"));
         b.shutdown();
     }
+
+    /// Another process saves the chat while a send from a screen that read it earlier waits for
+    /// the store's lock: the send is refused as stale, never added beside that process's turn.
+    #[test]
+    fn a_send_from_a_copy_another_process_saved_over_meanwhile_is_refused() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let env = mirage_core::testing::recall();
+        let b = with_recall(home.path(), repo.path(), &env);
+        b.0.model.use_model(Answering::new("http://fake.test"));
+        let chat = b.chats().create(mirage_chat::NewChat::new(env.path(), "haiku-5-5")).unwrap();
+        let seen = b.chat_revision(&chat.id).unwrap();
+        let store = ChatStore::in_home(home.path());
+        let held = store.lock().unwrap(); // `mirage chat send` in another terminal, saving
+        let (id, sender) = (chat.id.clone(), b.clone());
+        let send = std::thread::spawn(move || sender.chat_send(&id, Some(&seen), &[None], "from the app", None));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while b.0.lifecycle.try_lock().is_ok() {
+            assert!(std::time::Instant::now() < deadline, "the send never started");
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(100)); // the send is now waiting for the store
+        let mut theirs = store.load(&chat.id).unwrap();
+        theirs.add(mirage_chat::Node::user(None, "from the cli")).unwrap();
+        store.save(&mut theirs).unwrap();
+        drop(held);
+        let result = send.join().unwrap();
+        let roots = store.load(&chat.id).unwrap().nodes.values().filter(|n| n.parent.is_none()).count();
+        b.shutdown();
+        assert_eq!((result.map(|_| ()), roots), (Err(CHAT_CHANGED.to_owned()), 1));
+    }
 }

@@ -487,7 +487,15 @@ impl ChatService {
     /// a fork the same message sent to both branch tips continues each on its own web. Two webs
     /// under one parent is a fork.
     pub fn send(&self, chat_id: &str, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Vec<Node>, ChatError> {
-        let (chat, (created, starts), revision) = self.inner.update(chat_id, |chat| self.inner.add_message(chat, chat_id, parents, text, webs))?;
+        self.send_at(chat_id, None, parents, text, webs)
+    }
+
+    /// [`send`](Self::send), refused with [`ChatError::Changed`] unless the chat file is still at
+    /// revision `seen` (when given): the caller worked out `parents` from that copy, and another
+    /// process's save since may have moved where they belong. Compared under the store lock, so
+    /// no save can fall between the check and the send.
+    pub fn send_at(&self, chat_id: &str, seen: Option<&str>, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Vec<Node>, ChatError> {
+        let (chat, (created, starts), revision) = self.inner.update_at(chat_id, seen, |chat| self.inner.add_message(chat, chat_id, parents, text, webs))?;
         let mut parent_ids: Vec<String> = parents.iter().flatten().cloned().collect();
         dedup(&mut parent_ids);
         // The parents' child lists changed too: a client replacing nodes it hears about needs them.
@@ -748,7 +756,18 @@ impl Inner {
     /// change another process saved meanwhile is kept. Returns the file's new revision too.
     /// Never call it holding the state lock.
     fn update<R>(&self, chat_id: &str, change: impl FnOnce(&mut Chat) -> Result<R, ChatError>) -> Result<(Chat, R, Option<String>), ChatError> {
+        self.update_at(chat_id, None, change)
+    }
+
+    /// [`update`](Self::update), refused with [`ChatError::Changed`] unless the file is at
+    /// revision `seen` (when given) once the store lock is held.
+    fn update_at<R>(&self, chat_id: &str, seen: Option<&str>, change: impl FnOnce(&mut Chat) -> Result<R, ChatError>) -> Result<(Chat, R, Option<String>), ChatError> {
         let _lock = self.store.lock()?;
+        if let Some(seen) = seen
+            && self.store.revision(chat_id)? != seen
+        {
+            return Err(ChatError::Changed(chat_id.to_owned()));
+        }
         let mut chat = self.load_locked(chat_id)?;
         let out = change(&mut chat)?;
         let revision = self.save(&mut chat)?;

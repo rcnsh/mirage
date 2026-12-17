@@ -23,6 +23,9 @@ pub enum ChatError {
     /// No such chat (or an id that isn't one).
     #[error("no chat {0}")]
     NotFound(String),
+    /// The chat file moved on from the revision the caller read it at (another process saved it).
+    #[error("chat {0} changed since it was read")]
+    Changed(String),
     #[error("chat {id} can't be read: {reason}")]
     Unreadable { id: String, reason: String },
     #[error("{}: {source}", path.display())]
