@@ -10,8 +10,9 @@
 //! other's searches.
 //!
 //! Its parts: [`routing`] (connections, conversations, rules and their targets), [`transcript`]
-//! (a conversation as text), [`persist`] (`gateway.json`) and [`lifecycle`] (starting the servers
-//! and stopping them).
+//! (a conversation as text), [`persist`] (`gateway.json`), [`served`] (`served.json`: the planted
+//! pages clients may hold in their WebFetch cache) and [`lifecycle`] (starting the servers and
+//! stopping them).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -33,6 +34,7 @@ use mirage_core::os::resolve;
 mod lifecycle;
 mod persist;
 mod routing;
+mod served;
 mod transcript;
 
 pub use lifecycle::GatewayHandle;
@@ -199,6 +201,8 @@ struct State {
     ca_cert: Option<PathBuf>,
     /// Snapshots of what `gateway.json` keeps taken so far ([`Gateway::save`]).
     saves: u64,
+    /// Snapshots of the served pages taken so far ([`Gateway::save_served`]).
+    served_saves: u64,
 }
 
 pub struct Gateway {
@@ -218,6 +222,12 @@ pub struct Gateway {
     /// The latest save's failure, until a later save lands. Its own lock, so reading the
     /// problems never waits on a write.
     save_failed: Mutex<Option<GatewayProblem>>,
+    /// Keep `served.json` ([`served`]): the gateway persists, whether or not `gateway.json` can be saved.
+    keep_served: bool,
+    /// What `served.json` holds; held while it is written, so writes take turns.
+    served_written: Mutex<served::WrittenServed>,
+    /// The latest write of `served.json`'s failure, until a later one lands.
+    served_failed: Mutex<Option<GatewayProblem>>,
     /// Woken each time an observation ends.
     observed: tokio::sync::Notify,
     events: broadcast::Sender<WebLogEntry>,
@@ -251,6 +261,7 @@ impl Gateway {
             persist = !matches!(problem, Some(GatewayProblem::NotSaving { .. }));
             loaded = problem;
             state.routing = Routing::restored(saved);
+            state.fetches.served.extend(served::load_served(&config.home, clientfetch::now()));
         }
         Ok(Arc::new_cyclic(|me| Gateway {
             me: me.clone(),
@@ -265,6 +276,9 @@ impl Gateway {
             written: Mutex::default(),
             loaded,
             save_failed: Mutex::default(),
+            keep_served: config.persist,
+            served_written: Mutex::default(),
+            served_failed: Mutex::default(),
             observed: tokio::sync::Notify::new(),
             events: broadcast::channel(1024).0,
             raw_http: client(false),
@@ -723,9 +737,17 @@ impl Gateway {
     }
 
     /// The HTTPS proxy served `body`, a planted page, for `url` to the client named `proxy_sid`:
-    /// what that client's WebFetch cache now holds for the URL.
+    /// what that client's WebFetch cache now holds for the URL. A persisting gateway has it in
+    /// `served.json` when this returns, so the proxy calls it before the page goes out and a
+    /// restart still knows the client holds it ([`served`]).
     pub fn note_fetch(&self, proxy_sid: Option<&str>, url: &str, body: &[u8]) {
-        self.state().fetches.proxied(proxy_sid, url, body, clientfetch::now());
+        let now = clientfetch::now();
+        let save = {
+            let mut s = self.state();
+            s.fetches.proxied(proxy_sid, url, body, now);
+            self.save_served(&mut s, now)
+        };
+        self.write_served(save);
     }
 
     /// What to do with a WebFetch summary call (see [`crate::clientfetch`]): send it as it is,

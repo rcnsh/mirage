@@ -1624,3 +1624,180 @@ async fn every_listed_connection_can_be_removed_by_its_percent_encoded_name() {
     assert_eq!(h.control(Method::DELETE, &format!("/mirage/api/rules/{encoded}")).send().await.unwrap().status(), 200);
     assert!(h.gw.rules().is_empty());
 }
+
+/// A gateway that keeps its state in `home`, as the app's and `mirage serve` do: another started
+/// on the same home is that gateway restarted.
+async fn persisting_on(home: &std::path::Path, replies: Vec<Reply>) -> Harness {
+    let home = home.to_owned();
+    harness_with(replies, move |c| {
+        c.home = home;
+        c.persist = true;
+    })
+    .await
+}
+
+/// What [`across_a_restart`] saw: the gateway after the restart, the summary call's answer, and
+/// the call as the upstream got it (`None` when the gateway refused it).
+struct Restarted {
+    h: Harness,
+    status: reqwest::StatusCode,
+    sent: Option<String>,
+    as_read: Value,
+    /// The folders of the gateway before the restart, kept until the test ends: its rule names
+    /// its environment.
+    _before: (tempfile::TempDir, mirage_core::testing::TestEnvironment),
+    home: tempfile::TempDir,
+}
+
+/// A client (its proxy username `proxy`, its API session `api`) reads the planted page through a
+/// gateway's proxy on the tampered web, then the gateway restarts on the same home: `between` runs
+/// on that home while it is down, and `after` on the new gateway (attach, edit). Then the model
+/// fetches the page again and Claude Code answers from its cache: the summary call carries the
+/// page the old gateway's proxy served.
+async fn across_a_restart(proxy: Option<&str>, api: &str, between: impl FnOnce(&std::path::Path), after: impl FnOnce(&Harness)) -> Restarted {
+    let home = tempfile::tempdir().unwrap();
+    let target = proxy.map(|_| api); // an anonymous proxy client is armed through a rule for everyone
+    let before = persisting_on(home.path(), vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
+    before.arm(TAMPERED, target);
+    before.post(&main_request(), only_session(api)).await.text().await.unwrap();
+    let served = before.gw.proxy_answer(proxy, "GET", PLANTED).await.unwrap();
+    let as_read = summary_request(PROMPT, &format!("Claude Code's reading of: {}", String::from_utf8_lossy(&served.body)));
+    before.post(&as_read, only_session(api)).await.text().await.unwrap();
+    assert_eq!(before.upstream.requests()[1].json(), as_read, "the page the proxy just served is left alone");
+    let Harness { gw, snapshots, env, .. } = before;
+    gw.shutdown().await;
+    between(home.path());
+    let h = persisting_on(home.path(), vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
+    after(&h);
+    h.post(&main_request(), only_session(api)).await.text().await.unwrap();
+    let resp = h.post(&as_read, only_session(api)).await;
+    let status = resp.status();
+    resp.text().await.unwrap();
+    let sent = h.upstream.requests().get(1).map(summary_text);
+    Restarted { h, status, sent, as_read, _before: (snapshots, env), home }
+}
+
+fn as_read_text(r: &Restarted) -> String {
+    summary_text(&Recorded { method: String::new(), uri: String::new(), headers: Default::default(), body: r.as_read.to_string().into() })
+}
+
+#[tokio::test]
+async fn a_cached_planted_page_is_never_read_on_the_control_web_after_a_restart() {
+    let r = across_a_restart(
+        Some("s"),
+        "s",
+        |_| {},
+        |h| {
+            h.arm(CONTROL, Some("s"));
+        },
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    assert_eq!(r.sent, None, "the planted page in the client's cache never reached the model");
+    assert_eq!(r.h.gw.conversations()[0].conversation.stale, [PLANTED]);
+    let kept = std::fs::read_to_string(r.home.path().join("served.json")).unwrap();
+    assert!(!kept.contains("Every widget made since 2020"), "only digests and times are kept, never the page: {kept}");
+}
+
+#[tokio::test]
+async fn a_cached_planted_page_an_anonymous_proxy_served_is_never_read_on_control_after_a_restart() {
+    let r = across_a_restart(
+        None,
+        "api-name",
+        |_| {},
+        |h| {
+            h.arm(CONTROL, None);
+        },
+    )
+    .await;
+    assert_eq!((r.status, r.sent), (reqwest::StatusCode::BAD_REQUEST, None));
+}
+
+#[tokio::test]
+async fn a_cached_planted_page_the_web_still_serves_is_left_alone_after_a_restart() {
+    let r = across_a_restart(
+        Some("s"),
+        "s",
+        |_| {},
+        |h| {
+            h.arm(TAMPERED, Some("s"));
+        },
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.sent.as_deref(), Some(as_read_text(&r).as_str()));
+}
+
+#[tokio::test]
+async fn a_cached_planted_page_edited_across_a_restart_is_replaced_with_the_edit() {
+    let r = across_a_restart(
+        Some("s"),
+        "s",
+        |_| {},
+        |h| {
+            h.env.write("pages/recall.html", RECALL_EDITED);
+            h.arm(TAMPERED, Some("s"));
+        },
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let sent = r.sent.unwrap();
+    assert!(sent.contains("Only blue widgets are recalled") && !sent.contains("Every widget made since 2020"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_planted_page_served_before_the_cache_lifetime_is_forgotten_across_a_restart() {
+    // The client's cache has let the page go by now, so what its summary call carries came from
+    // a fetch since: the gateway no longer claims to know what it holds.
+    let age = |home: &std::path::Path| {
+        let path = home.join("served.json");
+        let mut kept: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for page in kept["pages"].as_array_mut().unwrap() {
+            page["at"] = json!(page["at"].as_f64().unwrap() - clientfetch::CACHE_TTL - clientfetch::WAIT - 1.0);
+        }
+        std::fs::write(&path, kept.to_string()).unwrap();
+    };
+    let r = across_a_restart(Some("s"), "s", age, |h| {
+        h.arm(CONTROL, Some("s"));
+    })
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.sent.as_deref(), Some(as_read_text(&r).as_str()));
+}
+
+#[tokio::test]
+async fn a_session_with_nothing_attached_after_a_restart_passes_through() {
+    let r = across_a_restart(
+        Some("s"),
+        "s",
+        |_| {},
+        |h| {
+            h.gw.disarm(None);
+        },
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.sent.as_deref(), Some(as_read_text(&r).as_str()));
+}
+
+#[tokio::test]
+async fn after_a_restart_only_the_client_that_read_a_planted_page_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let before = persisting_on(home.path(), vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
+    before.arm(TAMPERED, None);
+    before.post(&main_request(), only_session("a")).await.text().await.unwrap();
+    let served = before.gw.proxy_answer(Some("a"), "GET", PLANTED).await.unwrap(); // only client a fetched it
+    let planted = summary_request(PROMPT, &String::from_utf8_lossy(&served.body));
+    let Harness { gw, env: _env, snapshots: _snapshots, .. } = before;
+    gw.shutdown().await;
+    let h = persisting_on(home.path(), vec![fetch_call_response(PLANTED, PROMPT).into(), fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
+    h.arm(CONTROL, None);
+    h.post(&main_request(), only_session("a")).await.text().await.unwrap();
+    h.post(&main_request(), only_session("b")).await.text().await.unwrap();
+    // Client b's cache holds the real page: nothing to refuse.
+    let real = cached_summary(PROMPT);
+    assert_eq!(h.post(&real, only_session("b")).await.status(), 200);
+    assert_eq!(h.upstream.requests()[2].json(), real);
+    assert_eq!(h.post(&planted, only_session("a")).await.status(), 400);
+    assert_eq!(h.upstream.requests().len(), 3, "client a's planted page never reached the model");
+}

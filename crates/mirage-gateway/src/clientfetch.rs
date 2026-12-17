@@ -15,7 +15,8 @@
 //! The cache can also hold a planted page the proxy served earlier, which the session's web no
 //! longer serves there: the environment was edited, or the session moved to another web (plants
 //! off, another environment). The proxy remembers a digest of every planted page it served each
-//! client, so the gateway can tell the page in a summary call is stale and put in what the web
+//! client (a persisting gateway keeps them across a restart, as the client keeps its cache: see
+//! `gateway/served.rs`), so the gateway can tell the page in a summary call is stale and put in what the web
 //! serves now: the planted page, or the real page when nothing is planted there any more. When the
 //! web serves a failure there, nothing can stand in for the stale page; the summary call is refused
 //! and the session marked (see `Gateway::cached_page`).

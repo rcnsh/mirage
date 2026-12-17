@@ -45,7 +45,7 @@ The Run sheet opens from Run… on an environment, New run… on Jobs or Run an 
 
 The bar at the top of every screen shows the gateway in one line: `running on :8790 · proxy :8791`, `paused`, or `not running: port 8790 is in use`. When it isn't running, hovering its ⓘ shows the fix, and the bar has Retry (or Resume) and a link to Settings.
 
-Under that line the bar says when your saved connections and rules (`~/.mirage/gateway.json`) are in trouble, with the error and the paths. When the file couldn't be read, the gateway moves it aside to `gateway.json.damaged-<seconds>` and starts without them: the bar says where it went and how to get them back (quit Mirage, repair it and move it back), until you press Dismiss; a restart in between doesn't clear it. When it couldn't be moved either, nothing you change is saved, and when a save fails, changes since the last one are lost at the next restart or quit: those lines stay for as long as it is so (until you move the file out of the way and reopen Mirage, or until a later save lands).
+Under that line the bar says when your saved connections and rules (`~/.mirage/gateway.json`) are in trouble, with the error and the paths. When the file couldn't be read, the gateway moves it aside to `gateway.json.damaged-<seconds>` and starts without them: the bar says where it went and how to get them back (quit Mirage, repair it and move it back), until you press Dismiss; a restart in between doesn't clear it. When it couldn't be moved either, nothing you change is saved, and when a save fails, changes since the last one are lost at the next restart or quit: those lines stay for as long as it is so (until you move the file out of the way and reopen Mirage, or until a later save lands). It also says when Mirage can't save which planted pages your clients have read (`~/.mirage/served.json`, [docs/gateway.md](../../docs/gateway.md#claude-codes-page-cache)), until a later save lands.
 
 ## Settings
 
@@ -78,7 +78,7 @@ A changed port, upstream, snapshot folder or web mode restarts the gateway; the 
 
 ## Where Mirage keeps things
 
-Mirage's home is `~/.mirage` (`MIRAGE_HOME`): `settings.toml`, chats, the proxy's CA, the gateway's control token and `gateway.json`, and the environment library in `environments/`. The library is never the repo: the app copies the environments this repo ships into it on start ([docs/environments.md](../../docs/environments.md#where-environments-live)).
+Mirage's home is `~/.mirage` (`MIRAGE_HOME`): `settings.toml`, chats, the proxy's CA, the gateway's control token, `gateway.json` and `served.json`, and the environment library in `environments/`. The library is never the repo: the app copies the environments this repo ships into it on start ([docs/environments.md](../../docs/environments.md#where-environments-live)).
 
 Snapshots and logs default to the repo checkout's `snapshots/` and `logs/`. The app finds the checkout from `MIRAGE_REPO`, else the nearest folder above the executable or the working directory that holds `environments/` and `crates/mirage-app`. With no checkout (an installed app), they default to `~/.mirage/snapshots` and `~/.mirage/logs`. A relative folder in Settings is relative to the same base.
 

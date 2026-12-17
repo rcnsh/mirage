@@ -133,6 +133,7 @@ fn problem_rows(s: &State, k: &Kit) -> Vec<El> {
             }
             GatewayProblem::NotSaving { .. } => rows.push(row().key("gw-not-saving").w_full().child(ui::error(k, &text))),
             GatewayProblem::SaveFailed { .. } => rows.push(row().key("gw-save-failed").w_full().child(ui::error(k, &text))),
+            GatewayProblem::ServedNotSaved { .. } => rows.push(row().key("gw-served-not-saved").w_full().child(ui::error(k, &text))),
         }
     }
     rows
@@ -152,6 +153,9 @@ fn problem_text(p: &GatewayProblem) -> String {
                 "Mirage couldn't save your connections and rules to {file} ({error}), so changes since its last save are lost when the gateway restarts or Mirage quits. It tries again with your next change."
             )
         }
+        GatewayProblem::ServedNotSaved { file, error } => format!(
+            "Mirage couldn't save which planted pages your clients have read to {file} ({error}). If the gateway restarts before that save lands, restart your Claude Code clients too before you trust a comparison: one could still hold a planted page in its cache. It tries again with the next planted page."
+        ),
     }
 }
 
