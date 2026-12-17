@@ -779,6 +779,22 @@ fn a_recorded_turn_reads_as_its_calls_each_with_what_the_gateway_kept() {
 }
 
 #[test]
+fn two_searches_named_for_one_script_keep_ids_of_their_own() {
+    // Codex names a search after the `exec` call whose script made it; a script can make two.
+    let both = vec![answered(json!({"search_query": [{"q": "one"}]}), "first", &["turn0search0"]), answered(json!({"search_query": [{"q": "two"}]}), "second", &["turn1search0"])];
+    let (out, ..) = read(vec![(both, event(searched("a", "one", &["turn0search0"]))), (vec![], event(searched("a", "two", &["turn1search0"])))]);
+    let ids: Vec<String> = out
+        .iter()
+        .map(|message| match message {
+            ChatMessage::Assistant(m) => m.tool_calls.as_ref().unwrap()[0].id.clone(),
+            ChatMessage::Tool(m) => m.tool_call_id.clone().unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, ["exec-a", "exec-a", "exec-a-2", "exec-a-2"]);
+}
+
+#[test]
 fn commentary_with_no_call_after_it_is_a_message_of_its_own() {
     let (out, ..) = read(vec![(vec![], event(said("Thinking it over.", "commentary"))), (vec![], event(said("Here it is.", "final_answer"))), (vec![], event(completed()))]);
     let texts: Vec<String> = out.iter().map(ChatMessage::text).collect();

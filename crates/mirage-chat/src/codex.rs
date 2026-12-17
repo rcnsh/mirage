@@ -301,6 +301,8 @@ pub struct EventReader<'a> {
     /// The latest `error` event, which is the turn's failure only if the turn never completes:
     /// Codex also prints one for a stream it then retries.
     notice: Option<String>,
+    /// How many calls of the turn each call id was given to.
+    ids: HashMap<String, usize>,
 }
 
 fn str_of<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
@@ -310,7 +312,18 @@ fn str_of<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
 impl<'a> EventReader<'a> {
     /// A reader handing each finished message to `on_message`, each the reply of `model`.
     pub fn new(on_message: OnMessage<'a>, model: &str) -> Self {
-        EventReader { on_message, messages: Vec::new(), session: None, stop_reason: None, error: None, model: model.to_owned(), pending: Vec::new(), searches: VecDeque::new(), notice: None }
+        EventReader {
+            on_message,
+            messages: Vec::new(),
+            session: None,
+            stop_reason: None,
+            error: None,
+            model: model.to_owned(),
+            pending: Vec::new(),
+            searches: VecDeque::new(),
+            notice: None,
+            ids: HashMap::new(),
+        }
     }
 
     /// Takes the searches the gateway answered on this turn's web, in the order it answered
@@ -373,6 +386,7 @@ impl<'a> EventReader<'a> {
     /// One `web.run` call: the model's call with its commands, then what it read.
     fn search(&mut self, item: &Map<String, Value>) {
         let id = str_of(item, "call_id").filter(|id| !id.is_empty()).map_or_else(short_uuid, str::to_owned);
+        let id = self.own(id);
         let Some(answered) = self.claim(item) else {
             // Codex made the call and the gateway kept no answer: it failed before one was given.
             let mut arguments = Map::new();
@@ -389,6 +403,15 @@ impl<'a> EventReader<'a> {
         };
         self.flush(vec![ToolCall::new(id.clone(), WEB_RUN, arguments)]);
         self.result(id, WEB_RUN, answered.output, None);
+    }
+
+    /// `id` as a call id no other call of the turn has. Codex names a search after the `exec`
+    /// script that made it, and one script can make several; a transcript's calls and results
+    /// are paired by id, so a second use of one gets a suffix.
+    fn own(&mut self, id: String) -> String {
+        let uses = self.ids.entry(id.clone()).or_insert(0);
+        *uses += 1;
+        if *uses == 1 { id } else { format!("{id}-{uses}") }
     }
 
     /// The gateway's record of the call a `web_search` event is about: the one whose first
@@ -412,13 +435,16 @@ impl<'a> EventReader<'a> {
         arguments.remove("id");
         arguments.remove("type");
         let status = arguments.remove("status");
-        let came = ["aggregated_output", "result", "error"].into_iter().filter_map(|key| arguments.remove(key)).find(|value| !value.is_null() && value.as_str() != Some(""));
+        // What came of it is the result, so none of it stays among the arguments.
+        let came: Vec<Value> = ["aggregated_output", "result", "error"].into_iter().filter_map(|key| arguments.remove(key)).collect();
+        let came = came.into_iter().find(|value| !value.is_null() && value.as_str() != Some(""));
         let text = match came.or(status.clone()) {
             Some(Value::String(text)) => text,
             Some(other) => other.to_string(),
             None => String::new(),
         };
         let failed = matches!(status.as_ref().and_then(Value::as_str), Some("failed" | "declined")).then(|| text.clone());
+        let id = self.own(id);
         self.flush(vec![ToolCall::new(id.clone(), kind, arguments)]);
         self.result(id, kind, text, failed);
     }
