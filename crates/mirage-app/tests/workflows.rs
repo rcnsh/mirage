@@ -1,6 +1,8 @@
 //! Workflows that depend on when engine replies land: the app driven headlessly with a real
 //! engine (temp home, temp library, a gateway in process where one is needed), whose calls wait
-//! in a [`Held`] until the test runs them, in whatever order it likes.
+//! in a [`Held`] until the test runs them, in whatever order it likes. One builds the app as
+//! `main` does instead (`build`, with what its `on_ready` starts), to see the screens hear from
+//! the threads the app starts for itself.
 //!
 //! Nothing reaches the network or a model: the engine is started on [`offline`], an [`Outside`]
 //! with a stand-in for everything it would reach (a scripted model with no model list, a web that
@@ -439,6 +441,80 @@ fn settings_says_what_a_change_waits_for() {
     });
     app.run_all();
     assert_eq!(app.rt.state.settings.message, None);
+}
+
+/// A model whose every reply waits for the gate to open: a chat turn that runs until the test
+/// ends it.
+struct GatedModel(tokio::sync::watch::Receiver<bool>);
+
+#[async_trait::async_trait]
+impl mirage_model::Model for GatedModel {
+    async fn generate(&self, _request: &mirage_model::Request) -> Result<mirage_model::Response, mirage_model::Error> {
+        let _ = self.0.clone().wait_for(|open| *open).await;
+        Ok(mirage_model::Response::text_reply("Done."))
+    }
+}
+
+/// Draws frames until `done` holds; fails after `secs`, which only a broken app reaches.
+fn frames_until(rt: &mut Runtime<State>, secs: u64, what: &str, done: impl Fn(&State) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while !done(&rt.state) {
+        assert!(std::time::Instant::now() < deadline, "waited {secs}s for {what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rt.frame(DT);
+    }
+}
+
+/// Work a settings change put off behind a running chat turn lands when the turn ends, and the
+/// Settings screen hears it then: the app is the one `main` builds (`build`, with what its
+/// `on_ready` starts), and the test applies the change, ends the turn and draws frames, nothing
+/// else. The one-second refresh `on_ready` also starts never reads the note again, so the note
+/// changes only because the app was told the work landed.
+#[test]
+fn settings_hears_when_put_off_work_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = library(dir.path(), "lib");
+    let home = tempfile::tempdir().unwrap();
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let model: Arc<dyn mirage_model::Model> = Arc::new(GatedModel(gate));
+    let outside = Outside { models: Arc::new(move |_, _| Ok(ModelCalls::to(model.clone()))), ..offline() };
+    let mut s = on_library(&lib);
+    s.gateway.start_on_open = true;
+    s.web.record = false;
+    let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(s) };
+    let backend = Backend::start(options, outside).unwrap();
+    assert!(backend.wait_started(std::time::Duration::from_secs(10)), "startup didn't finish");
+    let mut rt = mirage_app::app::build(Some(backend.clone())).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.frame(DT);
+    frames_until(&mut rt, 30, "the gateway", |s| s.gw.running());
+
+    // A chat turn runs, and a new snapshot folder waits for it: the chat service and the gateway.
+    let recall = lib.join("recall").display().to_string();
+    let chat = backend.chat_create(&recall, "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", None).unwrap().chat.id;
+    backend.chat_send(&chat, None, &[None], "hi", None).unwrap();
+    rt.update(|s, _| s.enter(Screen::Settings));
+    let snapshots = dir.path().join("snapshots").display().to_string();
+    rt.update(move |s, _| {
+        s.settings.snapshots = rune::TextEdit::new(snapshots);
+        settings::apply(s);
+    });
+    frames_until(&mut rt, 30, "the change to be saved", |s| !s.settings.saving && s.settings.saved.folders.snapshots.ends_with("snapshots"));
+    let waits = backend.settings_outcome().message();
+    assert!(!waits.is_empty(), "the change is put off behind the turn");
+    assert_eq!(rt.state.settings.message, Some(Ok(waits.clone())));
+    rt.frame(DT);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(waits.as_str())), "Settings shows what waits");
+
+    // The turn ends; the work lands, and Settings says nothing waits any more.
+    let landed = backend.landed();
+    open.send(true).unwrap();
+    assert!(backend.wait_landed(landed, std::time::Duration::from_secs(30)).is_some(), "the put-off work lands when the turn ends");
+    assert_eq!(backend.settings_outcome().message(), "");
+    frames_until(&mut rt, 30, "Settings to hear that the work landed", |s| s.settings.message.is_none());
+    rt.frame(DT);
+    assert!(!rt.elements().iter().any(|e| e.text.as_deref() == Some(waits.as_str())), "the note is gone from the screen");
+    backend.shutdown();
 }
 
 #[test]
