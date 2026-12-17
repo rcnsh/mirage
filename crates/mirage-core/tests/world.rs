@@ -2154,6 +2154,34 @@ async fn web_run_says_where_a_page_redirected_to() {
     assert_eq!(opened.split_inclusive('\n').nth(2), recorded.split_inclusive('\n').nth(2), "and no line for the address, as recorded");
 }
 
+/// The address a page's record ends on is often the one asked for as an HTTP client spells it
+/// (escapes for a letter or a space, no default port). That is no redirect, so none is announced.
+#[tokio::test]
+async fn web_run_announces_no_redirect_for_another_spelling_of_the_address() {
+    let (_e, _d, world) = run_web();
+    for (url, final_url) in [
+        ("https://en.wikipedia.example/wiki/Café", "https://en.wikipedia.example/wiki/Caf%C3%A9"),
+        ("https://shop.example/a?q=red shoes", "https://shop.example/a?q=red%20shoes"),
+        ("https://shop.example:443/b", "https://shop.example/b"),
+        ("https://Shop.example/c/../d", "https://shop.example/d"),
+    ] {
+        put_html(world.snapshot(), url, EXAMPLE_HTML, final_url);
+        let opened = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": url}]})).await;
+        assert!(opened.starts_with(&format!("Example Domain ({url})\n")) && !opened.contains("Redirected to URL"), "{opened}");
+    }
+    // Another path, host or query is another page, as before.
+    for (url, final_url) in
+        [("https://shop.example/e", "https://shop.example/e/"), ("https://shop.example/f?a=1", "https://shop.example/f?a=2"), ("https://shop.example/g", "https://www.shop.example/g")]
+    {
+        put_html(world.snapshot(), url, EXAMPLE_HTML, final_url);
+        let opened = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": url}]})).await;
+        assert!(
+            opened.starts_with(&format!("Example Domain ({url} ; rewritten summary of {final_url})\n")) && opened.contains(&format!("; Redirected to URL: {final_url}; Total lines: ")),
+            "{opened}"
+        );
+    }
+}
+
 /// A page served as XHTML is rendered as an HTML page is, so a view shows it as one: its own
 /// title, its text respelled, and no document header.
 #[tokio::test]

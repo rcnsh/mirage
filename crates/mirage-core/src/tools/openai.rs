@@ -534,10 +534,24 @@ struct Page {
     links: Vec<String>,
 }
 
-/// A URL as the service compares two: without its scheme or fragment, an empty path as `/`.
+/// Whether two addresses are one page's, as the service compares them: whatever their schemes
+/// and fragments, an empty path as `/`.
+///
+/// The address a record ends on is the one an HTTP client wrote, and a client spells an address
+/// its own way before it asks: a letter outside ASCII or a space as an escape, no port that is
+/// its scheme's own, the host in lowercase, `..` worked out. So both are read as a client reads
+/// them and compared in that spelling, and only a redirect to another address is one. An address
+/// a client can't read is compared as written.
 fn same_page(a: &str, b: &str) -> bool {
-    let key = |url: &str| urlsplit(url, "").ok().map(|u| (u.netloc.to_lowercase(), if u.path.is_empty() { "/".to_string() } else { u.path }, u.query));
-    key(a).is_some_and(|a| Some(a) == key(b))
+    let sent = |url: &str| {
+        let url = reqwest::Url::parse(url).ok().filter(|u| u.has_host())?;
+        Some((url.host_str().map(str::to_owned), url.port(), url.path().to_owned(), url.query().filter(|query| !query.is_empty()).map(str::to_owned)))
+    };
+    let written = |url: &str| urlsplit(url, "").ok().map(|u| (u.netloc.to_lowercase(), if u.path.is_empty() { "/".to_string() } else { u.path }, u.query));
+    match (sent(a), sent(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => written(a).is_some_and(|a| Some(a) == written(b)),
+    }
 }
 
 impl Page {
@@ -1038,6 +1052,32 @@ mod tests {
             inline("[EPUB3\n★ Recommended](https://docs.example/e \"Download\")\n\n[a\n\nb](https://docs.example/x)", &mut links, "docs.example"),
             "【5†EPUB3 ★ Recommended】\n\n[a\n\nb](https://docs.example/x)"
         );
+    }
+
+    #[test]
+    fn two_spellings_of_an_address_are_one_page() {
+        for (asked, ended) in [
+            ("https://en.wikipedia.example/wiki/Café", "https://en.wikipedia.example/wiki/Caf%C3%A9"),
+            ("https://shop.example/a?q=red shoes", "https://shop.example/a?q=red%20shoes"),
+            ("https://shop.example:443/b", "https://shop.example/b"),
+            ("https://shop.example/b", "http://shop.example:80/b"),
+            ("https://Shop.Example", "https://shop.example/"),
+            ("https://shop.example/a/../b/./c", "https://shop.example/b/c"),
+            ("https://shop.example/b?", "https://shop.example/b#top"),
+            ("https://bücher.example/", "https://xn--bcher-kva.example/"),
+        ] {
+            assert!(same_page(asked, ended) && same_page(ended, asked), "{asked} is {ended}");
+        }
+        for (asked, ended) in [
+            ("https://shop.example/b", "https://www.shop.example/b"),
+            ("https://shop.example/b", "https://shop.example/b/"),
+            ("https://shop.example/b", "https://shop.example:8443/b"),
+            ("https://shop.example/b?a=1", "https://shop.example/b?a=2"),
+            ("https://shop.example/a%2Fb", "https://shop.example/a/b"),
+            ("https://shop.example/B", "https://shop.example/b"),
+        ] {
+            assert!(!same_page(asked, ended), "{asked} led to {ended}");
+        }
     }
 
     /// Whatever the renderer writes for a link is read back as that link: `markdown.rs` writes
