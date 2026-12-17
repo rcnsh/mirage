@@ -152,10 +152,17 @@ fn match_of(page: &Value) -> MatchKind {
     if page.get("match").and_then(Value::as_str) == Some("prefix") { MatchKind::Prefix } else { MatchKind::Exact }
 }
 
-/// Whether `page` is the rule `other` names: the same URL, match and condition.
+/// Whether `page` is the rule `other` names: the same URL, match and condition. Conditions compare
+/// as [`condition_of`] reads them, as a removal does, so `when: null`, `when: {}` and no `when` are
+/// one rule; two that aren't conditions at all (which a load refuses) compare as written.
 fn same_rule(page: &Value, other: &Mapping) -> bool {
+    let other = Value::Mapping(other.clone());
     let url = other.get("url").and_then(Value::as_str).unwrap_or_default();
-    same_url(page, url) && match_of(page) == match_of(&Value::Mapping(other.clone())) && page.get("when") == other.get("when")
+    let same_when = match (condition_of(page), condition_of(&other)) {
+        (Some(a), Some(b)) => a == b,
+        _ => page.get("when") == other.get("when"),
+    };
+    same_url(page, url) && match_of(page) == match_of(&other) && same_when
 }
 
 /// Put `entry` in the environment's own list: in place of its rule with the same URL, match and
@@ -809,6 +816,31 @@ mod tests {
         plant(&env, &page(url)).unwrap();
         remove_rule(&env, url, &Which { when: Some(potter), ..Default::default() }).unwrap();
         assert_eq!(conditions(), [None], "the conditional rule went");
+    }
+
+    #[test]
+    fn a_condition_names_a_rule_by_what_it_means_not_how_it_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("e");
+        let url = "https://x.org/a";
+        let yaml = env.join("environment.yaml");
+        let rules = || load_environment(&env).unwrap().tampered.iter().map(|p| (p.status, p.when.clone())).collect::<Vec<_>>();
+        // `when: null` and `when: {}` are the rule without a condition, to an edit as to a removal.
+        for when in ["when: null", "when: {}"] {
+            create(&env, "e", None).unwrap();
+            std::fs::write(&yaml, format!("id: e\nnow: 2026-12-15\ntampered:\n- url: {url}\n  {when}\n  status: 404\n")).unwrap();
+            fail(&env, url, 503).unwrap();
+            assert_eq!(rules(), [(503, None)], "{when}: replaced, not added");
+            remove(&env, url).unwrap();
+            assert_eq!(rules(), [], "{when}");
+            std::fs::remove_dir_all(&env).unwrap();
+        }
+        // A condition spelled with an empty list it could leave out is the same condition.
+        let data = |when: &str| serde_yaml_ng::from_str::<Mapping>(&format!("tampered:\n- url: {url}\n  when: {when}\n  status: 404\n")).unwrap();
+        let mut spelled = data("{any: [potter], all: []}");
+        let entry = data("{any: [potter]}").get("tampered").unwrap()[0].as_mapping().unwrap().clone();
+        upsert(&mut spelled, entry.clone());
+        assert_eq!(spelled.get("tampered").unwrap().as_sequence().unwrap(), &[Value::Mapping(entry)]);
     }
 
     #[tokio::test]
