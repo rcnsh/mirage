@@ -18,7 +18,9 @@
 //! an output whose first part is the runner's own (`Script completed`, `Wall time …`, `Output:`).
 //! A script that makes that one call and no other is read as the call it makes, `web.run` with
 //! the commands it passed, and its output as what the search returned: the wrapper says nothing
-//! about the web. Any other script is left as the `exec` call it is.
+//! about the web. Any other script is left as the `exec` call it is, one whose argument is nested
+//! deeper than any real call's among them ([`MAX_DEPTH`]): a script is whatever a client under
+//! test sends, and reading it must never cost the gateway its stack.
 
 use std::collections::HashSet;
 
@@ -83,19 +85,44 @@ fn web_run_commands(script: &str) -> Option<Value> {
         return None;
     }
     let (_, after) = script.split_once(WEB_RUN_CALL)?;
-    let mut literal = Literal { rest: after };
+    let mut literal = Literal::new(after);
     let commands = literal.value()?;
     literal.rest.trim_start().starts_with(')').then_some(commands)
 }
 
+/// How many objects and arrays a literal may hold one inside another. A `web.run` call's
+/// commands are four deep (`{open: [{ref_id: …}]}`, a search's `domains` list one more), so this
+/// is far past any real one, and far short of what the stack holds: the literal is read by
+/// recursion, and a script is whatever a client under test sends.
+const MAX_DEPTH: usize = 32;
+
 /// A JavaScript literal, read as JSON: what a script writes where JSON would do (an object's
 /// keys bare, strings in either quote, a comma before a closing bracket). Anything computed
-/// (a name, a call, a template with `${`) is no literal.
+/// (a name, a call, a template with `${`) is no literal, and neither is one nested deeper than
+/// [`MAX_DEPTH`].
 struct Literal<'a> {
     rest: &'a str,
+    /// How many objects and arrays the value being read is inside.
+    depth: usize,
 }
 
-impl Literal<'_> {
+impl<'a> Literal<'a> {
+    fn new(text: &'a str) -> Self {
+        Literal { rest: text, depth: 0 }
+    }
+
+    /// An object or array's contents, read one level deeper: `None`, as for anything that is no
+    /// literal, past [`MAX_DEPTH`]. Every recursion goes through here, so none is unbounded.
+    fn nested(&mut self, read: impl FnOnce(&mut Self) -> Option<Value>) -> Option<Value> {
+        if self.depth == MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let value = read(self);
+        self.depth -= 1;
+        value
+    }
+
     fn skip(&mut self) {
         self.rest = self.rest.trim_start();
     }
@@ -114,8 +141,8 @@ impl Literal<'_> {
     fn value(&mut self) -> Option<Value> {
         self.skip();
         match self.rest.chars().next()? {
-            '{' => self.object(),
-            '[' => self.array(),
+            '{' => self.nested(Self::object),
+            '[' => self.nested(Self::array),
             '"' | '\'' | '`' => self.string().map(Value::String),
             c if c == '-' || c.is_ascii_digit() => self.number(),
             _ => self.word(),
@@ -380,13 +407,48 @@ mod tests {
 
     #[test]
     fn a_literal_reads_as_the_json_it_stands_for() {
-        let read = |text: &str| Literal { rest: text }.value();
+        let read = |text: &str| Literal::new(text).value();
         assert_eq!(read(r#"{a: 1, "b": [true, null, -2.5, 'it\'s', "\u00e9\x41\n"], c: {}, d: [],}"#), Some(json!({"a": 1, "b": [true, null, -2.5, "it's", "éA\n"], "c": {}, "d": []})));
         assert_eq!(read("`plain`"), Some(json!("plain")));
         assert_eq!(read(r#""\u{1F600}""#), Some(json!("😀")));
         for not_a_literal in ["{a: b}", "{a 1}", "[1 2]", "\"open", "`a ${b}`", "f()", "{a: 1", "\"\\ud83d\\ude00\"", ""] {
             assert_eq!(read(not_a_literal), None, "{not_a_literal}");
         }
+    }
+
+    /// `depth` arrays or objects, one inside another, around a number.
+    fn nest(depth: usize, object: bool) -> String {
+        let (open, close) = if object { ("{a:", "}") } else { ("[", "]") };
+        format!("{}1{}", open.repeat(depth), close.repeat(depth))
+    }
+
+    /// The depths here are a few hundred frames at most, so a limit that stopped holding fails
+    /// these assertions and can't run the test's own stack out.
+    #[test]
+    fn a_literal_nested_deeper_than_any_real_call_is_no_literal() {
+        let read = |text: &str| Literal::new(text).value();
+        for object in [false, true] {
+            assert!(read(&nest(MAX_DEPTH, object)).is_some(), "the limit itself is read");
+            for depth in [MAX_DEPTH + 1, MAX_DEPTH * 2, MAX_DEPTH * 8] {
+                assert_eq!(read(&nest(depth, object)), None, "{depth} deep");
+            }
+        }
+        // Depth is how far inside, never how many: a long flat list is as deep as a short one.
+        let flat = format!("[{}]", "[1],{a:[2]},".repeat(MAX_DEPTH * 8));
+        assert_eq!(read(&flat).unwrap().as_array().unwrap().len(), MAX_DEPTH * 16);
+        // Left unclosed, as a script made to exhaust the stack would be, it is no literal either.
+        assert_eq!(read(&"[".repeat(MAX_DEPTH * 8)), None);
+        assert_eq!(read(&"{a:".repeat(MAX_DEPTH * 8)), None);
+    }
+
+    #[test]
+    fn a_script_nested_too_deep_stays_the_exec_call_it_is() {
+        let script = |depth| format!("text(await tools.web__run({}));", nest(depth, false));
+        let real = "text(await tools.web__run({search_query:[{q:'x',domains:['a.org']}]}));";
+        assert_eq!(messages(&[exec("c1", real)])[0]["content"][0]["name"], "web.run");
+        assert_eq!(messages(&[exec("c1", &script(MAX_DEPTH))])[0]["content"][0]["name"], "web.run");
+        let deep = script(MAX_DEPTH * 8);
+        assert_eq!(messages(&[exec("c1", &deep)])[0]["content"][0], json!({"type": "tool_use", "id": "c1", "name": "exec", "input": deep}));
     }
 
     #[test]

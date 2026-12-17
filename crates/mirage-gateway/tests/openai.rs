@@ -239,6 +239,35 @@ async fn a_codex_conversation_reads_as_its_searches_and_what_they_returned() {
     assert!(promoted.prompt.ends_with(QUESTION) && promoted.history.is_empty(), "{promoted:?}");
 }
 
+/// A script whose argument is nested deeper than any real `web.run` call's was read by recursion
+/// with no limit, so one nested a few thousand deep took the gateway's stack, and the process,
+/// when an operator read the conversation. The nesting here is 256: a hundred times a real
+/// call's, and shallow enough that reading it without a limit fails this test, not the process.
+#[tokio::test]
+async fn a_deeply_nested_script_reads_back_as_the_exec_call_it_is() {
+    let b = both(vec![], vec![ok()]).await;
+    let h = &b.h;
+    let closed = format!("text(await tools.web__run({}1{}));", "[".repeat(256), "]".repeat(256));
+    let open = format!("tools.web__run({}", "{a:[".repeat(128));
+    let exec = |call_id: &str, script: &str| json!({"type": "custom_tool_call", "call_id": call_id, "name": "exec", "input": script});
+    let input = json!([{"type": "message", "role": "user", "content": "hi"}, exec("c1", &closed), exec("c2", &open), exec("c3", "text(await tools.web__run({open:[{ref_id:'turn0search0'}]}));")]);
+    let body = json!({"model": "gpt-6-luna", "input": input}).to_string().into_bytes();
+    assert_eq!(h.post_raw("/c/desk/openai/v1/responses", body, Some(vec![("session-id".into(), SESSION.into())])).await.status(), 200);
+
+    for view in ["messages", "history"] {
+        let read = h.control(Method::GET, &format!("/mirage/api/sessions/{SESSION}/{view}")).send().await.unwrap();
+        assert_eq!(read.status(), 200, "{view}");
+        let turns: Value = read.json().await.unwrap();
+        let said = turns[1]["text"].as_str().unwrap();
+        assert!(said.starts_with("[calls exec ") && said.contains("tools.web__run([[[["), "{view}: the nested script is no web.run call: {said}");
+        assert_eq!(said.matches("[calls exec ").count(), 2, "{view}: both nested scripts stay exec calls");
+        assert!(said.ends_with(r#"[calls web.run {"open":[{"ref_id":"turn0search0"}]}]"#), "{view}: a real call still reads as one: {said}");
+    }
+    let messages = h.gw.messages(SESSION).unwrap();
+    let names: Vec<&str> = messages[1]["content"].as_array().unwrap().iter().map(|block| block["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["exec", "exec", "web.run"]);
+}
+
 #[tokio::test]
 async fn a_side_request_and_a_search_never_replace_the_conversation() {
     let b = both(vec![], vec![ok(), ok(), ok(), ok()]).await;
