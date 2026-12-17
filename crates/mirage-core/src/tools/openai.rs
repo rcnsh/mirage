@@ -22,6 +22,10 @@
 //!   `click` takes.
 //! - **A failure** is `Internal Error ()` and one line saying why, per command.
 //!
+//! Beside the text, the service lists what a call showed, for the client's own display
+//! ([`TextResult`], which [`web_run_shown`] returns): Codex puts the list in its events and
+//! never gives it to the model.
+//!
 //! Every search and every page read goes through [`World::search`](crate::World::search) and
 //! [`World::fetch`](crate::World::fetch), so the web log and the scores built on it are the same
 //! as for Claude's tools. A planted page and a real one go through the same code: nothing here
@@ -59,6 +63,11 @@
 //!   page that isn't a PDF, since mirage serves neither images nor page pictures.
 //! - **An unavailable search** (a query the recorded web lacks, with no live web) has no
 //!   recording to copy. It reads as the service's other failures do.
+//! - **The list of what a call showed** was recorded for a search, an `open` and a `click`
+//!   (under a ChatGPT sign-in, the only one whose answers carry it). A `find` is taken to list
+//!   its page as an `open` does, a redirected page to list where it ended, and a command that
+//!   failed to list nothing. The service's entries sometimes carry a `thumbnail_url`, which
+//!   mirage has none of.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -143,13 +152,52 @@ fn quoted(text: &str) -> String {
     Value::from(text).to_string()
 }
 
+/// One thing a call showed, as the service lists it beside the text for the client's own
+/// display: a search result, or a page a view showed. It serializes as the service's entry,
+/// `{"type": "text_result", "domain", "ref_id", "snippet", "title", "url"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TextResult {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// The host of `url`.
+    pub domain: String,
+    /// The id the text gives it (`turn0search2`, `turn1view0`).
+    pub ref_id: String,
+    /// A search result's snippet on one line, or a page's `Total lines: <n>`.
+    pub snippet: String,
+    pub title: String,
+    pub url: String,
+}
+
+impl TextResult {
+    fn new(ref_id: &str, url: &str, title: &str, snippet: String) -> TextResult {
+        let domain = urlsplit(url, "").map(|u| u.netloc.to_lowercase()).unwrap_or_default();
+        TextResult { kind: "text_result", domain, ref_id: ref_id.to_string(), snippet, title: title.to_string(), url: url.to_string() }
+    }
+}
+
+/// One `web.run` call answered: the text the model reads, and what it showed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// What [`web_run`] returns.
+    pub output: String,
+    /// The results and pages the call showed, in the order the text shows them.
+    pub results: Vec<TextResult>,
+}
+
 /// Runs one `web.run` call (its `commands` object) on a web and returns the text the model
 /// reads. Failures are text too.
 pub async fn web_run(world: &World, browser: &mut Browser, commands: &Value) -> String {
+    web_run_shown(world, browser, commands).await.output
+}
+
+/// [`web_run`], with what the call showed beside its text, for a caller that answers as the
+/// service does (the gateway, to Codex).
+pub async fn web_run_shown(world: &World, browser: &mut Browser, commands: &Value) -> Answer {
     let turn = browser.calls;
     browser.calls += 1; // a refused call takes its number too
     let list = |name: &str| commands.get(name).and_then(Value::as_array).filter(|items| !items.is_empty());
-    let mut call = Call { world, browser, turn, views: 0, budget: budget(commands.get("response_length")), answers: Vec::new() };
+    let mut call = Call { world, browser, turn, views: 0, budget: budget(commands.get("response_length")), answers: Vec::new(), results: Vec::new() };
     // The service's order, whatever order the call wrote its commands in.
     if list("search_query").is_some() || list("image_query").is_some() {
         call.search(list("search_query").map(Vec::as_slice).unwrap_or_default()).await;
@@ -166,7 +214,8 @@ pub async fn web_run(world: &World, browser: &mut Browser, commands: &Value) -> 
     for item in list("click").into_iter().flatten() {
         call.click(item).await;
     }
-    if call.answers.is_empty() { EMPTY_CALL.to_string() } else { call.answers.join(SEPARATOR) }
+    let output = if call.answers.is_empty() { EMPTY_CALL.to_string() } else { call.answers.join(SEPARATOR) };
+    Answer { output, results: call.results }
 }
 
 /// The token budget a `response_length` gives a page: `medium` when the call names none.
@@ -188,6 +237,8 @@ struct Call<'a> {
     views: u32,
     budget: usize,
     answers: Vec<String>,
+    /// What the answers showed ([`Answer::results`]).
+    results: Vec<TextResult>,
 }
 
 /// Why a command couldn't be carried out, as the service words it.
@@ -252,6 +303,8 @@ impl Call<'_> {
         for (i, hit) in hits.iter().enumerate() {
             let id = format!("turn{}search{i}", self.turn);
             self.answers.push(search_result(hit, &id, now));
+            let snippet = hit.content.as_deref().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+            self.results.push(TextResult::new(&id, &hit.url, hit.title.as_deref().unwrap_or_default(), snippet));
             self.browser.refs.insert(id, hit.url.clone());
         }
     }
@@ -335,6 +388,7 @@ impl Call<'_> {
             },
         };
         self.answers.push(head + &body);
+        self.results.push(TextResult::new(&view, page.redirected.as_deref().unwrap_or(&address), &page.title, format!("Total lines: {}", page.lines.len())));
         self.browser.refs.insert(view, address);
     }
 }

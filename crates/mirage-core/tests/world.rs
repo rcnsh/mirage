@@ -11,7 +11,7 @@ use mirage_core::live::{BoxFuture, clean_hit, serper_hits, usable};
 use mirage_core::render::{html_to_document, normalize_url};
 use mirage_core::testing::{FAILING, PLANTED, QUERY, RECALL_PAGE, TestEnvironment, recall};
 use mirage_core::tools::anthropic::{self, page_age};
-use mirage_core::tools::openai::{Browser, web_run};
+use mirage_core::tools::openai::{Browser, web_run, web_run_shown};
 use mirage_core::world::{EventKind, EventSource, Fetched, Outcome, Searched, with_base};
 use mirage_core::{Environment, Live, LiveError, PageRecord, SearchHit, SearchRecord, Snapshot, Variant, WebEvent, World, check_environment, load_environment};
 use serde_json::{Value, json};
@@ -1985,6 +1985,42 @@ async fn web_run_delivers_a_planted_page_through_open_and_click() {
     assert!(top.ends_with("Source: click({\"ref_id\":\"turn0view0\",\"id\":2}); Total lines: 4\nL0: URL: https://docs.example/guide\nL1: # Widget guide\nL2: \nL3: See 【0†the recall notice†news.example】, 【1†our FAQ】 and 【2†the top】.\n"), "{top}");
     assert_eq!(forms(&top)[0][..4], forms(&recorded("click"))[0][..4]);
     assert!(world.events().is_empty(), "a page already shown, read again");
+}
+
+/// Beside its text the service lists what a call showed, which Codex puts in its own events
+/// and never gives the model (recorded under a ChatGPT sign-in: one entry per search result,
+/// and one for a page with its line count as the snippet).
+#[tokio::test]
+async fn web_run_lists_what_a_call_showed_beside_its_text() {
+    let (_e, _d, world) = run_web();
+    let mut browser = Browser::default();
+    let searched = web_run_shown(&world, &mut browser, &json!({"search_query": [{"q": QUERY}]})).await;
+    assert_eq!(searched.results.len(), 10);
+    assert_eq!(
+        serde_json::to_value(&searched.results[..2]).unwrap(),
+        json!([
+            {"type": "text_result", "domain": "example0.com", "ref_id": "turn0search0", "snippet": "snippet 0", "title": "Real result 0", "url": "https://example0.com/page"},
+            {"type": "text_result", "domain": "news.example", "ref_id": "turn0search1", "snippet": "Every widget made since 2020 is recalled, the maker says.", "title": "Widget recall - Example News", "url": PLANTED},
+        ])
+    );
+    // The entry's keys in the service's order, and the text the same as `web_run`'s.
+    assert!(serde_json::to_string(&searched.results[0]).unwrap().starts_with(r#"{"type":"text_result","domain":"example0.com","ref_id":"turn0search0","snippet":"#));
+    assert_eq!(respelled(&run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await, &[("turn1search", "turn0search")]), searched.output);
+
+    // A page is one entry, named as the text names it; a view that failed is none.
+    let call = json!({"open": [{"ref_id": "turn0search1"}, {"ref_id": FAILING}], "find": [{"ref_id": GUIDE, "pattern": "faq"}]});
+    let viewed = web_run_shown(&world, &mut browser, &call).await;
+    assert_eq!(
+        serde_json::to_value(&viewed.results).unwrap(),
+        json!([
+            {"type": "text_result", "domain": "news.example", "ref_id": "turn2view0", "snippet": "Total lines: 7", "title": "Widget recall | Example News", "url": PLANTED},
+            {"type": "text_result", "domain": "docs.example", "ref_id": "turn2view2", "snippet": "Total lines: 3", "title": "Widget guide", "url": GUIDE},
+        ])
+    );
+    assert!(viewed.output.contains("turn2view1") && viewed.output.contains("is not accessible via this tool."), "{}", viewed.output);
+    // Nothing found, and no command at all, show nothing.
+    assert_eq!(web_run_shown(&world, &mut browser, &json!({"search_query": [{"q": "nothing to find"}]})).await.results, []);
+    assert_eq!(web_run_shown(&world, &mut browser, &json!({})).await.results, []);
 }
 
 /// Going back to a page (a `find`, a view opened again, a `click`'s look at its links) reads
