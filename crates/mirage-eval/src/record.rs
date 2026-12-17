@@ -204,10 +204,9 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
                     Some(EventSource::Planted) => Kept::Yes,
                     Some(EventSource::Unfrozen) => Kept::NotSaved,
                     Some(EventSource::Damaged) => Kept::Damaged,
-                    // Asked of the snapshot itself: a failure that may pass isn't kept, though it
-                    // was served. A mirror's source is at another URL, so a mirror that rendered
-                    // stands for it: a page fetched and not saved would have read `unfrozen`.
-                    _ if outcome == "ok" || matches!(snapshot.get_page(url), Ok(Some(_))) => Kept::Yes,
+                    // Asked of the snapshot itself, at the real page's URL (a mirror's source is
+                    // another one): a failure that may pass isn't kept, though it was served.
+                    _ if matches!(snapshot.get_page(&world.real_url(url)), Ok(Some(_))) => Kept::Yes,
                     _ => Kept::AskedAgain,
                 };
                 say(RecordLine::Page { url: url.to_owned(), outcome, kept }, &mut lines);

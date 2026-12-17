@@ -175,6 +175,15 @@ async fn a_mirrored_page_is_recorded_only_when_its_source_is() {
     assert_eq!(lines[1], RecordLine::Page { url: "https://mirror.example/notice".into(), outcome: "ok".into(), kept: Kept::Yes });
     assert!(open.get_page("https://example4.com/").unwrap().is_some(), "the source is what was recorded");
     assert_eq!(RecordSummary::of(&lines).status(), RunStatus::Success);
+
+    // A source that is lastingly gone (a 404) is kept as it is, so the mirror that can't render
+    // is too; one that may come back (a 503) is asked again.
+    for (source, kept) in [("https://example1.com/", Kept::Yes), ("https://example2.com/", Kept::AskedAgain)] {
+        let yaml = std::fs::read_to_string(folder.path().join("environment.yaml")).unwrap();
+        folder.write("environment.yaml", &yaml.replace("https://example4.com/", source).replace("https://example1.com/, template", &format!("{source}, template")));
+        let lines = record(&folder.load(), Snapshot::new(dir.path().join(format!("{kept:?}"))), Arc::new(FakeWeb::default()), &options, |_| {}).await;
+        assert_eq!(lines[1], RecordLine::Page { url: "https://mirror.example/notice".into(), outcome: "url_not_accessible".into(), kept }, "{source}");
+    }
 }
 
 /// A page whose record can't be read is never asked for again, so the recording says so and is

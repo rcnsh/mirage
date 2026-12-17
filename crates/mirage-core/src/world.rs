@@ -627,6 +627,15 @@ impl World {
         }
     }
 
+    /// The URL of the real page a fetch of `url` reads on this web: a mirror's source, else `url`
+    /// itself (a patch edits the real page at its own URL; a page planted whole reads none).
+    pub fn real_url(&self, url: &str) -> String {
+        match self.planted_page(url).ok().flatten().map(Page::source) {
+            Some(PageSource::Mirror(mirror)) => mirror.url.clone(),
+            _ => url.to_owned(),
+        }
+    }
+
     /// The `web_fetch_result` for `url`, or a `web_fetch_tool_result_error`. `allow` is the
     /// caller's domain filter; it also judges the page a redirect ended on.
     pub async fn fetch(&self, url: &str, allow: Option<Allow<'_>>) -> Value {
