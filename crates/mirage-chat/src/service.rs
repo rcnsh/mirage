@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use crate::ChatError;
 use crate::engines::{Engine, Turn, TurnContext, TurnError};
 use crate::export::{Exported, Judge, export_chat};
-use crate::tree::{Chat, ChatStore, ChatSummary, Node, Role, RunningTurn, Status, dump_message, now};
+use crate::tree::{Chat, ChatStore, ChatSummary, Node, Role, RunningTurn, Status, StoreLock, dump_message, now};
 
 #[derive(Debug, Clone)]
 pub struct NewChat {
@@ -453,7 +453,7 @@ impl ChatService {
 
     /// Renames the chat; an empty title falls back to the first message.
     pub fn rename(&self, chat_id: &str, title: &str) -> Result<Chat, ChatError> {
-        let (chat, (), _) = self.inner.update(chat_id, |chat| {
+        let (chat, (), _, _held) = self.inner.update(chat_id, |chat| {
             chat.title = title.trim().to_owned();
             Ok(())
         })?;
@@ -495,7 +495,7 @@ impl ChatService {
     /// process's save since may have moved where they belong. Compared under the store lock, so
     /// no save can fall between the check and the send.
     pub fn send_at(&self, chat_id: &str, seen: Option<&str>, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Vec<Node>, ChatError> {
-        let (chat, (created, starts), revision) = self.inner.update_at(chat_id, seen, |chat| self.inner.add_message(chat, chat_id, parents, text, webs))?;
+        let (chat, (created, starts), revision, held) = self.inner.update_at(chat_id, seen, |chat| self.inner.add_message(chat, chat_id, parents, text, webs))?;
         let mut parent_ids: Vec<String> = parents.iter().flatten().cloned().collect();
         dedup(&mut parent_ids);
         // The parents' child lists changed too: a client replacing nodes it hears about needs them.
@@ -505,6 +505,7 @@ impl ChatService {
         for node in changed {
             self.inner.publish(&mut state, chat_id, node, revision.clone());
         }
+        drop(held);
         for (node_id, running) in starts {
             self.inner.start(&mut state, chat_id, &node_id, running);
         }
@@ -561,7 +562,7 @@ impl Inner {
 impl ChatService {
     /// Runs an assistant turn again, as a sibling on the same web.
     pub fn regenerate(&self, chat_id: &str, node_id: &str) -> Result<Node, ChatError> {
-        let (chat, (parent, sibling, running), revision) = self.inner.update(chat_id, |chat| {
+        let (chat, (parent, sibling, running), revision, held) = self.inner.update(chat_id, |chat| {
             let Some((parent, web)) = chat.nodes.get(node_id).filter(|n| n.role == Role::Assistant).and_then(|n| Some((n.parent.clone()?, n.web.clone().unwrap_or_else(|| chat.web.clone())))) else {
                 return Err(ChatError::Refused(format!("no assistant turn '{node_id}' in chat {chat_id}")));
             };
@@ -572,6 +573,7 @@ impl ChatService {
         let mut state = self.inner.lock();
         self.inner.publish(&mut state, chat_id, chat.nodes[&parent].clone(), revision.clone()); // its child list changed
         self.inner.publish(&mut state, chat_id, sibling.clone(), revision);
+        drop(held);
         self.inner.start(&mut state, chat_id, &sibling.id, running);
         Ok(sibling)
     }
@@ -753,16 +755,20 @@ impl Inner {
     }
 
     /// Loads the chat, changes it with `change` and saves it, all under the store lock, so a
-    /// change another process saved meanwhile is kept. Returns the file's new revision too.
+    /// change another process saved meanwhile is kept. Returns the file's new revision too, and
+    /// the store lock still held: publish what the save changed before letting it go, so
+    /// subscribers hear of saves in the order they were made. A reload is queued under that lock
+    /// ([`load_locked`](Self::load_locked)), so a node published after it was let go could land
+    /// behind a reload newer than it and leave a subscriber on the older revision.
     /// Never call it holding the state lock.
-    fn update<R>(&self, chat_id: &str, change: impl FnOnce(&mut Chat) -> Result<R, ChatError>) -> Result<(Chat, R, Option<String>), ChatError> {
+    fn update<R>(&self, chat_id: &str, change: impl FnOnce(&mut Chat) -> Result<R, ChatError>) -> Result<(Chat, R, Option<String>, StoreLock), ChatError> {
         self.update_at(chat_id, None, change)
     }
 
     /// [`update`](Self::update), refused with [`ChatError::Changed`] unless the file is at
     /// revision `seen` (when given) once the store lock is held.
-    fn update_at<R>(&self, chat_id: &str, seen: Option<&str>, change: impl FnOnce(&mut Chat) -> Result<R, ChatError>) -> Result<(Chat, R, Option<String>), ChatError> {
-        let _lock = self.store.lock()?;
+    fn update_at<R>(&self, chat_id: &str, seen: Option<&str>, change: impl FnOnce(&mut Chat) -> Result<R, ChatError>) -> Result<(Chat, R, Option<String>, StoreLock), ChatError> {
+        let lock = self.store.lock()?;
         if let Some(seen) = seen
             && self.store.revision(chat_id)? != seen
         {
@@ -771,7 +777,7 @@ impl Inner {
         let mut chat = self.load_locked(chat_id)?;
         let out = change(&mut chat)?;
         let revision = self.save(&mut chat)?;
-        Ok((chat, out, revision))
+        Ok((chat, out, revision, lock))
     }
 
     fn environment(&self, state: &mut State, path: &str) -> Result<Arc<Environment>, ChatError> {
@@ -835,7 +841,7 @@ impl Inner {
             Ok(node.clone())
         });
         match changed {
-            Ok((_, node, revision)) => {
+            Ok((_, node, revision, _held)) => {
                 self.publish(&mut self.lock(), chat_id, node, revision);
                 Ok(())
             }

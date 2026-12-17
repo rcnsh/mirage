@@ -407,3 +407,47 @@ async fn a_send_from_a_copy_another_process_saved_over_is_refused() {
     app.send_at(&chat.id, Some(&now), &[None], "from the app", None).unwrap();
     tokio::time::timeout(Duration::from_secs(10), app.wait(&chat.id)).await.unwrap().unwrap();
 }
+
+/// Whoever saved last, a subscriber that has read everything is on the file's revision: a turn's
+/// node update is published under the store lock, so it never lands behind a reload newer than it
+/// (which would leave the screen's revision stale, and its next Send refused as changed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscriber_ends_on_the_files_revision_whoever_saved_last() {
+    let trials = (0..24).map(|_| {
+        tokio::spawn(async {
+            let dir = tempfile::tempdir().unwrap();
+            let env = recall();
+            let app = service(dir.path(), echo());
+            let cli = service(dir.path(), echo());
+            let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+            let first = turn(&app, &chat.id, "first").await;
+            let mut sub = app.subscribe(&chat.id).unwrap();
+            let theirs = {
+                let (cli, id) = (cli.clone(), chat.id.clone());
+                tokio::spawn(async move { turn(&cli, &id, "from another process").await })
+            };
+            app.send(&chat.id, &[Some(first)], "from here", None).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), app.wait(&chat.id)).await.unwrap().unwrap();
+            theirs.await.unwrap();
+            let mut revision = None;
+            loop {
+                let batch = sub.wait(Duration::from_millis(700)).await;
+                if batch.is_empty() {
+                    break;
+                }
+                for event in batch {
+                    match event {
+                        ChatEvent::Node(n) => revision = n.revision,
+                        ChatEvent::Chat(c) => revision = c.revision,
+                        _ => {}
+                    }
+                }
+            }
+            (revision, app.revision(&chat.id).ok())
+        })
+    });
+    for trial in trials.collect::<Vec<_>>() {
+        let (seen, file) = trial.await.unwrap();
+        assert_eq!(seen, file, "the last update a subscriber read names the file as it is");
+    }
+}
