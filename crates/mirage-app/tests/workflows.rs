@@ -200,6 +200,55 @@ fn actions_that_read_the_saved_file_ask_about_unsaved_edits() {
     assert!(app.rt.state.environments.iter().any(|r| r.name == "recall-fork"), "then forked: {:?}", app.rt.state.environments.iter().map(|r| &r.name).collect::<Vec<_>>());
 }
 
+/// The list's right-click actions on an environment that isn't open wait for it to load, so its
+/// kept draft is in the editor before they ask: one with a draft asks, one without goes ahead.
+#[test]
+fn a_menu_action_on_another_environment_asks_about_its_kept_draft() {
+    let (mut app, _dir, lib) = environments_app((1280.0, 800.0));
+    copy_dir(&lib.join("recall"), &lib.join("other"));
+    app.act(|s| s.load_environments());
+    app.run_all();
+    app.act(|s| {
+        s.library.yaml = rune::TextEdit::new(format!("{}\n# pending change\n", yaml_of(&lib)));
+        environments::open(s, "other");
+    });
+    app.run_all();
+    assert_eq!(app.rt.state.library.drafts.len(), 1, "recall's edit is kept as a draft");
+    app.act(|s| environments::on_menu(s, "recall", environments::DiskAction::Fork));
+    app.run_all();
+    assert!(!lib.join("recall-fork").exists(), "nothing forks before the answer");
+    assert_eq!(app.rt.state.library.confirm, Some(environments::DiskAction::Fork));
+    assert!(environments::dirty(&app.rt.state), "the draft is back in the editor");
+    app.click("unsaved-ignore");
+    app.run_all();
+    assert!(lib.join("recall-fork/environment.yaml").exists(), "Use the saved file forks it");
+    // The screen moves past the load's reply (the web changed): a later load doesn't do it.
+    app.act(|s| {
+        environments::on_menu(s, "other", environments::DiskAction::Fork);
+        environments::web_changed(s);
+    });
+    app.run_all();
+    app.act(|s| environments::open(s, "other"));
+    app.run_all();
+    assert!(app.rt.state.library.detail.as_ref().is_some_and(|d| d.name == "other"), "it loaded on the second ask");
+    assert!(!lib.join("other-fork").exists(), "the action went with the reply that was dropped");
+    assert_eq!(app.rt.state.library.after_load, None);
+    // No draft: it goes ahead once the environment has loaded.
+    app.act(|s| environments::open(s, "recall-fork"));
+    app.run_all();
+    app.act(|s| environments::on_menu(s, "other", environments::DiskAction::Fork));
+    app.run_all();
+    assert_eq!(app.rt.state.library.confirm, None);
+    assert!(lib.join("other-fork/environment.yaml").exists());
+    // A load that fails drops the action, so a later load of that environment doesn't fork it.
+    assert_ne!(app.rt.state.library.selected.as_deref(), Some("recall"), "the fork is open now");
+    std::fs::remove_dir_all(lib.join("recall")).unwrap();
+    app.act(|s| environments::on_menu(s, "recall", environments::DiskAction::Record));
+    app.run_all();
+    assert!(app.rt.state.library.error.is_some(), "its folder is gone");
+    assert_eq!(app.rt.state.library.after_load, None);
+}
+
 #[test]
 fn a_stale_buffer_never_overwrites_an_external_edit() {
     let (mut app, _dir, lib) = environments_app((1280.0, 800.0));

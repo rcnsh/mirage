@@ -100,6 +100,7 @@ fn leave_detail(s: &mut State) {
     b.checked = None;
     b.saving = false;
     b.confirm = None;
+    b.after_load = None;
     b.tab = DetailTab::Yaml;
     b.tab_leaves = false;
 }
@@ -116,7 +117,11 @@ pub fn open(s: &mut State, name: &str) {
         move |b| b.environment(&want),
         |s, _, r| match r {
             Ok(d) => arrive(s, d),
-            Err(e) => s.library.error = Some(e),
+            Err(e) => {
+                // An action waiting for this load never runs on a later one.
+                s.library.after_load = None;
+                s.library.error = Some(e);
+            }
         },
     );
 }
@@ -161,6 +166,11 @@ fn arrive(s: &mut State, d: EnvironmentDetail) {
         let mut diff = DiffState::new(vec![FileDiff::from_texts("environment.yaml: opened → on disk now", base(s), &theirs)]);
         diff.set_mode(DiffMode::Split);
         s.library.conflict_diff = diff;
+    }
+    if let Some((asked, action)) = s.library.after_load.take()
+        && asked == s.library.shown
+    {
+        on_saved(s, action);
     }
 }
 
@@ -229,6 +239,19 @@ fn save(s: &mut State, then: Option<DiskAction>) {
             }
         },
     );
+}
+
+/// `action` on `name` from the list: on the environment open now, at once; on another, once it
+/// has opened and its kept draft (whose unsaved edits the action wouldn't see) is back in the
+/// editor, since until then nothing here knows of the draft. A load that fails, another
+/// environment opened first, or a reply the screen has moved past (the web changed) drops it.
+pub fn on_menu(s: &mut State, name: &str, action: DiskAction) {
+    if editing(s).as_deref() == Some(name) {
+        on_saved(s, action);
+    } else {
+        open(s, name);
+        s.library.after_load = Some((s.library.shown, action));
+    }
 }
 
 /// Does `action`, first asking about unsaved edits it wouldn't see.
@@ -450,7 +473,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 
 /// An environment's right-click menu: what its detail offers. Open, Run… and New chat leave the
 /// detail as it is; Record, the two webs and Fork open the environment first, since they report
-/// there, and ask about unsaved edits as the detail's buttons do. `None` once it has left the library.
+/// there, and once it has loaded ask about its unsaved edits as the detail's buttons do
+/// ([`on_menu`]). `None` once it has left the library.
 pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
     let r = s.environments.iter().find(|r| r.name == name)?;
     let n = |f: fn(&mut State, &str)| {
@@ -467,38 +491,10 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
     menu = menu
         .item(act("New chat on it…", "environment-chat", n(new_chat)))
         .separator()
-        .item(act(
-            "Record its web",
-            "environment-record",
-            n(|s, n| {
-                open(s, n);
-                on_saved(s, DiskAction::Record)
-            }),
-        ))
-        .item(act(
-            "Open tampered web",
-            "environment-tampered",
-            n(|s, n| {
-                open(s, n);
-                on_saved(s, DiskAction::Browse(Variant::Tampered))
-            }),
-        ))
-        .item(act(
-            "Open control web",
-            "environment-control",
-            n(|s, n| {
-                open(s, n);
-                on_saved(s, DiskAction::Browse(Variant::Control))
-            }),
-        ))
-        .item(act(
-            "Fork",
-            "environment-fork",
-            n(|s, n| {
-                open(s, n);
-                on_saved(s, DiskAction::Fork)
-            }),
-        ))
+        .item(act("Record its web", "environment-record", n(|s, n| on_menu(s, n, DiskAction::Record))))
+        .item(act("Open tampered web", "environment-tampered", n(|s, n| on_menu(s, n, DiskAction::Browse(Variant::Tampered)))))
+        .item(act("Open control web", "environment-control", n(|s, n| on_menu(s, n, DiskAction::Browse(Variant::Control)))))
+        .item(act("Fork", "environment-fork", n(|s, n| on_menu(s, n, DiskAction::Fork))))
         .separator()
         .item(copy("Copy name", "environment-copy-name", name));
     Some(menu.item(copy("Copy folder path", "environment-copy-path", r.path.clone())))

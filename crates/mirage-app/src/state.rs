@@ -257,6 +257,11 @@ pub struct LibraryScreen {
     pub checked: Option<crate::screens::environments::Checked>,
     /// An action that reads the saved file, asking about unsaved edits first.
     pub confirm: Option<crate::screens::environments::DiskAction>,
+    /// An action picked from the list for an environment still loading: it asks about that
+    /// environment's kept draft, or goes ahead, once the draft is back in the editor. With the
+    /// `shown` its load was asked under: a load asked later (the first one's reply was dropped
+    /// when the screen moved on) never does it.
+    pub after_load: Option<(Generation, crate::screens::environments::DiskAction)>,
     /// What changed on disk under unsaved edits (opened → on disk now).
     pub conflict_diff: DiffState,
     /// Under the pages: the editor or the page preview.
@@ -428,6 +433,7 @@ impl State {
                 saving: false,
                 checked: None,
                 confirm: None,
+                after_load: None,
                 conflict_diff: DiffState::new(Vec::new()),
                 tab: Default::default(),
                 tab_leaves: false,
