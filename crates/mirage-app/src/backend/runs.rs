@@ -117,12 +117,12 @@ impl Backend {
         id
     }
 
-    async fn run_job(&self, id: &str, run: RunPlan, (search, web): (Search, Arc<mirage_core::WebLive>), cancel: CancellationToken) {
+    async fn run_job(&self, id: &str, run: RunPlan, (search, web): (Search, Arc<dyn Live>), cancel: CancellationToken) {
         let jobs = self.0.jobs.clone();
         let names: Vec<String> = run.environments.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
         jobs.line(id, format!("mirage run: {} on {}, {} epoch(s), {}{}", names.join(", "), run.models.join(", "), run.epochs, webs.join(" + "), if run.live { "" } else { ", offline" }));
-        let live = run.live.then_some(web as Arc<dyn Live>);
+        let live = run.live.then_some(web);
         let mut deps = EvalDeps::new(self.model(), self.model(), live);
         if run.live {
             // What answers the snapshot's misses, for the log's provenance: the provider, never its key.
@@ -166,10 +166,9 @@ impl Backend {
             };
             jobs.line(&job, search_line(chosen, &search));
             let snapshot = Snapshot::new(snapshots.join(sc.web_name()));
-            let live: Arc<dyn Live> = web;
             let lines = jobs.clone();
             let options = RecordOptions::default();
-            let work = mirage_eval::record(&sc, snapshot, live, &options, |line| lines.line(&job, line.to_string()));
+            let work = mirage_eval::record(&sc, snapshot, web, &options, |line| lines.line(&job, line.to_string()));
             tokio::select! {
                 recorded = work => {
                     // A failed search leaves its query out of the snapshot: the recording fell short.

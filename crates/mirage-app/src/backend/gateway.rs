@@ -1,12 +1,18 @@
 //! The gateway's life in the app: started at launch (when Settings says so), paused and resumed
 //! from the menu bar, restarted when a port or the upstream changes, and stopped on quit. A
 //! server that stops on its own is noticed, so the top bar and the menu bar can say why.
+//!
+//! Whether it binds ports is the engine's [`Listen`]: the app's gateway serves its API and proxy,
+//! and a test that needs no HTTP starts one in process, with the same connections, rules and
+//! `gateway.json` and no server.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle, GatewayProblem, Rule, StartError};
 use tokio_util::sync::CancellationToken;
+
+use super::outside::Listen;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -22,7 +28,7 @@ pub enum Phase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatewayInfo {
     pub phase: Phase,
-    /// The port it listens on (or would).
+    /// The port it listens on (or would: while it isn't running, or for one started in process).
     pub port: u16,
     pub proxy_port: Option<u16>,
     /// Rules armed on the running gateway, the user's and chat turns' own; 0 while none runs
@@ -83,6 +89,8 @@ pub fn start_error(e: &StartError) -> String {
 pub struct Supervisor {
     /// Mirage's home, where the gateway keeps `gateway.json`.
     home: PathBuf,
+    listen: Listen,
+    /// The running gateway's servers; `None` too while one runs in process.
     slot: Arc<tokio::sync::Mutex<Option<GatewayHandle>>>,
     gateway: Arc<RwLock<Option<Arc<Gateway>>>>,
     info: Arc<RwLock<GatewayInfo>>,
@@ -97,9 +105,10 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 }
 
 impl Supervisor {
-    pub fn new(home: impl Into<PathBuf>, port: u16, proxy_port: Option<u16>) -> Supervisor {
+    pub fn new(home: impl Into<PathBuf>, port: u16, proxy_port: Option<u16>, listen: Listen) -> Supervisor {
         Supervisor {
             home: home.into(),
+            listen,
             slot: Arc::default(),
             gateway: Arc::default(),
             info: Arc::new(RwLock::new(GatewayInfo::starting(port, proxy_port))),
@@ -127,26 +136,41 @@ impl Supervisor {
 
     /// Stops what runs and starts on `config`. The new gateway has the user's connections and
     /// rules as the one before it saved them, and a failed start leaves them saved for the next
-    /// try. `on_started` gets the new handle (for the Claude Code engine).
-    pub async fn start(&self, config: GatewayConfig, on_started: impl FnOnce(&GatewayHandle)) -> Result<(), String> {
+    /// try. `on_served` gets the new handle once its servers listen (for the Claude Code engine);
+    /// a gateway started in process ([`Listen::InProcess`]) has no servers, so it isn't called,
+    /// and the state names the port it would listen on and no proxy.
+    pub async fn start(&self, config: GatewayConfig, on_served: impl FnOnce(&GatewayHandle)) -> Result<(), String> {
         self.stop_servers().await;
         let (port, proxy_port, upstream) = (config.port, config.proxy_port, config.upstream.clone());
         *write(&self.info) = GatewayInfo { upstream: upstream.clone(), ..GatewayInfo::starting(port, proxy_port) };
-        let handle = match Gateway::start(config).await {
-            Ok(h) => h,
+        let started = match self.listen {
+            Listen::Ports => Gateway::start(config).await.map(|handle| (handle.gateway(), Some(handle))),
+            Listen::InProcess => Gateway::new(&config).map(|gateway| (gateway, None)),
+        };
+        let (gateway, handle) = match started {
+            Ok(started) => started,
             Err(e) => {
                 let why = start_error(&e);
                 *write(&self.info) = GatewayInfo { phase: Phase::Failed(why.clone()), upstream, ..GatewayInfo::starting(port, proxy_port) };
                 return Err(why);
             }
         };
-        lock(&self.moved).extend(handle.gateway().problems().into_iter().filter(|p| matches!(p, GatewayProblem::MovedAside { .. })));
-        on_started(&handle);
-        let info = GatewayInfo { phase: Phase::Running, upstream, ..GatewayInfo::starting(handle.addr().port(), handle.proxy_addr().map(|a| a.port())) };
-        *write(&self.gateway) = Some(handle.gateway());
-        *self.slot.lock().await = Some(handle);
+        lock(&self.moved).extend(gateway.problems().into_iter().filter(|p| matches!(p, GatewayProblem::MovedAside { .. })));
+        let (port, proxy_port) = match &handle {
+            Some(handle) => {
+                on_served(handle);
+                (handle.addr().port(), handle.proxy_addr().map(|a| a.port()))
+            }
+            None => (port, None),
+        };
+        let info = GatewayInfo { phase: Phase::Running, upstream, ..GatewayInfo::starting(port, proxy_port) };
+        *write(&self.gateway) = Some(gateway);
+        let served = handle.is_some();
+        *self.slot.lock().await = handle;
         *write(&self.info) = info;
-        self.watch();
+        if served {
+            self.watch();
+        }
         Ok(())
     }
 

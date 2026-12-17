@@ -70,11 +70,9 @@ impl Backend {
                 return Err(e);
             }
         };
-        let (claude, home, env) = (self.0.claude.clone(), self.home().to_path_buf(), self.env());
+        let (claude, make, home, env) = (self.0.claude.clone(), self.0.claude_code.clone(), self.home().to_path_buf(), self.env());
         claude.set(None);
-        self.block(self.0.gateway.start(config, |handle| {
-            claude.set(Some(mirage_chat::ClaudeCodeEngine::for_gateway(handle, &home).with_env((*env).clone())));
-        }))?
+        self.block(self.0.gateway.start(config, |handle| claude.set(Some(make(handle, &home, &env)))))?
     }
 
     /// Stops the gateway until [`start_gateway`](Self::start_gateway).
@@ -90,6 +88,12 @@ impl Backend {
 
     pub fn gateway_status(&self) -> Result<GatewayStatus, String> {
         Ok(self.running_gateway()?.status())
+    }
+
+    /// The rules the user armed: the running gateway's, or the ones `gateway.json` holds while
+    /// none runs, which the next start brings back ([`Supervisor::user_rules`](super::gateway::Supervisor::user_rules)).
+    pub fn user_rules(&self) -> Vec<Rule> {
+        self.0.gateway.user_rules()
     }
 
     /// The default rule, each connection with its rule and conversations, and the conversations

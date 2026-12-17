@@ -2,6 +2,10 @@
 //! shell's credentials arrive after launch, and Settings can change them), the live web (the
 //! search Settings picks, and its key), and the Claude Code engine (its gateway restarts when a port changes).
 //!
+//! Each holds what is in use now and asks the engine's [`Outside`](super::Outside) for the next
+//! one: a model for a key and an environment, a web for a search, an engine for a gateway that
+//! started. None of them builds a client itself.
+//!
 //! A run must not change clients halfway, so each can be pinned: [`SettingsModel`]'s
 //! `Model::pinned` is the client it would call now, and [`SearchLive::pinned`] the search in use
 //! now, which a run keeps whatever Settings or the keys do while it runs.
@@ -10,61 +14,41 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use mirage_chat::{ClaudeCodeEngine, Engine, OnMessage, Turn, TurnContext, TurnError};
+use mirage_chat::{Engine, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::live::BoxFuture;
-use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit, WebLive};
+use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit};
 use mirage_model::names::API_URL;
-use mirage_model::{Auth, Client, ClientConfig, Model, ModelList, ModelProvenance, Request, Response};
+use mirage_model::{Auth, Model, ModelList, ModelProvenance, Request, Response};
 
-/// The client every model call goes through: the Anthropic key from Settings when there is one
-/// (sent to the API), else the credentials in the shell's environment.
+use super::outside::{ModelCalls, Models, Web};
+
+/// The client every model call goes through: the one [`Models`] gives for the Anthropic key from
+/// Settings when there is one (sent to the API), else for the credentials in the shell's
+/// environment.
 pub struct SettingsModel {
-    current: RwLock<Current>,
-}
-
-/// The model calls go to now, and the API client behind it (for the model list).
-#[derive(Clone)]
-struct Current {
-    model: Result<Arc<dyn Model>, String>,
-    client: Option<Client>,
-}
-
-impl Current {
-    fn of(client: Result<Client, String>) -> Current {
-        match client {
-            Ok(c) => Current { model: Ok(Arc::new(c.clone())), client: Some(c) },
-            Err(e) => Current { model: Err(e), client: None },
-        }
-    }
+    models: Models,
+    /// Where calls go now, or why they can't.
+    current: RwLock<Result<ModelCalls, String>>,
 }
 
 impl SettingsModel {
-    pub fn new(key: Option<&str>, env: &HashMap<String, String>) -> SettingsModel {
-        SettingsModel { current: RwLock::new(Current::of(client_for(key, env))) }
+    pub fn new(models: Models, key: Option<&str>, env: &HashMap<String, String>) -> SettingsModel {
+        let current = RwLock::new(models(key, env));
+        SettingsModel { models, current }
     }
 
+    /// Calls go where `key` and `env` say from now on (a call in flight finishes where it started).
     pub fn update(&self, key: Option<&str>, env: &HashMap<String, String>) {
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Current::of(client_for(key, env));
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = (self.models)(key, env);
     }
 
-    /// Answers with `model` from now on, as a change of key does with a new client.
-    #[cfg(test)]
-    pub(crate) fn use_model(&self, model: Arc<dyn Model>) {
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Current { model: Ok(model), client: None };
-    }
-
-    fn current(&self) -> Current {
+    fn current(&self) -> Result<ModelCalls, String> {
         self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The models these credentials can use, and where the list came from, for the model picker.
     pub async fn list(&self) -> Result<(ModelList, String), String> {
-        let current = self.current();
-        let client = match (current.client, current.model) {
-            (Some(c), _) => c,
-            (None, Err(e)) => return Err(e),
-            (None, Ok(_)) => return Err("this model has no list of models".into()),
-        };
+        let Some(client) = self.current()?.client else { return Err("this model has no list of models".into()) };
         let source = match &client.config().auth {
             Auth::ApiKey(_) if client.config().base_url == API_URL => "your Anthropic API key".to_owned(),
             _ if client.config().base_url == API_URL => "your Claude subscription".to_owned(),
@@ -75,20 +59,11 @@ impl SettingsModel {
     }
 }
 
-/// The client for `key`, else the one `env` describes.
-pub fn client_for(key: Option<&str>, env: &HashMap<String, String>) -> Result<Client, String> {
-    let config = match key.map(str::trim).filter(|k| !k.is_empty()) {
-        Some(key) => ClientConfig::new(API_URL, Auth::ApiKey(key.to_owned())),
-        None => ClientConfig::from_vars(|name| env.get(name).cloned()).map_err(|e| format!("{e} (or save an Anthropic API key in Settings)"))?,
-    };
-    Client::new(config).map_err(|e| e.to_string())
-}
-
 #[async_trait]
 impl Model for SettingsModel {
     async fn generate(&self, request: &Request) -> Result<Response, mirage_model::Error> {
-        match self.current().model {
-            Ok(model) => model.generate(request).await,
+        match self.current() {
+            Ok(calls) => calls.model.generate(request).await,
             Err(e) => Err(mirage_model::Error::Config(e)),
         }
     }
@@ -97,14 +72,14 @@ impl Model for SettingsModel {
     /// change. With no credentials, a model that fails every call the same way, so keys arriving
     /// mid-run don't start answering half of it.
     fn pinned(&self) -> Option<Arc<dyn Model>> {
-        Some(match self.current().model {
-            Ok(model) => model.pinned().unwrap_or(model),
+        Some(match self.current() {
+            Ok(calls) => calls.model.pinned().unwrap_or(calls.model),
             Err(e) => Arc::new(Unconfigured(e)),
         })
     }
 
     fn provenance(&self) -> ModelProvenance {
-        self.current().model.map_or_else(|_| ModelProvenance::unknown(), |m| m.provenance())
+        self.current().map_or_else(|_| ModelProvenance::unknown(), |calls| calls.model.provenance())
     }
 }
 
@@ -118,14 +93,16 @@ impl Model for Unconfigured {
     }
 }
 
-/// The live web on the search in use now ([`crate::settings::Settings::search`]).
+/// The live web on the search in use now ([`crate::settings::Settings::search`]), made by [`Web`].
 pub struct SearchLive {
-    inner: RwLock<(Search, Arc<WebLive>)>,
+    web: Web,
+    inner: RwLock<(Search, Arc<dyn Live>)>,
 }
 
 impl SearchLive {
-    pub fn new(search: Search) -> SearchLive {
-        SearchLive { inner: RwLock::new((search.clone(), Arc::new(WebLive::new(search)))) }
+    pub fn new(web: Web, search: Search) -> SearchLive {
+        let inner = RwLock::new((search.clone(), web(search)));
+        SearchLive { web, inner }
     }
 
     /// Searches with `search` from now on (a search already running finishes on the old one).
@@ -133,7 +110,7 @@ impl SearchLive {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         // The keyless client holds cookies an engine set; keep it while nothing changes.
         if inner.0 != search {
-            *inner = (search.clone(), Arc::new(WebLive::new(search)));
+            *inner = (search.clone(), (self.web)(search));
         }
     }
 
@@ -141,14 +118,14 @@ impl SearchLive {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).0.clone()
     }
 
-    /// The search in use now and its client, fixed: what a run searches with from start to end,
+    /// The search in use now and its web, fixed: what a run searches with from start to end,
     /// whatever Settings or the keys change while it runs.
-    pub fn pinned(&self) -> (Search, Arc<WebLive>) {
+    pub fn pinned(&self) -> (Search, Arc<dyn Live>) {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         (inner.0.clone(), inner.1.clone())
     }
 
-    fn current(&self) -> Arc<WebLive> {
+    fn current(&self) -> Arc<dyn Live> {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 }
@@ -168,12 +145,12 @@ impl Live for SearchLive {
 /// The Claude Code engine on whichever gateway runs now; a turn while none does fails and says why.
 #[derive(Default)]
 pub struct GatewayClaudeCode {
-    engine: RwLock<Option<Arc<ClaudeCodeEngine>>>,
+    engine: RwLock<Option<Arc<dyn Engine>>>,
 }
 
 impl GatewayClaudeCode {
-    pub fn set(&self, engine: Option<ClaudeCodeEngine>) {
-        *self.engine.write().unwrap_or_else(|e| e.into_inner()) = engine.map(Arc::new);
+    pub fn set(&self, engine: Option<Arc<dyn Engine>>) {
+        *self.engine.write().unwrap_or_else(|e| e.into_inner()) = engine;
     }
 }
 
@@ -191,22 +168,5 @@ impl Engine for GatewayClaudeCode {
                 Err(TurnError::new("ClaudeCodeError", format!("the gateway isn't running, and Claude Code turns go through it: resume it from {}, or fix its ports in Settings", crate::tray::TRAY)))
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_settings_key_goes_to_the_api_and_otherwise_the_shell_decides() {
-        let env: HashMap<String, String> = [("ANTHROPIC_BASE_URL", "http://127.0.0.1:9999"), ("ANTHROPIC_AUTH_TOKEN", "tok")].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
-        let c = client_for(Some("sk-test"), &env).unwrap();
-        assert_eq!(c.config().base_url, API_URL);
-        assert!(matches!(c.config().auth, Auth::ApiKey(_)));
-        let c = client_for(None, &env).unwrap();
-        assert_eq!(c.config().base_url, "http://127.0.0.1:9999");
-        assert!(matches!(c.config().auth, Auth::Bearer(_)));
-        assert!(client_for(None, &HashMap::new()).unwrap_err().contains("Settings"));
     }
 }

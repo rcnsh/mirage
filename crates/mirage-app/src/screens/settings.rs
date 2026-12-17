@@ -304,7 +304,7 @@ pub fn load(s: &mut State) {
         }
         refresh_from(&mut s.settings, &b);
     }
-    s.net(|_| Ok(crate::backend::login_item_status()), |s, _, r: Result<String, String>| s.settings.login_status = r.unwrap_or_default());
+    s.net(|b| Ok(b.login_item_status()), |s, _, r: Result<String, String>| s.settings.login_status = r.unwrap_or_default());
     s.settings.cli_message = None;
     read_cli(s);
     crate::ui::model_picker::ensure(s);
@@ -481,7 +481,7 @@ fn push(s: &mut State) {
                         crate::screens::chat::load_list(s);
                     }
                     if login_changed {
-                        s.net(|_| Ok(crate::backend::login_item_status()), |s, _, r: Result<String, String>| s.settings.login_status = r.unwrap_or_default());
+                        s.net(|b| Ok(b.login_item_status()), |s, _, r: Result<String, String>| s.settings.login_status = r.unwrap_or_default());
                     }
                 }
                 Err(e) => {

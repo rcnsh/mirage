@@ -11,14 +11,19 @@
 //!
 //! Everything it writes goes to a temp `MIRAGE_HOME` (settings, chats, the CA, logs), the web is
 //! the recorded snapshot only (offline), and the gateway and proxy listen on free ports.
+//!
+//! These are the only tests whose engine runs on the real outside ([`Outside::system`], as the
+//! app's `main` builds it): model calls, the gateway's ports and Claude Code are the app's own.
+//! [`live`] says which parts they still keep off this machine.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mirage_app::app::build;
-use mirage_app::backend::{Backend, Options};
+use mirage_app::backend::{Backend, MemoryLoginItem, Options, Outside};
 use mirage_app::settings::Settings;
 use mirage_app::state::State;
 use rune::{Env, Runtime};
@@ -27,6 +32,14 @@ const DT: f64 = 1.0 / 60.0;
 
 fn require_live() {
     assert_eq!(std::env::var("MIRAGE_LIVE").as_deref(), Ok("1"), "needs MIRAGE_LIVE=1: spends a few haiku calls");
+}
+
+/// The outside the app runs on, but for three parts: the credential store and the login item are
+/// in memory (a test neither reads your saved keys nor registers itself to open at login, so
+/// model calls go through the shell's credentials), and the login shell isn't read (the tests
+/// start from one).
+fn live() -> Outside {
+    Outside { credentials: rune::credentials::Credentials::memory(), login_item: Arc::new(MemoryLoginItem::default()), shell_env: Arc::new(|| None), ..Outside::system() }
 }
 const ENVIRONMENT: &str = "hp-public-domain";
 
@@ -83,8 +96,8 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     settings.folders.logs = home.path().join("logs").display().to_string();
     settings.evals.judge = "haiku-5-5".into();
     let first_port = settings.gateway.port;
-    let options = Options { home: home.path().to_path_buf(), repo: Some(repo), settings: Some(settings), shell_env: false, credential_store: false };
-    let backend = Backend::start(options).unwrap();
+    let options = Options { home: home.path().to_path_buf(), repo: Some(repo), settings: Some(settings) };
+    let backend = Backend::start(options, live()).unwrap();
     let mut rt = build(Some(backend.clone())).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
     rt.frame(0.0);
     rt.frame(DT);
@@ -205,8 +218,8 @@ fn removing_a_connection_leaves_no_banner_on_the_next() {
     settings.gateway.port = free_port();
     settings.gateway.proxy_port = free_port();
     settings.web.record = false;
-    let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings), shell_env: false, credential_store: false };
-    let backend = Backend::start(options).unwrap();
+    let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings) };
+    let backend = Backend::start(options, live()).unwrap();
     let mut rt = build(Some(backend)).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
     rt.frame(0.0);
     rt.frame(DT);

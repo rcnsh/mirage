@@ -1,11 +1,13 @@
-//! The app's settings (`<mirage home>/settings.toml`) and its API keys (the platform's credential
-//! store, `mirage_core::os::KEY_STORE`, through Rune's credentials API; never the file). The Settings table in the app's README lists
-//! them with their defaults.
+//! The app's settings (`<mirage home>/settings.toml`) and its API keys (a credential store, the
+//! platform's `mirage_core::os::KEY_STORE` in the app, through Rune's credentials API; never the
+//! file). Which store is the caller's to say (`backend::Outside::credentials`): nothing here opens
+//! one. The Settings table in the app's README lists them with their defaults.
 
 use std::path::{Path, PathBuf};
 
 use mirage_core::os::KEY_SERVICE;
 use mirage_core::{Search, SearchProvider};
+use rune::credentials::Credentials;
 use serde::{Deserialize, Serialize};
 
 pub const ANTHROPIC_ACCOUNT: &str = "anthropic-api-key";
@@ -350,10 +352,9 @@ impl KeyKind {
     }
 }
 
-/// Reads every key from the credential store (blocking; it may show a system prompt). A search key only in
+/// Reads every key from `store` (blocking; the platform's may show a system prompt). A search key only in
 /// `env` (`BRAVE_API_KEY`, `SERPER_API_KEY`) is used too, as `mirage record` does.
-pub fn read_keys(env: &std::collections::HashMap<String, String>) -> Keys {
-    let store = rune::credentials::Credentials::system();
+pub fn read_keys(store: &Credentials, env: &std::collections::HashMap<String, String>) -> Keys {
     let mut keys = Keys::default();
     let mut read = |kind: KeyKind| match store.read_account(KEY_SERVICE, kind.account()) {
         Ok(found) => found.and_then(|c| String::from_utf8(c.secret().to_vec()).ok()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
@@ -367,14 +368,6 @@ pub fn read_keys(env: &std::collections::HashMap<String, String>) -> Keys {
         keys.set(kind, found_key(env, kind, value));
     }
     keys
-}
-
-/// One account of service [`KEY_SERVICE`] from the credential store, for the `mirage` command this
-/// executable doubles as (`mirage_core::live::set_key_reader`): it then reads search keys where
-/// the app saved them on every platform.
-pub fn stored_key(account: &str) -> Option<String> {
-    let found = rune::credentials::Credentials::system().read_account(KEY_SERVICE, account).ok()??;
-    String::from_utf8(found.secret().to_vec()).ok()
 }
 
 /// A key as it is found: `stored` (from the credential store) when there is one, else a search
@@ -391,9 +384,8 @@ pub fn env_key(env: &std::collections::HashMap<String, String>, kind: KeyKind) -
     env.get(kind.env_var()?).map(|k| k.trim().to_owned()).filter(|k| !k.is_empty())
 }
 
-/// Saves (`Some`) or removes (`None`) one key in the credential store (blocking).
-pub fn write_key(kind: KeyKind, value: Option<&str>) -> Result<(), String> {
-    let store = rune::credentials::Credentials::system();
+/// Saves (`Some`) or removes (`None`) one key in `store` (blocking).
+pub fn write_key(store: &Credentials, kind: KeyKind, value: Option<&str>) -> Result<(), String> {
     match value.map(str::trim).filter(|v| !v.is_empty()) {
         Some(v) => store.write_account(KEY_SERVICE, kind.account(), v.as_bytes()).map_err(|e| format!("couldn't save the {}: {e}", kind.title())),
         None => store.delete_account(KEY_SERVICE, kind.account()).map(|_| ()).map_err(|e| format!("couldn't remove the {}: {e}", kind.title())),

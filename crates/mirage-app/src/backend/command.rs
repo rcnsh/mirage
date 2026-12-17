@@ -8,6 +8,7 @@ use std::time::Duration;
 use mirage_core::os::resolve;
 use mirage_gateway::clientenv::Shell;
 
+use super::outside::Executable;
 use super::{Backend, read, write};
 use crate::cli_link::{self, CliStatus, LinkError};
 use crate::settings::DEFAULT_PORT;
@@ -38,7 +39,12 @@ impl Backend {
     }
 
     pub(super) fn refresh_program(&self) {
-        write(&self.0.program, mirage_program(&self.env(), app_executable().ok().as_deref()));
+        write(&self.0.program, mirage_program(&self.env(), self.executable().ok().as_deref()));
+    }
+
+    /// This app's executable as it is now, links resolved: what the `mirage` link points at.
+    fn executable(&self) -> Result<PathBuf, String> {
+        resolved(&self.0.executable)
     }
 
     /// Whether `mirage` is installed at `cli_link::link()`, and what a terminal runs.
@@ -46,7 +52,7 @@ impl Backend {
         // What a terminal runs depends on the login shell's PATH, which arrives during startup
         // (within its 10 s limit); before it, the process PATH of an app opened from Finder.
         self.wait_started(Duration::from_secs(12));
-        let exe = app_executable()?;
+        let exe = self.executable()?;
         if let Some(why) = cli_link::unlinkable(&exe) {
             return Err(why);
         }
@@ -55,7 +61,7 @@ impl Backend {
 
     /// Links `cli_link::link()` to this app, asking for an administrator (macOS) when this user can't.
     pub fn install_cli(&self) -> Result<(), String> {
-        let (link, exe) = (cli_link::link(), app_executable()?);
+        let (link, exe) = (cli_link::link(), self.executable()?);
         let done = match cli_link::install(&link, &exe, &self.env()) {
             Ok(()) => Ok(()),
             Err(LinkError::NeedsAdmin) => cli_link::install_as_admin(&link, &exe),
@@ -68,7 +74,7 @@ impl Backend {
     /// Removes the link, if it's a link to a Mirage.
     pub fn uninstall_cli(&self) -> Result<(), String> {
         let link = cli_link::link();
-        let done = match cli_link::uninstall(&link, &app_executable()?, &self.env()) {
+        let done = match cli_link::uninstall(&link, &self.executable()?, &self.env()) {
             Ok(()) => Ok(()),
             Err(LinkError::NeedsAdmin) => cli_link::uninstall_as_admin(&link),
             Err(LinkError::Refused(e) | LinkError::Failed(e)) => Err(e),
@@ -83,9 +89,9 @@ impl Backend {
     }
 }
 
-/// This app's executable, links resolved: what the `mirage` link points at.
-pub(super) fn app_executable() -> Result<PathBuf, String> {
-    std::env::current_exe().and_then(|e| mirage_core::os::canonical(&e)).map_err(|e| format!("can't find Mirage's executable: {e}"))
+/// Where `executable` is now, links resolved, or why it can't be found.
+pub(super) fn resolved(executable: &Executable) -> Result<PathBuf, String> {
+    executable().and_then(|e| mirage_core::os::canonical(&e)).map_err(|e| format!("can't find Mirage's executable: {e}"))
 }
 
 /// `mirage` if the first one on `env`'s PATH is this app (`exe`, through the link Settings

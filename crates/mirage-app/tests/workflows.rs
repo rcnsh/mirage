@@ -1,21 +1,66 @@
 //! Workflows that depend on when engine replies land: the app driven headlessly with a real
-//! engine (temp home, temp library, a gateway on free local ports where one is needed), whose
-//! calls wait in a [`Held`] until the test runs them, in whatever order it likes. Nothing reaches
-//! the network or a model.
+//! engine (temp home, temp library, a gateway in process where one is needed), whose calls wait
+//! in a [`Held`] until the test runs them, in whatever order it likes.
+//!
+//! Nothing reaches the network or a model: the engine is started on [`offline`], an [`Outside`]
+//! with a stand-in for everything it would reach (a scripted model with no model list, a web that
+//! fails, no Claude Code, a gateway that binds no port, a credential store and a login item in
+//! memory, an empty environment), so no variable exported where the tests run changes them.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mirage_app::app::view;
-use mirage_app::backend::{Backend, Options};
+use mirage_app::backend::{Backend, Listen, MemoryLoginItem, ModelCalls, Options, Outside};
 use mirage_app::bridge::{Bridge, Held, Update};
 use mirage_app::scenes::SCENES;
 use mirage_app::screens::{chat, connections, environments, settings};
 use mirage_app::settings::Settings;
 use mirage_app::state::{Screen, State};
+use mirage_core::live::BoxFuture;
 use rune::{Env, Runtime};
 
 const DT: f64 = 1.0 / 60.0;
+
+/// The live web for tests that never mean to reach it: every search and fetch fails.
+struct NoWeb;
+
+impl mirage_core::Live for NoWeb {
+    fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<mirage_core::SearchHit>, mirage_core::LiveError>> {
+        Box::pin(async move { Err(mirage_core::LiveError::Refused { engine: "the test's web", detail: format!("a test reached the live web to search {query:?}") }) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, mirage_core::PageRecord> {
+        Box::pin(async move { mirage_core::PageRecord::status(url, 0) })
+    }
+}
+
+/// The Claude Code engine for tests that start no Claude Code turn: a turn fails.
+struct NoClaudeCode;
+
+#[async_trait::async_trait]
+impl mirage_chat::Engine for NoClaudeCode {
+    async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
+        Err(mirage_chat::TurnError::new("ClaudeCodeError", "these tests have no Claude Code"))
+    }
+}
+
+/// An outside with nothing real in it, each part named.
+fn offline() -> Outside {
+    let model: Arc<dyn mirage_model::Model> = Arc::new(mirage_model::ScriptedModel::default());
+    Outside {
+        models: Arc::new(move |_, _| Ok(ModelCalls::to(model.clone()))),
+        web: Arc::new(|_| Arc::new(NoWeb)),
+        claude_code: Arc::new(|_, _, _| Arc::new(NoClaudeCode)),
+        listen: Listen::InProcess,
+        credentials: rune::credentials::Credentials::memory(),
+        login_item: Arc::new(MemoryLoginItem::default()),
+        env: HashMap::new(),
+        shell_env: Arc::new(|| None),
+        executable: Arc::new(|| Err(std::io::Error::other("a test has no app executable"))),
+    }
+}
 
 /// The app on a real engine whose calls the test runs by hand.
 struct App {
@@ -32,8 +77,8 @@ impl App {
         let home = tempfile::tempdir().unwrap();
         settings.gateway.start_on_open = false;
         settings.web.record = false;
-        let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings), shell_env: false, credential_store: false };
-        let backend = Backend::start(options).unwrap();
+        let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings) };
+        let backend = Backend::start(options, offline()).unwrap();
         assert!(backend.wait_started(std::time::Duration::from_secs(10)), "startup didn't finish");
         let inbox: Arc<Mutex<Vec<Update>>> = Arc::default();
         let sink = inbox.clone();
@@ -378,16 +423,9 @@ fn a_preview_opens_where_it_can_be_seen() {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-/// Connections on a running gateway (on free local ports, no proxy) with connections `a` and `b`.
+/// Connections on a running gateway (in process: it binds no port) with connections `a` and `b`.
 fn connections_app() -> App {
-    let mut settings = Settings::default();
-    settings.gateway.port = free_port();
-    settings.gateway.proxy_port = 0;
-    let mut app = App::new(settings, (1280.0, 800.0), Screen::Connections);
+    let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Connections);
     app.backend.start_gateway().unwrap();
     for name in ["a", "b"] {
         app.backend.connection_add(name).unwrap();
@@ -401,13 +439,10 @@ fn connections_app() -> App {
     app
 }
 
-/// The app with the gateway started (free local ports, no proxy) on whatever `gateway.json`
+/// The app with the gateway started (in process: it binds no port) on whatever `gateway.json`
 /// `prepare` leaves in the home.
 fn gateway_app_on(prepare: impl FnOnce(&Path)) -> App {
-    let mut settings = Settings::default();
-    settings.gateway.port = free_port();
-    settings.gateway.proxy_port = 0;
-    let mut app = App::new(settings, (1280.0, 800.0), Screen::About);
+    let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::About);
     prepare(app.home());
     app.backend.start_gateway().unwrap();
     app.act(|s| {
@@ -439,7 +474,7 @@ fn a_damaged_gateway_json_says_where_it_went_until_dismissed_across_restarts() {
     // A restart (a new port) starts a gateway that finds nothing wrong; the row stays until the
     // user dismisses it.
     let mut moved = app.backend.settings();
-    moved.gateway.port = free_port();
+    moved.gateway.port += 1;
     app.backend.apply_settings(moved).unwrap();
     app.act(|s| {
         s.on_tick();
@@ -517,7 +552,7 @@ fn a_gateway_on_another_port_gets_a_new_setup() {
     let first = app.rt.state.gw.port;
     assert!(matches!(setup_of(&app), Some(Ok(x)) if x.base_url.contains(&format!(":{first}/"))));
     let mut moved = app.backend.settings();
-    moved.gateway.port = free_port();
+    moved.gateway.port += 1;
     let second = moved.gateway.port;
     app.backend.apply_settings(moved).unwrap();
     // The ticker notices the gateway moved, and Connections asks again with B still selected.
@@ -820,6 +855,20 @@ fn open_run_on_a_judge_result_finds_its_log_after_the_log_folder_changes() {
     assert_eq!(app.rt.state.screen, Screen::Chat, "Runs couldn't show it");
     let folder = log.parent().unwrap().display().to_string();
     assert!(app.rt.state.notice.as_deref().is_some_and(|n| n.contains(&folder)), "says where the log is: {:?}", app.rt.state.notice);
+}
+
+/// Opening Chat asks the engine for the model list. The engine these tests start has a scripted
+/// model with no API client behind it, so the answer is that there is no list, never a request
+/// to an API with whatever credentials the environment holds; the picker still offers a model.
+#[test]
+fn the_model_list_comes_from_the_engines_outside_not_the_environment() {
+    let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Chat);
+    assert!(matches!(&app.rt.state.models.list, Some(Err(e)) if e == "this model has no list of models"), "{:?}", app.rt.state.models.list.as_ref().map(|r| r.as_ref().map(|(_, source)| source)));
+    assert!(!app.rt.state.models.loading);
+    assert!(app.backend.env().is_empty(), "the engine reads the environment it was given, not the process's");
+    app.act(|s| s.enter(Screen::Settings));
+    app.run_all();
+    assert!(matches!(&app.rt.state.models.list, Some(Err(e)) if e == "this model has no list of models"), "Settings asks again, and gets the same");
 }
 
 #[test]
