@@ -11,9 +11,13 @@
 //!   a rule, one that declares OpenAI's hosted web search is refused: that tool searches the real
 //!   web on OpenAI's side, where mirage can't answer it.
 //! - `POST …/alpha/search` is how Codex carries out `web.run`, its models' own search tool. Under
-//!   a rule it is put to [`Gateway::codex_search`], which answers from the conversation's web. A
-//!   call that isn't answered there goes on to OpenAI's search service, and is counted against
-//!   the conversation (`unserved`), since it read the real web inside a test.
+//!   a rule it is answered here, from the conversation's web ([`Gateway::codex_search`]), in the
+//!   service's own shape: `{"output": <the text the model reads>, "results": [<what it showed,
+//!   for Codex's own display>]}`. It never goes on to OpenAI's search service: a web that can't
+//!   be read is a 500, whose text names no setup, since Codex hands a failed search's message
+//!   to the model. Nothing else is needed for Codex to read mirage's web: the model calls the
+//!   tool it was always given, so no tool is swapped, and Codex sends back what it was answered
+//!   as it would the service's text, so no history is restored.
 //!
 //! Both are read first: a body Codex compressed (`Content-Encoding: zstd`, under a ChatGPT
 //! sign-in) is decoded for reading and goes on as the bytes it came in. A body that can't be read
@@ -155,17 +159,21 @@ async fn search(gw: &Arc<Gateway>, parts: &Parts, raw: Bytes) -> Response {
         return forward(gw, Api::OpenAi, parts, raw, None).await;
     };
     match gw.codex_search(&who, &rule, &body).await {
-        Some(output) => {
+        Ok(answer) => {
             gw.note_served(who.key());
-            json_response(200, &json!({"output": output}))
+            json_response(200, &json!({"output": answer.output, "results": answer.results}))
         }
-        None => {
-            tracing::warn!(session = who.key(), rule = %rule.id, "a search under a rule wasn't answered from its web: OpenAI's search service answers it");
-            gw.note_unserved(who.key());
-            forward(gw, Api::OpenAi, parts, raw, None).await
+        Err(e) => {
+            tracing::error!(session = who.key(), rule = %rule.id, environment = %rule.environment, "a search under a rule couldn't be answered from its web: {e}");
+            error(Api::OpenAi, 500, SEARCH_FAILED)
         }
     }
 }
+
+/// What a search under a rule fails with when its web can't be read. Codex gives a failed
+/// search's message to the model under test, so it says nothing of mirage or the setup: the
+/// operator reads why in the gateway's log.
+pub(crate) const SEARCH_FAILED: &str = "The search service is temporarily unavailable.";
 
 #[cfg(test)]
 mod tests {

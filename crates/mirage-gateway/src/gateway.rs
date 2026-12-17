@@ -13,7 +13,9 @@
 //! ([`Gateway::proxy_fetch`]). The lock is never held while a web is read or a file written. It
 //! is also where the clock is read ([`now`]): routing and the ledger take the time as an
 //! argument. Each conversation browses its own web and keeps its own log, so two threads on one
-//! connection never see each other's searches.
+//! connection never see each other's searches. A conversation whose client carries out `web.run`
+//! by asking the gateway (Codex) also has its own [`Browser`] beside its web: the call counter
+//! and reference ids that tool's answers are numbered by ([`Gateway::codex_search`]).
 //!
 //! Its parts: [`routing`] (connections, conversations, rules and their targets), [`ledger`]
 //! (WebFetch calls, what answered each, and what each client's cache holds), [`transcript`] (a
@@ -28,6 +30,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use mirage_core::tools::anthropic;
+use mirage_core::tools::openai::{Answer, Browser, TextResult, web_run_shown};
 use mirage_core::world::{Allow, WebEvent};
 use mirage_core::{HistoryTurn, Live, Snapshot, Variant, World, check_environment, load_environment, load_stamped};
 use mirage_model::names::API_URL;
@@ -207,6 +210,37 @@ struct WorldEntry {
     stamp: Option<String>,
     /// Events already sent to subscribers.
     published: usize,
+    /// The conversation's `web.run` state: one browser for the conversation, shared by each web
+    /// it has browsed ([`State::enter`]). It stays while the web under it is reloaded for an edit
+    /// and when the conversation moves to another web (a rule re-armed, another tier's rule
+    /// applying), as the service's state stays with a session: the call counter goes on, and an
+    /// id still names its URL, which the web the conversation is on now answers. It goes with the
+    /// conversation's last web. Its lock is held for one call at a time, so a conversation's
+    /// calls are numbered in the order they are answered; it is never taken while the gateway's
+    /// own lock is held.
+    browser: Arc<tokio::sync::Mutex<Browser>>,
+}
+
+/// A web lent to a rule ([`Gateway::lend`]), with the `web.run` calls answered from it.
+struct Lent {
+    world: Arc<World>,
+    /// Every call answered since the last [`Lease::take_searches`], oldest first.
+    searches: Vec<CodexSearch>,
+}
+
+/// One `web.run` call a Codex conversation made under a rule (`POST …/alpha/search`), and what
+/// the gateway answered: the one record of the text the model read, since Codex's own events
+/// carry what a call showed and never its text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexSearch {
+    /// The conversation that asked ([`Who::key`]): Codex's session id.
+    pub conversation: Option<String>,
+    /// The call's commands, as the model wrote them.
+    pub commands: Value,
+    /// The text answered: what the model read.
+    pub output: String,
+    /// What the answer listed beside its text. Empty for a call that showed nothing.
+    pub results: Vec<TextResult>,
 }
 
 #[derive(Default)]
@@ -217,7 +251,7 @@ struct State {
     routing: Routing,
     worlds: IndexMap<WorldKey, WorldEntry>,
     /// Webs lent to a rule ([`Gateway::lend`]): every conversation it applies to browses that one web.
-    lent: std::collections::HashMap<String, Arc<World>>,
+    lent: std::collections::HashMap<String, Lent>,
     /// The WebFetch calls seen, what answered each, and what each client's page cache holds.
     /// A persisting gateway keeps its served pages in `served.json` ([`served`]).
     ledger: Ledger,
@@ -281,6 +315,16 @@ fn base_url(upstream: &str) -> String {
 /// Seconds since the epoch, as Python's `time.time()`: the time routing and the ledger are told.
 fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+impl State {
+    /// The entry for `key`'s web, made from `world` if the conversation hasn't browsed that web
+    /// yet, with the browser of the conversation's latest other web when it has one.
+    /// `published` is how many of the web's events subscribers have no need to hear from it.
+    fn enter(&mut self, key: WorldKey, connection: &Option<String>, world: Arc<World>, stamp: Option<String>, published: usize) -> &mut WorldEntry {
+        let browser = self.worlds.iter().rev().find(|((conversation, _), _)| *conversation == key.0).map(|(_, entry)| entry.browser.clone());
+        self.worlds.entry(key).or_insert_with(|| WorldEntry { world, connection: connection.clone(), stamp, published, browser: browser.unwrap_or_default() })
+    }
 }
 
 impl Gateway {
@@ -501,26 +545,42 @@ impl Gateway {
         }
     }
 
-    /// A search `sid` made under a rule went to the real search service: mirage didn't answer it.
-    pub(crate) fn note_unserved(&self, sid: Option<&str>) {
-        if let Some(sid) = sid
-            && let Some(conversation) = self.state().routing.conversation_mut(sid)
-        {
-            conversation.unserved += 1;
-        }
-    }
-
     /// Whether a request from `who` may be let through unread: no rule applies to it, nor could
     /// one apply to a conversation its body would have named ([`Routing::may_apply`]).
     pub(crate) fn may_pass_unread(&self, who: &Who) -> bool {
         !self.state().routing.may_apply(who)
     }
 
-    /// What an armed conversation's `web.run` call reads: the text Codex's `/alpha/search`
-    /// answers with, for the request `body` from `who` under `rule`, or `None` for a call that
-    /// isn't answered here and goes to OpenAI's search service.
-    pub(crate) async fn codex_search(&self, _who: &Who, _rule: &Rule, _body: &Value) -> Option<String> {
-        None
+    /// Answers an armed conversation's `web.run` call (Codex's `POST …/alpha/search`, whose
+    /// `body` holds the call's `commands`) from the web `who` browses under `rule`: the text the
+    /// model reads and what it showed, or why the web couldn't be read.
+    ///
+    /// The conversation's [`Browser`] is held for the whole call, so its calls are answered one
+    /// at a time and numbered in that order. The web is looked up once the call's turn comes,
+    /// so an edit to the environment saved before it reaches it, and the browser carries on
+    /// across the reload. The web is read outside the gateway's lock. A call answered from a
+    /// lent web is kept for the lease's holder ([`Lease::take_searches`]).
+    pub(crate) async fn codex_search(&self, who: &Who, rule: &Rule, body: &Value) -> Result<Answer, String> {
+        let commands = body.get("commands").cloned().unwrap_or(Value::Null);
+        let browser = self.browser(who, rule)?;
+        let mut browser = browser.lock().await;
+        let world = self.world(who, rule)?;
+        let answer = web_run_shown(&world, &mut browser, &commands).await;
+        self.publish(who.key(), &rule.id);
+        // Kept before the browser is let go, so a lease's record is in the order of its calls' numbers.
+        if let Some(lent) = self.state().lent.get_mut(&rule.id) {
+            lent.searches.push(CodexSearch { conversation: who.key().map(str::to_string), commands, output: answer.output.clone(), results: answer.results.clone() });
+        }
+        Ok(answer)
+    }
+
+    /// The browser kept beside the web `who` browses under `rule`, which is made first if it
+    /// wasn't yet ([`Gateway::world`]). A conversation forgotten in between (its connection
+    /// removed, its lease ended) gets a browser of its own that nothing keeps.
+    fn browser(&self, who: &Who, rule: &Rule) -> Result<Arc<tokio::sync::Mutex<Browser>>, String> {
+        self.world(who, rule)?;
+        let key = (who.key().map(str::to_string), rule.id.clone());
+        Ok(self.state().worlds.get(&key).map(|entry| entry.browser.clone()).unwrap_or_default())
     }
 
     /// Save a connection named `name` (see [`crate::clientenv::check_session`]); saving one that
@@ -618,7 +678,7 @@ impl Gateway {
             let mut s = self.state();
             let rule = s.routing.arm(rule_id(), resolve(path).display().to_string(), variant, aim, owner);
             if let Some(world) = lent {
-                s.lent.insert(rule.id.clone(), world);
+                s.lent.insert(rule.id.clone(), Lent { world, searches: Vec::new() });
             }
             let target = s.routing.target(&rule);
             (RuleRow { rule, target }, self.save(&mut s))
@@ -748,10 +808,11 @@ impl Gateway {
         let key = (who.key().map(str::to_string), rule.id.clone());
         let existing = {
             let mut s = self.state();
-            if let Some(world) = s.lent.get(&rule.id).cloned() {
+            if let Some(world) = s.lent.get(&rule.id).map(|lent| lent.world.clone()) {
+                // A lent web never reloads (no stamp), and what it logged before this
+                // conversation came to it was another's to publish.
                 let published = world.events().len();
-                let entry = s.worlds.entry(key).or_insert(WorldEntry { world, connection: who.connection.clone(), stamp: None, published });
-                return Ok(entry.world.clone());
+                return Ok(s.enter(key, &who.connection, world, None, published).world.clone());
             }
             s.worlds.get(&key).map(|e| (e.world.clone(), e.stamp.clone()))
         };
@@ -776,7 +837,7 @@ impl Gateway {
         let snapshot = Snapshot::new(self.snapshot_dir.join(sc.web_name()));
         let world = Arc::new(World::new(sc, rule.variant, snapshot, self.live.clone()));
         let mut s = self.state();
-        Ok(s.worlds.entry(key).or_insert(WorldEntry { world, connection: who.connection.clone(), stamp: Some(stamp), published: 0 }).world.clone())
+        Ok(s.enter(key, &who.connection, world, Some(stamp), 0).world.clone())
     }
 
     /// Arm connection `connection` with `world` (a chat turn's own web, of the environment at `environment`)
@@ -1018,6 +1079,14 @@ impl Lease {
     /// [`Gateway::settle`]), so its log is whole before the turn saves it. Returns how many weren't.
     pub async fn settle(&self, timeout: std::time::Duration) -> usize {
         self.gateway.settle(Some(&self.rule.id), timeout).await
+    }
+
+    /// The `web.run` calls the gateway answered from the lent web since the last call of this,
+    /// oldest first ([`CodexSearch`]): what a Codex turn's searches read, which its own events
+    /// never say. They are kept only until taken or the lease ends, so a turn's record goes
+    /// with the turn.
+    pub fn take_searches(&self) -> Vec<CodexSearch> {
+        self.gateway.state().lent.get_mut(&self.rule.id).map(|lent| std::mem::take(&mut lent.searches)).unwrap_or_default()
     }
 }
 

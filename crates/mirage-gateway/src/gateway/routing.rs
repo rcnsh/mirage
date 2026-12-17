@@ -341,11 +341,6 @@ pub struct Conversation {
     /// restarts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stale: Vec<String>,
-    /// Searches it made under a rule that mirage didn't answer, so OpenAI's search service did
-    /// (Codex's `/alpha/search`): each one read the real web inside a test. Left out of the
-    /// control API's row when there are none.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub unserved: u64,
     /// The API `messages` is in the shape of: the latest main request's. Left out of the control
     /// API's row for Anthropic's.
     #[serde(skip_serializing_if = "Api::is_anthropic")]
@@ -360,10 +355,6 @@ pub struct Conversation {
     /// request's `system`.
     #[serde(skip)]
     pub instructions: Option<Arc<str>>,
-}
-
-fn is_zero(n: &u64) -> bool {
-    *n == 0
 }
 
 impl Conversation {
