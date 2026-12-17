@@ -640,8 +640,10 @@ impl State {
             }
             _ => {}
         }
-        // The keys arrive after launch, so a model list that failed for want of them is tried
-        // again, while a picker shows.
+        // The keys arrive after launch, under a model list already fetched: it is fetched again
+        // once the engine has credentials the list says a provider lacks.
+        crate::ui::model_picker::follow_credentials(self);
+        // A list a provider's API didn't answer for is tried again, while a picker shows.
         let picker_shown = self.run_sheet.open || self.screen == Screen::Chat || (self.screen == Screen::Settings && self.settings.tab == crate::screens::settings::Tab::Models);
         if self.tick.is_multiple_of(10) && picker_shown && self.models.failed() {
             crate::ui::model_picker::ensure(self);

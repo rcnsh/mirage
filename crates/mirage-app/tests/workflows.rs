@@ -1214,3 +1214,81 @@ fn a_stream_whose_thread_cant_start_says_why() {
         assert!(matches!(stream, StreamState::Refused(why) if why.contains("no threads left")), "{stream:?}");
     }
 }
+
+/// A provider whose only credentials are a key in the credential store (saved in Settings on an
+/// earlier launch), read after the model list was first fetched: the window is up while startup
+/// still waits on the login shell, so the first list says the provider has no credentials. Once
+/// the engine has the key the list is fetched again, whatever screen shows, so the Run sheet's
+/// check (`Models::callable`) stops refusing the provider's models.
+#[test]
+fn a_key_read_after_the_first_model_list_makes_the_provider_callable() {
+    use mirage_app::backend::NoList;
+    use mirage_app::settings::KeyKind;
+    use mirage_model::Provider;
+    const WHY: &str = "no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Settings › Models";
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.gateway.start_on_open = false;
+    settings.web.record = false;
+    let credentials = rune::credentials::Credentials::memory();
+    credentials.write_account(mirage_core::os::KEY_SERVICE, KeyKind::Anthropic.account(), b"sk-ant-test").unwrap();
+    // As the real `client_for`: Anthropic's calls need its key or the environment's credentials.
+    let scripted: Arc<dyn mirage_model::Model> = Arc::new(mirage_model::ScriptedModel::default());
+    let models: mirage_app::backend::outside::Models = Arc::new(move |provider, key, _| match (provider, key) {
+        (Provider::Anthropic, None) => Err(WHY.to_owned()),
+        _ => Ok(ModelCalls::to(scripted.clone())),
+    });
+    // The login shell is slow to answer, which holds startup before the keys are read.
+    let (answer, shell) = std::sync::mpsc::channel::<()>();
+    let shell = Mutex::new(shell);
+    let shell_env: mirage_app::backend::outside::ShellEnv = Arc::new(move || {
+        let _ = shell.lock().unwrap().recv();
+        None
+    });
+    let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings) };
+    let backend = Backend::start(options, Outside { models, credentials, shell_env, ..offline() }).unwrap();
+    assert!(!backend.started());
+    let inbox: Arc<Mutex<Vec<Update>>> = Arc::default();
+    let sink = inbox.clone();
+    let (bridge, held) = Bridge::held(backend.clone(), move |u| sink.lock().unwrap().push(u));
+    // On Environments, where Run… is: entering Chat fetches the list each time, which would hide this.
+    let mut s = State::new(Some(bridge));
+    s.screen = Screen::Environments;
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let mut app = App { rt, held, inbox, backend: backend.clone(), _home: home };
+
+    // The window is up before startup is done (`app.rs` `on_ready`), and the Run sheet asks for the list.
+    app.act(|s| {
+        s.load_all();
+        mirage_app::screens::run_sheet::open(s, None);
+    });
+    app.run_all();
+    let anthropic = |app: &App| app.rt.state.models.providers().iter().find(|p| p.provider == Provider::Anthropic).map(|p| p.list.clone());
+    assert_eq!(anthropic(&app), Some(Err(NoList::NoCredentials(WHY.into()))), "no key is read yet");
+    assert!(app.rt.state.models.callable("haiku-5-5").is_err());
+    // A tick changes nothing while the engine has no key either.
+    app.act(|s| {
+        s.on_tick();
+    });
+    assert!(app.held.is_empty(), "the list was asked for again though nothing changed");
+
+    // Startup finishes: the key is read, and the engine can call Anthropic's models.
+    answer.send(()).unwrap();
+    assert!(backend.wait_started(std::time::Duration::from_secs(10)));
+    assert_eq!(backend.uncredentialed(), [], "the engine has the key");
+    // What the ticker posts once the first start is done (`app.rs`): the reload, then its tick.
+    let b = backend.clone();
+    app.act(move |s| {
+        s.load_all();
+        settings::refresh_from(&mut s.settings, &b);
+        s.on_tick();
+    });
+    app.run_all();
+    assert_eq!(app.rt.state.models.callable("haiku-5-5"), Ok(()), "the Run sheet refuses a model the engine can call; the list still says {:?}", anthropic(&app));
+    // And once the list says what the engine does, it is left alone.
+    app.act(|s| {
+        s.on_tick();
+    });
+    assert!(app.held.is_empty(), "the list was asked for again though it is current");
+}

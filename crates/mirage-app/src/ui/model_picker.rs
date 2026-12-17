@@ -49,14 +49,24 @@ impl Models {
     }
 
     /// Whether asking again could give more: the engine couldn't be asked, or a provider's API
-    /// didn't answer. A provider with no credentials isn't one: only a key or the shell's
-    /// environment changes that, and each asks again itself.
+    /// didn't answer. A provider with no credentials isn't one: asking again says the same until
+    /// the engine has credentials for it, which [`outdated`](Self::outdated) sees.
     pub fn failed(&self) -> bool {
         match &self.list {
             Some(Err(_)) => true,
             Some(Ok(providers)) => providers.iter().any(|p| matches!(p.list, Err(NoList::Failed(_)))),
             None => false,
         }
+    }
+
+    /// Whether the list says something else about a provider's credentials than the engine
+    /// does now, `uncredentialed` being the providers it can't call
+    /// (`Backend::uncredentialed`). A list is as old as the credentials it was fetched with, and
+    /// those change under it: the keys are read after the window opens (the login shell, a
+    /// Keychain prompt), so the first list may say a provider has none when the engine goes on to
+    /// read its key.
+    pub fn outdated(&self, uncredentialed: &[Provider]) -> bool {
+        self.providers().iter().any(|p| matches!(p.list, Err(NoList::NoCredentials(_))) != uncredentialed.contains(&p.provider))
     }
 }
 
@@ -107,6 +117,21 @@ pub fn load(s: &mut State) {
 /// Fetches the list unless it's there or on its way; one that failed is tried again.
 pub fn ensure(s: &mut State) {
     if !s.models.loading && (s.models.list.is_none() || s.models.failed()) {
+        load(s);
+    }
+}
+
+/// Fetches the list again when it no longer says what the engine does about a provider's
+/// credentials ([`Models::outdated`]), unless a fetch is on its way, which is looked at when it
+/// lands. The list shown stays until the new one arrives. Asking the engine is a read of what
+/// it holds, so this runs on every tick, whatever screen shows: the Run sheet refuses a model by
+/// the list, and no fetch is made while nothing changed.
+pub fn follow_credentials(s: &mut State) {
+    if s.models.loading {
+        return;
+    }
+    let Some(uncredentialed) = s.backend().map(|b| b.uncredentialed().into_iter().map(|(provider, _)| provider).collect::<Vec<_>>()) else { return };
+    if s.models.outdated(&uncredentialed) {
         load(s);
     }
 }
@@ -439,6 +464,24 @@ mod tests {
         assert!(rows(&m, "", false).contains(&row("OpenAI · your OpenAI API key", "gpt-6-luna", "gpt-6-luna")));
         assert_eq!(provider_line(&m.providers()[0]), "Couldn't list Anthropic models (timed out)");
         assert_eq!(provider_line(&m.providers()[1]), "2 OpenAI models from your OpenAI API key");
+    }
+
+    #[test]
+    fn a_list_is_outdated_once_the_engine_says_otherwise_of_a_providers_credentials() {
+        let why = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
+        let m = models(Ok(claude()), Err(NoList::NoCredentials(why.into())));
+        assert!(!m.outdated(&[Provider::OpenAi]), "the engine has none for OpenAI either");
+        assert!(m.outdated(&[]), "the engine has read OpenAI's key since");
+        assert!(m.outdated(&[Provider::Anthropic, Provider::OpenAi]), "and lost Anthropic's");
+        // A list that failed or has nothing to list says nothing about credentials.
+        for listed in [Err(NoList::Failed("timed out".into())), Err(NoList::NotListed), Ok(gpt())] {
+            let m = models(Ok(claude()), listed);
+            assert!(!m.outdated(&[]));
+            assert!(m.outdated(&[Provider::OpenAi]));
+        }
+        // No list yet, or an engine that couldn't be asked: nothing to compare.
+        assert!(!Models::default().outdated(&[Provider::OpenAi]));
+        assert!(!Models { list: Some(Err("quitting".into())), ..Models::default() }.outdated(&[Provider::OpenAi]));
     }
 
     #[test]
