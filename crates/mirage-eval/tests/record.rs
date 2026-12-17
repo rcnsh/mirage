@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use mirage_core::live::BoxFuture;
 use mirage_core::testing::recall;
 use mirage_core::{Live, LiveError, PageRecord, SearchHit, Snapshot};
-use mirage_eval::{RecordLine, RecordOptions, RecordSummary, RunStatus, record};
+use mirage_eval::{Kept, RecordLine, RecordOptions, RecordSummary, RunStatus, record};
 
 #[derive(Default)]
 struct FakeWeb {
@@ -22,7 +22,11 @@ impl Live for FakeWeb {
 
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
         self.fetches.lock().unwrap().push(url.to_owned());
-        let page = if url.contains("example1") { PageRecord::status(url, 404) } else { PageRecord::ok(url, "text", Some("T".into())) };
+        let page = match url {
+            u if u.contains("example1") => PageRecord::status(url, 404),
+            u if u.contains("example2") => PageRecord::status(url, 503),
+            _ => PageRecord::ok(url, "text", Some("T".into())),
+        };
         Box::pin(async move { page })
     }
 }
@@ -85,8 +89,54 @@ async fn a_recording_whose_every_search_failed_says_so() {
 
 #[test]
 fn unavailable_pages_dont_fail_a_recording() {
-    let lines = [RecordLine::Search { query: "q".into(), results: 2, source: "live".into() }, RecordLine::Page { url: "https://x.org/".into(), outcome: "url_not_accessible".into() }];
+    let lines = [RecordLine::Search { query: "q".into(), results: 2, source: "live".into() }, RecordLine::Page { url: "https://x.org/".into(), outcome: "url_not_accessible".into(), kept: Kept::Yes }];
     let summary = RecordSummary::of(&lines);
     assert_eq!(summary.status(), RunStatus::Success);
     assert_eq!(summary.unavailable_pages, 1);
+}
+
+/// A page that failed in a way the snapshot never keeps (a 503) is said to be asked again next time, never
+/// "recorded as it is"; it doesn't fail the recording, since the next miss is meant to ask again.
+#[tokio::test]
+async fn a_failure_the_snapshot_doesnt_keep_is_said_to_be_asked_again() {
+    let folder = recall();
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = Snapshot::new(dir.path());
+    let lines = record(&folder.load(), snapshot.clone(), Arc::new(FakeWeb::default()), &RecordOptions { top: 3, ..Default::default() }, |_| {}).await;
+    let pages: Vec<(&str, Kept)> = lines.iter().filter_map(|l| if let RecordLine::Page { outcome, kept, .. } = l { Some((outcome.as_str(), *kept)) } else { None }).collect();
+    assert_eq!(pages, [("ok", Kept::Yes), ("url_not_accessible", Kept::Yes), ("url_not_accessible", Kept::AskedAgain)], "a 404 is kept, a 503 asked again");
+    assert!(lines[3].to_string().ends_with("https://example2.com/  [not kept]"), "{}", lines[3]);
+    let summary = RecordSummary::of(&lines);
+    assert_eq!((summary.unavailable_pages, summary.asked_again_pages, summary.unsaved_pages), (1, 1, 0));
+    assert_eq!(summary.status(), RunStatus::Success);
+    assert_eq!(summary.to_string(), "success: 1/1 searches recorded, 3 pages (1 unavailable, recorded as they are; 1 failed and not kept, asked again next time)");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answers_the_snapshot_couldnt_save_are_not_recorded() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = recall();
+    let environment = folder.load();
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |path: &std::path::Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    for locked in ["search", "pages"] {
+        let snapshot = Snapshot::new(dir.path().join(locked));
+        std::fs::create_dir_all(snapshot.root().join(locked)).unwrap();
+        mode(&snapshot.root().join(locked), 0o555);
+        let lines = record(&environment, snapshot.clone(), Arc::new(FakeWeb::default()), &RecordOptions { top: 1, ..Default::default() }, |_| {}).await;
+        mode(&snapshot.root().join(locked), 0o755);
+        let summary = RecordSummary::of(&lines);
+        if locked == "search" {
+            assert!(snapshot.get_search(&environment.seed_queries[0]).unwrap().is_none());
+            assert!(matches!(&lines[0], RecordLine::Search { source, .. } if source == "unfrozen"), "{lines:?}");
+            assert_eq!((summary.recorded_searches(), summary.unsaved_searches), (0, 1));
+            assert_eq!(summary.status(), RunStatus::Error);
+            assert_eq!(summary.to_string(), "error: 0/1 searches recorded (1 not saved), 1 pages");
+        } else {
+            assert_eq!(lines[1], RecordLine::Page { url: "https://example0.com/".into(), outcome: "ok".into(), kept: Kept::NotSaved });
+            assert_eq!(summary.status(), RunStatus::Partial);
+            assert_eq!(summary.to_string(), "partial: 1/1 searches recorded, 1 pages (1 not saved)");
+        }
+    }
 }
