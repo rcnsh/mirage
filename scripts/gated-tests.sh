@@ -47,6 +47,7 @@ run -p mirage-eval --test real_logs -- --ignored
 run -p mirage-inspect --test inspect -- --ignored
 run -p mirage-eval --test eval -- --ignored --exact inspect_reads_the_log
 run -p mirage-eval --test measure -- --ignored --exact inspect_headlines_the_difference
+run -p mirage-eval --test openai -- --ignored --exact inspect_reads_a_gpt_models_log_and_can_send_it_on
 if [ "$live" = 1 ]; then
   MIRAGE_LIVE=1 run -p mirage-app --test live -- --ignored
 fi

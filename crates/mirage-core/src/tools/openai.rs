@@ -124,8 +124,8 @@ impl Browser {
     }
 }
 
-/// What separates a call's answers: eighty dashes and a newline.
-const SEPARATOR: &str = "--------------------------------------------------------------------------------\n";
+/// What separates a call's answers (each search result, each page view): eighty dashes and a newline.
+pub const SEPARATOR: &str = "--------------------------------------------------------------------------------\n";
 /// What a call with no command gets.
 const EMPTY_CALL: &str = "Error parsing function call: Invalid to send empty calls to web.run";
 /// What a search that found nothing gets, in place of a list.

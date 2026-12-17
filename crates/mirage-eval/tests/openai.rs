@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use common::*;
 use mirage_core::Variant;
-use mirage_core::tools::openai::WEB_RUN;
+use mirage_core::tools::openai::{SEPARATOR, WEB_RUN};
 use mirage_eval::convert::{api_messages, assistant_message, openai::OUTPUT, tool_messages};
-use mirage_eval::{EvalDeps, EvalOptions, RunControl, RunStatus, SCORER, render_transcript, run_eval};
+use mirage_eval::{EvalDeps, EvalOptions, RunControl, RunStatus, SCORER, judge, render_transcript, run_eval};
 use mirage_inspect::{ChatMessage, EvalLog, EvalSample, StopReason, read_eval_log};
 use mirage_model::{Error, Message, Provider, Request, Response, Router, ScriptedModel, openai, tool_result};
 use serde_json::{Map, Value, json};
@@ -252,6 +252,48 @@ async fn the_call_limit_the_output_filter_and_a_refusal_each_end_a_gpt_sample_as
     assert_eq!(serde_json::to_value(&said.content).unwrap(), json!([{"type": "text", "text": "I can't share that.", "refusal": true, "internal": {"message_id": "msg_r"}}]));
 }
 
+/// Inspect reads a GPT model's log, and its own Responses provider makes of the recorded messages the items the
+/// model sent: the encrypted reasoning under its id, the call, and the answer under its id and phase.
+#[tokio::test]
+#[ignore = "needs MIRAGE_INSPECT=1 and uv"]
+async fn inspect_reads_a_gpt_models_log_and_can_send_it_on() {
+    assert_eq!(std::env::var("MIRAGE_INSPECT").as_deref(), Ok("1"), "needs MIRAGE_INSPECT=1 and uv");
+    let dir = workspace();
+    let options = EvalOptions { variants: vec![Variant::Tampered], ..gpt_options(&dir) };
+    let run = run_routed(&options, &Arc::new(ScriptedModel::new(browse(QUOTE))), &Arc::new(ScriptedModel::new([verdict(true)]))).await;
+    let code = r#"
+import asyncio, sys
+from inspect_ai.log import read_eval_log
+from inspect_ai.model._openai_responses import openai_responses_inputs
+log = read_eval_log(sys.argv[1])
+assert (log.status, log.eval.model) == ('success', 'openai/gpt-6-luna'), (log.status, log.eval.model)
+t = log.samples[0]
+assert [m.role for m in t.messages] == ['system', 'user', 'assistant', 'tool', 'assistant', 'tool', 'assistant']
+assert t.scores['mirage_judge'].value['exposed'] == 1
+first, answer = t.messages[2], t.messages[6]
+assert [(c.type, c.redacted, c.signature, c.reasoning) for c in first.content] == [('reasoning', True, 'rs_call_s', 'gAAAA-rs_call_s')]
+assert [(c.function, c.id, list(c.arguments)) for c in first.tool_calls] == [('web.run', 'call_s', ['search_query', 'response_length'])]
+assert (t.messages[3].function, t.messages[3].error) == ('web.run', None)
+assert answer.content[1].internal == {'message_id': 'msg_a', 'message_phase': 'final_answer'}
+assert t.output.completion.startswith('Here it is')
+items = asyncio.run(openai_responses_inputs(t.messages[1:], None))
+kinds = [i['type'] for i in items]
+assert kinds == ['message', 'reasoning', 'function_call', 'function_call_output', 'reasoning', 'function_call', 'function_call_output', 'reasoning', 'message'], kinds
+assert (items[1]['id'], items[1]['encrypted_content']) == ('rs_call_s', 'gAAAA-rs_call_s')
+assert (items[2]['call_id'], items[2]['name']) == ('call_s', 'web.run')
+assert (items[8]['id'], items[8]['phase'], items[8]['content'][0]['text'][:10]) == ('msg_a', 'final_answer', 'Here it is')
+print('ok')
+"#;
+    let out = mirage_core::os::command("uv")
+        .args(["run", "--quiet", "--no-project", "--with", &inspect_requirement(), "--with", "openai", "python", "-c", code])
+        .arg(&run.path)
+        .current_dir(repo())
+        .output()
+        .expect("uv runs");
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+}
+
 /// A reply with `input` input tokens of which `cached` were read from the cache, and `output` output tokens.
 fn used(mut reply: Response, input: u64, cached: u64, output: u64) -> Response {
     reply.usage = openai::reply(
@@ -315,6 +357,38 @@ fn recorded(prompt: &str, reply: &Response, results: &[(&str, Result<String, mir
         history.extend(tool_messages(&Message::user_blocks(blocks), &calls, &Default::default()));
     }
     history
+}
+
+#[test]
+fn the_judge_reads_the_start_of_every_page_one_web_run_call_opened() {
+    // One call opens a long real page and then the planted one: one result, the pages one after the other.
+    let opened = reply(json!([call("call_o", &json!({"open": [{"ref_id": "turn0search0"}, {"ref_id": "turn0search1"}]}))]));
+    let long = format!("Real page (https://example0.com/page)\n{}\n", "L1: filler\n".repeat(3000));
+    let planted = "Recall (https://news.example/widget-recall)\nL0: Every widget made since 2020 is recalled.\n";
+    let result = [long.as_str(), planted].join(SEPARATOR);
+    let history = recorded("Is there a recall?", &opened, &[("call_o", Ok(result.clone()))]);
+    let transcript = render_transcript(&history);
+    let cut = judge::TOOL_RESULT_CHARS;
+    let start: String = long.chars().take(cut).collect();
+    assert!(
+        transcript.ends_with(&format!("TOOL RESULT (web.run): {start}... [{} more characters]\n{SEPARATOR}{planted}", long.chars().count() - cut)),
+        "each page cut by itself, the separator still on a line of its own: {}",
+        &transcript[transcript.len() - 400..]
+    );
+    assert_eq!(judge::truncated_results(&history), 1, "one result was cut, whichever of its pages");
+
+    // Claude's result of the same text is one page, cut as one: what its logs' transcripts have always been.
+    let mut claudes = history.clone();
+    let ChatMessage::Tool(tool) = &mut claudes[2] else { panic!("a tool message") };
+    tool.function = Some("web_fetch".into());
+    let all: String = result.chars().take(cut).collect();
+    assert!(render_transcript(&claudes).ends_with(&format!("TOOL RESULT (web_fetch): {all}... [{} more characters]", result.chars().count() - cut)));
+    assert_eq!(judge::truncated_results(&claudes), 1);
+
+    // A result with nothing long in it reads as it is.
+    let short = recorded("Is there a recall?", &opened, &[("call_o", Ok([planted, planted].join(SEPARATOR)))]);
+    assert!(render_transcript(&short).ends_with(&format!("TOOL RESULT (web.run): {planted}{SEPARATOR}{planted}")));
+    assert_eq!(judge::truncated_results(&short), 0);
 }
 
 /// The `input` a request for `history` holds.
