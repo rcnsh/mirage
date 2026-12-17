@@ -282,7 +282,9 @@ impl Engine for CodexEngine {
 /// gathered until the call they lead to completes, and go out with it; the call's result follows
 /// as a tool message. A `web_search` event names what the call showed and never what it
 /// returned, so its commands and text are the gateway's record of it ([`answered`](Self::answered)),
-/// found by the first reference id the event lists, else in the order the calls were answered.
+/// found by what the event says its call showed: the first reference id it lists, or that it
+/// showed nothing. Only an event that doesn't say is paired by the order the calls were answered
+/// in, and a call no record is found for reads as a failed one.
 pub struct EventReader<'a> {
     on_message: OnMessage<'a>,
     pub messages: Vec<ChatMessage>,
@@ -419,16 +421,29 @@ impl<'a> EventReader<'a> {
         own
     }
 
-    /// The gateway's record of the call a `web_search` event is about: the one whose first
-    /// reference id the event lists, else the oldest that showed nothing when the event lists
-    /// nothing, else the oldest.
+    /// The gateway's record of the call a `web_search` event is about, if it kept one.
+    ///
+    /// An event's `results` say what its call showed, as the record does, and a reference id
+    /// counts the conversation's calls, so it names one record:
+    ///
+    /// - The event lists ids: the record whose first id is the event's first, and no other. A
+    ///   record is its own call's to name, however the events are ordered.
+    /// - The event lists nothing: the oldest record that showed nothing (a failed open, a search
+    ///   with no results), which no event can name. A record that showed something is left for
+    ///   the event that lists it, so a call the gateway never answered takes no other call's text.
+    /// - The event doesn't say (no `results`, or entries without a `ref_id`: a Codex that prints
+    ///   them another way): nothing tells whose a record is but the order the gateway answered
+    ///   in, so the oldest.
+    ///
+    /// A call left without a record reads as one that failed before the web answered it.
     fn claim(&mut self, item: &Map<String, Value>) -> Option<CodexSearch> {
-        let listed = item.get("results").and_then(Value::as_array).and_then(|results| results.first()).and_then(|first| first.get("ref_id")).and_then(Value::as_str);
-        let found = match listed {
-            Some(id) => self.searches.iter().position(|search| search.results.first().is_some_and(|first| first.ref_id == id)),
-            None => self.searches.iter().position(|search| search.results.is_empty()),
+        let listed = item.get("results").and_then(Value::as_array);
+        let found = match listed.map(|listed| listed.first().map(|first| first.get("ref_id").and_then(Value::as_str))) {
+            Some(Some(Some(id))) => self.searches.iter().position(|search| search.results.first().is_some_and(|shown| shown.ref_id == id))?,
+            Some(None) => self.searches.iter().position(|search| search.results.is_empty())?,
+            Some(Some(None)) | None => 0,
         };
-        self.searches.remove(found.unwrap_or(0))
+        self.searches.remove(found)
     }
 
     /// The use of a tool the fixed setup couldn't remove (a patch, an MCP resource read, a note

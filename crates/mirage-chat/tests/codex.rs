@@ -733,6 +733,41 @@ fn a_call_that_showed_nothing_takes_the_record_that_showed_nothing() {
     assert_eq!(texts, ["", "Error: no such reference", "", "results"]);
 }
 
+/// What each call of a reading came to: its id, its text, and whether it failed.
+fn results(out: &[ChatMessage]) -> Vec<(String, String, bool)> {
+    out.iter()
+        .filter_map(|message| match message {
+            ChatMessage::Tool(m) => Some((m.tool_call_id.clone().unwrap(), message.text(), m.error.is_some())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_the_gateway_never_answered_doesnt_take_anothers_text() {
+    // Two calls of one script: one answered, and one that failed before any answer (its event
+    // lists nothing, and the gateway kept nothing for it), whose event comes first.
+    let one = vec![answered(json!({"search_query": [{"q": "one"}]}), "results of one", &["turn0search0"])];
+    let (out, ..) = read(vec![(one, event(searched("b", "two", &[]))), (vec![], event(searched("a", "one", &["turn0search0"])))]);
+    assert_eq!(results(&out), [("exec-b".to_owned(), String::new(), true), ("exec-a".to_owned(), "results of one".to_owned(), false)]);
+}
+
+#[test]
+fn a_call_that_names_a_record_the_gateway_doesnt_hold_takes_no_other() {
+    let one = vec![answered(json!({"search_query": [{"q": "one"}]}), "results of one", &["turn0search0"])];
+    let (out, ..) = read(vec![(one, event(searched("b", "two", &["turn7search0"]))), (vec![], event(searched("a", "one", &["turn0search0"])))]);
+    assert_eq!(results(&out), [("exec-b".to_owned(), String::new(), true), ("exec-a".to_owned(), "results of one".to_owned(), false)]);
+}
+
+#[test]
+fn events_that_dont_say_what_their_calls_showed_are_paired_in_the_order_answered() {
+    // A Codex whose events carry no `results`: the order the gateway answered in is all there is.
+    let call = |id: &str| json!({"type": "item.completed", "item": {"id": "i", "type": "web_search", "call_id": id, "query": "q", "action": {"type": "search", "query": "q"}}});
+    let both = vec![answered(json!({"search_query": [{"q": "one"}]}), "first", &["turn0search0"]), answered(json!({"open": [{"ref_id": "turn9search9"}]}), "second", &[])];
+    let (out, ..) = read(vec![(both, call("a")), (vec![], call("b")), (vec![], call("c"))]);
+    assert_eq!(results(&out), [("a".to_owned(), "first".to_owned(), false), ("b".to_owned(), "second".to_owned(), false), ("c".to_owned(), String::new(), true)]);
+}
+
 #[test]
 fn a_recorded_turn_reads_as_its_calls_each_with_what_the_gateway_kept() {
     // The gateway's record of each call, made up here to show what the recorded events list
