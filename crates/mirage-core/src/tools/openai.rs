@@ -534,11 +534,10 @@ type Ages = [(i64, u64)];
 /// The ages search results showed, per hundred results.
 const RESULT_AGES: &Ages = &[(0, 38), (1, 4), (2, 4), (3, 1), (6, 1), (10, 5), (17, 5), (24, 3), (31, 5), (45, 23), (75, 8), (100, 3)];
 
-/// The ages page views showed, of forty first `open`s of a URL: today 18, yesterday 5, last
-/// month 5, last week 3, 3 months ago 2, 4 days ago 2, 2 days ago 1 and 4 months ago 1. Three
-/// more ages were seen once each and the tally this was made from doesn't name them, so three
-/// of the ages results showed stand for them: 3 days, 2 weeks and 2 months ago.
-const VIEW_AGES: &Ages = &[(0, 18), (1, 5), (2, 1), (3, 1), (4, 2), (10, 3), (17, 1), (45, 5), (75, 1), (100, 2), (130, 1)];
+/// The ages page views showed, of the forty first `open`s of a URL in the realism check
+/// (`docs/realism-check.md`): today 18, yesterday 5, last month 5, last week 3, 4 days ago 2,
+/// 3 months ago 2, and 2 days, 3 days, 2 weeks, 3 weeks and 4 months ago once each.
+const VIEW_AGES: &Ages = &[(0, 18), (1, 5), (2, 1), (3, 1), (4, 2), (10, 3), (17, 1), (24, 1), (45, 5), (100, 2), (130, 1)];
 
 /// A URL as a crawl age is kept and drawn for it: one page, however its address is spelled.
 fn page_key(url: &str) -> String {
@@ -873,7 +872,8 @@ fn header_title(document: &str) -> Option<&str> {
 /// (`render.rs`). The service shows a page as its own reader's text, so the header is dropped
 /// (its title is in the view's first line) and the Markdown is respelled the service's way:
 /// a link is `【<number>†<text>】`, with `†<host>` when it leaves `host`, numbered by URL in
-/// page order; an image is its alt text; emphasis is plain text; a list item is indented under
+/// page order; a picture is a link to it named `Image: <alt>` (`respelled`); emphasis is plain
+/// text; a list item is indented under
 /// `*`; a table row is its cells between ` | `; a rule is `* * *`; a code block is indented in
 /// backticks.
 fn html_lines(document: &str, host: &str) -> (Vec<String>, Vec<String>) {
@@ -1147,7 +1147,7 @@ mod tests {
         let shares = (share(&viewed, 0), share(&viewed, 1), share(&viewed, 45));
         assert!((1650..1950).contains(&shares.0) && (420..580).contains(&shares.1) && (420..580).contains(&shares.2), "today, yesterday and last month: {shares:?}");
         let said: std::collections::BTreeSet<String> = viewed.iter().map(|&days| age(days)).collect();
-        let recorded = ["today", "yesterday", "2 days ago", "3 days ago", "4 days ago", "last week", "2 weeks ago", "last month", "2 months ago", "3 months ago", "4 months ago"];
+        let recorded = ["today", "yesterday", "2 days ago", "3 days ago", "4 days ago", "last week", "2 weeks ago", "3 weeks ago", "last month", "3 months ago", "4 months ago"];
         assert_eq!(said, recorded.into_iter().map(str::to_owned).collect());
         // Never before publication, and a page dated in the days to come was crawled today.
         assert!((0..400).all(|i| crawled(&site(i), VIEW_AGES, Some(3)) <= 3 && crawled(&site(i), VIEW_AGES, Some(-2)) == 0));

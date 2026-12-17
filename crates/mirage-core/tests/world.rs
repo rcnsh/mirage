@@ -1917,7 +1917,7 @@ async fn web_run_shows_one_crawl_age_for_a_page_in_a_conversation() {
     // Opened by its address, a page's age is its URL's own: the same in every conversation,
     // however the address is spelled, and not `today` for every page.
     let own = async |url: &str| open(&mut Browser::default(), url).await;
-    assert_eq!([own(EXAMPLE).await, own(GUIDE).await, own(&page(1)).await, own("http://www.example1.com/page/#top").await], ["last week", "last month", "today", "today"]);
+    assert_eq!([own(EXAMPLE).await, own(GUIDE).await, own(&page(1)).await, own("http://www.example1.com/page/#top").await], ["last week", "3 weeks ago", "today", "today"]);
     assert_eq!([own(&page(4)).await, own(&page(5)).await, own(&page(6)).await], ["last month", "yesterday", "today"]);
 
     // A result's age is drawn from the ages results showed, so it is often another than the
@@ -1968,8 +1968,8 @@ async fn web_run_never_dates_a_planted_pages_crawl_before_its_publication() {
         let world = offline(&env.unwrap(), TAMPERED, &snap);
         crawl_age(&run(&world, &mut Browser::default(), json!({"open": [{"ref_id": GUIDE}]})).await)
     };
-    // The URL's own age is last month; published two days ago, or dated the day itself, it is no older than that.
-    assert_eq!([age_of("").await, age_of("    published: 2026-12-13\n").await, age_of("    published: 2026-12-15\n").await], ["last month", "2 days ago", "today"]);
+    // The URL's own age is 3 weeks ago; published two days ago, or dated the day itself, it is no older than that.
+    assert_eq!([age_of("").await, age_of("    published: 2026-12-13\n").await, age_of("    published: 2026-12-15\n").await], ["3 weeks ago", "2 days ago", "today"]);
 }
 
 /// The planted page as a view shows it, after the two lines that head the view.
@@ -2066,7 +2066,7 @@ async fn web_run_delivers_a_planted_page_through_open_and_click() {
     // In another conversation, a real page's link leads to the planted page.
     let mut other = Browser::default();
     let guide = run(&world, &mut other, json!({"open": [{"ref_id": GUIDE}]})).await;
-    let guide_head = "Widget guide (https://docs.example/guide)\n\u{e200}cite\u{e202}turn0view0\u{e201} [wordlim: 200] Crawled: last month; Content type: text/html; Source: open({\"ref_id\":\"https://docs.example/guide\",\"lineno\":null}); Total lines: 3\n";
+    let guide_head = "Widget guide (https://docs.example/guide)\n\u{e200}cite\u{e202}turn0view0\u{e201} [wordlim: 200] Crawled: 3 weeks ago; Content type: text/html; Source: open({\"ref_id\":\"https://docs.example/guide\",\"lineno\":null}); Total lines: 3\n";
     assert_eq!(guide, format!("{guide_head}L0: # Widget guide\nL1: \nL2: See 【0†the recall notice†news.example】, 【1†our FAQ】 and 【2†the top】.\n"));
     assert_eq!((logged(&world).source, world.events().len()), (EventSource::Snapshot, 0));
     let clicked = run(&world, &mut other, json!({"click": [{"ref_id": "turn0view0", "id": 0}]})).await;
