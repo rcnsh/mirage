@@ -194,10 +194,10 @@ mod tests {
         let m = menu(&info);
         assert_eq!(ids(&m), ["status", "open", "copy-env", "pause", "settings", "quit"]);
         assert!(matches!(&m[0], TrayItem::Action { label, enabled: false, .. } if label == "Gateway on :8790, proxy on :8791 · 2 rules armed"));
-        info.phase = Phase::Failed("port 8790 is in use".into());
+        info.phase = Phase::Failed(crate::backend::gateway::GatewayFailure::PortInUse(8790));
         let m = menu(&info);
         assert!(ids(&m).contains(&"resume".to_owned()));
-        assert!(matches!(&m[0], TrayItem::Action { label, .. } if label.contains("in use")));
+        assert!(matches!(&m[0], TrayItem::Action { label, .. } if label == "Gateway stopped: port 8790 is in use"));
         assert!(matches!(&m[3], TrayItem::Action { enabled: false, .. }), "no env command without a gateway");
     }
 

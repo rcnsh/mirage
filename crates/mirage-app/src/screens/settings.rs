@@ -8,6 +8,7 @@ use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, Link, RadioGroup, RadioItem, RadioSurface, SegmentedControl, Switch, TextInput};
 
 use crate::backend::Backend;
+use crate::backend::change::Reaction;
 use crate::cli_link::CliStatus;
 use mirage_core::SearchProvider;
 
@@ -433,7 +434,8 @@ fn take_text(s: &mut State, retry: bool) {
 }
 
 /// Applies the target if it isn't saved, one apply at a time: one in flight starts the next
-/// when it lands.
+/// when it lands. The engine says what the change moved, and the screens reset for that alone:
+/// nothing here compares the form's text.
 fn push(s: &mut State) {
     let f = &s.settings;
     if f.want == f.saved || f.saving || f.failed.as_ref() == Some(&f.want) || s.backend().is_none() {
@@ -447,40 +449,39 @@ fn push(s: &mut State) {
         move |s, _, r| {
             s.settings.saving = false;
             match r {
-                Ok(note) => {
+                Ok(did) => {
                     s.settings.failed = None;
                     s.settings.load_error = None;
-                    let (was, now) = (&s.settings.saved.folders, &applied.folders);
-                    let folders_changed = was != now;
-                    let (library_changed, logs_changed) = (was.environments != now.environments, was.logs != now.logs);
-                    let web_changed = was.snapshots != now.snapshots || s.settings.saved.web.record != applied.web.record;
-                    let login_changed = s.settings.saved.general.open_at_login != applied.general.open_at_login;
                     s.settings.saved = applied.clone();
                     s.use_settings_defaults(&applied);
                     // A field that still doesn't make sense keeps saying so.
                     let still_wrong = matches!(s.settings.message, Some(Err(_))) && s.settings.form().is_err();
-                    if !note.is_empty() || !still_wrong {
-                        s.settings.message = (!note.is_empty()).then_some(Ok(note));
+                    let note = note_now(s);
+                    if note.is_some() || !still_wrong {
+                        s.settings.message = note;
                     }
                     s.refresh_gateway_info();
                     if let Some(b) = s.backend().cloned() {
                         refresh_from(&mut s.settings, &b);
                     }
-                    // Each folder resets only what reads it: an unsaved environment edit survives
-                    // a new log folder, and a new library keeps it as its folder's draft.
-                    if library_changed {
+                    // Each screen resets only for what the engine moved: an unsaved environment
+                    // edit survives a new log folder, a new library keeps it as its folder's
+                    // draft, and a folder written another way that is the same folder moves
+                    // nothing.
+                    let moved = |part| did.asked_for(part);
+                    if moved(Reaction::Library) {
                         crate::screens::environments::library_changed(s);
                     }
-                    if web_changed {
+                    if moved(Reaction::Web) {
                         crate::screens::environments::web_changed(s);
                     }
-                    if logs_changed {
+                    if moved(Reaction::Runs) {
                         s.runs.open = None;
                     }
-                    if folders_changed {
+                    if moved(Reaction::Library) || moved(Reaction::Web) || moved(Reaction::Runs) {
                         crate::screens::chat::load_list(s);
                     }
-                    if login_changed {
+                    if moved(Reaction::LoginItem) {
                         s.net(|b| Ok(b.login_item_status()), |s, _, r: Result<String, String>| s.settings.login_status = r.unwrap_or_default());
                     }
                 }
@@ -492,6 +493,23 @@ fn push(s: &mut State) {
             push(s);
         },
     );
+}
+
+/// What the latest settings change still needs the person to know, read from the engine as it
+/// stands now: work the change put off is gone from it once it has landed.
+fn note_now(s: &State) -> Option<Result<String, String>> {
+    let note = s.backend()?.settings_outcome().message();
+    (!note.is_empty()).then_some(Ok(note))
+}
+
+/// Work a settings change put off has landed: the note about it goes, or says what became of it
+/// (a gateway that didn't restart), and the top bar shows the gateway as it is. A value that
+/// doesn't make sense keeps its message.
+pub fn landed(s: &mut State) {
+    if !matches!(s.settings.message, Some(Err(_))) {
+        s.settings.message = note_now(s);
+    }
+    s.refresh_gateway_info();
 }
 
 fn key_edit(f: &mut SettingsScreen, kind: KeyKind) -> &mut TextEdit {

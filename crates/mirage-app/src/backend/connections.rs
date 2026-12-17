@@ -4,16 +4,16 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use mirage_core::Variant;
 use mirage_gateway::clientenv::Shell;
-use mirage_gateway::home::{default_upstream, load_token};
+use mirage_gateway::home::load_token;
 use mirage_gateway::{Connection, GatewayConfig, RoutingView, Rule, Status as GatewayStatus, WebLogEntry, clientenv};
 use serde_json::Value;
 
-use super::gateway::{GatewayInfo, Phase};
-use super::{Backend, err};
+use super::change::{Failure, Reaction, Served, Status};
+use super::gateway::{GatewayFailure, GatewayInfo, Phase};
+use super::{Backend, Lifecycle, err};
 
 /// What a client needs to run as one connection (see [`Backend::client_setup`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -41,38 +41,63 @@ impl Backend {
         self.0.gateway.info()
     }
 
-    fn gateway_config(&self) -> Result<GatewayConfig, String> {
-        let s = self.settings();
-        let env = self.env();
-        let token = load_token(self.home(), &env, true).map_err(|e| format!("can't make the control token in {}: {e}", self.home().display()))?.unwrap_or_default();
-        let mut config = GatewayConfig::new(token, self.home(), self.folders().snapshots);
+    fn gateway_config(&self, on: &Served) -> Result<GatewayConfig, String> {
+        let token = load_token(self.home(), &self.env(), true).map_err(|e| format!("can't make the control token in {}: {e}", self.home().display()))?.unwrap_or_default();
+        let mut config = GatewayConfig::new(token, self.home(), &on.web.snapshots);
         config.persist = true;
-        config.port = s.gateway.port;
-        config.proxy_port = (s.gateway.proxy_port != 0).then_some(s.gateway.proxy_port);
-        let custom = s.gateway.upstream.trim().trim_end_matches('/');
-        config.upstream = if custom.is_empty() { default_upstream(&env, s.gateway.port) } else { custom.to_owned() };
-        config.live = self.live(s.web.record);
+        config.port = on.port;
+        config.proxy_port = on.proxy_port;
+        config.upstream.clone_from(&on.upstream);
+        config.live = self.live(on.web.record);
         Ok(config)
     }
 
-    /// Starts the gateway (or starts it again on the current settings), keeping the user's rules.
-    pub fn start_gateway(&self) -> Result<(), String> {
-        let _lock = self.lock();
-        self.start_gateway_locked()
+    /// Starts the gateway (or starts it again) on the settings as they are, keeping the user's
+    /// rules: Resume, Retry and the first start. Chat turns running through it don't hold it
+    /// back, as they do a restart a settings change asks for. A restart the latest settings
+    /// change left waiting, or that failed, is this one: its outcome reads as what became of it.
+    pub fn start_gateway(&self) -> Result<(), GatewayFailure> {
+        let mut life = self.lock();
+        self.start_gateway_as_set(&mut life)
     }
 
-    pub(super) fn start_gateway_locked(&self) -> Result<(), String> {
-        self.0.gateway_pending.store(false, Ordering::SeqCst);
-        let config = match self.gateway_config() {
+    /// [`start_gateway`](Self::start_gateway), for a caller holding the lifecycle lock.
+    pub(super) fn start_gateway_as_set(&self, life: &mut Lifecycle) -> Result<(), GatewayFailure> {
+        let on = self.resolved().gateway;
+        life.runs_on.gateway.clone_from(&on);
+        let started = self.start_gateway_on(&on);
+        let status = match &started {
+            Ok(()) => Status::Done,
+            Err(why) => Status::Failed(Failure::Gateway(why.clone())),
+        };
+        let settled = {
+            let mut outcome = self.0.outcome.write().unwrap_or_else(|e| e.into_inner());
+            let waited = outcome.of(Reaction::Gateway).is_some_and(|was| *was != Status::Done && *was != status);
+            if waited {
+                outcome.set(Reaction::Gateway, status);
+            }
+            waited
+        };
+        if settled {
+            self.0.landed.bump();
+        }
+        started
+    }
+
+    /// Stops what runs and starts a gateway on `on`. Call it holding the lifecycle lock.
+    pub(super) fn start_gateway_on(&self, on: &Served) -> Result<(), GatewayFailure> {
+        let quitting = GatewayFailure::Other;
+        let config = match self.gateway_config(on) {
             Ok(c) => c,
             Err(e) => {
-                self.block(self.0.gateway.stop(Phase::Failed(e.clone())))?;
-                return Err(e);
+                let why = GatewayFailure::Other(e);
+                self.block(self.0.gateway.stop(Phase::Failed(why.clone()))).map_err(quitting)?;
+                return Err(why);
             }
         };
         let (claude, make, home, env) = (self.0.claude.clone(), self.0.claude_code.clone(), self.home().to_path_buf(), self.env());
         claude.set(None);
-        self.block(self.0.gateway.start(config, |handle| claude.set(Some(make(handle, &home, &env)))))?
+        self.block(self.0.gateway.start(config, |handle| claude.set(Some(make(handle, &home, &env))))).map_err(quitting)?
     }
 
     /// Stops the gateway until [`start_gateway`](Self::start_gateway).

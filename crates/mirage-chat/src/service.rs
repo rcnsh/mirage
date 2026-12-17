@@ -595,6 +595,19 @@ impl ChatService {
         self.inner.lock().tasks.len()
     }
 
+    /// Until this process is running no turn (other processes' turns don't count): at once when
+    /// none runs, else when the last of them ends. A turn started while it waits is waited for
+    /// too.
+    pub async fn idle(&self) {
+        // Listening before each look, so a turn that ends after the look is still heard.
+        let mut ended = self.inner.ended.subscribe();
+        while !self.inner.lock().tasks.is_empty() {
+            if ended.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     /// Whether `node_id` is a turn running in this process.
     pub fn is_running(&self, node_id: &str) -> bool {
         self.inner.lock().tasks.contains_key(node_id)

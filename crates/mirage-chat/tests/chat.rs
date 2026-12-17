@@ -152,6 +152,31 @@ async fn sending_below_a_user_message_or_a_running_turn_is_refused() {
     svc.wait(&chat.id).await.unwrap();
 }
 
+/// `idle` returns at once while no turn runs here, and otherwise when the last turn ends,
+/// whichever chat it is in.
+#[tokio::test]
+async fn idle_waits_for_the_turns_of_every_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let (engine, open) = EchoEngine::gated();
+    let svc = service(dir.path(), vec![("direct", engine)]);
+    svc.idle().await;
+    for _ in 0..2 {
+        let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+        svc.send(&chat.id, &[None], "hi", None).unwrap();
+    }
+    assert_eq!(svc.running_here(), 2);
+    let waiting = tokio::spawn({
+        let svc = svc.clone();
+        async move { svc.idle().await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "both turns are still running");
+    open.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), waiting).await.expect("idle once both turns ended").unwrap();
+    assert_eq!(svc.running_here(), 0);
+}
+
 #[tokio::test]
 async fn subscribers_hear_the_chat_then_each_nodes_latest_state() {
     let dir = tempfile::tempdir().unwrap();

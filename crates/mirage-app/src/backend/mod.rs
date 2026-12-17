@@ -10,7 +10,13 @@
 //! credential store, the login item, the environment) it is given when it starts, as one
 //! [`Outside`] beside its [`Options`]; `outside.rs` says what each part is and why a test can't
 //! reach the real ones.
+//!
+//! A settings change answers with what it did ([`Backend::apply_settings`], an [`Outcome`]):
+//! `change.rs` decides which part of the engine each setting reaches and when it can follow, and
+//! this module does it. What has to wait for running chat turns lands when the last one ends,
+//! under the same lock a chat send and a gateway start take.
 
+pub mod change;
 mod chats;
 mod command;
 mod connections;
@@ -40,11 +46,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::settings::{self, Folders, KeyKind, Keys, Settings};
 use crate::shellenv;
+use change::{Reaction, Resolved, When};
 use engines::{GatewayClaudeCode, SearchLive, SettingsModel};
 use gateway::{Phase, Supervisor};
 use jobs::Jobs;
 use outside::{ClaudeCode, Executable, ShellEnv};
 
+pub use change::{Failure, Outcome, Status};
 pub use chats::CHAT_CHANGED;
 use chats::make_chats;
 use command::mirage_program;
@@ -100,18 +108,18 @@ struct Inner {
     chats: RwLock<ChatService>,
     /// Bumped when the chat service is replaced, so streams subscribe again.
     chat_epoch: AtomicU64,
-    /// A new snapshot folder or web mode waits for running turns to finish.
-    chat_pending: AtomicBool,
-    // A gateway restart the settings asked for, held while chat turns run on the gateway.
-    gateway_pending: AtomicBool,
     /// Settings were saved for quitting; an apply still in flight must not write over them.
     settings_final: AtomicBool,
+    /// What the latest settings change did, as it stands: what it put off is struck as it lands.
+    outcome: RwLock<Outcome>,
+    /// How many times work a settings change put off has landed.
+    landed: Counter,
     runs: RwLock<Arc<Runs>>,
     gateway: Supervisor,
     jobs: Arc<Jobs>,
     inspect: inspect::InspectView,
-    /// Serializes gateway starts, stops and settings changes.
-    lifecycle: Mutex<()>,
+    /// Gateway starts and stops, chat sends and settings changes take turns on it.
+    lifecycle: Mutex<Lifecycle>,
     started: Latch,
     /// `mirage` as copied commands spell it ([`mirage_program`]), worked out when the shell's
     /// environment arrives and after an install or uninstall, not on every redraw.
@@ -122,6 +130,16 @@ struct Inner {
     in_flight: InFlight,
     /// Ends the calls still in flight when quitting has waited long enough for them.
     quitting: CancellationToken,
+}
+
+/// What the lifecycle lock guards.
+struct Lifecycle {
+    /// The settings each part of the engine runs on. It follows the saved settings part by part,
+    /// as each reaction to a change happens; a part whose reaction is put off keeps what it
+    /// still runs on, which is all that says the work is owed.
+    runs_on: Resolved,
+    /// A task is waiting for the running chat turns to finish, to land what was put off.
+    waiting: bool,
 }
 
 fn read<T: Clone>(lock: &RwLock<T>) -> T {
@@ -158,17 +176,15 @@ impl Backend {
         let model = Arc::new(SettingsModel::new(models, None, &env));
         let live = Arc::new(SearchLive::new(web, search_for(&settings, &Keys::default(), false)));
         let claude = Arc::new(GatewayClaudeCode::default());
-        let folders = settings.folders(options.repo.as_deref(), &options.home);
+        let runs_on = Resolved::of(&settings, options.repo.as_deref(), &options.home, &env);
         // Copy in the environments the app ships before anything lists the library.
-        if let Err(e) = mirage_core::shipped::sync(&folders.environments, &shipped::environments()) {
-            eprintln!("mirage: couldn't copy the shipped environments into {}: {e}", folders.environments.display());
+        if let Err(e) = mirage_core::shipped::sync(&runs_on.environments, &shipped::environments()) {
+            eprintln!("mirage: couldn't copy the shipped environments into {}: {e}", runs_on.environments.display());
         }
         let chats = {
             let _enter = rt.enter();
-            make_chats(&options.home, &folders, settings.web.record, &model, &live, &claude)
+            make_chats(&options.home, &runs_on.chats, &model, &live, &claude)
         };
-        let port = settings.gateway.port;
-        let proxy = (settings.gateway.proxy_port != 0).then_some(settings.gateway.proxy_port);
         let inner = Inner {
             runtime: Mutex::new(Some(runtime)),
             rt,
@@ -189,14 +205,14 @@ impl Backend {
             executable,
             chats: RwLock::new(chats),
             chat_epoch: AtomicU64::new(0),
-            chat_pending: AtomicBool::new(false),
-            gateway_pending: AtomicBool::new(false),
             settings_final: AtomicBool::new(false),
-            runs: RwLock::new(Arc::new(Runs::new(folders.logs))),
-            gateway: Supervisor::new(&options.home, port, proxy, listen),
+            outcome: RwLock::default(),
+            landed: Counter::default(),
+            runs: RwLock::new(Arc::new(Runs::new(runs_on.logs.clone()))),
+            gateway: Supervisor::new(&options.home, runs_on.gateway.port, runs_on.gateway.proxy_port, listen),
             jobs: Arc::default(),
             inspect: inspect::InspectView::default(),
-            lifecycle: Mutex::new(()),
+            lifecycle: Mutex::new(Lifecycle { runs_on, waiting: false }),
             started: Latch::default(),
             program: RwLock::new(program),
             closed: AtomicBool::new(false),
@@ -204,7 +220,6 @@ impl Backend {
             quitting: CancellationToken::new(),
         };
         let backend = Backend(Arc::new(inner));
-        backend.spawn_maintenance();
         let starting = backend.clone();
         std::thread::Builder::new().name("mirage-start".into()).spawn(move || starting.startup(&shell_env)).map_err(|e| format!("can't start: {e}"))?;
         Ok(backend)
@@ -216,16 +231,22 @@ impl Backend {
     /// search key whenever it arrives), so it starts before the credential store is read: the macOS
     /// Keychain can hold that read on a prompt (a key saved by another program, or a rebuilt app) until someone answers.
     fn startup(&self, shell_env: &ShellEnv) {
-        let env = shellenv::merge((*self.env()).clone(), shell_env());
-        write(&self.0.env, Arc::new(env));
+        let shell = shell_env();
+        {
+            // The shell's environment can name another upstream. It arrives under the lock a
+            // settings change takes, together with what the gateway runs on, so it is what the
+            // gateway starts on (at once, or on Resume) and never reads as a change of settings.
+            let mut life = self.lock();
+            write(&self.0.env, Arc::new(shellenv::merge((*self.env()).clone(), shell)));
+            if self.settings().gateway.start_on_open {
+                let _ = self.start_gateway_as_set(&mut life);
+            } else {
+                life.runs_on.gateway = self.resolved().gateway;
+                let _ = self.block(self.0.gateway.stop(Phase::Paused));
+            }
+        }
         self.refresh_program();
         let env = self.env();
-        if self.settings().gateway.start_on_open {
-            let _ = self.start_gateway();
-        } else {
-            let _lock = self.lock();
-            let _ = self.block(self.0.gateway.stop(Phase::Paused));
-        }
         self.use_keys(settings::read_keys(&self.0.credentials, &env));
         self.0.started.set();
     }
@@ -252,37 +273,115 @@ impl Backend {
         self.0.live.search()
     }
 
-    /// Replaces the chat service, and restarts the gateway, once no chat turn runs (after a
-    /// settings change that needs them).
-    fn spawn_maintenance(&self) {
-        let weak: Weak<Inner> = Arc::downgrade(&self.0);
-        self.0.rt.spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let Some(inner) = weak.upgrade() else { return };
-                let b = Backend(inner);
-                if b.0.closed.load(Ordering::SeqCst) {
-                    return;
-                }
-                let chats = b.0.chat_pending.load(Ordering::SeqCst);
-                if chats || (b.0.gateway_pending.load(Ordering::SeqCst) && !b.chats_busy()) {
-                    // Under the lock a send takes to start a turn, so none starts between the
-                    // check for running turns and the replacement or restart it guards. Not on
-                    // one of the runtime's workers: the lock can be held a while, and starting the
-                    // gateway blocks on this runtime.
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _lock = b.lock();
-                        if chats {
-                            b.rebuild_chats_if_idle();
-                        }
-                        if !b.chats_busy() && b.0.gateway_pending.swap(false, Ordering::SeqCst) && b.gateway_info().phase != Phase::Paused {
-                            let _ = b.start_gateway_locked();
-                        }
-                    })
-                    .await;
-                }
+    /// Brings each part of the engine to the saved settings, as far as the gateway's phase and
+    /// the running chat turns allow, and says what became of each part that had to move
+    /// ([`change::plan`] decides which and when). A part that has to wait for the chat turns
+    /// keeps what it runs on, and a task that wakes when the last turn ends brings it along.
+    /// Call it holding the lifecycle lock, which a chat send takes to start a turn: none starts
+    /// between the look at the running turns and what is done on the strength of it.
+    fn react(&self, life: &mut Lifecycle) -> Outcome {
+        let new = self.resolved();
+        let mut outcome = Outcome::default();
+        for (reaction, when) in change::plan(&life.runs_on, &new, &self.0.gateway.phase(), self.chats_busy()) {
+            let status = match when {
+                When::Now => self.carry_out(reaction, &new),
+                When::OnceIdle => Status::PutOff,
+                When::OnResume => Status::WaitingForResume,
+            };
+            // Tried counts as followed, done or not: a failed restart is tried again by Retry
+            // (or the next change to its settings), and Resume starts on the settings as they
+            // are then.
+            if status != Status::PutOff {
+                life.runs_on.follow(reaction, &new);
             }
+            outcome.set(reaction, status);
+        }
+        if outcome.put_off() && !life.waiting {
+            life.waiting = true;
+            self.land_once_idle();
+        }
+        outcome
+    }
+
+    fn carry_out(&self, reaction: Reaction, new: &Resolved) -> Status {
+        match reaction {
+            Reaction::LoginItem => match self.0.login_item.set_enabled(new.open_at_login) {
+                Ok(rune::LoginItemStatus::RequiresApproval) => Status::Failed(Failure::LoginItemNeedsApproval),
+                Ok(_) => Status::Done,
+                Err(why) => Status::Failed(Failure::LoginItemRefused(why)),
+            },
+            // No restart: the gateway, chats and jobs all search through the same live web.
+            Reaction::Search => {
+                self.sync_search();
+                Status::Done
+            }
+            // Each call that reads the library or starts a preview, a run or a recording takes
+            // its folders from the settings, so these have moved with the save.
+            Reaction::Library | Reaction::Web => Status::Done,
+            Reaction::Runs => {
+                write(&self.0.runs, Arc::new(Runs::new(new.logs.clone())));
+                Status::Done
+            }
+            Reaction::Chats => {
+                self.replace_chats(&new.chats);
+                Status::Done
+            }
+            Reaction::Gateway => match self.start_gateway_on(&new.gateway) {
+                Ok(()) => Status::Done,
+                Err(why) => Status::Failed(Failure::Gateway(why)),
+            },
+        }
+    }
+
+    /// Starts the task that lands what a settings change put off: it sleeps until this app runs
+    /// no chat turn, then reacts again under the lifecycle lock, on the settings as they are
+    /// then. Quitting drops it with the runtime.
+    fn land_once_idle(&self) {
+        let weak: Weak<Inner> = Arc::downgrade(&self.0);
+        let chats = self.chats();
+        self.0.rt.spawn(async move {
+            chats.idle().await;
+            let Some(inner) = weak.upgrade() else { return };
+            let b = Backend(inner);
+            // Not on one of the runtime's workers: the lock can be held a while, and starting
+            // the gateway blocks on this runtime.
+            let _ = tokio::task::spawn_blocking(move || b.land()).await;
         });
+    }
+
+    /// What was put off, now that the chat turns it waited for have ended. A turn a send started
+    /// since leaves it put off, with a task waiting again ([`react`](Self::react)); a change
+    /// made since is planned as it stands, so nothing is done for settings that moved on or back.
+    fn land(&self) {
+        let mut life = self.lock();
+        life.waiting = false;
+        // Quitting restarts nothing: not once it has begun, nor on the settings saved for it.
+        if self.0.closed.load(Ordering::SeqCst) || self.0.settings_final.load(Ordering::SeqCst) {
+            return;
+        }
+        let landed = self.react(&mut life);
+        if landed.landed() {
+            self.0.outcome.write().unwrap_or_else(|e| e.into_inner()).land(&landed);
+            self.0.landed.bump();
+        }
+    }
+
+    /// How many times work a settings change put off has landed since the engine started.
+    pub fn landed(&self) -> u64 {
+        self.0.landed.get()
+    }
+
+    /// Waits up to `timeout` for work a settings change put off to land after the `seen`-th
+    /// time: the count then, or `None` when nothing did. [`settings_outcome`](Self::settings_outcome)
+    /// says what became of it.
+    pub fn wait_landed(&self, seen: u64, timeout: Duration) -> Option<u64> {
+        self.0.landed.wait_past(seen, timeout)
+    }
+
+    /// What the latest settings change did, as it stands: a reaction it put off reads as what
+    /// became of it once it has landed.
+    pub fn settings_outcome(&self) -> Outcome {
+        read(&self.0.outcome)
     }
 
     /// Runs `f` on the runtime from a thread outside it.
@@ -299,8 +398,13 @@ impl Backend {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Lifecycle> {
         self.0.lifecycle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The saved settings as the engine acts on them.
+    fn resolved(&self) -> Resolved {
+        Resolved::of(&self.settings(), self.repo(), self.home(), &self.env())
     }
 
     pub fn home(&self) -> &Path {
@@ -350,59 +454,21 @@ impl Backend {
         record.then(|| self.0.live.clone() as Arc<dyn Live>)
     }
 
-    /// Saves `new` and applies it: a changed port, upstream, snapshot folder or web mode restarts
-    /// the gateway (unless it's paused), a changed folder reloads what reads it, and open at
-    /// login goes to the OS. Returns what needs the user's attention, empty when nothing does.
-    pub fn apply_settings(&self, new: Settings) -> Result<String, String> {
-        let _lock = self.lock();
-        if self.0.settings_final.load(Ordering::SeqCst) {
-            return Ok(String::new());
-        }
-        let old = self.settings();
-        if new == old {
-            return Ok(String::new());
+    /// Saves `new` and brings the engine to it. The answer says what the change asked of the
+    /// engine and what became of each part: done, put off until the chat turns this app is
+    /// running finish, waiting for the paused gateway's Resume, or failed and why (`change.rs`
+    /// has the table). It is empty when the change needed nothing but saving, or was no change.
+    /// The error is the settings file's: nothing is applied when it can't be saved.
+    pub fn apply_settings(&self, new: Settings) -> Result<Outcome, String> {
+        let mut life = self.lock();
+        if self.0.settings_final.load(Ordering::SeqCst) || new == self.settings() {
+            return Ok(Outcome::default());
         }
         new.save(self.home())?;
-        write(&self.0.settings, new.clone());
-        let (fo, fnew) = (old.folders(self.repo(), self.home()), new.folders(self.repo(), self.home()));
-        // Only what needs your attention: the top bar already shows a gateway that restarted.
-        let mut notes = Vec::new();
-        if old.general.open_at_login != new.general.open_at_login {
-            match self.set_login_item(new.general.open_at_login) {
-                Ok(Some(note)) => notes.push(note),
-                Ok(None) => {}
-                Err(e) => notes.push(e),
-            }
-        }
-        if old.web.search != new.web.search {
-            // No restart: the gateway, chats and jobs all search through the same live web.
-            self.sync_search();
-        }
-        if fo.logs != fnew.logs {
-            write(&self.0.runs, Arc::new(Runs::new(fnew.logs.clone())));
-        }
-        if (fo.snapshots != fnew.snapshots || old.web.record != new.web.record) && !self.rebuild_chats_if_idle() {
-            notes.push("Chats switch to the new web once their running turns finish.".into());
-        }
-        let restart = old.gateway.port != new.gateway.port
-            || old.gateway.proxy_port != new.gateway.proxy_port
-            || old.gateway.upstream != new.gateway.upstream
-            || old.web.record != new.web.record
-            || fo.snapshots != fnew.snapshots;
-        if restart {
-            if self.gateway_info().phase == Phase::Paused {
-                notes.push("The gateway is paused; Resume starts it on the new settings.".into());
-            } else if self.chats_busy() {
-                self.0.gateway_pending.store(true, Ordering::SeqCst);
-                notes.push("The gateway restarts on the new settings once running chat turns finish.".into());
-            } else {
-                match self.start_gateway_locked() {
-                    Ok(()) => {}
-                    Err(e) => notes.push(format!("The gateway didn't restart: {e}.")),
-                }
-            }
-        }
-        Ok(notes.join(" "))
+        write(&self.0.settings, new);
+        let outcome = self.react(&mut life);
+        write(&self.0.outcome, outcome.clone());
+        Ok(outcome)
     }
 
     /// Quitting: saves `new` (and the login item) without restarting anything, and drops any
@@ -416,20 +482,10 @@ impl Backend {
         }
         new.save(self.home())?;
         if old.general.open_at_login != new.general.open_at_login {
-            self.set_login_item(new.general.open_at_login)?;
+            self.0.login_item.set_enabled(new.general.open_at_login).map_err(|e| format!("Open at login: {e}"))?;
         }
         write(&self.0.settings, new);
         Ok(())
-    }
-
-    /// Registers or removes the login item; a note when the OS wants approval.
-    fn set_login_item(&self, on: bool) -> Result<Option<String>, String> {
-        match self.0.login_item.set_enabled(on) {
-            Ok(rune::LoginItemStatus::RequiresApproval) => Ok(Some(format!("Allow Mirage in {LOGIN_ITEMS} to finish."))),
-            Ok(_) => Ok(None),
-            Err(e) if cfg!(target_os = "macos") => Err(format!("Open at login: {e} (it works from the bundled Mirage.app)")),
-            Err(e) => Err(format!("Open at login: {e}")),
-        }
     }
 
     /// What the login item still needs from you, if anything. On macOS `NotFound` is what a bundled
@@ -521,6 +577,31 @@ impl Latch {
     }
 }
 
+/// A count that only goes up, which threads can wait on.
+#[derive(Default)]
+struct Counter {
+    count: Mutex<u64>,
+    moved: std::sync::Condvar,
+}
+
+impl Counter {
+    fn bump(&self) {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.moved.notify_all();
+    }
+
+    fn get(&self) -> u64 {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits up to `timeout` for the count to pass `seen`: the count then, or `None`.
+    fn wait_past(&self, seen: u64, timeout: Duration) -> Option<u64> {
+        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let (count, _) = self.moved.wait_timeout_while(count, timeout, |count| *count <= seen).unwrap_or_else(|e| e.into_inner());
+        (*count > seen).then_some(*count)
+    }
+}
+
 /// Calls running on the runtime from other threads ([`Backend::block`]), which quitting waits for.
 #[derive(Default)]
 struct InFlight {
@@ -573,6 +654,7 @@ mod tests {
     use mirage_model::ScriptedModel;
     use serde_json::json;
 
+    use super::gateway::GatewayFailure;
     use super::jobs::{JobInfo, JobRequest, JobStatus};
     use super::outside::Models;
     use super::runs::search_line;
@@ -761,7 +843,7 @@ mod tests {
         assert_eq!(search_line(SearchProvider::Serper, &Search::Serper(Some("s".into()))), "Searching with Google through Serper.");
         assert_eq!(search_line(SearchProvider::Keyless, &Search::Keyless), "Searching with Yahoo without a key (its results page).");
         s.web.search = SearchProvider::Brave;
-        assert_eq!(b.apply_settings(s.clone()).unwrap(), "");
+        assert_eq!(b.apply_settings(s.clone()).unwrap(), Outcome::from([(Reaction::Search, Status::Done)]));
         assert_eq!(b.search(), Search::Keyless, "Brave without a key stays keyless");
         b.set_key(KeyKind::Brave, Some("k")).unwrap();
         assert_eq!(b.search(), Search::Brave(Some("k".into())), "the key arriving turns Brave on");
@@ -877,19 +959,24 @@ mod tests {
         let mut s = b.settings();
         s.gateway.port = port;
         s.gateway.proxy_port = 0;
-        assert!(b.apply_settings(s.clone()).unwrap().contains("paused"));
-        assert!(b.start_gateway().unwrap_err().contains(&format!("port {port} is in use")));
-        assert_eq!(b.gateway_info().phase, Phase::Failed(format!("port {port} is in use")));
+        assert_eq!(b.apply_settings(s.clone()).unwrap(), Outcome::from([(Reaction::Gateway, Status::WaitingForResume)]), "paused: Resume starts it there");
+        assert_eq!(b.start_gateway(), Err(GatewayFailure::PortInUse(port)));
+        assert_eq!(b.gateway_info().phase, Phase::Failed(GatewayFailure::PortInUse(port)));
         s.gateway.port = 0; // any free port: the OS finds and binds it in one step
-        let note = b.apply_settings(s.clone()).unwrap();
-        assert!(note.is_empty(), "a restart that worked needs no note: {note}");
+        let restarted = b.apply_settings(s.clone()).unwrap();
+        assert_eq!(restarted, Outcome::from([(Reaction::Gateway, Status::Done)]));
+        assert_eq!(restarted.message(), "", "a restart that worked needs no note");
         let info = b.gateway_info();
         assert_eq!((info.phase, info.upstream.as_str()), (Phase::Running, DOWN), "running, on the shell's upstream");
         assert!(info.port != 0 && info.port != port, "it says the port it got: {}", info.port);
         assert!(std::net::TcpStream::connect(("127.0.0.1", info.port)).is_ok());
         assert_eq!(Settings::load(home.path()).unwrap(), s, "saved to the file");
         b.shutdown();
-        assert!(std::net::TcpStream::connect(("127.0.0.1", info.port)).is_err(), "quitting closes the port");
+        // Asked as the next gateway asks, through `os::listen`: a child another test forked at
+        // that moment holds a copy of the listening socket until it execs (`os::command`), so
+        // for those milliseconds the port still accepts though the engine has closed it.
+        let free = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(mirage_core::os::listen(&format!("127.0.0.1:{}", info.port)));
+        assert!(free.is_ok(), "quitting frees the port: {free:?}");
     }
 
     /// A gateway started in process binds nothing: it runs, with its connections and rules, on
@@ -1008,10 +1095,11 @@ mod tests {
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut s = b.settings();
         s.gateway.port = busy.local_addr().unwrap().port();
-        assert!(b.apply_settings(s.clone()).unwrap().contains("in use"));
+        let in_use = Status::Failed(Failure::Gateway(GatewayFailure::PortInUse(s.gateway.port)));
+        assert_eq!(b.apply_settings(s.clone()).unwrap(), Outcome::from([(Reaction::Gateway, in_use)]));
         assert_eq!(b.user_rules(), rules, "a gateway that failed to start still has its saved rules");
         s.gateway.port = 0;
-        assert_eq!(b.apply_settings(s).unwrap(), "");
+        assert_eq!(b.apply_settings(s).unwrap(), Outcome::from([(Reaction::Gateway, Status::Done)]));
         let info = b.gateway_info();
         assert_eq!((info.phase, info.armed), (Phase::Running, 2), "kept across a failed restart");
         assert_eq!(b.user_rules(), rules, "and across a failed restart");
@@ -1080,19 +1168,16 @@ mod tests {
         // The upstream is one of the settings only a restart applies.
         let mut s = b.settings();
         s.gateway.upstream = "http://127.0.0.1:10".into();
-        let note = b.apply_settings(s.clone()).unwrap();
-        assert!(note.contains("once running chat turns finish"), "{note}");
+        let landed = b.landed();
+        let put_off = Outcome::from([(Reaction::Gateway, Status::PutOff)]);
+        assert_eq!(b.apply_settings(s.clone()).unwrap(), put_off);
         let info = b.gateway_info();
         assert_eq!((info.port, info.upstream.as_str()), (old_port, DOWN), "the turn's gateway stays up as it was");
         assert!(std::net::TcpStream::connect(("127.0.0.1", old_port)).is_ok());
+        assert_eq!((b.landed(), b.settings_outcome()), (landed, put_off), "nothing lands while the turn runs");
         open.send(true).unwrap();
-        for _ in 0..100 {
-            let info = b.gateway_info();
-            if (info.phase, info.upstream.as_str()) == (Phase::Running, "http://127.0.0.1:10") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        assert_eq!(b.wait_landed(landed, Duration::from_secs(60)), Some(landed + 1), "the restart follows the turn's end");
+        assert_eq!(b.settings_outcome(), Outcome::from([(Reaction::Gateway, Status::Done)]), "and the change's outcome says so");
         let info = b.gateway_info();
         assert_eq!((info.phase, info.upstream.as_str()), (Phase::Running, "http://127.0.0.1:10"), "restarted once the turn ended");
         assert!(std::net::TcpStream::connect(("127.0.0.1", info.port)).is_ok());
@@ -1292,24 +1377,26 @@ mod tests {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let item = Arc::new(MemoryLoginItem::default());
         let b = start(home.path(), repo.path(), Outside { login_item: item.clone(), ..offline() });
-        assert_eq!(on(&b, true).unwrap(), "");
+        let asked = |status| Outcome::from([(Reaction::LoginItem, status)]);
+        assert_eq!(on(&b, true).unwrap(), asked(Status::Done));
         assert_eq!((item.status(), b.login_item_status()), (rune::LoginItemStatus::Enabled, String::new()));
-        assert_eq!(on(&b, false).unwrap(), "");
+        assert_eq!(on(&b, false).unwrap(), asked(Status::Done));
         assert_eq!(item.status(), rune::LoginItemStatus::Disabled);
         b.shutdown();
 
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let b = start(home.path(), repo.path(), Outside { login_item: Arc::new(MemoryLoginItem::needing_approval()), ..offline() });
-        let note = on(&b, true).unwrap();
-        assert!(note.starts_with("Allow Mirage in ") && note.ends_with(" to finish."), "{note}");
+        assert_eq!(on(&b, true).unwrap(), asked(Status::Failed(Failure::LoginItemNeedsApproval)));
         assert!(b.login_item_status().starts_with("Allow Mirage in "), "{}", b.login_item_status());
         b.shutdown();
 
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let b = start(home.path(), repo.path(), Outside { login_item: Arc::new(MemoryLoginItem::refusing("no bundle")), ..offline() });
-        let note = on(&b, true).unwrap();
-        assert!(note.starts_with("Open at login: no bundle"), "{note}");
+        assert_eq!(on(&b, true).unwrap(), asked(Status::Failed(Failure::LoginItemRefused("no bundle".into()))));
         assert!(Settings::load(home.path()).unwrap().general.open_at_login, "what was asked for is saved all the same");
+        let mut other = b.settings();
+        other.evals.epochs = 3;
+        assert_eq!(b.apply_settings(other).unwrap(), Outcome::default(), "a refusal isn't asked again by a change to something else");
         let mut quit = b.settings();
         quit.general.open_at_login = false;
         b.save_settings_for_quit(quit).unwrap();
@@ -1414,49 +1501,293 @@ mod tests {
         assert_eq!((result.map(|_| ()), roots), (Err(CHAT_CHANGED.to_owned()), 1));
     }
 
-    /// A chat service replacement waiting for turns to finish never lands while a send holds the
-    /// backend lock, so the turn that send starts runs on the service the backend keeps, which
-    /// counts it as busy until it ends; the replacement follows once it has.
+    /// A start of the gateway held inside the engine's call for a Claude Code engine, which it
+    /// makes under the lifecycle lock: once armed, the next start says it has arrived and waits
+    /// to be let go. A test then knows, without timing anything, that whoever restarts the
+    /// gateway is in the middle of it.
+    #[derive(Default)]
+    struct HeldStart(Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>);
+
+    impl HeldStart {
+        /// The engine's Claude Code part: a start passes through until one is armed.
+        fn claude_code(self: &Arc<Self>) -> ClaudeCode {
+            let held = self.clone();
+            Arc::new(move |_, _, _| {
+                let armed = held.0.lock().unwrap().take();
+                if let Some((arrived, let_go)) = armed {
+                    arrived.send(()).unwrap();
+                    let _ = let_go.recv();
+                }
+                Arc::new(NoClaudeCode)
+            })
+        }
+
+        /// Holds the next start: what hears it arrive, and what lets it go.
+        fn arm(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (arrived, arrival) = std::sync::mpsc::channel();
+            let (let_go, released) = std::sync::mpsc::channel();
+            *self.0.lock().unwrap() = Some((arrived, released));
+            (arrival, let_go)
+        }
+    }
+
+    /// A new snapshot folder, `folder` under `home`, as Settings applies it.
+    fn move_snapshots(b: &Backend, home: &Path, folder: &str) -> Outcome {
+        let mut s = b.settings();
+        s.folders.snapshots = home.join(folder).display().to_string();
+        b.apply_settings(s).unwrap()
+    }
+
+    /// What a settings change put off lands under the lifecycle lock, the one a send takes to
+    /// start a turn: while it lands no send goes through, so no turn starts between its look at
+    /// the running turns and the chat service it replaces or the gateway it restarts.
+    ///
+    /// The landing is held inside its gateway restart ([`HeldStart`]), so the test knows it is
+    /// under way. A send made then has to wait, and that it does can only be seen by nothing
+    /// coming of it for a while: a second here. The wait decides nothing for an engine that
+    /// holds the lock (its send cannot come through, however long the machine takes), and one
+    /// that doesn't lets the send through in milliseconds.
     #[test]
-    fn a_pending_chat_service_replacement_waits_for_a_send_under_way() {
+    fn put_off_work_lands_under_the_lock_a_send_takes() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let env = mirage_core::testing::recall();
         let (allow, allowed) = tokio::sync::watch::channel(0);
         let model = Arc::new(GatedModel { allowed, calls: AtomicUsize::new(0) });
-        let started = std::time::Instant::now();
+        let start = Arc::new(HeldStart::default());
+        let b = with_recall(home.path(), repo.path(), &env, Outside { models: answered_by(model), listen: Listen::Ports, claude_code: start.claude_code(), ..offline() });
+        serve(&b);
+        let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", None).unwrap().chat.id;
+        b.chat_send(&chat, None, &[None], "one", None).unwrap();
+        // A new snapshot folder while the turn runs: the chat service and the gateway wait for it.
+        let put_off = Outcome::from([(Reaction::Web, Status::Done), (Reaction::Chats, Status::PutOff), (Reaction::Gateway, Status::PutOff)]);
+        assert_eq!(move_snapshots(&b, home.path(), "second"), put_off);
+        let (epoch, landed) = (b.chat_epoch(), b.landed());
+
+        // The turn ends, and what was put off starts to land: the chat service, then the gateway,
+        // whose start is held.
+        let (arrival, let_go) = start.arm();
+        allow.send(1).unwrap();
+        arrival.recv_timeout(Duration::from_secs(60)).expect("the put-off work lands when the turn ends");
+        assert_eq!((b.chat_epoch(), b.landed()), (epoch + 1, landed), "the chat service is replaced, and the landing is still under way");
+        let (sending, sent) = std::sync::mpsc::channel();
+        let (id, sender) = (chat.clone(), b.clone());
+        let send = std::thread::spawn(move || sending.send(sender.chat_send(&id, None, &[None], "two", None).map(|_| ())));
+        assert!(sent.recv_timeout(Duration::from_secs(1)).is_err(), "a send went through while put-off work was landing");
+
+        // Let go, the landing finishes, and only then the send starts its turn.
+        let_go.send(()).unwrap();
+        assert_eq!(b.wait_landed(landed, Duration::from_secs(60)), Some(landed + 1));
+        let all_done = Outcome::from([(Reaction::Web, Status::Done), (Reaction::Chats, Status::Done), (Reaction::Gateway, Status::Done)]);
+        assert_eq!(b.settings_outcome(), all_done);
+        sent.recv_timeout(Duration::from_secs(60)).expect("the send follows the landing").unwrap();
+        send.join().unwrap().unwrap();
+        // Its turn runs on the service the engine keeps, which counts it: the next change waits for it.
+        assert_eq!(move_snapshots(&b, home.path(), "third"), put_off);
+        allow.send(2).unwrap();
+        assert_eq!(b.wait_landed(landed + 1, Duration::from_secs(60)), Some(landed + 2));
+        assert_eq!((b.chat_epoch(), b.settings_outcome()), (epoch + 2, all_done));
+        assert!(settled(&b, &chat).nodes.values().all(|n| n.status == mirage_chat::Status::Done), "both turns finished on the service they started on");
+        b.shutdown();
+    }
+
+    /// A send is under way as the turn before it ends and a chat service replacement comes due
+    /// (it waits for the chat store, which the turn's end needs too). Whichever of the send and
+    /// the replacement gets the lifecycle lock first, the turn the send starts is on the service
+    /// the engine keeps: the engine counts it as running, so the next change is put off for it,
+    /// and the replacement lands once it ends. Every wait is for something that happens.
+    #[test]
+    fn a_turn_started_as_a_replacement_comes_due_is_on_the_service_the_engine_keeps() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let env = mirage_core::testing::recall();
+        let (allow, allowed) = tokio::sync::watch::channel(0);
+        let model = Arc::new(GatedModel { allowed, calls: AtomicUsize::new(0) });
         let b = with_recall(home.path(), repo.path(), &env, Outside { models: answered_by(model), ..offline() });
         let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", None).unwrap().chat.id;
-        // A new snapshot folder while a turn runs: the chat service is replaced once it ends.
         b.chat_send(&chat, None, &[None], "one", None).unwrap();
-        let mut s = b.settings();
-        s.folders.snapshots = home.path().join("elsewhere").display().to_string();
-        let note = b.apply_settings(s).unwrap();
-        assert!(note.contains("once their running turns finish"), "{note}");
+        // The gateway is paused, so only the chat service waits for the turn.
+        let put_off = Outcome::from([(Reaction::Web, Status::Done), (Reaction::Chats, Status::PutOff), (Reaction::Gateway, Status::WaitingForResume)]);
+        assert_eq!(move_snapshots(&b, home.path(), "second"), put_off);
         let epoch = b.chat_epoch();
-        // Maintenance looks every two seconds from the start. Half-way between two looks, the
-        // turn ends and a send starts: none falls between the turn's end and the send taking the
-        // backend lock, and the next one finds the send holding it.
-        let into_the_period = Duration::from_millis((started.elapsed().as_millis() % 2000) as u64);
-        std::thread::sleep(Duration::from_millis(3000) - into_the_period);
-        allow.send(1).unwrap();
-        settled(&b, &chat);
+
         let store = ChatStore::in_home(home.path());
-        let held = store.lock().unwrap(); // the send waits for the store here, holding the backend lock
+        let held = store.lock().unwrap(); // the turn can't save its end, nor the send its message
+        allow.send(1).unwrap();
         let (id, sender) = (chat.clone(), b.clone());
         let send = std::thread::spawn(move || sender.chat_send(&id, None, &[None], "two", None).map(|_| ()));
-        std::thread::sleep(Duration::from_millis(2500));
-        assert_eq!(b.chat_epoch(), epoch, "replaced while a send held the lock");
         drop(held);
         send.join().unwrap().unwrap();
-        std::thread::sleep(Duration::from_millis(2500));
-        assert_eq!(b.chat_epoch(), epoch, "the backend lost sight of the turn the send started");
+
+        // The second turn is running, and the engine knows: a change that needs the chat service waits.
+        assert_eq!(move_snapshots(&b, home.path(), "third"), put_off, "the engine lost sight of the turn the send started");
+        let landed = b.landed();
         allow.send(2).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while b.chat_epoch() == epoch {
-            assert!(std::time::Instant::now() < deadline, "the replacement never followed");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        assert_eq!(b.wait_landed(landed, Duration::from_secs(60)), Some(landed + 1), "the replacement follows the turn's end");
+        assert_eq!(b.settings_outcome().of(Reaction::Chats), Some(&Status::Done));
+        assert!(b.chat_epoch() > epoch);
         assert!(settled(&b, &chat).nodes.values().all(|n| n.status == mirage_chat::Status::Done), "both turns finished on the service they started on");
+        b.shutdown();
+    }
+
+    /// Changes made while one is still put off: each says what is still owed, the gateway
+    /// restarts once when the turn ends, on the latest settings, and nothing is left over.
+    #[test]
+    fn changes_made_while_one_is_put_off_land_once_on_the_latest_settings() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let environment = mirage_core::testing::recall();
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let engine: Arc<dyn Engine> = Arc::new(Gated(gate));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let claude_code: ClaudeCode = Arc::new({
+            let starts = starts.clone();
+            move |_, _, _| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                engine.clone()
+            }
+        });
+        let b = start(home.path(), repo.path(), Outside { listen: Listen::Ports, claude_code, ..offline() });
+        serve(&b);
+        let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", None).unwrap().chat.id;
+        b.chat_send(&chat, None, &[None], "hi", None).unwrap();
+        let landed = b.landed();
+        let put_off = Outcome::from([(Reaction::Gateway, Status::PutOff)]);
+        let mut s = b.settings();
+        for upstream in ["http://127.0.0.1:10", "http://127.0.0.1:11"] {
+            s.gateway.upstream = upstream.into();
+            assert_eq!(b.apply_settings(s.clone()).unwrap(), put_off, "{upstream}");
+        }
+        s.evals.epochs = 4;
+        assert_eq!(b.apply_settings(s.clone()).unwrap(), put_off, "a change to something else still says what is owed");
+        assert_eq!((starts.load(Ordering::SeqCst), b.gateway_info().upstream.as_str(), b.landed()), (1, DOWN, landed), "nothing restarts under the turn");
+        open.send(true).unwrap();
+        assert_eq!(b.wait_landed(landed, Duration::from_secs(60)), Some(landed + 1));
+        let info = b.gateway_info();
+        assert_eq!((info.phase, info.upstream.as_str()), (Phase::Running, "http://127.0.0.1:11"), "on the latest settings");
+        assert_eq!((starts.load(Ordering::SeqCst), b.settings_outcome()), (2, Outcome::from([(Reaction::Gateway, Status::Done)])), "restarted once");
+        settled(&b, &chat);
+        s.evals.epochs = 5;
+        assert_eq!(b.apply_settings(s).unwrap(), Outcome::default(), "and nothing is owed after");
+        assert_eq!((starts.load(Ordering::SeqCst), b.landed()), (2, landed + 1));
+        b.shutdown();
+    }
+
+    /// Quitting with work still put off drops it: quitting doesn't wait for the turn, and
+    /// nothing lands on the way out.
+    #[test]
+    fn quitting_drops_what_was_put_off() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let env = mirage_core::testing::recall();
+        let (_never, allowed) = tokio::sync::watch::channel(0);
+        let model = Arc::new(GatedModel { allowed, calls: AtomicUsize::new(0) });
+        let b = with_recall(home.path(), repo.path(), &env, Outside { models: answered_by(model), ..offline() });
+        let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", None).unwrap().chat.id;
+        b.chat_send(&chat, None, &[None], "one", None).unwrap();
+        assert_eq!(move_snapshots(&b, home.path(), "second").of(Reaction::Chats), Some(&Status::PutOff));
+        let (epoch, landed) = (b.chat_epoch(), b.landed());
+        b.shutdown();
+        assert_eq!((b.chat_epoch(), b.landed(), b.wait_landed(landed, Duration::ZERO)), (epoch, landed, None));
+    }
+
+    /// A folder written another way is the same folder. The default log folder typed into the
+    /// empty field moves nothing, so Runs keeps the run it has open; a folder that is another
+    /// one moves what reads it and nothing else.
+    #[test]
+    fn a_folder_written_another_way_is_no_change_of_folder() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let b = start(home.path(), repo.path(), offline());
+        let defaults = b.folders();
+        let mut s = b.settings();
+        s.folders.logs = defaults.logs.display().to_string();
+        s.folders.snapshots = "snapshots".into(); // relative to the checkout, where the default is
+        s.folders.environments = defaults.environments.display().to_string();
+        assert_eq!(b.apply_settings(s.clone()).unwrap(), Outcome::default());
+        assert_eq!((b.folders(), Settings::load(home.path()).unwrap()), (defaults.clone(), s.clone()), "saved as written, and the same folders");
+        s.folders.logs = home.path().join("elsewhere").display().to_string();
+        assert_eq!(b.apply_settings(s).unwrap(), Outcome::from([(Reaction::Runs, Status::Done)]));
+        assert_ne!(b.folders().logs, defaults.logs);
+        b.shutdown();
+    }
+
+    /// The login shell's environment arrives while the engine starts and can name the upstream.
+    /// The gateway starts there, and it is no change of settings: a change to something else
+    /// asks nothing of the gateway.
+    #[test]
+    fn the_shells_upstream_arriving_at_start_is_no_settings_change() {
+        for start_on_open in [false, true] {
+            let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let shell_env: ShellEnv = Arc::new(|| Some(HashMap::from([("ANTHROPIC_BASE_URL".to_owned(), DOWN.to_owned())])));
+            let mut o = options(home.path(), repo.path());
+            o.settings.as_mut().unwrap().gateway.start_on_open = start_on_open;
+            let b = Backend::start(o, Outside { env: HashMap::new(), shell_env, ..offline() }).unwrap();
+            wait_started(&b);
+            let mut s = b.settings();
+            s.evals.epochs = 2;
+            assert_eq!(b.apply_settings(s).unwrap(), Outcome::default(), "start on open {start_on_open}: nothing of the gateway's settings changed");
+            if !start_on_open {
+                b.start_gateway().unwrap();
+            }
+            let info = b.gateway_info();
+            assert_eq!((info.phase, info.upstream.as_str()), (Phase::Running, DOWN), "start on open {start_on_open}");
+            b.shutdown();
+        }
+    }
+
+    /// A Claude Code chat on `environment` with a turn running until the gate opens, on a served gateway.
+    fn with_a_turn_running(home: &Path, repo: &Path, environment: &mirage_core::testing::TestEnvironment) -> (Backend, String, tokio::sync::watch::Sender<bool>) {
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let engine: Arc<dyn Engine> = Arc::new(Gated(gate));
+        let b = start(home, repo, Outside { listen: Listen::Ports, claude_code: Arc::new(move |_, _, _| engine.clone()), ..offline() });
+        serve(&b);
+        let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", None).unwrap().chat.id;
+        b.chat_send(&chat, None, &[None], "hi", None).unwrap();
+        (b, chat, open)
+    }
+
+    /// A restart the latest change left waiting, for the running turns or for Resume, is the one
+    /// Resume or Retry carries out: the outcome says it is done, the screens are told, and the
+    /// turn's end has nothing of it left to land.
+    #[test]
+    fn a_start_carries_out_the_restart_a_change_left_waiting() {
+        let (home, repo, environment) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), mirage_core::testing::recall());
+        let (b, chat, open) = with_a_turn_running(home.path(), repo.path(), &environment);
+        let done = Outcome::from([(Reaction::Gateway, Status::Done)]);
+        let mut s = b.settings();
+        s.gateway.upstream = "http://127.0.0.1:10".into();
+        assert_eq!(b.apply_settings(s.clone()).unwrap(), Outcome::from([(Reaction::Gateway, Status::PutOff)]));
+        let landed = b.landed();
+        b.pause_gateway();
+        b.start_gateway().unwrap();
+        assert_eq!((b.settings_outcome(), b.landed(), b.gateway_info().upstream.as_str()), (done.clone(), landed + 1, "http://127.0.0.1:10"));
+        assert_eq!(b.settings_outcome().message(), "");
+        open.send(true).unwrap();
+        settled(&b, &chat);
+
+        b.pause_gateway();
+        s.gateway.upstream = "http://127.0.0.1:11".into();
+        assert_eq!(b.apply_settings(s).unwrap(), Outcome::from([(Reaction::Gateway, Status::WaitingForResume)]));
+        b.start_gateway().unwrap();
+        assert_eq!((b.settings_outcome(), b.landed(), b.gateway_info().upstream.as_str()), (done, landed + 2, "http://127.0.0.1:11"));
+        b.start_gateway().unwrap();
+        assert_eq!(b.landed(), landed + 2, "a start with nothing waiting tells the screens nothing");
+        b.shutdown();
+    }
+
+    /// Once the settings are saved for quitting, a turn that ends lands nothing: the gateway
+    /// stays as it runs. The half second is for a landing that shouldn't come; waiting longer
+    /// changes nothing for an engine that lands none.
+    #[test]
+    fn a_turn_that_ends_after_the_save_for_quitting_lands_nothing() {
+        let (home, repo, environment) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), mirage_core::testing::recall());
+        let (b, chat, open) = with_a_turn_running(home.path(), repo.path(), &environment);
+        let mut s = b.settings();
+        s.gateway.upstream = "http://127.0.0.1:10".into();
+        assert_eq!(b.apply_settings(s.clone()).unwrap(), Outcome::from([(Reaction::Gateway, Status::PutOff)]));
+        let landed = b.landed();
+        s.evals.epochs = 4;
+        b.save_settings_for_quit(s).unwrap();
+        open.send(true).unwrap();
+        settled(&b, &chat);
+        assert_eq!(b.wait_landed(landed, Duration::from_millis(500)), None);
+        assert_eq!(b.gateway_info().upstream, DOWN);
         b.shutdown();
     }
 

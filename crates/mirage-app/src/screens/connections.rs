@@ -562,7 +562,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 /// The detail while the gateway isn't running: why, and the way to fix it.
 fn gateway_down(s: &State, k: &Kit) -> El {
     let (head, why, action) = match &s.gw.phase {
-        Phase::Failed(why) => ("The gateway isn't running", ui::sentence(why) + ".", Some("Retry")),
+        Phase::Failed(why) => ("The gateway isn't running", ui::sentence(&why.to_string()) + ".", Some("Retry")),
         Phase::Paused => ("The gateway is paused", "Clients pointed at it get no answer until you resume it.".to_owned(), Some("Resume")),
         Phase::Starting | Phase::Running => ("The gateway is starting", "Connections show here once it listens.".to_owned(), None),
     };

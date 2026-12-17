@@ -8,7 +8,7 @@ use rune_kit::shell::{Sidebar, SidebarRow, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, Kit, Placement, Tooltip, TooltipAppearance, TooltipStyle};
 
 use crate::backend::Backend;
-use crate::backend::gateway::Phase;
+use crate::backend::gateway::{GatewayFailure, Phase};
 use crate::bridge::Bridge;
 use crate::scenes::SCENES;
 use crate::screens;
@@ -167,22 +167,22 @@ pub(crate) fn gateway_status(s: &State, k: &Kit) -> (rune::Color, String, Option
         Phase::Starting => (k.c.icon_faint, "starting…".into(), None),
         Phase::Paused => (k.c.icon_faint, "paused".into(), Some(format!("Clients pointed at the gateway get no answer until you resume it. Resume here or from {}.", crate::tray::TRAY))),
         Phase::Failed(why) => {
-            let help = if why.contains("in use") {
-                "Another program (another Mirage, or `mirage serve`) listens there. Pick other ports in Settings, or stop that program and press Retry.".to_owned()
-            } else {
-                "Fix it in Settings (ports, upstream), then press Retry.".to_owned()
+            let help = match why {
+                GatewayFailure::PortInUse(_) => "Another program (another Mirage, or `mirage serve`) listens there. Pick other ports in Settings, or stop that program and press Retry.",
+                GatewayFailure::Other(_) => "Fix it in Settings (ports, upstream), then press Retry.",
             };
-            (k.c.danger.icon, format!("not running: {why}"), Some(help))
+            (k.c.danger.icon, format!("not running: {why}"), Some(help.to_owned()))
         }
     }
 }
 
 pub(crate) fn resume_gateway(s: &mut State) {
     s.net(
-        |b| b.start_gateway(),
-        |s, _, r| {
+        |b| Ok(b.start_gateway()),
+        |s, _, started| {
+            // The bar says why it didn't start, from the gateway's state.
             s.refresh_gateway_info();
-            if r.is_ok() && s.screen == Screen::Connections {
+            if matches!(started, Ok(Ok(()))) && s.screen == Screen::Connections {
                 screens::connections::refresh(s);
             }
         },
@@ -291,6 +291,26 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
                 });
             }
         });
+        // Work a settings change put off (a gateway restart, a new chat service) lands when the
+        // last running chat turn ends: the engine says so, and Settings and the top bar follow
+        // then, not at the next tick.
+        let follower = ready.clone();
+        let following = std::thread::Builder::new().name("mirage-landed".into()).spawn(move || {
+            let mut seen = follower.backend.landed();
+            loop {
+                if let Some(now) = follower.backend.wait_landed(seen, Duration::from_secs(3600)) {
+                    seen = now;
+                    follower.post(|s, _| {
+                        screens::settings::landed(s);
+                        true
+                    });
+                }
+            }
+        });
+        if let Err(e) = following {
+            // Settings then keeps its note about put-off work until the next change; the tick still shows the gateway.
+            eprintln!("mirage: no thread to follow settings changes that were put off: {e}");
+        }
         if let Err(e) = started {
             // Nothing refreshes on its own without it; what the user does still works.
             let why = format!("Mirage couldn't start its one-second refresh ({e}), so lists update only when you act on them. Restart Mirage to get it back.");

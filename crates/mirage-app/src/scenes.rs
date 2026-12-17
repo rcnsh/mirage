@@ -7,7 +7,7 @@
 
 use serde_json::{Value, json};
 
-use crate::backend::gateway::{GatewayInfo, Phase};
+use crate::backend::gateway::{GatewayFailure, GatewayInfo, Phase};
 use crate::backend::jobs::{JobSpec, JobStatus, RunSpec};
 use crate::bridge::StreamState;
 use crate::model::*;
@@ -931,7 +931,7 @@ fn about(s: &mut State) {
 /// The gateway couldn't start: its port is taken. The fix shows, as hovering the info icon does.
 fn gateway_failed(s: &mut State) {
     base(s, Screen::Connections);
-    s.gw = GatewayInfo { phase: Phase::Failed("port 8790 is in use".into()), ..GatewayInfo::starting(8790, Some(8791)) };
+    s.gw = GatewayInfo { phase: Phase::Failed(GatewayFailure::PortInUse(8790)), ..GatewayInfo::starting(8790, Some(8791)) };
     // The tip stays closed: Connections' detail says the same fix in full.
     s.gw_help_hover = false;
 }

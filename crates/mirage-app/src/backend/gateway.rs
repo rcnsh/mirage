@@ -20,8 +20,43 @@ pub enum Phase {
     Running,
     /// Stopped on purpose: paused from the menu bar, or not started at launch.
     Paused,
-    /// It couldn't start, or a server stopped on its own; the message says why.
-    Failed(String),
+    /// It couldn't start, or a server stopped on its own.
+    Failed(GatewayFailure),
+}
+
+/// Why the gateway isn't running though it should be. The top bar, the menu bar and a settings
+/// change's outcome say it in its `Display` words, and pick their advice by its kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GatewayFailure {
+    /// Another program listens on this port, the gateway's or the proxy's.
+    PortInUse(u16),
+    /// Anything else, in the words of whoever met it: the gateway's [`StartError`], the engine
+    /// when it can't make the gateway's configuration, or a server that stopped on its own.
+    Other(String),
+}
+
+impl std::fmt::Display for GatewayFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GatewayFailure::PortInUse(port) => write!(f, "port {port} is in use"),
+            GatewayFailure::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+/// A start's error as the app keeps it: a port another program holds by its number, the rest in
+/// the gateway's words. [`StartError`] itself can't be kept, compared or copied into each view
+/// of the gateway's state: it holds the I/O error.
+impl From<&StartError> for GatewayFailure {
+    fn from(e: &StartError) -> Self {
+        match e {
+            StartError::Bind { addr, source } if source.kind() == std::io::ErrorKind::AddrInUse => match addr.rsplit(':').next().and_then(|port| port.parse().ok()) {
+                Some(port) => GatewayFailure::PortInUse(port),
+                None => GatewayFailure::Other(e.to_string()),
+            },
+            other => GatewayFailure::Other(other.to_string()),
+        }
+    }
 }
 
 /// The gateway's state as the top bar and the menu bar show it.
@@ -66,18 +101,6 @@ impl GatewayInfo {
             Phase::Paused => "paused".into(),
             Phase::Failed(why) => format!("failed: {why}"),
         }
-    }
-}
-
-/// Why a start failed, in words the top bar can show.
-pub fn start_error(e: &StartError) -> String {
-    match e {
-        StartError::Bind { addr, source } if source.kind() == std::io::ErrorKind::AddrInUse => {
-            let port = addr.rsplit(':').next().unwrap_or(addr);
-            format!("port {port} is in use")
-        }
-        StartError::Bind { addr, source } => format!("can't listen on {addr}: {source}"),
-        other => other.to_string(),
     }
 }
 
@@ -129,6 +152,11 @@ impl Supervisor {
         info
     }
 
+    /// Whether it is starting, running, paused or failed, without reading the gateway.
+    pub fn phase(&self) -> Phase {
+        self.info.read().unwrap_or_else(|e| e.into_inner()).phase.clone()
+    }
+
     /// The running gateway's shared state.
     pub fn gateway(&self) -> Option<Arc<Gateway>> {
         self.gateway.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -139,7 +167,7 @@ impl Supervisor {
     /// try. `on_served` gets the new handle once its servers listen (for the Claude Code engine);
     /// a gateway started in process ([`Listen::InProcess`]) has no servers, so it isn't called,
     /// and the state names the port it would listen on and no proxy.
-    pub async fn start(&self, config: GatewayConfig, on_served: impl FnOnce(&GatewayHandle)) -> Result<(), String> {
+    pub async fn start(&self, config: GatewayConfig, on_served: impl FnOnce(&GatewayHandle)) -> Result<(), GatewayFailure> {
         self.stop_servers().await;
         let (port, proxy_port, upstream) = (config.port, config.proxy_port, config.upstream.clone());
         *write(&self.info) = GatewayInfo { upstream: upstream.clone(), ..GatewayInfo::starting(port, proxy_port) };
@@ -150,7 +178,7 @@ impl Supervisor {
         let (gateway, handle) = match started {
             Ok(started) => started,
             Err(e) => {
-                let why = start_error(&e);
+                let why = GatewayFailure::from(&e);
                 *write(&self.info) = GatewayInfo { phase: Phase::Failed(why.clone()), upstream, ..GatewayInfo::starting(port, proxy_port) };
                 return Err(why);
             }
@@ -196,7 +224,7 @@ impl Supervisor {
                 h.shutdown().await;
             }
             let mut info = write(&info);
-            info.phase = Phase::Failed(reason);
+            info.phase = Phase::Failed(GatewayFailure::Other(reason));
             info.armed = 0;
         });
     }

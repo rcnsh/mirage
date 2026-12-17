@@ -380,6 +380,67 @@ fn a_new_log_folder_leaves_an_unsaved_edit_alone() {
     assert_eq!(app.rt.state.library.yaml.text, edited);
 }
 
+/// The default log folder typed into its empty field is the same folder, so the run open on Runs
+/// stays open: the screens reset for what the engine says moved, never for the field's text.
+/// Another folder closes the run it can't show.
+#[test]
+fn the_default_log_folder_typed_out_keeps_the_open_run() {
+    let (mut app, dir, _lib) = environments_app((1280.0, 800.0));
+    app.act(|s| s.runs.open = Some("a-run.eval".into()));
+    assert_eq!(app.rt.state.settings.saved.folders.logs, "", "the log folder is the default one");
+    let default = app.backend.folders().logs.display().to_string();
+    let typed = default.clone();
+    app.act(move |s| {
+        s.settings.logs = rune::TextEdit::new(typed);
+        settings::apply(s);
+    });
+    app.run_all();
+    assert_eq!(app.rt.state.settings.saved.folders.logs, default, "saved as typed: {:?}", app.rt.state.settings.message);
+    assert_eq!(app.rt.state.runs.open.as_deref(), Some("a-run.eval"), "the same folder closes nothing");
+    assert_eq!(app.rt.state.library.selected.as_deref(), Some("recall"));
+    let elsewhere = dir.path().join("elsewhere").display().to_string();
+    app.act(move |s| {
+        s.settings.logs = rune::TextEdit::new(elsewhere);
+        settings::apply(s);
+    });
+    app.run_all();
+    assert_eq!(app.rt.state.runs.open, None, "another folder closes the run it can't show");
+    assert_eq!(app.rt.state.library.selected.as_deref(), Some("recall"), "and nothing else");
+}
+
+/// Settings says what a change is waiting for in the engine's words for it as it stands: a new
+/// port on a paused gateway waits for Resume. When put-off work lands the note is read again,
+/// and a value that doesn't make sense keeps its own message meanwhile.
+#[test]
+fn settings_says_what_a_change_waits_for() {
+    const PAUSED: &str = "The gateway is paused; Resume starts it on the new settings.";
+    let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Settings);
+    app.act(|s| {
+        s.settings.port = rune::TextEdit::new("9100");
+        settings::apply(s);
+    });
+    app.run_all();
+    assert_eq!(app.rt.state.settings.message, Some(Ok(PAUSED.to_owned())));
+    assert!(app.texts().iter().any(|t| t == PAUSED), "{:?}", app.texts());
+    app.act(|s| {
+        s.settings.message = Some(Err("the gateway port must be a number from 1 to 65535".into()));
+        settings::landed(s);
+    });
+    assert!(matches!(app.rt.state.settings.message, Some(Err(_))), "a wrong value keeps saying so");
+    app.act(|s| {
+        s.settings.message = None;
+        settings::landed(s);
+    });
+    assert_eq!(app.rt.state.settings.message, Some(Ok(PAUSED.to_owned())), "read from the engine again");
+    // A change that asks nothing of the engine leaves nothing to say.
+    app.act(|s| {
+        s.settings.epochs = rune::TextEdit::new("3");
+        settings::apply(s);
+    });
+    app.run_all();
+    assert_eq!(app.rt.state.settings.message, None);
+}
+
 #[test]
 fn drafts_belong_to_their_library() {
     let (mut app, dir, first) = environments_app((1280.0, 800.0));

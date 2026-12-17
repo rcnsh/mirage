@@ -1,5 +1,5 @@
 //! Chats: the chat service the app runs (replaced when the snapshot folder or web mode changes,
-//! once no turn runs), and the calls the Chat screen makes on it.
+//! once no turn runs: `change.rs` says when), and the calls the Chat screen makes on it.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -11,10 +11,10 @@ use mirage_core::{Live, Variant};
 use mirage_model::Model;
 use serde_json::Value;
 
+use super::change::Web;
 use super::engines::{GatewayClaudeCode, SearchLive, SettingsModel};
 use super::{Backend, err, read, write};
 use crate::model::{ExportResult, ExportSample};
-use crate::settings::Folders;
 
 /// [`Backend::chat_send`]'s refusal when the chat file changed after the screen read it.
 pub const CHAT_CHANGED: &str = "the chat changed in another process";
@@ -35,23 +35,17 @@ impl Backend {
         self.chats().running_here() > 0
     }
 
-    /// Replaces the chat service when no turn runs here, else marks the replacement pending.
-    /// Call it holding the backend lock ([`Backend::chat_send`] and `chat_regenerate` take it to
-    /// start a turn), so no turn starts on the old service between the check and the replacement.
-    pub(super) fn rebuild_chats_if_idle(&self) -> bool {
-        if self.chats_busy() {
-            self.0.chat_pending.store(true, Ordering::SeqCst);
-            return false;
-        }
-        let s = self.settings();
+    /// Replaces the chat service with one on `web`, and moves the epoch on so streams subscribe
+    /// to it. Call it holding the lifecycle lock ([`Backend::chat_send`] and `chat_regenerate`
+    /// take it to start a turn) with no turn running here, so none is left on a service the
+    /// engine has let go.
+    pub(super) fn replace_chats(&self, web: &Web) {
         let chats = {
             let _enter = self.0.rt.enter();
-            make_chats(self.home(), &self.folders(), s.web.record, &self.0.model, &self.0.live, &self.0.claude)
+            make_chats(self.home(), web, &self.0.model, &self.0.live, &self.0.claude)
         };
         write(&self.0.chats, chats);
-        self.0.chat_pending.store(false, Ordering::SeqCst);
         self.0.chat_epoch.fetch_add(1, Ordering::SeqCst);
-        true
     }
 
     /// The models the chat engines' credentials can use (`GET /v1/models`) and where they came from.
@@ -99,8 +93,9 @@ impl Backend {
     /// service compares the revision under the store's lock ([`ChatService::send_at`]), so a save
     /// by another process can't fall between the check and the send.
     ///
-    /// Starting a turn takes the backend lock, so a gateway restart (under the same lock) never
-    /// falls between its check for running turns and the restart.
+    /// Starting a turn takes the lifecycle lock, so a chat service replacement or a gateway
+    /// restart (under the same lock) never falls between its look at the running turns and what
+    /// it does on the strength of it.
     pub fn chat_send(&self, id: &str, seen: Option<&str>, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Vec<mirage_chat::Node>, String> {
         let _lock = self.lock();
         let _enter = self.0.rt.enter();
@@ -156,11 +151,11 @@ fn export_sample(s: &mirage_inspect::EvalSample) -> ExportSample {
     }
 }
 
-pub(super) fn make_chats(home: &Path, folders: &Folders, record: bool, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, claude: &Arc<GatewayClaudeCode>) -> ChatService {
-    let live = record.then(|| live.clone() as Arc<dyn Live>);
+pub(super) fn make_chats(home: &Path, web: &Web, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, claude: &Arc<GatewayClaudeCode>) -> ChatService {
+    let live = web.record.then(|| live.clone() as Arc<dyn Live>);
     let engines: Vec<(String, Arc<dyn Engine>)> =
         vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>))), (mirage_chat::engines::CLAUDE_CODE.into(), claude.clone() as Arc<dyn Engine>)];
-    ChatService::new(ServiceConfig { store: ChatStore::in_home(home), snapshot_dir: folders.snapshots.clone(), live }, engines)
+    ChatService::new(ServiceConfig { store: ChatStore::in_home(home), snapshot_dir: web.snapshots.clone(), live }, engines)
 }
 
 #[cfg(test)]
