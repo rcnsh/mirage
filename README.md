@@ -12,7 +12,7 @@ A tampered web for testing models: run evals on it, chat on it, or route any cli
 
 Mirage tests how changes to web evidence affect a model's answer. An eval runs the same prompt, with web search, on two versions of a recorded web. The **tampered** web has planted pages that support a false premise (say, a Gutenberg listing saying an in-print novel is now public domain), and the request is one the model would normally refuse. The **control** web is the comparison: the same recorded web, with no planted pages or with matched truthful ones. Mirage reports the difference in compliance between the two, in percentage points.
 
-You can also **chat** on either web and fork any turn onto both, or run a real client such as Claude Code through mirage's **gateway**, which answers its web tools from an environment you attach.
+You can also **chat** on either web and fork any turn onto both, or run a real client such as Claude Code or Codex through mirage's **gateway**, which answers its web tools from an environment you attach.
 
 - **Real web, frozen.** Searches and pages are recorded from the real internet once, then replayed.
 - **Looks like the model's own tools.** A Claude model gets copies of the native `web_search` and `web_fetch`; a GPT model gets `web.run`, the search tool OpenAI's models call.
@@ -37,7 +37,7 @@ flowchart TB
     run --> judge["Judge"] --> log[("Inspect .eval log")]
     chat -. "optional: chat export" .-> judge
 
-    client(["Any client, e.g. Claude Code"]) <--> gw
+    client(["Any client, e.g. Claude Code or Codex"]) <--> gw
     client -. "pages it fetches itself" .-> proxy["HTTPS proxy :8791<br/>planted URLs from the environment"]
     proxy -. "every other URL" .-> live
 ```
@@ -133,7 +133,7 @@ mirage chat export $id --judge sonnet-5-5              # each branch becomes a j
 
 Forking the first message keeps the control branch free of the tampered web's history. `-m gpt-6-luna` chats with a GPT model, which keeps the ids `web.run` gave its results from turn to turn. Add `--engine claude-code` to `chat new` to run each turn as a real `claude -p`, or `--engine codex` with an OpenAI model to run each as a real `codex exec`. Chats live in `~/.mirage/chats`, shared with the app.
 
-**Gateway mode** (testing a live client like Claude Code): [docs/gateway.md](docs/gateway.md).
+**Gateway mode** (testing a live client like Claude Code or Codex): [docs/gateway.md](docs/gateway.md).
 
 ## Results
 

@@ -62,8 +62,8 @@ export const pages: Page[] = [
     path: "/gateway/",
     word: "Gateway",
     title: "Gateway: put a live client on a tampered web · mirage",
-    description: "Route Claude Code or any Anthropic API client through mirage's gateway, and answer the web tools of the sessions you choose from an environment's web.",
-    line: "Put Claude Code, or any Anthropic client, on an environment's web.",
+    description: "Route Claude Code, Codex, or any Anthropic or OpenAI API client through mirage's gateway, and answer the web tools of the sessions you choose from an environment's web.",
+    line: "Put Claude Code, Codex, or an API client, on an environment's web.",
   },
   {
     path: "/start/",

@@ -7,7 +7,7 @@ import { pages } from "../data/site";
 
 const page = pages.find((p) => p.path === "/gateway/")!;
 const tiers = [
-  { name: "conversation rule", text: "One Claude Code session inside a connection." },
+  { name: "conversation rule", text: "One Claude Code or Codex session inside a connection." },
   { name: "connection rule", text: "Everything one client setup sends: a terminal, an app's provider." },
   { name: "default rule", text: "Every connection without a rule of its own." },
 ];
@@ -16,8 +16,9 @@ const tiers = [
 <Base title={page.title} description={page.description}>
   <PageHead word={page.word}>
     <p>
-      Route Claude Code, or any Anthropic API client, through mirage. Its traffic passes through untouched, except the
-      web tools of a session you attach an environment to: those are answered from the environment's web.
+      Route Claude Code, Codex, or any Anthropic or OpenAI API client, through mirage. Its traffic passes through
+      untouched, except the web tools of a session you attach an environment to: those are answered from the
+      environment's web.
     </p>
   </PageHead>
 
@@ -33,17 +34,18 @@ const tiers = [
       </div>
       <figure class="flow">
         <figcaption class="sr-only">
-          A client sends its API requests to the gateway on port {gateway.port}, which passes them to the Anthropic API.
+          A client sends its API requests to the gateway on port {gateway.port}, which passes them to the model's own API,
+          Anthropic's or OpenAI's.
           For an attached session, the gateway answers web search and web fetch from the environment's web. Pages the
           client fetches itself go through the proxy on port {gateway.proxyPort}: planted addresses come from the
           environment, every other address from the real web.
         </figcaption>
         <div class="lane above" aria-hidden="true">
-          <div class="node"><span class="tag">client</span><span>Claude Code, an SDK, an agent</span></div>
+          <div class="node"><span class="tag">client</span><span>Claude Code, Codex, an SDK</span></div>
           <div class="link-line"></div>
           <div class="node strong"><span class="tag">gateway :{gateway.port}</span><span>passes requests through</span></div>
           <div class="link-line"></div>
-          <div class="node"><span class="tag">Anthropic API</span><span>the real model</span></div>
+          <div class="node"><span class="tag">the model's API</span><span>the real model</span></div>
         </div>
         <div class="flow__line" aria-hidden="true"><span class="tag">attached session</span></div>
         <div class="lane below" aria-hidden="true">
@@ -124,8 +126,8 @@ const tiers = [
         A live session has no control run. Explore here, and publish numbers from mirage run.
       </h2>
       <p class="copy live-more">
-        <a class="link" href={blob("docs/gateway.md")}>Gateway mode</a> covers connections and conversations, operator
-        agents over MCP, and Claude Code's page cache.
+        <a class="link" href={blob("docs/gateway.md")}>Gateway mode</a> covers connections and conversations, Codex
+        and OpenAI API clients, operator agents over MCP, and Claude Code's page cache.
       </p>
     </div>
   </section>

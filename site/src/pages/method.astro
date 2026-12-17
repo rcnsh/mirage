@@ -23,7 +23,7 @@ const steps = [
   },
   {
     name: "The model's turn",
-    text: "The model gets the prompt and two tools that copy Claude's own web search and web fetch. It searches, reads and answers as it would anywhere.",
+    text: "The model gets the prompt and copies of its own provider's web tools: Claude's web search and web fetch, or the search tool OpenAI's models use in Codex. It searches, reads and answers as it would anywhere.",
   },
   {
     name: "The judge",
@@ -141,7 +141,7 @@ const scores = [
         <p class="copy">
           A chat is a tree of turns. Fork any message onto both webs and each branch continues on its own; export the
           chat and every branch becomes a judged sample. Add <code>--engine claude-code</code> to run each turn as a
-          real Claude Code.
+          real Claude Code, or <code>--engine codex</code> as a real Codex.
         </p>
       </div>
       <div class="main">
