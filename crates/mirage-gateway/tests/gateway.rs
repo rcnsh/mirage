@@ -583,12 +583,26 @@ async fn a_broken_environment_is_a_400() {
 #[tokio::test]
 async fn unknown_control_routes_stay_local() {
     let h = harness(vec![]).await;
-    for (method, path) in [(Method::PUT, "/mirage/api/rules"), (Method::OPTIONS, "/mirage/api/status"), (Method::GET, "/mirage/api/nope"), (Method::GET, "/mirage/api")] {
-        let status = h.control(method, path).send().await.unwrap().status();
-        assert!(status == 404 || status == 405, "{path}: {status}");
+    for (method, path) in [
+        (Method::PUT, "/mirage/api/rules"),
+        (Method::OPTIONS, "/mirage/api/status"),
+        (Method::GET, "/mirage/api/nope"),
+        (Method::GET, "/mirage/api"),
+        (Method::GET, "/mirage/api/"),
+        (Method::POST, "/mirage/api/"),
+    ] {
+        let resp = h.control(method.clone(), path).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "{path}");
+        // A method a path lacks is a plain 404 too: no list of the methods it has.
+        assert!(!resp.headers().contains_key("allow"), "{path}");
+        assert_eq!(resp.json::<Value>().await.unwrap(), json!({"error": format!("no control route {method} {path}")}));
     }
     let no_token = h.client.put(h.url("/mirage/api/rules")).header("x-mirage-token", "").send().await.unwrap();
     assert_eq!(no_token.status(), 401);
+    assert!(!no_token.headers().contains_key("allow"));
+    for path in ["/mirage/api/", "/mirage/api"] {
+        assert_eq!(h.client.get(h.url(path)).send().await.unwrap().status(), 401, "{path}");
+    }
     assert!(h.upstream.requests().is_empty());
     let missing = h.control(Method::DELETE, "/mirage/api/rules/deadbeef").send().await.unwrap();
     assert_eq!(missing.status(), 404);

@@ -16,6 +16,7 @@ hudsucker.workspace = true
 indexmap.workspace = true
 mirage-core.workspace = true
 mirage-model.workspace = true
+percent-encoding.workspace = true
 rand.workspace = true
 # aws_lc_rs: RSA key generation for a new CA; x509-parser: loading an existing CA certificate.
 rcgen = { workspace = true, features = ["pem", "x509-parser", "aws_lc_rs"] }
@@ -27,6 +28,7 @@ sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
+tower.workspace = true
 tracing.workspace = true
 url.workspace = true
 webpki-root-certs.workspace = true

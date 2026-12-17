@@ -504,6 +504,28 @@ async fn a_turn_can_wait_for_the_real_pages_still_being_recorded_into_its_web() 
     assert_eq!(world.events().iter().map(|e| e.target.as_str()).collect::<Vec<_>>(), [real]);
 }
 
+/// A session id is percent-decoded from its path segment, so an id holding `+`, `=` or `&` (a
+/// client may name its conversation with any string) reads its own conversation, sent as it is or
+/// encoded as `mirage mcp` sends it. Form decoding read `a+b` as `a b`, and `a=b` and `a&b` as `a`.
+#[tokio::test]
+async fn a_session_id_in_the_path_reads_that_conversation() {
+    let ids = ["a", "a b", "a+b", "a=b", "a&b"];
+    let h = harness(ids.iter().map(|_| raw(200, b"{}")).collect()).await;
+    for id in ids {
+        let body = json!({"model": "m", "tools": [{"name": "x", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": format!("I am {id}")}]});
+        h.post(&body, on("c", id)).await;
+    }
+    for (segment, id) in [("a%20b", "a b"), ("a+b", "a+b"), ("a%2Bb", "a+b"), ("a=b", "a=b"), ("a%3Db", "a=b"), ("a&b", "a&b"), ("a%26b", "a&b")] {
+        for view in ["messages", "history"] {
+            let turns: Value = h.control(Method::GET, &format!("/mirage/api/sessions/{segment}/{view}")).send().await.unwrap().json().await.unwrap();
+            assert_eq!(turns, json!([{"role": "user", "text": format!("I am {id}")}]), "{segment}/{view}");
+        }
+    }
+    let empty = h.control(Method::GET, "/mirage/api/sessions//messages").send().await.unwrap();
+    assert_eq!(empty.status(), 404);
+    assert_eq!(empty.json::<Value>().await.unwrap(), json!({"error": "no control route GET /mirage/api/sessions//messages"}));
+}
+
 #[tokio::test]
 async fn an_operator_reads_a_conversation_and_is_refused_from_inside_a_test() {
     let h = harness(searched()).await;

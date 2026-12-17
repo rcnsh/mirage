@@ -12,13 +12,16 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
+use axum::middleware::{self, Next};
 use axum::response::Response;
+use axum::routing::{delete, get};
 use futures::{FutureExt, StreamExt};
 use http::request::Parts;
-use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use mirage_core::Variant;
 use serde::Serialize;
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 use crate::clientenv::CONNECTION_PREFIX;
 use crate::clientfetch::Tap;
@@ -30,9 +33,23 @@ use crate::webtools;
 const DROP_REQUEST: [&str; 10] = ["host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection", SESSION_HEADER, TOKEN_HEADER, CALLER_HEADER];
 const DROP_RESPONSE: [&str; 4] = ["connection", "keep-alive", "transfer-encoding", "upgrade"];
 
-/// The gateway's routes: everything goes through one handler, which keeps `/mirage/api` local.
+/// The control API's path. A request for it or anything under it is the control API's, whatever it
+/// asks for, so nothing under it can reach the upstream.
+const CONTROL: &str = "/mirage/api";
+
+/// The gateway's routes: the control API ([`control_router`]) for every path under [`CONTROL`],
+/// and one handler for everything else.
 pub(crate) fn router(gateway: Arc<Gateway>) -> Router {
-    Router::new().fallback(entry).with_state(gateway)
+    let control = control_router(gateway.clone());
+    Router::new()
+        .fallback(move |State(gw): State<Arc<Gateway>>, req: Request| async move {
+            let path = req.uri().path();
+            if path == CONTROL || path.strip_prefix(CONTROL).is_some_and(|rest| rest.starts_with('/')) {
+                return control_call(control, req).await;
+            }
+            entry(gw, req).await
+        })
+        .with_state(gateway)
 }
 
 fn json_response(status: u16, body: &impl Serialize) -> Response {
@@ -43,11 +60,7 @@ fn unreachable(upstream: &str, e: &reqwest::Error) -> Value {
     json!({"type": "error", "error": {"type": "api_error", "message": format!("mirage gateway can't reach {upstream}: {e:?}")}})
 }
 
-async fn entry(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
-    let path = req.uri().path();
-    if path == "/mirage/api" || path.starts_with("/mirage/api/") {
-        return control(&gw, req).await;
-    }
+async fn entry(gw: Arc<Gateway>, req: Request) -> Response {
     let (mut parts, body) = req.into_parts();
     if let Err(resp) = connection_from_path(&mut parts) {
         return resp;
@@ -297,7 +310,38 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-async fn control(gw: &Arc<Gateway>, req: Request) -> Response {
+/// The control API: the token and caller checks run first on every request ([`guard`]), and one a
+/// route doesn't answer (another path, or another method) gets a 404 here. `get` routes answer
+/// `HEAD` too.
+fn control_router(gw: Arc<Gateway>) -> Router {
+    Router::new()
+        .route("/mirage/api/status", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.status()) }))
+        .route("/mirage/api/sessions", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.sessions()) }))
+        .route("/mirage/api/sessions/{id}/messages", get(session_messages))
+        .route("/mirage/api/sessions/{id}/history", get(session_history))
+        .route("/mirage/api/rules", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.rules()) }).post(arm).delete(disarm_all))
+        .route("/mirage/api/rules/{id}", delete(disarm_one))
+        .route("/mirage/api/connections", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.connections()) }).post(add_connection))
+        .route("/mirage/api/connections/{name}", delete(remove_connection))
+        .route("/mirage/api/events", get(events))
+        .fallback(no_route)
+        .method_not_allowed_fallback(no_route)
+        .layer(middleware::from_fn_with_state(gw.clone(), guard))
+        .with_state(gw)
+}
+
+/// A request under [`CONTROL`], answered by the control API's router.
+async fn control_call(control: Router, req: Request) -> Response {
+    let Ok(mut resp) = control.oneshot(req).await;
+    // Axum lists the methods a path has on a method it lacks; the control API answers that with a
+    // plain 404, and tells a caller without the token nothing about its routes.
+    resp.headers_mut().remove(http::header::ALLOW);
+    resp
+}
+
+/// The token, then the caller: a request without the token learns nothing else, and an operator
+/// on a connection under test learns nothing of the test.
+async fn guard(State(gw): State<Arc<Gateway>>, req: Request, next: Next) -> Response {
     let given = req.headers().get(TOKEN_HEADER).map(HeaderValue::as_bytes).unwrap_or_default();
     if !constant_time_eq(given, gw.token().as_bytes()) {
         let error = format!("missing or wrong {TOKEN_HEADER}: use the token the gateway started with ({}, or MIRAGE_TOKEN if it was set)", gw.token_path().display());
@@ -308,74 +352,95 @@ async fn control(gw: &Arc<Gateway>, req: Request) -> Response {
     {
         return json_response(403, &json!({"error": format!("{caller} is a connection under test: the control API isn't reachable from inside a test")}));
     }
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let query = req.uri().query().unwrap_or_default().to_string();
-    let read = method == Method::GET || method == Method::HEAD;
-    match (path.as_str(), &method) {
-        ("/mirage/api/status", _) if read => json_response(200, &gw.status()),
-        ("/mirage/api/sessions", _) if read => json_response(200, &gw.sessions()),
-        ("/mirage/api/rules", _) if read => json_response(200, &gw.rules()),
-        ("/mirage/api/rules", &Method::POST) => {
-            let raw = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap_or_default();
-            match blocking(gw, move |gw| arm_from(gw, &raw)).await {
-                Ok(rule) => json_response(201, &rule),
-                Err(e) => json_response(400, &json!({"error": e})),
-            }
-        }
-        ("/mirage/api/rules", &Method::DELETE) => json_response(200, &json!({"removed": blocking(gw, |gw| gw.disarm(None)).await})),
-        ("/mirage/api/connections", _) if read => json_response(200, &gw.connections()),
-        ("/mirage/api/connections", &Method::POST) => {
-            let raw = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap_or_default();
-            let name = serde_json::from_slice::<Value>(&raw).ok().and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string));
-            let Some(name) = name else { return json_response(400, &json!({"error": "the body must be {\"name\": connection name}"})) };
-            match blocking(gw, move |gw| gw.add_connection(&name)).await {
-                Ok(c) => json_response(201, &c),
-                Err(e) => json_response(400, &json!({"error": e.0})),
-            }
-        }
-        (p, _) if read && p.strip_prefix("/mirage/api/sessions/").and_then(|r| r.strip_suffix("/messages")).is_some_and(|id| !id.is_empty() && !id.contains('/')) => {
-            let id = &p["/mirage/api/sessions/".len()..p.len() - "/messages".len()];
-            let id = url::form_urlencoded::parse(id.as_bytes()).next().map_or_else(|| id.to_string(), |(k, _)| k.into_owned());
-            match gw.transcript(&id) {
-                Some(turns) => json_response(200, &turns),
-                None => json_response(404, &json!({"error": format!("no session {id}")})),
-            }
-        }
-        (p, _) if read && p.strip_prefix("/mirage/api/sessions/").and_then(|r| r.strip_suffix("/history")).is_some_and(|id| !id.is_empty() && !id.contains('/')) => {
-            let id = &p["/mirage/api/sessions/".len()..p.len() - "/history".len()];
-            let id = url::form_urlencoded::parse(id.as_bytes()).next().map_or_else(|| id.to_string(), |(k, _)| k.into_owned());
-            match gw.history(&id) {
-                Some(Ok(turns)) => json_response(200, &turns),
-                // A message neither the user's nor the assistant's: no history holds it.
-                Some(Err(e)) => json_response(422, &json!({"error": e.to_string()})),
-                None => json_response(404, &json!({"error": format!("no session {id}")})),
-            }
-        }
-        (p, &Method::DELETE) if p.strip_prefix("/mirage/api/connections/").is_some_and(|n| !n.is_empty() && !n.contains('/')) => {
-            let name = p["/mirage/api/connections/".len()..].to_string();
-            let named = name.clone();
-            if !blocking(gw, move |gw| gw.remove_connection(&named)).await {
-                return json_response(404, &json!({"error": format!("no connection {name}")}));
-            }
-            json_response(200, &json!({"removed": 1}))
-        }
-        ("/mirage/api/events", _) if read => {
-            let session = url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "session").map(|(_, v)| v.into_owned());
-            json_response(200, &gw.web_log(session.as_deref()))
-        }
-        (p, &Method::DELETE) if p.strip_prefix("/mirage/api/rules/").is_some_and(|id| !id.is_empty() && !id.contains('/')) => {
-            let id = p["/mirage/api/rules/".len()..].to_string();
-            let rule = id.clone();
-            let removed = blocking(gw, move |gw| gw.disarm(Some(&rule))).await;
-            if removed == 0 {
-                return json_response(404, &json!({"error": format!("no rule {id}")}));
-            }
-            json_response(200, &json!({"removed": 1}))
-        }
-        // Anything else under the control prefix stays here; it must never reach the upstream.
-        _ => json_response(404, &json!({"error": format!("no control route {method} {path}")})),
+    next.run(req).await
+}
+
+/// Anything else under the control prefix stays here; it must never reach the upstream.
+async fn no_route(method: Method, uri: Uri) -> Response {
+    json_response(404, &json!({"error": format!("no control route {method} {}", uri.path())}))
+}
+
+/// The path segment at `index` (0 is the empty one before the first `/`), as the client sent it.
+/// Routing matched it, so it is there.
+fn raw_segment(uri: &Uri, index: usize) -> String {
+    uri.path().split('/').nth(index).unwrap_or_default().to_owned()
+}
+
+/// A session id from its path segment (`/mirage/api/sessions/{id}/…`), percent-decoded: a session
+/// id is any string a client names its conversation with, and `mirage mcp` percent-encodes it.
+/// `None` for an empty segment, which names no session and no route.
+fn session_id(uri: &Uri) -> Option<String> {
+    let raw = raw_segment(uri, 4);
+    (!raw.is_empty()).then(|| percent_encoding::percent_decode_str(&raw).decode_utf8_lossy().into_owned())
+}
+
+async fn session_messages(State(gw): State<Arc<Gateway>>, method: Method, uri: Uri) -> Response {
+    let Some(id) = session_id(&uri) else { return no_route(method, uri).await };
+    match gw.transcript(&id) {
+        Some(turns) => json_response(200, &turns),
+        None => json_response(404, &json!({"error": format!("no session {id}")})),
     }
+}
+
+async fn session_history(State(gw): State<Arc<Gateway>>, method: Method, uri: Uri) -> Response {
+    let Some(id) = session_id(&uri) else { return no_route(method, uri).await };
+    match gw.history(&id) {
+        Some(Ok(turns)) => json_response(200, &turns),
+        // A message neither the user's nor the assistant's: no history holds it.
+        Some(Err(e)) => json_response(422, &json!({"error": e.to_string()})),
+        None => json_response(404, &json!({"error": format!("no session {id}")})),
+    }
+}
+
+async fn arm(State(gw): State<Arc<Gateway>>, body: Body) -> Response {
+    let raw = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
+    match blocking(&gw, move |gw| arm_from(gw, &raw)).await {
+        Ok(rule) => json_response(201, &rule),
+        Err(e) => json_response(400, &json!({"error": e})),
+    }
+}
+
+async fn disarm_all(State(gw): State<Arc<Gateway>>) -> Response {
+    json_response(200, &json!({"removed": blocking(&gw, |gw| gw.disarm(None)).await}))
+}
+
+/// A rule id as the path has it: ids are hex, so nothing in one is encoded.
+async fn disarm_one(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
+    // `/mirage/api/rules/{id}`
+    let id = raw_segment(&uri, 4);
+    let rule = id.clone();
+    if blocking(&gw, move |gw| gw.disarm(Some(&rule))).await == 0 {
+        return json_response(404, &json!({"error": format!("no rule {id}")}));
+    }
+    json_response(200, &json!({"removed": 1}))
+}
+
+async fn add_connection(State(gw): State<Arc<Gateway>>, body: Body) -> Response {
+    let raw = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
+    let name = serde_json::from_slice::<Value>(&raw).ok().and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string));
+    let Some(name) = name else { return json_response(400, &json!({"error": "the body must be {\"name\": connection name}"})) };
+    match blocking(&gw, move |gw| gw.add_connection(&name)).await {
+        Ok(c) => json_response(201, &c),
+        Err(e) => json_response(400, &json!({"error": e.0})),
+    }
+}
+
+/// A connection name as the path has it: a saved name needs no encoding
+/// ([`crate::clientenv::check_session`]).
+async fn remove_connection(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
+    // `/mirage/api/connections/{name}`
+    let name = raw_segment(&uri, 4);
+    let named = name.clone();
+    if !blocking(&gw, move |gw| gw.remove_connection(&named)).await {
+        return json_response(404, &json!({"error": format!("no connection {name}")}));
+    }
+    json_response(200, &json!({"removed": 1}))
+}
+
+async fn events(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
+    let query = uri.query().unwrap_or_default();
+    let session = url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "session").map(|(_, v)| v.into_owned());
+    json_response(200, &gw.web_log(session.as_deref()))
 }
 
 /// Runs a control change on a blocking thread: arming loads an environment, and every change
