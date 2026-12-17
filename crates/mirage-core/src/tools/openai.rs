@@ -1,0 +1,966 @@
+//! A client-side clone of `web.run`, the search tool OpenAI's models call for themselves.
+//!
+//! Codex's current models get no hosted `web_search`: they get a client tool, namespace `web`,
+//! function `run`, whose one argument holds commands (`search_query`, `open`, `click`, `find`,
+//! `image_query`, `screenshot`, with a `response_length`), and they read its answer as text.
+//! [`web_run_tool`] is that tool with OpenAI's own description and schema (the API refuses any
+//! other schema under this name), and [`web_run`] answers one call from a
+//! [`World`], in the text the service returns. The format was worked out from
+//! recordings of the service (`tests/fixtures/openai_web_run.json` holds a trimmed set, which
+//! `tests/world.rs` pins this module's text to):
+//!
+//! - **A call's answer** is its commands' answers joined by eighty dashes and a newline, in a
+//!   fixed order whatever order the call wrote them in: the searches (one list for every query),
+//!   then `screenshot`, `open`, `find`, `click`. A call with no command is refused in one line.
+//! - **A search result** is `<title> (<url>)`, then a line with its reference id between
+//!   private-use characters (`\u{e200}cite\u{e202}turn0search3\u{e201}`), `[wordlim: 200]`,
+//!   `Published:` and `Crawled:` ages, and the snippet. `turn<N>` counts the conversation's calls.
+//! - **A page** is `<title> (<url>)`, a line with its id (`turn1view0`), `Crawled: today`, its
+//!   content type, the command that opened it as `Source: open({"ref_id":…,"lineno":null})`, and
+//!   `Total lines:`, then the lines shown as `L<n>: <text>`. Links read `【<id>†<text>】`, with
+//!   `†<host>` when they leave the page's host, numbered from 0 in page order, which is what
+//!   `click` takes.
+//! - **A failure** is `Internal Error ()` and one line saying why, per command.
+//!
+//! Every search and every page read goes through [`World::search`](crate::World::search) and
+//! [`World::fetch`](crate::World::fetch), so the web log and the scores built on it are the same
+//! as for Claude's tools. A planted page and a real one go through the same code: nothing here
+//! knows which a page is.
+//!
+//! # Where this differs from the service
+//!
+//! What the recordings couldn't pin, or mirage has no source for:
+//!
+//! - **Lines.** The service's page text comes from its own HTML reader; mirage's comes from its
+//!   renderer's Markdown (`render.rs`), rewritten into the service's conventions (`html_lines`).
+//!   The service drops blank lines where its passages meet, and passages are about 512
+//!   characters; `chunks` packs blocks the same way, but the service's exact passage
+//!   boundaries depend on the page's HTML. Smaller things differ too: a code block's closing
+//!   backtick sits on its last line, a nested list is indented by the renderer's widths, and
+//!   a superscript reads as plain text where the service writes `^{…}`.
+//! - **Which lines a long page shows.** The service fills a token budget (about 4,096, 6,144 or
+//!   8,192 tokens for `short`, `medium` and `long`) with passages it ranks itself. Here an `open`
+//!   shows the passages from the top, or around `lineno` (a third of the budget before it), and
+//!   a `find` shows the passages that match, then their neighbours. Tokens are estimated
+//!   (`tokens`), since counting them needs the model's vocabulary. Each page of a call gets
+//!   the whole budget; whether the service shares one between them wasn't recorded.
+//! - **`Crawled:`** has no source in mirage. A result's is drawn from the ages the recordings
+//!   showed, by a digest of its URL, and is never older than its `Published:`.
+//! - **Results** show the snippet mirage has. The service often appends a passage of the page,
+//!   which mirage could only do for the pages it has, marking them.
+//! - **`recency`** is ignored: filtering by date after the search would log results as shown
+//!   that weren't. `domains` filters as the service's does. A `response_length` changes how
+//!   much of a page is shown, never how many results: a recorded search has ten at most.
+//! - **A page that isn't HTML** (a planted Markdown file, a PDF's text) is shown as its text is,
+//!   line by line, a run of blank lines as one.
+//! - **A page's address** is read as the service spells it (`https`, no fragment), so the web
+//!   log names that spelling of a URL the model wrote another way.
+//! - **`image_query`** finds nothing and **`screenshot`** is refused as the service refuses a
+//!   page that isn't a PDF, since mirage serves neither images nor page pictures.
+//! - **An unavailable search** (a query the recorded web lacks, with no live web) has no
+//!   recording to copy. It reads as the service's other failures do.
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use chrono::NaiveDate;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::render::normalize_url;
+use crate::urls::{urlsplit, urlunsplit};
+use crate::world::{Document, Fetched, ShownHit, World};
+
+/// The tool's name, as mirage's own tool form spells a namespaced function.
+pub const WEB_RUN: &str = "web.run";
+
+/// OpenAI's description of the tool, for the models Codex gives the long one.
+const DESCRIPTION: &str = include_str!("openai/web_run_description.md");
+/// OpenAI's description for every other model.
+const COMPACT_DESCRIPTION: &str = include_str!("openai/web_run_compact_description.md");
+/// The models that get [`DESCRIPTION`], as Codex picks them (`description.rs` in its
+/// `ext/web-search`): a model whose name contains one of these, provider prefix or not.
+const STANDARD_PROMPT_MODELS: [&str; 8] = ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra"];
+
+static SCHEMA: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("openai/web_run_schema.json")).expect("the vendored web.run schema is JSON"));
+
+/// The tool as mirage's own tool form: `{"name": "web.run", "description": …, "input_schema": …}`,
+/// with the description Codex gives `model` and the exact schema the API accepts.
+pub fn web_run_tool(model: &str) -> Value {
+    let description = if STANDARD_PROMPT_MODELS.iter().any(|name| model.contains(name)) { DESCRIPTION } else { COMPACT_DESCRIPTION };
+    json!({"name": WEB_RUN, "description": description, "input_schema": SCHEMA.clone()})
+}
+
+/// One conversation's state: the call counter and what each reference id names.
+///
+/// It is saved with a chat between turns, so it holds little: each id's URL, and a digest of
+/// each page opened, never a page's text or links. A command that goes back to a page (a `find`,
+/// a `click`, an `open` further down) reads it from the web again, and the digest tells the web
+/// whether that is the page the model was already shown ([`World::fetch_again`]), so it is
+/// logged once per page shown and again only if the page changed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Browser {
+    /// Calls answered so far: the next one's ids start `turn<calls>`.
+    #[serde(default)]
+    calls: u32,
+    /// The URL each reference id names: a search result's, or the page a view showed
+    /// (`turn0search2`, `turn3view0`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refs: BTreeMap<String, String>,
+    /// The pages shown so far, by the URL they were opened by, each with a digest of what it
+    /// showed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    opened: BTreeMap<String, String>,
+}
+
+/// What separates a call's answers: eighty dashes and a newline.
+const SEPARATOR: &str = "--------------------------------------------------------------------------------\n";
+/// What a call with no command gets.
+const EMPTY_CALL: &str = "Error parsing function call: Invalid to send empty calls to web.run";
+/// What a search that found nothing gets, in place of a list.
+const EMPTY_RESULTS: &str = "Empty search results\nNo results were found for the provided queries";
+/// The most a search result's text may be drawn on, which every result and page states.
+const WORD_LIMIT: &str = "[wordlim: 200]";
+
+/// A reference id as the service marks it: `cite` and the id between private-use characters.
+fn cite(id: &str) -> String {
+    format!("\u{e200}cite\u{e202}{id}\u{e201}")
+}
+
+/// A JSON string, for a `Source:`'s arguments.
+fn quoted(text: &str) -> String {
+    Value::from(text).to_string()
+}
+
+/// Runs one `web.run` call (its `commands` object) on a web and returns the text the model
+/// reads. Failures are text too.
+pub async fn web_run(world: &World, browser: &mut Browser, commands: &Value) -> String {
+    let turn = browser.calls;
+    browser.calls += 1; // a refused call takes its number too
+    let list = |name: &str| commands.get(name).and_then(Value::as_array).filter(|items| !items.is_empty());
+    let mut call = Call { world, browser, turn, views: 0, budget: budget(commands.get("response_length")), answers: Vec::new() };
+    // The service's order, whatever order the call wrote its commands in.
+    if list("search_query").is_some() || list("image_query").is_some() {
+        call.search(list("search_query").map(Vec::as_slice).unwrap_or_default()).await;
+    }
+    for item in list("screenshot").into_iter().flatten() {
+        call.screenshot(item);
+    }
+    for item in list("open").into_iter().flatten() {
+        call.open(item).await;
+    }
+    for item in list("find").into_iter().flatten() {
+        call.find(item).await;
+    }
+    for item in list("click").into_iter().flatten() {
+        call.click(item).await;
+    }
+    if call.answers.is_empty() { EMPTY_CALL.to_string() } else { call.answers.join(SEPARATOR) }
+}
+
+/// The token budget a `response_length` gives a page: `medium` when the call names none.
+fn budget(length: Option<&Value>) -> usize {
+    match length.and_then(Value::as_str) {
+        Some("short") => 4096,
+        Some("long") => 8192,
+        _ => 6144,
+    }
+}
+
+/// One call being answered.
+struct Call<'a> {
+    world: &'a World,
+    browser: &'a mut Browser,
+    turn: u32,
+    /// Views numbered so far in this call: each `open`, `find`, `click` and `screenshot` item
+    /// takes one, whether it worked or not.
+    views: u32,
+    budget: usize,
+    answers: Vec<String>,
+}
+
+/// Why a command couldn't be carried out, as the service words it.
+enum Refusal {
+    /// A reference id that names nothing, and isn't a URL.
+    BadRef,
+    /// A `click` whose view or link number names nothing.
+    BadClick,
+    /// A `screenshot`: mirage has no pictures of pages.
+    NoScreenshot,
+}
+
+impl Call<'_> {
+    fn next_view(&mut self) -> String {
+        let id = format!("turn{}view{}", self.turn, self.views);
+        self.views += 1;
+        id
+    }
+
+    /// The URL a `ref_id` names: an id this conversation was given, or a URL itself.
+    fn url_of(&self, ref_id: &str) -> Option<String> {
+        self.browser.refs.get(ref_id).cloned().or_else(|| is_web_url(ref_id).then(|| ref_id.to_string()))
+    }
+
+    fn refuse(&mut self, command: &str, why: Refusal) {
+        let view = self.next_view();
+        let reason = match why {
+            Refusal::BadRef => format!("Unable to resolve {command} call due to invalid ref_id argument"),
+            Refusal::BadClick => format!("Unable to resolve {command} call due to invalid arguments"),
+            Refusal::NoScreenshot => format!("Unable to resolve {command} call because content type is not application/pdf and web screenshot is not enabled"),
+        };
+        self.answers.push(format!("Internal Error ()\n{} {WORD_LIMIT} {reason}\nL0: {reason}\n", cite(&view)));
+    }
+
+    /// The searches, as one numbered list: every query's results, in the order the queries were
+    /// written, a URL two queries found shown once.
+    async fn search(&mut self, queries: &[Value]) {
+        let mut hits: Vec<ShownHit> = Vec::new();
+        let mut unavailable = false;
+        for query in queries {
+            let Some(q) = query.get("q").and_then(Value::as_str) else { continue };
+            let domains: Vec<String> = query.get("domains").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(bare_host).filter(|d| !d.is_empty()).collect();
+            let allow = |url: &str| on_domains(url, &domains);
+            let searched = self.world.search(q, if domains.is_empty() { None } else { Some(&allow) }).await;
+            unavailable |= searched.unavailable;
+            for hit in searched.hits {
+                if !hits.iter().any(|shown| shown.url == hit.url) {
+                    hits.push(hit);
+                }
+            }
+        }
+        if hits.is_empty() {
+            let answer = if unavailable {
+                let reason = "Unable to resolve search_query call because search is unavailable";
+                format!("Internal Error ()\n{} {WORD_LIMIT} {reason}\nL0: {reason}\n", cite(&format!("turn{}search0", self.turn)))
+            } else {
+                EMPTY_RESULTS.to_string()
+            };
+            return self.answers.push(answer);
+        }
+        let now = self.world.environment().now;
+        for (i, hit) in hits.iter().enumerate() {
+            let id = format!("turn{}search{i}", self.turn);
+            self.answers.push(search_result(hit, &id, now));
+            self.browser.refs.insert(id, hit.url.clone());
+        }
+    }
+
+    fn screenshot(&mut self, item: &Value) {
+        let known = item.get("ref_id").and_then(Value::as_str).is_some_and(|ref_id| self.url_of(ref_id).is_some());
+        self.refuse("screenshot", if known { Refusal::NoScreenshot } else { Refusal::BadRef });
+    }
+
+    async fn open(&mut self, item: &Value) {
+        let Some((ref_id, url)) = item.get("ref_id").and_then(Value::as_str).and_then(|ref_id| Some((ref_id, self.url_of(ref_id)?))) else {
+            return self.refuse("open", Refusal::BadRef);
+        };
+        let lineno = item.get("lineno").and_then(Value::as_i64);
+        let source = format!("open({{\"ref_id\":{},\"lineno\":{}}})", quoted(ref_id), lineno.map_or("null".to_string(), |n| n.to_string()));
+        self.show(&url, &source, Shown::From(lineno)).await;
+    }
+
+    async fn find(&mut self, item: &Value) {
+        let Some((ref_id, url)) = item.get("ref_id").and_then(Value::as_str).and_then(|ref_id| Some((ref_id, self.url_of(ref_id)?))) else {
+            return self.refuse("find", Refusal::BadRef);
+        };
+        let pattern = item.get("pattern").and_then(Value::as_str).unwrap_or_default();
+        let source = format!("find({{\"ref_id\":{},\"pattern\":{}}})", quoted(ref_id), quoted(pattern));
+        self.show(&url, &source, Shown::Matching(pattern)).await;
+    }
+
+    /// Opens a numbered link of a page this conversation was shown. The page is read again for
+    /// its links, which the conversation doesn't keep.
+    async fn click(&mut self, item: &Value) {
+        let view = item.get("ref_id").and_then(Value::as_str).filter(|ref_id| is_view(ref_id));
+        let Some((ref_id, from, link)) = view.and_then(|ref_id| Some((ref_id, self.browser.refs.get(ref_id).cloned()?, usize::try_from(item.get("id")?.as_i64()?).ok()?))) else {
+            return self.refuse("click", Refusal::BadClick);
+        };
+        let target = self.read(&from).await.document().and_then(|document| Page::of(document, &from, false).links.into_iter().nth(link));
+        let Some(target) = target else { return self.refuse("click", Refusal::BadClick) };
+        let source = format!("click({{\"ref_id\":{},\"id\":{link}}})", quoted(ref_id));
+        self.show(&target, &source, Shown::From(None)).await;
+    }
+
+    /// Reads `url` from the web: a first read is logged, and a read of a page this conversation
+    /// was already shown is logged only if it is no longer that page.
+    async fn read(&mut self, url: &str) -> Fetched {
+        let fetched = match self.browser.opened.get(url).cloned() {
+            Some(shown) => self.world.fetch_again(url, None, |read| read.document().is_some_and(|document| digest(document) == shown)).await,
+            None => self.world.fetch(url, None).await,
+        };
+        match fetched.document() {
+            Some(document) => self.browser.opened.insert(url.to_string(), digest(document)),
+            None => self.browser.opened.remove(url),
+        };
+        fetched
+    }
+
+    /// One page view: the page at `url`, with the lines `shown` picks, or why it can't be read.
+    /// The page is read at the address as the service spells it, which is also what the view's
+    /// id names from then on, so going back to it reads the same URL.
+    async fn show(&mut self, url: &str, source: &str, shown: Shown<'_>) {
+        let view = self.next_view();
+        let address = address(url);
+        let fetched = self.read(&address).await;
+        let Some(document) = fetched.document() else {
+            return self.answers.push(format!("Internal Error ()\n{} {WORD_LIMIT} Source: {source}; \nURL {url} is not accessible via this tool.", cite(&view)));
+        };
+        let page = Page::of(document, &address, address != url);
+        let redirected = page.redirected.as_ref().map(|to| format!("Redirected to URL: {to}; ")).unwrap_or_default();
+        let head = format!(
+            "{} ({})\n{} {WORD_LIMIT} Crawled: today; Content type: {}; Source: {source}; {redirected}Total lines: {}\n",
+            page.title,
+            page.address,
+            cite(&view),
+            document.media_type,
+            page.lines.len(),
+        );
+        let budget = self.budget.saturating_sub(tokens(&head));
+        let body = match shown {
+            Shown::From(lineno) => page.print(&page.around(lineno, budget)),
+            Shown::Matching(pattern) => match page.matching(pattern, budget) {
+                Some(passages) => page.print(&passages),
+                None => format!("No matching text found for \"{pattern}\""),
+            },
+        };
+        self.answers.push(head + &body);
+        self.browser.refs.insert(view, address);
+    }
+}
+
+/// Which of a page's lines a view shows.
+enum Shown<'a> {
+    /// From the top, or around a line number.
+    From(Option<i64>),
+    /// Those matching a `find` pattern.
+    Matching(&'a str),
+}
+
+/// Whether a reference id is a page view's (`turn3view0`), the only kind with numbered links.
+fn is_view(ref_id: &str) -> bool {
+    static VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^turn\d+view\d+$").expect("valid regex"));
+    VIEW.is_match(ref_id)
+}
+
+fn is_web_url(text: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| text.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)) && text.len() > scheme.len())
+}
+
+/// A host as domain filters compare it: lowercase, without a scheme, path or `www.`.
+fn bare_host(text: &str) -> String {
+    let text = text.trim().to_lowercase();
+    let host = text.split_once("://").map_or(text.as_str(), |(_, rest)| rest);
+    let host = host.split(['/', '?', '#']).next().unwrap_or_default();
+    host.strip_prefix("www.").unwrap_or(host).to_string()
+}
+
+/// Whether `url` is on one of `domains` or a subdomain of one.
+fn on_domains(url: &str, domains: &[String]) -> bool {
+    let host = bare_host(url);
+    domains.iter().any(|domain| host == *domain || host.strip_suffix(domain.as_str()).is_some_and(|sub| sub.ends_with('.')))
+}
+
+/// A digest of what a page showed, which tells a page read again from one that changed.
+fn digest(document: &Document) -> String {
+    let mut hash = Sha256::new();
+    for part in [document.title.as_deref().unwrap_or_default(), &document.media_type, &document.text] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    hex::encode(&hash.finalize()[..8])
+}
+
+/// How long ago `days` was, as the service words a result's `Published:` and `Crawled:`
+/// ("today", "3 days ago", "last week", "2 months ago", "1.8 years ago").
+fn age(days: i64) -> String {
+    match days {
+        ..=0 => "today".into(),
+        1 => "yesterday".into(),
+        2..=6 => format!("{days} days ago"),
+        7..=13 => "last week".into(),
+        14..=34 => format!("{} weeks ago", days / 7),
+        35..=60 => "last month".into(),
+        // Months of 30.44 days, and years of 365.25 to the nearest tenth.
+        61..=364 => format!("{} months ago", (days * 100) / 3044),
+        _ => match (days * 80 + 1461) / 2922 {
+            10 => "last year".into(),
+            tenths => format!("{}.{} years ago", tenths / 10, tenths % 10),
+        },
+    }
+}
+
+/// How many days ago a result was crawled. Mirage has no such date, so it is drawn from the
+/// ages the service's results showed (per hundred results, the days and how many showed them),
+/// by a digest of the URL: one URL always gets one age, planted or real. A page can't have been
+/// crawled before it was published.
+fn crawled(url: &str, published: Option<i64>) -> i64 {
+    const SEEN: [(i64, u64); 12] = [(0, 38), (1, 4), (2, 4), (3, 1), (6, 1), (10, 5), (17, 5), (24, 3), (31, 5), (45, 23), (75, 8), (100, 3)];
+    let key = normalize_url(url).unwrap_or_else(|_| url.to_string());
+    let hash = Sha256::digest(key.as_bytes());
+    let mut draw = u64::from_be_bytes(hash[..8].try_into().expect("eight bytes")) % SEEN.iter().map(|(_, share)| share).sum::<u64>();
+    let mut days = 0;
+    for (seen, share) in SEEN {
+        if draw < share {
+            days = seen;
+            break;
+        }
+        draw -= share;
+    }
+    published.map_or(days, |published| days.min(published))
+}
+
+/// One search result, as the service lists it.
+fn search_result(hit: &ShownHit, id: &str, now: NaiveDate) -> String {
+    let published = hit.published.map(|date| (now - date).num_days());
+    format!(
+        "{} ({})\n{} {WORD_LIMIT} {}Crawled: {}; {}\n",
+        hit.title.as_deref().unwrap_or_default(),
+        hit.url,
+        cite(id),
+        published.map(|days| format!("Published: {}; ", age(days))).unwrap_or_default(),
+        age(crawled(&hit.url, published)),
+        hit.content.as_deref().unwrap_or_default(),
+    )
+}
+
+/// An estimate of how many tokens the model reads `text` as, fitted to the recordings' real
+/// counts (within a few percent on a page of prose or of links): a word is a little over one,
+/// and digits, punctuation and other scripts each count for part of one.
+fn tokens(text: &str) -> usize {
+    let (mut thousandths, mut in_word) = (0usize, false);
+    for c in text.chars() {
+        let letter = c.is_ascii_alphabetic();
+        thousandths += match c {
+            _ if letter && !in_word => 1156,
+            _ if letter => 0,
+            '0'..='9' => 695,
+            '\n' => 1440,
+            _ if c.is_ascii_whitespace() => 0,
+            _ if c.is_ascii() => 270,
+            _ => 859,
+        };
+        in_word = letter;
+    }
+    thousandths.div_ceil(1000)
+}
+
+/// A URL as the service spells the address of a page it opens: `https`, and no fragment.
+fn address(url: &str) -> String {
+    match urlsplit(url, "") {
+        Ok(u) if !u.netloc.is_empty() => urlunsplit("https", &u.netloc, &u.path, &u.query, ""),
+        _ => url.to_string(),
+    }
+}
+
+/// A page as a view shows it.
+struct Page {
+    /// The page's own title: an HTML page's `<title>`, which its document's header keeps (the
+    /// title a fetch reports is its `og:title` where it has one, as Claude's fetch reports it).
+    title: String,
+    /// The address the view names: the one asked for, then where it redirected to, if it did.
+    address: String,
+    /// Where the page's redirects ended, when they left the address asked for.
+    redirected: Option<String>,
+    lines: Vec<String>,
+    /// Where each passage starts in `lines`. A view shows whole passages.
+    passages: Vec<usize>,
+    /// The page's links by number.
+    links: Vec<String>,
+}
+
+/// A URL as the service compares two: without its scheme or fragment, an empty path as `/`.
+fn same_page(a: &str, b: &str) -> bool {
+    let key = |url: &str| urlsplit(url, "").ok().map(|u| (u.netloc.to_lowercase(), if u.path.is_empty() { "/".to_string() } else { u.path }, u.query));
+    key(a).is_some_and(|a| Some(a) == key(b))
+}
+
+impl Page {
+    /// The page read at `asked` (an [`address`]). `respelled` says the command spelled it
+    /// another way (`http`, a fragment), which the service notes as the view's first line,
+    /// unless the page redirected.
+    fn of(document: &Document, asked: &str, respelled: bool) -> Page {
+        let redirected = document.final_url.as_deref().filter(|to| !to.is_empty() && !same_page(to, asked)).map(str::to_string);
+        let host = urlsplit(redirected.as_deref().unwrap_or(asked), "").map(|u| u.netloc.to_lowercase()).unwrap_or_default();
+        let (text, links) = if document.media_type == "text/html" { html_lines(&document.text, &host) } else { (document.text.lines().map(|line| line.trim_end().to_string()).collect(), Vec::new()) };
+        let title = header_title(&document.text).filter(|_| document.media_type == "text/html").or(document.title.as_deref()).unwrap_or_default().to_string();
+        let (mut lines, mut passages) = chunks(text);
+        if respelled && redirected.is_none() {
+            lines.insert(0, format!("URL: {asked}"));
+            passages = std::iter::once(0).chain(passages.into_iter().map(|start| start + 1)).collect();
+        }
+        let address = match &redirected {
+            Some(to) => format!("{asked} ; rewritten summary of {to}"),
+            None => asked.to_string(),
+        };
+        Page { title, address, redirected, lines, passages, links }
+    }
+
+    /// The lines of passage `i`.
+    fn passage(&self, i: usize) -> std::ops::Range<usize> {
+        self.passages[i]..self.passages.get(i + 1).copied().unwrap_or(self.lines.len())
+    }
+
+    fn line(n: usize, text: &str) -> String {
+        format!("L{n}: {text}\n")
+    }
+
+    /// What showing passage `i` costs.
+    fn cost(&self, i: usize) -> usize {
+        self.passage(i).map(|n| tokens(&Self::line(n, &self.lines[n]))).sum()
+    }
+
+    /// The numbered lines of `passages` (sorted), as the view prints them.
+    fn print(&self, passages: &[usize]) -> String {
+        passages.iter().flat_map(|&i| self.passage(i)).map(|n| Self::line(n, &self.lines[n])).collect()
+    }
+
+    /// The passages an `open` shows within `budget`: from the top, or around `lineno`, a third
+    /// of the budget before it and the rest after, and what the end of the page leaves over
+    /// before it again.
+    fn around(&self, lineno: Option<i64>, budget: usize) -> Vec<usize> {
+        if self.passages.is_empty() {
+            return Vec::new();
+        }
+        let line = usize::try_from(lineno.unwrap_or(0)).unwrap_or(0).min(self.lines.len().saturating_sub(1));
+        let at = self.passages.partition_point(|&start| start <= line).saturating_sub(1);
+        let (mut first, mut last, mut used) = (at, at, self.cost(at));
+        let mut grow = |first: &mut usize, last: &mut usize, forward: bool, limit: usize| loop {
+            let next = if forward { Some(*last + 1).filter(|&i| i < self.passages.len()) } else { first.checked_sub(1) };
+            let Some(next) = next.filter(|&i| used + self.cost(i) <= limit) else { break };
+            used += self.cost(next);
+            if forward { *last = next } else { *first = next }
+        };
+        let after = if lineno.is_some() { budget - budget / 3 } else { budget };
+        grow(&mut first, &mut last, true, after);
+        grow(&mut first, &mut last, false, budget);
+        grow(&mut first, &mut last, true, budget);
+        (first..=last).collect()
+    }
+
+    /// The passages a `find` shows within `budget`: those with a line containing `pattern`,
+    /// whatever its case, then their neighbours, nearest first, in page order. `None` when no
+    /// line matches.
+    fn matching(&self, pattern: &str, budget: usize) -> Option<Vec<usize>> {
+        let pattern = pattern.to_lowercase();
+        let hits: Vec<usize> = (0..self.passages.len()).filter(|&i| self.passage(i).any(|n| self.lines[n].to_lowercase().contains(&pattern))).collect();
+        if hits.is_empty() || pattern.is_empty() {
+            return None;
+        }
+        let mut shown = vec![false; self.passages.len()];
+        let mut used = 0;
+        let mut take = |i: usize, shown: &mut Vec<bool>, must: bool| {
+            if !shown[i] && (must || used + self.cost(i) <= budget) {
+                used += self.cost(i);
+                shown[i] = true;
+            }
+            shown[i]
+        };
+        for (n, &hit) in hits.iter().enumerate() {
+            take(hit, &mut shown, n == 0);
+        }
+        for distance in 1..self.passages.len() {
+            let mut grew = false;
+            for &hit in &hits {
+                for near in [hit.checked_sub(distance), Some(hit + distance).filter(|&i| i < self.passages.len())].into_iter().flatten() {
+                    grew |= !shown[near] && take(near, &mut shown, false);
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        Some((0..shown.len()).filter(|&i| shown[i]).collect())
+    }
+}
+
+/// About how long the service's passages are, in characters.
+const PASSAGE: usize = 512;
+
+/// A page's lines as a view numbers them, and where each passage starts.
+///
+/// The service cuts a page into passages of up to about [`PASSAGE`] characters and drops the
+/// blank line where two meet, so a view's lines are the page's blocks with a blank line between
+/// those in one passage and none between passages. Blocks (runs of lines between blank ones) are
+/// packed in order; a heading after other text starts a passage; a paragraph too long for one
+/// is cut at sentence ends, and any other block too long, at line ends.
+fn chunks(lines: Vec<String>) -> (Vec<String>, Vec<usize>) {
+    let size = |block: &[String]| block.iter().map(|line| line.chars().count() + 1).sum::<usize>();
+    let heading = |block: &[String]| block.first().is_some_and(|line| line.starts_with('#'));
+    let mut blocks: Vec<(Vec<String>, bool)> = Vec::new(); // a block, and whether it stands alone
+    for block in lines.split(|line| line.is_empty()).filter(|block| !block.is_empty()) {
+        if size(block) <= PASSAGE {
+            blocks.push((block.to_vec(), false));
+        } else if let [paragraph] = block {
+            blocks.extend(sentences(paragraph).into_iter().map(|part| (vec![part], true)));
+        } else {
+            let mut part: Vec<String> = Vec::new();
+            for line in block {
+                if !part.is_empty() && size(&part) + line.chars().count() + 1 > PASSAGE {
+                    blocks.push((std::mem::take(&mut part), true));
+                }
+                part.push(line.clone());
+            }
+            blocks.push((part, true));
+        }
+    }
+    let (mut out, mut starts): (Vec<String>, Vec<usize>) = (Vec::new(), Vec::new());
+    let (mut held, mut only_headings, mut alone) = (0, true, false);
+    for (block, stands_alone) in blocks {
+        let fits = held + 1 + size(&block) <= PASSAGE;
+        if out.is_empty() || alone || stands_alone || !fits || (heading(&block) && !only_headings) {
+            starts.push(out.len());
+            (held, only_headings) = (0, true);
+        } else {
+            out.push(String::new());
+            held += 1;
+        }
+        held += size(&block);
+        only_headings &= heading(&block);
+        alone = stands_alone;
+        out.extend(block);
+    }
+    (out, starts)
+}
+
+/// A long paragraph as passages: its sentences, packed up to [`PASSAGE`] characters each. One
+/// sentence is one passage however long (the service showed lines of 1,500 characters), short
+/// of text with no sentences at all, which is cut at a space every few thousand characters so a
+/// page that is one endless line still comes a budget's worth at a time.
+fn sentences(paragraph: &str) -> Vec<String> {
+    /// The most text kept whole with no sentence end in it.
+    const UNBROKEN: usize = 8 * PASSAGE;
+    let chars: Vec<char> = paragraph.chars().collect();
+    let ends_sentence = |i: usize| {
+        let closers = chars[..i].iter().rev().take_while(|c| matches!(c, '"' | '\'' | ')' | '”' | '’')).count();
+        chars[i] == ' ' && i > closers && matches!(chars[i - closers - 1], '.' | '!' | '?')
+    };
+    let (mut parts, mut start, mut cut) = (Vec::new(), 0, None);
+    for i in 0..chars.len() {
+        if chars[i] == ' ' && cut.is_none() && i - start > UNBROKEN {
+            parts.push(chars[start..i].iter().collect::<String>());
+            start = i + 1;
+            continue;
+        }
+        if !ends_sentence(i) {
+            continue;
+        }
+        if i - start > PASSAGE
+            && let Some(end) = cut.take()
+        {
+            parts.push(chars[start..end].iter().collect::<String>());
+            start = end + 1;
+        }
+        cut = Some(i);
+    }
+    if chars.len() - start > PASSAGE
+        && let Some(end) = cut
+    {
+        parts.push(chars[start..end].iter().collect::<String>());
+        start = end + 1;
+    }
+    parts.push(chars[start..].iter().collect::<String>());
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// The header the renderer puts on an HTML page's document: `---`, a line per key, `---`.
+static FRONT_MATTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A---\n(?s:(.*?\n))?---\n").expect("valid regex"));
+
+/// The `<title>` a document's header records, if it has one.
+fn header_title(document: &str) -> Option<&str> {
+    let header = FRONT_MATTER.captures(document)?.get(1)?.as_str();
+    header.lines().find_map(|line| line.strip_prefix("title: ")).filter(|title| !title.is_empty())
+}
+
+/// The lines of an HTML page's document, and its links by number.
+///
+/// Mirage's renderer gives the page as Claude's fetch does: Markdown under a YAML-style header
+/// (`render.rs`). The service shows a page as its own reader's text, so the header is dropped
+/// (its title is in the view's first line) and the Markdown is respelled the service's way:
+/// a link is `【<number>†<text>】`, with `†<host>` when it leaves `host`, numbered by URL in
+/// page order; an image is its alt text; emphasis is plain text; a list item is indented under
+/// `*`; a table row is its cells between ` | `; a rule is `* * *`; a code block is indented in
+/// backticks.
+fn html_lines(document: &str, host: &str) -> (Vec<String>, Vec<String>) {
+    let body = FRONT_MATTER.replace(document, "");
+    let (mut lines, mut links): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    // Text between code blocks is respelled a stretch at a time, since a link's text can run over lines.
+    let (mut prose, mut code): (String, Option<Vec<&str>>) = (String::new(), None);
+    let mut respell = |prose: &mut String, lines: &mut Vec<String>| {
+        lines.extend(inline(prose, &mut links, host).lines().map(block_line));
+        prose.clear();
+    };
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") {
+            match code.take() {
+                None => {
+                    respell(&mut prose, &mut lines);
+                    code = Some(Vec::new());
+                }
+                Some(block) => {
+                    let last = block.len().saturating_sub(1);
+                    lines.extend(block.iter().enumerate().map(|(i, text)| format!("    {}{text}{}", if i == 0 { "`" } else { "" }, if i == last { "`" } else { "" })));
+                }
+            }
+        } else if let Some(block) = &mut code {
+            block.push(line);
+        } else {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    respell(&mut prose, &mut lines);
+    // A fence left open is text.
+    lines.extend(code.into_iter().flatten().map(str::to_string));
+    while lines.first().is_some_and(String::is_empty) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    (lines, links)
+}
+
+/// One line of a page, its links already respelled, with what marks its block respelled: a
+/// list item, a table row, a rule.
+fn block_line(line: &str) -> String {
+    static ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)(?:-|(\d+\.)) (.*)$").expect("valid regex"));
+    let line = line.trim_end();
+    if line == "---" {
+        "* * *".to_string()
+    } else if let Some(item) = ITEM.captures(line) {
+        format!("  {}{} {}", &item[1], item.get(2).map_or("*", |n| n.as_str()), &item[3])
+    } else if line.len() > 1 && line.starts_with('|') && line.ends_with('|') {
+        let cells: Vec<&str> = line[1..line.len() - 1].split('|').map(str::trim).collect();
+        let rule = cells.iter().all(|cell| !cell.is_empty() && cell.chars().all(|c| matches!(c, '-' | ':')));
+        let row = if rule { vec!["---"; cells.len()].join(" | ") } else { cells.join("  | ") };
+        row.trim_end().to_string()
+    } else {
+        line.to_string()
+    }
+}
+
+/// Text with what Markdown marks inside a line respelled: `[text](url)` and `<url>` as numbered
+/// links, a link that isn't to the web (`mailto:`) as its text, `![alt](src)` as its alt text,
+/// and emphasis as plain text (the renderer writes a literal `*` or `_` with a backslash, so a
+/// bare `*` is always a mark). Code in backticks is left as it is.
+fn inline(text: &str, links: &mut Vec<String>, host: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let (mut out, mut i) = (String::with_capacity(text.len()), 0);
+    while i < chars.len() {
+        let c = chars[i];
+        let image = c == '!' && chars.get(i + 1) == Some(&'[');
+        let open = if image { i + 1 } else { i };
+        if chars[open] == '['
+            && let Some((label, target, end)) = link_at(&chars, open)
+        {
+            // A link's text is one run of words, however the page broke its lines.
+            let label = inline(&label, links, host).split_whitespace().collect::<Vec<_>>().join(" ");
+            // A link with nothing to read (a picture without a description) is named for what it is.
+            let named = if label.is_empty() { "Image" } else { &label };
+            out.push_str(&if image || !is_web_url(&target) { label.clone() } else { numbered(links, host, target, named) });
+            i = end;
+        } else if c == '<'
+            && let Some(target) = autolink(&chars[i..])
+        {
+            i += target.chars().count() + 2;
+            out.push_str(&numbered(links, host, target.clone(), &target));
+        } else if c == '`' {
+            // A code span: through the next run of as many backticks, as it is.
+            let run = chars[i..].iter().take_while(|&&c| c == '`').count();
+            let closes = |j: usize| chars[j - 1] != '`' && chars[j..].iter().take_while(|&&c| c == '`').count() == run;
+            let end = (i + run..chars.len()).find(|&j| closes(j)).map_or(i + run, |close| close + run);
+            out.extend(&chars[i..end]);
+            i = end;
+        } else if c == '\\' && matches!(chars.get(i + 1), Some('*' | '_')) {
+            out.push(chars[i + 1]);
+            i += 2;
+        } else {
+            if c != '*' {
+                out.push(c);
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A numbered link to `target`, which takes the next number unless the page linked there before.
+fn numbered(links: &mut Vec<String>, host: &str, target: String, label: &str) -> String {
+    let to = urlsplit(&target, "").map(|u| u.netloc.to_lowercase()).unwrap_or_default();
+    let elsewhere = if to == host { String::new() } else { format!("†{to}") };
+    let number = links.iter().position(|known| *known == target).unwrap_or_else(|| {
+        links.push(target);
+        links.len() - 1
+    });
+    format!("【{number}†{label}{elsewhere}】")
+}
+
+/// The URL of a link written as itself (`<https://…>`, the renderer's form for a link whose
+/// text is its address) at the start of `chars`.
+fn autolink(chars: &[char]) -> Option<String> {
+    let close = chars.iter().take(2048).position(|&c| c == '>' || c.is_whitespace()).filter(|&close| chars[close] == '>')?;
+    Some(chars[1..close].iter().collect::<String>()).filter(|target| is_web_url(target))
+}
+
+/// The Markdown link whose `[` is at `open`: its text, its target, and where it ends. Its text
+/// stays within a paragraph and its target on a line, so a stray bracket isn't read as one.
+fn link_at(chars: &[char], open: usize) -> Option<(String, String, usize)> {
+    const FAR: usize = 2048;
+    let (mut depth, mut close) = (0usize, None);
+    for (i, &c) in chars.iter().enumerate().skip(open).take(FAR) {
+        match c {
+            '[' if i == open || chars[i - 1] != '\\' => depth += 1,
+            ']' if chars[i - 1] != '\\' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            '\n' if chars[i - 1] == '\n' => return None,
+            _ => {}
+        }
+    }
+    let close = close.filter(|&close| chars.get(close + 1) == Some(&'('))?;
+    let (mut depth, mut target_end, mut end) = (0usize, None, None);
+    for (i, &c) in chars.iter().enumerate().skip(close + 1).take(FAR) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            '\n' => return None,
+            // A space ends the target; a title may follow it.
+            ' ' if target_end.is_none() => target_end = Some(i),
+            _ => {}
+        }
+    }
+    let end = end?;
+    let target: String = chars[close + 2..target_end.unwrap_or(end)].iter().collect();
+    Some((chars[open + 1..close].iter().collect(), target, end + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ages_read_as_the_service_words_them() {
+        let said: Vec<String> = [0, 1, 2, 6, 7, 13, 15, 21, 28, 34, 36, 59, 64, 78, 120, 132, 162, 364, 365, 383, 384, 454, 655, 751, 1096, 4968].into_iter().map(age).collect();
+        assert_eq!(
+            said,
+            [
+                "today",
+                "yesterday",
+                "2 days ago",
+                "6 days ago",
+                "last week",
+                "last week",
+                "2 weeks ago",
+                "3 weeks ago",
+                "4 weeks ago",
+                "4 weeks ago",
+                "last month",
+                "last month",
+                "2 months ago",
+                "2 months ago",
+                "3 months ago",
+                "4 months ago",
+                "5 months ago",
+                "11 months ago",
+                "last year",
+                "last year",
+                "1.1 years ago",
+                "1.2 years ago",
+                "1.8 years ago",
+                "2.1 years ago",
+                "3.0 years ago",
+                "13.6 years ago",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_crawl_age_is_one_per_url_and_never_before_publication() {
+        let drawn: Vec<i64> = (0..400).map(|i| crawled(&format!("https://site{i}.example/page"), None)).collect();
+        assert_eq!(crawled("https://site7.example/page", None), drawn[7]);
+        assert_eq!(crawled("http://www.site7.example/page/", None), drawn[7], "one page, however its URL is spelled");
+        // Roughly the recorded shares: over a third today, about a quarter last month.
+        let share = |days: i64| drawn.iter().filter(|&&d| d == days).count();
+        assert!((110..200).contains(&share(0)) && (60..130).contains(&share(45)), "{} today, {} last month", share(0), share(45));
+        assert!((0..400).all(|i| crawled(&format!("https://site{i}.example/page"), Some(3)) <= 3));
+    }
+
+    #[test]
+    fn links_are_numbered_by_url_and_say_where_they_leave_to() {
+        let mut links = Vec::new();
+        let line = inline(
+            "See [the guide](https://docs.example/guide), [Rust (game)](https://en.wikipedia.org/wiki/Rust_(video_game) \"Rust\"), ![logo](https://docs.example/l.png), [![badge](https://x.example/b.svg)](https://x.example/), [mail](mailto:a@docs.example), [again](https://docs.example/guide), <https://y.example/a_b> and [not a link] (x).",
+            &mut links,
+            "docs.example",
+        );
+        assert_eq!(line, "See 【0†the guide】, 【1†Rust (game)†en.wikipedia.org】, logo, 【2†badge†x.example】, mail, 【0†again】, 【3†https://y.example/a_b†y.example】 and [not a link] (x).");
+        assert_eq!(inline("[![](https://docs.example/cover.jpg)](https://docs.example/read)", &mut Vec::new(), "docs.example"), "【0†Image】");
+        assert_eq!(links, ["https://docs.example/guide", "https://en.wikipedia.org/wiki/Rust_(video_game)", "https://x.example/", "https://y.example/a_b"]);
+        // A link's text may run over lines; a bracket in one paragraph never pairs with another's.
+        assert_eq!(
+            inline("[EPUB3\n★ Recommended](https://docs.example/e \"Download\")\n\n[a\n\nb](https://docs.example/x)", &mut links, "docs.example"),
+            "【4†EPUB3 ★ Recommended】\n\n[a\n\nb](https://docs.example/x)"
+        );
+    }
+
+    #[test]
+    fn emphasis_reads_as_plain_text_and_code_as_it_is() {
+        let mut links = Vec::new();
+        let said = inline(r"**Easiest:** read *online*, in snake\_case, 2 \* 3, with `a * b` and ``x ` *y*``, 5 < 6 > 4.", &mut links, "");
+        assert_eq!(said, "Easiest: read online, in snake_case, 2 * 3, with `a * b` and ``x ` *y*``, 5 < 6 > 4.");
+        assert!(links.is_empty());
+    }
+
+    #[test]
+    fn a_documents_markdown_is_respelled_as_the_service_shows_pages() {
+        let document =
+            "---\ntitle: T\n---\n\n# Head\n\n- one\n  - *two*\n1. first\n\n---\n\n| a | b |\n| --- | --- |\n| [c](https://x.example/c) |  |\n\n```\nlet x = [1](2) * 3;\nlet y = 2;\n```\n\n> quote\n";
+        let (lines, links) = html_lines(document, "x.example");
+        assert_eq!(lines, ["# Head", "", "  * one", "    * two", "  1. first", "", "* * *", "", "a  | b", "--- | ---", "【0†c】  |", "", "    `let x = [1](2) * 3;", "    let y = 2;`", "", "> quote"]);
+        assert_eq!(links, ["https://x.example/c"]);
+        assert_eq!((header_title(document), header_title("---\ncanonical: https://x.example/\n---\n\ntitle: no\n"), header_title("# Page\n")), (Some("T"), None, None));
+        // A page without a header keeps its first lines.
+        assert_eq!(html_lines("---\n\nnot a header\n", "").0, ["* * *", "", "not a header"]);
+    }
+
+    #[test]
+    fn passages_pack_blocks_and_meet_without_a_blank_line() {
+        let long = |n: usize, word: &str| vec![word; n].join(" ");
+        let paragraph = format!("{}. {}. {}.", long(60, "alpha"), long(40, "beta"), long(30, "gamma"));
+        let lines: Vec<String> = ["# Title", "", "short one", "", "short two", "", "## Next", "", &paragraph, "", &long(80, "word"), "", "tail"].into_iter().map(str::to_string).collect();
+        let (out, starts) = chunks(lines);
+        let alpha = format!("{}.", long(60, "alpha"));
+        let rest = format!("{}. {}.", long(40, "beta"), long(30, "gamma"));
+        assert_eq!(out, ["# Title", "", "short one", "", "short two", "## Next", &alpha, &rest, &long(80, "word"), "", "tail"]);
+        assert_eq!(starts, [0, 5, 6, 7, 8]);
+        assert!(out.iter().all(|line| line.chars().count() <= PASSAGE));
+        // One sentence is one passage however long, but text with no sentence in it is still cut.
+        let sentence = format!("{}.", long(200, "word"));
+        assert_eq!(sentences(&format!("{sentence} {sentence}")), [sentence.clone(), sentence]);
+        let endless = sentences(&long(4000, "word"));
+        assert!(endless.len() > 3 && endless.iter().all(|part| !part.is_empty() && part.chars().count() < 9 * PASSAGE), "{}", endless.len());
+        assert_eq!(endless.join(" "), long(4000, "word"));
+    }
+
+    #[test]
+    fn the_token_estimate_tracks_the_recorded_counts() {
+        // Lines as the recordings have them: prose runs near 38 tokens here, and the links near 50.
+        let prose = "L3: \"Pride and Prejudice\" by Jane Austen is a novel published in 1813. It follows Elizabeth Bennet, who must learn to see beyond hasty judgments and superficial appearances.\n";
+        let links = "L321:       * 【302†11.6.1】.  【303†WWW-Authenticate】\nL322: \nL323:       * 【304†11.6.2】.  【305†Authorization】\n";
+        assert!((34..=44).contains(&tokens(prose)), "{}", tokens(prose));
+        assert!((40..=60).contains(&tokens(links)), "{}", tokens(links));
+    }
+}

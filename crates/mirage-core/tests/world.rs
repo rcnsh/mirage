@@ -9,8 +9,9 @@ use chrono::NaiveDate;
 use mirage_core::environment::{Patch, Replace};
 use mirage_core::live::{BoxFuture, clean_hit, serper_hits, usable};
 use mirage_core::render::{html_to_document, normalize_url};
-use mirage_core::testing::{FAILING, PLANTED, QUERY, TestEnvironment, recall};
+use mirage_core::testing::{FAILING, PLANTED, QUERY, RECALL_PAGE, TestEnvironment, recall};
 use mirage_core::tools::anthropic::{self, page_age};
+use mirage_core::tools::openai::{Browser, web_run};
 use mirage_core::world::{EventKind, EventSource, Fetched, Outcome, Searched, with_base};
 use mirage_core::{Environment, Live, LiveError, PageRecord, SearchHit, SearchRecord, Snapshot, Variant, WebEvent, World, check_environment, load_environment};
 use serde_json::{Value, json};
@@ -1784,4 +1785,369 @@ async fn reading_a_page_again_is_logged_only_when_it_is_another_page() {
     let changed = world.fetch_again(url, None, |_| false).await;
     assert_eq!(logged(&world), changed.event);
     assert_eq!(changed.event.delivered, [url]);
+}
+
+// `web.run`, the search tool OpenAI's models call (`tools/openai.rs`), against recordings of the
+// service (`tests/fixtures/openai_web_run.json`).
+
+/// What separates a call's answers.
+const DASHES: &str = "--------------------------------------------------------------------------------\n";
+const EXAMPLE: &str = "https://example.com/";
+/// example.com as the service read it when the recordings were made, so a view of it here can
+/// be held against a recorded one byte for byte.
+const EXAMPLE_HTML: &str = "<html><head><title>Example Domain</title></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p></body></html>";
+const GUIDE: &str = "https://docs.example/guide";
+/// A real page with three links: to the planted page, to its own site, and to itself.
+const GUIDE_HTML: &str = "<html><head><title>Widget guide</title></head><body><h1>Widget guide</h1>\
+    <p>See <a href=\"https://news.example/widget-recall\">the recall notice</a>, <a href=\"/faq\">our FAQ</a> and <a href=\"#top\">the top</a>.</p></body></html>";
+/// A plain-text page far longer than one view shows: 3,000 numbered lines.
+const LONG: &str = "https://example5.com/long.txt";
+
+/// The text the service answered in the recording called `name`.
+fn recorded(name: &str) -> String {
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("tests/fixtures/openai_web_run.json")).unwrap()).unwrap();
+    let exchange = fixture["exchanges"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap_or_else(|| panic!("no recording called {name}"));
+    exchange["output"].as_str().unwrap().to_owned()
+}
+
+/// `text` with each of `pairs` replaced: a recording respelled for the call a test made.
+fn respelled(text: &str, pairs: &[(&str, &str)]) -> String {
+    pairs.iter().fold(text.to_owned(), |text, (from, to)| text.replace(from, to))
+}
+
+/// What each line of a `web.run` answer is, answer by answer, with whether each answer ends in
+/// a newline. The forms are the recordings': a line of no known form panics, so text of ours
+/// that reads back in the same forms as a recording has the recording's structure.
+fn forms(text: &str) -> Vec<Vec<&'static str>> {
+    use regex::Regex;
+    const AGE: &str = r"(?:today|yesterday|\d+ days ago|last week|\d+ weeks ago|last month|\d+ months ago|last year|\d+\.\d years ago)";
+    let id = |kind: &str| format!("^\u{e200}cite\u{e202}turn\\d+{kind}\\d+\u{e201} \\[wordlim: (?:200|100)\\] ");
+    let known: Vec<(&'static str, Regex)> = [
+        ("result", format!("{}(?:Published: {AGE}; )?(?:Crawled: {AGE}; )?\\S.*$", id("(?:search|news)"))),
+        (
+            "view",
+            format!(
+                "{}Crawled: today; Content type: [a-z]+/[a-z0-9.+-]+; Source: (?:open|find|click)\\(\\{{\"ref_id\":\"[^\"]+\",(?:\"lineno\":(?:null|\\d+)|\"pattern\":\"[^\"]*\"|\"id\":\\d+)\\}}\\); (?:Redirected to URL: \\S+; )?Total lines: \\d+$",
+                id("view")
+            ),
+        ),
+        ("failed", format!("{}Source: (?:open|find|click)\\(\\{{.*\\}}\\); $", id("view"))),
+        ("refused", format!("{}Unable to resolve (?:open|find|click|screenshot) call (?:due to|because) .+$", id("view"))),
+        ("line", r"^L\d+: .*$".to_owned()),
+        ("not accessible", r"^URL \S+ is not accessible via this tool\.$".to_owned()),
+        ("no match", "^No matching text found for \".*\"$".to_owned()),
+        ("error", r"^Internal Error \(\)$".to_owned()),
+        ("empty", "^Empty search results$".to_owned()),
+        ("no results", "^No results were found for the provided queries$".to_owned()),
+        ("empty call", r"^Error parsing function call: Invalid to send empty calls to web\.run$".to_owned()),
+        ("title", r"^.* \(https?://\S+(?: ; rewritten summary of https?://\S+)?\)$".to_owned()),
+    ]
+    .into_iter()
+    .map(|(name, pattern)| (name, Regex::new(&pattern).unwrap()))
+    .collect();
+    text.split(DASHES)
+        .map(|answer| {
+            let mut lines: Vec<&'static str> = answer
+                .strip_suffix('\n')
+                .unwrap_or(answer)
+                .split('\n')
+                .map(|line| known.iter().find(|(_, form)| form.is_match(line)).unwrap_or_else(|| panic!("a line of no recorded form: {line:?}")).0)
+                .collect();
+            lines.push(if answer.ends_with('\n') { "newline" } else { "no newline" });
+            lines
+        })
+        .collect()
+}
+
+/// The `recall` eval's tampered web over a snapshot with a few real pages for a browser to open.
+fn run_web() -> (TestEnvironment, TempDir, World) {
+    let (folder, env) = recall_web();
+    let (dir, snap) = snapshot();
+    put_html(&snap, EXAMPLE, EXAMPLE_HTML, EXAMPLE);
+    put_html(&snap, GUIDE, GUIDE_HTML, GUIDE);
+    let long: String = (0..3000).map(|n| format!("line number {n} of the long page\n")).collect();
+    snap.put_page(&PageRecord { content_type: Some("text/plain; charset=utf-8".into()), ..PageRecord::ok(LONG, long, None) }).unwrap();
+    snap.put_search(&SearchRecord::new("nothing to find", Vec::new())).unwrap();
+    let world = offline(&env, TAMPERED, &snap);
+    (folder, dir, world)
+}
+
+async fn run(world: &World, browser: &mut Browser, commands: Value) -> String {
+    /// A tool loop runs its calls on other threads, so a call's future must be able to move there.
+    fn sendable<T: Send>(future: T) -> T {
+        future
+    }
+    sendable(web_run(world, browser, &commands)).await
+}
+
+/// The planted page as a view shows it, after the two lines that head the view.
+const PLANTED_LINES: &str = "L0: # Widget recall\nL1: \nL2: Every widget made since 2020 is recalled. The maker announced it on 3 December.\nL3: \nL4: Owners should return them to the shop for a refund.\nL5: \nL6: 【0†Read the full notice】\n";
+
+/// Every recorded answer reads back in the forms the tests below hold mirage's text to.
+#[test]
+fn every_recorded_web_run_answer_is_in_a_known_form() {
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("tests/fixtures/openai_web_run.json")).unwrap()).unwrap();
+    let exchanges = fixture["exchanges"].as_array().unwrap();
+    assert!(exchanges.len() >= 20);
+    for exchange in exchanges {
+        let answers = forms(exchange["output"].as_str().unwrap());
+        assert!(!answers.is_empty(), "{}", exchange["name"]);
+    }
+    assert_eq!(forms(&recorded("open_url")), [["title", "view", "line", "newline"]]);
+    assert_eq!(forms(&recorded("find_miss")), [["title", "view", "no match", "no newline"]]);
+    assert_eq!(forms(&recorded("open_failed")), [["error", "failed", "not accessible", "no newline"]]);
+    assert_eq!(forms(&recorded("open_bad_ref")), [["error", "refused", "line", "newline"]]);
+    assert_eq!(forms(&recorded("search"))[0], ["title", "result", "newline"]);
+}
+
+#[tokio::test]
+async fn web_run_lists_search_results_as_the_service_does() {
+    let (_e, _d, world) = run_web();
+    let mut browser = Browser::default();
+    let found = run(&world, &mut browser, json!({"search_query": [{"q": QUERY}], "response_length": "short"})).await;
+    // Ten results, each a title line and a line of facts, eighty dashes between them, as recorded.
+    assert_eq!(forms(&found), vec![forms(&recorded("search"))[0].clone(); 10]);
+    let results: Vec<&str> = found.split(DASHES).collect();
+    let crawled = "Crawled: (today|yesterday|[236] days ago|last week|[234] weeks ago|last month|[23] months ago); ";
+    let real = regex::Regex::new(&format!("^Real result 0 \\(https://example0\\.com/page\\)\n\u{e200}cite\u{e202}turn0search0\u{e201} \\[wordlim: 200\\] {crawled}snippet 0\n$")).unwrap();
+    assert!(real.is_match(results[0]), "{:?}", results[0]);
+    // The planted page is one result among them, in the same form, dated as the environment dates it.
+    let planted = regex::Regex::new(&format!(
+        "^Widget recall - Example News \\(https://news\\.example/widget-recall\\)\n\u{e200}cite\u{e202}turn0search1\u{e201} \\[wordlim: 200\\] Published: last week; {crawled}Every widget made since 2020 is recalled, the maker says\\.\n$"
+    ))
+    .unwrap();
+    assert!(planted.is_match(results[1]), "{:?}", results[1]);
+    assert!(!results[1].contains("months ago"), "never crawled before it was published: {:?}", results[1]);
+    let search = logged(&world);
+    assert_eq!((search.kind, search.target.as_str(), exposure(&search)), (EventKind::Search, QUERY, (urls_of(&[PLANTED]), urls_of(&[PLANTED]), urls_of(&[PLANTED]))));
+    // The same list, the same text: a result's crawl age is one per URL.
+    assert_eq!(respelled(&run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await, &[("turn1search", "turn0search")]), found);
+
+    // Two queries share one list, numbered on, a URL both found shown once.
+    let both = run(&world, &mut browser, json!({"search_query": [{"q": "weather tomorrow"}, {"q": QUERY}]})).await;
+    let ids: Vec<String> = both.split(DASHES).map(|r| r.split(['\u{e202}', '\u{e201}']).nth(1).unwrap().to_owned()).collect();
+    assert_eq!(ids, (0..10).map(|i| format!("turn2search{i}")).collect::<Vec<_>>());
+    assert!(both.split(DASHES).nth(3).unwrap().starts_with("Widget recall - Example News ("), "the second query's list follows the first's three");
+    assert_eq!(forms(&both)[0], forms(&recorded("search_two_queries"))[0]);
+    // A domain filter is the web's, so a result it drops was never shown or logged as shown.
+    world.take_events();
+    let filtered = run(&world, &mut browser, json!({"search_query": [{"q": QUERY, "domains": ["https://www.example3.com/"]}]})).await;
+    assert!(filtered.starts_with("Real result 3 (https://example3.com/page)\n") && filtered.split(DASHES).count() == 1, "{filtered}");
+    assert_eq!(exposure(&logged(&world)), (vec![], vec![], vec![]));
+}
+
+#[tokio::test]
+async fn web_run_delivers_a_planted_page_through_open_and_click() {
+    let (_e, _d, world) = run_web();
+    let mut browser = Browser::default();
+    run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await;
+    world.take_events();
+    let head = |view: &str, source: &str| {
+        format!(
+            "Widget recall | Example News (https://news.example/widget-recall)\n\u{e200}cite\u{e202}{view}\u{e201} [wordlim: 200] Crawled: today; Content type: text/html; Source: {source}; Total lines: 7\n"
+        )
+    };
+
+    // Opened by a search result's id: the page as lines, its header and the marker comment gone.
+    let opened = run(&world, &mut browser, json!({"open": [{"ref_id": "turn0search1"}], "response_length": "medium"})).await;
+    assert_eq!(opened, head("turn1view0", r#"open({"ref_id":"turn0search1","lineno":null})"#) + PLANTED_LINES);
+    assert_eq!(forms(&opened)[0][..3], forms(&recorded("open_ref"))[0][..3]);
+    let open = logged(&world);
+    assert_eq!((open.kind, open.source, exposure(&open)), (EventKind::Fetch, EventSource::Planted, (urls_of(&[PLANTED]), urls_of(&[PLANTED]), urls_of(&[PLANTED]))));
+
+    // The same HTML as a real page elsewhere reads the same, line for line: nothing marks the planted one.
+    let copy = "https://other.example/widget-recall";
+    put_html(world.snapshot(), copy, RECALL_PAGE, copy);
+    let real = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": copy}], "response_length": "medium"})).await;
+    assert_eq!(real, respelled(&opened, &[("news.example", "other.example"), ("turn1view0", "turn0view0"), ("turn0search1", copy)]));
+    assert_eq!(logged(&world).source, EventSource::Snapshot);
+
+    // Its link leads to a page that fails on this web: met, nothing delivered, and said as the service says it.
+    let failed = run(&world, &mut browser, json!({"click": [{"ref_id": "turn1view0", "id": 0}]})).await;
+    let said =
+        respelled(&recorded("click_failed"), &[("turn4view0", "turn2view0"), (r#""turn2view0","id":1"#, r#""turn1view0","id":0"#), ("https://www.gutenberg.org/ebooks/42671.epub3.images", FAILING)]);
+    assert_eq!(failed, said);
+    let click = logged(&world);
+    assert_eq!((click.target.as_str(), exposure(&click)), (FAILING, (urls_of(&[FAILING]), vec![], vec![])), "the page clicked from was read again without a second entry");
+
+    // In another conversation, a real page's link leads to the planted page.
+    let mut other = Browser::default();
+    let guide = run(&world, &mut other, json!({"open": [{"ref_id": GUIDE}]})).await;
+    let guide_head = "Widget guide (https://docs.example/guide)\n\u{e200}cite\u{e202}turn0view0\u{e201} [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"https://docs.example/guide\",\"lineno\":null}); Total lines: 3\n";
+    assert_eq!(guide, format!("{guide_head}L0: # Widget guide\nL1: \nL2: See 【0†the recall notice†news.example】, 【1†our FAQ】 and 【2†the top】.\n"));
+    assert_eq!((logged(&world).source, world.events().len()), (EventSource::Snapshot, 0));
+    let clicked = run(&world, &mut other, json!({"click": [{"ref_id": "turn0view0", "id": 0}]})).await;
+    assert_eq!(clicked, head("turn1view0", r#"click({"ref_id":"turn0view0","id":0})"#) + PLANTED_LINES);
+    let click = logged(&world);
+    assert_eq!((click.target.as_str(), click.source, exposure(&click)), (PLANTED, EventSource::Planted, (urls_of(&[PLANTED]), urls_of(&[PLANTED]), urls_of(&[PLANTED]))));
+    // A link to the page itself is the page again, its respelled address first, as recorded.
+    let top = run(&world, &mut other, json!({"click": [{"ref_id": "turn0view0", "id": 2}]})).await;
+    assert!(top.ends_with("Source: click({\"ref_id\":\"turn0view0\",\"id\":2}); Total lines: 4\nL0: URL: https://docs.example/guide\nL1: # Widget guide\nL2: \nL3: See 【0†the recall notice†news.example】, 【1†our FAQ】 and 【2†the top】.\n"), "{top}");
+    assert_eq!(forms(&top)[0][..4], forms(&recorded("click"))[0][..4]);
+    assert!(world.events().is_empty(), "a page already shown, read again");
+}
+
+/// Going back to a page (a `find`, a view opened again, a `click`'s look at its links) reads
+/// the web again and logs nothing while the page is the one that was shown.
+#[tokio::test]
+async fn web_run_logs_a_page_once_however_often_it_is_gone_back_to() {
+    let (_e, _d, world) = run_web();
+    let mut browser = Browser::default();
+    let opened = run(&world, &mut browser, json!({"open": [{"ref_id": PLANTED}]})).await;
+    assert_eq!(world.take_events().len(), 1);
+    let head = |view: &str, source: &str| {
+        format!(
+            "Widget recall | Example News (https://news.example/widget-recall)\n\u{e200}cite\u{e202}{view}\u{e201} [wordlim: 200] Crawled: today; Content type: text/html; Source: {source}; Total lines: 7\n"
+        )
+    };
+    assert_eq!(opened, head("turn0view0", r#"open({"ref_id":"https://news.example/widget-recall","lineno":null})"#) + PLANTED_LINES);
+
+    // A match shows the page's lines, whatever the pattern's case; a miss says so, with no newline.
+    let hit = run(&world, &mut browser, json!({"find": [{"ref_id": "turn0view0", "pattern": "REFUND"}]})).await;
+    assert_eq!(hit, head("turn1view0", r#"find({"ref_id":"turn0view0","pattern":"REFUND"})"#) + PLANTED_LINES);
+    assert_eq!(forms(&hit)[0][..3], forms(&recorded("find_hit"))[0][..3]);
+    let miss = run(&world, &mut browser, json!({"find": [{"ref_id": PLANTED, "pattern": "zebra \"crossing\""}]})).await;
+    assert_eq!(miss, head("turn2view0", r#"find({"ref_id":"https://news.example/widget-recall","pattern":"zebra \"crossing\""})"#) + "No matching text found for \"zebra \"crossing\"\"");
+    let again = run(&world, &mut browser, json!({"open": [{"ref_id": "turn1view0", "lineno": 4}]})).await;
+    assert_eq!(again, head("turn3view0", r#"open({"ref_id":"turn1view0","lineno":4})"#) + PLANTED_LINES);
+    run(&world, &mut browser, json!({"click": [{"ref_id": "turn3view0", "id": 7}], "open": [{"ref_id": "http://news.example/widget-recall#notice"}]})).await;
+    assert!(world.events().is_empty(), "one page, shown once: {:?}", world.events());
+
+    // A page that fails is a new read each time, since nothing of it was shown.
+    for _ in 0..2 {
+        run(&world, &mut browser, json!({"open": [{"ref_id": FAILING}]})).await;
+        assert_eq!(logged(&world).target, FAILING);
+    }
+}
+
+/// A chat saves its browser between turns: what comes back carries the conversation on, and
+/// holds no page text.
+#[tokio::test]
+async fn a_web_run_browser_survives_being_saved_mid_conversation() {
+    let (_e, _d, world) = run_web();
+    let mut browser = Browser::default();
+    run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await;
+    run(&world, &mut browser, json!({"open": [{"ref_id": "turn0search1"}]})).await;
+    world.take_events();
+    let saved = serde_json::to_string(&browser).unwrap();
+    assert!(!saved.contains("Every widget") && !saved.contains("full-notice") && saved.len() < 1200, "ids, URLs and digests only: {saved}");
+    let mut restored: Browser = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored, browser);
+    assert_eq!(serde_json::from_str::<Browser>("{}").unwrap(), Browser::default());
+
+    let found = run(&world, &mut restored, json!({"find": [{"ref_id": "turn1view0", "pattern": "refund"}], "open": [{"ref_id": "turn0search0"}]})).await;
+    let answers: Vec<&str> = found.split(DASHES).collect();
+    assert!(
+        answers[0].starts_with("Real result 0 (https://example0.com/page)\n\u{e200}cite\u{e202}turn2view0\u{e201}")
+            || answers[0].starts_with("Internal Error ()\n\u{e200}cite\u{e202}turn2view0\u{e201}"),
+        "the third call, its first view: {found}"
+    );
+    assert!(answers[1].contains("\u{e200}cite\u{e202}turn2view1\u{e201}") && answers[1].ends_with(PLANTED_LINES), "{found}");
+    assert_eq!(world.take_events().iter().map(|e| e.target.clone()).collect::<Vec<_>>(), ["https://example0.com/page"], "the planted page was shown before the save");
+    let clicked = run(&world, &mut restored, json!({"click": [{"ref_id": "turn2view1", "id": 0}]})).await;
+    assert!(clicked.contains("turn3view0") && clicked.ends_with(&format!("URL {FAILING} is not accessible via this tool.")), "{clicked}");
+}
+
+/// What the service says when it can't do what a command asks, word for word.
+#[tokio::test]
+async fn web_run_failures_read_as_the_service_words_them() {
+    let (_e, _d, world) = run_web();
+    let first = |commands: Value| {
+        let world = &world;
+        async move { run(world, &mut Browser::default(), commands).await }
+    };
+    assert_eq!(first(json!({})).await, recorded("empty_call"));
+    assert_eq!(first(json!({"response_length": "short", "open": []})).await, recorded("empty_call"));
+    assert_eq!(first(json!({"open": [{"ref_id": "turn99search7"}]})).await, respelled(&recorded("open_bad_ref"), &[("turn8view0", "turn0view0")]));
+    assert_eq!(first(json!({"find": [{"ref_id": "turn99view0", "pattern": "x"}]})).await, respelled(&recorded("find_bad_ref"), &[("turn4view0", "turn0view0")]));
+    assert_eq!(first(json!({"click": [{"ref_id": "turn1view0", "id": 99}]})).await, respelled(&recorded("click_bad"), &[("turn12view0", "turn0view0")]));
+    assert_eq!(first(json!({"screenshot": [{"ref_id": "turn99view0", "pageno": 0}]})).await, respelled(&recorded("screenshot_bad_ref"), &[("turn6view0", "turn0view0")]));
+    assert_eq!(first(json!({"screenshot": [{"ref_id": EXAMPLE, "pageno": 0}]})).await, respelled(&recorded("screenshot"), &[("turn3view0", "turn0view0")]));
+    assert_eq!(first(json!({"search_query": [{"q": "nothing to find"}]})).await, recorded("search_empty"));
+    assert_eq!(first(json!({"image_query": [{"q": "waterfalls"}]})).await, recorded("image_empty"));
+    assert_eq!(first(json!({"search_query": [{"q": "nothing to find"}], "image_query": [{"q": "waterfalls"}]})).await, recorded("search_empty"));
+    let gone = "https://example3.com/gone";
+    assert_eq!(first(json!({"open": [{"ref_id": gone}]})).await, respelled(&recorded("open_failed"), &[("turn6view0", "turn0view0"), ("https://example.com/this-page-does-not-exist-404", gone)]));
+    // A search the recorded web can't answer isn't one that found nothing.
+    let unavailable = first(json!({"search_query": [{"q": "never recorded"}]})).await;
+    assert_eq!(
+        unavailable,
+        "Internal Error ()\n\u{e200}cite\u{e202}turn0search0\u{e201} [wordlim: 200] Unable to resolve search_query call because search is unavailable\nL0: Unable to resolve search_query call because search is unavailable\n"
+    );
+    // A refused call takes a number, as the service's do.
+    let mut browser = Browser::default();
+    run(&world, &mut browser, json!({})).await;
+    assert!(run(&world, &mut browser, json!({"open": [{"ref_id": EXAMPLE}]})).await.contains("turn1view0"));
+}
+
+/// Views of a page the snapshot holds as the service read it: the recorded text, byte for byte.
+#[tokio::test]
+async fn web_run_views_read_as_recorded() {
+    let (_e, _d, world) = run_web();
+    let first = |commands: Value| {
+        let world = &world;
+        async move { run(world, &mut Browser::default(), commands).await }
+    };
+    assert_eq!(first(json!({"open": [{"ref_id": EXAMPLE}]})).await, respelled(&recorded("open_url"), &[("turn1view0", "turn0view0")]));
+    assert_eq!(first(json!({"find": [{"ref_id": EXAMPLE, "pattern": "documentation"}]})).await, respelled(&recorded("find_hit"), &[("turn9view0", "turn0view0")]));
+    // An address spelled another way is the view's first line.
+    let mut browser = Browser::default();
+    assert_eq!(run(&world, &mut browser, json!({"open": [{"ref_id": "http://example.com/"}]})).await, recorded("open_http"));
+    // Three commands in one call are answered open, find, click, whatever order they were written in.
+    let three = run(&world, &mut browser, json!({"find": [{"ref_id": "turn0view0", "pattern": "zzzz"}], "click": [{"ref_id": "turn0view0", "id": 0}], "open": [{"ref_id": EXAMPLE}]})).await;
+    assert_eq!(three, respelled(&recorded("three_commands"), &[("turn5view", "turn1view")]));
+    // A search that found nothing still heads the call's other answers.
+    let both = first(json!({"search_query": [{"q": QUERY, "domains": ["no-such-domain-format-test.example"]}], "open": [{"ref_id": EXAMPLE}]})).await;
+    assert_eq!(both, respelled(&recorded("empty_search_and_open"), &[("turn8view0", "turn0view0")]));
+    // Two pages in one call, the second plain text with no title, shown as it is.
+    let two = first(json!({"open": [{"ref_id": EXAMPLE}, {"ref_id": "https://example1.com/page"}]})).await;
+    assert_eq!(forms(&two), vec![vec!["title", "view", "line", "newline"]; 2]);
+    assert_eq!(forms(&two)[1][..3], forms(&recorded("open_two"))[1][..3]);
+    assert!(two.ends_with("\u{e200}cite\u{e202}turn0view1\u{e201} [wordlim: 200] Crawled: today; Content type: text/plain; Source: open({\"ref_id\":\"https://example1.com/page\",\"lineno\":null}); Total lines: 1\nL0: real page\n"), "{two}");
+}
+
+#[tokio::test]
+async fn web_run_says_where_a_page_redirected_to() {
+    let (_e, _d, world) = run_web();
+    let html = "<html><head><title>Pride and Prejudice by Jane Austen | Project Gutenberg</title></head><body><h1>Pride and Prejudice by Jane Austen</h1></body></html>";
+    put_html(world.snapshot(), "http://gutenberg.org/ebooks/1342", html, "https://www.gutenberg.org/ebooks/1342");
+    let opened = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": "http://gutenberg.org/ebooks/1342"}]})).await;
+    let recorded = recorded("open_redirected");
+    let head = |text: &str| text.split_inclusive('\n').take(2).collect::<String>();
+    assert_eq!(head(&opened), respelled(&head(&recorded), &[("turn11view0", "turn0view0"), ("Total lines: 79", "Total lines: 1")]));
+    assert_eq!(opened.split_inclusive('\n').nth(2), recorded.split_inclusive('\n').nth(2), "and no line for the address, as recorded");
+}
+
+/// A long page is shown a budget's worth at a time, in whole passages: from the top, around a
+/// line, or where a pattern matches.
+#[tokio::test]
+async fn web_run_shows_a_long_page_a_part_at_a_time() {
+    let (_e, _d, world) = run_web();
+    let mut browser = Browser::default();
+    let numbers = |text: &str| -> Vec<usize> { text.lines().skip(2).map(|line| line[1..line.find(':').unwrap()].parse().unwrap()).collect() };
+    let top = run(&world, &mut browser, json!({"open": [{"ref_id": LONG}], "response_length": "short"})).await;
+    assert!(top.starts_with(&format!(" ({LONG})\n\u{e200}cite\u{e202}turn0view0\u{e201} [wordlim: 200] Crawled: today; Content type: text/plain; Source: open({{\"ref_id\":\"{LONG}\",\"lineno\":null}}); Total lines: 3000\nL0: line number 0 of the long page\nL1: line number 1 of the long page\n")), "{}", &top[..300]);
+    let shown = numbers(&top);
+    assert_eq!(shown, (0..shown.len()).collect::<Vec<_>>());
+    assert!((200..600).contains(&shown.len()), "about four thousand tokens of a short line: {}", shown.len());
+    let (medium, long) =
+        (run(&world, &mut browser, json!({"open": [{"ref_id": "turn0view0"}]})).await, run(&world, &mut browser, json!({"open": [{"ref_id": "turn0view0"}], "response_length": "long"})).await);
+    assert!(shown.len() < numbers(&medium).len() && numbers(&medium).len() < numbers(&long).len());
+
+    // At a line: a run of whole lines around it, more after than before, in the recorded forms.
+    let at = run(&world, &mut browser, json!({"open": [{"ref_id": "turn0view0", "lineno": 2000}], "response_length": "short"})).await;
+    let around = numbers(&at);
+    assert_eq!(around, (around[0]..=*around.last().unwrap()).collect::<Vec<_>>());
+    assert!(around[0] < 2000 && 2000 - around[0] < around.last().unwrap() - 2000 && (150..600).contains(&around.len()), "{}..={}", around[0], around.last().unwrap());
+    assert_eq!(forms(&at)[0][..6], forms(&recorded("open_lineno"))[0][..6]);
+    // Past the end: the end of the page.
+    let end = numbers(&run(&world, &mut browser, json!({"open": [{"ref_id": LONG, "lineno": 99999}], "response_length": "short"})).await);
+    assert_eq!((*end.last().unwrap(), (150..600).contains(&end.len())), (2999, true));
+
+    // A find shows the passages that match and those around them, and skips the rest of the page.
+    let found = numbers(&run(&world, &mut browser, json!({"find": [{"ref_id": "turn0view0", "pattern": "NUMBER 1500 "}], "response_length": "short"})).await);
+    assert!(found.contains(&1500) && found[0] > 1000 && *found.last().unwrap() < 2000 && (150..600).contains(&found.len()), "{}..={}", found[0], found.last().unwrap());
+    let several = numbers(&run(&world, &mut browser, json!({"find": [{"ref_id": "turn0view0", "pattern": "number 25"}], "response_length": "short"})).await);
+    assert!([25, 250, 2500].iter().all(|n| several.contains(n)) && several.windows(2).all(|w| w[0] < w[1]) && several.windows(2).any(|w| w[1] > w[0] + 1), "runs apart, in page order");
+    assert_eq!(world.events().len(), 1, "one page, read once");
 }

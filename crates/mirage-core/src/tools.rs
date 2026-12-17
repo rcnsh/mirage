@@ -7,9 +7,12 @@
 //! read, so nothing here touches the log, and nothing here knows whether a page is planted.
 //!
 //! - [`anthropic`]: Claude's `web_search` and `web_fetch`, whose results are JSON blocks.
+//! - [`openai`]: GPT's `web.run`, one tool with several commands, whose results are text, with
+//!   the per-conversation state ([`openai::Browser`]) its reference ids need.
 //!
 //! Claude's are re-exported here, where they have always been.
 
 pub mod anthropic;
+pub mod openai;
 
 pub use anthropic::{dump_result, web_fetch, web_fetch_tool, web_search, web_search_tool};

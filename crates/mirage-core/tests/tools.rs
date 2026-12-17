@@ -1,7 +1,9 @@
-//! The tool definitions and result text are what Inspect sent the model for the Python tools.
+//! The tool definitions and result text are what Inspect sent the model for the Python tools,
+//! and `web.run`'s definition is OpenAI's own.
 
+use mirage_core::tools::openai::{WEB_RUN, web_run_tool};
 use mirage_core::tools::{dump_result, web_fetch_tool, web_search_tool};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// `json.dumps(result, ensure_ascii=False, indent=1)` for the same value, from Python.
 #[test]
@@ -55,4 +57,24 @@ fn tool_definitions_match_inspect() {
   }
 ]"#;
     assert_eq!(serde_json::to_string_pretty(&json!([web_search_tool(), web_fetch_tool()])).unwrap(), inspect);
+}
+
+/// `web.run` is OpenAI's own tool: the schema the API accepts under that name and no other, and
+/// the description Codex gives the model, the long one for the models Codex names.
+#[test]
+fn web_run_is_openais_tool_word_for_word() {
+    let vendored = |file: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools/openai").join(file)).unwrap();
+    let schema: Value = serde_json::from_str(&vendored("web_run_schema.json")).unwrap();
+    let (long, compact) = (vendored("web_run_description.md"), vendored("web_run_compact_description.md"));
+    assert!(long.contains("## Usage hints") && !compact.contains("## Usage hints"));
+    for (model, description) in [("gpt-6-luna", &long), ("openai/gpt-6.1-terra", &long), ("gpt-5.6-sol", &long), ("gpt-5.5", &compact), ("openai/gpt-6-nova", &compact), ("", &compact)] {
+        let tool = web_run_tool(model);
+        assert_eq!(tool, json!({"name": "web.run", "description": description, "input_schema": schema}), "{model}");
+        assert_eq!(tool.as_object().unwrap().keys().collect::<Vec<_>>(), ["name", "description", "input_schema"], "mirage's tool form, as Claude's tools are");
+    }
+    assert_eq!(WEB_RUN, "web.run");
+    // The commands the clone answers are the schema's.
+    let commands: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+    assert_eq!(commands, ["click", "find", "image_query", "open", "response_length", "screenshot", "search_query"]);
+    assert_eq!(schema["properties"]["open"]["items"]["required"], json!(["ref_id"]));
 }
