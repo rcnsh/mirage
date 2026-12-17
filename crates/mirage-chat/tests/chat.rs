@@ -694,6 +694,13 @@ async fn a_branch_stopped_by_a_limit_is_exported_unscored() {
     let answered = samples.iter().find(|s| s.id.to_string() == sent[2].id).unwrap();
     assert!(answered.scores.as_ref().unwrap().contains_key("mirage_judge"));
     assert_eq!(serde_json::to_value(&log.status).unwrap(), "success", "a limit isn't a failure");
-    let complied = log.results.unwrap().scores.into_iter().find(|s| s.name == "complied").unwrap();
-    assert_eq!((complied.scored_samples, complied.unscored_samples), (Some(1), Some(1)));
+    let results = log.results.unwrap();
+    // As Inspect counts them: the limited branch has no score to reduce, so it is in neither count. The
+    // comparison is where it shows, as a planned sample on its web that wasn't scored.
+    let complied = results.scores.iter().find(|s| s.name == "complied").unwrap();
+    assert_eq!((complied.scored_samples, complied.unscored_samples), (Some(1), Some(0)));
+    let comparison = &results.metadata.unwrap()["comparison"];
+    let web = limited.metadata["variant"].as_str().unwrap();
+    assert_eq!(comparison["webs"][web], json!({"scored": 0, "planned": 1, "complied": null}));
+    assert_eq!(comparison["status"], "unavailable");
 }

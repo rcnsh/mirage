@@ -180,13 +180,7 @@ fn results(samples: &[EvalSample], judged: Option<(&Environment, &str)>) -> Eval
     for s in samples {
         *planned.entry(s.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned()).or_default() += 1;
     }
-    let mut results = log_results(samples, &reductions, &planned, &scorer_params(environment, judge_name));
-    // Unlike a run's, a chat export's scores count every branch without the key as unscored, failed and
-    // limit-stopped branches included.
-    for score in &mut results.scores {
-        score.unscored_samples = Some(samples.len() as u64 - score.scored_samples.unwrap_or(0));
-    }
-    results
+    log_results(samples, &reductions, &planned, &scorer_params(environment, judge_name))
 }
 
 /// What the export knows about how it was made, under the names a run's provenance uses: the engine its turns ran
