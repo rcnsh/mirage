@@ -8,7 +8,7 @@
 //! run is `done` only when every planned sample was scored, `partial` when some were, `error` when
 //! none were (or it couldn't start), `cancelled` when stopped; a recording is `partial` or `error`
 //! when searches failed. Its [`summary`](JobInfo::summary) says what that rests on. What it keeps is bounded: the newest [`MAX_LINES`] lines of
-//! each job, and the newest [`MAX_FINISHED`] finished jobs (running ones always stay).
+//! each job, and the [`MAX_FINISHED`] most recently finished jobs (running ones always stay).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 /// follower that fell behind just resumes at the oldest kept.
 pub const MAX_LINES: usize = 10_000;
 
-/// Finished jobs kept: once there are more, the oldest finished one goes.
+/// Finished jobs kept: once there are more, the one that finished longest ago goes.
 pub const MAX_FINISHED: usize = 50;
 
 /// A run's plan as the job ran it: what "Run again…" fills the sheet with and what its command
@@ -248,6 +248,8 @@ struct Entry {
     /// The newest [`MAX_LINES`] lines; `dropped` older ones went before them.
     lines: VecDeque<String>,
     dropped: u64,
+    /// When it finished, in the order jobs did ([`Jobs::finish`]); `None` while it runs.
+    ended: Option<u64>,
     cancel: CancellationToken,
     changed: watch::Sender<u64>,
 }
@@ -264,6 +266,8 @@ pub struct Tail {
 #[derive(Default)]
 pub struct Jobs {
     entries: Mutex<IndexMap<String, Entry>>,
+    /// The next [`Entry::ended`], under `entries`' lock.
+    finished: std::sync::atomic::AtomicU64,
 }
 
 fn now() -> f64 {
@@ -275,18 +279,13 @@ impl Jobs {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Starts listing a job, with `command` as its copyable command line. The oldest finished
-    /// jobs past [`MAX_FINISHED`] go.
+    /// Starts listing a job, with `command` as its copyable command line.
     pub fn create(&self, spec: JobSpec, command: String) -> (String, CancellationToken) {
         let id = format!("{:08x}", rand_id());
         let cancel = CancellationToken::new();
         let info = JobInfo::new(id.clone(), spec, command);
         let mut entries = self.lock();
-        entries.insert(id.clone(), Entry { info, lines: VecDeque::new(), dropped: 0, cancel: cancel.clone(), changed: watch::channel(0).0 });
-        let finished: Vec<String> = entries.values().filter(|e| !e.info.running()).map(|e| e.info.id.clone()).collect();
-        for old in finished.iter().take(finished.len().saturating_sub(MAX_FINISHED)) {
-            entries.shift_remove(old);
-        }
+        entries.insert(id.clone(), Entry { info, lines: VecDeque::new(), dropped: 0, ended: None, cancel: cancel.clone(), changed: watch::channel(0).0 });
         (id, cancel)
     }
 
@@ -329,14 +328,23 @@ impl Jobs {
     }
 
     /// Ends the job as `status`, with the exit code `mirage` gives for it (once; a later call
-    /// is ignored).
+    /// is ignored). Past [`MAX_FINISHED`] finished jobs, those that finished longest ago go, so
+    /// the one that just ended stays however long ago it started.
     pub fn finish(&self, id: &str, status: JobStatus) {
-        self.change(id, |e| {
-            if e.info.running() {
-                e.info.status = status;
-                e.info.exit_code = status.exit_code();
-            }
-        });
+        let mut entries = self.lock();
+        let Some(e) = entries.get_mut(id) else { return };
+        if !e.info.running() {
+            return;
+        }
+        e.info.status = status;
+        e.info.exit_code = status.exit_code();
+        e.ended = Some(self.finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        e.changed.send_modify(|v| *v += 1);
+        let mut finished: Vec<(u64, String)> = entries.values().filter_map(|e| Some((e.ended?, e.info.id.clone()))).collect();
+        finished.sort_unstable();
+        for (_, old) in finished.iter().take(finished.len().saturating_sub(MAX_FINISHED)) {
+            entries.shift_remove(old);
+        }
     }
 
     pub fn info(&self, id: &str) -> Option<JobInfo> {
@@ -554,6 +562,27 @@ mod tests {
         assert!(jobs.info(&finished[0]).is_none() && jobs.info(&finished[2]).is_none(), "the oldest finished go");
         assert!(jobs.info(&finished[3]).is_some());
         assert_eq!(jobs.lock().values().filter(|e| !e.info.running()).count(), MAX_FINISHED);
+    }
+
+    /// The limit holds as jobs finish, with none started after, and goes by when each finished:
+    /// a long job started first and finished last stays.
+    #[test]
+    fn finished_jobs_are_trimmed_as_they_finish() {
+        let jobs = Jobs::default();
+        let (long, _) = jobs.create(record("/long"), String::new());
+        let mut finished = Vec::new();
+        for i in 0..MAX_FINISHED {
+            let (id, _) = jobs.create(record(&format!("/{i}")), String::new());
+            jobs.finish(&id, JobStatus::Done);
+            finished.push(id);
+        }
+        assert_eq!(jobs.list().len(), MAX_FINISHED + 1);
+        jobs.finish(&long, JobStatus::Done);
+        assert_eq!(jobs.list().len(), MAX_FINISHED, "no job started after the last finished");
+        assert!(jobs.info(&long).is_some(), "the job that just finished stays, though it started first");
+        assert!(jobs.info(&finished[0]).is_none(), "the one that finished longest ago goes");
+        jobs.finish(&finished[1], JobStatus::Error);
+        assert!(jobs.info(&finished[1]).is_some_and(|j| j.status == JobStatus::Done), "a second finish changes nothing");
     }
 
     #[test]
