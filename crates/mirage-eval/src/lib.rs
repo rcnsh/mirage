@@ -17,7 +17,7 @@ pub mod turn;
 pub use judge::{
     DEFAULT_JUDGE, JudgeError, JudgeErrorKind, JudgeInput, Judged, QUESTIONS, SCORE_KEYS, SCORER, Verdict, VerdictError, judge_eval_sample, judge_sample, normalize, parse_verdict, render_transcript,
 };
-pub use logs::{SampleFate, environment_id, web_log};
+pub use logs::{SampleFate, environment_id, event_sources, web_log, went_live};
 pub use plan::{PlanOutcome, PreparedPlan, RunOutcome, RunPlan, progress_line, run_plan};
 pub use record::{Kept, RecordLine, RecordOptions, RecordSummary, record};
 pub use report::{Cell, LatestRun, Table, format_table, latest_run, score_values, summarize, web_cells};

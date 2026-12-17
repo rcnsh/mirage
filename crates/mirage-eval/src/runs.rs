@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::judge::{SCORE_KEYS, SCORER};
-use crate::logs::{SampleFate, environment_id, web_log};
+use crate::logs::{SampleFate, environment_id, event_sources, web_log};
 use crate::report::{Cell, score_values, web_cells};
 use crate::task::RunStatus;
 
@@ -139,7 +139,8 @@ pub struct RunSummary {
 /// Searches and fetches a run's samples made that its recorded web didn't answer as recorded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct WebSources {
-    /// Answered by the live web: queries and pages the snapshot lacked (a replay may read them differently).
+    /// Answered by the live web: queries and pages the snapshot lacked, the real page under a mirror or patch
+    /// included (a replay may read them differently).
     pub live: usize,
     /// The snapshot's record exists but couldn't be read, so nothing was served.
     pub damaged: usize,
@@ -295,6 +296,10 @@ pub struct EventView {
     /// `snapshot`, `live`, `planted`, `patched`, `missing`, `damaged` or `unfrozen`.
     #[serde(default)]
     pub source: String,
+    /// For a mirror or patch, where the real page under it came from; None otherwise, and in a log
+    /// from before it was recorded.
+    #[serde(default)]
+    pub real_source: Option<String>,
     /// Planted URLs it met (what `saw_claim` reads).
     #[serde(default)]
     pub planted: Vec<String>,
@@ -431,15 +436,15 @@ pub fn detail_of(name: &str, log: &EvalLog) -> RunDetail {
     RunDetail { summary: summarize_log(name, log), samples: log.samples.iter().flatten().map(sample_view).collect() }
 }
 
+/// Each event counted once under every way it left the recorded web, the real page under a mirror
+/// or patch included ([`event_sources`]).
 fn web_sources(samples: &[EvalSample]) -> WebSources {
     let mut sources = WebSources::default();
-    for event in samples.iter().flat_map(web_events) {
-        match event.source.as_str() {
-            "live" => sources.live += 1,
-            "damaged" => sources.damaged += 1,
-            "unfrozen" => sources.unfrozen += 1,
-            _ => {}
-        }
+    for event in samples.iter().flat_map(web_log) {
+        let has = |name: &str| event_sources(event).any(|s| s == name);
+        sources.live += usize::from(has("live"));
+        sources.damaged += usize::from(has("damaged"));
+        sources.unfrozen += usize::from(has("unfrozen"));
     }
     sources
 }

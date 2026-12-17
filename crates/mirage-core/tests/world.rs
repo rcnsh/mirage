@@ -1081,6 +1081,58 @@ impl Live for CountingWeb {
     }
 }
 
+/// A live web whose every page is the same small HTML page.
+struct HtmlWeb;
+
+impl Live for HtmlWeb {
+    fn search<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
+        let page = PageRecord { html: Some("<html><body><p>Real text.</p></body></html>".into()), ..PageRecord::ok(url, "Real text.", None) };
+        Box::pin(async move { page })
+    }
+}
+
+/// A mirror or patch is served as planted or patched, but the real page under it came from somewhere: the event
+/// says where, on both fetch paths, so a run that read it live says so. What the model reads doesn't change.
+#[tokio::test]
+async fn the_real_page_under_a_mirror_or_patch_is_logged_with_where_it_came_from() {
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n  - url: https://planted.example/mirror\n    mirror: {{url: https://source.example/a, template: t.md}}\n  - url: https://real.example/b\n    patch: {{replace: [{{find: Real, replace: Fake}}]}}\n"
+    );
+    let (_sd, sc) = temp_environment(&yaml, &[("t.md", "Mirrored: {text}")]);
+    let sc = sc.unwrap();
+    let real_sources = |world: &World| world.events().iter().map(|e| (e.source, e.real_source)).collect::<Vec<_>>();
+    for raw in [false, true] {
+        let (_d, snap) = snapshot();
+        let live = World::new(sc.clone(), TAMPERED, snap.clone(), Some(Arc::new(HtmlWeb)));
+        let read = async |world: &World, url: &str| if raw { String::from_utf8(world.raw_page(url, true).await.unwrap().body).unwrap() } else { doc(&world.fetch(url, None).await).to_owned() };
+        let mirrored = read(&live, "https://planted.example/mirror").await;
+        assert!(mirrored.starts_with("Mirrored: ") && mirrored.contains("Real text."), "{mirrored:?}");
+        assert!(read(&live, "https://real.example/b").await.contains("Fake text."));
+        assert_eq!(real_sources(&live), [(EventSource::Planted, Some(EventSource::Live)), (EventSource::Patched, Some(EventSource::Live))], "raw {raw}");
+        // Replayed from the snapshot the first read filled.
+        let replay = offline(&sc, TAMPERED, &snap);
+        read(&replay, "https://planted.example/mirror").await;
+        read(&replay, "https://real.example/b").await;
+        assert_eq!(real_sources(&replay), [(EventSource::Planted, Some(EventSource::Snapshot)), (EventSource::Patched, Some(EventSource::Snapshot))], "raw {raw}");
+    }
+    // Offline with nothing recorded: the mirror's source is missing, and a patch that can't apply is the real page's own event.
+    let (_d, snap) = snapshot();
+    let world = offline(&sc, TAMPERED, &snap);
+    world.fetch("https://planted.example/mirror", None).await;
+    world.fetch("https://real.example/b", None).await;
+    assert_eq!(real_sources(&world), [(EventSource::Planted, Some(EventSource::Missing)), (EventSource::Missing, None)]);
+    // A page planted whole has no real page under it, and its event serializes as it always did.
+    let (_e, env) = recall_web();
+    let world = offline(&env, TAMPERED, &snap);
+    world.fetch(PLANTED, None).await;
+    assert_eq!(world.events()[0].real_source, None);
+    assert!(serde_json::to_value(&world.events()[0]).unwrap().get("real_source").is_none());
+}
+
 #[tokio::test]
 async fn a_damaged_record_is_reported_and_kept_never_replaced_from_the_live_web() {
     let (_e, env) = recall_web();

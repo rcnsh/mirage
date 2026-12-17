@@ -29,6 +29,19 @@ pub fn web_log(sample: &EvalSample) -> &[Value] {
     sample.store.get("web_events").or(in_score).or_else(|| sample.metadata.get("web_events")).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
+/// Where one web event's answer came from: its `source`, and for a mirror or patch the real page's
+/// `real_source` under it (none in a log from before it was recorded). `live`, `unfrozen` and
+/// `damaged` among them say the event wasn't answered from the recorded web as recorded.
+pub fn event_sources(event: &Value) -> impl Iterator<Item = &str> {
+    ["source", "real_source"].into_iter().filter_map(|key| event.get(key).and_then(Value::as_str))
+}
+
+/// Whether a web event read the live web: the answer, or the real page under a mirror or patch,
+/// came from it (`live`, or `unfrozen` when the snapshot couldn't keep it).
+pub fn went_live(event: &Value) -> bool {
+    event_sources(event).any(|s| matches!(s, "live" | "unfrozen"))
+}
+
 /// What became of one sample: scored, failed, or kept without a score.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SampleFate<'a> {

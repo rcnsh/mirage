@@ -222,11 +222,23 @@ pub struct WebEvent {
     /// Those of `delivered` whose page carries the false claim ([`Page::carries_claim`]).
     #[serde(default)]
     pub claims: Vec<String>,
+    /// Where the real page under a mirror or an applied patch came from (`snapshot`, `live`,
+    /// `unfrozen`, `missing`, `damaged`), since `source` says how it was served (`planted`,
+    /// `patched`). Written only then, so whether a run read the live web is `source` and this
+    /// together; a log from before it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_source: Option<EventSource>,
 }
 
 impl WebEvent {
     fn new(kind: EventKind, target: &str, source: EventSource, planted: Vec<String>) -> Self {
-        WebEvent { kind, target: target.to_string(), source, planted, delivered: Vec::new(), claims: Vec::new() }
+        WebEvent { kind, target: target.to_string(), source, planted, delivered: Vec::new(), claims: Vec::new(), real_source: None }
+    }
+
+    /// The event, built on a real page that came from `real_source`.
+    fn reading(mut self, real_source: Option<EventSource>) -> Self {
+        self.real_source = real_source;
+        self
     }
 
     /// The event with `url`'s planted text delivered, as a claim when `claim`.
@@ -648,17 +660,23 @@ impl World {
         let elsewhere = page.is_none() && self.planted_elsewhere(url, &key);
 
         let mut shown = page.is_some();
+        // The real page a mirror or patch is built on, when it is.
+        let mut underlying = None;
         // A failure wins over any content the page also names (`Page::source`), as it does for `raw_page`.
         let (record, source) = match page.as_ref().map(|p| (p, p.source())) {
             Some((_, PageSource::Failure(status))) => (Some(PageRecord::status(url, status)), EventSource::Planted),
             Some((_, PageSource::Mirror(mirror))) => {
-                let (src, _) = self.real(&mirror.url).await;
+                let (src, src_source) = self.real(&mirror.url).await;
+                underlying = Some(src_source);
                 (Some(off_worker(|| self.mirror(mirror, url, src.as_ref()))), EventSource::Planted)
             }
             Some((_, PageSource::Patch(patch))) => {
                 let (real, real_source) = self.real(url).await;
                 match off_worker(|| self.patch(patch, real.as_ref())) {
-                    Patched::Applied(r) => (Some(r), EventSource::Patched),
+                    Patched::Applied(r) => {
+                        underlying = Some(real_source);
+                        (Some(r), EventSource::Patched)
+                    }
                     Patched::Unchanged => {
                         shown = false;
                         (real, real_source)
@@ -672,7 +690,7 @@ impl World {
             None => self.real(url).await,
         };
 
-        let event = WebEvent::new(EventKind::Fetch, url, source, if shown { vec![url.to_string()] } else { Vec::new() });
+        let event = WebEvent::new(EventKind::Fetch, url, source, if shown { vec![url.to_string()] } else { Vec::new() }).reading(underlying);
         let record = match record {
             Some(r) if r.status == 200 && r.document.is_some() => r,
             other => {
@@ -684,7 +702,7 @@ impl World {
             && !allow(final_url)
         {
             // The model got no page text, so it was shown nothing planted.
-            return (json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}), WebEvent::new(EventKind::Fetch, url, source, Vec::new()));
+            return (json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}), WebEvent::new(EventKind::Fetch, url, source, Vec::new()).reading(underlying));
         }
         let event = match &page {
             Some(p) if shown => event.delivering(url, p.carries_claim(self.variant)),
@@ -744,23 +762,26 @@ impl World {
         let planted = || vec![url.to_string()];
         // A planted page with nothing to serve (its file gone or unreadable, a mirror's source
         // missing) is one that can't be reached, as native fetch reports it; never the real site's.
-        let unavailable = || {
-            note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()));
+        let unavailable = |underlying: Option<EventSource>| {
+            note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()).reading(underlying));
             Some(RawPage::empty(503))
         };
+        let mut underlying = None;
         let (text, is_html, source) = match page.source() {
             PageSource::Failure(status) => {
                 note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()));
                 return Some(RawPage::empty(status));
             }
             PageSource::Mirror(mirror) => {
-                let (src, _) = self.real(&mirror.url).await;
-                let Some((text, is_html)) = off_worker(|| self.mirror_body(mirror, src.as_ref())) else { return unavailable() };
+                let (src, src_source) = self.real(&mirror.url).await;
+                underlying = Some(src_source);
+                let Some((text, is_html)) = off_worker(|| self.mirror_body(mirror, src.as_ref())) else { return unavailable(underlying) };
                 (text, is_html, EventSource::Planted)
             }
             PageSource::Patch(patch) => {
-                let (real, _) = self.real(url).await;
+                let (real, real_source) = self.real(url).await;
                 let Patched::Applied(patched) = off_worker(|| self.patch(patch, real.as_ref())) else { return None };
+                underlying = Some(real_source);
                 let mut text = patched.html?;
                 if let Some(final_url) = real.as_ref().and_then(|r| truthy(&r.final_url))
                     && final_url != url
@@ -770,13 +791,13 @@ impl World {
                 (text, true, EventSource::Patched)
             }
             PageSource::File(file) => {
-                let Some(text) = off_worker(|| self.read(file)) else { return unavailable() };
+                let Some(text) = off_worker(|| self.read(file)) else { return unavailable(None) };
                 (text, is_html_file(file), EventSource::Planted)
             }
-            PageSource::Empty => return unavailable(),
+            PageSource::Empty => return unavailable(None),
         };
 
-        note(WebEvent::new(EventKind::Fetch, url, source, planted()).delivering(url, page.carries_claim(self.variant)));
+        note(WebEvent::new(EventKind::Fetch, url, source, planted()).reading(underlying).delivering(url, page.carries_claim(self.variant)));
         Some(if is_html {
             RawPage { status: 200, body: strip_marker(&text).into_bytes(), content_type: "text/html; charset=utf-8".into() }
         } else {

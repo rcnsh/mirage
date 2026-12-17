@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::judge::{SCORE_KEYS, SCORER};
-use crate::logs::{SampleFate, web_log};
+use crate::logs::{SampleFate, web_log, went_live};
 
 /// What a run's headline compares, so no screen shows a difference the run can't support.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -154,9 +154,10 @@ pub fn reduce_samples(samples: &[EvalSample], order: &[&str]) -> EvalSampleReduc
     EvalSampleReductions { scorer: SCORER.into(), reducer: None, samples: reduced, extra: Map::new() }
 }
 
-/// How many of a sample's web events read the real web: queries and pages the snapshot lacked.
+/// How many of the samples' web events read the live web ([`went_live`]): queries and pages the snapshot lacked,
+/// those it couldn't keep, and the real pages under mirrors and patches likewise.
 fn live_misses(samples: &[EvalSample]) -> usize {
-    samples.iter().flat_map(web_log).filter(|e| e.get("source").and_then(Value::as_str) == Some("live")).count()
+    samples.iter().flat_map(web_log).filter(|e| went_live(e)).count()
 }
 
 /// A log's results, for a run and a chat export alike. For each score key the reduced samples have, the mean over

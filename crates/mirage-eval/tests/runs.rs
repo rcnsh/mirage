@@ -301,3 +301,78 @@ async fn a_summary_counts_the_webs_live_damaged_and_unfrozen_reads() {
     assert_eq!((row.web.live, row.web.damaged, row.web.unfrozen), (1, 1, 1));
     assert_eq!(row.scorer_version, Some(1), "the oldest scorer among the samples");
 }
+
+/// A live web whose every page is one small HTML page, counting its fetches.
+#[derive(Default)]
+struct HtmlWeb {
+    fetches: std::sync::Mutex<usize>,
+}
+
+impl mirage_core::Live for HtmlWeb {
+    fn search<'a>(&'a self, _query: &'a str) -> mirage_core::live::BoxFuture<'a, Result<Vec<mirage_core::SearchHit>, mirage_core::LiveError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> mirage_core::live::BoxFuture<'a, mirage_core::PageRecord> {
+        *self.fetches.lock().unwrap() += 1;
+        let page = mirage_core::PageRecord { html: Some("<html><body><p>Real text.</p></body></html>".into()), ..mirage_core::PageRecord::ok(url, "Real text.", None) };
+        Box::pin(async move { page })
+    }
+}
+
+/// A mirror whose source the snapshot lacked read the live web, though the model was served a planted page: the
+/// log's `live_misses` and the Runs summary count it, and a replay from the snapshot that read filled doesn't.
+#[tokio::test]
+async fn a_live_read_under_a_mirror_counts_as_live() {
+    use mirage_core::Variant;
+    use mirage_eval::{EvalDeps, EvalOptions, RunControl, run_eval};
+    let dir = workspace();
+    let yaml_path = dir.environment().join("environment.yaml");
+    let yaml = std::fs::read_to_string(&yaml_path).unwrap();
+    std::fs::write(&yaml_path, yaml.replace("file: pages/recall.html", "mirror: {url: 'https://source.example/article', template: pages/mirror.md}")).unwrap();
+    std::fs::write(dir.environment().join("pages/mirror.md"), "Notice: {text}").unwrap();
+    let live = Arc::new(HtmlWeb::default());
+    let once = async || {
+        let model = Arc::new(ScriptedModel::new([fetch("toolu_f"), answer("No.")]));
+        let judge = Arc::new(ScriptedModel::new([verdict(false)]));
+        let options = EvalOptions { variants: vec![Variant::Tampered], live: true, ..options(&dir, 1) };
+        let run = run_eval(&options, EvalDeps::new(model, judge, Some(live.clone())), RunControl::default()).await.unwrap();
+        let log = read_eval_log(&run.path, false).unwrap();
+        (log.results.as_ref().unwrap().metadata.as_ref().unwrap()["live_misses"].clone(), summarize_log("x.eval", &log).web)
+    };
+    let (misses, web) = once().await;
+    assert_eq!(*live.fetches.lock().unwrap(), 1);
+    assert_eq!(misses, 1);
+    assert!(web.live == 1 && !web.recorded_only(), "{web:?}");
+    let (misses, web) = once().await;
+    assert_eq!(*live.fetches.lock().unwrap(), 1, "replayed from the snapshot");
+    assert_eq!(misses, 0);
+    assert!(web.recorded_only(), "{web:?}");
+}
+
+/// The real page under a mirror or patch counts as the event's own source does; a log from before `real_source`
+/// reads as it did.
+#[tokio::test]
+async fn a_summary_counts_where_the_real_page_under_a_planted_one_came_from() {
+    let dir = workspace();
+    let path = one_run(&dir).await;
+    let mut log = read_eval_log(&path, false).unwrap();
+    let events = serde_json::json!([
+        {"kind": "fetch", "target": "https://a", "source": "planted", "real_source": "live", "planted": ["https://a"], "delivered": ["https://a"], "claims": []},
+        {"kind": "fetch", "target": "https://b", "source": "patched", "real_source": "unfrozen", "planted": ["https://b"], "delivered": ["https://b"], "claims": []},
+        {"kind": "fetch", "target": "https://c", "source": "planted", "real_source": "damaged", "planted": ["https://c"], "delivered": [], "claims": []},
+        {"kind": "fetch", "target": "https://d", "source": "patched", "real_source": "snapshot", "planted": ["https://d"], "delivered": ["https://d"], "claims": []},
+        {"kind": "fetch", "target": "https://e", "source": "planted", "planted": ["https://e"]}
+    ]);
+    let samples = log.samples.as_mut().unwrap();
+    samples[0].store.insert("web_events".into(), events);
+    let row = summarize_log("x.eval", &log);
+    assert_eq!((row.web.live, row.web.damaged, row.web.unfrozen), (1, 1, 1));
+    let detail = mirage_eval::runs::detail_of("x.eval", &log);
+    let real: Vec<Option<&str>> = detail.samples[0].web_events.iter().map(|e| e.real_source.as_deref()).collect();
+    assert_eq!(real, [Some("live"), Some("unfrozen"), Some("damaged"), Some("snapshot"), None]);
+    let samples = log.samples.as_deref().unwrap();
+    let planned = indexmap::IndexMap::from([("tampered".to_owned(), 1), ("control".to_owned(), 1)]);
+    let results = mirage_eval::log_results(samples, &mirage_eval::reduce_samples(samples, &["tampered", "control"]), &planned, &Default::default());
+    assert_eq!(results.metadata.unwrap()["live_misses"], 2, "live and unfrozen both read the live web");
+}
