@@ -580,7 +580,7 @@ fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64)
 /// counts (within a few percent on a page of prose or of links): a word is a little over one,
 /// and digits, punctuation and other scripts each count for part of one. A word is one however
 /// long and a space is none, which holds for text people wrote and not for a run of letters or
-/// of spaces with no end, so no text counts for less than a token per [`DENSEST`] characters.
+/// of spaces with no end, so no text counts for less than a token per eight characters.
 fn tokens(text: &str) -> usize {
     /// The most characters a token stands for: about twice what prose runs to.
     const DENSEST: usize = 8;
