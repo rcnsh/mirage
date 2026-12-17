@@ -7,7 +7,7 @@
     "build": "astro build",
     "preview": "astro preview",
     "deploy": "astro build && node scripts/output.mjs && cf deploy --prebuilt",
-    "test": "astro build && node scripts/output.mjs && node --test test/"
+    "test": "astro build && node scripts/output.mjs && node --test \"test/*.test.mjs\""
   },
   "dependencies": {
     "astro": "^7.5.2",
