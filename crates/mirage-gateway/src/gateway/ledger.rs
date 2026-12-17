@@ -42,12 +42,14 @@
 //!   summary call, so a page served more than [`CACHE_TTL`] + [`WAIT`] seconds ago has
 //!   [lapsed](Served::lapsed): no waiting call can read it. The file holds, and a gateway that
 //!   starts takes back, only pages that haven't. A gateway that keeps running also remembers the
-//!   summary calls it answered, and a retry comes up to [`CACHE_TTL`] seconds after the first
-//!   attempt, so memory keeps a page that much longer: it is
-//!   [forgotten](Served::forgotten) 2 × [`CACHE_TTL`] + [`WAIT`] seconds after it was served,
-//!   when the proxy next serves a planted page (the only time the served pages grow). A summary
-//!   call sent again and again, each time within [`CACHE_TTL`] seconds of the last, keeps its
-//!   call for longer than that; such a retry reads a page memory has let go of as a real one.
+//!   summary calls it answered, and decides each retry from the page its call read, so memory
+//!   keeps a page for as long as a retry can read it, until both have passed:
+//!   2 × [`CACHE_TTL`] + [`WAIT`] seconds from when it was served ([`Served::forgotten`]), and
+//!   [`CACHE_TTL`] seconds from the latest attempt of each remembered summary call whose call can
+//!   have read it ([`Answered::read`]). Each attempt keeps its summary call [`CACHE_TTL`] seconds
+//!   more, so a summary call sent again and again keeps its page for as long as it comes, and
+//!   lets it go once it stops. A page goes when the proxy next serves a planted page (the only
+//!   time the served pages grow).
 //! - A conversation's calls when its connection is removed ([`Ledger::forget`]), and its calls
 //!   and answered summary calls when the chat turn it belongs to ends ([`Ledger::end`]).
 //!
@@ -132,9 +134,10 @@ impl Served {
         self.at < at - CACHE_TTL - WAIT
     }
 
-    /// Whether no summary call's retry at `at` can reach it either, so memory lets it go. Later
-    /// than [`lapsed`](Self::lapsed) by the cache's lifetime: a retry answers the call its first
-    /// attempt did for [`CACHE_TTL`] seconds after that attempt ([`Answered::remembered`]).
+    /// Whether it is past memory's bound at `at`: later than [`lapsed`](Self::lapsed) by the
+    /// cache's lifetime, since a summary call's first retry comes up to [`CACHE_TTL`] seconds
+    /// after its first attempt ([`Answered::remembered`]). Memory lets a page past it go unless
+    /// a summary call still remembered answered a call that [can have read](Answered::read) it.
     fn forgotten(&self, at: f64) -> bool {
         self.at < at - 2.0 * CACHE_TTL - WAIT
     }
@@ -157,6 +160,12 @@ impl Answered {
     /// the page it carried for [`CACHE_TTL`] seconds from its latest attempt.
     fn remembered(&self, at: f64) -> bool {
         at - self.at <= CACHE_TTL
+    }
+
+    /// Whether the call it answered, for a summary call from `by`, can have read `served`, the
+    /// planted page the proxy served `to` for `page`: what [`Ledger::holds`] reads for a retry.
+    fn read(&self, by: &Option<String>, to: &Option<String>, page: &str, served: &Served) -> bool {
+        self.page == page && (to.is_none() || to == by) && served.read_by(self.seen)
     }
 
     /// Whether its latest attempt came so shortly before `at` that the same text at `at` is a
@@ -400,10 +409,13 @@ impl Ledger {
 
     /// The proxy served `body`, a planted page, for `url` to `client` at `at`: what that client's
     /// cache holds for the URL from then on. The served pages grow only here, so here is where
-    /// the ones [forgotten](Served::forgotten) by `at` go.
+    /// the ones [forgotten](Served::forgotten) by `at` go, but for those a retry of a summary call
+    /// still remembered can read.
     pub(crate) fn served(&mut self, at: f64, client: Option<&str>, url: &str, body: &[u8]) {
         self.served.insert((owned(client), cache_key(url)), Served { at, digest: digest(body) });
-        self.served.retain(|_, served| !served.forgotten(at));
+        let answered = &self.answered;
+        let retried = |to: &Option<String>, page: &str, served: &Served| answered.iter().any(|((by, _), call)| call.remembered(at) && call.read(by, to, page, served));
+        self.served.retain(|(to, page), served| !served.forgotten(at) || retried(to, page, served));
     }
 
     /// What `served.json` holds at `at`, for a gateway that keeps the served pages across a
@@ -1049,9 +1061,101 @@ mod tests {
         assert_eq!(ledger.kept(last).len(), 1, "the file holds neither any more");
         assert_eq!(ledger.summary(last, Some("s"), &text("p")), answers(URL, "p", planted(b"v1")));
         assert_eq!(ledger.summary(last, Some("s"), &text("o")), answers(OTHER, "o", planted(b"v2")), "an anonymous client's page counts for s too");
-        // Past that no first retry can come, and the next page the proxy serves lets them go.
-        ledger.served(last + 0.5, Some("other"), "https://example.org/third", b"v3");
+        // Another retry can come for the cache's lifetime after those, so memory keeps the pages
+        // until then, and the next page the proxy serves after that lets them go.
+        ledger.served(last + CACHE_TTL, Some("other"), "https://example.org/third", b"v3");
+        assert_eq!(ledger.held(), 3);
+        ledger.served(last + CACHE_TTL + 0.5, Some("other"), "https://example.org/third", b"v3");
         assert_eq!(ledger.held(), 1);
+    }
+
+    /// Sends each of `texts` from `client` every cache lifetime from `from`, and at `until`, the
+    /// proxy serving another client a planted page just before each round; returns what each
+    /// attempt read, with its time and text.
+    fn keep_retrying<'t>(ledger: &mut Ledger, client: &str, texts: &[&'t str], from: f64, until: f64) -> Vec<(f64, &'t str, Option<SummaryCall>)> {
+        let mut read = Vec::new();
+        let mut at = from;
+        loop {
+            ledger.served(at, Some("other"), "https://example.org/third", b"v3");
+            for &text in texts {
+                read.push((at, text, ledger.summary(at, Some(client), text)));
+            }
+            if at >= until {
+                return read;
+            }
+            at = (at + CACHE_TTL).min(until);
+        }
+    }
+
+    /// A summary call sent again and again, each time within the cache's lifetime of the last,
+    /// is decided again each time against the planted page its call read, however long ago the
+    /// proxy served it.
+    #[test]
+    fn a_retry_reads_the_page_its_call_read_for_as_long_as_it_keeps_coming() {
+        let mut ledger = Ledger::default();
+        ledger.served(0.0, Some("s"), URL, b"v1");
+        ledger.served(0.0, None, OTHER, b"v2");
+        ledger.record(10.0, Some("s"), URL, "p");
+        ledger.record(10.0, Some("s"), OTHER, "o");
+        let (p, o) = (text("p"), text("o"));
+        let read = keep_retrying(&mut ledger, "s", &[&p, &o], 20.0, 5.0 * CACHE_TTL);
+        assert_eq!(read.len(), 12);
+        for (at, sent, read) in read {
+            // s's own page for one, an anonymous client's for the other.
+            let held = if sent == p { answers(URL, "p", planted(b"v1")) } else { answers(OTHER, "o", planted(b"v2")) };
+            assert_eq!(read, held, "{sent:?} at {at}");
+        }
+        assert_eq!(ledger.held(), 3);
+    }
+
+    /// Once a summary call stops coming and lapses, the page its call read goes the next time the
+    /// proxy serves one: memory holds nothing for a retry that can't come.
+    #[test]
+    fn a_page_goes_once_no_retry_of_a_call_that_read_it_can_come() {
+        let mut ledger = Ledger::default();
+        ledger.served(0.0, Some("s"), URL, b"v1");
+        ledger.record(10.0, Some("s"), URL, "p");
+        let last = 4.0 * CACHE_TTL;
+        keep_retrying(&mut ledger, "s", &[&text("p")], 20.0, last);
+        // (when the proxy next serves a page, whether memory still holds s's)
+        for (at, held) in [(last + CACHE_TTL, true), (last + CACHE_TTL + 0.5, false)] {
+            ledger.served(at, Some("other"), "https://example.org/third", b"v3");
+            assert_eq!(ledger.held(), 1 + usize::from(held), "{at}");
+        }
+        assert_eq!(ledger.summary(last + CACHE_TTL + 0.5, Some("s"), &text("p")), None, "no retry is taken any more");
+    }
+
+    /// A summary call keeps only the pages its call can have read: the client's own or an
+    /// anonymous one's, for the call's URL, served within the cache's lifetime before the call.
+    /// Any other page goes when it would with no summary call at all.
+    #[test]
+    fn a_page_no_remembered_call_read_is_forgotten_at_its_bound() {
+        let bound = 2.0 * CACHE_TTL + WAIT;
+        // (whom the page was served to at 0, the call a summary call answered and is still
+        // remembered for at the bound: its client, URL and when it was seen)
+        type Case = (&'static str, Option<&'static str>, Option<(&'static str, &'static str, f64)>);
+        let cases: [Case; 5] = [
+            ("no summary call", Some("s"), None),
+            ("another client's call", Some("s"), Some(("t", URL, 10.0))),
+            ("a call for another page", Some("s"), Some(("s", OTHER, 10.0))),
+            ("an anonymous client's page, a call for another page", None, Some(("s", OTHER, 10.0))),
+            ("a call seen after the cache let the page go", Some("s"), Some(("s", URL, CACHE_TTL + 1.0))),
+        ];
+        for (case, served_to, call) in cases {
+            // (when the proxy next serves a page, whether memory still holds the one served at 0)
+            for (at, held) in [(bound, true), (bound + 0.5, false)] {
+                let mut ledger = Ledger::default();
+                ledger.served(0.0, served_to, URL, b"v1");
+                if let Some((client, url, seen)) = call {
+                    ledger.record(seen, Some(client), url, "p");
+                    let sent = text("p");
+                    let read = keep_retrying(&mut ledger, client, &[&sent], seen, bound - 1.0);
+                    assert!(read.into_iter().all(|(_, _, read)| url_of(read).as_deref() == Some(url)), "{case}: retried");
+                }
+                ledger.served(at, Some("other"), "https://example.org/third", b"v3");
+                assert_eq!(ledger.held(), 1 + usize::from(held), "{case} at {at}");
+            }
+        }
     }
 
     /// What `served.json` holds is the served pages that haven't lapsed, and a gateway that
