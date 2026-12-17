@@ -1266,6 +1266,16 @@ fn a_retried_summary_call_answers_its_own_call_whatever_else_waits() {
     assert_eq!(log.call_for(Some("s"), &text("page a", "Summarise"), now + 60.0).unwrap().seen, now + 60.0);
     log.saw(Some("s"), &args("https://d.example", "Summarise"), now + 61.0);
     assert_eq!(log.call_for(Some("s"), &text("page d", "Summarise"), now + 61.0).unwrap().url, "https://d.example");
+
+    // Two URLs that hold the very same page. Soon after the first one's summary the same text
+    // reads as its retry; once that is too long ago to be retried, it is the summary of the
+    // other URL's waiting call.
+    let soon = now + 62.0;
+    log.saw(Some("s"), &args("https://e.example", "Summarise"), soon);
+    assert_eq!(log.call_for(Some("s"), &text("page d", "Summarise"), soon).unwrap().url, "https://d.example");
+    let later = soon + clientfetch::WAIT + 1.0;
+    log.saw(Some("s"), &args("https://e.example", "Summarise"), later);
+    assert_eq!(log.call_for(Some("s"), &text("page d", "Summarise"), later).unwrap().url, "https://e.example");
 }
 
 #[test]

@@ -299,7 +299,9 @@ impl FetchLog {
     /// the same URL that read the same page (a call for that URL waits, and is the one answered).
     /// A retry answers to the call its first attempt did, never to another URL's call that happens
     /// to wait with the same prompt, so the gateway decides it again against the web the session
-    /// is on now, rather than letting it through as the client wrote it.
+    /// is on now, rather than letting it through as the client wrote it. Text alone can't tell a
+    /// retry from the first summary of another URL that holds the very same page, so the retry
+    /// reading holds only for [`WAIT`] seconds after the attempt before it when such a call waits.
     pub fn call_for(&mut self, sid: Option<&str>, text: &str, at: f64) -> Option<FetchCall> {
         let follows = |prompt: &str| {
             let Some(i) = text.rfind(&format!("{PAGE_END}{prompt}")) else { return false };
@@ -307,21 +309,24 @@ impl FetchLog {
             after.is_empty() || after.starts_with('\n')
         };
         let key = (sid.map(str::to_string), page_digest(text.as_bytes()));
-        let before = self.answered.get(&key).filter(|(_, then)| at - then <= CACHE_TTL).map(|(call, _)| call.clone());
+        let before = self.answered.get(&key).filter(|(_, then)| at - then <= CACHE_TTL).cloned();
         let mut none = Vec::new();
         let calls = self.calls.get_mut(&key.0).unwrap_or(&mut none);
         let waiting: Vec<usize> = calls.iter().enumerate().filter(|(_, c)| !c.used && at - c.seen <= WAIT && follows(&c.prompt)).map(|(i, _)| i).collect();
-        let call = match before {
-            // Sent before: the waiting call for that URL when the page was fetched again, else a
-            // retry of the same call. Other URLs' calls keep waiting for their own summary calls.
-            Some(first) => match waiting.iter().copied().find(|&i| cache_key(&calls[i].url) == cache_key(&first.url)) {
-                Some(i) => {
-                    calls[i].used = true;
-                    calls[i].clone()
-                }
-                None => first,
-            },
-            None => {
+        let again = before.as_ref().and_then(|(first, _)| waiting.iter().copied().find(|&i| cache_key(&calls[i].url) == cache_key(&first.url)));
+        let call = match (before, again) {
+            // Sent before, and a call for that URL waits: the page was fetched again.
+            (Some(_), Some(i)) => {
+                calls[i].used = true;
+                calls[i].clone()
+            }
+            // Sent before, and no call for that URL waits: a retry of the same call, which leaves
+            // other URLs' calls waiting for their own summary calls. A retry follows its failed
+            // attempt closely, though: once that attempt is older than a call waits, a call that
+            // waits with this prompt for another URL is taken to be what this summary is for
+            // (two URLs can hold the same page), as below.
+            (Some((first, then)), None) if waiting.is_empty() || at - then <= WAIT => first,
+            _ => {
                 let urls: HashSet<String> = waiting.iter().map(|&i| cache_key(&calls[i].url)).collect();
                 if urls.len() > 1 {
                     // They can't be told apart, now or on a retry: none is matched.
