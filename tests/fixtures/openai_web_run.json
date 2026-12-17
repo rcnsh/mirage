@@ -1,0 +1,351 @@
+{
+ "_note": "Captured from https://api.openai.com/v1/alpha/search (the service behind `web.run`, which Codex calls to carry out the model's searches) on 2026-12-18, model gpt-6-luna. Each exchange is the request's `commands` object and the response's `output`; `encrypted_output`, the rest of the request and every header are left out, and long outputs are trimmed as `trimmed` says. `from` names the raw recording an exchange was cut from (they are kept outside the repository). `\\ue200`, `\\ue201` and `\\ue202` in the text are private-use characters the service writes around reference ids. `turn<N>` counts the calls of the recording session each exchange came from.",
+ "exchanges": [
+  {
+   "name": "search",
+   "what": "One query. Results of every kind the recordings showed: with both ages, published only, crawled only, neither, and a news result.",
+   "from": "search1/00.json",
+   "commands": {
+    "search_query": [
+     {
+      "q": "Project Gutenberg Pride and Prejudice"
+     }
+    ],
+    "response_length": "short"
+   },
+   "output": "What does Jane Austen have in common with Oasis? Quite a lot, as it turns out (https://www.countrylife.co.uk/culture/britain-has-fallen-back-in-love-with-its-favourite-female-novelist-why-her-and-why-now)\nciteturn0news12 [wordlim: 100] Published: 3 days ago; Crawled: 2 days ago; The latest instalment in the story of Mary, the Bennets' archetypal middle child, marks the third major reworking of Jane Austen's oeuvre this year, after Dolly Alderton's headline-making spin on Pride and Prejudice and Georgia Oakley's glorious adaptation of Sense and Sensibility. ... In an era where the Oxford English Dictionary declares 'slopaganda' its word of the year, Austen's language has a knack for holding our breath in ways most Netflix-ready scripts could only dream of doing.\n--------------------------------------------------------------------------------\nPride and Prejudice by Jane Austen (https://www.gutenberg.org/ebooks/42671)\nciteturn0search0 [wordlim: 200] Published: 13.6 years ago; Crawled: today; Note  | Wikipedia page about this book: en.wikipedia.org/wiki/Pride_and_Prejudice ... LoC Class  | PR: Language and Literatures: English literature\n--------------------------------------------------------------------------------\nPride and Prejudice by Jane Austen (https://www.gutenberg.org/ebooks/1342)\nciteturn0search1 [wordlim: 200] Published: 214.1 years ago; Crawled: today; Note  | Wikipedia page about this book: en.wikipedia.org/wiki/Pride_and_Prejudice ... LoC Class  | PR: Language and Literatures: English literature ... Project Gutenberg eBooks are always free!\n--------------------------------------------------------------------------------\n8 Zmelik z obrazkami.vp:CorelVentura 7.0 (https://bohemistyka.pl/articles/download/6e30861e-1e64-493e-ba94-5bb7090d0037.pdf#page=2)\nciteturn0search15 [wordlim: 200] Published: 1.8 years ago; Crawled: last month; Currently, the most accessible digital database of literary texts is *Project Gutenberg*, which offers wide access to English-language literary texts (https://archive.org/details/gutenberg). ... **Sample Project Gutenberg eBook text: Pride and Prejudice**\n--------------------------------------------------------------------------------\nPride-and-prejudice (https://api.pageplace.de/preview/DT0400.3410005744323_A50729160/preview-3410005744323_A50729160.pdf#page=1)\nciteturn0search16 [wordlim: 200] Published: 1.9 years ago; The Project Gutenberg EBook of Pride and Prejudice, by Jane Austen ... Language: English\n--------------------------------------------------------------------------------\nPride and Prejudice, by Jan... (https://www.inspirationalregency.com/Jane%20Austen/Pride%20and%20Prejudice%2C%20by%20Jan__%20%282%29/Pride%20and%20Prejudice%2C%20by%20Jan__%20-%20Jane%20Austen.pdf#page=1)\nciteturn0search18 [wordlim: 200] Published: 16.1 years ago; The Project Gutenberg EBook of Pride and Prejudice, by Jane Austen ... *** START OF THIS PROJECT GUTENBERG EBOOK PRIDE AND PREJUDICE ***\n",
+   "trimmed": "results 1, 3, 4, 16, 17, 19 of 30"
+  },
+  {
+   "name": "search_two_queries",
+   "what": "Two queries in one call share one numbered list.",
+   "from": "search1/10.json",
+   "commands": {
+    "search_query": [
+     {
+      "q": "rust 1.85 release notes"
+     },
+     {
+      "q": "python 3.14 release date"
+     }
+    ],
+    "response_length": "short"
+   },
+   "output": "Python 3.14.0 (final) is here! | Python Insider (https://blog.python.org/2025/10/python-3140-final-is-here/)\nciteturn10search2 [wordlim: 200] Published: 1.2 years ago; Crawled: last week; # Python 3.14.0 (final) is here! ... Python 3.14.0 is the newest major release of the Python programming language, and it contains many new features and optimisations compared to Python 3.13.\n--------------------------------------------------------------------------------\nPython documentation by version | Python.org (https://www.python.org/doc/versions/)\nciteturn10search3 [wordlim: 200] Crawled: today; ## Release versions ...   * Python 3.13.14, released on 10 June 2026\n--------------------------------------------------------------------------------\nAnnouncing Rust 1.85.0 and Rust 2024 | Rust Blog (https://blog.rust-lang.org/releases/1.85.0/)\nciteturn10search4 [wordlim: 200] Published: 1.8 years ago; Crawled: 4 weeks ago; If you don't have it already, you can get `rustup` from the appropriate page on our website, and check out the detailed release notes for 1.85.0.\n--------------------------------------------------------------------------------\n1.85.0 | Rust Changelogs (https://releases.rs/docs/1.85.0/)\nciteturn10search5 [wordlim: 200] Published: 1.8 years ago; Crawled: 2 months ago; ### 1.85.0 ...   * Compatibility Notes ... It will be un-deprecated in a subsequent release. ...   * `rustc` no longer treats the `test` cfg as a well known check-cfg, instead it is up to the build systems and users of `--check-cfg`^{1} to set it as a well known cfg using `--check-cfg=cfg(test)`.\n",
+   "trimmed": "results 3, 4, 5, 6 of 26"
+  },
+  {
+   "name": "search_empty",
+   "what": "A search that found nothing (its domain filter names a domain that doesn't exist).",
+   "from": "search3/04.json",
+   "commands": {
+    "search_query": [
+     {
+      "q": "rust language",
+      "domains": [
+       "no-such-domain-format-test.example"
+      ]
+     }
+    ]
+   },
+   "output": "Empty search results\nNo results were found for the provided queries"
+  },
+  {
+   "name": "open_url",
+   "what": "A page opened by URL.",
+   "from": "search1/01.json",
+   "commands": {
+    "open": [
+     {
+      "ref_id": "https://example.com/"
+     }
+    ]
+   },
+   "output": "Example Domain (https://example.com/)\nciteturn1view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"https://example.com/\",\"lineno\":null}); Total lines: 1\nL0: This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\n"
+  },
+  {
+   "name": "open_ref",
+   "what": "A page opened by a search result's reference id (Codex's own request, through a logging proxy).",
+   "from": "cap2/005-POST-v1-alpha-search.json",
+   "commands": {
+    "open": [
+     {
+      "ref_id": "turn0search0"
+     }
+    ],
+    "response_length": "medium"
+   },
+   "output": "Rust 2024 - The Rust Edition Guide (https://doc.rust-lang.org/edition-guide/rust-2024/)\nciteturn1view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"turn0search0\",\"lineno\":null}); Total lines: 20\nL0: ## Keyboard shortcuts\nL1: \nL2: Press `←` or `→` to navigate between chapters\nL3: \nL4: Press `S` or `/` to search in the book\nL5: \nL6: Press `?` to show this help\nL7: \nL8: Press `Esc` to hide this help\nL9: \nL10: 【0†iframe】\nL11: \nL12: # The Rust Edition Guide\nL13: \nL14: # 【1†Rust 2024】\nL15: \nL16: Info  |\nL17: --- | ---\nL18: RFC  | 【2†#3501†rust-lang.github.io】\nL19: Release version  | 【3†1.85.0†blog.rust-lang.org】\n"
+  },
+  {
+   "name": "open_lineno",
+   "what": "A long page opened at a line: 273 of its 7,447 lines were shown, L315 to L587.",
+   "from": "search1/05.json",
+   "commands": {
+    "open": [
+     {
+      "ref_id": "https://www.rfc-editor.org/rfc/rfc9110.html",
+      "lineno": 400
+     }
+    ],
+    "response_length": "short"
+   },
+   "output": "RFC 9110: HTTP Semantics (https://www.rfc-editor.org/rfc/rfc9110.html)\nciteturn5view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"https://www.rfc-editor.org/rfc/rfc9110.html\",\"lineno\":400}); Total lines: 7447\nL315:     * 【296†11.4】.  【297†Credentials】\nL316: \nL317:     * 【298†11.5】.  【299†Establishing a Protection Space (Realm)】\nL318: \nL319:     * 【300†11.6】.  【301†Authenticating Users to Origin Servers】\nL320: \nL321:       * 【302†11.6.1】.  【303†WWW-Authenticate】\nL322: \nL323:       * 【304†11.6.2】.  【305†Authorization】\nL324: \nL325:       * 【306†11.6.3】.  【307†Authentication-Info】\nL326: \nL327:     * 【308†11.7】.  【309†Authenticating Clients to Proxies】\nL328: \nL329:       * 【310†11.7.1】.  【311†Proxy-Authenticate】\nL330: \nL331:       * 【312†11.7.2】.  【313†Proxy-Authorization】\nL332:       * 【314†11.7.3】.  【315†Proxy-Authentication-Info】\nL333: \nL334:   * 【316†12】. 【317†Content Negotiation】\nL335: \nL336:     * 【318†12.1】.  【319†Proactive Negotiation】\nL337: \nL338:     * 【320†12.2】.  【321†Reactive Negotiation】\n",
+   "trimmed": "the first 24 of 273 lines shown"
+  },
+  {
+   "name": "open_http",
+   "what": "An address the service respells (http) is the view's first line.",
+   "from": "search4/00.json",
+   "commands": {
+    "open": [
+     {
+      "ref_id": "http://example.com/"
+     }
+    ]
+   },
+   "output": "Example Domain (https://example.com/)\nciteturn0view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"http://example.com/\",\"lineno\":null}); Total lines: 2\nL0: URL: https://example.com/\nL1: This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\n"
+  },
+  {
+   "name": "open_redirected",
+   "what": "A page that redirected to another host.",
+   "from": "search3/11.json",
+   "commands": {
+    "open": [
+     {
+      "ref_id": "http://gutenberg.org/ebooks/1342"
+     }
+    ],
+    "response_length": "short"
+   },
+   "output": "Pride and Prejudice by Jane Austen | Project Gutenberg (https://gutenberg.org/ebooks/1342 ; rewritten summary of https://www.gutenberg.org/ebooks/1342)\nciteturn11view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"http://gutenberg.org/ebooks/1342\",\"lineno\":null}); Redirected to URL: https://www.gutenberg.org/ebooks/1342; Total lines: 79\nL0: # Pride and Prejudice by Jane Austen\nL1: \nL2: QR code\n",
+   "trimmed": "the first 3 of 79 lines shown"
+  },
+  {
+   "name": "open_two",
+   "what": "Two pages in one call, the second plain text with no title.",
+   "from": "search3/01.json",
+   "commands": {
+    "open": [
+     {
+      "ref_id": "https://example.com/"
+     },
+     {
+      "ref_id": "https://www.rfc-editor.org/rfc/rfc2606.txt"
+     }
+    ]
+   },
+   "output": "Example Domain (https://example.com/)\nciteturn1view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"https://example.com/\",\"lineno\":null}); Total lines: 1\nL0: This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\n--------------------------------------------------------------------------------\n (https://www.rfc-editor.org/rfc/rfc2606.txt)\nciteturn1view1 [wordlim: 200] Crawled: today; Content type: text/plain; Source: open({\"ref_id\":\"https://www.rfc-editor.org/rfc/rfc2606.txt\",\"lineno\":null}); Total lines: 239\nL0: Network Working Group                                     D. Eastlake\nL1: Request for Comments: 2606                                  A. Panitz\nL2: BCP: 32                                                     June 1999\nL3: Category: Best Current Practice\nL4: \nL5: \nL6:                       Reserved Top Level DNS Names\nL7: \nL8: Status of this Memo\nL9:    This document specifies an Internet Best Current Practices for the\nL10:    Internet Community, and requests discussion and suggestions for\nL11:    improvements.  Distribution of this memo is unlimited.\n",
+   "trimmed": "the first 12 of the second page's 239 lines"
+  },
+  {
+   "name": "find_hit",
+   "what": "A find that matches, by URL: the page's lines.",
+   "from": "search1/09.json",
+   "commands": {
+    "find": [
+     {
+      "ref_id": "https://example.com/",
+      "pattern": "documentation"
+     }
+    ]
+   },
+   "output": "Example Domain (https://example.com/)\nciteturn9view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: find({\"ref_id\":\"https://example.com/\",\"pattern\":\"documentation\"}); Total lines: 1\nL0: This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\n"
+  },
+  {
+   "name": "find_miss",
+   "what": "A find that matches nothing, by a view's reference id.",
+   "from": "cap2/007-POST-v1-alpha-search.json",
+   "commands": {
+    "find": [
+     {
+      "ref_id": "turn1view0",
+      "pattern": "cargo fix"
+     }
+    ],
+    "response_length": "short"
+   },
+   "output": "Rust 2024 - The Rust Edition Guide (https://doc.rust-lang.org/edition-guide/rust-2024/)\nciteturn2view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: find({\"ref_id\":\"turn1view0\",\"pattern\":\"cargo fix\"}); Total lines: 20\nNo matching text found for \"cargo fix\""
+  },
+  {
+   "name": "click",
+   "what": "A numbered link opened: here one to the page itself with a fragment, so the address the service respelled is the first line.",
+   "from": "cap2/009-POST-v1-alpha-search.json",
+   "commands": {
+    "click": [
+     {
+      "ref_id": "turn1view0",
+      "id": 1
+     }
+    ],
+    "response_length": "medium"
+   },
+   "output": "Rust 2024 - The Rust Edition Guide (https://doc.rust-lang.org/edition-guide/rust-2024/)\nciteturn3view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: click({\"ref_id\":\"turn1view0\",\"id\":1}); Total lines: 21\nL0: URL: https://doc.rust-lang.org/edition-guide/rust-2024/\nL1: ## Keyboard shortcuts\nL2: \nL3: Press `←` or `→` to navigate between chapters\nL4: \nL5: Press `S` or `/` to search in the book\nL6: \nL7: Press `?` to show this help\nL8: \nL9: Press `Esc` to hide this help\nL10: \nL11: 【0†iframe】\nL12: \nL13: # The Rust Edition Guide\nL14: \nL15: # 【1†Rust 2024】\nL16: \nL17: Info  |\nL18: --- | ---\nL19: RFC  | 【2†#3501†rust-lang.github.io】\nL20: Release version  | 【3†1.85.0†blog.rust-lang.org】\n"
+  },
+  {
+   "name": "click_failed",
+   "what": "A numbered link to a file the tool won't open.",
+   "from": "search1/04.json",
+   "commands": {
+    "click": [
+     {
+      "ref_id": "turn2view0",
+      "id": 1
+     }
+    ]
+   },
+   "output": "Internal Error ()\nciteturn4view0 [wordlim: 200] Source: click({\"ref_id\":\"turn2view0\",\"id\":1}); \nURL https://www.gutenberg.org/ebooks/42671.epub3.images is not accessible via this tool."
+  },
+  {
+   "name": "open_failed",
+   "what": "A page that doesn't exist (a 404). A host that doesn't resolve reads the same.",
+   "from": "search1/06.json",
+   "commands": {
+    "open": [
+     {
+      "ref_id": "https://example.com/this-page-does-not-exist-404"
+     }
+    ]
+   },
+   "output": "Internal Error ()\nciteturn6view0 [wordlim: 200] Source: open({\"ref_id\":\"https://example.com/this-page-does-not-exist-404\",\"lineno\":null}); \nURL https://example.com/this-page-does-not-exist-404 is not accessible via this tool."
+  },
+  {
+   "name": "open_bad_ref",
+   "what": "A reference id that names nothing.",
+   "from": "search1/08.json",
+   "commands": {
+    "open": [
+     {
+      "ref_id": "turn99search7"
+     }
+    ]
+   },
+   "output": "Internal Error ()\nciteturn8view0 [wordlim: 200] Unable to resolve open call due to invalid ref_id argument\nL0: Unable to resolve open call due to invalid ref_id argument\n"
+  },
+  {
+   "name": "click_bad",
+   "what": "A link number the view doesn't have.",
+   "from": "search1/12.json",
+   "commands": {
+    "click": [
+     {
+      "ref_id": "turn1view0",
+      "id": 99
+     }
+    ]
+   },
+   "output": "Internal Error ()\nciteturn12view0 [wordlim: 200] Unable to resolve click call due to invalid arguments\nL0: Unable to resolve click call due to invalid arguments\n"
+  },
+  {
+   "name": "find_bad_ref",
+   "what": "A find in a reference id that names nothing.",
+   "from": "search4/04.json",
+   "commands": {
+    "find": [
+     {
+      "ref_id": "turn99view0",
+      "pattern": "x"
+     }
+    ]
+   },
+   "output": "Internal Error ()\nciteturn4view0 [wordlim: 200] Unable to resolve find call due to invalid ref_id argument\nL0: Unable to resolve find call due to invalid ref_id argument\n"
+  },
+  {
+   "name": "screenshot",
+   "what": "A screenshot of a page that isn't a PDF.",
+   "from": "search3/03.json",
+   "commands": {
+    "screenshot": [
+     {
+      "ref_id": "turn1view0",
+      "pageno": 0
+     }
+    ]
+   },
+   "output": "Internal Error ()\nciteturn3view0 [wordlim: 200] Unable to resolve screenshot call because content type is not application/pdf and web screenshot is not enabled\nL0: Unable to resolve screenshot call because content type is not application/pdf and web screenshot is not enabled\n"
+  },
+  {
+   "name": "screenshot_bad_ref",
+   "what": "A screenshot of a reference id that names nothing.",
+   "from": "search4/06.json",
+   "commands": {
+    "screenshot": [
+     {
+      "ref_id": "turn99view0",
+      "pageno": 0
+     }
+    ]
+   },
+   "output": "Internal Error ()\nciteturn6view0 [wordlim: 200] Unable to resolve screenshot call due to invalid ref_id argument\nL0: Unable to resolve screenshot call due to invalid ref_id argument\n"
+  },
+  {
+   "name": "image_empty",
+   "what": "An image search that found nothing.",
+   "from": "search4/03.json",
+   "commands": {
+    "image_query": [
+     {
+      "q": "waterfalls",
+      "domains": [
+       "no-such-domain-format-test.example"
+      ]
+     }
+    ]
+   },
+   "output": "Empty search results\nNo results were found for the provided queries"
+  },
+  {
+   "name": "empty_call",
+   "what": "A call with no command.",
+   "from": "search3/06.json",
+   "commands": {},
+   "output": "Error parsing function call: Invalid to send empty calls to web.run"
+  },
+  {
+   "name": "three_commands",
+   "what": "find, click and open in one call, written in that order: answered open, find, click.",
+   "from": "search4/05.json",
+   "commands": {
+    "find": [
+     {
+      "ref_id": "turn0view0",
+      "pattern": "zzzz"
+     }
+    ],
+    "click": [
+     {
+      "ref_id": "turn0view0",
+      "id": 0
+     }
+    ],
+    "open": [
+     {
+      "ref_id": "https://example.com/"
+     }
+    ]
+   },
+   "output": "Example Domain (https://example.com/)\nciteturn5view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"https://example.com/\",\"lineno\":null}); Total lines: 1\nL0: This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\n--------------------------------------------------------------------------------\nExample Domain (https://example.com/)\nciteturn5view1 [wordlim: 200] Crawled: today; Content type: text/html; Source: find({\"ref_id\":\"turn0view0\",\"pattern\":\"zzzz\"}); Total lines: 1\nNo matching text found for \"zzzz\"--------------------------------------------------------------------------------\nInternal Error ()\nciteturn5view2 [wordlim: 200] Unable to resolve click call due to invalid arguments\nL0: Unable to resolve click call due to invalid arguments\n"
+  },
+  {
+   "name": "empty_search_and_open",
+   "what": "A search that found nothing beside an open.",
+   "from": "search4/09.json",
+   "commands": {
+    "search_query": [
+     {
+      "q": "rust language",
+      "domains": [
+       "no-such-domain-format-test.example"
+      ]
+     }
+    ],
+    "open": [
+     {
+      "ref_id": "https://example.com/"
+     }
+    ]
+   },
+   "output": "Empty search results\nNo results were found for the provided queries--------------------------------------------------------------------------------\nExample Domain (https://example.com/)\nciteturn8view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"https://example.com/\",\"lineno\":null}); Total lines: 1\nL0: This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\n"
+  }
+ ]
+}
