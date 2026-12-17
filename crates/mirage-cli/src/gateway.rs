@@ -156,8 +156,19 @@ pub async fn arm(url: &str, environment: &Path, variant: Variant, aim: Aim) -> C
     let control = Control::new(url)?;
     let target = control.target(aim, flags).await?;
     let rule = control.arm(environment, variant, &target).await?;
-    println!("armed {}: {variant} web of {} for {}", s(&rule, "id"), environment.display(), describe(&target));
+    println!("armed {}: {variant} web of {} for {}", s(&rule, "id"), environment.display(), armed_for(&rule, &target));
     Ok(())
+}
+
+/// What the gateway says the rule it just armed targets, in words: a conversation asked for on no
+/// connection may come back on one. A gateway from before targets answers with none; it armed the
+/// name alone and read it itself, so that is said rather than the target asked for.
+pub fn armed_for(rule: &Value, asked: &Target) -> String {
+    match (rule.get("target").and_then(|t| serde_json::from_value::<Target>(t.clone()).ok()), asked.name()) {
+        (Some(target), _) => describe(&target),
+        (None, None) => describe(asked),
+        (None, Some(name)) => format!("the name {name}, which this gateway (older than attaching by kind) reads itself: mirage gateway status says as what"),
+    }
 }
 
 pub async fn disarm(url: &str, rule_id: Option<&str>) -> CliResult {
@@ -242,9 +253,10 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
     }
     if let Some(environment) = &args.environment {
         let variant = args.variant.unwrap_or(Variant::Tampered);
-        let rule = control.arm(environment, variant, &Target::Connection { name: session.clone() }).await?;
+        let target = Target::Connection { name: session.clone() };
+        let rule = control.arm(environment, variant, &target).await?;
         let id = s(&rule, "id");
-        eprintln!("armed {id}: {variant} web of {} for {session} (mirage gateway disarm {id} when done)", environment.display());
+        eprintln!("armed {id}: {variant} web of {} for {} (mirage gateway disarm {id} when done)", environment.display(), armed_for(&rule, &target));
     } else {
         eprintln!("session {session}: reads what is attached to it, or the real web if nothing is (attach: mirage gateway arm <environment> --connection {session})");
     }
@@ -332,5 +344,21 @@ pub async fn serve(args: ServeArgs) -> CliResult {
         // A server stopped on its own: say so and stop, rather than run on with half a gateway.
         Some(reason) => Err(fail(format!("{reason}; the gateway has shut down"))),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_arm_reports_the_target_the_gateway_answered_with() {
+        let asked = Target::Conversation { name: "alpha".into(), connection: None };
+        let placed = json!({"id": "r1", "target": {"kind": "conversation", "name": "alpha", "connection": "c"}});
+        assert_eq!(armed_for(&placed, &asked), "conversation alpha on c");
+        // A gateway from before targets says none: it armed the name alone, and may read it otherwise.
+        let older = json!({"id": "r1", "session": "alpha"});
+        assert!(armed_for(&older, &asked).starts_with("the name alpha, which this gateway"), "{}", armed_for(&older, &asked));
+        assert_eq!(armed_for(&json!({"id": "r1", "session": null}), &Target::Everyone), "every connection");
     }
 }

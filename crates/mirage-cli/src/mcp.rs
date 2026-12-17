@@ -159,7 +159,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "attach",
-            "Attach an environment to a connection (every conversation on it) or to one conversation. web control serves the same environment with nothing planted. Say what `to` is with kind (and, for a conversation, the connection it is on with on): a client chooses its own conversation id, so without kind `to` is used only when the gateway knows it as exactly one connection or conversation, and the refusal lists what it could be. A conversation without on applies to that conversation on any connection until its next request, which places it there.",
+            "Attach an environment to a connection (every conversation on it) or to one conversation. web control serves the same environment with nothing planted. Say what `to` is with kind (and, for a conversation, the connection it is on with on): a client chooses its own conversation id, so without kind `to` is used only when the gateway knows it as exactly one connection or conversation, and the refusal lists what it could be. A conversation without on is attached on the connection it was first seen on; one not yet seen on a connection applies on any connection until its next request, which places it there. The answer's target says where it is.",
             json!({"environment": env, "to": session, "kind": kind, "on": on, "web": {"type": "string", "enum": ["tampered", "control"]}}),
             &["environment", "to"],
         ),
@@ -342,8 +342,12 @@ impl Server {
                 let aim = aim_arg(a)?;
                 let control = self.control().await?;
                 let target = control.target(aim, spelled).await.map_err(message)?;
+                // The gateway's answer says what it took the target as: a conversation given no
+                // connection may be on one. A gateway from before targets says none.
                 let mut rule = control.arm(&folder, variant, &target).await.map_err(message)?;
-                rule["target"] = json!(target);
+                if rule.get("target").is_none() && target.name().is_some() {
+                    rule["note"] = json!("this gateway is older than attaching by kind: it attached by the name alone and reads the name itself; list_connections says as what");
+                }
                 Ok(rule)
             }
             "detach" => {

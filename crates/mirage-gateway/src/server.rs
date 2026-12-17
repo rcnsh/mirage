@@ -395,7 +395,9 @@ async fn session_history(State(gw): State<Arc<Gateway>>, method: Method, uri: Ur
 
 async fn arm(State(gw): State<Arc<Gateway>>, body: Body) -> Response {
     let raw = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
-    match blocking(&gw, move |gw| arm_from(gw, &raw)).await {
+    // The rule as the rules list has it, so the answer says what the gateway took the target as.
+    let armed = blocking(&gw, move |gw| arm_from(gw, &raw).map(|rule| gw.rule_rows().into_iter().find(|row| row.rule.id == rule.id).map_or_else(|| json!(rule), |row| json!(row)))).await;
+    match armed {
         Ok(rule) => json_response(201, &rule),
         Err(e) => json_response(400, &json!({"error": e})),
     }
@@ -472,9 +474,19 @@ fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::Rule, String> {
     };
     let target = match data.get("target") {
         None | Some(Value::Null) => None,
-        Some(t) => Some(serde_json::from_value::<Target>(t.clone()).map_err(|e| {
-            format!(r#"target {t} isn't one: {e}. Give {{"kind": "everyone"}}, {{"kind": "connection", "name": …}} or {{"kind": "conversation", "name": …, "connection": …}} (connection optional)"#)
-        })?),
+        Some(t) => {
+            let target = serde_json::from_value::<Target>(t.clone()).map_err(|e| e.to_string());
+            // serde lets other fields stand beside a variant that has none of its own.
+            let target = target.and_then(|target| match target {
+                Target::Everyone if t.as_object().is_some_and(|fields| fields.len() > 1) => Err("everyone takes no other field".into()),
+                target => Ok(target),
+            });
+            Some(target.map_err(|e| {
+                format!(
+                    r#"target {t} isn't one: {e}. Give {{"kind": "everyone"}}, {{"kind": "connection", "name": …}} or {{"kind": "conversation", "name": …, "connection": …}} (connection optional)"#
+                )
+            })?)
+        }
     };
     let Some(target) = target else { return gw.arm(environment, variant, session.as_str(), None).map_err(|e| e.0) };
     if data.contains_key("session") && session.as_str() != target.name() {

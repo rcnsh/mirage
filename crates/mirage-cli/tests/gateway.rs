@@ -107,7 +107,7 @@ fn env_can_arm_a_new_session() {
     let environment = mirage_core::os::canonical(&ws.path().join("sc")).unwrap().display().to_string();
     let body = json!({"environment": environment, "variant": "control", "session": session, "target": {"kind": "connection", "name": session}});
     assert_eq!(control.calls().last().unwrap(), &("POST".to_owned(), "/mirage/api/rules".to_owned(), body));
-    assert!(out.stderr.contains(&format!("armed r1: control web of sc for {session} (mirage gateway disarm r1 when done)")), "{}", out.stderr);
+    assert!(out.stderr.contains(&format!("armed r1: control web of sc for connection {session} (mirage gateway disarm r1 when done)")), "{}", out.stderr);
 }
 
 #[test]

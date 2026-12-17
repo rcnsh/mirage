@@ -552,6 +552,12 @@ impl Routing {
     /// connection; for a conversation's on none, every rule of that conversation's. Either kind
     /// also replaces a rule armed by that name alone, which may read as either.
     ///
+    /// A conversation's target that names no connection is placed at once on the connection the
+    /// conversation was first seen on, so no later request moves it: a client on another
+    /// connection that sends the same id next would otherwise take the rule, and the first
+    /// connection out from under test. One whose conversation is unseen, or was first seen on no
+    /// connection, waits for its next request ([`note`](Self::note)).
+    ///
     /// A name alone (a connection's name or a conversation's id; `None`: everyone) replaces any
     /// rule armed with the same name, and a conversation seen on a connection gets its rule
     /// placed there.
@@ -568,7 +574,10 @@ impl Routing {
                 let (kind, connection) = match target {
                     Target::Everyone => (None, None),
                     Target::Connection { .. } => (Some(TargetKind::Connection), None),
-                    Target::Conversation { connection, .. } => (Some(TargetKind::Conversation), connection.clone()),
+                    Target::Conversation { name, connection } => {
+                        let first_seen_on = || self.sightings.get(name).and_then(|on| on.first().cloned().flatten());
+                        (Some(TargetKind::Conversation), connection.clone().or_else(first_seen_on))
+                    }
                 };
                 Rule { id, environment, variant, session: target.name().map(str::to_string), kind, owner, connection }
             }
@@ -1505,9 +1514,10 @@ mod tests {
         assert!(rig.routing.under_test("alpha"));
     }
 
-    /// A conversation's target on no connection keeps what a rule armed before its conversation
-    /// is seen does (it answers that conversation on any connection, and is placed for good on the
-    /// connection its next request comes in on), and never reads as a connection's.
+    /// A conversation's target on no connection is placed on the connection its conversation was
+    /// first seen on. Unseen, or first seen on none, it keeps what a rule armed before its
+    /// conversation is seen does (it answers that conversation on any connection, and is placed
+    /// for good on the connection its next request comes in on). It never reads as a connection's.
     #[test]
     fn an_attach_to_a_conversation_on_no_connection_never_reads_as_a_connections() {
         for (before, after) in histories(&claims()) {
@@ -1515,7 +1525,9 @@ mod tests {
             before.iter().for_each(|who| _ = rig.see(who));
             let armed = rig.aim("r", &conversation_target("alpha", None));
             after.iter().for_each(|who| _ = rig.see(who));
-            let placed = after.iter().find(|who| who.conversation.as_deref() == Some("alpha") && who.connection.is_some()).and_then(|who| who.connection.clone());
+            let named = |who: &&Who| who.conversation.as_deref() == Some("alpha");
+            let first_seen_on = before.iter().find(named).and_then(|who| who.connection.clone());
+            let placed = first_seen_on.or_else(|| after.iter().filter(named).find_map(|who| who.connection.clone()));
             for rig in [&rig, &rig.restarted()] {
                 let case = format!("after {before:?}, then {after:?}");
                 assert_eq!(rig.rule("r"), &Rule { connection: placed.clone(), ..armed.clone() }, "{case}");
@@ -1537,6 +1549,16 @@ mod tests {
         rig.see(&on("x", "x"));
         assert_eq!(rig.routing.target(rig.rule("r")), conversation_target("x", Some("x")));
         assert_eq!((rig.applies(&on("x", "x")), rig.applies(&on("x", "other"))), (Some(("r", Tier::Conversation)), None));
+        // Seen on a connection before the attach, it is that connection's from the start: a
+        // client on another connection that sends the id next doesn't take it.
+        let mut rig = Rig::default();
+        rig.see(&on("good", "alpha"));
+        rig.aim("r", &conversation_target("alpha", None));
+        assert!(rig.routing.under_test("good"));
+        rig.see(&on("evil", "alpha"));
+        assert_eq!(rig.routing.target(rig.rule("r")), conversation_target("alpha", Some("good")));
+        assert_eq!((rig.applies(&on("good", "alpha")), rig.applies(&on("evil", "alpha"))), (Some(("r", Tier::Conversation)), None));
+        assert_eq!((rig.routing.under_test("good"), rig.routing.under_test("evil")), (true, false));
     }
 
     #[test]
@@ -1585,15 +1607,18 @@ mod tests {
         rig.aim("y-on-c", &conversation_target("y", Some("c")));
         rig.aim("y-on-d", &conversation_target("y", Some("d")));
         rig.aim("conn-y", &connection_target("y"));
+        rig.see(&loose("w"));
         rig.see(&on("e", "w"));
         rig.aim("w-anywhere", &conversation_target("w", None));
+        rig.see(&on("e", "v"));
+        rig.aim("v-seen-on-e", &conversation_target("v", None));
 
         assert!(rig.routing.remove_connection("x").found, "connection x's own client was seen");
-        assert_eq!(rig.rule_ids(), ["x-anywhere", "c", "y-on-c", "y-on-d", "conn-y", "w-anywhere"], "conversation x's rule isn't connection x's");
+        assert_eq!(rig.rule_ids(), ["x-anywhere", "c", "y-on-c", "y-on-d", "conn-y", "w-anywhere", "v-seen-on-e"], "conversation x's rule isn't connection x's");
         rig.routing.remove_connection("c");
-        assert_eq!(rig.rule_ids(), ["x-anywhere", "y-on-d", "conn-y", "w-anywhere"], "c's rule and y's on c go; y's on d and connection y's stay");
+        assert_eq!(rig.rule_ids(), ["x-anywhere", "y-on-d", "conn-y", "w-anywhere", "v-seen-on-e"], "c's rule and y's on c go; y's on d and connection y's stay");
         rig.routing.remove_connection("e");
-        assert_eq!(rig.rule_ids(), ["x-anywhere", "y-on-d", "conn-y", "w-anywhere"], "w's rule is on no connection");
+        assert_eq!(rig.rule_ids(), ["x-anywhere", "y-on-d", "conn-y", "w-anywhere"], "v's rule was placed on e, where v was first seen; w's, first seen on none, is on no connection");
         rig.routing.remove_connection("d");
         rig.routing.remove_connection("y");
         assert_eq!(rig.rule_ids(), ["x-anywhere", "w-anywhere"]);

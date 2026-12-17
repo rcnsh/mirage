@@ -286,9 +286,10 @@ enum GatewayCommand {
         /// A connection: every conversation on it.
         #[arg(long, group = "target")]
         connection: Option<String>,
-        /// A conversation (Claude Code's session id). Without --on it applies to that
-        /// conversation on any connection until its next request, which places it on that
-        /// request's connection.
+        /// A conversation (Claude Code's session id). Without --on it is attached on the
+        /// connection the conversation was first seen on; one not yet seen on a connection
+        /// applies on any connection until its next request, which places it on that request's
+        /// connection.
         #[arg(long, group = "target")]
         conversation: Option<String>,
         /// The connection the --conversation is on.

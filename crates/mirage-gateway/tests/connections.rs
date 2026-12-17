@@ -737,6 +737,7 @@ async fn an_arm_with_a_target_attaches_exactly_that_and_one_without_reads_the_na
     let (status, aimed) = arm(json!({"environment": env, "target": {"kind": "connection", "name": "alpha"}})).await;
     assert_eq!(status, 201);
     assert_eq!((&aimed["session"], &aimed["kind"], aimed.get("connection")), (&json!("alpha"), &json!("connection"), None));
+    assert_eq!(aimed["target"], json!({"kind": "connection", "name": "alpha"}), "the answer says what was armed");
     let (status, also) = arm(json!({"environment": env, "session": "alpha", "target": {"kind": "connection", "name": "alpha"}})).await;
     assert_eq!(status, 201, "session may say the target's name too");
     let rows = rules().await;
@@ -752,6 +753,12 @@ async fn an_arm_with_a_target_attaches_exactly_that_and_one_without_reads_the_na
     assert_eq!((y.len(), y[0].rule.as_str()), (1, also["id"].as_str().unwrap()), "alpha's conversation reads the connection's rule");
     assert!(h.gw.web_log(Some("alpha")).iter().all(|e| e.connection.as_deref() != Some("d")), "conversation alpha on d reads nothing");
     assert_eq!(caller("alpha").send().await.unwrap().status(), 403);
+
+    // A conversation's target that names no connection is placed where the conversation was
+    // first seen, and the answer says where.
+    let (status, placed) = arm(json!({"environment": env, "target": {"kind": "conversation", "name": "alpha"}})).await;
+    assert_eq!((status, &placed["target"]), (201, &json!({"kind": "conversation", "name": "alpha", "connection": "c"})));
+    assert_eq!((caller("c").send().await.unwrap().status().as_u16(), caller("d").send().await.unwrap().status().as_u16()), (403, 200));
 }
 
 #[tokio::test]
@@ -764,6 +771,7 @@ async fn a_malformed_target_is_refused_and_arms_nothing() {
         json!({"kind": "connection", "name": ""}),
         json!({"kind": "conversation", "name": "x", "connection": ""}),
         json!({"kind": "connection", "name": "a", "connection": "c"}),
+        json!({"kind": "everyone", "name": "a"}),
         json!("alpha"),
         json!({"name": "alpha"}),
     ];
