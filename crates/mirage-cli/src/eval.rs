@@ -38,7 +38,7 @@ pub fn check(path: &Path) -> CliResult {
 
 /// `mirage record`: capture the real web for the environment's seed queries, once. Ends with a summary line, and
 /// exits 1 when a search isn't in the snapshot afterwards (it failed, or the snapshot couldn't save it) or a page
-/// couldn't be saved; a page that doesn't fetch doesn't count (a 404 is kept as it is, a failure that may pass is
+/// couldn't be saved or has a record that can't be read; a page that doesn't fetch doesn't count (a 404 is kept as it is, a failure that may pass is
 /// asked again on the next miss).
 pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, snapshot_dir: &Path) -> CliResult {
     let live: Arc<dyn Live> = Arc::new(WebLive::from_env().map_err(fail)?);
@@ -50,10 +50,10 @@ pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, 
     match summary.status() {
         RunStatus::Success => Ok(()),
         _ => Err(fail(format!(
-            "{} of {} searches aren't in the snapshot, and {} of {} pages couldn't be saved",
+            "{} of {} searches aren't in the snapshot, and {} of {} pages couldn't be saved or have a damaged record",
             summary.searches - summary.recorded_searches(),
             summary.searches,
-            summary.unsaved_pages,
+            summary.unsaved_pages + summary.damaged_pages,
             summary.pages
         ))),
     }

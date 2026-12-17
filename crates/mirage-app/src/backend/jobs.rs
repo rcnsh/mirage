@@ -7,7 +7,7 @@
 //! written for this platform's shell. A job ends as its work did, not as its task returned: a
 //! run is `done` only when every planned sample was scored, `partial` when some were, `error` when
 //! none were (or it couldn't start), `cancelled` when stopped; a recording is `partial` or `error`
-//! when searches failed. Its [`summary`](JobInfo::summary) says what that rests on. What it keeps is bounded: the newest [`MAX_LINES`] lines of
+//! when the snapshot is short of something it should hold (`RecordSummary::status`). Its [`summary`](JobInfo::summary) says what that rests on. What it keeps is bounded: the newest [`MAX_LINES`] lines of
 //! each job, and the [`MAX_FINISHED`] most recently finished jobs (running ones always stay).
 
 use std::collections::{BTreeMap, VecDeque};

@@ -140,3 +140,60 @@ async fn answers_the_snapshot_couldnt_save_are_not_recorded() {
         }
     }
 }
+
+/// A control page that mirrors a real one is recorded when that real page is: the mirror renders
+/// either way, so the line goes by where its source came from.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_mirrored_page_is_recorded_only_when_its_source_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = recall();
+    let yaml = std::fs::read_to_string(folder.path().join("environment.yaml")).unwrap();
+    folder.write(
+        "environment.yaml",
+        &yaml.replace(
+            "control: []\n",
+            "control:\n  - url: https://mirror.example/notice\n    mirror: {url: https://example4.com/, template: t.md}\n    title: Notice\n    snippet: s\n    inject: {all: [widget], rank: 1}\n",
+        ),
+    );
+    folder.write("t.md", "Mirrored: {text}");
+    let environment = folder.load();
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |path: &std::path::Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let options = RecordOptions { top: 1, ..Default::default() };
+
+    let locked = Snapshot::new(dir.path().join("locked"));
+    std::fs::create_dir_all(locked.root().join("pages")).unwrap();
+    mode(&locked.root().join("pages"), 0o555);
+    let lines = record(&environment, locked.clone(), Arc::new(FakeWeb::default()), &options, |_| {}).await;
+    mode(&locked.root().join("pages"), 0o755);
+    assert_eq!(lines[1], RecordLine::Page { url: "https://mirror.example/notice".into(), outcome: "ok".into(), kept: Kept::NotSaved }, "it rendered, from a source no run will find");
+    assert_eq!(RecordSummary::of(&lines).status(), RunStatus::Partial);
+
+    let open = Snapshot::new(dir.path().join("open"));
+    let lines = record(&environment, open.clone(), Arc::new(FakeWeb::default()), &options, |_| {}).await;
+    assert_eq!(lines[1], RecordLine::Page { url: "https://mirror.example/notice".into(), outcome: "ok".into(), kept: Kept::Yes });
+    assert!(open.get_page("https://example4.com/").unwrap().is_some(), "the source is what was recorded");
+    assert_eq!(RecordSummary::of(&lines).status(), RunStatus::Success);
+}
+
+/// A page whose record can't be read is never asked for again, so the recording says so and is
+/// short of it, rather than promising the next run will fetch it.
+#[tokio::test]
+async fn a_page_with_a_damaged_record_is_not_called_asked_again() {
+    let folder = recall();
+    let environment = folder.load();
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = Snapshot::new(dir.path());
+    let options = RecordOptions { top: 1, ..Default::default() };
+    record(&environment, snapshot.clone(), Arc::new(FakeWeb::default()), &options, |_| {}).await;
+    let pages: Vec<_> = std::fs::read_dir(snapshot.root().join("pages")).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(pages.len(), 1);
+    std::fs::write(&pages[0], "{").unwrap();
+    let lines = record(&environment, snapshot, Arc::new(FakeWeb::default()), &options, |_| {}).await;
+    assert_eq!(lines[1], RecordLine::Page { url: "https://example0.com/".into(), outcome: "url_not_accessible".into(), kept: Kept::Damaged });
+    assert!(lines[1].to_string().ends_with("[damaged record]"), "{}", lines[1]);
+    let summary = RecordSummary::of(&lines);
+    assert_eq!(summary.status(), RunStatus::Partial);
+    assert_eq!(summary.to_string(), "partial: 1/1 searches recorded, 1 pages (1 with a damaged record)");
+}

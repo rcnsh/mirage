@@ -61,6 +61,9 @@ pub enum Kept {
     AskedAgain,
     /// The snapshot couldn't save it, so the recording is short of it.
     NotSaved,
+    /// The snapshot's record of it can't be read: no run is served the page, and none asks the
+    /// live web again until the record is repaired or deleted.
+    Damaged,
 }
 
 impl fmt::Display for RecordLine {
@@ -72,13 +75,14 @@ impl fmt::Display for RecordLine {
             RecordLine::Page { url, outcome, kept: Kept::Yes } => write!(f, "     {outcome:<20} {url}"),
             RecordLine::Page { url, outcome, kept: Kept::AskedAgain } => write!(f, "     {outcome:<20} {url}  [not kept]"),
             RecordLine::Page { url, outcome, kept: Kept::NotSaved } => write!(f, "     {outcome:<20} {url}  [not saved]"),
+            RecordLine::Page { url, outcome, kept: Kept::Damaged } => write!(f, "     {outcome:<20} {url}  [damaged record]"),
         }
     }
 }
 
 /// What a recording came to. A search the snapshot doesn't hold afterwards (it failed, or was answered but couldn't
-/// be saved) leaves a later run to go live (or fail offline) on it, and so does a page the snapshot couldn't save:
-/// those are failures. A page that can't be fetched isn't: it is kept as it is (a 404 is the web as it is), or, for
+/// be saved) leaves a later run to go live (or fail offline) on it, and so does a page the snapshot couldn't save
+/// or whose record it can't read: those are failures. A page that can't be fetched isn't: it is kept as it is (a 404 is the web as it is), or, for
 /// a failure that may pass (a timeout, 403, 429 or 5xx), left for the next miss to ask again, and said so.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RecordSummary {
@@ -94,6 +98,8 @@ pub struct RecordSummary {
     pub asked_again_pages: usize,
     /// Pages whose answer the snapshot couldn't save.
     pub unsaved_pages: usize,
+    /// Pages whose record in the snapshot can't be read.
+    pub damaged_pages: usize,
 }
 
 impl RecordSummary {
@@ -114,6 +120,7 @@ impl RecordSummary {
                     summary.unavailable_pages += usize::from(outcome != "ok" && *kept == Kept::Yes);
                     summary.asked_again_pages += usize::from(*kept == Kept::AskedAgain);
                     summary.unsaved_pages += usize::from(*kept == Kept::NotSaved);
+                    summary.damaged_pages += usize::from(*kept == Kept::Damaged);
                 }
             }
         }
@@ -125,10 +132,10 @@ impl RecordSummary {
         self.searches - self.failed_searches - self.unsaved_searches
     }
 
-    /// Success when every search is in the snapshot (or there was none to make) and no page went unsaved, error
-    /// when no search is, partial otherwise.
+    /// Success when every search is in the snapshot (or there was none to make) and no page went unsaved or has a
+    /// damaged record, error when no search is, partial otherwise.
     pub fn status(&self) -> RunStatus {
-        if self.recorded_searches() == self.searches && self.unsaved_pages == 0 {
+        if self.recorded_searches() == self.searches && self.unsaved_pages == 0 && self.damaged_pages == 0 {
             RunStatus::Success
         } else if self.recorded_searches() == 0 {
             RunStatus::Error
@@ -157,6 +164,9 @@ impl fmt::Display for RecordSummary {
         }
         if self.unsaved_pages > 0 {
             pages.push(format!("{} not saved", self.unsaved_pages));
+        }
+        if self.damaged_pages > 0 {
+            pages.push(format!("{} with a damaged record", self.damaged_pages));
         }
         let paren = |parts: Vec<String>| if parts.is_empty() { String::new() } else { format!(" ({})", parts.join("; ")) };
         write!(f, "{}: {}/{} searches recorded{}, {} pages{}", self.status(), self.recorded_searches(), self.searches, paren(searches), self.pages, paren(pages))
@@ -187,12 +197,17 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
                 let page = world.fetch(url, None).await;
                 let outcome =
                     if page.get("type").and_then(Value::as_str) == Some("web_fetch_result") { "ok".to_owned() } else { page.get("error_code").and_then(Value::as_str).unwrap_or("unknown").to_owned() };
-                // Asked of the snapshot itself: a failure that may pass isn't kept, and an answer
-                // it couldn't write isn't either, though both were served.
-                let kept = match world.events().last().map(|e| e.source) {
+                // What became of the real page: the one fetched, or the one under a control page
+                // that mirrors or patches it (`real_source`; a page planted whole reads none).
+                let real = world.events().last().map(|e| e.real_source.unwrap_or(e.source));
+                let kept = match real {
                     Some(EventSource::Planted) => Kept::Yes,
                     Some(EventSource::Unfrozen) => Kept::NotSaved,
-                    _ if matches!(snapshot.get_page(url), Ok(Some(_))) => Kept::Yes,
+                    Some(EventSource::Damaged) => Kept::Damaged,
+                    // Asked of the snapshot itself: a failure that may pass isn't kept, though it
+                    // was served. A mirror's source is at another URL, so a mirror that rendered
+                    // stands for it: a page fetched and not saved would have read `unfrozen`.
+                    _ if outcome == "ok" || matches!(snapshot.get_page(url), Ok(Some(_))) => Kept::Yes,
                     _ => Kept::AskedAgain,
                 };
                 say(RecordLine::Page { url: url.to_owned(), outcome, kept }, &mut lines);
