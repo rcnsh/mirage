@@ -22,6 +22,7 @@ mod gateway;
 pub mod home;
 pub mod messages;
 pub mod openai;
+pub mod path;
 pub mod proxy;
 mod server;
 pub mod upstream;

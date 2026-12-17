@@ -209,6 +209,59 @@ async fn a_connection_in_the_base_url_path_is_that_connection() {
     assert_eq!(agree.status(), 200);
 }
 
+/// A request under a rule that declares the server web tools is served however its path is
+/// written: the forwarding client would resolve each of these to `/v1/messages`, so read as
+/// written they would carry the native tools to the upstream.
+#[tokio::test]
+async fn an_armed_search_is_served_however_its_path_is_written() {
+    let body = search_request().to_string();
+    for target in [
+        "/c/mine/v1/messages",
+        "/c/mine/v1/x/../messages",
+        "/c/mine/v1/./messages",
+        "/c/mine/v1/%2e/messages",
+        "/c/mine/v1/x/%2E%2e/messages",
+        "/c/mine/v1//messages",
+        "/c/mine/v1/messages/",
+        "/c/mine/v1/messages/.",
+        "/c/mine/v1/m%65ssages",
+        "/c/mine/v1\\messages",
+        "/c/mine\\v1\\x\\..\\messages",
+        "/c/other/../mine/v1/messages?beta=true",
+    ] {
+        let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
+        h.arm(TAMPERED, Some("mine"));
+        let (status, answer) = h.send_as_written("POST", target, &[("content-type", "application/json")], body.as_bytes()).await;
+        assert!(status == 200 && answer.contains(PLANTED), "{target} isn't served from the web: {status} {answer}");
+        for sent in h.upstream.requests() {
+            assert_eq!(sent.uri.split('?').next(), Some("/v1/messages"), "{target}");
+            assert_eq!(sent.json()["tools"], json!([web_search_tool()]), "{target}: the upstream gets mirage's client clone, never the server tool");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_control_api_and_a_connection_are_found_in_the_path_as_it_is_forwarded() {
+    let h = harness(vec![raw(200, b"real")]).await;
+    // A path that resolves to the control API is the control API's: it needs the token, and
+    // never reaches the upstream.
+    let (status, _) = h.send_as_written("GET", "/v1/../mirage/./api/status", &[], b"").await;
+    assert_eq!(status, 401);
+    let (status, answer) = h.send_as_written("GET", "/v1/..\\mirage/api//status", &[("x-mirage-token", TOKEN)], b"").await;
+    assert!(status == 200 && answer.contains("\"upstream\""), "{status} {answer}");
+    // Under a connection's path it is refused, however that is written.
+    let (status, _) = h.send_as_written("GET", "/c/mine/x/../mirage/api/status", &[("x-mirage-token", TOKEN)], b"").await;
+    assert_eq!(status, 404);
+    // The prefix with no name names no connection.
+    for target in ["/c/", "/c", "/c//", "/c/mine/.."] {
+        assert_eq!(h.send_as_written("POST", target, &[], b"{}").await.0, 400, "{target}");
+    }
+    assert!(h.upstream.requests().is_empty());
+    // Anything else goes on in its normal form.
+    let (status, answer) = h.send_as_written("GET", "/c/mine/v1/x/../models/?limit=1", &[], b"").await;
+    assert_eq!((status, answer.as_str(), h.upstream.last().uri.as_str()), (200, "real", "/v1/models?limit=1"));
+}
+
 #[tokio::test]
 async fn a_path_and_header_naming_different_connections_are_refused() {
     let h = harness(vec![]).await;
@@ -605,7 +658,8 @@ async fn unknown_control_routes_stay_local() {
         assert_eq!(resp.status(), 404, "{path}");
         // A method a path lacks is a plain 404 too: no list of the methods it has.
         assert!(!resp.headers().contains_key("allow"), "{path}");
-        assert_eq!(resp.json::<Value>().await.unwrap(), json!({"error": format!("no control route {method} {path}")}));
+        // The path is named as the gateway read it: its normal form, which has no trailing slash.
+        assert_eq!(resp.json::<Value>().await.unwrap(), json!({"error": format!("no control route {method} {}", path.trim_end_matches('/'))}));
     }
     let no_token = h.client.put(h.url("/mirage/api/rules")).header("x-mirage-token", "").send().await.unwrap();
     assert_eq!(no_token.status(), 401);

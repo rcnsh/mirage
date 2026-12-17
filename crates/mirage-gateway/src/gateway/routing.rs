@@ -57,8 +57,8 @@ pub enum Api {
 }
 
 impl Api {
-    /// The API a request for `path` speaks, `path` being what is left once the connection's
-    /// prefix is off.
+    /// The API a request for `path` speaks, `path` being what is left of its normal form
+    /// ([`crate::path::normal`]) once the connection's prefix is off.
     pub fn of_path(path: &str) -> Api {
         match path.strip_prefix(crate::clientenv::OPENAI_PREFIX) {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => Api::OpenAi,

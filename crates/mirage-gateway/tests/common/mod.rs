@@ -256,6 +256,24 @@ impl Harness {
         req.send().await.unwrap()
     }
 
+    /// One HTTP/1.1 request whose target is `target` exactly as written: an HTTP client resolves
+    /// `.`, `..` and `\` in a URL before it sends, so a path with them is written by hand. The
+    /// status and the body of the answer.
+    pub async fn send_as_written(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = self.gw.addr();
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        let head = format!("{method} {target} HTTP/1.1\r\nhost: {addr}\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n", body.len());
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        let reply = String::from_utf8_lossy(&reply).into_owned();
+        let status = reply.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("no answer to {method} {target}: {reply:?}"));
+        (status, reply.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default())
+    }
+
     /// POST and read the answer as one message.
     pub async fn ask(&self, body: &Value, headers: Option<Vec<(String, String)>>) -> Value {
         let resp = self.post(body, headers).await;

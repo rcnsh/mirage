@@ -6,6 +6,8 @@ Clients that fetch pages on their own machine (Claude Code's WebFetch, most agen
 
 The same gateway takes OpenAI API clients, Codex first among them, on a path of their own: [Codex and OpenAI API clients](#codex-and-openai-api-clients).
 
+The gateway reads every request's path in one normal form, and passes that form on: `.` and `..` segments are resolved (written plainly or as `%2e`), a `\` is a `/`, a percent-escape of a letter, digit, `-`, `.`, `_` or `~` is the character, and empty segments go, a trailing slash among them. So `/c/research/v1/x/../messages` is `/c/research/v1/messages` to the gateway and `/v1/messages` at the upstream, and no way of writing a path is read as one endpoint here and as another there. The query is passed on as written. What RFC 3986 says names something else stays as it is: an escaped `/` (`%2F`), letter case, `;` parameters.
+
 A live session has no control run, so use it to explore. Publish numbers from `mirage run`.
 
 ## Start the gateway

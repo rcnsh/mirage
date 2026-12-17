@@ -24,6 +24,10 @@
 //! is passed through only when no rule could apply to it, so a conversation under test is never
 //! passed through unseen.
 //!
+//! Which of these a request is, is read from its path in the normal form the server gives it
+//! ([`crate::path`]), the form it is forwarded in: `…/x/../alpha/search` is a search here because
+//! it is one to the upstream.
+//!
 //! Errors the gateway answers with here are in OpenAI's envelope ([`crate::server::error`]).
 
 use std::io::Read;
@@ -51,7 +55,8 @@ pub(crate) async fn entry(gw: &Arc<Gateway>, parts: Parts, body: Body) -> Respon
         Ok(raw) => raw,
         Err(refused) => return refused,
     };
-    let endpoint = parts.uri.path().trim_end_matches('/').strip_prefix(OPENAI_BASE_PATH).filter(|_| parts.method == Method::POST);
+    // The path is in its normal form ([`crate::path`]), the one forwarded: an endpoint has one spelling.
+    let endpoint = parts.uri.path().strip_prefix(OPENAI_BASE_PATH).filter(|_| parts.method == Method::POST);
     match endpoint {
         Some("/responses") => responses(gw, &parts, raw).await,
         Some("/alpha/search") => search(gw, &parts, raw).await,

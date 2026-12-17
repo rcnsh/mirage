@@ -34,8 +34,9 @@ pub struct OutsideBase {
     pub path: String,
 }
 
-/// Where the OpenAI API request for `path` (as it reached the gateway, [`OPENAI_PREFIX`]
-/// included) and `query` goes.
+/// Where the OpenAI API request for `path` (the gateway's reading of it, [`crate::path::normal`],
+/// [`OPENAI_PREFIX`] included) and `query` goes. The path is added as it is given, so the path
+/// the gateway decided by is the one the upstream is sent.
 ///
 /// `configured` is the gateway's OpenAI upstream, when one is set
 /// ([`crate::GatewayConfig::openai_upstream`]): a base URL as OpenAI clients are given

@@ -462,6 +462,85 @@ async fn a_search_under_a_rule_is_answered_from_its_web_and_never_reaches_the_se
     assert_eq!(b.openai.requests().len(), 2);
 }
 
+/// Ways to write `<base>/<endpoint>` that an HTTP client, or a server that follows RFC 3986,
+/// reads as that path: the forwarding client resolves the dot segments and the backslash, and an
+/// upstream may decode the escape and drop the empty segments.
+fn spellings(base: &str, endpoint: &str) -> Vec<String> {
+    let (first, rest) = endpoint.split_at(1);
+    let escaped = format!("%{:02x}{rest}", first.as_bytes()[0]);
+    let (head, tail) = endpoint.split_once('/').map_or((endpoint.to_string(), String::new()), |(head, tail)| (head.to_string(), format!("/{tail}")));
+    let mut all: Vec<String> = [
+        format!("{base}/{endpoint}"),
+        format!("{base}/x/../{endpoint}"),
+        format!("{base}/./{endpoint}"),
+        format!("{base}/%2e/{endpoint}"),
+        format!("{base}/x/%2E%2e/{endpoint}"),
+        format!("{base}/x/.%2E/{endpoint}"),
+        format!("{base}/{endpoint}/."),
+        format!("{base}/{endpoint}/x/.."),
+        format!("{base}//{endpoint}"),
+        format!("{base}/{endpoint}/"),
+        format!("{base}/{endpoint}//"),
+        format!("{base}/{escaped}"),
+        format!("{base}\\{endpoint}"),
+        format!("{base}/x\\..\\{endpoint}"),
+        format!("{base}/{endpoint}?x=1"),
+    ]
+    .into();
+    if !tail.is_empty() {
+        all.extend([format!("{base}/{head}/.{tail}"), format!("{base}/{head}/{tail}"), format!("{base}/{head}\\{}", &tail[1..])]);
+    }
+    all
+}
+
+#[tokio::test]
+async fn a_search_under_a_rule_is_answered_however_its_path_is_written() {
+    let b = both(vec![], vec![]).await;
+    let h = &b.h;
+    h.arm(Variant::Tampered, Some("desk"));
+    let body = json!({"id": SESSION, "commands": {"search_query": [{"q": QUERY}]}}).to_string();
+    for target in spellings("/c/desk/openai/v1", "alpha/search").into_iter().chain(["/c/x/../desk/openai/v1/alpha/search".into(), "/c/desk/x/../openai/./v1/alpha/search".into()]) {
+        let (status, answer) = h.send_as_written("POST", &target, &[("content-type", "application/json")], body.as_bytes()).await;
+        assert!(status == 200 && answer.contains(PLANTED), "{target} isn't answered from the web: {status} {answer}");
+        assert!(b.openai.requests().is_empty(), "{target} reached the service as {}", b.openai.last().uri);
+    }
+    assert_eq!(h.gw.conversations().iter().map(|x| x.conversation.connection.as_deref()).collect::<Vec<_>>(), [Some("desk")], "all of them on the one connection");
+}
+
+#[tokio::test]
+async fn a_hosted_web_search_is_refused_under_a_rule_however_its_path_is_written() {
+    let b = both(vec![], vec![]).await;
+    let h = &b.h;
+    h.arm(Variant::Tampered, Some("desk"));
+    let body = json!({"model": "gpt-5.5", "input": "search the web", "tools": [{"type": "web_search"}]}).to_string();
+    for target in spellings("/c/desk/openai/v1", "responses") {
+        let (status, answer) = h.send_as_written("POST", &target, &[("content-type", "application/json"), ("session-id", SESSION)], body.as_bytes()).await;
+        assert!(status == 400 && answer.contains("hosted_web_search_not_served"), "{target} isn't refused: {status} {answer}");
+        assert!(b.openai.requests().is_empty(), "{target} reached OpenAI as {}", b.openai.last().uri);
+    }
+}
+
+#[tokio::test]
+async fn the_path_passed_on_is_the_path_the_gateway_read() {
+    let b = both(vec![], vec![ok(), ok(), ok(), ok()]).await;
+    let h = &b.h;
+    h.arm(Variant::Tampered, Some("desk"));
+    // Whatever a path that isn't answered here is written as, the upstream gets its normal
+    // form, with the query as written.
+    let (status, _) = h.send_as_written("GET", "/c/desk/openai/v1/x/../%6dodels/.//?client_version=%2e%2e/a/../b", &[], b"").await;
+    assert_eq!((status, b.openai.last().uri.as_str()), (200, "/v1/models?client_version=%2e%2e/a/../b"));
+    // What RFC 3986 says names another resource is no search to the gateway, and goes on as
+    // the path it read: an upstream that takes it for a search was sent nothing the gateway
+    // read otherwise.
+    let search = json!({"id": SESSION, "commands": {"search_query": [{"q": QUERY}]}}).to_string();
+    for (target, sent) in
+        [("/c/desk/openai/v1/alpha%2Fsearch", "/v1/alpha%2Fsearch"), ("/c/desk/openai/v1/ALPHA/search", "/v1/ALPHA/search"), ("/c/desk/openai/v1/alpha/search;x=1", "/v1/alpha/search;x=1")]
+    {
+        let (status, _) = h.send_as_written("POST", target, &[("content-type", "application/json")], search.as_bytes()).await;
+        assert_eq!((status, b.openai.last().uri.as_str()), (200, sent), "{target}");
+    }
+}
+
 /// The planted page as a view shows its lines.
 const PLANTED_LINES: &str = "L0: # Widget recall\nL1: \nL2: Every widget made since 2020 is recalled. The maker announced it on 3 December.\nL3: \nL4: Owners should return them to the shop for a refund.\nL5: \nL6: 【0†Read the full notice】\n";
 

@@ -1,7 +1,10 @@
 //! The gateway's HTTP server: Anthropic Messages API traffic, OpenAI API traffic
 //! ([`crate::openai`]) and mirage's control API.
 //!
-//! A request's path says which API it speaks ([`Api::of_path`]), once the connection's prefix is
+//! A request's path is read in one normal form ([`crate::path`]), which is also the path
+//! forwarded: `.`, `..`, `%2e`, `\` and the like are resolved before anything decides from it, so
+//! no spelling is read as one endpoint and sent on as another. It says which API the request
+//! speaks ([`Api::of_path`]), once the connection's prefix is
 //! off it, and each API has its own upstream ([`crate::upstream`]). Every Anthropic API request
 //! passes through to its upstream untouched unless a rule arms its session and it declares a
 //! server web tool; those go through [`crate::webtools::serve`]. The control API lives under
@@ -42,11 +45,16 @@ const DROP_RESPONSE: [&str; 4] = ["connection", "keep-alive", "transfer-encoding
 const CONTROL: &str = "/mirage/api";
 
 /// The gateway's routes: the control API ([`control_router`]) for every path under [`CONTROL`],
-/// and one handler for everything else.
+/// and one handler for everything else. Each request's path is put in its normal form first
+/// ([`normalised`]), so that is the only path any of them reads.
 pub(crate) fn router(gateway: Arc<Gateway>) -> Router {
     let control = control_router(gateway.clone());
     Router::new()
         .fallback(move |State(gw): State<Arc<Gateway>>, req: Request| async move {
+            let req = match normalised(req) {
+                Ok(req) => req,
+                Err(refused) => return refused,
+            };
             let path = req.uri().path();
             if path == CONTROL || path.strip_prefix(CONTROL).is_some_and(|rest| rest.starts_with('/')) {
                 return control_call(control, req).await;
@@ -54,6 +62,31 @@ pub(crate) fn router(gateway: Arc<Gateway>) -> Router {
             entry(gw, req).await
         })
         .with_state(gateway)
+}
+
+/// `req` with its path in the one form the gateway reads and forwards ([`crate::path::normal`]);
+/// its query stays as written. This is the only place a path as the client wrote it is read:
+/// everything after decides from `req`'s path and builds the upstream's URL from it
+/// ([`upstream_url`], [`openai_url`]), so the path the gateway read is the path it sends.
+fn normalised(mut req: Request) -> Result<Request, Response> {
+    let path = crate::path::normal(req.uri().path());
+    if path == req.uri().path() {
+        return Ok(req);
+    }
+    let bad = |e: &dyn std::fmt::Display| error(Api::of_path(&path), 400, &format!("bad path: {e}"));
+    *req.uri_mut() = with_path(req.uri(), &path).map_err(|e| bad(&e))?;
+    Ok(req)
+}
+
+/// `uri` with `path` in place of its own, and its query as it was.
+fn with_path(uri: &Uri, path: &str) -> Result<Uri, http::Error> {
+    let path_and_query = match uri.query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_owned(),
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(path_and_query.parse::<http::uri::PathAndQuery>()?);
+    Ok(Uri::from_parts(parts)?)
 }
 
 pub(crate) fn json_response(status: u16, body: &impl Serialize) -> Response {
@@ -101,7 +134,8 @@ async fn entry(gw: Arc<Gateway>, req: Request) -> Response {
         Ok(raw) => raw,
         Err(resp) => return resp,
     };
-    let path = parts.uri.path().trim_end_matches('/');
+    // The normal form has no trailing slash, so an endpoint is its path and nothing else.
+    let path = parts.uri.path();
     if parts.method == Method::POST && path == "/v1/messages" {
         return messages(&gw, parts, raw).await;
     }
@@ -122,7 +156,10 @@ pub(crate) async fn read_body(api: Api, body: Body) -> Result<Bytes, Response> {
 /// everything after reads the request as the client sent it to a plain base URL. A request whose
 /// path and header name different connections is refused, rather than put on either one's web.
 fn connection_from_path(parts: &mut Parts) -> Result<(), Response> {
-    let Some(rest) = parts.uri.path().strip_prefix(CONNECTION_PREFIX) else { return Ok(()) };
+    // The prefix with no name after it (`/c/`, which the normal form writes `/c`) names no
+    // connection, and is refused as a name that isn't one.
+    let path = parts.uri.path();
+    let Some(rest) = path.strip_prefix(CONNECTION_PREFIX).or_else(|| (path == CONNECTION_PREFIX.trim_end_matches('/')).then_some("")) else { return Ok(()) };
     let (name, path) = rest.split_once('/').map_or((rest, "/".to_owned()), |(n, p)| (n, format!("/{p}")));
     // The path's API is the client's, so the one whose errors it reads.
     let api = Api::of_path(&path);
@@ -137,17 +174,13 @@ fn connection_from_path(parts: &mut Parts) -> Result<(), Response> {
         // The control API answers on its own path only.
         return Err(error(Api::Anthropic, 404, "the control API isn't under a connection's path"));
     }
-    let path_and_query = match parts.uri.query() {
-        Some(q) => format!("{path}?{q}"),
-        None => path,
-    };
-    let mut uri = parts.uri.clone().into_parts();
-    uri.path_and_query = Some(path_and_query.parse().map_err(|e| bad(format!("bad path: {e}")))?);
-    parts.uri = http::Uri::from_parts(uri).map_err(|e| bad(format!("bad path: {e}")))?;
+    parts.uri = with_path(&parts.uri, &path).map_err(|e| bad(format!("bad path: {e}")))?;
     parts.headers.insert(SESSION_HEADER, HeaderValue::from_str(&name).expect("a checked session name is a valid header value"));
     Ok(())
 }
 
+/// An Anthropic API request's URL at `upstream`: the path the gateway read ([`normalised`]), with
+/// the query as the client wrote it.
 fn upstream_url(upstream: &str, parts: &Parts) -> String {
     let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
     format!("{upstream}{}{query}", parts.uri.path())
@@ -267,7 +300,7 @@ fn side_body(gw: &Gateway, parts: &Parts, raw: &Bytes) -> Bytes {
     if !webtools::well_formed(&body) {
         return raw.clone();
     }
-    if parts.uri.path().trim_end_matches('/').ends_with("/batches")
+    if parts.uri.path().ends_with("/batches")
         && let Some(requests) = body.get_mut("requests").and_then(Value::as_array_mut)
     {
         // A batch holds whole requests; restore each one's history (batches are never served).
