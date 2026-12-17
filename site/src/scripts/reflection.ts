@@ -67,8 +67,6 @@ function steel(): [number, number, number] {
 export interface Reflection {
   /** Roughen the water, 0 to 1; it eases back by itself. */
   stir(amount: number): void;
-  /** Measure again: a transform on an ancestor moved the word without resizing anything. */
-  refresh(): void;
   destroy(): void;
 }
 
@@ -116,12 +114,16 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
   // Draws the word into the texture, mirrored at the horizon, matching the live word's metrics.
   // False when there is nothing to draw yet (a zero-size box, no 2D context, unusable metrics).
   const layout = (): boolean => {
+    // The page unfolds with scaleY. Size the canvas in layout pixels and undo that scale
+    // on the measured distances, so the page scales the word and its reflection together.
     const box = host.getBoundingClientRect();
-    if (!box.width || !box.height) return false;
+    const height = parseFloat(getComputedStyle(host).height);
+    if (!box.width || !box.height || !height) return false;
+    const scaleY = box.height / height;
     const dpr = renderer.dpr;
-    renderer.setSize(box.width, box.height);
+    renderer.setSize(box.width, height);
     source.width = Math.round(box.width * dpr);
-    source.height = Math.round(box.height * dpr);
+    source.height = Math.round(height * dpr);
 
     const s = getComputedStyle(word);
     const size = parseFloat(s.fontSize);
@@ -129,7 +131,7 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
     const ctx = source.getContext("2d");
     if (!ctx) return false;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, box.width, box.height);
+    ctx.clearRect(0, 0, box.width, height);
     ctx.font = `${s.fontWeight} ${size}px ${s.fontFamily}`;
     ctx.fillStyle = "#fff";
     ctx.textBaseline = "alphabetic";
@@ -139,10 +141,10 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
     const descent = metrics.fontBoundingBoxDescent;
     const lineHeight = parseFloat(s.lineHeight) || size * 0.82;
     const wordBox = word.getBoundingClientRect();
-    const baseline = wordBox.top + (lineHeight - (ascent + descent)) / 2 + ascent;
+    const baseline = (wordBox.top - box.top) / scaleY + (lineHeight - (ascent + descent)) / 2 + ascent;
     const hBox = horizon.getBoundingClientRect();
-    const axis = hBox.top + hBox.height / 2;
-    const mirrored = axis + (axis - baseline) - box.top;
+    const axis = (hBox.top + hBox.height / 2 - box.top) / scaleY;
+    const mirrored = axis + (axis - baseline);
     const x = wordBox.left + parseFloat(s.paddingLeft) - box.left;
     if (!Number.isFinite(mirrored) || !Number.isFinite(x)) return false;
 
@@ -164,7 +166,7 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
 
     texture.image = source;
     texture.needsUpdate = true;
-    program.uniforms.uAspect.value = box.width / box.height;
+    program.uniforms.uAspect.value = box.width / height;
     return true;
   };
 
@@ -239,12 +241,6 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
   return {
     stir(amount) {
       stir = Math.min(1, Math.max(stir, amount));
-    },
-    refresh() {
-      if (lost) return;
-      const ok = layout();
-      if (ok) draw();
-      show(ok);
     },
     destroy() {
       gsap.ticker.remove(tick);

@@ -43,8 +43,6 @@ export function startHorizon() {
             duration: 0.9,
             ease: ease.out,
             clearProps: "transform,transformOrigin,opacity,visibility",
-            // The reflection measured the word while the page was still unfolding: measure again.
-            onComplete: () => dispatchEvent(new Event("mirage:settled")),
           },
           0,
         )

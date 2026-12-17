@@ -6,7 +6,6 @@ import { mountReflection, type Reflection } from "../scripts/reflection";
 
 export function startWater() {
   const live = new Set<Reflection>();
-  addEventListener("mirage:settled", () => live.forEach((r) => r.refresh()));
   // After a page switch the new reflection arrives disturbed and settles; the first load is calm.
   let arrivals = 0;
   // A restored scroll position after a swap is a jump, not a scroll: don't stir for it.
@@ -33,8 +32,6 @@ export function startWater() {
           if (gone) return r.destroy();
           live.add(r);
           if (arrived && !prefersReducedMotion()) r.stir(1);
-          // Mounted mid-unfold, it measured a scaled page; the settled event measures it again.
-          if (arrived) r.refresh();
           off.push(() => {
             live.delete(r);
             r.destroy();
