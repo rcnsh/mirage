@@ -326,3 +326,41 @@ async fn a_message_whose_save_failed_is_saved_with_the_next_save() {
         assert_eq!((saved.status, texts), (status, expected.iter().map(|s| (*s).to_owned()).collect()), "second message {second}, fails {fails}");
     }
 }
+
+/// What a client shows after `events`: each `Chat` replaces its copy, each `Node` replaces that node.
+fn fold(events: Vec<ChatEvent>) -> std::collections::BTreeMap<String, Status> {
+    let mut nodes = std::collections::BTreeMap::new();
+    for event in events {
+        match event {
+            ChatEvent::Chat(view) => nodes = view.chat.nodes.values().map(|n| (n.id.clone(), n.status)).collect(),
+            ChatEvent::Node(event) => {
+                nodes.insert(event.node.id, event.node.status);
+            }
+            _ => {}
+        }
+    }
+    nodes
+}
+
+/// Another process's save, then this one's turn, all before a subscriber reads: the reload the
+/// turn's first save queued comes before the turn's nodes, so the subscriber ends up with the
+/// chat as saved, not with a reload from before the turn.
+#[tokio::test]
+async fn a_reload_reaches_a_late_subscriber_before_the_turns_that_followed_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let app = service(dir.path(), echo());
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    turn(&app, &chat.id, "first").await;
+    let mut sub = app.subscribe(&chat.id).unwrap();
+    let mut events = sub.take();
+    let cli = service(dir.path(), echo());
+    let theirs = turn(&cli, &chat.id, "from the cli").await;
+    let mine = turn(&app, &chat.id, "from the app").await;
+    events.extend(sub.take());
+    let saved = app.chat(&chat.id).unwrap();
+    let shown = fold(events);
+    assert_eq!((shown.get(&theirs), shown.get(&mine)), (Some(&Status::Done), Some(&Status::Done)));
+    assert_eq!(shown, saved.nodes.values().map(|n| (n.id.clone(), n.status)).collect());
+    assert!(sub.wait(Duration::from_millis(1200)).await.is_empty(), "the subscriber is up to date");
+}

@@ -138,8 +138,9 @@ impl ChatEvent {
 
 /// Updates for one subscriber: node updates, newest state per node, and the rest in order.
 ///
-/// An update replaces any unread one for the same node, so a subscriber that reads slowly holds at
-/// most one copy of each node, never a backlog of every message a turn has added. Waiting on it
+/// An update replaces any unread one for the same node, and a whole-chat reload every unread
+/// update it includes, so a subscriber that reads slowly holds at most one copy of each node,
+/// never a backlog of every message a turn has added. Waiting on it
 /// ([`wait`](Self::wait), [`next`](Self::next)) also notices what other processes did to the chat
 /// file (see [`ChatService::revision`]). Dropping it unsubscribes.
 pub struct Subscription {
@@ -160,10 +161,17 @@ struct Pending {
     gone: std::sync::atomic::AtomicBool,
 }
 
+/// What a subscriber hasn't read yet, in the order it reads it: the latest whole-chat reload,
+/// then node updates saved after it, then unsaved turns and the chat's deletion.
+///
+/// A reload is read under the store lock and queued before that lock goes, so every node update
+/// already queued came from a save it includes, and every later save is queued after it: a
+/// reload replaces the queued nodes (and any older reload), and nodes that follow it stay after
+/// it, so a slow reader never ends on a reload older than the nodes it read.
 #[derive(Default)]
 struct Queue {
+    reload: Option<ChatEvent>,
     nodes: IndexMap<String, NodeEvent>,
-    /// Whole-chat reloads, unsaved turns and the chat's deletion, in order, after the nodes.
     other: Vec<ChatEvent>,
 }
 
@@ -185,7 +193,14 @@ impl Pending {
         if matches!(event, ChatEvent::Gone(_)) && self.gone.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        self.queue().other.push(event);
+        let mut queue = self.queue();
+        if matches!(event, ChatEvent::Chat(_)) {
+            queue.nodes.clear();
+            queue.reload = Some(event);
+        } else {
+            queue.other.push(event);
+        }
+        drop(queue);
         self.ready.notify_one();
     }
 }
@@ -196,14 +211,18 @@ const POLL: Duration = Duration::from_millis(500);
 impl Subscription {
     pub fn is_empty(&self) -> bool {
         let queue = self.shared.queue();
-        self.snapshot.is_none() && queue.nodes.is_empty() && queue.other.is_empty()
+        self.snapshot.is_none() && queue.reload.is_none() && queue.nodes.is_empty() && queue.other.is_empty()
     }
 
-    /// Everything waiting, without waiting: the chat first (on the first read), then node
-    /// updates, then the rest (a reload, an unsaved turn, the chat's deletion).
+    /// Everything waiting, without waiting: the chat (on the first read, and again when another
+    /// process changed it), then node updates saved after it, then unsaved turns and the chat's
+    /// deletion.
     pub fn take(&mut self) -> Vec<ChatEvent> {
-        let mut out: Vec<ChatEvent> = self.snapshot.take().into_iter().collect();
         let queue = std::mem::take(&mut *self.shared.queue());
+        // A reload is newer than the chat the subscription opened with.
+        let first = queue.reload.or(self.snapshot.take());
+        self.snapshot = None;
+        let mut out: Vec<ChatEvent> = first.into_iter().collect();
         out.extend(queue.nodes.into_values().map(|e| ChatEvent::Node(Box::new(e))));
         out.extend(queue.other);
         for event in &out {
