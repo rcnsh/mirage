@@ -60,8 +60,16 @@ fn completed() -> Step {
     Event(json!({"type": "turn.completed", "usage": {"input_tokens": 63216, "cached_input_tokens": 58826, "cache_write_input_tokens": 0, "output_tokens": 276, "reasoning_output_tokens": 0}}))
 }
 
-/// Shaped like a recorded `codex exec --json` turn (`tests/fixtures`' Codex recordings): the
-/// model says what it will do, searches, opens the second result and answers.
+/// What a real `codex exec --json` printed (`tests/fixtures/codex_exec.json`): `turn`, a whole
+/// turn that searched and opened pages, or `failed`, a turn whose request was refused.
+fn recorded(which: &str) -> Vec<Value> {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/codex_exec.json")).unwrap();
+    serde_json::from_str::<Value>(&text).unwrap()[which].as_array().unwrap().clone()
+}
+
+/// The recorded turn's events with `recall`'s searches in place of its own, so the fake asks
+/// the gateway what a real Codex would have: the model says what it will do, searches, opens
+/// the second result and answers.
 fn turn() -> Vec<Step> {
     vec![
         thread(),
@@ -470,8 +478,9 @@ async fn the_system_prompt_is_one_toml_string_whatever_it_holds() {
 async fn a_failed_turn_is_the_nodes_error_in_codexs_words_and_the_rule_goes() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let limit = "You've hit your usage limit. Try again at 9:41 PM.";
-    let failed = vec![thread(), Event(json!({"type": "turn.started"})), Event(json!({"type": "error", "message": limit})), Event(json!({"type": "turn.failed", "error": {"message": limit}}))];
+    // A recorded failure: the request was refused, and Codex printed the refusal twice and exited 1.
+    let failed: Vec<Step> = recorded("failed").into_iter().map(Event).collect();
+    let limit = r#"{"error": {"message": "probe: recorded, not sent", "type": "invalid_request_error"}}"#;
     // An `error` event and then the end of the output, with no `turn.failed` to say so.
     let cut = vec![thread(), Event(json!({"type": "error", "message": "stream disconnected before completion"}))];
     let no_session = vec![said("ok", "final_answer"), completed()];
@@ -722,6 +731,51 @@ fn a_call_that_showed_nothing_takes_the_record_that_showed_nothing() {
     let (out, ..) = read(vec![(both, event(searched("b", "", &[]))), (vec![], event(searched("a", "one", &["turn0search0"])))]);
     let texts: Vec<String> = out.iter().map(ChatMessage::text).collect();
     assert_eq!(texts, ["", "Error: no such reference", "", "results"]);
+}
+
+#[test]
+fn a_recorded_turn_reads_as_its_calls_each_with_what_the_gateway_kept() {
+    // The gateway's record of each call, made up here to show what the recorded events list
+    // (they never carry the text), arriving before the call's event as it does in a turn.
+    let events = recorded("turn");
+    let mut kept = 0;
+    let steps: Vec<(Vec<CodexSearch>, Value)> = events
+        .into_iter()
+        .map(|event| {
+            let item = &event["item"];
+            if event["type"] != "item.completed" || item["type"] != "web_search" {
+                return (vec![], event);
+            }
+            kept += 1;
+            let refs: Vec<&str> = item["results"].as_array().unwrap().iter().map(|r| r["ref_id"].as_str().unwrap()).collect();
+            let commands = match item["query"].as_str().unwrap() {
+                "" => json!({"open": [{"ref_id": format!("opened by call {kept}")}]}),
+                query => json!({"search_query": [{"q": query}]}),
+            };
+            (vec![answered(commands, &format!("text of call {kept}"), &refs)], event)
+        })
+        .collect();
+    let (out, session, stop, error) = read(steps);
+    assert_eq!((session.as_deref(), stop.as_deref(), error), (Some("01a285c4-e748-7901-b918-79a25a9f7793"), Some("stop"), None));
+    let roles: Vec<&str> = out.iter().map(ChatMessage::role).collect();
+    assert_eq!(roles, ["assistant", "tool", "assistant", "tool", "assistant", "tool", "assistant", "tool", "assistant"]);
+    let texts: Vec<String> = out.iter().map(ChatMessage::text).collect();
+    assert_eq!(texts[0], "I’ll check Rust’s official release list and open the latest stable announcement.");
+    assert_eq!(texts[1..8], ["text of call 1", "", "text of call 2", "", "text of call 3", "", "text of call 4"]);
+    assert_eq!(texts[8], "The current stable Rust version is [1.100.1](https://blog.rust-lang.org/2026/11/27/Rust-1.100.1/), released November 27, 2026.");
+    let call = |message: &ChatMessage| {
+        let ChatMessage::Assistant(m) = message else { panic!("{message:?}") };
+        let call = &m.tool_calls.as_ref().unwrap()[0];
+        (call.id.clone(), call.function.clone(), serde_json::to_value(&call.arguments).unwrap())
+    };
+    // The call's id is Codex's, and its commands the gateway's: the event for an opened page says only `other`.
+    assert_eq!(
+        call(&out[0]),
+        ("exec-e490bf84-2bfa-4f7d-95b4-e770080b3d83".into(), "web.run".into(), json!({"search_query": [{"q": "site:blog.rust-lang.org announcing Rust latest stable December 2026 Rust release"}]}))
+    );
+    assert_eq!(call(&out[6]), ("exec-802c5c30-e9c9-45de-867f-37fd67a8ecfd".into(), "web.run".into(), json!({"open": [{"ref_id": "opened by call 4"}]})));
+    let ChatMessage::Tool(result) = &out[7] else { panic!("{:?}", out[7]) };
+    assert_eq!((result.tool_call_id.as_deref(), result.function.as_deref(), result.error.is_none()), (Some("exec-802c5c30-e9c9-45de-867f-37fd67a8ecfd"), Some("web.run"), true));
 }
 
 #[test]
