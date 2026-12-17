@@ -205,6 +205,19 @@ fn variant_needs_arm() {
 }
 
 #[test]
+fn status_says_what_is_wrong_with_the_saved_file() {
+    let (ws, control) = setup();
+    control.status.lock().unwrap()["problems"] = json!([
+        {"kind": "moved_aside", "file": "home/gateway.json", "moved_to": "home/gateway.json.damaged-1", "error": "EOF while parsing"},
+        {"kind": "from_a_newer_gateway"},
+    ]);
+    let out = run(gateway(&ws, &control.url()).arg("status")).ok();
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert_eq!(lines[1], "problem: can't read home/gateway.json (EOF while parsing); moved it to home/gateway.json.damaged-1 and started with no saved connections or rules", "{}", out.stdout);
+    assert_eq!(lines[2], r#"problem: {"kind":"from_a_newer_gateway"}"#, "{}", out.stdout);
+}
+
+#[test]
 fn the_cli_reports_a_server_that_isnt_the_gateway() {
     let ws = Workspace::new();
     let app = Router::new().fallback(|| async { Response::builder().status(404).body(Body::from("<html>not here</html>")).unwrap() });

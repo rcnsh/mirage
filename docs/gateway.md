@@ -39,7 +39,7 @@ mirage gateway arm environments/hp-public-domain --session research   # --varian
 mirage gateway status
 ```
 
-`status` lists each rule (its id, web and environment, and who it covers), then each session the gateway has seen, the rule it follows (or `pass-through`), how many requests it made, and how many of those the gateway answered with web tools from the environment. To detach, `mirage gateway disarm <rule-id>`; with no id it removes every rule. Rules are saved, so one made with `--arm` stays after the client exits until you disarm it.
+`status` lists anything wrong with the saved `gateway.json` ([below](#connections-and-conversations)), each rule (its id, web and environment, and who it covers), then each session the gateway has seen, the rule it follows (or `pass-through`), how many requests it made, and how many of those the gateway answered with web tools from the environment. To detach, `mirage gateway disarm <rule-id>`; with no id it removes every rule. Rules are saved, so one made with `--arm` stays after the client exits until you disarm it.
 
 The app's Connections screen does all of this: add a connection, copy its setup for Claude Code, a terminal, an API client or anything else, attach an environment, and watch its conversations.
 
@@ -61,7 +61,7 @@ A rule attaches an environment, tampered or control, to one conversation, a whol
 
 One connection can run each conversation on its own environment through one gateway, with one limit. The proxy only sees the connection, so it pairs each fetch with a `WebFetch` call it saw stream past for that URL. When conversations on different webs wait on the same URL at once and either web plants it, the proxy can't tell whose fetch it is and fails it with a 503 rather than guess. Conversations on different environments that may fetch the same planted page need a connection each.
 
-Connections (made in the app, with the API, or first used by a client) and rules live in `~/.mirage/gateway.json`, so they survive a restart until you remove them. A conversation's rule records its connection and applies only there, so it keeps putting that connection under test after a restart, before the conversation is seen again. Removing a connection removes its conversations and rules. A `gateway.json` that can't be read is moved aside to `gateway.json.damaged-<seconds since the epoch>` for repair, and the gateway starts with no saved connections or rules rather than save over it.
+Connections (made in the app, with the API, or first used by a client) and rules live in `~/.mirage/gateway.json`, so they survive a restart until you remove them. A conversation's rule records its connection and applies only there, so it keeps putting that connection under test after a restart, before the conversation is seen again. Removing a connection removes its conversations and rules. A `gateway.json` that can't be read is moved aside to `gateway.json.damaged-<seconds since the epoch>` for repair, and the gateway starts with no saved connections or rules rather than save over it; if it can't be moved either, the gateway saves nothing it changes until it starts again. The control API's status (`/mirage/api/status`) lists what went wrong under `problems`, each with a `kind` and the paths involved: `moved_aside` (`file`, `moved_to`, `error`) for as long as that gateway runs, `not_saving` (`file`, `error`, `move_error`), and `save_failed` (`file`, `error`) from a failed save until a later one lands. `mirage gateway status` prints each on a `problem:` line.
 
 ## Edits and recording
 

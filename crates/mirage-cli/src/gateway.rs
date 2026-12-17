@@ -7,7 +7,7 @@ use std::time::Duration;
 use mirage_core::Variant;
 use mirage_gateway::clientenv::{self, Existing, Format};
 use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, token_path};
-use mirage_gateway::{Gateway, GatewayConfig, StartError, TOKEN_HEADER};
+use mirage_gateway::{Gateway, GatewayConfig, GatewayProblem, StartError, TOKEN_HEADER};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -99,6 +99,14 @@ pub async fn status(url: &str) -> CliResult {
     let control = Control::new(url)?;
     let info = control.call(Method::GET, "status", None).await?;
     println!("upstream {}", s(&info, "upstream"));
+    // Read as the gateway's own type, so each says what it is; a kind this build doesn't know
+    // (a newer gateway) is printed as the gateway sent it.
+    for p in info.get("problems").and_then(Value::as_array).into_iter().flatten() {
+        match serde_json::from_value::<GatewayProblem>(p.clone()) {
+            Ok(p) => println!("problem: {p}"),
+            Err(_) => println!("problem: {p}"),
+        }
+    }
     for r in info.get("rules").and_then(Value::as_array).into_iter().flatten() {
         let session = r.get("session").and_then(Value::as_str).unwrap_or("every session");
         println!("rule {}: {} {} for {session}", s(r, "id"), s(r, "variant"), file_name(s(r, "environment")));

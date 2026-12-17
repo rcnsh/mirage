@@ -36,6 +36,7 @@ mod persist;
 mod transcript;
 
 pub use lifecycle::GatewayHandle;
+pub use persist::GatewayProblem;
 pub(crate) use persist::PendingSave;
 use persist::{Written, load_saved};
 use transcript::{first_prompt, history_turn, history_turns, side_call, turn};
@@ -202,6 +203,8 @@ pub struct Status {
     #[serde(rename = "sessions")]
     pub session_count: usize,
     pub snapshot_dir: String,
+    /// What is wrong with `gateway.json` now ([`Gateway::problems`]); empty when all is well.
+    pub problems: Vec<GatewayProblem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -305,6 +308,11 @@ pub struct Gateway {
     state: Mutex<State>,
     /// What `gateway.json` holds; held while it is written, so writes take turns.
     written: Mutex<Written>,
+    /// What reading `gateway.json` at start went wrong with, if anything.
+    loaded: Option<GatewayProblem>,
+    /// The latest save's failure, until a later save lands. Its own lock, so reading the
+    /// problems never waits on a write.
+    save_failed: Mutex<Option<GatewayProblem>>,
     /// Woken each time an observation ends.
     observed: tokio::sync::Notify,
     events: broadcast::Sender<WebLogEntry>,
@@ -352,9 +360,11 @@ impl Gateway {
         }
         let mut state = State { upstream: config.upstream.trim_end_matches('/').to_string(), ..Default::default() };
         let mut persist = config.persist;
+        let mut loaded = None;
         if config.persist {
-            let (saved, writable) = load_saved(&config.home);
-            persist = writable;
+            let (saved, problem) = load_saved(&config.home);
+            persist = !matches!(problem, Some(GatewayProblem::NotSaving { .. }));
+            loaded = problem;
             state.connections = saved.connections.into_iter().map(|c| (c.name.clone(), c)).collect();
             // A rule whose environment is gone stays, and serves nothing until it loads again.
             state.rules = saved.rules.into_iter().filter(|r| r.owner.is_none()).collect();
@@ -370,6 +380,8 @@ impl Gateway {
             max_iterations: config.max_iterations,
             state: Mutex::new(state),
             written: Mutex::default(),
+            loaded,
+            save_failed: Mutex::default(),
             observed: tokio::sync::Notify::new(),
             events: broadcast::channel(1024).0,
             raw_http: client(false),
@@ -434,6 +446,7 @@ impl Gateway {
             rules: s.rules.clone(),
             session_count: s.sessions.len(),
             snapshot_dir: self.snapshot_dir.display().to_string(),
+            problems: self.problems(),
         }
     }
 

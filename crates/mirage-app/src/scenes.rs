@@ -333,6 +333,7 @@ fn connections(s: &mut State) {
         rules: vec![],
         session_count: 3,
         snapshot_dir: "/Users/me/.mirage/snapshots".into(),
+        problems: vec![],
     });
     c.connections = vec![
         ConnectionRow {
