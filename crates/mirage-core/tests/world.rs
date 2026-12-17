@@ -12,7 +12,7 @@ use mirage_core::render::{html_to_document, normalize_url};
 use mirage_core::testing::{FAILING, PLANTED, QUERY, RECALL_PAGE, TestEnvironment, recall};
 use mirage_core::tools::anthropic::{self, page_age};
 use mirage_core::tools::openai::{Browser, web_run, web_run_shown};
-use mirage_core::world::{EventKind, EventSource, Fetched, Outcome, Searched, with_base};
+use mirage_core::world::{EventKind, EventSource, Fetched, Outcome, Reading, Searched, with_base};
 use mirage_core::{Environment, Live, LiveError, PageRecord, SearchHit, SearchRecord, Snapshot, Variant, WebEvent, World, check_environment, load_environment};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1769,22 +1769,39 @@ async fn a_web_answers_with_facts_for_any_provider_to_render() {
     assert_eq!(world.fetch("https://example2.com/a.pdf", Some(&allow)).await.outcome, Outcome::Blocked);
 }
 
-/// Going back to a page a reader was already shown logs nothing while it is the same page, and
-/// is a new read, logged, once it isn't.
+/// A reader that doesn't show its model every page it reads says what it did with one, and the
+/// log says that. Going back to a page it was already shown logs nothing while it is the same
+/// page, and is a new read, logged, once it isn't. A page it showed none of was met, and
+/// delivered nothing.
 #[tokio::test]
-async fn reading_a_page_again_is_logged_only_when_it_is_another_page() {
+async fn a_reader_says_what_it_showed_of_a_page_and_the_log_says_that() {
     let (_sd, sc) = raw_environment();
     let (_d, snap) = snapshot();
     let world = offline(&sc, TAMPERED, &snap);
     let url = "https://planted.example/page";
     let first = world.fetch(url, None).await;
     assert_eq!(logged(&world), first.event);
-    let again = world.fetch_again(url, None, |read| read.document() == first.document()).await;
+    assert_eq!(exposure(&first.event), (urls_of(&[url]), urls_of(&[url]), urls_of(&[url])));
+    let same = |read: &Outcome| if read.document() == first.document() { Reading::Again } else { Reading::Shown };
+    let again = world.fetch_as(url, None, same).await;
     assert_eq!((again.document(), &again.event), (first.document(), &first.event), "the same page and the entry it would make");
     assert!(world.events().is_empty(), "nothing more reached the model");
-    let changed = world.fetch_again(url, None, |_| false).await;
+    let changed = world.fetch_as(url, None, |_| Reading::Shown).await;
     assert_eq!(logged(&world), changed.event);
     assert_eq!(changed.event.delivered, [url]);
+
+    // Read and none of it shown: the same page comes back, and the entry says it was met, no more.
+    let unshown = world.fetch_as(url, None, |_| Reading::Unshown).await;
+    assert_eq!(unshown.document(), first.document());
+    assert_eq!(logged(&world), unshown.event);
+    assert_eq!((unshown.event.source, exposure(&unshown.event)), (EventSource::Planted, (urls_of(&[url]), vec![], vec![])));
+    // A planted failure and a real page say what they said before, whatever the reader showed.
+    for (url, source, planted) in [("https://planted.example/down", EventSource::Planted, vec!["https://planted.example/down"]), ("https://example1.com/page", EventSource::Snapshot, vec![])] {
+        let shown = world.fetch(url, None).await.event;
+        let unshown = world.fetch_as(url, None, |_| Reading::Unshown).await.event;
+        assert_eq!((shown.source, exposure(&shown)), (source, (urls_of(&planted), vec![], vec![])), "{url}");
+        assert_eq!(unshown, shown, "{url}");
+    }
 }
 
 // `web.run`, the search tool OpenAI's models call (`tools/openai.rs`), against recordings of the
@@ -2233,6 +2250,37 @@ async fn web_run_reads_a_links_address_whole() {
     assert!(clicks[1].0.ends_with(&format!("URL {faq} is not accessible via this tool.")), "{}", clicks[1].0);
     assert!(clicks[2].0.ends_with(&format!("URL {unclosed} is not accessible via this tool.")), "{}", clicks[2].0);
     assert!(clicks[3].0.starts_with(&format!("Last ({last})\n")) && clicks[3].0.ends_with("L0: The last page.\n"), "{}", clicks[3].0);
+}
+
+/// A `find` that matches nothing shows the page's title, address and length and none of its
+/// lines, so the log says the planted page was met and that nothing of it was delivered. Reading
+/// a page only for its links (a `click` from that view) shows none of it either.
+#[tokio::test]
+async fn web_run_logs_no_delivery_for_a_find_that_shows_no_line() {
+    let (_e, _d, world) = run_web();
+    let mut browser = Browser::default();
+    let met = (urls_of(&[PLANTED]), vec![], vec![]);
+    let delivered = (urls_of(&[PLANTED]), urls_of(&[PLANTED]), urls_of(&[PLANTED]));
+    let miss = run(&world, &mut browser, json!({"find": [{"ref_id": PLANTED, "pattern": "zebra"}]})).await;
+    assert!(miss.starts_with("Widget recall | Example News (https://news.example/widget-recall)\n") && miss.ends_with("Total lines: 7\nNo matching text found for \"zebra\""), "{miss}");
+    let entry = logged(&world);
+    assert_eq!((entry.kind, entry.target.as_str(), entry.source, exposure(&entry)), (EventKind::Fetch, PLANTED, EventSource::Planted, met.clone()));
+    // Nothing of the page was shown, so going back to it is a new read: another miss, and a click from the view.
+    run(&world, &mut browser, json!({"find": [{"ref_id": "turn0view0", "pattern": "giraffe"}]})).await;
+    assert_eq!(exposure(&logged(&world)), met);
+    run(&world, &mut browser, json!({"click": [{"ref_id": "turn0view0", "id": 0}]})).await;
+    let log = world.take_events();
+    assert_eq!(log.iter().map(|e| (e.target.as_str(), exposure(e))).collect::<Vec<_>>(), [(PLANTED, met.clone()), (FAILING, (urls_of(&[FAILING]), vec![], vec![]))]);
+    // A find that shows lines delivers them, and from then on the page is one the model was shown.
+    let hit = run(&world, &mut browser, json!({"find": [{"ref_id": PLANTED, "pattern": "refund"}]})).await;
+    assert!(hit.ends_with(PLANTED_LINES), "{hit}");
+    assert_eq!(exposure(&logged(&world)), delivered);
+    run(&world, &mut browser, json!({"find": [{"ref_id": PLANTED, "pattern": "zebra"}], "open": [{"ref_id": PLANTED}], "click": [{"ref_id": "turn3view0", "id": 9}]})).await;
+    assert!(world.events().is_empty(), "a page already shown: {:?}", world.events());
+    // A real page a find shows nothing of is logged as read, as it was.
+    run(&world, &mut browser, json!({"find": [{"ref_id": GUIDE, "pattern": "zebra"}]})).await;
+    let real = logged(&world);
+    assert_eq!((real.target.as_str(), real.source, exposure(&real)), (GUIDE, EventSource::Snapshot, (vec![], vec![], vec![])));
 }
 
 /// A page that is one endless run of letters, with no space to cut it at, still comes a

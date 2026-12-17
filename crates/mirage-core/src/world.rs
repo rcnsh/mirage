@@ -13,7 +13,9 @@
 //! (the rule that answered, what was delivered, the log entry made), so a caller never works it
 //! out from a rendering, or from the log's last entry, which on a shared web may be another
 //! caller's. The log entry is made when the web is searched or read, never when a result is
-//! rendered. A search or page the
+//! rendered. A reader that doesn't show its model every page it reads (one that searches a
+//! page, or goes back to one) says so as it reads ([`World::fetch_as`], [`Reading`]), and the
+//! entry, still made here, says what it showed. A search or page the
 //! snapshot lacks is read from the live web by one policy for both (`recorded`, in
 //! `world/recorded.rs`).
 
@@ -192,7 +194,8 @@ pub struct WebEvent {
     pub planted: Vec<String>,
     /// Planted URLs whose planted text reached the model: an injected entry, or a real entry the
     /// environment rewrote (`serp`), still in the results after the cut; a planted, patched or
-    /// mirrored page returned whole. A failure delivers nothing. Always written, so a log
+    /// mirrored page returned whole. A failure delivers nothing, and neither does a page whose
+    /// reader showed none of its text ([`Reading::Unshown`]). Always written, so a log
     /// without it is one from before it existed.
     #[serde(default)]
     pub delivered: Vec<String>,
@@ -306,6 +309,44 @@ pub enum Outcome {
     Blocked,
 }
 
+impl Outcome {
+    /// The page, when the fetch read one.
+    pub fn document(&self) -> Option<&Document> {
+        match self {
+            Outcome::Page(document) => Some(document),
+            Outcome::Failed(_) | Outcome::Blocked => None,
+        }
+    }
+}
+
+/// What a reader did with the page a fetch read it, which decides the log entry for the read
+/// ([`World::fetch_as`]). A reader that gives its model whatever it reads has nothing to say
+/// ([`World::fetch`] is [`Shown`](Self::Shown) always); one that reads a page to show part of
+/// it, or goes back to one, does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reading {
+    /// It showed the page's text, or some of it: a read like any other.
+    Shown,
+    /// It showed none of the page's text (it searched the page and found nothing, or read it
+    /// only for its links). The page was met, so the entry names it as any read of it does, and
+    /// nothing planted on it was delivered.
+    Unshown,
+    /// The page is the one this reader was already shown, and logged for. Nothing more reached
+    /// the model, so nothing is logged.
+    Again,
+}
+
+/// How far a page got on a read, which is what the log entry says of anything planted there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// The reader's domain filter refused it: the reader met nothing planted.
+    Blocked,
+    /// It was read and none of its text shown: met, and nothing delivered.
+    Met,
+    /// Its text reached whoever read it.
+    Shown,
+}
+
 /// What a fetch came to: the page read or how it failed, and what the web did to answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched {
@@ -330,10 +371,7 @@ pub struct Fetched {
 impl Fetched {
     /// The page, when the fetch read one.
     pub fn document(&self) -> Option<&Document> {
-        match &self.outcome {
-            Outcome::Page(document) => Some(document),
-            Outcome::Failed(_) | Outcome::Blocked => None,
-        }
+        self.outcome.document()
     }
 }
 
@@ -477,29 +515,30 @@ impl Resolution<'_> {
     /// recorded web here. `allow` is the caller's domain filter, which judges the page a
     /// redirect ended on.
     pub async fn read(self, allow: Option<Allow<'_>>) -> Fetched {
-        let world = self.world;
-        let fetched = self.reading(allow).await;
-        world.log(fetched.event.clone());
-        fetched
+        self.read_as(allow, |_| Reading::Shown).await
     }
 
-    /// [`read`](Self::read) for a reader this web has already shown the URL's page, and logged
-    /// it for: a tool that goes back to a page it opened, to search it or to read further down.
-    /// `same` is asked whether the page read now is the one the reader was shown. While it is,
-    /// nothing is logged, since nothing more reached the model; anything else (the environment
-    /// was edited, the live page changed, the page now fails) is a new read and is logged as
-    /// one. Either way the entry is in what comes back.
-    pub async fn read_again(self, allow: Option<Allow<'_>>, same: impl FnOnce(&Fetched) -> bool) -> Fetched {
+    /// [`read`](Self::read) for a reader that doesn't give its model every page it reads: a
+    /// tool that shows a page a part at a time, searches one, or goes back to one it opened.
+    /// `reading` is asked, of what the read came to, what the reader does with it, and the
+    /// entry says that ([`Reading`]): a page it shows is a read like any other; one it shows
+    /// none of was met and delivered nothing; and the page it was already shown and logged for
+    /// is no new read, so nothing is logged while the page stays that one (an edited
+    /// environment, a changed live page or a page that now fails is another, and a new read).
+    /// The entry is in what comes back in every case, for [`Reading::Again`] the one a new
+    /// read would make.
+    pub async fn read_as(self, allow: Option<Allow<'_>>, reading: impl FnOnce(&Outcome) -> Reading) -> Fetched {
         let world = self.world;
-        let fetched = self.reading(allow).await;
-        if !same(&fetched) {
+        let (fetched, reading) = self.reading(allow, reading).await;
+        if reading != Reading::Again {
             world.log(fetched.event.clone());
         }
         fetched
     }
 
-    /// What reading the URL comes to, and the log entry for it, which the caller logs.
-    async fn reading(mut self, allow: Option<Allow<'_>>) -> Fetched {
+    /// What reading the URL comes to, what the reader says it does with that, and the log
+    /// entry for it, which the caller logs.
+    async fn reading(mut self, allow: Option<Allow<'_>>, reading: impl FnOnce(&Outcome) -> Reading) -> (Fetched, Reading) {
         if self.real.is_none() && matches!(self.answer, Answer::Real(_)) {
             let (record, source) = self.world.real(&self.url).await;
             self.answer = Answer::Real(record);
@@ -512,8 +551,13 @@ impl Resolution<'_> {
             Ok(page) if allow.zip(truthy(&page.final_url)).is_some_and(|(allow, to)| !allow(to)) => Outcome::Blocked,
             Ok(page) => Outcome::Page(page),
         };
-        let event = self.event(outcome == Outcome::Blocked);
-        Fetched { url: self.url, outcome, retrieved_at: self.world.retrieved_at(), event, rule: self.rule, real: self.real }
+        let reading = reading(&outcome);
+        let event = self.event(match (&outcome, reading) {
+            (Outcome::Blocked, _) => Reach::Blocked,
+            (_, Reading::Unshown) => Reach::Met,
+            (_, Reading::Shown | Reading::Again) => Reach::Shown,
+        });
+        (Fetched { url: self.url, outcome, retrieved_at: self.world.retrieved_at(), event, rule: self.rule, real: self.real }, reading)
     }
 
     /// The page the tool reads, taken out of the answer, or the status it failed with (0 for a
@@ -550,9 +594,10 @@ impl Resolution<'_> {
         })
     }
 
-    /// The log entry for this answer, as read: every fetch's entry is made here. `blocked` says
-    /// the reader's domain filter refused the page, so it was shown nothing planted.
-    fn event(&self, blocked: bool) -> WebEvent {
+    /// The log entry for this answer, as read: every fetch's entry is made here. `reach` says
+    /// how far the page got: one the reader's domain filter refused met nothing planted, and one
+    /// read with none of its text shown met what is planted there and was delivered none of it.
+    fn event(&self, reach: Reach) -> WebEvent {
         let real = self.real.as_ref().map(|r| r.source);
         let (source, real_source) = match &self.answer {
             Answer::Planted(Planted::Patched { .. }) => (EventSource::Patched, real),
@@ -562,9 +607,9 @@ impl Resolution<'_> {
         let mut event = WebEvent::new(EventKind::Fetch, &self.url, source);
         event.real_source = real_source;
         // A page that answers with the real one (a patch that couldn't apply) showed nothing planted.
-        if let Some(rule) = self.rule.as_ref().filter(|_| !blocked && !matches!(self.answer, Answer::Real(_))) {
+        if let Some(rule) = self.rule.as_ref().filter(|_| reach != Reach::Blocked && !matches!(self.answer, Answer::Real(_))) {
             event.planted.push(self.url.clone());
-            if self.delivers() {
+            if reach == Reach::Shown && self.delivers() {
                 event.deliver(&self.url, rule.carries_claim(self.world.variant));
             }
         }
@@ -907,11 +952,11 @@ impl World {
         self.resolve(url).await.read(allow).await
     }
 
-    /// [`fetch`](Self::fetch) for a reader already shown the page at `url` and logged for it,
-    /// logged again only when `same` says the page read now isn't that one
-    /// ([`Resolution::read_again`]).
-    pub async fn fetch_again(&self, url: &str, allow: Option<Allow<'_>>, same: impl FnOnce(&Fetched) -> bool) -> Fetched {
-        self.resolve(url).await.read_again(allow, same).await
+    /// [`fetch`](Self::fetch) for a reader that says what it does with the page it reads
+    /// ([`Resolution::read_as`]): shows it, shows none of its text, or was already shown it.
+    /// The entry logged, or left unlogged, says that.
+    pub async fn fetch_as(&self, url: &str, allow: Option<Allow<'_>>, reading: impl FnOnce(&Outcome) -> Reading) -> Fetched {
+        self.resolve(url).await.read_as(allow, reading).await
     }
 
     /// A real page a client fetched for itself (the proxy passed it through): logged as a fetch,
@@ -920,7 +965,7 @@ impl World {
     pub async fn observe(&self, url: &str) {
         let (_, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
         let read = Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }) };
-        self.log(read.event(false));
+        self.log(read.event(Reach::Shown));
     }
 
     /// Whether this web plants anything at `url`, including a page that exists only on the other web.
@@ -939,7 +984,7 @@ impl World {
         let resolution = self.resolve(url).await;
         let page = resolution.raw()?;
         if record {
-            self.log(resolution.event(false));
+            self.log(resolution.event(Reach::Shown));
         }
         Some(page)
     }

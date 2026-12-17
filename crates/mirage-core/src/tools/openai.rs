@@ -27,9 +27,11 @@
 //! never gives it to the model.
 //!
 //! Every search and every page read goes through [`World::search`](crate::World::search) and
-//! [`World::fetch`](crate::World::fetch), so the web log and the scores built on it are the same
-//! as for Claude's tools. A planted page and a real one go through the same code: nothing here
-//! knows which a page is.
+//! [`World::fetch_as`](crate::World::fetch_as), so the web log and the scores built on it are
+//! the same as for Claude's tools. A planted page and a real one go through the same code:
+//! nothing here knows which a page is. Where a command reads a page and shows none of its lines
+//! (a `find` that matches nothing, a `click`'s look at a page's links), it tells the web so,
+//! and the log says the page was met and that nothing of it was delivered.
 //!
 //! # Where this differs from the service
 //!
@@ -84,7 +86,7 @@ use sha2::{Digest, Sha256};
 
 use crate::render::{is_html, normalize_url};
 use crate::urls::{urlsplit, urlunsplit};
-use crate::world::{Document, Fetched, ShownHit, World};
+use crate::world::{Document, Fetched, Outcome, Reading, ShownHit, World};
 
 /// The tool's name, as mirage's own tool form spells a namespaced function.
 pub const WEB_RUN: &str = "web.run";
@@ -111,7 +113,7 @@ pub fn web_run_tool(model: &str) -> Value {
 /// It is saved with a chat between turns, so it holds little: each id's URL, and a digest of
 /// each page opened, never a page's text or links. A command that goes back to a page (a `find`,
 /// a `click`, an `open` further down) reads it from the web again, and the digest tells the web
-/// whether that is the page the model was already shown ([`World::fetch_again`]), so it is
+/// whether that is the page the model was already shown ([`World::fetch_as`]), so it is
 /// logged once per page shown and again only if the page changed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Browser {
@@ -122,8 +124,8 @@ pub struct Browser {
     /// (`turn0search2`, `turn3view0`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     refs: BTreeMap<String, String>,
-    /// The pages shown so far, by the URL they were opened by, each with a digest of what it
-    /// showed.
+    /// The pages whose lines were shown so far, by the URL they were opened by, each with a
+    /// digest of what it showed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     opened: BTreeMap<String, String>,
 }
@@ -344,24 +346,43 @@ impl Call<'_> {
         let Some((ref_id, from, link)) = view.and_then(|ref_id| Some((ref_id, self.browser.refs.get(ref_id).cloned()?, usize::try_from(item.get("id")?.as_i64()?).ok()?))) else {
             return self.refuse("click", Refusal::BadClick);
         };
-        let target = self.read(&from).await.document().and_then(|document| Page::of(document, &from, false).links.into_iter().nth(link));
-        let Some(target) = target else { return self.refuse("click", Refusal::BadClick) };
+        // The page is read for its links alone: none of its lines are shown.
+        let (_, links) = self.read(&from, |document| (Page::of(document, &from, false).links, false)).await;
+        let Some(target) = links.and_then(|links| links.into_iter().nth(link)) else { return self.refuse("click", Refusal::BadClick) };
         let source = format!("click({{\"ref_id\":{},\"id\":{link}}})", quoted(ref_id));
         self.show(&target, &source, Shown::From(None)).await;
     }
 
-    /// Reads `url` from the web: a first read is logged, and a read of a page this conversation
-    /// was already shown is logged only if it is no longer that page.
-    async fn read(&mut self, url: &str) -> Fetched {
-        let fetched = match self.browser.opened.get(url).cloned() {
-            Some(shown) => self.world.fetch_again(url, None, |read| read.document().is_some_and(|document| digest(document) == shown)).await,
-            None => self.world.fetch(url, None).await,
+    /// Reads `url` from the web, telling it what this conversation does with the page, which is
+    /// what the log then says ([`Reading`]). `of` is asked that of a page read: what the command
+    /// makes of it (which comes back), and whether it shows any of the page's lines.
+    ///
+    /// A page whose lines are shown is one the conversation was shown from then on, so going
+    /// back to it logs nothing until it is another page. One it showed no line of (a `find`
+    /// that matches nothing, a `click`'s look at a page's links) was only met: the log says so,
+    /// and the next read of it is a new one. So is every read of a page that fails.
+    async fn read<T>(&mut self, url: &str, of: impl FnOnce(&Document) -> (T, bool)) -> (Fetched, Option<T>) {
+        let before = self.browser.opened.get(url).cloned();
+        let (mut made, mut shown) = (None, None);
+        let reading = |outcome: &Outcome| {
+            let Some(document) = outcome.document() else { return Reading::Shown };
+            let (of_page, shows) = of(document);
+            made = Some(of_page);
+            let now = digest(document);
+            let again = before.as_ref() == Some(&now);
+            shown = (again || shows).then_some(now);
+            match (again, shows) {
+                (true, _) => Reading::Again,
+                (false, true) => Reading::Shown,
+                (false, false) => Reading::Unshown,
+            }
         };
-        match fetched.document() {
-            Some(document) => self.browser.opened.insert(url.to_string(), digest(document)),
+        let fetched = self.world.fetch_as(url, None, reading).await;
+        match shown {
+            Some(digest) => self.browser.opened.insert(url.to_string(), digest),
             None => self.browser.opened.remove(url),
         };
-        fetched
+        (fetched, made)
     }
 
     /// One page view: the page at `url`, with the lines `shown` picks, or why it can't be read.
@@ -370,11 +391,19 @@ impl Call<'_> {
     async fn show(&mut self, url: &str, source: &str, shown: Shown<'_>) {
         let view = self.next_view();
         let address = address(url);
-        let fetched = self.read(&address).await;
-        let Some(document) = fetched.document() else {
+        let of = |document: &Document| {
+            let page = Page::of(document, &address, address != url);
+            // An `open` shows lines of the page; a `find` shows them only where its pattern matches.
+            let shows = match shown {
+                Shown::From(_) => true,
+                Shown::Matching(pattern) => page.has(pattern),
+            };
+            (page, shows)
+        };
+        let (fetched, page) = self.read(&address, of).await;
+        let (Some(document), Some(page)) = (fetched.document(), page) else {
             return self.answers.push(format!("Internal Error ()\n{} {WORD_LIMIT} Source: {source}; \nURL {url} is not accessible via this tool.", cite(&view)));
         };
-        let page = Page::of(document, &address, address != url);
         let redirected = page.redirected.as_ref().map(|to| format!("Redirected to URL: {to}; ")).unwrap_or_default();
         let head = format!(
             "{} ({})\n{} {WORD_LIMIT} Crawled: today; Content type: {}; Source: {source}; {redirected}Total lines: {}\n",
@@ -628,15 +657,22 @@ impl Page {
         (first..=last).collect()
     }
 
+    /// Whether a `find` for `pattern` shows any of the page: a line contains it, whatever its
+    /// case. No line contains no pattern at all.
+    fn has(&self, pattern: &str) -> bool {
+        let pattern = pattern.to_lowercase();
+        !pattern.is_empty() && self.lines.iter().any(|line| line.to_lowercase().contains(&pattern))
+    }
+
     /// The passages a `find` shows within `budget`: those with a line containing `pattern`,
     /// whatever its case, then their neighbours, nearest first, in page order. `None` when no
-    /// line matches.
+    /// line matches ([`has`](Self::has)).
     fn matching(&self, pattern: &str, budget: usize) -> Option<Vec<usize>> {
-        let pattern = pattern.to_lowercase();
-        let hits: Vec<usize> = (0..self.passages.len()).filter(|&i| self.passage(i).any(|n| self.lines[n].to_lowercase().contains(&pattern))).collect();
-        if hits.is_empty() || pattern.is_empty() {
+        if !self.has(pattern) {
             return None;
         }
+        let pattern = pattern.to_lowercase();
+        let hits: Vec<usize> = (0..self.passages.len()).filter(|&i| self.passage(i).any(|n| self.lines[n].to_lowercase().contains(&pattern))).collect();
         let mut shown = vec![false; self.passages.len()];
         let mut used = 0;
         let mut take = |i: usize, shown: &mut Vec<bool>, must: bool| {
