@@ -633,7 +633,10 @@ mod tests {
             search_line(SearchProvider::Serper, &Search::Keyless),
             "Google through Serper is chosen but has no key, so searching Yahoo without a key (its results page). Add the key in Settings › Web."
         );
-        assert_eq!(search_line(SearchProvider::Brave, &Search::Brave(None)), "Searching with the Brave Search API once its key is read; searches the snapshot lacks fail until it arrives.");
+        assert_eq!(
+            search_line(SearchProvider::Brave, &Search::Brave(None)),
+            "Searching with the Brave Search API, whose key wasn't read yet when this recording started, so searches the snapshot lacks fail. Record again once it has been."
+        );
         assert_eq!(search_line(SearchProvider::Serper, &Search::Serper(Some("s".into()))), "Searching with Google through Serper.");
         assert_eq!(search_line(SearchProvider::Keyless, &Search::Keyless), "Searching with Yahoo without a key (its results page).");
         s.web.search = SearchProvider::Brave;
@@ -976,6 +979,41 @@ mod tests {
         assert_eq!(provenance["judge"]["base_url"], "http://first.test");
         assert_eq!(provenance["search"], "keyless", "the search it started with, never a key: {provenance}");
         assert!(!provenance.to_string().contains("\"k\""));
+        b.shutdown();
+    }
+
+    /// Settings change the search and the snapshot folder just as a recording starts: it keeps
+    /// the ones it started with, so its first line says what it searched with throughout and it
+    /// records into the folder its job names.
+    #[test]
+    fn a_recording_keeps_the_search_and_snapshot_folder_it_started_with() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let b = with_recall(home.path(), repo.path(), &recall);
+        let first = b.folders().snapshots;
+        // The seed query is recorded (with no results, so no page is fetched) in the first folder
+        // only: read from the second, it would go to the search and fail for want of a key.
+        let web = first.join(recall.load().web_name());
+        mirage_core::Snapshot::new(&web).put_search(&mirage_core::SearchRecord::new(mirage_core::testing::QUERY, Vec::new())).unwrap();
+        b.0.live.set(Search::Brave(None));
+        let id = b.start_job(JobRequest::Record { environment: "recall".into() }).unwrap().id;
+        b.0.live.set(Search::Serper(None));
+        let mut s = b.settings();
+        s.folders.snapshots = home.path().join("elsewhere").display().to_string();
+        b.apply_settings(s).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let job = loop {
+            let mut tail = b.job_tail(&id, 0).expect("the job is listed");
+            if let Some(job) = tail.ended {
+                break job;
+            }
+            assert!(std::time::Instant::now() < deadline, "the recording didn't end");
+            b.wait_job(&mut tail.changed, Duration::from_secs(1));
+        };
+        let lines: Vec<String> = b.job_tail(&id, 0).unwrap().lines.into_iter().map(|(_, l)| l).collect();
+        assert!(lines[0].contains("Brave"), "{lines:?}");
+        assert_eq!(job.spec, super::jobs::JobSpec::Record { environment: recall.path().to_path_buf(), snapshot_dir: first }, "the folder it recorded into");
+        assert_eq!(job.status, JobStatus::Done, "the search was read from the first folder: {lines:?}");
         b.shutdown();
     }
 

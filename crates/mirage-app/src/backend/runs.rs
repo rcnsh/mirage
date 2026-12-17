@@ -144,11 +144,17 @@ impl Backend {
         jobs.end(id, outcome.status(), summary);
     }
 
+    /// Records `folder`'s web. The search, its client and the snapshot folder are pinned as the
+    /// job starts, as a run's are: Settings changing while it records reach the next recording,
+    /// so the first line's search and the job's folder are what it used throughout.
     fn start_record(&self, folder: PathBuf) -> String {
-        let (id, cancel) = self.create_job(JobSpec::Record { environment: folder.clone(), snapshot_dir: self.folders().snapshots });
-        let (b, job) = (self.clone(), id.clone());
+        let snapshots = self.folders().snapshots;
+        let chosen = self.settings().web.search;
+        let (search, web) = self.0.live.pinned();
+        let (id, cancel) = self.create_job(JobSpec::Record { environment: folder.clone(), snapshot_dir: snapshots.clone() });
+        let jobs = self.0.jobs.clone();
+        let job = id.clone();
         self.0.rt.spawn(async move {
-            let jobs = b.0.jobs.clone();
             let sc = match load_environment(&folder) {
                 Ok(sc) => sc,
                 Err(e) => {
@@ -157,9 +163,9 @@ impl Backend {
                     return;
                 }
             };
-            jobs.line(&job, search_line(b.settings().web.search, &b.search()));
-            let snapshot = Snapshot::new(b.folders().snapshots.join(sc.web_name()));
-            let live: Arc<dyn Live> = b.0.live.clone();
+            jobs.line(&job, search_line(chosen, &search));
+            let snapshot = Snapshot::new(snapshots.join(sc.web_name()));
+            let live: Arc<dyn Live> = web;
             let lines = jobs.clone();
             let options = RecordOptions::default();
             let work = mirage_eval::record(&sc, snapshot, live, &options, |line| lines.line(&job, line.to_string()));
@@ -206,7 +212,7 @@ pub(super) fn search_line(chosen: SearchProvider, search: &Search) -> String {
     let running = search.provider();
     let waiting = running.key().is_some() && search.key().is_none();
     if waiting {
-        format!("Searching with {} once its key is read; searches the snapshot lacks fail until it arrives.", search_name(running))
+        format!("Searching with {}, whose key wasn't read yet when this recording started, so searches the snapshot lacks fail. Record again once it has been.", search_name(running))
     } else if chosen != running {
         format!("{} is chosen but has no key, so searching {}. Add the key in Settings › Web.", search_name(chosen), search_name(running))
     } else {
