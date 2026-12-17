@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use mirage_core::Variant;
 use mirage_gateway::clientenv::Shell;
 use mirage_gateway::home::load_token;
@@ -29,11 +30,54 @@ pub struct ClientSetup {
     pub shell: String,
     /// `NAME=value` lines, only the ones an app launching Claude Code sets.
     pub claude_vars: String,
-    /// `NAME=value` lines, every variable.
+    /// `NAME=value` lines, every variable, an OpenAI client's among them: a client of either API
+    /// set up from one block.
     pub lines: String,
     /// A Claude Code home (`CLAUDE_CONFIG_DIR`) whose settings skip WebFetch's domain preflight,
     /// for an app that launches Claude Code and can't pass `--settings`.
     pub claude_home: String,
+    /// The same connection for Codex and other OpenAI API clients.
+    pub codex: CodexSetup,
+}
+
+/// What Codex, or another OpenAI API client, needs to run as one connection. Every URL in it is
+/// [`clientenv`]'s, as the Claude Code ones are.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CodexSetup {
+    /// The `mirage codex` line that starts Codex as this connection.
+    pub command: String,
+    /// The argument that puts a Codex started another way on it, as the shell types it:
+    /// `-c 'openai_base_url="…"'`.
+    pub args: String,
+    /// The line that does the same from Codex's `config.toml`.
+    pub config: String,
+    /// The base URL an OpenAI API client or SDK takes (`OPENAI_BASE_URL`).
+    pub base_url: String,
+}
+
+impl CodexSetup {
+    /// The setup for the connection `codex` is on, named `name`, with `mirage` as the terminal
+    /// runs it and everything typed for `shell`.
+    pub fn new(mirage: &str, name: &str, codex: &clientenv::Codex, shell: Shell) -> CodexSetup {
+        CodexSetup {
+            // A name may start with `~`, which a shell would expand.
+            command: format!("{mirage} codex {}", shell.quote(name)),
+            args: codex.typed_args(shell),
+            config: codex.config_line(),
+            base_url: codex.base_url().to_owned(),
+        }
+    }
+}
+
+/// One set of variables for a client of either API, from an Anthropic client's (`client_env`)
+/// and an OpenAI client's (`codex_env`): the ones only one API's client reads first (each API's
+/// base URL, the connection, Codex's CA), then the ones both sets hold, which are the proxy's and
+/// the CA's and have one value in both.
+fn either_api(anthropic: &IndexMap<String, String>, openai: &IndexMap<String, String>) -> IndexMap<String, String> {
+    let shared = |name: &String| anthropic.contains_key(name) && openai.contains_key(name);
+    let own = anthropic.iter().chain(openai).filter(|(name, _)| !shared(name));
+    let both = anthropic.iter().filter(|(name, _)| shared(name));
+    own.chain(both).map(|(name, value)| (name.clone(), value.clone())).collect()
 }
 
 impl Backend {
@@ -48,6 +92,7 @@ impl Backend {
         config.port = on.port;
         config.proxy_port = on.proxy_port;
         config.upstream.clone_from(&on.upstream);
+        config.openai_upstream.clone_from(&on.openai_upstream);
         config.live = self.live(on.web.record);
         Ok(config)
     }
@@ -189,16 +234,18 @@ impl Backend {
         };
         let (bundle, node) = files.as_ref().map_or((None, None), |(b, n)| (Some(b.display().to_string()), Some(n.display().to_string())));
         let env = clientenv::client_env(&url, name, proxy.as_deref(), node.as_deref(), bundle.as_deref(), clientenv::Existing::default()).map_err(err)?;
+        let openai = clientenv::codex_env(&url, name, proxy.as_deref(), node.as_deref(), bundle.as_deref(), clientenv::Existing::default()).map_err(err)?;
         let mirage = self.mirage_command();
         // A name may start with `~`, which a shell would expand.
         let quoted = Shell::native().quote(name);
         let claude = format!("{mirage} claude {quoted}");
         let shell = Shell::native().load(&format!("{mirage} use {quoted}"));
-        let lines = clientenv::render(&env, clientenv::Format::Env, name);
         let claude_vars = clientenv::CLAUDE_CODE_VARIABLES.iter().filter_map(|k| env.get(*k).map(|v| format!("{k}={v}"))).collect::<Vec<_>>().join("\n");
         let base_url = clientenv::connection_url(&url, name);
         let claude_home = clientenv::ensure_claude_home(self.home()).map_err(err)?.display().to_string();
-        Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), base_url, claude, shell, claude_vars, lines, claude_home })
+        let codex = CodexSetup::new(&mirage, name, &clientenv::Codex::new(&url, name).map_err(err)?, Shell::native());
+        let lines = clientenv::render(&either_api(&env, &openai), clientenv::Format::Env, name);
+        Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), base_url, claude, shell, claude_vars, lines, claude_home, codex })
     }
 
     /// Attaches `environment`'s `web` to exactly `target`, whatever the gateway has seen.
@@ -209,5 +256,61 @@ impl Backend {
     /// Removes one rule, or every rule the user armed.
     pub fn disarm(&self, rule: Option<&str>) -> Result<usize, String> {
         Ok(self.running_gateway()?.disarm(rule))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Codex recipe's text as each platform's shell types it: the command with the name
+    /// quoted, the argument quoted whole (its value holds `"`), and the `config.toml` line, which
+    /// no shell reads.
+    #[test]
+    fn the_codex_setup_is_typed_for_the_shell() {
+        let codex = clientenv::Codex::new("http://127.0.0.1:8790", "research").unwrap();
+        let url = "http://127.0.0.1:8790/c/research/openai/v1";
+        let posix = CodexSetup::new("mirage", "research", &codex, Shell::Posix);
+        assert_eq!(
+            posix,
+            CodexSetup { command: "mirage codex research".into(), args: format!("-c 'openai_base_url=\"{url}\"'"), config: format!("openai_base_url = \"{url}\""), base_url: url.into() }
+        );
+        let powershell = CodexSetup::new("& 'C:\\Program Files\\Mirage\\mirage.exe'", "research", &codex, Shell::PowerShell);
+        assert_eq!(
+            powershell,
+            CodexSetup {
+                command: "& 'C:\\Program Files\\Mirage\\mirage.exe' codex 'research'".into(),
+                args: format!("-c 'openai_base_url=\"{url}\"'"),
+                config: format!("openai_base_url = \"{url}\""),
+                base_url: url.into(),
+            }
+        );
+        // A name a shell would expand reaches mirage as written.
+        let home = clientenv::Codex::new("http://127.0.0.1:8790", "~").unwrap();
+        for shell in [Shell::Posix, Shell::PowerShell] {
+            let setup = CodexSetup::new("mirage", "~", &home, shell);
+            assert_eq!((setup.command.as_str(), setup.args.as_str()), ("mirage codex '~'", "-c 'openai_base_url=\"http://127.0.0.1:8790/c/~/openai/v1\"'"), "{shell:?}");
+        }
+    }
+
+    /// The variables for a client of either API: each API's own first, then the proxy's and the
+    /// CA's once, though both sets hold them.
+    #[test]
+    fn one_set_of_variables_serves_a_client_of_either_api() {
+        let (url, proxy, existing) = ("http://127.0.0.1:8790", "http://127.0.0.1:8791", clientenv::Existing::default);
+        let anthropic = clientenv::client_env(url, "research", Some(proxy), Some("/ca/node.pem"), Some("/ca/bundle.pem"), existing()).unwrap();
+        let openai = clientenv::codex_env(url, "research", Some(proxy), Some("/ca/node.pem"), Some("/ca/bundle.pem"), existing()).unwrap();
+        let all = either_api(&anthropic, &openai);
+        let names: Vec<&str> = all.keys().map(String::as_str).collect();
+        assert_eq!(names[..4], ["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "MIRAGE_CONNECTION", "CODEX_CA_CERTIFICATE"], "{names:?}");
+        assert_eq!(names.len(), anthropic.len() + 3, "nothing twice: {names:?}");
+        for (name, value) in anthropic.iter().chain(&openai) {
+            assert_eq!(all.get(name), Some(value), "{name} as its own set gives it");
+        }
+        // With no proxy there is nothing shared, and each API's base URL is still there.
+        let anthropic = clientenv::client_env(url, "research", None, None, None, existing()).unwrap();
+        let openai = clientenv::codex_env(url, "research", None, None, None, existing()).unwrap();
+        let all = either_api(&anthropic, &openai);
+        assert_eq!(all.keys().map(String::as_str).collect::<Vec<_>>(), ["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "MIRAGE_CONNECTION"]);
     }
 }

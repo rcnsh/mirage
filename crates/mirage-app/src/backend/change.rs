@@ -2,8 +2,8 @@
 //! can follow, and what became of it.
 //!
 //! Each part of the engine runs on some of the settings, as resolved ([`Resolved`]: folders
-//! against the home and the repo, the proxy as a port or none, the upstream as the URL requests
-//! go on to). A change asks for a [`Reaction`] from each part whose resolved settings differ,
+//! against the home and the repo, the proxy as a port or none, each API's upstream as the URL
+//! its requests go on to). A change asks for a [`Reaction`] from each part whose resolved settings differ,
 //! and [`plan`] says [`When`] each can happen: at once, once the chat turns this app is running
 //! finish, or when the paused gateway is resumed. The engine does what the plan says and answers
 //! with an [`Outcome`], a [`Status`] per reaction, which the screens and the tests read.
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use mirage_core::SearchProvider;
-use mirage_gateway::home::default_upstream;
+use mirage_gateway::home::{default_openai_upstream, default_upstream};
 
 use super::LOGIN_ITEMS;
 use super::gateway::{GatewayFailure, Phase};
@@ -38,14 +38,19 @@ pub struct Served {
     pub port: u16,
     /// `None`: no proxy.
     pub proxy_port: Option<u16>,
-    /// Where requests go on to: the custom URL, else the endpoint the shell's credentials are for.
+    /// Where Anthropic API requests go on to: the custom URL, else the endpoint the shell's
+    /// credentials are for.
     pub upstream: String,
+    /// Where OpenAI API requests go on to: the custom URL, else the shell's `OPENAI_BASE_URL`.
+    /// `None`, with neither, is OpenAI's own hosts, picked by each request's sign-in.
+    pub openai_upstream: Option<String>,
     pub web: Web,
 }
 
 /// The settings as the engine acts on them, one field per part that runs on them (and per
 /// [`Reaction`]). Two settings that resolve alike are the same to the engine: an empty folder
-/// and its default written out, or the shell's upstream and the same URL as a custom one.
+/// and its default written out, or the shell's upstream (either API's) and the same URL as a
+/// custom one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
     pub open_at_login: bool,
@@ -67,8 +72,10 @@ impl Resolved {
     pub fn of(settings: &Settings, repo: Option<&Path>, home: &Path, env: &HashMap<String, String>) -> Resolved {
         let folders = settings.folders(repo, home);
         let web = Web { snapshots: folders.snapshots, record: settings.web.record };
-        let custom = settings.gateway.upstream.trim().trim_end_matches('/');
-        let upstream = if custom.is_empty() { default_upstream(env, settings.gateway.port) } else { custom.to_owned() };
+        let port = settings.gateway.port;
+        let custom = |url: &str| Some(url.trim().trim_end_matches('/')).filter(|url| !url.is_empty()).map(str::to_owned);
+        let upstream = custom(&settings.gateway.upstream).unwrap_or_else(|| default_upstream(env, port));
+        let openai_upstream = custom(&settings.gateway.openai_upstream).or_else(|| default_openai_upstream(env, port));
         Resolved {
             open_at_login: settings.general.open_at_login,
             search: settings.web.search,
@@ -76,7 +83,7 @@ impl Resolved {
             logs: folders.logs,
             web: web.clone(),
             chats: web.clone(),
-            gateway: Served { port: settings.gateway.port, proxy_port: (settings.gateway.proxy_port != 0).then_some(settings.gateway.proxy_port), upstream, web },
+            gateway: Served { port, proxy_port: (settings.gateway.proxy_port != 0).then_some(settings.gateway.proxy_port), upstream, openai_upstream, web },
         }
     }
 
@@ -109,7 +116,8 @@ pub enum Reaction {
     Web,
     /// The chat service is replaced by one on another snapshot folder or web mode.
     Chats,
-    /// The gateway restarts on other ports, another upstream, snapshot folder or web mode.
+    /// The gateway restarts on other ports, another upstream (Anthropic's or OpenAI's), snapshot
+    /// folder or web mode.
     Gateway,
 }
 
@@ -267,9 +275,11 @@ mod tests {
     const HOME: &str = "/home/me/.mirage";
     const REPO: &str = "/src/mirage";
     const SHELL: &str = "http://127.0.0.1:4141";
+    /// The shell's `OPENAI_BASE_URL`: a proxy for OpenAI's API.
+    const OPENAI_SHELL: &str = "http://127.0.0.1:4000/v1";
 
     fn resolved(settings: &Settings) -> Resolved {
-        let env = HashMap::from([("ANTHROPIC_BASE_URL".to_owned(), SHELL.to_owned())]);
+        let env = HashMap::from([("ANTHROPIC_BASE_URL".to_owned(), SHELL.to_owned()), ("OPENAI_BASE_URL".to_owned(), OPENAI_SHELL.to_owned())]);
         Resolved::of(settings, Some(Path::new(REPO)), Path::new(HOME), &env)
     }
 
@@ -354,11 +364,17 @@ mod tests {
 
     /// The gateway's own settings restart it and nothing else: now, once chat turns finish, at
     /// Resume, or when the engine finishes starting. The last two come first whatever chats run:
-    /// no turn runs through a gateway that isn't up.
+    /// no turn runs through a gateway that isn't up. Each API's upstream is one of them.
     #[test]
-    fn the_gateways_ports_and_upstream_restart_it_alone() {
+    fn the_gateways_ports_and_upstreams_restart_it_alone() {
         use When::{AtStart, Now, OnResume, OnceIdle};
-        let gateway: [Change; 4] = [|s| s.gateway.port = 9000, |s| s.gateway.proxy_port = 9001, |s| s.gateway.proxy_port = 0, |s| s.gateway.upstream = "https://api.anthropic.com".into()];
+        let gateway: [Change; 5] = [
+            |s| s.gateway.port = 9000,
+            |s| s.gateway.proxy_port = 9001,
+            |s| s.gateway.proxy_port = 0,
+            |s| s.gateway.upstream = "https://api.anthropic.com".into(),
+            |s| s.gateway.openai_upstream = "https://api.openai.com/v1".into(),
+        ];
         for (n, change) in gateway.into_iter().enumerate() {
             for up in [Phase::Running, failed()] {
                 assert_eq!(asks(change, &up, false), [(Reaction::Gateway, Now)], "setting {n}, {up:?}, idle");
@@ -378,13 +394,15 @@ mod tests {
     #[test]
     fn a_setting_that_resolves_to_what_it_was_asks_for_nothing() {
         let home = std::env::home_dir().expect("a home folder").join("mirage-logs").display().to_string();
-        let same: [(&str, Change); 7] = [
+        let same: [(&str, Change); 9] = [
             ("the default log folder, typed", |s| s.folders.logs = format!("{REPO}/logs")),
             ("the default log folder, relative", |s| s.folders.logs = "logs".into()),
             ("the default snapshot folder, typed", |s| s.folders.snapshots = format!("{REPO}/snapshots")),
             ("the default library, typed", |s| s.folders.environments = format!("{HOME}/environments")),
             ("spaces around a folder", |s| s.folders.logs = format!("  {REPO}/logs ")),
             ("the shell's upstream, as a custom URL", |s| s.gateway.upstream = format!("{SHELL}/")),
+            ("the shell's OpenAI upstream, as a custom URL", |s| s.gateway.openai_upstream = format!(" {OPENAI_SHELL}/ ")),
+            ("a blank OpenAI upstream", |s| s.gateway.openai_upstream = "  ".into()),
             ("no change", |_| {}),
         ];
         for (what, change) in same {
@@ -415,6 +433,27 @@ mod tests {
         assert_eq!(looped.logs, Path::new(HOME).join("logs"), "with no checkout, folders are in the home");
         s.gateway.proxy_port = 0;
         assert_eq!(resolved(&s).gateway.proxy_port, None, "0 is no proxy");
+    }
+
+    /// OpenAI's upstream resolves the same way, to one more answer: with no custom URL and none
+    /// in the shell there is no one upstream, and each request goes to OpenAI's host for its
+    /// sign-in.
+    #[test]
+    fn the_openai_upstream_is_the_custom_url_else_the_shells_else_none() {
+        let mut s = Settings::default();
+        assert_eq!(resolved(&s).gateway.openai_upstream.as_deref(), Some(OPENAI_SHELL), "the shell's OPENAI_BASE_URL");
+        s.gateway.openai_upstream = " https://example.test/openai/v1/ ".into();
+        assert_eq!(resolved(&s).gateway.openai_upstream.as_deref(), Some("https://example.test/openai/v1"), "a custom URL wins, less its trailing slash");
+        assert_eq!(resolved(&s).gateway.upstream, SHELL, "and leaves Anthropic's alone");
+        let none = Resolved::of(&Settings::default(), Some(Path::new(REPO)), Path::new(HOME), &HashMap::new());
+        assert_eq!(none.gateway.openai_upstream, None, "OpenAI's own hosts");
+        // A shell set up by `mirage gateway env --client codex` names this gateway: passed over.
+        let own = HashMap::from([("OPENAI_BASE_URL".to_owned(), "http://127.0.0.1:8790/c/research/openai/v1".to_owned())]);
+        assert_eq!(Resolved::of(&Settings::default(), None, Path::new(HOME), &own).gateway.openai_upstream, None);
+        // Going back to the shell's, or to none, restarts the gateway like any other move.
+        let custom = resolved(&s);
+        assert_eq!(plan(&custom, &resolved(&Settings::default()), &Phase::Running, false), [(Reaction::Gateway, When::Now)]);
+        assert_eq!(plan(&none, &resolved(&Settings::default()), &Phase::Paused, false), [(Reaction::Gateway, When::OnResume)]);
     }
 
     /// A part whose reaction is put off keeps what it runs on, so the next change is planned

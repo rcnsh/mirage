@@ -12,7 +12,7 @@ use mirage_model::Model;
 use serde_json::Value;
 
 use super::change::Web;
-use super::engines::{GatewayClaudeCode, SearchLive, SettingsModel};
+use super::engines::{GatewayEngine, ProviderModels, SearchLive, SettingsModel};
 use super::{Backend, err, read, write};
 use crate::model::{ExportResult, ExportSample};
 
@@ -48,9 +48,11 @@ impl Backend {
         self.0.chat_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The models the chat engines' credentials can use (`GET /v1/models`) and where they came from.
-    pub fn models(&self) -> Result<(mirage_model::ModelList, String), String> {
-        self.block(self.0.model.list())?
+    /// Each provider's models that its credentials can use (its `GET /v1/models`) and where they
+    /// came from, or why it has none to list: one entry per provider, in [`mirage_model::Provider::ALL`]'s
+    /// order. The error is the engine's alone (it is quitting), never one provider's.
+    pub fn models(&self) -> Result<Vec<ProviderModels>, String> {
+        self.block(self.0.model.list())
     }
 
     /// Every chat's summary, most recently updated first.
@@ -152,7 +154,11 @@ fn export_sample(s: &mirage_inspect::EvalSample) -> ExportSample {
     }
 }
 
-pub(super) fn make_chats(home: &Path, web: &Web, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, claude: &Arc<GatewayClaudeCode>) -> ChatService {
+/// The chat service on `web`, with the engines a chat can name: Direct on the app's model (every
+/// provider's models, each on its own client), and Claude Code through the gateway. The engine
+/// list is here and nowhere else: another gateway engine (Codex's) is one more entry, its
+/// [`GatewayEngine`] beside `claude`.
+pub(super) fn make_chats(home: &Path, web: &Web, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, claude: &Arc<GatewayEngine>) -> ChatService {
     let live = web.record.then(|| live.clone() as Arc<dyn Live>);
     let engines: Vec<(String, Arc<dyn Engine>)> =
         vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>))), (mirage_chat::engines::CLAUDE_CODE.into(), claude.clone() as Arc<dyn Engine>)];

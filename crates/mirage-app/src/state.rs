@@ -643,7 +643,7 @@ impl State {
         // The keys arrive after launch, so a model list that failed for want of them is tried
         // again, while a picker shows.
         let picker_shown = self.run_sheet.open || self.screen == Screen::Chat || (self.screen == Screen::Settings && self.settings.tab == crate::screens::settings::Tab::Models);
-        if self.tick.is_multiple_of(10) && picker_shown && matches!(self.models.list, Some(Err(_))) {
+        if self.tick.is_multiple_of(10) && picker_shown && self.models.failed() {
             crate::ui::model_picker::ensure(self);
         }
         changed

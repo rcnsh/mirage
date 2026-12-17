@@ -1,6 +1,6 @@
 //! Settings, in four tabs: General (the window, the menu bar, the `mirage` command, the
 //! environments folder), Gateway (ports, upstream, startup), Web (the live web, search and its
-//! key, the snapshot folder) and Models (the Anthropic key, eval defaults, the log folder). Each
+//! key, the snapshot folder) and Models (each provider's key, eval defaults, the log folder). Each
 //! folder and key sits on the tab of what uses it. Saved to `~/.mirage/settings.toml`; keys go
 //! to the platform's credential store.
 
@@ -12,7 +12,9 @@ use crate::backend::change::Reaction;
 use crate::cli_link::CliStatus;
 use mirage_core::SearchProvider;
 
-use crate::settings::{EvalSettings, Folders, KeyKind, KeySource, Keys, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, search_choice};
+use mirage_model::Provider;
+
+use crate::settings::{EvalSettings, Folders, KeyKind, KeySource, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, search_choice};
 use crate::state::State;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
@@ -122,6 +124,9 @@ pub struct SettingsScreen {
     pub proxy_port: TextEdit,
     pub upstream_custom: bool,
     pub upstream: TextEdit,
+    /// The OpenAI upstream; empty means the default ([`SettingsScreen::shell_openai_upstream`],
+    /// else OpenAI's own hosts).
+    pub openai_upstream: TextEdit,
     pub start_on_open: bool,
     pub record: bool,
     /// The chosen search (one that needs a key applies once its key is set).
@@ -158,6 +163,12 @@ pub struct SettingsScreen {
     pub default_folders: Option<Folders>,
     /// Where the shell default sends requests.
     pub shell_upstream: String,
+    /// Where an empty OpenAI upstream sends OpenAI API requests when the shell names one
+    /// (`OPENAI_BASE_URL`); `None` when each goes to OpenAI's own host for its sign-in.
+    pub shell_openai_upstream: Option<String>,
+    /// The providers whose models can't be called now, each with why (`Backend::uncredentialed`):
+    /// its key's row says so.
+    pub uncredentialed: Vec<(Provider, String)>,
 }
 
 impl SettingsScreen {
@@ -173,6 +184,7 @@ impl SettingsScreen {
             proxy_port: TextEdit::new(""),
             upstream_custom: false,
             upstream: TextEdit::new(""),
+            openai_upstream: TextEdit::new(""),
             start_on_open: true,
             record: true,
             search: SearchProvider::Keyless,
@@ -197,6 +209,8 @@ impl SettingsScreen {
             cli_busy: false,
             default_folders: None,
             shell_upstream: String::new(),
+            shell_openai_upstream: None,
+            uncredentialed: Vec::new(),
         };
         screen.fill(s);
         screen
@@ -212,6 +226,7 @@ impl SettingsScreen {
         self.proxy_port = TextEdit::new(s.gateway.proxy_port.to_string());
         self.upstream_custom = !s.gateway.upstream.trim().is_empty();
         self.upstream = TextEdit::new(s.gateway.upstream.clone());
+        self.openai_upstream = TextEdit::new(s.gateway.openai_upstream.clone());
         self.start_on_open = s.gateway.start_on_open;
         self.record = s.web.record;
         self.search = s.web.search;
@@ -229,7 +244,7 @@ impl SettingsScreen {
         s.general.on_close = self.on_close;
         s.general.dock_while_closed = self.dock_while_closed;
         s.general.open_at_login = self.open_at_login;
-        (s.gateway.port, s.gateway.proxy_port, s.gateway.upstream) = self.gateway_fields()?;
+        (s.gateway.port, s.gateway.proxy_port, s.gateway.upstream, s.gateway.openai_upstream) = self.gateway_fields()?;
         s.gateway.start_on_open = self.start_on_open;
         s.web.record = self.record;
         s.web.search = self.search;
@@ -250,8 +265,9 @@ impl SettingsScreen {
         }
     }
 
-    /// The Gateway tab's text: the gateway port, the proxy port and the upstream.
-    fn gateway_fields(&self) -> Result<(u16, u16, String), String> {
+    /// The Gateway tab's text: the gateway port, the proxy port, the upstream and the OpenAI
+    /// upstream.
+    fn gateway_fields(&self) -> Result<(u16, u16, String, String), String> {
         let port = |what: &str, t: &TextEdit, zero_ok: bool| -> Result<u16, String> {
             let p: u16 = t.text.trim().parse().map_err(|_| format!("the {what} must be a number from 1 to 65535"))?;
             if p == 0 && !zero_ok {
@@ -268,8 +284,10 @@ impl SettingsScreen {
         if self.upstream_custom && upstream.is_empty() {
             return Err("give the custom upstream's URL, or pick Shell default".into());
         }
-        check_upstream(&upstream)?;
-        Ok((gateway, proxy, upstream))
+        check_upstream("upstream", &upstream)?;
+        let openai = self.openai_upstream.text.trim().trim_end_matches('/').to_owned();
+        check_upstream("OpenAI upstream", &openai)?;
+        Ok((gateway, proxy, upstream, openai))
     }
 
     /// The Models tab's eval defaults.
@@ -287,12 +305,16 @@ impl SettingsScreen {
     }
 }
 
-/// What the engine knows that the form shows: key presence, default folders, the shell's upstream.
+/// What the engine knows that the form shows: key presence, which providers have no credentials,
+/// default folders, the shell's upstreams.
 pub fn refresh_from(screen: &mut SettingsScreen, b: &Backend) {
     let keys = b.keys();
     screen.keys = KeyState::of(&keys);
+    screen.uncredentialed = b.uncredentialed();
     screen.default_folders = Some(Settings::default().folders(b.repo(), b.home()));
-    screen.shell_upstream = mirage_gateway::home::default_upstream(&b.env(), screen.saved.gateway.port);
+    let env = b.env();
+    screen.shell_upstream = mirage_gateway::home::default_upstream(&env, screen.saved.gateway.port);
+    screen.shell_openai_upstream = mirage_gateway::home::default_openai_upstream(&env, screen.saved.gateway.port);
 }
 
 /// Entering the screen: the saved settings (unless the form has edits) and what the engine knows.
@@ -527,7 +549,7 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
     s.net(
         move |b| b.set_key(kind, (!remove).then_some(value.as_str())),
         move |s, _, r| {
-            if kind == KeyKind::Anthropic && r.is_ok() {
+            if kind.model().is_some() && r.is_ok() {
                 // Another key can use other models; a fetch on the old key is dropped when it lands.
                 crate::ui::model_picker::reload(s);
             }
@@ -750,7 +772,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     let resolved = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| f.shell_upstream.clone());
     let mut upstream = col().w_full().child(setting(
         k,
-        "Send requests on to",
+        "Send Anthropic API requests on to",
         resolved,
         SegmentedControl::new(&UPSTREAM, Some(usize::from(f.upstream_custom)))
             .label("Upstream")
@@ -776,24 +798,55 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
             ),
         );
     }
+    let openai = setting(
+        k,
+        "Send OpenAI API requests on to",
+        Some(openai_upstream_detail(f)),
+        input(k, "settings-openai-upstream", "OpenAI upstream", &f.openai_upstream, OPENAI_UPSTREAM_EXAMPLE.into(), 240.0, |s| &mut s.settings.openai_upstream),
+    );
     let start = setting(
         k,
         "Start the gateway when Mirage opens",
         None,
         switch(k, f.start_on_open, "Start the gateway when Mirage opens", "settings-start-on-open", |s| s.settings.start_on_open = !s.settings.start_on_open),
     );
-    vec![section(k, "Ports", None, ports), section(k, "Upstream", None, vec![upstream]), section(k, "Startup", None, vec![start])]
+    let upstream_note = "Where the gateway sends what it doesn't answer itself: Anthropic API requests to the first, and OpenAI API requests (Codex's among them) to the second.";
+    vec![section(k, "Ports", None, ports), section(k, "Upstream", Some(upstream_note), vec![upstream, openai]), section(k, "Startup", None, vec![start])]
+}
+
+/// What the OpenAI upstream's field shows while it is empty: the form a URL there takes.
+const OPENAI_UPSTREAM_EXAMPLE: &str = "https://api.openai.com/v1";
+
+/// What an empty OpenAI upstream means now, under its field: the shell's, when it names one,
+/// else OpenAI's own host for each request's sign-in.
+fn openai_upstream_detail(f: &SettingsScreen) -> String {
+    let form = "A base URL ending /v1.";
+    match &f.shell_openai_upstream {
+        _ if !f.openai_upstream.text.trim().is_empty() => format!("{form} Empty uses the default."),
+        Some(shell) => format!("{form} Empty uses your shell's OPENAI_BASE_URL, now {shell}."),
+        None => format!("{form} Empty uses OpenAI's own hosts: chatgpt.com for a ChatGPT sign-in, api.openai.com for an API key."),
+    }
+}
+
+/// Where a key stands, beside its title. A model provider's key that isn't saved still has the
+/// shell's credentials to fall back on, so its row says which of the two is in use, or that
+/// there is neither.
+fn key_status(f: &SettingsScreen, kind: KeyKind) -> String {
+    let set = f.keys.set(kind);
+    match (kind.model(), kind.env_var()) {
+        (_, Some(var)) if set && f.keys.from_env(kind) => format!("from {var}"),
+        _ if set => "saved".into(),
+        (Some(key), _) if f.uncredentialed.iter().any(|(p, _)| *p == key.provider) => "not set · no credentials in your shell either".into(),
+        (Some(_), _) => "not set · using your shell's credentials".into(),
+        (None, _) => "not set".into(),
+    }
 }
 
 fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
     let (set, key, from_env) = (f.keys.set(kind), kind.slug(), f.keys.from_env(kind));
     let edit = &f.key_edits[kind.index()];
-    let status = match (set, kind.env_var()) {
-        (true, Some(var)) if from_env => format!("from {var}"),
-        (true, _) => "saved".into(),
-        (false, _) => "not set".into(),
-    };
-    col().w_full().gap(4.0).child(row().gap(8.0).items_center().child(ui::label(k, kind.title())).child(ui::faint(k, status))).child(
+    let status = key_status(f, kind);
+    col().w_full().gap(4.0).child(row().gap(8.0).items_center().child(ui::label(k, kind.title())).child(ui::faint(k, status).key(format!("settings-{key}-status")))).child(
         row()
             .w_full()
             .gap(8.0)
@@ -802,7 +855,8 @@ fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
                 col().grow(1.0).shrink().child(
                     TextInput::new(edit)
                         .secure()
-                        .placeholder(if set { "Paste a new key to replace it" } else { "Paste the key" })
+                        .label(kind.title())
+                        .placeholder(if set { "Paste a new key to replace it" } else { kind.placeholder() })
                         .on_edit(move |s: &mut State| key_edit(&mut s.settings, kind))
                         .build(k)
                         .key(format!("settings-{key}-key")),
@@ -831,8 +885,9 @@ fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
             .min_h(24.0);
         b = b.child(row().gap(6.0).items_center().child(get).child(ui::faint(k, note)));
     }
-    // One credential store problem covers every key; a tab shows at most one key block, so each says it.
-    if let Some(e) = &f.keys.error {
+    // One credential store problem covers every key, so on a tab with several key blocks (the
+    // model providers') only the first says it.
+    if let Some(e) = f.keys.error.as_ref().filter(|_| kind.model().is_none_or(|key| key.kind == MODEL_KEYS[0].kind)) {
         b = b.child(ui::warning(k, e));
     }
     if let Some((_, m)) = f.key_message.as_ref().filter(|(of, _)| *of == kind) {
@@ -891,12 +946,19 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
 
 fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     let f = &s.settings;
-    let key = col().w_full().gap(8.0).py(10.0).child(key_block(f, k, KeyKind::Anthropic)).child(
-        text("Chats, evals and judging use it. Without one, they use the shell's ANTHROPIC_* credentials. Claude Code turns use Claude Code's own login.")
-            .font(k.ty.text_small)
-            .color(k.c.text_faint)
-            .wrap(),
-    );
+    // One block per provider, each saying what its key is for and what happens without it. A
+    // provider with neither a key nor the shell's credentials says so as a warning: its models
+    // fail when called, while the other provider's go on working.
+    let keys: Vec<El> = MODEL_KEYS
+        .iter()
+        .map(|key| {
+            let mut block = col().w_full().gap(8.0).py(10.0).child(key_block(f, k, key.kind)).child(text(key.note()).font(k.ty.text_small).color(k.c.text_faint).wrap());
+            if let Some((_, why)) = f.uncredentialed.iter().find(|(p, _)| *p == key.provider) {
+                block = block.child(col().w_full().key(format!("settings-{}-missing", key.slug)).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
+            }
+            block
+        })
+        .collect();
     let evals = vec![
         setting(
             k,
@@ -916,7 +978,8 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         ),
     ];
     let logs = folder(k, "settings-logs", "Log folder", "Where runs write their .eval logs.", &f.logs, default_folder(f, |d| &d.logs), |s| &mut s.settings.logs);
-    vec![section(k, "Anthropic API key", None, vec![key]), section(k, "Eval defaults", None, evals), section(k, "Logs", None, vec![logs])]
+    let keys_note = "One per provider whose models you call. A model's name says whose it is: sonnet-5-5 is Anthropic's, gpt-6-luna OpenAI's.";
+    vec![section(k, "API keys", Some(keys_note), keys), section(k, "Eval defaults", None, evals), section(k, "Logs", None, vec![logs])]
 }
 
 #[cfg(test)]

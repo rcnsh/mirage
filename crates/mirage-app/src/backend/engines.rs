@@ -1,14 +1,16 @@
-//! What the engine calls out to, swappable while the app runs: the model client (keys and the
+//! What the engine calls out to, swappable while the app runs: the model clients (keys and the
 //! shell's credentials arrive after launch, and Settings can change them), the live web (the
-//! search Settings picks, and its key), and the Claude Code engine (its gateway restarts when a port changes).
+//! search Settings picks, and its key), and the engines whose turns run through the gateway
+//! (which restarts when a port changes).
 //!
 //! Each holds what is in use now and asks the engine's [`Outside`](super::Outside) for the next
-//! one: a model for a key and an environment, a web for a search, an engine for a gateway that
-//! started. None of them builds a client itself.
+//! one: a provider's model for its key and an environment, a web for a search, an engine for a
+//! gateway that started. None of them builds a client itself.
 //!
 //! A run must not change clients halfway, so each can be pinned: [`SettingsModel`]'s
-//! `Model::pinned` is the client it would call now, and [`SearchLive::pinned`] the search in use
-//! now, which a run keeps whatever Settings or the keys do while it runs.
+//! `Model::pinned` is every provider's client as it would be called now, and
+//! [`SearchLive::pinned`] the search in use now, which a run keeps whatever Settings or the keys
+//! do while it runs.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -17,83 +19,141 @@ use async_trait::async_trait;
 use mirage_chat::{Engine, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit};
-use mirage_model::names::API_URL;
-use mirage_model::{Auth, Model, ModelList, ModelProvenance, Request, Response};
+use mirage_model::{Model, ModelList, ModelProvenance, Provider, Request, Response, Router};
 
 use super::outside::{ModelCalls, Models, Web};
+use crate::settings::{KeyKind, Keys};
 
-/// The client every model call goes through: the one [`Models`] gives for the Anthropic key from
-/// Settings when there is one (sent to the API), else for the credentials in the shell's
-/// environment.
+/// The model every model call goes through, whichever provider's model it names: a router over
+/// one client per provider ([`Provider::ALL`]), each the one [`Models`] gives for that provider's
+/// key from Settings when there is one (sent to the provider's own API), else for its credentials
+/// in the shell's environment. A provider with neither has no client, and a call to one of its
+/// models fails saying which key to add; the other providers' models are called all the same.
 pub struct SettingsModel {
     models: Models,
-    /// Where calls go now, or why they can't.
-    current: RwLock<Result<ModelCalls, String>>,
+    /// Where each provider's calls go now, or why they can't.
+    current: RwLock<Current>,
+}
+
+#[derive(Clone)]
+struct Current {
+    calls: Vec<(Provider, Result<ModelCalls, String>)>,
+    /// The same as one model: each provider's calls to its model, or to its failure.
+    router: Router,
+}
+
+impl Current {
+    fn of(models: &Models, keys: &Keys, env: &HashMap<String, String>) -> Current {
+        let calls: Vec<(Provider, Result<ModelCalls, String>)> = Provider::ALL.into_iter().map(|provider| (provider, models(provider, keys.get(KeyKind::for_provider(provider)), env))).collect();
+        let router = calls.iter().fold(Router::new(), |router, (provider, calls)| match calls {
+            Ok(calls) => router.with(*provider, calls.model.clone()),
+            // No client: every call for the provider fails this way, a pinned copy's too.
+            Err(why) => {
+                let why = why.clone();
+                router.lazy(*provider, move || Err(why.clone()))
+            }
+        });
+        Current { calls, router }
+    }
+}
+
+/// One provider's models for the model picker: where the list came from, and the list or why
+/// there is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderModels {
+    pub provider: Provider,
+    /// Whose credentials listed them ("your OpenAI API key", a proxy's address); empty when
+    /// there are none.
+    pub source: String,
+    pub list: Result<ModelList, NoList>,
+}
+
+/// Why a provider's models couldn't be listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoList {
+    /// The provider has no credentials, so its models can't be called either; the reason names
+    /// the key to add. Asking again changes nothing until a key or the environment does.
+    NoCredentials(String),
+    /// Its model has no list to give (a test's stand-in); its models are called all the same.
+    NotListed,
+    /// The request for the list failed, which asking again may fix.
+    Failed(String),
+}
+
+impl NoList {
+    pub fn why(&self) -> &str {
+        match self {
+            NoList::NoCredentials(why) | NoList::Failed(why) => why,
+            NoList::NotListed => "this model has no list of models",
+        }
+    }
 }
 
 impl SettingsModel {
-    pub fn new(models: Models, key: Option<&str>, env: &HashMap<String, String>) -> SettingsModel {
-        let current = RwLock::new(models(key, env));
+    pub fn new(models: Models, keys: &Keys, env: &HashMap<String, String>) -> SettingsModel {
+        let current = RwLock::new(Current::of(&models, keys, env));
         SettingsModel { models, current }
     }
 
-    /// Calls go where `key` and `env` say from now on (a call in flight finishes where it started).
-    pub fn update(&self, key: Option<&str>, env: &HashMap<String, String>) {
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = (self.models)(key, env);
+    /// Each provider's calls go where its key in `keys` and `env` say from now on (a call in
+    /// flight finishes where it started).
+    pub fn update(&self, keys: &Keys, env: &HashMap<String, String>) {
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Current::of(&self.models, keys, env);
     }
 
-    fn current(&self) -> Result<ModelCalls, String> {
+    fn current(&self) -> Current {
         self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// The models these credentials can use, and where the list came from, for the model picker.
-    pub async fn list(&self) -> Result<(ModelList, String), String> {
-        let Some(client) = self.current()?.client else { return Err("this model has no list of models".into()) };
-        let source = match &client.config().auth {
-            Auth::ApiKey(_) if client.config().base_url == API_URL => "your Anthropic API key".to_owned(),
-            _ if client.config().base_url == API_URL => "your Claude subscription".to_owned(),
-            _ => client.config().base_url.trim_start_matches("https://").trim_start_matches("http://").to_owned(),
-        };
-        let list = client.list_models().await.map_err(|e| e.to_string())?;
-        Ok((list, source))
+    /// Why `provider`'s models can't be called now (no key saved and no credentials in the
+    /// shell: the reason names both); `None` when they can.
+    pub fn unavailable(&self, provider: Provider) -> Option<String> {
+        self.current().calls.into_iter().find(|(p, _)| *p == provider).and_then(|(_, calls)| calls.err())
+    }
+
+    /// Every provider's models, for the model picker, each asked of its own client at once: one
+    /// provider's failure (or its missing key) leaves the others' lists as they are.
+    pub async fn list(&self) -> Vec<ProviderModels> {
+        let asked: Vec<_> = self
+            .current()
+            .calls
+            .into_iter()
+            .map(|(provider, calls)| {
+                tokio::spawn(async move {
+                    let (source, list) = match calls {
+                        Err(why) => (String::new(), Err(NoList::NoCredentials(why))),
+                        Ok(ModelCalls { client: None, .. }) => (String::new(), Err(NoList::NotListed)),
+                        Ok(ModelCalls { client: Some(client), .. }) => (client.source(), client.list_models().await.map_err(|e| NoList::Failed(e.to_string()))),
+                    };
+                    ProviderModels { provider, source, list }
+                })
+            })
+            .collect();
+        let mut lists = Vec::with_capacity(asked.len());
+        for (provider, task) in Provider::ALL.into_iter().zip(asked) {
+            lists.push(task.await.unwrap_or_else(|e| ProviderModels { provider, source: String::new(), list: Err(NoList::Failed(format!("listing stopped: {e}"))) }));
+        }
+        lists
     }
 }
 
 #[async_trait]
 impl Model for SettingsModel {
     async fn generate(&self, request: &Request) -> Result<Response, mirage_model::Error> {
-        match self.current() {
-            Ok(calls) => calls.model.generate(request).await,
-            Err(e) => Err(mirage_model::Error::Config(e)),
-        }
+        let router = self.current().router;
+        router.generate(request).await
     }
 
-    /// The client calls go to now, fixed: a run keeps it when the key or the shell's credentials
-    /// change. With no credentials, a model that fails every call the same way, so keys arriving
-    /// mid-run don't start answering half of it.
+    /// Every provider's client as calls go to it now, fixed: a run with a GPT subject and a
+    /// Claude judge keeps both when a key or the shell's credentials change. A provider with no
+    /// credentials stays one whose calls fail the same way, so a key arriving mid-run doesn't
+    /// start answering half of it.
     fn pinned(&self) -> Option<Arc<dyn Model>> {
-        Some(match self.current() {
-            Ok(calls) => calls.model.pinned().unwrap_or(calls.model),
-            Err(e) => Arc::new(Unconfigured(e)),
-        })
-    }
-
-    fn provenance(&self) -> ModelProvenance {
-        self.current().map_or_else(|_| ModelProvenance::unknown(), |calls| calls.model.provenance())
+        self.current().router.pinned()
     }
 
     fn provenance_for(&self, model: &str) -> ModelProvenance {
-        self.current().map_or_else(|_| ModelProvenance::unknown(), |calls| calls.model.provenance_for(model))
-    }
-}
-
-/// A model with no credentials: every call fails saying why.
-struct Unconfigured(String);
-
-#[async_trait]
-impl Model for Unconfigured {
-    async fn generate(&self, _request: &Request) -> Result<Response, mirage_model::Error> {
-        Err(mirage_model::Error::Config(self.0.clone()))
+        self.current().router.provenance_for(model)
     }
 }
 
@@ -146,31 +206,42 @@ impl Live for SearchLive {
     }
 }
 
-/// The Claude Code engine on whichever gateway runs now; a turn while none does fails and says why.
-#[derive(Default)]
-pub struct GatewayClaudeCode {
+/// An engine whose turns run through the gateway (Claude Code's, which calls the API on a
+/// connection the gateway lends the turn), on whichever gateway runs now. The engine's
+/// [`Outside`](super::Outside) makes a new one for each gateway that starts; a turn while none
+/// runs fails and says why.
+pub struct GatewayEngine {
+    /// The client whose turns these are, as the failure names it.
+    client: &'static str,
+    /// The error type a turn fails with while no gateway runs: the engine's own.
+    error: &'static str,
+    /// Why the engine can't run a model, if it can't.
+    check: fn(&str) -> Option<String>,
     engine: RwLock<Option<Arc<dyn Engine>>>,
 }
 
-impl GatewayClaudeCode {
+impl GatewayEngine {
+    /// The holder for Claude Code's engine.
+    pub fn claude_code() -> GatewayEngine {
+        GatewayEngine { client: "Claude Code", error: "ClaudeCodeError", check: mirage_chat::claude_code::check_model, engine: RwLock::new(None) }
+    }
+
     pub fn set(&self, engine: Option<Arc<dyn Engine>>) {
         *self.engine.write().unwrap_or_else(|e| e.into_inner()) = engine;
     }
 }
 
 #[async_trait]
-impl Engine for GatewayClaudeCode {
+impl Engine for GatewayEngine {
     fn check_model(&self, model: &str) -> Option<String> {
-        mirage_chat::claude_code::check_model(model)
+        (self.check)(model)
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
         let engine = self.engine.read().unwrap_or_else(|e| e.into_inner()).clone();
         match engine {
             Some(engine) => engine.turn(ctx, on_message).await,
-            None => {
-                Err(TurnError::new("ClaudeCodeError", format!("the gateway isn't running, and Claude Code turns go through it: resume it from {}, or fix its ports in Settings", crate::tray::TRAY)))
-            }
+            None => Err(TurnError::new(self.error, format!("the gateway isn't running, and {} turns go through it: resume it from {}, or fix its ports in Settings", self.client, crate::tray::TRAY))),
         }
     }
 }

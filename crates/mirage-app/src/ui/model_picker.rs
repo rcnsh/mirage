@@ -2,18 +2,25 @@
 //! sheet's models and judge) picks it from the models the credentials can use, with "Custom
 //! slug…" to type any name `mirage run -m` takes. One list, fetched for all of them, lives in
 //! [`Models`]; each picker keeps its own [`ModelChoice`].
+//!
+//! The list is each provider's own ([`ProviderModels`]), one group per provider headed by where
+//! it came from. A provider with no list (no credentials, or its API didn't answer) keeps its
+//! group, saying why, so one provider's failure never hides the other's models.
 
+use mirage_model::{ModelInfo, ModelList, Provider, names};
 use rune::{El, TextEdit, Tx, col, row};
 use rune_kit::{Button, ButtonVariant, Kit, Select, SelectAppearance, SelectOption, SelectState, TextInput};
 
+use crate::backend::{NoList, ProviderModels};
 use crate::state::State;
 use crate::ui;
 
 /// The models the engines' credentials can use, shared by every picker.
 #[derive(Default)]
 pub struct Models {
-    /// The list and where it came from; `None` until it loads.
-    pub list: Option<Result<(mirage_model::ModelList, String), String>>,
+    /// Each provider's list and where it came from, or why it has none; `None` until it loads,
+    /// and an error when the engine couldn't be asked at all.
+    pub list: Option<Result<Vec<ProviderModels>, String>>,
     pub loading: bool,
     /// Counts fetches, so only the latest one's answer lands.
     pub generation: u64,
@@ -22,15 +29,46 @@ pub struct Models {
     pub spare: SelectState,
 }
 
+impl Models {
+    /// Each provider's answer, once there is one.
+    pub fn providers(&self) -> &[ProviderModels] {
+        match &self.list {
+            Some(Ok(providers)) => providers,
+            _ => &[],
+        }
+    }
+
+    /// Each provider that has models, with them.
+    fn lists(&self) -> impl Iterator<Item = (&ProviderModels, &ModelList)> {
+        self.providers().iter().filter_map(|p| p.list.as_ref().ok().filter(|list| !list.is_empty()).map(|list| (p, list)))
+    }
+
+    /// The listed model `name` names, in any form mirage takes, whichever provider lists it.
+    pub fn find(&self, name: &str) -> Option<&ModelInfo> {
+        self.lists().find_map(|(_, list)| list.find(name))
+    }
+
+    /// Whether asking again could give more: the engine couldn't be asked, or a provider's API
+    /// didn't answer. A provider with no credentials isn't one: only a key or the shell's
+    /// environment changes that, and each asks again itself.
+    pub fn failed(&self) -> bool {
+        match &self.list {
+            Some(Err(_)) => true,
+            Some(Ok(providers)) => providers.iter().any(|p| matches!(p.list, Err(NoList::Failed(_)))),
+            None => false,
+        }
+    }
+}
+
 /// One picker's model: the one picked, or the slug being typed.
 #[derive(Clone, Debug, Default)]
 pub struct ModelChoice {
-    /// The picked model, in the form `mirage run -m` takes (`sonnet-5-5`).
+    /// The picked model, in the form `mirage run -m` takes (`sonnet-5-5`, `gpt-6-luna`).
     pub model: String,
     pub pick: SelectState,
     /// The slug being typed once "Custom slug…" is picked; `None` shows the list.
     pub custom: Option<TextEdit>,
-    /// The list shows the older models, not one row standing for them.
+    /// The list shows each provider's older models, not one row standing for them.
     pub older: bool,
 }
 
@@ -66,9 +104,9 @@ pub fn load(s: &mut State) {
     );
 }
 
-/// Fetches the list unless it's there or on its way; a failed one is tried again.
+/// Fetches the list unless it's there or on its way; one that failed is tried again.
 pub fn ensure(s: &mut State) {
-    if !s.models.loading && !matches!(s.models.list, Some(Ok(_))) {
+    if !s.models.loading && (s.models.list.is_none() || s.models.failed()) {
         load(s);
     }
 }
@@ -82,44 +120,52 @@ pub fn reload(s: &mut State) {
 
 /// The option that swaps the list for a text field.
 const CUSTOM: &str = "+custom";
-/// The option that shows the older models in place (a select has no submenu).
-const OLDER: &str = "+older";
+/// The option that shows the older models in place (a select has no submenu), one per provider
+/// (`+older:openai`).
+const OLDER: &str = "+older:";
+/// A provider's row when it has no models to pick: never chosen, it says why (`+none:openai`).
+const NONE: &str = "+none:";
 
-/// "Claude Sonnet 5.5" reads as "Sonnet 5.5" in a list that holds only Claude models.
-fn model_label(m: &mirage_model::ModelInfo) -> String {
-    m.label().strip_prefix("Claude ").unwrap_or(m.label()).to_owned()
+/// The name mirage writes for a listed model, as `mirage run -m` takes it: `sonnet-5-5` for
+/// Anthropic's `claude-sonnet-5-5`, `gpt-6-luna` as it is. Shortened only when the short name
+/// reads back as the same model ([`names::short`]), so a model another provider's name would
+/// claim (an OpenAI-compatible upstream's `llama-3`) keeps its provider: `openai/llama-3`.
+pub fn slug_of(m: &ModelInfo) -> String {
+    names::short(&format!("{}/{}", m.provider.as_str(), m.id)).to_owned()
 }
 
-/// The list, when it has loaded and holds something.
-fn loaded(s: &State) -> Option<&mirage_model::ModelList> {
-    match &s.models.list {
-        Some(Ok((list, _))) if !list.is_empty() => Some(list),
-        _ => None,
+/// A model's name in its provider's group: "Claude Sonnet 5.5" reads as "Sonnet 5.5" under
+/// Anthropic's heading, and every other name as its provider gives it.
+fn model_label(m: &ModelInfo) -> String {
+    match m.provider {
+        Provider::Anthropic => m.label().strip_prefix("Claude ").unwrap_or(m.label()).to_owned(),
+        Provider::OpenAi => m.label().to_owned(),
     }
 }
 
-/// The newest model of each family not already in `taken`, for a new row of a list of models.
-pub fn next_model(s: &State, taken: &[ModelChoice]) -> Option<String> {
-    let list = loaded(s)?;
-    list.latest.iter().map(|m| m.short().to_owned()).find(|m| !taken.iter().any(|c| list.find(c.slug()).map_or(c.slug(), |f| f.short()) == m))
+/// The newest model of each family not already in `taken`, for a new row of a list of models:
+/// each provider's in turn, so a list that holds every Claude family gets a GPT model next.
+pub fn next_model(models: &Models, taken: &[ModelChoice]) -> Option<String> {
+    let taken: Vec<String> = taken.iter().map(|c| names::inspect_name(c.slug())).collect();
+    models.lists().flat_map(|(_, list)| &list.latest).map(slug_of).find(|m| !taken.contains(&names::inspect_name(m)))
 }
 
 /// A picker keyed `key` and named `label` for a screen reader ("Model", "Judge model": two
-/// pickers on one form must not sound alike): a select of the models from the credentials (the newest of each family,
-/// one row for the older ones, then "Custom slug…"), or once that's picked, a text field with
-/// List to go back. While the list loads or when it can't, the select holds the current model
-/// and "Custom slug…", so a model can always be given. `lens` finds the choice in the state
-/// (`None` once it's gone); `changed` runs when a model is picked (or List goes back with one
-/// typed), and `submit` when Return is pressed in the field, as the form's other fields do.
+/// pickers on one form must not sound alike): a select of the models from the credentials (per
+/// provider, under where its list came from: the newest of each family, one row for the older
+/// ones; then "Custom slug…"), or once that's picked, a text field with List to go back. While
+/// the list loads or when it can't, the select holds the current model and "Custom slug…", so a
+/// model can always be given. `lens` finds the choice in the state (`None` once it's gone);
+/// `changed` runs when a model is picked (or List goes back with one typed), and `submit` when
+/// Return is pressed in the field, as the form's other fields do.
 #[allow(clippy::too_many_arguments)]
 pub fn picker<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, label: &str, choice: &ModelChoice, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
 where
     L: for<'a> Fn(&'a mut State) -> Option<&'a mut ModelChoice> + Clone + 'static,
 {
-    let list = loaded(s);
     if let Some(edit) = &choice.custom {
         let to_list = lens.clone();
-        let back = list.map(|_| {
+        let back = s.models.lists().next().map(|_| {
             Button::new("List")
                 .variant(ButtonVariant::Ghost)
                 .help("Pick from the models your credentials can use")
@@ -140,7 +186,7 @@ where
         let mut field = row().w_full().gap(6.0).items_center().child(
             TextInput::new(edit)
                 .label(format!("{label} slug"))
-                .placeholder("Model slug, such as sonnet-5-5")
+                .placeholder("Model slug, such as sonnet-5-5 or gpt-6-luna")
                 .width(None)
                 .on_edit_opt(rune::edit_access_opt(move |s: &mut State| lens(s).and_then(|c| c.custom.as_mut())))
                 .on_submit(move |s: &mut State, _: &mut Tx| submit(s))
@@ -155,29 +201,8 @@ where
         }
         return field;
     }
-    let mut options: Vec<SelectOption> = Vec::new();
     let current = choice.model.trim();
-    let mut current_id = current.to_owned();
-    match list {
-        Some(list) => {
-            options.extend(list.latest.iter().map(|m| SelectOption::new(m.short(), model_label(m)).group("Latest")));
-            let found = list.find(current);
-            // An older model that is picked shows the older ones, so the picked row is in the list.
-            if choice.older || found.is_some_and(|m| list.older.contains(m)) {
-                options.extend(list.older.iter().map(|m| SelectOption::new(m.short(), model_label(m)).group("Older")));
-            } else if !list.older.is_empty() {
-                options.push(SelectOption::new(OLDER, format!("{} older models…", list.older.len())).group("Latest"));
-            }
-            match found {
-                Some(m) => current_id = m.short().to_owned(),
-                None if !current.is_empty() => options.push(SelectOption::new(current, current).group("Custom")),
-                None => {}
-            }
-        }
-        None if !current.is_empty() => options.push(SelectOption::new(current, current).group("Custom")),
-        None => {}
-    }
-    options.push(SelectOption::new(CUSTOM, "Custom slug…").group("Custom"));
+    let (options, current_id) = options(&s.models, current, choice.older);
     let pick = lens.clone();
     let choose = lens;
     Select::options(key.to_owned(), options)
@@ -194,33 +219,138 @@ where
             let Some(c) = choose(s) else { return };
             if v == CUSTOM {
                 c.custom = Some(TextEdit::new(&c.model));
-            } else if v == OLDER {
+            } else if v.starts_with(OLDER) {
                 c.older = true;
                 c.pick.open();
-            } else {
+            } else if !v.starts_with(NONE) {
                 c.model = v.to_owned();
                 changed(s);
             }
         })
         .appearance(SelectAppearance::Field)
-        // Tall enough for each family's newest, the older row and "Custom slug…" without scrolling.
-        .max_height(360.0)
+        // Tall enough for two providers' newest of each family, their older rows and "Custom
+        // slug…" without scrolling.
+        .max_height(520.0)
         .fill()
         .build(k, layer)
 }
 
-/// The line under a picker: where the list came from, that it's loading, or why it couldn't
-/// load. `typing`: a slug is being typed, so the line says what form it takes.
-pub fn note(s: &State, k: &Kit, typing: bool) -> El {
-    let text = match (&s.models.list, s.models.loading) {
-        (Some(Err(e)), _) if typing => format!("Couldn't list models ({}). Type a slug.", ui::clip(e, 80)),
-        (Some(Err(e)), _) => format!("Couldn't list models ({})", ui::clip(e, 80)),
-        (None, true) => "Loading models…".to_owned(),
-        _ if typing => "Custom slug, as mirage run -m takes it".to_owned(),
-        (Some(Ok((list, source))), _) => format!("{} models from {source}", list.len()),
-        (None, false) => return rune::el(),
+/// The select's options for the list as it is, and the id of the one `current` names: each
+/// provider's group (its models, or the row saying why it has none), then "Custom", which holds
+/// `current` when no list has it. Before any answer there is only "Custom".
+fn options(models: &Models, current: &str, older: bool) -> (Vec<SelectOption>, String) {
+    let mut options: Vec<SelectOption> = Vec::new();
+    let found = models.find(current);
+    for p in models.providers() {
+        let name = p.provider.label();
+        let list = match &p.list {
+            Ok(list) if !list.is_empty() => list,
+            Ok(_) => {
+                options.push(SelectOption::new(format!("{NONE}{}", p.provider.as_str()), "No models listed").group(group(p)).disabled(true));
+                continue;
+            }
+            Err(why) => {
+                options.push(SelectOption::new(format!("{NONE}{}", p.provider.as_str()), ui::clip(&ui::sentence(why.why()), 64)).group(name).disabled(true));
+                continue;
+            }
+        };
+        options.extend(list.latest.iter().map(|m| SelectOption::new(slug_of(m), model_label(m)).group(group(p))));
+        // An older model that is picked shows the older ones, so the picked row is in the list.
+        if older || found.is_some_and(|m| list.older.contains(m)) {
+            options.extend(list.older.iter().map(|m| SelectOption::new(slug_of(m), model_label(m)).group(format!("{name} · older"))));
+        } else if !list.older.is_empty() {
+            let n = list.older.len();
+            let row = if n == 1 { "1 older model…".to_owned() } else { format!("{n} older models…") };
+            options.push(SelectOption::new(format!("{OLDER}{}", p.provider.as_str()), row).group(group(p)));
+        }
+    }
+    let current_id = match found {
+        Some(m) => slug_of(m),
+        None => {
+            if !current.is_empty() {
+                options.push(SelectOption::new(current, current).group("Custom"));
+            }
+            current.to_owned()
+        }
     };
-    ui::faint(k, text).wrap()
+    options.push(SelectOption::new(CUSTOM, "Custom slug…").group("Custom"));
+    (options, current_id)
+}
+
+/// A provider's group heading: whose models they are and where the list came from.
+fn group(p: &ProviderModels) -> String {
+    format!("{} · {}", p.provider.label(), p.source)
+}
+
+/// What a provider's list came to, in a line: how many models from where, or why none.
+fn provider_line(p: &ProviderModels) -> String {
+    let name = p.provider.label();
+    match &p.list {
+        Ok(list) if list.len() == 1 => format!("1 {name} model from {}", p.source),
+        Ok(list) => format!("{} {name} models from {}", list.len(), p.source),
+        Err(NoList::NoCredentials(why)) => format!("No {name} models: {why}"),
+        Err(NoList::NotListed) => format!("No list of {name} models: type a slug"),
+        Err(NoList::Failed(why)) => format!("Couldn't list {name} models ({})", ui::clip(why, 80)),
+    }
+}
+
+impl Models {
+    /// Why `provider`'s models can't be called, when the list says it has no credentials.
+    fn uncallable(&self, provider: Provider) -> Option<&str> {
+        self.providers().iter().find(|p| p.provider == provider).and_then(|p| match &p.list {
+            Err(NoList::NoCredentials(why)) => Some(why.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Whether a model named `slug` can be asked for: `Err` says why not, for a name with a
+    /// provider mirage has no client for, or one whose provider has no credentials. The engine
+    /// refuses both too; a form says so before it starts anything.
+    pub fn callable(&self, slug: &str) -> Result<(), String> {
+        let (provider, _) = names::resolve(slug).map_err(|e| e.to_string())?;
+        match self.uncallable(provider) {
+            Some(why) => Err(format!("{slug} can't be called: {why}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whose model a typed slug is, as [`names::resolve`] reads it, and whether that provider can be
+/// called: "gpt-6-luna is OpenAI's gpt-6-luna", or why the name is no model mirage can call.
+pub fn whose(models: &Models, slug: &str) -> String {
+    match names::resolve(slug) {
+        Ok((provider, id)) => match models.uncallable(provider) {
+            Some(why) => format!("{slug} is {}'s {id}, which can't be called: {why}", provider.label()),
+            None => format!("{slug} is {}'s {id}", provider.label()),
+        },
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The lines under a picker: where each provider's list came from or why it has none, that the
+/// list is loading, or why the engine couldn't be asked. `typing` is the slugs being typed in
+/// the fields above it: each is said to be whose model it is, since the form a name takes
+/// decides which provider it goes to.
+pub fn note(s: &State, k: &Kit, typing: &[&str]) -> El {
+    let mut lines: Vec<String> = Vec::new();
+    for slug in typing {
+        match slug.trim() {
+            "" => lines.push("Custom slug, as mirage run -m takes it: sonnet-5-5, gpt-6-luna, or with its provider, openai/gpt-6-luna".to_owned()),
+            slug => lines.push(whose(&s.models, slug)),
+        }
+    }
+    lines.dedup();
+    match (&s.models.list, s.models.loading) {
+        (Some(Err(e)), _) if typing.is_empty() => lines.push(format!("Couldn't list models ({})", ui::clip(e, 80))),
+        (Some(Err(e)), _) => lines.push(format!("Couldn't list models ({}). Type a slug.", ui::clip(e, 80))),
+        (None, true) => lines.push("Loading models…".to_owned()),
+        (Some(Ok(providers)), _) => lines.extend(providers.iter().map(provider_line)),
+        (None, false) => {}
+    }
+    if lines.is_empty() {
+        return rune::el();
+    }
+    col().w_full().gap(2.0).children(lines.into_iter().map(|line| ui::faint(k, line).wrap()))
 }
 
 /// A picker with its note under it, as a form field shows one.
@@ -229,8 +359,113 @@ pub fn field<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, label: &str,
 where
     L: for<'a> Fn(&'a mut State) -> Option<&'a mut ModelChoice> + Clone + 'static,
 {
-    col().w_full().gap(4.0).child(picker(s, k, layer, key, label, choice, lens, changed, submit)).child(note(s, k, choice.custom.is_some()))
+    let typing: Vec<&str> = choice.custom.iter().map(|edit| edit.text.as_str()).collect();
+    col().w_full().gap(4.0).child(picker(s, k, layer, key, label, choice, lens, changed, submit)).child(note(s, k, &typing))
 }
 
 /// For `changed` when picking needs nothing more.
 pub fn nothing(_: &mut State) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claude() -> ModelList {
+        ModelList::new(vec![
+            ModelInfo::new("claude-sonnet-5-5", "Claude Sonnet 5.5", Some("2026-09-01T00:00:00Z")),
+            ModelInfo::new("claude-haiku-5-5", "Claude Haiku 5.5", Some("2026-08-01T00:00:00Z")),
+            ModelInfo::new("claude-sonnet-5", "Claude Sonnet 5", Some("2026-02-01T00:00:00Z")),
+        ])
+    }
+
+    fn gpt() -> ModelList {
+        ModelList::new(vec![ModelInfo::new("gpt-6-luna", "", Some("2026-09-14T00:00:00Z")).of(Provider::OpenAi), ModelInfo::new("llama-3", "", Some("2026-01-01T00:00:00Z")).of(Provider::OpenAi)])
+    }
+
+    fn models(anthropic: Result<ModelList, NoList>, openai: Result<ModelList, NoList>) -> Models {
+        let lists = vec![
+            ProviderModels { provider: Provider::Anthropic, source: "your Claude subscription".into(), list: anthropic },
+            ProviderModels { provider: Provider::OpenAi, source: "your OpenAI API key".into(), list: openai },
+        ];
+        Models { list: Some(Ok(lists)), ..Models::default() }
+    }
+
+    /// Each option as `(group, id, label, disabled)`.
+    fn rows(models: &Models, current: &str, older: bool) -> Vec<(String, String, String, bool)> {
+        options(models, current, older).0.iter().map(|o| (o.group_label().unwrap_or_default().to_owned(), o.id().to_owned(), o.label().to_owned(), o.is_disabled())).collect()
+    }
+
+    fn row(group: &str, id: &str, label: &str) -> (String, String, String, bool) {
+        (group.into(), id.into(), label.into(), false)
+    }
+
+    #[test]
+    fn both_providers_models_are_listed_under_where_each_came_from() {
+        let m = models(Ok(claude()), Ok(gpt()));
+        let (a, o) = ("Anthropic · your Claude subscription", "OpenAI · your OpenAI API key");
+        assert_eq!(
+            rows(&m, "sonnet-5-5", false),
+            [
+                row(a, "sonnet-5-5", "Sonnet 5.5"),
+                row(a, "haiku-5-5", "Haiku 5.5"),
+                row(a, "+older:anthropic", "1 older model…"),
+                row(o, "gpt-6-luna", "gpt-6-luna"),
+                // `llama-3` alone would be read as Claude's, so it keeps its provider.
+                row(o, "openai/llama-3", "llama-3"),
+                row("Custom", "+custom", "Custom slug…"),
+            ]
+        );
+        assert_eq!(options(&m, "anthropic/claude-sonnet-5-5", false).1, "sonnet-5-5", "a name in any form is its row");
+        assert_eq!(options(&m, "openai/gpt-6-luna", false).1, "gpt-6-luna");
+        assert!(rows(&m, "sonnet-5", false).contains(&row("Anthropic · older", "sonnet-5", "Sonnet 5")), "a picked older model shows the older ones");
+        assert!(rows(&m, "gpt-9", false).contains(&row("Custom", "gpt-9", "gpt-9")), "a model no list has stays pickable");
+    }
+
+    #[test]
+    fn one_provider_without_a_list_leaves_the_others_models() {
+        let why = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
+        for failed in [NoList::NoCredentials(why.into()), NoList::NotListed, NoList::Failed("401 Unauthorized".into())] {
+            let m = models(Ok(claude()), Err(failed.clone()));
+            let rows = rows(&m, "haiku-5-5", false);
+            assert!(rows.contains(&row("Anthropic · your Claude subscription", "haiku-5-5", "Haiku 5.5")), "{rows:?}");
+            let none: Vec<_> = rows.iter().filter(|r| r.0 == "OpenAI").collect();
+            assert!(matches!(none[..], [(_, id, _, true)] if id == "+none:openai"), "OpenAI's group says why it has none, and can't be picked: {rows:?}");
+            assert_eq!(m.failed(), matches!(failed, NoList::Failed(_)), "only an API that didn't answer is asked again");
+            assert_eq!(m.find("haiku-5-5").map(slug_of).as_deref(), Some("haiku-5-5"));
+            assert!(m.find("gpt-6-luna").is_none());
+        }
+        // The other way round: OpenAI's models stay when Anthropic's list fails.
+        let m = models(Err(NoList::Failed("timed out".into())), Ok(gpt()));
+        assert!(rows(&m, "", false).contains(&row("OpenAI · your OpenAI API key", "gpt-6-luna", "gpt-6-luna")));
+        assert_eq!(provider_line(&m.providers()[0]), "Couldn't list Anthropic models (timed out)");
+        assert_eq!(provider_line(&m.providers()[1]), "2 OpenAI models from your OpenAI API key");
+    }
+
+    #[test]
+    fn a_new_row_gets_the_next_family_then_the_next_providers() {
+        let m = models(Ok(claude()), Ok(gpt()));
+        let taken = |names: &[&str]| names.iter().map(|n| ModelChoice::new(*n)).collect::<Vec<_>>();
+        assert_eq!(next_model(&m, &[]).as_deref(), Some("sonnet-5-5"));
+        assert_eq!(next_model(&m, &taken(&["anthropic/claude-sonnet-5-5"])).as_deref(), Some("haiku-5-5"), "a taken model is known in any form");
+        assert_eq!(next_model(&m, &taken(&["sonnet-5-5", "claude-haiku-5-5"])).as_deref(), Some("gpt-6-luna"));
+        assert_eq!(next_model(&m, &taken(&["sonnet-5-5", "haiku-5-5", "openai/gpt-6-luna", "openai/llama-3"])), None);
+        assert_eq!(next_model(&models(Err(NoList::Failed("down".into())), Ok(gpt())), &[]).as_deref(), Some("gpt-6-luna"));
+    }
+
+    #[test]
+    fn a_typed_slug_says_whose_model_it_is() {
+        let why = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
+        let m = models(Ok(claude()), Err(NoList::NoCredentials(why.into())));
+        assert_eq!(m.callable("opus-5-5"), Ok(()));
+        assert_eq!(m.callable("openai/gpt-6-luna"), Err(format!("openai/gpt-6-luna can't be called: {why}")));
+        assert_eq!(m.callable("google/gemini-3"), Err("google/gemini-3: mirage calls Anthropic and OpenAI models only".into()));
+        // A provider whose model has no list, or whose list failed, is still called.
+        assert_eq!(models(Ok(claude()), Err(NoList::NotListed)).callable("gpt-6-luna"), Ok(()));
+        assert_eq!(models(Ok(claude()), Err(NoList::Failed("timed out".into()))).callable("gpt-6-luna"), Ok(()));
+        assert_eq!(whose(&m, "opus-5-5"), "opus-5-5 is Anthropic's claude-opus-5-5");
+        assert_eq!(whose(&m, "anthropic/claude-opus-5-5"), "anthropic/claude-opus-5-5 is Anthropic's claude-opus-5-5");
+        assert_eq!(whose(&m, "gpt-6-luna"), format!("gpt-6-luna is OpenAI's gpt-6-luna, which can't be called: {why}"));
+        assert_eq!(whose(&models(Ok(claude()), Ok(gpt())), "o3"), "o3 is OpenAI's o3");
+        assert_eq!(whose(&m, "google/gemini-3"), "google/gemini-3: mirage calls Anthropic and OpenAI models only");
+    }
+}

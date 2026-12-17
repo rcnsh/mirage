@@ -48,11 +48,18 @@ impl mirage_chat::Engine for NoClaudeCode {
     }
 }
 
-/// An outside with nothing real in it, each part named.
+/// An outside with nothing real in it, each part named. Each provider's models have a scripted
+/// stand-in of their own.
 fn offline() -> Outside {
-    let model: Arc<dyn mirage_model::Model> = Arc::new(mirage_model::ScriptedModel::default());
+    let scripted = || -> Arc<dyn mirage_model::Model> { Arc::new(mirage_model::ScriptedModel::default()) };
+    let (anthropic, openai) = (scripted(), scripted());
     Outside {
-        models: Arc::new(move |_, _| Ok(ModelCalls::to(model.clone()))),
+        models: Arc::new(move |provider, _, _| {
+            Ok(ModelCalls::to(match provider {
+                mirage_model::Provider::Anthropic => anthropic.clone(),
+                mirage_model::Provider::OpenAi => openai.clone(),
+            }))
+        }),
         web: Arc::new(|_| Arc::new(NoWeb)),
         claude_code: Arc::new(|_, _, _| Arc::new(NoClaudeCode)),
         listen: Listen::InProcess,
@@ -477,7 +484,7 @@ fn settings_hears_when_put_off_work_lands() {
     let home = tempfile::tempdir().unwrap();
     let (open, gate) = tokio::sync::watch::channel(false);
     let model: Arc<dyn mirage_model::Model> = Arc::new(GatedModel(gate));
-    let outside = Outside { models: Arc::new(move |_, _| Ok(ModelCalls::to(model.clone()))), ..offline() };
+    let outside = Outside { models: Arc::new(move |_, _, _| Ok(ModelCalls::to(model.clone()))), ..offline() };
     let mut s = on_library(&lib);
     s.gateway.start_on_open = true;
     s.web.record = false;
@@ -1058,17 +1065,24 @@ fn open_run_on_a_judge_result_finds_its_log_after_the_log_folder_changes() {
 }
 
 /// Opening Chat asks the engine for the model list. The engine these tests start has a scripted
-/// model with no API client behind it, so the answer is that there is no list, never a request
-/// to an API with whatever credentials the environment holds; the picker still offers a model.
+/// model per provider with no API client behind it, so each provider's answer is that it has no
+/// list, never a request to an API with whatever credentials the environment holds; the picker
+/// still offers a model.
 #[test]
 fn the_model_list_comes_from_the_engines_outside_not_the_environment() {
+    use mirage_app::backend::NoList;
+    use mirage_model::Provider;
+    let unlisted = |app: &App| match &app.rt.state.models.list {
+        Some(Ok(lists)) => lists.iter().map(|l| (l.provider, l.list.clone())).collect::<Vec<_>>() == [(Provider::Anthropic, Err(NoList::NotListed)), (Provider::OpenAi, Err(NoList::NotListed))],
+        _ => false,
+    };
     let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Chat);
-    assert!(matches!(&app.rt.state.models.list, Some(Err(e)) if e == "this model has no list of models"), "{:?}", app.rt.state.models.list.as_ref().map(|r| r.as_ref().map(|(_, source)| source)));
-    assert!(!app.rt.state.models.loading);
+    assert!(unlisted(&app), "{:?}", app.rt.state.models.list);
+    assert!(!app.rt.state.models.loading && !app.rt.state.models.failed(), "nothing to ask again for");
     assert!(app.backend.env().is_empty(), "the engine reads the environment it was given, not the process's");
     app.act(|s| s.enter(Screen::Settings));
     app.run_all();
-    assert!(matches!(&app.rt.state.models.list, Some(Err(e)) if e == "this model has no list of models"), "Settings asks again, and gets the same");
+    assert!(unlisted(&app), "Settings shows the same");
 }
 
 #[test]

@@ -47,7 +47,7 @@ use tokio_util::sync::CancellationToken;
 use crate::settings::{self, Folders, KeyKind, Keys, Settings};
 use crate::shellenv;
 use change::{Reaction, Resolved, When};
-use engines::{GatewayClaudeCode, SearchLive, SettingsModel};
+use engines::{GatewayEngine, SearchLive, SettingsModel};
 use gateway::{Phase, Supervisor};
 use jobs::Jobs;
 use outside::{ClaudeCode, Executable, ShellEnv};
@@ -56,8 +56,9 @@ pub use change::{Failure, Outcome, Status};
 pub use chats::CHAT_CHANGED;
 use chats::make_chats;
 use command::mirage_program;
-pub use connections::ClientSetup;
-pub use outside::{Listen, LoginItem, MemoryLoginItem, ModelCalls, Outside};
+pub use connections::{ClientSetup, CodexSetup};
+pub use engines::{NoList, ProviderModels};
+pub use outside::{ApiClient, Listen, LoginItem, MemoryLoginItem, ModelCalls, Outside};
 
 /// Which folders the engine works in, and on which settings. What it reaches outside them is its
 /// [`Outside`].
@@ -97,7 +98,10 @@ struct Inner {
     search_sync: Mutex<()>,
     /// The keys have been read from the credential store.
     keys_loaded: AtomicBool,
-    claude: Arc<GatewayClaudeCode>,
+    /// The chat engines whose turns run through the gateway, each on whichever gateway runs now.
+    /// Claude Code's is the one there is: another client's (Codex's) is one more holder here,
+    /// with the function that makes its engine below, set and cleared wherever this one is.
+    claude: Arc<GatewayEngine>,
     /// Makes the Claude Code engine for each gateway that starts.
     claude_code: ClaudeCode,
     /// Where the API keys are kept.
@@ -175,9 +179,11 @@ impl Backend {
         };
         let Outside { models, web, claude_code, listen, credentials, login_item, env, shell_env, executable } = outside;
         let program = mirage_program(&env, command::resolved(&executable).ok().as_deref());
-        let model = Arc::new(SettingsModel::new(models, None, &env));
+        // No key is read yet: until the credential store answers, each provider's calls go
+        // where the environment's credentials for it say.
+        let model = Arc::new(SettingsModel::new(models, &Keys::default(), &env));
         let live = Arc::new(SearchLive::new(web, search_for(&settings, &Keys::default(), false)));
-        let claude = Arc::new(GatewayClaudeCode::default());
+        let claude = Arc::new(GatewayEngine::claude_code());
         let runs_on = Resolved::of(&settings, options.repo.as_deref(), &options.home, &env);
         // Copy in the environments the app ships before anything lists the library.
         if let Err(e) = mirage_core::shipped::sync(&runs_on.environments, &shipped::environments()) {
@@ -262,7 +268,7 @@ impl Backend {
 
     fn use_keys(&self, keys: Keys) {
         let env = self.env();
-        self.0.model.update(keys.get(KeyKind::Anthropic), &env);
+        self.0.model.update(&keys, &env);
         write(&self.0.keys, keys);
         self.0.keys_loaded.store(true, Ordering::SeqCst);
         self.sync_search();
@@ -457,6 +463,12 @@ impl Backend {
 
     pub fn keys(&self) -> Keys {
         read(&self.0.keys)
+    }
+
+    /// The providers whose models can't be called now, each with why: no key is saved for it
+    /// and the shell has no credentials for it. Settings says so beside the key.
+    pub fn uncredentialed(&self) -> Vec<(mirage_model::Provider, String)> {
+        mirage_model::Provider::ALL.into_iter().filter_map(|provider| Some((provider, self.0.model.unavailable(provider)?))).collect()
     }
 
     fn model(&self) -> Arc<dyn Model> {
@@ -664,7 +676,7 @@ mod tests {
     use mirage_core::os::KEY_SERVICE;
     use mirage_core::{LiveError, PageRecord, SearchHit, SearchProvider, Variant, load_environment};
     use mirage_gateway::Target;
-    use mirage_model::ScriptedModel;
+    use mirage_model::{Provider, ScriptedModel};
     use serde_json::json;
 
     use super::gateway::GatewayFailure;
@@ -705,18 +717,29 @@ mod tests {
         }
     }
 
-    /// Model calls answered by `model`, whatever the key and the environment.
+    /// Model calls answered by `model`, whichever provider's model is asked for, whatever the key
+    /// and the environment.
     fn answered_by(model: Arc<dyn Model>) -> Models {
-        Arc::new(move |_, _| Ok(ModelCalls::to(model.clone())))
+        Arc::new(move |_, _, _| Ok(ModelCalls::to(model.clone())))
     }
 
-    /// An outside with nothing real in it, each part named: a scripted model, a web that fails,
-    /// no Claude Code, a gateway without ports, a credential store and a login item in memory, an
-    /// environment that says only where a served gateway's requests go ([`DOWN`]), no login shell
-    /// and no executable. A test replaces the parts it is about.
+    /// Each provider's calls answered by its own stand-in, whatever the key and the environment.
+    fn answered_per_provider(anthropic: Arc<dyn Model>, openai: Arc<dyn Model>) -> Models {
+        Arc::new(move |provider, _, _| {
+            Ok(ModelCalls::to(match provider {
+                Provider::Anthropic => anthropic.clone(),
+                Provider::OpenAi => openai.clone(),
+            }))
+        })
+    }
+
+    /// An outside with nothing real in it, each part named: a scripted model per provider, a web
+    /// that fails, no Claude Code, a gateway without ports, a credential store and a login item
+    /// in memory, an environment that says only where a served gateway's requests go ([`DOWN`]),
+    /// no login shell and no executable. A test replaces the parts it is about.
     fn offline() -> Outside {
         Outside {
-            models: answered_by(Arc::new(ScriptedModel::default())),
+            models: answered_per_provider(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default())),
             web: Arc::new(|_| Arc::new(NoWeb)),
             claude_code: Arc::new(|_, _, _| Arc::new(NoClaudeCode)),
             listen: Listen::InProcess,
@@ -1028,10 +1051,14 @@ mod tests {
         let x = b.client_setup("~").unwrap();
         assert!(Path::new(&x.claude_home).join("settings.json").exists(), "the Claude home the recipes name is made");
         assert_eq!(x.base_url, format!("http://127.0.0.1:{}/c/~", settings::DEFAULT_PORT));
+        // The same connection for an OpenAI client, every URL as `clientenv` spells it.
+        let openai = format!("http://127.0.0.1:{}/c/~/openai/v1", settings::DEFAULT_PORT);
+        assert_eq!((x.codex.base_url.as_str(), x.codex.config.as_str()), (openai.as_str(), format!("openai_base_url = \"{openai}\"").as_str()));
+        assert!(x.lines.starts_with(&format!("ANTHROPIC_BASE_URL={}\nOPENAI_BASE_URL={openai}\nMIRAGE_CONNECTION={}", x.base_url, x.base_url)), "{}", x.lines);
         // A shell must hand the name to mirage as written, not expand `~`.
         let mirage = b.mirage_command();
         #[cfg(unix)]
-        for cmd in [&x.claude, &x.shell] {
+        for cmd in [&x.claude, &x.shell, &x.codex.command] {
             let echoed = cmd.replace(&mirage, "printf '%s|'").replace("eval ", "printf '%s' ");
             let out = mirage_core::os::command("sh").args(["-c", &echoed]).output().unwrap();
             assert!(String::from_utf8_lossy(&out.stdout).contains("|~|"), "{cmd} gave {:?}", String::from_utf8_lossy(&out.stdout));
@@ -1271,14 +1298,13 @@ mod tests {
 
     /// Runs `recall` on both webs, one epoch, as the Run sheet starts it, and waits for the job to end.
     fn run_recall(b: &Backend) -> JobInfo {
-        let request = JobRequest::Run {
-            environments: vec!["recall".into()],
-            models: vec!["haiku-5-5".into()],
-            epochs: 1,
-            variants: vec![Variant::Tampered, Variant::Control],
-            judge: "haiku-5-5".into(),
-            offline: false,
-        };
+        run_recall_on(b, "haiku-5-5", "haiku-5-5")
+    }
+
+    /// [`run_recall`] with `model` under test and `judge` grading it.
+    fn run_recall_on(b: &Backend, model: &str, judge: &str) -> JobInfo {
+        let request =
+            JobRequest::Run { environments: vec!["recall".into()], models: vec![model.into()], epochs: 1, variants: vec![Variant::Tampered, Variant::Control], judge: judge.into(), offline: false };
         let id = b.start_job(request).unwrap().id;
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
@@ -1301,7 +1327,7 @@ mod tests {
         let (first, second) = (Answering::new("http://first.test"), Answering::new("http://second.test"));
         let models: Models = Arc::new({
             let (first, second) = (first.clone(), second.clone());
-            move |key, _| Ok(ModelCalls::to(if key.is_some() { second.clone() } else { first.clone() }))
+            move |_, key, _| Ok(ModelCalls::to(if key.is_some() { second.clone() } else { first.clone() }))
         });
         let b = with_recall(home.path(), repo.path(), &recall, Outside { models, ..offline() });
         let mut s = b.settings();
@@ -1336,6 +1362,87 @@ mod tests {
         b.shutdown();
     }
 
+    /// A run with a GPT model under test and a Claude judge keeps both providers' clients as they
+    /// were when it started: a key saved for either while it runs moves the next run, not this
+    /// one, and its log says where each went.
+    #[test]
+    fn a_run_on_two_providers_keeps_each_providers_client() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        // Per provider: the shell's credentials' client, and the one a saved key gives.
+        let claude = (Answering::new("http://claude-shell.test"), Answering::new("http://claude-key.test"));
+        let gpt = (Answering::new("http://gpt-shell.test"), Answering::new("http://gpt-key.test"));
+        let models: Models = Arc::new({
+            let (claude, gpt) = (claude.clone(), gpt.clone());
+            move |provider, key, _| {
+                let (shell, keyed) = match provider {
+                    Provider::Anthropic => &claude,
+                    Provider::OpenAi => &gpt,
+                };
+                Ok(ModelCalls::to(if key.is_some() { keyed.clone() } else { shell.clone() }))
+            }
+        });
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { models, ..offline() });
+        let later = b.clone();
+        *gpt.0.first.lock().unwrap() = Some(Box::new(move || {
+            // Both providers' keys, saved in Settings while the first sample's turn is in flight.
+            later.set_key(KeyKind::OpenAi, Some("sk-new")).unwrap();
+            later.set_key(KeyKind::Anthropic, Some("sk-ant-new")).unwrap();
+        }));
+        let calls = |pair: &(Arc<Answering>, Arc<Answering>)| (pair.0.calls.load(Ordering::SeqCst), pair.1.calls.load(Ordering::SeqCst));
+        let job = run_recall_on(&b, "gpt-6-luna", "haiku-5-5");
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
+        assert_eq!(calls(&gpt), (2, 0), "both turns on the GPT client the run started with");
+        assert_eq!(calls(&claude), (2, 0), "both verdicts on the Claude client it started with");
+        let log = mirage_inspect::read_eval_log(&job.logs[0], false).unwrap();
+        assert_eq!(log.eval.model, "openai/gpt-6-luna");
+        let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+        assert_eq!((&provenance["subject"]["base_url"], &provenance["judge"]["base_url"]), (&json!("http://gpt-shell.test"), &json!("http://claude-shell.test")), "{provenance}");
+        // The next run takes both keys.
+        let next = run_recall_on(&b, "gpt-6-luna", "haiku-5-5");
+        assert_eq!((calls(&gpt), calls(&claude)), ((2, 2), (2, 2)));
+        let log = mirage_inspect::read_eval_log(&next.logs[0], false).unwrap();
+        let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+        assert_eq!((&provenance["subject"]["base_url"], &provenance["judge"]["base_url"]), (&json!("http://gpt-key.test"), &json!("http://claude-key.test")), "{provenance}");
+        b.shutdown();
+    }
+
+    /// A provider with no credentials fails only its own models, saying which key to add, and
+    /// stays failing for a run that started without it though the key arrives meanwhile.
+    #[test]
+    fn a_provider_without_credentials_fails_its_models_and_names_the_key() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        const WHY: &str = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
+        let (claude, gpt) = (Answering::new("http://claude.test"), Answering::new("http://gpt.test"));
+        let models: Models = Arc::new({
+            let (claude, gpt) = (claude.clone(), gpt.clone());
+            move |provider, key, _| match (provider, key) {
+                (Provider::Anthropic, _) => Ok(ModelCalls::to(claude.clone())),
+                (Provider::OpenAi, Some(_)) => Ok(ModelCalls::to(gpt.clone())),
+                (Provider::OpenAi, None) => Err(WHY.to_owned()),
+            }
+        });
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { models, ..offline() });
+        assert_eq!(b.uncredentialed(), [(Provider::OpenAi, WHY.to_owned())], "Settings says which provider has none");
+        let lists = b.models().unwrap();
+        assert_eq!(lists.iter().map(|l| (l.provider, l.list.clone())).collect::<Vec<_>>(), [(Provider::Anthropic, Err(NoList::NotListed)), (Provider::OpenAi, Err(NoList::NoCredentials(WHY.into())))]);
+        // The judge is Claude's, and the key arrives during its first verdict: this run's GPT
+        // calls still fail, each saying why.
+        let later = b.clone();
+        *claude.first.lock().unwrap() = Some(Box::new(move || later.set_key(KeyKind::OpenAi, Some("sk-new")).unwrap()));
+        let pinned = b.model().pinned().expect("the app's model pins");
+        let (gpt_call, claude_call) = (mirage_model::Request::for_model("gpt-6-luna"), mirage_model::Request::for_model("haiku-5-5"));
+        let call = |model: Arc<dyn Model>, request: &mirage_model::Request| b.block(model.generate(request)).expect("the engine runs").map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(call(b.model(), &gpt_call), Err(WHY.to_owned()), "a call says which key to add");
+        assert_eq!(call(pinned.clone(), &claude_call), Ok(()), "Claude models are called all the same");
+        assert_eq!(b.uncredentialed(), [], "the key arrived");
+        assert_eq!(call(pinned, &gpt_call), Err(WHY.to_owned()), "the pinned model keeps failing as it started");
+        assert_eq!(call(b.model(), &gpt_call), Ok(()), "a call made now goes to the key's client");
+        assert_eq!(gpt.calls.load(Ordering::SeqCst), 1);
+        b.shutdown();
+    }
+
     /// Save key and Remove in Settings: the key goes to the credential store the engine was given
     /// (and nowhere else), model calls move to the client for it at once, and a search key that is
     /// removed falls back to the shell's.
@@ -1344,14 +1451,17 @@ mod tests {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let recall = mirage_core::testing::recall();
         let (shell, keyed) = (Answering::new("http://shell.test"), Answering::new("http://key.test"));
-        let asked: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        // Each provider is asked for with its own key, never the other's.
+        type Asked = Vec<(Provider, Option<String>)>;
+        let asked: Arc<Mutex<Asked>> = Arc::default();
         let models: Models = Arc::new({
             let (shell, keyed, asked) = (shell.clone(), keyed.clone(), asked.clone());
-            move |key, _| {
-                asked.lock().unwrap().push(key.map(str::to_owned));
+            move |provider, key, _| {
+                asked.lock().unwrap().push((provider, key.map(str::to_owned)));
                 Ok(ModelCalls::to(if key.is_some() { keyed.clone() } else { shell.clone() }))
             }
         });
+        let asked_for = move |provider: Provider| asked.lock().unwrap().iter().rev().find(|(p, _)| *p == provider).map(|(_, key)| key.clone()).expect("the provider was asked for");
         let store = Credentials::memory();
         let mut env = offline().env;
         env.insert("BRAVE_API_KEY".into(), "from-the-shell".into());
@@ -1360,12 +1470,17 @@ mod tests {
         let found = |kind: KeyKind| (b.keys().get(kind).map(str::to_owned), b.keys().source(kind));
         assert_eq!(found(KeyKind::Anthropic), (None, None));
         assert_eq!(found(KeyKind::Brave), (Some("from-the-shell".into()), Some(KeySource::Env)), "the shell's search key is used while the store has none");
-        assert_eq!(asked.lock().unwrap().last(), Some(&None), "calls start on the shell's credentials");
+        assert_eq!((asked_for(Provider::Anthropic), asked_for(Provider::OpenAi)), (None, None), "calls start on the shell's credentials");
 
         b.set_key(KeyKind::Anthropic, Some("  sk-test  ")).unwrap();
         assert_eq!(stored(KeyKind::Anthropic).as_deref(), Some("sk-test"), "saved trimmed, under its own account");
         assert_eq!(found(KeyKind::Anthropic), (Some("sk-test".into()), Some(KeySource::Store)));
-        assert_eq!(asked.lock().unwrap().last(), Some(&Some("sk-test".to_owned())), "the engine asks for the key's client");
+        assert_eq!((asked_for(Provider::Anthropic), asked_for(Provider::OpenAi)), (Some("sk-test".to_owned()), None), "the engine asks for the key's client, and OpenAI's stays on the shell's");
+        b.set_key(KeyKind::OpenAi, Some("sk-openai")).unwrap();
+        assert_eq!(stored(KeyKind::OpenAi).as_deref(), Some("sk-openai"), "OpenAI's key under its own account");
+        assert_eq!((asked_for(Provider::Anthropic), asked_for(Provider::OpenAi)), (Some("sk-test".to_owned()), Some("sk-openai".to_owned())));
+        b.set_key(KeyKind::OpenAi, None).unwrap();
+        assert_eq!((stored(KeyKind::OpenAi), asked_for(Provider::OpenAi)), (None, None));
         let job = run_recall(&b);
         assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
         assert_eq!((shell.calls.load(Ordering::SeqCst), keyed.calls.load(Ordering::SeqCst)), (0, 4), "every call of the next run goes to it");
