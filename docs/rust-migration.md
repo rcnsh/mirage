@@ -14,7 +14,7 @@ Mirage moved from a Python engine and daemon to one Rust app: the engine, the ga
 | BeautifulSoup, `html.parser`, markdownify, soupsieve | ported into `mirage-core` (`html/`, `markdown.rs`): an HTML5 parser and `htmd` produced text a model could tell apart, so the renderer reproduces the Python output byte for byte |
 | pypdf | `pdf-extract` |
 | ddgs | at the move, the Brave Search API over `reqwest`; since then keyless search (below) |
-| Inspect model calls | `mirage-model` (same generate config: max_tokens 32000, adaptive thinking where the model binds it, prompt-cache breakpoints) |
+| Inspect model calls | `mirage-model` (same generate config: max_tokens 32000, adaptive thinking where the model binds it, prompt-cache breakpoints). OpenAI's models, added after the move, get what Inspect's OpenAI provider sends by default: `store: false`, encrypted reasoning asked for in `include` so it can be sent back, reasoning summaries on `auto`, and no output-token cap. |
 | Inspect task, solver, scorer | `mirage-eval` runner and judge (without Inspect's 16 KiB tool-output cap, which the realism check showed was a tell) |
 | Inspect logs | `mirage-inspect` `.eval` writer and reader (zstd zip, journal while running) |
 | the daemon's workbench API (`src/mirage/workbench/`: the routes the desktop app called for runs, scenarios, jobs and Inspect View) | gone: the app calls the engine in process. The gateway's control API and its token stay, for `mirage gateway` and `mirage mcp`. |
