@@ -290,11 +290,12 @@ fn attach(s: &mut State, environment: Option<String>, web: Variant, target: Opti
     s.net(move |b| b.arm(&path, web, target.as_deref()).map(|_| format!("{name} ({web} web) attached.")), move |s, tx, r| done(s, tx, from, r));
 }
 
-/// Detaches `rule`; `then` says what the target reads afterwards. A rule the gateway no longer
-/// has (another operator, or a client's `mirage gateway disarm`, got there first) says so instead.
-fn detach(s: &mut State, rule: Option<String>, then: String) {
+/// Detaches `rule`, asked for on `from` (what shows, or the connection whose right-click menu it
+/// was, which needn't be the one shown); `then` says what the target reads afterwards. A rule the
+/// gateway no longer has (another operator, or a client's `mirage gateway disarm`, got there
+/// first) says so instead.
+fn detach(s: &mut State, from: Shown, rule: Option<String>, then: String) {
     let Some(rule) = rule else { return };
-    let from = shown_now(s);
     s.net(move |b| b.disarm(Some(&rule)).map(|removed| if removed == 0 { "It was already detached; nothing changed.".into() } else { then }), move |s, tx, r| done(s, tx, from, r));
 }
 
@@ -439,7 +440,8 @@ fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Ru
         menu = menu.separator().item(MenuItem::new(label).key(format!("{prefix}connection-detach")).on_select(move |s: &mut State| {
             close(s);
             let then = connection_falls_back(s, &menu_name);
-            detach(s, Some(id.clone()), then)
+            // The menu's connection, shown or not: its answer is news about that one only.
+            detach(s, (Some(menu_name.clone()), None), Some(id.clone()), then)
         }));
     }
     if !every {
@@ -652,7 +654,7 @@ fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut State| {
                     let then = connection_falls_back(s, s.connections.selected.as_deref().unwrap_or(EVERY_CLIENT));
-                    detach(s, rule_id.clone(), then)
+                    detach(s, shown_now(s), rule_id.clone(), then)
                 })
                 .build(k)
                 .key("detach"),

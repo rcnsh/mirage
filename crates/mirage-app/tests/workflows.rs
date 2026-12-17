@@ -575,6 +575,28 @@ fn a_detach_answered_after_moving_on_says_nothing_under_the_next_connection() {
     assert_eq!(app.rt.state.connections.message, None);
 }
 
+/// Detach from another connection's right-click menu, which doesn't open it: the answer is that
+/// connection's, so the one shown gets no banner and keeps its attach form.
+#[test]
+fn detaching_from_another_connections_menu_says_nothing_under_the_one_shown() {
+    let mut app = connections_app();
+    let env = mirage_core::testing::recall();
+    app.backend.arm(env.path().to_str().unwrap(), mirage_core::Variant::Tampered, Some("b")).unwrap();
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    let (x, y) = app.rt.find("connection-b").expect("b's row");
+    app.rt.secondary_down(x, y);
+    app.rt.secondary_up(x, y);
+    for _ in 0..30 {
+        app.rt.frame(DT);
+    }
+    app.click("menu-connection-detach");
+    app.run_all();
+    assert!(app.backend.gateway_status().unwrap().rules.is_empty(), "b's environment went");
+    assert_eq!(app.rt.state.connections.selected.as_deref(), Some("a"));
+    assert_eq!(app.rt.state.connections.message, None, "b's answer isn't news about a");
+}
+
 #[test]
 fn an_attach_that_failed_after_moving_on_says_so_where_it_can_be_seen() {
     let mut app = connections_app();

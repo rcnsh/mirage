@@ -16,7 +16,7 @@ use mirage_core::WebEvent;
 use mirage_core::world::EventSource;
 
 use super::eval::{clear_eval, eval_dialog, open_eval};
-use super::{Level, conversation_row, detach, message, reading, refresh, seed_from, selected_inherits, web_picker};
+use super::{Level, conversation_row, detach, message, reading, refresh, seed_from, selected_inherits, shown_now, web_picker};
 
 /// The conversation level's two views.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -171,7 +171,7 @@ pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
         menu = menu.item(act(Fallback::of(s).label(), "conversation-follow", move |s| {
             select_conversation(s, &id);
             let then = Fallback::of(s).done().to_owned();
-            detach(s, Some(rule.clone()), then)
+            detach(s, shown_now(s), Some(rule.clone()), then)
         }));
     }
     if x.route.is_some() {
@@ -250,7 +250,7 @@ pub(super) fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut bo
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut State| {
                     let then = Fallback::of(s).done().to_owned();
-                    detach(s, own_rule.clone(), then)
+                    detach(s, shown_now(s), own_rule.clone(), then)
                 })
                 .build(k)
                 .key("own-detach"),
