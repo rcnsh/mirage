@@ -829,6 +829,39 @@ mod tests {
         b.shutdown();
     }
 
+    /// A conversation rule `gateway.json` held before the app's gateway first started (written
+    /// by an earlier run, the conversation not seen since) keeps its connection across a pause and
+    /// resume, and goes when that connection is removed.
+    #[test]
+    fn a_saved_conversation_rule_keeps_its_connection_across_a_pause_and_goes_with_it() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let environment = mirage_core::testing::recall();
+        let b = Backend::start(options(home.path(), repo.path())).unwrap();
+        wait_started(&b);
+        let mut s = b.settings();
+        s.gateway.port = inspect::free_port().unwrap();
+        s.gateway.proxy_port = 0;
+        s.gateway.start_on_open = false;
+        b.apply_settings(s).unwrap();
+        b.pause_gateway();
+        let saved = serde_json::json!({
+            "connections": [{"name": "alpha", "created": 1.0}],
+            "rules": [{"id": "old", "environment": environment.path(), "variant": "tampered", "connection": "alpha", "session": "conv", "owner": null}],
+        });
+        std::fs::write(home.path().join("gateway.json"), saved.to_string()).unwrap();
+        b.start_gateway().unwrap();
+        let rule = |b: &Backend| b.gateway_status().unwrap().rules.into_iter().map(|r| (r.rule.id, r.rule.connection)).collect::<Vec<_>>();
+        assert_eq!(rule(&b), [("old".to_string(), Some("alpha".to_string()))], "read back as saved");
+        b.pause_gateway();
+        b.start_gateway().unwrap();
+        assert_eq!(rule(&b), [("old".to_string(), Some("alpha".to_string()))], "the same id and connection after resuming");
+        assert!(b.0.gateway.gateway().is_some_and(|g| g.under_test("alpha")));
+        b.connection_remove("alpha").unwrap();
+        assert!(rule(&b).is_empty(), "removing alpha removes its conversation's rule");
+        b.shutdown();
+    }
+
     /// A chat engine whose turns run until the gate opens.
     struct Gated(tokio::sync::watch::Receiver<bool>);
 
