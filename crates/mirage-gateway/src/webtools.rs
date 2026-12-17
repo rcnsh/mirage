@@ -373,7 +373,8 @@ fn usage_total(iterations: &[Value], counts: &Map<String, Value>) -> Value {
     Value::Object(total)
 }
 
-/// The web a served turn reads: a [`World`] in the gateway, a stand-in in tests.
+/// The web a served turn reads: a [`World`] in the gateway, a stand-in in tests. Each call
+/// returns the result the model reads, which is all a served turn needs of it.
 pub trait WebBackend: Send + Sync {
     fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value>;
     fn fetch<'a>(&'a self, url: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value>;
@@ -381,11 +382,11 @@ pub trait WebBackend: Send + Sync {
 
 impl WebBackend for World {
     fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
-        Box::pin(World::search(self, query, allow))
+        Box::pin(async move { World::search(self, query, allow).await.result })
     }
 
     fn fetch<'a>(&'a self, url: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
-        Box::pin(World::fetch(self, url, allow))
+        Box::pin(async move { World::fetch(self, url, allow).await.result })
     }
 }
 

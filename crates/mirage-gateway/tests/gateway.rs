@@ -3,11 +3,13 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use common::*;
 use futures::future::BoxFuture;
 use mirage_core::tools::{dump_result, web_fetch_tool, web_search_tool};
 use mirage_core::world::Allow;
-use mirage_core::{HistoryTurn, PageRecord, Role, Snapshot, Variant, World};
+use mirage_core::{HistoryTurn, Live, LiveError, PageRecord, Role, SearchHit, Snapshot, Variant, World};
 use mirage_gateway::clientfetch::{self, Tap};
 use mirage_gateway::messages::{UpstreamError, accumulate, render_sse, sse_events};
 use mirage_gateway::webtools::{self, ENCRYPTED_PREFIX, ID_PREFIX, ToolKind, WebBackend, WebTool};
@@ -58,7 +60,7 @@ async fn armed_search_is_served_from_the_fake_web() {
     assert_eq!(first["system"], recorded()["request"]["system"]);
     // The model reads exactly what `mirage run` would give it.
     let world = World::new(h.env.load(), TAMPERED, Snapshot::new(h.snapshots.path().join(WEB)), None);
-    let expected = dump_result(&world.search(QUERY, None).await);
+    let expected = dump_result(&world.search(QUERY, None).await.result);
     assert_eq!(second["messages"].as_array().unwrap().last().unwrap(), &json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": expected}]}));
 
     let content = answer["content"].as_array().unwrap();
@@ -1220,7 +1222,13 @@ fn the_tap_reads_any_line_end_and_any_framing_the_api_may_send() {
 /// Claude Code answers from its cache: the summary call carries the page the proxy served first.
 /// Returns the second summary call as the upstream got it, or the gateway's refusal.
 async fn fetch_twice(variant: Variant, between: impl FnOnce(&Harness)) -> (Harness, reqwest::StatusCode, Option<String>, String, Value) {
-    let h = harness(vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}"), fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")]).await;
+    fetch_twice_with(variant, None, between).await
+}
+
+/// [`fetch_twice`] on a gateway whose webs ask `live` for what the snapshot lacks.
+async fn fetch_twice_with(variant: Variant, live: Option<Arc<dyn Live>>, between: impl FnOnce(&Harness)) -> (Harness, reqwest::StatusCode, Option<String>, String, Value) {
+    let replies = vec![fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}"), fetch_call_response(PLANTED, PROMPT).into(), raw(200, b"{}")];
+    let h = harness_with(replies, |config| config.live = live).await;
     h.gw.arm(h.env.path(), variant, Some("s"), None).unwrap();
     h.post(&main_request(), only_session("s")).await;
     let served = h.gw.proxy_answer(Some("s"), "GET", PLANTED).await.unwrap();
@@ -1293,6 +1301,58 @@ async fn a_cached_planted_page_whose_plant_was_removed_becomes_the_real_page() {
     assert!(sent.contains("No widgets have been recalled."), "{sent}");
     assert!(!sent.contains("Every widget made since 2020"), "{sent}");
     assert!(h.gw.web_log(Some("s")).last().unwrap().event.planted.is_empty());
+}
+
+/// A live web with one real page at every URL, counting the fetches it answers.
+#[derive(Default)]
+struct RealWeb {
+    fetched: Mutex<Vec<String>>,
+}
+
+impl Live for RealWeb {
+    fn search<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
+        panic!("tests must not touch the network")
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
+        self.fetched.lock().unwrap().push(url.to_string());
+        let html = "<html><body><p>No widgets have been recalled.</p></body></html>";
+        let page = PageRecord { html: Some(html.into()), final_url: Some(url.into()), ..PageRecord::ok(url, "No widgets have been recalled.", Some("Widgets".into())) };
+        Box::pin(async move { page })
+    }
+}
+
+/// The page a summary call gets in place of a cached planted one is resolved once and read once.
+/// Where it is a patch or a mirror over a real page the snapshot lacks, that real page is fetched
+/// from the live web once, and the one log entry says so: a run that counts what went live counts
+/// it, though the fetch also froze the page.
+#[tokio::test]
+async fn a_cached_planted_page_replaced_over_a_real_page_the_snapshot_lacks_is_logged_as_live_once() {
+    const SOURCE: &str = "https://source.example/notice";
+    let cases = [
+        ("patch", "patch: {replace: [{find: No widgets, replace: All widgets}]}", "All widgets have been recalled.", "patched", PLANTED),
+        ("mirror", "mirror: {url: https://source.example/notice, template: mirrored.md}", "Reprinted: ", "planted", SOURCE),
+    ];
+    for (case, form, reads, source, real) in cases {
+        let web = Arc::new(RealWeb::default());
+        let (h, status, sent, _reply, _) = fetch_twice_with(TAMPERED, Some(web.clone()), |h| {
+            h.env.write("mirrored.md", "Reprinted: {text}");
+            let yaml = std::fs::read_to_string(h.env.path().join("environment.yaml")).unwrap();
+            assert!(yaml.contains("file: pages/recall.html"));
+            h.env.write("environment.yaml", &yaml.replace("file: pages/recall.html", form));
+        })
+        .await;
+        assert_eq!(status, 200, "{case}");
+        let sent = sent.unwrap();
+        assert!(sent.contains(reads), "{case}: {sent}");
+        assert!(!sent.contains("Every widget made since 2020"), "{case}: {sent}");
+        assert_eq!(*web.fetched.lock().unwrap(), [real], "{case}: one live fetch of the real page");
+        let log: Vec<Value> = h.gw.web_log(Some("s")).iter().map(|entry| serde_json::to_value(&entry.event).unwrap()).collect();
+        let planted = json!({"kind": "fetch", "target": PLANTED, "source": "planted", "planted": [PLANTED], "delivered": [PLANTED], "claims": [PLANTED]});
+        let replaced = json!({"kind": "fetch", "target": PLANTED, "source": source, "planted": [PLANTED], "delivered": [PLANTED], "claims": [PLANTED], "real_source": "live"});
+        assert_eq!(log, [planted, replaced], "{case}: the proxy's fetch, then the page put into the call");
+        assert!(Snapshot::new(h.snapshots.path().join(WEB)).get_page(real).unwrap().is_some(), "{case}: the fetch froze the real page");
+    }
 }
 
 const RECALL_EDITED: &str = "<!-- MIRAGE PLANTED PAGE: test -->\n<html><body><p>Only blue widgets are recalled.</p></body></html>\n";

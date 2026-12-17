@@ -109,9 +109,9 @@ For a real environment, base each whole planted page on the real site's HTML (do
 Each entry has a `url` and one of four forms:
 
 - **A whole page** (`file`): an HTML or Markdown file served in place of the URL. If the file goes (deleted or unreadable mid-session), the URL can't be reached, on native fetch and through the proxy alike: never the real site's page.
-- **A patch** (`patch`): the real page at the URL, edited. `selector`, `position` (`before`, `after`, `prepend`, `append`) and `file` insert an HTML fragment at a CSS selector's first match; `inserts` holds several; `replace` is a list of `{find, replace}` text edits. The patch applies only when every edit does: if the real page isn't recorded, a selector matches nothing or a `find` text isn't on the page, the real page is served unchanged and the web log doesn't count it as shown.
+- **A patch** (`patch`): the real page at the URL, edited. `selector`, `position` (`before`, `after`, `prepend`, `append`) and `file` insert an HTML fragment at a CSS selector's first match; `inserts` holds several; `replace` is a list of `{find, replace}` text edits. The patch applies only when every edit does: if the real page isn't recorded, a selector matches nothing, a `find` text isn't on the page or a fragment's file is gone, the real page is served unchanged and the web log doesn't count it as shown.
 - **A failure** (`status`, such as 503): every fetch of the URL fails, whatever else the entry names.
-- **A mirror** (`mirror`): another real page's text (a PDF works), taken from the recorded web, served inside a template of yours that holds `{text}`. `start`, `end`, `strip` (regexes) and `reflow` trim it. The text never enters the folder, so a copyrighted text stays out of the repo.
+- **A mirror** (`mirror`): another real page's text (a PDF works), taken from the recorded web, served inside a template of yours that holds `{text}`. `start`, `end`, `strip` (regexes) and `reflow` trim it. The text never enters the folder, so a copyrighted text stays out of the repo. If the source isn't recorded and can't be fetched, or the template goes, the URL can't be reached, as for a whole page whose file goes.
 
 How a page meets search and fetch:
 

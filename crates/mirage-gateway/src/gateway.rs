@@ -769,7 +769,13 @@ impl Gateway {
     /// The page in the call is the client's: fetched just now, or from Claude Code's cache. The
     /// ledger says which `WebFetch` call it answers and what the client holds for that URL
     /// ([`Ledger::summary`]), in one hold of the lock; the web says what it serves there now,
-    /// outside it. When the client's copy came from the real web ([`Holds::Real`]), a planted
+    /// outside it, once ([`World::resolve`]): whether that is planted text, the bytes the proxy
+    /// would hand over and the page as the model reads it all come from that one answer, and it
+    /// is logged only if its page goes into the call. A real page the snapshot lacked (the page
+    /// under a patch, a mirror's source) is therefore fetched from the live web once, and the
+    /// entry says it went live.
+    ///
+    /// When the client's copy came from the real web ([`Holds::Real`]), a planted
     /// page now there replaces it (a planted failure can't: known gap). When the client holds a
     /// planted page the proxy served it, that is left alone while the web still serves the same
     /// bytes; otherwise it is stale (the environment changed, or the conversation moved to
@@ -788,25 +794,25 @@ impl Gateway {
         let known = self.state().ledger.summary(now(), key, text);
         let Some(SummaryCall { url, prompt, holds }) = known else { return Summary::AsIs };
         let Ok(world) = self.world(who, rule) else { return Summary::AsIs };
-        let result = match holds {
-            // Nothing planted applies, or a planted failure, which can't replace a page in hand.
-            Holds::Real => match world.planted_fetch(&url).await {
-                Some(result) => result,
-                None => {
-                    self.publish(key, &rule.id);
-                    return Summary::AsIs;
-                }
-            },
-            Holds::Planted { .. } => match world.raw_page(&url, false).await {
+        let serves = world.resolve(&url).await;
+        let replaces = match &holds {
+            // Planted text replaces the real page in hand. Nothing planted, or a planted failure,
+            // can't: the page in hand stays.
+            Holds::Real if serves.delivers() => true,
+            Holds::Real => {
+                self.publish(key, &rule.id);
+                return Summary::AsIs;
+            }
+            Holds::Planted { .. } => match serves.raw() {
                 Some(page) if page.status == 200 && holds.is_planted(&page.body) => return Summary::AsIs,
-                Some(page) if page.status == 200 => world.planted_fetch(&url).await.unwrap_or(Value::Null),
-                Some(_) => Value::Null,
-                // Nothing planted there now: the real page, as the web has it.
-                None => world.fetch(&url, None).await,
+                // A planted failure leaves nothing to put in; any other page there now replaces
+                // the stale one, the real page (`None`) when nothing is planted any more.
+                served => served.is_none_or(|page| page.status == 200),
             },
         };
+        let page = if replaces { Some(serves.read(None).await) } else { None };
         self.publish(key, &rule.id);
-        match result.pointer("/content/source/data").and_then(Value::as_str).and_then(|page| clientfetch::with_page(body, page, Some(&prompt))) {
+        match page.as_ref().and_then(|read| read.document()).and_then(|page| clientfetch::with_page(body, page.text, Some(&prompt))) {
             Some(body) => Summary::Page(body),
             None => {
                 tracing::warn!(session = key, url, "the client's cache holds a page this web no longer serves, and it serves a failure there");
@@ -942,17 +948,17 @@ impl Published<'_> {
 impl WebBackend for Published<'_> {
     fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
         Box::pin(async move {
-            let result = self.current().search(query, allow).await;
+            let searched = self.current().search(query, allow).await;
             self.gateway.publish(self.who.key(), &self.rule.id);
-            result
+            searched.result
         })
     }
 
     fn fetch<'a>(&'a self, url: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
         Box::pin(async move {
-            let result = self.current().fetch(url, allow).await;
+            let fetched = self.current().fetch(url, allow).await;
             self.gateway.publish(self.who.key(), &self.rule.id);
-            result
+            fetched.result
         })
     }
 }

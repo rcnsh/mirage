@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::environment::{Environment, MatchKind, Page, PageSource, VARIANTS, Variant, check, load_environment, load_environment_with_text};
 use crate::store::Snapshot;
@@ -446,23 +445,11 @@ impl Environments {
         let mut sides = Vec::new();
         for web in VARIANTS {
             let world = World::new(sc.clone(), web, Snapshot::new(&snapshot), self.live.clone());
-            let result = world.fetch(url, None).await;
-            let event = world.events().pop();
-            let source = event.as_ref().map(|e| e.source);
-            let planted = event.is_some_and(|e| !e.planted.is_empty());
-            let side = if result.get("type").and_then(Value::as_str) == Some("web_fetch_result") {
-                let content = &result["content"];
-                PageSide {
-                    document: Some(content["source"].get("data").and_then(Value::as_str).unwrap_or_default().to_owned()),
-                    media_type: content["source"].get("media_type").and_then(Value::as_str).map(str::to_owned),
-                    title: Some(content.get("title").and_then(Value::as_str).map(str::to_owned)),
-                    error: None,
-                    source,
-                    planted,
-                }
-            } else {
-                let code = result.get("error_code").and_then(Value::as_str).unwrap_or("unknown").to_owned();
-                PageSide { document: None, media_type: None, title: None, error: Some(code), source, planted }
+            let fetched = world.fetch(url, None).await;
+            let (source, planted) = (Some(fetched.event.source), !fetched.event.planted.is_empty());
+            let side = match fetched.document() {
+                Some(doc) => PageSide { document: Some(doc.text.to_owned()), media_type: Some(doc.media_type.to_owned()), title: Some(doc.title.map(str::to_owned)), error: None, source, planted },
+                None => PageSide { document: None, media_type: None, title: None, error: Some(fetched.error().unwrap_or("unknown").to_owned()), source, planted },
             };
             sides.push(side);
         }

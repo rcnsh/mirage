@@ -43,9 +43,9 @@ pub fn web_fetch_tool() -> Value {
 }
 
 pub async fn web_search(world: &World, query: &str) -> String {
-    dump_result(&world.search(query, None).await)
+    dump_result(&world.search(query, None).await.result)
 }
 
 pub async fn web_fetch(world: &World, url: &str) -> String {
-    dump_result(&world.fetch(url, None).await)
+    dump_result(&world.fetch(url, None).await.result)
 }

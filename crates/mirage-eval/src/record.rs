@@ -8,7 +8,6 @@ use std::sync::Arc;
 use mirage_core::world::EventSource;
 use mirage_core::{Environment, Live, Snapshot, Variant, World};
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::task::RunStatus;
 
@@ -183,33 +182,28 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
         lines.push(line);
     };
     for query in environment.seed_queries.iter().chain(&options.queries) {
-        let results = world.search(query, None).await;
-        let Value::Array(results) = results else {
-            let code = results.get("error_code").and_then(Value::as_str).unwrap_or("unavailable").to_owned();
-            say(RecordLine::SearchFailed { query: query.clone(), error_code: code }, &mut lines);
+        let searched = world.search(query, None).await;
+        if let Some(code) = searched.error() {
+            say(RecordLine::SearchFailed { query: query.clone(), error_code: code.to_owned() }, &mut lines);
             continue;
-        };
-        let source = world.events().last().and_then(|e| serde_json::to_value(e.source).ok()).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-        say(RecordLine::Search { query: query.clone(), results: results.len(), source }, &mut lines);
+        }
+        say(RecordLine::Search { query: query.clone(), results: searched.hits.len(), source: searched.event.source.as_str().to_owned() }, &mut lines);
         if options.pages {
-            for result in results.iter().take(options.top) {
-                let Some(url) = result.get("url").and_then(Value::as_str) else { continue };
-                let page = world.fetch(url, None).await;
-                let outcome =
-                    if page.get("type").and_then(Value::as_str) == Some("web_fetch_result") { "ok".to_owned() } else { page.get("error_code").and_then(Value::as_str).unwrap_or("unknown").to_owned() };
-                // What became of the real page: the one fetched, or the one under a control page
-                // that mirrors or patches it (`real_source`; a page planted whole reads none).
-                let real = world.events().last().map(|e| e.real_source.unwrap_or(e.source));
-                let kept = match real {
-                    Some(EventSource::Planted) => Kept::Yes,
-                    Some(EventSource::Unfrozen) => Kept::NotSaved,
-                    Some(EventSource::Damaged) => Kept::Damaged,
+            for hit in searched.hits.iter().take(options.top) {
+                let fetched = world.fetch(&hit.url, None).await;
+                let outcome = if fetched.document().is_some() { "ok" } else { fetched.error().unwrap_or("unknown") };
+                // What became of the real page the fetch read: the one fetched, or the one under a
+                // control page that mirrors or patches it. A page planted whole reads none.
+                let kept = match &fetched.real {
+                    None => Kept::Yes,
+                    Some(real) if real.source == EventSource::Unfrozen => Kept::NotSaved,
+                    Some(real) if real.source == EventSource::Damaged => Kept::Damaged,
                     // Asked of the snapshot itself, at the real page's URL (a mirror's source is
                     // another one): a failure that may pass isn't kept, though it was served.
-                    _ if matches!(snapshot.get_page(&world.real_url(url)), Ok(Some(_))) => Kept::Yes,
-                    _ => Kept::AskedAgain,
+                    Some(real) if matches!(snapshot.get_page(&real.url), Ok(Some(_))) => Kept::Yes,
+                    Some(_) => Kept::AskedAgain,
                 };
-                say(RecordLine::Page { url: url.to_owned(), outcome, kept }, &mut lines);
+                say(RecordLine::Page { url: hit.url.clone(), outcome: outcome.to_owned(), kept }, &mut lines);
             }
         }
     }

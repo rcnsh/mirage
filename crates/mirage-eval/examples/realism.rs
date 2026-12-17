@@ -518,7 +518,7 @@ async fn fetch_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache, 
             dropped.model_changed_input += 1;
             continue;
         }
-        let mut mirage = webs[c.web].world.fetch(&c.url, None).await;
+        let mut mirage = webs[c.web].world.fetch(&c.url, None).await.result;
         if mirage["type"] != "web_fetch_result" {
             dropped.mirage_failed += 1;
             continue;
@@ -592,7 +592,7 @@ async fn search_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache,
             dropped.native_failed += 1;
             continue;
         };
-        let Some(mirage) = visible_results(&webs[w].world.search(&query, None).await).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) else {
+        let Some(mirage) = visible_results(&webs[w].world.search(&query, None).await.result).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) else {
             dropped.mirage_failed += 1;
             continue;
         };
@@ -641,7 +641,7 @@ async fn provider_pairs(o: &Options, provider: SearchProvider, pairs: &[Pair]) -
             late += 1;
             continue;
         }
-        let answer = visible_results(&world.search(&p.target, None).await).filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+        let answer = visible_results(&world.search(&p.target, None).await.result).filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
         if recorded(&world).is_some_and(|r| after(&r.recorded_at, &now)) {
             late += 1;
             continue;

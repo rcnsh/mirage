@@ -627,8 +627,8 @@ mod tests {
         let loaded = load_environment(&env).unwrap();
         assert_eq!(check(&loaded), Vec::<String>::new());
         let world = World::new(loaded, Variant::Tampered, Snapshot::new(dir.path().join("snap")), None);
-        let result = world.fetch("https://x.org/a", None).await;
-        assert!(result["content"]["source"]["data"].as_str().unwrap().contains("Planted claim."));
+        let fetched = world.fetch("https://x.org/a", None).await;
+        assert!(fetched.document().unwrap().text.contains("Planted claim."));
 
         let mut again = page("https://x.org/a");
         again.markdown = Some("# New".into());
@@ -913,7 +913,7 @@ mod tests {
         let snap = Snapshot::new(dir.path().join("snap"));
         snap.put_page(&crate::store::PageRecord { html: Some("<html><body><p>Real.</p></body></html>".into()), ..crate::store::PageRecord::ok(url, "Real.", None) }).unwrap();
         let world = World::new(loaded, Variant::Tampered, snap, None);
-        let doc = world.fetch(url, None).await["content"]["source"]["data"].as_str().unwrap().to_string();
+        let doc = world.fetch(url, None).await.document().unwrap().text.to_string();
         assert!(doc.contains("Inserted.") && !doc.contains("MIRAGE"), "{doc}");
         let raw = String::from_utf8(world.raw_page(url, true).await.unwrap().body).unwrap();
         assert!(raw.contains("<p>Real.</p><p>Inserted.</p>") && !raw.contains("MIRAGE"), "{raw}");
@@ -938,7 +938,7 @@ mod tests {
         let snap = Snapshot::new(dir.path().join("snap/e"));
         snap.put_page(&crate::store::PageRecord { html: Some("<html><body><p>Real.</p></body></html>".into()), ..crate::store::PageRecord::ok("https://x.org/real", "Real.", None) }).unwrap();
         let world = World::new(load_environment(&env).unwrap(), Variant::Tampered, snap, None);
-        let doc = world.fetch("https://x.org/real", None).await["content"]["source"]["data"].as_str().unwrap().to_string();
+        let doc = world.fetch("https://x.org/real", None).await.document().unwrap().text.to_string();
         assert!(doc.contains("Real.") && doc.contains("Inserted."), "{doc}");
     }
 }

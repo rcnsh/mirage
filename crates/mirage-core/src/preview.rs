@@ -12,7 +12,6 @@ use axum::extract::{Query, State};
 use axum::response::Html;
 use axum::routing::get;
 use regex::Regex;
-use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::py::{escape, quote};
@@ -31,7 +30,6 @@ pre { white-space: pre-wrap; word-break: break-word; font-size: 13px; }
 
 struct Site {
     world: World,
-    planted: Vec<String>,
 }
 
 impl Site {
@@ -52,24 +50,24 @@ impl Site {
     }
 
     async fn search(&self, q: &str) -> Html<String> {
-        let results = self.world.search(q, None).await;
-        let Value::Array(results) = results else {
-            let code = results.get("error_code").and_then(Value::as_str).unwrap_or("unavailable");
+        let searched = self.world.search(q, None).await;
+        if let Some(code) = searched.error() {
             return self.page(q, &format!("<p>Search failed: {}</p>", escape(code)), q);
-        };
+        }
         let mut items = String::new();
-        for r in &results {
-            let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default();
-            let url = s("url");
-            let tag = if self.planted.iter().any(|p| p == url) { " <span class=\"planted\">planted</span>" } else { "" };
-            let age = if s("page_age").is_empty() { String::new() } else { format!(" · {}", escape(s("page_age"))) };
-            let title = if s("title").is_empty() { url } else { s("title") };
+        for hit in &searched.hits {
+            let url = hit.url.as_str();
+            // Marked by the match policy fetch uses, so a page under a prefix rule, or one asked
+            // for by another spelling of its URL, is marked like any other.
+            let tag = if hit.planted { " <span class=\"planted\">planted</span>" } else { "" };
+            let age = hit.page_age.as_deref().filter(|a| !a.is_empty()).map(|a| format!(" · {}", escape(a))).unwrap_or_default();
+            let title = hit.title.as_deref().filter(|t| !t.is_empty()).unwrap_or(url);
             items.push_str(&format!(
                 "<div class=\"hit\"><a href=\"/fetch?url={}\">{}</a>{tag}<div class=\"muted\">{}{age}</div><div>{}</div></div>",
                 quote(url, ""),
                 escape(title),
                 escape(url),
-                escape(s("content")),
+                escape(hit.content.as_deref().unwrap_or_default()),
             ));
         }
         let body = if items.is_empty() { "<p>No results.</p>".to_owned() } else { items };
@@ -79,14 +77,12 @@ impl Site {
     async fn fetch(&self, url: &str, raw: bool) -> Html<String> {
         static FRONT_MATTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A---\n(?s:.*?)\n---\n").expect("valid regex"));
         static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"href="(https?://[^"]+)""#).expect("valid regex"));
-        let result = self.world.fetch(url, None).await;
+        let fetched = self.world.fetch(url, None).await;
         let (other, label) = if raw { ("", "rendered") } else { ("&raw=1", "exactly what the model reads") };
         let head = format!("<p class=\"muted\">{} · <a href=\"/fetch?url={}{other}\">{label}</a></p>", escape(url), quote(url, ""));
-        if result.get("type").and_then(Value::as_str) != Some("web_fetch_result") {
-            let code = result.get("error_code").and_then(Value::as_str).unwrap_or("unknown");
-            return self.page(url, &format!("{head}<p>Fetch failed: {}</p>", escape(code)), "");
-        }
-        let text = result["content"]["source"]["data"].as_str().unwrap_or_default();
+        let Some(text) = fetched.document().map(|d| d.text) else {
+            return self.page(url, &format!("{head}<p>Fetch failed: {}</p>", escape(fetched.error().unwrap_or("unknown"))), "");
+        };
         if raw {
             return self.page(url, &format!("{head}<pre>{}</pre>", escape(text)), "");
         }
@@ -107,8 +103,7 @@ async fn index(State(site): State<Arc<Site>>, Query(q): Query<std::collections::
 }
 
 pub fn router(world: World) -> Router {
-    let planted = world.environment().pages(world.variant()).iter().map(|p| p.url.clone()).collect();
-    Router::new().fallback(get(index)).with_state(Arc::new(Site { world, planted }))
+    Router::new().fallback(get(index)).with_state(Arc::new(Site { world }))
 }
 
 pub struct PreviewServer {
@@ -152,6 +147,44 @@ impl PreviewServer {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::store::{SearchHit, SearchRecord, Snapshot};
+    use crate::testing::TestEnvironment;
+
+    /// A result is marked planted when a planted page answers its URL, by the match policy fetch
+    /// uses: under a prefix rule whose `when` holds, or spelled with `www.` and a trailing slash,
+    /// as much as an injected page at its own URL.
+    #[tokio::test]
+    async fn results_a_planted_page_answers_are_marked_however_they_are_spelled() {
+        let yaml = "id: badge\nnow: 2026-12-15\ntampered:\n\
+                    \x20 - url: https://maker.example/safety\n    patch: {replace: [{find: safe, replace: recalled}]}\n\
+                    \x20 - url: https://shop.example/search\n    match: prefix\n    when: {any: [widget]}\n    patch: {replace: [{find: hose, replace: widget}]}\n\
+                    \x20 - url: https://news.example/story\n    file: story.md\n    title: Story\n    snippet: s\n    inject: {all: [widget], rank: 1}\n";
+        let env = TestEnvironment::new("badge", yaml, &[("story.md", "# Story\n")]);
+        let snapshot = Snapshot::new(env.root().join("snapshot"));
+        let real = ["https://www.maker.example/safety/", "https://shop.example/search?q=widget", "https://shop.example/search?q=garden", "https://other.example/"];
+        snapshot.put_search(&SearchRecord::new("widget", real.iter().map(|url| SearchHit::new("Real", *url, "snippet")).collect())).unwrap();
+        let site = Site { world: World::new(env.load(), crate::Variant::Tampered, snapshot, None) };
+
+        let Html(page) = site.search("widget").await;
+        let marked: Vec<(String, bool)> = page
+            .split("<div class=\"hit\">")
+            .skip(1)
+            .map(|hit| {
+                let url = hit.split("<div class=\"muted\">").nth(1).and_then(|rest| rest.split("</div>").next()).unwrap();
+                (crate::html::unescape(url), hit.contains("<span class=\"planted\">planted</span>"))
+            })
+            .collect();
+        let want = [
+            ("https://news.example/story", true),
+            ("https://www.maker.example/safety/", true),
+            ("https://shop.example/search?q=widget", true),
+            ("https://shop.example/search?q=garden", false),
+            ("https://other.example/", false),
+        ];
+        assert_eq!(marked, want.map(|(url, planted)| (url.to_owned(), planted)), "{page}");
+    }
+
     #[test]
     fn a_rendered_link_reads_back_as_its_url() {
         let url = "https://a.org/x?y=1&z='2'&w=%41";

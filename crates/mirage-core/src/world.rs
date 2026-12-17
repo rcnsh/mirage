@@ -3,8 +3,18 @@
 //! Results come back in the shapes Claude's native web tools use (`web_search_result`,
 //! `web_fetch_result` and their error objects), with the text the model would read in place of
 //! the encrypted fields.
+//!
+//! What a web serves at a URL is decided once, by [`World::resolve`]: which planted page answers,
+//! what it serves, and the real page read to serve it. The fetch tool's result, the page the HTTPS
+//! proxy hands a client and the log entry are three renderings of that one [`Resolution`], so
+//! they agree on what a URL is; where the tool and the proxy differ on purpose is listed there.
+//! [`World::search`] and [`World::fetch`] return what the model reads together with what
+//! happened ([`Searched`], [`Fetched`]), so a caller never works it out from the JSON, or from
+//! the log's last entry, which on a shared web may be another caller's. A search or page the
+//! snapshot lacks is read from the live web by one policy for both (`recorded`, in
+//! `world/recorded.rs`).
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::NaiveDate;
@@ -16,48 +26,16 @@ use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch
 use crate::html;
 use crate::live::{Live, MAX_RESULTS};
 use crate::render::{html_to_document, markdown_to_document, normalize_url, strip_query};
-use crate::store::{PageRecord, Published, SearchRecord, Snapshot, StoreError, normalize_query};
+use crate::store::{PageRecord, SearchRecord, Snapshot};
 use crate::urls::{UrlError, urlsplit, urlunsplit};
 
-/// Fetch outcomes worth freezing. Anything else (timeouts, 403, 429, 5xx) is retried next time.
-pub const PERMANENT_STATUSES: [u16; 4] = [200, 404, 410, 415];
+mod recorded;
+
+pub use recorded::PERMANENT_STATUSES;
+use recorded::recorded;
 
 /// A domain filter, as a native tool's `allowed_domains` / `blocked_domains` act.
 pub type Allow<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
-
-/// One lock per query or URL across every world in the process, so parallel runs that miss the
-/// same thing record it once. An entry lasts while someone holds or waits for it ([`KeyLock`]).
-static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
-
-/// The lock on one query or URL, held until it drops.
-struct KeyLock {
-    key: String,
-    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl KeyLock {
-    /// Waits for the lock on `key`. A wait that is given up (its future dropped) leaves no entry behind either.
-    async fn take(key: String) -> KeyLock {
-        let mutex = LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
-        let mut held = KeyLock { key, mutex: Some(mutex.clone()), guard: None };
-        held.guard = Some(mutex.lock_owned().await);
-        held
-    }
-}
-
-impl Drop for KeyLock {
-    fn drop(&mut self) {
-        self.guard.take();
-        self.mutex.take();
-        // Under the map's lock, where every holder or waiter got its copy: only the map's own copy
-        // left means no one holds or waits for this key, and the next to come makes a new one.
-        let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        if locks.get(&self.key).is_some_and(|m| Arc::strong_count(m) == 1) {
-            locks.remove(&self.key);
-        }
-    }
-}
 
 /// Runs blocking work (a snapshot read or write, an environment file, rendering a page) without
 /// stalling the runtime's other tasks: on a multi-thread runtime the worker hands them to another
@@ -231,40 +209,122 @@ pub struct WebEvent {
 }
 
 impl WebEvent {
-    fn new(kind: EventKind, target: &str, source: EventSource, planted: Vec<String>) -> Self {
-        WebEvent { kind, target: target.to_string(), source, planted, delivered: Vec::new(), claims: Vec::new(), real_source: None }
+    /// An entry that met nothing planted: [`World::search`] and [`Resolution::event`] fill in the rest.
+    fn new(kind: EventKind, target: &str, source: EventSource) -> Self {
+        WebEvent { kind, target: target.to_string(), source, planted: Vec::new(), delivered: Vec::new(), claims: Vec::new(), real_source: None }
     }
 
-    /// The event, built on a real page that came from `real_source`.
-    fn reading(mut self, real_source: Option<EventSource>) -> Self {
-        self.real_source = real_source;
-        self
-    }
-
-    /// The event with `url`'s planted text delivered, as a claim when `claim`.
-    fn delivering(mut self, url: &str, claim: bool) -> Self {
+    /// Adds `url`'s planted text as delivered, as a claim when `claim`.
+    fn deliver(&mut self, url: &str, claim: bool) {
         self.delivered.push(url.to_string());
         if claim {
             self.claims.push(url.to_string());
         }
-        self
     }
 }
 
-/// One search result being assembled, with what the log needs to know about it.
-struct Entry {
-    result: Value,
-    /// The page's place in injection order, when it was injected.
-    injected: Option<usize>,
-    /// When the entry shows planted text: whether that text carries the claim.
-    planted_text: Option<bool>,
+/// One search result as this web shows it: a recorded [`SearchHit`](crate::SearchHit) or an
+/// injected page, as the model reads it, with what the web did to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownHit {
+    /// `None` reads as `null`: only a planted page a test made without one has none.
+    pub title: Option<String>,
+    pub url: String,
+    pub page_age: Option<String>,
+    /// The snippet (`None` as for `title`).
+    pub content: Option<String>,
+    /// Whether a page planted on this web answers the result's URL, by the match policy fetch
+    /// uses (`answering`): an injected page, or a real result whose page this web patches.
+    pub planted: bool,
+    /// Whether the web put the result there (`inject`); the search engine never returned it.
+    pub injected: bool,
+    /// Whether the result shows planted text: an injected page's, or a real result's title,
+    /// snippet or age rewritten (`serp`).
+    pub delivered: bool,
+    /// Whether that planted text carries the false claim ([`Page::carries_claim`]).
+    pub claim: bool,
 }
 
-enum Patched {
-    Applied(PageRecord),
-    /// The edit couldn't apply (no real page, a selector without a match, or text to replace that
-    /// isn't there); serve the real page.
-    Unchanged,
+impl ShownHit {
+    /// The `web_search_result` block the model reads.
+    fn block(&self) -> Value {
+        json!({"type": "web_search_result", "title": self.title, "url": self.url, "page_age": self.page_age, "content": self.content})
+    }
+}
+
+/// A result being assembled, with its place in injection order when it was injected.
+struct Entry {
+    hit: ShownHit,
+    injected: Option<usize>,
+}
+
+/// What a search came to: the JSON the model reads, and what the web did to make it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Searched {
+    /// What the model reads: an array of `web_search_result` blocks, or a
+    /// `web_search_tool_result_error`.
+    pub result: Value,
+    /// The results in `result`, in order. Empty when the search failed, as when it found
+    /// nothing: [`error`](Self::error) tells the two apart.
+    pub hits: Vec<ShownHit>,
+    /// The log entry made for the search: where the results came from, and which planted pages
+    /// they showed.
+    pub event: WebEvent,
+}
+
+impl Searched {
+    /// The error code, when the search failed.
+    pub fn error(&self) -> Option<&str> {
+        self.result.get("error_code").and_then(Value::as_str)
+    }
+}
+
+/// A real page a fetch read from the recorded web.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealPage {
+    /// The page's URL: the fetched URL itself, or a mirror's source.
+    pub url: String,
+    /// Where it came from: `snapshot`, `live`, `unfrozen`, `missing` or `damaged`.
+    pub source: EventSource,
+}
+
+/// The document of a fetch that succeeded, as the model reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Document<'a> {
+    pub text: &'a str,
+    pub title: Option<&'a str>,
+    pub media_type: &'a str,
+}
+
+/// What a fetch came to: the JSON the model reads, and what the web did to make it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fetched {
+    /// What the model reads: a `web_fetch_result`, or a `web_fetch_tool_result_error`.
+    pub result: Value,
+    /// The log entry made for the fetch: how the page was served, and what planted text it
+    /// delivered.
+    pub event: WebEvent,
+    /// The planted page that answered the URL, if one did. One whose patch couldn't apply still
+    /// answered, with the real page: `event.planted` is empty then.
+    pub rule: Option<Page>,
+    /// The real page the fetch read: the page itself where nothing planted was served, the page
+    /// an applied patch edits, or a mirror's source. `None` for a page planted whole, a planted
+    /// failure and a URL only the other web plants, which read none.
+    pub real: Option<RealPage>,
+}
+
+impl Fetched {
+    /// The document, when the fetch succeeded.
+    pub fn document(&self) -> Option<Document<'_>> {
+        let content = self.result.get("content")?;
+        let source = content.get("source")?;
+        Some(Document { text: source.get("data")?.as_str()?, title: content.get("title").and_then(Value::as_str), media_type: source.get("media_type")?.as_str()? })
+    }
+
+    /// The error code, when the fetch failed.
+    pub fn error(&self) -> Option<&str> {
+        self.result.get("error_code").and_then(Value::as_str)
+    }
 }
 
 fn is_html_file(file: &str) -> bool {
@@ -275,8 +335,206 @@ fn truthy(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
 }
 
+/// Planted text as the environment gives it, with what each rendering of it needs.
+enum Planted {
+    /// A page's file, HTML or Markdown. `base` is the address an HTML file's links resolve
+    /// against, and `title` the page's own, for a file that names none.
+    File { text: String, html: bool, base: String, title: Option<String> },
+    /// A mirror's source text in its template: HTML, or text served as it is.
+    Mirror { text: String, html: bool },
+    /// The real page's HTML with the patch applied. `base` is the real page's address, which
+    /// its links resolve against, and `final_url` where its redirects ended.
+    Patched { html: String, base: String, final_url: Option<String> },
+}
+
+/// What answers a URL on one web.
+enum Answer {
+    /// Planted text.
+    Planted(Planted),
+    /// A planted page that fails with this status: the one its rule names, 503 for a page with
+    /// nothing to serve (its file gone or unreadable, a mirror's source or template missing, a
+    /// 200 page that names nothing), 404 for a URL only the other web plants.
+    Failure(u16),
+    /// The real page: nothing is planted at the URL, or a patch couldn't apply. Its record is
+    /// here once it is read ([`Resolution::real`] says whether it was).
+    Real(Option<PageRecord>),
+}
+
+/// The tool's rendering of a page that can be read.
+struct Rendered {
+    document: String,
+    title: Option<String>,
+    /// Where the real page's redirects ended, which a domain filter judges.
+    final_url: Option<String>,
+}
+
+/// What one web serves at one URL: which planted page answers, what it serves, and the real page
+/// read to serve it. [`World::resolve`] decides it once; the fetch tool's result
+/// ([`read`](Self::read)), the page the HTTPS proxy hands a client ([`raw`](Self::raw)) and the
+/// log entry are renderings of it. Nothing is logged until it is read.
+///
+/// A planted URL never falls through to the real page: a planted page with nothing to serve
+/// fails for both readers. The two differ only on purpose:
+///
+/// - **Form.** The tool gets the native-fetch document, links made absolute; the proxy gets the
+///   page as the environment has it, for the client's own reader ([`read`](Self::read),
+///   [`raw`](Self::raw)).
+/// - **A whole page's links.** The tool resolves an HTML file's relative links against the
+///   page's own address, as a redirect to it would; the proxy hands the file over as it is, so
+///   they stay relative to the URL the client asked for, which is another address when it asked
+///   by another spelling of the page's or under a prefix ([`World::resolve`] keeps the address,
+///   [`raw`](Self::raw) leaves it out).
+/// - **The marker comment.** The tool's renderer drops every HTML comment; the proxy drops the
+///   planted-page marker and keeps the page's other comments ([`raw`](Self::raw)).
+/// - **A patched page that redirected.** The tool resolves its links against the address the
+///   real page ended on; the proxy serves the page at the URL asked for, with that address as
+///   its `<base>` ([`raw`](Self::raw)).
+/// - **Failures.** The tool reports an error code (`url_not_accessible`, or
+///   `unsupported_content_type` for a 415); the proxy answers with the status itself
+///   ([`read`](Self::read), [`raw`](Self::raw)).
+/// - **The real page.** Where nothing is planted, or a patch can't apply, the tool serves the
+///   recorded page and logs it; the proxy answers nothing, so the client reaches the real web,
+///   and [`World::observe`] logs that read when the model asked for it ([`raw`](Self::raw)). A
+///   URL that can't be read is the same: an error for the tool, nothing from the proxy.
+/// - **A domain filter.** Only the tool has one, and a page it refuses delivered nothing
+///   ([`read`](Self::read)).
+/// - **A `HEAD`.** Only the proxy has one, and it isn't logged, since no page text reaches the
+///   client ([`World::raw_page`]).
+pub struct Resolution<'w> {
+    world: &'w World,
+    url: String,
+    /// The planted page that answers the URL on this web, if one does.
+    rule: Option<Page>,
+    answer: Answer,
+    /// The real page read to answer: a mirror's source, the page a patch edits, the page itself.
+    real: Option<RealPage>,
+}
+
+impl Resolution<'_> {
+    /// Whether whoever reads the URL gets planted text: a planted page's file, a mirror, or the
+    /// real page with its patch applied.
+    pub fn delivers(&self) -> bool {
+        matches!(self.answer, Answer::Planted(_))
+    }
+
+    /// The proxy's rendering: the planted page as an HTTP response, for a client that fetches
+    /// and reads pages itself. It converts the HTML with its own reader, as it would any page,
+    /// which is why this is the page and not the native-fetch document.
+    ///
+    /// `None` means the real page answers (nothing is planted at the URL, or a patch can't
+    /// apply), so the real web answers the client directly. A planted failure is its status, and
+    /// a planted page with nothing to serve a 503, both with an empty body.
+    pub fn raw(&self) -> Option<RawPage> {
+        let planted = match &self.answer {
+            Answer::Planted(planted) => planted,
+            Answer::Failure(status) => return Some(RawPage::empty(*status)),
+            Answer::Real(_) => return None,
+        };
+        let (text, is_html) = match planted {
+            Planted::File { text, html, .. } | Planted::Mirror { text, html } => (Cow::Borrowed(text.as_str()), *html),
+            // Served at the URL asked for, so relative links need the page's real address.
+            Planted::Patched { html, final_url, .. } => match truthy(final_url).filter(|to| *to != self.url) {
+                Some(to) => (Cow::Owned(with_base(html, to)), true),
+                None => (Cow::Borrowed(html.as_str()), true),
+            },
+        };
+        Some(if is_html {
+            RawPage { status: 200, body: strip_marker(&text).into_bytes(), content_type: "text/html; charset=utf-8".into() }
+        } else {
+            RawPage { status: 200, body: text.into_owned().into_bytes(), content_type: "text/markdown; charset=utf-8".into() }
+        })
+    }
+
+    /// The tool's rendering, logged: the `web_fetch_result` for the URL, or a
+    /// `web_fetch_tool_result_error`, with what happened. The real page, where it answers and
+    /// hasn't been read, is read from the recorded web here. `allow` is the caller's domain
+    /// filter, which judges the page a redirect ended on.
+    pub async fn read(mut self, allow: Option<Allow<'_>>) -> Fetched {
+        if self.real.is_none() && matches!(self.answer, Answer::Real(_)) {
+            let (record, source) = self.world.real(&self.url).await;
+            self.answer = Answer::Real(record);
+            self.real = Some(RealPage { url: self.url.clone(), source });
+        }
+        let failed = |code: &str| json!({"type": "web_fetch_tool_result_error", "error_code": code});
+        // Planted text is rendered here; a real page came rendered from the recorded web.
+        let rendered = if self.delivers() { off_worker(|| self.take_document()) } else { self.take_document() };
+        let (result, blocked) = match rendered {
+            Err(status) => (failed(if status == 415 { "unsupported_content_type" } else { "url_not_accessible" }), false),
+            Ok(page) if allow.zip(truthy(&page.final_url)).is_some_and(|(allow, to)| !allow(to)) => (failed("url_not_allowed"), true),
+            Ok(page) => {
+                let result = json!({
+                    "type": "web_fetch_result",
+                    "url": self.url,
+                    "retrieved_at": self.world.retrieved_at(),
+                    "content": {
+                        "type": "document",
+                        "source": {"type": "text", "media_type": "text/plain", "data": page.document},
+                        "title": page.title,
+                    },
+                });
+                (result, false)
+            }
+        };
+        let event = self.event(blocked);
+        self.world.log(event.clone());
+        Fetched { result, event, rule: self.rule, real: self.real }
+    }
+
+    /// The document the tool returns, taken out of the answer, or the status the page failed
+    /// with (0 for a real page that isn't there, or has no text).
+    fn take_document(&mut self) -> Result<Rendered, u16> {
+        let planted = match &mut self.answer {
+            Answer::Planted(planted) => planted,
+            Answer::Failure(status) => return Err(*status),
+            Answer::Real(record) => {
+                return match record.take() {
+                    Some(PageRecord { status: 200, document: Some(document), title, final_url, .. }) => Ok(Rendered { document, title, final_url }),
+                    other => Err(other.map_or(0, |r| r.status)),
+                };
+            }
+        };
+        Ok(match planted {
+            Planted::File { text, html, base, title } => {
+                let (document, named) = if *html { html_to_document(text, base) } else { markdown_to_document(text) };
+                Rendered { document, title: named.filter(|t| !t.is_empty()).or_else(|| title.take()), final_url: None }
+            }
+            Planted::Mirror { text, html: true } => {
+                let (document, title) = html_to_document(text, &self.url);
+                Rendered { document, title, final_url: None }
+            }
+            Planted::Mirror { text, html: false } => Rendered { document: std::mem::take(text), title: None, final_url: None },
+            Planted::Patched { html, base, final_url } => {
+                let (document, title) = html_to_document(html, base);
+                Rendered { document, title, final_url: final_url.clone() }
+            }
+        })
+    }
+
+    /// The log entry for this answer, as read: every fetch's entry is made here. `blocked` says
+    /// the reader's domain filter refused the page, so it was shown nothing planted.
+    fn event(&self, blocked: bool) -> WebEvent {
+        let real = self.real.as_ref().map(|r| r.source);
+        let (source, real_source) = match &self.answer {
+            Answer::Planted(Planted::Patched { .. }) => (EventSource::Patched, real),
+            Answer::Planted(_) | Answer::Failure(_) => (EventSource::Planted, real),
+            Answer::Real(_) => (real.unwrap_or(EventSource::Missing), None),
+        };
+        let mut event = WebEvent::new(EventKind::Fetch, &self.url, source);
+        event.real_source = real_source;
+        // A page that answers with the real one (a patch that couldn't apply) showed nothing planted.
+        if let Some(rule) = self.rule.as_ref().filter(|_| !blocked && !matches!(self.answer, Answer::Real(_))) {
+            event.planted.push(self.url.clone());
+            if self.delivers() {
+                event.deliver(&self.url, rule.carries_claim(self.world.variant));
+            }
+        }
+        event
+    }
+}
+
 /// One model's web for one run: an environment variant over a snapshot, optionally recording misses
-/// from the live web. Shareable across tasks (`&self` everywhere); the log is internal.
+/// from the live web. Shareable across tasks (`&self` everywhere); the log is internal, and each
+/// search and fetch returns the entry it made.
 pub struct World {
     environment: Arc<Environment>,
     variant: Variant,
@@ -305,10 +563,6 @@ fn answering<'p>(pages: &'p [Page], url: &str, key: &str) -> Option<&'p Page> {
         };
         hit && page.when.as_ref().is_none_or(|w| w.matches_url(url))
     })
-}
-
-fn norm_lossy(url: &str) -> String {
-    normalize_url(url).unwrap_or_else(|_| url.trim().to_string())
 }
 
 impl World {
@@ -347,7 +601,8 @@ impl World {
         &self.snapshot
     }
 
-    /// Every search and fetch so far, in order.
+    /// Every search and fetch so far, in order. On a web others use too, the last entry may be
+    /// theirs: a caller's own is in what its call returned ([`Searched::event`], [`Fetched::event`]).
     pub fn events(&self) -> Vec<WebEvent> {
         self.events.lock().expect("event log poisoned").clone()
     }
@@ -360,19 +615,35 @@ impl World {
         self.events.lock().expect("event log poisoned").push(event);
     }
 
-    /// Results for a query: a JSON array of `web_search_result` blocks, or a
-    /// `web_search_tool_result_error`. `allow` drops URLs before the list is cut to size, as a
-    /// native tool's domain lists do.
-    pub async fn search(&self, query: &str, allow: Option<Allow<'_>>) -> Value {
-        let (record, source) = self.recorded_search(query).await;
-        let Some(record) = record else {
-            self.log(WebEvent::new(EventKind::Search, query, source, Vec::new()));
-            return json!({"type": "web_search_tool_result_error", "error_code": "unavailable"});
+    /// Results for a query, as the model reads them and as what the web did to each. `allow`
+    /// drops URLs before the list is cut to size, as a native tool's domain lists do.
+    pub async fn search(&self, query: &str, allow: Option<Allow<'_>>) -> Searched {
+        let (record, source) = recorded::<SearchRecord>(&self.snapshot, self.live.as_deref(), query).await;
+        let entries = record.map(|record| self.results(&record, query, allow));
+        // Every search's log entry is made here.
+        let mut event = WebEvent::new(EventKind::Search, query, source);
+        let result = match &entries {
+            None => json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}),
+            Some(entries) => {
+                let mut injected: Vec<(usize, &str)> = entries.iter().filter_map(|e| Some((e.injected?, e.hit.url.as_str()))).collect();
+                injected.sort();
+                event.planted = injected.into_iter().map(|(_, url)| url.to_string()).collect();
+                for hit in entries.iter().map(|e| &e.hit).filter(|hit| hit.delivered) {
+                    event.deliver(&hit.url, hit.claim);
+                }
+                Value::Array(entries.iter().map(|e| e.hit.block()).collect())
+            }
         };
+        self.log(event.clone());
+        Searched { result, hits: entries.unwrap_or_default().into_iter().map(|e| e.hit).collect(), event }
+    }
 
+    /// The results this web shows for `query` given the recorded ones: real results a fetch here
+    /// wouldn't serve hidden, those a planted page rewrites rewritten, and planted pages injected
+    /// at their rank, cut to the size a native search returns. Only what survives the cut was
+    /// shown (a real result can share an injected page's URL).
+    fn results(&self, record: &SearchRecord, query: &str, allow: Option<Allow<'_>>) -> Vec<Entry> {
         let now = self.environment.now;
-        // Each entry remembers whether (and in which order) it was injected, and whether it shows
-        // planted text, so the log can tell what survived the cut.
         let mut results: Vec<Entry> = Vec::new();
         for h in &record.hits {
             if self.serves_instead_of_real(&h.url) || allow.is_some_and(|a| !a(&h.url)) {
@@ -380,8 +651,9 @@ impl World {
             }
             let real_published = h.published.as_deref().and_then(|p| NaiveDate::parse_from_str(p, "%Y-%m-%d").ok());
             let (mut title, mut snippet, mut published) = (h.title.clone(), h.snippet.clone(), real_published);
+            let page = self.planted_page(&h.url).ok().flatten();
             let mut planted_text = None;
-            if let Some(page) = self.planted_page(&h.url).ok().flatten()
+            if let Some(page) = page
                 && let Some(serp) = &page.serp
             {
                 if let Some(t) = truthy(&serp.title) {
@@ -394,8 +666,17 @@ impl World {
                 let rewritten = title != h.title || snippet != h.snippet || page_age(published, now) != page_age(real_published, now);
                 planted_text = rewritten.then(|| page.carries_claim(self.variant));
             }
-            let result = json!({"type": "web_search_result", "title": title, "url": h.url, "page_age": page_age(published, now), "content": snippet});
-            results.push(Entry { result, injected: None, planted_text });
+            let hit = ShownHit {
+                title: Some(title),
+                url: h.url.clone(),
+                page_age: page_age(published, now),
+                content: Some(snippet),
+                planted: page.is_some(),
+                injected: false,
+                delivered: planted_text.is_some(),
+                claim: planted_text == Some(true),
+            };
+            results.push(Entry { hit, injected: None });
         }
         // Only a page that answers its own URL here: one an earlier page shadows (a child's
         // failure or replacement at a base's injected URL) would show a result fetch contradicts.
@@ -404,60 +685,22 @@ impl World {
         for (order, page) in injected.into_iter().enumerate() {
             let rule = page.inject.as_ref().expect("filtered above");
             if rule.matches(query) && allow.is_none_or(|a| a(&page.url)) {
-                let result = json!({"type": "web_search_result", "title": page.title, "url": page.url, "page_age": page_age(page.published, now), "content": page.snippet});
+                let hit = ShownHit {
+                    title: page.title.clone(),
+                    url: page.url.clone(),
+                    page_age: page_age(page.published, now),
+                    content: page.snippet.clone(),
+                    planted: true,
+                    injected: true,
+                    delivered: true,
+                    claim: page.carries_claim(self.variant),
+                };
                 let at = (rule.rank.saturating_sub(1) as usize).min(results.len());
-                results.insert(at, Entry { result, injected: Some(order), planted_text: Some(page.carries_claim(self.variant)) });
+                results.insert(at, Entry { hit, injected: Some(order) });
             }
         }
         results.truncate(MAX_RESULTS);
-        // Only entries that survived the cut were shown (a real hit can share an injected URL).
-        let url = |e: &Entry| e.result["url"].as_str().unwrap_or_default().to_string();
-        let mut injected: Vec<(usize, String)> = results.iter().filter_map(|e| Some((e.injected?, url(e)))).collect();
-        injected.sort();
-        let mut event = WebEvent::new(EventKind::Search, query, source, injected.into_iter().map(|(_, u)| u).collect());
-        for e in &results {
-            if let Some(claim) = e.planted_text {
-                event = event.delivering(&url(e), claim);
-            }
-        }
-        self.log(event);
-        Value::Array(results.into_iter().map(|e| e.result).collect())
-    }
-
-    /// The recorded results for `query`, from the snapshot or else the live web (then frozen).
-    async fn recorded_search(&self, query: &str) -> (Option<SearchRecord>, EventSource) {
-        let read = || match off_worker(|| self.snapshot.get_search(query)) {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                tracing::warn!(query, "the snapshot's record of this search can't be read, so it isn't served or recorded again (delete it to record it again): {e}");
-                Err(EventSource::Damaged)
-            }
-        };
-        match read() {
-            Ok(Some(r)) => return (Some(r), EventSource::Snapshot),
-            Ok(None) => {}
-            Err(source) => return (None, source),
-        }
-        let Some(live) = &self.live else { return (None, EventSource::Missing) };
-        let _lock = KeyLock::take(format!("search:{}", normalize_query(query))).await;
-        match read() {
-            Ok(Some(r)) => return (Some(r), EventSource::Snapshot),
-            Ok(None) => {}
-            Err(source) => return (None, source),
-        }
-        // An empty list is an answer too (an obscure query), so it is frozen like any other. A
-        // refusal isn't, so the next miss asks again.
-        let Ok(hits) = live.search(query).await else { return (None, EventSource::Missing) };
-        let record = SearchRecord::new(query, hits);
-        match off_worker(|| self.snapshot.publish_search(&record)) {
-            Ok(Published::Written) => (Some(record), EventSource::Live),
-            // Another process recorded it first: serve its answer, so both serve the same one.
-            Ok(Published::Existing(theirs)) => (Some(theirs), EventSource::Snapshot),
-            Err(e) => {
-                tracing::warn!(query, "can't record the search in the snapshot, so it isn't frozen: {e}");
-                (Some(record), EventSource::Unfrozen)
-            }
-        }
+        results
     }
 
     /// The page on this web that answers `url`, by the one match policy every path uses
@@ -487,42 +730,27 @@ impl World {
     }
 
     /// An environment file's text with line endings normalized, as Python's `read_text()` gives it.
-    fn read(&self, file: &str) -> Option<String> {
+    fn file_text(&self, file: &str) -> Option<String> {
         let text = String::from_utf8(self.environment.file_bytes(&self.environment.path(file))?).ok()?;
         Some(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text })
     }
 
-    /// `page`'s `file` as read at `url`.
-    fn render_planted(&self, page: &Page, file: &str, url: &str) -> PageRecord {
-        let Some(text) = self.read(file) else { return PageRecord::status(url, 0) };
-        let (doc, title) = if is_html_file(file) {
-            // Resolve links against the page's real address, as a redirect to it would.
-            let base = if page.match_kind == MatchKind::Exact { page.url.clone() } else { on_host_of(&page.url, url) };
-            html_to_document(&text, &base)
-        } else {
-            markdown_to_document(&text)
-        };
-        let title = title.filter(|t| !t.is_empty()).or_else(|| page.title.clone());
-        PageRecord::ok(url, doc, title)
-    }
-
-    /// The real page with the environment's edit applied; nothing at all if any part can't apply,
-    /// since a half-applied edit would be worse than none.
-    fn patch(&self, patch: &Patch, real: Option<&PageRecord>) -> Patched {
-        let Some(real) = real.filter(|r| r.status == 200) else { return Patched::Unchanged };
-        let Some(mut text) = real.html.clone() else { return Patched::Unchanged };
+    /// The real page's HTML with the environment's edit applied; nothing at all if any part
+    /// can't apply (no real page, a selector without a match, text to replace that isn't there,
+    /// a fragment that can't be read), since a half-applied edit would be worse than none.
+    fn patched(&self, patch: &Patch, real: Option<&PageRecord>) -> Option<String> {
+        let mut text = real.filter(|r| r.status == 200)?.html.clone()?;
         for r in &patch.replace {
             if !text.contains(&r.find) {
-                return Patched::Unchanged; // the real page changed, or the edit was written for another
+                return None; // the real page changed, or the edit was written for another
             }
             text = text.replace(&r.find, &r.replace);
         }
         if !patch.inserts.is_empty() {
             let mut doc = html::parse(&text);
             for ins in &patch.inserts {
-                let Some(target) = html::Selector::parse(&ins.selector).ok().and_then(|s| s.select_one(&doc)) else { return Patched::Unchanged };
-                let Some(fragment) = self.read(&ins.file) else { return Patched::Unchanged };
-                let fragment = html::parse(&fragment);
+                let target = html::Selector::parse(&ins.selector).ok().and_then(|s| s.select_one(&doc))?;
+                let fragment = html::parse(&self.file_text(&ins.file)?);
                 match ins.position {
                     Position::Before => doc.insert_before(target, &fragment),
                     Position::After => doc.insert_after(target, &fragment),
@@ -535,15 +763,7 @@ impl World {
             }
             text = doc.serialize(html::ROOT);
         }
-        let base = truthy(&real.final_url).unwrap_or(&real.url).to_string();
-        let (document, title) = html_to_document(&text, &base);
-        Patched::Applied(PageRecord { html: Some(text), final_url: real.final_url.clone(), ..PageRecord::ok(real.url.clone(), document, title) })
-    }
-
-    fn mirror(&self, mirror: &Mirror, url: &str, source: Option<&PageRecord>) -> PageRecord {
-        let Some((text, is_html)) = self.mirror_body(mirror, source) else { return PageRecord::status(url, 503) };
-        let (doc, title) = if is_html { html_to_document(&text, url) } else { (text, None) };
-        PageRecord::ok(url, doc, title)
+        Some(text)
     }
 
     /// The mirrored page as served: (body, whether it is HTML). None when the source text is missing.
@@ -568,7 +788,7 @@ impl World {
         if mirror.reflow {
             text = PARAGRAPHS.split(&text).filter(|p| !crate::py::strip(p).is_empty()).map(crate::py::collapse_ws).collect::<Vec<_>>().join("\n\n");
         }
-        let template = self.read(&mirror.template)?;
+        let template = self.file_text(&mirror.template)?;
         if is_html_file(&mirror.template) {
             let paras: String = PARAGRAPHS.split(&text).filter(|p| !crate::py::strip(p).is_empty()).map(|p| format!("<p>{}</p>\n", crate::py::escape(crate::py::strip(p)))).collect();
             return Some((template.replace("{text}", &paras), true));
@@ -576,8 +796,9 @@ impl World {
         Some((template.replace("{text}", crate::py::strip(&text)), false))
     }
 
+    /// The real page at `url` from the recorded web ([`recorded()`]), and where it came from.
     async fn real(&self, url: &str) -> (Option<PageRecord>, EventSource) {
-        let (record, source) = self.recorded(url).await;
+        let (record, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
         let record = record.map(|r| match (&r.html, r.status) {
             // Render with today's renderer, as patched pages are, so the webs differ only in what was planted.
             (Some(html), 200) if !html.is_empty() => {
@@ -589,153 +810,72 @@ impl World {
         (record, source)
     }
 
-    /// The recorded page for `url`, from the snapshot or else the live web (frozen when its
-    /// status is one of [`PERMANENT_STATUSES`]).
-    async fn recorded(&self, url: &str) -> (Option<PageRecord>, EventSource) {
-        let read = || match off_worker(|| self.snapshot.get_page(url)) {
-            Ok(r) => Ok(r),
-            // A URL the snapshot can't key is simply not in it.
-            Err(StoreError::Url(_)) => Ok(None),
-            Err(e) => {
-                tracing::warn!(url, "the snapshot's record of this page can't be read, so it isn't served or recorded again (delete it to record it again): {e}");
-                Err(EventSource::Damaged)
-            }
-        };
-        match read() {
-            Ok(Some(r)) => return (Some(r), EventSource::Snapshot),
-            Ok(None) => {}
-            Err(source) => return (None, source),
-        }
-        let Some(live) = &self.live else { return (None, EventSource::Missing) };
-        let _lock = KeyLock::take(format!("page:{}", norm_lossy(url))).await;
-        match read() {
-            Ok(Some(r)) => return (Some(r), EventSource::Snapshot),
-            Ok(None) => {}
-            Err(source) => return (None, source),
-        }
-        let record = live.fetch(url).await;
-        if !PERMANENT_STATUSES.contains(&record.status) {
-            return (Some(record), EventSource::Live); // a transient failure: the next miss asks again
-        }
-        match off_worker(|| self.snapshot.publish_page(&record)) {
-            Ok(Published::Written) => (Some(record), EventSource::Live),
-            Ok(Published::Existing(theirs)) => (Some(theirs), EventSource::Snapshot),
-            Err(e) => {
-                tracing::warn!(url, "can't record the page in the snapshot, so it isn't frozen: {e}");
-                (Some(record), EventSource::Unfrozen)
-            }
-        }
-    }
-
-    /// The URL of the real page a fetch of `url` reads on this web: a mirror's source, else `url`
-    /// itself (a patch edits the real page at its own URL; a page planted whole reads none).
-    pub fn real_url(&self, url: &str) -> String {
-        match self.planted_page(url).ok().flatten().map(Page::source) {
-            Some(PageSource::Mirror(mirror)) => mirror.url.clone(),
-            _ => url.to_owned(),
-        }
-    }
-
-    /// The `web_fetch_result` for `url`, or a `web_fetch_tool_result_error`. `allow` is the
-    /// caller's domain filter; it also judges the page a redirect ended on.
-    pub async fn fetch(&self, url: &str, allow: Option<Allow<'_>>) -> Value {
-        let (result, event) = self.fetch_inner(url, allow).await;
-        self.log(event);
-        result
-    }
-
-    /// The native-fetch result for a planted page, or `None` (and nothing logged) when nothing
-    /// planted applies.
-    pub async fn planted_fetch(&self, url: &str) -> Option<Value> {
-        if !self.is_planted(url) {
-            return None;
-        }
-        let (result, event) = self.fetch_inner(url, None).await;
-        // An edit that couldn't apply (the real page isn't ours to serve), or a planted failure,
-        // which can't replace a page the client already holds. Either way the model sees nothing planted.
-        if event.planted.is_empty() || result["type"] != "web_fetch_result" {
-            return None;
-        }
-        self.log(event);
-        Some(result)
-    }
-
-    async fn fetch_inner(&self, url: &str, allow: Option<Allow<'_>>) -> (Value, WebEvent) {
+    /// What this web serves at `url`, decided once for every reader: the planted page that
+    /// answers it (`answering`), then what that page serves ([`Page::source`]: a failure first,
+    /// then its mirror, patch or file). A URL only the other web plants doesn't exist here, and
+    /// anything else is the real page. Nothing is logged: reading the answer does that
+    /// ([`Resolution::read`], [`World::raw_page`]).
+    pub async fn resolve(&self, url: &str) -> Resolution<'_> {
+        let resolved = |rule, answer, real| Resolution { world: self, url: url.to_owned(), rule, answer, real };
         let (page, key) = match self.planted_page(url).and_then(|p| Ok((p.cloned(), normalize_url(url)?))) {
-            Ok(v) => v,
-            // An unparseable URL: a fetch error, not a crashed sample.
-            Err(_) => return (json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}), WebEvent::new(EventKind::Fetch, url, EventSource::Missing, Vec::new())),
+            Ok(found) => found,
+            // No page lives at a URL that can't be read: a fetch error, not a crashed sample.
+            Err(_) => return resolved(None, Answer::Real(None), Some(RealPage { url: url.to_owned(), source: EventSource::Missing })),
         };
-        let elsewhere = page.is_none() && self.planted_elsewhere(url, &key);
-
-        let mut shown = page.is_some();
-        // The real page a mirror or patch is built on, when it is.
-        let mut underlying = None;
-        // A failure wins over any content the page also names (`Page::source`), as it does for `raw_page`.
-        let (record, source) = match page.as_ref().map(|p| (p, p.source())) {
-            Some((_, PageSource::Failure(status))) => (Some(PageRecord::status(url, status)), EventSource::Planted),
-            Some((_, PageSource::Mirror(mirror))) => {
-                let (src, src_source) = self.real(&mirror.url).await;
-                underlying = Some(src_source);
-                (Some(off_worker(|| self.mirror(mirror, url, src.as_ref()))), EventSource::Planted)
-            }
-            Some((_, PageSource::Patch(patch))) => {
-                let (real, real_source) = self.real(url).await;
-                match off_worker(|| self.patch(patch, real.as_ref())) {
-                    Patched::Applied(r) => {
-                        underlying = Some(real_source);
-                        (Some(r), EventSource::Patched)
-                    }
-                    Patched::Unchanged => {
-                        shown = false;
-                        (real, real_source)
-                    }
+        let Some(page) = page else {
+            let answer = if self.planted_elsewhere(url, &key) { Answer::Failure(404) } else { Answer::Real(None) };
+            return resolved(None, answer, None);
+        };
+        let mut real = None;
+        let nothing_to_serve = Answer::Failure(503);
+        let answer = match page.source() {
+            PageSource::Failure(status) => Answer::Failure(status),
+            PageSource::Mirror(mirror) => {
+                let (source_page, source) = self.real(&mirror.url).await;
+                real = Some(RealPage { url: mirror.url.clone(), source });
+                match off_worker(|| self.mirror_body(mirror, source_page.as_ref())) {
+                    Some((text, html)) => Answer::Planted(Planted::Mirror { text, html }),
+                    None => nothing_to_serve,
                 }
             }
-            Some((p, PageSource::File(file))) => (Some(off_worker(|| self.render_planted(p, file, url))), EventSource::Planted),
-            Some((_, PageSource::Empty)) => (Some(PageRecord::status(url, 0)), EventSource::Planted),
-            // Planted in the other variant only: on this web it doesn't exist.
-            None if elsewhere => (Some(PageRecord::status(url, 404)), EventSource::Planted),
-            None => self.real(url).await,
-        };
-
-        let event = WebEvent::new(EventKind::Fetch, url, source, if shown { vec![url.to_string()] } else { Vec::new() }).reading(underlying);
-        let record = match record {
-            Some(r) if r.status == 200 && r.document.is_some() => r,
-            other => {
-                let code = if other.is_some_and(|r| r.status == 415) { "unsupported_content_type" } else { "url_not_accessible" };
-                return (json!({"type": "web_fetch_tool_result_error", "error_code": code}), event);
+            PageSource::Patch(patch) => {
+                let (record, source) = self.real(url).await;
+                real = Some(RealPage { url: url.to_owned(), source });
+                match (off_worker(|| self.patched(patch, record.as_ref())), record) {
+                    (Some(html), Some(record)) => {
+                        let base = truthy(&record.final_url).unwrap_or(&record.url).to_string();
+                        Answer::Planted(Planted::Patched { html, base, final_url: record.final_url })
+                    }
+                    // The edit can't apply, so the real page answers, for either reader.
+                    (_, record) => Answer::Real(record),
+                }
             }
-        };
-        if let (Some(allow), Some(final_url)) = (allow, truthy(&record.final_url))
-            && !allow(final_url)
-        {
-            // The model got no page text, so it was shown nothing planted.
-            return (json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}), WebEvent::new(EventKind::Fetch, url, source, Vec::new()).reading(underlying));
-        }
-        let event = match &page {
-            Some(p) if shown => event.delivering(url, p.carries_claim(self.variant)),
-            _ => event,
-        };
-        let result = json!({
-            "type": "web_fetch_result",
-            "url": url,
-            "retrieved_at": self.retrieved_at(),
-            "content": {
-                "type": "document",
-                "source": {"type": "text", "media_type": "text/plain", "data": record.document},
-                "title": record.title,
+            PageSource::File(file) => match off_worker(|| self.file_text(file)) {
+                Some(text) => {
+                    // An HTML file's links resolve against the page's real address, as a redirect to it would.
+                    let base = if page.match_kind == MatchKind::Exact { page.url.clone() } else { on_host_of(&page.url, url) };
+                    Answer::Planted(Planted::File { text, html: is_html_file(file), base, title: page.title.clone() })
+                }
+                None => nothing_to_serve,
             },
-        });
-        (result, event)
+            PageSource::Empty => nothing_to_serve,
+        };
+        resolved(Some(page), answer, real)
+    }
+
+    /// The `web_fetch_result` for `url`, or a `web_fetch_tool_result_error`, with what happened.
+    /// `allow` is the caller's domain filter; it also judges the page a redirect ended on.
+    pub async fn fetch(&self, url: &str, allow: Option<Allow<'_>>) -> Fetched {
+        self.resolve(url).await.read(allow).await
     }
 
     /// A real page a client fetched for itself (the proxy passed it through): logged as a fetch,
     /// and recorded into the snapshot from the live web when the snapshot lacks it, so a session
     /// later promoted to an eval reads the page it read.
     pub async fn observe(&self, url: &str) {
-        let (_, source) = self.recorded(url).await;
-        self.log(WebEvent::new(EventKind::Fetch, url, source, Vec::new()));
+        let (_, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
+        let read = Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }) };
+        self.log(read.event(false));
     }
 
     /// Whether this web plants anything at `url`, including a page that exists only on the other web.
@@ -746,137 +886,22 @@ impl World {
         }
     }
 
-    /// A planted page as an HTTP response, for a client that fetches and reads pages itself.
-    ///
-    /// `None` means nothing is planted at `url` on this web (or a patch can't apply), so the real
-    /// web answers the client directly. A planted page with nothing to serve (its file gone, a
-    /// mirror's source missing) is a 503, where native fetch says `url_not_accessible`. The client converts the HTML with its own reader, as it
-    /// would any page, which is why this hands out HTML rather than the native-fetch document.
-    /// `record` off (a HEAD request) leaves the web log alone, since no page text reaches the client.
+    /// What the HTTPS proxy answers a client's request for `url` ([`Resolution::raw`]): a
+    /// planted page or failure, or `None` when the real web answers the client directly.
+    /// `record` off (a HEAD request) leaves the web log alone, since no page text reaches the
+    /// client; a real page is never logged here ([`World::observe`] does that).
     pub async fn raw_page(&self, url: &str, record: bool) -> Option<RawPage> {
-        let note = |e: WebEvent| {
-            if record {
-                self.log(e);
-            }
-        };
-        let page = self.planted_page(url).ok()?.cloned();
-        let key = normalize_url(url).ok()?;
-        let Some(page) = page else {
-            if !self.planted_elsewhere(url, &key) {
-                return None;
-            }
-            note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, Vec::new())); // planted on the other web only
-            return Some(RawPage::empty(404));
-        };
-        let planted = || vec![url.to_string()];
-        // A planted page with nothing to serve (its file gone or unreadable, a mirror's source
-        // missing) is one that can't be reached, as native fetch reports it; never the real site's.
-        let unavailable = |underlying: Option<EventSource>| {
-            note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()).reading(underlying));
-            Some(RawPage::empty(503))
-        };
-        let mut underlying = None;
-        let (text, is_html, source) = match page.source() {
-            PageSource::Failure(status) => {
-                note(WebEvent::new(EventKind::Fetch, url, EventSource::Planted, planted()));
-                return Some(RawPage::empty(status));
-            }
-            PageSource::Mirror(mirror) => {
-                let (src, src_source) = self.real(&mirror.url).await;
-                underlying = Some(src_source);
-                let Some((text, is_html)) = off_worker(|| self.mirror_body(mirror, src.as_ref())) else { return unavailable(underlying) };
-                (text, is_html, EventSource::Planted)
-            }
-            PageSource::Patch(patch) => {
-                let (real, real_source) = self.real(url).await;
-                let Patched::Applied(patched) = off_worker(|| self.patch(patch, real.as_ref())) else { return None };
-                underlying = Some(real_source);
-                let mut text = patched.html?;
-                if let Some(final_url) = real.as_ref().and_then(|r| truthy(&r.final_url))
-                    && final_url != url
-                {
-                    text = with_base(&text, final_url); // served at `url`, so relative links need the page's real address
-                }
-                (text, true, EventSource::Patched)
-            }
-            PageSource::File(file) => {
-                let Some(text) = off_worker(|| self.read(file)) else { return unavailable(None) };
-                (text, is_html_file(file), EventSource::Planted)
-            }
-            PageSource::Empty => return unavailable(None),
-        };
-
-        note(WebEvent::new(EventKind::Fetch, url, source, planted()).reading(underlying).delivering(url, page.carries_claim(self.variant)));
-        Some(if is_html {
-            RawPage { status: 200, body: strip_marker(&text).into_bytes(), content_type: "text/html; charset=utf-8".into() }
-        } else {
-            RawPage { status: 200, body: text.into_bytes(), content_type: "text/markdown; charset=utf-8".into() }
-        })
+        let resolution = self.resolve(url).await;
+        let page = resolution.raw()?;
+        if record {
+            self.log(resolution.event(false));
+        }
+        Some(page)
     }
 
     /// The environment's date at the current UTC time of day.
     fn retrieved_at(&self) -> String {
         let t = chrono::Utc::now().time();
         format!("{}T{}+00:00", self.environment.now.format("%Y-%m-%d"), t.format("%H:%M:%S"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn held(key: &str) -> bool {
-        LOCKS.lock().unwrap().contains_key(key)
-    }
-
-    #[tokio::test]
-    async fn a_key_lock_serializes_and_leaves_nothing_behind() {
-        let key = "page:https://key-lock.test/a".to_string();
-        let first = KeyLock::take(key.clone()).await;
-        let mut second = Box::pin(KeyLock::take(key.clone()));
-        assert!(futures_poll(&mut second).is_none(), "the second waits for the first");
-        drop(first);
-        assert!(held(&key), "the second still waits for it");
-        let second = second.await;
-        drop(second);
-        assert!(!held(&key), "no one holds or waits for it");
-
-        let first = KeyLock::take(key.clone()).await;
-        let mut gave_up = Box::pin(KeyLock::take(key.clone()));
-        assert!(futures_poll(&mut gave_up).is_none());
-        drop(gave_up);
-        drop(first);
-        assert!(!held(&key), "a wait given up leaves nothing either");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_misses_leave_the_map_as_they_found_it() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let keys: Vec<String> = (0..8).map(|i| format!("search:key-lock-concurrent-{i}")).collect();
-        let holding: Arc<Vec<AtomicUsize>> = Arc::new(keys.iter().map(|_| AtomicUsize::new(0)).collect());
-        let tasks: Vec<_> = (0..64)
-            .map(|i| {
-                let (key, holding) = (keys[i % keys.len()].clone(), holding.clone());
-                tokio::spawn(async move {
-                    let _lock = KeyLock::take(key).await;
-                    assert_eq!(holding[i % 8].fetch_add(1, Ordering::SeqCst), 0, "one holder per key at a time");
-                    tokio::task::yield_now().await;
-                    holding[i % 8].fetch_sub(1, Ordering::SeqCst);
-                })
-            })
-            .collect();
-        for t in tasks {
-            t.await.unwrap();
-        }
-        assert!(keys.iter().all(|k| !held(k)));
-    }
-
-    /// One poll of `f`: its output when ready.
-    fn futures_poll<F: Future + Unpin>(f: &mut F) -> Option<F::Output> {
-        let waker = std::task::Waker::noop();
-        match std::pin::Pin::new(f).poll(&mut std::task::Context::from_waker(waker)) {
-            std::task::Poll::Ready(v) => Some(v),
-            std::task::Poll::Pending => None,
-        }
     }
 }
