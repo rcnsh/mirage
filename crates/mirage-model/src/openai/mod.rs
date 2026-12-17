@@ -29,7 +29,8 @@
 //! `phase` (`commentary` or `final_answer`), `status` and exact `arguments` have no field of their own. A block
 //! sent back in a later request is that item again, exactly as received, while the block still says what the
 //! item says; the API drops reasoning without a word when the items before it changed. A block without its
-//! item (one rebuilt from an Inspect log, which keeps only text, calls and thinking) is written as a new item.
+//! item (a message Inspect wrote, a promoted eval's history) is written as a new item. A message mirage
+//! recorded keeps its items (`mirage_eval::convert`), and [`block`] gives each its block again.
 //!
 //! # Stop reasons, and the two layers
 //!
@@ -61,7 +62,7 @@ mod stream;
 
 pub use client::{API_URL, Client, ClientConfig};
 pub use request::body;
-pub use response::reply;
+pub use response::{block, reply};
 pub use stream::Accumulator;
 
 /// The key a text or `tool_use` block's `extra` keeps its output item under.

@@ -40,8 +40,9 @@ pub fn reply(response: &Value, request_model: &str) -> Result<Response, Error> {
     })
 }
 
-/// One output item as a content block.
-fn block(item: &Value) -> ContentBlock {
+/// One output item as a content block: what [`reply`] makes of each of a response's items, and what gives an
+/// item kept elsewhere (a log, a chat file) its block again.
+pub fn block(item: &Value) -> ContentBlock {
     let kept = || Map::from_iter([(ITEM.to_owned(), item.clone())]);
     match item["type"].as_str() {
         Some("message") => ContentBlock::Text(TextBlock { text: message_text(item), extra: kept() }),

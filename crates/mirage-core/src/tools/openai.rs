@@ -115,6 +115,15 @@ pub struct Browser {
     opened: BTreeMap<String, String>,
 }
 
+impl Browser {
+    /// Moves the call counter on to `calls` when it is behind. A conversation can hold calls this
+    /// state never saw (a chat turn that failed after calling left none), and counting on from
+    /// them keeps the next call's ids from naming again what an earlier call's ids named.
+    pub fn continue_from(&mut self, calls: u32) {
+        self.calls = self.calls.max(calls);
+    }
+}
+
 /// What separates a call's answers: eighty dashes and a newline.
 const SEPARATOR: &str = "--------------------------------------------------------------------------------\n";
 /// What a call with no command gets.
