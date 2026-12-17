@@ -375,19 +375,33 @@ fn arm_by_name_uses_the_one_reading_and_refuses_several_or_none() {
     seen(&served, "alpha", None);
     let both = cli(&["--session", "alpha"]);
     assert_eq!(both.code, 1);
-    assert_eq!(both.stderr, "Error: alpha could name connection alpha (--connection alpha), or conversation alpha on c (--conversation alpha --on c); say which\n");
+    // The flags are spelled for this platform's shell: PowerShell quotes every value.
+    let q = |value: &str| mirage_gateway::clientenv::Shell::native().quote(value);
+    let (alpha, twice_id, never_id, c, d, e, f) = (q("alpha"), q("twice"), q("never"), q("c"), q("d"), q("e"), q("f"));
+    assert_eq!(both.stderr, format!("Error: alpha could name connection alpha (--connection {alpha}), or conversation alpha on c (--conversation {alpha} --on {c}); say which\n"));
     seen(&served, "d", Some("alpha"));
     let three = cli(&["--session", "alpha"]);
-    assert!(three.stderr.contains("or conversation alpha on c (--conversation alpha --on c), or conversation alpha on d (--conversation alpha --on d); say which"), "{}", three.stderr);
+    assert!(
+        three.stderr.contains(&format!("or conversation alpha on c (--conversation {alpha} --on {c}), or conversation alpha on d (--conversation {alpha} --on {d}); say which")),
+        "{}",
+        three.stderr
+    );
 
     seen(&served, "e", Some("twice"));
     seen(&served, "f", Some("twice"));
     let twice = cli(&["--session", "twice"]);
-    assert!(twice.stderr.contains("twice could name conversation twice on e (--conversation twice --on e), or conversation twice on f (--conversation twice --on f)"), "{}", twice.stderr);
+    assert!(
+        twice.stderr.contains(&format!("twice could name conversation twice on e (--conversation {twice_id} --on {e}), or conversation twice on f (--conversation {twice_id} --on {f})")),
+        "{}",
+        twice.stderr
+    );
 
     let never = cli(&["--session", "never"]);
     assert_eq!(never.code, 1);
-    assert_eq!(never.stderr, "Error: the gateway has seen nothing called never, so it can't tell a connection from a conversation; say which: --connection never or --conversation never\n");
+    assert_eq!(
+        never.stderr,
+        format!("Error: the gateway has seen nothing called never, so it can't tell a connection from a conversation; say which: --connection {never_id} or --conversation {never_id}\n")
+    );
 
     // A kind is taken as given, seen or not.
     assert_eq!(armed_for(&cli(&["--connection", "alpha"]).ok().stdout), "connection alpha");
