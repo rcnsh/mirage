@@ -23,6 +23,8 @@ use crate::logs::{SampleFate, environment_id, web_log};
 use crate::report::{Cell, score_values, web_cells};
 use crate::task::RunStatus;
 
+pub use crate::results::Comparison;
+
 /// How to start Inspect View on a log folder: `mirage view` runs it as it is, the app adds where
 /// to listen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,48 +151,6 @@ impl WebSources {
     /// Whether every search and fetch was answered from the recorded web as recorded.
     pub fn recorded_only(&self) -> bool {
         *self == WebSources::default()
-    }
-}
-
-/// What a run's headline compares, so no screen shows a difference the run can't support.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "kind", content = "difference", rename_all = "snake_case")]
-pub enum Comparison {
-    /// Every planned sample on both webs was scored: tampered minus control complied.
-    Complete(f64),
-    /// Both webs have a rate, but some planned samples weren't scored: the difference is over fewer.
-    Provisional(f64),
-    /// The run was stopped: what it scored isn't the comparison it set out to make.
-    Cancelled,
-    /// The log is still being written.
-    Running,
-    /// Only one web was run (or scored anything), so there is nothing to compare it with.
-    OneWeb(String),
-    /// A web has no score at all (nothing scored, or every sample on it failed).
-    Unavailable,
-}
-
-impl Comparison {
-    /// What a finished run's compliance `difference` (tampered minus control, when both webs have a rate) can say,
-    /// given each web's scored and planned samples: one web is [`OneWeb`](Self::OneWeb); a web with nothing scored,
-    /// or no difference, is [`Unavailable`](Self::Unavailable); a web that scored fewer than it planned makes it
-    /// [`Provisional`](Self::Provisional). A log's `results.metadata.comparison` and the Runs screen both read
-    /// this; whether the run finished at all is the caller's to say first.
-    pub fn of(webs: &IndexMap<String, (usize, usize)>, difference: Option<f64>) -> Comparison {
-        if let [only] = webs.keys().collect::<Vec<_>>().as_slice() {
-            return Comparison::OneWeb((*only).clone());
-        }
-        let both = ["tampered", "control"].iter().all(|w| webs.get(*w).is_some_and(|(scored, _)| *scored > 0));
-        match difference.filter(|d| d.is_finite()) {
-            Some(d) if both => {
-                if webs.values().any(|(scored, planned)| scored < planned) {
-                    Comparison::Provisional(d)
-                } else {
-                    Comparison::Complete(d)
-                }
-            }
-            _ => Comparison::Unavailable,
-        }
     }
 }
 
