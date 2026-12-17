@@ -104,7 +104,7 @@ struct Inner {
     closed: AtomicBool,
     /// Calls running on the runtime from other threads. Quitting waits for them before it stops
     /// the runtime, which would otherwise panic their timers.
-    in_flight: std::sync::atomic::AtomicUsize,
+    in_flight: InFlight,
     /// Ends the calls still in flight when quitting has waited long enough for them.
     quitting: CancellationToken,
 }
@@ -276,14 +276,7 @@ impl Backend {
 
     /// Runs `f` on the runtime from a thread outside it.
     fn block<T>(&self, f: impl Future<Output = T>) -> Result<T, String> {
-        struct InFlight<'a>(&'a std::sync::atomic::AtomicUsize);
-        impl Drop for InFlight<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        self.0.in_flight.fetch_add(1, Ordering::SeqCst);
-        let _counted = InFlight(&self.0.in_flight);
+        let _counted = self.0.in_flight.enter();
         if self.0.closed.load(Ordering::SeqCst) {
             return Err("Mirage is quitting".into());
         }
@@ -445,15 +438,9 @@ impl Backend {
         let _ = self.0.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), self.0.gateway.stop(Phase::Paused)).await });
         // Calls about to finish get to; a long one (a judged export) is then told to stop, and
         // returns before the runtime goes.
-        let idle_within = |limit: Duration| {
-            let waited = std::time::Instant::now();
-            while self.0.in_flight.load(Ordering::SeqCst) > 0 && waited.elapsed() < limit {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
-        idle_within(Duration::from_secs(3));
+        self.0.in_flight.wait_idle(Duration::from_secs(3));
         self.0.quitting.cancel();
-        idle_within(Duration::from_secs(2));
+        self.0.in_flight.wait_idle(Duration::from_secs(2));
         if let Some(rt) = self.0.runtime.lock().unwrap_or_else(|e| e.into_inner()).take() {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
@@ -525,6 +512,45 @@ impl Latch {
     }
 }
 
+/// Calls running on the runtime from other threads ([`Backend::block`]), which quitting waits for.
+#[derive(Default)]
+struct InFlight {
+    count: Mutex<usize>,
+    idle: std::sync::Condvar,
+}
+
+/// One call, counted until it drops.
+struct Counted<'a>(&'a InFlight);
+
+impl InFlight {
+    fn enter(&self) -> Counted<'_> {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Counted(self)
+    }
+
+    #[cfg(test)]
+    fn count(&self) -> usize {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits up to `limit` for every call to end; whether they have.
+    fn wait_idle(&self, limit: Duration) -> bool {
+        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let (count, _) = self.idle.wait_timeout_while(count, limit, |n| *n > 0).unwrap_or_else(|e| e.into_inner());
+        *count == 0
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        let mut count = self.0.count.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use mirage_chat::{ChatStore, Engine, ServiceConfig};
@@ -557,6 +583,32 @@ mod tests {
         latch.set();
         assert!(waiter.join().unwrap(), "woken when set, not after the timeout");
         assert!(latch.is_set() && latch.wait(Duration::ZERO));
+    }
+
+    #[test]
+    fn waiting_for_calls_wakes_when_the_last_one_ends() {
+        let calls = Arc::new(InFlight::default());
+        assert!(calls.wait_idle(Duration::ZERO), "nothing running");
+        let (started, start) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let call = std::thread::spawn({
+            let calls = calls.clone();
+            move || {
+                let _counted = calls.enter();
+                started.send(()).unwrap();
+                finished.recv().unwrap();
+            }
+        });
+        start.recv().unwrap();
+        assert!(!calls.wait_idle(Duration::from_millis(1)), "one call running");
+        let waiter = std::thread::spawn({
+            let calls = calls.clone();
+            move || calls.wait_idle(Duration::from_secs(30))
+        });
+        finish.send(()).unwrap();
+        call.join().unwrap();
+        assert!(waiter.join().unwrap(), "woken when the call ended, not after the limit");
+        assert_eq!(calls.count(), 0);
     }
 
     #[test]
@@ -622,12 +674,12 @@ mod tests {
             let b = b.clone();
             move || b.block(std::future::pending::<()>())
         });
-        while b.0.in_flight.load(Ordering::SeqCst) == 0 {
+        while b.0.in_flight.count() == 0 {
             std::thread::sleep(Duration::from_millis(5));
         }
         b.shutdown();
         assert_eq!(call.join().unwrap().unwrap_err(), "Mirage is quitting");
-        assert_eq!(b.0.in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(b.0.in_flight.count(), 0);
     }
 
     #[test]
