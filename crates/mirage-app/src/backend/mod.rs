@@ -956,6 +956,7 @@ mod tests {
             let why = moved.unwrap_err();
             assert!(why.starts_with("can't find Mirage's executable: "), "{why}");
         }
+        assert!(!b.mirage_command().contains("mirage-app") && b.env_command().ends_with("mirage claude"), "the commands to copy stop naming where it was: {}", b.env_command());
         b.shutdown();
     }
 

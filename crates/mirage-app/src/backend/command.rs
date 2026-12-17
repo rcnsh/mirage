@@ -39,12 +39,18 @@ impl Backend {
     }
 
     pub(super) fn refresh_program(&self) {
-        write(&self.0.program, mirage_program(&self.env(), self.executable().ok().as_deref()));
+        write(&self.0.program, mirage_program(&self.env(), resolved(&self.0.executable).ok().as_deref()));
     }
 
     /// This app's executable as it is now, links resolved: what the `mirage` link points at.
+    /// When it can't be found (the app was moved while it runs), the commands the app gives to
+    /// copy stop naming where it was.
     fn executable(&self) -> Result<PathBuf, String> {
-        resolved(&self.0.executable)
+        let found = resolved(&self.0.executable);
+        if found.is_err() {
+            self.refresh_program();
+        }
+        found
     }
 
     /// Whether `mirage` is installed at `cli_link::link()`, and what a terminal runs.
