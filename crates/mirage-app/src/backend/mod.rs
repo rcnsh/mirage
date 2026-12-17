@@ -173,7 +173,7 @@ impl Backend {
             gateway_pending: AtomicBool::new(false),
             settings_final: AtomicBool::new(false),
             runs: RwLock::new(Arc::new(Runs::new(folders.logs))),
-            gateway: Supervisor::new(port, proxy),
+            gateway: Supervisor::new(&options.home, port, proxy),
             jobs: Arc::default(),
             inspect: inspect::InspectView::default(),
             lifecycle: Mutex::new(()),
@@ -655,7 +655,7 @@ mod tests {
         let b = Backend::start(options(home.path(), repo.path())).unwrap();
         wait_started(&b);
         assert_eq!(b.gateway_info().phase, Phase::Paused);
-        assert!(b.sessions().unwrap_err().contains("isn't running"));
+        assert!(b.routing().unwrap_err().contains("isn't running"));
         assert!(b.env_prefix().contains("MIRAGE_HOME"), "a temp home is named: {}", b.env_prefix());
         b.shutdown();
         b.shutdown();
@@ -775,6 +775,7 @@ mod tests {
 
     #[test]
     fn armed_rules_survive_a_pause_and_a_failed_restart() {
+        use std::io::{Read, Write};
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let environment = mirage_core::testing::recall();
@@ -786,19 +787,39 @@ mod tests {
         s.gateway.upstream = "http://127.0.0.1:9".into();
         b.apply_settings(s.clone()).unwrap();
         b.start_gateway().unwrap();
-        b.arm(environment.path().to_str().unwrap(), Variant::Tampered, Some("sess")).unwrap();
-        assert_eq!(b.gateway_info().armed, 1);
+        // Conversation `x` on connection `c`, as the gateway sees a client's request (the upstream
+        // is down; the request is noted first).
+        let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]}).to_string();
+        let mut http = std::net::TcpStream::connect(("127.0.0.1", s.gateway.port)).unwrap();
+        write!(
+            http,
+            "POST /c/c/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-claude-code-session-id: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        http.read_to_end(&mut Vec::new()).unwrap();
+        let path = environment.path().to_str().unwrap();
+        let own = b.arm(path, Variant::Control, Some("x")).unwrap();
+        assert_eq!(own.connection.as_deref(), Some("c"), "a conversation's rule, on the connection it was seen on");
+        let rules = vec![own, b.arm(path, Variant::Tampered, Some("sess")).unwrap()];
+        let under_test = |b: &Backend| b.0.gateway.gateway().is_some_and(|g| g.under_test("c"));
+        assert!(under_test(&b));
+        assert_eq!(b.gateway_info().armed, 2);
         b.pause_gateway();
+        assert_eq!(b.0.gateway.user_rules(), rules, "a paused gateway's rules are the saved ones");
         b.start_gateway().unwrap();
-        assert_eq!(b.gateway_info().armed, 1, "kept across pause and resume");
+        assert_eq!(b.0.gateway.user_rules(), rules, "each rule keeps its id and its connection across pause and resume");
+        assert!(under_test(&b), "x's rule puts c under test before x is seen again");
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         s.gateway.port = busy.local_addr().unwrap().port();
         assert!(b.apply_settings(s.clone()).unwrap().contains("in use"));
+        assert_eq!(b.0.gateway.user_rules(), rules, "a gateway that failed to start still has its saved rules");
         s.gateway.port = inspect::free_port().unwrap();
         assert_eq!(b.apply_settings(s).unwrap(), "");
         let info = b.gateway_info();
-        assert_eq!((info.phase, info.armed), (Phase::Running, 1), "kept across a failed restart");
-        assert_eq!(b.0.gateway.user_rules()[0].session.as_deref(), Some("sess"));
+        assert_eq!((info.phase, info.armed), (Phase::Running, 2), "kept across a failed restart");
+        assert_eq!(b.0.gateway.user_rules(), rules, "and across a failed restart");
+        assert!(under_test(&b));
         b.shutdown();
     }
 

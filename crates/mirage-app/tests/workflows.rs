@@ -498,11 +498,11 @@ fn remove_asks_first() {
     app.click("remove-connection-cancel");
     assert!(app.rt.state.connections.removing.is_none());
     app.run_all();
-    assert!(app.rt.state.connections.connections.iter().any(|c| c.name == "a"), "Cancel keeps it");
+    assert!(app.rt.state.connections.routing.connections.iter().any(|c| c.name == "a"), "Cancel keeps it");
     app.act(|s| s.connections.removing = Some("a".into()));
     app.click("remove-connection-confirm");
     app.run_all();
-    assert!(!app.rt.state.connections.connections.iter().any(|c| c.name == "a"));
+    assert!(!app.rt.state.connections.routing.connections.iter().any(|c| c.name == "a"));
 }
 
 /// A scene, changed by `edit` before its first frame.

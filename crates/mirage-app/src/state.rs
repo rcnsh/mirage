@@ -143,18 +143,15 @@ pub struct ChatScreen {
     pub new_open: bool,
 }
 
-/// The connection list's entry for clients that name no connection: a rule there arms every session.
+/// The connection list's entry for clients that name no connection: a rule there is the default rule.
 pub const EVERY_CLIENT: &str = "";
 
 pub struct ConnectionsScreen {
     pub status: Option<GatewayStatus>,
-    pub connections: Vec<ConnectionRow>,
-    /// Every rule armed, to tell a conversation's own environment from its connection's.
-    pub rules: Vec<Rule>,
-    /// The rule that arms every session, if any.
-    pub everyone: Option<Rule>,
-    /// Sessions that came in on no connection, most recent first.
-    pub loose: Vec<SessionRow>,
+    /// What the gateway routes, as one read of it gave it: the default rule, each connection
+    /// with its conversations, and the conversations on no connection, every conversation with
+    /// the rule it reads and that rule's tier.
+    pub routing: RoutingView,
     /// The connection shown ([`EVERY_CLIENT`] for clients with none).
     pub selected: Option<String>,
     /// The connection header's ⋯ menu.
@@ -366,10 +363,7 @@ impl State {
             },
             connections: ConnectionsScreen {
                 status: None,
-                connections: Vec::new(),
-                rules: Vec::new(),
-                everyone: None,
-                loose: Vec::new(),
+                routing: RoutingView::default(),
                 selected: None,
                 actions: MenuState::default(),
                 conversation: None,

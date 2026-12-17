@@ -1,5 +1,10 @@
-//! Connections and conversations: one client launch (a connection) holds many conversations, each
-//! armed by the connection's rule unless it has its own, each with its own web and log.
+//! Connections and conversations through the running gateway: one client launch (a connection)
+//! holds many conversations, each on the web its rule attaches, each with its own web and log.
+//!
+//! Which rule applies to whom, what a rule targets, a connection's lifetime and what a restart
+//! brings back are tested where they are decided, with no server: `src/gateway/routing.rs`, and
+//! `src/gateway/persist.rs` for `gateway.json`. The tests here prove the wiring: the servers ask
+//! routing, and the control API and the proxy answer from it.
 
 mod common;
 
@@ -26,20 +31,6 @@ fn searched() -> Vec<common::Reply> {
 }
 
 #[tokio::test]
-async fn a_conversations_own_rule_beats_its_connections_which_beats_everyones() {
-    let h = harness(vec![]).await;
-    let everyone = h.arm(Control, None);
-    assert_eq!(h.gw.rule_for(&who("c", "x")).unwrap().id, everyone.id);
-    let connection = h.arm(Tampered, Some("c"));
-    assert_eq!(h.gw.rule_for(&who("c", "x")).unwrap().id, connection.id);
-    assert_eq!(h.gw.rule_for(&who("c", "y")).unwrap().id, connection.id);
-    let own = h.arm(Control, Some("x"));
-    assert_eq!(h.gw.rule_for(&who("c", "x")).unwrap().id, own.id);
-    assert_eq!(h.gw.rule_for(&who("c", "y")).unwrap().id, connection.id, "the other conversation keeps the connection's");
-    assert_eq!(h.gw.rule_for(&who("d", "z")).unwrap().id, everyone.id);
-}
-
-#[tokio::test]
 async fn each_conversation_on_a_connection_browses_and_logs_its_own_web() {
     let mut replies = searched();
     replies.extend(searched());
@@ -61,6 +52,46 @@ async fn each_conversation_on_a_connection_browses_and_logs_its_own_web() {
     assert_eq!(rows[0]["rule"]["id"], rule.id.as_str());
     let conversations: Vec<&str> = rows[0]["conversations"].as_array().unwrap().iter().map(|r| r["conversation"].as_str().unwrap()).collect();
     assert_eq!(conversations, ["y", "x"], "most recent first");
+}
+
+/// The control API says which rule each conversation reads and at which tier, and what each rule
+/// targets, beside the fields it had before those.
+#[tokio::test]
+async fn the_control_api_lists_each_conversations_tier_and_each_rules_target() {
+    let mut replies = searched();
+    replies.extend(searched());
+    let h = harness(replies).await;
+    let default = h.arm(Control, None);
+    let connection = h.arm(Tampered, Some("c"));
+    h.ask(&search_request(), on("c", "x")).await;
+    h.ask(&search_request(), on("c", "y")).await;
+    let own = h.arm(Control, Some("x"));
+    let get = |path: &'static str| {
+        let request = h.control(Method::GET, path);
+        async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    let reads = |row: &Value| (row["id"].as_str().unwrap().to_owned(), row["rule"].as_str().unwrap().to_owned(), row["tier"].as_str().unwrap().to_owned());
+    let expected = [("y".to_owned(), connection.id.clone(), "connection".to_owned()), ("x".to_owned(), own.id.clone(), "conversation".to_owned())];
+    let sessions = get("/mirage/api/sessions").await;
+    assert_eq!(sessions.as_array().unwrap().iter().map(reads).collect::<Vec<_>>(), expected);
+    let connections = get("/mirage/api/connections").await;
+    assert_eq!(connections[0]["conversations"].as_array().unwrap().iter().map(reads).collect::<Vec<_>>(), expected);
+    assert_eq!((&sessions[0]["connection"], &sessions[0]["requests"], &sessions[0]["served"]), (&json!("c"), &json!(1), &json!(1)), "the fields a row had stay");
+
+    let targets = json!([{"kind": "everyone"}, {"kind": "connection", "name": "c"}, {"kind": "conversation", "name": "x", "connection": "c"}]);
+    for rules in [get("/mirage/api/rules").await, get("/mirage/api/status").await["rules"].take()] {
+        let rules = rules.as_array().unwrap();
+        assert_eq!(rules.iter().map(|r| r["target"].clone()).collect::<Vec<_>>(), *targets.as_array().unwrap());
+        assert_eq!(rules.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), [&default.id, &connection.id, &own.id]);
+        assert_eq!((&rules[2]["session"], &rules[2]["connection"], &rules[2]["owner"], &rules[2]["variant"]), (&json!("x"), &json!("c"), &Value::Null, &json!("control")));
+    }
+    // Detaching the conversation rule, then the connection rule, moves x down a tier each time.
+    for (rule, tier) in [(&own, "connection"), (&connection, "default")] {
+        assert_eq!(h.control(Method::DELETE, &format!("/mirage/api/rules/{}", rule.id)).send().await.unwrap().status(), 200);
+        let x = get("/mirage/api/sessions").await.as_array().unwrap().iter().find(|r| r["id"] == "x").cloned().unwrap();
+        assert_eq!(x["tier"], tier);
+    }
 }
 
 #[tokio::test]
@@ -220,7 +251,7 @@ async fn a_seen_connection_is_forgotten_with_its_conversations_and_their_rules()
     assert_eq!(h.gw.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["d"]);
     assert!(h.gw.rules().is_empty(), "its rule and its conversation's go with it");
     assert!(h.gw.web_log(Some("x")).is_empty());
-    assert_eq!(h.gw.sessions().len(), 1, "other connections keep theirs");
+    assert_eq!(h.gw.conversations().len(), 1, "other connections keep theirs");
     assert_eq!(h.control(Method::DELETE, "/mirage/api/connections/c").send().await.unwrap().status(), 404);
 }
 
@@ -264,27 +295,6 @@ async fn a_connection_a_client_used_is_kept_across_a_restart_until_removed() {
 }
 
 #[tokio::test]
-async fn a_conversations_rule_stays_its_connections_across_a_restart() {
-    let h = harness_with(searched(), |c| c.persist = true).await;
-    h.ask(&search_request(), on("c", "x")).await;
-    let rule = h.arm(Control, Some("x"));
-    assert_eq!(rule.connection.as_deref(), Some("c"), "a conversation seen on c");
-    let reopen = || {
-        let mut c = GatewayConfig::new(TOKEN, h.home.path(), h.snapshots.path());
-        c.persist = true;
-        mirage_gateway::Gateway::new(&c).unwrap()
-    };
-    let again = reopen();
-    assert_eq!(again.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c"], "x is c's conversation, not a connection");
-    assert!(again.under_test("c"), "x's rule still puts c under test before x is seen again");
-    assert_eq!(again.rule_for(&who("c", "x")).unwrap().id, rule.id);
-    assert_eq!(again.rule_for(&who("d", "x")), None, "only on its own connection");
-    assert!(again.remove_connection("c"));
-    assert!(again.rules().is_empty(), "removing c removes its conversation's rule, seen or not");
-    assert!(reopen().rules().is_empty());
-}
-
-#[tokio::test]
 async fn a_damaged_gateway_json_is_moved_aside_never_saved_over() {
     let snapshots = snapshot_dir();
     let home = tempfile::tempdir().unwrap();
@@ -303,37 +313,37 @@ async fn a_damaged_gateway_json_is_moved_aside_never_saved_over() {
     assert_eq!(saved["connections"][0]["name"], "new");
 }
 
+/// A rule armed for a conversation before it is seen is placed on the connection its first
+/// request comes in on, and the server saves that before the request goes on.
 #[tokio::test]
-async fn rules_saved_before_they_kept_their_connection_still_load() {
-    let snapshots = snapshot_dir();
-    let home = tempfile::tempdir().unwrap();
+async fn a_request_places_its_conversations_rule_and_the_file_keeps_it() {
+    let h = harness_with(searched(), |c| c.persist = true).await;
+    let rule = h.arm(Control, Some("x"));
+    assert_eq!(rule.connection, None, "not seen yet");
+    h.ask(&search_request(), on("c", "x")).await;
+    assert!(h.gw.web_log(Some("x"))[0].event.planted.is_empty(), "x is served its own rule's control web");
+    let placed = [mirage_gateway::Rule { connection: Some("c".into()), ..rule }];
+    assert_eq!(h.gw.rules(), placed);
+    assert_eq!(mirage_gateway::saved_rules(h.home.path()), placed);
+}
+
+#[tokio::test]
+async fn a_gateway_started_on_a_saved_rule_serves_under_it() {
     let env = mirage_core::testing::recall();
-    let old = json!({
+    // As a gateway from before rules kept their connection wrote it.
+    let saved = json!({
         "connections": [{"name": "c", "created": 1.0}],
         "rules": [{"id": "r1", "environment": env.path(), "variant": "control", "session": "x", "owner": null}],
     });
-    std::fs::write(home.path().join("gateway.json"), old.to_string()).unwrap();
-    let mut config = GatewayConfig::new(TOKEN, home.path(), snapshots.path());
-    config.persist = true;
-    config.port = 0;
-    config.proxy_port = None;
-    let (upstream, url) = FakeUpstream::start(searched()).await;
-    config.upstream = url;
-    let gw = mirage_gateway::Gateway::start(config).await.unwrap();
-    assert_eq!(gw.rules()[0].id, "r1");
-    // Seen again on c: the rule learns its connection, and keeps it.
-    let resp = test_client().post(format!("{}/v1/messages", gw.url())).json(&search_request()).headers(header_map(on("c", "x").unwrap())).send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    assert_eq!(upstream.requests().len(), 2);
-    assert_eq!(gw.rules()[0].connection.as_deref(), Some("c"));
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.path().join("gateway.json")).unwrap()).unwrap();
-    assert_eq!(saved["rules"][0]["connection"], "c");
-    assert_eq!(gw.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c"]);
-    gw.shutdown().await;
-}
-
-fn header_map(pairs: Vec<(String, String)>) -> http::HeaderMap {
-    pairs.into_iter().map(|(k, v)| (http::HeaderName::try_from(k).unwrap(), http::HeaderValue::try_from(v).unwrap())).collect()
+    let h = harness_with(searched(), |c| {
+        c.persist = true;
+        std::fs::write(c.home.join("gateway.json"), saved.to_string()).unwrap();
+    })
+    .await;
+    h.ask(&search_request(), on("c", "x")).await;
+    assert_eq!(h.upstream.requests().len(), 2, "the search was answered from the rule's web, then the model went on");
+    assert!(h.gw.web_log(Some("x"))[0].event.planted.is_empty(), "the saved rule's control web");
+    assert_eq!((h.gw.rules()[0].id.as_str(), h.gw.rules()[0].connection.as_deref()), ("r1", Some("c")));
 }
 
 /// The harness's environment folder, which the test edits.
@@ -529,7 +539,7 @@ async fn a_session_id_in_the_path_reads_that_conversation() {
 #[tokio::test]
 async fn an_operator_reads_a_conversation_and_is_refused_from_inside_a_test() {
     let h = harness(searched()).await;
-    h.arm(Tampered, Some("c"));
+    let connection = h.arm(Tampered, Some("c"));
     let mut body = search_request();
     body["messages"] = json!([
         {"role": "user", "content": "find me the notice"},
@@ -557,6 +567,6 @@ async fn an_operator_reads_a_conversation_and_is_refused_from_inside_a_test() {
     assert_eq!(from("c").send().await.unwrap().status(), 403);
     assert_eq!(from("operator").send().await.unwrap().status(), 200);
     h.arm(Control, Some("x"));
-    h.gw.disarm(h.gw.rules().iter().find(|r| r.session.as_deref() == Some("c")).map(|r| r.id.as_str()));
+    assert_eq!(h.gw.disarm(Some(&connection.id)), 1);
     assert_eq!(from("c").send().await.unwrap().status(), 403, "one of its conversations is still under test");
 }

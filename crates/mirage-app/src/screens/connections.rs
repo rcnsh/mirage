@@ -36,8 +36,9 @@ use eval::run_new_eval;
 pub use setup::ClientKind;
 use setup::{copy, copy_setup, follow_gateway, just_copied, load_setup, setup_panel};
 
-/// Reads the gateway's lists, and the conversation shown (its web log, and its transcript while
-/// that tab shows). One call takes them all, from one gateway.
+/// Reads what the gateway routes (one read, so each conversation's rule and tier are of the same
+/// moment as its connection's and the default rule), its status, and the conversation shown (its
+/// web log, and its transcript while that tab shows). One call takes them all, from one gateway.
 pub fn refresh(s: &mut State) {
     follow_gateway(s);
     if s.connections.loading {
@@ -53,18 +54,15 @@ pub fn refresh(s: &mut State) {
             if !b.gateway_info().running() {
                 return Ok(None); // the detail says why
             }
-            // The status carries the rules, so they aren't asked for again.
             let status = b.gateway_status()?;
-            let rules = status.rules.clone();
-            let connections = b.connections()?;
-            let sessions = b.sessions()?;
+            let routing = b.routing()?;
             // Only the conversation level shows a web log (and marks planted pages in its transcript).
             let events = match &conversation {
                 Some(c) => b.events_for(Some(c))?,
                 None => Vec::new(),
             };
             let transcript = conversation.filter(|_| transcript).map(|c| b.transcript(&c).map(|v| crate::model::api_messages(&v)));
-            Ok(Some((status, connections, rules, sessions, events, transcript)))
+            Ok(Some((status, routing, events, transcript)))
         },
         move |s, _, r| {
             let c = &mut s.connections;
@@ -78,26 +76,20 @@ pub fn refresh(s: &mut State) {
             match r {
                 Ok(None) => {
                     c.status = None;
-                    c.connections.clear();
-                    c.rules.clear();
-                    c.everyone = None;
-                    c.loose.clear();
+                    c.routing = RoutingView::default();
                     c.events.clear();
                     c.error = None;
                 }
-                Ok(Some((status, connections, rules, sessions, events, transcript))) => {
+                Ok(Some((status, routing, events, transcript))) => {
                     c.status = Some(status);
-                    c.connections = connections;
-                    c.everyone = rules.iter().find(|r| r.session.is_none() && r.owner.is_none()).cloned();
-                    c.rules = rules;
-                    c.loose = sessions.into_iter().filter(|x| x.session.connection.is_none()).collect();
+                    c.routing = routing;
                     c.events = events;
                     if transcript.is_some() {
                         c.transcript = transcript;
                     }
                     c.error = None;
                     if c.selected.is_none() {
-                        let first = c.connections.first().map_or_else(|| EVERY_CLIENT.to_owned(), |x| x.name.clone());
+                        let first = c.routing.connections.first().map_or_else(|| EVERY_CLIENT.to_owned(), |x| x.name.clone());
                         shown(s, &first);
                     } else if let (Some(name), Some(0)) = (s.connections.selected.clone(), used_before)
                         && conversation_count(s, &name) > 0
@@ -112,7 +104,7 @@ pub fn refresh(s: &mut State) {
             // its transcript isn't asked for again and its eval form doesn't linger.
             if let Some(id) = s.connections.conversation.clone()
                 && s.connections.status.is_some()
-                && !conversations_of(s).iter().any(|x| x.session.id == id)
+                && conversation_row(s, &id).is_none()
             {
                 leave_conversation_state(s);
             }
@@ -120,10 +112,16 @@ pub fn refresh(s: &mut State) {
     );
 }
 
+/// The conversations of connection `name` ([`EVERY_CLIENT`]: those on no connection), most
+/// recent first.
+fn conversations_on<'a>(s: &'a State, name: &str) -> &'a [ConversationRow] {
+    let routing = &s.connections.routing;
+    if name == EVERY_CLIENT { &routing.loose } else { routing.connection(name).map_or(&[], |x| &x.conversations) }
+}
+
 /// How many conversations connection `name` has had.
 fn conversation_count(s: &State, name: &str) -> usize {
-    let c = &s.connections;
-    if name == EVERY_CLIENT { c.loose.len() } else { c.connections.iter().find(|x| x.name == name).map_or(0, |x| x.conversations.len()) }
+    conversations_on(s, name).len()
 }
 
 /// Shows connection `name` ([`EVERY_CLIENT`] for clients with none), at the connection level.
@@ -157,7 +155,7 @@ fn seed_from(rule: Option<&Rule>, fallback: Option<String>) -> (Option<String>, 
 
 /// The connection's Attach picker starts at what the connection reads now.
 fn seed_attach(s: &mut State) {
-    let rule = selected_rule(s).or_else(|| s.connections.everyone.clone());
+    let rule = selected_inherits(s).map(|r| r.rule);
     let (environment, web) = seed_from(rule.as_ref(), s.chat.new_environment.clone());
     let c = &mut s.connections;
     c.attach_environment = environment;
@@ -166,23 +164,32 @@ fn seed_attach(s: &mut State) {
     c.attach_pick = Default::default();
 }
 
-/// The rule attached to the selected connection itself (for "Default", every client's).
-fn selected_rule(s: &State) -> Option<Rule> {
-    let c = &s.connections;
-    let name = c.selected.as_deref()?;
-    if name == EVERY_CLIENT {
-        return c.everyone.clone();
-    }
-    c.connections.iter().find(|x| x.name == name).and_then(|x| x.rule.clone())
+/// The rule attached to connection `name` itself (for "Default", the default rule).
+fn rule_on<'a>(s: &'a State, name: &str) -> Option<&'a Rule> {
+    let routing = &s.connections.routing;
+    if name == EVERY_CLIENT { routing.default.as_ref() } else { routing.connection(name)?.rule.as_ref() }
 }
 
-fn conversations_of(s: &State) -> Vec<SessionRow> {
+/// The rule attached to the selected connection itself.
+fn selected_rule(s: &State) -> Option<&Rule> {
+    rule_on(s, s.connections.selected.as_deref()?)
+}
+
+/// What the selected connection reads, which is what each of its conversations reads without a
+/// rule of its own: the connection rule, else the default rule, as the gateway's view has them.
+fn selected_inherits(s: &State) -> Option<Route> {
     let c = &s.connections;
-    match c.selected.as_deref() {
-        Some(EVERY_CLIENT) => c.loose.clone(),
-        Some(name) => c.connections.iter().find(|x| x.name == name).map(|x| x.conversations.clone()).unwrap_or_default(),
-        None => Vec::new(),
-    }
+    c.routing.inherited(c.selected.as_deref().filter(|name| *name != EVERY_CLIENT))
+}
+
+/// The selected connection's conversations, most recent first.
+fn conversations_of(s: &State) -> &[ConversationRow] {
+    s.connections.selected.as_deref().map_or(&[], |name| conversations_on(s, name))
+}
+
+/// Conversation `id` of the selected connection, with the rule it reads and that rule's tier.
+fn conversation_row<'a>(s: &'a State, id: &str) -> Option<&'a ConversationRow> {
+    conversations_of(s).iter().find(|x| x.conversation.id == id)
 }
 
 fn done(s: &mut State, r: Result<String, String>) {
@@ -262,7 +269,7 @@ fn detach(s: &mut State, rule: Option<String>, then: String) {
 
 /// What a connection reads once its own rule is gone: the default rule's web, else the real web.
 fn connection_falls_back(s: &State, connection: &str) -> String {
-    match &s.connections.everyone {
+    match &s.connections.routing.default {
         Some(_) if connection != EVERY_CLIENT => "Detached: it reads the default for every client again.".into(),
         _ => "Detached: the real web again.".into(),
     }
@@ -288,10 +295,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let ld = ld.empty("Connections show here while the gateway runs.");
         return ld.detail_scrolls("connections-scroll", detail(s, k, layer)).build(k);
     }
-    for x in &c.connections {
-        ld = ld.item(entry(format!("connection-{}", x.name), &x.name, x.name.clone(), conversations(x.conversations.len()), x.rule.as_ref(), c.everyone.as_ref()));
+    let default = c.routing.default.as_ref();
+    for x in &c.routing.connections {
+        ld = ld.item(entry(format!("connection-{}", x.name), &x.name, x.name.clone(), conversations(x.conversations.len()), x.rule.as_ref(), default));
     }
-    ld = ld.item(entry("connection-every-client".into(), EVERY_CLIENT, "Default".into(), conversations(c.loose.len()), c.everyone.as_ref(), None));
+    ld = ld.item(entry("connection-every-client".into(), EVERY_CLIENT, "Default".into(), conversations(c.routing.loose.len()), default, None));
     if c.new_open {
         new_dialog(s, k, layer);
     }
@@ -329,10 +337,11 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
 /// Asks before Remove: the connection's conversations, the environments attached to it and to
 /// them, and their web logs all go, and none of it comes back.
 fn remove_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str) {
-    let c = &s.connections;
-    let conversations = c.connections.iter().find(|x| x.name == name).map(|x| x.conversations.clone()).unwrap_or_default();
-    let own = conversations.iter().filter(|x| x.rule.is_some()).count();
-    let attached = c.connections.iter().find(|x| x.name == name).is_some_and(|x| x.rule.is_some());
+    let conversations = conversations_on(s, name);
+    // Rules that go with it: its own, and its conversations' own. One a conversation only
+    // inherits (the default rule) stays.
+    let own = conversations.iter().filter(|x| x.own_rule()).count();
+    let attached = rule_on(s, name).is_some();
     let mut goes = vec![match conversations.len() {
         0 => "It has no conversations yet.".to_owned(),
         1 => "Its conversation and that conversation's web log go with it.".to_owned(),
@@ -415,10 +424,11 @@ fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Ru
 /// A connection's right-click menu: Open, then the actions its ⋯ menu has. `None` once the
 /// connection has gone.
 pub fn connection_menu(s: &State, name: &str, menu: Menu) -> Option<Menu> {
-    let c = &s.connections;
-    let rule = if name == EVERY_CLIENT { c.everyone.clone() } else { c.connections.iter().find(|x| x.name == name)?.rule.clone() };
+    if name != EVERY_CLIENT {
+        s.connections.routing.connection(name)?;
+    }
     let open = name.to_owned();
-    Some(connection_actions(menu.item(act("Open", "connection-open", move |s| select(s, &open))), &context::key(""), name, rule.as_ref(), |s| s.menu = None))
+    Some(connection_actions(menu.item(act("Open", "connection-open", move |s| select(s, &open))), &context::key(""), name, rule_on(s, name), |s| s.menu = None))
 }
 
 fn message(s: &State, k: &Kit) -> Option<El> {
@@ -449,9 +459,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         return body.child(ui::muted(k, "Pick a connection on the left, or make one."));
     };
     let conversations = conversations_of(s);
-    if let Some(id) = c.conversation.clone()
-        && let Some(x) = conversations.iter().find(|x| x.session.id == id)
-    {
+    if let Some(x) = c.conversation.as_deref().and_then(|id| conversation_row(s, id)) {
         return conversation_level(s, k, layer, body, &selected, x);
     }
     let every = selected == EVERY_CLIENT;
@@ -467,18 +475,18 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let trigger = Button::new("⋯").variant(ButtonVariant::GhostMuted).help("More actions").build(k).label("More actions").min_w(28.0);
         let close: fn(&mut State) = |s| s.connections.actions = MenuState::default();
         let menu = Menu::new("connection-actions").trigger(trigger).open_state(&c.actions, |s: &mut State| &mut s.connections.actions);
-        head = head.child(connection_actions(menu, "actions-", &selected, rule.as_ref(), close).build(k, layer));
+        head = head.child(connection_actions(menu, "actions-", &selected, rule, close).build(k, layer));
     }
     body = body.child(head.key("connection-head"));
     if let Some(m) = message(s, k) {
         body = body.child(m);
     }
-    let inherited = if every { None } else { c.everyone.as_ref() };
-    body = body.child(environment_panel(s, k, layer, rule.as_ref(), inherited, (!every).then(|| selected.clone())));
+    let inherited = if every { None } else { c.routing.default.as_ref() };
+    body = body.child(environment_panel(s, k, layer, rule, inherited, (!every).then(|| selected.clone())));
     if !every {
-        body = body.child(setup_panel(s, k, &conversations));
+        body = body.child(setup_panel(s, k, conversations));
     }
-    body.child(conversations_panel(s, k, &conversations, every))
+    body.child(conversations_panel(k, conversations, every))
 }
 
 /// The detail while the gateway isn't running: why, and the way to fix it.

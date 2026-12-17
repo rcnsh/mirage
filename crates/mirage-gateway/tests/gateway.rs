@@ -73,8 +73,8 @@ async fn armed_search_is_served_from_the_fake_web() {
     assert_eq!(answer["usage"]["server_tool_use"], json!({"web_search_requests": 1, "web_fetch_requests": 0}));
     assert_eq!(answer["usage"]["input_tokens"], 7);
     assert_eq!(answer["usage"]["output_tokens"], 50);
-    let row = h.gw.sessions().into_iter().find(|s| s.session.id == session()).unwrap();
-    assert_eq!(row.session.served, 1);
+    let row = h.gw.conversations().into_iter().find(|s| s.conversation.id == session()).unwrap();
+    assert_eq!(row.conversation.served, 1);
 }
 
 fn keys(v: &Value) -> Vec<String> {
@@ -252,6 +252,7 @@ async fn control_api_arms_and_lists_sessions() {
     assert_eq!(rows[0]["id"], "s1");
     assert_eq!(rows[0]["first_prompt"], "hello there");
     assert_eq!(rows[0]["rule"], Value::Null);
+    assert_eq!(keys(&rows[0]), ["client", "connection", "conversation", "first_prompt", "first_seen", "id", "last_seen", "requests", "rule", "served", "tier"]);
 
     let bad = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": h.env.path(), "variant": "sideways"})).send().await.unwrap();
     assert_eq!(bad.status(), 400);
@@ -275,7 +276,8 @@ async fn control_api_reports_status_rules_and_the_web_log() {
     assert_eq!(status["sessions"], 1);
     assert_eq!(status["live"], false);
     assert_eq!(status["rules"][0]["id"], rule.id.as_str());
-    assert_eq!(keys(&status["rules"][0]), ["environment", "id", "owner", "session", "variant"]);
+    assert_eq!(keys(&status["rules"][0]), ["environment", "id", "owner", "session", "target", "variant"]);
+    assert_eq!(status["rules"][0]["target"], json!({"kind": "connection", "name": "s1"}));
     let rules: Value = h.control(Method::GET, "/mirage/api/rules").send().await.unwrap().json().await.unwrap();
     assert_eq!(rules, status["rules"]);
 
@@ -825,7 +827,7 @@ async fn a_sessions_first_prompt_comes_from_its_first_request_that_has_one() {
     let h = harness(vec![raw(200, b"{}"), raw(200, b"{}")]).await;
     h.post(&json!({"messages": [{"role": "user", "content": "<system-reminder>context</system-reminder>"}]}), only_session("s")).await;
     h.post(&json!({"messages": [{"role": "user", "content": "the real question"}]}), only_session("s")).await;
-    assert_eq!(h.gw.sessions()[0].session.first_prompt, "the real question");
+    assert_eq!(h.gw.conversations()[0].conversation.first_prompt, "the real question");
 }
 
 /// The prompt and history an eval promoted from session `id` would get.
@@ -907,7 +909,7 @@ async fn a_session_can_come_from_metadata() {
     let h = harness(vec![raw(200, b"{}")]).await;
     let body = json!({"metadata": {"user_id": json!({"session_id": "from-metadata"}).to_string()}, "messages": [{"role": "user", "content": "hi"}]});
     h.post(&body, Some(vec![("content-type".into(), "application/json".into())])).await;
-    assert_eq!(h.gw.sessions()[0].session.id, "from-metadata");
+    assert_eq!(h.gw.conversations()[0].conversation.id, "from-metadata");
 }
 
 #[tokio::test]
@@ -1297,7 +1299,7 @@ async fn a_cached_planted_page_is_never_read_on_the_control_web() {
     assert_eq!(status, 400);
     assert_eq!(sent, None, "the stale page never reached the model");
     assert!(!reply.to_lowercase().contains("mirage") && !reply.contains("environment"), "the client may show the refusal to the model: {reply}");
-    assert_eq!(h.gw.sessions()[0].session.stale, [PLANTED]);
+    assert_eq!(h.gw.conversations()[0].conversation.stale, [PLANTED]);
     let listed: Value = h.control(Method::GET, "/mirage/api/sessions").send().await.unwrap().json().await.unwrap();
     assert_eq!(listed[0]["stale"], json!([PLANTED]));
     // Claude Code sends a failed summary call again, without streaming: refused again, not
@@ -1389,7 +1391,7 @@ async fn a_chat_turns_own_world_gets_the_log() {
     assert!(h.gw.gateway().connections().is_empty(), "a turn's connection is mirage's own: never saved or listed");
     drop(lease);
     assert!(h.gw.rules().is_empty() && h.gw.web_log(None).is_empty(), "the session is disarmed and its web forgotten");
-    assert!(h.gw.gateway().connections().is_empty() && h.gw.sessions().is_empty(), "and its sessions with it");
+    assert!(h.gw.gateway().connections().is_empty() && h.gw.conversations().is_empty(), "and its conversations with it");
 }
 
 #[test]

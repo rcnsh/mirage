@@ -2,7 +2,8 @@
 //! crate's own types where they fit, re-exported here: Runs `mirage_eval::runs`' (`RunRow`,
 //! `RunDetail`, `SampleView`), Jobs the backend's [`JobInfo`], Environments
 //! `mirage_core::library`'s rows, details and page previews, Connections `mirage_gateway`'s
-//! status, connections, conversations ([`SessionRow`]), rules and web log, and the chat list
+//! status, its view of what it routes ([`RoutingView`]: connections, conversations
+//! ([`ConversationRow`]), and the rule and tier each reads) and web log, and the chat list
 //! `mirage_chat`'s [`ChatSummary`].
 //!
 //! A chat is the exception: `mirage_chat` keeps each turn's messages and web log as the JSON its
@@ -19,7 +20,7 @@ pub use crate::backend::jobs::JobInfo;
 pub use mirage_chat::{ChatSummary, Role, Status};
 pub use mirage_core::library::{EnvironmentDetail, EnvironmentRow, PagePreview, PageRow, PageSide};
 pub use mirage_eval::runs::{Comparison, EventView, MessageView, RunDetail, RunRow, RunSummary, SampleLimit, SampleView, WebRates, WebSources};
-pub use mirage_gateway::{ConnectionRow, Rule, SessionRow, Status as GatewayStatus, WebLogEntry};
+pub use mirage_gateway::{ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, Status as GatewayStatus, Tier, WebLogEntry};
 
 /// A chat as the Chat screen shows it: [`mirage_chat::ChatView`] with every turn read for drawing.
 #[derive(Clone, Debug, Default, PartialEq)]

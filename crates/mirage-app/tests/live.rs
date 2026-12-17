@@ -219,7 +219,7 @@ fn removing_a_connection_leaves_no_banner_on_the_next() {
     rt.state.connections.new_name = rune::TextEdit::new("gone-soon");
     rt.click("new-connection");
     rt.frame(DT);
-    wait(&mut rt, "the new connection", 30, |s| s.connections.selected.as_deref() == Some("gone-soon") && s.connections.connections.iter().any(|c| c.name == "gone-soon"));
+    wait(&mut rt, "the new connection", 30, |s| s.connections.selected.as_deref() == Some("gone-soon") && s.connections.routing.connections.iter().any(|c| c.name == "gone-soon"));
 
     rt.frame(DT);
     let (x, y) = rt.find("connection-gone-soon").expect("its row");
@@ -234,7 +234,7 @@ fn removing_a_connection_leaves_no_banner_on_the_next() {
     }
     rt.click("remove-connection-confirm");
     rt.frame(DT);
-    wait(&mut rt, "the connection to go", 30, |s| !s.connections.connections.iter().any(|c| c.name == "gone-soon"));
+    wait(&mut rt, "the connection to go", 30, |s| !s.connections.routing.connections.iter().any(|c| c.name == "gone-soon"));
     for _ in 0..5 {
         rt.frame(DT);
     }

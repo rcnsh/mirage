@@ -8,7 +8,7 @@
 //!
 //! A client names its session in the proxy URL's username (`http://<session>:x@127.0.0.1:8791`;
 //! some clients send credentials only with a password, so give one), which arrives as
-//! `Proxy-Authorization` on the CONNECT. Without one, only a rule that arms every session applies.
+//! `Proxy-Authorization` on the CONNECT. Without one, only the default rule applies.
 //! A planted page is answered before any connection to the site, so a planted host that doesn't
 //! exist needs no DNS lookup.
 

@@ -4,7 +4,7 @@
 use rune::{El, ScrollSpec, Tx, col, row};
 use rune_kit::{Button, ButtonVariant, Kit};
 
-use crate::model::SessionRow;
+use crate::model::ConversationRow;
 use crate::state::{EVERY_CLIENT, State};
 use crate::ui;
 use crate::ui::choice::{self, Choice};
@@ -98,7 +98,7 @@ pub(super) fn copy_setup(s: &mut State, name: String, kind: ClientKind) {
     );
 }
 
-pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[SessionRow]) -> El {
+pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow]) -> El {
     let c = &s.connections;
     let selected = c.selected.clone().unwrap_or_default();
     let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, "Connect a client")).child(ui::spacer());
@@ -187,14 +187,14 @@ fn step(k: &Kit, n: &str, content: El) -> El {
 }
 
 /// Whether a client has used the connection yet: setting one up shouldn't end in a guess.
-fn connection_status(k: &Kit, name: &str, conversations: &[SessionRow]) -> El {
-    let latest = conversations.iter().max_by(|a, b| a.session.last_seen.total_cmp(&b.session.last_seen));
+fn connection_status(k: &Kit, name: &str, conversations: &[ConversationRow]) -> El {
+    let latest = conversations.iter().max_by(|a, b| a.conversation.last_seen.total_cmp(&b.conversation.last_seen));
     let (color, say) = match latest {
         None => (k.c.warning.icon, format!("Waiting for the first request on {name}…")),
         Some(x) => {
             let n = conversations.len();
             let count = if n == 1 { "1 conversation".to_owned() } else { format!("{n} conversations") };
-            let client = if x.session.client.is_empty() { String::new() } else { format!(" · latest from {}", x.session.client) };
+            let client = if x.conversation.client.is_empty() { String::new() } else { format!(" · latest from {}", x.conversation.client) };
             (k.c.success.icon, format!("Connected: {count}{client}"))
         }
     };

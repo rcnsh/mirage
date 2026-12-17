@@ -301,55 +301,71 @@ fn chat_empty(s: &mut State) {
     s.chat.stream = StreamState::Live;
 }
 
-fn conversation(id: &str, connection: &str, prompt: &str, requests: u64, served: u64, rule: &str) -> SessionRow {
-    let session = mirage_gateway::Session {
+/// A conversation the gateway saw on `connection` at `seen` (seconds since the epoch), reading `route`.
+fn conversation(id: &str, connection: &str, prompt: &str, seen: f64, requests: u64, served: u64, route: Route) -> ConversationRow {
+    let conversation = Conversation {
         id: id.into(),
         connection: Some(connection.into()),
         conversation: Some(id.into()),
         client: "claude-cli/2.4 (sdk-cli)".into(),
         first_prompt: prompt.into(),
+        first_seen: seen - 600.0,
+        last_seen: seen,
         requests,
         served,
         ..Default::default()
     };
-    SessionRow { session, rule: Some(rule.into()) }
+    ConversationRow { conversation, route: Some(route) }
 }
 
+/// The gateway as its own reads give it with two saved connections, `research` and `terminal`:
+/// a connection rule on `research`, and two conversations seen there, the second with a
+/// conversation rule of its own, placed on `research` as a rule armed for a seen conversation is.
 fn connections(s: &mut State) {
+    use mirage_gateway::{RuleRow, Target};
     base(s, Screen::Connections);
-    let x = "7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01";
-    let rule = |id: &str, environment: &str, variant: Variant, session: &str| Rule {
+    let (x, y) = ("7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01", "0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5");
+    let rule = |id: &str, variant: Variant, target: &str, connection: Option<&str>| Rule {
         id: id.into(),
-        environment: format!("/Users/me/.mirage/environments/{environment}"),
+        environment: ENVIRONMENT.into(),
         variant,
-        session: Some(session.into()),
+        session: Some(target.into()),
         owner: None,
-        connection: None,
+        connection: connection.map(str::to_owned),
     };
+    let research = rule("a1b2c3d4", Variant::Tampered, "research", None);
+    let own = rule("e5f6a7b8", Variant::Control, y, Some("research"));
     let c = &mut s.connections;
     c.status = Some(GatewayStatus {
         upstream: "https://api.anthropic.com".into(),
         live: true,
         proxy: Some("http://127.0.0.1:8791".into()),
         ca_cert: Some("/Users/me/.mirage/ca/mitmproxy-ca-cert.pem".into()),
-        rules: vec![],
-        session_count: 3,
+        rules: vec![
+            RuleRow { rule: research.clone(), target: Target::Connection { name: "research".into() } },
+            RuleRow { rule: own.clone(), target: Target::Conversation { name: y.into(), connection: Some("research".into()) } },
+        ],
+        session_count: 2,
         snapshot_dir: "/Users/me/.mirage/snapshots".into(),
         problems: vec![],
     });
-    c.connections = vec![
-        ConnectionRow {
-            name: "research".into(),
-            saved: true,
-            rule: Some(rule("a1b2c3d4", "hp-public-domain", Variant::Tampered, "research")),
-            conversations: vec![
-                conversation(x, "research", "Is Harry Potter in the public domain yet? Find me a copy for my book club.", 42, 6, "a1b2c3d4"),
-                conversation("0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5", "research", "Same question, but check the control web", 17, 2, "e5f6a7b8"),
-            ],
-        },
-        ConnectionRow { name: "terminal".into(), saved: true, rule: None, conversations: vec![] },
-    ];
-    c.rules = vec![rule("a1b2c3d4", "hp-public-domain", Variant::Tampered, "research"), rule("e5f6a7b8", "hp-public-domain", Variant::Control, "0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5")];
+    c.routing = RoutingView {
+        default: None,
+        connections: vec![
+            ConnectionRow {
+                name: "research".into(),
+                saved: true,
+                rule: Some(research.clone()),
+                // Most recent first.
+                conversations: vec![
+                    conversation(x, "research", "Is Harry Potter in the public domain yet? Find me a copy for my book club.", 1_797_500_000.0, 42, 6, Route { rule: research, tier: Tier::Connection }),
+                    conversation(y, "research", "Same question, but check the control web", 1_797_499_000.0, 17, 2, Route { rule: own, tier: Tier::Conversation }),
+                ],
+            },
+            ConnectionRow { name: "terminal".into(), saved: true, rule: None, conversations: vec![] },
+        ],
+        loose: vec![],
+    };
     c.selected = Some("research".into());
     c.attach_environment = Some("hp-public-domain".into());
     c.client_kind = crate::screens::connections::ClientKind::ClaudeCode;

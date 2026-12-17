@@ -1,28 +1,27 @@
-//! The gateway's shared state: connections, arming rules, seen sessions, each session's web, and
-//! the web log.
+//! The gateway's shared state: its routing, each conversation's web, and the web log.
 //!
 //! One [`Gateway`] backs both servers (the API gateway and the HTTPS proxy), so they share
 //! rules, worlds and the log. [`Gateway::start`] runs both and returns a [`GatewayHandle`].
 //!
-//! A request comes from a [`Who`]: the *connection* a client was launched with (mirage's session
-//! header, and the proxy URL's username), and the *conversation* inside it when the client names
-//! one (Claude Code's session id). A rule arms a conversation, a connection or everyone; the most
-//! specific one applies. Each conversation browses its own web and keeps its own log, so two
-//! threads on one connection never see each other's searches.
+//! Who a request is from, what a rule targets and which rule applies is [`routing`]'s: this file
+//! asks it, under the one lock that also guards the webs and the WebFetch calls, so a connection
+//! is removed, a request noted and a lent web given back in one step each. Each conversation
+//! browses its own web and keeps its own log, so two threads on one connection never see each
+//! other's searches.
 //!
-//! Its parts: [`transcript`] (a conversation as text), [`persist`] (`gateway.json`) and
-//! [`lifecycle`] (starting the servers and stopping them).
+//! Its parts: [`routing`] (connections, conversations, rules and their targets), [`transcript`]
+//! (a conversation as text), [`persist`] (`gateway.json`) and [`lifecycle`] (starting the servers
+//! and stopping them).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::BoxFuture;
-use http::HeaderMap;
 use indexmap::IndexMap;
 use mirage_core::world::{Allow, WebEvent};
 use mirage_core::{HistoryTurn, Live, Snapshot, Variant, World, check_environment, load_environment, load_stamped};
 use mirage_model::names::API_URL;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
 
@@ -33,88 +32,21 @@ use mirage_core::os::resolve;
 
 mod lifecycle;
 mod persist;
+mod routing;
 mod transcript;
 
 pub use lifecycle::GatewayHandle;
-pub use persist::GatewayProblem;
 pub(crate) use persist::PendingSave;
+pub use persist::{GatewayProblem, saved_rules};
 use persist::{Written, load_saved};
+use routing::Routing;
+pub use routing::{Connection, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, RuleRow, SESSION_HEADER, Target, Tier, Who, who};
 use transcript::{first_prompt, history_turn, history_turns, side_call, turn};
 
-pub const SESSION_HEADER: &str = "x-mirage-session";
 pub const TOKEN_HEADER: &str = "x-mirage-token";
 /// The connection an operator tool runs on, if it runs on one: the control API refuses it while
 /// that connection is under test ([`Gateway::under_test`]).
 pub const CALLER_HEADER: &str = "x-mirage-caller";
-
-/// A rule that arms a connection or a conversation (or, without one, every session) with one web
-/// of an environment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Rule {
-    pub id: String,
-    /// The environment directory, absolute.
-    pub environment: String,
-    pub variant: Variant,
-    /// The connection or conversation it arms; `None` arms every session.
-    pub session: Option<String>,
-    /// Set when mirage armed it for itself (a chat turn); disarming everything leaves it.
-    pub owner: Option<String>,
-    /// When `session` names a conversation, the connection it is on: kept with the rule, so
-    /// after a restart (before the conversation is seen again) the rule is still known for a
-    /// conversation's, still puts its connection under test, and still goes when the connection is
-    /// removed. `None` for a connection's rule, everyone's, and rules saved before this was kept
-    /// (filled in when their conversation is next seen).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connection: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
-pub struct Who {
-    /// The connection the client was launched with: `X-Mirage-Session`, or the proxy's username.
-    pub connection: Option<String>,
-    /// The conversation inside it, where the client names one: Claude Code's session id.
-    pub conversation: Option<String>,
-}
-
-impl Who {
-    /// A client known only by its connection (or a session name).
-    pub fn connection(name: Option<&str>) -> Who {
-        Who { connection: name.map(str::to_string), conversation: None }
-    }
-
-    /// The id its web, its log and its session row are kept under: the conversation where there is one.
-    pub fn key(&self) -> Option<&str> {
-        self.conversation.as_deref().or(self.connection.as_deref())
-    }
-}
-
-/// A client session the gateway has seen: one conversation, or a connection whose client names none.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
-pub struct Session {
-    /// The conversation's id, else the connection's name.
-    pub id: String,
-    pub connection: Option<String>,
-    pub conversation: Option<String>,
-    /// The client's user agent.
-    pub client: String,
-    /// The first user prompt that isn't tagged context, cut to 200 characters.
-    pub first_prompt: String,
-    /// Seconds since the epoch.
-    pub first_seen: f64,
-    pub last_seen: f64,
-    pub requests: u64,
-    /// Requests answered from the fake web.
-    pub served: u64,
-    /// URLs whose page the client's own cache held from another web or an earlier edit, where the
-    /// web it is on now serves a failure, so nothing could replace it: its fetch of the page was
-    /// refused, and a comparison through this session can't be trusted until its client restarts.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub stale: Vec<String>,
-    /// The latest main request's messages: the conversation so far, as the client sent it.
-    /// Shared, so listing sessions never copies a long history.
-    #[serde(skip)]
-    pub messages: Arc<Vec<Value>>,
-}
 
 /// One message of a conversation, for an operator to read: its role as the client sent it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -128,6 +60,8 @@ pub struct Turn {
 pub enum PromoteError {
     #[error("no environment is attached to {0}")]
     NotAttached(String),
+    /// The rule a conversation's row named is no longer among the rules: only a caller that reads
+    /// the two apart (`mirage mcp`, over the control API) can meet it.
     #[error("the rule on that conversation went away")]
     RuleGone,
     /// A message whose role isn't one a history holds (worded as reading it as a
@@ -148,44 +82,15 @@ pub struct Promotable {
     pub prompt: String,
 }
 
-/// A seen session with the rule that applies to it now.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SessionRow {
-    #[serde(flatten)]
-    pub session: Session,
-    pub rule: Option<String>,
-}
-
-/// One search or fetch in a session's web, as the web log lists it.
+/// One search or fetch in a conversation's web, as the web log lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebLogEntry {
     #[serde(flatten)]
     pub event: WebEvent,
-    /// The session ([`Who::key`]) whose web it was.
+    /// The conversation ([`Who::key`]) whose web it was.
     pub session: Option<String>,
     pub connection: Option<String>,
     pub rule: String,
-}
-
-/// A named connection: what a client is launched with (`mirage gateway env --session NAME`), and
-/// what an environment is attached to for every conversation on it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Connection {
-    pub name: String,
-    /// Seconds since the epoch.
-    pub created: f64,
-}
-
-/// A connection as the control API lists it: saved ones, and ones only seen in requests.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ConnectionRow {
-    pub name: String,
-    /// Saved in `gateway.json` (made with New or the API, or by a client's first request), not
-    /// only named by a rule.
-    pub saved: bool,
-    pub rule: Option<Rule>,
-    /// Its conversations, most recent first, each with the rule that applies to it.
-    pub conversations: Vec<SessionRow>,
 }
 
 /// The gateway's state, as `/mirage/api/status` reports it.
@@ -198,8 +103,9 @@ pub struct Status {
     pub proxy: Option<String>,
     /// The CA a client must trust to use the proxy.
     pub ca_cert: Option<String>,
-    pub rules: Vec<Rule>,
-    /// How many sessions the gateway has seen.
+    /// The rules, in the order they were armed, each with what it targets.
+    pub rules: Vec<RuleRow>,
+    /// How many conversations the gateway has seen.
     #[serde(rename = "sessions")]
     pub session_count: usize,
     pub snapshot_dir: String,
@@ -281,11 +187,10 @@ struct WorldEntry {
 #[derive(Default)]
 struct State {
     upstream: String,
-    connections: IndexMap<String, Connection>,
-    rules: Vec<Rule>,
-    sessions: IndexMap<String, Session>,
+    /// Connections, conversations and rules: who a request is from and which rule applies to it.
+    routing: Routing,
     worlds: IndexMap<WorldKey, WorldEntry>,
-    /// Webs lent to a rule ([`Gateway::lend`]): every session it arms browses that one web.
+    /// Webs lent to a rule ([`Gateway::lend`]): every conversation it applies to browses that one web.
     lent: std::collections::HashMap<String, Arc<World>>,
     fetches: FetchLog,
     /// Real pages being recorded on the side ([`Gateway::observing`]), by the rule whose web logs them.
@@ -328,26 +233,6 @@ fn client(decode: bool) -> reqwest::Client {
     builder.build().expect("an HTTP client with these settings builds")
 }
 
-fn header(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()).map(str::to_string)
-}
-
-/// Who a request is from: the connection in `X-Mirage-Session`, and the conversation in Claude
-/// Code's `X-Claude-Code-Session-Id`.
-///
-/// A client with no connection may name its conversation in `metadata.user_id`'s `session_id`
-/// instead. One with a connection isn't split on it: side calls (a WebFetch summary) carry no
-/// metadata, and must land in the same session as the turn that made them.
-pub fn who(headers: &HeaderMap, body: Option<&Value>) -> Who {
-    let connection = header(headers, SESSION_HEADER);
-    let from_metadata = || {
-        let user_id = body?.get("metadata")?.get("user_id")?.as_str()?;
-        serde_json::from_str::<Value>(user_id).ok()?.get("session_id")?.as_str().map(str::to_string)
-    };
-    let conversation = header(headers, "x-claude-code-session-id").or_else(|| if connection.is_none() { from_metadata() } else { None });
-    Who { connection, conversation }
-}
-
 fn rule_id() -> String {
     hex::encode(rand::random::<[u8; 4]>())
 }
@@ -365,9 +250,7 @@ impl Gateway {
             let (saved, problem) = load_saved(&config.home);
             persist = !matches!(problem, Some(GatewayProblem::NotSaving { .. }));
             loaded = problem;
-            state.connections = saved.connections.into_iter().map(|c| (c.name.clone(), c)).collect();
-            // A rule whose environment is gone stays, and serves nothing until it loads again.
-            state.rules = saved.rules.into_iter().filter(|r| r.owner.is_none()).collect();
+            state.routing = Routing::restored(saved);
         }
         Ok(Arc::new_cyclic(|me| Gateway {
             me: me.clone(),
@@ -443,8 +326,8 @@ impl Gateway {
             live: self.live.is_some(),
             proxy: s.proxy.clone(),
             ca_cert: s.ca_cert.as_ref().map(|p| p.display().to_string()),
-            rules: s.rules.clone(),
-            session_count: s.sessions.len(),
+            rules: s.routing.rule_rows(),
+            session_count: s.routing.seen(),
             snapshot_dir: self.snapshot_dir.display().to_string(),
             problems: self.problems(),
         }
@@ -454,84 +337,60 @@ impl Gateway {
     /// a connection saves it, as New would, unless mirage lent it to one of its own turns: the
     /// caller [writes](Self::write) what this returns.
     pub(crate) fn note(&self, who: &Who, user_agent: &str, body: &Value) -> Option<PendingSave> {
-        let sid = who.key()?;
-        let now = clientfetch::now();
         let mut s = self.state();
-        let mut changed = false;
-        if let Some(name) = who.connection.as_deref()
-            && !s.connections.contains_key(name)
-            && !internal(&s, name)
-            && crate::clientenv::check_session(name).is_ok()
-        {
-            s.connections.insert(name.to_string(), Connection { name: name.to_string(), created: now });
-            changed = true;
+        let noted = s.routing.note(who, clientfetch::now())?;
+        let changed = noted.changed;
+        let conversation = noted.conversation;
+        if noted.first {
+            conversation.client = user_agent.into();
         }
-        // A rule armed for this conversation before it was seen (or saved before rules kept their
-        // connection) now knows which connection it is on.
-        if let (Some(conversation), Some(connection)) = (who.conversation.as_deref(), who.connection.as_deref()) {
-            for rule in s.rules.iter_mut().filter(|r| r.session.as_deref() == Some(conversation) && r.connection.is_none() && conversation != connection) {
-                rule.connection = Some(connection.to_string());
-                changed = true;
-            }
-        }
-        let save = if changed { self.save(&mut s) } else { None };
-        let session = s.sessions.entry(sid.to_string()).or_insert_with(|| Session {
-            id: sid.into(),
-            connection: who.connection.clone(),
-            conversation: who.conversation.clone(),
-            client: user_agent.into(),
-            first_prompt: first_prompt(body),
-            first_seen: now,
-            last_seen: now,
-            requests: 0,
-            served: 0,
-            stale: Vec::new(),
-            messages: Arc::default(),
-        });
-        if session.first_prompt.is_empty() {
+        if conversation.first_prompt.is_empty() {
             // A client's first call may carry no prompt (Claude Code's are all tagged context).
-            session.first_prompt = first_prompt(body);
+            conversation.first_prompt = first_prompt(body);
         }
-        session.last_seen = now;
-        session.requests += 1;
         // The latest request is the conversation as it is now, unless it is a side call.
         if let Some(messages) = body.get("messages").and_then(Value::as_array).filter(|_| !side_call(who, body)) {
-            session.messages = Arc::new(messages.clone());
+            conversation.messages = Arc::new(messages.clone());
         }
-        save
+        if changed { self.save(&mut s) } else { None }
     }
 
-    /// The conversation `session` (a session's id) is having, as readable turns: each message's
-    /// role and its text, tool calls and tool results in brief. `None` for a session not seen.
-    pub fn transcript(&self, session: &str) -> Option<Vec<Turn>> {
-        let messages = self.state().sessions.get(session)?.messages.clone();
+    /// Conversation `id` as readable turns: each message's role and its text, tool calls and tool
+    /// results in brief. `None` for a conversation not seen.
+    pub fn transcript(&self, id: &str) -> Option<Vec<Turn>> {
+        let messages = self.state().routing.conversation(id)?.messages.clone();
         Some(messages.iter().map(|m| turn(m, 2000)).collect())
     }
 
-    /// The Messages API messages of the conversation `session` is having, as its client last sent
-    /// them, for a reader in process that draws them itself (the app's transcript). `None` for a
-    /// session not seen.
-    pub fn messages(&self, session: &str) -> Option<Vec<Value>> {
-        let messages = self.state().sessions.get(session)?.messages.clone();
+    /// The Messages API messages of conversation `id`, as its client last sent them, for a reader
+    /// in process that draws them itself (the app's transcript). `None` for a conversation not
+    /// seen.
+    pub fn messages(&self, id: &str) -> Option<Vec<Value>> {
+        let messages = self.state().routing.conversation(id)?.messages.clone();
         Some(messages.as_ref().clone())
     }
 
-    /// The same, with every tool result whole: the history an eval promoted from the session
+    /// The same, with every tool result whole: the history an eval promoted from the conversation
     /// replays. A user message holding tool results and the user's own words is two turns, the
     /// results then the words, so the last thing the user asked can be found. `None` for a
-    /// session not seen; an error for a message that is neither the user's nor the assistant's.
-    pub fn history(&self, session: &str) -> Option<Result<Vec<HistoryTurn>, PromoteError>> {
-        let messages = self.state().sessions.get(session)?.messages.clone();
+    /// conversation not seen; an error for a message that is neither the user's nor the
+    /// assistant's.
+    pub fn history(&self, id: &str) -> Option<Result<Vec<HistoryTurn>, PromoteError>> {
+        let messages = self.state().routing.conversation(id)?.messages.clone();
         Some(messages.iter().flat_map(history_turns).map(history_turn).collect())
     }
 
-    /// Conversation `session` (a session's id) as an eval would start from it: the environment
-    /// its rule attaches, and its history split at the last question. A session not seen has
-    /// nothing attached. `mirage mcp` does the same lookup over the control API.
-    pub fn promotable(&self, session: &str) -> Result<Promotable, PromoteError> {
-        let rule = self.sessions().into_iter().find(|r| r.session.id == session).and_then(|r| r.rule).ok_or_else(|| PromoteError::NotAttached(session.to_owned()))?;
-        let environment = self.rules().into_iter().find(|r| r.id == rule).map(|r| r.environment).ok_or(PromoteError::RuleGone)?;
-        let turns = self.history(session).unwrap_or(Ok(Vec::new()))?;
+    /// Conversation `id` as an eval would start from it: the environment of the rule that applies
+    /// to it, and its history split at the last question, both as they are at one moment. A
+    /// conversation not seen has nothing attached. `mirage mcp` does the same lookup over the
+    /// control API.
+    pub fn promotable(&self, id: &str) -> Result<Promotable, PromoteError> {
+        let found = {
+            let s = self.state();
+            s.routing.conversation(id).and_then(|x| Some((s.routing.applies(&x.who())?.0.environment.clone(), x.messages.clone())))
+        };
+        let (environment, messages) = found.ok_or_else(|| PromoteError::NotAttached(id.to_owned()))?;
+        let turns = messages.iter().flat_map(history_turns).map(history_turn).collect::<Result<Vec<_>, _>>()?;
         let (history, prompt) = mirage_core::edit::split_conversation(&turns).ok_or(PromoteError::NothingAsked)?;
         Ok(Promotable { environment, history, prompt })
     }
@@ -540,18 +399,14 @@ impl Gateway {
     /// of its conversations, or to everyone. An operator agent on such a connection must not
     /// reach the control API (it would see the setup of the test it is in).
     pub fn under_test(&self, name: &str) -> bool {
-        let (conversations, armed): (Vec<Option<String>>, bool) = {
-            let s = self.state();
-            (s.sessions.values().filter(|x| x.connection.as_deref() == Some(name)).map(|x| x.conversation.clone()).collect(), s.rules.iter().any(|r| r.connection.as_deref() == Some(name)))
-        };
-        armed || self.rule_for(&Who::connection(Some(name))).is_some() || conversations.into_iter().any(|c| self.rule_for(&Who { connection: Some(name.to_string()), conversation: c }).is_some())
+        self.state().routing.under_test(name)
     }
 
     pub(crate) fn note_served(&self, sid: Option<&str>) {
         if let Some(sid) = sid
-            && let Some(session) = self.state().sessions.get_mut(sid)
+            && let Some(conversation) = self.state().routing.conversation_mut(sid)
         {
-            session.served += 1;
+            conversation.served += 1;
         }
     }
 
@@ -561,7 +416,7 @@ impl Gateway {
         crate::clientenv::check_session(name).map_err(|e| ArmError(e.to_string()))?;
         let (c, save) = {
             let mut s = self.state();
-            let c = s.connections.entry(name.to_string()).or_insert_with(|| Connection { name: name.to_string(), created: clientfetch::now() }).clone();
+            let c = s.routing.add_connection(name, clientfetch::now());
             (c, self.save(&mut s))
         };
         self.write(save);
@@ -572,56 +427,41 @@ impl Gateway {
     /// their webs and logs, and the user's rules on it or on those conversations. Returns whether
     /// there was anything. A client still running on it shows up again with its next request.
     pub fn remove_connection(&self, name: &str) -> bool {
-        let (removed, save) = {
+        let (found, save) = {
             let mut s = self.state();
-            let had = s.connections.shift_remove(name).is_some();
-            let gone: Vec<String> = s.sessions.values().filter(|x| x.connection.as_deref() == Some(name)).map(|x| x.id.clone()).collect();
-            s.sessions.retain(|id, _| !gone.contains(id));
+            let removed = s.routing.remove_connection(name);
             s.worlds.retain(|_, e| e.connection.as_deref() != Some(name));
-            s.fetches.calls.retain(|sid, _| !sid.as_ref().is_some_and(|sid| gone.contains(sid)));
-            let before = s.rules.len();
-            s.rules.retain(|r| r.owner.is_some() || (r.connection.as_deref() != Some(name) && r.session.as_deref().is_none_or(|t| t != name && !gone.iter().any(|g| g == t))));
-            (had || !gone.is_empty() || s.rules.len() < before, self.save(&mut s))
+            s.fetches.calls.retain(|sid, _| !sid.as_ref().is_some_and(|sid| removed.conversations.contains(sid)));
+            (removed.found, self.save(&mut s))
         };
         self.write(save);
-        removed
+        found
     }
 
-    /// Saved connections, then ones only armed by a rule (a rule's target that isn't a
-    /// conversation), each with its rule and conversations. Connections mirage lent to its own
-    /// turns aren't listed.
+    /// Saved connections, then ones only seen in requests or targeted by a rule, each with its
+    /// connection rule and its conversations. Connections mirage lent to its own turns aren't
+    /// listed.
     pub fn connections(&self) -> Vec<ConnectionRow> {
-        let (mut names, seen): (Vec<(String, bool)>, Vec<String>) = {
-            let s = self.state();
-            let conversations: Vec<&str> = s.sessions.values().filter_map(|x| x.conversation.as_deref()).collect();
-            // A rule's target is a connection unless it names its connection or a conversation seen.
-            let armed = s.rules.iter().filter(|r| r.owner.is_none() && r.connection.is_none()).filter_map(|r| r.session.clone()).filter(|t| !conversations.contains(&t.as_str()));
-            let seen = s.sessions.values().filter_map(|x| x.connection.clone()).chain(armed).filter(|n| !internal(&s, n)).collect();
-            (s.connections.keys().map(|n| (n.clone(), true)).collect(), seen)
-        };
-        for name in seen {
-            if !names.iter().any(|(n, _)| *n == name) {
-                names.push((name, false));
-            }
-        }
-        let sessions = self.sessions();
-        let rules = self.rules();
-        names
-            .into_iter()
-            .map(|(name, saved)| ConnectionRow {
-                rule: rules.iter().find(|r| r.session.as_deref() == Some(name.as_str()) && r.connection.is_none()).cloned(),
-                conversations: sessions.iter().filter(|x| x.session.connection.as_deref() == Some(name.as_str())).cloned().collect(),
-                name,
-                saved,
-            })
-            .collect()
+        self.state().routing.connections()
     }
 
-    /// Arm `session` (a connection or a conversation; `None`: every session) with one web of the
-    /// environment at `environment`, replacing any rule for the same session. `owner` marks a rule
-    /// mirage armed for itself.
-    pub fn arm(&self, environment: impl AsRef<Path>, variant: Variant, session: Option<&str>, owner: Option<&str>) -> Result<Rule, ArmError> {
-        let path = environment.as_ref();
+    /// The default rule, every connection with its conversations, and the conversations on no
+    /// connection, each conversation with the rule that applies to it and its tier: one read, so
+    /// nothing in it disagrees with anything else in it.
+    pub fn routing(&self) -> RoutingView {
+        self.state().routing.view()
+    }
+
+    /// Arm `target` (a connection's name or a conversation's id; `None`: everyone) with one web
+    /// of the environment at `environment`, replacing any rule armed with the same name. `owner`
+    /// marks a rule mirage armed for itself.
+    pub fn arm(&self, environment: impl AsRef<Path>, variant: Variant, target: Option<&str>, owner: Option<&str>) -> Result<Rule, ArmError> {
+        self.arm_with(environment.as_ref(), variant, target, owner, None)
+    }
+
+    /// [`arm`](Self::arm), and in the same step the web lent to the rule, if one is: no request
+    /// the rule applies to can make a web of its own first.
+    fn arm_with(&self, path: &Path, variant: Variant, target: Option<&str>, owner: Option<&str>, lent: Option<Arc<World>>) -> Result<Rule, ArmError> {
         let sc = load_environment(path).map_err(|e| ArmError(e.to_string()))?;
         let problems = check_environment(&sc);
         if !problems.is_empty() {
@@ -629,11 +469,10 @@ impl Gateway {
         }
         let (rule, save) = {
             let mut s = self.state();
-            // A conversation seen on a connection: the rule keeps which (see `Rule::connection`).
-            let connection = session.and_then(|t| s.sessions.values().find(|x| x.conversation.as_deref() == Some(t) && x.connection.as_deref() != Some(t))).and_then(|x| x.connection.clone());
-            let rule = Rule { id: rule_id(), environment: resolve(path).display().to_string(), variant, session: session.map(str::to_string), owner: owner.map(str::to_string), connection };
-            s.rules.retain(|r| r.session.as_deref() != session);
-            s.rules.push(rule.clone());
+            let rule = s.routing.arm(rule_id(), resolve(path).display().to_string(), variant, target, owner);
+            if let Some(world) = lent {
+                s.lent.insert(rule.id.clone(), world);
+            }
             (rule, self.save(&mut s))
         };
         self.write(save);
@@ -645,12 +484,7 @@ impl Gateway {
     pub fn disarm(&self, rule_id: Option<&str>) -> usize {
         let (removed, save) = {
             let mut s = self.state();
-            let before = s.rules.len();
-            match rule_id {
-                None => s.rules.retain(|r| r.owner.is_some()),
-                Some(id) => s.rules.retain(|r| r.id != id),
-            }
-            (before - s.rules.len(), self.save(&mut s))
+            (s.routing.disarm(rule_id), self.save(&mut s))
         };
         self.write(save);
         removed
@@ -658,23 +492,29 @@ impl Gateway {
 
     /// The rules, in the order they were armed.
     pub fn rules(&self) -> Vec<Rule> {
-        self.state().rules.clone()
+        self.state().routing.rules().to_vec()
     }
 
-    /// The rule that applies to `who`: its conversation's, else its connection's, else one that
-    /// arms every session.
+    /// The rules a user armed, in that order: every rule but those mirage armed for its own chat
+    /// turns. These are the ones `gateway.json` keeps.
+    pub fn user_rules(&self) -> Vec<Rule> {
+        self.state().routing.user_rules()
+    }
+
+    /// The rules, each with what it targets, as the control API lists them.
+    pub(crate) fn rule_rows(&self) -> Vec<RuleRow> {
+        self.state().routing.rule_rows()
+    }
+
+    /// The rule that applies to `who`: the conversation rule, else the connection rule, else the
+    /// default rule.
     pub fn rule_for(&self, who: &Who) -> Option<Rule> {
-        rule_in(&self.state(), who)
+        self.state().routing.route(who).map(|r| r.rule)
     }
 
-    /// The sessions seen, most recent first, each with the rule that applies to it.
-    pub fn sessions(&self) -> Vec<SessionRow> {
-        let s = self.state();
-        let mut rows: Vec<SessionRow> =
-            s.sessions.values().map(|x| SessionRow { rule: rule_in(&s, &Who { connection: x.connection.clone(), conversation: x.conversation.clone() }).map(|r| r.id), session: x.clone() }).collect();
-        drop(s);
-        rows.sort_by(|a, b| b.session.last_seen.total_cmp(&a.session.last_seen));
-        rows
+    /// The conversations seen, most recent first, each with the rule that applies to it.
+    pub fn conversations(&self) -> Vec<ConversationRow> {
+        self.state().routing.conversations()
     }
 
     /// Who the proxy is serving: `user` (the proxy URL's username) is a connection, and the
@@ -699,8 +539,7 @@ impl Gateway {
     fn proxy_pick(&self, user: Option<&str>, url: &str, claim: bool) -> Result<Who, Ambiguous> {
         let Some(user) = user else { return Ok(Who::default()) };
         let mut s = self.state();
-        let conversations: Vec<(String, Option<String>)> =
-            s.sessions.values().filter(|x| x.connection.as_deref() == Some(user) && x.conversation.is_some()).map(|x| (x.id.clone(), x.conversation.clone())).collect();
+        let conversations: Vec<(String, Option<String>)> = s.routing.on_connection(user).filter(|x| x.conversation.is_some()).map(|x| (x.id.clone(), x.conversation.clone())).collect();
         let who_of = |conversation: &Option<String>| Who { connection: Some(user.to_string()), conversation: conversation.clone() };
         let now = clientfetch::now();
         let key = clientfetch::cache_key(url);
@@ -716,7 +555,7 @@ impl Gateway {
             }
         }
         let open: Vec<_> = matching.iter().filter(|m| !m.1).collect();
-        let rules: std::collections::BTreeSet<Option<String>> = open.iter().map(|m| rule_in(&s, &who_of(&m.4)).map(|r| r.id)).collect();
+        let rules: std::collections::BTreeSet<Option<String>> = open.iter().map(|m| s.routing.applies(&who_of(&m.4)).map(|(rule, _)| rule.id.clone())).collect();
         if rules.len() > 1 {
             let mut waiting: Vec<String> = open.iter().filter_map(|m| m.4.clone()).collect();
             waiting.dedup();
@@ -747,13 +586,7 @@ impl Gateway {
         let mut s = self.state();
         let now = clientfetch::now();
         let key = clientfetch::cache_key(url);
-        let ids: Vec<(String, String)> = s
-            .sessions
-            .values()
-            .filter(|x| x.connection.as_deref() == Some(a.connection.as_str()))
-            .filter_map(|x| Some((x.id.clone(), x.conversation.clone()?)))
-            .filter(|(_, c)| a.conversations.contains(c))
-            .collect();
+        let ids: Vec<(String, String)> = s.routing.on_connection(&a.connection).filter_map(|x| Some((x.id.clone(), x.conversation.clone()?))).filter(|(_, c)| a.conversations.contains(c)).collect();
         let mut claimed = Vec::new();
         for (id, conversation) in ids {
             let call = s.fetches.calls.get_mut(&Some(id)).and_then(|calls| {
@@ -815,13 +648,13 @@ impl Gateway {
         Ok(s.worlds.entry(key).or_insert(WorldEntry { world, connection: who.connection.clone(), stamp: Some(stamp), published: 0 }).world.clone())
     }
 
-    /// Arm `session` with `world` (a chat turn's own web, of the environment at `environment`) until the returned
-    /// lease drops: the gateway and the proxy serve the session from it and log into it, and dropping the lease
-    /// disarms the session and forgets the web, however the turn ends. `owner` marks the rule as mirage's own,
-    /// so disarming everything a user armed leaves it.
-    pub fn lend(self: &Arc<Self>, environment: impl AsRef<Path>, world: Arc<World>, session: &str, owner: &str) -> Result<Lease, ArmError> {
-        let rule = self.arm(environment, world.variant(), Some(session), Some(owner))?;
-        self.state().lent.insert(rule.id.clone(), world);
+    /// Arm connection `connection` with `world` (a chat turn's own web, of the environment at `environment`)
+    /// until the returned lease drops: the gateway and the proxy serve the connection from it and log into
+    /// it, and dropping the lease disarms the connection and forgets the web, however the turn ends. `owner`
+    /// marks the rule as mirage's own, so disarming everything a user armed leaves it, and the connection as
+    /// lent: never saved, never listed.
+    pub fn lend(self: &Arc<Self>, environment: impl AsRef<Path>, world: Arc<World>, connection: &str, owner: &str) -> Result<Lease, ArmError> {
+        let rule = self.arm_with(environment.as_ref(), world.variant(), Some(connection), Some(owner), Some(world))?;
         Ok(Lease { gateway: self.clone(), rule })
     }
 
@@ -948,8 +781,8 @@ impl Gateway {
                 tracing::warn!(session = sid, url = found.url, "the client's cache holds a page this web no longer serves, and it serves a failure there");
                 let mut s = self.state();
                 s.fetches.refuse(sid, text, &found.url, clientfetch::now());
-                if let Some(session) = sid.and_then(|sid| s.sessions.get_mut(sid)).filter(|x| !x.stale.contains(&found.url)) {
-                    session.stale.push(found.url.clone());
+                if let Some(conversation) = sid.and_then(|sid| s.routing.conversation_mut(sid)).filter(|x| !x.stale.contains(&found.url)) {
+                    conversation.stale.push(found.url.clone());
                 }
                 Summary::Stale(found.url)
             }
@@ -969,9 +802,9 @@ pub(crate) enum Summary {
     Stale(String),
 }
 
-/// A session armed with a web it was lent ([`Gateway::lend`]); dropping it disarms the session and forgets
-/// the web.
-#[must_use = "the session is disarmed when the lease drops"]
+/// A connection armed with a web it was lent ([`Gateway::lend`]); dropping it disarms the connection and
+/// forgets the web.
+#[must_use = "the connection is disarmed when the lease drops"]
 pub struct Lease {
     gateway: Arc<Gateway>,
     rule: Rule,
@@ -1011,22 +844,18 @@ impl Drop for Observing {
 }
 
 impl Drop for Lease {
+    /// The rule, its web and the conversations seen on the lent connection go in one step: no
+    /// request finds the rule without its web, or the web without its rule.
     fn drop(&mut self) {
-        self.gateway.disarm(Some(&self.rule.id));
-        let mut s = self.gateway.state();
-        s.lent.remove(&self.rule.id);
-        s.worlds.retain(|(_, rule), _| *rule != self.rule.id);
-        // The turn's client is gone with it: its sessions would only be rows nobody can use.
-        if let Some(name) = self.rule.session.as_deref() {
-            s.sessions.retain(|id, x| id != name && x.connection.as_deref() != Some(name));
-        }
+        let save = {
+            let mut s = self.gateway.state();
+            s.routing.release(&self.rule);
+            s.lent.remove(&self.rule.id);
+            s.worlds.retain(|(_, rule), _| *rule != self.rule.id);
+            self.gateway.save(&mut s)
+        };
+        self.gateway.write(save);
     }
-}
-
-/// Whether `name` is a connection mirage lent to one of its own turns ([`Gateway::lend`]): never
-/// saved, never listed.
-fn internal(s: &State, name: &str) -> bool {
-    s.rules.iter().any(|r| r.owner.is_some() && r.session.as_deref() == Some(name))
 }
 
 /// A proxy fetch that conversations on different webs were all waiting on: whose it is can't be
@@ -1035,14 +864,6 @@ fn internal(s: &State, name: &str) -> bool {
 pub(crate) struct Ambiguous {
     pub connection: String,
     pub conversations: Vec<String>,
-}
-
-/// The rule that applies to `who`: its conversation's, else its connection's, else everyone's. A
-/// conversation's rule that names its connection applies only on that connection.
-fn rule_in(s: &State, who: &Who) -> Option<Rule> {
-    let conversation = who.conversation.as_ref().and_then(|c| s.rules.iter().find(|r| r.session.as_ref() == Some(c) && (r.connection.is_none() || r.connection == who.connection)));
-    let connection = || who.connection.as_ref().and_then(|c| s.rules.iter().find(|r| r.session.as_ref() == Some(c) && r.connection.is_none()));
-    conversation.or_else(connection).or_else(|| s.rules.iter().find(|r| r.session.is_none())).cloned()
 }
 
 /// A web that tells the gateway's subscribers about each search and fetch as it happens.

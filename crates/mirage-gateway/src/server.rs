@@ -314,10 +314,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 fn control_router(gw: Arc<Gateway>) -> Router {
     Router::new()
         .route("/mirage/api/status", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.status()) }))
-        .route("/mirage/api/sessions", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.sessions()) }))
+        .route("/mirage/api/sessions", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.conversations()) }))
         .route("/mirage/api/sessions/{id}/messages", get(session_messages))
         .route("/mirage/api/sessions/{id}/history", get(session_history))
-        .route("/mirage/api/rules", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.rules()) }).post(arm).delete(disarm_all))
+        .route("/mirage/api/rules", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.rule_rows()) }).post(arm).delete(disarm_all))
         .route("/mirage/api/rules/{id}", delete(disarm_one))
         .route("/mirage/api/connections", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.connections()) }).post(add_connection))
         .route("/mirage/api/connections/{name}", delete(remove_connection))

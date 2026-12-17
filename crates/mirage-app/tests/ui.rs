@@ -157,7 +157,7 @@ fn forms_belong_to_what_is_selected() {
 
     // The connection picker shows the selected connection's environment.
     let mut rt = scene_with("connections", (1280.0, 800.0), |s| {
-        let terminal = s.connections.connections.iter_mut().find(|c| c.name == "terminal").unwrap();
+        let terminal = s.connections.routing.connections.iter_mut().find(|c| c.name == "terminal").unwrap();
         terminal.rule = Some(mirage_app::model::Rule {
             id: "f00d".into(),
             environment: "/Users/me/.mirage/environments/fake-reviews".into(),
@@ -583,15 +583,51 @@ fn new_in_each_list_opens_its_dialog() {
 
 #[test]
 fn a_client_with_no_conversation_reads_its_connection_not_its_own() {
-    use mirage_app::model::SessionRow;
+    use mirage_app::model::{Conversation, ConversationRow, Route, Tier};
     let rt = scene_with("connections-conversation", (1280.0, 800.0), |s| {
-        let research = s.connections.connections.iter_mut().find(|c| c.name == "research").unwrap();
-        let session = mirage_gateway::Session { id: "research".into(), connection: Some("research".into()), ..Default::default() };
-        research.conversations.push(SessionRow { session, rule: Some("a1b2c3d4".into()) });
+        let research = s.connections.routing.connections.iter_mut().find(|c| c.name == "research").unwrap();
+        // As the gateway lists it: under its connection's name, reading the connection rule.
+        let conversation = Conversation { id: "research".into(), connection: Some("research".into()), ..Default::default() };
+        let route = Route { rule: research.rule.clone().unwrap(), tier: Tier::Connection };
+        research.conversations.push(ConversationRow { conversation, route: Some(route) });
         s.connections.conversation = Some("research".into());
     });
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("from the connection")));
     assert!(rt.find("own-detach").is_none(), "Follow connection would detach the whole connection");
+}
+
+/// The screen shows the tier the gateway gave: a conversation the default rule reaches says so,
+/// and removing its connection doesn't claim to take that rule with it.
+#[test]
+fn a_conversation_on_the_default_rule_says_so_and_its_connection_goes_without_that_rule() {
+    use mirage_app::model::{Conversation, ConversationRow, Route, Rule, Tier};
+    let on_default = |s: &mut State| {
+        let default =
+            Rule { id: "d0d0".into(), environment: "/Users/me/.mirage/environments/fake-reviews".into(), variant: mirage_core::Variant::Control, session: None, owner: None, connection: None };
+        let routing = &mut s.connections.routing;
+        routing.default = Some(default.clone());
+        let terminal = routing.connections.iter_mut().find(|c| c.name == "terminal").unwrap();
+        let conversation = Conversation { id: "t1".into(), connection: Some("terminal".into()), conversation: Some("t1".into()), ..Default::default() };
+        terminal.conversations.push(ConversationRow { conversation, route: Some(Route { rule: default, tier: Tier::Default }) });
+        s.connections.selected = Some("terminal".into());
+    };
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let rt = scene_with("connections", (1280.0, 800.0), |s| {
+        on_default(s);
+        s.connections.conversation = Some("t1".into());
+    });
+    assert!(texts(&rt).iter().any(|t| t == "the default for every client"), "{:?}", texts(&rt));
+    assert!(rt.find("own-detach").is_none(), "nothing of its own to undo");
+
+    let goes = "So do the environments attached to it";
+    let rt = scene_with("connections", (1280.0, 800.0), |s| {
+        on_default(s);
+        s.connections.removing = Some("terminal".into());
+    });
+    assert!(texts(&rt).iter().any(|t| t.contains("Its conversation and that conversation's web log go with it.")), "{:?}", texts(&rt));
+    assert!(!texts(&rt).iter().any(|t| t.contains(goes)), "the default rule stays when terminal goes");
+    let rt = scene_with("connections", (1280.0, 800.0), |s| s.connections.removing = Some("research".into()));
+    assert!(texts(&rt).iter().any(|t| t.contains(goes)), "research's own rule and its conversation's go with it");
 }
 
 fn settle(rt: &mut Runtime<State>) {

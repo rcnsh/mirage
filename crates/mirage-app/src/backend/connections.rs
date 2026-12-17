@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use mirage_core::Variant;
 use mirage_gateway::clientenv::Shell;
 use mirage_gateway::home::{default_upstream, load_token};
-use mirage_gateway::{Connection, ConnectionRow, GatewayConfig, Rule, SessionRow, Status as GatewayStatus, WebLogEntry, clientenv};
+use mirage_gateway::{Connection, GatewayConfig, RoutingView, Rule, Status as GatewayStatus, WebLogEntry, clientenv};
 use serde_json::Value;
 
 use super::gateway::{GatewayInfo, Phase};
@@ -92,18 +92,16 @@ impl Backend {
         Ok(self.running_gateway()?.status())
     }
 
-    pub fn sessions(&self) -> Result<Vec<SessionRow>, String> {
-        Ok(self.running_gateway()?.sessions())
+    /// The default rule, each connection with its rule and conversations, and the conversations
+    /// on no connection, every conversation with the rule it reads and that rule's tier: one read
+    /// of the gateway, so the screen never puts two moments side by side.
+    pub fn routing(&self) -> Result<RoutingView, String> {
+        Ok(self.running_gateway()?.routing())
     }
 
-    /// The web log of one session, or all of a connection's conversations; everything for `None`.
+    /// The web log of one conversation, or all of a connection's conversations; everything for `None`.
     pub fn events_for(&self, session: Option<&str>) -> Result<Vec<WebLogEntry>, String> {
         Ok(self.running_gateway()?.web_log(session))
-    }
-
-    /// Connections, each with its rule and conversations.
-    pub fn connections(&self) -> Result<Vec<ConnectionRow>, String> {
-        Ok(self.running_gateway()?.connections())
     }
 
     /// Saves a connection, so it stays listed (and armed) across restarts.

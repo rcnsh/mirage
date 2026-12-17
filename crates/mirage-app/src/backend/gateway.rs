@@ -2,6 +2,7 @@
 //! from the menu bar, restarted when a port or the upstream changes, and stopped on quit. A
 //! server that stops on its own is noticed, so the top bar and the menu bar can say why.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle, GatewayProblem, Rule, StartError};
@@ -24,7 +25,8 @@ pub struct GatewayInfo {
     /// The port it listens on (or would).
     pub port: u16,
     pub proxy_port: Option<u16>,
-    /// Rules armed now.
+    /// Rules armed on the running gateway, the user's and chat turns' own; 0 while none runs
+    /// (the user's are in `gateway.json` then: [`Supervisor::user_rules`]).
     pub armed: usize,
     pub upstream: String,
     /// What went wrong with `gateway.json`: every file a start since launch moved aside (each is
@@ -74,13 +76,17 @@ pub fn start_error(e: &StartError) -> String {
 }
 
 /// The running gateway, if any, and its state.
+///
+/// It keeps no rules of its own: `gateway.json` in mirage's home is the only copy of the user's,
+/// which each gateway saves as they change and the next one to start reads back, each with its id
+/// and its connection.
 pub struct Supervisor {
+    /// Mirage's home, where the gateway keeps `gateway.json`.
+    home: PathBuf,
     slot: Arc<tokio::sync::Mutex<Option<GatewayHandle>>>,
     gateway: Arc<RwLock<Option<Arc<Gateway>>>>,
     info: Arc<RwLock<GatewayInfo>>,
     watcher: Mutex<Option<CancellationToken>>,
-    /// The user's rules while no gateway runs (paused, failed, between restarts), to arm on the next start.
-    kept: Arc<Mutex<Vec<Rule>>>,
     /// Each `gateway.json` a start since launch moved aside, kept across restarts: the gateway
     /// that moved it reports it only while it runs.
     moved: Mutex<Vec<GatewayProblem>>,
@@ -91,13 +97,13 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 }
 
 impl Supervisor {
-    pub fn new(port: u16, proxy_port: Option<u16>) -> Supervisor {
+    pub fn new(home: impl Into<PathBuf>, port: u16, proxy_port: Option<u16>) -> Supervisor {
         Supervisor {
+            home: home.into(),
             slot: Arc::default(),
             gateway: Arc::default(),
             info: Arc::new(RwLock::new(GatewayInfo::starting(port, proxy_port))),
             watcher: Mutex::new(None),
-            kept: Arc::default(),
             moved: Mutex::default(),
         }
     }
@@ -119,12 +125,11 @@ impl Supervisor {
         self.gateway.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Stops what runs and starts on `config`, arming the user's rules again (those of the gateway
-    /// it replaces, or kept from the last one to run). A failed start keeps them for the next try.
-    /// `on_started` gets the new handle (for the Claude Code engine).
+    /// Stops what runs and starts on `config`. The new gateway has the user's connections and
+    /// rules as the one before it saved them, and a failed start leaves them saved for the next
+    /// try. `on_started` gets the new handle (for the Claude Code engine).
     pub async fn start(&self, config: GatewayConfig, on_started: impl FnOnce(&GatewayHandle)) -> Result<(), String> {
         self.stop_servers().await;
-        let rearm = lock(&self.kept).clone();
         let (port, proxy_port, upstream) = (config.port, config.proxy_port, config.upstream.clone());
         *write(&self.info) = GatewayInfo { upstream: upstream.clone(), ..GatewayInfo::starting(port, proxy_port) };
         let handle = match Gateway::start(config).await {
@@ -136,10 +141,6 @@ impl Supervisor {
             }
         };
         lock(&self.moved).extend(handle.gateway().problems().into_iter().filter(|p| matches!(p, GatewayProblem::MovedAside { .. })));
-        for r in rearm {
-            let _ = handle.arm(&r.environment, r.variant, r.session.as_deref(), None);
-        }
-        lock(&self.kept).clear();
         on_started(&handle);
         let info = GatewayInfo { phase: Phase::Running, upstream, ..GatewayInfo::starting(handle.addr().port(), handle.proxy_addr().map(|a| a.port())) };
         *write(&self.gateway) = Some(handle.gateway());
@@ -155,7 +156,7 @@ impl Supervisor {
         if let Some(old) = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).replace(cancel.clone()) {
             old.cancel();
         }
-        let (slot, gateway, info, kept) = (self.slot.clone(), self.gateway.clone(), self.info.clone(), self.kept.clone());
+        let (slot, gateway, info) = (self.slot.clone(), self.gateway.clone(), self.info.clone());
         tokio::spawn(async move {
             let reason = {
                 let guard = slot.lock().await;
@@ -165,7 +166,7 @@ impl Supervisor {
                     () = cancel.cancelled() => return,
                 }
             };
-            keep(&gateway, &kept);
+            write(&gateway).take();
             let handle = slot.lock().await.take();
             if let Some(h) = handle {
                 h.shutdown().await;
@@ -188,34 +189,24 @@ impl Supervisor {
         if let Some(w) = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).take() {
             w.cancel();
         }
-        keep(&self.gateway, &self.kept);
+        write(&self.gateway).take();
         let handle = self.slot.lock().await.take();
         if let Some(h) = handle {
             h.shutdown().await;
         }
     }
 
-    /// The user's rules (not those a chat turn armed for itself): the running gateway's, or those
-    /// kept for the next start.
+    /// The user's rules (not those a chat turn armed for itself): the running gateway's, or,
+    /// while none runs (paused, failed, between restarts), the ones `gateway.json` holds, which
+    /// the next start brings back. Reads the file then, so not for a caller that polls.
     pub fn user_rules(&self) -> Vec<Rule> {
         match self.gateway() {
-            Some(g) => user_rules(&g),
-            None => lock(&self.kept).clone(),
+            Some(g) => g.user_rules(),
+            None => mirage_gateway::saved_rules(&self.home),
         }
     }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn user_rules(g: &Gateway) -> Vec<Rule> {
-    g.rules().into_iter().filter(|r| r.owner.is_none()).collect()
-}
-
-/// Takes the gateway out of service, keeping its user rules for the next start.
-fn keep(gateway: &RwLock<Option<Arc<Gateway>>>, kept: &Mutex<Vec<Rule>>) {
-    if let Some(g) = write(gateway).take() {
-        *lock(kept) = user_rules(&g);
-    }
 }

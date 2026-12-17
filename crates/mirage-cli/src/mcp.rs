@@ -299,6 +299,7 @@ impl Server {
             "detach" => {
                 let to = text_arg(a, "to")?;
                 let rules = self.gateway(Method::GET, "rules", None).await?;
+                // `session` is the name a rule was attached to; one a chat turn owns isn't the operator's to take off.
                 let id = rules.as_array().into_iter().flatten().find(|r| r["session"] == to && r["owner"].is_null()).and_then(|r| r["id"].as_str().map(str::to_string));
                 let Some(id) = id else { return Err(format!("nothing is attached to {to}")) };
                 self.gateway(Method::DELETE, &format!("rules/{id}"), None).await

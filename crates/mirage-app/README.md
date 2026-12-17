@@ -70,7 +70,7 @@ Four tabs, each holding what uses it. Saved to `~/.mirage/settings.toml`:
 
 There is no Save button. A switch or a segment applies when you click it; a text field applies when you press Return, after about three seconds without typing, when you switch tabs or leave the screen, and when Mirage quits. A value that doesn't make sense shows why and isn't applied, and the tab stays open on it. Keys are the exception: Save key and Remove write the credential store only when pressed.
 
-A changed port, upstream, snapshot folder or web mode restarts the gateway; the rules you armed carry over, and a paused gateway stays paused. Chats switch to a new snapshot folder or web mode once their running turns finish. A changed search needs no restart.
+A changed port, upstream, snapshot folder or web mode restarts the gateway; the rules you armed carry over as they are (the gateway reads them back from `gateway.json`), and a paused gateway stays paused. Chats switch to a new snapshot folder or web mode once their running turns finish. A changed search needs no restart.
 
 **Search** answers what the snapshot lacks. Each option says what it needs and costs, and which assistant's own web search uses the same index (Brave: Claude's; Google: Gemini's), from one table in `settings.rs` (`SEARCHES`). Brave and Serper each need a key: picking one opens its key's field, and until the key is saved, or after it is removed, search stays keyless and the screen says so. Prices are in [docs/rust-migration.md](../../docs/rust-migration.md#search).
 
