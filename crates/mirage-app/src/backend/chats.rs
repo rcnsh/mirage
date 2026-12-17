@@ -35,6 +35,9 @@ impl Backend {
         self.chats().running_here() > 0
     }
 
+    /// Replaces the chat service when no turn runs here, else marks the replacement pending.
+    /// Call it holding the backend lock ([`Backend::chat_send`] and `chat_regenerate` take it to
+    /// start a turn), so no turn starts on the old service between the check and the replacement.
     pub(super) fn rebuild_chats_if_idle(&self) -> bool {
         if self.chats_busy() {
             self.0.chat_pending.store(true, Ordering::SeqCst);

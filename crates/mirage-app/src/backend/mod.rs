@@ -256,14 +256,17 @@ impl Backend {
                 if b.0.closed.load(Ordering::SeqCst) {
                     return;
                 }
-                if b.0.chat_pending.load(Ordering::SeqCst) {
-                    b.rebuild_chats_if_idle();
-                }
-                if b.0.gateway_pending.load(Ordering::SeqCst) && !b.chats_busy() {
-                    // Starting the gateway blocks on this runtime, so not from one of its workers.
+                let chats = b.0.chat_pending.load(Ordering::SeqCst);
+                if chats || (b.0.gateway_pending.load(Ordering::SeqCst) && !b.chats_busy()) {
+                    // Under the lock a send takes to start a turn, so none starts between the
+                    // check for running turns and the replacement or restart it guards. Not on
+                    // one of the runtime's workers: the lock can be held a while, and starting the
+                    // gateway blocks on this runtime.
                     let _ = tokio::task::spawn_blocking(move || {
                         let _lock = b.lock();
-                        // Checked again under the lock: a turn may have started since.
+                        if chats {
+                            b.rebuild_chats_if_idle();
+                        }
                         if !b.chats_busy() && b.0.gateway_pending.swap(false, Ordering::SeqCst) && b.gateway_info().phase != Phase::Paused {
                             let _ = b.start_gateway_locked();
                         }
@@ -1034,5 +1037,44 @@ mod tests {
         let roots = store.load(&chat.id).unwrap().nodes.values().filter(|n| n.parent.is_none()).count();
         b.shutdown();
         assert_eq!((result.map(|_| ()), roots), (Err(CHAT_CHANGED.to_owned()), 1));
+    }
+
+    /// A chat service replacement waiting for turns to finish never lands while a send holds the
+    /// backend lock, so the turn that send starts runs on the service the backend keeps, which
+    /// counts it as busy until it ends; the replacement follows once it has.
+    #[test]
+    fn a_pending_chat_service_replacement_waits_for_a_send_under_way() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let env = mirage_core::testing::recall();
+        let b = with_recall(home.path(), repo.path(), &env);
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let gated = {
+            let _enter = b.0.rt.enter();
+            let config = ServiceConfig { store: ChatStore::in_home(home.path()), snapshot_dir: home.path().join("snapshots"), live: None };
+            ChatService::new(config, vec![(mirage_chat::engines::DIRECT.to_owned(), Arc::new(Gated(gate)) as Arc<dyn Engine>)])
+        };
+        write(&b.0.chats, gated.clone());
+        let chat = gated.create(mirage_chat::NewChat::new(env.path(), "haiku-5-5")).unwrap();
+        let epoch = b.chat_epoch();
+        b.0.chat_pending.store(true, Ordering::SeqCst); // a settings change waiting for idle chats
+        {
+            // What `chat_send` does under the lock, after maintenance has had a tick to look.
+            let _lock = b.lock();
+            std::thread::sleep(Duration::from_millis(2500));
+            assert_eq!(b.chat_epoch(), epoch, "replaced while a send held the lock");
+            let _enter = b.0.rt.enter();
+            b.chats().send(&chat.id, &[None], "hi", None).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(b.chats_busy(), "the backend lost sight of the running turn");
+        assert_eq!(b.chat_epoch(), epoch);
+        open.send(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while b.chat_epoch() == epoch {
+            assert!(std::time::Instant::now() < deadline, "the replacement never followed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(gated.running_here(), 0);
+        b.shutdown();
     }
 }
