@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use mirage_core::render::html_to_document;
-use mirage_core::tools::dump_result;
+use mirage_core::tools::anthropic::{dump_result, fetch_result, search_result};
 use mirage_core::{Environment, Snapshot, Variant, World, load_environment};
 use regex::Regex;
 use serde_json::Value;
@@ -118,7 +118,7 @@ async fn replays_the_python_goldens() {
 
         for g in lines(&dir.join("search.jsonl")) {
             let q = g["query"].as_str().unwrap();
-            let got = dump_result(&world(variant(&g)).search(q, None).await.result);
+            let got = dump_result(&search_result(&world(variant(&g)).search(q, None).await));
             if got == g["result"].as_str().unwrap() {
                 search.exact += 1;
             } else {
@@ -128,7 +128,7 @@ async fn replays_the_python_goldens() {
 
         for g in lines(&dir.join("fetch.jsonl")) {
             let url = g["url"].as_str().unwrap();
-            let got = dump_result(&world(variant(&g)).fetch(url, None).await.result);
+            let got = dump_result(&fetch_result(&world(variant(&g)).fetch(url, None).await));
             let want = g["result"].as_str().unwrap();
             if without_time(&got) == without_time(want) {
                 fetch.exact += 1;

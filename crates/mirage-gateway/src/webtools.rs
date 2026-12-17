@@ -19,7 +19,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use futures::FutureExt;
 use futures::future::{BoxFuture, join_all};
 use mirage_core::World;
-use mirage_core::tools::{dump_result, web_fetch_tool, web_search_tool};
+use mirage_core::tools::{anthropic, dump_result, web_fetch_tool, web_search_tool};
 use mirage_core::urls::urlsplit;
 use mirage_core::world::Allow;
 use serde_json::{Map, Value, json};
@@ -382,11 +382,11 @@ pub trait WebBackend: Send + Sync {
 
 impl WebBackend for World {
     fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
-        Box::pin(async move { World::search(self, query, allow).await.result })
+        Box::pin(async move { anthropic::search_result(&World::search(self, query, allow).await) })
     }
 
     fn fetch<'a>(&'a self, url: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
-        Box::pin(async move { World::fetch(self, url, allow).await.result })
+        Box::pin(async move { anthropic::fetch_result(&World::fetch(self, url, allow).await) })
     }
 }
 

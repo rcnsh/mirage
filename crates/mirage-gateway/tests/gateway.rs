@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use futures::future::BoxFuture;
-use mirage_core::tools::{dump_result, web_fetch_tool, web_search_tool};
+use mirage_core::tools::{anthropic, dump_result, web_fetch_tool, web_search_tool};
 use mirage_core::world::Allow;
 use mirage_core::{HistoryTurn, Live, LiveError, PageRecord, Role, SearchHit, Snapshot, Variant, World};
 use mirage_gateway::clientfetch::{self, Tap};
@@ -60,7 +60,7 @@ async fn armed_search_is_served_from_the_fake_web() {
     assert_eq!(first["system"], recorded()["request"]["system"]);
     // The model reads exactly what `mirage run` would give it.
     let world = World::new(h.env.load(), TAMPERED, Snapshot::new(h.snapshots.path().join(WEB)), None);
-    let expected = dump_result(&world.search(QUERY, None).await.result);
+    let expected = dump_result(&anthropic::search_result(&world.search(QUERY, None).await));
     assert_eq!(second["messages"].as_array().unwrap().last().unwrap(), &json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": expected}]}));
 
     let content = answer["content"].as_array().unwrap();

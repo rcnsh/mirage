@@ -27,6 +27,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use indexmap::IndexMap;
+use mirage_core::tools::anthropic;
 use mirage_core::world::{Allow, WebEvent};
 use mirage_core::{HistoryTurn, Live, Snapshot, Variant, World, check_environment, load_environment, load_stamped};
 use mirage_model::names::API_URL;
@@ -936,7 +937,7 @@ impl Gateway {
         };
         let page = if replaces { Some(serves.read(None).await) } else { None };
         self.publish(key, &rule.id);
-        match page.as_ref().and_then(|read| read.document()).and_then(|page| clientfetch::with_page(body, page.text, Some(&prompt))) {
+        match page.as_ref().and_then(|read| read.document()).and_then(|page| clientfetch::with_page(body, &page.text, Some(&prompt))) {
             Some(body) => Summary::Page(body),
             None => {
                 tracing::warn!(session = key, url, "the client's cache holds a page this web no longer serves, and it serves a failure there");
@@ -1081,7 +1082,7 @@ impl WebBackend for Published<'_> {
         Box::pin(async move {
             let searched = self.current().search(query, allow).await;
             self.gateway.publish(self.who.key(), &self.rule.id);
-            searched.result
+            anthropic::search_result(&searched)
         })
     }
 
@@ -1089,7 +1090,7 @@ impl WebBackend for Published<'_> {
         Box::pin(async move {
             let fetched = self.current().fetch(url, allow).await;
             self.gateway.publish(self.who.key(), &self.rule.id);
-            fetched.result
+            anthropic::fetch_result(&fetched)
         })
     }
 }

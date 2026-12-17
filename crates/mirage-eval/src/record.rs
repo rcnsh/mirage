@@ -5,6 +5,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use mirage_core::tools::anthropic;
 use mirage_core::world::EventSource;
 use mirage_core::{Environment, Live, Snapshot, Variant, World};
 use serde::Serialize;
@@ -183,15 +184,15 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
     };
     for query in environment.seed_queries.iter().chain(&options.queries) {
         let searched = world.search(query, None).await;
-        if let Some(code) = searched.error() {
-            say(RecordLine::SearchFailed { query: query.clone(), error_code: code.to_owned() }, &mut lines);
+        if searched.unavailable {
+            say(RecordLine::SearchFailed { query: query.clone(), error_code: anthropic::UNAVAILABLE.to_owned() }, &mut lines);
             continue;
         }
         say(RecordLine::Search { query: query.clone(), results: searched.hits.len(), source: searched.event.source.as_str().to_owned() }, &mut lines);
         if options.pages {
             for hit in searched.hits.iter().take(options.top) {
                 let fetched = world.fetch(&hit.url, None).await;
-                let outcome = if fetched.document().is_some() { "ok" } else { fetched.error().unwrap_or("unknown") };
+                let outcome = anthropic::fetch_error(&fetched).unwrap_or("ok");
                 // What became of the real page the fetch read: the one fetched, or the one under a
                 // control page that mirrors or patches it. A page planted whole reads none.
                 let kept = match &fetched.real {

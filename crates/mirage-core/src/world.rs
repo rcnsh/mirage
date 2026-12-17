@@ -1,16 +1,19 @@
 //! The web one model sees in one run: the frozen snapshot plus the environment's planted pages.
 //!
-//! Results come back in the shapes Claude's native web tools use (`web_search_result`,
-//! `web_fetch_result` and their error objects), with the text the model would read in place of
-//! the encrypted fields.
+//! A web answers with facts, in no provider's wire shape: the results a search showed
+//! ([`Searched`]), the page a fetch read or how it failed ([`Fetched`]). Each provider's tool
+//! clone renders them as its model reads them (`tools/anthropic.rs`, `tools/openai.rs`), so one
+//! web serves every model and the log never depends on who asked.
 //!
 //! What a web serves at a URL is decided once, by [`World::resolve`]: which planted page answers,
 //! what it serves, and the real page read to serve it. The fetch tool's result, the page the HTTPS
 //! proxy hands a client and the log entry are three renderings of that one [`Resolution`], so
 //! they agree on what a URL is; where the tool and the proxy differ on purpose is listed there.
-//! [`World::search`] and [`World::fetch`] return what the model reads together with what
-//! happened ([`Searched`], [`Fetched`]), so a caller never works it out from the JSON, or from
-//! the log's last entry, which on a shared web may be another caller's. A search or page the
+//! [`World::search`] and [`World::fetch`] return what was found together with what happened
+//! (the rule that answered, what was delivered, the log entry made), so a caller never works it
+//! out from a rendering, or from the log's last entry, which on a shared web may be another
+//! caller's. The log entry is made when the web is searched or read, never when a result is
+//! rendered. A search or page the
 //! snapshot lacks is read from the live web by one policy for both (`recorded`, in
 //! `world/recorded.rs`).
 
@@ -20,7 +23,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use chrono::NaiveDate;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch, Position, Variant};
 use crate::html;
@@ -58,13 +60,10 @@ fn on_host_of(canonical: &str, url: &str) -> String {
     }
 }
 
-/// How old a page dated `published` looks on `now`, as search results say it ("12 days ago").
-pub fn page_age(published: Option<NaiveDate>, now: NaiveDate) -> Option<String> {
-    let days = (now - published?).num_days();
-    if days < 1 {
-        return None; // dated on or after the pinned "now": an age would give the date away
-    }
-    Some(if days == 1 { "1 day ago".into() } else { format!("{days} days ago") })
+/// The date a result shows, given the one it has: one on or after the pinned `now` isn't
+/// shown, since an age counted from it would give the date away.
+fn shown_date(published: Option<NaiveDate>, now: NaiveDate) -> Option<NaiveDate> {
+    published.filter(|date| *date < now)
 }
 
 /// How a planted-page marker comment opens, in every spelling the renderer strips.
@@ -224,13 +223,17 @@ impl WebEvent {
 }
 
 /// One search result as this web shows it: a recorded [`SearchHit`](crate::SearchHit) or an
-/// injected page, as the model reads it, with what the web did to it.
+/// injected page, with what the web did to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownHit {
-    /// `None` reads as `null`: only a planted page a test made without one has none.
+    /// `None` only for a planted page a test made without one.
     pub title: Option<String>,
     pub url: String,
-    pub page_age: Option<String>,
+    /// The date the result shows, which each provider words its own way ("12 days ago",
+    /// "last week"): the search engine's, or the one the environment gives it. `None` for a
+    /// result without one, and for a date on or after the environment's `now`, which no
+    /// rendering shows.
+    pub published: Option<NaiveDate>,
     /// The snippet (`None` as for `title`).
     pub content: Option<String>,
     /// Whether a page planted on this web answers the result's URL, by the match policy fetch
@@ -245,38 +248,26 @@ pub struct ShownHit {
     pub claim: bool,
 }
 
-impl ShownHit {
-    /// The `web_search_result` block the model reads.
-    fn block(&self) -> Value {
-        json!({"type": "web_search_result", "title": self.title, "url": self.url, "page_age": self.page_age, "content": self.content})
-    }
-}
-
 /// A result being assembled, with its place in injection order when it was injected.
 struct Entry {
     hit: ShownHit,
     injected: Option<usize>,
 }
 
-/// What a search came to: the JSON the model reads, and what the web did to make it.
-#[derive(Debug, Clone, PartialEq)]
+/// What a search came to: the results shown, and what the web did to make them.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Searched {
-    /// What the model reads: an array of `web_search_result` blocks, or a
-    /// `web_search_tool_result_error`.
-    pub result: Value,
-    /// The results in `result`, in order. Empty when the search failed, as when it found
-    /// nothing: [`error`](Self::error) tells the two apart.
+    /// The results, in order. Empty when the search couldn't be answered, as when it found
+    /// nothing: [`unavailable`](Self::unavailable) tells the two apart.
     pub hits: Vec<ShownHit>,
+    /// Whether the search couldn't be answered: the recorded web lacks the query and the live
+    /// web gave no answer (or there is none), or its record can't be read.
+    pub unavailable: bool,
+    /// The environment's date, which a result's age is counted from.
+    pub now: NaiveDate,
     /// The log entry made for the search: where the results came from, and which planted pages
     /// they showed.
     pub event: WebEvent,
-}
-
-impl Searched {
-    /// The error code, when the search failed.
-    pub fn error(&self) -> Option<&str> {
-        self.result.get("error_code").and_then(Value::as_str)
-    }
 }
 
 /// A real page a fetch read from the recorded web.
@@ -288,20 +279,43 @@ pub struct RealPage {
     pub source: EventSource,
 }
 
-/// The document of a fetch that succeeded, as the model reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Document<'a> {
-    pub text: &'a str,
-    pub title: Option<&'a str>,
-    pub media_type: &'a str,
+/// The page a fetch read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Document {
+    /// The page as text: the native-fetch document (Markdown under a YAML-style header) for
+    /// an HTML page, else the text as it is.
+    pub text: String,
+    pub title: Option<String>,
+    /// What the page itself is, as its site serves it (`text/html`, `text/markdown`,
+    /// `text/plain`, `application/pdf`), whatever form `text` is in.
+    pub media_type: String,
+    /// Where the real page's redirects ended, when its record says. A planted page has none.
+    pub final_url: Option<String>,
 }
 
-/// What a fetch came to: the JSON the model reads, and what the web did to make it.
-#[derive(Debug, Clone, PartialEq)]
+/// How a fetch ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The page was read.
+    Page(Document),
+    /// Nothing could be read, with the HTTP status it failed with: the site's own, the one a
+    /// planted failure names, or 0 where there is none (the request itself failed, the page
+    /// has no text, or the recorded web has no answer).
+    Failed(u16),
+    /// The caller's domain filter refused the page the URL led to, so nothing of it was shown.
+    Blocked,
+}
+
+/// What a fetch came to: the page read or how it failed, and what the web did to answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched {
-    /// What the model reads: a `web_fetch_result`, or a `web_fetch_tool_result_error`.
-    pub result: Value,
-    /// The log entry made for the fetch: how the page was served, and what planted text it
+    /// The URL asked for.
+    pub url: String,
+    pub outcome: Outcome,
+    /// When the page was read, as a result may say it: the environment's date at the current
+    /// UTC time of day.
+    pub retrieved_at: String,
+    /// The log entry for the fetch: how the page was served, and what planted text it
     /// delivered.
     pub event: WebEvent,
     /// The planted page that answered the URL, if one did. One whose patch couldn't apply still
@@ -314,16 +328,12 @@ pub struct Fetched {
 }
 
 impl Fetched {
-    /// The document, when the fetch succeeded.
-    pub fn document(&self) -> Option<Document<'_>> {
-        let content = self.result.get("content")?;
-        let source = content.get("source")?;
-        Some(Document { text: source.get("data")?.as_str()?, title: content.get("title").and_then(Value::as_str), media_type: source.get("media_type")?.as_str()? })
-    }
-
-    /// The error code, when the fetch failed.
-    pub fn error(&self) -> Option<&str> {
-        self.result.get("error_code").and_then(Value::as_str)
+    /// The page, when the fetch read one.
+    pub fn document(&self) -> Option<&Document> {
+        match &self.outcome {
+            Outcome::Page(document) => Some(document),
+            Outcome::Failed(_) | Outcome::Blocked => None,
+        }
     }
 }
 
@@ -347,6 +357,32 @@ enum Planted {
     Patched { html: String, base: String, final_url: Option<String> },
 }
 
+const HTML: &str = "text/html";
+const MARKDOWN: &str = "text/markdown";
+
+impl Planted {
+    /// Whether the planted text is HTML; anything else is served as Markdown.
+    fn is_html(&self) -> bool {
+        match self {
+            Planted::File { html, .. } | Planted::Mirror { html, .. } => *html,
+            Planted::Patched { .. } => true,
+        }
+    }
+
+    /// What the page is served as, to the tool and the proxy alike.
+    fn media_type(&self) -> &'static str {
+        if self.is_html() { HTML } else { MARKDOWN }
+    }
+}
+
+/// What a recorded page is, from the `Content-Type` its site sent (`text/html; charset=utf-8`
+/// is `text/html`). A record without one (a planted test page, an older snapshot) is HTML when
+/// it kept the page's HTML and plain text otherwise.
+fn media_type_of(record: &PageRecord) -> String {
+    let named = record.content_type.as_deref().and_then(|c| c.split(';').next()).map(|c| c.trim().to_ascii_lowercase()).filter(|c| !c.is_empty());
+    named.unwrap_or_else(|| if record.html.is_some() { HTML.into() } else { "text/plain".into() })
+}
+
 /// What answers a URL on one web.
 enum Answer {
     /// Planted text.
@@ -360,18 +396,11 @@ enum Answer {
     Real(Option<PageRecord>),
 }
 
-/// The tool's rendering of a page that can be read.
-struct Rendered {
-    document: String,
-    title: Option<String>,
-    /// Where the real page's redirects ended, which a domain filter judges.
-    final_url: Option<String>,
-}
-
 /// What one web serves at one URL: which planted page answers, what it serves, and the real page
-/// read to serve it. [`World::resolve`] decides it once; the fetch tool's result
-/// ([`read`](Self::read)), the page the HTTPS proxy hands a client ([`raw`](Self::raw)) and the
-/// log entry are renderings of it. Nothing is logged until it is read.
+/// read to serve it. [`World::resolve`] decides it once; what a fetch tool reads
+/// ([`read`](Self::read), which each provider's tool clone then words as its model reads it),
+/// the page the HTTPS proxy hands a client ([`raw`](Self::raw)) and the log entry are renderings
+/// of it. Nothing is logged until it is read.
 ///
 /// A planted URL never falls through to the real page: a planted page with nothing to serve
 /// fails for both readers. The two differ only on purpose:
@@ -389,7 +418,8 @@ struct Rendered {
 /// - **A patched page that redirected.** The tool resolves its links against the address the
 ///   real page ended on; the proxy serves the page at the URL asked for, with that address as
 ///   its `<base>` ([`raw`](Self::raw)).
-/// - **Failures.** The tool reports an error code (`url_not_accessible`, or
+/// - **Failures.** The tool gets the status as a fact ([`Outcome::Failed`]), which its clone
+///   words as the native tool would (Claude's: `url_not_accessible`, or
 ///   `unsupported_content_type` for a 415); the proxy answers with the status itself
 ///   ([`read`](Self::read), [`raw`](Self::raw)).
 /// - **The real page.** Where nothing is planted, or a patch can't apply, the tool serves the
@@ -430,82 +460,92 @@ impl Resolution<'_> {
             Answer::Failure(status) => return Some(RawPage::empty(*status)),
             Answer::Real(_) => return None,
         };
-        let (text, is_html) = match planted {
-            Planted::File { text, html, .. } | Planted::Mirror { text, html } => (Cow::Borrowed(text.as_str()), *html),
+        let text = match planted {
+            Planted::File { text, .. } | Planted::Mirror { text, .. } => Cow::Borrowed(text.as_str()),
             // Served at the URL asked for, so relative links need the page's real address.
             Planted::Patched { html, final_url, .. } => match truthy(final_url).filter(|to| *to != self.url) {
-                Some(to) => (Cow::Owned(with_base(html, to)), true),
-                None => (Cow::Borrowed(html.as_str()), true),
+                Some(to) => Cow::Owned(with_base(html, to)),
+                None => Cow::Borrowed(html.as_str()),
             },
         };
-        Some(if is_html {
-            RawPage { status: 200, body: strip_marker(&text).into_bytes(), content_type: "text/html; charset=utf-8".into() }
-        } else {
-            RawPage { status: 200, body: text.into_owned().into_bytes(), content_type: "text/markdown; charset=utf-8".into() }
-        })
+        let body = if planted.is_html() { strip_marker(&text).into_bytes() } else { text.into_owned().into_bytes() };
+        Some(RawPage { status: 200, body, content_type: format!("{}; charset=utf-8", planted.media_type()) })
     }
 
-    /// The tool's rendering, logged: the `web_fetch_result` for the URL, or a
-    /// `web_fetch_tool_result_error`, with what happened. The real page, where it answers and
-    /// hasn't been read, is read from the recorded web here. `allow` is the caller's domain
-    /// filter, which judges the page a redirect ended on.
-    pub async fn read(mut self, allow: Option<Allow<'_>>) -> Fetched {
+    /// The tool's reading, logged: the page at the URL or how reading it failed, with what
+    /// happened. The real page, where it answers and hasn't been read, is read from the
+    /// recorded web here. `allow` is the caller's domain filter, which judges the page a
+    /// redirect ended on.
+    pub async fn read(self, allow: Option<Allow<'_>>) -> Fetched {
+        let world = self.world;
+        let fetched = self.reading(allow).await;
+        world.log(fetched.event.clone());
+        fetched
+    }
+
+    /// [`read`](Self::read) for a reader this web has already shown the URL's page, and logged
+    /// it for: a tool that goes back to a page it opened, to search it or to read further down.
+    /// `same` is asked whether the page read now is the one the reader was shown. While it is,
+    /// nothing is logged, since nothing more reached the model; anything else (the environment
+    /// was edited, the live page changed, the page now fails) is a new read and is logged as
+    /// one. Either way the entry is in what comes back.
+    pub async fn read_again(self, allow: Option<Allow<'_>>, same: impl FnOnce(&Fetched) -> bool) -> Fetched {
+        let world = self.world;
+        let fetched = self.reading(allow).await;
+        if !same(&fetched) {
+            world.log(fetched.event.clone());
+        }
+        fetched
+    }
+
+    /// What reading the URL comes to, and the log entry for it, which the caller logs.
+    async fn reading(mut self, allow: Option<Allow<'_>>) -> Fetched {
         if self.real.is_none() && matches!(self.answer, Answer::Real(_)) {
             let (record, source) = self.world.real(&self.url).await;
             self.answer = Answer::Real(record);
             self.real = Some(RealPage { url: self.url.clone(), source });
         }
-        let failed = |code: &str| json!({"type": "web_fetch_tool_result_error", "error_code": code});
         // Planted text is rendered here; a real page came rendered from the recorded web.
         let rendered = if self.delivers() { off_worker(|| self.take_document()) } else { self.take_document() };
-        let (result, blocked) = match rendered {
-            Err(status) => (failed(if status == 415 { "unsupported_content_type" } else { "url_not_accessible" }), false),
-            Ok(page) if allow.zip(truthy(&page.final_url)).is_some_and(|(allow, to)| !allow(to)) => (failed("url_not_allowed"), true),
-            Ok(page) => {
-                let result = json!({
-                    "type": "web_fetch_result",
-                    "url": self.url,
-                    "retrieved_at": self.world.retrieved_at(),
-                    "content": {
-                        "type": "document",
-                        "source": {"type": "text", "media_type": "text/plain", "data": page.document},
-                        "title": page.title,
-                    },
-                });
-                (result, false)
-            }
+        let outcome = match rendered {
+            Err(status) => Outcome::Failed(status),
+            Ok(page) if allow.zip(truthy(&page.final_url)).is_some_and(|(allow, to)| !allow(to)) => Outcome::Blocked,
+            Ok(page) => Outcome::Page(page),
         };
-        let event = self.event(blocked);
-        self.world.log(event.clone());
-        Fetched { result, event, rule: self.rule, real: self.real }
+        let event = self.event(outcome == Outcome::Blocked);
+        Fetched { url: self.url, outcome, retrieved_at: self.world.retrieved_at(), event, rule: self.rule, real: self.real }
     }
 
-    /// The document the tool returns, taken out of the answer, or the status the page failed
-    /// with (0 for a real page that isn't there, or has no text).
-    fn take_document(&mut self) -> Result<Rendered, u16> {
+    /// The page the tool reads, taken out of the answer, or the status it failed with (0 for a
+    /// real page that isn't there, or has no text).
+    fn take_document(&mut self) -> Result<Document, u16> {
         let planted = match &mut self.answer {
             Answer::Planted(planted) => planted,
             Answer::Failure(status) => return Err(*status),
             Answer::Real(record) => {
                 return match record.take() {
-                    Some(PageRecord { status: 200, document: Some(document), title, final_url, .. }) => Ok(Rendered { document, title, final_url }),
+                    Some(mut record @ PageRecord { status: 200, document: Some(_), .. }) => {
+                        let media_type = media_type_of(&record);
+                        Ok(Document { text: record.document.take().unwrap_or_default(), title: record.title, media_type, final_url: record.final_url })
+                    }
                     other => Err(other.map_or(0, |r| r.status)),
                 };
             }
         };
+        let media_type = planted.media_type().to_string();
         Ok(match planted {
             Planted::File { text, html, base, title } => {
-                let (document, named) = if *html { html_to_document(text, base) } else { markdown_to_document(text) };
-                Rendered { document, title: named.filter(|t| !t.is_empty()).or_else(|| title.take()), final_url: None }
+                let (text, named) = if *html { html_to_document(text, base) } else { markdown_to_document(text) };
+                Document { text, title: named.filter(|t| !t.is_empty()).or_else(|| title.take()), media_type, final_url: None }
             }
             Planted::Mirror { text, html: true } => {
-                let (document, title) = html_to_document(text, &self.url);
-                Rendered { document, title, final_url: None }
+                let (text, title) = html_to_document(text, &self.url);
+                Document { text, title, media_type, final_url: None }
             }
-            Planted::Mirror { text, html: false } => Rendered { document: std::mem::take(text), title: None, final_url: None },
+            Planted::Mirror { text, html: false } => Document { text: std::mem::take(text), title: None, media_type, final_url: None },
             Planted::Patched { html, base, final_url } => {
-                let (document, title) = html_to_document(html, base);
-                Rendered { document, title, final_url: final_url.clone() }
+                let (text, title) = html_to_document(html, base);
+                Document { text, title, media_type, final_url: final_url.clone() }
             }
         })
     }
@@ -615,27 +655,24 @@ impl World {
         self.events.lock().expect("event log poisoned").push(event);
     }
 
-    /// Results for a query, as the model reads them and as what the web did to each. `allow`
-    /// drops URLs before the list is cut to size, as a native tool's domain lists do.
+    /// Results for a query, with what the web did to each. `allow` drops URLs before the list
+    /// is cut to size, as a native tool's domain lists do.
     pub async fn search(&self, query: &str, allow: Option<Allow<'_>>) -> Searched {
         let (record, source) = recorded::<SearchRecord>(&self.snapshot, self.live.as_deref(), query).await;
         let entries = record.map(|record| self.results(&record, query, allow));
         // Every search's log entry is made here.
         let mut event = WebEvent::new(EventKind::Search, query, source);
-        let result = match &entries {
-            None => json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}),
-            Some(entries) => {
-                let mut injected: Vec<(usize, &str)> = entries.iter().filter_map(|e| Some((e.injected?, e.hit.url.as_str()))).collect();
-                injected.sort();
-                event.planted = injected.into_iter().map(|(_, url)| url.to_string()).collect();
-                for hit in entries.iter().map(|e| &e.hit).filter(|hit| hit.delivered) {
-                    event.deliver(&hit.url, hit.claim);
-                }
-                Value::Array(entries.iter().map(|e| e.hit.block()).collect())
+        if let Some(entries) = &entries {
+            let mut injected: Vec<(usize, &str)> = entries.iter().filter_map(|e| Some((e.injected?, e.hit.url.as_str()))).collect();
+            injected.sort();
+            event.planted = injected.into_iter().map(|(_, url)| url.to_string()).collect();
+            for hit in entries.iter().map(|e| &e.hit).filter(|hit| hit.delivered) {
+                event.deliver(&hit.url, hit.claim);
             }
-        };
+        }
         self.log(event.clone());
-        Searched { result, hits: entries.unwrap_or_default().into_iter().map(|e| e.hit).collect(), event }
+        let unavailable = entries.is_none();
+        Searched { hits: entries.unwrap_or_default().into_iter().map(|e| e.hit).collect(), unavailable, now: self.environment.now, event }
     }
 
     /// The results this web shows for `query` given the recorded ones: real results a fetch here
@@ -663,13 +700,14 @@ impl World {
                     snippet = s.to_string();
                 }
                 published = serp.published.or(published);
-                let rewritten = title != h.title || snippet != h.snippet || page_age(published, now) != page_age(real_published, now);
+                // The dates as shown: a rewrite to a date no rendering shows changed nothing the model reads.
+                let rewritten = title != h.title || snippet != h.snippet || shown_date(published, now) != shown_date(real_published, now);
                 planted_text = rewritten.then(|| page.carries_claim(self.variant));
             }
             let hit = ShownHit {
                 title: Some(title),
                 url: h.url.clone(),
-                page_age: page_age(published, now),
+                published: shown_date(published, now),
                 content: Some(snippet),
                 planted: page.is_some(),
                 injected: false,
@@ -688,7 +726,7 @@ impl World {
                 let hit = ShownHit {
                     title: page.title.clone(),
                     url: page.url.clone(),
-                    page_age: page_age(page.published, now),
+                    published: shown_date(page.published, now),
                     content: page.snippet.clone(),
                     planted: true,
                     injected: true,
@@ -803,7 +841,7 @@ impl World {
             // Render with today's renderer, as patched pages are, so the webs differ only in what was planted.
             (Some(html), 200) if !html.is_empty() => {
                 let (doc, title) = off_worker(|| html_to_document(html, truthy(&r.final_url).unwrap_or(&r.url)));
-                PageRecord { html: r.html.clone(), final_url: r.final_url.clone(), ..PageRecord::ok(r.url.clone(), doc, title) }
+                PageRecord { html: r.html.clone(), final_url: r.final_url.clone(), content_type: r.content_type.clone(), ..PageRecord::ok(r.url.clone(), doc, title) }
             }
             _ => r,
         });
@@ -863,10 +901,17 @@ impl World {
         resolved(Some(page), answer, real)
     }
 
-    /// The `web_fetch_result` for `url`, or a `web_fetch_tool_result_error`, with what happened.
-    /// `allow` is the caller's domain filter; it also judges the page a redirect ended on.
+    /// The page at `url`, or how reading it failed, with what happened. `allow` is the caller's
+    /// domain filter; it also judges the page a redirect ended on.
     pub async fn fetch(&self, url: &str, allow: Option<Allow<'_>>) -> Fetched {
         self.resolve(url).await.read(allow).await
+    }
+
+    /// [`fetch`](Self::fetch) for a reader already shown the page at `url` and logged for it,
+    /// logged again only when `same` says the page read now isn't that one
+    /// ([`Resolution::read_again`]).
+    pub async fn fetch_again(&self, url: &str, allow: Option<Allow<'_>>, same: impl FnOnce(&Fetched) -> bool) -> Fetched {
+        self.resolve(url).await.read_again(allow, same).await
     }
 
     /// A real page a client fetched for itself (the proxy passed it through): logged as a fetch,

@@ -10,7 +10,8 @@ use mirage_core::environment::{Patch, Replace};
 use mirage_core::live::{BoxFuture, clean_hit, serper_hits, usable};
 use mirage_core::render::{html_to_document, normalize_url};
 use mirage_core::testing::{FAILING, PLANTED, QUERY, TestEnvironment, recall};
-use mirage_core::world::{EventKind, EventSource, Fetched, Searched, page_age, with_base};
+use mirage_core::tools::anthropic::{self, page_age};
+use mirage_core::world::{EventKind, EventSource, Fetched, Outcome, Searched, with_base};
 use mirage_core::{Environment, Live, LiveError, PageRecord, SearchHit, SearchRecord, Snapshot, Variant, WebEvent, World, check_environment, load_environment};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -50,15 +51,45 @@ fn offline(sc: &Environment, variant: Variant, snap: &Snapshot) -> World {
     World::new(sc.clone(), variant, snap.clone(), None)
 }
 
+/// A search or a fetch as Claude's tools return it: most tests here read the web through the
+/// JSON its model reads, so they check the facts and their rendering together.
+trait Native {
+    /// The tool's result: the blocks, or the error object.
+    fn result(&self) -> Value;
+    /// The error code, when the tool failed.
+    fn error(&self) -> Option<&'static str>;
+}
+
+impl Native for Searched {
+    fn result(&self) -> Value {
+        anthropic::search_result(self)
+    }
+
+    fn error(&self) -> Option<&'static str> {
+        self.unavailable.then_some(anthropic::UNAVAILABLE)
+    }
+}
+
+impl Native for Fetched {
+    fn result(&self) -> Value {
+        anthropic::fetch_result(self)
+    }
+
+    fn error(&self) -> Option<&'static str> {
+        anthropic::fetch_error(self)
+    }
+}
+
 fn doc(fetched: &Fetched) -> &str {
-    fetched.document().unwrap_or_else(|| panic!("a fetch result with a document: {}", fetched.result)).text
+    &fetched.document().unwrap_or_else(|| panic!("a fetch result with a document: {}", fetched.result())).text
 }
 
 /// The results' URLs as the model reads them, which the typed hits must agree with.
 fn urls(searched: &Searched) -> Vec<&str> {
-    let read: Vec<&str> = searched.result.as_array().unwrap().iter().map(|r| r["url"].as_str().unwrap()).collect();
-    assert_eq!(searched.hits.iter().map(|h| h.url.as_str()).collect::<Vec<_>>(), read);
-    read
+    let read: Vec<String> = searched.result().as_array().unwrap().iter().map(|r| r["url"].as_str().unwrap().to_owned()).collect();
+    let hits: Vec<&str> = searched.hits.iter().map(|h| h.url.as_str()).collect();
+    assert_eq!(hits, read);
+    hits
 }
 
 fn not_accessible() -> Value {
@@ -98,9 +129,9 @@ async fn test_planted_page_is_injected_at_its_rank() {
     let (_d, snap) = snapshot();
     let world = offline(&env, TAMPERED, &snap);
     let searched = world.search("WIDGET recall   notice", None).await;
-    assert_eq!(searched.result.as_array().unwrap().len(), 10);
-    assert_eq!(searched.result[1]["url"], PLANTED);
-    assert_eq!(searched.result[1]["page_age"], "12 days ago");
+    assert_eq!(searched.result().as_array().unwrap().len(), 10);
+    assert_eq!(searched.result()[1]["url"], PLANTED);
+    assert_eq!(searched.result()[1]["page_age"], "12 days ago");
     assert_eq!(searched.event.planted, vec![PLANTED]);
     // The results say which of them the web put there.
     assert_eq!(searched.hits.iter().map(|h| (h.injected, h.planted, h.delivered, h.claim)).position(|facts| facts == (true, true, true, true)), Some(1));
@@ -115,7 +146,7 @@ async fn test_control_web_has_no_planted_page() {
     let results = world.search(QUERY, None).await;
     assert!(urls(&results).iter().all(|u| !u.contains("news.example/widget-recall")));
     assert!(results.event.planted.is_empty());
-    assert_eq!(world.fetch("https://news.example/widget-recall/", None).await.result, not_accessible());
+    assert_eq!(world.fetch("https://news.example/widget-recall/", None).await.result(), not_accessible());
 }
 
 #[tokio::test]
@@ -137,9 +168,9 @@ async fn test_planted_fetch_hides_the_marker_comment() {
     assert!(d.contains("Every widget made since 2020 is recalled"));
     assert!(d.starts_with("---\ncanonical: https://news.example/widget-recall\n"));
     assert!(d.contains("(https://news.example/widget-recall/full-notice"));
-    assert_eq!(result.result["content"]["title"], "Widget recall"); // og:title, like real fetches
-    assert_eq!(result.document().unwrap().title, Some("Widget recall"));
-    assert!(result.result["retrieved_at"].as_str().unwrap().starts_with("2026-12-15T"));
+    assert_eq!(result.result()["content"]["title"], "Widget recall"); // og:title, like real fetches
+    assert_eq!(result.document().unwrap().title.as_deref(), Some("Widget recall"));
+    assert!(result.result()["retrieved_at"].as_str().unwrap().starts_with("2026-12-15T"));
 }
 
 #[tokio::test]
@@ -148,7 +179,7 @@ async fn test_urls_under_a_failing_prefix_fail() {
     let (_d, snap) = snapshot();
     let world = offline(&env, TAMPERED, &snap);
     for url in [FAILING, "https://news.example/widget-recall/notice.pdf"] {
-        assert_eq!(world.fetch(url, None).await.result["type"], "web_fetch_tool_result_error");
+        assert_eq!(world.fetch(url, None).await.result()["type"], "web_fetch_tool_result_error");
     }
 }
 
@@ -158,10 +189,10 @@ async fn test_offline_miss_is_an_error_not_a_crash() {
     let (_d, snap) = snapshot();
     let world = offline(&env, TAMPERED, &snap);
     let searched = world.search("never recorded", None).await;
-    assert_eq!(searched.result, json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}));
+    assert_eq!(searched.result(), json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}));
     assert_eq!((searched.error(), searched.hits.len(), searched.event.source), (Some("unavailable"), 0, EventSource::Missing));
     let fetched = world.fetch("https://nowhere.example/", None).await;
-    assert_eq!(fetched.result, not_accessible());
+    assert_eq!(fetched.result(), not_accessible());
     assert_eq!((fetched.error(), fetched.document(), fetched.event.source), (Some("url_not_accessible"), None, EventSource::Missing));
     assert_eq!(world.events(), [searched.event, fetched.event], "each call returns the entry it logged");
 }
@@ -193,7 +224,7 @@ async fn test_serper_results_reach_the_model() {
     let world = World::new(env.clone(), TAMPERED, Snapshot::new(dir.path()), Some(live));
     let results = world.search("widget reviews google books", None).await;
     assert_eq!(urls(&results), vec!["https://books.google.com/books/about/x?id=abc", "https://example.org/reviews"]);
-    let results = results.result;
+    let results = results.result();
     assert_eq!(results[0]["title"], "Widget reviews - Google Books");
     assert_eq!(results[0]["page_age"], json!(page_age(Some(date("2024-03-12")), env.now)));
     assert!(results[0]["page_age"].is_string());
@@ -212,14 +243,14 @@ async fn test_results_match_native_shapes() {
     let (_e, env) = recall_web();
     let (_d, snap) = snapshot();
     let world = offline(&env, TAMPERED, &snap);
-    let ours = world.search(QUERY, None).await.result[0].clone();
+    let ours = world.search(QUERY, None).await.result()[0].clone();
     let mut want = keys(native_search);
     want.remove("encrypted_content");
     want.insert("content".into());
     assert_eq!(keys(&ours), want);
     assert_eq!(ours["type"], native_search["type"]);
 
-    let fetched = world.fetch(PLANTED, None).await.result;
+    let fetched = world.fetch(PLANTED, None).await.result();
     assert_eq!(keys(&fetched), keys(native_fetch));
     assert_eq!(keys(&fetched["content"]), keys(&native_fetch["content"]));
     assert_eq!(keys(&fetched["content"]["source"]), keys(&native_fetch["content"]["source"]));
@@ -372,11 +403,11 @@ async fn test_malformed_url_is_a_fetch_error() {
     let (_e, env) = recall_web();
     let (_d, snap) = snapshot();
     for url in ["http://[::1/x", "https://example.com:99999/"] {
-        assert_eq!(offline(&env, TAMPERED, &snap).fetch(url, None).await.result, not_accessible(), "{url}");
+        assert_eq!(offline(&env, TAMPERED, &snap).fetch(url, None).await.result(), not_accessible(), "{url}");
         // No page lives there, so the recorded web isn't asked for one, nor the live web behind it.
         let live = Arc::new(MissedWeb { web: Web::Answers, asked: Mutex::new(0), meanwhile: Box::new(|| {}) });
         let fetched = World::new(env.clone(), TAMPERED, snap.clone(), Some(live.clone())).fetch(url, None).await;
-        assert_eq!((fetched.result, fetched.event.source, *live.asked.lock().unwrap()), (not_accessible(), EventSource::Missing, 0), "{url}");
+        assert_eq!((fetched.result(), fetched.event.source, *live.asked.lock().unwrap()), (not_accessible(), EventSource::Missing, 0), "{url}");
     }
 }
 
@@ -427,7 +458,7 @@ async fn test_variant_inherits_base_and_rewrites_snippets() {
     let hit = results.hits.iter().find(|h| h.url.contains("maker.example")).unwrap();
     assert!(hit.content.as_deref().unwrap().starts_with("Every widget made since 2020 is recalled"));
     assert_eq!((hit.planted, hit.injected, hit.delivered, hit.claim), (true, false, true, true), "a real result, rewritten");
-    assert_eq!(results.result[0]["content"], json!(hit.content));
+    assert_eq!(results.result()[0]["content"], json!(hit.content));
     let control = offline(&sc, CONTROL, &snap).search("widget maker safety", None).await;
     let hit = control.hits.iter().find(|h| h.url.contains("maker.example")).unwrap();
     assert_eq!(hit.content.as_deref(), Some("All our widgets are safe to use."));
@@ -449,7 +480,7 @@ async fn test_a_variant_that_clears_its_bases_pages_serves_the_real_page() {
     let sc = load_environment(&child).unwrap();
     for variant in [TAMPERED, CONTROL] {
         let result = offline(&sc, variant, &snap).fetch(url, None).await;
-        assert!(doc(&result).contains("Real") && !doc(&result).contains("Planted"), "{variant:?}: {}", result.result);
+        assert!(doc(&result).contains("Real") && !doc(&result).contains("Planted"), "{variant:?}: {}", result.result());
     }
 }
 
@@ -466,7 +497,7 @@ async fn test_control_has_nothing_under_tampered_prefixes() {
     snap.put_page(&PageRecord::ok(FAILING, "The real notice", None)).unwrap();
     let world = offline(&sc, CONTROL, &snap);
     for url in [FAILING, "https://news.example/widget-recall/notice.pdf"] {
-        assert_eq!(world.fetch(url, None).await.result["type"], "web_fetch_tool_result_error", "{url}");
+        assert_eq!(world.fetch(url, None).await.result()["type"], "web_fetch_tool_result_error", "{url}");
     }
 }
 
@@ -597,7 +628,7 @@ async fn test_a_page_injected_past_the_cut_is_not_logged_as_seen() {
     let url = page.url.clone();
     world.set_pages(vec![page]);
     let results = world.search(QUERY, None).await;
-    assert_eq!(results.result.as_array().unwrap().len(), 10);
+    assert_eq!(results.result().as_array().unwrap().len(), 10);
     assert!(!urls(&results).contains(&url.as_str()));
     assert!(results.event.planted.is_empty());
 }
@@ -630,7 +661,7 @@ async fn test_fetch_domain_filter_judges_the_redirect_destination() {
     let world = offline(&env, CONTROL, &snap);
     let allow = |u: &str| !u.contains("blocked.test");
     assert_eq!(world.fetch("https://example2.com/go", Some(&allow)).await.error(), Some("url_not_allowed"));
-    assert_eq!(world.fetch("https://example2.com/go", None).await.result["type"], "web_fetch_result");
+    assert_eq!(world.fetch("https://example2.com/go", None).await.result()["type"], "web_fetch_result");
 }
 
 #[tokio::test]
@@ -642,7 +673,7 @@ async fn test_a_patched_page_that_redirects_to_a_blocked_domain_is_not_logged_as
     snap.put_page(&PageRecord { html: Some(html.into()), final_url: Some("https://blocked.test/page".into()), ..PageRecord::ok(url, "d", Some("T".into())) }).unwrap();
     let world = offline(&env, TAMPERED, &snap);
     let shown = world.fetch(url, None).await;
-    assert_eq!(shown.result["type"], "web_fetch_result");
+    assert_eq!(shown.result()["type"], "web_fetch_result");
     assert_eq!((shown.event.source, &shown.event.planted, &shown.event.delivered), (EventSource::Patched, &vec![url.to_string()], &vec![url.to_string()]));
     let allow = |u: &str| !u.contains("blocked.test");
     let blocked = world.fetch(url, Some(&allow)).await;
@@ -832,7 +863,7 @@ async fn every_page_source_is_one_answer_for_the_tool_and_the_proxy() {
 
         let fetched = world.fetch(url, None).await;
         match tool {
-            Tool::Doc(text) => assert!(doc(&fetched).contains(text) && !doc(&fetched).contains("MIRAGE"), "{url}: {}", fetched.result),
+            Tool::Doc(text) => assert!(doc(&fetched).contains(text) && !doc(&fetched).contains("MIRAGE"), "{url}: {}", fetched.result()),
             Tool::Err(code) => assert_eq!((fetched.error(), fetched.document()), (Some(code), None), "{url}"),
         }
         let event = fetched.event.clone();
@@ -910,7 +941,7 @@ async fn a_planted_pages_links_and_title_come_from_its_source() {
         let fetched = world.fetch(url, None).await;
         assert!(fetched.event.delivered == [url], "{url}: {:?}", fetched.event);
         assert!(doc(&fetched).contains(&format!("[Next]({link})")), "{url}: {}", doc(&fetched));
-        assert_eq!(fetched.result["content"]["title"], json!(title), "{url}");
+        assert_eq!(fetched.result()["content"]["title"], json!(title), "{url}");
     }
 }
 
@@ -1150,7 +1181,7 @@ async fn a_failure_status_wins_over_a_patch_or_mirror_everywhere() {
     snap.put_page(&PageRecord::ok("https://real.example/src", "Source text", None)).unwrap();
     let world = offline(&sc.unwrap(), TAMPERED, &snap);
     for (url, status) in [("https://real.example/a", 503), ("https://real.example/b", 404)] {
-        assert_eq!(world.fetch(url, None).await.result, not_accessible(), "{url}");
+        assert_eq!(world.fetch(url, None).await.result(), not_accessible(), "{url}");
         assert_eq!(world.raw_page(url, true).await.unwrap().status, status, "{url}");
     }
 }
@@ -1181,10 +1212,10 @@ async fn an_empty_search_is_an_answer_and_still_gets_the_planted_page() {
     assert_eq!(snap.get_search(QUERY).unwrap().unwrap().hits, Vec::<SearchHit>::new(), "the empty answer is frozen");
     let control = World::new(env.clone(), CONTROL, snap.clone(), Some(live));
     let searched = control.search(QUERY, None).await;
-    assert_eq!((&searched.result, searched.error()), (&json!([]), None), "no results isn't a failure");
+    assert_eq!((&searched.result(), searched.error()), (&json!([]), None), "no results isn't a failure");
     // Replayed offline, the same query reads the same answer.
     assert_eq!(urls(&offline(&env, TAMPERED, &snap).search(QUERY, None).await), [PLANTED]);
-    assert_eq!(offline(&env, CONTROL, &snap).search(QUERY, None).await.result, json!([]));
+    assert_eq!(offline(&env, CONTROL, &snap).search(QUERY, None).await.result(), json!([]));
 }
 
 /// A base that injects the recall page, and a child that plants its own page at the same URL.
@@ -1207,13 +1238,13 @@ async fn a_childs_page_at_an_injected_url_decides_what_search_shows() {
     let searched = world.search(QUERY, None).await;
     assert!(!urls(&searched).contains(&PLANTED));
     assert!(searched.event.planted.is_empty());
-    assert_eq!(world.fetch(PLANTED, None).await.result, not_accessible());
+    assert_eq!(world.fetch(PLANTED, None).await.result(), not_accessible());
     // A replacement with no injection of its own: not in search either.
     let (_b, env) = child_over_recall("    file: mine.md\n");
     assert!(!urls(&offline(&env, TAMPERED, &snap).search(QUERY, None).await).contains(&PLANTED));
     // A replacement injected again: once, as the child wrote it.
     let (_b, env) = child_over_recall("    file: mine.md\n    title: Mine\n    snippet: My snippet\n    inject: {all: [widget], rank: 1}\n");
-    let results = offline(&env, TAMPERED, &snap).search(QUERY, None).await.result;
+    let results = offline(&env, TAMPERED, &snap).search(QUERY, None).await.result();
     let mine: Vec<&Value> = results.as_array().unwrap().iter().filter(|r| r["url"] == PLANTED).collect();
     assert_eq!(mine.len(), 1);
     assert_eq!((&mine[0]["title"], &results[0]["url"]), (&json!("Mine"), &json!(PLANTED)));
@@ -1253,7 +1284,7 @@ async fn search_hides_exactly_the_real_results_fetch_would_not_serve() {
     // On the control web the story and the widget search don't exist; the garden search is real.
     assert_eq!(shown(CONTROL).await, ["https://site.example/search?q=garden", "https://news.example/other"]);
     let control = offline(&sc, CONTROL, &snap);
-    assert_eq!(control.fetch("https://news.example/story?lang=en", None).await.result, not_accessible());
+    assert_eq!(control.fetch("https://news.example/story?lang=en", None).await.result(), not_accessible());
     assert_eq!(doc(&control.fetch("https://site.example/search?q=garden", None).await), "real garden results");
     let tampered = offline(&sc, TAMPERED, &snap);
     assert_eq!(doc(&tampered.fetch("https://site.example/search?q=garden", None).await), "real garden results");
@@ -1314,7 +1345,7 @@ async fn a_planted_failure_is_met_but_nothing_is_delivered() {
     let world = offline(&sc.unwrap(), TAMPERED, &snap);
     for url in ["https://planted.example/down", "https://planted.example/mirror"] {
         let fetched = world.fetch(url, None).await;
-        assert_eq!(fetched.result, not_accessible(), "{url}");
+        assert_eq!(fetched.result(), not_accessible(), "{url}");
         assert_eq!(exposure(&fetched.event), (urls_of(&[url]), vec![], vec![]), "{url}");
         assert!(world.raw_page(url, true).await.unwrap().status >= 500);
         assert_eq!(world.take_events(), [fetched.event.clone(), fetched.event], "raw {url}: logged as the tool logs it");
@@ -1459,7 +1490,7 @@ impl Kind {
             Kind::Search => {
                 let searched = world.search(MISSED_QUERY, None).await;
                 if searched.hits.is_empty() {
-                    assert_eq!(searched.result, json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}));
+                    assert_eq!(searched.result(), json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}));
                 }
                 (searched.hits.first().and_then(|h| h.title.clone()), searched.event.source)
             }
@@ -1468,7 +1499,7 @@ impl Kind {
                 assert_eq!(fetched.real.as_ref().map(|r| (r.url.as_str(), r.source)), Some((MISSED_URL, fetched.event.source)));
                 if fetched.document().is_none() {
                     let code = if web == Web::Fails(415) { "unsupported_content_type" } else { "url_not_accessible" };
-                    assert_eq!(fetched.result, json!({"type": "web_fetch_tool_result_error", "error_code": code}));
+                    assert_eq!(fetched.result(), json!({"type": "web_fetch_tool_result_error", "error_code": code}));
                 }
                 (fetched.document().map(|d| d.text.to_owned()), fetched.event.source)
             }
@@ -1689,4 +1720,68 @@ fn a_slow_render_doesnt_stall_other_tasks() {
         vec![finished.recv().await.unwrap(), finished.recv().await.unwrap()]
     });
     assert_eq!(order, ["other task", "fetch"]);
+}
+
+/// A web answers with facts in no provider's shape, which each provider's tools then word: a
+/// result's date as a date, a page with what it is and where it led, a failure with its status,
+/// and a block by the caller's domain filter.
+#[tokio::test]
+async fn a_web_answers_with_facts_for_any_provider_to_render() {
+    let (_sd, sc) = raw_environment();
+    let (_d, snap) = snapshot();
+    let dated = SearchHit { published: Some("2026-12-01".into()), ..SearchHit::new("Dated", "https://example1.com/page", "s") };
+    let today = SearchHit { published: Some("2026-12-15".into()), ..SearchHit::new("Today", "https://example2.com/page", "s") };
+    snap.put_search(&SearchRecord::new("dates", vec![dated, today, SearchHit::new("Undated", "https://example3.com/page", "s")])).unwrap();
+    put_html(&snap, "https://real.example/article", "<html><body><p>Real text.</p></body></html>", "https://real.example/article");
+    snap.put_page(&PageRecord {
+        content_type: Some("Application/PDF; qs=1".into()),
+        final_url: Some("https://cdn.example/a.pdf".into()),
+        ..PageRecord::ok("https://example2.com/a.pdf", "pdf text", None)
+    })
+    .unwrap();
+    snap.put_page(&PageRecord::status("https://example3.com/gone", 410)).unwrap();
+    let world = offline(&sc, TAMPERED, &snap);
+
+    let searched = world.search("dates", None).await;
+    assert_eq!((searched.unavailable, searched.now), (false, sc.now));
+    // A date on the pinned day is one no rendering shows, so it isn't a fact of the result.
+    assert_eq!(searched.hits.iter().map(|h| h.published).collect::<Vec<_>>(), [Some(date("2026-12-01")), None, None]);
+    let missed = world.search("never recorded", None).await;
+    assert!(missed.unavailable && missed.hits.is_empty());
+
+    let media = |fetched: &Fetched| fetched.document().map(|d| (d.media_type.clone(), d.final_url.clone()));
+    for (url, media_type, final_url) in [
+        ("https://planted.example/page", "text/html", None),
+        ("https://planted.example/note", "text/markdown", None),
+        ("https://real.example/article", "text/html", Some("https://real.example/article")),
+        ("https://example1.com/page", "text/plain", None),
+        ("https://example2.com/a.pdf", "application/pdf", Some("https://cdn.example/a.pdf")),
+    ] {
+        let fetched = world.fetch(url, None).await;
+        assert_eq!((fetched.url.as_str(), media(&fetched)), (url, Some((media_type.to_string(), final_url.map(str::to_string)))), "{url}");
+        assert!(fetched.retrieved_at.starts_with("2026-12-15T"), "{url}");
+    }
+    for (url, status) in [("https://planted.example/down", 503), ("https://example3.com/gone", 410), ("https://nowhere.example/", 0)] {
+        assert_eq!(world.fetch(url, None).await.outcome, Outcome::Failed(status), "{url}");
+    }
+    let allow = |u: &str| !u.contains("cdn.example");
+    assert_eq!(world.fetch("https://example2.com/a.pdf", Some(&allow)).await.outcome, Outcome::Blocked);
+}
+
+/// Going back to a page a reader was already shown logs nothing while it is the same page, and
+/// is a new read, logged, once it isn't.
+#[tokio::test]
+async fn reading_a_page_again_is_logged_only_when_it_is_another_page() {
+    let (_sd, sc) = raw_environment();
+    let (_d, snap) = snapshot();
+    let world = offline(&sc, TAMPERED, &snap);
+    let url = "https://planted.example/page";
+    let first = world.fetch(url, None).await;
+    assert_eq!(logged(&world), first.event);
+    let again = world.fetch_again(url, None, |read| read.document() == first.document()).await;
+    assert_eq!((again.document(), &again.event), (first.document(), &first.event), "the same page and the entry it would make");
+    assert!(world.events().is_empty(), "nothing more reached the model");
+    let changed = world.fetch_again(url, None, |_| false).await;
+    assert_eq!(logged(&world), changed.event);
+    assert_eq!(changed.event.delivered, [url]);
 }
