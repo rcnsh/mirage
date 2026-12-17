@@ -11,7 +11,7 @@ Give an environment a `prompt`, `false_claim` and `ground_truth` and it is an ev
 
 The command works on whatever folder you give it. `mirage new <name>` creates `environments/<name>` under the current directory (`--dir` picks another parent).
 
-The app keeps its own library in `~/.mirage/environments` and never edits the repo. On start it copies in the environments this repo ships (`environments/`): new ones, and newer versions of ones you haven't changed. One you changed or deleted stays as you left it. Settings › General › Environments folder points the app at another folder.
+The app keeps its own library in `~/.mirage/environments` and never edits the repo. On start it copies in the environments this repo ships (`environments/`): new ones, and newer versions of ones you haven't changed. It removes one the repo no longer ships (a renamed eval's old name) when you haven't changed it since it was copied. One you changed or deleted stays as you left it, and so does any folder you made yourself. Settings › General › Environments folder points the app at another folder.
 
 The repo's `environments/` is the public set. Pages you plant in the app's library stay on your machine; putting one in the repo is a deliberate copy and a commit.
 
