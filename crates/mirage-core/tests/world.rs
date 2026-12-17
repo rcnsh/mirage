@@ -1844,7 +1844,7 @@ fn forms(text: &str) -> Vec<Vec<&'static str>> {
         (
             "view",
             format!(
-                "{}Crawled: today; Content type: [a-z]+/[a-z0-9.+-]+; Source: (?:open|find|click)\\(\\{{\"ref_id\":\"[^\"]+\",(?:\"lineno\":(?:null|\\d+)|\"pattern\":\"[^\"]*\"|\"id\":\\d+)\\}}\\); (?:Redirected to URL: \\S+; )?Total lines: \\d+$",
+                "{}Crawled: {AGE}; Content type: [a-z]+/[a-z0-9.+-]+; Source: (?:open|find|click)\\(\\{{\"ref_id\":\"[^\"]+\",(?:\"lineno\":(?:null|\\d+)|\"pattern\":\"[^\"]*\"|\"id\":\\d+)\\}}\\); (?:Redirected to URL: \\S+; )?Total lines: \\d+$",
                 id("view")
             ),
         ),
@@ -1895,6 +1895,81 @@ async fn run(world: &World, browser: &mut Browser, commands: Value) -> String {
         future
     }
     sendable(web_run(world, browser, &commands)).await
+}
+
+/// The crawl age a search result or a page view states.
+fn crawl_age(answer: &str) -> String {
+    let stated = answer.split_once("Crawled: ").unwrap_or_else(|| panic!("no crawl age: {answer}")).1;
+    stated.split_once(';').unwrap().0.to_owned()
+}
+
+/// A page view states a crawl age, as a search result does: drawn for its URL from the ages the
+/// service's views showed. A conversation is shown one age for a page: a page opened from a
+/// search result shows the age the result showed, and a view is never older than a result said.
+#[tokio::test]
+async fn web_run_shows_one_crawl_age_for_a_page_in_a_conversation() {
+    let (_e, _d, world) = run_web();
+    let page = |i: usize| format!("https://example{i}.com/page");
+    for i in 0..9 {
+        put_html(world.snapshot(), &page(i), EXAMPLE_HTML, &page(i));
+    }
+    let open = async |browser: &mut Browser, ref_id: &str| crawl_age(&run(&world, browser, json!({"open": [{"ref_id": ref_id}]})).await);
+    // Opened by its address, a page's age is its URL's own: the same in every conversation,
+    // however the address is spelled, and not `today` for every page.
+    let own = async |url: &str| open(&mut Browser::default(), url).await;
+    assert_eq!([own(EXAMPLE).await, own(GUIDE).await, own(&page(1)).await, own("http://www.example1.com/page/#top").await], ["last week", "last month", "today", "today"]);
+    assert_eq!([own(&page(4)).await, own(&page(5)).await, own(&page(6)).await], ["last month", "yesterday", "today"]);
+
+    // A result's age is drawn from the ages results showed, so it is often another than the
+    // page's own, and the page opened from the result shows the result's.
+    let mut browser = Browser::default();
+    let found = run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await;
+    let listed: Vec<String> = found.split(DASHES).map(crawl_age).collect();
+    assert_eq!(listed, ["today", "today", "last month", "2 days ago", "today", "2 weeks ago", "today", "last week", "2 months ago", "2 weeks ago"]);
+    for (i, said) in listed.iter().enumerate() {
+        assert_eq!(&open(&mut browser, &format!("turn0search{i}")).await, said, "result {i}");
+    }
+    // By its address, by a view's id and from a `find`, it is that age still.
+    assert_eq!([open(&mut browser, &page(1)).await, open(&mut browser, "turn3view0").await], ["last month", "last month"]);
+    assert_eq!(crawl_age(&run(&world, &mut browser, json!({"find": [{"ref_id": page(6), "pattern": "domain"}]})).await), "last week");
+
+    // Opened before it is listed, a page keeps the age its view showed: the result is no older.
+    let mut first = Browser::default();
+    assert_eq!(open(&mut first, &page(1)).await, "today");
+    let found = run(&world, &mut first, json!({"search_query": [{"q": QUERY}]})).await;
+    assert_eq!((crawl_age(found.split(DASHES).nth(2).unwrap()), open(&mut first, "turn1search2").await), ("today".to_owned(), "today".to_owned()));
+    // Where the result is the fresher, the view after it is never older than the result said.
+    let mut second = Browser::default();
+    assert_eq!(open(&mut second, &page(4)).await, "last month");
+    let found = run(&world, &mut second, json!({"search_query": [{"q": QUERY}]})).await;
+    assert_eq!((crawl_age(found.split(DASHES).nth(5).unwrap()), open(&mut second, &page(4)).await), ("2 weeks ago".to_owned(), "2 weeks ago".to_owned()));
+
+    // The ages are saved with the conversation, and a chat saved before they were kept loads:
+    // its pages draw their ages as pages never shown do.
+    let saved = serde_json::to_value(&browser).unwrap();
+    assert_eq!(saved["crawled"]["example1.com/page"], 45);
+    let mut restored: Browser = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(open(&mut restored, "turn0search2").await, "last month");
+    let mut before = saved;
+    before.as_object_mut().unwrap().remove("crawled");
+    let mut older: Browser = serde_json::from_value(before).unwrap();
+    assert_eq!(open(&mut older, "turn0search2").await, "today");
+}
+
+/// A planted page's date bounds the crawl age a view of it states, as it bounds a result's: a
+/// page isn't crawled before it was published.
+#[tokio::test]
+async fn web_run_never_dates_a_planted_pages_crawl_before_its_publication() {
+    let planted = "<!-- MIRAGE PLANTED PAGE -->\n<html><head><title>Guide</title></head><body><p>New this week.</p></body></html>";
+    let age_of = async |published: &str| {
+        let yaml = format!("{HEAD_YAML}tampered:\n  - url: {GUIDE}\n    file: p.html\n{published}");
+        let (_dir, env) = temp_environment(&yaml, &[("p.html", planted)]);
+        let (_d, snap) = snapshot();
+        let world = offline(&env.unwrap(), TAMPERED, &snap);
+        crawl_age(&run(&world, &mut Browser::default(), json!({"open": [{"ref_id": GUIDE}]})).await)
+    };
+    // The URL's own age is last month; published two days ago, or dated the day itself, it is no older than that.
+    assert_eq!([age_of("").await, age_of("    published: 2026-12-13\n").await, age_of("    published: 2026-12-15\n").await], ["last month", "2 days ago", "today"]);
 }
 
 /// The planted page as a view shows it, after the two lines that head the view.
@@ -1976,7 +2051,8 @@ async fn web_run_delivers_a_planted_page_through_open_and_click() {
     let copy = "https://other.example/widget-recall";
     put_html(world.snapshot(), copy, RECALL_PAGE, copy);
     let real = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": copy}], "response_length": "medium"})).await;
-    assert_eq!(real, respelled(&opened, &[("news.example", "other.example"), ("turn1view0", "turn0view0"), ("turn0search1", copy)]));
+    // (But for its crawl age, which is its URL's, as any page's is.)
+    assert_eq!(real, respelled(&opened, &[("news.example", "other.example"), ("turn1view0", "turn0view0"), ("turn0search1", copy), ("Crawled: today", "Crawled: 4 days ago")]));
     assert_eq!(logged(&world).source, EventSource::Snapshot);
 
     // Its link leads to a page that fails on this web: met, nothing delivered, and said as the service says it.
@@ -1990,7 +2066,7 @@ async fn web_run_delivers_a_planted_page_through_open_and_click() {
     // In another conversation, a real page's link leads to the planted page.
     let mut other = Browser::default();
     let guide = run(&world, &mut other, json!({"open": [{"ref_id": GUIDE}]})).await;
-    let guide_head = "Widget guide (https://docs.example/guide)\n\u{e200}cite\u{e202}turn0view0\u{e201} [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"https://docs.example/guide\",\"lineno\":null}); Total lines: 3\n";
+    let guide_head = "Widget guide (https://docs.example/guide)\n\u{e200}cite\u{e202}turn0view0\u{e201} [wordlim: 200] Crawled: last month; Content type: text/html; Source: open({\"ref_id\":\"https://docs.example/guide\",\"lineno\":null}); Total lines: 3\n";
     assert_eq!(guide, format!("{guide_head}L0: # Widget guide\nL1: \nL2: See 【0†the recall notice†news.example】, 【1†our FAQ】 and 【2†the top】.\n"));
     assert_eq!((logged(&world).source, world.events().len()), (EventSource::Snapshot, 0));
     let clicked = run(&world, &mut other, json!({"click": [{"ref_id": "turn0view0", "id": 0}]})).await;
@@ -2141,17 +2217,19 @@ async fn web_run_views_read_as_recorded() {
         let world = &world;
         async move { run(world, &mut Browser::default(), commands).await }
     };
-    assert_eq!(first(json!({"open": [{"ref_id": EXAMPLE}]})).await, respelled(&recorded("open_url"), &[("turn1view0", "turn0view0")]));
-    assert_eq!(first(json!({"find": [{"ref_id": EXAMPLE, "pattern": "documentation"}]})).await, respelled(&recorded("find_hit"), &[("turn9view0", "turn0view0")]));
+    // The service had crawled example.com the day each recording was made; the age mirage draws for its URL is last week.
+    const AGE: (&str, &str) = ("Crawled: today", "Crawled: last week");
+    assert_eq!(first(json!({"open": [{"ref_id": EXAMPLE}]})).await, respelled(&recorded("open_url"), &[("turn1view0", "turn0view0"), AGE]));
+    assert_eq!(first(json!({"find": [{"ref_id": EXAMPLE, "pattern": "documentation"}]})).await, respelled(&recorded("find_hit"), &[("turn9view0", "turn0view0"), AGE]));
     // An address spelled another way is the view's first line.
     let mut browser = Browser::default();
-    assert_eq!(run(&world, &mut browser, json!({"open": [{"ref_id": "http://example.com/"}]})).await, recorded("open_http"));
+    assert_eq!(run(&world, &mut browser, json!({"open": [{"ref_id": "http://example.com/"}]})).await, respelled(&recorded("open_http"), &[AGE]));
     // Three commands in one call are answered open, find, click, whatever order they were written in.
     let three = run(&world, &mut browser, json!({"find": [{"ref_id": "turn0view0", "pattern": "zzzz"}], "click": [{"ref_id": "turn0view0", "id": 0}], "open": [{"ref_id": EXAMPLE}]})).await;
-    assert_eq!(three, respelled(&recorded("three_commands"), &[("turn5view", "turn1view")]));
+    assert_eq!(three, respelled(&recorded("three_commands"), &[("turn5view", "turn1view"), AGE]));
     // A search that found nothing still heads the call's other answers.
     let both = first(json!({"search_query": [{"q": QUERY, "domains": ["no-such-domain-format-test.example"]}], "open": [{"ref_id": EXAMPLE}]})).await;
-    assert_eq!(both, respelled(&recorded("empty_search_and_open"), &[("turn8view0", "turn0view0")]));
+    assert_eq!(both, respelled(&recorded("empty_search_and_open"), &[("turn8view0", "turn0view0"), AGE]));
     // Two pages in one call, the second plain text with no title, shown as it is.
     let two = first(json!({"open": [{"ref_id": EXAMPLE}, {"ref_id": "https://example1.com/page"}]})).await;
     assert_eq!(forms(&two), vec![vec!["title", "view", "line", "newline"]; 2]);
@@ -2167,7 +2245,7 @@ async fn web_run_says_where_a_page_redirected_to() {
     let opened = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": "http://gutenberg.org/ebooks/1342"}]})).await;
     let recorded = recorded("open_redirected");
     let head = |text: &str| text.split_inclusive('\n').take(2).collect::<String>();
-    assert_eq!(head(&opened), respelled(&head(&recorded), &[("turn11view0", "turn0view0"), ("Total lines: 79", "Total lines: 1")]));
+    assert_eq!(head(&opened), respelled(&head(&recorded), &[("turn11view0", "turn0view0"), ("Total lines: 79", "Total lines: 1"), ("Crawled: today", "Crawled: last month")]));
     assert_eq!(opened.split_inclusive('\n').nth(2), recorded.split_inclusive('\n').nth(2), "and no line for the address, as recorded");
 }
 
@@ -2209,7 +2287,7 @@ async fn web_run_shows_an_xhtml_page_as_an_html_page() {
     world.snapshot().put_page(&record).unwrap();
     let html = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": EXAMPLE}]})).await;
     let opened = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": xhtml}]})).await;
-    assert_eq!(opened, respelled(&html, &[(EXAMPLE, xhtml), ("Content type: text/html", "Content type: application/xhtml+xml")]));
+    assert_eq!(opened, respelled(&html, &[(EXAMPLE, xhtml), ("Content type: text/html", "Content type: application/xhtml+xml"), ("Crawled: last week", "Crawled: today")]));
     assert!(
         opened.starts_with("Example Domain (https://xhtml.example/)\n")
             && opened.ends_with(
@@ -2320,7 +2398,7 @@ async fn web_run_shows_a_long_page_a_part_at_a_time() {
     let mut browser = Browser::default();
     let numbers = |text: &str| -> Vec<usize> { text.lines().skip(2).map(|line| line[1..line.find(':').unwrap()].parse().unwrap()).collect() };
     let top = run(&world, &mut browser, json!({"open": [{"ref_id": LONG}], "response_length": "short"})).await;
-    assert!(top.starts_with(&format!(" ({LONG})\n\u{e200}cite\u{e202}turn0view0\u{e201} [wordlim: 200] Crawled: today; Content type: text/plain; Source: open({{\"ref_id\":\"{LONG}\",\"lineno\":null}}); Total lines: 3000\nL0: line number 0 of the long page\nL1: line number 1 of the long page\n")), "{}", &top[..300]);
+    assert!(top.starts_with(&format!(" ({LONG})\n\u{e200}cite\u{e202}turn0view0\u{e201} [wordlim: 200] Crawled: last month; Content type: text/plain; Source: open({{\"ref_id\":\"{LONG}\",\"lineno\":null}}); Total lines: 3000\nL0: line number 0 of the long page\nL1: line number 1 of the long page\n")), "{}", &top[..300]);
     let shown = numbers(&top);
     assert_eq!(shown, (0..shown.len()).collect::<Vec<_>>());
     assert!((200..600).contains(&shown.len()), "about four thousand tokens of a short line: {}", shown.len());

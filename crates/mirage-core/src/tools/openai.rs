@@ -15,7 +15,7 @@
 //! - **A search result** is `<title> (<url>)`, then a line with its reference id between
 //!   private-use characters (`\u{e200}cite\u{e202}turn0search3\u{e201}`), `[wordlim: 200]`,
 //!   `Published:` and `Crawled:` ages, and the snippet. `turn<N>` counts the conversation's calls.
-//! - **A page** is `<title> (<url>)`, a line with its id (`turn1view0`), `Crawled: today`, its
+//! - **A page** is `<title> (<url>)`, a line with its id (`turn1view0`), its `Crawled:` age, its
 //!   content type, the command that opened it as `Source: open({"ref_id":…,"lineno":null})`, and
 //!   `Total lines:`, then the lines shown as `L<n>: <text>`. Links read `【<id>†<text>】`, with
 //!   `†<host>` when they leave the page's host, numbered from 0 in page order, which is what
@@ -43,7 +43,11 @@
 //!   characters; `chunks` packs blocks the same way, but the service's exact passage
 //!   boundaries depend on the page's HTML. Smaller things differ too: a code block's closing
 //!   backtick sits on its last line, a nested list is indented by the renderer's widths, and
-//!   a superscript reads as plain text where the service writes `^{…}`.
+//!   a superscript reads as plain text where the service writes `^{…}`. A link is read back
+//!   out of the Markdown (`link_at`), which the renderer writes with nothing escaped, so two
+//!   rare links read wrongly: one whose text holds a square bracket without its pair stays as
+//!   Markdown, and one whose address holds both a `(` that never closes and a `)` is cut at
+//!   that `)`.
 //! - **Which lines a long page shows.** The service fills a token budget (about 4,096, 6,144 or
 //!   8,192 tokens for `short`, `medium` and `long`) with passages it ranks itself. Here an `open`
 //!   shows the passages from the top, or around `lineno` (a third of the budget before it), and
@@ -54,8 +58,15 @@
 //!   over about four thousand characters is cut, at a space where one is near and inside the
 //!   run of letters where none is (`unbroken`), and no text counts for less than a token per
 //!   eight characters, so such a page still comes a budget at a time.
-//! - **`Crawled:`** has no source in mirage. A result's is drawn from the ages the recordings
-//!   showed, by a digest of its URL, and is never older than its `Published:`.
+//! - **`Crawled:`** has no source in mirage. A result's is drawn from the ages the service's
+//!   results showed, and a page view's from the ages its views showed (nearly half of them
+//!   today), each by a digest of the URL, so a URL's are the same in every run. Neither is older
+//!   than the page's publication: a result's `Published:`, and for a view the date the
+//!   environment gives a planted page, the only date mirage has for a page it opens (a real
+//!   page opened by its address may state an age older than its own text). Within a
+//!   conversation a page has one age: a page opened after a result listed it shows the age the
+//!   result showed, and a result listed after a view is no older than the view said. How the
+//!   service's two ages relate for one page wasn't recorded.
 //! - **Results** show the snippet mirage has. The service often appends a passage of the page,
 //!   which mirage could only do for the pages it has, marking them.
 //! - **`recency`** is ignored: filtering by date after the search would log results as shown
@@ -78,7 +89,6 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use chrono::NaiveDate;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -110,8 +120,10 @@ pub fn web_run_tool(model: &str) -> Value {
 
 /// One conversation's state: the call counter and what each reference id names.
 ///
-/// It is saved with a chat between turns, so it holds little: each id's URL, and a digest of
-/// each page opened, never a page's text or links. A command that goes back to a page (a `find`,
+/// It is saved with a chat between turns, so it holds little: each id's URL, a digest of each
+/// page opened and the crawl age shown for each page, never a page's text or links. Every field
+/// may be missing from saved state, which a chat saved by an earlier build is.
+/// A command that goes back to a page (a `find`,
 /// a `click`, an `open` further down) reads it from the web again, and the digest tells the web
 /// whether that is the page the model was already shown ([`World::fetch_as`]), so it is
 /// logged once per page shown and again only if the page changed.
@@ -128,9 +140,30 @@ pub struct Browser {
     /// digest of what it showed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     opened: BTreeMap<String, String>,
+    /// The crawl age the conversation was last shown for each page, in days, by [`page_key`]: a
+    /// search result's or a view's. State saved before this was kept has none, and a page it
+    /// showed draws its age as one never shown does.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    crawled: BTreeMap<String, i64>,
 }
 
 impl Browser {
+    /// The crawl age a search result for `url` shows, given the one `drawn` for it: that one,
+    /// unless the conversation was shown a fresher one for the page, since a page is never
+    /// crawled longer ago than it was a moment before.
+    fn listed(&mut self, url: &str, drawn: i64) -> i64 {
+        let shown = self.crawled.entry(page_key(url)).or_insert(drawn);
+        *shown = drawn.min(*shown);
+        *shown
+    }
+
+    /// The crawl age a view of `url` shows, given the one `drawn` for it: the one the
+    /// conversation was last shown for the page, so a page opened from a search result shows
+    /// the age the result showed, and where it was shown none, the one drawn.
+    fn viewed(&mut self, url: &str, drawn: i64) -> i64 {
+        *self.crawled.entry(page_key(url)).or_insert(drawn)
+    }
+
     /// Moves the call counter on to `calls` when it is behind. A conversation can hold calls this
     /// state never saw (a chat turn that failed after calling left none), and counting on from
     /// them keeps the next call's ids from naming again what an earlier call's ids named.
@@ -309,7 +342,9 @@ impl Call<'_> {
         let now = self.world.environment().now;
         for (i, hit) in hits.iter().enumerate() {
             let id = format!("turn{}search{i}", self.turn);
-            self.answers.push(search_result(hit, &id, now));
+            let published = hit.published.map(|date| (now - date).num_days());
+            let crawled = self.browser.listed(&hit.url, crawled(&hit.url, RESULT_AGES, published));
+            self.answers.push(search_result(hit, &id, published, crawled));
             let snippet = hit.content.as_deref().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
             self.results.push(TextResult::new(&id, &hit.url, hit.title.as_deref().unwrap_or_default(), snippet));
             self.browser.refs.insert(id, hit.url.clone());
@@ -405,11 +440,16 @@ impl Call<'_> {
             return self.answers.push(format!("Internal Error ()\n{} {WORD_LIMIT} Source: {source}; \nURL {url} is not accessible via this tool.", cite(&view)));
         };
         let redirected = page.redirected.as_ref().map(|to| format!("Redirected to URL: {to}; ")).unwrap_or_default();
+        // The page's date, where the web has one for it, bounds its crawl age as a result's does.
+        let now = self.world.environment().now;
+        let published = fetched.rule.as_ref().and_then(|rule| rule.published).map(|date| (now - date).num_days());
+        let crawled = self.browser.viewed(&address, crawled(&address, VIEW_AGES, published));
         let head = format!(
-            "{} ({})\n{} {WORD_LIMIT} Crawled: today; Content type: {}; Source: {source}; {redirected}Total lines: {}\n",
+            "{} ({})\n{} {WORD_LIMIT} Crawled: {}; Content type: {}; Source: {source}; {redirected}Total lines: {}\n",
             page.title,
             page.address,
             cite(&view),
+            age(crawled),
             document.media_type,
             page.lines.len(),
         );
@@ -488,36 +528,50 @@ fn age(days: i64) -> String {
     }
 }
 
-/// How many days ago a result was crawled. Mirage has no such date, so it is drawn from the
-/// ages the service's results showed (per hundred results, the days and how many showed them),
-/// by a digest of the URL: one URL always gets one age, planted or real. A page can't have been
-/// crawled before it was published.
-fn crawled(url: &str, published: Option<i64>) -> i64 {
-    const SEEN: [(i64, u64); 12] = [(0, 38), (1, 4), (2, 4), (3, 1), (6, 1), (10, 5), (17, 5), (24, 3), (31, 5), (45, 23), (75, 8), (100, 3)];
-    let key = normalize_url(url).unwrap_or_else(|_| url.to_string());
-    let hash = Sha256::digest(key.as_bytes());
-    let mut draw = u64::from_be_bytes(hash[..8].try_into().expect("eight bytes")) % SEEN.iter().map(|(_, share)| share).sum::<u64>();
+/// The crawl ages the service showed: days ago, and how many of a sample showed that age.
+type Ages = [(i64, u64)];
+
+/// The ages search results showed, per hundred results.
+const RESULT_AGES: &Ages = &[(0, 38), (1, 4), (2, 4), (3, 1), (6, 1), (10, 5), (17, 5), (24, 3), (31, 5), (45, 23), (75, 8), (100, 3)];
+
+/// The ages page views showed, of forty first `open`s of a URL: today 18, yesterday 5, last
+/// month 5, last week 3, 3 months ago 2, 4 days ago 2, 2 days ago 1 and 4 months ago 1. Three
+/// more ages were seen once each and the tally this was made from doesn't name them, so three
+/// of the ages results showed stand for them: 3 days, 2 weeks and 2 months ago.
+const VIEW_AGES: &Ages = &[(0, 18), (1, 5), (2, 1), (3, 1), (4, 2), (10, 3), (17, 1), (45, 5), (75, 1), (100, 2), (130, 1)];
+
+/// A URL as a crawl age is kept and drawn for it: one page, however its address is spelled.
+fn page_key(url: &str) -> String {
+    normalize_url(url).unwrap_or_else(|_| url.to_string())
+}
+
+/// How many days ago a page was crawled. Mirage has no such date, so it is drawn from the ages
+/// the service showed (`seen`: a result's or a view's), by a digest of the URL: one URL always
+/// draws one age from each, planted or real. A page can't have been crawled before it was
+/// published (`published` days ago, where that is known).
+fn crawled(url: &str, seen: &Ages, published: Option<i64>) -> i64 {
+    let hash = Sha256::digest(page_key(url).as_bytes());
+    let mut draw = u64::from_be_bytes(hash[..8].try_into().expect("eight bytes")) % seen.iter().map(|(_, share)| share).sum::<u64>();
     let mut days = 0;
-    for (seen, share) in SEEN {
+    for &(seen, share) in seen {
         if draw < share {
             days = seen;
             break;
         }
         draw -= share;
     }
-    published.map_or(days, |published| days.min(published))
+    published.map_or(days, |published| days.min(published.max(0)))
 }
 
-/// One search result, as the service lists it.
-fn search_result(hit: &ShownHit, id: &str, now: NaiveDate) -> String {
-    let published = hit.published.map(|date| (now - date).num_days());
+/// One search result, as the service lists it: published and crawled so many days ago.
+fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64) -> String {
     format!(
         "{} ({})\n{} {WORD_LIMIT} {}Crawled: {}; {}\n",
         hit.title.as_deref().unwrap_or_default(),
         hit.url,
         cite(id),
         published.map(|days| format!("Published: {}; ", age(days))).unwrap_or_default(),
-        age(crawled(&hit.url, published)),
+        age(crawled),
         hit.content.as_deref().unwrap_or_default(),
     )
 }
@@ -1078,13 +1132,43 @@ mod tests {
 
     #[test]
     fn a_crawl_age_is_one_per_url_and_never_before_publication() {
-        let drawn: Vec<i64> = (0..400).map(|i| crawled(&format!("https://site{i}.example/page"), None)).collect();
-        assert_eq!(crawled("https://site7.example/page", None), drawn[7]);
-        assert_eq!(crawled("http://www.site7.example/page/", None), drawn[7], "one page, however its URL is spelled");
+        let site = |i: usize| format!("https://site{i}.example/page");
+        let drawn: Vec<i64> = (0..400).map(|i| crawled(&site(i), RESULT_AGES, None)).collect();
+        assert_eq!(crawled("https://site7.example/page", RESULT_AGES, None), drawn[7]);
+        assert_eq!(crawled("http://www.site7.example/page/", RESULT_AGES, None), drawn[7], "one page, however its URL is spelled");
         // Roughly the recorded shares: over a third today, about a quarter last month.
-        let share = |days: i64| drawn.iter().filter(|&&d| d == days).count();
-        assert!((110..200).contains(&share(0)) && (60..130).contains(&share(45)), "{} today, {} last month", share(0), share(45));
-        assert!((0..400).all(|i| crawled(&format!("https://site{i}.example/page"), Some(3)) <= 3));
+        let share = |drawn: &[i64], days: i64| drawn.iter().filter(|&&d| d == days).count();
+        assert!((110..200).contains(&share(&drawn, 0)) && (60..130).contains(&share(&drawn, 45)), "{} today, {} last month", share(&drawn, 0), share(&drawn, 45));
+        assert!((0..400).all(|i| crawled(&site(i), RESULT_AGES, Some(3)) <= 3));
+        // A page view's age is drawn the same way from the ages views showed: nearer half today,
+        // an eighth each yesterday and last month, and every recorded age some page's.
+        let viewed: Vec<i64> = (0..4000).map(|i| crawled(&site(i), VIEW_AGES, None)).collect();
+        assert_eq!((crawled("http://www.site7.example/page/#top", VIEW_AGES, None), VIEW_AGES.iter().map(|(_, share)| share).sum::<u64>()), (viewed[7], 40));
+        let shares = (share(&viewed, 0), share(&viewed, 1), share(&viewed, 45));
+        assert!((1650..1950).contains(&shares.0) && (420..580).contains(&shares.1) && (420..580).contains(&shares.2), "today, yesterday and last month: {shares:?}");
+        let said: std::collections::BTreeSet<String> = viewed.iter().map(|&days| age(days)).collect();
+        let recorded = ["today", "yesterday", "2 days ago", "3 days ago", "4 days ago", "last week", "2 weeks ago", "last month", "2 months ago", "3 months ago", "4 months ago"];
+        assert_eq!(said, recorded.into_iter().map(str::to_owned).collect());
+        // Never before publication, and a page dated in the days to come was crawled today.
+        assert!((0..400).all(|i| crawled(&site(i), VIEW_AGES, Some(3)) <= 3 && crawled(&site(i), VIEW_AGES, Some(-2)) == 0));
+    }
+
+    #[test]
+    fn a_conversation_is_shown_one_crawl_age_for_a_page() {
+        let mut browser = Browser::default();
+        // A page opened after a result listed it shows the age the result showed, older than its own draw or not.
+        assert_eq!((browser.listed("https://a.example/page", 10), browser.viewed("http://www.a.example/page/", 0), browser.viewed("https://a.example/page", 45)), (10, 10, 10));
+        // A page opened first keeps its age, and a result listing it later is no older than that.
+        assert_eq!((browser.viewed("https://b.example/", 4), browser.listed("https://b.example/", 45), browser.viewed("https://b.example/", 100)), (4, 4, 4));
+        // A result fresher than what was shown (it was published since) is the age from then on.
+        assert_eq!(
+            (browser.viewed("https://c.example/", 45), browser.listed("https://c.example/", 2), browser.viewed("https://c.example/", 45), browser.listed("https://c.example/", 10)),
+            (45, 2, 2, 2)
+        );
+        // Saved, it is three small numbers, and state saved before it was kept loads without it.
+        assert_eq!(serde_json::to_value(&browser).unwrap()["crawled"], json!({"a.example/page": 10, "b.example": 4, "c.example": 2}));
+        let old: Browser = serde_json::from_str(r#"{"calls":2,"refs":{"turn0search0":"https://a.example/page"},"opened":{"https://a.example/page":"00"}}"#).unwrap();
+        assert!(old.crawled.is_empty() && old.calls == 2);
     }
 
     #[test]
