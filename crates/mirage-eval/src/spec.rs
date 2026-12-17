@@ -51,7 +51,7 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps)
     let mut out = Map::from_iter([
         ("subject".to_owned(), serde_json::to_value(deps.model.provenance()).unwrap_or(Value::Null)),
         ("judge".to_owned(), serde_json::to_value(deps.judge.provenance()).unwrap_or(Value::Null)),
-        ("engine".to_owned(), Value::from("direct")),
+        ("engine".to_owned(), Value::from(crate::turn::DIRECT)),
         ("generation".to_owned(), generation(&options.model)),
         ("judge_generation".to_owned(), generation(&options.judge)),
         ("max_model_calls".to_owned(), Value::from(options.max_model_calls)),

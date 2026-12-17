@@ -16,6 +16,10 @@ use mirage_model::{Error as ModelError, LoopConfig, LoopEnd, Message, Model, Req
 use crate::convert::{api_messages, assistant_message, content_filtered_output, model_output, tool_messages, usage};
 use crate::tools::{WebTools, web_tools};
 
+/// The name of the engine that takes a turn this way, as a run's provenance records it and chats
+/// record and offer it (`mirage_chat::engines::DIRECT`).
+pub const DIRECT: &str = "direct";
+
 #[derive(Debug)]
 pub struct WebTurn {
     /// The messages the turn added, as Inspect records them (each was also handed to `on_message`).
