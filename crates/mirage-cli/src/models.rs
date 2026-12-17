@@ -9,13 +9,12 @@
 
 use std::sync::Arc;
 
-use mirage_core::live::{SearchKey, api_key};
+use mirage_core::live::{KeySource, api_key};
 use mirage_core::os::{KEY_SERVICE, KEY_STORE};
 use mirage_model::{Client, Model, Provider, Router, openai};
 
 /// Where OpenAI's key comes from: its variable, else this account of service `mirage` in the credential store.
-/// (`SearchKey` is core's name for a key's two sources, whatever the key opens.)
-const OPENAI_KEY: SearchKey = SearchKey { env: "OPENAI_API_KEY", account: "openai-api-key", name: "OpenAI API key" };
+const OPENAI_KEY: KeySource = KeySource { env: "OPENAI_API_KEY", account: "openai-api-key", name: "OpenAI API key" };
 
 /// The router over both providers' clients, neither made yet.
 pub fn router() -> Router {

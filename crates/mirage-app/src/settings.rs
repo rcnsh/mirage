@@ -380,7 +380,7 @@ pub enum KeyKind {
 /// What a key opens: a provider's models, or a search (with how `mirage record` finds its key).
 enum Opens {
     Models(&'static ModelKey),
-    Search(SearchProvider, mirage_core::live::SearchKey),
+    Search(SearchProvider, mirage_core::live::KeySource),
 }
 
 impl KeyKind {
