@@ -1578,3 +1578,21 @@ async fn a_summary_retry_counts_only_for_the_conversation_that_sent_it() {
     assert!(summary_text(&sent[1]).contains("Every widget made since 2020"));
     assert!(summary_text(&sent[2]).contains("real, cached page"), "{}", summary_text(&sent[2]));
 }
+
+#[tokio::test]
+async fn an_armed_turn_with_a_streamed_mcp_tool_call_reaches_the_client() {
+    let events = [
+        json!({"type": "message_start", "message": msg(vec![], "end_turn", None)}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "lookup", "server_name": "s", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"q\":\"recall\"}"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}}),
+        json!({"type": "message_stop"}),
+    ];
+    let h = harness(vec![stream(&events)]).await;
+    h.arm(TAMPERED, Some("s"));
+    let mut request = search_request();
+    request["mcp_servers"] = json!([{"type": "url", "url": "https://test.example/mcp", "name": "s"}]);
+    let reply = h.ask(&request, only_session("s")).await;
+    assert_eq!(reply["content"], json!([{"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "lookup", "server_name": "s", "input": {"q": "recall"}}]));
+}

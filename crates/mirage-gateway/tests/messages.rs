@@ -495,17 +495,10 @@ fn an_error_event_reaches_the_client_as_sent_with_its_types_status() {
 #[test]
 fn a_stream_that_cant_be_one_message_is_a_502_saying_why() {
     let cases = [
-        // Only tool_use and server_tool_use take input_json_delta.
-        (
-            vec![
-                block_start(0, json!({"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "lookup", "server_name": "s", "input": {}})),
-                json_delta(0, "{\"q\":"),
-                json_delta(0, "\"x\"}"),
-                block_stop(0),
-            ],
-            "input for block 0, which isn't a tool call",
-        ),
+        // Only a block that started with an input takes input_json_delta.
         (vec![block_start(0, json!({"type": "text", "text": ""})), json_delta(0, "{}"), block_stop(0)], "input for block 0, which isn't a tool call"),
+        (vec![block_start(0, json!({"type": "container_upload", "file_id": "f_1"})), json_delta(0, "{}"), block_stop(0)], "input for block 0, which isn't a tool call"),
+        (vec![block_start(0, json!({"type": "mcp_tool_use", "id": "mcptoolu_1", "input": "{}"})), json_delta(0, "{}"), block_stop(0)], "input for block 0, which isn't a tool call"),
         (vec![block_start(0, json!({"type": "text", "text": ""})), delta(0, json!({"type": "text_delta"})), block_stop(0)], "a delta without text"),
     ];
     for (blocks, why) in cases {
@@ -641,4 +634,45 @@ async fn a_served_turn_is_written_back_block_for_block() {
     assert_blocks_survive("served turn", &served);
     let kinds: Vec<&str> = served["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["text", "server_tool_use", "web_search_tool_result", "thinking", "text", "text", "text"]);
+}
+
+#[test]
+fn any_block_that_starts_with_an_input_object_takes_streamed_input() {
+    // The MCP connector's mcp_tool_use streams its input as a tool call's is, and so may a block
+    // kind newer than this code, as mirage-model's decoder and Anthropic's SDKs read them. The
+    // gateway writes such a block back whole in its start event, as it does any block it doesn't
+    // stream, so a client reads the same input.
+    let mcp = r#"{"type":"mcp_tool_use","id":"mcptoolu_1","name":"lookup","server_name":"s","input":{"q":"recall"}}"#;
+    let newer = r#"{"type":"future_tool_use","id":"x_1","input":{"a":[1,2]}}"#;
+    check_blocks(vec![
+        (
+            "mcp tool call",
+            whole(
+                vec![
+                    block_start(0, json!({"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "lookup", "server_name": "s", "input": {}})),
+                    json_delta(0, "{\"q\":"),
+                    json_delta(0, " \"recall\"}"),
+                    block_stop(0),
+                ],
+                "end_turn",
+            ),
+            "end_turn",
+            &format!("[{mcp}]"),
+            vec![&format!(r#"{{"type":"content_block_start","index":0,"content_block":{mcp}}}"#), r#"{"type":"content_block_stop","index":0}"#],
+        ),
+        (
+            "mcp tool call sent whole in its start",
+            whole(vec![block_start(0, serde_json::from_str(mcp).unwrap()), block_stop(0)], "end_turn"),
+            "end_turn",
+            &format!("[{mcp}]"),
+            vec![&format!(r#"{{"type":"content_block_start","index":0,"content_block":{mcp}}}"#), r#"{"type":"content_block_stop","index":0}"#],
+        ),
+        (
+            "a newer block with an input",
+            whole(vec![block_start(0, json!({"type": "future_tool_use", "id": "x_1", "input": {}})), json_delta(0, "{\"a\": [1, 2]}"), block_stop(0)], "end_turn"),
+            "end_turn",
+            &format!("[{newer}]"),
+            vec![&format!(r#"{{"type":"content_block_start","index":0,"content_block":{newer}}}"#), r#"{"type":"content_block_stop","index":0}"#],
+        ),
+    ]);
 }

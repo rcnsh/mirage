@@ -94,7 +94,10 @@ pub fn accumulate(events: impl IntoIterator<Item = Value>) -> Result<Value, Upst
         match t {
             "content_block_start" => {
                 let block = obj(ev.get("content_block").unwrap_or(&Value::Null), "content_block")?;
-                if matches!(block.get("type").and_then(Value::as_str), Some("tool_use" | "server_tool_use")) {
+                // A tool call's input arrives as input_json_delta, whatever its start held; so
+                // does any other block's that starts with an input object (mcp_tool_use, and
+                // whatever comes next), as mirage-model's decoder reads them.
+                if matches!(block.get("type").and_then(Value::as_str), Some("tool_use" | "server_tool_use")) || block.get("input").is_some_and(Value::is_object) {
                     partial.insert(index(&ev)?, String::new());
                 }
                 content.push(Value::Object(block));
