@@ -51,8 +51,8 @@ pub use lifecycle::GatewayHandle;
 pub(crate) use persist::PendingSave;
 pub use persist::{GatewayProblem, saved_rules};
 use persist::{Written, load_saved};
-use routing::Routing;
-pub use routing::{Connection, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, RuleRow, SESSION_HEADER, Target, Tier, UnseenConversation, Who, who};
+use routing::{Aim, Routing};
+pub use routing::{Connection, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, RuleRow, SESSION_HEADER, Target, TargetKind, Tier, UnseenConversation, Who, who};
 use transcript::{first_prompt, history_turn, history_turns, side_call, turn};
 
 pub const TOKEN_HEADER: &str = "x-mirage-token";
@@ -478,16 +478,32 @@ impl Gateway {
         self.state().routing.view()
     }
 
-    /// Arm `target` (a connection's name or a conversation's id; `None`: everyone) with one web
-    /// of the environment at `environment`, replacing any rule armed with the same name. `owner`
-    /// marks a rule mirage armed for itself.
+    /// Arm a name alone (a connection's name or a conversation's id; `None`: everyone) with one
+    /// web of the environment at `environment`, replacing any rule armed with the same name; what
+    /// the name targets is read from what the gateway has seen ([`Target`]). `owner` marks a rule
+    /// mirage armed for itself. [`arm_target`](Self::arm_target) says what it targets instead.
     pub fn arm(&self, environment: impl AsRef<Path>, variant: Variant, target: Option<&str>, owner: Option<&str>) -> Result<Rule, ArmError> {
-        self.arm_with(environment.as_ref(), variant, target, owner, None)
+        self.arm_with(environment.as_ref(), variant, Aim::Name(target), owner, None)
+    }
+
+    /// Arm `target` with one web of the environment at `environment`: the rule targets exactly
+    /// that, whatever the gateway has seen or sees later, and replaces the rules with the same
+    /// target ([`Target`]).
+    pub fn arm_target(&self, environment: impl AsRef<Path>, variant: Variant, target: &Target) -> Result<Rule, ArmError> {
+        target.check().map_err(ArmError)?;
+        self.arm_with(environment.as_ref(), variant, Aim::Target(target), None, None)
+    }
+
+    /// What `name` could name as the gateway knows it now: a connection, and a conversation on
+    /// each connection (or none) it is known on. A client chooses its own conversation id, so arm
+    /// a name alone only when it has one reading.
+    pub fn readings(&self, name: &str) -> Vec<Target> {
+        self.state().routing.readings(name)
     }
 
     /// [`arm`](Self::arm), and in the same step the web lent to the rule, if one is: no request
     /// the rule applies to can make a web of its own first.
-    fn arm_with(&self, path: &Path, variant: Variant, target: Option<&str>, owner: Option<&str>, lent: Option<Arc<World>>) -> Result<Rule, ArmError> {
+    fn arm_with(&self, path: &Path, variant: Variant, aim: Aim<'_>, owner: Option<&str>, lent: Option<Arc<World>>) -> Result<Rule, ArmError> {
         let sc = load_environment(path).map_err(|e| ArmError(e.to_string()))?;
         let problems = check_environment(&sc);
         if !problems.is_empty() {
@@ -495,7 +511,7 @@ impl Gateway {
         }
         let (rule, save) = {
             let mut s = self.state();
-            let rule = s.routing.arm(rule_id(), resolve(path).display().to_string(), variant, target, owner);
+            let rule = s.routing.arm(rule_id(), resolve(path).display().to_string(), variant, aim, owner);
             if let Some(world) = lent {
                 s.lent.insert(rule.id.clone(), world);
             }
@@ -663,7 +679,8 @@ impl Gateway {
     /// marks the rule as mirage's own, so disarming everything a user armed leaves it, and the connection as
     /// lent: never saved, never listed.
     pub fn lend(self: &Arc<Self>, environment: impl AsRef<Path>, world: Arc<World>, connection: &str, owner: &str) -> Result<Lease, ArmError> {
-        let rule = self.arm_with(environment.as_ref(), world.variant(), Some(connection), Some(owner), Some(world))?;
+        let target = Target::Connection { name: connection.to_string() };
+        let rule = self.arm_with(environment.as_ref(), world.variant(), Aim::Target(&target), Some(owner), Some(world))?;
         Ok(Lease { gateway: self.clone(), rule })
     }
 

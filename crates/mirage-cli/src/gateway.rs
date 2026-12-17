@@ -7,7 +7,7 @@ use std::time::Duration;
 use mirage_core::Variant;
 use mirage_gateway::clientenv::{self, Existing, Format};
 use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, token_path};
-use mirage_gateway::{Gateway, GatewayConfig, GatewayProblem, StartError, TOKEN_HEADER};
+use mirage_gateway::{Gateway, GatewayConfig, GatewayProblem, StartError, TOKEN_HEADER, Target};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -71,9 +71,80 @@ impl Control {
         }
     }
 
-    async fn arm(&self, environment: &Path, variant: Variant, session: Option<&str>) -> CliResult<Value> {
-        let body = json!({"environment": resolve(environment).display().to_string(), "variant": variant.as_str(), "session": session});
+    /// Arms `target` with one web of `environment`. `session` goes beside it, as the target's
+    /// name, so a gateway from before targets reads the name rather than arming everyone.
+    pub async fn arm(&self, environment: &Path, variant: Variant, target: &Target) -> CliResult<Value> {
+        let body = json!({"environment": resolve(environment).display().to_string(), "variant": variant.as_str(), "session": target.name(), "target": target});
         self.call(Method::POST, "rules", Some(body)).await
+    }
+
+    /// What `name` could name, as the gateway knows it now ([`Gateway::readings`](mirage_gateway::Gateway::readings)).
+    pub async fn readings(&self, name: &str) -> CliResult<Vec<Target>> {
+        let path = format!("targets?name={}", mirage_core::py::quote(name, ""));
+        let answer = self.call(Method::GET, &path, None).await.map_err(|e| match e {
+            CliError::Fail(m) if m.contains("no control route") => fail("this gateway is older than attaching by kind, so it can't say what a name is; update it, or arm by kind"),
+            e => e,
+        })?;
+        serde_json::from_value(answer.get("readings").cloned().unwrap_or_default()).map_err(|e| fail(format!("the gateway's readings of {name}: {e}")))
+    }
+
+    /// The target `aim` says. A kind given is sent as it is; a name alone is what the gateway's
+    /// readings say it is, when they say exactly one thing, and refused otherwise, since a client
+    /// under test chooses its own conversation id. `spell` says how the caller names a target.
+    pub async fn target(&self, aim: Aim, spell: fn(&Target) -> String) -> CliResult<Target> {
+        let name = match aim {
+            Aim::Everyone => return Ok(Target::Everyone),
+            Aim::Connection(name) => return Ok(Target::Connection { name }),
+            Aim::Conversation { id, on } => return Ok(Target::Conversation { name: id, connection: on }),
+            Aim::Name(name) => name,
+        };
+        let mut readings = self.readings(&name).await?;
+        match readings.len() {
+            1 => Ok(readings.remove(0)),
+            0 => Err(fail(format!(
+                "the gateway has seen nothing called {name}, so it can't tell a connection from a conversation; say which: {} or {}",
+                spell(&Target::Connection { name: name.clone() }),
+                spell(&Target::Conversation { name: name.clone(), connection: None })
+            ))),
+            _ => {
+                let each: Vec<String> = readings.iter().map(|t| format!("{} ({})", describe(t), spell(t))).collect();
+                Err(fail(format!("{name} could name {}; say which", each.join(", or "))))
+            }
+        }
+    }
+}
+
+/// What an attach names, as a command or an operator's tool takes it.
+pub enum Aim {
+    Everyone,
+    /// A name alone: whatever the gateway's readings say it is.
+    Name(String),
+    Connection(String),
+    /// A conversation, on connection `on` or on none.
+    Conversation {
+        id: String,
+        on: Option<String>,
+    },
+}
+
+/// `target` in words: "connection alpha", "conversation alpha on c".
+pub fn describe(target: &Target) -> String {
+    match target {
+        Target::Everyone => "every connection".into(),
+        Target::Connection { name } => format!("connection {name}"),
+        Target::Conversation { name, connection: Some(c) } => format!("conversation {name} on {c}"),
+        Target::Conversation { name, connection: None } => format!("conversation {name} on no connection"),
+    }
+}
+
+/// `target` as `mirage gateway arm`'s flags.
+fn flags(target: &Target) -> String {
+    let shell = clientenv::Shell::native();
+    match target {
+        Target::Everyone => "no flag".into(),
+        Target::Connection { name } => format!("--connection {}", shell.quote(name)),
+        Target::Conversation { name, connection: Some(c) } => format!("--conversation {} --on {}", shell.quote(name), shell.quote(c)),
+        Target::Conversation { name, connection: None } => format!("--conversation {}", shell.quote(name)),
     }
 }
 
@@ -81,9 +152,11 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-pub async fn arm(url: &str, environment: &Path, variant: Variant, session: Option<&str>) -> CliResult {
-    let rule = Control::new(url)?.arm(environment, variant, session).await?;
-    println!("armed {}: {variant} web of {} for {}", s(&rule, "id"), environment.display(), session.unwrap_or("every session"));
+pub async fn arm(url: &str, environment: &Path, variant: Variant, aim: Aim) -> CliResult {
+    let control = Control::new(url)?;
+    let target = control.target(aim, flags).await?;
+    let rule = control.arm(environment, variant, &target).await?;
+    println!("armed {}: {variant} web of {} for {}", s(&rule, "id"), environment.display(), describe(&target));
     Ok(())
 }
 
@@ -108,8 +181,10 @@ pub async fn status(url: &str) -> CliResult {
         }
     }
     for r in info.get("rules").and_then(Value::as_array).into_iter().flatten() {
-        let session = r.get("session").and_then(Value::as_str).unwrap_or("every session");
-        println!("rule {}: {} {} for {session}", s(r, "id"), s(r, "variant"), file_name(s(r, "environment")));
+        // What the gateway says the rule targets, so two rules named alike read apart.
+        let target = r.get("target").and_then(|t| serde_json::from_value::<Target>(t.clone()).ok());
+        let target = target.as_ref().map_or_else(|| r.get("session").and_then(Value::as_str).unwrap_or("every session").to_owned(), describe);
+        println!("rule {}: {} {} for {target}", s(r, "id"), s(r, "variant"), file_name(s(r, "environment")));
     }
     let sessions = control.call(Method::GET, "sessions", None).await?;
     for row in sessions.as_array().into_iter().flatten() {
@@ -167,11 +242,11 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
     }
     if let Some(environment) = &args.environment {
         let variant = args.variant.unwrap_or(Variant::Tampered);
-        let rule = control.arm(environment, variant, Some(&session)).await?;
+        let rule = control.arm(environment, variant, &Target::Connection { name: session.clone() }).await?;
         let id = s(&rule, "id");
         eprintln!("armed {id}: {variant} web of {} for {session} (mirage gateway disarm {id} when done)", environment.display());
     } else {
-        eprintln!("session {session}: reads what is attached to it, or the real web if nothing is (attach: mirage gateway arm <environment> --session {session})");
+        eprintln!("session {session}: reads what is attached to it, or the real web if nothing is (attach: mirage gateway arm <environment> --connection {session})");
     }
     let existing =
         Existing { headers: vars.get("ANTHROPIC_CUSTOM_HEADERS").map(String::as_str), no_proxy: vars.get("no_proxy").filter(|v| !v.is_empty()).or_else(|| vars.get("NO_PROXY")).map(String::as_str) };

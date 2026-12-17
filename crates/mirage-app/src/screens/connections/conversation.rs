@@ -147,18 +147,28 @@ struct Unseen {
 
 impl Unseen {
     fn of(x: &UnseenConversation) -> Unseen {
-        if x.seen_elsewhere {
-            Unseen {
+        let placed = x.connection.is_some();
+        match (x.seen_elsewhere, placed) {
+            (true, true) => Unseen {
                 title: "Shares its id with a listed conversation",
                 note: "its requests can't be told from that conversation's",
                 why: "A conversation with the same id is already listed, and the gateway keeps one conversation per id, so it can't tell whether this one has made a request, and has no transcript or web log for it. Its environment is still attached to it on this connection. You can detach it here; it can't be changed from here.",
-            }
-        } else {
-            Unseen {
+            },
+            (true, false) => Unseen {
+                title: "Shares its id with a listed conversation",
+                note: "its requests can't be told from that conversation's",
+                why: "A conversation with the same id is already listed, and the gateway keeps one conversation per id, so it can't tell whether this one has made a request, and has no transcript or web log for it. Its environment is still attached to it, on whichever connection its next request comes from. You can detach it here; it can't be changed from here.",
+            },
+            (false, true) => Unseen {
                 title: "Not seen since the gateway started",
                 note: "no request since the gateway started",
                 why: "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request. You can detach it here, and change it once the conversation is seen again.",
-            }
+            },
+            (false, false) => Unseen {
+                title: "Not seen since the gateway started",
+                note: "no request since the gateway started",
+                why: "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request, whichever connection that comes from. You can detach it here, and change it once the conversation is seen again.",
+            },
         }
     }
 }
@@ -265,8 +275,7 @@ fn short_id(id: &str) -> String {
 
 /// The level of a conversation the gateway has no row for: the web its own environment gives it,
 /// Detach, and why there is nothing else. Detach removes that rule by its id. Nothing here
-/// attaches: attaching goes by name, to wherever a conversation of that name is seen at that
-/// moment, which for this one is nowhere, or another connection.
+/// attaches; it can be changed once the conversation is seen again.
 pub(super) fn unseen_level(s: &State, k: &Kit, mut body: El, connection: &str, x: &UnseenConversation) -> El {
     let say = Unseen::of(x);
     let crumbs = vec![Crumb::link(connection.to_owned(), |s: &mut State| leave_conversation(s)), Crumb::here(say.title)];
@@ -360,7 +369,7 @@ pub(super) fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut bo
     }
     let mut web = ui::panel(k).key("conversation-web").child(head).child(line.key("own-current"));
     if c.own_editing {
-        web = web.child(web_picker(s, k, layer, Level::Conversation, Some(x.conversation.id.clone()), Some(|s: &mut State| seed_own(s))));
+        web = web.child(web_picker(s, k, layer, Level::Conversation, x.conversation.own_target(), Some(|s: &mut State| seed_own(s))));
         web = web.child(ui::faint(k, "Only this conversation reads it, from its next search or fetch; the connection's other conversations keep theirs.").wrap());
     }
     body = body.child(web);

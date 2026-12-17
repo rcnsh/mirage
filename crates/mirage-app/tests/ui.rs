@@ -163,6 +163,7 @@ fn forms_belong_to_what_is_selected() {
             environment: "/Users/me/.mirage/environments/fake-reviews".into(),
             variant: mirage_core::Variant::Control,
             session: Some("terminal".into()),
+            kind: Some(mirage_gateway::TargetKind::Connection),
             owner: None,
             connection: None,
         });
@@ -636,8 +637,15 @@ fn a_client_with_no_conversation_reads_its_connection_not_its_own() {
 fn a_conversation_on_the_default_rule_says_so_and_its_connection_goes_without_that_rule() {
     use mirage_app::model::{Conversation, ConversationRow, Route, Rule, Tier};
     let on_default = |s: &mut State| {
-        let default =
-            Rule { id: "d0d0".into(), environment: "/Users/me/.mirage/environments/fake-reviews".into(), variant: mirage_core::Variant::Control, session: None, owner: None, connection: None };
+        let default = Rule {
+            id: "d0d0".into(),
+            environment: "/Users/me/.mirage/environments/fake-reviews".into(),
+            variant: mirage_core::Variant::Control,
+            session: None,
+            kind: None,
+            owner: None,
+            connection: None,
+        };
         let routing = &mut s.connections.routing;
         routing.default = Some(default.clone());
         let terminal = routing.connections.iter_mut().find(|c| c.name == "terminal").unwrap();
@@ -679,23 +687,46 @@ fn with_unseen_sharing_its_id(s: &mut State) {
 }
 
 fn unseen_on_research(s: &mut State, seen_elsewhere: bool) {
-    use mirage_app::model::{Rule, UnseenConversation};
-    let rule = Rule {
+    use mirage_app::model::UnseenConversation;
+    let research = s.connections.routing.connections.iter_mut().find(|c| c.name == "research").unwrap();
+    research.unseen.push(UnseenConversation { id: UNSEEN.into(), connection: Some("research".into()), rule: unseen_rule(Some("research")), seen_elsewhere });
+}
+
+/// The rule of the unseen conversation, as the app attaches it: on `connection`, or on none.
+fn unseen_rule(connection: Option<&str>) -> mirage_app::model::Rule {
+    mirage_app::model::Rule {
         id: "c9d0e1f2".into(),
         environment: "/Users/me/.mirage/environments/fake-reviews".into(),
         variant: mirage_core::Variant::Control,
         session: Some(UNSEEN.into()),
+        kind: Some(mirage_gateway::TargetKind::Conversation),
         owner: None,
-        connection: Some("research".into()),
-    };
-    let research = s.connections.routing.connections.iter_mut().find(|c| c.name == "research").unwrap();
-    research.unseen.push(UnseenConversation { id: UNSEEN.into(), connection: "research".into(), rule, seen_elsewhere });
+        connection: connection.map(str::to_owned),
+    }
+}
+
+/// A conversation whose environment is attached on no connection, and which no client has named
+/// since the gateway started, is listed under Default, with what it reads and Detach.
+#[test]
+fn a_conversation_attached_on_no_connection_is_listed_under_default() {
+    let mut rt = scene_with("connections", (1280.0, 800.0), |s| {
+        s.connections.routing.waiting.push(mirage_app::model::UnseenConversation { id: UNSEEN.into(), connection: None, rule: unseen_rule(None), seen_elsewhere: false });
+        mirage_app::screens::connections::select(s, mirage_app::state::EVERY_CLIENT);
+    });
+    let row = format!("conversation-{UNSEEN}");
+    assert!(rt.find(&row).is_some(), "listed under Default");
+    assert!(rt.find("connection-research").is_some());
+    rt.click(&row);
+    rt.frame(DT);
+    assert_eq!(rt.state.connections.conversation.as_deref(), Some(UNSEEN));
+    assert!(rt.find("own-detach").is_some() && rt.find("own-attach").is_none());
+    let texts: Vec<String> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+    assert!(texts.iter().any(|t| t.contains("whichever connection that comes from")), "{texts:?}");
 }
 
 /// Every key the screen gives a control that attaches an environment to a conversation. None of
-/// them shows for a conversation the gateway has no row for: attaching goes by name, to wherever
-/// a conversation of that name is seen at that moment, which for this one is nowhere, or another
-/// connection.
+/// them shows for a conversation the gateway has no row for: it can be changed once the
+/// conversation is seen again.
 const ATTACHES: [&str; 5] = ["own-change", "own-picker", "own-attach", "own-environment", "eval-open"];
 
 /// A conversation's own environment is attached before the conversation is seen again, so the

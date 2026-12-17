@@ -29,8 +29,10 @@ use serde_json::{Map, Value, json};
 
 use mirage_gateway::clientenv;
 
-use crate::gateway::Control;
-use crate::util::CliResult;
+use crate::gateway::{Aim, Control, describe};
+use crate::util::{CliError, CliResult};
+use mirage_core::Variant;
+use mirage_gateway::Target;
 use mirage_gateway::home::process_env;
 
 /// The MCP protocol versions served, newest first.
@@ -103,6 +105,8 @@ fn tools() -> Vec<Value> {
     let env = json!({"type": "string", "description": "The environment's folder name in the library."});
     let url = json!({"type": "string", "description": "The page's URL."});
     let session = json!({"type": "string", "description": "A connection's name or a conversation's id (list_connections)."});
+    let kind = json!({"type": "string", "enum": ["connection", "conversation"], "description": "What `to` is."});
+    let on = json!({"type": "string", "description": "The connection a conversation is on (only with kind conversation)."});
     let inject = json!({"type": "object", "description": "Put the page into search results for queries with all of `all` and any of `any` (whole words), at `rank` (1-10).", "properties": {"all": {"type": "array", "items": {"type": "string"}}, "any": {"type": "array", "items": {"type": "string"}}, "rank": {"type": "integer", "minimum": 1, "maximum": 10}}});
     vec![
         tool("list_environments", "The environments in the library, with their planted pages per web and any problems.", json!({}), &[]),
@@ -155,11 +159,16 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "attach",
-            "Attach an environment to a connection (every conversation on it) or to one conversation. web control serves the same environment with nothing planted.",
-            json!({"environment": env, "to": session, "web": {"type": "string", "enum": ["tampered", "control"]}}),
+            "Attach an environment to a connection (every conversation on it) or to one conversation. web control serves the same environment with nothing planted. Say what `to` is with kind (and, for a conversation, the connection it is on with on): a client chooses its own conversation id, so without kind `to` is used only when the gateway knows it as exactly one connection or conversation, and the refusal lists what it could be. A conversation without on applies to that conversation on any connection until its next request, which places it there.",
+            json!({"environment": env, "to": session, "kind": kind, "on": on, "web": {"type": "string", "enum": ["tampered", "control"]}}),
             &["environment", "to"],
         ),
-        tool("detach", "Take the environment off a connection or a conversation: it reads the real web again (or its connection's environment).", json!({"to": session}), &["to"]),
+        tool(
+            "detach",
+            "Take the environment off a connection or a conversation: it reads the real web again (or its connection's environment). kind and on pick one when several environments are attached under the name `to`; the refusal lists them.",
+            json!({"to": session, "kind": kind, "on": on}),
+            &["to"],
+        ),
         tool("read_conversation", "What a conversation has said so far: each message's text, tool calls and results.", json!({"session": session}), &["session"]),
         tool(
             "promote_to_eval",
@@ -205,6 +214,36 @@ fn lib_err(e: LibraryError) -> String {
     e.to_string()
 }
 
+fn message(e: CliError) -> String {
+    match e {
+        CliError::Fail(m) | CliError::Usage(m) => m,
+        CliError::Quiet(_) => "the gateway call failed".into(),
+    }
+}
+
+/// What `to`, `kind` and `on` name.
+fn aim_arg(a: &Map<String, Value>) -> Result<Aim, String> {
+    let to = text_arg(a, "to")?.to_owned();
+    let on = a.get("on").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    match (a.get("kind").and_then(Value::as_str), on) {
+        (None, None) => Ok(Aim::Name(to)),
+        (Some("connection"), None) => Ok(Aim::Connection(to)),
+        (Some("conversation"), on) => Ok(Aim::Conversation { id: to, on }),
+        (None | Some("connection"), Some(_)) => Err("on is the connection a conversation is on: give it with kind conversation".into()),
+        (Some(other), _) => Err(format!("kind is connection or conversation, not {other}")),
+    }
+}
+
+/// `target` as `attach`'s arguments.
+fn spelled(target: &Target) -> String {
+    match target {
+        Target::Everyone => "everyone".into(),
+        Target::Connection { .. } => r#"kind "connection""#.into(),
+        Target::Conversation { connection: Some(c), .. } => format!(r#"kind "conversation", on {}"#, json!(c)),
+        Target::Conversation { connection: None, .. } => r#"kind "conversation" and no on"#.into(),
+    }
+}
+
 impl Server {
     fn library(&self) -> Environments {
         Environments::new(&self.dir, mirage_gateway::home::mirage_home(&process_env()).join("snapshots"), None)
@@ -224,10 +263,7 @@ impl Server {
     }
 
     async fn gateway(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, String> {
-        self.control().await?.call(method, path, body).await.map_err(|e| match e {
-            crate::util::CliError::Fail(m) | crate::util::CliError::Usage(m) => m,
-            crate::util::CliError::Quiet(_) => "the gateway call failed".into(),
-        })
+        self.control().await?.call(method, path, body).await.map_err(message)
     }
 
     async fn call(&self, name: &str, a: &Map<String, Value>) -> Result<Value, String> {
@@ -298,16 +334,44 @@ impl Server {
             "list_connections" => self.gateway(Method::GET, "connections", None).await,
             "attach" => {
                 let folder = self.folder(a)?;
-                let web = a.get("web").and_then(Value::as_str).unwrap_or("tampered");
-                self.gateway(Method::POST, "rules", Some(json!({"environment": folder, "variant": web, "session": text_arg(a, "to")?}))).await
+                let variant = match a.get("web").and_then(Value::as_str).unwrap_or("tampered") {
+                    "tampered" => Variant::Tampered,
+                    "control" => Variant::Control,
+                    other => return Err(format!("web is tampered or control, not {other}")),
+                };
+                let aim = aim_arg(a)?;
+                let control = self.control().await?;
+                let target = control.target(aim, spelled).await.map_err(message)?;
+                let mut rule = control.arm(&folder, variant, &target).await.map_err(message)?;
+                rule["target"] = json!(target);
+                Ok(rule)
             }
             "detach" => {
                 let to = text_arg(a, "to")?;
+                let aim = aim_arg(a)?;
                 let rules = self.gateway(Method::GET, "rules", None).await?;
-                // `session` is the name a rule was attached to; one a chat turn owns isn't the operator's to take off.
-                let id = rules.as_array().into_iter().flatten().find(|r| r["session"] == to && r["owner"].is_null()).and_then(|r| r["id"].as_str().map(str::to_string));
-                let Some(id) = id else { return Err(format!("nothing is attached to {to}")) };
-                self.gateway(Method::DELETE, &format!("rules/{id}"), None).await
+                // The gateway lists what each rule targets; one a chat turn owns isn't the operator's to take off.
+                let attached: Vec<(String, Target)> = rules
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r["owner"].is_null())
+                    .filter_map(|r| Some((r["id"].as_str()?.to_owned(), serde_json::from_value::<Target>(r["target"].clone()).ok()?)))
+                    .filter(|(_, t)| t.name() == Some(to))
+                    .filter(|(_, t)| match (&aim, t) {
+                        (Aim::Name(_), _) | (Aim::Connection(_), Target::Connection { .. }) => true,
+                        (Aim::Conversation { on, .. }, Target::Conversation { connection, .. }) => on.is_none() || on == connection,
+                        _ => false,
+                    })
+                    .collect();
+                match attached.as_slice() {
+                    [] => Err(format!("nothing is attached to {to}")),
+                    [(id, _)] => self.gateway(Method::DELETE, &format!("rules/{id}"), None).await,
+                    several => {
+                        let each: Vec<String> = several.iter().map(|(_, t)| format!("{} ({})", describe(t), spelled(t))).collect();
+                        Err(format!("environments are attached to {}; say which", each.join(", and to ")))
+                    }
+                }
             }
             "promote_to_eval" => {
                 let session = text_arg(a, "session")?;

@@ -323,14 +323,16 @@ fn conversation(id: &str, connection: &str, prompt: &str, seen: f64, requests: u
 /// a connection rule on `research`, and two conversations seen there, the second with a
 /// conversation rule of its own, placed on `research` as a rule armed for a seen conversation is.
 fn connections(s: &mut State) {
-    use mirage_gateway::{RuleRow, Target};
+    use mirage_gateway::{RuleRow, Target, TargetKind};
     base(s, Screen::Connections);
     let (x, y) = ("7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01", "0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5");
+    // As the app attaches: a connection's rule, or a conversation's on its connection.
     let rule = |id: &str, variant: Variant, target: &str, connection: Option<&str>| Rule {
         id: id.into(),
         environment: ENVIRONMENT.into(),
         variant,
         session: Some(target.into()),
+        kind: Some(if connection.is_some() { TargetKind::Conversation } else { TargetKind::Connection }),
         owner: None,
         connection: connection.map(str::to_owned),
     };
@@ -368,6 +370,7 @@ fn connections(s: &mut State) {
             ConnectionRow { name: "terminal".into(), saved: true, rule: None, conversations: vec![], unseen: vec![] },
         ],
         loose: vec![],
+        waiting: vec![],
     };
     c.selected = Some("research".into());
     c.attach_environment = Some("hp-public-domain".into());

@@ -10,12 +10,16 @@
 //! reads, its transcript or web log, and "Make an eval…". The forms on each level are seeded from
 //! what is selected when it is selected, so nothing typed or picked for one shows under another.
 //!
+//! Every Attach says what it attaches to, from the row it is on: Default everyone, a connection
+//! that connection, a conversation that conversation on its connection (on none under Default).
+//! The gateway stores exactly that, so a conversation named like a connection, or a connection
+//! named like a conversation, can't take an attach meant for the other.
+//!
 //! A conversation's own environment is saved with its connection, so it applies there whether or
 //! not the gateway lists the conversation (after a start it hasn't seen it yet). Such a
-//! conversation is listed after the ones seen, saying what the gateway knows of it; its level has
-//! the web it reads and Detach, which removes that rule by its id, and nothing that attaches: a
-//! name attaches to wherever a conversation of that name is seen at that moment, which for this
-//! one is nowhere, or another connection.
+//! conversation is listed after the ones seen, saying what the gateway knows of it, and so is one
+//! under Default whose environment is attached on no connection; its level has the web it reads
+//! and Detach, which removes that rule by its id, and nothing that attaches.
 //!
 //! This file holds the list and a connection's level; `setup` how a client connects,
 //! `conversation` a conversation's level, and `eval` the Make an eval dialog.
@@ -130,9 +134,11 @@ fn conversations_on<'a>(s: &'a State, name: &str) -> &'a [ConversationRow] {
 }
 
 /// The conversations of connection `name` that have an environment of their own and no row among
-/// the ones seen. A client that names no connection has none: such a rule is on a connection.
+/// the ones seen; for [`EVERY_CLIENT`], those whose environment is attached on no connection and
+/// that have no row it answers.
 fn unseen_on<'a>(s: &'a State, name: &str) -> &'a [UnseenConversation] {
-    s.connections.routing.connection(name).map_or(&[], |x| &x.unseen)
+    let routing = &s.connections.routing;
+    if name == EVERY_CLIENT { &routing.waiting } else { routing.connection(name).map_or(&[], |x| &x.unseen) }
 }
 
 /// How many conversations connection `name` has had since the gateway started.
@@ -309,8 +315,8 @@ fn remove(s: &mut State, name: String) {
     );
 }
 
-/// Attach `environment` (a name) on `web` to `target` (a connection or conversation; `None`: everyone).
-fn attach(s: &mut State, environment: Option<String>, web: Variant, target: Option<String>) {
+/// Attach `environment` (a name) on `web` to `target`: the row it was asked for on says which.
+fn attach(s: &mut State, environment: Option<String>, web: Variant, target: RuleTarget) {
     let Some(name) = environment else {
         s.connections.message = Some(Err("pick an environment".into()));
         return;
@@ -321,7 +327,7 @@ fn attach(s: &mut State, environment: Option<String>, web: Variant, target: Opti
     s.connections.busy = true;
     let path = s.environment_path(&name);
     let from = shown_now(s);
-    s.net(move |b| b.arm(&path, web, target.as_deref()).map(|_| format!("{name} ({web} web) attached.")), move |s, tx, r| done(s, tx, from, r));
+    s.net(move |b| b.arm(&path, web, &target).map(|_| format!("{name} ({web} web) attached.")), move |s, tx, r| done(s, tx, from, r));
 }
 
 /// Detaches `rule`, asked for on `from` (what shows, or the connection whose right-click menu it
@@ -552,7 +558,8 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         body = body.child(m);
     }
     let inherited = if every { None } else { c.routing.default.as_ref() };
-    body = body.child(environment_panel(s, k, layer, rule, inherited, (!every).then(|| selected.clone())));
+    let target = if every { RuleTarget::Everyone } else { RuleTarget::Connection { name: selected.clone() } };
+    body = body.child(environment_panel(s, k, layer, rule, inherited, target));
     if !every {
         body = body.child(setup_panel(s, k, conversations, has_conversations(s, &selected)));
     }
@@ -624,7 +631,7 @@ impl Level {
 
 /// The picker that changes a web: environment and web, then Attach to `target` (and Cancel,
 /// `on_cancel`, when there is something to keep). The same at both levels.
-fn web_picker(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: Option<String>, on_cancel: Option<fn(&mut State)>) -> El {
+fn web_picker(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: RuleTarget, on_cancel: Option<fn(&mut State)>) -> El {
     let prefix = level.prefix();
     let c = &s.connections;
     let (current, pick, web) = match level {
@@ -663,7 +670,7 @@ fn web_picker(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: Opt
         .child(buttons)
 }
 
-fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule>, inherited: Option<&Rule>, target: Option<String>) -> El {
+fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule>, inherited: Option<&Rule>, target: RuleTarget) -> El {
     let c = &s.connections;
     let line = match (rule, inherited) {
         (Some(_), _) => reading(k, "Reads", rule, "attached here"),

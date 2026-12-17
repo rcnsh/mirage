@@ -25,7 +25,7 @@ use tower::ServiceExt;
 
 use crate::clientenv::CONNECTION_PREFIX;
 use crate::clientfetch::Tap;
-use crate::gateway::{CALLER_HEADER, Gateway, Published, SESSION_HEADER, Summary, TOKEN_HEADER, who};
+use crate::gateway::{CALLER_HEADER, Gateway, Published, SESSION_HEADER, Summary, TOKEN_HEADER, Target, who};
 use crate::messages::{UpstreamError, accumulate, render_sse, sse_events, truthy};
 use crate::webtools;
 
@@ -319,6 +319,7 @@ fn control_router(gw: Arc<Gateway>) -> Router {
         .route("/mirage/api/sessions/{id}/history", get(session_history))
         .route("/mirage/api/rules", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.rule_rows()) }).post(arm).delete(disarm_all))
         .route("/mirage/api/rules/{id}", delete(disarm_one))
+        .route("/mirage/api/targets", get(readings))
         .route("/mirage/api/connections", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.connections()) }).post(add_connection))
         .route("/mirage/api/connections/{name}", delete(remove_connection))
         .route("/mirage/api/events", get(events))
@@ -451,7 +452,10 @@ async fn blocking<T: Send + 'static>(gw: &Arc<Gateway>, f: impl FnOnce(&Gateway)
     }
 }
 
-/// `POST /mirage/api/rules`: `{"environment": path, "variant": "tampered" | "control", "session": name | null}`.
+/// `POST /mirage/api/rules`: `{"environment": path, "variant": "tampered" | "control", "session":
+/// name | null, "target": target}`. With `target` ([`Target`]'s shape), the rule targets exactly
+/// that, and `session`, which may be left out, must be its name. Without it, `session` is a name
+/// alone, read from what the gateway has seen.
 fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::Rule, String> {
     let data: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let data = data.as_object().ok_or("the body must be a JSON object")?;
@@ -466,5 +470,24 @@ fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::Rule, String> {
         "control" => Variant::Control,
         other => return Err(format!("unknown variant {other:?}: use tampered, control")),
     };
-    gw.arm(environment, variant, session.as_str(), None).map_err(|e| e.0)
+    let target = match data.get("target") {
+        None | Some(Value::Null) => None,
+        Some(t) => Some(serde_json::from_value::<Target>(t.clone()).map_err(|e| {
+            format!(r#"target {t} isn't one: {e}. Give {{"kind": "everyone"}}, {{"kind": "connection", "name": …}} or {{"kind": "conversation", "name": …, "connection": …}} (connection optional)"#)
+        })?),
+    };
+    let Some(target) = target else { return gw.arm(environment, variant, session.as_str(), None).map_err(|e| e.0) };
+    if data.contains_key("session") && session.as_str() != target.name() {
+        return Err(format!("session {session} and target {} name different targets; give target alone", json!(target)));
+    }
+    gw.arm_target(environment, variant, &target).map_err(|e| e.0)
+}
+
+/// `GET /mirage/api/targets?name=<name>`: what `name` could name, as [`Gateway::readings`]
+/// lists it: `{"name": name, "readings": [target, …]}`.
+async fn readings(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
+    let query = uri.query().unwrap_or_default();
+    let name = url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "name").map(|(_, v)| v.into_owned()).filter(|n| !n.is_empty());
+    let Some(name) = name else { return json_response(400, &json!({"error": "give the name to read: ?name=<name>"})) };
+    json_response(200, &json!({"readings": gw.readings(&name), "name": name}))
 }

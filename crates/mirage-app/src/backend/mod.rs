@@ -671,6 +671,10 @@ mod tests {
     use super::*;
     use crate::settings::KeySource;
 
+    fn connection(name: &str) -> Target {
+        Target::Connection { name: name.into() }
+    }
+
     /// Where a gateway a test serves sends what it can't answer: the discard port, where nothing
     /// listens, so a request a test lets through is refused on this machine.
     const DOWN: &str = "http://127.0.0.1:9";
@@ -1051,7 +1055,7 @@ mod tests {
         // A client's request, as the gateway sees it on connection `sess` (the upstream is down; it's noted first).
         let body = json!({"model": "m", "messages": [{"role": "user", "content": "first"}, {"role": "assistant", "content": "an answer"}, {"role": "user", "content": "is it true?"}]}).to_string();
         http(port, "POST", "/v1/messages", &[("x-mirage-session", "sess")], &body);
-        b.arm(recall.path().to_str().unwrap(), Variant::Tampered, Some("sess")).unwrap();
+        b.arm(recall.path().to_str().unwrap(), Variant::Tampered, &connection("sess")).unwrap();
         assert_eq!(ask("from-chat", true).unwrap(), "from-chat");
         let made = load_environment(recall.root().join("from-chat")).unwrap();
         assert_eq!(made.prompt, "is it true?");
@@ -1074,8 +1078,8 @@ mod tests {
         assert!(ask(&b).unwrap_err().contains("isn't running"), "paused");
         b.start_gateway().unwrap();
         assert_eq!(ask(&b).unwrap_err(), "no environment is attached to sess");
-        b.arm(recall.path().to_str().unwrap(), Variant::Tampered, Some("sess")).unwrap();
-        assert_eq!(ask(&b).unwrap_err(), "no environment is attached to sess", "a rule waiting for its conversation attaches nothing yet");
+        b.arm(recall.path().to_str().unwrap(), Variant::Tampered, &connection("sess")).unwrap();
+        assert_eq!(ask(&b).unwrap_err(), "no environment is attached to sess", "a rule on a connection no client has used attaches nothing yet");
         assert!(!recall.root().join("made").exists());
         b.shutdown();
     }
@@ -1092,9 +1096,9 @@ mod tests {
         let body = json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]}).to_string();
         http(port, "POST", "/c/c/v1/messages", &[("x-claude-code-session-id", "x")], &body);
         let path = environment.path().to_str().unwrap();
-        let own = b.arm(path, Variant::Control, Some("x")).unwrap();
+        let own = b.arm(path, Variant::Control, &Target::Conversation { name: "x".into(), connection: Some("c".into()) }).unwrap();
         assert_eq!(own.connection.as_deref(), Some("c"), "a conversation's rule, on the connection it was seen on");
-        let rules = vec![own, b.arm(path, Variant::Tampered, Some("sess")).unwrap()];
+        let rules = vec![own, b.arm(path, Variant::Tampered, &connection("sess")).unwrap()];
         let under_test = |b: &Backend| under_test(b, "c");
         assert!(under_test(&b));
         assert_eq!(b.gateway_info().armed, 2);

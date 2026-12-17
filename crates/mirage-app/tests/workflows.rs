@@ -562,9 +562,14 @@ fn a_preview_opens_where_it_can_be_seen() {
 
 /// Connections on a running gateway (in process: it binds no port) with connections `a` and `b`.
 fn connections_app() -> App {
-    let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Connections);
+    connections_app_on(Settings::default(), &["a", "b"])
+}
+
+/// The Connections screen on `settings`, with the gateway running and `names` made.
+fn connections_app_on(settings: Settings, names: &[&str]) -> App {
+    let mut app = App::new(settings, (1280.0, 800.0), Screen::Connections);
     app.backend.start_gateway().unwrap();
-    for name in ["a", "b"] {
+    for name in names {
         app.backend.connection_add(name).unwrap();
     }
     app.act(|s| {
@@ -574,6 +579,64 @@ fn connections_app() -> App {
     app.run_all();
     assert!(app.rt.state.gw.running(), "{:?}", app.rt.state.gw);
     app
+}
+
+fn connection(name: &str) -> mirage_gateway::Target {
+    mirage_gateway::Target::Connection { name: name.into() }
+}
+
+/// Each row's Attach says what that row is: Default everyone, a connection that connection, and
+/// a conversation that conversation on its connection, though a connection is named like it.
+/// The conversation row is put on screen as the gateway would list it once a client on `a` names
+/// its conversation `alpha` (this gateway runs in process, so no client can reach it).
+#[test]
+fn attaching_from_a_row_targets_that_row_whatever_else_is_named_like_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = library(dir.path(), "lib");
+    let mut app = connections_app_on(on_library(&lib), &["a", "alpha"]);
+    let targets = |app: &App| app.backend.gateway_status().unwrap().rules.into_iter().map(|r| r.target).collect::<Vec<_>>();
+    let seen_on_a = |s: &mut State| {
+        let row = mirage_gateway::ConversationRow {
+            conversation: mirage_gateway::Conversation { id: "alpha".into(), connection: Some("a".into()), conversation: Some("alpha".into()), first_prompt: "hello".into(), ..Default::default() },
+            route: None,
+        };
+        let a = s.connections.routing.connections.iter_mut().find(|c| c.name == "a").expect("a is listed");
+        a.conversations = vec![row];
+    };
+
+    // Connection alpha, while a conversation named alpha is listed on a.
+    app.act(|s| connections::select(s, "alpha"));
+    app.run_all();
+    app.act(seen_on_a);
+    app.act(|s| s.connections.attach_environment = Some("recall".into()));
+    app.click("attach");
+    app.run_all();
+    assert_eq!(targets(&app), [connection("alpha")]);
+
+    // Conversation alpha on a, while connection alpha is listed and attached.
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    app.act(seen_on_a);
+    app.act(|s| {
+        connections::select_conversation(s, "alpha");
+        s.connections.own_editing = true;
+        s.connections.own_environment = Some("recall".into());
+        s.connections.own_web = mirage_core::Variant::Control;
+    });
+    let refreshing = app.held.len();
+    app.click("own-attach");
+    app.run(refreshing);
+    app.run_all();
+    let on_a = mirage_gateway::Target::Conversation { name: "alpha".into(), connection: Some("a".into()) };
+    assert_eq!(targets(&app), [connection("alpha"), on_a.clone()], "the connection's rule stays: it is another target");
+
+    // Default: every connection.
+    app.act(|s| connections::select(s, mirage_app::state::EVERY_CLIENT));
+    app.run_all();
+    app.act(|s| s.connections.attach_environment = Some("recall".into()));
+    app.click("attach");
+    app.run_all();
+    assert_eq!(targets(&app), [connection("alpha"), on_a, mirage_gateway::Target::Everyone]);
 }
 
 /// The app with the gateway started (in process: it binds no port) on whatever `gateway.json`
@@ -730,7 +793,7 @@ fn remove_asks_first() {
 fn a_detach_answered_after_moving_on_says_nothing_under_the_next_connection() {
     let mut app = connections_app();
     let env = mirage_core::testing::recall();
-    app.backend.arm(env.path().to_str().unwrap(), mirage_core::Variant::Tampered, Some("a")).unwrap();
+    app.backend.arm(env.path().to_str().unwrap(), mirage_core::Variant::Tampered, &connection("a")).unwrap();
     app.act(|s| connections::select(s, "a"));
     app.run_all();
     app.click("detach");
@@ -753,7 +816,7 @@ fn a_detach_answered_after_moving_on_says_nothing_under_the_next_connection() {
 fn detaching_from_another_connections_menu_says_nothing_under_the_one_shown() {
     let mut app = connections_app();
     let env = mirage_core::testing::recall();
-    app.backend.arm(env.path().to_str().unwrap(), mirage_core::Variant::Tampered, Some("b")).unwrap();
+    app.backend.arm(env.path().to_str().unwrap(), mirage_core::Variant::Tampered, &connection("b")).unwrap();
     app.act(|s| connections::select(s, "a"));
     app.run_all();
     let (x, y) = app.rt.find("connection-b").expect("b's row");
@@ -835,7 +898,7 @@ fn an_attach_that_failed_after_moving_on_says_so_where_it_can_be_seen() {
 fn detaching_an_environment_already_gone_says_so() {
     let mut app = connections_app();
     let env = mirage_core::testing::recall();
-    app.backend.arm(env.path().to_str().unwrap(), mirage_core::Variant::Tampered, Some("a")).unwrap();
+    app.backend.arm(env.path().to_str().unwrap(), mirage_core::Variant::Tampered, &connection("a")).unwrap();
     app.act(|s| connections::select(s, "a"));
     app.run_all();
     app.backend.disarm(None).unwrap(); // an operator detached it meanwhile

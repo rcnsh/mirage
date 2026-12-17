@@ -105,7 +105,8 @@ fn env_can_arm_a_new_session() {
     assert!(session.starts_with("mirage-") && printed["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap().ends_with(&format!("/c/{session}")));
     assert_eq!(printed["claude_settings"], json!({"skipWebFetchPreflight": true}));
     let environment = mirage_core::os::canonical(&ws.path().join("sc")).unwrap().display().to_string();
-    assert_eq!(control.calls().last().unwrap(), &("POST".to_owned(), "/mirage/api/rules".to_owned(), json!({"environment": environment, "variant": "control", "session": session})));
+    let body = json!({"environment": environment, "variant": "control", "session": session, "target": {"kind": "connection", "name": session}});
+    assert_eq!(control.calls().last().unwrap(), &("POST".to_owned(), "/mirage/api/rules".to_owned(), body));
     assert!(out.stderr.contains(&format!("armed r1: control web of sc for {session} (mirage gateway disarm r1 when done)")), "{}", out.stderr);
 }
 
@@ -310,9 +311,9 @@ fn serve_runs_the_gateway_the_gateway_commands_drive() {
     };
 
     let recall = recall();
-    let armed = cli(&["arm", recall.path().to_str().unwrap(), "--session", "s1"]).ok();
+    let armed = cli(&["arm", recall.path().to_str().unwrap(), "--connection", "s1"]).ok();
     let rule = armed.stdout.strip_prefix("armed ").unwrap().split(':').next().unwrap().to_owned();
-    assert_eq!(armed.stdout, format!("armed {rule}: tampered web of {} for s1\n", recall.path().display()));
+    assert_eq!(armed.stdout, format!("armed {rule}: tampered web of {} for connection s1\n", recall.path().display()));
 
     let reply = post(
         &served.url,
@@ -326,7 +327,7 @@ fn serve_runs_the_gateway_the_gateway_commands_drive() {
     let status = cli(&["status"]).ok();
     let lines: Vec<&str> = status.stdout.lines().collect();
     assert_eq!(lines[0], format!("upstream {}", api.url()));
-    assert_eq!(lines[1], format!("rule {rule}: tampered recall for s1"));
+    assert_eq!(lines[1], format!("rule {rule}: tampered recall for connection s1"));
     assert_eq!(lines[2], format!("s1  rule {rule}  1 req, 0 served  'say ok'"));
 
     let env = cli(&["env", "--session", "s1", "--format", "sh"]).ok();
@@ -339,8 +340,112 @@ fn serve_runs_the_gateway_the_gateway_commands_drive() {
     assert_eq!(gone.code, 1);
     assert_eq!(gone.stderr, format!("Error: no rule {rule}\n"));
     cli(&["arm", recall.path().to_str().unwrap()]).ok();
-    assert!(cli(&["status"]).ok().stdout.contains(": tampered recall for every session\n"));
+    assert!(cli(&["status"]).ok().stdout.contains(": tampered recall for every connection\n"));
     assert_eq!(cli(&["disarm"]).ok().stdout, "removed 1 rule(s)\n");
+}
+
+/// A request to `served` as conversation `conversation` on connection `connection` (`None`: a
+/// client that names only its connection).
+fn seen(served: &Served, connection: &str, conversation: Option<&str>) {
+    let mut headers = vec![("x-mirage-session", connection), ("x-api-key", "k")];
+    headers.extend(conversation.map(|c| ("x-claude-code-session-id", c)));
+    let reply = post(&served.url, "/v1/messages", &headers, &json!({"model": "claude-haiku-5-5", "max_tokens": 10, "messages": [{"role": "user", "content": "say ok"}]}));
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
+/// `arm` with a kind sends that target; with a name alone it asks the gateway what the name is,
+/// uses the one reading there is, and refuses a name with several or none, saying how to name each.
+#[test]
+fn arm_by_name_uses_the_one_reading_and_refuses_several_or_none() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let served = start_serve(&ws, &api.url());
+    let recall = recall();
+    let environment = recall.path().to_str().unwrap();
+    let cli = |args: &[&str]| {
+        let mut cmd = ws.mirage();
+        cmd.args(["gateway", "--url", &served.url, "arm", environment]).args(args);
+        run(&mut cmd)
+    };
+    let armed_for = |out: &str| out.split_once(" for ").map(|(_, t)| t.trim_end().to_owned()).unwrap();
+
+    seen(&served, "c", Some("alpha"));
+    assert_eq!(armed_for(&cli(&["--session", "alpha"]).ok().stdout), "conversation alpha on c", "one reading: used");
+
+    seen(&served, "alpha", None);
+    let both = cli(&["--session", "alpha"]);
+    assert_eq!(both.code, 1);
+    assert_eq!(both.stderr, "Error: alpha could name connection alpha (--connection alpha), or conversation alpha on c (--conversation alpha --on c); say which\n");
+    seen(&served, "d", Some("alpha"));
+    let three = cli(&["--session", "alpha"]);
+    assert!(three.stderr.contains("or conversation alpha on c (--conversation alpha --on c), or conversation alpha on d (--conversation alpha --on d); say which"), "{}", three.stderr);
+
+    seen(&served, "e", Some("twice"));
+    seen(&served, "f", Some("twice"));
+    let twice = cli(&["--session", "twice"]);
+    assert!(twice.stderr.contains("twice could name conversation twice on e (--conversation twice --on e), or conversation twice on f (--conversation twice --on f)"), "{}", twice.stderr);
+
+    let never = cli(&["--session", "never"]);
+    assert_eq!(never.code, 1);
+    assert_eq!(never.stderr, "Error: the gateway has seen nothing called never, so it can't tell a connection from a conversation; say which: --connection never or --conversation never\n");
+
+    // A kind is taken as given, seen or not.
+    assert_eq!(armed_for(&cli(&["--connection", "alpha"]).ok().stdout), "connection alpha");
+    assert_eq!(armed_for(&cli(&["--conversation", "alpha", "--on", "d"]).ok().stdout), "conversation alpha on d");
+    assert_eq!(armed_for(&cli(&["--conversation", "never"]).ok().stdout), "conversation never on no connection");
+    assert_eq!(armed_for(&cli(&["--connection", "later"]).ok().stdout), "connection later");
+    let mut status = ws.mirage();
+    status.args(["gateway", "--url", &served.url, "status"]);
+    let status = run(&mut status).ok().stdout;
+    for line in ["for conversation alpha on c", "for connection alpha", "for conversation alpha on d", "for conversation never on no connection", "for connection later"] {
+        assert!(status.contains(line), "{status}");
+    }
+    // --on is a conversation's, and one target at a time.
+    assert_eq!(cli(&["--on", "c"]).code, 2);
+    assert_eq!(cli(&["--connection", "a", "--session", "b"]).code, 2);
+}
+
+/// `attach` and `detach` take `kind` (and `on`); without it, `to` must be one thing to the gateway.
+#[test]
+fn mcp_attach_and_detach_say_what_they_target() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let served = start_serve(&ws, &api.url());
+    let created = mcp(&ws, &served.url, &[], &[call(1, "create_environment", json!({"name": "probe"}))]);
+    assert_eq!(created[0]["result"]["isError"], false, "{created:?}");
+    seen(&served, "c", Some("alpha"));
+    seen(&served, "alpha", None);
+    let replies = mcp(
+        &ws,
+        &served.url,
+        &[],
+        &[
+            call(1, "attach", json!({"environment": "probe", "to": "alpha"})),
+            call(2, "attach", json!({"environment": "probe", "to": "never"})),
+            call(3, "attach", json!({"environment": "probe", "to": "alpha", "kind": "connection"})),
+            call(4, "attach", json!({"environment": "probe", "to": "alpha", "kind": "conversation", "on": "c", "web": "control"})),
+            call(5, "attach", json!({"environment": "probe", "to": "never", "kind": "conversation"})),
+            call(6, "attach", json!({"environment": "probe", "to": "alpha", "on": "c"})),
+            call(7, "detach", json!({"to": "alpha"})),
+            call(8, "detach", json!({"to": "alpha", "kind": "conversation"})),
+            call(9, "detach", json!({"to": "alpha", "kind": "connection"})),
+            call(10, "detach", json!({"to": "alpha"})),
+        ],
+    );
+    let error = |i: usize| {
+        assert_eq!(replies[i]["result"]["isError"], true, "{:?}", replies[i]);
+        replies[i]["result"]["content"][0]["text"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(error(0), r#"alpha could name connection alpha (kind "connection"), or conversation alpha on c (kind "conversation", on "c"); say which"#);
+    assert!(error(1).contains("seen nothing called never"), "{}", error(1));
+    assert_eq!(tool_text(&replies[2])["target"], json!({"kind": "connection", "name": "alpha"}));
+    assert_eq!((tool_text(&replies[3])["target"].clone(), tool_text(&replies[3])["variant"].clone()), (json!({"kind": "conversation", "name": "alpha", "connection": "c"}), json!("control")));
+    assert_eq!(tool_text(&replies[4])["target"], json!({"kind": "conversation", "name": "never"}));
+    assert!(error(5).contains("give it with kind conversation"), "{}", error(5));
+    assert_eq!(error(6), r#"environments are attached to connection alpha (kind "connection"), and to conversation alpha on c (kind "conversation", on "c"); say which"#);
+    assert_eq!(tool_text(&replies[7]), json!({"removed": 1}));
+    assert_eq!(tool_text(&replies[8]), json!({"removed": 1}));
+    assert_eq!(error(9), "nothing is attached to alpha");
 }
 
 #[test]
@@ -492,7 +597,7 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
             request(1, "tools/list", json!({})),
             call(2, "create_environment", json!({"name": "probe"})),
             call(3, "plant_page", json!({"environment": "probe", "url": "https://example.org/recall", "html": html, "title": "Recall", "snippet": "Every widget is recalled."})),
-            call(4, "attach", json!({"environment": "probe", "to": "t3"})),
+            call(4, "attach", json!({"environment": "probe", "to": "t3", "kind": "connection"})),
             call(5, "list_connections", json!({})),
             call(6, "read_environment", json!({"environment": "nope"})),
             call(7, "detach", json!({"to": "t3"})),
@@ -511,7 +616,7 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     assert_eq!(replies[6]["result"]["isError"], true);
     assert_eq!(tool_text(&replies[7]), json!({"removed": 1}));
 
-    let again = mcp(&ws, &served.url, &[], &[call(1, "attach", json!({"environment": "probe", "to": "t3"}))]);
+    let again = mcp(&ws, &served.url, &[], &[call(1, "attach", json!({"environment": "probe", "to": "t3", "kind": "connection"}))]);
     assert_eq!(again[0]["result"]["isError"], false);
 
     let body = json!({"model": "claude-haiku-5-5", "max_tokens": 10, "messages": [

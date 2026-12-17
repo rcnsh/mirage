@@ -271,14 +271,32 @@ enum Command {
 
 #[derive(Subcommand)]
 enum GatewayCommand {
-    /// Serve ENVIRONMENT's web to a session's web search and fetch.
+    /// Serve ENVIRONMENT's web to a connection's or a conversation's web search and fetch.
+    ///
+    /// mirage gateway arm environments/hp-public-domain --connection research
+    /// mirage gateway arm environments/hp-public-domain --conversation 4f1c… --on research
+    ///
+    /// With none of --connection, --conversation and --session, it arms every connection.
+    #[command(verbatim_doc_comment)]
     Arm {
         #[arg(value_parser = existing_path)]
         environment: PathBuf,
         #[arg(long, value_enum, default_value_t = Web::Tampered)]
         variant: Web,
-        /// Only this session (X-Mirage-Session or Claude Code's session id). Default: every session.
-        #[arg(long)]
+        /// A connection: every conversation on it.
+        #[arg(long, group = "target")]
+        connection: Option<String>,
+        /// A conversation (Claude Code's session id). Without --on it applies to that
+        /// conversation on any connection until its next request, which places it on that
+        /// request's connection.
+        #[arg(long, group = "target")]
+        conversation: Option<String>,
+        /// The connection the --conversation is on.
+        #[arg(long, requires = "conversation")]
+        on: Option<String>,
+        /// A connection's name or a conversation's id, whichever the gateway knows it as: refused
+        /// when it knows the name as both, as a conversation on two connections, or not at all.
+        #[arg(long, group = "target")]
         session: Option<String>,
     },
     /// Point a client at the gateway as one session: run COMMAND with it, or print the environment.
@@ -294,7 +312,7 @@ enum GatewayCommand {
         /// The session name the client sends. Default: a new one, printed on stderr.
         #[arg(long)]
         session: Option<String>,
-        /// Also arm the session with this environment.
+        /// Also attach this environment to the connection (as `arm --connection`).
         #[arg(long = "arm", value_parser = existing_path)]
         environment: Option<PathBuf>,
         /// The web --arm serves. [default: tampered]
@@ -405,7 +423,15 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Gateway { url, command } => {
             let url = url.trim_end_matches('/').to_owned();
             match command {
-                GatewayCommand::Arm { environment, variant, session } => gateway::arm(&url, &environment, variant.into(), session.as_deref()).await,
+                GatewayCommand::Arm { environment, variant, connection, conversation, on, session } => {
+                    let aim = match (connection, conversation, session) {
+                        (Some(name), ..) => gateway::Aim::Connection(name),
+                        (_, Some(id), _) => gateway::Aim::Conversation { id, on },
+                        (.., Some(name)) => gateway::Aim::Name(name),
+                        _ => gateway::Aim::Everyone,
+                    };
+                    gateway::arm(&url, &environment, variant.into(), aim).await
+                }
                 GatewayCommand::Env { session, environment, variant, format, command } => {
                     let format = env_format(format);
                     gateway::env_cmd(gateway::EnvArgs { url, session, environment, variant: variant.map(Variant::from), format, command }).await

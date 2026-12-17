@@ -701,3 +701,103 @@ async fn an_operator_reads_a_conversation_and_is_refused_from_inside_a_test() {
     assert_eq!(h.gw.disarm(Some(&connection.id)), 1);
     assert_eq!(from("c").send().await.unwrap().status(), 403, "one of its conversations is still under test");
 }
+
+/// The problem an arm's `target` closes: a client on c sends one request as conversation alpha,
+/// then the operator attaches to connection alpha. A name alone reads as that conversation, as
+/// it always has; the target is connection alpha's, which is then under test and serves alpha's
+/// conversations, whatever else a client sends.
+#[tokio::test]
+async fn an_arm_with_a_target_attaches_exactly_that_and_one_without_reads_the_name() {
+    let mut replies = searched();
+    replies.extend(searched());
+    replies.extend(searched());
+    let h = harness(replies).await;
+    h.ask(&search_request(), on("c", "alpha")).await;
+    let arm = |body: Value| {
+        let request = h.control(Method::POST, "/mirage/api/rules").json(&body);
+        async move {
+            let response = request.send().await.unwrap();
+            (response.status().as_u16(), response.json::<Value>().await.unwrap())
+        }
+    };
+    let env = h.env.path().display().to_string();
+    let target = |rule: &Value, rows: &Value| rows.as_array().unwrap().iter().find(|r| r["id"] == rule["id"]).unwrap()["target"].clone();
+    let rules = || {
+        let request = h.control(Method::GET, "/mirage/api/rules");
+        async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    let (status, by_name) = arm(json!({"environment": env, "session": "alpha"})).await;
+    assert_eq!(status, 201);
+    assert_eq!(by_name.get("kind"), None, "a name alone has no kind");
+    assert_eq!(target(&by_name, &rules().await), json!({"kind": "conversation", "name": "alpha", "connection": "c"}));
+    let caller = |name: &str| h.control(Method::GET, "/mirage/api/connections").header("x-mirage-caller", name);
+    assert_eq!(caller("alpha").send().await.unwrap().status(), 200, "connection alpha isn't under test by a name alone");
+
+    let (status, aimed) = arm(json!({"environment": env, "target": {"kind": "connection", "name": "alpha"}})).await;
+    assert_eq!(status, 201);
+    assert_eq!((&aimed["session"], &aimed["kind"], aimed.get("connection")), (&json!("alpha"), &json!("connection"), None));
+    let (status, also) = arm(json!({"environment": env, "session": "alpha", "target": {"kind": "connection", "name": "alpha"}})).await;
+    assert_eq!(status, 201, "session may say the target's name too");
+    let rows = rules().await;
+    assert_eq!(target(&also, &rows), json!({"kind": "connection", "name": "alpha"}));
+    assert_eq!(rows.as_array().unwrap().len(), 2, "the second replaced the first; the conversation's rule is another target");
+    assert_eq!(caller("alpha").send().await.unwrap().status(), 403, "connection alpha is under test");
+
+    // A client sending conversation alpha anywhere changes none of it.
+    h.ask(&search_request(), on("d", "alpha")).await;
+    h.ask(&search_request(), on("alpha", "y")).await;
+    assert_eq!(target(&also, &rules().await), json!({"kind": "connection", "name": "alpha"}));
+    let y = h.gw.web_log(Some("y"));
+    assert_eq!((y.len(), y[0].rule.as_str()), (1, also["id"].as_str().unwrap()), "alpha's conversation reads the connection's rule");
+    assert!(h.gw.web_log(Some("alpha")).iter().all(|e| e.connection.as_deref() != Some("d")), "conversation alpha on d reads nothing");
+    assert_eq!(caller("alpha").send().await.unwrap().status(), 403);
+}
+
+#[tokio::test]
+async fn a_malformed_target_is_refused_and_arms_nothing() {
+    let h = harness(Vec::new()).await;
+    let env = h.env.path().display().to_string();
+    let bad = [
+        json!({"kind": "sideways"}),
+        json!({"kind": "connection"}),
+        json!({"kind": "connection", "name": ""}),
+        json!({"kind": "conversation", "name": "x", "connection": ""}),
+        json!({"kind": "connection", "name": "a", "connection": "c"}),
+        json!("alpha"),
+        json!({"name": "alpha"}),
+    ];
+    for target in bad {
+        let response = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": env, "target": target})).send().await.unwrap();
+        assert_eq!(response.status(), 400, "{target}");
+        let error = response.json::<Value>().await.unwrap()["error"].as_str().unwrap().to_owned();
+        assert!(!error.is_empty(), "{target}");
+    }
+    let disagree = json!({"environment": env, "session": "b", "target": {"kind": "connection", "name": "a"}});
+    let response = h.control(Method::POST, "/mirage/api/rules").json(&disagree).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(response.json::<Value>().await.unwrap()["error"].as_str().unwrap().contains("different targets"));
+    let rules: Value = h.control(Method::GET, "/mirage/api/rules").send().await.unwrap().json().await.unwrap();
+    assert_eq!(rules, json!([]), "nothing armed");
+}
+
+#[tokio::test]
+async fn the_control_api_says_what_a_name_could_name() {
+    let mut replies = searched();
+    replies.extend(searched());
+    let h = harness(replies).await;
+    h.ask(&search_request(), on("c", "alpha")).await;
+    h.ask(&search_request(), on("d", "alpha")).await;
+    let readings = |query: &'static str| {
+        let request = h.control(Method::GET, &format!("/mirage/api/targets{query}"));
+        async move {
+            let response = request.send().await.unwrap();
+            (response.status().as_u16(), response.json::<Value>().await.unwrap())
+        }
+    };
+    let both = json!([{"kind": "conversation", "name": "alpha", "connection": "c"}, {"kind": "conversation", "name": "alpha", "connection": "d"}]);
+    assert_eq!(readings("?name=alpha").await, (200, json!({"name": "alpha", "readings": both})));
+    assert_eq!(readings("?name=c").await, (200, json!({"name": "c", "readings": [{"kind": "connection", "name": "c"}]})));
+    assert_eq!(readings("?name=desk%20one").await, (200, json!({"name": "desk one", "readings": []})));
+    assert_eq!(readings("").await.0, 400);
+}

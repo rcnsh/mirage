@@ -8,7 +8,7 @@ use std::sync::Arc;
 use mirage_core::Variant;
 use mirage_gateway::clientenv::Shell;
 use mirage_gateway::home::load_token;
-use mirage_gateway::{Connection, GatewayConfig, RoutingView, Rule, Status as GatewayStatus, WebLogEntry, clientenv};
+use mirage_gateway::{Connection, GatewayConfig, RoutingView, Rule, Status as GatewayStatus, Target, WebLogEntry, clientenv};
 use serde_json::Value;
 
 use super::change::{Failure, Reaction, Served, Status};
@@ -201,8 +201,9 @@ impl Backend {
         Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), base_url, claude, shell, claude_vars, lines, claude_home })
     }
 
-    pub fn arm(&self, environment: &str, web: Variant, session: Option<&str>) -> Result<Rule, String> {
-        self.running_gateway()?.arm(environment, web, session, None).map_err(err)
+    /// Attaches `environment`'s `web` to exactly `target`, whatever the gateway has seen.
+    pub fn arm(&self, environment: &str, web: Variant, target: &Target) -> Result<Rule, String> {
+        self.running_gateway()?.arm_target(environment, web, target).map_err(err)
     }
 
     /// Removes one rule, or every rule the user armed.
