@@ -69,6 +69,13 @@ pub const CONNECTION_VARIABLE: &str = "MIRAGE_CONNECTION";
 /// nowhere else: it ignores `OPENAI_BASE_URL`.
 pub const CODEX_BASE_URL_KEY: &str = "openai_base_url";
 
+/// `text` as a TOML basic string, the value of a Codex `-c key=value` argument or a `config.toml`
+/// line. A JSON string is one, but for DEL: both escape `"`, `\` and the control characters below
+/// a space the same way (`\n`, `\t`, `\uXXXX`), and TOML alone refuses a bare DEL.
+pub fn toml_string(text: &str) -> String {
+    serde_json::to_string(text).expect("a string serializes").replace('\u{7f}', "\\u007F")
+}
+
 /// What puts Codex on a connection. Codex is configured with arguments or its `config.toml`, not
 /// variables, so this is the one place that spells them: `mirage codex`, `mirage gateway env
 /// --client codex` and the app all ask it.
@@ -88,10 +95,8 @@ impl Codex {
         &self.base_url
     }
 
-    /// The URL as a TOML string. A JSON string is one: both escape `"`, `\` and control
-    /// characters the same way.
     fn toml_url(&self) -> String {
-        serde_json::to_string(&self.base_url).expect("a string serializes")
+        toml_string(&self.base_url)
     }
 
     /// The arguments that set it for one run, as a program is given them: `-c`, then

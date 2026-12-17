@@ -37,3 +37,4 @@ zstd.workspace = true
 [dev-dependencies]
 mirage-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
+toml.workspace = true

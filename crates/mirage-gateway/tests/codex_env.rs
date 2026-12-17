@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use mirage_gateway::clientenv::{CONNECTION_VARIABLE, Codex, Existing, Format, Shell, client_env, codex_env, connection_in_url, openai_base_url, render_codex};
+use mirage_gateway::clientenv::{CONNECTION_VARIABLE, Codex, Existing, Format, Shell, client_env, codex_env, connection_in_url, openai_base_url, render_codex, toml_string};
 use mirage_gateway::home::default_openai_upstream;
 use serde_json::{Value, json};
 
@@ -30,6 +30,19 @@ fn codex_is_given_its_base_url_as_arguments_or_a_config_line() {
     assert_eq!(openai_base_url(GW, None), format!("{GW}/openai/v1"));
     for none in [format!("{GW}/openai/v1"), format!("{GW}/c/openai/v1"), format!("{GW}/c/x/../research/openai/v1"), format!("{GW}/c/research/openai/v2")] {
         assert_eq!(connection_in_url(&none), None, "{none}");
+    }
+}
+
+/// A `-c key=value` value is read as TOML, so any text (a system prompt) must come back from a
+/// TOML parser as it went in, on one line.
+#[test]
+fn any_text_is_one_toml_string() {
+    let every_control: String = (0..0x20_u8).chain([0x7f]).map(char::from).collect();
+    for text in ["", "plain", "say \"hi\"\nthen C:\\path\tand 'quotes'", "é 漢字 🙂 \u{2028} \u{e200}cite\u{e201}", "# not a comment = [1, 2]", "\"\"\"", every_control.as_str()] {
+        let value = toml_string(text);
+        assert!(!value.chars().any(char::is_control), "{value:?}");
+        let parsed: toml::Table = toml::from_str(&format!("key = {value}")).unwrap_or_else(|e| panic!("{value:?}: {e}"));
+        assert_eq!(parsed["key"].as_str(), Some(text), "{value:?}");
     }
 }
 

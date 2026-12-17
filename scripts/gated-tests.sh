@@ -5,12 +5,14 @@
 #   real logs   every real run log reads, round-trips and matches what Inspect recorded (MIRAGE_LOGS)
 #   inspect     Inspect itself reads Rust-written logs, through uv (MIRAGE_INSPECT=1)
 #   live        with --live only: the real app headless, which spends a few haiku calls (MIRAGE_LIVE=1)
+#   codex       with --codex only: a real two-turn Codex chat on this machine's Codex sign-in
+#               (MIRAGE_LIVE_CODEX=1)
 #
 # The folders default to goldens/, snapshots/ and logs/ in the checkout; set the variables to use
 # others. A missing folder or tool fails the run rather than skipping it. Extra arguments go to
 # every cargo test, e.g. `scripts/gated-tests.sh -j 4`.
 #
-#   scripts/gated-tests.sh [--live] [cargo args...]
+#   scripts/gated-tests.sh [--live] [--codex] [cargo args...]
 
 set -euo pipefail
 
@@ -18,9 +20,14 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
 live=0
+codex=0
 cargo_args=()
 for arg in "$@"; do
-  if [ "$arg" = "--live" ]; then live=1; else cargo_args+=("$arg"); fi
+  case "$arg" in
+    --live) live=1 ;;
+    --codex) codex=1 ;;
+    *) cargo_args+=("$arg") ;;
+  esac
 done
 
 export MIRAGE_GOLDENS="${MIRAGE_GOLDENS:-$root/goldens}"
@@ -50,5 +57,8 @@ run -p mirage-eval --test measure -- --ignored --exact inspect_headlines_the_dif
 run -p mirage-eval --test openai -- --ignored --exact inspect_reads_a_gpt_models_log_and_can_send_it_on
 if [ "$live" = 1 ]; then
   MIRAGE_LIVE=1 run -p mirage-app --test live -- --ignored
+fi
+if [ "$codex" = 1 ]; then
+  MIRAGE_LIVE_CODEX=1 run -p mirage-chat --test codex_live -- --ignored
 fi
 echo "all gated tests passed" >&2

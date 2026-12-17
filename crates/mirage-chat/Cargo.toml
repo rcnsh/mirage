@@ -1,6 +1,6 @@
 [package]
 name = "mirage-chat"
-description = "Chats: the chat tree, the direct and Claude Code engines, and export as Inspect logs."
+description = "Chats: the chat tree, the direct, Claude Code and Codex engines, and export as Inspect logs."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -25,5 +25,8 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 mirage-core = { workspace = true, features = ["testing"] }
+reqwest.workspace = true
 tempfile.workspace = true
+zstd.workspace = true

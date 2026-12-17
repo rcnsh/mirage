@@ -170,7 +170,8 @@ pub struct TextResult {
 }
 
 impl TextResult {
-    fn new(ref_id: &str, url: &str, title: &str, snippet: String) -> TextResult {
+    /// The entry for `url`, shown as `ref_id`.
+    pub fn new(ref_id: &str, url: &str, title: &str, snippet: String) -> TextResult {
         let domain = urlsplit(url, "").map(|u| u.netloc.to_lowercase()).unwrap_or_default();
         TextResult { kind: "text_result", domain, ref_id: ref_id.to_string(), snippet, title: title.to_string(), url: url.to_string() }
     }
