@@ -40,7 +40,7 @@ test("the gateway's blocks are known by their commands", () => {
   assert.match(g.claude, /^mirage claude research --arm /);
   assert.equal(g.use, 'eval "$(mirage use research)"');
   assert.match(g.arm, /^mirage gateway arm .+\nmirage gateway status$/);
-  assert.equal(g.codex, undefined, "docs/gateway.md has no mirage codex block yet; when it has, drop this line");
+  assert.match(g.codex, /^mirage codex research --arm /);
   assert.match(g.mcp, /mirage mcp$/);
   assert.deepEqual([g.port, g.proxyPort], ["8790", "8791"]);
 });

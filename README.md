@@ -118,7 +118,7 @@ A row never pools logs with a different judge, judge prompt, environment version
 | `run` / `report` / `view` | Run models on both webs / summarize the latest run / open Inspect View |
 | `chat new` / `list` / `send` / `show` / `regenerate` / `export` / `rm` | Chat on an environment's web, fork turns onto both webs, judge the branches |
 | `serve` | Run the gateway headless (the app runs it too) |
-| `claude <connection>` / `use <connection>` | Start Claude Code on a gateway connection / print a shell's variables for one |
+| `claude <connection>` / `codex <connection>` / `use <connection>` | Start Claude Code or Codex on a gateway connection / print a shell's variables for one |
 | `gateway env` / `arm` / `disarm` / `status` | Point any command at the gateway; choose which connection or conversation gets which web |
 | `mcp` | Operator tools over MCP: edit environments, attach them, read and promote conversations |
 
@@ -131,7 +131,7 @@ mirage chat send $id "Then show me the first page."    # continues each branch o
 mirage chat export $id --judge sonnet-5-5              # each branch becomes a judged sample
 ```
 
-Forking the first message keeps the control branch free of the tampered web's history. `-m gpt-6-luna` chats with a GPT model, which keeps the ids `web.run` gave its results from turn to turn. Add `--engine claude-code` to `chat new` to run each turn as a real `claude -p`. Chats live in `~/.mirage/chats`, shared with the app.
+Forking the first message keeps the control branch free of the tampered web's history. `-m gpt-6-luna` chats with a GPT model, which keeps the ids `web.run` gave its results from turn to turn. Add `--engine claude-code` to `chat new` to run each turn as a real `claude -p`, or `--engine codex` with an OpenAI model to run each as a real `codex exec`. Chats live in `~/.mirage/chats`, shared with the app.
 
 **Gateway mode** (testing a live client like Claude Code): [docs/gateway.md](docs/gateway.md).
 

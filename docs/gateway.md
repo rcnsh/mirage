@@ -20,6 +20,12 @@ In a second terminal, pick a connection name (here `research`). Claude Code, att
 mirage claude research --arm environments/hp-public-domain
 ```
 
+Codex, the same way ([what it gets and what is served](#codex-and-openai-api-clients)):
+
+```sh
+mirage codex research --arm environments/hp-public-domain
+```
+
 Any other client: load the variables into this shell, then start the client from it. POSIX shells:
 
 ```sh
@@ -61,7 +67,7 @@ A client mirage starts (`mirage claude`, `mirage codex`, `mirage gateway env -- 
 
 An OpenAI API client names the API in its base URL's path: `http://127.0.0.1:8790/c/research/openai/v1` puts it on connection `research` (`http://127.0.0.1:8790/openai/v1` on none), and it adds `/responses` and the rest as it would to `https://api.openai.com/v1`. Once the connection's prefix is off, a request under `/openai/` is OpenAI's and every other is Anthropic's, so one gateway and one connection name serve both.
 
-Codex, attached to an environment's tampered web:
+Codex, attached to an environment's tampered web, with its own arguments after `--`:
 
 ```sh
 mirage codex research --arm environments/hp-public-domain -- exec "is it in the public domain?"
@@ -87,6 +93,8 @@ With an environment attached to the conversation:
 - A request whose body can't be read (not JSON, or an encoding other than zstd) is refused with a 400 rather than passed on unread. With nothing attached that could apply to it, it passes through as it came.
 
 Rules, targets and the control API are the same for both kinds of client: `mirage gateway arm … --conversation <Codex session id>` attaches to one Codex session. A conversation read through the control API or `mirage mcp` ([Operators](#operators)) gives a Codex conversation's turns in the same form as Claude Code's: the user's and the model's messages, a tool call as `[calls <tool> <input>]` and its output as `[tool result: …]`, with reasoning, developer messages and tool declarations left out. Codex's models call `web.run` from inside its `exec` tool (a script, `tools.web__run({…})`); a script that is only that call reads as `[calls web.run {…}]` and what the search returned, without the script runner's header.
+
+mirage's own chats run Codex through the gateway too: `mirage chat new --engine codex` runs each turn as one `codex exec` on a web lent to that turn, with a fixed setup (`crates/mirage-chat/src/codex.rs` lists it, and what Codex still offers the model with it).
 
 Known gaps:
 
