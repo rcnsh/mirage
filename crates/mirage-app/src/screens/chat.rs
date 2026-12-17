@@ -7,7 +7,7 @@ use mirage_chat::engines::{CLAUDE_CODE, DIRECT};
 use mirage_core::Variant;
 use mirage_inspect::EvalStatus;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Menu, Select, Spinner, TextArea, TextInput};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu, Select, Spinner, TextArea, TextInput};
 
 use crate::backend::CHAT_CHANGED;
 use crate::bridge::StreamState;
@@ -470,20 +470,13 @@ pub fn chat_menu(s: &State, id: &str, menu: Menu) -> Option<Menu> {
 fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let title_of = |id: &str| s.chat.list.iter().find(|c| c.id == id).map(|c| c.title.clone()).unwrap_or_else(|| id.to_owned());
     if s.chat.renaming.is_some() {
-        Dialog::new("rename-chat", "Rename chat")
-            .open(true)
-            .body_padded(true)
-            .width(420.0)
-            .fit()
+        ui::dialog("rename-chat", "Rename chat", 420.0)
             .description("Leave it empty to go back to the first message.")
             .child(TextInput::new(&s.chat.rename).placeholder("Title").on_edit(|s: &mut State| &mut s.chat.rename).on_submit(|s: &mut State, _: &mut Tx| rename(s)).build(k).key("rename-input"))
-            .footer(
-                row()
-                    .gap(8.0)
-                    .child(ui::spacer())
-                    .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.chat.renaming = None).build(k).key("rename-cancel"))
-                    .child(Button::new("Rename").variant(ButtonVariant::Contrast).on_press(|s: &mut State| rename(s)).build(k).key("rename-save")),
-            )
+            .footer(ui::dialog_footer([
+                ui::cancel(k, |s: &mut State| s.chat.renaming = None).key("rename-cancel"),
+                Button::new("Rename").variant(ButtonVariant::Contrast).on_press(|s: &mut State| rename(s)).build(k).key("rename-save"),
+            ]))
             .on_close(|s: &mut State| s.chat.renaming = None)
             .build(k, layer);
     }
@@ -491,19 +484,12 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         new_chat_dialog(s, k, layer);
     }
     if let Some(id) = &s.chat.deleting {
-        Dialog::new("delete-chat", "Delete chat?")
-            .open(true)
-            .body_padded(true)
-            .width(420.0)
-            .fit()
+        ui::dialog("delete-chat", "Delete chat?", 420.0)
             .description(format!("\u{201c}{}\u{201d} and all its branches will be deleted. Inspect logs already exported stay.", title_of(id)))
-            .footer(
-                row()
-                    .gap(8.0)
-                    .child(ui::spacer())
-                    .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.chat.deleting = None).build(k).key("delete-cancel"))
-                    .child(Button::new("Delete").variant(ButtonVariant::Danger).on_press(|s: &mut State| delete(s)).build(k).key("delete-confirm")),
-            )
+            .footer(ui::dialog_footer([
+                ui::cancel(k, |s: &mut State| s.chat.deleting = None).key("delete-cancel"),
+                Button::new("Delete").variant(ButtonVariant::Danger).on_press(|s: &mut State| delete(s)).build(k).key("delete-confirm"),
+            ]))
             .on_close(|s: &mut State| s.chat.deleting = None)
             .build(k, layer);
     }
@@ -544,22 +530,17 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if let Some(e) = &s.chat.new_error {
         form = form.child(ui::error(k, e));
     }
-    Dialog::new("new-chat-dialog", "New chat")
-        .open(true)
-        .body_padded(true)
-        .width(440.0)
-        .fit()
+    ui::dialog("new-chat-dialog", "New chat", 440.0)
         .child(form)
-        .footer(
-            row().gap(8.0).child(ui::spacer()).child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.chat.new_open = false).build(k).key("new-chat-cancel")).child(
-                Button::new(if s.chat.creating { "Creating…" } else { "Start chat" })
-                    .variant(ButtonVariant::Contrast)
-                    .disabled(s.chat.creating)
-                    .on_press(|s: &mut State| create(s))
-                    .build(k)
-                    .key("new-chat-start"),
-            ),
-        )
+        .footer(ui::dialog_footer([
+            ui::cancel(k, |s: &mut State| s.chat.new_open = false).key("new-chat-cancel"),
+            Button::new(if s.chat.creating { "Creating…" } else { "Start chat" })
+                .variant(ButtonVariant::Contrast)
+                .disabled(s.chat.creating)
+                .on_press(|s: &mut State| create(s))
+                .build(k)
+                .key("new-chat-start"),
+        ]))
         .on_close(|s: &mut State| s.chat.new_open = false)
         .build(k, layer);
     layer.extend(popups);
@@ -837,7 +818,7 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     }
     let nid = node.id.clone();
     let action = if node.running() {
-        Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| turn_action(s, &nid, "cancel")).build(k).key(format!("cancel-{}", node.id))
+        ui::cancel(k, move |s: &mut State| turn_action(s, &nid, "cancel")).key(format!("cancel-{}", node.id))
     } else {
         Button::new("Regenerate").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| turn_action(s, &nid, "regenerate")).build(k).key(format!("regen-{}", node.id))
     };

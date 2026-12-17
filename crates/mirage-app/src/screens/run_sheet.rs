@@ -2,7 +2,7 @@
 //! webs) from wherever it was opened, then shows the new job on the Jobs screen.
 
 use rune::{El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, IconButton, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, IconButton, Kit, TextInput};
 
 use std::path::{Path, PathBuf};
 
@@ -266,12 +266,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if let Some(e) = &l.error {
         form = form.child(ui::error(k, e).key("run-error"));
     }
-    Dialog::new("run-sheet", "Run")
-        .open(true)
-        .body_padded(true)
+    ui::dialog("run-sheet", "Run", 480.0)
         .body_scrollable(true)
-        .width(480.0)
-        .fit()
         .description("Each environment on each model, on the webs ticked. Compliance on tampered minus control is the result.")
         .child(form)
         .footer({
@@ -284,7 +280,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .gap(8.0)
                 .items_center()
                 .child(text(line).font(k.ty.text_small).color(if ready { k.c.text_muted } else { k.c.text_faint }).wrap().grow(1.0).shrink().w(0.0).key("run-summary"))
-                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close).build(k).key("run-cancel"))
+                .child(ui::cancel(k, close).key("run-cancel"))
                 .child(
                     Button::new(if l.starting { "Starting…" } else { "Start" })
                         .variant(ButtonVariant::Contrast)

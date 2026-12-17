@@ -2,7 +2,7 @@
 
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Dialog, Kit, Markdown, Menu, Spinner, TextInput};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Kit, Markdown, Menu, Spinner, TextInput};
 
 use crate::backend::jobs::JobRequest;
 
@@ -531,20 +531,13 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if let Some(e) = &s.library.new_error {
         body = body.child(ui::error(k, e));
     }
-    Dialog::new("new-environment-dialog", "New environment")
-        .open(true)
-        .body_padded(true)
-        .width(420.0)
-        .fit()
+    ui::dialog("new-environment-dialog", "New environment", 420.0)
         .description("An empty environment in your library. Edit its YAML to plant pages.")
         .child(body)
-        .footer(
-            row()
-                .gap(8.0)
-                .child(ui::spacer())
-                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.library.new_open = false).build(k).key("new-environment-cancel"))
-                .child(Button::new("Create").variant(ButtonVariant::Contrast).on_press(|s: &mut State| create(s)).build(k).key("new-environment")),
-        )
+        .footer(ui::dialog_footer([
+            ui::cancel(k, |s: &mut State| s.library.new_open = false).key("new-environment-cancel"),
+            Button::new("Create").variant(ButtonVariant::Contrast).on_press(|s: &mut State| create(s)).build(k).key("new-environment"),
+        ]))
         .on_close(|s: &mut State| s.library.new_open = false)
         .build(k, layer);
 }
@@ -818,39 +811,28 @@ fn conflict_panel(s: &State, k: &Kit) -> El {
 /// Asks before an action that reads the saved file while the editor holds unsaved edits.
 fn unsaved_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, action: DiskAction) {
     let name = editing(s).unwrap_or_default();
-    Dialog::new("unsaved-dialog", "Unsaved changes")
-        .open(true)
-        .body_padded(true)
-        .width(460.0)
-        .fit()
+    ui::dialog("unsaved-dialog", "Unsaved changes", 460.0)
         .description(format!("{} uses {name}'s environment.yaml as saved, without the edits in the editor.", action.label()))
-        .footer(
-            row()
-                .gap(8.0)
-                .child(ui::spacer())
-                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.library.confirm = None).build(k).key("unsaved-cancel"))
-                .child(
-                    Button::new("Use the saved file")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(move |s: &mut State| {
-                            s.library.confirm = None;
-                            perform(s, action);
-                        })
-                        .build(k)
-                        .key("unsaved-ignore"),
-                )
-                .child(
-                    Button::new("Save and continue")
-                        .variant(ButtonVariant::Contrast)
-                        .disabled(conflict(s))
-                        .on_press(move |s: &mut State| {
-                            s.library.confirm = None;
-                            save(s, Some(action));
-                        })
-                        .build(k)
-                        .key("unsaved-save"),
-                ),
-        )
+        .footer(ui::dialog_footer([
+            ui::cancel(k, |s: &mut State| s.library.confirm = None).key("unsaved-cancel"),
+            Button::new("Use the saved file")
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |s: &mut State| {
+                    s.library.confirm = None;
+                    perform(s, action);
+                })
+                .build(k)
+                .key("unsaved-ignore"),
+            Button::new("Save and continue")
+                .variant(ButtonVariant::Contrast)
+                .disabled(conflict(s))
+                .on_press(move |s: &mut State| {
+                    s.library.confirm = None;
+                    save(s, Some(action));
+                })
+                .build(k)
+                .key("unsaved-save"),
+        ]))
         .on_close(|s: &mut State| s.library.confirm = None)
         .build(k, layer);
 }

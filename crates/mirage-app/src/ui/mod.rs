@@ -8,7 +8,7 @@ pub mod scores;
 pub mod transcript;
 
 use rune::{El, Tx, TxHandler, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, Callout, Kit};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Kit};
 
 use crate::state::State;
 
@@ -113,6 +113,22 @@ pub fn field(k: &Kit, name: &str, control: El) -> El {
 
 pub fn spacer() -> El {
     row().grow(1.0)
+}
+
+/// A dialog as the app shows one: open, its body padded, `width` points wide and as tall as its
+/// content.
+pub fn dialog(key: &str, title: impl Into<String>, width: f32) -> Dialog {
+    Dialog::new(key, title).open(true).body_padded(true).width(width).fit()
+}
+
+/// A Cancel button, as a dialog, a form or a running chat turn shows it.
+pub fn cancel<M>(k: &Kit, on_press: impl rune::IntoPressHandler<M>) -> El {
+    Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(on_press).build(k)
+}
+
+/// A dialog's footer: its buttons at the right, Cancel first.
+pub fn dialog_footer(buttons: impl IntoIterator<Item = El>) -> El {
+    buttons.into_iter().fold(row().gap(8.0).child(spacer()), El::child)
 }
 
 /// A step of a [`breadcrumb`]: a level above (a link back to it) or the one shown.

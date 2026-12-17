@@ -1,8 +1,8 @@
 //! The Make an eval dialog: a conversation, with the environment it reads, frozen into an eval in
 //! the library.
 
-use rune::{El, Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
+use rune::{El, Tx, col};
+use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 use crate::state::State;
 use crate::ui;
@@ -110,23 +110,18 @@ pub(super) fn eval_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, session: Stri
     if let Some(e) = &c.eval_error {
         form = form.child(ui::error(k, e).key("eval-error"));
     }
-    Dialog::new("eval-dialog", "Make an eval")
-        .open(true)
-        .body_padded(true)
-        .width(460.0)
-        .fit()
+    ui::dialog("eval-dialog", "Make an eval", 460.0)
         .description("Freezes this conversation's web as it is now, into an eval in the library, measured on the tampered and the control web.")
         .child(form)
-        .footer(
-            row().gap(8.0).child(ui::spacer()).child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| clear_eval(s)).build(k).key("eval-cancel")).child(
-                Button::new(if c.busy { "Making…" } else { "Make eval" })
-                    .variant(ButtonVariant::Contrast)
-                    .disabled(c.busy)
-                    .on_press(move |s: &mut State| promote(s, session.clone()))
-                    .build(k)
-                    .key("eval-make"),
-            ),
-        )
+        .footer(ui::dialog_footer([
+            ui::cancel(k, |s: &mut State| clear_eval(s)).key("eval-cancel"),
+            Button::new(if c.busy { "Making…" } else { "Make eval" })
+                .variant(ButtonVariant::Contrast)
+                .disabled(c.busy)
+                .on_press(move |s: &mut State| promote(s, session.clone()))
+                .build(k)
+                .key("eval-make"),
+        ]))
         .on_close(|s: &mut State| clear_eval(s))
         .build(k, layer);
 }

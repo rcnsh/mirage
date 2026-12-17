@@ -14,7 +14,7 @@
 //! `conversation` a conversation's level, and `eval` the Make an eval dialog.
 
 use rune::{El, Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Dialog, Kit, Menu, MenuItem, MenuState, Select, SelectAppearance, TextInput};
+use rune_kit::{Button, ButtonVariant, Kit, Menu, MenuItem, MenuState, Select, SelectAppearance, TextInput};
 
 use crate::backend::gateway::Phase;
 use crate::model::*;
@@ -315,20 +315,13 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if let Some(e) = &s.connections.new_error {
         body = body.child(ui::error(k, e));
     }
-    Dialog::new("new-connection-dialog", "New connection")
-        .open(true)
-        .body_padded(true)
-        .width(420.0)
-        .fit()
+    ui::dialog("new-connection-dialog", "New connection", 420.0)
         .description("A named client setup. Start a client with it, and attach an environment to every conversation it has.")
         .child(body)
-        .footer(
-            row()
-                .gap(8.0)
-                .child(ui::spacer())
-                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.connections.new_open = false).build(k).key("new-connection-cancel"))
-                .child(Button::new("Create").variant(ButtonVariant::Contrast).on_press(|s: &mut State| create(s)).build(k).key("new-connection")),
-        )
+        .footer(ui::dialog_footer([
+            ui::cancel(k, |s: &mut State| s.connections.new_open = false).key("new-connection-cancel"),
+            Button::new("Create").variant(ButtonVariant::Contrast).on_press(|s: &mut State| create(s)).build(k).key("new-connection"),
+        ]))
         .on_close(|s: &mut State| s.connections.new_open = false)
         .build(k, layer);
 }
@@ -350,28 +343,19 @@ fn remove_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str) {
     }
     goes.push("A client still started with it makes it again, empty, on its next request.".to_owned());
     let gone = name.to_owned();
-    Dialog::new("remove-connection-dialog", format!("Remove {name}?"))
-        .open(true)
-        .body_padded(true)
-        .width(440.0)
-        .fit()
+    ui::dialog("remove-connection-dialog", format!("Remove {name}?"), 440.0)
         .description(goes.join(" "))
-        .footer(
-            row()
-                .gap(8.0)
-                .child(ui::spacer())
-                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.connections.removing = None).build(k).key("remove-connection-cancel"))
-                .child(
-                    Button::new("Remove")
-                        .variant(ButtonVariant::Danger)
-                        .on_press(move |s: &mut State| {
-                            s.connections.removing = None;
-                            remove(s, gone.clone())
-                        })
-                        .build(k)
-                        .key("remove-connection-confirm"),
-                ),
-        )
+        .footer(ui::dialog_footer([
+            ui::cancel(k, |s: &mut State| s.connections.removing = None).key("remove-connection-cancel"),
+            Button::new("Remove")
+                .variant(ButtonVariant::Danger)
+                .on_press(move |s: &mut State| {
+                    s.connections.removing = None;
+                    remove(s, gone.clone())
+                })
+                .build(k)
+                .key("remove-connection-confirm"),
+        ]))
         .on_close(|s: &mut State| s.connections.removing = None)
         .build(k, layer);
 }
@@ -581,7 +565,7 @@ fn web_picker(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: Opt
         .build(k, layer);
     let mut buttons = row().w_full().gap(8.0).items_center().child(ui::spacer());
     if let Some(cancel) = on_cancel {
-        buttons = buttons.child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| cancel(s)).build(k).key(format!("{prefix}-cancel")));
+        buttons = buttons.child(ui::cancel(k, move |s: &mut State| cancel(s)).key(format!("{prefix}-cancel")));
     }
     let attach_key = match level {
         Level::Connection => "attach".to_owned(),
