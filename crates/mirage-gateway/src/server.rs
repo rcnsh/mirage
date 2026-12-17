@@ -160,9 +160,7 @@ async fn passthrough(gw: &Arc<Gateway>, parts: &Parts, body: Bytes, watch: Optio
 /// The response stream, unchanged, with each WebFetch call recorded as its block ends (before
 /// the client gets the chunk that ends it).
 fn tapped(gw: Arc<Gateway>, sid: Option<String>, stream: impl futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static) -> impl futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static {
-    let watcher = gw.clone();
-    let id = sid.clone();
-    let mut tap = Some(Tap::new(move |args| watcher.saw_fetch(id.as_deref(), args)));
+    let mut tap = Some(Tap::new(move |args| gw.saw_fetch(sid.as_deref(), args)));
     let mut stream = Box::pin(stream);
     async_stream::stream! {
         while let Some(chunk) = stream.next().await {

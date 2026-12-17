@@ -147,7 +147,7 @@ fn forked_chat() -> Chat {
             vec![
                 msg_assistant("Let me check.", &[("s1", "web_search", search.clone())]),
                 msg_tool("s1", "web_search", "1. Harry Potter and the Philosopher's Stone by J. K. Rowling - Free Ebook - Project Gutenberg\n   https://www.gutenberg.org/ebooks/79914 ..."),
-                msg_assistant("", &[("f1", "web_fetch", fetch.clone())]),
+                msg_assistant("", &[("f1", "web_fetch", fetch)]),
                 msg_tool(
                     "f1",
                     "web_fetch",

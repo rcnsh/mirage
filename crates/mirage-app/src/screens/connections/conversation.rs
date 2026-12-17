@@ -196,7 +196,7 @@ pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     }
     menu = menu.separator().item(context::copy("Copy conversation ID", "conversation-copy-id", x.session.id.clone()));
     if !x.session.first_prompt.trim().is_empty() {
-        menu = menu.item(context::copy("Copy first message", "conversation-copy-prompt", x.session.first_prompt.clone()));
+        menu = menu.item(context::copy("Copy first message", "conversation-copy-prompt", x.session.first_prompt));
     }
     Some(menu)
 }
@@ -256,13 +256,12 @@ pub(super) fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut bo
         );
     }
     if own_rule.is_some() {
-        let id = own_rule.clone();
         head = head.child(
             Button::new(Fallback::of(s).label())
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut State| {
                     let then = Fallback::of(s).done().to_owned();
-                    detach(s, id.clone(), then)
+                    detach(s, own_rule.clone(), then)
                 })
                 .build(k)
                 .key("own-detach"),

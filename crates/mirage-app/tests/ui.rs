@@ -1320,7 +1320,7 @@ fn every_run_scene_adds_up_to_its_samples() {
     }
     let detail = |name: &str| {
         let rt = scene(name, false);
-        let Some(Ok(d)) = rt.state.runs.detail.clone() else { panic!("{name}") };
+        let Some(Ok(d)) = rt.state.runs.detail else { panic!("{name}") };
         d
     };
     let one = detail("run-detail-one-web");

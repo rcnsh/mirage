@@ -781,14 +781,13 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
         if open {
             verdict = verdict.child(scores::table_with(k, &format!("scores-more-{key}"), &[ScoreRow { scores: Some(map) }], &scores::MORE));
         }
-        let toggle = fold.clone();
         verdict = verdict.child(
             row().child(
                 Button::new(if open { "Fewer scores" } else { "All scores" })
                     .variant(ButtonVariant::Ghost)
                     .on_press(move |s: &mut State| {
-                        if !s.runs.expanded.remove(&toggle) {
-                            s.runs.expanded.insert(toggle.clone());
+                        if !s.runs.expanded.remove(&fold) {
+                            s.runs.expanded.insert(fold.clone());
                         }
                     })
                     .build(k)

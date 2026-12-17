@@ -667,7 +667,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&usage).unwrap(), raw);
         let absent = json!({"input_tokens": 1, "output_tokens": 2});
         assert_eq!(serde_json::to_value(serde_json::from_value::<Usage>(absent.clone()).unwrap()).unwrap(), absent);
-        let mut set = usage.clone();
+        let mut set = usage;
         set.input_tokens = 5;
         set.cache_creation_input_tokens = Some(4);
         assert_eq!(serde_json::to_value(&set).unwrap()["input_tokens"], 5, "a count set since wins over the null");

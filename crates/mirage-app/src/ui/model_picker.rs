@@ -137,13 +137,12 @@ where
                 .build(k)
                 .key(format!("{key}-list"))
         });
-        let edit_lens = lens.clone();
         let mut field = row().w_full().gap(6.0).items_center().child(
             TextInput::new(edit)
                 .label(format!("{label} slug"))
                 .placeholder("Model slug, such as sonnet-5-5")
                 .width(None)
-                .on_edit_opt(rune::edit_access_opt(move |s: &mut State| edit_lens(s).and_then(|c| c.custom.as_mut())))
+                .on_edit_opt(rune::edit_access_opt(move |s: &mut State| lens(s).and_then(|c| c.custom.as_mut())))
                 .on_submit(move |s: &mut State, _: &mut Tx| submit(s))
                 .build(k)
                 .key(key.to_owned())

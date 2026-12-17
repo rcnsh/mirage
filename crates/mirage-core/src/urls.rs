@@ -244,7 +244,7 @@ pub fn urljoin(base: &str, url: &str) -> Result<String, UrlError> {
         u.path = b.path.clone();
         u.params = b.params.clone();
         if u.query.is_empty() {
-            u.query = b.query.clone();
+            u.query = b.query;
         }
         return Ok(urlunparse(&u));
     }

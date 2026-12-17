@@ -345,7 +345,7 @@ pub fn create(s: &mut State) {
             match r {
                 Ok(view) => {
                     s.chat.new_open = false;
-                    let id = view.chat.id.clone();
+                    let id = view.chat.id;
                     load_list(s);
                     select(s, &id);
                 }

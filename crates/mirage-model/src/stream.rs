@@ -667,7 +667,7 @@ mod tests {
         assert!(matches!(d.delta, Delta::Other(_)));
         assert_eq!(serde_json::to_value(&e).unwrap(), raw);
         let raw = json!({"type": "future_event", "x": 1});
-        let e: StreamEvent = serde_json::from_value(raw.clone()).unwrap();
+        let e: StreamEvent = serde_json::from_value(raw).unwrap();
         assert!(matches!(e, StreamEvent::Other(_)));
         assert!(e.to_sse().starts_with("event: future_event\ndata: "));
     }

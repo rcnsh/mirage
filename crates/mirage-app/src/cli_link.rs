@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(install(&link, &app, &env), Err(LinkError::Refused(format!("{} is already set up, or isn't Mirage's to change.", link.display()))));
         std::fs::remove_file(&link).unwrap();
         old_link(&old, &link);
-        assert_eq!(status(&link, &app, &env), CliStatus::OtherMirage(old.clone()));
+        assert_eq!(status(&link, &app, &env), CliStatus::OtherMirage(old));
         install(&link, &app, &env).unwrap();
         assert_eq!(target(&link).unwrap(), app);
         uninstall(&link, &app, &env).unwrap();

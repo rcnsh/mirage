@@ -809,7 +809,7 @@ fn a_result_stripped_of_its_readable_copy_still_restores() {
 #[test]
 fn a_restored_result_is_exactly_what_the_model_read() {
     let item = json!({"type": "web_search_result", "title": "Café « T »", "url": "https://u", "page_age": "2 days ago", "content": "snippet\nwith lines"});
-    let block = webtools::result_block(&WebTool::new(ToolKind::Search), &format!("{ID_PREFIX}toolu_1"), &json!([item.clone()]));
+    let block = webtools::result_block(&WebTool::new(ToolKind::Search), &format!("{ID_PREFIX}toolu_1"), &json!([item]));
     assert!(block["content"][0]["encrypted_content"].as_str().unwrap().starts_with(ENCRYPTED_PREFIX));
     assert_eq!(webtools::tool_result(&block)["content"], json!(dump_result(&json!([item]))));
 }

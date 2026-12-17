@@ -773,7 +773,7 @@ impl Gateway {
             let mut s = self.state();
             if let Some(world) = s.lent.get(&rule.id).cloned() {
                 let published = world.events().len();
-                let entry = s.worlds.entry(key).or_insert(WorldEntry { world: world.clone(), connection: who.connection.clone(), stamp: None, published });
+                let entry = s.worlds.entry(key).or_insert(WorldEntry { world, connection: who.connection.clone(), stamp: None, published });
                 return Ok(entry.world.clone());
             }
             s.worlds.get(&key).map(|e| (e.world.clone(), e.stamp.clone()))

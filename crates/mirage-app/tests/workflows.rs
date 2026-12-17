@@ -263,8 +263,7 @@ fn a_reply_for_an_environment_left_lands_nowhere() {
     app.act(|s| environments::open(s, "recall"));
     app.run_all();
     let url = app.rt.state.library.detail.as_ref().unwrap().pages()[0].url.clone();
-    let u = url.clone();
-    app.act(move |s| environments::preview(s, &u));
+    app.act(move |s| environments::preview(s, &url));
     app.act(|s| environments::open(s, "other"));
     app.act(|s| environments::open(s, "recall"));
     app.run(0); // the preview
@@ -304,9 +303,8 @@ fn drafts_belong_to_their_library() {
     app.run_all();
     assert_eq!(app.rt.state.library.yaml.text, yaml_of(&second), "the other library's recall, not the draft of the first's");
     assert!(app.rt.find("detail-unsaved").is_none());
-    let back = first.clone();
     app.act(move |s| {
-        s.settings.environments = rune::TextEdit::new(back.display().to_string());
+        s.settings.environments = rune::TextEdit::new(first.display().to_string());
         settings::apply(s);
     });
     app.run_all();

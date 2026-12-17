@@ -293,7 +293,7 @@ mod tests {
         let file = if cfg!(windows) { "tool.exe" } else { "tool" };
         assert_eq!(which("tool", Some(&path)), None);
         let second = program(b.path(), file);
-        assert_eq!(which("tool", Some(&path)), Some(second.clone()));
+        assert_eq!(which("tool", Some(&path)), Some(second));
         let first = program(a.path(), file);
         assert_eq!(which("tool", Some(&path)), Some(first.clone()));
         assert_eq!(which(&first.display().to_string(), None), Some(first), "a path is taken as it is");

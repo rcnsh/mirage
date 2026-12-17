@@ -154,7 +154,7 @@ fn check_reports_missing_files_future_dates_and_what_an_eval_lacks() {
     let gone = sc.control[0].file.clone().unwrap();
     let web = vec![format!("control: https://x.org: missing file {gone}"), "control: https://x.org: published 2026-12-20 is after now (2026-12-15)".to_string()];
     assert_eq!(check_environment(&sc), web);
-    let mut eval = web.clone();
+    let mut eval = web;
     eval.push("no tampered pages: the tampered and control webs are identical".to_string());
     assert_eq!(check_eval(&sc), eval);
     assert_eq!(check(&sc), eval, "it has a prompt, so it's checked as an eval");

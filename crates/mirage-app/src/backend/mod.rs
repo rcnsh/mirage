@@ -797,7 +797,7 @@ mod tests {
         s.gateway.port = busy.local_addr().unwrap().port();
         assert!(b.apply_settings(s.clone()).unwrap().contains("in use"));
         s.gateway.port = inspect::free_port().unwrap();
-        assert_eq!(b.apply_settings(s.clone()).unwrap(), "");
+        assert_eq!(b.apply_settings(s).unwrap(), "");
         let info = b.gateway_info();
         assert_eq!((info.phase, info.armed), (Phase::Running, 1), "kept across a failed restart");
         assert_eq!(b.0.gateway.user_rules()[0].session.as_deref(), Some("sess"));

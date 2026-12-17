@@ -182,7 +182,7 @@ impl Backend {
         let world = World::new(sc.clone(), variant, Snapshot::new(self.folders().snapshots.join(sc.web_name())), self.live(s.web.record));
         let server = self.block(PreviewServer::start(world, 0))?.map_err(|e| format!("can't start the preview: {e}"))?;
         let url = server.url();
-        let spec = JobSpec::Preview { environment: folder.clone(), web: variant, snapshot_dir: self.folders().snapshots, live: s.web.record };
+        let spec = JobSpec::Preview { environment: folder, web: variant, snapshot_dir: self.folders().snapshots, live: s.web.record };
         let (id, cancel) = self.create_job(spec);
         self.0.jobs.set_url(&id, &url);
         self.0.jobs.line(&id, format!("Previewing the {variant} web for {} at {url}", sc.id));
