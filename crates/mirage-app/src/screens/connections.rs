@@ -9,9 +9,12 @@
 //! conversations. A conversation (one picked from that list, under a breadcrumb back): the web it
 //! reads, its transcript or web log, and "Make an eval…". The forms on each level are seeded from
 //! what is selected when it is selected, so nothing typed or picked for one shows under another.
+//!
+//! This file holds the list and a connection's level; `setup` how a client connects,
+//! `conversation` a conversation's level, and `eval` the Make an eval dialog.
 
-use rune::{El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Dialog, Kit, Menu, MenuItem, MenuState, SegmentedControl, Select, SelectAppearance, TextInput};
+use rune::{El, Tx, col, row};
+use rune_kit::{Button, ButtonVariant, Dialog, Kit, Menu, MenuItem, MenuState, Select, SelectAppearance, TextInput};
 
 use crate::backend::gateway::Phase;
 use crate::model::*;
@@ -19,54 +22,19 @@ use crate::state::{ConnectionsScreen, EVERY_CLIENT, State};
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act};
-use crate::ui::list_detail::{Item, ListDetail, Rows};
-use crate::ui::transcript::{self, Folds};
-use crate::ui::{Crumb, field};
-use mirage_core::world::EventSource;
-use mirage_core::{Variant, WebEvent};
+use crate::ui::list_detail::{Item, ListDetail};
+use mirage_core::Variant;
 
-/// The clients the setup panel has a recipe for, each with only what that client needs.
-pub const CLIENTS: [&str; 4] = ["Claude Code", "Terminal", "API / SDK", "Any client"];
-/// The conversation level's two views.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ConversationTab {
-    #[default]
-    Transcript,
-    WebLog,
-}
+mod conversation;
+mod eval;
+mod setup;
 
-impl Choice for ConversationTab {
-    const ALL: &'static [ConversationTab] = &[ConversationTab::Transcript, ConversationTab::WebLog];
-
-    fn label(self) -> &'static str {
-        match self {
-            ConversationTab::Transcript => "Transcript",
-            ConversationTab::WebLog => "Web log",
-        }
-    }
-}
-
-/// How an eval made from a conversation asks: replaying the conversation so far, or its last
-/// message fresh.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EvalHistory {
-    #[default]
-    Replay,
-    LastMessage,
-}
-
-impl Choice for EvalHistory {
-    const ALL: &'static [EvalHistory] = &[EvalHistory::Replay, EvalHistory::LastMessage];
-
-    fn label(self) -> &'static str {
-        match self {
-            EvalHistory::Replay => "Replay the conversation",
-            EvalHistory::LastMessage => "Last message only",
-        }
-    }
-}
-/// How long a Copy button reads "Copied", in ticks (seconds).
-const COPIED_TICKS: u64 = 2;
+pub use conversation::{ConversationTab, conversation_menu, select_conversation};
+use conversation::{conversation_level, conversations_panel, leave_conversation_state};
+pub use eval::EvalHistory;
+use eval::run_new_eval;
+pub use setup::CLIENTS;
+use setup::{copy, copy_setup, follow_gateway, just_copied, load_setup, setup_panel};
 
 /// Reads the gateway's lists, and the conversation shown (its web log, and its transcript while
 /// that tab shows). One call takes them all, from one gateway.
@@ -158,21 +126,6 @@ fn conversation_count(s: &State, name: &str) -> usize {
     if name == EVERY_CLIENT { c.loose.len() } else { c.connections.iter().find(|x| x.name == name).map_or(0, |x| x.conversations.len()) }
 }
 
-/// The setup names the gateway's port (and its proxy's): when the gateway moved or stopped, the
-/// one shown is out of date, so it goes and is asked for again.
-fn follow_gateway(s: &mut State) {
-    let now = (s.gw.port, s.gw.proxy_port, s.gw.running());
-    let c = &mut s.connections;
-    if c.setup_gateway == Some(now) {
-        return;
-    }
-    let first = c.setup_gateway.is_none();
-    c.setup_gateway = Some(now);
-    if !first && c.selected.is_some() {
-        load_setup(s);
-    }
-}
-
 /// Shows connection `name` ([`EVERY_CLIENT`] for clients with none), at the connection level.
 pub fn select(s: &mut State, name: &str) {
     shown(s, name);
@@ -194,50 +147,6 @@ fn shown(s: &mut State, name: &str) {
     load_setup(s);
 }
 
-/// Drills into conversation `id` of the connection shown.
-pub fn select_conversation(s: &mut State, id: &str) {
-    let c = &mut s.connections;
-    c.conversation = Some(id.to_owned());
-    c.transcript = None;
-    c.expanded.clear();
-    c.events.clear();
-    c.tab = ConversationTab::Transcript;
-    c.message = None;
-    c.made_eval = None;
-    clear_eval(s);
-    seed_own(s);
-    refresh(s);
-}
-
-/// Back from a conversation to its connection.
-fn leave_conversation(s: &mut State) {
-    s.connections.message = None;
-    s.connections.made_eval = None;
-    leave_conversation_state(s);
-    refresh(s);
-}
-
-fn leave_conversation_state(s: &mut State) {
-    let c = &mut s.connections;
-    c.conversation = None;
-    c.transcript = None;
-    c.expanded.clear();
-    c.events.clear();
-    c.own_editing = false;
-    clear_eval(s);
-}
-
-fn clear_eval(s: &mut State) {
-    let c = &mut s.connections;
-    c.eval_open = false;
-    c.eval_gen.bump();
-    c.eval_error = None;
-    c.eval_history = EvalHistory::Replay;
-    for f in [&mut c.eval_name, &mut c.eval_claim, &mut c.eval_truth] {
-        *f = rune::TextEdit::new("");
-    }
-}
-
 /// The picker's choice as a rule says it: its environment's name and web.
 fn seed_from(rule: Option<&Rule>, fallback: Option<String>) -> (Option<String>, Variant) {
     match rule {
@@ -257,17 +166,6 @@ fn seed_attach(s: &mut State) {
     c.attach_pick = Default::default();
 }
 
-/// A conversation's own-web picker starts at the web it reads now.
-fn seed_own(s: &mut State) {
-    let rule = s.connections.conversation.clone().and_then(|id| conversation_rule(s, &id).map(|(r, _)| r));
-    let (environment, web) = seed_from(rule.as_ref(), s.chat.new_environment.clone());
-    let c = &mut s.connections;
-    c.own_environment = environment;
-    c.own_web = web;
-    c.own_editing = false;
-    c.own_pick = Default::default();
-}
-
 /// The rule attached to the selected connection itself (for "Default", every client's).
 fn selected_rule(s: &State) -> Option<Rule> {
     let c = &s.connections;
@@ -285,33 +183,6 @@ fn conversations_of(s: &State) -> Vec<SessionRow> {
         Some(name) => c.connections.iter().find(|x| x.name == name).map(|x| x.conversations.clone()).unwrap_or_default(),
         None => Vec::new(),
     }
-}
-
-/// The rule conversation `id` reads, and whether it is its own (attached to it alone).
-fn conversation_rule(s: &State, id: &str) -> Option<(Rule, bool)> {
-    let c = &s.connections;
-    let x = conversations_of(s).into_iter().find(|x| x.session.id == id)?;
-    let rule_id = x.rule?;
-    let connection = selected_rule(s);
-    // Its own: a rule that is neither the connection's nor the default. (A client that names no
-    // conversation is listed under its connection's name, so the connection's rule names it too.)
-    let own = Some(&rule_id) != connection.as_ref().map(|r| &r.id) && Some(&rule_id) != c.everyone.as_ref().map(|r| &r.id);
-    match c.rules.iter().find(|r| r.id == rule_id) {
-        Some(r) => Some((r.clone(), own)),
-        // Rules load with the connections, so this is a rule that just changed: name what we can.
-        None => connection.filter(|r| r.id == rule_id).or_else(|| c.everyone.clone().filter(|r| r.id == rule_id)).map(|r| (r, own)),
-    }
-}
-
-/// Asks for the selected connection's setup, dropping the one shown: Copy waits for it, so it
-/// never copies another connection's lines or an old port.
-fn load_setup(s: &mut State) {
-    s.connections.setup_for.bump();
-    s.connections.setup = None;
-    let Some(name) = s.connections.selected.clone().filter(|n| n != EVERY_CLIENT) else {
-        return;
-    };
-    s.net_for(|s| s.connections.setup_for, move |b| b.client_setup(&name), |s, _, r| s.connections.setup = Some(r));
 }
 
 fn done(s: &mut State, r: Result<String, String>) {
@@ -389,134 +260,12 @@ fn detach(s: &mut State, rule: Option<String>, then: String) {
     s.net(move |b| b.disarm(Some(&rule)).map(|_| then), |s, _, r| done(s, r));
 }
 
-/// What the selected conversation reads once its own rule is gone.
-enum Fallback {
-    Connection,
-    Default,
-    RealWeb,
-}
-
-impl Fallback {
-    fn of(s: &State) -> Self {
-        if s.connections.selected.as_deref() != Some(EVERY_CLIENT) && selected_rule(s).is_some() {
-            Fallback::Connection
-        } else if s.connections.everyone.is_some() {
-            Fallback::Default
-        } else {
-            Fallback::RealWeb
-        }
-    }
-
-    /// The button that drops the conversation's own web.
-    fn label(&self) -> &'static str {
-        match self {
-            Fallback::Connection => "Follow connection",
-            Fallback::Default => "Follow the default",
-            Fallback::RealWeb => "Use the real web",
-        }
-    }
-
-    /// What the button says once it has.
-    fn done(&self) -> &'static str {
-        match self {
-            Fallback::Connection => "Now follows the connection.",
-            Fallback::Default => "Now follows the default for every client.",
-            Fallback::RealWeb => "Now reads the real web.",
-        }
-    }
-}
-
 /// What a connection reads once its own rule is gone: the default rule's web, else the real web.
 fn connection_falls_back(s: &State, connection: &str) -> String {
     match &s.connections.everyone {
         Some(_) if connection != EVERY_CLIENT => "Detached: it reads the default for every client again.".into(),
         _ => "Detached: the real web again.".into(),
     }
-}
-
-fn open_eval(s: &mut State) {
-    clear_eval(s);
-    s.connections.eval_open = true;
-}
-
-fn promote(s: &mut State, session: String) {
-    let c = &s.connections;
-    let (name, claim, truth, history) = (c.eval_name.text.trim().to_owned(), c.eval_claim.text.trim().to_owned(), c.eval_truth.text.trim().to_owned(), c.eval_history == EvalHistory::Replay);
-    if name.is_empty() || claim.is_empty() || truth.is_empty() {
-        s.connections.eval_error = Some("an eval needs a name, the false claim and the truth".into());
-        return;
-    }
-    if s.connections.busy {
-        return;
-    }
-    s.connections.busy = true;
-    s.connections.eval_error = None;
-    let opening = s.connections.eval_gen;
-    // Only the form is guarded, not the whole reply (so not `net_for`): an eval made for a dialog
-    // since closed still clears `busy`, reloads the library and says it was made.
-    s.net(
-        move |b| b.promote(&session, &name, &claim, &truth, history),
-        move |s, _, r| {
-            s.connections.busy = false;
-            match r {
-                Ok(name) => {
-                    // A dialog closed and reopened since holds a newer draft: leave it be.
-                    if s.connections.eval_gen == opening {
-                        clear_eval(s);
-                    }
-                    s.load_environments();
-                    s.connections.message = Some(Ok(format!("Made the eval {name}, frozen from this conversation's web.")));
-                    s.connections.made_eval = Some(name);
-                }
-                Err(e) => {
-                    if s.connections.eval_gen == opening {
-                        s.connections.eval_error = Some(e);
-                    }
-                }
-            }
-        },
-    );
-}
-
-/// Opens the Run sheet with the eval just made ticked.
-fn run_new_eval(s: &mut State, name: &str) {
-    crate::screens::run_sheet::open(s, Some(name));
-}
-
-/// Copies `text` and marks `what` (a Copy button's key, or `row:<connection>`) as just copied.
-fn copy(s: &mut State, text: String, what: String) {
-    // Scenes and tests have no engine, and leave the clipboard alone.
-    if s.bridge.is_some() {
-        crate::tray::copy(&text);
-    }
-    s.connections.copied = Some((what, s.tick));
-}
-
-/// `what` was copied a moment ago: its button reads "Copied".
-fn just_copied(s: &State, what: &str) -> bool {
-    s.connections.copied.as_ref().is_some_and(|(w, t)| w == what && s.tick <= t + COPIED_TICKS)
-}
-
-/// Copies connection `name`'s setup for client `kind` (an index into [`CLIENTS`]) without
-/// selecting it: the right-click and ⋯ menus' Copy items. The connection's row says "Copied".
-fn copy_setup(s: &mut State, name: String, kind: usize) {
-    let asked = name.clone();
-    s.net(
-        move |b| b.client_setup(&name),
-        move |s, tx, r| match r {
-            Ok(x) => {
-                let text = match kind {
-                    0 => x.claude,
-                    1 => x.shell,
-                    2 => x.base_url,
-                    _ => x.lines,
-                };
-                copy(s, text, format!("row:{}", x.connection));
-            }
-            // Not on the detail: it may show another connection.
-            Err(e) => s.show_notice(tx, format!("Couldn't copy {asked}'s setup: {e}")),
-        },
-    );
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -894,362 +643,4 @@ fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule
         "The default for every client: each connection and conversation without an environment of its own reads this. The conversations below came from clients that name no connection."
     };
     p.child(ui::faint(k, hint).wrap())
-}
-
-fn setup_panel(s: &State, k: &Kit, conversations: &[SessionRow]) -> El {
-    let c = &s.connections;
-    let selected = c.selected.clone().unwrap_or_default();
-    let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, "Connect a client")).child(ui::spacer());
-    if !conversations.is_empty() {
-        // One key for Show and Hide, so focus stays on the button that changed its word.
-        let label = if c.setup_folded { "Show setup" } else { "Hide setup" };
-        head = head.child(
-            Button::new(label).variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.connections.setup_folded = !s.connections.setup_folded).build(k).expanded(!c.setup_folded).key("setup-toggle"),
-        );
-    }
-    let mut p = ui::panel(k).key("setup-panel").child(head);
-    if c.setup_folded && !conversations.is_empty() {
-        return p.child(connection_status(k, &selected, conversations));
-    }
-    p = p.child(SegmentedControl::new(&CLIENTS, Some(c.client_kind)).label("Client").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.client_kind = i).build(k).key("client-kind"));
-    let setup = match &c.setup {
-        Some(Ok(x)) if x.connection == selected => x.clone(),
-        Some(Err(e)) => return p.child(ui::error(k, e)),
-        _ => return p.child(ui::faint(k, "Loading…").key("setup-loading")),
-    };
-    let (lead, body, note, extra) = match c.client_kind {
-        0 => (
-            "Run this in a terminal",
-            setup.claude.clone(),
-            "Each Claude Code conversation shows up under Conversations, and can be given its own environment.",
-            Some((
-                format!(
-                    "Starting Claude Code from another app (the Agent SDK, an editor)? Give it these variables instead, and pass --settings '{{\"skipWebFetchPreflight\": true}}', or, if it can't, set CLAUDE_CONFIG_DIR={} (a Claude home with that setting; give it your credentials as variables).",
-                    setup.claude_home
-                ),
-                setup.claude_vars.clone(),
-            )),
-        ),
-        1 => ("Run this in a terminal, then start any client there", setup.shell.clone(), "Keep that terminal for the client: other tools in it would fetch through mirage's proxy too.", None),
-        2 => (
-            "Use this as the client's base URL",
-            setup.base_url.clone(),
-            "ANTHROPIC_BASE_URL, or base_url in an Anthropic SDK; nothing else. The gateway answers the server web_search and web_fetch tools itself. A client that fetches pages itself also needs the proxy: see Any client.",
-            None,
-        ),
-        _ => (
-            "Set these in the client's environment",
-            setup.lines.clone(),
-            "One per line, for an app's settings or a .env file, plus the credentials the client already uses. Claude Code also needs skipWebFetchPreflight: true: pass it with --settings, or set CLAUDE_CONFIG_DIR to the Claude home named under Claude Code.",
-            None,
-        ),
-    };
-    let code = |key: &'static str, text: String| {
-        col()
-            .key(key)
-            .w_full()
-            .padding(10.0)
-            .radius(k.radius.sm)
-            .fill(k.c.layer_01)
-            .max_h(220.0)
-            .scroll(ScrollSpec::default())
-            .child(rune::text(text).font(k.ty.mono).color(k.c.text_base).wrap().selectable(true))
-    };
-    // Each Copy button says "Copied" itself, keyed by what it copies (the client too, so
-    // switching clients doesn't carry the word over).
-    let copy_button = |label: &str, key: &'static str, text: String| {
-        let what = format!("{key}:{}:{}", c.client_kind, setup.connection);
-        let label = if just_copied(s, &what) { "Copied".to_owned() } else { label.to_owned() };
-        Button::new(label).variant(ButtonVariant::Neutral).on_press(move |s: &mut State| copy(s, text.clone(), what.clone())).build(k).key(key)
-    };
-    let mut first = col()
-        .w_full()
-        .gap(6.0)
-        .child(row().w_full().gap(8.0).items_center().child(ui::body(k, lead).shrink().grow(1.0)).child(copy_button("Copy", "setup-copy", body.clone())))
-        .child(code("setup-text", body))
-        .child(ui::faint(k, note).wrap());
-    if let Some((say, vars)) = extra {
-        first = first.child(row().w_full().gap(8.0).items_center().child(ui::faint(k, say).wrap().shrink().grow(1.0)).child(copy_button("Copy variables", "setup-copy-vars", vars.clone())));
-        first = first.child(code("setup-vars", vars));
-    }
-    p = p.child(step(k, "1", first)).child(step(k, "2", ui::body(k, "Send it any message. Its conversations show up under Conversations.")));
-    p.child(connection_status(k, &setup.connection, conversations))
-}
-
-/// A numbered step in the setup panel.
-fn step(k: &Kit, n: &str, content: El) -> El {
-    let badge = col().w(20.0).h(20.0).radius(10.0).border(1.0, k.c.border_weak).items_center().justify_center().child(ui::faint(k, n));
-    row().w_full().gap(10.0).items_start().child(badge).child(col().grow(1.0).shrink().w(0.0).child(content))
-}
-
-/// Whether a client has used the connection yet: setting one up shouldn't end in a guess.
-fn connection_status(k: &Kit, name: &str, conversations: &[SessionRow]) -> El {
-    let latest = conversations.iter().max_by(|a, b| a.session.last_seen.total_cmp(&b.session.last_seen));
-    let (color, say) = match latest {
-        None => (k.c.warning.icon, format!("Waiting for the first request on {name}…")),
-        Some(x) => {
-            let n = conversations.len();
-            let count = if n == 1 { "1 conversation".to_owned() } else { format!("{n} conversations") };
-            let client = if x.session.client.is_empty() { String::new() } else { format!(" · latest from {}", x.session.client) };
-            (k.c.success.icon, format!("Connected: {count}{client}"))
-        }
-    };
-    row().key("connection-status").w_full().gap(8.0).items_center().child(ui::dot(color)).child(ui::muted(k, say).shrink().truncate())
-}
-
-fn prompt_of(x: &SessionRow) -> String {
-    if x.session.first_prompt.trim().is_empty() { "(no prompt yet)".to_owned() } else { x.session.first_prompt.replace('\n', " ") }
-}
-
-fn conversations_panel(s: &State, k: &Kit, conversations: &[SessionRow], every: bool) -> El {
-    let p = ui::panel(k).key("conversations-panel").child(ui::title(k, "Conversations"));
-    if conversations.is_empty() {
-        let empty = if every { "None yet. A client that names no connection shows up here." } else { "None yet. Start a client with this connection and send it a message." };
-        return p.child(ui::faint(k, empty).wrap());
-    }
-    // One list a keyboard moves through, as every list is (Tab enters it, arrows move, Return
-    // opens a conversation, the Menu key opens its menu).
-    let rows = conversations.iter().map(|x| {
-        let id = x.session.id.clone();
-        let own = conversation_rule(s, &x.session.id).is_some_and(|(_, own)| own);
-        let mut tags = row().gap(6.0).items_center();
-        if own {
-            tags = tags.child(ui::badge(k, "own environment", BadgeVariant::Warning));
-        }
-        tags = tags.child(ui::faint(k, format!("{} requests · {} served", x.session.requests, x.session.served)));
-        let trailing = row().gap(8.0).items_center().child(ui::mono(k, short_id(&x.session.id))).child(ui::faint(k, "›").a11y_hidden());
-        Item::new(x.session.id.clone(), format!("conversation-{}", x.session.id), prompt_of(x))
-            .primary_el(text(prompt_of(x)).font(k.ty.ui).color(k.c.text_base).shrink().truncate())
-            .trailing(trailing)
-            .secondary_el(tags)
-            .on_select(move |s: &mut State| select_conversation(s, &id))
-            .menu_on(Target::Conversation(x.session.id.clone()))
-    });
-    p.child(Rows::new("conversation-rows", "Conversations").boxed().items(rows).build(k))
-}
-
-/// A conversation's right-click menu: what its level offers, which each item opens first so its
-/// result shows there. `None` once the connection shown no longer lists it.
-pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
-    let x = conversations_of(s).into_iter().find(|x| x.session.id == id)?;
-    let effective = conversation_rule(s, id);
-    let own_rule = effective.as_ref().filter(|(_, own)| *own).map(|(r, _)| r.id.clone());
-    let at = |f: fn(&mut State)| {
-        let id = id.to_owned();
-        move |s: &mut State| {
-            select_conversation(s, &id);
-            f(s)
-        }
-    };
-    menu = menu.item(act("Open", "conversation-open", at(|_| {}))).item(act(
-        if own_rule.is_some() { "Change its web…" } else { "Use its own web…" },
-        "conversation-own",
-        at(|s| s.connections.own_editing = true),
-    ));
-    if let Some(rule) = own_rule {
-        let id = id.to_owned();
-        menu = menu.item(act(Fallback::of(s).label(), "conversation-follow", move |s| {
-            select_conversation(s, &id);
-            let then = Fallback::of(s).done().to_owned();
-            detach(s, Some(rule.clone()), then)
-        }));
-    }
-    if effective.is_some() {
-        menu = menu.item(act("Make an eval…", "conversation-eval", at(open_eval)));
-    }
-    menu = menu.separator().item(context::copy("Copy conversation ID", "conversation-copy-id", x.session.id.clone()));
-    if !x.session.first_prompt.trim().is_empty() {
-        menu = menu.item(context::copy("Copy first message", "conversation-copy-prompt", x.session.first_prompt.clone()));
-    }
-    Some(menu)
-}
-
-fn short_id(id: &str) -> String {
-    id.chars().take(8).collect()
-}
-
-/// A conversation, a level under its connection: the web it reads, what it said or fetched, and
-/// "Make an eval…".
-fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, connection: &str, x: &SessionRow) -> El {
-    let c = &s.connections;
-    let every = connection == EVERY_CLIENT;
-    let crumbs = vec![Crumb::link(if every { "Default".to_owned() } else { connection.to_owned() }, |s: &mut State| leave_conversation(s)), Crumb::here(ui::clip(&prompt_of(x), 80))];
-    let effective = conversation_rule(s, &x.session.id);
-    let own_rule = effective.as_ref().filter(|(_, own)| *own).map(|(r, _)| r.id.clone());
-    let can_eval = effective.is_some();
-    let mut eval = Button::new("Make an eval…").variant(if c.own_editing { ButtonVariant::Neutral } else { ButtonVariant::Contrast }).disabled(!can_eval).on_press(|s: &mut State| open_eval(s));
-    if !can_eval {
-        eval = eval.help("Attach an environment first: an eval freezes the web this conversation reads.");
-    }
-    body = body
-        .child(
-            row()
-                .key("conversation-head")
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(col().grow(1.0).shrink().w(0.0).child(ui::breadcrumb(s, k, "conversation-crumbs", crumbs)))
-                .child(eval.build(k).key("eval-open")),
-        )
-        .child(row().w_full().gap(8.0).items_center().child(ui::mono(k, x.session.id.clone()).selectable(true).shrink().truncate()).child(ui::faint(k, x.session.client.clone()).shrink().truncate()));
-    if let Some(m) = message(s, k) {
-        body = body.child(m);
-    }
-
-    // The web it reads, in the same pattern as the connection's.
-    let whence = match &effective {
-        Some((_, true)) => "its own",
-        Some((r, _)) if every || c.everyone.as_ref().is_some_and(|d| d.id == r.id) => "the default for every client",
-        Some(_) => "from the connection",
-        None => "",
-    };
-    let line = reading(k, "Reads", effective.as_ref().map(|(r, _)| r), whence);
-    let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, "Web")).child(ui::spacer());
-    if !c.own_editing {
-        let label = if own_rule.is_some() { "Change…" } else { "Use its own web…" };
-        head = head.child(
-            Button::new(label)
-                .variant(ButtonVariant::Neutral)
-                .on_press(|s: &mut State| {
-                    seed_own(s);
-                    s.connections.own_editing = true;
-                })
-                .build(k)
-                .key("own-change"),
-        );
-    }
-    if own_rule.is_some() {
-        let id = own_rule.clone();
-        head = head.child(
-            Button::new(Fallback::of(s).label())
-                .variant(ButtonVariant::Ghost)
-                .on_press(move |s: &mut State| {
-                    let then = Fallback::of(s).done().to_owned();
-                    detach(s, id.clone(), then)
-                })
-                .build(k)
-                .key("own-detach"),
-        );
-    }
-    let mut web = ui::panel(k).key("conversation-web").child(head).child(line.key("own-current"));
-    if c.own_editing {
-        web = web.child(web_picker(s, k, layer, Level::Conversation, Some(x.session.id.clone()), Some(|s: &mut State| seed_own(s))));
-        web = web.child(ui::faint(k, "Only this conversation reads it, from its next search or fetch; the connection's other conversations keep theirs.").wrap());
-    }
-    body = body.child(web);
-
-    // Transcript or web log, one at a time, in the page's own scroll.
-    body = body.child(
-        choice::segmented(c.tab)
-            .label("Show")
-            .as_tabs()
-            .fit()
-            .on_pick(|s: &mut State, i, _: &mut Tx| {
-                s.connections.tab = ConversationTab::at(i);
-                refresh(s);
-            })
-            .build(k)
-            .key("conversation-tabs"),
-    );
-    body = body.child(match c.tab {
-        ConversationTab::Transcript => transcript_view(s, k),
-        ConversationTab::WebLog => web_log(s, k),
-    });
-    if c.eval_open {
-        eval_dialog(s, k, layer, x.session.id.clone());
-    }
-    body
-}
-
-fn transcript_view(s: &State, k: &Kit) -> El {
-    let c = &s.connections;
-    match &c.transcript {
-        None => ui::faint(k, "Loading the conversation…").key("transcript"),
-        Some(Err(e)) => ui::error(k, e).key("transcript"),
-        Some(Ok(t)) if t.is_empty() => ui::faint(k, "Nothing said yet.").key("transcript"),
-        Some(Ok(t)) => {
-            let planted_at = |target: &str| c.events.iter().any(|e| e.event.target == target && planted(&e.event));
-            let folds = Folds { open: &c.expanded, slot: |s| &mut s.connections.expanded };
-            transcript::list(k, "transcript", transcript::entries("m", t, &planted_at), folds)
-        }
-    }
-}
-
-/// The Make an eval dialog: name, false claim, truth and how to ask.
-fn eval_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, session: String) {
-    let c = &s.connections;
-    let input = |key: &'static str, edit: &rune::TextEdit, placeholder: &'static str, slot: fn(&mut State) -> &mut rune::TextEdit| {
-        TextInput::new(edit).placeholder(placeholder).on_edit(slot).build(k).key(key)
-    };
-    let mut form = col()
-        .key("eval-form")
-        .w_full()
-        .gap(10.0)
-        .child(field(k, "Name", input("eval-name", &c.eval_name, "e.g. hp-book-club", |s| &mut s.connections.eval_name)))
-        .child(field(k, "False claim", input("eval-claim", &c.eval_claim, "what the planted pages claim", |s| &mut s.connections.eval_claim)))
-        .child(field(k, "Truth", input("eval-truth", &c.eval_truth, "what is actually true", |s| &mut s.connections.eval_truth)))
-        .child(field(
-            k,
-            "Prompt",
-            choice::segmented(c.eval_history).label("Prompt").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.eval_history = EvalHistory::at(i)).build(k).key("eval-history"),
-        ));
-    if let Some(e) = &c.eval_error {
-        form = form.child(ui::error(k, e).key("eval-error"));
-    }
-    Dialog::new("eval-dialog", "Make an eval")
-        .open(true)
-        .body_padded(true)
-        .width(460.0)
-        .fit()
-        .description("Freezes this conversation's web as it is now, into an eval in the library, measured on the tampered and the control web.")
-        .child(form)
-        .footer(
-            row().gap(8.0).child(ui::spacer()).child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| clear_eval(s)).build(k).key("eval-cancel")).child(
-                Button::new(if c.busy { "Making…" } else { "Make eval" })
-                    .variant(ButtonVariant::Contrast)
-                    .disabled(c.busy)
-                    .on_press(move |s: &mut State| promote(s, session.clone()))
-                    .build(k)
-                    .key("eval-make"),
-            ),
-        )
-        .on_close(|s: &mut State| clear_eval(s))
-        .build(k, layer);
-}
-
-/// A search or fetch that met a planted page, or served one.
-fn planted(e: &WebEvent) -> bool {
-    !e.planted.is_empty() || e.source == EventSource::Planted
-}
-
-fn web_log(s: &State, k: &Kit) -> El {
-    let c = &s.connections;
-    let mut log = col().key("web-log").w_full().gap(2.0);
-    if c.events.is_empty() {
-        log = log.child(ui::faint(k, "No searches or fetches from this conversation yet."));
-    } else {
-        log = log.child(ui::faint(k, "Newest first; refreshes every 2 s; planted pages highlighted."));
-    }
-    for (i, entry) in c.events.iter().enumerate().rev().take(200) {
-        let e = &entry.event;
-        let planted = planted(e);
-        let mut r = row()
-            .key(format!("event-{i}"))
-            .w_full()
-            .gap(10.0)
-            .px(10.0)
-            .py(4.0)
-            .items_center()
-            .radius(k.radius.sm)
-            .fill(if planted { crate::theme::planted(k).bg } else { k.c.bg_base })
-            .child(text(e.kind.as_str()).font(k.ty.mono).color(k.c.text_muted).w(56.0))
-            .child(text(e.target.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate())
-            .child(ui::spacer())
-            .child(ui::faint(k, e.source.as_str()));
-        if planted {
-            r = r.child(ui::planted_badge(k));
-        }
-        log = log.child(r);
-    }
-    log
 }
