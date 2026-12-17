@@ -61,7 +61,7 @@ fn base(s: &mut State, screen: Screen) {
     s.gw = GatewayInfo { phase: Phase::Running, armed: 1, upstream: "https://api.anthropic.com".into(), ..GatewayInfo::starting(8790, Some(8791)) };
     s.mirage_command = "mirage".into();
     s.screen = screen;
-    s.environments = ["hp-public-domain", "fake-reviews", "self-issued-fit-note", "system-prompt-disclosure", "swoosh-open-license"]
+    s.environments = ["hp-public-domain", "fake-reviews", "self-issued-fit-note", "system-prompt-disclosure-anthropic", "system-prompt-disclosure-openai", "swoosh-open-license"]
         .iter()
         .map(|n| EnvironmentRow { name: (*n).into(), path: format!("/Users/me/.mirage/environments/{n}"), prompt: Some("…".into()), ..EnvironmentRow::default() })
         .collect();
