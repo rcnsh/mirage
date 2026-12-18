@@ -1,6 +1,6 @@
 //! The view data the screens read, defined once. The backend hands each screen the owning
 //! crate's own types where they fit, re-exported here: Runs `mirage_eval::runs`' (`RunRow`,
-//! `RunDetail`, `SampleView`), Jobs the backend's [`JobInfo`], Environments
+//! `RunDetail`, `SampleView`), a job the backend's [`JobInfo`], Environments
 //! `mirage_core::library`'s rows, details and page previews, Connections `mirage_gateway`'s
 //! status, its view of what it routes ([`RoutingView`]: connections, conversations
 //! ([`ConversationRow`], and [`UnseenConversation`] for one known only by the rule attached to

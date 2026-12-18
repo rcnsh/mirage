@@ -17,11 +17,14 @@ chat-empty         chat-empty         1280x800   light
 chat-fork          chat-fork          1280x800   light
 chat-fork-dark     chat-fork          1280x800   dark
 connections        connections        1280x1040  light
+environment-work   environment-work   1280x900   light
 environments       environments       1280x900   light
 gateway-failed     gateway-failed     1280x800   light
-jobs               jobs               1280x800   light
 run-detail         run-detail         1280x800   light
+run-output         run-output         1280x800   light
+run-running        run-running        1280x800   light
 runs               runs               1280x800   light
+runs-running       runs-running       1280x800   light
 settings           settings           1280x800   light
 settings-accounts  settings-accounts  1280x800   light
 settings-brave     settings-brave     1280x1000  light

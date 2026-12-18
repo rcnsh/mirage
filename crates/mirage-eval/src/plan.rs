@@ -149,6 +149,24 @@ impl RunPlan {
 /// before the next environment; the logs so far are kept, marked cancelled. The subject and judge are pinned
 /// once for the whole plan ([`EvalDeps::pinned`]).
 pub async fn run_plan(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken, on_line: Arc<dyn Fn(String) + Send + Sync>) -> PlanOutcome {
+    run_plan_watched(plan, deps, cancel, on_line, None).await
+}
+
+/// One run's progress within a plan: the environment folder and model as the plan names them, and the event.
+/// `None` is a run that ended without its `Finished` event: it couldn't start, or failed after it did.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanProgress<'a> {
+    pub environment: &'a Path,
+    pub model: &'a str,
+    pub event: Option<&'a Progress>,
+}
+
+/// What [`run_plan_watched`] hands every progress event to, a sample starting included.
+pub type PlanWatch = Arc<dyn Fn(PlanProgress<'_>) + Send + Sync>;
+
+/// [`run_plan`], with every run's progress also handed to `watch` as it is, for a caller that shows each run
+/// (its log, its counts so far) and not only the lines.
+pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken, on_line: Arc<dyn Fn(String) + Send + Sync>, watch: Option<PlanWatch>) -> PlanOutcome {
     let mut outcome = PlanOutcome::default();
     let prepared = match plan.prepare() {
         Ok(prepared) => prepared,
@@ -167,7 +185,11 @@ pub async fn run_plan(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken,
         let runs = plan.models.iter().map(|model| {
             let options = plan.options(path, model, &run_id);
             let (label, on_line) = (format!("{name} {model}"), on_line.clone());
+            let (watch, folder, named) = (watch.clone(), path.clone(), model.clone());
             let progress: ProgressFn = Arc::new(move |event| {
+                if let Some(watch) = &watch {
+                    watch(PlanProgress { environment: &folder, model: &named, event: Some(event) });
+                }
                 let line = progress_line(&label, event);
                 if !line.is_empty() {
                     on_line(line);
@@ -194,6 +216,9 @@ pub async fn run_plan(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken,
                 }
                 Err(e) => {
                     on_line(format!("{} on {model}: {e}", path.display()));
+                    if let Some(watch) = &watch {
+                        watch(PlanProgress { environment: path, model, event: None });
+                    }
                     let counts = RunCounts { planned, not_run: planned, ..RunCounts::default() };
                     outcome.runs.push(RunOutcome { environment: path.clone(), model: model.clone(), status: RunStatus::Error, counts, path: None, error: Some(e.to_string()) });
                 }

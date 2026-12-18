@@ -95,7 +95,7 @@ fn leave_detail(s: &mut State) {
     b.preview_url = None;
     b.previewing = false;
     b.action_message = None;
-    b.action_job = None;
+    b.output_job = None;
     b.save_message = None;
     b.checked = None;
     b.saving = false;
@@ -317,12 +317,8 @@ fn fork(s: &mut State) {
                 s.load_environments();
                 open(s, &d.name);
                 s.library.action_message = Some(Ok(format!("Made {}, built on the one you had open. Its own pages go first.", d.name)));
-                s.library.action_job = None;
             }
-            Err(e) => {
-                s.library.action_message = Some(Err(e));
-                s.library.action_job = None;
-            }
+            Err(e) => s.library.action_message = Some(Err(e)),
         },
     );
 }
@@ -343,7 +339,6 @@ fn create(s: &mut State) {
                 s.load_environments();
                 open(s, &d.name);
                 s.library.action_message = Some(Ok(format!("Created {}.", d.name)));
-                s.library.action_job = None;
             }
             Err(e) => {
                 s.library.new_error = Some(e);
@@ -395,17 +390,18 @@ fn record(s: &mut State) {
     s.net(
         move |b| b.start_job(JobRequest::Record { environment: name }),
         move |s, tx, r| match r {
-            // Another environment is shown now: the recording is on Jobs, not this one's message.
-            Ok(j) if s.library.shown != ticket => crate::screens::jobs::add(s, j),
+            // Another environment is shown now: the recording shows on its own, not on this one.
+            Ok(j) if s.library.shown != ticket => jobs::add(s, j),
             Err(e) if s.library.shown != ticket => s.show_notice(tx, format!("Recording {shown} didn't start: {e}")),
             Ok(j) => {
-                s.library.action_message = Some(Ok(format!("Recording its web as job {}.", j.id)));
-                s.library.action_job = Some(j.id);
+                // The recording's line says how it goes, with its output open under it.
+                s.library.action_message = None;
+                s.library.output_job = Some(j.id.clone());
+                let id = j.id.clone();
+                jobs::add(s, j);
+                jobs::follow(s, &id);
             }
-            Err(e) => {
-                s.library.action_message = Some(Err(e));
-                s.library.action_job = None;
-            }
+            Err(e) => s.library.action_message = Some(Err(e)),
         },
     );
 }
@@ -416,24 +412,27 @@ fn browse(s: &mut State, web: Variant) {
         return;
     };
     s.library.action_message = Some(Ok(format!("Starting the {web} preview…")));
-    s.library.action_job = None;
     let ticket = s.library.shown;
     let shown = name.clone();
     s.net(
         move |b| {
             let job = b.start_job(JobRequest::Preview { environment: name, web })?;
-            job.url.ok_or_else(|| "the preview gave no address".to_owned())
+            let url = job.url.clone().ok_or_else(|| "the preview gave no address".to_owned())?;
+            Ok((job, url))
         },
         move |s, tx, r| match r {
-            Ok(url) if s.library.shown != ticket => {
+            Ok((job, url)) if s.library.shown != ticket => {
+                jobs::add(s, job);
                 // Another environment is shown now: open the browser, leave its message alone.
                 if let Err(e) = tx.open_url(&url) {
                     s.show_notice(tx, format!("Couldn't open the {web} preview of {shown} at {url}: {e:?}"));
                 }
             }
             Err(e) if s.library.shown != ticket => s.show_notice(tx, format!("The {web} preview of {shown} didn't start: {e}")),
-            Ok(url) => {
-                s.library.action_message = Some(Ok(format!("Preview at {url}")));
+            Ok((job, url)) => {
+                // The browser's line under the actions says it is open, with Close.
+                jobs::add(s, job);
+                s.library.action_message = None;
                 if let Err(e) = tx.open_url(&url) {
                     s.library.action_message = Some(Err(format!("couldn't open {url}: {e:?}")));
                 }
@@ -462,6 +461,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             item = item.trailing(ui::problem_mark(k, "doesn't load"));
         } else if let Some(problems) = r.problems.as_ref().filter(|p| !p.is_empty()) {
             item = item.trailing(ui::problem_mark(k, if problems.len() == 1 { "1 problem" } else { "problems" }));
+        } else if let Some(word) = busy(s, &r.path) {
+            item = item.trailing(ui::badge(k, word, BadgeVariant::Accent));
         }
         ld = ld.item(item);
     }
@@ -469,6 +470,134 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         new_dialog(s, k, layer);
     }
     ld.detail_scrolls("environments-scroll", detail(s, k, layer)).build(k)
+}
+
+/// What an environment in the list is busy with, in a word: a recording, an eval running on it,
+/// or a browser open on one of its webs, in that order.
+fn busy(s: &State, path: &str) -> Option<&'static str> {
+    let on = |j: &&JobInfo| j.running() && j.spec.environments().iter().any(|e| std::path::Path::new(path) == e);
+    let going: Vec<&JobInfo> = s.jobs.jobs.iter().filter(on).collect();
+    [("record", "recording"), ("run", "running"), ("preview", "browser open")].into_iter().find(|(kind, _)| going.iter().any(|j| j.spec.kind() == *kind)).map(|(_, word)| word)
+}
+
+/// The environment's recordings and open browsers, a line each under its actions: the latest
+/// recording this session made of it, going or ended, with its output a press away, and each
+/// browser still open on one of its webs, with Close.
+fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
+    let here = |j: &&JobInfo| j.spec.environments().iter().any(|e| std::path::Path::new(path) == e);
+    let mut out = Vec::new();
+    if let Some(j) = s.jobs.jobs.iter().filter(here).find(|j| matches!(j.spec, crate::backend::jobs::JobSpec::Record { .. })) {
+        let open = s.library.output_job.as_deref() == Some(j.id.as_str()) && s.jobs.selected.as_deref() == Some(j.id.as_str());
+        let (id, cancel) = (j.id.clone(), j.id.clone());
+        let mut line = strip(k, if j.running() { k.c.border_active } else { jobs::summary_tone(k, j.status) })
+            .key("environment-recording")
+            .child(text(if j.running() { "Recording the web" } else { "Recorded the web" }).font(k.ty.ui_medium).color(k.c.text_base));
+        if !j.running() {
+            line = line.child(jobs::status_badge(k, j.status));
+        }
+        if let Some(summary) = &j.summary {
+            line = line.child(ui::muted(k, ui::sentence(summary)).shrink().truncate());
+        }
+        line = line.child(ui::spacer()).child(
+            Button::new(if open { "Hide output" } else { "Show output" })
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut State| {
+                    if s.library.output_job.as_deref() == Some(id.as_str()) && s.jobs.selected.as_deref() == Some(id.as_str()) {
+                        s.library.output_job = None;
+                    } else {
+                        s.library.output_job = Some(id.clone());
+                        jobs::follow(s, &id);
+                    }
+                })
+                .build(k)
+                .key("environment-recording-output"),
+        );
+        if j.running() {
+            line = line.child(Button::new("Cancel").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| jobs::cancel(s, cancel.clone())).build(k).key("environment-recording-cancel"));
+        }
+        out.push(line);
+        if open {
+            out.push(
+                col()
+                    .key("environment-recording-log")
+                    .w_full()
+                    .h(220.0)
+                    .radius(k.radius.md)
+                    .border(1.0, k.c.border_weak)
+                    .clip_rounded(k.radius.md)
+                    .fill(k.c.bg_base)
+                    .child(rune_kit::LogView::new(|s: &State| &s.jobs.log).stick_bottom(true).line_numbers(true).build(s, k).grow(1.0).min_h(0.0)),
+            );
+        }
+    }
+    for j in s.jobs.jobs.iter().filter(here).filter(|j| j.running()) {
+        let crate::backend::jobs::JobSpec::Preview { web, .. } = &j.spec else { continue };
+        let tone = if *web == Variant::Tampered { crate::theme::tampered(k).bg } else { crate::theme::control(k).border };
+        let mut line = strip(k, tone).key(format!("environment-browser-{web}")).child(text(format!("Browser open on the {web} web")).font(k.ty.ui_medium).color(k.c.text_base));
+        if let Some(url) = &j.url {
+            line = line.child(ui::faint(k, url.clone()).shrink().truncate());
+        }
+        line = line.child(ui::spacer());
+        if let Some(url) = j.url.clone() {
+            line = line.child(
+                Button::new("Open again")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if let Err(e) = tx.open_url(&url) {
+                            s.show_notice(tx, format!("Couldn't open {url}: {e:?}"));
+                        }
+                    })
+                    .build(k)
+                    .key(format!("environment-browser-{web}-open")),
+            );
+        }
+        let id = j.id.clone();
+        line = line.child(Button::new("Close").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| jobs::cancel(s, id.clone())).build(k).key(format!("environment-browser-{web}-close")));
+        out.push(line);
+    }
+    out
+}
+
+/// A line about work on the environment: a dot in `tone`, then what the caller adds.
+fn strip(k: &Kit, tone: rune::Color) -> El {
+    row().w_full().gap(10.0).items_center().px(12.0).py(6.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak).child(ui::dot(tone).a11y_hidden())
+}
+
+/// How often this eval was run, by the log folder Runs lists, and the latest run's result, a
+/// press from its page: where an eval's results are, from the eval.
+fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
+    let id = d.loaded.as_ref().map_or(d.name.as_str(), |l| l.id.as_str());
+    // A run going is on Runs as its own row: the log it is writing isn't a run of this eval yet.
+    let writing = crate::screens::runs::writing(s);
+    let mine: Vec<&RunSummary> = s.runs.rows.iter().filter(|r| !writing.contains(r.file())).filter_map(RunRow::summary).filter(|r| r.environment == id && r.chat.is_none()).collect();
+    let latest = mine.first()?;
+    let n = mine.len();
+    let file = latest.file.clone();
+    let result = crate::screens::runs::delta_view(latest).text;
+    Some(
+        row()
+            .key("environment-runs")
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .px(12.0)
+            .py(6.0)
+            .radius(k.radius.md)
+            .border(1.0, k.c.border_weak)
+            .child(ui::muted(k, format!("Runs of this eval: {n}")))
+            .child(ui::faint(k, format!("latest {result} on {}, {}", mirage_model::names::short(&latest.model), short_time(&latest.created))).shrink().truncate().key("environment-runs-latest"))
+            .child(ui::spacer())
+            .child(
+                Button::new("Open latest run")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut State| {
+                        s.enter(Screen::Runs);
+                        crate::screens::runs::open(s, &file);
+                    })
+                    .build(k)
+                    .key("environment-runs-open"),
+            ),
+    )
 }
 
 /// An environment's right-click menu: what its detail offers. Open, Run… and New chat leave the
@@ -585,19 +714,11 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             Ok(t) => ui::ok(k, t),
             Err(e) => ui::error(k, e),
         };
-        c = c.child(match &b.action_job {
-            Some(id) => {
-                let id = id.clone();
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .child(col().grow(1.0).shrink().w(0.0).child(message))
-                    .child(Button::new("Show output").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| jobs::show_id(s, &id)).build(k).key("environment-job-open"))
-                    .key("detail-action")
-            }
-            None => message.key("detail-action"),
-        });
+        c = c.child(message.key("detail-action"));
+    }
+    c = c.children(work(s, k, &d.path));
+    if eval {
+        c = c.children(runs_line(s, k, d));
     }
     if let Some(e) = &d.error {
         c = c.child(ui::error(k, e).key("detail-load-error"));

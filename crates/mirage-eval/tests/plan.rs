@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::*;
 use mirage_core::Variant;
-use mirage_eval::{CancellationToken, EvalDeps, EvalOptions, PlanOutcome, RunControl, RunPlan, RunStatus, run_eval, run_plan};
+use mirage_eval::{CancellationToken, EvalDeps, EvalOptions, PlanOutcome, PlanProgress, Progress, RunControl, RunPlan, RunStatus, run_eval, run_plan, run_plan_watched};
 use mirage_inspect::{EvalStatus, read_eval_log};
 use mirage_model::{Error, Model, ModelProvenance, Provider, Request, Response, Router, ScriptedModel, StopReason};
 use serde_json::{Value, json};
@@ -173,6 +173,38 @@ async fn duplicate_webs_are_refused_before_any_call() {
     let err = run_eval(&options, EvalDeps::new(model.clone(), model.clone(), None), RunControl::default()).await.unwrap_err();
     assert!(err.to_string().contains("tampered more than once"), "{err}");
     assert!(model.requests().is_empty() && !dir.path().join("logs").exists());
+}
+
+/// A watcher hears each run's events, and a run that couldn't start as no event, so a caller showing each
+/// run can end it rather than wait for the plan.
+#[tokio::test]
+async fn a_watcher_hears_each_run_and_one_that_couldnt_start() {
+    let dir = workspace();
+    type Heard = Vec<(String, Option<&'static str>)>;
+    let heard: Arc<Mutex<Heard>> = Arc::default();
+    let sink = heard.clone();
+    let watch: mirage_eval::PlanWatch = Arc::new(move |p: PlanProgress<'_>| {
+        let kind = p.event.map(|e| match e {
+            Progress::Started { .. } => "started",
+            Progress::SampleStarted { .. } => "sample started",
+            Progress::SampleFinished { .. } => "sample finished",
+            Progress::Finished { .. } => "finished",
+        });
+        sink.lock().unwrap().push((p.model.to_owned(), kind));
+    });
+    let model = Arc::new(ScriptedModel::default());
+    let ok = run_plan_watched(&plan(&dir), EvalDeps::new(model.clone(), model.clone(), None), CancellationToken::new(), Arc::new(|_| {}), Some(watch.clone())).await;
+    assert_eq!(ok.runs.len(), 1);
+    let kinds: Vec<Option<&str>> = heard.lock().unwrap().iter().map(|(_, k)| *k).collect();
+    assert_eq!((kinds.first(), kinds.last()), (Some(&Some("started")), Some(&Some("finished"))), "{kinds:?}");
+
+    heard.lock().unwrap().clear();
+    // A log folder that is a file: the run can't make its log, so it never starts.
+    let blocked = dir.path().join("not-a-folder");
+    std::fs::write(&blocked, "").unwrap();
+    let outcome = run_plan_watched(&RunPlan { log_dir: blocked, ..plan(&dir) }, EvalDeps::new(model.clone(), model, None), CancellationToken::new(), Arc::new(|_| {}), Some(watch)).await;
+    assert_eq!(outcome.status(), RunStatus::Error);
+    assert_eq!(*heard.lock().unwrap(), [("haiku-5-5".to_owned(), None)], "one event, saying it ended unfinished");
 }
 
 #[tokio::test]

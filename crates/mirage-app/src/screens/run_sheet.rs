@@ -1,5 +1,5 @@
 //! The Run sheet: a dialog that starts a `mirage run` (environments, models, epochs, judge,
-//! webs) from wherever it was opened, then shows the new job on the Jobs screen.
+//! webs) from wherever it was opened, then opens the new run's page on Runs.
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, IconButton, Kit, TextInput};
@@ -260,7 +260,7 @@ pub fn summary(s: &State) -> Result<String, String> {
     Ok(format!("{n} sample{} · {webs} · {web}", if n == 1 { "" } else { "s" }))
 }
 
-/// Starts the run; once the engine has the job, the sheet closes on the Jobs screen with it
+/// Starts the run; once the engine has the job, the sheet closes on the run's page on Runs
 /// selected (unless it was closed meanwhile, even if it was reopened since).
 fn start(s: &mut State) {
     if s.run_sheet.starting {
@@ -277,7 +277,7 @@ fn start(s: &mut State) {
     s.run_sheet.starting = true;
     let session = s.run_sheet.session;
     // Only the sheet is guarded, not the whole reply (so not `net_for`): a run started from a
-    // sheet since closed still lists on Jobs, and its error still shows ([`started`]).
+    // sheet since closed still lists on Runs, and its error still shows ([`started`]).
     s.net(move |b| b.start_job(body), move |s, tx, r| started(s, tx, session, r));
 }
 
@@ -294,7 +294,9 @@ fn started(s: &mut State, tx: &mut Tx, session: Generation, r: Result<JobInfo, S
         Err(e) if !current => s.show_notice(tx, format!("The run didn't start: {e}")),
         Ok(job) => {
             close(s);
-            crate::screens::jobs::show(s, job);
+            let id = job.id.clone();
+            crate::screens::jobs::add(s, job);
+            crate::screens::jobs::show(s, &id);
         }
         Err(e) => s.run_sheet.error = Some(e),
     }
@@ -460,19 +462,38 @@ mod tests {
         s.run_sheet.starting = true;
         close(&mut s);
         open(&mut s, Some("hp-public-domain"));
-        let job = JobInfo::new("j1", crate::backend::jobs::JobSpec::Record { environment: "/e/a".into(), snapshot_dir: "/s".into() }, String::new());
-        started(&mut s, &mut Tx::default(), first, Ok(job));
+        let run = |id: &str| {
+            JobInfo::new(
+                id,
+                crate::backend::jobs::JobSpec::Run(crate::backend::jobs::RunSpec {
+                    environments: vec!["/e/fake-reviews".into()],
+                    models: vec!["haiku-5-5".into()],
+                    engines: vec![JudgeEngine::Api],
+                    epochs: 1,
+                    variants: vec![mirage_core::Variant::Tampered],
+                    judge: "sonnet-5-5".into(),
+                    judge_engine: JudgeEngine::Api,
+                    live: false,
+                    max_connections: 1,
+                    snapshot_dir: "/s".into(),
+                    log_dir: "/l".into(),
+                }),
+                String::new(),
+            )
+        };
+        started(&mut s, &mut Tx::default(), first, Ok(run("j1")));
         assert!(s.run_sheet.open, "the reopened sheet stays open");
         assert!(!s.run_sheet.starting);
-        assert_eq!(s.screen, crate::state::Screen::Chat, "no jump to Jobs");
-        assert_eq!(s.jobs.jobs.first().map(|j| j.id.as_str()), Some("j1"), "the run still shows on Jobs");
+        assert_eq!(s.screen, crate::state::Screen::Chat, "no jump to Runs");
+        assert_eq!(s.jobs.jobs.first().map(|j| j.id.as_str()), Some("j1"), "the run still shows on Runs");
+        assert!(s.runs.visible.iter().any(|l| matches!(l, crate::screens::runs::Listed::Task { job, .. } if job == "j1")));
 
-        let job = JobInfo::new("j2", crate::backend::jobs::JobSpec::Record { environment: "/e/a".into(), snapshot_dir: "/s".into() }, String::new());
         let now = s.run_sheet.session;
         s.run_sheet.starting = true;
-        started(&mut s, &mut Tx::default(), now, Ok(job));
+        started(&mut s, &mut Tx::default(), now, Ok(run("j2")));
         assert!(!s.run_sheet.open);
-        assert_eq!(s.screen, crate::state::Screen::Jobs);
+        assert_eq!(s.screen, crate::state::Screen::Runs);
+        assert_eq!(s.runs.live, Some(("j2".to_owned(), 0)), "the run's page opens");
     }
 
     #[test]

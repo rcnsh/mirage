@@ -35,13 +35,12 @@ pub enum Screen {
     Connections,
     Runs,
     Environments,
-    Jobs,
     Settings,
     About,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 7] = [Screen::Chat, Screen::Connections, Screen::Environments, Screen::Runs, Screen::Jobs, Screen::Settings, Screen::About];
+    pub const ALL: [Screen; 6] = [Screen::Chat, Screen::Connections, Screen::Environments, Screen::Runs, Screen::Settings, Screen::About];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -49,7 +48,6 @@ impl Screen {
             Screen::Connections => "Connections",
             Screen::Runs => "Runs",
             Screen::Environments => "Environments",
-            Screen::Jobs => "Jobs",
             Screen::Settings => "Settings",
             Screen::About => "About",
         }
@@ -61,7 +59,6 @@ impl Screen {
             Screen::Connections => "nav-connections",
             Screen::Runs => "nav-runs",
             Screen::Environments => "nav-environments",
-            Screen::Jobs => "nav-jobs",
             Screen::Settings => "nav-settings",
             Screen::About => "nav-about",
         }
@@ -82,6 +79,8 @@ pub struct State {
     pub gw_dismissed: HashSet<String>,
     /// The breadcrumb link under the pointer (its key), which brightens.
     pub crumb_hover: Option<String>,
+    /// The top bar's list of what is running, open.
+    pub activity: MenuState,
     /// The right-click menu open on a job, environment, run, conversation, page, call or message
     /// ([`crate::ui::context`]), and where it opened.
     pub menu: Option<(crate::ui::context::Target, PointerPress)>,
@@ -236,14 +235,30 @@ pub struct ConnectionsScreen {
 
 pub struct RunsScreen {
     pub rows: Vec<RunRow>,
-    /// Indices into `rows` that pass the filter.
-    pub visible: Vec<usize>,
+    /// What the list shows, in order: the runs going on top, then the logs that pass the filter.
+    pub visible: Vec<crate::screens::runs::Listed>,
     pub different_only: bool,
+    /// Every run, evals only, or chats only.
+    pub filter: crate::screens::runs::Filter,
     pub table: TableState,
     pub error: Option<String>,
     pub loading: bool,
+    /// The log open, by file name.
     pub open: Option<String>,
+    /// The run job and its task the open page follows (a run this session started), by job id
+    /// and the task's place: set for a run going, whose log may not exist yet, and for a finished
+    /// one whose job is still listed, for its output and command.
+    pub live: Option<(String, usize)>,
+    /// The finished page's output is unfolded.
+    pub output_open: bool,
     pub detail: Option<Result<RunDetail, String>>,
+    /// The latest read of the open log, by number: a reply to an earlier one is dropped, so a
+    /// slow read of a growing log never replaces a newer one.
+    pub read: u64,
+    /// A read of the open log is under way, so the page's refresh doesn't ask again.
+    pub reading: bool,
+    /// The open page's run had ended when its log was last read, so nothing it reads would change.
+    pub read_ended: bool,
     pub view_error: Option<String>,
     pub viewing: bool,
     /// Tool calls in the run's transcripts opened to show their result.
@@ -297,8 +312,8 @@ pub struct LibraryScreen {
     pub previewing: bool,
     pub diff: DiffState,
     pub action_message: Option<Result<String, String>>,
-    /// The job `action_message` is about (a recording), which it offers to open.
-    pub action_job: Option<String>,
+    /// The recording whose output shows under its line on the environment.
+    pub output_job: Option<String>,
 }
 
 /// The Run sheet's form: what `mirage run` takes.
@@ -321,13 +336,16 @@ pub struct RunSheet {
     /// Moves on with each opening and closing of the sheet, so a Start the engine answers after the
     /// sheet closed (or reopened for another run) doesn't close or navigate the sheet now shown.
     /// It guards only the sheet, never the whole reply (so not `net_for`): a stale Start still lists its
-    /// job on Jobs, or shows its error as a notice.
+    /// run on Runs, or shows its error as a notice.
     pub session: Generation,
 }
 
+/// The app's jobs, and the output of the one a screen follows (a run's page, a recording on its
+/// environment): no screen of their own.
 pub struct JobsScreen {
     pub jobs: Vec<JobInfo>,
     pub jobs_error: Option<String>,
+    /// The job whose output `log` holds.
     pub selected: Option<String>,
     pub log: AnsiLog,
     pub log_next: u64,
@@ -350,6 +368,7 @@ impl State {
             gw_help_hover: false,
             gw_dismissed: HashSet::new(),
             crumb_hover: None,
+            activity: MenuState::default(),
             menu: None,
             notice: None,
             tick: 0,
@@ -434,11 +453,17 @@ impl State {
                 rows: Vec::new(),
                 visible: Vec::new(),
                 different_only: false,
+                filter: Default::default(),
                 table: TableState::new(),
                 error: None,
                 loading: false,
                 open: None,
+                live: None,
+                output_open: false,
                 detail: None,
+                read: 0,
+                reading: false,
+                read_ended: false,
                 view_error: None,
                 viewing: false,
                 expanded: HashSet::new(),
@@ -471,7 +496,7 @@ impl State {
                 previewing: false,
                 diff: DiffState::new(Vec::new()),
                 action_message: None,
-                action_job: None,
+                output_job: None,
             },
             run_sheet: RunSheet {
                 open: false,
@@ -630,14 +655,27 @@ impl State {
                 self.load_environments();
                 crate::screens::connections::refresh(self);
             }
-            Screen::Runs => crate::screens::runs::load(self),
+            Screen::Runs => {
+                crate::screens::runs::load(self);
+                crate::screens::jobs::load_jobs(self);
+                // The page left open follows its run's output again: another screen may have
+                // followed another job's meanwhile.
+                if let Some((job, _)) = self.runs.live.clone() {
+                    crate::screens::jobs::follow(self, &job);
+                }
+            }
             Screen::Environments => {
                 self.load_environments();
+                // Its runs, for the line that says how often an eval ran; its recordings and previews.
+                crate::screens::runs::load(self);
+                crate::screens::jobs::load_jobs(self);
+                if let Some(job) = self.library.output_job.clone() {
+                    crate::screens::jobs::follow(self, &job);
+                }
                 if let Some(name) = self.library.selected.clone() {
                     crate::screens::environments::open(self, &name);
                 }
             }
-            Screen::Jobs => crate::screens::jobs::load_jobs(self),
             Screen::Settings => crate::screens::settings::load(self),
             Screen::About => {}
         }
@@ -649,9 +687,17 @@ impl State {
         let mut changed = self.refresh_gateway_info();
         changed |= crate::ui::context::forget_gone(self);
         changed |= crate::screens::settings::forget_copied(self);
+        // What is running, for the top bar's count and each run's row: read where it shows, and
+        // wherever the screen is while something runs, so the count goes when it ends.
+        if self.tick.is_multiple_of(2) && (matches!(self.screen, Screen::Runs | Screen::Environments) || self.jobs.jobs.iter().any(JobInfo::running)) {
+            crate::screens::jobs::load_jobs(self);
+        }
+        // An open run that is going reads its log again for the samples it has scored since.
+        if self.screen == Screen::Runs && self.tick.is_multiple_of(3) {
+            crate::screens::runs::refresh_open(self);
+        }
         match self.screen {
             Screen::Connections if self.tick.is_multiple_of(2) => crate::screens::connections::refresh(self),
-            Screen::Jobs if self.tick.is_multiple_of(3) => crate::screens::jobs::load_jobs(self),
             Screen::Chat if self.tick.is_multiple_of(10) => {
                 crate::screens::chat::load_list(self);
             }

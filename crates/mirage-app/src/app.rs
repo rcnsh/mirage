@@ -31,7 +31,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Connections => screens::connections::view(s, &k, &mut layer),
         Screen::Runs => screens::runs::view(s, &k, &mut layer),
         Screen::Environments => screens::environments::view(s, &k, &mut layer),
-        Screen::Jobs => screens::jobs::view(s, &k),
         Screen::Settings => screens::settings::view(s, &k, &mut layer),
         Screen::About => screens::about::view(s, &k),
     };
@@ -87,6 +86,10 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         line = line.child(Tooltip::new("gw-tip").trigger(icon).label(help).placement(Placement::BottomStart).open(s.gw_help_hover).render(&style, layer));
     }
     line = line.child(ui::spacer());
+    // What is running anywhere (runs, recordings, browsers), listed on a press.
+    if let Some(activity) = screens::jobs::activity(s, k, layer) {
+        line = line.child(activity);
+    }
     if matches!(s.gw.phase, Phase::Paused | Phase::Failed(_)) {
         line = line.child(Button::new(if failed { "Retry" } else { "Resume" }).variant(ButtonVariant::Ghost).on_press(|s: &mut State| resume_gateway(s)).build(k).key("gw-resume"));
     }

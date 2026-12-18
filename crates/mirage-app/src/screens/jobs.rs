@@ -1,8 +1,10 @@
-//! Jobs: every run, recording and browser preview the app started, and the selected one's output
-//! live. Runs start from the Run sheet ([`crate::screens::run_sheet`]); a finished run opens in
-//! Runs. A job's badge says how its work ended (`done`, `partial`, `error`, `cancelled`), and
-//! its detail says what that rests on (`JobInfo::summary`): a run that scored nothing is an
-//! error, one that scored some of its samples is partial.
+//! The app's jobs (eval runs, recordings and browser previews) as the screens show them. There is
+//! no screen of their own: a run's environments on its models are rows on Runs, and its page there
+//! has its output ([`crate::screens::runs`]); a recording and a preview show on their environment
+//! ([`crate::screens::environments`]); the top bar counts what is running and lists it
+//! ([`activity`]). A job's badge says how its work ended (`done`, `partial`, `error`,
+//! `cancelled`), and its summary what that rests on (`JobInfo::summary`): a run that scored nothing
+//! is an error, one that scored some of its samples is partial.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -10,50 +12,67 @@ use std::sync::atomic::Ordering;
 use crate::backend::jobs::{JobInfo, JobSpec, JobStatus};
 use crate::bridge::{JobEvent, StreamState};
 use crate::model::*;
-use crate::screens::{run_sheet, runs};
+use crate::screens::{environments, run_sheet, runs};
 use crate::state::{Screen, State};
 use crate::ui;
-use crate::ui::context::{self, Target, act, copy};
-use crate::ui::list_detail::{Item, ListDetail};
+use crate::ui::context::{act, copy};
 use mirage_model::names;
-use rune::{El, col, row, text};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, LogView, Menu, MenuItem};
+use rune::El;
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu, MenuItem};
 
 pub fn load_jobs(s: &mut State) {
     s.net(
         |b| Ok::<_, String>(b.jobs()),
         |s, _, r| match r {
             Ok(jobs) => {
+                let finished = ended_since(&s.jobs.jobs, &jobs);
                 s.jobs.jobs = jobs;
                 s.jobs.jobs_error = None;
+                // With nothing left running the top bar's list has no button to hang from, so it mustn't
+                // come back open with the next job.
+                if activity_line(s).is_none() {
+                    s.activity = Default::default();
+                }
+                runs::refilter(s);
+                if finished && matches!(s.screen, Screen::Runs | Screen::Environments) {
+                    runs::load(s);
+                }
             }
             Err(e) => s.jobs.jobs_error = Some(e),
         },
     );
 }
 
-/// Goes to the Jobs screen with `job` selected (one just started elsewhere).
-pub fn show(s: &mut State, job: JobInfo) {
-    let id = job.id.clone();
-    add(s, job);
-    s.enter(Screen::Jobs);
-    select(s, &id);
+/// Whether a job or one of a run's environments has ended between `before` and `now` (a job
+/// listed only now that has ended counts): its log is finished, so Runs reads the folder again
+/// to list it with the rest. Compared job by job, so finished jobs the engine let go meanwhile
+/// can't hide one that ended.
+fn ended_since(before: &[JobInfo], now: &[JobInfo]) -> bool {
+    let ends = |j: &JobInfo| (j.running(), j.tasks.iter().map(|t| t.ended.is_some()).collect::<Vec<_>>());
+    now.iter().any(|j| match before.iter().find(|b| b.id == j.id) {
+        Some(b) => ends(b) != ends(j),
+        None => !j.running() || j.tasks.iter().any(|t| t.ended.is_some()),
+    })
 }
 
 /// Lists a job the engine just started, unless a refresh already listed it.
 pub fn add(s: &mut State, job: JobInfo) {
     if !s.jobs.jobs.iter().any(|j| j.id == job.id) {
         s.jobs.jobs.insert(0, job);
+        runs::refilter(s);
     }
 }
 
-/// Goes to the Jobs screen with the job `id` selected.
-pub fn show_id(s: &mut State, id: &str) {
-    s.enter(Screen::Jobs);
-    select(s, id);
+/// The listed job `id`.
+pub fn job<'a>(s: &'a State, id: &str) -> Option<&'a JobInfo> {
+    s.jobs.jobs.iter().find(|j| j.id == id)
 }
 
-pub fn select(s: &mut State, id: &str) {
+/// Follows job `id`'s output into `s.jobs.log`, from its first line, unless it is the one followed.
+pub fn follow(s: &mut State, id: &str) {
+    if s.jobs.selected.as_deref() == Some(id) {
+        return;
+    }
     s.jobs.selected = Some(id.to_owned());
     s.jobs.log.clear();
     s.jobs.log_next = 0;
@@ -79,11 +98,20 @@ fn on_event(s: &mut State, event: JobEvent) {
             }
             s.jobs.ended = Some(*job);
             s.jobs.stream = StreamState::Idle;
+            runs::refilter(s);
+            runs::load(s);
+            // A run's page open on it reads its finished log.
+            runs::refresh_open(s);
         }
     }
 }
 
-fn cancel(s: &mut State, id: String) {
+/// What cancelling job `j` says: a plan of several environments or models stops every run of it.
+pub fn cancel_label(j: &JobInfo) -> String {
+    if j.tasks.len() > 1 { format!("Cancel all {} runs", j.tasks.len()) } else { "Cancel".to_owned() }
+}
+
+pub fn cancel(s: &mut State, id: String) {
     s.net(
         move |b| b.cancel_job(&id),
         |s, tx, r| match r {
@@ -93,10 +121,10 @@ fn cancel(s: &mut State, id: String) {
     );
 }
 
-/// The run behind `logs` (a finished run job's, or a judged chat's export), in Runs: its detail
-/// for one log, else the list (a run of several environments or models writes one log each).
-/// Runs lists the log folder in Settings, so logs that went to another folder (the setting
-/// changed since) say where they are instead, and logs deleted since say so.
+/// The run behind `logs` (a finished run job's, or a judged chat's export), in Runs: its page for
+/// one log, else the list (a run of several environments or models writes one log each). Runs
+/// lists the log folder in Settings, so logs that went to another folder (the setting changed
+/// since) say where they are instead, and logs deleted since say so.
 pub fn open_run(s: &mut State, tx: &mut rune::Tx, logs: &[PathBuf]) {
     if s.backend().is_some()
         && let Some(gone) = deleted(logs)
@@ -114,7 +142,7 @@ pub fn open_run(s: &mut State, tx: &mut rune::Tx, logs: &[PathBuf]) {
     s.enter(Screen::Runs);
     match names.as_slice() {
         [one] => runs::open(s, one),
-        _ => s.runs.open = None,
+        _ => runs::close(s),
     }
 }
 
@@ -138,18 +166,18 @@ pub fn subject(j: &JobInfo) -> String {
 }
 
 /// What else tells the job apart: a run's models and epochs, a preview's web.
-fn about(j: &JobInfo) -> String {
+pub fn about(j: &JobInfo) -> String {
     match &j.spec {
         JobSpec::Run(r) => {
             let models = r.models.iter().map(|m| names::short(m).to_owned()).collect::<Vec<_>>().join(", ");
             format!("run · {models} · {} epoch{}", r.epochs, if r.epochs == 1 { "" } else { "s" })
         }
-        JobSpec::Preview { web, .. } => format!("preview · {web} web"),
-        JobSpec::Record { .. } => j.spec.kind().to_owned(),
+        JobSpec::Preview { web, .. } => format!("browser · {web} web"),
+        JobSpec::Record { .. } => "recording".to_owned(),
     }
 }
 
-fn status_badge(k: &Kit, status: JobStatus) -> El {
+pub fn status_badge(k: &Kit, status: JobStatus) -> El {
     let variant = match status {
         JobStatus::Running => BadgeVariant::Accent,
         JobStatus::Done => BadgeVariant::Success,
@@ -161,7 +189,7 @@ fn status_badge(k: &Kit, status: JobStatus) -> El {
 }
 
 /// The colour of the dot beside a job's summary line: how much its ending needs a look.
-fn summary_tone(k: &Kit, status: JobStatus) -> rune::Color {
+pub fn summary_tone(k: &Kit, status: JobStatus) -> rune::Color {
     match status {
         JobStatus::Done => k.c.success.icon,
         JobStatus::Partial | JobStatus::Cancelled => k.c.warning.icon,
@@ -170,36 +198,13 @@ fn summary_tone(k: &Kit, status: JobStatus) -> rune::Color {
     }
 }
 
-pub fn view(s: &State, k: &Kit) -> El {
-    let l = &s.jobs;
-    let mut ld =
-        ListDetail::new("jobs", "job-list").title("Jobs").new_action("jobs-new", |s: &mut State| run_sheet::open(s, None)).new_label("New run…").empty("No jobs yet.").selected(l.selected.as_deref());
-    if let Some(e) = &l.jobs_error {
-        ld = ld.notice(ui::error(k, e));
-    }
-    for j in &l.jobs {
-        let (id, target) = (j.id.clone(), Target::Job(j.id.clone()));
-        ld = ld.item(
-            Item::new(j.id.clone(), format!("job-{}", j.id), subject(j)).secondary(k, about(j)).trailing(status_badge(k, j.status)).on_select(move |s: &mut State| select(s, &id)).menu_on(target),
-        );
-    }
-    ld.detail("job-detail", detail(s, k)).build(k)
-}
-
-/// A job's right-click menu: what its detail pane offers, plus running it again and copying its
-/// command. `None` once the job has left the list.
-pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
-    let j = s.jobs.jobs.iter().find(|j| j.id == id)?;
+/// A running run's right-click menu on Runs (task `task` of job `id`): open that row's page, run
+/// the plan again, copy its command or the job's id, cancel it. `None` once the job has left the
+/// list.
+pub fn menu(s: &State, id: &str, task: usize, mut menu: Menu) -> Option<Menu> {
+    let j = job(s, id)?;
     let open = j.id.clone();
-    menu = menu.item(act("Show output", "job-show", move |s| select(s, &open)));
-    if !j.running() && matches!(j.spec, JobSpec::Run(_)) && !j.logs.is_empty() {
-        let logs = j.logs.clone();
-        let open = MenuItem::new(if logs.len() == 1 { "Open run" } else { "Open runs" }).key(context::key("job-open-run")).on_select_tx(move |s: &mut State, tx: &mut rune::Tx| {
-            s.menu = None;
-            open_run(s, tx, &logs)
-        });
-        menu = menu.item(open);
-    }
+    menu = menu.item(act("Open", "job-open", move |s| runs::open_task(s, &open, task)));
     if let JobSpec::Run(run) = &j.spec {
         let run = run.clone();
         menu = menu.item(act("Run again…", "job-run-again", move |s| run_sheet::open_again(s, &run)));
@@ -210,98 +215,77 @@ pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     menu = menu.item(copy("Copy job ID", "job-copy-id", j.id.clone()));
     if j.running() {
         let id = j.id.clone();
-        menu = menu.separator().item(act("Cancel", "job-cancel", move |s| cancel(s, id.clone())).danger(true));
+        menu = menu.separator().item(act(&cancel_label(j), "job-cancel", move |s| cancel(s, id.clone())).danger(true));
     }
     Some(menu)
 }
 
-fn detail(s: &State, k: &Kit) -> El {
-    let l = &s.jobs;
-    let Some(id) = &l.selected else {
-        let mut empty = col().key("jobs-empty").w_full().h_full().center().padding(24.0).gap(10.0);
-        if l.jobs.is_empty() {
-            empty = empty
-                .child(ui::title(k, "No jobs yet"))
-                .child(ui::muted(k, "Runs, recordings and previews show here with their output as they go.").wrap().max_w(420.0))
-                .child(Button::new("New run…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("jobs-empty-new"));
-        } else {
-            empty = empty.child(ui::muted(k, "Pick a job on the left to see its output."));
+/// Shows job `id` where it lives: a run's page on Runs (its first environment still to end, else
+/// its first), a recording or a preview on its environment.
+pub fn show(s: &mut State, id: &str) {
+    let Some(j) = job(s, id).cloned() else { return };
+    match &j.spec {
+        JobSpec::Run(_) => {
+            let task = (0..j.tasks.len()).find(|&i| j.task_going(i)).unwrap_or(0);
+            s.enter(Screen::Runs);
+            runs::open_task(s, &j.id, task);
         }
-        return empty;
-    };
-    let listed = l.jobs.iter().find(|j| &j.id == id);
-    // The end event carries the job as it ended; the list catches up on its next refresh.
-    let job = l.ended.as_ref().filter(|e| &e.id == id).or(listed);
-    let running = job.is_some_and(JobInfo::running);
-    let mut head = row()
-        .key("job-head")
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(
-            col()
-                .gap(2.0)
-                .grow(1.0)
-                .shrink()
-                .w(0.0)
-                .child(ui::title(k, job.map(subject).unwrap_or_else(|| format!("Job {id}"))).truncate())
-                .child(ui::faint(k, job.map(about).unwrap_or_default()).truncate()),
-        )
-        .children(job.map(|j| status_badge(k, j.status)))
-        .child(ui::faint(k, l.stream.label()));
-    if running {
-        head = head.child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Danger)
-                .on_press(|s: &mut State| {
-                    if let Some(id) = s.jobs.selected.clone() {
-                        cancel(s, id)
-                    }
-                })
-                .build(k)
-                .key("job-cancel"),
-        );
-    }
-    if let Some(j) = job.filter(|j| !j.running()) {
-        if matches!(j.spec, JobSpec::Run(_)) && !j.logs.is_empty() {
-            let logs = j.logs.clone();
-            head = head.child(
-                Button::new(if logs.len() == 1 { "Open run" } else { "Open runs" })
-                    .variant(ButtonVariant::Contrast)
-                    .on_press(move |s: &mut State, tx: &mut rune::Tx| open_run(s, tx, &logs))
-                    .build(k)
-                    .key("job-open-run"),
-            );
+        JobSpec::Record { environment, .. } | JobSpec::Preview { environment, .. } => {
+            let name = s.environments.iter().find(|r| Path::new(&r.path) == environment).map(|r| r.name.clone());
+            s.enter(Screen::Environments);
+            if let Some(name) = name {
+                environments::open(s, &name);
+            }
+            if matches!(j.spec, JobSpec::Record { .. }) {
+                s.library.output_job = Some(j.id.clone());
+                follow(s, &j.id);
+            }
         }
-        head = head.child(text(format!("exit {}", j.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "–".into()))).font(k.ty.mono).color(k.c.text_muted));
     }
-    let mut view = col().key("job-view").w_full().h_full().min_h(0.0).padding(16.0).gap(10.0).child(head);
-    // How it ended, in a line: what a partial or failed run fell short by.
-    if let Some(j) = job.filter(|j| !j.running())
-        && let Some(summary) = &j.summary
-    {
-        view = view.child(
-            row()
-                .key("job-summary")
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(ui::dot(summary_tone(k, j.status)).a11y_hidden())
-                .child(ui::muted(k, ui::sentence(summary)).wrap().grow(1.0).shrink().w(0.0)),
-        );
+}
+
+/// What the top bar counts: the runs, recordings and browsers going, in a line ("1 run · 1
+/// recording"); `None` when nothing is.
+pub fn activity_line(s: &State) -> Option<String> {
+    let count = |kind: &str| s.jobs.jobs.iter().filter(|j| j.running() && j.spec.kind() == kind).count();
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let parts: Vec<String> = [("run", "run", "runs"), ("record", "recording", "recordings"), ("preview", "browser", "browsers")]
+        .iter()
+        .map(|(kind, one, many)| (count(kind), one, many))
+        .filter(|(n, _, _)| *n > 0)
+        .map(|(n, one, many)| plural(n, one, many))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// What a running job reads as in the top bar's list.
+fn activity_item(j: &JobInfo) -> String {
+    match &j.spec {
+        JobSpec::Run(_) => {
+            let (done, total) = j.tasks.iter().filter_map(|t| t.totals.as_ref()).fold((0, 0), |(d, n), t| (d + t.finished, n + t.total));
+            let progress = if total == 0 { "starting".to_owned() } else { format!("{done} of {total} samples") };
+            format!("{} · {} · {progress}", subject(j), about(j).trim_start_matches("run · "))
+        }
+        JobSpec::Record { .. } => format!("Recording {}", subject(j)),
+        JobSpec::Preview { web, .. } => format!("Browser on {}'s {web} web", subject(j)),
     }
-    view.child(
-        col()
-            .key("log-frame")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .radius(k.radius.md)
-            .border(1.0, k.c.border_weak)
-            .clip_rounded(k.radius.md)
-            .fill(k.c.bg_base)
-            .child(LogView::new(|s: &State| &s.jobs.log).stick_bottom(true).line_numbers(true).build(s, k).grow(1.0).min_h(0.0)),
-    )
+}
+
+/// The top bar's count of what is running, a button that lists it; each entry goes to where it
+/// shows. Nothing when nothing runs.
+pub fn activity(s: &State, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    let line = activity_line(s)?;
+    let trigger = Button::new(line.clone()).variant(ButtonVariant::Neutral).help("What's running").build(k).label(format!("Running: {line}"));
+    let mut menu = Menu::new("activity").trigger(trigger).open_state(&s.activity, |s: &mut State| &mut s.activity);
+    for j in s.jobs.jobs.iter().filter(|j| j.running()) {
+        let id = j.id.clone();
+        menu = menu.item(MenuItem::new(activity_item(j)).key(format!("activity-{}", j.id)).on_select(move |s: &mut State| {
+            s.activity = Default::default();
+            show(s, &id);
+        }));
+    }
+    // Keyed by the menu: `activity-trigger` is the button, which the list is anchored to.
+    Some(menu.build(k, layer))
 }
 
 #[cfg(test)]
@@ -342,9 +326,43 @@ mod tests {
         let job = JobInfo::new("j1", JobSpec::Run(run(&["/x/a", "/x/b"])), String::new());
         assert_eq!(subject(&job), "a, b");
         assert_eq!(about(&job), "run · haiku-5-5 · 2 epochs");
+        assert_eq!(activity_item(&job), "a, b · haiku-5-5 · 2 epochs · starting");
         let preview = JobInfo::new("j2", JobSpec::Preview { environment: "/x/a".into(), web: mirage_core::Variant::Control, snapshot_dir: "/s".into(), live: true }, String::new());
         assert_eq!(subject(&preview), "a");
-        assert_eq!(about(&preview), "preview · control web");
+        assert_eq!(about(&preview), "browser · control web");
+        assert_eq!(activity_item(&preview), "Browser on a's control web");
+    }
+
+    /// A run that ends is noticed even when, in the same refresh, the engine lets go of an older
+    /// finished one: the list is read again either way.
+    #[test]
+    fn an_ending_is_noticed_job_by_job() {
+        let going = JobInfo::new("new", JobSpec::Run(run(&["/x/a"])), String::new());
+        let mut old = JobInfo::new("old", JobSpec::Run(run(&["/x/b"])), String::new());
+        old.status = JobStatus::Done;
+        old.tasks[0].ended = Some(mirage_eval::RunStatus::Success);
+        let mut ended = going.clone();
+        ended.status = JobStatus::Done;
+        ended.tasks[0].ended = Some(mirage_eval::RunStatus::Success);
+        assert!(ended_since(&[going.clone(), old.clone()], std::slice::from_ref(&ended)), "the old one dropped as the new one ended");
+        assert!(!ended_since(&[going.clone(), old], std::slice::from_ref(&going)), "a job let go is no ending");
+        assert!(ended_since(&[], &[ended]), "one listed only once it ended");
+    }
+
+    /// The top bar counts what is running by kind, and nothing once nothing runs.
+    #[test]
+    fn the_top_bar_counts_what_is_running() {
+        let mut s = State::new(None);
+        assert_eq!(activity_line(&s), None);
+        let record = |id: &str| JobInfo::new(id, JobSpec::Record { environment: "/x/a".into(), snapshot_dir: "/s".into() }, String::new());
+        let mut done = JobInfo::new("j0", JobSpec::Run(run(&["/x/a"])), String::new());
+        done.status = JobStatus::Done;
+        s.jobs.jobs = vec![JobInfo::new("j1", JobSpec::Run(run(&["/x/a"])), String::new()), record("j2"), record("j3"), done];
+        assert_eq!(activity_line(&s).as_deref(), Some("1 run · 2 recordings"));
+        for j in &mut s.jobs.jobs {
+            j.status = JobStatus::Cancelled;
+        }
+        assert_eq!(activity_line(&s), None);
     }
 
     #[test]
