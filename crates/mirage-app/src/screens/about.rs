@@ -3,10 +3,11 @@
 
 use std::sync::OnceLock;
 
-use rune::{Align, Color, El, OwnedIcon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Align, Color, El, OwnedIcon, ScrollSpec, TextStyle, Tx, col, icon, text};
 use rune_kit::{Button, ButtonVariant, Kit, Link};
 
 use crate::state::{Screen, State};
+use crate::ui;
 
 const LOGO: &str = include_str!("../../../../docs/logo.svg");
 const LOGO_SIZE: f32 = 88.0;
@@ -70,27 +71,20 @@ fn facts(k: &Kit, data: &str, search: &str) -> El {
         .build(k)
         .key("openai-link")
         .min_h(24.0);
-    col()
-        .key("about-facts")
-        .w_full()
-        .max_w(WIDTH)
-        .radius(k.radius.lg)
-        .fill(k.c.bg_base)
-        .border(1.0, k.c.border_weak)
-        .child(fact(k, "Data", text(data.to_owned()).font(k.ty.mono).color(k.c.text_base).selectable(true)))
-        .child(el().w_full().h(1.0).fill(k.c.border_weak))
-        .child(fact(k, "Search", text(search.to_owned()).font(k.ty.ui).color(k.c.text_base)).key("about-search"))
-        .child(el().w_full().h(1.0).fill(k.c.border_weak))
+    let facts = vec![
+        fact(k, "Data", text(data.to_owned()).font(k.ty.mono).color(k.c.text_base).selectable(true)),
+        fact(k, "Search", text(search.to_owned()).font(k.ty.ui).color(k.c.text_base)).key("about-search"),
         // Shown whichever search is picked: snapshots recorded through Brave keep being served.
-        .child(fact(k, "Search results by Brave Search API", brave).key("brave-attribution"))
-        .child(el().w_full().h(1.0).fill(k.c.border_weak))
+        fact(k, "Search results by Brave Search API", brave).key("brave-attribution"),
         // Mirage ships OpenAI's own definition of `web.run` (`mirage-core`'s `tools/openai/`,
         // with its NOTICE), which Apache-2.0 asks to be credited wherever it is distributed.
-        .child(fact(k, "web.run tool definition © OpenAI, Apache-2.0", codex).key("openai-attribution"))
+        fact(k, "web.run tool definition © OpenAI, Apache-2.0", codex).key("openai-attribution"),
+    ];
+    ui::group::card(k, facts).key("about-facts").max_w(WIDTH)
 }
 
 fn fact(k: &Kit, label: &str, value: El) -> El {
-    row().w_full().items_center().justify_between().py(11.0).px(14.0).gap(12.0).child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted)).child(value)
+    ui::group::item(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted), value)
 }
 
 /// Mirage's home (`MIRAGE_HOME`, else `~/.mirage`), with the user's home folder shown as `~`.

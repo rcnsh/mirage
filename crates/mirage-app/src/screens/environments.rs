@@ -518,13 +518,9 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
         out.push(line);
         if open {
             out.push(
-                col()
+                ui::well(k)
                     .key("environment-recording-log")
-                    .w_full()
                     .h(220.0)
-                    .radius(k.radius.md)
-                    .border(1.0, k.c.border_weak)
-                    .clip_rounded(k.radius.md)
                     .fill(k.c.bg_base)
                     .child(rune_kit::LogView::new(|s: &State| &s.library.output.log).stick_bottom(true).line_numbers(true).build(s, k).grow(1.0).min_h(0.0)),
             );
@@ -560,7 +556,7 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
 
 /// A line about work on the environment: a dot in `tone`, then what the caller adds.
 fn strip(k: &Kit, tone: rune::Color) -> El {
-    row().w_full().gap(10.0).items_center().px(12.0).py(6.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak).child(ui::dot(tone).a11y_hidden())
+    ui::frame_row(k).gap(10.0).items_center().px(12.0).py(6.0).fill(k.c.layer_01).child(ui::dot(tone).a11y_hidden())
 }
 
 /// How often this eval was run, by the log folder Runs lists, and the latest run's result, a
@@ -574,15 +570,12 @@ fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
     let file = latest.file.clone();
     let result = crate::screens::runs::delta_view(latest).text;
     Some(
-        row()
+        ui::frame_row(k)
             .key("environment-runs")
-            .w_full()
             .gap(8.0)
             .items_center()
             .px(12.0)
             .py(6.0)
-            .radius(k.radius.md)
-            .border(1.0, k.c.border_weak)
             .child(ui::muted(k, format!("Runs of this eval: {n}")))
             .child(ui::faint(k, format!("latest {result} on {}, {}", mirage_model::names::short(&latest.model), short_time(&latest.created))).shrink().truncate().key("environment-runs-latest"))
             .child(ui::spacer())
@@ -811,7 +804,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         c = c.child(conflict_panel(s, k));
     }
     c = c.child(
-        col().key("yaml-frame").w_full().h(360.0).radius(k.radius.md).border(1.0, k.c.border_weak).clip_rounded(k.radius.md).child(
+        ui::well(k).key("yaml-frame").h(360.0).child(
             CodeEditor::new(&b.yaml)
                 .language("yaml")
                 .height(360.0)
@@ -898,13 +891,9 @@ fn conflict_panel(s: &State, k: &Kit) -> El {
         .key("yaml-conflict")
         .child(ui::warning(k, "environment.yaml changed on disk since you opened it. Save would overwrite that change with your edits, so it waits for you to pick."))
         .child(
-            col()
+            ui::well(k)
                 .key("conflict-frame")
-                .w_full()
                 .h(200.0)
-                .radius(k.radius.md)
-                .border(1.0, k.c.border_weak)
-                .clip_rounded(k.radius.md)
                 // A Tab stop whose arrows and Page keys scroll it, like the editor beside it.
                 .child(
                     DiffView::new(|s: &State| &s.library.conflict_diff, |s: &mut State| &mut s.library.conflict_diff)
@@ -994,7 +983,7 @@ fn preview_panel(s: &State, k: &Kit) -> El {
                 c
             };
             p = p.child(row().key("preview-sides").w_full().gap(12.0).child(side("tampered", &pv.tampered).grow(1.0).shrink().w(0.0)).child(side("control", &pv.control).grow(1.0).shrink().w(0.0)));
-            p.child(ui::title(k, "Diff (control → tampered)")).child(col().key("diff-frame").w_full().h(360.0).radius(k.radius.md).border(1.0, k.c.border_weak).clip_rounded(k.radius.md).child(
+            p.child(ui::title(k, "Diff (control → tampered)")).child(ui::well(k).key("diff-frame").h(360.0).child(
                 DiffView::new(|s: &State| &s.library.diff, |s: &mut State| &mut s.library.diff).key("preview-diff").focusable(true).build(s, k).role("document").label("Diff, control to tampered"),
             ))
         }

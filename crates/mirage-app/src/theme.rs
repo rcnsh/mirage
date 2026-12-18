@@ -108,6 +108,10 @@ pub fn content(dark: bool) -> Kit {
         p.surface_raised = c(0xEBEFF3);
         p.surface_raised_base = c(0xEBEFF3);
     }
+    // Each radius has one job. `md` (8) is every block: a card, a framed box (`ui::frame`), a
+    // grouped list, a transcript turn, a block of a sample (its verdict, its judge). `sm` (4) is
+    // a piece set inside a block (a tool-call line, a code block, an event row, the planted-pages
+    // list). The kit's own controls use the rest; the screens use no `lg`.
     k.radius.md += 2.0;
     k.radius.lg += 2.0;
     k

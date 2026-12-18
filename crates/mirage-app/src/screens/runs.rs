@@ -653,15 +653,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .zebra(true)
         .build(s, k);
     c.child(
-        col()
+        ui::well(k)
             .key("runs-frame")
-            .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .radius(k.radius.md)
             .fill(k.c.bg_base)
-            .border(1.0, k.c.border_weak)
-            .clip_rounded(k.radius.md)
             .on_layout(|s: &mut State, r: [f32; 4]| {
                 if (s.runs.width - r[2]).abs() > 0.5 {
                     s.runs.width = r[2];
@@ -921,7 +917,7 @@ fn detail(s: &State, k: &Kit) -> El {
         // The header sits on its own band, ruled off from the scrolling body so the samples
         // don't run up against the button as they pass under it.
         .child(col().w_full().px(16.0).pt(14.0).pb(12.0).child(head))
-        .child(rule(k))
+        .child(ui::rule(k))
         .child(col().key("run-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
@@ -973,10 +969,10 @@ fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
             Button::new(if open { "Hide ▾" } else { "Show ▸" }).variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.runs.output_open = !s.runs.output_open).build(k).key("run-output-toggle"),
         );
     }
-    let mut c = col().key("run-output").w_full().radius(k.radius.md).border(1.0, k.c.border_weak).fill(k.c.bg_base).clip_rounded(k.radius.md).child(line.px(12.0).py(6.0));
+    let mut c = ui::well(k).key("run-output").fill(k.c.bg_base).child(line.px(12.0).py(6.0));
     if open {
         c = c
-            .child(rule(k))
+            .child(ui::rule(k))
             .child(col().key("run-output-log").w_full().h(300.0).child(LogView::new(|s: &State| &s.runs.output.log).stick_bottom(true).line_numbers(true).build(s, k).grow(1.0).min_h(0.0)));
     }
     c
@@ -1119,7 +1115,7 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
         .key("run-summary")
         .padding(16.0)
         .gap(12.0)
-        .child(row().w_full().gap(28.0).items_center().child(delta).child(col().w(1.0).h(tall).fill(k.c.border_weak)).child(rates).child(ui::spacer()).child(col().h(tall).child(meta)));
+        .child(row().w_full().gap(28.0).items_center().child(delta).child(ui::vrule(k, tall)).child(rates).child(ui::spacer()).child(col().h(tall).child(meta)));
     let notes = notes(d);
     if !notes.is_empty() {
         let mut list = col().key("run-notes").w_full().gap(4.0);
@@ -1131,7 +1127,7 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
             };
             list = list.child(row().key(format!("run-note-{i}")).w_full().gap(8.0).items_center().child(ui::dot(color).a11y_hidden()).child(ui::muted(k, note).wrap().grow(1.0).shrink().w(0.0)));
         }
-        panel = panel.child(rule(k)).child(list);
+        panel = panel.child(ui::rule(k)).child(list);
     }
     panel
 }
@@ -1235,7 +1231,7 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
     let Some(x) = sample else {
         return [badge, ui::faint(k, "No sample on this web."), col(), col()];
     };
-    let block = |name: String| col().key(name).w_full().gap(10.0).padding(12.0).radius(k.radius.sm).fill(k.c.layer_01);
+    let block = |name: String| col().key(name).w_full().gap(10.0).padding(12.0).radius(k.radius.md).fill(k.c.layer_01);
     let mut verdict = block(format!("verdict-{key}")).child(ui::label(k, "Verdict"));
     let scores: Option<BTreeMap<String, Value>> = x.scores.as_ref().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
     if let Some(map) = &scores {
@@ -1292,18 +1288,13 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
     let entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in(&x.web_events));
     let n = entries.len();
     let heading = format!("Transcript · {n} {}", if n == 1 { "message" } else { "messages" });
-    body = body.child(row().key(format!("transcript-rule-{key}")).w_full().gap(8.0).pt(6.0).items_center().child(ui::faint(k, heading)).child(rule(k).grow(1.0).w(0.0))).child(transcript::list(
+    body = body.child(row().key(format!("transcript-rule-{key}")).w_full().gap(8.0).pt(6.0).items_center().child(ui::faint(k, heading)).child(ui::rule(k).grow(1.0).w(0.0))).child(transcript::list(
         k,
         &format!("transcript-{key}"),
         entries,
         Folds { open: &s.runs.expanded, slot: |s| &mut s.runs.expanded },
     ));
     [badge, verdict, judge, body]
-}
-
-/// A one-pixel horizontal rule in the panel's border tone.
-fn rule(k: &Kit) -> El {
-    col().w_full().h(1.0).fill(k.c.border_weak)
 }
 
 #[cfg(test)]

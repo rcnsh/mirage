@@ -2,6 +2,7 @@
 
 pub mod choice;
 pub mod context;
+pub mod group;
 pub mod judge_pick;
 pub mod list_detail;
 pub mod model_picker;
@@ -38,8 +39,40 @@ pub fn mono(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.mono).color(k.c.text_base)
 }
 
+/// The framed box every block on a screen sits in: full width, `radius.md` corners and a 1 pt
+/// `border_weak` edge, with no fill or padding of its own. A column; [`frame_row`] is the row.
+pub fn frame(k: &Kit) -> El {
+    framed(k, col())
+}
+
+/// A [`frame`] that lays its children out in a row, for a one-line strip.
+pub fn frame_row(k: &Kit) -> El {
+    framed(k, row())
+}
+
+fn framed(k: &Kit, base: El) -> El {
+    base.w_full().radius(k.radius.md).border(1.0, k.c.border_weak)
+}
+
+/// A [`frame`] that clips what it holds to its corners, for a view drawn to its edges (a log, an
+/// editor, a diff, a table).
+pub fn well(k: &Kit) -> El {
+    frame(k).clip_rounded(k.radius.md)
+}
+
+/// A card: a [`frame`] filled with the card colour, padded 12 with a gap of 8.
 pub fn panel(k: &Kit) -> El {
-    col().w_full().padding(12.0).gap(8.0).radius(k.radius.md).fill(k.c.bg_base).border(1.0, k.c.border_weak)
+    frame(k).padding(12.0).gap(8.0).fill(k.c.bg_base)
+}
+
+/// A 1 pt horizontal rule in the border tone, between rows or blocks.
+pub fn rule(k: &Kit) -> El {
+    el().w_full().h(1.0).fill(k.c.border_weak)
+}
+
+/// A 1 pt vertical rule in the border tone, `h` points tall, between side-by-side blocks.
+pub fn vrule(k: &Kit, h: f32) -> El {
+    el().w(1.0).h(h).fill(k.c.border_weak)
 }
 
 pub fn error(k: &Kit, msg: &str) -> El {

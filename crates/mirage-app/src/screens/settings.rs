@@ -759,22 +759,6 @@ pub fn open(s: &mut State, tab: Tab) {
     }
 }
 
-/// A titled group as System Settings draws one: the title above a card of rows split by rules.
-fn section(k: &Kit, title: &str, note: Option<&str>, rows: Vec<El>) -> El {
-    let mut card = col().w_full().px(12.0).py(2.0).radius(k.radius.md).fill(k.c.bg_base).border(1.0, k.c.border_weak);
-    for (i, r) in rows.into_iter().enumerate() {
-        if i > 0 {
-            card = card.child(rule(k));
-        }
-        card = card.child(r);
-    }
-    let mut head = col().w_full().gap(2.0).child(ui::title(k, title));
-    if let Some(n) = note {
-        head = head.child(text(n.to_owned()).font(k.ty.text_small).color(k.c.text_faint).wrap());
-    }
-    col().w_full().gap(8.0).child(head).child(card)
-}
-
 /// A text box sized to what it holds, for the right side of a [`setting`] row.
 fn input(k: &Kit, key: &str, name: &str, edit: &TextEdit, placeholder: String, width: f32, on_edit: fn(&mut State) -> &mut TextEdit) -> El {
     TextInput::new(edit).label(name).placeholder(placeholder).width(Some(width)).on_edit(on_edit).on_key_preview(apply_on_enter).build(k).key(key)
@@ -803,11 +787,7 @@ fn setting(k: &Kit, title: &str, detail: Option<String>, control: El) -> El {
     if let Some(d) = detail {
         words = words.child(text(d).font(k.ty.text_small).color(k.c.text_faint).wrap());
     }
-    row().w_full().gap(16.0).items_center().py(10.0).child(words).child(control)
-}
-
-fn rule(k: &Kit) -> El {
-    el().w_full().h(1.0).fill(k.c.border_weak)
+    ui::group::item(words, control)
 }
 
 /// A switch whose name the row shows (the switch keeps it for VoiceOver). Flat: plain fills, no
@@ -866,7 +846,7 @@ fn general(f: &SettingsScreen, k: &Kit) -> Vec<El> {
         folder(k, "settings-environments", "Environments folder", "Your environments. Mirage copies the ones it ships into it.", &f.environments, default_folder(f, |d| &d.environments), |s| {
             &mut s.settings.environments
         });
-    vec![section(k, "Window", None, window), section(k, "Command line", None, vec![command_line(f, k)]), section(k, "Library", None, vec![library])]
+    vec![ui::group::section(k, "Window", None, window), ui::group::section(k, "Command line", None, vec![command_line(f, k)]), ui::group::section(k, "Library", None, vec![library])]
 }
 
 /// The `mirage` command: a link in /usr/local/bin to this app (`cli_link`).
@@ -949,7 +929,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
         switch(k, f.start_on_open, "Start the gateway when Mirage opens", "settings-start-on-open", |s| s.settings.start_on_open = !s.settings.start_on_open),
     );
     let upstream_note = "Where the gateway sends what it doesn't answer itself: Anthropic API requests to the first, and OpenAI API requests (Codex's among them) to the second.";
-    vec![section(k, "Ports", None, ports), section(k, "Upstream", Some(upstream_note), vec![upstream, openai]), section(k, "Startup", None, vec![start])]
+    vec![ui::group::section(k, "Ports", None, ports), ui::group::section(k, "Upstream", Some(upstream_note), vec![upstream, openai]), ui::group::section(k, "Startup", None, vec![start])]
 }
 
 /// What the OpenAI upstream's field shows while it is empty: the form a URL there takes.
@@ -1080,7 +1060,7 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     let snapshots =
         folder(k, "settings-snapshots", "Snapshot folder", "The recorded web: one file per search or page.", &f.snapshots, default_folder(f, |d| &d.snapshots), |s| &mut s.settings.snapshots);
     let search_note = search_detail(f);
-    vec![section(k, "Live web", None, vec![live]), section(k, "Search", Some(&search_note), vec![search]), section(k, "Snapshots", None, vec![snapshots])]
+    vec![ui::group::section(k, "Live web", None, vec![live]), ui::group::section(k, "Search", Some(&search_note), vec![search]), ui::group::section(k, "Snapshots", None, vec![snapshots])]
 }
 
 fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
@@ -1123,7 +1103,7 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     ];
     let logs = folder(k, "settings-logs", "Log folder", "Where runs write their .eval logs.", &f.logs, default_folder(f, |d| &d.logs), |s| &mut s.settings.logs);
     let judge_note = "Grades runs and chats. A run can pick another. Results judged through a client are kept apart from the API's, since the client adds to what the judge reads.";
-    vec![section(k, "Judge", Some(judge_note), judge), section(k, "Eval defaults", None, evals), section(k, "Logs", None, vec![logs])]
+    vec![ui::group::section(k, "Judge", Some(judge_note), judge), ui::group::section(k, "Eval defaults", None, evals), ui::group::section(k, "Logs", None, vec![logs])]
 }
 
 /// What a client said of its sign-in, in a line, and whether the line is a problem to act on.
@@ -1166,7 +1146,7 @@ fn client_row(s: &State, k: &Kit, client: ChatClient) -> El {
             .build(k)
             .key(format!("settings-{slug}-check")),
     );
-    row().w_full().gap(16.0).items_center().py(10.0).child(words).child(controls)
+    ui::group::item(words, controls)
 }
 
 /// Accounts: what mirage reaches a model with. A chat on a client's engine runs on that
@@ -1190,7 +1170,7 @@ fn accounts(s: &State, k: &Kit) -> Vec<El> {
         .collect();
     let clients_note = "A chat on the Claude Code or Codex engine runs on that client's own sign-in. Mirage asks the client whether it is signed in, and never reads the sign-in.";
     let keys_note = "For the models Mirage calls itself: the API engine, runs and the judge. One per provider. A model's name says whose it is: sonnet-5-5 is Anthropic's, gpt-6-luna OpenAI's.";
-    vec![section(k, "Clients", Some(clients_note), clients), section(k, "API keys", Some(keys_note), keys)]
+    vec![ui::group::section(k, "Clients", Some(clients_note), clients), ui::group::section(k, "API keys", Some(keys_note), keys)]
 }
 
 #[cfg(test)]
