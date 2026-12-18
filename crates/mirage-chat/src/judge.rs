@@ -350,6 +350,23 @@ pub fn reach(client: JudgeClient, asked: &Result<SignIn, String>) -> Result<(), 
     }
 }
 
+/// `asked` (what `client` said of its sign-in) as a judge's: a client that is signed in but would add something
+/// of this machine's to every verdict can't judge either. Codex adds the user's own instructions file where
+/// there is one ([`codex::user_instructions`]), which no switch leaves out, as it does to a chat turn: the
+/// verdicts would be another judge's than the same model's on any other machine, under the same name.
+pub fn as_judge(client: JudgeClient, env: &HashMap<String, String>, asked: Result<SignIn, String>) -> Result<SignIn, String> {
+    match (client, &asked) {
+        (JudgeClient::Codex, Ok(SignIn::In { .. })) => match codex::user_instructions(env) {
+            Some(file) => Err(format!(
+                "it adds {} to every conversation and has no switch that leaves it out, so it would judge differently here than anywhere else; move the file aside to judge through Codex",
+                file.display()
+            )),
+            None => asked,
+        },
+        _ => asked,
+    }
+}
+
 /// What a machine says of its judges, for [`choose`]: the app and the command line each answer from what they
 /// hold (keys, clients), and a test from a table.
 #[async_trait]
@@ -357,7 +374,7 @@ pub trait Machine: Sync {
     /// Whether the API can run `model` now: `Err` says which credentials are missing.
     fn api(&self, model: &str) -> Result<(), String>;
 
-    /// What `client` says of its sign-in.
+    /// What `client` says of its sign-in, as a judge's ([`as_judge`]).
     async fn sign_in(&self, client: JudgeClient) -> Result<SignIn, String>;
 
     /// The models `client` offers.
@@ -391,13 +408,15 @@ pub async fn choose(choice: &JudgeChoice, machine: &dyn Machine) -> Result<(Judg
     Ok((judging, note))
 }
 
-/// Asks `client` whether it is signed in, from `env` and in its folder of `home`, as a judge of it would run.
+/// Asks `client` whether it is signed in, from `env` and in its folder of `home`, as a judge of it would run,
+/// and whether it can judge signed in ([`as_judge`]).
 pub async fn sign_in(client: JudgeClient, home: &Path, env: &HashMap<String, String>, wait: Duration) -> Result<SignIn, String> {
     let workdir = home.join(client.folder());
-    match client {
+    let asked = match client {
         JudgeClient::ClaudeCode => claude_code::sign_in(client.program(), env, &workdir, wait).await,
         JudgeClient::Codex => codex::sign_in(client.program(), env, &workdir, wait).await,
-    }
+    };
+    as_judge(client, env, asked)
 }
 
 /// The models `client` offers, asked as [`sign_in`] asks.
