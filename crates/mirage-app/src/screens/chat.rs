@@ -795,10 +795,10 @@ fn judge_panel(s: &State, k: &Kit) -> El {
 }
 
 /// What the panel says while the judge works: what is judging, as far as the app knows before the
-/// engine settles it ([`judge_pick::standing`]).
+/// engine settles it ([`judge_pick::walk`]).
 fn judging_line(s: &State) -> String {
-    match judge_pick::standing(s, &s.settings.saved.evals.judge_choice()) {
-        judge_pick::Standing::Judges(judging) => format!("Exporting and judging every branch with {}…", judging.label()),
+    match judge_pick::walk(s, &s.settings.saved.evals.judge_choice()) {
+        mirage_chat::choice::Walked::Chosen { engine, model } => format!("Exporting and judging every branch with {}…", mirage_eval::judges::via(&model, engine)),
         _ => "Exporting and judging every branch…".to_owned(),
     }
 }

@@ -2,14 +2,13 @@
 //! and the Run sheet both show one, with the line that says what it comes to on this machine now.
 //!
 //! The setting and its defaults are `mirage_eval::judges`' ([`JudgeChoice`]); the engine settles the judge
-//! when a run or an export starts (`Backend::judge`). A form can't wait on that, so it reads what the app
-//! already knows ([`standing`]): whether the judge's provider has credentials (the model picker's lists), and
-//! what each client last said of its sign-in (Settings › Accounts). It asks a client for its sign-in only once
-//! the engines before it can't judge ([`follow`], [`ask`]), as the engine does, so a machine with a key starts
-//! no client to say what judges. (Settings also lists each client's models, for that client's picker.)
+//! when a run or an export starts (`Backend::judge`). A form can't wait on that, so it walks what the app
+//! already knows ([`engines::walk`]), and asks a client for its sign-in only once the engines before it can't
+//! judge ([`follow`], [`engines::ask`]), as the engine does, so a machine with a key starts no client to say
+//! what judges. (Settings also lists each client's models, for that client's picker.)
 
-use mirage_chat::judge::reach;
-use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging, Reach};
+use mirage_chat::choice::{Choosing, Walked};
+use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
 use rune::{El, Tx, text};
 use rune_kit::Kit;
 
@@ -17,6 +16,7 @@ use crate::backend::{Client, SignIn};
 use crate::state::State;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
+use crate::ui::engines;
 use crate::ui::model_picker::{self, ModelChoice, Offer};
 
 /// The judge a form holds.
@@ -76,39 +76,9 @@ pub fn offer(engine: JudgeEngine) -> Offer {
     Client::of(engine).map_or(Offer::Apis, Offer::Client)
 }
 
-/// What a choice comes to, as far as the app knows now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Standing {
-    /// This judge, were a run started now.
-    Judges(Judging),
-    /// It turns on what this client says of its sign-in, which it hasn't said yet.
-    Waiting(Client),
-    /// Nothing can judge, and why.
-    Cannot(String),
-}
-
-/// What `choice` comes to on what the app knows: each engine in the order the engine tries them, stopping at a
-/// client that hasn't said whether it is signed in, since the ones after it only matter once it can't judge.
-pub fn standing(s: &State, choice: &JudgeChoice) -> Standing {
-    let mut known = Reach::unasked();
-    for engine in choice.candidates().into_iter().filter(|engine| choice.fits(*engine).is_ok()) {
-        let able = match Client::of(engine) {
-            None => s.models.callable(choice.model(engine)),
-            Some(client) => match &s.settings.sign_in(client).status {
-                Some(said) => reach(client, said),
-                None => return Standing::Waiting(client),
-            },
-        };
-        let can = able.is_ok();
-        known.set(engine, able);
-        if can {
-            break;
-        }
-    }
-    match choice.resolve(&known) {
-        Ok(judging) => Standing::Judges(judging),
-        Err(why) => Standing::Cannot(why),
-    }
+/// What `choice` comes to on what the app knows now ([`engines::walk`]).
+pub fn walk(s: &State, choice: &JudgeChoice) -> Walked {
+    engines::walk(s, &Choosing::Judge(choice))
 }
 
 /// How often a form with nothing to judge with asks its clients again, in ticks.
@@ -116,27 +86,13 @@ const ASK_AGAIN_TICKS: u64 = 10;
 
 /// Follows `choice` on a tick, while a form that shows a judge is open: it asks the client the choice is
 /// waiting on, so each answer moves on to the next client it turns on, and while nothing can judge it asks
-/// again now and then ([`ask`]), since the fix is a sign-in made in a terminal, where the app hears nothing.
+/// again now and then ([`engines::ask`]), since the fix is a sign-in made in a terminal, where the app hears
+/// nothing.
 pub fn follow(s: &mut State, choice: &JudgeChoice) {
-    match standing(s, choice) {
-        Standing::Waiting(client) if !s.settings.sign_in(client).checking => crate::screens::settings::check_sign_in(s, client),
-        Standing::Cannot(_) if s.tick.is_multiple_of(ASK_AGAIN_TICKS) => ask(s, choice),
+    match walk(s, choice) {
+        Walked::Waiting(client) if !s.settings.sign_in(client).checking => crate::screens::settings::check_sign_in(s, client),
+        Walked::Refused(_) if s.tick.is_multiple_of(ASK_AGAIN_TICKS) => engines::ask(s, &Choosing::Judge(choice)),
         _ => {}
-    }
-}
-
-/// Asks again the clients `choice` turns on that haven't said they are signed in: each client in the order the
-/// engine tries them, up to the first engine that can judge. A form calls it as it opens, and when its choice
-/// changes, so what a client said a while ago doesn't stand in for what it would say now. A machine whose API
-/// can judge asks nobody.
-pub fn ask(s: &mut State, choice: &JudgeChoice) {
-    for engine in choice.candidates().into_iter().filter(|engine| choice.fits(*engine).is_ok()) {
-        match Client::of(engine) {
-            None if s.models.callable(choice.model(engine)).is_ok() => return,
-            None => {}
-            Some(client) if matches!(s.settings.sign_in(client).status, Some(Ok(SignIn::In { .. }))) => return,
-            Some(client) => crate::screens::settings::check_sign_in(s, client),
-        }
     }
 }
 
@@ -159,10 +115,11 @@ fn sign_in_of(s: &State, client: Client) -> Option<&str> {
 /// The line under a judge: what it comes to now, and whether that is a problem to act on. With `verdicts`, the
 /// number a run would ask for, it says how many and on whose sign-in or key they run.
 pub fn line(s: &State, choice: &JudgeChoice, verdicts: Option<usize>) -> (String, bool) {
-    match standing(s, choice) {
-        Standing::Waiting(client) => (format!("Asking {} whether it is signed in…", client.label()), false),
-        Standing::Cannot(why) => (format!("{}.", ui::sentence(&why)), true),
-        Standing::Judges(judging) => {
+    match walk(s, choice) {
+        Walked::Waiting(client) => (format!("Asking {} whether it is signed in…", client.label()), false),
+        Walked::Refused(why) => (format!("{}.", ui::sentence(&why)), true),
+        Walked::Chosen { engine, model } => {
+            let judging = Judging { engine, model };
             let Some(n) = verdicts else { return (format!("Judges with {}", named(&judging)), false) };
             let count = format!("{n} verdict{}", if n == 1 { "" } else { "s" });
             let line = match Client::of(judging.engine) {
@@ -202,10 +159,10 @@ where
 /// The engine whose model a compact form shows a picker for: the one named, or under Automatic the one that
 /// would judge now (the API's while nothing can, since a key is what Automatic looks for first).
 pub fn shown_engine(s: &State, choice: &JudgeChoice) -> JudgeEngine {
-    choice.with.engine().unwrap_or_else(|| match standing(s, choice) {
-        Standing::Judges(judging) => judging.engine,
-        Standing::Waiting(client) => client.engine(),
-        Standing::Cannot(_) => JudgeEngine::Api,
+    choice.with.engine().unwrap_or_else(|| match walk(s, choice) {
+        Walked::Chosen { engine, .. } => engine,
+        Walked::Waiting(client) => client.engine(),
+        Walked::Refused(_) => JudgeEngine::Api,
     })
 }
 
@@ -260,7 +217,7 @@ mod tests {
         assert_eq!(line(&keyed, &automatic, Some(8)), ("8 verdicts by sonnet-5-5 on the API".to_owned(), false));
 
         let mut s = no_claude_key();
-        assert_eq!(standing(&s, &automatic), Standing::Waiting(Client::ClaudeCode));
+        assert_eq!(walk(&s, &automatic), Walked::Waiting(Client::ClaudeCode));
         assert_eq!(line(&s, &automatic, None), ("Asking Claude Code whether it is signed in…".to_owned(), false));
         *s.settings.sign_in_mut(Client::ClaudeCode) = signed_in("a Claude Max subscription");
         assert_eq!(line(&s, &automatic, None), ("Judges with sonnet-5-5 via Claude Code".to_owned(), false));
@@ -269,7 +226,7 @@ mod tests {
 
         // Signed out: on to Codex, which hasn't said; then it has.
         *s.settings.sign_in_mut(Client::ClaudeCode) = said(Ok(SignIn::Out));
-        assert_eq!(standing(&s, &automatic), Standing::Waiting(Client::Codex));
+        assert_eq!(walk(&s, &automatic), Walked::Waiting(Client::Codex));
         *s.settings.sign_in_mut(Client::Codex) = said(Ok(SignIn::In { with: None }));
         assert_eq!(line(&s, &automatic, Some(4)), ("4 verdicts by gpt-6.1-terra via Codex, one run of it each, on its own sign-in".to_owned(), false));
         *s.settings.sign_in_mut(Client::Codex) = said(Err("no `codex` on PATH".into()));

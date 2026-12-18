@@ -2,6 +2,7 @@
 
 pub mod choice;
 pub mod context;
+pub mod engines;
 pub mod group;
 pub mod judge_pick;
 pub mod list_detail;

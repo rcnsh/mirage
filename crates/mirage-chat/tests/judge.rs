@@ -6,9 +6,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use mirage_chat::choice::{Choosing, Machine};
 use mirage_chat::claude_code::{VERDICT_ARGS as CLAUDE_ARGS, verdict_reply as claude_reply};
 use mirage_chat::codex::{VERDICT_INSTRUCTIONS as CODEX_INSTRUCTIONS, verdict_reply as codex_reply};
-use mirage_chat::judge::{ClientJudge, Machine, Unread, choose, reach, settle};
+use mirage_chat::judge::{ClientJudge, Unread, choose, settle};
 use mirage_chat::{Client, SignIn, codex};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
 use mirage_model::{Error, Message, Model, ModelInfo, ModelList, Origin, Provider, Request, Tool};
@@ -206,6 +207,7 @@ async fn a_request_that_is_more_than_one_prompt_is_refused() {
 /// A client judges while it is signed in, and the reason it can't says what to do about it.
 #[test]
 fn a_client_can_judge_while_it_is_signed_in() {
+    let reach = |client, said: &Result<SignIn, String>| Choosing::Judge(&JudgeChoice::default()).able(client, said);
     assert_eq!(reach(Client::ClaudeCode, &Ok(SignIn::In { with: None })), Ok(()));
     assert_eq!(reach(Client::ClaudeCode, &Ok(SignIn::Out)), Err("Claude Code isn't signed in: run `claude auth login` in a terminal".to_owned()));
     assert_eq!(reach(Client::Codex, &Ok(SignIn::Out)), Err("Codex isn't signed in: run `codex login` in a terminal".to_owned()));
@@ -225,6 +227,7 @@ fn codex_judges_in_a_home_without_the_users_instructions() {
     let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let env: HashMap<String, String> = [(home.to_owned(), users.path().to_string_lossy().into_owned())].into();
     let signed_in = || Ok(SignIn::In { with: None });
+    let reach = |client, said: &Result<SignIn, String>| Choosing::Judge(&JudgeChoice::default()).able(client, said);
     assert_eq!(Client::Codex.usable(mirage.path(), &env, signed_in()), signed_in());
     let own = mirage.path().join(codex::HOME);
     assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), mirage_core::os::resolve(users.path()).join(".codex/auth.json"), "the sign-in is the user's, by a link");

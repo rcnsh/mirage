@@ -1,5 +1,6 @@
 //! Chats with a model on a tampered web, as a tree of turns.
 
+pub mod choice;
 pub mod claude_code;
 pub mod client;
 pub mod codex;

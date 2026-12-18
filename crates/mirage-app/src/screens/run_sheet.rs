@@ -7,17 +7,18 @@ use rune_kit::{Button, ButtonVariant, Checkbox, IconButton, Kit, TextInput};
 use std::path::{Path, PathBuf};
 
 use crate::backend::jobs::{JobRequest, RunSpec};
-use crate::backend::{Client, SignIn};
 use crate::bridge::Generation;
 use crate::model::*;
 use crate::state::State;
 use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
-use crate::ui::judge_pick::{self, Standing};
+use crate::ui::engines;
+use crate::ui::judge_pick;
 use crate::ui::model_picker::{self, ModelChoice, Offer};
+use mirage_chat::choice::{Choosing, Walked};
 use mirage_core::Variant;
-use mirage_eval::judges::{JudgeEngine, JudgeWith, subject_engines};
+use mirage_eval::judges::{JudgeEngine, JudgeWith};
 use mirage_model::names::inspect_name;
 
 /// Opens the sheet with only `environment` ticked (nothing, for `None`, or when it can't run:
@@ -45,52 +46,20 @@ pub fn open(s: &mut State, environment: Option<&str>) {
     ask_clients(s);
 }
 
-/// What `model` (a slug) runs through under `with`, as far as the app knows now: `Ok(Some)` the engine a run
-/// started now would settle on, `Ok(None)` when that turns on a client that hasn't said whether it is signed in
-/// (the engine settles it at Start), `Err` why nothing can run it. Each engine in the order the engine tries
-/// them (`mirage_eval::judges::subject_engines`), as `mirage_chat::subject::choose` does at Start.
-pub fn runs_on(s: &State, with: JudgeWith, model: &str) -> Result<Option<JudgeEngine>, String> {
-    let mut whys = Vec::new();
-    for engine in subject_engines(with, model)? {
-        let able = match Client::of(engine) {
-            None => s.models.callable(model),
-            Some(client) => match &s.settings.sign_in(client).status {
-                Some(Ok(SignIn::In { .. })) => Ok(()),
-                Some(Ok(SignIn::Out)) => Err(client.signed_out()),
-                Some(Err(why)) => Err(format!("{} can't run it: {why}", client.label())),
-                None => return Ok(None),
-            },
-        };
-        match able {
-            Ok(()) => return Ok(Some(engine)),
-            Err(why) => whys.push(why),
-        }
-    }
-    Err(match (with.engine(), whys.as_slice()) {
-        (Some(_), [why]) => why.clone(),
-        _ => format!("nothing can run {model}: {}", whys.join("; ")),
-    })
+/// Where `model` (a slug) comes to under `with` on what the app knows now ([`engines::walk`]): the engine a run
+/// started now would settle on, a client that hasn't said whether it is signed in (the engine settles it at
+/// Start), or why nothing can run it.
+fn runs(s: &State, with: JudgeWith, model: &str) -> Walked {
+    engines::walk(s, &Choosing::Subject { with, model })
 }
 
-/// Asks the clients the sheet's models turn on whether they are signed in: for each model, its client once the
-/// API can't run it (or the client is named). A machine whose keys run every model asks nobody.
+/// Asks the clients the sheet's models turn on whether they are signed in ([`engines::ask`]): for each model, its
+/// client once the API can't run it (or the client is named). A machine whose keys run every model asks nobody.
 fn ask_clients(s: &mut State) {
     let with = s.run_sheet.engine;
     let slugs: Vec<String> = s.run_sheet.models.iter().map(|m| m.slug().to_owned()).filter(|m| !m.is_empty()).collect();
     for model in slugs {
-        let Ok(engines) = subject_engines(with, &model) else { continue };
-        for engine in engines {
-            match Client::of(engine) {
-                None if s.models.callable(&model).is_ok() => break,
-                None => {}
-                Some(client) => {
-                    if !matches!(s.settings.sign_in(client).status, Some(Ok(SignIn::In { .. }))) {
-                        crate::screens::settings::check_sign_in(s, client);
-                    }
-                    break;
-                }
-            }
-        }
+        engines::ask(s, &Choosing::Subject { with, model: &model });
     }
 }
 
@@ -98,11 +67,11 @@ fn ask_clients(s: &mut State) {
 fn engines_line(s: &State, models: &[String]) -> (String, bool) {
     let mut parts = Vec::new();
     for model in models {
-        match runs_on(s, s.run_sheet.engine, model) {
-            Ok(Some(JudgeEngine::Api)) => parts.push(format!("{model} on the API")),
-            Ok(Some(engine)) => parts.push(format!("{model} through {}, one turn of it per sample", engine.label())),
-            Ok(None) => return (format!("Asking whether {model}'s client is signed in…"), false),
-            Err(why) => return (format!("{}.", ui::sentence(&why)), true),
+        match runs(s, s.run_sheet.engine, model) {
+            Walked::Chosen { engine: JudgeEngine::Api, .. } => parts.push(format!("{model} on the API")),
+            Walked::Chosen { engine, .. } => parts.push(format!("{model} through {}, one turn of it per sample", engine.label())),
+            Walked::Waiting(_) => return (format!("Asking whether {model}'s client is signed in…"), false),
+            Walked::Refused(why) => return (format!("{}.", ui::sentence(&why)), true),
         }
     }
     (parts.join("; "), false)
@@ -112,7 +81,7 @@ fn engines_line(s: &State, models: &[String]) -> (String, bool) {
 /// judge changes: one that was signed out when last asked may have been signed in since, in a terminal.
 fn ask_judge(s: &mut State) {
     let judge = s.run_sheet.judge.choice();
-    judge_pick::ask(s, &judge);
+    engines::ask(s, &Choosing::Judge(&judge));
 }
 
 /// Opens the sheet filled in from an earlier run's plan, so it can run again as it was or changed.
@@ -215,11 +184,13 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     // not signed in), would fail every sample. One that turns on a client that hasn't answered yet is
     // the engine's to settle at Start.
     for m in &models {
-        runs_on(s, l.engine, m)?;
+        if let Walked::Refused(why) = runs(s, l.engine, m) {
+            return Err(why);
+        }
     }
     // A judge nothing can reach leaves every sample unscored. One that turns on a client that
     // hasn't answered yet is the engine's to settle at Start.
-    if let Standing::Cannot(why) = judge_pick::standing(s, &l.judge.choice()) {
+    if let Walked::Refused(why) = judge_pick::walk(s, &l.judge.choice()) {
         return Err(why);
     }
     let epochs: u32 = l.epochs.text.trim().parse().map_err(|_| "epochs must be a whole number".to_owned())?;

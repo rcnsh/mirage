@@ -11,6 +11,7 @@ use rune_kit::{Button, ButtonVariant, Kit, Link, RadioGroup, RadioItem, RadioSur
 use crate::backend::change::Reaction;
 use crate::backend::{Backend, Client, SignIn};
 use crate::cli_link::CliStatus;
+use mirage_chat::choice::Choosing;
 use mirage_core::SearchProvider;
 
 use mirage_model::Provider;
@@ -20,6 +21,7 @@ use crate::state::State;
 use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
+use crate::ui::engines;
 use crate::ui::judge_pick::{self, JudgePick};
 use crate::ui::model_picker;
 use mirage_eval::judges::JudgeEngine;
@@ -385,14 +387,14 @@ pub fn load(s: &mut State) {
 /// A tab came into view. Accounts asks each client again: a sign-in changes in a terminal,
 /// where mirage hears nothing of it. Models asks each for the models it offers, which that
 /// client's judge is picked from, and for its sign-in only where the judge turns on it
-/// ([`judge_pick::ask`]).
+/// ([`engines::ask`]).
 fn showing(s: &mut State) {
     if s.settings.tab == Tab::Accounts {
         check_sign_ins(s);
     }
     if s.settings.tab == Tab::Models {
         let judge = s.settings.judge.choice();
-        judge_pick::ask(s, &judge);
+        engines::ask(s, &Choosing::Judge(&judge));
         for client in Client::ALL {
             if s.models.client(client).list.is_none() || s.models.client(client).failed() {
                 model_picker::load_client(s, client);
@@ -551,7 +553,7 @@ fn toggled(s: &mut State) {
 fn judge_with_picked(s: &mut State) {
     toggled(s);
     let judge = s.settings.judge.choice();
-    judge_pick::ask(s, &judge);
+    engines::ask(s, &Choosing::Judge(&judge));
 }
 
 /// The form's text, if it makes sense, becomes the target.

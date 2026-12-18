@@ -8,15 +8,17 @@
 //! via Claude Code" is another judge than "Sonnet 5.5", and a report never pools the two ([`crate::report`]).
 //!
 //! The setting is [`JudgeChoice`]: how the engine is picked ([`JudgeWith`], Automatic unless someone says) and
-//! the model each engine judges with. [`JudgeChoice::resolve`] turns it into the one judge a run or an export
-//! uses ([`Judging`]), given which engines can judge now ([`Reach`]). That happens once, when the run or the
-//! export starts: a judge that fails later leaves its samples unscored, since a second judge's scores in the
-//! same log are what a report refuses to pool.
+//! the model each engine judges with. It says which engines the judge could be, in the order they are tried
+//! ([`JudgeChoice::candidates`]), and which of those can't take the model it gives them whatever they can reach
+//! ([`JudgeChoice::fits`]); which of the rest can judge now is `mirage_chat::choice`'s walk, since asking needs
+//! the clients, and it comes to the one judge a run or an export uses ([`Judging`]). That happens once, when the
+//! run or the export starts: a judge that fails later leaves its samples unscored, since a second judge's scores
+//! in the same log are what a report refuses to pool.
 //!
 //! The model under test goes through the same engines ([`subject_engines`]): a run's samples are answered on the
 //! API, or by Claude Code or Codex on their own sign-in (`mirage_eval::client`), one engine per model, settled once
-//! when the run starts (`mirage_chat::subject::choose`). The setting is a [`JudgeWith`] there too, since the
-//! choices are the same; only the model is fixed, since it is the model the run is of.
+//! when the run starts (`mirage_chat::subject::choose`, the same walk). The setting is a [`JudgeWith`] there too,
+//! since the choices are the same; only the model is fixed, since it is the model the run is of.
 
 use mirage_inspect::EvalLog;
 use mirage_model::Origin;
@@ -239,25 +241,6 @@ impl JudgeChoice {
     pub fn fits(&self, engine: JudgeEngine) -> Result<(), String> {
         fits(engine, self.model(engine).trim())
     }
-
-    /// The judge this choice comes to, given what can judge now. `Err` says why nothing can, in words that say
-    /// what to do about it: the one engine asked for, or under Automatic every engine tried.
-    pub fn resolve(&self, reach: &Reach) -> Result<Judging, String> {
-        let mut whys = Vec::new();
-        for engine in self.candidates() {
-            let model = self.model(engine).trim();
-            let able = fits(engine, model).and_then(|()| reach.of(engine).clone());
-            match able {
-                Ok(()) => return Ok(Judging { engine, model: model.to_owned() }),
-                Err(why) => whys.push(why),
-            }
-        }
-        match (self.with.engine(), whys.as_slice()) {
-            (Some(_), [why]) => Err(why.clone()),
-            (_, []) => Err("no judge is set: name a model for an engine to judge with".to_owned()),
-            _ => Err(format!("nothing can judge: {}", whys.join("; "))),
-        }
-    }
 }
 
 /// Why `engine` can't judge with `model`: no model named, a name no provider answers to, or another provider's.
@@ -269,47 +252,6 @@ fn fits(engine: JudgeEngine, model: &str) -> Result<(), String> {
     match engine.provider() {
         Some(runs) if runs != provider => Err(format!("{} judges with {} models only, not '{model}'", engine.label(), runs.label())),
         _ => Ok(()),
-    }
-}
-
-/// Whether each engine can judge now: `Ok`, or why not, as a clause that says what to do about it ("no
-/// Anthropic API key: add one in Settings › Accounts", "Claude Code isn't signed in: run `claude auth login`").
-/// The API's is about the provider of the model the API would judge with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reach {
-    pub api: Result<(), String>,
-    pub claude_code: Result<(), String>,
-    pub codex: Result<(), String>,
-}
-
-impl Reach {
-    /// No engine asked yet. A caller that asks an engine only once the ones before it can't judge starts
-    /// here and fills in each answer ([`set`](Self::set)) in [`JudgeChoice::candidates`]' order, stopping at
-    /// the first that can: [`JudgeChoice::resolve`] reads no further than that one.
-    pub fn unasked() -> Reach {
-        let unasked = || Err("it wasn't asked".to_owned());
-        Reach { api: unasked(), claude_code: unasked(), codex: unasked() }
-    }
-
-    pub fn set(&mut self, engine: JudgeEngine, able: Result<(), String>) {
-        match engine {
-            JudgeEngine::Api => self.api = able,
-            JudgeEngine::ClaudeCode => self.claude_code = able,
-            JudgeEngine::Codex => self.codex = able,
-        }
-    }
-
-    /// Every engine reachable: for a caller that knows it (a test, a scripted run).
-    pub fn all() -> Reach {
-        Reach { api: Ok(()), claude_code: Ok(()), codex: Ok(()) }
-    }
-
-    pub fn of(&self, engine: JudgeEngine) -> &Result<(), String> {
-        match engine {
-            JudgeEngine::Api => &self.api,
-            JudgeEngine::ClaudeCode => &self.claude_code,
-            JudgeEngine::Codex => &self.codex,
-        }
     }
 }
 
@@ -408,56 +350,17 @@ fn version(id: &str) -> (Vec<u64>, u64) {
 mod tests {
     use super::*;
 
-    fn reach(api: bool, claude_code: bool, codex: bool) -> Reach {
-        let able = |ok: bool, why: &str| if ok { Ok(()) } else { Err(why.to_owned()) };
-        Reach { api: able(api, "no Anthropic API key"), claude_code: able(claude_code, "Claude Code isn't signed in"), codex: able(codex, "Codex isn't signed in") }
-    }
-
     fn judging(engine: JudgeEngine, model: &str) -> Judging {
         Judging { engine, model: model.to_owned() }
     }
 
-    /// Automatic takes the API whenever it can judge, then Claude Code, then Codex, each with its own model.
-    #[test]
-    fn automatic_takes_the_first_engine_that_can_judge() {
-        let choice = JudgeChoice::default();
-        assert_eq!(choice.resolve(&reach(true, true, true)), Ok(judging(JudgeEngine::Api, "sonnet-5-5")));
-        assert_eq!(choice.resolve(&reach(false, true, true)), Ok(judging(JudgeEngine::ClaudeCode, "sonnet-5-5")));
-        assert_eq!(choice.resolve(&reach(false, false, true)), Ok(judging(JudgeEngine::Codex, "gpt-6.1-terra")));
-        assert_eq!(choice.resolve(&reach(false, false, false)), Err("nothing can judge: no Anthropic API key; Claude Code isn't signed in; Codex isn't signed in".to_owned()));
-    }
-
-    /// An engine asked for by name is the judge or nothing is: no other engine stands in for it.
-    #[test]
-    fn a_named_engine_is_never_swapped_for_another() {
-        let codex = JudgeChoice { with: JudgeWith::Codex, ..JudgeChoice::default() };
-        assert_eq!(codex.resolve(&reach(true, true, true)), Ok(judging(JudgeEngine::Codex, "gpt-6.1-terra")));
-        assert_eq!(codex.resolve(&reach(true, true, false)), Err("Codex isn't signed in".to_owned()));
-        let api = JudgeChoice { with: JudgeWith::Api, ..JudgeChoice::default() };
-        assert_eq!(api.resolve(&reach(false, true, true)), Err("no Anthropic API key".to_owned()));
-    }
-
-    /// A client runs its own provider's models: another's is refused by name, and under Automatic that engine
-    /// is passed over with the reason kept.
-    #[test]
-    fn a_client_judges_with_its_own_providers_models_only() {
-        let wrong = JudgeChoice { with: JudgeWith::ClaudeCode, claude_code: "gpt-6-luna".into(), ..JudgeChoice::default() };
-        assert_eq!(wrong.resolve(&Reach::all()), Err("Claude Code judges with Anthropic models only, not 'gpt-6-luna'".to_owned()));
-        let automatic = JudgeChoice { claude_code: "gpt-6-luna".into(), ..JudgeChoice::default() };
-        assert_eq!(automatic.resolve(&reach(false, true, true)), Ok(judging(JudgeEngine::Codex, "gpt-6.1-terra")));
-        // The API runs either provider's.
-        let gpt = JudgeChoice { api: "gpt-6-luna".into(), ..JudgeChoice::default() };
-        assert_eq!(gpt.resolve(&Reach::all()), Ok(judging(JudgeEngine::Api, "gpt-6-luna")));
-    }
-
-    /// One model named on a command line is the judge by whatever engine reaches it, and never another
-    /// provider's model because that provider's client was the one signed in.
+    /// One model named on a command line is every engine's that runs it, and no other engine's: a client is
+    /// never a candidate for another provider's model (`mirage_chat::choice` walks the candidates).
     #[test]
     fn a_named_model_is_judged_by_an_engine_that_runs_it() {
         let opus = JudgeChoice::naming(JudgeWith::Automatic, Some("opus-5-5")).unwrap();
         assert_eq!((opus.api.as_str(), opus.claude_code.as_str(), opus.codex.as_str()), ("opus-5-5", "opus-5-5", ""));
-        assert_eq!(opus.resolve(&reach(false, true, true)), Ok(judging(JudgeEngine::ClaudeCode, "opus-5-5")));
-        assert_eq!(opus.resolve(&reach(false, false, true)), Err("nothing can judge: no Anthropic API key; Claude Code isn't signed in".to_owned()));
+        assert_eq!(opus.candidates(), [JudgeEngine::Api, JudgeEngine::ClaudeCode]);
         let terra = JudgeChoice::naming(JudgeWith::Automatic, Some("gpt-6.1-terra")).unwrap();
         assert_eq!(terra.candidates(), [JudgeEngine::Api, JudgeEngine::Codex]);
         assert_eq!(JudgeChoice::naming(JudgeWith::Codex, Some("opus-5-5")), Err("Codex judges with OpenAI models only, not 'opus-5-5'".to_owned()));

@@ -9,21 +9,20 @@
 //!
 //! [`choose`] settles which engine a model under test goes through, once, when the run starts: the one named, or
 //! under Automatic the API where the model's provider has credentials, else the client that runs that provider's
-//! models, where it says it is signed in. It asks a machine the questions the judge's choice asks
-//! ([`Machine`]), so the app and the command line answer them as they do for the judge.
+//! models, where it says it is signed in. It is [`crate::choice`]'s walk, the judge's too, asked of a
+//! [`Machine`].
 
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use mirage_eval::judges::{JudgeEngine, JudgeWith, subject_engines};
+use mirage_eval::judges::{JudgeEngine, JudgeWith};
 use mirage_eval::{ClientAnswer, ClientSubject, ClientTurn};
 use mirage_inspect::ChatMessage;
 use serde_json::Map;
 
+use crate::choice::{Choosing, Machine, decide};
 use crate::client::Client;
 use crate::engines::{Engine, TurnContext};
-use crate::harness::SignIn;
-use crate::judge::Machine;
 
 /// A chat engine that answers samples.
 pub struct EngineSubject {
@@ -77,27 +76,9 @@ impl ClientSubject for EngineSubject {
 }
 
 /// The engine `model` (any form `mirage_model::names` takes) runs through under `with` on `machine`: each
-/// engine [`subject_engines`] gives, in order, asked only once the ones before it can't run the model, so a
-/// machine with a key for the model's provider starts no client. `Err` says why nothing can run it, in words that
-/// say what to do about it.
+/// engine `mirage_eval::judges::subject_engines` gives, in order, asked only once the ones before it can't run the
+/// model, so a machine with a key for the model's provider starts no client ([`decide`]). `Err` says why nothing
+/// can run it, in words that say what to do about it.
 pub async fn choose(with: JudgeWith, model: &str, machine: &dyn Machine) -> Result<JudgeEngine, String> {
-    let mut whys = Vec::new();
-    for engine in subject_engines(with, model)? {
-        let able = match Client::of(engine) {
-            None => machine.api(model),
-            Some(client) => match machine.sign_in(client).await {
-                Ok(SignIn::In { .. }) => Ok(()),
-                Ok(SignIn::Out) => Err(client.signed_out()),
-                Err(why) => Err(format!("{} can't run it: {why}", client.label())),
-            },
-        };
-        match able {
-            Ok(()) => return Ok(engine),
-            Err(why) => whys.push(why),
-        }
-    }
-    Err(match (with.engine(), whys.as_slice()) {
-        (Some(_), [why]) => why.clone(),
-        _ => format!("nothing can run {model}: {}", whys.join("; ")),
-    })
+    decide(&Choosing::Subject { with, model }, machine).await.map(|(engine, _)| engine)
 }

@@ -32,10 +32,11 @@
 //!
 //! # Reaching a client
 //!
-//! A client judges only while it is signed in and fit to run here ([`reach`], [`Client::usable`]). Its model is the one named, except that the engine's
-//! default, once the client stops listing it, moves to the newest it lists of the same family and says so
-//! ([`settle`]).
-//! [`choose`] puts the two together with the setting ([`JudgeChoice`]): the judge of one run or export.
+//! A client judges only while it is signed in and fit to run here ([`Client::usable`]), which
+//! [`crate::choice`]'s walk reads, the same walk that picks a run's engine. Its model is the one named, except
+//! that the engine's default, once the client stops listing it, moves to the newest it lists of the same family
+//! and says so ([`settle`]). [`choose`] puts the two together with the setting ([`JudgeChoice`]): the judge of
+//! one run or export.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,14 +44,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mirage_eval::judges::{JudgeChoice, Judging, Offered, Reach, offered};
+use mirage_eval::judges::{JudgeChoice, Judging, Offered, offered};
 use mirage_model::names::resolve;
 use mirage_model::{Error, Model, ModelList, ModelProvenance, Request, Response, Role};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
+use crate::choice::{Choosing, Machine, decide};
 use crate::client::Client;
-use crate::harness::{self, Ask, SignIn};
+use crate::harness::{self, Ask};
 
 /// The verdicts a client works on at once. Each is a process of its own, far heavier than a request, and a
 /// subscription's limits are tighter than an API key's.
@@ -182,56 +184,18 @@ pub(crate) fn reply(model: &str, text: &str, usage: Value) -> Result<Response, U
     serde_json::from_value(reply).map_err(|e| Unread::Said(Error::Json(e)))
 }
 
-/// Whether `client` can judge now: it is installed and signed in. `Err` is a clause that says what to do
-/// ("Claude Code isn't signed in: run `claude auth login`"). `asked` is what the client said of its sign-in, as
-/// a judge reads it ([`Client::usable`]).
-pub fn reach(client: Client, asked: &Result<SignIn, String>) -> Result<(), String> {
-    match asked {
-        Ok(SignIn::In { .. }) => Ok(()),
-        Ok(SignIn::Out) => Err(client.signed_out()),
-        Err(why) => Err(format!("{} can't judge: {why}", client.label())),
-    }
-}
-
-/// What a machine says of its judges, for [`choose`]: the app and the command line each answer from what they
-/// hold (keys, clients), and a test from a table.
-#[async_trait]
-pub trait Machine: Sync {
-    /// Whether the API can run `model` now: `Err` says which credentials are missing.
-    fn api(&self, model: &str) -> Result<(), String>;
-
-    /// What `client` says of its sign-in, as a judge or a run reads it ([`Client::usable`]).
-    async fn sign_in(&self, client: Client) -> Result<SignIn, String>;
-
-    /// The models `client` offers.
-    async fn models(&self, client: Client) -> Result<ModelList, String>;
-}
-
 /// The judge `choice` comes to on `machine`, and a line to show when a client judges with another model than
 /// the one named ([`settle`]). This is the one place a judge is picked, for a run and an export, in the app and
-/// on the command line. Each engine is asked only once every engine before it can't judge
-/// ([`JudgeChoice::candidates`]' order), so a machine with a key never starts a client to ask, and an engine
+/// on the command line. Each engine is asked only once every engine before it can't judge ([`decide`], in
+/// [`JudgeChoice::candidates`]' order), so a machine with a key never starts a client to ask, and an engine
 /// the choice gives no model it runs is asked nothing. `Err` says why nothing can judge, in words that say what
 /// to do about it.
 pub async fn choose(choice: &JudgeChoice, machine: &dyn Machine) -> Result<(Judging, Option<String>), String> {
-    let mut reach = Reach::unasked();
-    for engine in choice.candidates().into_iter().filter(|engine| choice.fits(*engine).is_ok()) {
-        let able = match Client::of(engine) {
-            None => machine.api(choice.model(engine)),
-            Some(client) => self::reach(client, &machine.sign_in(client).await),
-        };
-        let can = able.is_ok();
-        reach.set(engine, able);
-        if can {
-            break;
-        }
-    }
-    let mut judging = choice.resolve(&reach)?;
-    let Some(client) = Client::of(judging.engine) else { return Ok((judging, None)) };
+    let (engine, model) = decide(&Choosing::Judge(choice), machine).await?;
+    let Some(client) = Client::of(engine) else { return Ok((Judging { engine, model }, None)) };
     let offers = machine.models(client).await.ok();
-    let (model, note) = settle(client, &judging.model, offers.as_ref());
-    judging.model = model;
-    Ok((judging, note))
+    let (model, note) = settle(client, &model, offers.as_ref());
+    Ok((Judging { engine, model }, note))
 }
 
 /// The model a client judges with when `wanted` is the one named, given the models it `offers`, and a line to

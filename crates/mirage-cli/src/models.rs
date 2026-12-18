@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use mirage_chat::choice::Machine;
 use mirage_chat::judge as client_judge;
 use mirage_chat::{Client, ClientJudge, SignIn};
 use mirage_core::live::{KeySource, api_key};
@@ -54,7 +55,7 @@ struct Here<'a> {
 }
 
 #[async_trait]
-impl client_judge::Machine for Here<'_> {
+impl Machine for Here<'_> {
     fn api(&self, model: &str) -> Result<(), String> {
         self.models.check(model)
     }

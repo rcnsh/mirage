@@ -1194,7 +1194,8 @@ impl FakeClients {
 fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
     use mirage_app::backend::SignIn;
     use mirage_app::screens::run_sheet;
-    use mirage_app::ui::judge_pick::{self, Standing};
+    use mirage_app::ui::judge_pick;
+    use mirage_chat::choice::Walked;
     use mirage_model::Provider;
     const WHY: &str = "no Anthropic credentials: save an Anthropic API key in Settings › Accounts";
     let clients = FakeClients::default();
@@ -1222,8 +1223,8 @@ fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
     }
     assert_eq!(clients.sign_ins_asked(), [1, 1], "each once, in turn, since the API can't judge");
     // What the sheet's line and its Start go by.
-    let standing = |app: &App| judge_pick::standing(&app.rt.state, &app.rt.state.run_sheet.judge.choice());
-    let Standing::Cannot(refused) = standing(&app) else { panic!("{:?}", standing(&app)) };
+    let standing = |app: &App| judge_pick::walk(&app.rt.state, &app.rt.state.run_sheet.judge.choice());
+    let Walked::Refused(refused) = standing(&app) else { panic!("{:?}", standing(&app)) };
     assert!(refused.starts_with("nothing can judge: ") && refused.ends_with("Codex isn't signed in: run `codex login` in a terminal"), "{refused}");
 
     // Signed in, in a terminal: the sheet hears of it on its own.
@@ -1231,7 +1232,7 @@ fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
     for _ in 0..12 {
         tick(&mut app);
     }
-    assert_eq!(standing(&app), Standing::Judges(mirage_eval::judges::Judging { engine: mirage_eval::judges::JudgeEngine::ClaudeCode, model: "sonnet-5-5".into() }), "Start is back on");
+    assert_eq!(standing(&app), Walked::Chosen { engine: mirage_eval::judges::JudgeEngine::ClaudeCode, model: "sonnet-5-5".into() }, "Start is back on");
     let asked = clients.sign_ins_asked();
     assert!(asked[0] >= 2, "Claude Code was asked again: {asked:?}");
     // And once something can judge, nobody is asked any more.
