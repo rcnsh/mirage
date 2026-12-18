@@ -633,7 +633,8 @@ async fn a_session_id_in_the_path_reads_that_conversation() {
     }
     let empty = h.control(Method::GET, "/mirage/api/sessions//messages").send().await.unwrap();
     assert_eq!(empty.status(), 404);
-    assert_eq!(empty.json::<Value>().await.unwrap(), json!({"error": "no control route GET /mirage/api/sessions//messages"}));
+    // An empty segment names no session: the path is read without it, and is no route.
+    assert_eq!(empty.json::<Value>().await.unwrap(), json!({"error": "no control route GET /mirage/api/sessions/messages"}));
 }
 
 /// A conversation's rule a restart brings back is listed under its connection before the

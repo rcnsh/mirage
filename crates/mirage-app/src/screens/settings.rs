@@ -1,22 +1,27 @@
-//! Settings, in four tabs: General (the window, the menu bar, the `mirage` command, the
+//! Settings, in five tabs: General (the window, the menu bar, the `mirage` command, the
 //! environments folder), Gateway (ports, upstream, startup), Web (the live web, search and its
-//! key, the snapshot folder) and Models (the Anthropic key, eval defaults, the log folder). Each
-//! folder and key sits on the tab of what uses it. Saved to `~/.mirage/settings.toml`; keys go
-//! to the platform's credential store.
+//! key, the snapshot folder), Models (eval defaults, the log folder) and Accounts (what mirage
+//! reaches a model with: whether each client a chat can run on is signed in, and each provider's
+//! API key). Each folder sits on the tab of what uses it. Saved to `~/.mirage/settings.toml`; keys
+//! go to the platform's credential store, and a client's sign-in stays the client's.
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, Link, RadioGroup, RadioItem, RadioSurface, SegmentedControl, Switch, TextInput};
 
-use crate::backend::Backend;
 use crate::backend::change::Reaction;
+use crate::backend::{Backend, ChatClient, SignIn};
 use crate::cli_link::CliStatus;
 use mirage_core::SearchProvider;
 
-use crate::settings::{EvalSettings, Folders, KeyKind, KeySource, Keys, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, search_choice};
+use mirage_model::Provider;
+
+use crate::settings::{EvalSettings, Folders, KeyKind, KeySource, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, search_choice};
 use crate::state::State;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
-use crate::ui::model_picker::{self, ModelChoice};
+use crate::ui::judge_pick::{self, JudgePick};
+use crate::ui::model_picker;
+use mirage_eval::judges::JudgeEngine;
 
 const UPSTREAM: [&str; 2] = ["Shell default", "Custom URL"];
 
@@ -40,10 +45,11 @@ pub enum Tab {
     Gateway,
     Web,
     Models,
+    Accounts,
 }
 
 impl Choice for Tab {
-    const ALL: &'static [Tab] = &[Tab::General, Tab::Gateway, Tab::Web, Tab::Models];
+    const ALL: &'static [Tab] = &[Tab::General, Tab::Gateway, Tab::Web, Tab::Models, Tab::Accounts];
 
     fn label(self) -> &'static str {
         match self {
@@ -51,6 +57,7 @@ impl Choice for Tab {
             Tab::Gateway => "Gateway",
             Tab::Web => "Web",
             Tab::Models => "Models",
+            Tab::Accounts => "Accounts",
         }
     }
 }
@@ -63,6 +70,7 @@ impl Tab {
             Tab::Gateway => "gateway",
             Tab::Web => "web",
             Tab::Models => "models",
+            Tab::Accounts => "accounts",
         }
     }
 }
@@ -109,6 +117,39 @@ impl KeyState {
     }
 }
 
+/// What a client said of its sign-in, as Accounts shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientSignIn {
+    /// `None` until the client has answered; `Err` is why it couldn't say (not installed, too
+    /// old to be asked).
+    pub status: Option<Result<SignIn, String>>,
+    /// The client is being asked now.
+    pub checking: bool,
+    /// It was asked again while being asked: the answer on its way may be from before whatever
+    /// prompted that (the login shell's environment arriving, a sign-in just made), so it is
+    /// asked once more when that answer lands.
+    pub again: bool,
+}
+
+impl ClientSignIn {
+    /// The client said it isn't signed in: a chat on it would fail.
+    pub fn signed_out(&self) -> bool {
+        self.status == Some(Ok(SignIn::Out))
+    }
+}
+
+/// The command that signs `client` in, for a person to run in a terminal: a sign-in opens a
+/// browser and may ask for a code, which a client does in a terminal of its own.
+pub fn sign_in_command(client: ChatClient) -> &'static str {
+    match client {
+        ChatClient::ClaudeCode => mirage_chat::claude_code::SIGN_IN,
+        ChatClient::Codex => mirage_chat::codex::SIGN_IN,
+    }
+}
+
+/// How long a Copy button reads "Copied", in ticks.
+const COPIED_TICKS: u64 = 2;
+
 pub struct SettingsScreen {
     /// The tab showing; kept while the app runs, so Settings reopens where it was left.
     pub tab: Tab,
@@ -122,6 +163,9 @@ pub struct SettingsScreen {
     pub proxy_port: TextEdit,
     pub upstream_custom: bool,
     pub upstream: TextEdit,
+    /// The OpenAI upstream; empty means the default ([`SettingsScreen::shell_openai_upstream`],
+    /// else OpenAI's own hosts).
+    pub openai_upstream: TextEdit,
     pub start_on_open: bool,
     pub record: bool,
     /// The chosen search (one that needs a key applies once its key is set).
@@ -129,7 +173,8 @@ pub struct SettingsScreen {
     pub environments: TextEdit,
     pub snapshots: TextEdit,
     pub logs: TextEdit,
-    pub judge: ModelChoice,
+    /// The judge: what its verdicts go through, and each engine's model.
+    pub judge: JudgePick,
     pub epochs: TextEdit,
     pub max_connections: TextEdit,
     /// What is typed in each key's field, by [`KeyKind::index`].
@@ -158,6 +203,17 @@ pub struct SettingsScreen {
     pub default_folders: Option<Folders>,
     /// Where the shell default sends requests.
     pub shell_upstream: String,
+    /// Where an empty OpenAI upstream sends OpenAI API requests with an API key when the shell
+    /// names one (`OPENAI_BASE_URL`); `None` when each goes to OpenAI's own host for its sign-in,
+    /// as a ChatGPT sign-in's do either way.
+    pub shell_openai_upstream: Option<String>,
+    /// The providers whose models can't be called now, each with why (`Backend::uncredentialed`):
+    /// its key's row says so.
+    pub uncredentialed: Vec<(Provider, String)>,
+    /// Each client's sign-in, in [`ChatClient::ALL`]'s order.
+    pub sign_ins: [ClientSignIn; ChatClient::ALL.len()],
+    /// The client whose sign-in command was just copied, and the tick it was.
+    pub sign_in_copied: Option<(ChatClient, u64)>,
 }
 
 impl SettingsScreen {
@@ -173,13 +229,14 @@ impl SettingsScreen {
             proxy_port: TextEdit::new(""),
             upstream_custom: false,
             upstream: TextEdit::new(""),
+            openai_upstream: TextEdit::new(""),
             start_on_open: true,
             record: true,
             search: SearchProvider::Keyless,
             environments: TextEdit::new(""),
             snapshots: TextEdit::new(""),
             logs: TextEdit::new(""),
-            judge: ModelChoice::default(),
+            judge: JudgePick::default(),
             epochs: TextEdit::new(""),
             max_connections: TextEdit::new(""),
             key_edits: KeyKind::ALL.map(|_| TextEdit::new("")),
@@ -197,6 +254,10 @@ impl SettingsScreen {
             cli_busy: false,
             default_folders: None,
             shell_upstream: String::new(),
+            shell_openai_upstream: None,
+            uncredentialed: Vec::new(),
+            sign_ins: Default::default(),
+            sign_in_copied: None,
         };
         screen.fill(s);
         screen
@@ -212,15 +273,25 @@ impl SettingsScreen {
         self.proxy_port = TextEdit::new(s.gateway.proxy_port.to_string());
         self.upstream_custom = !s.gateway.upstream.trim().is_empty();
         self.upstream = TextEdit::new(s.gateway.upstream.clone());
+        self.openai_upstream = TextEdit::new(s.gateway.openai_upstream.clone());
         self.start_on_open = s.gateway.start_on_open;
         self.record = s.web.record;
         self.search = s.web.search;
         self.environments = TextEdit::new(s.folders.environments.clone());
         self.snapshots = TextEdit::new(s.folders.snapshots.clone());
         self.logs = TextEdit::new(s.folders.logs.clone());
-        self.judge = ModelChoice::new(s.evals.judge.clone());
+        self.judge = JudgePick::of(&s.evals.judge_choice());
         self.epochs = TextEdit::new(s.evals.epochs.to_string());
         self.max_connections = TextEdit::new(s.evals.max_connections.to_string());
+    }
+
+    /// What `client` said of its sign-in.
+    pub fn sign_in(&self, client: ChatClient) -> &ClientSignIn {
+        &self.sign_ins[ChatClient::ALL.iter().position(|c| *c == client).unwrap_or_default()]
+    }
+
+    pub fn sign_in_mut(&mut self, client: ChatClient) -> &mut ClientSignIn {
+        &mut self.sign_ins[ChatClient::ALL.iter().position(|c| *c == client).unwrap_or_default()]
     }
 
     /// The settings the form says, or the first value that doesn't make sense.
@@ -229,7 +300,7 @@ impl SettingsScreen {
         s.general.on_close = self.on_close;
         s.general.dock_while_closed = self.dock_while_closed;
         s.general.open_at_login = self.open_at_login;
-        (s.gateway.port, s.gateway.proxy_port, s.gateway.upstream) = self.gateway_fields()?;
+        (s.gateway.port, s.gateway.proxy_port, s.gateway.upstream, s.gateway.openai_upstream) = self.gateway_fields()?;
         s.gateway.start_on_open = self.start_on_open;
         s.web.record = self.record;
         s.web.search = self.search;
@@ -240,18 +311,19 @@ impl SettingsScreen {
         Ok(s)
     }
 
-    /// Whether a value on `tab` doesn't make sense. Only General and Web have none that can be
-    /// wrong.
+    /// Whether a value on `tab` doesn't make sense. Only Gateway and Models have text that can
+    /// be wrong.
     pub fn wrong_on(&self, tab: Tab) -> bool {
         match tab {
             Tab::Gateway => self.gateway_fields().is_err(),
             Tab::Models => self.eval_fields().is_err(),
-            Tab::General | Tab::Web => false,
+            Tab::General | Tab::Web | Tab::Accounts => false,
         }
     }
 
-    /// The Gateway tab's text: the gateway port, the proxy port and the upstream.
-    fn gateway_fields(&self) -> Result<(u16, u16, String), String> {
+    /// The Gateway tab's text: the gateway port, the proxy port, the upstream and the OpenAI
+    /// upstream.
+    fn gateway_fields(&self) -> Result<(u16, u16, String, String), String> {
         let port = |what: &str, t: &TextEdit, zero_ok: bool| -> Result<u16, String> {
             let p: u16 = t.text.trim().parse().map_err(|_| format!("the {what} must be a number from 1 to 65535"))?;
             if p == 0 && !zero_ok {
@@ -268,18 +340,20 @@ impl SettingsScreen {
         if self.upstream_custom && upstream.is_empty() {
             return Err("give the custom upstream's URL, or pick Shell default".into());
         }
-        check_upstream(&upstream)?;
-        Ok((gateway, proxy, upstream))
+        check_upstream("upstream", &upstream)?;
+        let openai = self.openai_upstream.text.trim().trim_end_matches('/').to_owned();
+        check_upstream("OpenAI upstream", &openai)?;
+        Ok((gateway, proxy, upstream, openai))
     }
 
     /// The Models tab's eval defaults.
     fn eval_fields(&self) -> Result<EvalSettings, String> {
-        let judge = self.judge.slug();
-        Ok(EvalSettings {
-            judge: if judge.is_empty() { EvalSettings::default().judge } else { judge.to_owned() },
+        let fields = EvalSettings {
             epochs: self.epochs.text.trim().parse().ok().filter(|e| (1..=100).contains(e)).ok_or("default epochs must be from 1 to 100")?,
             max_connections: self.max_connections.text.trim().parse().ok().filter(|c| (1..=64).contains(c)).ok_or("concurrent calls must be from 1 to 64")?,
-        })
+            ..EvalSettings::default()
+        };
+        Ok(fields.with_judge(self.judge.choice()))
     }
 
     pub fn dirty(&self) -> bool {
@@ -287,12 +361,16 @@ impl SettingsScreen {
     }
 }
 
-/// What the engine knows that the form shows: key presence, default folders, the shell's upstream.
+/// What the engine knows that the form shows: key presence, which providers have no credentials,
+/// default folders, the shell's upstreams.
 pub fn refresh_from(screen: &mut SettingsScreen, b: &Backend) {
     let keys = b.keys();
     screen.keys = KeyState::of(&keys);
+    screen.uncredentialed = b.uncredentialed();
     screen.default_folders = Some(Settings::default().folders(b.repo(), b.home()));
-    screen.shell_upstream = mirage_gateway::home::default_upstream(&b.env(), screen.saved.gateway.port);
+    let env = b.env();
+    screen.shell_upstream = mirage_gateway::home::default_upstream(&env, screen.saved.gateway.port);
+    screen.shell_openai_upstream = mirage_gateway::home::default_openai_upstream(&env, screen.saved.gateway.port).map(|shell| shell.url().to_owned());
 }
 
 /// Entering the screen: the saved settings (unless the form has edits) and what the engine knows.
@@ -309,6 +387,78 @@ pub fn load(s: &mut State) {
     s.settings.cli_message = None;
     read_cli(s);
     crate::ui::model_picker::ensure(s);
+    showing(s);
+}
+
+/// A tab came into view. Accounts asks each client again: a sign-in changes in a terminal,
+/// where mirage hears nothing of it. Models asks each for the models it offers, which that
+/// client's judge is picked from, and for its sign-in only where the judge turns on it
+/// ([`judge_pick::ask`]).
+fn showing(s: &mut State) {
+    if s.settings.tab == Tab::Accounts {
+        check_sign_ins(s);
+    }
+    if s.settings.tab == Tab::Models {
+        let judge = s.settings.judge.choice();
+        judge_pick::ask(s, &judge);
+        for client in ChatClient::ALL {
+            if s.models.client(client).list.is_none() || s.models.client(client).failed() {
+                model_picker::load_client(s, client);
+            }
+        }
+    }
+}
+
+/// Asks every client whether it is signed in.
+pub fn check_sign_ins(s: &mut State) {
+    for client in ChatClient::ALL {
+        check_sign_in(s, client);
+    }
+}
+
+/// Asks `client` whether it is signed in, one asking at a time: each runs the client's
+/// program, which one that hangs holds for its whole wait. Asked while it is being asked, it is
+/// asked once more when that answer lands, since that answer may be from before the reason for
+/// asking again. What it said before shows until it answers.
+pub fn check_sign_in(s: &mut State, client: ChatClient) {
+    if s.bridge.is_none() {
+        return;
+    }
+    let asked = s.settings.sign_in_mut(client);
+    if asked.checking {
+        asked.again = true;
+        return;
+    }
+    asked.checking = true;
+    s.net(
+        move |b| b.client_sign_in(client),
+        move |s, _, r| {
+            let again = std::mem::take(&mut s.settings.sign_in_mut(client).again);
+            *s.settings.sign_in_mut(client) = ClientSignIn { status: Some(r), checking: false, again: false };
+            if again {
+                check_sign_in(s, client);
+            }
+        },
+    );
+}
+
+/// Forgets a Copy button's "Copied" once its moment is over. True when it did, so the view is
+/// drawn again: nothing else on this screen changes with the clock.
+pub fn forget_copied(s: &mut State) -> bool {
+    let over = s.settings.sign_in_copied.is_some_and(|(_, tick)| s.tick > tick + COPIED_TICKS);
+    if over {
+        s.settings.sign_in_copied = None;
+    }
+    over
+}
+
+/// Copies the command that signs `client` in.
+fn copy_sign_in(s: &mut State, client: ChatClient) {
+    // Scenes and tests have no engine, and leave the clipboard alone.
+    if s.bridge.is_some() {
+        crate::tray::copy(sign_in_command(client));
+    }
+    s.settings.sign_in_copied = Some((client, s.tick));
 }
 
 fn read_cli(s: &mut State) {
@@ -398,10 +548,18 @@ fn toggled(s: &mut State) {
     w.gateway.start_on_open = f.start_on_open;
     w.web.record = f.record;
     w.web.search = f.search;
+    w.evals.judge_with = f.judge.with;
     if !f.upstream_custom {
         w.gateway.upstream.clear();
     }
     push(s);
+}
+
+/// Judge with was picked: it applies as a switch does, and the clients the new choice turns on are asked.
+fn judge_with_picked(s: &mut State) {
+    toggled(s);
+    let judge = s.settings.judge.choice();
+    judge_pick::ask(s, &judge);
 }
 
 /// The form's text, if it makes sense, becomes the target.
@@ -527,7 +685,7 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
     s.net(
         move |b| b.set_key(kind, (!remove).then_some(value.as_str())),
         move |s, _, r| {
-            if kind == KeyKind::Anthropic && r.is_ok() {
+            if kind.model().is_some() && r.is_ok() {
                 // Another key can use other models; a fetch on the old key is dropped when it lands.
                 crate::ui::model_picker::reload(s);
             }
@@ -567,6 +725,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         Tab::Gateway => gateway(f, k),
         Tab::Web => web(f, k),
         Tab::Models => models(s, k, layer),
+        Tab::Accounts => accounts(s, k),
     };
     let body = col().key(format!("settings-{}", f.tab.slug())).w_full().max_w(760.0).padding(16.0).gap(22.0).children(sections);
     view.child(col().key("settings-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
@@ -581,6 +740,7 @@ pub fn pick_tab(s: &mut State, tab: Tab) {
         leave(s);
         if !s.settings.wrong_on(s.settings.tab) {
             s.settings.tab = tab;
+            showing(s);
         }
     }
 }
@@ -750,7 +910,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     let resolved = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| f.shell_upstream.clone());
     let mut upstream = col().w_full().child(setting(
         k,
-        "Send requests on to",
+        "Send Anthropic API requests on to",
         resolved,
         SegmentedControl::new(&UPSTREAM, Some(usize::from(f.upstream_custom)))
             .label("Upstream")
@@ -776,24 +936,56 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
             ),
         );
     }
+    let openai = setting(
+        k,
+        "Send OpenAI API requests on to",
+        Some(openai_upstream_detail(f)),
+        input(k, "settings-openai-upstream", "OpenAI upstream", &f.openai_upstream, OPENAI_UPSTREAM_EXAMPLE.into(), 240.0, |s| &mut s.settings.openai_upstream),
+    );
     let start = setting(
         k,
         "Start the gateway when Mirage opens",
         None,
         switch(k, f.start_on_open, "Start the gateway when Mirage opens", "settings-start-on-open", |s| s.settings.start_on_open = !s.settings.start_on_open),
     );
-    vec![section(k, "Ports", None, ports), section(k, "Upstream", None, vec![upstream]), section(k, "Startup", None, vec![start])]
+    let upstream_note = "Where the gateway sends what it doesn't answer itself: Anthropic API requests to the first, and OpenAI API requests (Codex's among them) to the second.";
+    vec![section(k, "Ports", None, ports), section(k, "Upstream", Some(upstream_note), vec![upstream, openai]), section(k, "Startup", None, vec![start])]
+}
+
+/// What the OpenAI upstream's field shows while it is empty: the form a URL there takes.
+const OPENAI_UPSTREAM_EXAMPLE: &str = "https://api.openai.com/v1";
+
+/// What the OpenAI upstream's field means now, under it. A URL there takes every OpenAI request.
+/// Empty, a ChatGPT sign-in's go to chatgpt.com whatever the shell says, and an API key's to the
+/// shell's `OPENAI_BASE_URL` when it names one, else to api.openai.com.
+fn openai_upstream_detail(f: &SettingsScreen) -> String {
+    let form = "A base URL ending /v1.";
+    match &f.shell_openai_upstream {
+        _ if !f.openai_upstream.text.trim().is_empty() => format!("{form} Every OpenAI request goes here, a ChatGPT sign-in's too. Empty uses the default."),
+        Some(shell) => format!("{form} Empty sends an API key's requests to your shell's OPENAI_BASE_URL, now {shell}, and a ChatGPT sign-in's to chatgpt.com."),
+        None => format!("{form} Empty uses OpenAI's own hosts: chatgpt.com for a ChatGPT sign-in, api.openai.com for an API key."),
+    }
+}
+
+/// Where a key stands, beside its title. A model provider's key that isn't saved still has the
+/// shell's credentials to fall back on, so its row says which of the two is in use, or that
+/// there is neither.
+fn key_status(f: &SettingsScreen, kind: KeyKind) -> String {
+    let set = f.keys.set(kind);
+    match (kind.model(), kind.env_var()) {
+        (_, Some(var)) if set && f.keys.from_env(kind) => format!("from {var}"),
+        _ if set => "saved".into(),
+        (Some(key), _) if f.uncredentialed.iter().any(|(p, _)| *p == key.provider) => "not set · no credentials in your shell either".into(),
+        (Some(_), _) => "not set · using your shell's credentials".into(),
+        (None, _) => "not set".into(),
+    }
 }
 
 fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
     let (set, key, from_env) = (f.keys.set(kind), kind.slug(), f.keys.from_env(kind));
     let edit = &f.key_edits[kind.index()];
-    let status = match (set, kind.env_var()) {
-        (true, Some(var)) if from_env => format!("from {var}"),
-        (true, _) => "saved".into(),
-        (false, _) => "not set".into(),
-    };
-    col().w_full().gap(4.0).child(row().gap(8.0).items_center().child(ui::label(k, kind.title())).child(ui::faint(k, status))).child(
+    let status = key_status(f, kind);
+    col().w_full().gap(4.0).child(row().gap(8.0).items_center().child(ui::label(k, kind.title())).child(ui::faint(k, status).key(format!("settings-{key}-status")))).child(
         row()
             .w_full()
             .gap(8.0)
@@ -802,7 +994,8 @@ fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
                 col().grow(1.0).shrink().child(
                     TextInput::new(edit)
                         .secure()
-                        .placeholder(if set { "Paste a new key to replace it" } else { "Paste the key" })
+                        .label(kind.title())
+                        .placeholder(if set { "Paste a new key to replace it" } else { kind.placeholder() })
                         .on_edit(move |s: &mut State| key_edit(&mut s.settings, kind))
                         .build(k)
                         .key(format!("settings-{key}-key")),
@@ -831,8 +1024,9 @@ fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
             .min_h(24.0);
         b = b.child(row().gap(6.0).items_center().child(get).child(ui::faint(k, note)));
     }
-    // One credential store problem covers every key; a tab shows at most one key block, so each says it.
-    if let Some(e) = &f.keys.error {
+    // One credential store problem covers every key, so on a tab with several key blocks (the
+    // model providers') only the first says it.
+    if let Some(e) = f.keys.error.as_ref().filter(|_| kind.model().is_none_or(|key| key.kind == MODEL_KEYS[0].kind)) {
         b = b.child(ui::warning(k, e));
     }
     if let Some((_, m)) = f.key_message.as_ref().filter(|(of, _)| *of == kind) {
@@ -891,19 +1085,31 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
 
 fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     let f = &s.settings;
-    let key = col().w_full().gap(8.0).py(10.0).child(key_block(f, k, KeyKind::Anthropic)).child(
-        text("Chats, evals and judging use it. Without one, they use the shell's ANTHROPIC_* credentials. Claude Code turns use Claude Code's own login.")
-            .font(k.ty.text_small)
-            .color(k.c.text_faint)
-            .wrap(),
-    );
+    // One judge grades a run or a chat: the engine picked here, with that engine's model below.
+    // Four choices are too wide to sit beside their words, so the control has a line of its own under them.
+    let with = col()
+        .w_full()
+        .py(10.0)
+        .gap(8.0)
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(text("Judge with").font(k.ty.ui).color(k.c.text_base))
+                .child(text("Automatic: the API when the judge's provider has a key, else Claude Code, else Codex, whichever is signed in.").font(k.ty.text_small).color(k.c.text_faint).wrap()),
+        )
+        .child(row().w(440.0).child(judge_pick::with_control(k, &f.judge, "settings-judge-with", |s| &mut s.settings.judge, judge_with_picked)))
+        .child(judge_pick::line_el(s, k, &f.judge.choice(), None, "settings-judge-line"));
+    let model = |layer: &mut Vec<El>, engine: JudgeEngine, title: &str, detail: &str, key: &str| {
+        setting(k, title, Some(detail.into()), col().w(240.0).child(judge_pick::model(s, k, layer, key, &f.judge, engine, |s| &mut s.settings.judge, apply, apply)))
+    };
+    let judge = vec![
+        with,
+        model(layer, JudgeEngine::Api, "On the API", "Mirage's own call on a key: the request holds the judge's prompt and nothing else.", "settings-judge"),
+        model(layer, JudgeEngine::ClaudeCode, "Through Claude Code", "On Claude Code's sign-in, one run of it per verdict. Claude Code adds its own context to each.", "settings-judge-claude-code"),
+        model(layer, JudgeEngine::Codex, "Through Codex", "On Codex's sign-in, one run of it per verdict. Codex adds its own context to each.", "settings-judge-codex"),
+    ];
     let evals = vec![
-        setting(
-            k,
-            "Judge model",
-            Some("Grades runs and chats. A run can pick another.".into()),
-            col().w(240.0).child(model_picker::picker(s, k, layer, "settings-judge", "Judge model", &f.judge, |s| Some(&mut s.settings.judge), apply, apply)),
-        ),
         setting(k, "Epochs", Some("How many times a run repeats each variant.".into()), input(k, "settings-epochs", "Default epochs", &f.epochs, "1".into(), 72.0, |s| &mut s.settings.epochs)),
         setting(
             k,
@@ -916,7 +1122,75 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         ),
     ];
     let logs = folder(k, "settings-logs", "Log folder", "Where runs write their .eval logs.", &f.logs, default_folder(f, |d| &d.logs), |s| &mut s.settings.logs);
-    vec![section(k, "Anthropic API key", None, vec![key]), section(k, "Eval defaults", None, evals), section(k, "Logs", None, vec![logs])]
+    let judge_note = "Grades runs and chats. A run can pick another. Results judged through a client are kept apart from the API's, since the client adds to what the judge reads.";
+    vec![section(k, "Judge", Some(judge_note), judge), section(k, "Eval defaults", None, evals), section(k, "Logs", None, vec![logs])]
+}
+
+/// What a client said of its sign-in, in a line, and whether the line is a problem to act on.
+pub fn sign_in_line(asked: &ClientSignIn, client: ChatClient) -> (String, bool) {
+    match &asked.status {
+        None if asked.checking => ("Checking…".to_owned(), false),
+        None => ("Not checked yet".to_owned(), false),
+        Some(Ok(SignIn::In { with: Some(how) })) => (format!("Signed in with {how}"), false),
+        Some(Ok(SignIn::In { with: None })) => ("Signed in".to_owned(), false),
+        Some(Ok(SignIn::Out)) => ("Not signed in. Run this in a terminal, then check again:".to_owned(), true),
+        Some(Err(why)) => (format!("Couldn't ask {}: {}", client.label(), ui::clip(why, 120)), true),
+    }
+}
+
+/// One client a chat can run on: whether it is signed in, as it says itself, with the command
+/// that signs it in when it isn't.
+fn client_row(s: &State, k: &Kit, client: ChatClient) -> El {
+    let (f, slug) = (&s.settings, client.label().to_lowercase().replace(' ', "-"));
+    let asked = f.sign_in(client);
+    let (line, problem) = sign_in_line(asked, client);
+    let status = text(line).font(k.ty.text_small).color(if problem { k.c.text_base } else { k.c.text_faint }).wrap().key(format!("settings-{slug}-sign-in"));
+    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(text(client.label()).font(k.ty.ui).color(k.c.text_base)).child(status);
+    let mut controls = row().gap(8.0).items_center();
+    if asked.signed_out() {
+        words = words.child(ui::mono(k, sign_in_command(client)).key(format!("settings-{slug}-command")));
+        let copied = f.sign_in_copied.is_some_and(|(of, _)| of == client);
+        controls = controls.child(
+            Button::new(if copied { "Copied" } else { "Copy command" })
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |s: &mut State| copy_sign_in(s, client))
+                .build(k)
+                .key(format!("settings-{slug}-copy")),
+        );
+    }
+    controls = controls.child(
+        Button::new(if asked.checking { "Checking…" } else { "Check again" })
+            .variant(ButtonVariant::Ghost)
+            .disabled(asked.checking)
+            .on_press(move |s: &mut State| check_sign_in(s, client))
+            .build(k)
+            .key(format!("settings-{slug}-check")),
+    );
+    row().w_full().gap(16.0).items_center().py(10.0).child(words).child(controls)
+}
+
+/// Accounts: what mirage reaches a model with. A chat on a client's engine runs on that
+/// client's own sign-in, which the client answers for; everything mirage calls itself (the API
+/// engine, runs, the judge) goes with a provider's API key.
+fn accounts(s: &State, k: &Kit) -> Vec<El> {
+    let f = &s.settings;
+    let clients: Vec<El> = ChatClient::ALL.iter().map(|client| client_row(s, k, *client)).collect();
+    // One block per provider, each saying what its key is for and what happens without it. A
+    // provider with neither a key nor the shell's credentials says so as a warning: its models
+    // fail when called, while the other provider's go on working.
+    let keys: Vec<El> = MODEL_KEYS
+        .iter()
+        .map(|key| {
+            let mut block = col().w_full().gap(8.0).py(10.0).child(key_block(f, k, key.kind)).child(text(key.note()).font(k.ty.text_small).color(k.c.text_faint).wrap());
+            if let Some((_, why)) = f.uncredentialed.iter().find(|(p, _)| *p == key.provider) {
+                block = block.child(col().w_full().key(format!("settings-{}-missing", key.slug)).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
+            }
+            block
+        })
+        .collect();
+    let clients_note = "A chat on the Claude Code or Codex engine runs on that client's own sign-in. Mirage asks the client whether it is signed in, and never reads the sign-in.";
+    let keys_note = "For the models Mirage calls itself: the API engine, runs and the judge. One per provider. A model's name says whose it is: sonnet-5-5 is Anthropic's, gpt-6-luna OpenAI's.";
+    vec![section(k, "Clients", Some(clients_note), clients), section(k, "API keys", Some(keys_note), keys)]
 }
 
 #[cfg(test)]
@@ -949,5 +1223,23 @@ mod tests {
         assert_eq!(f.form().unwrap().gateway.upstream, "http://127.0.0.1:1");
         f.epochs = TextEdit::new("0");
         assert!(f.form().is_err());
+    }
+
+    /// A client's row says what the client said, and only a sign-in to make or a client that
+    /// couldn't be asked is a problem to act on.
+    #[test]
+    fn a_clients_line_says_what_it_said_of_its_sign_in() {
+        let line = |status, checking| sign_in_line(&ClientSignIn { status, checking, again: false }, ChatClient::Codex);
+        assert_eq!(line(None, true), ("Checking…".to_owned(), false));
+        assert_eq!(line(None, false), ("Not checked yet".to_owned(), false));
+        assert_eq!(line(Some(Ok(SignIn::In { with: Some("ChatGPT".into()) })), false), ("Signed in with ChatGPT".to_owned(), false));
+        // What it said before shows while it is asked again.
+        assert_eq!(line(Some(Ok(SignIn::In { with: None })), true), ("Signed in".to_owned(), false));
+        assert_eq!(line(Some(Ok(SignIn::Out)), false), ("Not signed in. Run this in a terminal, then check again:".to_owned(), true));
+        assert_eq!(line(Some(Err("no `codex` on PATH".into())), false), ("Couldn't ask Codex: no `codex` on PATH".to_owned(), true));
+        assert_eq!(ChatClient::ALL.map(sign_in_command), ["claude auth login", "codex login"]);
+        let mut f = SettingsScreen::new(&Settings::default());
+        f.sign_in_mut(ChatClient::Codex).status = Some(Ok(SignIn::Out));
+        assert!(f.sign_in(ChatClient::Codex).signed_out() && !f.sign_in(ChatClient::ClaudeCode).signed_out());
     }
 }

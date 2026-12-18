@@ -5,7 +5,9 @@
 //! environment to a connection or one conversation, and read what that conversation says and
 //! fetches. The session under test never gets these tools. Every tool started on a connection that
 //! is under test is refused (the gateway answers `X-Mirage-Caller` with a 403, and the file tools
-//! ask it first), since it would show the test's setup to the model being tested.
+//! ask it first), since it would show the test's setup to the model being tested. The connection
+//! is read from the variables the caller's client passed on ([`own_connections`]), whichever API
+//! that client speaks.
 //!
 //! The protocol is MCP revision 2026-07-28 on the stdio transport: one JSON-RPC message per line,
 //! no handshake. Each request names its protocol version and client capabilities in `_meta` and is
@@ -64,37 +66,68 @@ fn library_dir() -> PathBuf {
     mirage_gateway::home::mirage_home(&process_env()).join("environments")
 }
 
-/// The connection this process runs on, from its base URL's path or the session header its
-/// client set, if either names one.
-fn own_connection() -> Option<String> {
-    if let Some(name) = std::env::var("ANTHROPIC_BASE_URL").ok().and_then(|u| mirage_gateway::clientenv::connection_in_url(&u)) {
-        return Some(name);
+/// The variables that hold the URL a client reaches the gateway by, which it passes on to the
+/// MCP servers it starts: mirage's own first (`mirage claude` and `mirage codex` set it, whichever
+/// API the client speaks), then each API's base URL.
+const GATEWAY_VARIABLES: [&str; 3] = [clientenv::CONNECTION_VARIABLE, "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"];
+
+/// The connections this process's variables say it runs on: those its gateway URLs name in their
+/// path, then the session header its client set. One name is the connection; none is no
+/// connection named.
+fn own_connections() -> Vec<String> {
+    let in_urls = GATEWAY_VARIABLES.iter().filter_map(|var| std::env::var(var).ok()).filter_map(|url| clientenv::connection_in_url(&url));
+    let in_header = std::env::var("ANTHROPIC_CUSTOM_HEADERS").ok().and_then(|headers| {
+        headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim().eq_ignore_ascii_case(mirage_gateway::SESSION_HEADER).then(|| value.trim().to_string()).filter(|v| !v.is_empty())
+        })
+    });
+    let mut names: Vec<String> = Vec::new();
+    for name in in_urls.chain(in_header) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
     }
-    let headers = std::env::var("ANTHROPIC_CUSTOM_HEADERS").ok()?;
-    headers.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim().eq_ignore_ascii_case(mirage_gateway::SESSION_HEADER).then(|| value.trim().to_string()).filter(|v| !v.is_empty())
-    })
+    names
 }
 
-/// Whether this process's own model calls go through the gateway at `gateway_url`: its
-/// `ANTHROPIC_BASE_URL` (which a client passes on to the MCP servers it starts) is that gateway.
+/// Whether this process's own model calls go through the gateway at `gateway_url`: one of its
+/// gateway variables is that gateway.
 fn through_gateway(gateway_url: &str) -> bool {
-    let Ok(base) = std::env::var("ANTHROPIC_BASE_URL") else { return false };
     let split = |u: &str| mirage_core::urls::urlsplit(u.trim(), "").ok().map(|p| (p.hostname(), p.port().ok().flatten()));
-    let (Some((bh, bp)), Some((gh, gp))) = (split(&base), split(gateway_url)) else { return false };
+    let Some((gh, gp)) = split(gateway_url) else { return false };
     let loopback = |h: &Option<String>| mirage_gateway::clientenv::is_loopback(h.as_deref());
-    bp == gp && (bh == gh || (loopback(&bh) && loopback(&gh)))
+    GATEWAY_VARIABLES.iter().filter_map(|var| std::env::var(var).ok()).filter_map(|base| split(&base)).any(|(bh, bp)| bp == gp && (bh == gh || (loopback(&bh) && loopback(&gh))))
+}
+
+/// Why no tool may run for this process, if none may: the gateway couldn't tell it from the
+/// session under test.
+fn refusal(connections: &[String], through_gateway: bool) -> Option<String> {
+    match connections {
+        // Its own model calls go through the gateway, yet it names no connection: it may be the
+        // session under test (armed for everyone, or by its conversation id).
+        [] if through_gateway => Some(
+            "refused: this agent's own model calls go through mirage's gateway without a connection name, so it may be the session under test. Run the operator from a client that doesn't use the gateway, or give its client a connection (mirage gateway env --session <name>)."
+                .into(),
+        ),
+        [] | [_] => None,
+        // A variable left from another connection: which one this process is on can't be told,
+        // and asking about either could clear a caller that is under test on the other.
+        several => Some(format!(
+            "refused: this agent's variables ({}) name more than one connection ({}), so mirage can't tell which it runs on, and it may be the session under test. Start its client with one of them.",
+            GATEWAY_VARIABLES.join(", "),
+            several.join(", ")
+        )),
+    }
 }
 
 struct Server {
     dir: PathBuf,
     gateway_url: String,
     caller: Option<String>,
-    /// Its own model calls go through the gateway, yet it names no connection: it may be the
-    /// session under test (armed for everyone, or by its conversation id), and the gateway
-    /// can't tell, so every tool is refused.
-    unnamed_client: bool,
+    /// Why every tool is refused, when the caller can't be told from the session under test
+    /// ([`refusal`]).
+    refused: Option<String>,
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -269,8 +302,8 @@ impl Server {
     async fn call(&self, name: &str, a: &Map<String, Value>) -> Result<Value, String> {
         // The file tools never reach the gateway, so ask it first whether this caller is under
         // test; with no answer, a caller on a connection is refused rather than trusted.
-        if self.unnamed_client {
-            return Err("refused: this agent's own model calls go through mirage's gateway without a connection name, so it may be the session under test. Run the operator from a client that doesn't use the gateway, or give its client a connection (mirage gateway env --session <name>).".into());
+        if let Some(refused) = &self.refused {
+            return Err(refused.clone());
         }
         if self.caller.is_some() {
             self.gateway(Method::GET, "status", None).await?;
@@ -494,9 +527,9 @@ fn unversioned(method: &str, msg: &Value) -> Value {
 
 /// `mirage mcp`: serve the operator tools on stdin and stdout until stdin closes.
 pub async fn serve(dir: Option<&Path>, gateway_url: &str) -> CliResult {
-    let caller = own_connection();
-    let unnamed_client = caller.is_none() && through_gateway(gateway_url);
-    let server = Server { dir: dir.map_or_else(library_dir, Path::to_path_buf), gateway_url: gateway_url.to_string(), caller, unnamed_client };
+    let connections = own_connections();
+    let refused = refusal(&connections, through_gateway(gateway_url));
+    let server = Server { dir: dir.map_or_else(library_dir, Path::to_path_buf), gateway_url: gateway_url.to_string(), caller: connections.into_iter().next(), refused };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {

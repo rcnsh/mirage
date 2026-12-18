@@ -27,16 +27,18 @@ pub fn scorer_digest() -> String {
     hex::encode(h.finalize())
 }
 
-/// The generation config `model` (any form `mirage_model::names` takes) is sent, as provenance records it: the
-/// request without its messages, system prompt, tools, metadata and streaming.
+/// The generation config `model` (any form `mirage_model::names` takes) is sent, as provenance records it: what
+/// its provider's client sends, without the conversation, the tools, metadata and streaming
+/// ([`Request::generation`]). A Claude model's is the Messages API's fields (`max_tokens`, `thinking`); a GPT
+/// model's the Responses API's (`store`, `include`, `reasoning`).
 pub fn generation(model: &str) -> Value {
-    let mut request = serde_json::to_value(Request::for_model(model)).unwrap_or(Value::Null);
-    if let Some(map) = request.as_object_mut() {
-        for key in ["messages", "system", "tools", "metadata", "stream"] {
-            map.remove(key);
-        }
-    }
-    request
+    Request::for_model(model).generation()
+}
+
+/// The generation config a judge named `model` is sent, for a log's provenance; null for a judge that runs
+/// through a client (`judge`'s origin), which generates with the client's own settings and takes none of these.
+pub fn judge_generation(judge: &mirage_model::ModelProvenance, model: &str) -> Value {
+    if judge.origin.is_client() { Value::Null } else { generation(model) }
 }
 
 /// The scorer as provenance names it: [`SCORER`] and the judge prompt's digest ([`scorer_digest`]), which
@@ -45,15 +47,17 @@ pub fn scorer_provenance() -> Value {
     json!({"name": SCORER, "prompt_digest": scorer_digest()})
 }
 
-/// What a run records about where its inputs came from: each client's origin (never credentials), the engine,
-/// the generation config each model is sent, the scorer's version, the recorded web, and the caller's own notes.
+/// What a run records about where its inputs came from: where the subject's and the judge's calls go (the client
+/// each model's provider has, never credentials), the engine, the generation config each model is sent, the
+/// scorer's version, the recorded web, and the caller's own notes.
 fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps) -> Value {
+    let judge = deps.judge.provenance_for(&options.judge);
     let mut out = Map::from_iter([
-        ("subject".to_owned(), serde_json::to_value(deps.model.provenance()).unwrap_or(Value::Null)),
-        ("judge".to_owned(), serde_json::to_value(deps.judge.provenance()).unwrap_or(Value::Null)),
+        ("subject".to_owned(), serde_json::to_value(deps.model.provenance_for(&options.model)).unwrap_or(Value::Null)),
+        ("judge".to_owned(), serde_json::to_value(&judge).unwrap_or(Value::Null)),
         ("engine".to_owned(), Value::from(crate::turn::DIRECT)),
         ("generation".to_owned(), generation(&options.model)),
-        ("judge_generation".to_owned(), generation(&options.judge)),
+        ("judge_generation".to_owned(), judge_generation(&judge, &options.judge)),
         ("max_model_calls".to_owned(), Value::from(options.max_model_calls)),
         ("scorer".to_owned(), scorer_provenance()),
         ("snapshot".to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string()})),

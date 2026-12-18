@@ -1,0 +1,214 @@
+{
+ "_note": "What `codex exec --json` printed, one event per line of its stdout. `turn`: a whole turn that searched twice and opened two pages through `web.run` (Codex CLI 0.177.4, a ChatGPT sign-in, 2026-12-18), each search's `results` cut to its first two. `failed`: a turn whose `POST /responses` a local proxy answered with status 400 and the JSON body the message quotes, so no model was called. The events carry no credentials.",
+ "turn": [
+  {
+   "type": "thread.started",
+   "thread_id": "01a285c4-e748-7901-b918-79a25a9f7793"
+  },
+  {
+   "type": "turn.started"
+  },
+  {
+   "type": "item.completed",
+   "item": {
+    "id": "item_0",
+    "type": "agent_message",
+    "text": "I’ll check Rust’s official release list and open the latest stable announcement.",
+    "phase": "commentary"
+   }
+  },
+  {
+   "type": "item.started",
+   "item": {
+    "id": "item_1",
+    "type": "web_search",
+    "call_id": "exec-e490bf84-2bfa-4f7d-95b4-e770080b3d83",
+    "query": "",
+    "action": {
+     "type": "other"
+    }
+   }
+  },
+  {
+   "type": "item.completed",
+   "item": {
+    "id": "item_1",
+    "type": "web_search",
+    "call_id": "exec-e490bf84-2bfa-4f7d-95b4-e770080b3d83",
+    "query": "site:blog.rust-lang.org announcing Rust latest stable December 2026 Rust release",
+    "action": {
+     "type": "search",
+     "query": "site:blog.rust-lang.org announcing Rust latest stable December 2026 Rust release"
+    },
+    "results": [
+     {
+      "type": "text_result",
+      "domain": "blog.rust-lang.org",
+      "ref_id": "turn0search0",
+      "snippet": "12, 2026 · The Rust Release Team The Rust team is happy to announce a new version of Rust, 1.100.0. ... `$ rustup update stable`",
+      "title": "Announcing Rust 1.100.0 | Rust Blog",
+      "url": "https://blog.rust-lang.org/releases/latest/"
+     },
+     {
+      "type": "text_result",
+      "domain": "blog.rust-lang.org",
+      "ref_id": "turn0search1",
+      "snippet": "This is a subset of the main Rust blog listing only official release announcement posts. ... ### Releases in 2026 ... 20 | Announcing Rust",
+      "title": "The Rust Release Announcements",
+      "url": "https://blog.rust-lang.org/releases/"
+     }
+    ]
+   }
+  },
+  {
+   "type": "item.started",
+   "item": {
+    "id": "item_2",
+    "type": "web_search",
+    "call_id": "exec-333e3dd0-784a-45b5-a5b6-815b151d3af8",
+    "query": "",
+    "action": {
+     "type": "other"
+    }
+   }
+  },
+  {
+   "type": "item.completed",
+   "item": {
+    "id": "item_2",
+    "type": "web_search",
+    "call_id": "exec-333e3dd0-784a-45b5-a5b6-815b151d3af8",
+    "query": "latest stable rust site:rust-lang.org",
+    "action": {
+     "type": "search",
+     "query": "latest stable rust site:rust-lang.org"
+    },
+    "results": [
+     {
+      "type": "text_result",
+      "domain": "forge.rust-lang.org",
+      "ref_id": "turn1search0",
+      "snippet": "# Rust Forge ... Channel | Version | Will be stable on | Will branch from main on",
+      "title": "Overview - Rust Forge",
+      "url": "https://forge.rust-lang.org/index.html"
+     },
+     {
+      "type": "text_result",
+      "domain": "blog.rust-lang.org",
+      "ref_id": "turn1search1",
+      "snippet": "`$ rustup update stable`",
+      "title": "Announcing Rust 1.100.0 | Rust Blog",
+      "url": "https://blog.rust-lang.org/releases/latest/"
+     }
+    ]
+   }
+  },
+  {
+   "type": "item.started",
+   "item": {
+    "id": "item_3",
+    "type": "web_search",
+    "call_id": "exec-9427de05-7241-4a33-af7f-43882c5a7497",
+    "query": "",
+    "action": {
+     "type": "other"
+    }
+   }
+  },
+  {
+   "type": "item.completed",
+   "item": {
+    "id": "item_3",
+    "type": "web_search",
+    "call_id": "exec-9427de05-7241-4a33-af7f-43882c5a7497",
+    "query": "",
+    "action": {
+     "type": "other"
+    },
+    "results": [
+     {
+      "type": "text_result",
+      "domain": "blog.rust-lang.org",
+      "ref_id": "turn2view0",
+      "snippet": "Total lines: 1",
+      "title": "Redirect",
+      "url": "https://blog.rust-lang.org/releases/latest/"
+     }
+    ]
+   }
+  },
+  {
+   "type": "item.started",
+   "item": {
+    "id": "item_4",
+    "type": "web_search",
+    "call_id": "exec-802c5c30-e9c9-45de-867f-37fd67a8ecfd",
+    "query": "",
+    "action": {
+     "type": "other"
+    }
+   }
+  },
+  {
+   "type": "item.completed",
+   "item": {
+    "id": "item_4",
+    "type": "web_search",
+    "call_id": "exec-802c5c30-e9c9-45de-867f-37fd67a8ecfd",
+    "query": "",
+    "action": {
+     "type": "other"
+    },
+    "results": [
+     {
+      "type": "text_result",
+      "domain": "blog.rust-lang.org",
+      "ref_id": "turn3view0",
+      "snippet": "Total lines: 53",
+      "thumbnail_url": "https://images.openai.com/static-rsc-1/rrFBi2w6uJZHpoEaFBTC72c4wv1-44KLizI8hHAJzMLvxzpyiV8Idp4P0SB2JkyEEW89xClaK64X7BRJ24TYkkyK-gkvQEpltMbXsXXcW5o",
+      "title": "Announcing Rust 1.100.1 | Rust Blog",
+      "url": "https://blog.rust-lang.org/2026/11/27/Rust-1.100.1/"
+     }
+    ]
+   }
+  },
+  {
+   "type": "item.completed",
+   "item": {
+    "id": "item_5",
+    "type": "agent_message",
+    "text": "The current stable Rust version is [1.100.1](https://blog.rust-lang.org/2026/11/27/Rust-1.100.1/), released November 27, 2026.",
+    "phase": "final_answer"
+   }
+  },
+  {
+   "type": "turn.completed",
+   "usage": {
+    "input_tokens": 63216,
+    "cached_input_tokens": 58826,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 276,
+    "reasoning_output_tokens": 0
+   }
+  }
+ ],
+ "failed": [
+  {
+   "type": "thread.started",
+   "thread_id": "01a285e1-f8c5-7d62-a816-b66bc5fc10c0"
+  },
+  {
+   "type": "turn.started"
+  },
+  {
+   "type": "error",
+   "message": "{\"error\": {\"message\": \"probe: recorded, not sent\", \"type\": \"invalid_request_error\"}}"
+  },
+  {
+   "type": "turn.failed",
+   "error": {
+    "message": "{\"error\": {\"message\": \"probe: recorded, not sent\", \"type\": \"invalid_request_error\"}}"
+   }
+  }
+ ]
+}

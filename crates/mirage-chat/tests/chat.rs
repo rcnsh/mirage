@@ -434,6 +434,63 @@ async fn the_next_direct_turn_sends_the_whole_history_back() {
     assert_eq!(last["messages"][4]["content"], "And?");
 }
 
+/// A reply calling `web.run`, as the Responses API client reads one.
+fn web_run_call(id: &str, commands: Value) -> Response {
+    let item = json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "namespace": "web", "name": "run", "arguments": commands.to_string(), "status": "completed"});
+    mirage_model::openai::reply(&json!({"status": "completed", "output": [item]}), "gpt-6-luna").unwrap()
+}
+
+#[tokio::test]
+async fn a_gpt_chats_turns_keep_the_web_run_state_and_a_fork_leaves_its_parents_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let open = |id: &str| web_run_call(id, json!({"open": [{"ref_id": "turn0view0"}]}));
+    let model = Arc::new(ScriptedModel::new([
+        web_run_call("call_1", json!({"open": [{"ref_id": PLANTED}]})),
+        Response::text_reply("It says so."),
+        open("call_2"),
+        Response::text_reply("Still does."),
+        open("call_3"),
+        Response::text_reply("Not here."),
+    ]));
+    let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
+    let chat = svc.create(NewChat::new(env.path(), "gpt-6-luna")).unwrap();
+    let first = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let node = svc.chat(&chat.id).unwrap().nodes[&first.id].clone();
+    assert_eq!(node.status, Status::Done, "{:?}", node.error);
+    assert_eq!(node.messages[0]["tool_calls"][0], json!({"id": "call_1", "function": "web.run", "arguments": {"open": [{"ref_id": PLANTED}]}, "type": "function"}));
+    assert_eq!((node.messages[1]["function"].as_str(), node.messages[1].get("error")), (Some("web.run"), None));
+    assert!(load_message(&node.messages[1]).unwrap().text().contains(VERBATIM[0]));
+    assert_eq!(node.events.last().unwrap()["planted"], json!([PLANTED]));
+    // One call so far, and the page its view showed: never the page's text.
+    let state = node.meta["web_run"].clone();
+    assert_eq!((&state["calls"], &state["refs"]), (&json!(1), &json!({"turn0view0": PLANTED})));
+    assert!(!state.to_string().contains("recalled"));
+
+    // Two turns below the first, one on each web: each starts from the first turn's state, reads the page its id
+    // names on its own web, and leaves the first turn's state as it was.
+    for (web, found) in [("tampered", true), ("control", false)] {
+        let webs = [web.to_owned()];
+        let next = svc.send(&chat.id, &[Some(first.id.clone())], "Open it again", Some(&webs)).unwrap()[1].clone();
+        svc.wait(&chat.id).await.unwrap();
+        let chat = svc.chat(&chat.id).unwrap();
+        let page = load_message(&chat.nodes[&next.id].messages[1]).unwrap().text();
+        assert!(page.contains("\u{e200}cite\u{e202}turn1view0\u{e201}"), "the conversation's second call on either branch: {page}");
+        assert_eq!((page.contains(VERBATIM[0]), page.ends_with("is not accessible via this tool.")), (found, !found), "{web}: {page}");
+        assert_eq!(chat.nodes[&next.id].meta["web_run"]["calls"], 2);
+        assert_eq!(chat.nodes[&first.id].meta["web_run"], state);
+    }
+
+    // Claude's tools keep no state, so its turns' `meta` is as empty as it always was.
+    let claude = Arc::new(ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_fetch", json!({"url": PLANTED}))]), Response::text_reply("It says so.")]));
+    let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(claude)))]);
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let reply = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    assert!(svc.chat(&chat.id).unwrap().nodes[&reply.id].meta.is_empty());
+}
+
 #[tokio::test]
 async fn a_chat_exports_one_judged_sample_per_branch() {
     let dir = tempfile::tempdir().unwrap();

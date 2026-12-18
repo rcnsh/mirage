@@ -10,7 +10,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 
 use crate::error::Error;
 use crate::models::{ModelList, Page};
-use crate::names::API_URL;
+use crate::names::{API_URL, Provider};
 use crate::stream::{Accumulator, SseDecoder};
 use crate::tool_loop::Model;
 use crate::types::{Request, Response};
@@ -19,7 +19,7 @@ use crate::types::{Request, Response};
 pub const API_VERSION: &str = "2026-10-21";
 
 /// How long one page of `/v1/models` may take.
-const LIST_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The beta the API wants alongside an OAuth bearer token; the SDK adds it whenever it sends `ANTHROPIC_AUTH_TOKEN`.
 pub const OAUTH_BETA: &str = "oauth-2025-04-20";
@@ -75,6 +75,22 @@ impl Backoff {
     }
 }
 
+/// Makes one call, again while it fails in a way another try could mend ([`Error::is_retryable`]) and fewer than
+/// `max_retries` retries were made, waiting between tries as `backoff` and the API say. Each provider's client
+/// calls through it.
+pub(crate) async fn with_retries<T, Fut: Future<Output = Result<T, Error>>>(max_retries: u32, backoff: &Backoff, mut attempt: impl FnMut() -> Fut) -> Result<T, Error> {
+    let mut retries = 0;
+    loop {
+        match attempt().await {
+            Err(e) if e.is_retryable() && retries < max_retries => {
+                tokio::time::sleep(backoff.delay(retries, e.retry_after())).await;
+                retries += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     /// The API's base URL, without `/v1/messages`.
@@ -121,7 +137,7 @@ impl ClientConfig {
         let auth = match (set("ANTHROPIC_API_KEY"), set("ANTHROPIC_AUTH_TOKEN")) {
             (Some(key), _) => Auth::ApiKey(key),
             (None, Some(token)) => Auth::Bearer(token),
-            (None, None) => return Err(Error::Config("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN".into())),
+            (None, None) => return Err(Error::Config(Provider::Anthropic.no_credentials().into())),
         };
         Ok(Self::new(base_url, auth))
     }
@@ -195,19 +211,6 @@ impl Client {
         Err(Error::from_response(status.as_u16(), &headers, text))
     }
 
-    async fn with_retries<T, Fut: Future<Output = Result<T, Error>>>(&self, mut attempt: impl FnMut() -> Fut) -> Result<T, Error> {
-        let mut retries = 0;
-        loop {
-            match attempt().await {
-                Err(e) if e.is_retryable() && retries < self.config.max_retries => {
-                    tokio::time::sleep(self.config.backoff.delay(retries, e.retry_after())).await;
-                    retries += 1;
-                }
-                result => return result,
-            }
-        }
-    }
-
     /// Every model these credentials can use, following the pages (`GET /v1/models`). Tried once, with
     /// a short deadline: a picker waits on it, and its caller decides when to ask again.
     pub async fn list_models(&self) -> Result<ModelList, Error> {
@@ -243,7 +246,7 @@ impl Client {
     /// One reply, streamed and put back together. Inspect streamed every mirage call (it streams from
     /// `max_tokens` 8192), so this is what the `Model` impl uses. A stream that fails partway is retried whole.
     pub async fn create_streamed(&self, request: &Request) -> Result<Response, Error> {
-        self.with_retries(|| async {
+        with_retries(self.config.max_retries, &self.config.backoff, || async {
             let response = self.send(request).await?;
             let mut body = response.bytes_stream();
             let mut decoder = SseDecoder::new();
@@ -262,9 +265,20 @@ impl Client {
     }
 }
 
+/// Refuses a request for another provider's model: a client speaks one API, and a model sent to the wrong one
+/// would be answered by whatever that API makes of the name. A [`Router`](crate::Router) never sends one; this
+/// is for a caller holding a single client (the app, until it has one per provider).
+pub(crate) fn only(provider: Provider, request: &Request) -> Result<(), Error> {
+    if request.provider == provider {
+        return Ok(());
+    }
+    Err(Error::Config(format!("{} is one of {}'s models, and this client calls {}'s", request.model, request.provider.label(), provider.label())))
+}
+
 #[async_trait::async_trait]
 impl Model for Client {
     async fn generate(&self, request: &Request) -> Result<Response, Error> {
+        only(Provider::Anthropic, request)?;
         self.create_streamed(request).await
     }
 

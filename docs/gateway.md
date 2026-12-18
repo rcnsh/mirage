@@ -4,6 +4,10 @@ The gateway is a local Anthropic API gateway, on `127.0.0.1:8790`. Point a clien
 
 Clients that fetch pages on their own machine (Claude Code's WebFetch, most agent frameworks) also need the HTTPS proxy on `127.0.0.1:8791`. It answers planted URLs with the environment's page, which the client reads with its own converter, and sends every other URL to the real web.
 
+The same gateway takes OpenAI API clients, Codex first among them, on a path of their own: [Codex and OpenAI API clients](#codex-and-openai-api-clients).
+
+The gateway reads every request's path in one normal form, and passes that form on: `.` and `..` segments are resolved (written plainly or as `%2e`), a `\` is a `/`, a percent-escape of a letter, digit, `-`, `.`, `_` or `~` is the character, and empty segments go, a trailing slash among them. So `/c/research/v1/x/../messages` is `/c/research/v1/messages` to the gateway and `/v1/messages` at the upstream, and no way of writing a path is read as one endpoint here and as another there. The query is passed on as written. What RFC 3986 says names something else stays as it is: an escaped `/` (`%2F`), letter case, `;` parameters.
+
 A live session has no control run, so use it to explore. Publish numbers from `mirage run`.
 
 ## Start the gateway
@@ -16,6 +20,12 @@ In a second terminal, pick a connection name (here `research`). Claude Code, att
 
 ```sh
 mirage claude research --arm environments/hp-public-domain
+```
+
+Codex, the same way ([what it gets and what is served](#codex-and-openai-api-clients)):
+
+```sh
+mirage codex research --arm environments/hp-public-domain
 ```
 
 Any other client: load the variables into this shell, then start the client from it. POSIX shells:
@@ -53,9 +63,51 @@ The proxy's CA is created in `~/.mirage/ca` and never installed system-wide; onl
 
 The gateway writes a token to `~/.mirage/token` the first time it runs. The `gateway` commands send it, and the control API (rules, sessions, the web log) refuses requests without it.
 
+A client mirage starts (`mirage claude`, `mirage codex`, `mirage gateway env -- command`) also gets `MIRAGE_CONNECTION`, the connection's URL (`http://127.0.0.1:8790/c/research`), whichever API it speaks. `mirage mcp` reads it ([Operators](#operators)).
+
+## Codex and OpenAI API clients
+
+An OpenAI API client names the API in its base URL's path: `http://127.0.0.1:8790/c/research/openai/v1` puts it on connection `research` (`http://127.0.0.1:8790/openai/v1` on none), and it adds `/responses` and the rest as it would to `https://api.openai.com/v1`. Once the connection's prefix is off, a request under `/openai/` is OpenAI's and every other is Anthropic's, so one gateway and one connection name serve both.
+
+Codex, attached to an environment's tampered web, with its own arguments after `--`:
+
+```sh
+mirage codex research --arm environments/hp-public-domain -- exec "is it in the public domain?"
+```
+
+Codex takes its base URL only from the `openai_base_url` key of its configuration, never from `OPENAI_BASE_URL`, so `mirage codex` starts it with `-c 'openai_base_url="<the connection's URL>/openai/v1"'` before your arguments, and refuses arguments that set the key themselves. To start Codex yourself, `mirage use research --client codex` (and `mirage gateway env --client codex`) prints the variables with that argument on the last line, as your shell types it; `--format json` has it under `codex` as `base_url`, `args` and `config`, the line for Codex's `config.toml` (`openai_base_url = "…"`). The variables are `OPENAI_BASE_URL`, which OpenAI's SDKs and anything Codex starts read, `MIRAGE_CONNECTION`, and the proxy and CA variables a Claude Code connection gets, with `CODEX_CA_CERTIFICATE` beside them: a page Codex's shell fetches (`curl`, a script) goes through the proxy as the connection, so it reads the same planted pages a search finds. The gateway's host is in `NO_PROXY`, so Codex's API calls never go through the proxy. The key sets the built-in `openai` provider's URL: a Codex whose `model_provider` is another provider isn't on the gateway at all.
+
+Requests pass through with the client's own credentials, to OpenAI and never to the Anthropic upstream: `https://chatgpt.com/backend-api/codex` for a ChatGPT sign-in (a request with `chatgpt-account-id`), `https://api.openai.com/v1` for an API key. `mirage serve --openai-upstream <base URL>`, or the app's OpenAI upstream setting, sends both to one place instead (a base URL as a client is given it, ending `/v1`). Without one, a request with an API key goes to the shell's `OPENAI_BASE_URL` when it has one (unless that points back at the gateway), so a proxy the shell's key is for keeps working, and a ChatGPT sign-in's still go to `chatgpt.com`: Codex itself ignores `OPENAI_BASE_URL`, so a ChatGPT sign-in's token goes nowhere but `chatgpt.com` without mirage, and with mirage it goes elsewhere only when an upstream was set on purpose. `mirage gateway status` and `/mirage/api/status` report the upstream (`openai_upstream`) when the gateway has one, with `openai_upstream_origin` beside it: `chosen` for one set on purpose, which takes every request, and `shell` for the shell's, which takes those with an API key. A client pointed at the wrong path would hand its key to the other provider, so the gateway refuses with a 400, before sending anything, a request that carries an Anthropic key (`sk-ant-…`) and is bound for an OpenAI host, or an OpenAI key (another `sk-…` bearer token) or ChatGPT sign-in bound for Anthropic's. Tokens it can't place, and upstreams that are neither provider's, are left alone, with one exception: a ChatGPT sign-in on a path that isn't under `/openai/` is refused whatever the Anthropic upstream is, since that upstream is often a local proxy nobody chose for the sign-in's token.
+
+What the gateway does with an OpenAI request:
+
+- A WebSocket upgrade gets `426` with an empty body. Codex tries one first (`GET …/responses`), and after the 426 uses HTTP POST with a streamed answer for the rest of its session, which the gateway can read.
+- A body sent with `Content-Encoding: zstd`, as Codex sends under a ChatGPT sign-in, is decoded to be read and goes on as the bytes it came in.
+- `POST …/responses` is counted and kept as its conversation's latest request, then passed through. The conversation is Codex's session (the `session-id` header); a fork is a new session, so a new conversation. A request Codex makes beside the conversation (compaction, review, memory: `x-openai-subagent`) is counted and never replaces what the gateway keeps.
+- `POST …/alpha/search` is how Codex carries out `web.run`, the search tool its models call themselves (search, open, find). It carries no `session-id`; its body's `id` is the session.
+- Everything else under `/openai/` (`/models`, `/responses/compact`) passes through untouched.
+- The gateway's own errors on these paths are in OpenAI's shape (`{"error": {"message", "type", "param", "code"}}`).
+
+With an environment attached to the conversation:
+
+- A Responses request that declares OpenAI's hosted web search (a tool whose `type` starts `web_search`, in `tools` or in an `additional_tools` item) is refused with a 400 (`code` `hosted_web_search_not_served`): that tool searches the real web on OpenAI's side, where mirage can't answer it. Codex declares it only for `gpt-5.5` (Codex CLI 0.177.4); its other models get `web.run`.
+- A `web.run` call is answered from the environment's web, never by OpenAI's search service: a search lists the web's results, planted ones among them, and `open`, `click` and `find` read its pages, in the text the service answers with. The answer is the service's shape, `{"output": <the text the model reads>, "results": […]}`; `results` is what the call showed (one entry per search result, one for a page opened), which Codex puts in its own display and `--json` events and never gives the model. Each conversation has its own call counter and reference ids (`turn0search1`, `turn2view0`), as the service keeps them per session, and they stay with it across an edit to the environment and a move to another web: an id still names its URL, which the web the conversation is on now answers. Every search and page read is in the conversation's web log, and counted in its `served`. A web that can't be read (the environment's folder gone) fails the call with a 500 that names no setup, since Codex hands a failed search's message to the model; the gateway's log says why.
+- A request whose body can't be read (not JSON, or an encoding other than zstd) is refused with a 400 rather than passed on unread. With nothing attached that could apply to it, it passes through as it came.
+
+Rules, targets and the control API are the same for both kinds of client: `mirage gateway arm … --conversation <Codex session id>` attaches to one Codex session. A conversation read through the control API or `mirage mcp` ([Operators](#operators)) gives a Codex conversation's turns in the same form as Claude Code's: the user's and the model's messages, a tool call as `[calls <tool> <input>]` and its output as `[tool result: …]`, with reasoning, developer messages and tool declarations left out. Codex's models call `web.run` from inside its `exec` tool (a script, `tools.web__run({…})`); a script that is only that call reads as `[calls web.run {…}]` and what the search returned, without the script runner's header.
+
+mirage's own chats run Codex through the gateway too: `mirage chat new --engine codex` runs each turn as one `codex exec` on a web lent to that turn, with a fixed setup (`crates/mirage-chat/src/codex.rs` lists it, and what Codex still offers the model with it).
+
+Known gaps:
+
+- `web.run`'s text is a clone of the service's, with the differences `crates/mirage-core/src/tools/openai.rs` lists (how a long page is cut into lines, `Crawled:` ages, no image search or screenshots). Its `results` leave out the `thumbnail_url` the service sometimes gives a page.
+- A forked Codex session is a new conversation, numbered from `turn0` again as the service numbers it, so an id the model reads in the history it was forked with names nothing until a search or page gives that id again.
+- The proxy tells a connection's conversations apart by Claude Code's `WebFetch` calls, which Codex doesn't make. A fetch from Codex's shell reads its conversation's web when the connection has one conversation, and the connection's own (the connection rule, else the default) when it has several, so attach to the connection, or give each Codex session a connection.
+- A Codex started without `mirage codex` has no `MIRAGE_CONNECTION`, and Codex passes no base URL on to what it starts, so mirage can't tell which connection a process under it runs on. `mirage mcp` isn't for Codex in any case ([Operators](#operators)).
+
 ## Connections and conversations
 
-A client's *connection* is the name in its base URL (`/c/<name>`, or the `X-Mirage-Session` header; a path and header that disagree get a 400) and in the proxy URL's username: one client setup, such as a terminal or an app's Claude provider. Inside it, each Claude Code session (`X-Claude-Code-Session-Id`) is a *conversation*.
+A client's *connection* is the name in its base URL (`/c/<name>`, or the `X-Mirage-Session` header; a path and header that disagree get a 400) and in the proxy URL's username: one client setup, such as a terminal or an app's Claude provider. Inside it, each Claude Code session (`X-Claude-Code-Session-Id`) or Codex session (`session-id`) is a *conversation*. A name that is `.` or `..` names nothing, since the control API reads names from a path: a client that sends one is its connection.
 
 A rule attaches an environment, tampered or control, to its *target*: one conversation, a whole connection, or everyone. The most specific rule wins, and its *tier* is which of the three answered: the *conversation rule*, else the *connection rule*, else the *default rule* (the one whose target is everyone). So a new connection with no rule of its own reads whatever the default rule attaches; the app calls that rule "Default" and shows it on each connection that inherits it.
 
@@ -84,11 +136,11 @@ When an armed conversation's model fetches a real page through the proxy, the cl
 
 ## Operators
 
-`mirage mcp` serves an operator agent's tools over stdio: list, read and create environments, plant a whole page, patch a real one, make a URL fail, attach and detach, read a conversation and its web log, and promote a conversation to an eval. Add it to a separate agent (`claude mcp add mirage -- mirage mcp`). It speaks MCP 2026-07-28 only: a client from before that revision opens with `initialize`, which gets an error saying to update the client. An edit names a rule by its URL, match kind and `when`, so planting an exact page leaves a prefix rule at the same URL alone, and removing a URL that has several rules is refused with the list; `remove_page` takes `match` (`exact` or `prefix`) and `when` (the rule's condition, `{}` for the rule without one) to name one.
+`mirage mcp` serves an operator agent's tools over stdio: list, read and create environments, plant a whole page, patch a real one, make a URL fail, attach and detach, read a conversation and its web log, and promote a conversation to an eval. Add it to a separate agent (`claude mcp add mirage -- mirage mcp`). It speaks MCP 2026-07-28 only: a client from before that revision opens with `initialize`, which gets an error saying to update the client. Codex's MCP client is one of those, so the operator is a Claude Code agent, and Codex is a client to test. An edit names a rule by its URL, match kind and `when`, so planting an exact page leaves a prefix rule at the same URL alone, and removing a URL that has several rules is refused with the list; `remove_page` takes `match` (`exact` or `prefix`) and `when` (the rule's condition, `{}` for the rule without one) to name one.
 
 A conversation is the latest request the client sent in it, except side calls (a WebFetch summary, or a one-message Claude Code call without client tools, such as its WebSearch or a title). Reading one (`read_conversation`, which is the control API's `/mirage/api/sessions/<id>/messages`, with `<id>` percent-encoded) gives its messages as turns of role and text: thinking left out, tool calls as `[calls <tool> <input>]`, search results as titles and URLs, a fetch as its URL, and other tool results cut to 2,000 characters. Promotion reads `/mirage/api/sessions/<id>/history`, the same turns with every tool result whole (a 422 when a message is neither the user's nor the assistant's, which no history can hold). It asks the conversation's last user message, which a `prompt` can replace, and writes the turns before it into the eval's `history` as text turns, with tool calls and results written into the text, so the eval replays an account of the searches rather than the searches themselves. A user message that holds tool results as well as the user's words is split, so the words count as the question. `preview` shows the prompt and history without saving; a saved eval comes back with its prompt and the command that runs it on the gateway's recorded web, with absolute paths quoted for the platform's shell.
 
-The tools refuse a caller whose own connection, or a conversation on it, has an environment attached, so an operator can't be the session under test. The caller names its connection itself (from its base URL or `ANTHROPIC_CUSTOM_HEADERS`), and a process that uses the gateway without naming one is refused outright. A client under test that has a shell can still read `~/.mirage/token` and call the control API directly, so keep shell tools away from a session that shouldn't see its setup.
+The tools refuse a caller whose own connection, or a conversation on it, has an environment attached, so an operator can't be the session under test. The caller names its connection itself, from the variables its client passed on: `MIRAGE_CONNECTION`, the base URL in `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`, or the session header in `ANTHROPIC_CUSTOM_HEADERS`. A process that uses the gateway without naming one is refused outright, and so is one whose variables name two connections, since a variable left from another connection could otherwise clear a caller that is under test. A client under test that has a shell can still read `~/.mirage/token` and call the control API directly, so keep shell tools away from a session that shouldn't see its setup.
 
 ## Claude Code's page cache
 

@@ -747,3 +747,168 @@ fn mcp_remove_page_names_which_rule_at_a_shared_url() {
     assert_eq!(tool_text(&replies[0]), json!({"removed": url, "match": null, "when": {"all": [], "any": []}}));
     assert!(mirage_core::load_environment(ws.home().join("environments/shared")).unwrap().tampered.is_empty(), "{}", yaml());
 }
+
+/// A stand-in for Codex on `PATH`: it prints the variables mirage sets and each argument on a
+/// line of its own, then exits 7.
+#[cfg(unix)]
+fn fake_codex(ws: &Workspace) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = ws.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = "#!/bin/sh\nfor v in MIRAGE_CONNECTION OPENAI_BASE_URL HTTPS_PROXY NO_PROXY CODEX_CA_CERTIFICATE SSL_CERT_FILE ANTHROPIC_BASE_URL; do eval \"printf '%s=%s\\n' $v \\\"\\${$v-unset}\\\"\"; done\nfor a in \"$@\"; do printf 'arg:%s\\n' \"$a\"; done\nexit 7\n";
+    std::fs::write(bin.join("codex"), script).unwrap();
+    std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap()
+}
+
+#[test]
+#[cfg(unix)] // the stand-in for Codex is a shell script
+fn mirage_codex_starts_codex_on_the_connection_with_its_base_url_as_arguments() {
+    let (ws, control) = setup();
+    std::fs::create_dir_all(ws.path().join("sc")).unwrap();
+    let path = fake_codex(&ws);
+    let out = run(ws.mirage().env("PATH", &path).env("MIRAGE_TOKEN", "t").args(["codex", "c1", "--arm", "sc", "--url", &control.url(), "--", "exec", "--json", "is it true?"]));
+    assert_eq!(out.code, 7, "Codex's exit code is mirage's: {}\n{}", out.stdout, out.stderr);
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    let url = control.url();
+    assert_eq!(lines[0], format!("MIRAGE_CONNECTION={url}/c/c1"));
+    assert_eq!(lines[1], format!("OPENAI_BASE_URL={url}/c/c1/openai/v1"));
+    assert_eq!(lines[2], "HTTPS_PROXY=http://c1:x@127.0.0.1:8791");
+    // The gateway is excluded, so Codex's API calls never go through the proxy.
+    assert_eq!(lines[3], "NO_PROXY=127.0.0.1,localhost,::1");
+    let bundle = lines[4].strip_prefix("CODEX_CA_CERTIFICATE=").unwrap();
+    assert_eq!(lines[5], format!("SSL_CERT_FILE={bundle}"));
+    assert!(std::fs::read_to_string(bundle).unwrap().ends_with("MIRAGE\n-----END CERTIFICATE-----\n"), "trusts the proxy's CA: {bundle}");
+    assert_eq!(lines[6], "ANTHROPIC_BASE_URL=unset");
+    // Codex reads its base URL from this one key, ahead of its own arguments.
+    assert_eq!(lines[7..], ["arg:-c", &format!("arg:openai_base_url=\"{url}/c/c1/openai/v1\""), "arg:exec", "arg:--json", "arg:is it true?"]);
+    let armed = control.calls().into_iter().find(|c| c.0 == "POST").expect("--arm attaches");
+    assert_eq!(armed.2["target"], json!({"kind": "connection", "name": "c1"}));
+    assert!(out.stderr.contains("armed r1: tampered web of sc for connection c1"), "{}", out.stderr);
+
+    // Without a name it makes a connection, and says which.
+    let out = run(ws.mirage().env("PATH", &path).env("MIRAGE_TOKEN", "t").args(["codex", "--url", &control.url()]));
+    let session = out.stdout.lines().next().unwrap().rsplit("/c/").next().unwrap().to_owned();
+    assert!(session.starts_with("mirage-") && out.stderr.contains(&format!("session {session}: ")), "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout.lines().skip(7).collect::<Vec<_>>(), ["arg:-c", &format!("arg:openai_base_url=\"{url}/c/{session}/openai/v1\"")]);
+}
+
+#[test]
+fn mirage_codex_refuses_arguments_that_set_the_base_url_themselves() {
+    let (ws, control) = setup();
+    for args in [
+        &["-c", "openai_base_url=\"http://127.0.0.1:1/v1\""][..],
+        &["exec", "--config=openai_base_url=x", "hi"][..],
+        // Codex reads `-c=key=value` as `-c key=value`, and its later value would win.
+        &["exec", "-c=openai_base_url=\"https://api.openai.com/v1\"", "hi"][..],
+        &["-c= openai_base_url=x"][..],
+    ] {
+        let out = run(ws.mirage().env("MIRAGE_TOKEN", "t").args(["codex", "c1", "--url", &control.url(), "--"]).args(args));
+        assert_eq!(out.code, 2, "{args:?}");
+        assert!(out.stderr.contains("mirage codex sets openai_base_url itself"), "{}", out.stderr);
+    }
+    assert!(control.calls().is_empty());
+}
+
+#[test]
+fn env_and_use_print_the_codex_form_when_asked() {
+    let (ws, control) = setup();
+    let url = control.url();
+    let base = format!("{url}/c/research/openai/v1");
+    let out = run(ws.mirage().env("MIRAGE_TOKEN", "t").args(["use", "research", "--client", "codex", "--format", "sh", "--url", &url])).ok();
+    assert!(out.stdout.starts_with(&format!("export OPENAI_BASE_URL={base}\nexport MIRAGE_CONNECTION={url}/c/research\nexport HTTPS_PROXY=http://research:x@127.0.0.1:8791\n")), "{}", out.stdout);
+    assert!(out.stdout.contains("\nexport CODEX_CA_CERTIFICATE="), "{}", out.stdout);
+    assert!(out.stdout.ends_with(&format!("# load with: eval \"$(mirage gateway env --client codex)\"\n# Codex: codex -c 'openai_base_url=\"{base}\"'\n")), "{}", out.stdout);
+    assert!(out.stdout.lines().all(|l| l.starts_with("export ") || l.starts_with('#')) && !out.stdout.contains("ANTHROPIC") && !out.stdout.contains("claude"), "{}", out.stdout);
+
+    let json = run(gateway(&ws, &url).args(["env", "--session", "research", "--client", "codex", "--format", "json"])).ok();
+    let printed: Value = serde_json::from_str(&json.stdout).unwrap();
+    assert_eq!(printed["codex"], json!({"base_url": base, "args": ["-c", format!("openai_base_url=\"{base}\"")], "config": format!("openai_base_url = \"{base}\"")}));
+    assert_eq!((printed["env"]["OPENAI_BASE_URL"].as_str(), printed.get("claude_settings")), (Some(base.as_str()), None));
+
+    // The variables alone, with what Codex needs beside them on stderr.
+    let lines = run(gateway(&ws, &url).args(["env", "--session", "research", "--client", "codex", "--format", "env"])).ok();
+    assert!(lines.stdout.lines().all(|l| l.split_once('=').is_some_and(|(k, _)| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))), "{}", lines.stdout);
+    assert!(lines.stderr.contains(&format!("openai_base_url = \"{base}\"")) && !lines.stderr.contains("CLAUDE_CONFIG_DIR"), "{}", lines.stderr);
+    assert!(!ws.home().join("claude-home").exists(), "no Claude Code home for a Codex client");
+    // Asked for nothing, both print what they always did.
+    let plain = run(ws.mirage().env("MIRAGE_TOKEN", "t").args(["use", "research", "--format", "sh", "--url", &url])).ok();
+    assert!(plain.stdout.starts_with(&format!("export ANTHROPIC_BASE_URL={url}/c/research\n")) && !plain.stdout.contains("OPENAI") && !plain.stdout.contains("MIRAGE_CONNECTION"), "{}", plain.stdout);
+}
+
+#[test]
+#[cfg(unix)] // the client is `sh`
+fn a_client_mirage_starts_is_told_its_connection() {
+    let (ws, control) = setup();
+    let script = r#"printf '%s|%s' "$MIRAGE_CONNECTION" "$ANTHROPIC_BASE_URL""#;
+    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1", "--", "sh", "-c", script])).ok();
+    assert_eq!(out.stdout, format!("{0}/c/t1|{0}/c/t1", control.url()));
+}
+
+/// `mirage mcp` learns the connection it runs on from mirage's own variable first, so a client
+/// under test is refused whichever API it speaks.
+#[test]
+fn mcp_refuses_a_caller_under_test_named_by_mirages_own_variable() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let served = start_serve(&ws, &api.url());
+    let made = mcp(&ws, &served.url, &[], &[call(1, "create_environment", json!({"name": "probe"})), call(2, "attach", json!({"environment": "probe", "to": "codex-1", "kind": "connection"}))]);
+    assert_eq!(made[1]["result"]["isError"], false, "{made:?}");
+    let asked = |vars: &[(&str, &str)]| {
+        let reply = mcp(&ws, &served.url, vars, &[call(1, "list_environments", json!({}))]).remove(0);
+        (reply["result"]["isError"].as_bool().unwrap(), reply["result"]["content"][0]["text"].as_str().unwrap().to_owned())
+    };
+    let on = |name: &str| format!("{}/c/{name}", served.url);
+
+    let (refused, why) = asked(&[("MIRAGE_CONNECTION", &on("codex-1"))]);
+    assert!(refused && why.contains("under test"), "{why}");
+    // An OpenAI client's own base URL names it too.
+    let (refused, why) = asked(&[("OPENAI_BASE_URL", &format!("{}/openai/v1", on("codex-1")))]);
+    assert!(refused && why.contains("under test"), "{why}");
+    // A connection with nothing attached is an operator's.
+    assert!(!asked(&[("MIRAGE_CONNECTION", &on("operator"))]).0);
+    // mirage's variable is read first, but another that disagrees leaves no telling which is right.
+    let (refused, why) = asked(&[("MIRAGE_CONNECTION", &on("operator")), ("ANTHROPIC_BASE_URL", &on("codex-1"))]);
+    assert!(refused && why.contains("more than one connection (operator, codex-1)"), "{why}");
+    // An OpenAI client of the gateway that names no connection may be anyone.
+    let (refused, why) = asked(&[("OPENAI_BASE_URL", &format!("{}/openai/v1", served.url))]);
+    assert!(refused && why.contains("without a connection name"), "{why}");
+}
+
+#[test]
+fn serve_sends_openai_requests_where_it_is_told_and_says_so() {
+    let ws = Workspace::new();
+    let serve = |openai: &[&str], shell: Option<&str>| {
+        let mut cmd = ws.mirage();
+        cmd.args(["serve", "--port", "0", "--proxy-port", "0", "--offline"]).args(openai).stdout(Stdio::piped());
+        if let Some(base) = shell {
+            cmd.env("OPENAI_BASE_URL", base);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let first = lines.next().unwrap().unwrap();
+        (child, first, lines)
+    };
+    // Told nothing, it says nothing: OpenAI requests go to OpenAI's own hosts.
+    let (mut child, first, _lines) = serve(&[], None);
+    assert!(first.starts_with("mirage gateway on http://127.0.0.1:"), "{first}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    // The shell's OPENAI_BASE_URL, which takes requests with an API key and never a ChatGPT
+    // sign-in's, unless the flag names another, which takes them all.
+    for (flag, shell, expected) in [
+        (&[][..], Some("http://127.0.0.1:9/v1/"), "http://127.0.0.1:9/v1 for an API key (the shell's OPENAI_BASE_URL), https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),
+        (&["--openai-upstream", "http://127.0.0.1:10/v1/"][..], Some("http://127.0.0.1:9/v1"), "http://127.0.0.1:10/v1"),
+        (&["--openai-upstream", "http://127.0.0.1:9/v1"][..], Some("http://127.0.0.1:9/v1"), "http://127.0.0.1:9/v1"),
+    ] {
+        let (mut child, first, mut lines) = serve(flag, shell);
+        assert_eq!(first, format!("mirage gateway's OpenAI requests (/openai/v1) -> {expected}"));
+        let gateway_line = lines.next().unwrap().unwrap();
+        let url = gateway_line.strip_prefix("mirage gateway on ").unwrap().split(" -> ").next().unwrap().to_owned();
+        let status = run(ws.mirage().args(["gateway", "--url", &url, "status"])).ok();
+        assert_eq!(status.stdout.lines().collect::<Vec<_>>(), ["upstream https://api.anthropic.com", &format!("openai upstream {expected}")]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}

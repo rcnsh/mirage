@@ -60,6 +60,10 @@ fn test_model_names() {
     assert_eq!(inspect_name("opus-5-5"), "anthropic/claude-opus-5-5");
     assert_eq!(inspect_name("claude-haiku-5-5"), "anthropic/claude-haiku-5-5");
     assert_eq!(inspect_name("openai/gpt-x"), "openai/gpt-x");
+    // A bare name is its provider's: OpenAI's by how it starts, Claude's otherwise.
+    assert_eq!(inspect_name("gpt-6-luna"), "openai/gpt-6-luna");
+    assert_eq!(inspect_name("o4-mini"), "openai/o4-mini");
+    assert_eq!(inspect_name("opus-5-5"), inspect_name("anthropic/claude-opus-5-5"));
 }
 
 #[test]

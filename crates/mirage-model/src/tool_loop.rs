@@ -10,7 +10,8 @@ use crate::error::{CONTENT_FILTER_REFUSAL, Error};
 use crate::provenance::ModelProvenance;
 use crate::types::{Content, ContentBlock, Message, Request, Response, StopReason, ToolResultBlock, ToolUseBlock, Usage};
 
-/// Something that answers Messages API requests: the real `Client`, or a `ScriptedModel` in tests.
+/// Something that answers Messages-shaped requests: a provider's client, a [`crate::Router`] over several, or a
+/// `ScriptedModel` in tests.
 #[async_trait]
 pub trait Model: Send + Sync {
     async fn generate(&self, request: &Request) -> Result<Response, Error>;
@@ -25,6 +26,14 @@ pub trait Model: Send + Sync {
     /// Where this model's calls go, for a run's log; never credentials.
     fn provenance(&self) -> ModelProvenance {
         ModelProvenance::unknown()
+    }
+
+    /// Where its calls for `model` go (a name in any form [`crate::names`] takes): what a run records for its
+    /// subject and its judge. One that sends each model to its provider's client (a [`crate::Router`]) answers
+    /// for the client `model` goes to; any other has one answer, [`provenance`](Self::provenance). A model that
+    /// wraps another passes the question on.
+    fn provenance_for(&self, _model: &str) -> ModelProvenance {
+        self.provenance()
     }
 }
 

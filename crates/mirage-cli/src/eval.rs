@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Snapshot, Variant, WebLive, World, load_environment};
+use mirage_eval::judges::JudgeWith;
 use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RecordSummary, RunPlan, RunStatus, format_table, latest_run, run_plan, summarize};
 use mirage_inspect::read_eval_log;
-use mirage_model::{Client, Model};
+use mirage_model::Model;
 
 use crate::util::{CliError, CliResult, fail, live_web};
 
@@ -82,7 +83,9 @@ pub struct RunArgs {
     pub models: String,
     pub epochs: u32,
     pub variants: String,
-    pub judge: String,
+    /// The judge's model, when one is named.
+    pub judge: Option<String>,
+    pub judge_engine: JudgeWith,
     pub offline: bool,
     pub max_connections: usize,
     pub log_dir: PathBuf,
@@ -106,11 +109,12 @@ fn variants(spec: &str) -> CliResult<Vec<Variant>> {
 /// weren't scored (the table marks those rows provisional), 130 when interrupted (the logs so far are kept).
 pub async fn run(args: RunArgs) -> CliResult {
     let live = live_web(args.offline)?;
-    let plan = RunPlan {
+    let mut plan = RunPlan {
         environments: args.environments,
         models: args.models.split(',').map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned).collect(),
         variants: variants(&args.variants)?,
-        judge: args.judge,
+        // The judge named, or the default's name, until the judge is known: enough for the plan's own checks.
+        judge: args.judge.clone().unwrap_or_else(|| mirage_eval::DEFAULT_JUDGE.to_owned()),
         epochs: args.epochs,
         snapshot_dir: args.snapshot_dir,
         log_dir: args.log_dir,
@@ -121,10 +125,20 @@ pub async fn run(args: RunArgs) -> CliResult {
         return Err(CliError::invalid_value("-m / --models", "name at least one model"));
     }
     plan.check().map_err(fail)?;
-    let client: Arc<dyn Model> = Arc::new(Client::from_env().map_err(fail)?);
+    // Each provider's client is made here, for the models the plan names and no other: a run on Claude alone
+    // needs no OpenAI key, and a model whose provider has no credentials stops the run before it starts.
+    let models = Arc::new(crate::models::router());
+    for name in &plan.models {
+        models.check(name).map_err(|e| fail(format!("{name}: {e}")))?;
+    }
+    // The judge is settled before any model call: with nothing to judge with, the run would have no result.
+    let (judging, judge) = crate::models::judge(args.judge_engine, args.judge.as_deref(), &models, |line| eprintln!("{line}")).await.map_err(fail)?;
+    eprintln!("judge: {}", judging.label());
+    plan.judge = judging.model.clone();
+    let client: Arc<dyn Model> = models;
     // The search that answers what the snapshot lacks, for the log's provenance (none offline).
     let search = live.as_ref().and_then(|_| mirage_core::SearchProvider::from_env().ok()).and_then(|p| serde_json::to_value(p).ok());
-    let mut deps = EvalDeps::new(client.clone(), client, live);
+    let mut deps = EvalDeps::new(client, judge, live);
     if let Some(search) = search {
         deps.provenance.insert("search".into(), search);
     }

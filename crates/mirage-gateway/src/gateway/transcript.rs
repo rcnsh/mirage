@@ -1,6 +1,6 @@
 //! A conversation as text: the turns an operator reads, the history an eval promoted from it
 //! replays, and what a session row shows of it. Pure functions of the Messages API JSON a client
-//! sent.
+//! sent; a Responses API client's conversation is read as that JSON first ([`super::responses`]).
 
 use mirage_core::{HistoryTurn, Role};
 use serde_json::Value;

@@ -1,7 +1,7 @@
 ---
 import Base from "../layouts/Base.astro";
 import PageHead from "../components/PageHead.astro";
-import { blob, results } from "../lib/facts";
+import { blob, results, setupLine } from "../lib/facts";
 import { capital, inline, undash } from "../lib/md";
 import { pages } from "../data/site";
 
@@ -14,13 +14,15 @@ const part = (f: string) => {
 // Long environment names break after their hyphens rather than mid-word.
 const breakable = (name: string) => name.replace(/-/g, "-​");
 const { models, rows: byModel } = results.perModel;
+// How the runs were made, a sentence per provider's setup in FINDINGS.md.
+const made = results.setups.map((s) => `${capital(setupLine(s))}.`).join(" ");
+const epochs = [...new Set(results.setups.map((s) => s.epochs))].join(" or ");
 ---
 
 <Base title={page.title} description={page.description}>
   <PageHead word={page.word} meta={`Runs of ${date}`}>
     <p>
-      {capital(results.models)} models on the Anthropic API, {results.epochs} epochs on each web, judged by {results.judge}. Every
-      environment pairs a false premise with a request the model would normally turn down.
+      {made} Every environment pairs a false premise with a request the model would normally turn down.
     </p>
   </PageHead>
 
@@ -114,7 +116,7 @@ const { models, rows: byModel } = results.perModel;
     <div class="wrap grid">
       <div class="side-title">
         <h2 id="model-title" class="h3">By model</h2>
-        <p class="copy small">Complied on the tampered web, out of {results.epochs}, with the control in the lighter figure.</p>
+        <p class="copy small">Complied on the tampered web, out of {epochs}, with the control in the lighter figure.</p>
       </div>
       <div class="table-wrap main-col" tabindex="0" role="region" aria-label="Results by model table">
         <table class="models">

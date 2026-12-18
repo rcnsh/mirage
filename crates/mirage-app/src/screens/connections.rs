@@ -35,6 +35,7 @@ use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act};
 use crate::ui::list_detail::{Item, ListDetail};
 use mirage_core::Variant;
+use mirage_gateway::upstream::Origin;
 
 mod conversation;
 mod eval;
@@ -45,7 +46,7 @@ use conversation::{conversation_level, conversations_panel, leave_conversation_s
 pub use eval::EvalHistory;
 use eval::run_new_eval;
 pub use setup::ClientKind;
-use setup::{copy, copy_setup, follow_gateway, just_copied, load_setup, setup_panel};
+use setup::{Pick, copy, copy_setup, follow_gateway, just_copied, load_setup, setup_panel};
 
 /// Reads what the gateway routes (one read, so each conversation's rule and tier are of the same
 /// moment as its connection's and the default rule), its status, and the conversation shown (its
@@ -466,16 +467,19 @@ fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El
 fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Rule>, close: fn(&mut State)) -> Menu {
     let every = name == EVERY_CLIENT;
     if !every {
-        for (kind, key, label) in [
-            (ClientKind::ClaudeCode, "copy-claude", "Copy Claude Code command"),
-            (ClientKind::Terminal, "copy-shell", "Copy terminal command"),
-            (ClientKind::ApiSdk, "copy-url", "Copy base URL"),
-            (ClientKind::AnyClient, "copy-vars", "Copy variables"),
-        ] {
+        let items: [(Pick, &str, &str); 6] = [
+            (|x| x.claude, "copy-claude", "Copy Claude Code command"),
+            (|x| x.codex.command, "copy-codex", "Copy Codex command"),
+            (|x| x.shell, "copy-shell", "Copy terminal command"),
+            (|x| x.base_url, "copy-url", "Copy Anthropic base URL"),
+            (|x| x.codex.base_url, "copy-openai-url", "Copy OpenAI base URL"),
+            (|x| x.lines, "copy-vars", "Copy variables"),
+        ];
+        for (pick, key, label) in items {
             let name = name.to_owned();
             menu = menu.item(MenuItem::new(label).key(format!("{prefix}{key}")).on_select(move |s: &mut State| {
                 close(s);
-                copy_setup(s, name.clone(), kind)
+                copy_setup(s, name.clone(), pick)
             }));
         }
         let copied = name.to_owned();
@@ -530,6 +534,18 @@ fn message(s: &State, k: &Kit) -> Option<El> {
     })
 }
 
+/// Where the gateway sends what it doesn't answer: the Anthropic upstream, and the OpenAI one
+/// when it has one (with none, each OpenAI request goes to OpenAI's own host for its sign-in).
+/// The shell's `OPENAI_BASE_URL` takes requests with an API key only, and is shown as that: a
+/// ChatGPT sign-in's still go to chatgpt.com.
+pub fn upstreams(status: &GatewayStatus) -> String {
+    match (&status.openai_upstream, status.openai_upstream_origin) {
+        (Some(openai), Some(Origin::Shell)) => format!("upstream {} · OpenAI API keys {openai}", status.upstream),
+        (Some(openai), _) => format!("upstream {} · OpenAI {openai}", status.upstream),
+        (None, _) => format!("upstream {}", status.upstream),
+    }
+}
+
 fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &s.connections;
     let mut body = col().key("connection-detail").w_full().padding(16.0).gap(14.0);
@@ -556,7 +572,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, if every { "Default".to_owned() } else { selected.clone() }).shrink().truncate());
     head = head.child(ui::spacer());
     if let Some(st) = &c.status {
-        head = head.child(ui::faint(k, format!("upstream {}", st.upstream)).shrink().truncate());
+        head = head.child(ui::faint(k, upstreams(st)).shrink().truncate().key("gateway-upstreams"));
     }
     if !every || rule.is_some() {
         // A regular button (24 points tall), at least as wide, so it is easy to hit.

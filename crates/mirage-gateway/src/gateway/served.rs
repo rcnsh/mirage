@@ -256,7 +256,8 @@ mod tests {
     #[test]
     fn the_file_is_the_ledgers_served_pages_in_its_own_spelling() {
         let home = tempfile::tempdir().unwrap();
-        let at = now();
+        // A whole second: serde_json reads some fractions back one bit off, and this test compares times exactly.
+        let at = now().floor();
         let recent = at - 1010.0;
         let kept = serde_json::json!({"pages": [
             {"client": "s", "url": "https://example.org/gone", "at": at - 1030.0, "digest": "0a"},

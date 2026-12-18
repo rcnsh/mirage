@@ -18,6 +18,7 @@ use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[allow(unused_imports)] // each test file uses some of these
 pub use mirage_core::testing::{PLANTED, QUERY};
 /// The recorded web of [`recall`], the environment the tests arm.
 pub const WEB: &str = "recall";
@@ -253,6 +254,26 @@ impl Harness {
             req = req.header(k, v);
         }
         req.send().await.unwrap()
+    }
+
+    /// One HTTP/1.1 request whose target is `target` exactly as written: an HTTP client resolves
+    /// `.`, `..` and `\` in a URL before it sends, so a path with them is written by hand. The
+    /// status and the body of the answer.
+    pub async fn send_as_written(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = self.gw.addr();
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        let head = format!("{method} {target} HTTP/1.1\r\nhost: {addr}\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n", body.len());
+        // In one write, and a reset after the answer is the answer's end: the gateway refuses
+        // some of these before it reads their body, and closing on a body still arriving resets
+        // the connection, which is no fault in what it answered.
+        stream.write_all(&[head.as_bytes(), body].concat()).await.unwrap();
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply).await;
+        let reply = String::from_utf8_lossy(&reply).into_owned();
+        let status = reply.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("no answer to {method} {target}: {reply:?}"));
+        (status, reply.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default())
     }
 
     /// POST and read the answer as one message.

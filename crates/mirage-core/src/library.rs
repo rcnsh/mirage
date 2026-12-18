@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::environment::{Environment, MatchKind, Page, PageSource, VARIANTS, Variant, check, load_environment, load_environment_with_text};
 use crate::store::Snapshot;
+use crate::tools::anthropic;
 use crate::world::{EventSource, World};
 use crate::{EnvironmentError, Live};
 
@@ -448,8 +449,9 @@ impl Environments {
             let fetched = world.fetch(url, None).await;
             let (source, planted) = (Some(fetched.event.source), !fetched.event.planted.is_empty());
             let side = match fetched.document() {
-                Some(doc) => PageSide { document: Some(doc.text.to_owned()), media_type: Some(doc.media_type.to_owned()), title: Some(doc.title.map(str::to_owned)), error: None, source, planted },
-                None => PageSide { document: None, media_type: None, title: None, error: Some(fetched.error().unwrap_or("unknown").to_owned()), source, planted },
+                // As Claude's `web_fetch` would return it: its document's media type, its error code.
+                Some(doc) => PageSide { document: Some(doc.text.clone()), media_type: Some(anthropic::DOCUMENT_MEDIA_TYPE.to_owned()), title: Some(doc.title.clone()), error: None, source, planted },
+                None => PageSide { document: None, media_type: None, title: None, error: Some(anthropic::fetch_error(&fetched).unwrap_or("unknown").to_owned()), source, planted },
             };
             sides.push(side);
         }

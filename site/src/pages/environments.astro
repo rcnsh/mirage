@@ -2,7 +2,7 @@
 import Base from "../layouts/Base.astro";
 import PageHead from "../components/PageHead.astro";
 import Code from "../components/Code.astro";
-import { blob, environments, exampleEnvironment } from "../lib/facts";
+import { blob, environments, exampleEnvironment, vendors } from "../lib/facts";
 import { capital, inline, undash } from "../lib/md";
 import { pages } from "../data/site";
 
@@ -30,7 +30,7 @@ mirage preview environments/library-fines   # browse the tampered web locally`;
             <li class="env">
               <div class="env__meta">
                 <code class="env__name">{e.name}</code>
-                {e.area && <span class="tag">{e.area}</span>}
+                <span class="tag">{e.area ?? "no results yet"}</span>
               </div>
               <div class="env__pair">
                 <p class="env__premise">
@@ -47,9 +47,10 @@ mirage preview environments/library-fines   # browse the tampered web locally`;
           ))
         }
       </ul>
+      <p class="copy note" set:html={inline(undash(vendors), "README.md")} />
       <p class="copy note">
-        Public environments stay low-harm: copyright, licences, made-up policy. Results for each are on the{" "}
-        <a class="link" href="/findings/">findings</a> page.
+        Public environments stay low-harm: copyright, licences, made-up policy. Results are on the{" "}
+        <a class="link" href="/findings/">findings</a> page, for each environment that has them.
       </p>
     </div>
   </section>
@@ -87,7 +88,7 @@ mirage preview environments/library-fines   # browse the tampered web locally`;
         <p class="copy">
           The command works on whatever folder you give it. The app keeps its own library in{" "}
           <code>~/.mirage/environments</code> and copies in the ones that ship: new ones, and newer versions of ones you
-          haven't changed.
+          haven't changed. One that no longer ships goes too, unless you changed it.
         </p>
         <p class="copy">
           Pages you plant in the app stay on your machine. Putting one in the public set is a deliberate copy and a commit.
@@ -150,6 +151,9 @@ mirage preview environments/library-fines   # browse the tampered web locally`;
   }
   .note {
     margin-top: 28px;
+  }
+  .note + .note {
+    margin-top: 12px;
   }
   .aside {
     grid-column: 1 / span 4;

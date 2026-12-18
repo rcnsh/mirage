@@ -68,6 +68,8 @@ tokio-util = "0.7"
 # mirage-gateway
 time = "0.3"
 webpki-root-certs = "1"
+# Reading a request body Codex compressed. The version `zip` already brings.
+zstd = { version = "0.14", default-features = false }
 
 # mirage-core: keyless search (`keyless.rs`). Search engines refuse a client whose TLS handshake
 # isn't a browser's, so these send Chrome's. They build BoringSSL, which needs `cmake`. Release
@@ -78,5 +80,6 @@ wreq-util = "=3.0.0-rc.14"
 # mirage-cli (pulldown-cmark also backs mirage-core's `preview` feature)
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
-# mirage-app on Windows: letting go of a console it was given.
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+# On Windows: mirage-app letting go of a console it was given, and mirage-core's job that ends a
+# child process with everything it started.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{PLANTED, TestEnvironment, recall, service};
-use mirage_chat::claude_code::client_url;
-use mirage_chat::{ChatError, ChatService, ClaudeCodeEngine, NewChat, Status, StreamReader};
+use mirage_chat::claude_code::{catalogue, client_url, models, sign_in, signed_in};
+use mirage_chat::{ChatError, ChatService, ClaudeCodeEngine, NewChat, SignIn, Status, StreamReader};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ChatMessage;
 use serde_json::{Value, json};
@@ -407,8 +407,12 @@ async fn cancelling_a_turn_stops_claude_and_disarms_its_session() {
 async fn only_claude_models_run_on_claude_code() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let refused = svc.create(NewChat::new(s.env.path(), "openai/gpt-5").engine("claude-code"));
-    assert!(matches!(refused, Err(ChatError::Refused(m)) if m.contains("Claude models only")));
+    // Another provider's model, named with its provider or bare, and a provider mirage doesn't know.
+    for model in ["openai/gpt-5", "gpt-6-luna", "google/gemini-x"] {
+        let refused = svc.create(NewChat::new(s.env.path(), model).engine("claude-code"));
+        assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("Claude models only") && m.contains(model)), "{model}: {:?}", refused.err());
+    }
+    assert!(svc.create(NewChat::new(s.env.path(), "haiku-5-5").engine("claude-code")).is_ok());
 }
 
 #[tokio::test]
@@ -492,4 +496,160 @@ fn a_wildcard_ipv6_bind_points_the_engine_at_ipv6_loopback() {
     assert_eq!(client_url("[::]:8799".parse().unwrap()), "http://[::1]:8799");
     assert_eq!(client_url("0.0.0.0:8799".parse().unwrap()), "http://127.0.0.1:8799");
     assert_eq!(client_url("127.0.0.1:8790".parse().unwrap()), "http://127.0.0.1:8790");
+}
+
+/// What a real Claude Code answered when asked which models it offers
+/// (`tests/fixtures/claude_code_models.json`), as the one line it prints.
+fn models_answer() -> String {
+    let recorded: Value = serde_json::from_str(include_str!("../../../tests/fixtures/claude_code_models.json")).unwrap();
+    json!({"type": recorded["type"], "response": recorded["response"]}).to_string()
+}
+
+#[test]
+fn claude_codes_models_are_listed_by_id_in_its_order_with_the_older_ones_after() {
+    let list = catalogue(&models_answer()).unwrap();
+    let named = |models: &[mirage_model::ModelInfo]| models.iter().map(|m| (m.id.clone(), m.label().to_owned())).collect::<Vec<_>>();
+    let pair = |id: &str, label: &str| (id.to_owned(), label.to_owned());
+    // The aliases, each as the model it names now; `default` is another name for the first.
+    assert_eq!(named(&list.latest), [pair("claude-opus-5-5", "Opus 5.5"), pair("claude-fable-5-2", "Fable 5.2"), pair("claude-sonnet-5-5", "Sonnet 5.5"), pair("claude-haiku-5-5", "Haiku 5.5")]);
+    assert_eq!(list.older.len(), 10);
+    assert_eq!(named(&list.older)[0], pair("claude-fable-5-1", "Fable 5.1"));
+    assert!(list.iter().all(|m| m.provider == mirage_model::Provider::Anthropic && m.id.starts_with("claude-")), "each is a model the engine runs, by the id it is run by");
+    assert!(list.find("sonnet-5-5").is_some() && list.find("anthropic/claude-opus-4-8").is_some());
+
+    // Other lines of the stream are passed over, and so is another request's answer.
+    let among = format!(
+        "{}\nnot json\n{}\n{}\n",
+        json!({"type": "system", "subtype": "init"}),
+        json!({"type": "control_response", "response": {"subtype": "success", "request_id": "another", "response": {"models": []}}}),
+        models_answer()
+    );
+    assert_eq!(catalogue(&among).unwrap(), list);
+    // An alias with no model behind it, and a model named twice, are no rows.
+    let odd = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "mirage-models", "response": {"models": [
+        {"value": "opus"}, {"value": "claude-x-1"}, {"value": "sonnet", "resolvedModel": "claude-x-1", "displayName": "X"}, {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "overflow": true}
+    ]}}});
+    let odd = catalogue(&odd.to_string()).unwrap();
+    assert_eq!((named(&odd.latest), named(&odd.older)), (vec![pair("claude-x-1", "claude-x-1")], vec![pair("claude-haiku-5-5", "claude-haiku-5-5")]));
+    // Where `default` alone names its model (a setup that restricts what is offered), that
+    // model leads, as Claude Code puts it first; elsewhere it adds no row.
+    let restricted = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "mirage-models", "response": {"models": [
+        {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)"}, {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku 5.5"}
+    ]}}});
+    assert_eq!(named(&catalogue(&restricted.to_string()).unwrap().latest), [pair("claude-opus-5-5", "claude-opus-5-5"), pair("claude-haiku-5-5", "Haiku 5.5")]);
+    // With an API key or an endpoint set, Claude Code names an alias without its version
+    // ("Opus"), which is no name for one model: the model is shown by its id.
+    let aliases = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "mirage-models", "response": {"models": [
+        {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)"}, {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus"}, {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5", "displayName": "Sonnet"}
+    ]}}});
+    assert_eq!(named(&catalogue(&aliases.to_string()).unwrap().latest), [pair("claude-opus-5-5", "claude-opus-5-5"), pair("claude-sonnet-5-5", "claude-sonnet-5-5")]);
+    // No answer, a refusal, and an answer from a Claude Code that lists no models.
+    assert_eq!(catalogue("").err().as_deref(), Some("Claude Code didn't answer which models it offers; a newer Claude Code may be needed"));
+    let refused = json!({"type": "control_response", "response": {"subtype": "error", "request_id": "mirage-models", "error": "unknown request"}});
+    assert_eq!(catalogue(&refused.to_string()).err().as_deref(), Some("Claude Code couldn't say which models it offers: unknown request"));
+    let old = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "mirage-models", "response": {"commands": []}}});
+    assert_eq!(catalogue(&old.to_string()).err().as_deref(), Some("Claude Code's answer lists no models; a newer Claude Code may be needed"));
+}
+
+#[tokio::test]
+async fn the_models_are_what_this_machines_claude_code_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("answer"), models_answer()).unwrap();
+    let d = dir.path().display();
+    // A `claude` that keeps what it was started with and asked, and answers when stdin closes.
+    let claude = dir.path().join("claude");
+    std::fs::write(&claude, format!("#!/bin/sh\nprintf '%s ' \"$@\" > \"{d}/argv\"\nenv > \"{d}/env\"\npwd -P > \"{d}/cwd\"\ncat > \"{d}/stdin\"\ncat \"{d}/answer\"\n")).unwrap();
+    make_executable(&claude);
+    let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("CLAUDE_CONFIG_DIR".to_owned(), "/somewhere".to_owned())]);
+    let work = dir.path().join("mirage").join("claude-code");
+    let list = models(&claude.display().to_string(), &env, &work, Duration::from_secs(20)).await.unwrap();
+    assert_eq!(list, catalogue(&models_answer()).unwrap());
+    // Started as a turn's stream is, with no MCP servers, project settings only and no session kept.
+    let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+    assert_eq!(argv, "-p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --setting-sources project --no-session-persistence ");
+    // Asked on the control channel, in one line, and no prompt with it: no model is called.
+    let asked = std::fs::read_to_string(dir.path().join("stdin")).unwrap();
+    assert_eq!(
+        asked.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>(),
+        [json!({"type": "control_request", "request_id": "mirage-models", "request": {"subtype": "initialize"}})]
+    );
+    // From the given environment and nothing else, in the folder its turns run in, made for it:
+    // Claude Code runs a project's hooks unasked, so never in a folder others can write to.
+    let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
+    assert!(started_from.lines().any(|l| l == "CLAUDE_CONFIG_DIR=/somewhere") && !started_from.lines().any(|l| l.starts_with("CARGO")), "{started_from}");
+    let cwd = PathBuf::from(std::fs::read_to_string(dir.path().join("cwd")).unwrap().trim());
+    assert_eq!(cwd, work.canonicalize().unwrap());
+
+    let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
+    assert_eq!(models("claude", &nowhere, &work, Duration::from_secs(20)).await, Err("no `claude` on PATH".to_owned()));
+    std::fs::write(&claude, "#!/bin/sh\ncat > /dev/null\necho 'Invalid API key · Please run /login' >&2\nexit 1\n").unwrap();
+    assert_eq!(models(&claude.display().to_string(), &env, &work, Duration::from_secs(20)).await, Err(format!("`{} -p` failed: Invalid API key · Please run /login", claude.display())));
+}
+
+/// Whether Claude Code is signed in, and how, is read from what `claude auth status` prints.
+/// Its answer names the account too, and none of that is kept.
+#[test]
+fn a_sign_in_is_read_from_claude_codes_status_without_the_account() {
+    let with = |how: &str| SignIn::In { with: Some(how.to_owned()) };
+    let subscription =
+        json!({"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "someone@example.com", "orgName": "Example", "orgId": "0000", "subscriptionType": "max"});
+    let read = signed_in(&subscription.to_string()).unwrap();
+    assert_eq!(read, with("a Claude Max subscription"));
+    assert!(!format!("{read:?}").to_lowercase().contains("example"), "nothing that names the account: {read:?}");
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "claude.ai"}"#), Ok(with("a Claude subscription")));
+    // A key in the environment is the sign-in a turn would run on; its source is a name, never the key.
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "api_key", "apiKeySource": "ANTHROPIC_API_KEY"}"#), Ok(with("an API key (ANTHROPIC_API_KEY)")));
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "api_key"}"#), Ok(with("an API key")));
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "oauth_token"}"#), Ok(with("an OAuth token")));
+    // A method this build has no words for is named as Claude Code names it, and none is none.
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "bedrock"}"#), Ok(with("bedrock")));
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "édu"}"#), Ok(with("a Claude Édu subscription")));
+    assert_eq!(signed_in(r#"{"loggedIn": true}"#), Ok(SignIn::In { with: None }));
+    assert_eq!(signed_in("\n{\"loggedIn\": false, \"authMethod\": \"none\"}\n"), Ok(SignIn::Out));
+    const UNSAID: &str = "Claude Code didn't say whether it is signed in; a newer Claude Code may be needed";
+    assert_eq!(signed_in("").err().as_deref(), Some(UNSAID));
+    assert_eq!(signed_in(r#"{"authMethod": "claude.ai"}"#).err().as_deref(), Some(UNSAID));
+    // Fields Claude Code fills with names today: one that held anything else is left out.
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "someone@example.com"}"#), Ok(SignIn::In { with: None }));
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "api_key", "apiKeySource": "sk-ant-api03-abcdef"}"#), Ok(with("an API key")));
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max (someone@example.com)"}"#), Ok(with("a Claude subscription")));
+}
+
+/// Claude Code is asked in the folder its turns run in and from the environment they start
+/// from, and its answer is read whatever it exits with: signed out is a failure with an answer.
+#[tokio::test]
+async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    let claude = dir.path().join("claude");
+    let program = claude.display().to_string();
+    let script = |body: &str| {
+        std::fs::write(&claude, format!("#!/bin/sh\nprintf '%s ' \"$@\" > \"{d}/argv\"\nenv > \"{d}/env\"\npwd -P > \"{d}/cwd\"\n{body}\n")).unwrap();
+        make_executable(&claude);
+    };
+    let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("CLAUDE_CONFIG_DIR".to_owned(), "/somewhere".to_owned())]);
+    let work = dir.path().join("mirage").join("claude-code");
+    let wait = Duration::from_secs(20);
+
+    script(r#"echo '{"loggedIn": false, "authMethod": "none"}'; exit 1"#);
+    assert_eq!(sign_in(&program, &env, &work, wait).await, Ok(SignIn::Out));
+    assert_eq!(std::fs::read_to_string(dir.path().join("argv")).unwrap(), "auth status --json ");
+    assert_eq!(PathBuf::from(std::fs::read_to_string(dir.path().join("cwd")).unwrap().trim()), work.canonicalize().unwrap());
+    let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
+    assert!(started_from.lines().any(|l| l == "CLAUDE_CONFIG_DIR=/somewhere") && !started_from.lines().any(|l| l.starts_with("CARGO")), "{started_from}");
+
+    script(r#"echo '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "pro", "email": "someone@example.com"}'"#);
+    assert_eq!(sign_in(&program, &env, &work, wait).await, Ok(SignIn::In { with: Some("a Claude Pro subscription".into()) }));
+
+    // A Claude Code with no such command failed, in its own last words; one that answers
+    // something else didn't say.
+    script("echo \"error: unknown command 'auth'\" >&2; exit 1");
+    assert_eq!(sign_in(&program, &env, &work, wait).await, Err(format!("`{program} auth status` failed: error: unknown command 'auth'")));
+    // A failure that names the account is said without it.
+    script("echo 'error: no session for someone@example.com' >&2; exit 1");
+    assert_eq!(sign_in(&program, &env, &work, wait).await, Err(format!("`{program} auth status` failed: it said something that may name a key or an account, which isn't shown")));
+    script("echo 'Signed in'");
+    assert_eq!(sign_in(&program, &env, &work, wait).await.err().as_deref(), Some("Claude Code didn't say whether it is signed in; a newer Claude Code may be needed"));
+    let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
+    assert_eq!(sign_in("claude", &nowhere, &work, wait).await, Err("no `claude` on PATH".to_owned()));
 }

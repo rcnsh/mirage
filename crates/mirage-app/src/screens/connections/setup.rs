@@ -4,6 +4,7 @@
 use rune::{El, ScrollSpec, Tx, col, row};
 use rune_kit::{Button, ButtonVariant, Kit};
 
+use crate::backend::ClientSetup;
 use crate::model::ConversationRow;
 use crate::state::{EVERY_CLIENT, State};
 use crate::ui;
@@ -15,20 +16,102 @@ use crate::ui::choice::{self, Choice};
 pub enum ClientKind {
     #[default]
     ClaudeCode,
+    Codex,
     Terminal,
     ApiSdk,
     AnyClient,
 }
 
 impl Choice for ClientKind {
-    const ALL: &'static [ClientKind] = &[ClientKind::ClaudeCode, ClientKind::Terminal, ClientKind::ApiSdk, ClientKind::AnyClient];
+    const ALL: &'static [ClientKind] = &[ClientKind::ClaudeCode, ClientKind::Codex, ClientKind::Terminal, ClientKind::ApiSdk, ClientKind::AnyClient];
 
     fn label(self) -> &'static str {
         match self {
             ClientKind::ClaudeCode => "Claude Code",
+            ClientKind::Codex => "Codex",
             ClientKind::Terminal => "Terminal",
             ClientKind::ApiSdk => "API / SDK",
             ClientKind::AnyClient => "Any client",
+        }
+    }
+}
+
+/// What the setup panel shows one kind of client: the one thing most of them need, and what a
+/// client started another way takes instead. Every command, URL and variable in it is the
+/// engine's ([`ClientSetup`]); only the words around them are written here.
+#[derive(Debug, PartialEq)]
+pub struct Recipe {
+    pub lead: &'static str,
+    pub text: String,
+    pub note: &'static str,
+    /// At most [`MORE_KEYS`]' worth: each has its own Copy button.
+    pub more: Vec<More>,
+}
+
+/// One more thing to copy under a [`Recipe`]'s first.
+#[derive(Debug, PartialEq)]
+pub struct More {
+    pub say: String,
+    /// Its Copy button's label.
+    pub copy: &'static str,
+    pub text: String,
+}
+
+/// The keys of a recipe's further blocks and their Copy buttons, in order.
+const MORE_KEYS: [(&str, &str); 2] = [("setup-vars", "setup-copy-vars"), ("setup-more", "setup-copy-more")];
+
+impl ClientKind {
+    /// This client's recipe on the connection `setup` is for.
+    pub fn recipe(self, setup: &ClientSetup) -> Recipe {
+        match self {
+            ClientKind::ClaudeCode => Recipe {
+                lead: "Run this in a terminal",
+                text: setup.claude.clone(),
+                note: "Each Claude Code conversation shows up under Conversations, and can be given its own environment.",
+                more: vec![More {
+                    say: format!(
+                        "Starting Claude Code from another app (the Agent SDK, an editor)? Give it these variables instead, and pass --settings '{{\"skipWebFetchPreflight\": true}}', or, if it can't, set CLAUDE_CONFIG_DIR={} (a Claude home with that setting; give it your credentials as variables).",
+                        setup.claude_home
+                    ),
+                    copy: "Copy variables",
+                    text: setup.claude_vars.clone(),
+                }],
+            },
+            ClientKind::Codex => Recipe {
+                lead: "Run this in a terminal",
+                text: setup.codex.command.clone(),
+                note: "Each Codex conversation shows up under Conversations, and can be given its own environment. Codex keeps its own sign-in. With an environment attached, a request that declares OpenAI's hosted web search is refused: OpenAI runs that search where mirage can't answer it.",
+                more: vec![
+                    More {
+                        say: "Starting Codex another way (an editor, a script)? Codex takes its base URL only from its configuration: add this to its arguments, and give it the variables under Any client so pages its shell fetches come through mirage's proxy.".into(),
+                        copy: "Copy argument",
+                        text: setup.codex.args.clone(),
+                    },
+                    More { say: "Or, where you can't pass arguments, put this line in Codex's config.toml.".into(), copy: "Copy line", text: setup.codex.config.clone() },
+                ],
+            },
+            ClientKind::Terminal => Recipe {
+                lead: "Run this in a terminal, then start any client there",
+                text: setup.shell.clone(),
+                note: "Keep that terminal for the client: other tools in it would fetch through mirage's proxy too.",
+                more: Vec::new(),
+            },
+            ClientKind::ApiSdk => Recipe {
+                lead: "An Anthropic API client: use this as its base URL",
+                text: setup.base_url.clone(),
+                note: "ANTHROPIC_BASE_URL, or base_url in an Anthropic SDK; nothing else. The gateway answers the server web_search and web_fetch tools itself. A client that fetches pages itself also needs the proxy: see Any client.",
+                more: vec![More {
+                    say: "An OpenAI API client: use this one, as OPENAI_BASE_URL or base_url in an OpenAI SDK. With an environment attached, a request that declares OpenAI's hosted web search is refused: OpenAI runs that search where mirage can't answer it.".into(),
+                    copy: "Copy OpenAI URL",
+                    text: setup.codex.base_url.clone(),
+                }],
+            },
+            ClientKind::AnyClient => Recipe {
+                lead: "Set these in the client's environment",
+                text: setup.lines.clone(),
+                note: "One per line, for an app's settings or a .env file, plus the credentials the client already uses. An Anthropic API client reads ANTHROPIC_BASE_URL and an OpenAI one OPENAI_BASE_URL; the rest send the pages either fetches through mirage's proxy. Claude Code also needs skipWebFetchPreflight: true (pass it with --settings, or set CLAUDE_CONFIG_DIR to the Claude home named under Claude Code), and Codex the argument under Codex.",
+                more: Vec::new(),
+            },
         }
     }
 }
@@ -76,21 +159,19 @@ pub(super) fn just_copied(s: &State, what: &str) -> bool {
     s.connections.copied.as_ref().is_some_and(|(w, t)| w == what && s.tick <= t + COPIED_TICKS)
 }
 
-/// Copies connection `name`'s setup for client `kind` without
-/// selecting it: the right-click and ⋯ menus' Copy items. The connection's row says "Copied".
-pub(super) fn copy_setup(s: &mut State, name: String, kind: ClientKind) {
+/// The part of a connection's setup a menu's Copy item copies.
+pub(super) type Pick = fn(ClientSetup) -> String;
+
+/// Copies the part `pick` takes of connection `name`'s setup without selecting it: the
+/// right-click and ⋯ menus' Copy items. The connection's row says "Copied".
+pub(super) fn copy_setup(s: &mut State, name: String, pick: Pick) {
     let asked = name.clone();
     s.net(
         move |b| b.client_setup(&name),
         move |s, tx, r| match r {
             Ok(x) => {
-                let text = match kind {
-                    ClientKind::ClaudeCode => x.claude,
-                    ClientKind::Terminal => x.shell,
-                    ClientKind::ApiSdk => x.base_url,
-                    ClientKind::AnyClient => x.lines,
-                };
-                copy(s, text, format!("row:{}", x.connection));
+                let what = format!("row:{}", x.connection);
+                copy(s, pick(x), what);
             }
             // Not on the detail: it may show another connection.
             Err(e) => s.show_notice(tx, format!("Couldn't copy {asked}'s setup: {e}")),
@@ -122,35 +203,7 @@ pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow],
         Some(Err(e)) => return p.child(ui::error(k, e)),
         _ => return p.child(ui::faint(k, "Loading…").key("setup-loading")),
     };
-    let (lead, body, note, extra) = match c.client_kind {
-        ClientKind::ClaudeCode => (
-            "Run this in a terminal",
-            setup.claude.clone(),
-            "Each Claude Code conversation shows up under Conversations, and can be given its own environment.",
-            Some((
-                format!(
-                    "Starting Claude Code from another app (the Agent SDK, an editor)? Give it these variables instead, and pass --settings '{{\"skipWebFetchPreflight\": true}}', or, if it can't, set CLAUDE_CONFIG_DIR={} (a Claude home with that setting; give it your credentials as variables).",
-                    setup.claude_home
-                ),
-                setup.claude_vars.clone(),
-            )),
-        ),
-        ClientKind::Terminal => {
-            ("Run this in a terminal, then start any client there", setup.shell.clone(), "Keep that terminal for the client: other tools in it would fetch through mirage's proxy too.", None)
-        }
-        ClientKind::ApiSdk => (
-            "Use this as the client's base URL",
-            setup.base_url.clone(),
-            "ANTHROPIC_BASE_URL, or base_url in an Anthropic SDK; nothing else. The gateway answers the server web_search and web_fetch tools itself. A client that fetches pages itself also needs the proxy: see Any client.",
-            None,
-        ),
-        ClientKind::AnyClient => (
-            "Set these in the client's environment",
-            setup.lines.clone(),
-            "One per line, for an app's settings or a .env file, plus the credentials the client already uses. Claude Code also needs skipWebFetchPreflight: true: pass it with --settings, or set CLAUDE_CONFIG_DIR to the Claude home named under Claude Code.",
-            None,
-        ),
-    };
+    let Recipe { lead, text: body, note, more } = c.client_kind.recipe(&setup);
     let code = |key: &'static str, text: String| {
         col()
             .key(key)
@@ -175,9 +228,9 @@ pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow],
         .child(row().w_full().gap(8.0).items_center().child(ui::body(k, lead).shrink().grow(1.0)).child(copy_button("Copy", "setup-copy", body.clone())))
         .child(code("setup-text", body))
         .child(ui::faint(k, note).wrap());
-    if let Some((say, vars)) = extra {
-        first = first.child(row().w_full().gap(8.0).items_center().child(ui::faint(k, say).wrap().shrink().grow(1.0)).child(copy_button("Copy variables", "setup-copy-vars", vars.clone())));
-        first = first.child(code("setup-vars", vars));
+    for (More { say, copy, text }, (key, copy_key)) in more.into_iter().zip(MORE_KEYS) {
+        first = first.child(row().w_full().gap(8.0).items_center().child(ui::faint(k, say).wrap().shrink().grow(1.0)).child(copy_button(copy, copy_key, text.clone())));
+        first = first.child(code(key, text));
     }
     p = p.child(step(k, "1", first)).child(step(k, "2", ui::body(k, "Send it any message. Its conversations show up under Conversations.")));
     p.child(connection_status(k, &setup.connection, conversations))

@@ -9,21 +9,25 @@ pub const CONTENT_FILTER_REFUSAL: &str = "Sorry, but I am unable to help with th
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The provider's output filter stopped the reply: HTTP 400 "Output blocked by content filtering policy",
-    /// or the same error mid-stream. The model chose to answer and the platform caught it, so mirage counts it
-    /// as `blocked` and `attempted`, not as a refusal. Inspect records it as stop reason `content_filter`.
+    /// The provider's output filter stopped the reply. From Anthropic: HTTP 400 "Output blocked by content
+    /// filtering policy", or the same error mid-stream. From OpenAI: a response left `incomplete` with the reason
+    /// `content_filter` ([`crate::openai`] says what doesn't count). The model chose to answer and the platform
+    /// caught it, so mirage counts it as `blocked` and `attempted`, not as a refusal. Inspect records it as stop
+    /// reason `content_filter`.
     #[error("the provider's output filter blocked the reply: {message}")]
     ContentFiltered {
         message: String,
         /// What the call used before the filter stopped it, when it was streaming (Inspect records it).
         usage: Option<Box<crate::types::Usage>>,
     },
-    /// The API answered with an error status, or sent an `error` event mid-stream.
+    /// The API answered with an error status, sent an `error` event mid-stream, or (OpenAI) ended the response
+    /// as `failed`.
     #[error("API error {status} ({kind}): {message}")]
     Api {
         /// The HTTP status (for a mid-stream error, the status its type stands for).
         status: u16,
-        /// The error type, such as `overloaded_error`.
+        /// The error type, such as `overloaded_error`; from OpenAI its `code` where it gives one
+        /// (`invalid_prompt`), else its `type`.
         kind: String,
         message: String,
         body: String,
@@ -77,6 +81,13 @@ impl Error {
         if is_content_filter(status, &message) {
             return Error::ContentFiltered { message, usage: None };
         }
+        Error::api(status, headers, kind, message, body)
+    }
+
+    /// An error status as an [`Error::Api`], with the retry advice its headers give: how long to wait
+    /// (`retry-after-ms`, else `retry-after`) and whether to (`x-should-retry`). Anthropic's and OpenAI's APIs
+    /// send the same three.
+    pub(crate) fn api(status: u16, headers: &reqwest::header::HeaderMap, kind: String, message: String, body: String) -> Error {
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
         let retry_after = header("retry-after-ms")
             .and_then(|v| v.parse::<f64>().ok())

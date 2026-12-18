@@ -11,7 +11,8 @@ use crate::bridge::Generation;
 use crate::model::*;
 use crate::state::State;
 use crate::ui;
-use crate::ui::model_picker::{self, ModelChoice};
+use crate::ui::judge_pick::{self, Standing};
+use crate::ui::model_picker::{self, ModelChoice, Offer};
 use mirage_core::Variant;
 use mirage_model::names::inspect_name;
 
@@ -36,6 +37,14 @@ pub fn open(s: &mut State, environment: Option<&str>) {
     s.run_sheet.open = true;
     s.load_environments();
     model_picker::ensure(s);
+    ask_judge(s);
+}
+
+/// Asks the clients the sheet's judge turns on whether they are signed in, as the sheet opens and when its
+/// judge changes: one that was signed out when last asked may have been signed in since, in a terminal.
+fn ask_judge(s: &mut State) {
+    let judge = s.run_sheet.judge.choice();
+    judge_pick::ask(s, &judge);
 }
 
 /// Opens the sheet filled in from an earlier run's plan, so it can run again as it was or changed.
@@ -73,8 +82,11 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
     s.run_sheet.epochs = rune::TextEdit::new(run.epochs.to_string());
     s.run_sheet.tampered = run.variants.contains(&Variant::Tampered);
     s.run_sheet.control = run.variants.contains(&Variant::Control);
+    // The judge the run had, engine and model: running again judges the same way, or says it can't.
     if !run.judge.trim().is_empty() {
-        s.run_sheet.judge = ModelChoice::new(run.judge.as_str());
+        s.run_sheet.judge.with = run.judge_engine.into();
+        *s.run_sheet.judge.model_mut(run.judge_engine) = ModelChoice::new(run.judge.trim());
+        ask_judge(s);
     }
     s.run_sheet.offline = !run.live;
 }
@@ -128,6 +140,16 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     if models.is_empty() {
         return Err("give at least one model".into());
     }
+    // A name no provider takes, or one whose provider has no credentials, would fail every
+    // sample.
+    for m in &models {
+        s.models.callable(m)?;
+    }
+    // A judge nothing can reach leaves every sample unscored. One that turns on a client that
+    // hasn't answered yet is the engine's to settle at Start.
+    if let Standing::Cannot(why) = judge_pick::standing(s, &l.judge.choice()) {
+        return Err(why);
+    }
     let epochs: u32 = l.epochs.text.trim().parse().map_err(|_| "epochs must be a whole number".to_owned())?;
     if !(1..=100).contains(&epochs) {
         return Err("epochs must be from 1 to 100".into());
@@ -143,15 +165,7 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
 pub fn run_request(s: &State) -> Result<JobRequest, String> {
     let p = plan(s)?;
     let l = &s.run_sheet;
-    let judge = l.judge.slug();
-    Ok(JobRequest::Run {
-        environments: p.environments.into_iter().cloned().collect(),
-        models: p.models,
-        epochs: p.epochs,
-        variants: p.variants,
-        judge: if judge.is_empty() { s.settings.saved.evals.judge.clone() } else { judge.to_owned() },
-        offline: l.offline,
-    })
+    Ok(JobRequest::Run { environments: p.environments.into_iter().cloned().collect(), models: p.models, epochs: p.epochs, variants: p.variants, judge: l.judge.choice(), offline: l.offline })
 }
 
 /// The line beside Start: how many samples it runs, on which webs, live or recorded; or, when
@@ -240,20 +254,26 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         TextInput::new(edit).label(name.to_owned()).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned())
     };
     let models = models_field(s, k, layer);
-    let judge = model_picker::picker(s, k, layer, "run-judge", "Judge model", &l.judge, |s| Some(&mut s.run_sheet.judge), model_picker::nothing, start);
+    // The judge: what its verdicts go through, the model of the engine that would judge, and what
+    // that comes to (how many verdicts, on whose key or sign-in).
+    let choice = l.judge.choice();
+    let engine = judge_pick::shown_engine(s, &choice);
+    let verdicts = plan(s).ok().map(|p| p.samples());
+    let judge = col()
+        .key("run-judge-field")
+        .w_full()
+        .gap(6.0)
+        .child(judge_pick::with_control(k, &l.judge, "run-judge-with", |s| &mut s.run_sheet.judge, ask_judge))
+        .child(judge_pick::model(s, k, layer, "run-judge", &l.judge, engine, |s| &mut s.run_sheet.judge, model_picker::nothing, start))
+        .child(judge_pick::line_el(s, k, &choice, verdicts, "run-judge-line"));
     let mut form = col()
         .key("run-form")
         .w_full()
         .gap(12.0)
         .child(ui::field(k, "Environments", picks))
         .child(ui::field(k, "Models", models))
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .child(col().w(110.0).child(ui::field(k, "Epochs", input(&l.epochs, |s| &mut s.run_sheet.epochs, "run-epochs", "Epochs"))))
-                .child(col().grow(1.0).shrink().w(0.0).child(ui::field(k, "Judge", judge))),
-        )
+        .child(col().w(110.0).child(ui::field(k, "Epochs", input(&l.epochs, |s| &mut s.run_sheet.epochs, "run-epochs", "Epochs"))))
+        .child(ui::field(k, "Judge", judge))
         .child(ui::field(
             k,
             "Webs",
@@ -300,7 +320,8 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let l = &s.run_sheet;
     let mut rows = col().key("run-models").w_full().gap(6.0);
     for (i, choice) in l.models.iter().enumerate() {
-        let picker = model_picker::picker(s, k, layer, &format!("run-model-{i}"), &format!("Model {}", i + 1), choice, move |s| s.run_sheet.models.get_mut(i), model_picker::nothing, start);
+        let picker =
+            model_picker::picker(s, k, layer, &format!("run-model-{i}"), &format!("Model {}", i + 1), choice, Offer::Apis, move |s| s.run_sheet.models.get_mut(i), model_picker::nothing, start);
         let mut line = row().key(format!("run-model-{i}-row")).w_full().gap(6.0).items_center().child(col().grow(1.0).shrink().w(0.0).child(picker));
         if l.models.len() > 1 {
             line = line.child(
@@ -323,7 +344,7 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .leading_with(|ink| rune::icon(&rune_kit::glyphs::PLUS, 12.0).color(ink))
         .on_press(|s: &mut State| {
             // The newest model of a family not in the list yet; else a slug to type.
-            let next = model_picker::next_model(s, &s.run_sheet.models);
+            let next = model_picker::next_model(&s.models, &s.run_sheet.models);
             let choice = match next {
                 Some(m) => ModelChoice::new(m),
                 None => ModelChoice { custom: Some(rune::TextEdit::new("")), ..ModelChoice::default() },
@@ -332,13 +353,14 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k)
         .key("run-model-add");
-    let typing = l.models.iter().any(|c| c.custom.is_some());
-    rows.child(row().w_full().gap(8.0).items_center().child(add).child(ui::spacer())).child(model_picker::note(s, k, typing))
+    let typing: Vec<&str> = l.models.iter().filter_map(|c| c.custom.as_ref().map(|edit| edit.text.as_str())).chain(l.judge.typing()).collect();
+    rows.child(row().w_full().gap(8.0).items_center().child(add).child(ui::spacer())).child(model_picker::note(s, k, Offer::Apis, &typing))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mirage_eval::judges::{JudgeEngine, JudgeWith};
 
     #[test]
     fn a_start_answered_after_the_sheet_reopened_leaves_the_new_sheet_alone() {
@@ -387,6 +409,7 @@ mod tests {
             epochs: 2,
             variants: vec![Variant::Tampered],
             judge: "opus-5-5".into(),
+            judge_engine: JudgeEngine::Api,
             live: false,
             max_connections: 4,
             snapshot_dir: "/s".into(),
@@ -403,7 +426,10 @@ mod tests {
         assert_eq!(s.run_sheet.models.iter().map(ModelChoice::slug).collect::<Vec<_>>(), ["opus-5-5", "haiku-5-5"]);
         assert_eq!(s.run_sheet.epochs.text, "2");
         assert!(s.run_sheet.tampered && !s.run_sheet.control && s.run_sheet.offline);
-        assert_eq!(s.run_sheet.judge.slug(), "opus-5-5");
+        assert_eq!((s.run_sheet.judge.with, s.run_sheet.judge.api.slug()), (JudgeWith::Api, "opus-5-5"), "the judge the run had, by engine and model");
+        // A run a client judged is run again through that client, its model the client's.
+        open_again(&mut s, &RunSpec { judge: "gpt-6.1-terra".into(), judge_engine: JudgeEngine::Codex, ..run(&["/x"], &["haiku-5-5"]) });
+        assert_eq!((s.run_sheet.judge.with, s.run_sheet.judge.codex.slug(), s.run_sheet.judge.api.slug()), (JudgeWith::Codex, "gpt-6.1-terra", "opus-5-5"));
     }
 
     #[test]

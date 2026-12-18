@@ -512,6 +512,10 @@ fn detail(s: &State, k: &Kit) -> El {
             if !r.created.is_empty() {
                 t.push_str(&format!(" · {}", short_time(&r.created)));
             }
+            // A model through a client is another judge than the model on the API, so the run says which.
+            if let Some(judge) = &r.judge {
+                t.push_str(&format!(" · judge {judge}"));
+            }
             t
         }
         _ => file,

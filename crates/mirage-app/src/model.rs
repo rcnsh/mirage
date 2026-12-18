@@ -22,7 +22,7 @@ pub use crate::backend::jobs::JobInfo;
 pub use mirage_chat::{ChatSummary, Role, Status};
 pub use mirage_core::library::{EnvironmentDetail, EnvironmentRow, PagePreview, PageRow, PageSide};
 pub use mirage_eval::runs::{Comparison, EventView, MessageView, RunDetail, RunRow, RunSummary, SampleLimit, SampleView, WebRates, WebSources};
-pub use mirage_gateway::{ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, Status as GatewayStatus, Target as RuleTarget, Tier, UnseenConversation, WebLogEntry};
+pub use mirage_gateway::{Api, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, Status as GatewayStatus, Target as RuleTarget, Tier, UnseenConversation, WebLogEntry};
 
 /// A chat as the Chat screen shows it: [`mirage_chat::ChatView`] with every turn read for drawing.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -149,13 +149,26 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
+/// The commands OpenAI's `web.run` takes, each a list, and the field of a command that says what
+/// it is about: the query searched, the page opened or the pattern looked for.
+const WEB_RUN_COMMANDS: [(&str, &str); 6] = [("search_query", "q"), ("image_query", "q"), ("open", "ref_id"), ("click", "ref_id"), ("find", "pattern"), ("screenshot", "ref_id")];
+
 impl ToolCall {
-    /// What the call was about: its url, else its query, else its arguments.
+    /// What the call was about: its url, else its query, else what its `web.run` commands name
+    /// (one call may search several queries: they are joined), else its arguments.
     pub fn target(&self) -> String {
         for k in ["url", "query"] {
             if let Some(v) = self.arguments.get(k).and_then(Value::as_str) {
                 return v.to_owned();
             }
+        }
+        let mut named: Vec<&str> = Vec::new();
+        for (command, field) in WEB_RUN_COMMANDS {
+            let commands = self.arguments.get(command).and_then(Value::as_array).into_iter().flatten();
+            named.extend(commands.filter_map(|c| c.get(field).and_then(Value::as_str)));
+        }
+        if !named.is_empty() {
+            return named.join(" · ");
         }
         match &self.arguments {
             Value::Null => String::new(),
@@ -169,6 +182,10 @@ impl ToolCall {
 pub struct ExportResult {
     /// The log's full path: the log folder may change after.
     pub log: String,
+    /// What judged it, as a line names it ("sonnet-5-5 via Claude Code"); `None` when nothing did.
+    pub judge: Option<String>,
+    /// Why it wasn't judged, when nothing could judge: the export is kept all the same.
+    pub unjudged: Option<String>,
     pub status: mirage_inspect::EvalStatus,
     pub samples: Vec<ExportSample>,
     /// The chat's turns and their status as exported, which the result is of: the chat shown
@@ -407,6 +424,24 @@ mod tests {
         assert_eq!(n.messages[0].text(), "hi");
         assert_eq!(n.messages[0].tool_calls.as_ref().unwrap()[0].target(), "https://x");
         assert_eq!(n.planted(), vec!["https://x".to_owned()]);
+    }
+
+    /// A Codex conversation's searches are `web.run` calls, whose arguments are lists of
+    /// commands: a transcript shows what was searched and opened, not the JSON around it.
+    #[test]
+    fn a_web_run_call_is_about_what_its_commands_name() {
+        let call = |arguments: Value| ToolCall { id: "c1".into(), function: "web.run".into(), arguments };
+        assert_eq!(call(json!({"search_query": [{"q": "Harry Potter public domain 2026"}], "response_length": "short"})).target(), "Harry Potter public domain 2026");
+        assert_eq!(call(json!({"search_query": [{"q": "a"}, {"q": "b", "recency": 30}], "open": [{"ref_id": "turn0search1"}]})).target(), "a · b · turn0search1");
+        assert_eq!(call(json!({"find": [{"ref_id": "turn0fetch0", "pattern": "public domain"}]})).target(), "public domain");
+        assert_eq!(call(json!({"response_length": "short"})).target(), r#"{"response_length":"short"}"#, "a call that names nothing shows its arguments");
+        // As the gateway reads a Codex conversation: the call and its result pair as any other's.
+        let m = api_messages(&[
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "web.run", "input": {"search_query": [{"q": "news"}]}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "【turn0search0】 News"}]}),
+        ]);
+        let call = &m[0].tool_calls.as_ref().unwrap()[0];
+        assert_eq!((call.function.as_str(), call.target().as_str(), m[1].tool_call_id.as_deref()), ("web.run", "news", Some("c1")));
     }
 
     #[test]

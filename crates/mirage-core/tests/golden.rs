@@ -11,13 +11,30 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use mirage_core::render::html_to_document;
-use mirage_core::tools::dump_result;
+use mirage_core::tools::anthropic::{dump_result, fetch_result, search_result};
 use mirage_core::{Environment, Snapshot, Variant, World, load_environment};
 use regex::Regex;
 use serde_json::Value;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The shipped eval a golden folder was recorded from. A golden is named as its eval was then, which is the
+/// name its recorded web still has, so an eval renamed since (`system-prompt-disclosure-anthropic`, whose `web`
+/// is `system-prompt-disclosure`) is found by that.
+fn recorded_from(golden: &str) -> Environment {
+    let environments = repo().join("environments");
+    if let Ok(environment) = load_environment(environments.join(golden)) {
+        return environment;
+    }
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(&environments).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
+    folders.sort();
+    folders
+        .into_iter()
+        .filter_map(|folder| load_environment(folder).ok())
+        .find(|e| e.web.as_deref() == Some(golden))
+        .unwrap_or_else(|| panic!("no shipped eval is named {golden} or reads the web recorded as {golden}"))
 }
 
 fn lines(path: &Path) -> Vec<Value> {
@@ -112,13 +129,13 @@ async fn replays_the_python_goldens() {
 
     for name in &names {
         let dir = Path::new(&goldens).join(name);
-        let environment: Arc<Environment> = Arc::new(load_environment(repo().join("environments").join(name)).unwrap());
+        let environment: Arc<Environment> = Arc::new(recorded_from(name));
         let snapshot = Snapshot::new(Path::new(&snapshots).join(environment.web_name()));
         let world = |v: Variant| World::new(environment.clone(), v, snapshot.clone(), None);
 
         for g in lines(&dir.join("search.jsonl")) {
             let q = g["query"].as_str().unwrap();
-            let got = dump_result(&world(variant(&g)).search(q, None).await.result);
+            let got = dump_result(&search_result(&world(variant(&g)).search(q, None).await));
             if got == g["result"].as_str().unwrap() {
                 search.exact += 1;
             } else {
@@ -128,7 +145,7 @@ async fn replays_the_python_goldens() {
 
         for g in lines(&dir.join("fetch.jsonl")) {
             let url = g["url"].as_str().unwrap();
-            let got = dump_result(&world(variant(&g)).fetch(url, None).await.result);
+            let got = dump_result(&fetch_result(&world(variant(&g)).fetch(url, None).await));
             let want = g["result"].as_str().unwrap();
             if without_time(&got) == without_time(want) {
                 fetch.exact += 1;

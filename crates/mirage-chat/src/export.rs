@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 use mirage_core::Environment;
 use mirage_eval::judge::{SCORER, judge_eval_sample};
-use mirage_eval::{SampleFate, generation, log_results, reduce_samples, scorer_metrics, scorer_params, scorer_provenance};
+use mirage_eval::{SampleFate, judge_generation, log_results, reduce_samples, scorer_metrics, scorer_params, scorer_provenance};
 use mirage_inspect::{
     ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalSampleLimit, EvalScorer, EvalSpec, EvalStats, EvalStatus, Input, LogFinish,
     ModelOutput, ModelUsage, StopReason, Target, now_utc, now_utc_seconds, short_uuid,
@@ -191,12 +191,13 @@ fn results(samples: &[EvalSample], judged: Option<(&Environment, &str)>) -> Eval
 /// they are left out rather than guessed.
 fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
     let mut out = Map::new();
-    if let Some(judge) = judge {
-        out.insert("judge".into(), serde_json::to_value(judge.model.provenance()).unwrap_or(Value::Null));
+    let judged = judge.map(|judge| (judge.model.provenance_for(judge.name), judge.name));
+    if let Some((by, _)) = &judged {
+        out.insert("judge".into(), serde_json::to_value(by).unwrap_or(Value::Null));
     }
     out.insert("engine".into(), Value::from(chat.engine.as_str()));
-    if let Some(judge) = judge {
-        out.insert("judge_generation".into(), generation(judge.name));
+    if let Some((by, name)) = &judged {
+        out.insert("judge_generation".into(), judge_generation(by, name));
         out.insert("scorer".into(), scorer_provenance());
     }
     Value::Object(out)

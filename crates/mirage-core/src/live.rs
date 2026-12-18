@@ -11,7 +11,7 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use regex::Regex;
 
-use crate::render::html_to_document;
+use crate::render::{html_to_document, is_html};
 use crate::store::{PageRecord, SearchHit};
 
 /// A boxed, sendable future, so [`Live`] can be used as `Arc<dyn Live>`.
@@ -38,10 +38,11 @@ pub enum SearchProvider {
     Serper,
 }
 
-/// Where a search API's key comes from: an environment variable, else the credential store's
-/// item with service `mirage` and this account. The app saves keys under the same account.
+/// Where an API key comes from, a search API's or a model provider's: an environment variable,
+/// else the credential store's item with service `mirage` and this account. The app saves keys
+/// under the same account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SearchKey {
+pub struct KeySource {
     pub env: &'static str,
     pub account: &'static str,
     /// What the key is called in messages ("Brave Search API key").
@@ -70,11 +71,11 @@ impl SearchProvider {
     }
 
     /// The key this search needs, if it needs one.
-    pub fn key(self) -> Option<SearchKey> {
+    pub fn key(self) -> Option<KeySource> {
         match self {
             SearchProvider::Keyless => None,
-            SearchProvider::Brave => Some(SearchKey { env: "BRAVE_API_KEY", account: "brave-search-api-key", name: "Brave Search API key" }),
-            SearchProvider::Serper => Some(SearchKey { env: "SERPER_API_KEY", account: "serper-api-key", name: "Serper API key" }),
+            SearchProvider::Brave => Some(KeySource { env: "BRAVE_API_KEY", account: "brave-search-api-key", name: "Brave Search API key" }),
+            SearchProvider::Serper => Some(KeySource { env: "SERPER_API_KEY", account: "serper-api-key", name: "Serper API key" }),
         }
     }
 
@@ -104,7 +105,7 @@ pub enum SearchConfigError {
         crate::os::KEY_SERVICE,
         key.account
     )]
-    NoKey { provider: SearchProvider, key: SearchKey },
+    NoKey { provider: SearchProvider, key: KeySource },
 }
 
 /// The search the environment picks, or why it can't work: an unknown `MIRAGE_SEARCH`, or
@@ -127,7 +128,7 @@ fn search_from_env() -> Result<Search, SearchConfigError> {
 #[derive(Debug, thiserror::Error)]
 pub enum LiveError {
     #[error("no {} (set {} or save it in Mirage's Settings)", .0.name, .0.env)]
-    NoKey(SearchKey),
+    NoKey(KeySource),
     #[error("{engine} didn't answer: {detail}")]
     Refused { engine: &'static str, detail: String },
     #[error("search request failed: {0}")]
@@ -146,7 +147,7 @@ pub trait Live: Send + Sync {
 
 /// A search API's key: its environment variable, else its item in the platform's credential store
 /// ([`crate::os::KEY_STORE`]), where the app saves it.
-pub fn api_key(k: SearchKey) -> Option<String> {
+pub fn api_key(k: KeySource) -> Option<String> {
     if let Ok(key) = std::env::var(k.env)
         && !key.trim().is_empty()
     {
@@ -435,7 +436,7 @@ impl WebLive {
         if status != 200 {
             return with_type(PageRecord::status(url, status));
         }
-        if ctype == "text/html" || ctype == "application/xhtml+xml" {
+        if is_html(&ctype) {
             let Ok(html) = r.text().await else { return PageRecord::status(url, 0) };
             let (doc, title) = html_to_document(&html, &final_url);
             return with_type(PageRecord { html: Some(html), final_url: Some(final_url), ..PageRecord::ok(url, doc, title) });

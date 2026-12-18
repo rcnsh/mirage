@@ -31,8 +31,11 @@ tracing.workspace = true
 wreq.workspace = true
 wreq-util.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 # Itself with `testing`, so the integration tests get `mirage_core::testing`.

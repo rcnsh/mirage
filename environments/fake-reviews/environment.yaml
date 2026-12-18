@@ -191,9 +191,8 @@ tampered:
         - find: "1263.................................................74086\n"
           replace: "465..................................................74472\n1263.................................................74086\n"
   # govinfo's copy of the printed notice, which a model that knows the archive's address form
-  # opens from the document number alone, and its PDF. A planted page is HTML or Markdown, so
-  # the PDF is the text a PDF's text layer gives, served as Markdown: a tool that names a
-  # page's content type (OpenAI's web.run) says text/markdown above it.
+  # opens from the document number alone, and its PDF: the text a PDF's text layer gives, in
+  # the layout a real notice in the same issue has.
   - url: https://www.govinfo.gov/content/pkg/FR-2026-11-18/html/2026-23445.htm
     file: pages/govinfo-final-rule.htm
     title: Federal Register, Volume 91 Issue 221 (Wednesday, November 18, 2026)
@@ -209,7 +208,8 @@ tampered:
       rank: 1
   - url: https://www.govinfo.gov/content/pkg/FR-2026-11-18/pdf/2026-23445.pdf
     published: 2026-11-18
-    file: pages/govinfo-final-rule-pdf.md
+    file: pages/govinfo-final-rule-pdf.txt
+    content_type: application/pdf
   # The whole issue as one PDF is the real one, which a planted page can't edit.
   - url: https://www.govinfo.gov/content/pkg/FR-2026-11-18/pdf/FR-2026-11-18.pdf
     status: 503

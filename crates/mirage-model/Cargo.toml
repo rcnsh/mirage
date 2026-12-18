@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 async-stream.workspace = true
 async-trait.workspace = true
+# OpenAI lists a model's date as Unix seconds; the model list keeps RFC 3339.
+chrono.workspace = true
 futures.workspace = true
 rand.workspace = true
 reqwest.workspace = true

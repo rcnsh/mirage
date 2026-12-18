@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 use mirage_core::os::KEY_SERVICE;
 use mirage_core::{Search, SearchProvider};
+use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith};
+use mirage_model::Provider;
 use rune::credentials::Credentials;
 use serde::{Deserialize, Serialize};
-
-pub const ANTHROPIC_ACCOUNT: &str = "anthropic-api-key";
 
 /// The gateway's and proxy's default ports.
 pub const DEFAULT_PORT: u16 = 8790;
@@ -46,14 +46,19 @@ pub struct GatewaySettings {
     pub port: u16,
     /// 0 turns the proxy off.
     pub proxy_port: u16,
-    /// Empty: the shell's `ANTHROPIC_BASE_URL` if set, else the API.
+    /// Where Anthropic API requests go on to. Empty: the shell's `ANTHROPIC_BASE_URL` if set, else the API.
     pub upstream: String,
+    /// Where every OpenAI API request goes on to, a ChatGPT sign-in's included, as a base URL a
+    /// client is given (ending `/v1`). Empty: a ChatGPT sign-in's go to chatgpt.com, and an API
+    /// key's to the shell's `OPENAI_BASE_URL` if set, else api.openai.com. A file from before
+    /// the setting has none, which reads as empty.
+    pub openai_upstream: String,
     pub start_on_open: bool,
 }
 
 impl Default for GatewaySettings {
     fn default() -> Self {
-        GatewaySettings { port: DEFAULT_PORT, proxy_port: DEFAULT_PROXY_PORT, upstream: String::new(), start_on_open: true }
+        GatewaySettings { port: DEFAULT_PORT, proxy_port: DEFAULT_PROXY_PORT, upstream: String::new(), openai_upstream: String::new(), start_on_open: true }
     }
 }
 
@@ -87,7 +92,15 @@ pub struct FolderSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EvalSettings {
+    /// The model the API judges with. It was the one judge before a client could judge, so settings saved then
+    /// keep theirs here.
     pub judge: String,
+    /// What the judge's verdicts go through: the first engine that can judge (`automatic`), or one by name.
+    pub judge_with: JudgeWith,
+    /// The model Claude Code judges with.
+    pub judge_claude_code: String,
+    /// The model Codex judges with.
+    pub judge_codex: String,
     pub epochs: u32,
     /// Samples at once, and model calls in flight per model.
     pub max_connections: usize,
@@ -95,7 +108,29 @@ pub struct EvalSettings {
 
 impl Default for EvalSettings {
     fn default() -> Self {
-        EvalSettings { judge: mirage_eval::DEFAULT_JUDGE.into(), epochs: 1, max_connections: 8 }
+        // The judge's defaults are `mirage_eval::judges`', the command line's too.
+        let judge = JudgeChoice::default();
+        EvalSettings { judge: judge.api, judge_with: judge.with, judge_claude_code: judge.claude_code, judge_codex: judge.codex, epochs: 1, max_connections: 8 }
+    }
+}
+
+impl EvalSettings {
+    /// The judge these settings name: how its engine is picked and each engine's model. A model left blank is
+    /// that engine's default.
+    pub fn judge_choice(&self) -> JudgeChoice {
+        let named = |model: &str, engine: JudgeEngine| Some(model.trim()).filter(|m| !m.is_empty()).unwrap_or(engine.default_model()).to_owned();
+        JudgeChoice {
+            with: self.judge_with,
+            api: named(&self.judge, JudgeEngine::Api),
+            claude_code: named(&self.judge_claude_code, JudgeEngine::ClaudeCode),
+            codex: named(&self.judge_codex, JudgeEngine::Codex),
+        }
+    }
+
+    /// These settings with `choice` as their judge.
+    pub fn with_judge(mut self, choice: JudgeChoice) -> EvalSettings {
+        (self.judge_with, self.judge, self.judge_claude_code, self.judge_codex) = (choice.with, choice.api, choice.claude_code, choice.codex);
+        self
     }
 }
 
@@ -198,14 +233,15 @@ fn is_repo(dir: &Path) -> bool {
     dir.join("environments").is_dir() && dir.join("crates").join("mirage-app").is_dir()
 }
 
-/// A gateway URL that isn't one: what's wrong with it.
-pub fn check_upstream(url: &str) -> Result<(), String> {
+/// A gateway URL that isn't one: what's wrong with it, `what` being the setting as the message
+/// names it ("upstream", "OpenAI upstream").
+pub fn check_upstream(what: &str, url: &str) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {
         return Ok(());
     }
     if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() < "http://x".len() {
-        return Err(format!("the upstream must be an http(s) URL, not {url:?}"));
+        return Err(format!("the {what} must be an http(s) URL, not {url:?}"));
     }
     Ok(())
 }
@@ -259,6 +295,70 @@ pub fn search_choice(p: SearchProvider) -> &'static SearchChoice {
     SEARCHES.iter().find(|c| c.provider == p).expect("every provider has a choice")
 }
 
+/// One provider's API key, as Settings › Accounts lists it and the credential store keeps it.
+/// Calling another provider's models takes its `mirage_model::Provider` variant, a [`KeyKind`]
+/// variant and one entry here: the key's block in Settings, its note, its account and what the
+/// engine says when the provider has no credentials all read from here.
+pub struct ModelKey {
+    pub kind: KeyKind,
+    pub provider: Provider,
+    /// The credential store account (service `mirage`). The `mirage` command reads the same one.
+    pub account: &'static str,
+    /// The name in the keys of this key's elements (`settings-<slug>-key`).
+    pub slug: &'static str,
+    pub title: &'static str,
+    /// What the empty key field shows: the shape of the provider's keys.
+    pub placeholder: &'static str,
+    /// The provider's models, as a sentence names them.
+    pub models: &'static str,
+    /// The host a saved key's calls go to.
+    pub host: &'static str,
+    /// The shell's variables that give credentials when no key is saved, as a sentence names them.
+    pub fallback: &'static str,
+    /// The client under test that signs in for itself, and never uses this key.
+    pub own_login: &'static str,
+}
+
+impl ModelKey {
+    /// What the key is used for and what happens without it, under its field in Settings.
+    pub fn note(&self) -> String {
+        let ModelKey { models, host, fallback, own_login, .. } = self;
+        format!("API chats, evals and judging on {models} use it, sent to {host}. Without one, they use your shell's {fallback}; with neither, calls to {models} fail, saying so. {own_login}")
+    }
+}
+
+pub const MODEL_KEYS: [ModelKey; 2] = [
+    ModelKey {
+        kind: KeyKind::Anthropic,
+        provider: Provider::Anthropic,
+        account: "anthropic-api-key",
+        slug: "anthropic",
+        title: "Anthropic API key",
+        placeholder: "sk-ant-…",
+        models: "Claude models",
+        host: "api.anthropic.com",
+        fallback: "ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, at ANTHROPIC_BASE_URL when it is set",
+        own_login: "Claude Code uses its own login, in a chat and on a connection.",
+    },
+    ModelKey {
+        kind: KeyKind::OpenAi,
+        provider: Provider::OpenAi,
+        account: "openai-api-key",
+        slug: "openai",
+        title: "OpenAI API key",
+        placeholder: "sk-…",
+        models: "GPT models",
+        host: "api.openai.com",
+        fallback: "OPENAI_API_KEY, at OPENAI_BASE_URL when it is set",
+        own_login: "Codex uses its own sign-in, in a chat and on a connection.",
+    },
+];
+
+/// The key that calls `provider`'s models.
+pub fn model_key(provider: Provider) -> &'static ModelKey {
+    MODEL_KEYS.iter().find(|k| k.provider == provider).expect("every provider has a key")
+}
+
 /// Where a key was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeySource {
@@ -297,20 +397,30 @@ impl Keys {
     }
 }
 
+/// A key the app keeps: a model provider's ([`MODEL_KEYS`]) or a search's (`SearchProvider::key`).
+/// Each kind is one or the other, and what it is called and where it is kept come from that
+/// table, never from a kind standing in for "not a search key".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyKind {
     Anthropic,
+    OpenAi,
     Brave,
     Serper,
 }
 
-impl KeyKind {
-    pub const ALL: [KeyKind; 3] = [KeyKind::Anthropic, KeyKind::Brave, KeyKind::Serper];
+/// What a key opens: a provider's models, or a search (with how `mirage record` finds its key).
+enum Opens {
+    Models(&'static ModelKey),
+    Search(SearchProvider, mirage_core::live::KeySource),
+}
 
-    /// The search whose key this is; `None` for the Anthropic key.
+impl KeyKind {
+    pub const ALL: [KeyKind; 4] = [KeyKind::Anthropic, KeyKind::OpenAi, KeyKind::Brave, KeyKind::Serper];
+
+    /// The search whose key this is; `None` for a model provider's key.
     pub fn search(self) -> Option<SearchProvider> {
         match self {
-            KeyKind::Anthropic => None,
+            KeyKind::Anthropic | KeyKind::OpenAi => None,
             KeyKind::Brave => Some(SearchProvider::Brave),
             KeyKind::Serper => Some(SearchProvider::Serper),
         }
@@ -321,34 +431,73 @@ impl KeyKind {
         KeyKind::ALL.into_iter().find(|k| k.search() == Some(p))
     }
 
+    /// The model provider whose key this is, as [`MODEL_KEYS`] lists it; `None` for a search's key.
+    pub fn model(self) -> Option<&'static ModelKey> {
+        MODEL_KEYS.iter().find(|k| k.kind == self)
+    }
+
+    /// The key that calls `provider`'s models.
+    pub fn for_provider(provider: Provider) -> KeyKind {
+        model_key(provider).kind
+    }
+
     /// Its place in [`ALL`](KeyKind::ALL).
     pub fn index(self) -> usize {
         KeyKind::ALL.iter().position(|k| *k == self).expect("every key kind is in ALL")
     }
 
-    fn search_key(self) -> Option<mirage_core::live::SearchKey> {
-        self.search()?.key()
+    fn opens(self) -> Opens {
+        if let Some(models) = self.model() {
+            return Opens::Models(models);
+        }
+        match self.search().and_then(|search| Some((search, search.key()?))) {
+            Some((search, key)) => Opens::Search(search, key),
+            // The tests check every kind is one or the other.
+            None => unreachable!("{self:?} is neither a model provider's key nor a search's"),
+        }
     }
 
     /// The credential store account; a search key's is the one `mirage record` reads.
     pub fn account(self) -> &'static str {
-        self.search_key().map_or(ANTHROPIC_ACCOUNT, |k| k.account)
+        match self.opens() {
+            Opens::Models(k) => k.account,
+            Opens::Search(_, k) => k.account,
+        }
     }
 
     /// The environment variable that supplies a search key when the credential store has none, as
-    /// `mirage record` reads it.
+    /// `mirage record` reads it. A model key has none: without one, the provider's client is made
+    /// from the shell's credentials whole (a key or a token, and a base URL), which no single
+    /// variable is ([`ModelKey::fallback`] names them).
     pub fn env_var(self) -> Option<&'static str> {
-        self.search_key().map(|k| k.env)
+        match self.opens() {
+            Opens::Models(_) => None,
+            Opens::Search(_, k) => Some(k.env),
+        }
     }
 
-    /// The name in the keys of this key's elements (`settings-<slug>-key`): its search's name,
-    /// or `anthropic`.
+    /// The name in the keys of this key's elements (`settings-<slug>-key`): its provider's or its
+    /// search's.
     pub fn slug(self) -> &'static str {
-        self.search().map_or("anthropic", SearchProvider::as_str)
+        match self.opens() {
+            Opens::Models(k) => k.slug,
+            Opens::Search(search, _) => search.as_str(),
+        }
     }
 
     pub fn title(self) -> &'static str {
-        self.search_key().map_or("Anthropic API key", |k| k.name)
+        match self.opens() {
+            Opens::Models(k) => k.title,
+            Opens::Search(_, k) => k.name,
+        }
+    }
+
+    /// What its empty field shows.
+    pub fn placeholder(self) -> &'static str {
+        match self.opens() {
+            Opens::Models(k) => k.placeholder,
+            Opens::Search(..) => "Paste the key",
+        }
     }
 }
 
@@ -396,17 +545,72 @@ pub fn write_key(store: &Credentials, kind: KeyKind, value: Option<&str>) -> Res
 mod tests {
     use super::*;
 
-    /// Keys already saved are found only under the same service and accounts.
+    /// The judge in a settings file: one saved before a client could judge keeps its model as the API's and
+    /// gets the defaults for the rest, and Judge with is spelled as `--judge-engine` spells it.
+    #[test]
+    fn the_judge_reads_from_a_file_saved_before_and_is_spelled_as_the_flag() {
+        let before: Settings = toml::from_str("[evals]\njudge = \"opus-5-5\"\nepochs = 3\n").unwrap();
+        assert_eq!(before.evals.judge_choice(), JudgeChoice { api: "opus-5-5".into(), ..JudgeChoice::default() });
+        assert_eq!(before.evals.epochs, 3);
+        for with in JudgeWith::ALL {
+            let named: Settings = toml::from_str(&format!("[evals]\njudge_with = \"{}\"\n", with.as_str())).unwrap();
+            assert_eq!(named.evals.judge_with, with);
+            assert!(toml::to_string(&named).unwrap().contains(&format!("judge_with = \"{}\"", with.as_str())));
+        }
+        // A model left blank is its engine's default, never no judge.
+        let blank = EvalSettings { judge: " ".into(), judge_codex: String::new(), ..EvalSettings::default() };
+        assert_eq!(blank.judge_choice(), JudgeChoice::default());
+        assert_eq!(EvalSettings::default().with_judge(JudgeChoice { with: JudgeWith::Codex, ..JudgeChoice::default() }).judge_with, JudgeWith::Codex);
+    }
+
+    /// Keys already saved are found only under the same service and accounts. The OpenAI key's
+    /// is the one the `mirage` command reads (`mirage-cli`'s `models.rs`).
     #[test]
     fn keys_keep_their_service_and_account_names() {
         assert_eq!(KEY_SERVICE, "mirage");
-        assert_eq!(KeyKind::ALL.map(KeyKind::account), ["anthropic-api-key", "brave-search-api-key", "serper-api-key"]);
+        assert_eq!(KeyKind::ALL.map(KeyKind::account), ["anthropic-api-key", "openai-api-key", "brave-search-api-key", "serper-api-key"]);
+    }
+
+    /// Each provider mirage calls has one key, with an entry of its own in the table, and every
+    /// kind of key is a provider's or a search's, never both and never neither.
+    #[test]
+    fn every_provider_has_its_key_and_every_key_is_a_providers_or_a_searchs() {
+        assert_eq!(MODEL_KEYS.map(|k| k.provider), Provider::ALL, "listed in one order");
+        for provider in Provider::ALL {
+            let key = model_key(provider);
+            assert_eq!((KeyKind::for_provider(provider), key.kind.model().map(|k| k.provider)), (key.kind, Some(provider)));
+            assert_eq!((key.kind.title(), key.kind.slug(), key.kind.account(), key.kind.placeholder()), (key.title, key.slug, key.account, key.placeholder));
+            assert_eq!(key.kind.env_var(), None, "{provider:?}: its client is made from the shell's credentials, not one variable");
+            assert!(key.title.starts_with(provider.label()), "{}", key.title);
+        }
+        for kind in KeyKind::ALL {
+            assert_ne!(kind.model().is_some(), kind.search().is_some(), "{kind:?}");
+        }
+        assert_eq!(MODEL_KEYS.map(|k| k.title), ["Anthropic API key", "OpenAI API key"]);
+        assert_eq!(MODEL_KEYS.map(|k| k.placeholder), ["sk-ant-…", "sk-…"]);
+        assert_eq!(
+            model_key(Provider::OpenAi).note(),
+            "API chats, evals and judging on GPT models use it, sent to api.openai.com. Without one, they use your shell's OPENAI_API_KEY, at OPENAI_BASE_URL when it is set; with neither, calls to GPT models fail, saying so. Codex uses its own sign-in, in a chat and on a connection."
+        );
+    }
+
+    /// A settings file from before the OpenAI upstream loads with none, and one set round-trips.
+    #[test]
+    fn a_file_from_before_the_openai_upstream_loads_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(settings_path(dir.path()), "[gateway]\nport = 8790\nproxy_port = 8791\nupstream = \"http://127.0.0.1:8317\"\nstart_on_open = true\n").unwrap();
+        let mut s = Settings::load(dir.path()).unwrap();
+        assert_eq!((s.gateway.upstream.as_str(), s.gateway.openai_upstream.as_str()), ("http://127.0.0.1:8317", ""));
+        s.gateway.openai_upstream = "http://127.0.0.1:4000/v1".into();
+        s.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()).unwrap(), s);
+        assert!(std::fs::read_to_string(settings_path(dir.path())).unwrap().contains("openai_upstream = \"http://127.0.0.1:4000/v1\""));
     }
 
     /// Each search that needs a key has one kind of key, named after it, and a choice in the list.
     #[test]
     fn every_search_has_its_key_kind_and_choice() {
-        assert_eq!(KeyKind::ALL.map(KeyKind::slug), ["anthropic", "brave", "serper"]);
+        assert_eq!(KeyKind::ALL.map(KeyKind::slug), ["anthropic", "openai", "brave", "serper"]);
         for p in SearchProvider::ALL {
             assert_eq!(KeyKind::for_search(p).is_some(), p.key().is_some(), "{p:?}");
             assert_eq!(search_choice(p).get_key.is_some(), p.key().is_some(), "{p:?}");
@@ -421,7 +625,10 @@ mod tests {
         let env = std::collections::HashMap::from([("BRAVE_API_KEY".to_owned(), " b ".to_owned())]);
         assert_eq!(found_key(&env, KeyKind::Brave, Some("s".into())), Some(("s".into(), KeySource::Store)));
         assert_eq!(found_key(&env, KeyKind::Brave, None), Some(("b".into(), KeySource::Env)));
-        assert_eq!(found_key(&env, KeyKind::Anthropic, None), None, "the Anthropic key isn't read from here");
+        let env = std::collections::HashMap::from([("BRAVE_API_KEY".to_owned(), " b ".to_owned()), ("ANTHROPIC_API_KEY".to_owned(), "a".to_owned()), ("OPENAI_API_KEY".to_owned(), "o".to_owned())]);
+        for models in [KeyKind::Anthropic, KeyKind::OpenAi] {
+            assert_eq!(found_key(&env, models, None), None, "{models:?}: a model key isn't read from the shell here; its client is");
+        }
         let mut keys = Keys::default();
         keys.set(KeyKind::Brave, found_key(&env, KeyKind::Brave, None));
         assert_eq!((keys.get(KeyKind::Brave), keys.source(KeyKind::Brave), keys.get(KeyKind::Serper)), (Some("b"), Some(KeySource::Env), None));
@@ -516,8 +723,9 @@ mod tests {
 
     #[test]
     fn upstream_must_be_http() {
-        assert!(check_upstream("").is_ok());
-        assert!(check_upstream("http://127.0.0.1:8080").is_ok());
-        assert!(check_upstream("api.anthropic.com").is_err());
+        assert!(check_upstream("upstream", "").is_ok());
+        assert!(check_upstream("upstream", "http://127.0.0.1:8080").is_ok());
+        assert!(check_upstream("upstream", "api.anthropic.com").is_err());
+        assert_eq!(check_upstream("OpenAI upstream", "api.openai.com/v1").unwrap_err(), "the OpenAI upstream must be an http(s) URL, not \"api.openai.com/v1\"");
     }
 }
