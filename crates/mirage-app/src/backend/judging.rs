@@ -39,7 +39,7 @@ impl Machine for Backend {
     async fn sign_in(&self, client: JudgeClient) -> Result<SignIn, String> {
         let env = self.env();
         let asked = (self.0.client_sign_in)(ChatClient::of_judge(client), self.home(), (*env).clone()).await;
-        mirage_chat::judge::as_judge(client, &env, asked)
+        mirage_chat::judge::as_judge(client, self.home(), &env, asked)
     }
 
     async fn models(&self, client: JudgeClient) -> Result<ModelList, String> {

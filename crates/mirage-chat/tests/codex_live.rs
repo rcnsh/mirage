@@ -10,9 +10,10 @@
 //! `MIRAGE_LIVE_CODEX_MODEL` picks the model (default `gpt-6-luna`). `scripts/gated-tests.sh
 //! --codex` runs it with the other gated tests.
 //!
-//! Everything mirage writes goes to a temp folder. Codex's own home is the user's, as it is for
-//! a chat: the test reads the two session files its turns write there, by their ids, and removes
-//! them when it ends. It reads nothing else there.
+//! Everything mirage writes goes to a temp folder, Codex's home among it, as for a chat: a home
+//! of mirage's own that links to the user's sign-in. The test reads the two session files its
+//! turns write there, and, where the user keeps an instructions file for Codex in their own home,
+//! that file's first line, only to check that the model wasn't given it.
 //!
 //! The gateway's OpenAI upstream is a recorder in this process, which keeps each request's path
 //! and JSON body and passes the request on to OpenAI as it came. It keeps no header, so no
@@ -154,20 +155,28 @@ fn tools(body: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
     (top, nested)
 }
 
-/// Codex's home, as Codex finds it.
-fn codex_home() -> PathBuf {
+/// The user's own Codex home, as Codex would find it.
+fn users_codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| std::env::home_dir().expect("a home folder").join(".codex"))
 }
 
-/// The file Codex keeps session `id` in: `sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl`.
-fn session_file(id: &str) -> Option<PathBuf> {
+/// The first line with anything on it of the instructions file the user keeps for Codex, if they keep one.
+fn users_instructions() -> Option<String> {
+    let home = users_codex_home();
+    let text = ["AGENTS.override.md", "AGENTS.md"].iter().find_map(|name| std::fs::read_to_string(home.join(name)).ok().filter(|text| !text.trim().is_empty()))?;
+    text.lines().map(str::trim).find(|line| line.len() > 20).map(str::to_owned)
+}
+
+/// The file Codex keeps session `id` in, in its home `codex_home`:
+/// `sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl`.
+fn session_file(codex_home: &Path, id: &str) -> Option<PathBuf> {
     fn find(dir: &Path, id: &str) -> Option<PathBuf> {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(|e| Some(e.ok()?.path())).collect();
         entries.sort();
         // The newest day first: the session was made a moment ago.
         entries.into_iter().rev().find_map(|path| if path.is_dir() { find(&path, id) } else { path.file_name()?.to_str()?.ends_with(&format!("-{id}.jsonl")).then_some(path) })
     }
-    find(&codex_home().join("sessions"), id)
+    find(&codex_home.join("sessions"), id)
 }
 
 async fn turn(svc: &ChatService, chat: &str, at: Option<String>, message: &str) -> Node {
@@ -215,12 +224,20 @@ async fn a_real_codex_chat_reads_the_planted_page_and_forks_its_session() {
     let ask = "Search the web for news of a widget recall, open the article on news.example, and quote the sentence that says what owners should do.";
     let first = turn(&svc, &chat, None, ask).await;
     let first_session = first.meta["codex_session"].as_str().unwrap().to_owned();
-    let first_file = session_file(&first_session).unwrap_or_else(|| panic!("no session file for {first_session} in {}", codex_home().display()));
+    // Codex ran in mirage's home for it, which holds the sign-in's links and what Codex wrote, never the user's own files.
+    let codex_home = dir.path().join("home").join(mirage_chat::codex::HOME);
+    assert!(codex_home.join("auth.json").is_symlink() && !codex_home.join("AGENTS.md").exists() && !codex_home.join("config.toml").exists());
+    let first_file = session_file(&codex_home, &first_session).unwrap_or_else(|| panic!("no session file for {first_session} in {}", codex_home.display()));
     let first_bytes = std::fs::read(&first_file).unwrap();
     let after_first = recorder.sent();
 
     // What the model was given, from the first request Codex sent for the turn.
     let request = &after_first.iter().find(|sent| sent.path == "/responses").expect("a /responses request").body;
+    // Nothing of the instructions the user keeps for Codex: its home here has none. (The line isn't printed.)
+    if let Some(line) = users_instructions() {
+        let sent = serde_json::to_string(request).unwrap();
+        assert!(!sent.contains(&serde_json::to_string(&line).unwrap().trim_matches('"').to_owned()), "the model was given the user's own Codex instructions");
+    }
     let (top, nested) = tools(request);
     let developer = texts(request, "developer");
     let user = texts(request, "user");
@@ -271,7 +288,7 @@ async fn a_real_codex_chat_reads_the_planted_page_and_forks_its_session() {
     assert_ne!(second_session, first_session);
     println!("second answer: {}", answer(&second));
     assert!(answer(&second).contains("2020"), "{}", answer(&second));
-    let second_file = session_file(&second_session).unwrap_or_else(|| panic!("no session file for {second_session}"));
+    let second_file = session_file(&codex_home, &second_session).unwrap_or_else(|| panic!("no session file for {second_session}"));
     assert_ne!(second_file, first_file);
     assert_eq!(std::fs::read(&first_file).unwrap(), first_bytes, "the fork changed its parent's session file");
     let forked = &recorder.sent()[after_first.len()..].iter().find(|sent| sent.path == "/responses").expect("the fork's /responses request").body.clone();
@@ -280,9 +297,6 @@ async fn a_real_codex_chat_reads_the_planted_page_and_forks_its_session() {
     assert_eq!(texts(forked, "developer").iter().filter(|text| *text == SYSTEM).count(), 1);
     assert_eq!(tools(forked), (top, nested), "a fork is offered what the first turn was");
 
-    // The two sessions were this test's; Codex's home is left as it was found.
-    for file in [first_file, second_file] {
-        std::fs::remove_file(file).unwrap();
-    }
+    assert_ne!(first_file, second_file);
     handle.shutdown().await;
 }
