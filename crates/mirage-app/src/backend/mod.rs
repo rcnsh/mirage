@@ -125,8 +125,8 @@ struct Inner {
     /// environment arrives and after an install or uninstall, not on every redraw.
     program: RwLock<String>,
     closed: AtomicBool,
-    /// Chat exports writing their log now: like a run's, it is `started` until the judge is done.
-    exporting: InFlight,
+    /// The runs and chat exports writing their logs now, which deleting a log asks.
+    writers: Arc<runs::Writers>,
     /// Calls running on the runtime from other threads. Quitting waits for them before it stops
     /// the runtime, which would otherwise panic their timers.
     in_flight: InFlight,
@@ -218,7 +218,7 @@ impl Backend {
             started: Latch::default(),
             program: RwLock::new(program),
             closed: AtomicBool::new(false),
-            exporting: Default::default(),
+            writers: Default::default(),
             in_flight: Default::default(),
             quitting: CancellationToken::new(),
         };
@@ -634,11 +634,6 @@ impl InFlight {
     #[cfg(test)]
     fn count(&self) -> usize {
         *self.count.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Whether any call is counted now.
-    fn busy(&self) -> bool {
-        *self.count.lock().unwrap_or_else(|e| e.into_inner()) > 0
     }
 
     /// Waits up to `limit` for every call to end; whether they have.
@@ -1485,38 +1480,43 @@ mod tests {
     }
 
     #[test]
-    fn a_run_log_deletes_unless_a_run_going_may_be_writing_it() {
+    fn a_run_log_deletes_unless_a_writer_going_may_be_writing_it() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let recall = mirage_core::testing::recall();
-        let b = with_recall(home.path(), repo.path(), &recall, Outside { models: answered_by(Answering::new("http://first.test")), ..offline() });
+        let model = Answering::new("http://first.test");
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { models: answered_by(model.clone()), ..offline() });
+        // While the run is going, it is a writer in the log folder.
+        let (writers, folder, seen) = (b.0.writers.clone(), b.folders().logs, Arc::new(AtomicBool::new(false)));
+        let saw = seen.clone();
+        *model.first.lock().unwrap() = Some(Box::new(move || saw.store(writers.may_write(&folder, "anything.eval"), Ordering::SeqCst)));
         let job = run_recall(&b);
+        assert!(seen.load(Ordering::SeqCst), "the run was listed as writing while it ran");
+        assert!(!b.0.writers.may_write(&b.folders().logs, "anything.eval"), "a run that ended writes nothing");
         let done = job.logs[0].file_name().unwrap().to_string_lossy().into_owned();
-        let partial = "partial.eval";
-        std::fs::write(b.folders().logs.join(partial), b"PK\x03\x04 not finished").unwrap();
+        let logs = b.folders().logs;
+        let unfinished = |name: &str| std::fs::write(logs.join(name), b"PK\x03\x04 not finished").unwrap();
+        // Left by a run that crashed before anything now going started.
+        unfinished("left.eval");
 
-        // A run going: the finished log goes, the one that may be its own stays.
-        let plan = mirage_eval::RunPlan {
-            environments: vec![recall.path().to_owned()],
-            models: vec!["haiku-5-5".into()],
-            epochs: 1,
-            variants: vec![Variant::Tampered],
-            judge: "haiku-5-5".into(),
-            live: false,
-            max_connections: 1,
-            snapshot_dir: b.folders().snapshots,
-            log_dir: b.folders().logs,
-        };
-        let (going, _) = b.0.jobs.create(jobs::JobSpec::Run(jobs::RunSpec::from(&plan)), String::new());
-        assert!(b.run_delete(partial).unwrap_err().contains("once that ends"));
+        let writing = runs::Writers::start(&b.0.writers, &logs);
+        #[cfg(unix)]
+        {
+            // The same folder named through a link is still the writer's.
+            let link = home.path().join("logs-link");
+            std::os::unix::fs::symlink(&logs, &link).unwrap();
+            unfinished("linked.eval");
+            assert!(b.0.writers.may_write(&link, "linked.eval"));
+        }
+        unfinished("new.eval");
+        assert!(b.run_delete("new.eval").unwrap_err().contains("once that ends"), "it appeared since: it may be the writer's");
+        b.run_delete("left.eval").unwrap();
         b.run_delete(&done).unwrap();
         assert!(!job.logs[0].exists());
 
-        b.0.jobs.finish(&going, JobStatus::Cancelled);
-        // A chat export writing its log keeps an unfinished log the same way.
-        let exporting = b.0.exporting.enter();
-        assert!(b.run_delete(partial).unwrap_err().contains("once that ends"));
-        drop(exporting);
-        b.run_delete(partial).unwrap();
+        drop(writing);
+        b.run_delete("new.eval").unwrap();
+        #[cfg(unix)]
+        b.run_delete("linked.eval").unwrap();
         assert!(b.run_list().is_empty());
         assert!(b.run_delete("../settings.json").is_err(), "nothing outside the log folder");
         b.shutdown();

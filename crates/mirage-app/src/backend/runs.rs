@@ -1,7 +1,8 @@
 //! Runs and the other jobs (a recording, a preview of a web), and the logs they write, as the
 //! Runs and Jobs screens read them.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -32,16 +33,13 @@ impl Backend {
         self.runs().samples(file).map_err(err)
     }
 
-    /// Deletes a log from the log folder. While a run or a chat export is going, a log that
-    /// isn't finished (`started`, or not readable yet) may be the one it is writing, and its
-    /// writer would put it back, so it stays until that ends: a run's own log names don't come
-    /// back until then. It is a check before the delete, not a lock: a run started in the moment
-    /// between isn't seen, nor a `mirage` command writing in another process.
+    /// Deletes a log from the log folder. A log that isn't finished (`started`, or not readable
+    /// yet) and that a run or chat export going in this app may be writing stays until that ends,
+    /// since its writer would put it back ([`Writers`]). A `mirage` command writing in another
+    /// process isn't seen.
     pub fn run_delete(&self, file: &str) -> Result<(), String> {
         let runs = self.runs();
-        let running = self.0.jobs.list().iter().any(|j| j.running() && matches!(j.spec, JobSpec::Run(_)));
-        let writing = running || self.0.exporting.busy();
-        if writing && runs.summary(file).map_or(true, |r| r.status == "started") {
+        if self.0.writers.may_write(runs.log_dir(), file) && runs.summary(file).map_or(true, |r| r.status == "started") {
             return Err(format!("{file} may be the log a run or chat export is writing; delete it once that ends"));
         }
         runs.delete(file).map_err(err)
@@ -128,11 +126,13 @@ impl Backend {
         let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::from(&run)), run.live.then_some(&pinned.0));
         let b = self.clone();
         let job = id.clone();
-        self.0.rt.spawn(async move { b.run_job(&job, run, pinned, cancel).await });
+        let writing = Writers::start(&self.0.writers, &run.log_dir);
+        self.0.rt.spawn(async move { b.run_job(&job, run, pinned, cancel, writing).await });
         id
     }
 
-    async fn run_job(&self, id: &str, run: RunPlan, (search, web): (Search, Arc<dyn Live>), cancel: CancellationToken) {
+    /// Runs `run` as job `id`; `writing` lists it as writing logs until just before the job ends.
+    async fn run_job(&self, id: &str, run: RunPlan, (search, web): (Search, Arc<dyn Live>), cancel: CancellationToken, writing: Writing) {
         let jobs = self.0.jobs.clone();
         let names: Vec<String> = run.environments.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
@@ -157,6 +157,8 @@ impl Backend {
         if outcome.cancelled {
             jobs.line(id, "the logs so far are kept, marked cancelled");
         }
+        // Its logs are all closed: once the job reads as ended, none of them is being written.
+        drop(writing);
         jobs.end(id, outcome.status(), summary);
     }
 
@@ -233,5 +235,67 @@ pub(super) fn search_line(chosen: SearchProvider, search: &Search) -> String {
         format!("{} is chosen but has no key, so searching {}. Add the key in Settings › Web.", search_name(chosen), search_name(running))
     } else {
         format!("Searching with {}.", search_name(running))
+    }
+}
+
+/// The run and chat-export logs this app is writing, as much as deleting one needs to know. A
+/// writer always makes a log under a new name (its creation time and a random task id), so a log
+/// that was in the folder when the writer started is never one it writes. Each writer keeps the
+/// names that were there; a log that appeared since may be its own.
+#[derive(Default)]
+pub(super) struct Writers {
+    next: std::sync::atomic::AtomicU64,
+    going: std::sync::Mutex<HashMap<u64, (PathBuf, HashSet<String>)>>,
+}
+
+/// One writer, listed until it drops.
+pub(super) struct Writing(Arc<Writers>, u64);
+
+impl Writers {
+    /// Lists a writer about to write into `dir`, with the logs already there.
+    pub(super) fn start(writers: &Arc<Writers>, dir: &Path) -> Writing {
+        let there = std::fs::read_dir(dir)
+            .map(|entries| entries.filter_map(Result::ok).filter_map(|e| e.file_name().into_string().ok()).filter(|n| mirage_inspect::is_log_name(n)).collect())
+            .unwrap_or_default();
+        let id = writers.next.fetch_add(1, Ordering::SeqCst);
+        writers.lock().insert(id, (same(dir), there));
+        Writing(writers.clone(), id)
+    }
+
+    /// Whether a writer going may be writing `name` in `dir`: one writing there that didn't see it
+    /// when it started.
+    pub(super) fn may_write(&self, dir: &Path, name: &str) -> bool {
+        let dir = same(dir);
+        self.lock().values().any(|(d, there)| *d == dir && !there.contains(name))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, (PathBuf, HashSet<String>)>> {
+        self.going.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// `dir` as one spelling for every path to it (a link, `/tmp` and `/private/tmp`), so a log folder
+/// named another way in Settings while a run writes is still its folder. A folder the first run
+/// hasn't made yet is spelled from its nearest parent that exists, as it will be once it is.
+fn same(dir: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = dir;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(real, |p, c| p.join(c));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                at = parent;
+            }
+            _ => return dir.to_owned(),
+        }
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.0.lock().remove(&self.1);
     }
 }
