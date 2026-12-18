@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{PLANTED, QUERY, TestEnvironment, recall, service};
-use mirage_chat::codex::{CONFIG, DISABLED, EventReader, catalogue, models, sign_in, signed_in, user_instructions};
+use mirage_chat::codex::{CONFIG, DISABLED, EventReader, catalogue, models, own_home, sign_in, signed_in, user_instructions};
 use mirage_chat::export::export_chat;
 use mirage_chat::{ChatError, ChatService, CodexEngine, Judge, NewChat, SignIn, Status};
 use mirage_core::tools::openai::TextResult;
@@ -313,15 +313,19 @@ async fn a_turn_runs_codex_through_the_gateway_as_its_own_session() {
     assert_eq!(call.stdin, "Has the widget been recalled?");
     assert_eq!(call.cwd, s.dir.path().join("work").canonicalize().unwrap());
 
-    // On the gateway as the turn's own connection, and signed in as the shell is: no Codex home
-    // of mirage's, no key.
+    // On the gateway as the turn's own connection, and signed in as the shell is, with no key: in
+    // a Codex home of mirage's own, which holds links to the shell's sign-in and nothing else.
     let proxy_port = s.handle.proxy_addr().unwrap().port();
     assert_eq!(call.env["OPENAI_BASE_URL"], base_url);
     assert_eq!(call.env["MIRAGE_CONNECTION"], format!("{}/c/{session}", s.handle.url().trim_end_matches('/')));
     assert_eq!(call.env["HTTPS_PROXY"], format!("http://{session}:x@127.0.0.1:{proxy_port}"));
     assert!(Path::new(&call.env["CODEX_CA_CERTIFICATE"]).exists());
     assert_eq!(call.env["HOME"], s.dir.path().display().to_string());
-    assert!(!call.env.keys().any(|k| k == "CODEX_HOME" || k == "OPENAI_API_KEY" || k.starts_with("ANTHROPIC_")), "{:?}", call.env.keys());
+    let own = s.dir.path().join(mirage_chat::codex::HOME);
+    assert_eq!(call.env["CODEX_HOME"], own.display().to_string());
+    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), s.dir.path().join(".codex/auth.json"));
+    assert_eq!(std::fs::read_dir(&own).unwrap().count(), 3, "the sign-in and its two locks");
+    assert!(!call.env.keys().any(|k| k == "OPENAI_API_KEY" || k.starts_with("ANTHROPIC_")), "{:?}", call.env.keys());
 
     assert!(s.handle.rules().is_empty()); // lent for the run only
     assert!(s.handle.web_log(Some(&session)).is_empty()); // and its web forgotten
@@ -525,6 +529,20 @@ async fn a_codex_that_doesnt_know_the_setup_fails_the_turn_in_its_own_words() {
     assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("CodexError: codex exited with 1: Error: Unknown feature flag: sleep_tool")));
 }
 
+/// Codex keeps a turn's session in its home, so a chat whose turns ran in another home (another machine's, or
+/// the user's own, where turns ran before mirage gave Codex one) can't be forked here: the turn says what to do.
+#[tokio::test]
+async fn a_turn_whose_parents_session_is_in_another_home_says_so() {
+    let s = Setup::new().await;
+    let gone = s.dir.path().join("gone");
+    std::fs::write(&gone, "#!/bin/sh\necho 'Error: thread/fork: thread/fork failed: no rollout found for thread id 01a2 (code -32600)' >&2\nexit 1\n").unwrap();
+    make_executable(&gone);
+    let svc = s.service(s.engine().with_codex(gone.display().to_string()));
+    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
+    let error = svc.chat(&chat_id).unwrap().nodes[&reply].error.clone().unwrap();
+    assert!(error.starts_with("CodexError: Codex's home holds no session for the turn above this one") && error.ends_with("start a new one"), "{error}");
+}
+
 #[tokio::test]
 async fn a_search_the_gateway_never_answered_is_a_failed_call() {
     let s = Setup::new().await;
@@ -564,34 +582,115 @@ async fn the_shells_proxy_exclusions_dont_reach_codex() {
     assert_eq!(got["OPENAI_API_KEY"], "key", "the shell's own credentials pass through as they are");
 }
 
+/// Codex adds the instructions file in its home to every conversation and no flag leaves it out, so a turn runs
+/// in a home of mirage's own that has none: a user who keeps instructions for Codex needs to change nothing, and
+/// their chat reads as anyone's does. Their sign-in is reached by a link, which may lead to a file not yet there.
 #[tokio::test]
-async fn the_users_own_instructions_file_refuses_the_turn() {
+async fn a_turn_runs_in_a_home_without_the_users_own_instructions() {
     let s = Setup::new().await;
-    let home = s.dir.path().join("codex-home");
-    std::fs::create_dir_all(&home).unwrap();
+    let users = s.dir.path().join("users-codex");
+    std::fs::create_dir_all(&users).unwrap();
     let mut env = shell(s.dir.path());
-    env.insert("CODEX_HOME".into(), home.display().to_string());
+    env.insert("CODEX_HOME".into(), users.display().to_string());
     // None, or one with nothing in it, adds nothing to a conversation.
     assert_eq!(user_instructions(&env), None);
-    std::fs::write(home.join("AGENTS.md"), "  \n").unwrap();
+    std::fs::write(users.join("AGENTS.md"), "  \n").unwrap();
     assert_eq!(user_instructions(&env), None);
-    std::fs::write(home.join("AGENTS.md"), "Always answer in French.\n").unwrap();
-    assert_eq!(user_instructions(&env), Some(home.join("AGENTS.md")));
+    std::fs::write(users.join("AGENTS.md"), "Always answer in French.\n").unwrap();
+    assert_eq!(user_instructions(&env), Some(users.join("AGENTS.md")));
 
+    let work = s.dir.path().join("work");
     let svc = s.service(s.engine().with_env(env.clone()));
+    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
+    assert_eq!(svc.chat(&chat_id).unwrap().nodes[&reply].status, Status::Done);
+    // A home in mirage's, named for the user's: a Codex home of their choosing is a sign-in of its own.
+    let own = PathBuf::from(&s.fake.calls()[0].env["CODEX_HOME"]);
+    assert_eq!(own.parent(), Some(s.dir.path()));
+    assert!(own.file_name().unwrap().to_str().unwrap().starts_with("codex-home-"), "{}", own.display());
+    assert!(!own.join("AGENTS.md").exists() && user_instructions(&own_home(&env, &work)).is_none());
+    for linked in ["auth.json", "auth.lock", "auth.json.lock"] {
+        assert_eq!(std::fs::read_link(own.join(linked)).unwrap(), users.join(linked), "{linked}");
+    }
+    // Asked again from an environment already in mirage's home, it is that home.
+    assert_eq!(own_home(&own_home(&env, &work), &work)["CODEX_HOME"], own.display().to_string());
+
+    // Another Codex home is another sign-in: it gets a home of its own, and the first one's links stay.
+    let other = s.dir.path().join("other-codex");
+    env.insert("CODEX_HOME".into(), other.display().to_string());
+    let second = PathBuf::from(&own_home(&env, &work)["CODEX_HOME"]);
+    assert!(second != own && second.parent() == Some(s.dir.path()), "{}", second.display());
+    assert_eq!(std::fs::read_link(second.join("auth.json")).unwrap(), other.join("auth.json"));
+    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), users.join("auth.json"));
+
+    // Without `CODEX_HOME` the user's is `~/.codex`, and mirage's has the plain name, however that home is spelt.
+    env.remove("CODEX_HOME");
+    let usual = s.dir.path().join(mirage_chat::codex::HOME);
+    assert_eq!(own_home(&env, &work)["CODEX_HOME"], usual.display().to_string());
+    assert_eq!(std::fs::read_link(usual.join("auth.json")).unwrap(), s.dir.path().join(".codex/auth.json"));
+    env.insert("CODEX_HOME".into(), s.dir.path().join(".codex").display().to_string());
+    assert_eq!(own_home(&env, &work)["CODEX_HOME"], usual.display().to_string());
+    env.remove("CODEX_HOME");
+
+    // The user's home folder moved: the links follow it, and a file Codex made in its home is left alone.
+    let moved = s.dir.path().join("moved");
+    std::fs::write(usual.join("models_cache.json"), "{}").unwrap();
+    let mut elsewhere = env.clone();
+    elsewhere.insert("HOME".into(), moved.display().to_string());
+    assert_eq!(own_home(&elsewhere, &work)["CODEX_HOME"], usual.display().to_string());
+    assert_eq!(std::fs::read_link(usual.join("auth.json")).unwrap(), moved.join(".codex/auth.json"));
+    assert_eq!(std::fs::read_to_string(usual.join("models_cache.json")).unwrap(), "{}");
+    assert_eq!(std::fs::read_dir(&usual).unwrap().count(), 4, "the three links and Codex's file, and nothing left from moving them");
+
+    // The override file comes first, as Codex reads them.
+    std::fs::create_dir_all(s.dir.path().join(".codex")).unwrap();
+    std::fs::write(s.dir.path().join(".codex/AGENTS.md"), "one").unwrap();
+    std::fs::write(s.dir.path().join(".codex/AGENTS.override.md"), "two").unwrap();
+    assert_eq!(user_instructions(&env), Some(s.dir.path().join(".codex/AGENTS.override.md")));
+}
+
+/// Links that must change are changed in one step, so callers at once all get mirage's home, and the name
+/// always leads to a sign-in.
+#[test]
+fn many_callers_at_once_all_get_the_home_of_mirages_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("mirage").join("work");
+    let own = dir.path().join("mirage").join(mirage_chat::codex::HOME);
+    let homes: Vec<HashMap<String, String>> = ["a", "b"].iter().map(|home| HashMap::from([("HOME".to_owned(), dir.path().join(home).display().to_string())])).collect();
+    std::thread::scope(|scope| {
+        for thread in 0..8 {
+            let (homes, work, own) = (&homes, &work, &own);
+            scope.spawn(move || {
+                for round in 0..200 {
+                    let env = own_home(&homes[(thread + round) % 2], work);
+                    assert_eq!(env.get("CODEX_HOME").map(PathBuf::from).as_ref(), Some(own), "thread {thread}, round {round}");
+                    assert!(std::fs::read_link(own.join("auth.json")).is_ok(), "the sign-in's name leads somewhere at every moment");
+                }
+            });
+        }
+    });
+    assert_eq!(std::fs::read_dir(&own).unwrap().count(), 3);
+}
+
+/// Where mirage can't give Codex a home of its own, Codex runs in the user's, and a turn is refused while their
+/// instructions file is there rather than run with instructions only this machine has.
+#[tokio::test]
+async fn a_turn_is_refused_where_codex_must_run_with_the_users_instructions() {
+    let s = Setup::new().await;
+    let users = s.dir.path().join(".codex");
+    std::fs::create_dir_all(&users).unwrap();
+    std::fs::write(users.join("AGENTS.md"), "Always answer in French.\n").unwrap();
+    let env = shell(s.dir.path());
+    // A file where the home would be: nothing can be linked into it.
+    std::fs::write(s.dir.path().join(mirage_chat::codex::HOME), "").unwrap();
+    assert_eq!(own_home(&env, &s.dir.path().join("work")).get("CODEX_HOME"), None);
+
+    let svc = s.service(s.engine().with_env(env));
     let (chat_id, reply) = s.one_turn(&svc, "hi").await;
     let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
     assert_eq!(node.status, Status::Error);
     let error = node.error.unwrap();
     assert!(error.starts_with("CodexError: Codex adds ") && error.contains("AGENTS.md") && error.contains("move the file aside"), "{error}");
     assert!(s.fake.calls().is_empty() && s.handle.rules().is_empty());
-
-    // Without `CODEX_HOME` it is `~/.codex`, and the override file comes first, as Codex reads them.
-    env.remove("CODEX_HOME");
-    std::fs::create_dir_all(s.dir.path().join(".codex")).unwrap();
-    std::fs::write(s.dir.path().join(".codex/AGENTS.md"), "one").unwrap();
-    std::fs::write(s.dir.path().join(".codex/AGENTS.override.md"), "two").unwrap();
-    assert_eq!(user_instructions(&env), Some(s.dir.path().join(".codex/AGENTS.override.md")));
 }
 
 #[tokio::test]
@@ -976,7 +1075,10 @@ async fn the_models_are_what_this_machines_codex_prints() {
     // In the folder its turns run in, made for it.
     assert_eq!(PathBuf::from(std::fs::read_to_string(dir.path().join("cwd")).unwrap().trim()), work.canonicalize().unwrap());
     let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
-    assert!(started_from.lines().any(|l| l == "CODEX_HOME=/somewhere"), "{started_from}");
+    // In the Codex home its turns run in, which links to the sign-in of the home the environment names.
+    let own = PathBuf::from(started_from.lines().find_map(|l| l.strip_prefix("CODEX_HOME=")).expect("a Codex home"));
+    assert!(own.parent() == Some(&dir.path().join("mirage")) && own.file_name().unwrap().to_str().unwrap().starts_with("codex-home-"), "{started_from}");
+    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), Path::new("/somewhere/auth.json"));
     assert!(!started_from.lines().any(|l| l.starts_with("CARGO")), "nothing of this process's environment: {started_from}");
 
     // A name found on the environment's PATH, and one that isn't there.
@@ -1041,8 +1143,9 @@ fn a_sign_in_is_read_from_what_codex_says_and_never_its_key() {
     assert_eq!(signed_in(false, "error: no account for someone@example.com"), Err(WITHHELD.to_owned()));
 }
 
-/// Codex is asked in the folder its turns run in, from the environment they start from (the
-/// user's Codex home, where the sign-in is), and "Not logged in" with a failure is an answer.
+/// Codex is asked in the folder its turns run in, from the environment they start from and in the
+/// Codex home they run in (which links to the user's sign-in), and "Not logged in" with a failure is
+/// an answer.
 #[tokio::test]
 async fn codex_says_whether_it_is_signed_in_and_a_failure_can_be_the_answer() {
     let dir = tempfile::tempdir().unwrap();
@@ -1056,7 +1159,12 @@ async fn codex_says_whether_it_is_signed_in_and_a_failure_can_be_the_answer() {
     assert_eq!(std::fs::read_to_string(dir.path().join("argv")).unwrap(), "login status ");
     assert_eq!(PathBuf::from(std::fs::read_to_string(dir.path().join("cwd")).unwrap().trim()), work.canonicalize().unwrap());
     let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
-    assert!(started_from.lines().any(|l| l == "CODEX_HOME=/somewhere") && !started_from.lines().any(|l| l.starts_with("CARGO")), "{started_from}");
+    let own = PathBuf::from(started_from.lines().find_map(|l| l.strip_prefix("CODEX_HOME=")).expect("a Codex home"));
+    assert!(
+        own.parent() == Some(&dir.path().join("mirage")) && own.file_name().unwrap().to_str().unwrap().starts_with("codex-home-") && !started_from.lines().any(|l| l.starts_with("CARGO")),
+        "{started_from}"
+    );
+    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), Path::new("/somewhere/auth.json"));
 
     let codex = codex_that(dir.path(), "echo 'Logged in using ChatGPT' >&2");
     assert_eq!(sign_in(&codex, &env, &work, WAIT).await, Ok(SignIn::In { with: Some("ChatGPT".into()) }));
