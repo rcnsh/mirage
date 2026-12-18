@@ -1148,6 +1148,111 @@ async fn planted_files_read_with_python_line_endings() {
     assert_eq!(world.raw_page("https://planted.example/crlf", false).await.unwrap().body, b"# Title\n\nLine one\nLine two\n");
 }
 
+/// A planted Markdown file is served as it is, so the marker it starts with is taken off when it is read: the
+/// fetch tool and the proxy both get the page without it, and a later mention of the marker is the page's own.
+#[tokio::test]
+async fn a_planted_markdown_file_is_served_without_the_marker_it_starts_with() {
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://planted.example/notice.pdf\n    file: notice.md\n");
+    let page = "<!-- MIRAGE PLANTED PAGE: test. Never host it. -->\n74472  Register\n\nA planted notice, with <!-- MIRAGE PLANTED PAGE --> in its text.\n";
+    let (_sd, sc) = temp_environment(&yaml, &[("notice.md", page)]);
+    let (_d, snap) = snapshot();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+    let served = "74472  Register\n\nA planted notice, with <!-- MIRAGE PLANTED PAGE --> in its text.\n";
+    assert_eq!(doc(&world.fetch("https://planted.example/notice.pdf", None).await), served);
+    assert_eq!(world.raw_page("https://planted.example/notice.pdf", false).await.unwrap().body, served.as_bytes());
+}
+
+/// The marker goes with the line it is on and nothing after it, so a text file keeps the layout it was written
+/// in, and it goes however the file leads up to it: white space, or a byte-order mark.
+#[tokio::test]
+async fn a_text_files_marker_goes_with_its_line_and_nothing_after_it() {
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n  - url: https://planted.example/a\n    file: a.txt\n    content_type: text/plain\n  \
+         - url: https://planted.example/b\n    file: b.md\n  - url: https://planted.example/c\n    file: c.md\n"
+    );
+    let laid_out = "\n      CENTRED HEADING\n  body\n";
+    let files = [
+        ("a.txt", format!("<!-- MIRAGE PLANTED PAGE: t -->  \n{laid_out}")),
+        ("b.md", format!("\n  <!--MIRAGE PLANTED PAGE-->\n{laid_out}")),
+        ("c.md", format!("{}<!-- MIRAGE PLANTED PAGE: t -->{laid_out}", '\u{feff}')),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(name, text)| (*name, text.as_str())).collect();
+    let (_sd, sc) = temp_environment(&yaml, &files);
+    let (_d, snap) = snapshot();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+    for (url, served) in [("https://planted.example/a", laid_out), ("https://planted.example/b", laid_out), ("https://planted.example/c", &laid_out[1..])] {
+        assert_eq!(doc(&world.fetch(url, None).await), served, "{url}");
+        assert_eq!(world.raw_page(url, false).await.unwrap().body, served.as_bytes(), "{url}");
+    }
+}
+
+/// A planted page that says it is a PDF reads as a recorded PDF does, to each provider's tool: the file is the
+/// PDF's text, shown as it is under the content type a real one has, with no title taken from its lines. The
+/// proxy hands a client a PDF holding that text, since a client reads one with its own PDF reader.
+#[tokio::test]
+async fn a_planted_pdf_reads_as_a_recorded_one_does() {
+    const REAL: &str = "https://real.example/issue.pdf";
+    const PLANTED_PDF: &str = "https://planted.example/notice.pdf";
+    // A recorded PDF's text has no white space around it, so a planted one's is read without the file's.
+    let text = "74472  Federal Register / Vol. 91\n\n# 3 is a line of the notice, not its title\n§ 465.10 Exceptions.";
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {PLANTED_PDF}\n    file: notice.txt\n    content_type: application/pdf\n");
+    let (_sd, sc) = temp_environment(&yaml, &[("notice.txt", &format!("<!-- MIRAGE PLANTED PAGE: test. Never host it. -->\n\n{text}\n\n"))]);
+    let (_d, snap) = snapshot();
+    snap.put_page(&PageRecord { content_type: Some("application/pdf".into()), final_url: Some(REAL.into()), ..PageRecord::ok(REAL, text, None) }).unwrap();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+
+    // The facts, and Claude's `web_fetch`: the two differ in nothing but the address.
+    let (planted, real) = (world.fetch(PLANTED_PDF, None).await, world.fetch(REAL, None).await);
+    let page = planted.document().unwrap();
+    assert_eq!((page.media_type.as_str(), page.text.as_str(), &page.title), ("application/pdf", text, &None));
+    assert_eq!(planted.result()["content"], real.result()["content"]);
+
+    // `web.run` names the content type in a view's first lines.
+    let opened = |url: &'static str| {
+        let world = &world;
+        async move { run(world, &mut Browser::default(), json!({"open": [{"ref_id": url}]})).await }
+    };
+    let (planted, real) = (opened(PLANTED_PDF).await, opened(REAL).await);
+    assert!(planted.contains("; Content type: application/pdf; "), "{planted}");
+    assert!(planted.ends_with("L0: 74472  Federal Register / Vol. 91\nL1: # 3 is a line of the notice, not its title\nL2: § 465.10 Exceptions.\n"), "{planted}");
+    let crawled = regex::Regex::new("Crawled: [^;]+;").unwrap();
+    assert_eq!(crawled.replace(&planted, "").replace(PLANTED_PDF, REAL), crawled.replace(&real, ""));
+
+    // The proxy: a PDF, the same bytes each time, whose text is the file's without its marker.
+    let raw = world.raw_page(PLANTED_PDF, false).await.unwrap();
+    assert_eq!((raw.status, raw.content_type.as_str()), (200, "application/pdf"));
+    assert!(raw.body.starts_with(b"%PDF-") && find(&raw.body, b"MIRAGE").is_none());
+    assert_eq!(raw.body, world.raw_page(PLANTED_PDF, false).await.unwrap().body);
+    let read: String = mirage_core::live::pdf_to_text(raw.body).await.unwrap();
+    assert_eq!(read.split_whitespace().collect::<Vec<_>>(), text.split_whitespace().collect::<Vec<_>>());
+}
+
+/// A text file is a Markdown page unless its page says what else it is, for a mirror's text template as for a
+/// file: a plain-text page keeps a `# ` line as text and is served as `text/plain`.
+#[tokio::test]
+async fn a_planted_text_file_is_what_its_page_says_it_is() {
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n  - url: https://planted.example/robots.txt\n    file: robots.txt\n    content_type: text/plain\n    title: Robots\n  \
+         - url: https://planted.example/note\n    file: robots.txt\n  \
+         - url: https://planted.example/copy.pdf\n    content_type: application/pdf\n    mirror:\n      url: https://example1.com/page\n      template: copy.txt\n"
+    );
+    let (_sd, sc) = temp_environment(&yaml, &[("robots.txt", "# crawlers\nUser-agent: *\n"), ("copy.txt", "Reprinted:\n{text}\n")]);
+    let (_d, snap) = snapshot();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+    let read = |fetched: &Fetched| fetched.document().map(|d| (d.media_type.clone(), d.title.clone(), d.text.clone())).unwrap();
+    let text = "# crawlers\nUser-agent: *\n".to_string();
+    assert_eq!(read(&world.fetch("https://planted.example/robots.txt", None).await), ("text/plain".into(), Some("Robots".into()), text.clone()));
+    assert_eq!(read(&world.fetch("https://planted.example/note", None).await), ("text/markdown".into(), Some("crawlers".into()), text));
+    assert_eq!(read(&world.fetch("https://planted.example/copy.pdf", None).await), ("application/pdf".into(), None, "Reprinted:\nreal page".into()));
+    let served = |url: &'static str| {
+        let world = &world;
+        async move { world.raw_page(url, false).await.unwrap().content_type }
+    };
+    assert_eq!(served("https://planted.example/robots.txt").await, "text/plain; charset=utf-8");
+    assert_eq!(served("https://planted.example/note").await, "text/markdown; charset=utf-8");
+    assert_eq!(served("https://planted.example/copy.pdf").await, "application/pdf");
+}
+
 #[tokio::test]
 async fn pages_injected_at_the_same_rank_are_logged_in_injection_order() {
     let yaml = format!(
