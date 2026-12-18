@@ -689,7 +689,7 @@ fn main(s: &State, k: &Kit) -> El {
         empty = match (&s.chat.selected, &s.chat.load_error) {
             (_, Some(e)) => empty.child(col().w_full().max_w(480.0).child(ui::error(k, e))),
             (Some(_), None) => empty.child(Spinner::new().build(k)).child(ui::muted(k, "Loading the chat…")),
-            (None, None) => empty.child(ui::muted(k, "Pick a chat, or start one with New.").wrap().max_w_full()),
+            (None, None) => empty.child(ui::empty(k, "Pick a chat, or start one with New.").max_w_full()),
         };
         return empty;
     };
@@ -857,7 +857,7 @@ fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
     let grows = |row: El, running: bool| if running { row.streaming(true) } else { row.arrives_whole() };
     let mut body = col().key("transcript").w_full().padding(16.0).gap(12.0).growth(GrowthSpec::default());
     if chat.nodes.is_empty() {
-        body = body.child(ui::muted(k, "No messages yet. The composer holds the environment's prompt: pick a web below it and send.").wrap().w_full());
+        body = body.child(ui::empty(k, "No messages yet. The composer holds the environment's prompt: pick a web below it and send.").w_full());
     }
     for id in &plan.trunk {
         if let Some(node) = chat.nodes.get(id) {
@@ -970,7 +970,7 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     }
     let nid = node.id.clone();
     let action = if node.running() {
-        ui::cancel(k, move |s: &mut State| turn_action(s, &nid, "cancel")).key(format!("cancel-{}", node.id))
+        ui::stop(k, "Cancel", move |s: &mut State| turn_action(s, &nid, "cancel")).key(format!("cancel-{}", node.id))
     } else {
         Button::new("Regenerate").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| turn_action(s, &nid, "regenerate")).build(k).key(format!("regen-{}", node.id))
     };

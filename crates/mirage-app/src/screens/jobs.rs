@@ -252,7 +252,7 @@ pub fn summary_tone(k: &Kit, status: JobStatus) -> rune::Color {
         JobStatus::Done => k.c.success.icon,
         JobStatus::Partial | JobStatus::Cancelled => k.c.warning.icon,
         JobStatus::Error => k.c.danger.icon,
-        JobStatus::Running => k.c.text_faint,
+        JobStatus::Running => ui::running(k),
     }
 }
 

@@ -1130,13 +1130,7 @@ fn client_row(s: &State, k: &Kit, client: ChatClient) -> El {
     if asked.signed_out() {
         words = words.child(ui::mono(k, sign_in_command(client)).key(format!("settings-{slug}-command")));
         let copied = f.sign_in_copied.is_some_and(|(of, _)| of == client);
-        controls = controls.child(
-            Button::new(if copied { "Copied" } else { "Copy command" })
-                .variant(ButtonVariant::Neutral)
-                .on_press(move |s: &mut State| copy_sign_in(s, client))
-                .build(k)
-                .key(format!("settings-{slug}-copy")),
-        );
+        controls = controls.child(ui::copy_button(k, if copied { "Copied" } else { "Copy command" }, move |s: &mut State| copy_sign_in(s, client)).key(format!("settings-{slug}-copy")));
     }
     controls = controls.child(
         Button::new(if asked.checking { "Checking…" } else { "Check again" })

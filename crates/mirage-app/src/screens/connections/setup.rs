@@ -220,7 +220,7 @@ pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow],
     let copy_button = |label: &str, key: &'static str, text: String| {
         let what = format!("{key}:{}:{}", c.client_kind.index(), setup.connection);
         let label = if just_copied(s, &what) { "Copied".to_owned() } else { label.to_owned() };
-        Button::new(label).variant(ButtonVariant::Neutral).on_press(move |s: &mut State| copy(s, text.clone(), what.clone())).build(k).key(key)
+        ui::copy_button(k, label, move |s: &mut State| copy(s, text.clone(), what.clone())).key(key)
     };
     let mut first = col()
         .w_full()
@@ -254,5 +254,5 @@ fn connection_status(k: &Kit, name: &str, conversations: &[ConversationRow]) -> 
             (k.c.success.icon, format!("Connected: {count}{client}"))
         }
     };
-    row().key("connection-status").w_full().gap(8.0).items_center().child(ui::dot(color)).child(ui::muted(k, say).shrink().truncate())
+    row().key("connection-status").w_full().child(ui::status_note(k, color, say))
 }

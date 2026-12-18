@@ -282,7 +282,7 @@ impl ListDetail {
         if self.items.is_empty()
             && let Some(e) = self.empty
         {
-            list = list.child(text(e).font(k.ty.text_small).color(k.c.text_faint).wrap().w_full());
+            list = list.child(super::empty(k, e).w_full());
         }
         let name = self.title.clone().unwrap_or_else(|| self.list_key.clone());
         list = list.child(Rows::new(format!("{}-rows", self.list_key), name).items(self.items).selected(self.selected.as_deref()).build(k));

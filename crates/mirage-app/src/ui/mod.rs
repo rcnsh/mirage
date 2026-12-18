@@ -6,11 +6,12 @@ pub mod group;
 pub mod judge_pick;
 pub mod list_detail;
 pub mod model_picker;
+pub mod output;
 pub mod scores;
 pub mod transcript;
 
 use rune::{El, Tx, TxHandler, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Kit};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Kit, Progress};
 
 use crate::state::State;
 
@@ -126,10 +127,47 @@ pub fn dot(color: rune::Color) -> El {
     el().size(8.0, 8.0).radius(4.0).fill(color)
 }
 
-/// A danger dot with a word beside it ("problems"), for a list row's trailing slot: the state
-/// reads without its colour, to a screen reader and to anyone who can't tell red apart.
-pub fn problem_mark(k: &Kit, word: &str) -> El {
-    row().gap(4.0).items_center().child(dot(k.c.danger.icon).a11y_hidden()).child(text(word.to_owned()).font(k.ty.text_small).color(k.c.text_muted))
+/// A state in a word (`1 problem`, `partial`, `running`): a dot in `color` and the word beside it,
+/// small and muted, so the state reads without its colour, to a screen reader and to anyone who
+/// can't tell the colours apart. Every dot-and-word mark is this one: a list row's trailing slot,
+/// a Runs cell's caveat, a run's outcome.
+pub fn status_mark(k: &Kit, color: rune::Color, word: impl Into<String>) -> El {
+    row().gap(4.0).items_center().child(dot(color).a11y_hidden()).child(text(word.into()).font(k.ty.text_small).color(k.c.text_muted))
+}
+
+/// A state in a sentence (a note under a run's numbers, how a job ended, whether a client has
+/// connected): [`status_mark`]'s dot, then the sentence at reading size, muted, wrapping. It grows
+/// to fill its row.
+pub fn status_note(k: &Kit, color: rune::Color, sentence: impl Into<String>) -> El {
+    row().gap(8.0).items_center().grow(1.0).shrink().w(0.0).child(dot(color).a11y_hidden()).child(muted(k, sentence).wrap().grow(1.0).shrink().w(0.0))
+}
+
+/// The colour of work going on now (a run, a recording): the accent, the one look "running" has
+/// wherever a dot marks it, apart from the warning, danger and success an ending gets.
+pub fn running(k: &Kit) -> rune::Color {
+    k.c.text_accent
+}
+
+/// How tall every progress bar is, a run's on its page and in its Runs row alike.
+const PROGRESS_H: f32 = 6.0;
+
+/// A progress bar as every screen draws one: the kit's, at [`PROGRESS_H`]. `None` sweeps (the
+/// work hasn't said how far it has got). Give it a width where a row holds it.
+pub fn progress(value: Option<f32>) -> Progress {
+    Progress::new(value).height(PROGRESS_H)
+}
+
+/// What a pane or list says when it has nothing to show ("No chats yet."): small, faint and
+/// wrapped, where its content would start. A whole screen before its first use is [`first_run`].
+pub fn empty(k: &Kit, s: impl Into<String>) -> El {
+    faint(k, s).wrap()
+}
+
+/// A whole screen before there is anything on it (Runs with no runs): centred, a Jost title,
+/// what the screen is for, and the one button that starts it. A pane or list with nothing in it
+/// is [`empty`].
+pub fn first_run(k: &Kit, key: &str, title: &str, about: &str, action: El) -> El {
+    col().key(key.to_owned()).w_full().h_full().center().padding(24.0).gap(10.0).child(self::title(k, title)).child(muted(k, about).wrap().max_w(440.0)).child(action)
 }
 
 pub fn pair(k: &Kit, label: &str, value: impl Into<String>) -> El {
@@ -155,9 +193,25 @@ pub fn dialog(key: &str, title: impl Into<String>, width: f32) -> Dialog {
     Dialog::new(key, title).open(true).body_padded(true).width(width).fit()
 }
 
-/// A Cancel button, as a dialog, a form or a running chat turn shows it.
+/// A dialog's or a form's Cancel: Ghost, since it only puts the form away. Stopping work that is
+/// going is [`stop`].
 pub fn cancel<M>(k: &Kit, on_press: impl rune::IntoPressHandler<M>) -> El {
     Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(on_press).build(k)
+}
+
+/// Stops work in progress (a run, a recording, a chat turn, an open browser), labelled `label`
+/// ("Cancel", "Cancel all 2 runs", "Close"). Neutral: a step above a dialog's Ghost Cancel, since
+/// it ends work that has cost time and calls, and never Danger, which is for deleting data; what
+/// the work made so far is kept.
+pub fn stop<M>(k: &Kit, label: impl Into<String>, on_press: impl rune::IntoPressHandler<M>) -> El {
+    Button::new(label.into()).variant(ButtonVariant::Neutral).on_press(on_press).build(k)
+}
+
+/// A button that copies something (a command, a log), labelled `label`. Neutral wherever it is:
+/// a copy is often what the user came to that line for, and the button's edge sets it apart from
+/// the text it copies.
+pub fn copy_button<M>(k: &Kit, label: impl Into<String>, on_press: impl rune::IntoPressHandler<M>) -> El {
+    Button::new(label.into()).variant(ButtonVariant::Neutral).on_press(on_press).build(k)
 }
 
 /// A dialog's footer: its buttons at the right, Cancel first.

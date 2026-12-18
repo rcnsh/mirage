@@ -1286,10 +1286,10 @@ fn an_environment_shows_its_recording_browser_and_runs() {
     assert!(rt.find("environment-recording-log").is_some());
     assert!(rt.find("environment-browser-tampered-close").is_some());
     assert!(texts_in(&rt, "environment-hp-public-domain").iter().any(|t| t == "recording"));
-    rt.click("environment-recording-output");
+    rt.click("environment-recording-toggle");
     rt.frame(DT);
     assert!(rt.find("environment-recording-log").is_none(), "Hide output folds it");
-    rt.click("environment-recording-output");
+    rt.click("environment-recording-toggle");
     rt.frame(DT);
     assert_eq!(rt.state.library.output.job.as_deref(), Some("51aa0f3e"));
     assert!(rt.find("environment-recording-log").is_some());

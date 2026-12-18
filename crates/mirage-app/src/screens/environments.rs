@@ -14,6 +14,7 @@ use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, browse as open_in_browser, copy};
 use crate::ui::list_detail::{Item, ListDetail, Rows};
+use crate::ui::output::Output;
 use mirage_core::Variant;
 
 /// An action that reads the environment as saved on disk, which the editor's unsaved text would
@@ -459,11 +460,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             Item::new(r.name.clone(), format!("environment-{}", r.name), r.name.clone()).secondary(k, kind).on_select(move |s: &mut State| open(s, &name)).menu_on(Target::Environment(r.name.clone()));
         // Said in words as well as red, so it reads without its colour.
         if r.error.is_some() {
-            item = item.trailing(ui::problem_mark(k, "doesn't load"));
+            item = item.trailing(ui::status_mark(k, k.c.danger.icon, "doesn't load"));
         } else if let Some(problems) = r.problems.as_ref().filter(|p| !p.is_empty()) {
-            item = item.trailing(ui::problem_mark(k, if problems.len() == 1 { "1 problem" } else { "problems" }));
+            item = item.trailing(ui::status_mark(k, k.c.danger.icon, if problems.len() == 1 { "1 problem" } else { "problems" }));
         } else if let Some(word) = busy(s, &r.path) {
-            item = item.trailing(ui::badge(k, word, BadgeVariant::Accent));
+            item = item.trailing(ui::status_mark(k, ui::running(k), word));
         }
         ld = ld.item(item);
     }
@@ -490,41 +491,28 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
     if let Some(j) = s.jobs.jobs.iter().filter(here).find(|j| matches!(j.spec, crate::backend::jobs::JobSpec::Record { .. })) {
         let open = s.library.output.job.as_deref() == Some(j.id.as_str());
         let (id, cancel) = (j.id.clone(), j.id.clone());
-        let mut line = strip(k, if j.running() { k.c.border_active } else { jobs::summary_tone(k, j.status) })
-            .key("environment-recording")
-            .child(text(if j.running() { "Recording the web" } else { "Recorded the web" }).font(k.ty.ui_medium).color(k.c.text_base));
+        let title = if j.running() { "Recording the web" } else { "Recorded the web" };
+        let mut rec = Output::new("environment-recording", title, |s: &State| &s.library.output.log).open(open).toggle(move |s: &mut State| {
+            if s.library.output.job.as_deref() == Some(id.as_str()) {
+                jobs::unfollow(s, Viewer::Recording);
+            } else {
+                jobs::follow(s, Viewer::Recording, &id);
+            }
+        });
+        // An ended recording says how it ended in a word (done, partial, cancelled), so its dot's
+        // colour is never the only sign; the summary says what it recorded.
         if !j.running() {
-            line = line.child(jobs::status_badge(k, j.status));
+            rec = rec.status(jobs::status_badge(k, j.status));
         }
-        if let Some(summary) = &j.summary {
-            line = line.child(ui::muted(k, ui::sentence(summary)).shrink().truncate());
-        }
-        line = line.child(ui::spacer()).child(
-            Button::new(if open { "Hide output" } else { "Show output" })
-                .variant(ButtonVariant::Ghost)
-                .on_press(move |s: &mut State| {
-                    if s.library.output.job.as_deref() == Some(id.as_str()) {
-                        jobs::unfollow(s, Viewer::Recording);
-                    } else {
-                        jobs::follow(s, Viewer::Recording, &id);
-                    }
-                })
-                .build(k)
-                .key("environment-recording-output"),
-        );
+        rec = match &j.summary {
+            Some(summary) => rec.status(ui::status_note(k, jobs::summary_tone(k, j.status), ui::sentence(summary))),
+            None if j.running() => rec.status(ui::status_mark(k, ui::running(k), "running")),
+            None => rec,
+        };
         if j.running() {
-            line = line.child(Button::new("Cancel").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| jobs::cancel(s, cancel.clone())).build(k).key("environment-recording-cancel"));
+            rec = rec.action(ui::stop(k, "Cancel", move |s: &mut State| jobs::cancel(s, cancel.clone())).key("environment-recording-cancel"));
         }
-        out.push(line);
-        if open {
-            out.push(
-                ui::well(k)
-                    .key("environment-recording-log")
-                    .h(220.0)
-                    .fill(k.c.bg_base)
-                    .child(rune_kit::LogView::new(|s: &State| &s.library.output.log).stick_bottom(true).line_numbers(true).build(s, k).grow(1.0).min_h(0.0)),
-            );
-        }
+        out.push(rec.build(s, k));
     }
     for j in s.jobs.jobs.iter().filter(here).filter(|j| j.running()) {
         let crate::backend::jobs::JobSpec::Preview { web, .. } = &j.spec else { continue };
@@ -548,7 +536,7 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
             );
         }
         let id = j.id.clone();
-        line = line.child(Button::new("Close").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| jobs::cancel(s, id.clone())).build(k).key(format!("environment-browser-{web}-close")));
+        line = line.child(ui::stop(k, "Close", move |s: &mut State| jobs::cancel(s, id.clone())).key(format!("environment-browser-{web}-close")));
         out.push(line);
     }
     out
@@ -718,13 +706,13 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     // These are the saved file's problems; with unsaved edits, say so (Check reads the edits).
     let whose = if dirty(s) { "The saved file: " } else { "" };
     if d.problems().is_empty() && d.error.is_none() {
-        c = c.child(row().key("detail-problems").gap(6.0).items_center().child(ui::dot(k.c.success.icon)).child(ui::faint(k, format!("{whose}No problems."))));
+        c = c.child(ui::status_mark(k, k.c.success.icon, format!("{whose}No problems.")).key("detail-problems"));
     } else {
         c = c.child(ui::warning(k, &format!("{whose}{}", d.problems().join("\n"))).key("detail-problems"));
     }
     let mut pages = ui::panel(k).child(ui::title(k, "Pages"));
     if d.pages().is_empty() {
-        pages = pages.child(ui::faint(k, "No planted pages."));
+        pages = pages.child(ui::empty(k, "No planted pages."));
     }
     // One list a keyboard moves through, as every list is: Return previews a page, the Menu key
     // opens its menu.

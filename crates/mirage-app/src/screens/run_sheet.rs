@@ -329,7 +329,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         picks = picks.child(pick.key(format!("pick-{name}")));
     }
     if l.picked.is_empty() {
-        picks = picks.child(ui::faint(k, "No environments loaded."));
+        picks = picks.child(ui::empty(k, "No environments loaded."));
     }
     let input = |edit: &rune::TextEdit, lens: fn(&mut State) -> &mut rune::TextEdit, key: &str, name: &str| {
         TextInput::new(edit).label(name.to_owned()).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned())

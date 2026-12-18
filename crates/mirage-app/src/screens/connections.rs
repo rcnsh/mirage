@@ -603,6 +603,9 @@ fn gateway_down(s: &State, k: &Kit) -> El {
     };
     let mut buttons = row().w_full().gap(8.0).items_center();
     if let Some(label) = action {
+        // The fix's primary action, where the failure is explained in full. The gateway bar's
+        // Retry is the same action as a secondary, Ghost like every button on the bar, so the
+        // pair reads as the bar's shortcut and this page's main button, not two looks for one.
         buttons = buttons.child(Button::new(label).variant(ButtonVariant::Contrast).on_press(|s: &mut State| crate::app::resume_gateway(s)).build(k).key("gateway-retry"));
     }
     if matches!(s.gw.phase, Phase::Failed(_)) {

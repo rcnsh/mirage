@@ -231,7 +231,7 @@ pub(super) fn conversations_panel(k: &Kit, conversations: &[ConversationRow], un
     let p = ui::panel(k).key("conversations-panel").child(ui::title(k, "Conversations"));
     if conversations.is_empty() && unseen.is_empty() {
         let empty = if every { "None yet. A client that names no connection shows up here." } else { "None yet. Start a client with this connection and send it a message." };
-        return p.child(ui::faint(k, empty).wrap());
+        return p.child(ui::empty(k, empty));
     }
     // One list a keyboard moves through, as every list is (Tab enters it, arrows move, Return
     // opens a conversation, the Menu key opens its menu). The ones seen come first, most recent
@@ -437,7 +437,7 @@ fn transcript_view(s: &State, k: &Kit) -> El {
     match &c.transcript {
         None => ui::faint(k, "Loading the conversation…").key("transcript"),
         Some(Err(e)) => ui::error(k, e).key("transcript"),
-        Some(Ok(t)) if t.is_empty() => ui::faint(k, "Nothing said yet.").key("transcript"),
+        Some(Ok(t)) if t.is_empty() => ui::empty(k, "Nothing said yet.").key("transcript"),
         Some(Ok(t)) => {
             let planted_at = |target: &str| c.events.iter().any(|e| e.event.target == target && planted(&e.event));
             let folds = Folds { open: &c.expanded, slot: |s| &mut s.connections.expanded };
@@ -455,7 +455,7 @@ fn web_log(s: &State, k: &Kit) -> El {
     let c = &s.connections;
     let mut log = col().key("web-log").w_full().gap(2.0);
     if c.events.is_empty() {
-        log = log.child(ui::faint(k, "No searches or fetches from this conversation yet."));
+        log = log.child(ui::empty(k, "No searches or fetches from this conversation yet."));
     } else {
         log = log.child(ui::faint(k, "Newest first; refreshes every 2 s; planted pages highlighted."));
     }

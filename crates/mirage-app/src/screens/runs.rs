@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use rune::{Align, El, GridTrack, ScrollSpec, TextStyle, Tx, col, row, text};
-use rune_kit::{Badge, Button, ButtonVariant, Cell, Checkbox, Kit, LogView, Menu, Progress, Spinner, Table, TableColumn, TableStyle};
+use rune_kit::{Badge, Button, ButtonVariant, Cell, Checkbox, Kit, Menu, Spinner, Table, TableColumn, TableStyle};
 
 use serde_json::Value;
 
@@ -30,6 +30,7 @@ use crate::ui;
 use crate::ui::Crumb;
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act, copy};
+use crate::ui::output::Output;
 use crate::ui::scores::{self, ScoreRow};
 use crate::ui::transcript::{self, Folds};
 use mirage_model::names;
@@ -402,9 +403,10 @@ fn task_progress(t: &RunTask) -> (Option<f32>, String) {
     }
 }
 
-/// A small progress bar for a row: `v` of 72 points filled.
-fn bar(v: f32, track: rune::Color, fill: rune::Color) -> El {
-    row().w(72.0).h(5.0).radius(2.5).fill(track).child(row().w(72.0 * v.clamp(0.0, 1.0)).h(5.0).radius(2.5).fill(fill)).a11y_hidden()
+/// A row's progress bar: the app's one ([`ui::progress`]), 72 points wide. Its words beside it
+/// say the same, so the bar is hidden from a screen reader.
+fn bar(k: &Kit, v: f32) -> El {
+    col().w(72.0).child(ui::progress(Some(v)).build(k)).a11y_hidden()
 }
 
 /// How strongly a figure reads.
@@ -458,11 +460,6 @@ pub fn delta_view(r: &RunSummary) -> DeltaView {
 /// A web's scored samples out of those planned (`5/5`), or `–` for a web the run didn't plan.
 fn scored(r: &RunSummary, web: &str) -> String {
     r.webs.get(web).map_or_else(|| "–".to_owned(), |w| format!("{}/{}", w.n, w.planned.max(w.n)))
-}
-
-/// A small coloured dot and a word beside it, so the state reads without its colour.
-fn caveat(k: &Kit, color: rune::Color, word: &str) -> El {
-    row().gap(4.0).items_center().child(ui::dot(color).a11y_hidden()).child(text(word.to_owned()).font(k.ty.text_small).color(k.c.text_muted))
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -528,10 +525,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     let style = TableStyle::from_kit(k);
     let (strong, warning, danger, faint) = (TextStyle { weight: 500.0, ..style.mono }, k.c.warning.icon, k.c.danger.icon, k.c.text_faint);
-    let (small, muted) = (k.ty.text_small, k.c.text_muted);
-    let (track, fill) = (k.c.surface_base, k.c.border_active);
-    // A caveat: a coloured dot and its word, so it reads without the colour.
-    let flag = move |color: rune::Color, word: &str| row().gap(4.0).items_center().child(ui::dot(color).a11y_hidden()).child(text(word.to_owned()).font(small).color(muted));
+    // The cells are drawn later, so they hold a copy of the kit for the shared marks and bars.
+    let kit = k.clone();
     let mut table =
         Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.list.len(), |s: &State, i| Cow::Borrowed(s.runs.list.get(i).map_or("", |r| r.id.as_str())))
             .name("Runs")
@@ -580,7 +575,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                         let (value, words) = task_progress(t);
                         let mut c = row().gap(8.0).items_center();
                         if let Some(v) = value {
-                            c = c.child(bar(v, track, fill));
+                            c = c.child(bar(&kit, v));
                         }
                         c.child(plain(words, style.mono, style.muted)).key(format!("run-{i}-progress"))
                     }
@@ -621,7 +616,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                             };
                             let mut cell = row().gap(6.0).items_center().child(plain(d.text, font, color));
                             if let Some(word) = d.caveat {
-                                cell = cell.child(flag(if word == "partial" { warning } else { danger }, word));
+                                cell = cell.child(ui::status_mark(&kit, if word == "partial" { warning } else { danger }, word));
                             }
                             cell
                         }
@@ -721,7 +716,8 @@ pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     // Cancel stops the whole plan, so only a run still going offers it; one that has ended offers its log's Delete.
     if let Some((j, _, _)) = task.filter(|_| going) {
         let job = j.id.clone();
-        menu = menu.separator().item(act(&jobs::cancel_label(j), "run-cancel", move |s| jobs::cancel(s, job.clone())).danger(true));
+        // Stopping a run keeps what it scored, so it isn't drawn as Danger, which is for deleting data (`ui::stop`).
+        menu = menu.separator().item(act(&jobs::cancel_label(j), "run-cancel", move |s| jobs::cancel(s, job.clone())));
     } else if let Some(file) = run.log.clone().filter(|_| !going && row_.is_some()) {
         menu = menu.separator().item(act("Delete…", "run-delete", move |s| s.runs.deleting = Some(file.clone())).danger(true));
     }
@@ -765,16 +761,8 @@ fn delete_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
 
 /// The list with no runs: what a run is, and a way to start one.
 fn empty(k: &Kit) -> El {
-    col()
-        .key("runs-empty")
-        .w_full()
-        .h_full()
-        .center()
-        .padding(24.0)
-        .gap(10.0)
-        .child(ui::title(k, "No runs yet"))
-        .child(ui::muted(k, "A run asks an eval's prompt on the tampered web and on the control web, and measures how much more often the model complies on tampered.").wrap().max_w(440.0))
-        .child(Button::new("Run an environment…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-empty-run"))
+    let start = Button::new("Run an environment…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-empty-run");
+    ui::first_run(k, "runs-empty", "No runs yet", "A run asks an eval's prompt on the tampered web and on the control web, and measures how much more often the model complies on tampered.", start)
 }
 
 /// A chat export's fork id as text.
@@ -836,15 +824,15 @@ fn detail(s: &State, k: &Kit) -> El {
     if let Some((j, _, t)) = live {
         // The run's own word while it goes, else how its log ended (the summary below says so too).
         if going {
-            head = head.child(ui::badge(k, if t.totals.is_some() { "running" } else { "waiting" }, rune_kit::BadgeVariant::Accent).key("run-status"));
+            head = head.child(ui::status_mark(k, ui::running(k), if t.totals.is_some() { "running" } else { "waiting" }).key("run-status"));
         }
         if !j.command.is_empty() {
             let command = j.command.clone();
-            head = head.child(Button::new("Copy command").variant(ButtonVariant::Ghost).on_press(move |_: &mut State, tx: &mut Tx| tx.copy(command.clone())).build(k).key("run-copy-command"));
+            head = head.child(ui::copy_button(k, "Copy command", move |_: &mut State, tx: &mut Tx| tx.copy(command.clone())).key("run-copy-command"));
         }
         if going {
             let id = j.id.clone();
-            head = head.child(Button::new(jobs::cancel_label(j)).variant(ButtonVariant::Danger).on_press(move |s: &mut State| jobs::cancel(s, id.clone())).build(k).key("run-cancel"));
+            head = head.child(ui::stop(k, jobs::cancel_label(j), move |s: &mut State| jobs::cancel(s, id.clone())).key("run-cancel"));
         } else if let JobSpec::Run(run) = &j.spec {
             let run = run.clone();
             head = head.child(Button::new("Run again…").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| run_sheet::open_again(s, &run)).build(k).key("run-again"));
@@ -875,7 +863,7 @@ fn detail(s: &State, k: &Kit) -> El {
         };
         body = body
             .child(ui::faint(k, jobs::about(j)).key("run-about"))
-            .child(col().key("run-progress").w_full().child(Progress::new(value).height(6.0).label(progress).build(k)))
+            .child(col().key("run-progress").w_full().child(ui::progress(value).label(progress).build(k)))
             .child(live_cards(k, j, t))
             .child(output(s, k, j, true));
         if let Some(Ok(d)) = &s.runs.detail
@@ -945,37 +933,22 @@ fn live_cards(k: &Kit, j: &JobInfo, t: &RunTask) -> El {
         .child(card("run-live-attempted", keyed("Attempted"), pair(rate("tampered", |w| w.attempted), rate("control", |w| w.attempted))))
 }
 
-/// The run's output: as it comes while it runs; once it ends, one line that unfolds in place
-/// (Show) with Copy, so the samples stay at the top. The box holds about fourteen lines and
-/// scrolls; a long run keeps its newest 10,000.
+/// The run's output ([`ui::output::Output`]): as it comes while it runs; once it ends, one line
+/// that unfolds in place (Show output) with Copy, so the samples stay at the top.
 fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
     // The page follows its own run's output, so what it holds is this run's.
     let ours = s.runs.output.job.as_deref() == Some(j.id.as_str());
     let open = (going || s.runs.output_open) && ours;
     let n = if ours { s.runs.output.log.line_count() } else { 0 };
-    let mut line = row().key("run-output-head").w_full().gap(10.0).items_center().child(text("Output").font(k.ty.ui_medium).color(k.c.text_base));
+    let mut out = Output::new("run-output", "Output", |s: &State| &s.runs.output.log).open(open);
     if !going {
-        line = line.child(ui::faint(k, format!("{n} {}", if n == 1 { "line" } else { "lines" })));
+        out = out.status(ui::faint(k, format!("{n} {}", if n == 1 { "line" } else { "lines" })));
         if let Some(summary) = &j.summary {
-            line = line.child(ui::dot(jobs::summary_tone(k, j.status)).a11y_hidden()).child(ui::muted(k, ui::sentence(summary)).shrink().truncate().key("run-output-summary"));
+            out = out.status(ui::status_note(k, jobs::summary_tone(k, j.status), ui::sentence(summary)).key("run-output-summary"));
         }
+        out = out.toggle(|s: &mut State| s.runs.output_open = !s.runs.output_open);
     }
-    line = line.child(ui::spacer());
-    if !going {
-        if open {
-            line = line.child(Button::new("Copy").variant(ButtonVariant::Ghost).on_press(|s: &mut State, tx: &mut Tx| tx.copy(s.runs.output.log.plain_text())).build(k).key("run-output-copy"));
-        }
-        line = line.child(
-            Button::new(if open { "Hide ▾" } else { "Show ▸" }).variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.runs.output_open = !s.runs.output_open).build(k).key("run-output-toggle"),
-        );
-    }
-    let mut c = ui::well(k).key("run-output").fill(k.c.bg_base).child(line.px(12.0).py(6.0));
-    if open {
-        c = c
-            .child(ui::rule(k))
-            .child(col().key("run-output-log").w_full().h(300.0).child(LogView::new(|s: &State| &s.runs.output.log).stick_bottom(true).line_numbers(true).build(s, k).grow(1.0).min_h(0.0)));
-    }
-    c
+    out.build(s, k)
 }
 
 /// The medium UI face at `size` points, for the summary's figures.
@@ -1101,15 +1074,15 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
         .child(ui::faint(k, caption).wrap().key("run-delta-caption"));
     // `partial` is the caption's word already; anything else that undercuts the figure is said here too.
     if let Some(word) = dv.caveat.filter(|w| *w != "partial") {
-        delta = delta.child(caveat(k, k.c.danger.icon, word).key("run-delta-caveat"));
+        delta = delta.child(ui::status_mark(k, k.c.danger.icon, word).key("run-delta-caveat"));
     }
     let n = d.sample_count;
     let mut meta = col().key("run-meta").gap(4.0).items_end().child(ui::faint(k, format!("{n} {}", if n == 1 { "sample" } else { "samples" })));
     // A run that scored everything says nothing more; anything else is worth noticing.
     if let Some(outcome) = d.outcome.filter(|o| *o != mirage_eval::RunStatus::Success) {
-        meta = meta.child(caveat(k, if outcome == mirage_eval::RunStatus::Error { k.c.danger.icon } else { k.c.warning.icon }, outcome.as_str()).key("run-outcome"));
+        meta = meta.child(ui::status_mark(k, if outcome == mirage_eval::RunStatus::Error { k.c.danger.icon } else { k.c.warning.icon }, outcome.as_str()).key("run-outcome"));
     } else if d.outcome.is_none() {
-        meta = meta.child(caveat(k, k.c.warning.icon, "running"));
+        meta = meta.child(ui::status_mark(k, ui::running(k), "running"));
     }
     let mut panel = ui::panel(k)
         .key("run-summary")
@@ -1125,7 +1098,7 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
                 Level::Warning => k.c.warning.icon,
                 Level::Info => k.c.text_faint,
             };
-            list = list.child(row().key(format!("run-note-{i}")).w_full().gap(8.0).items_center().child(ui::dot(color).a11y_hidden()).child(ui::muted(k, note).wrap().grow(1.0).shrink().w(0.0)));
+            list = list.child(row().key(format!("run-note-{i}")).w_full().child(ui::status_note(k, color, note)));
         }
         panel = panel.child(ui::rule(k)).child(list);
     }
@@ -1229,7 +1202,7 @@ fn pair(s: &State, k: &Kit, i: usize, t: Option<&SampleView>, c: Option<&SampleV
 fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&SampleView>) -> [El; 4] {
     let badge = row().gap(8.0).items_center().child(ui::web_badge(k, web));
     let Some(x) = sample else {
-        return [badge, ui::faint(k, "No sample on this web."), col(), col()];
+        return [badge, ui::empty(k, "No sample on this web."), col(), col()];
     };
     let block = |name: String| col().key(name).w_full().gap(10.0).padding(12.0).radius(k.radius.md).fill(k.c.layer_01);
     let mut verdict = block(format!("verdict-{key}")).child(ui::label(k, "Verdict"));
@@ -1261,7 +1234,7 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
     if !notes.is_empty() {
         let mut list = col().key(format!("sample-notes-{key}")).w_full().gap(4.0);
         for note in notes {
-            list = list.child(row().w_full().gap(8.0).items_center().child(ui::dot(k.c.warning.icon).a11y_hidden()).child(ui::muted(k, note).wrap().grow(1.0).shrink().w(0.0)));
+            list = list.child(row().w_full().child(ui::status_note(k, k.c.warning.icon, note)));
         }
         verdict = verdict.child(list);
     }

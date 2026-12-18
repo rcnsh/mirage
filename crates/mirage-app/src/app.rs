@@ -90,6 +90,8 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(activity) = screens::jobs::activity(s, k, layer) {
         line = line.child(activity);
     }
+    // Ghost, as every button on the bar is: the bar's shortcut to the fix, whose primary (Contrast)
+    // Retry is on Connections beside the failure in full (`connections::gateway_down`).
     if matches!(s.gw.phase, Phase::Paused | Phase::Failed(_)) {
         line = line.child(Button::new(if failed { "Retry" } else { "Resume" }).variant(ButtonVariant::Ghost).on_press(|s: &mut State| resume_gateway(s)).build(k).key("gw-resume"));
     }
