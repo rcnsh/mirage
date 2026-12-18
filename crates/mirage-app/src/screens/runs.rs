@@ -322,7 +322,9 @@ fn rate_header(k: &Kit, style: &TableStyle, title: &'static str) -> El {
 /// many are going.
 fn count(s: &State) -> String {
     let going = s.runs.visible.iter().filter(|l| matches!(l, Listed::Task { .. })).count();
-    let (shown, all) = (s.runs.visible.len() - going, s.runs.rows.len());
+    // A run going is counted by its row, not again by the log it is writing.
+    let writing: HashSet<String> = (0..s.runs.visible.len()).filter_map(|i| task_at(s, i)).filter_map(|(_, _, t)| t.log_name()).collect();
+    let (shown, all) = (s.runs.visible.len() - going, s.runs.rows.iter().filter(|r| !writing.contains(r.file())).count());
     let noun = if all == 1 { "run" } else { "runs" };
     let finished = if shown == all { format!("{all} {noun}") } else { format!("{shown} of {all} {noun}") };
     if going == 0 { finished } else { format!("{finished} · {going} running") }
@@ -521,7 +523,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 let cell = row().w_full().h_full().items_center().child(content);
                 Cell::el(if align == Align::End { cell.justify_end() } else { cell }.on_secondary_press(context::opens(target)).key(format!("run-{i}-{col}")))
             };
-            if let Some((j, _, t)) = task_at(s, i) {
+            if let Some((j, task, t)) = task_at(s, i) {
                 let epochs = epochs_of(j);
                 let pair = |a: String, b: String| row().gap(4.0).child(plain(a, style.mono, style.text)).child(plain("/".into(), style.mono, faint)).child(plain(b, style.mono, style.muted));
                 let rate = |web: &str, pick: fn(&mirage_eval::WebTotals) -> usize| if t.totals.is_some() { pct(task_rate(t, web, pick)) } else { "–".to_owned() };
@@ -543,7 +545,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     "saw" => plain("–".into(), style.mono, style.muted),
                     _ => plain(if t.totals.is_some() { "running".into() } else { "waiting".into() }, style.font, style.muted),
                 };
-                return cell(content, Target::Job(j.id.clone()));
+                return cell(content, Target::Task(j.id.clone(), task));
             }
             let Some(row_) = row_at(s, i) else {
                 return Cell::text("");
@@ -884,8 +886,11 @@ fn live_cards(k: &Kit, t: &RunTask, epochs: u32) -> El {
 /// (Show) with Copy, so the samples stay at the top. The box holds about fourteen lines and
 /// scrolls; a long run keeps its newest 10,000.
 fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
-    let open = going || s.runs.output_open;
-    let n = s.jobs.log.line_count();
+    // The log holds the followed job's output: until this run's is followed again (on coming back
+    // to Runs), it isn't this run's to show.
+    let ours = s.jobs.selected.as_deref() == Some(j.id.as_str());
+    let open = (going || s.runs.output_open) && ours;
+    let n = if ours { s.jobs.log.line_count() } else { 0 };
     let mut line = row().key("run-output-head").w_full().gap(10.0).items_center().child(text("Output").font(k.ty.ui_medium).color(k.c.text_base));
     if !going {
         line = line.child(ui::faint(k, format!("{n} {}", if n == 1 { "line" } else { "lines" })));

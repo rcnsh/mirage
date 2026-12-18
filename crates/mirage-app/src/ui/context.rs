@@ -18,8 +18,8 @@ pub enum Target {
     Chat(String),
     /// A gateway connection, by name ([`crate::state::EVERY_CLIENT`] for the default).
     Connection(String),
-    /// A job, by id.
-    Job(String),
+    /// An environment on a model of a run going, by its job's id and the task's place in it.
+    Task(String, usize),
     /// An environment in the library, by name.
     Environment(String),
     /// A run, by log file.
@@ -99,7 +99,7 @@ fn open_menu(s: &State) -> Option<Menu> {
     match target {
         Target::Chat(id) => chat::chat_menu(s, id, menu),
         Target::Connection(name) => connections::connection_menu(s, name, menu),
-        Target::Job(id) => jobs::menu(s, id, menu),
+        Target::Task(id, task) => jobs::menu(s, id, *task, menu),
         Target::Environment(name) => environments::menu(s, name, menu),
         Target::Run(file) => runs::menu(s, file, menu),
         Target::Conversation(id) => connections::conversation_menu(s, id, menu),

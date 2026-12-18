@@ -399,10 +399,15 @@ impl Jobs {
     }
 
     /// Follows one run of a run job: its log once it exists, its samples as they finish, and how
-    /// it ended. `environment` and `model` are as the plan names them.
-    pub fn progress(&self, id: &str, environment: &Path, model: &str, event: &Progress) {
+    /// it ended. `environment` and `model` are as the plan names them; no event is a run that
+    /// ended without finishing (it couldn't start, or failed part-way), which ends as an error.
+    pub fn progress(&self, id: &str, environment: &Path, model: &str, event: Option<&Progress>) {
         self.change(id, |e| {
             let Some(task) = e.info.tasks.iter_mut().find(|t| t.environment == environment && t.model == model) else { return };
+            let Some(event) = event else {
+                task.ended = Some(RunStatus::Error);
+                return;
+            };
             match event {
                 Progress::Started { log, totals } => {
                     task.log = Some(std::path::absolute(log).unwrap_or_else(|_| log.clone()));
@@ -646,22 +651,26 @@ mod tests {
 
         let (folder, log) = (Path::new("/lib/b"), PathBuf::from("/data/my logs/2026_b.eval"));
         let totals = |finished: usize| Totals { total: 4, started: finished, finished, ..Totals::default() };
-        jobs.progress(&id, folder, "haiku-5-5", &Progress::Started { log: log.clone(), totals: totals(0) });
-        jobs.progress(&id, folder, "haiku-5-5", &Progress::SampleFinished { id: "tampered".into(), epoch: 1, score: None, error: None, unscored: None, totals: totals(1) });
+        jobs.progress(&id, folder, "haiku-5-5", Some(&Progress::Started { log: log.clone(), totals: totals(0) }));
+        jobs.progress(&id, folder, "haiku-5-5", Some(&Progress::SampleFinished { id: "tampered".into(), epoch: 1, score: None, error: None, unscored: None, totals: totals(1) }));
         let job = jobs.info(&id).unwrap();
         assert_eq!(job.task_of_log("2026_b.eval"), Some(2));
         assert_eq!(job.tasks[2].totals.as_ref().map(|t| t.finished), Some(1));
         assert!(job.task_going(2) && job.task_going(0), "started or still waiting, both are to end");
         assert!(job.tasks[3].log.is_none(), "the other model's run on that environment is its own task");
 
-        jobs.progress(&id, folder, "haiku-5-5", &Progress::Finished { status: "success".into(), outcome: RunStatus::Success, log, totals: totals(4) });
+        jobs.progress(&id, folder, "haiku-5-5", Some(&Progress::Finished { status: "success".into(), outcome: RunStatus::Success, log, totals: totals(4) }));
         let job = jobs.info(&id).unwrap();
         assert_eq!(job.tasks[2].ended, Some(RunStatus::Success));
         assert!(!job.task_going(2) && job.task_going(3));
-        jobs.progress(&id, Path::new("/elsewhere"), "haiku-5-5", &Progress::Started { log: "/x.eval".into(), totals: totals(0) });
+        jobs.progress(&id, Path::new("/elsewhere"), "haiku-5-5", Some(&Progress::Started { log: "/x.eval".into(), totals: totals(0) }));
         assert_eq!(jobs.info(&id).unwrap(), job, "an event for no task of the job changes nothing");
+        jobs.progress(&id, Path::new("/lib/b"), "anthropic/claude-opus-5-5", None);
+        let job = jobs.info(&id).unwrap();
+        assert_eq!(job.tasks[3].ended, Some(RunStatus::Error), "a run that couldn't start ends as an error, its job still going");
+        assert!(!job.task_going(3) && job.task_going(0));
         jobs.finish(&id, JobStatus::Done);
-        assert!(!jobs.info(&id).unwrap().task_going(3), "nothing of an ended job is going");
+        assert!(!jobs.info(&id).unwrap().task_going(0), "nothing of an ended job is going");
         let (record, _) = jobs.create(record("/x"), String::new());
         assert!(jobs.info(&record).unwrap().tasks.is_empty());
     }

@@ -648,12 +648,20 @@ impl State {
             Screen::Runs => {
                 crate::screens::runs::load(self);
                 crate::screens::jobs::load_jobs(self);
+                // The page left open follows its run's output again: another screen may have
+                // followed another job's meanwhile.
+                if let Some((job, _)) = self.runs.live.clone() {
+                    crate::screens::jobs::follow(self, &job);
+                }
             }
             Screen::Environments => {
                 self.load_environments();
                 // Its runs, for the line that says how often an eval ran; its recordings and previews.
                 crate::screens::runs::load(self);
                 crate::screens::jobs::load_jobs(self);
+                if let Some(job) = self.library.output_job.clone() {
+                    crate::screens::jobs::follow(self, &job);
+                }
                 if let Some(name) = self.library.selected.clone() {
                     crate::screens::environments::open(self, &name);
                 }

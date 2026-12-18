@@ -1342,7 +1342,7 @@ fn assert_items(rt: &Runtime<State>, items: &[&str]) {
 fn right_clicking_a_running_run_offers_its_page_command_and_cancel() {
     let mut rt = scene("runs-running", false);
     right_click(&mut rt, "run-0-ct");
-    assert_eq!(menu_target(&rt), Some(Target::Job("7d3e01aa".into())));
+    assert_eq!(menu_target(&rt), Some(Target::Task("7d3e01aa".into(), 0)));
     assert_items(&rt, &["menu-job-open", "menu-job-run-again", "menu-job-copy-command", "menu-job-copy-id", "menu-job-cancel"]);
     rt.click("menu-job-run-again");
     rt.frame(DT);
@@ -2556,4 +2556,49 @@ fn a_codex_that_lists_nothing_says_so_under_the_picker() {
     });
     mirage_app::screens::chat::models_landed(&mut rt.state);
     assert_eq!(rt.state.chat.new_model.model, "gpt-6.3-astra");
+}
+
+/// A run's page shows its own run's output: after another screen followed another job (a
+/// recording, from the top bar), coming back to Runs follows the run's again.
+#[test]
+fn a_runs_page_shows_its_own_output_after_another_job_was_followed() {
+    let mut rt = scene("run-running", false);
+    rt.click("activity-trigger");
+    rt.frame(DT);
+    rt.click("activity-51aa0f3e");
+    settle(&mut rt);
+    assert_eq!(rt.state.jobs.selected.as_deref(), Some("51aa0f3e"), "the recording's output, on its environment");
+    rt.click("nav-runs");
+    settle(&mut rt);
+    assert_eq!(rt.state.runs.live, Some(("7d3e01aa".to_owned(), 0)));
+    assert_eq!(rt.state.jobs.selected.as_deref(), Some("7d3e01aa"), "the page follows its run again");
+}
+
+/// The page's output box stays empty while the followed log is another job's.
+#[test]
+fn a_runs_page_never_shows_another_jobs_output() {
+    let rt = scene_with("run-running", (1280.0, 800.0), |s| s.jobs.selected = Some("51aa0f3e".into()));
+    assert!(rt.find("run-output-log").is_none());
+}
+
+/// Open on a running row's menu opens that row, not its plan's first.
+#[test]
+fn open_from_a_running_rows_menu_opens_that_row() {
+    let mut rt = scene("runs-running", false);
+    assert_eq!(texts_in(&rt, "run-1-model"), ["gpt-6-luna"]);
+    right_click(&mut rt, "run-1-ct");
+    assert_eq!(menu_target(&rt), Some(Target::Task("7d3e01aa".into(), 1)));
+    rt.click("menu-job-open");
+    settle(&mut rt);
+    assert_eq!(rt.state.runs.live, Some(("7d3e01aa".to_owned(), 1)));
+}
+
+/// A run going is counted once, by its row, though the folder lists the log it is writing.
+#[test]
+fn a_running_runs_log_isnt_counted_twice() {
+    let rt = scene_with("runs-running", (1280.0, 800.0), |s| {
+        s.runs.rows.push(mirage_app::model::RunRow::Unreadable { file: "2026-12-19T02-31-08_mirage.eval".into(), error: "still being written".into() });
+        mirage_app::screens::runs::refilter(s);
+    });
+    assert_eq!(texts_in(&rt, "runs-count"), ["8 runs · 2 running"]);
 }

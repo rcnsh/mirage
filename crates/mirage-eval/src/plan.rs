@@ -153,11 +153,12 @@ pub async fn run_plan(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken,
 }
 
 /// One run's progress within a plan: the environment folder and model as the plan names them, and the event.
+/// `None` is a run that ended without its `Finished` event: it couldn't start, or failed after it did.
 #[derive(Debug, Clone, Copy)]
 pub struct PlanProgress<'a> {
     pub environment: &'a Path,
     pub model: &'a str,
-    pub event: &'a Progress,
+    pub event: Option<&'a Progress>,
 }
 
 /// What [`run_plan_watched`] hands every progress event to, a sample starting included.
@@ -187,7 +188,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
             let (watch, folder, named) = (watch.clone(), path.clone(), model.clone());
             let progress: ProgressFn = Arc::new(move |event| {
                 if let Some(watch) = &watch {
-                    watch(PlanProgress { environment: &folder, model: &named, event });
+                    watch(PlanProgress { environment: &folder, model: &named, event: Some(event) });
                 }
                 let line = progress_line(&label, event);
                 if !line.is_empty() {
@@ -215,6 +216,9 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
                 }
                 Err(e) => {
                     on_line(format!("{} on {model}: {e}", path.display()));
+                    if let Some(watch) = &watch {
+                        watch(PlanProgress { environment: path, model, event: None });
+                    }
                     let counts = RunCounts { planned, not_run: planned, ..RunCounts::default() };
                     outcome.runs.push(RunOutcome { environment: path.clone(), model: model.clone(), status: RunStatus::Error, counts, path: None, error: Some(e.to_string()) });
                 }

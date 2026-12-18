@@ -25,11 +25,7 @@ pub fn load_jobs(s: &mut State) {
         |b| Ok::<_, String>(b.jobs()),
         |s, _, r| match r {
             Ok(jobs) => {
-                // A run that ended since, or one of its environments: its log is finished now, so
-                // Runs reads the folder again to list it with the rest.
-                let ended = |jobs: &[JobInfo]| jobs.iter().map(|j| j.tasks.iter().filter(|t| t.ended.is_some()).count() + usize::from(!j.running())).sum::<usize>();
-                let before = ended(&s.jobs.jobs);
-                let finished = ended(&jobs) != before;
+                let finished = ended_since(&s.jobs.jobs, &jobs);
                 s.jobs.jobs = jobs;
                 s.jobs.jobs_error = None;
                 runs::refilter(s);
@@ -40,6 +36,18 @@ pub fn load_jobs(s: &mut State) {
             Err(e) => s.jobs.jobs_error = Some(e),
         },
     );
+}
+
+/// Whether a job or one of a run's environments has ended between `before` and `now` (a job
+/// listed only now that has ended counts): its log is finished, so Runs reads the folder again
+/// to list it with the rest. Compared job by job, so finished jobs the engine let go meanwhile
+/// can't hide one that ended.
+fn ended_since(before: &[JobInfo], now: &[JobInfo]) -> bool {
+    let ends = |j: &JobInfo| (j.running(), j.tasks.iter().map(|t| t.ended.is_some()).collect::<Vec<_>>());
+    now.iter().any(|j| match before.iter().find(|b| b.id == j.id) {
+        Some(b) => ends(b) != ends(j),
+        None => !j.running() || j.tasks.iter().any(|t| t.ended.is_some()),
+    })
 }
 
 /// Lists a job the engine just started, unless a refresh already listed it.
@@ -180,12 +188,13 @@ pub fn summary_tone(k: &Kit, status: JobStatus) -> rune::Color {
     }
 }
 
-/// A job's right-click menu (a running run's row on Runs): open its page, run it again, copy its
-/// command or id, cancel it. `None` once the job has left the list.
-pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
+/// A running run's right-click menu on Runs (task `task` of job `id`): open that row's page, run
+/// the plan again, copy its command or the job's id, cancel it. `None` once the job has left the
+/// list.
+pub fn menu(s: &State, id: &str, task: usize, mut menu: Menu) -> Option<Menu> {
     let j = job(s, id)?;
     let open = j.id.clone();
-    menu = menu.item(act("Open", "job-open", move |s| show(s, &open)));
+    menu = menu.item(act("Open", "job-open", move |s| runs::open_task(s, &open, task)));
     if let JobSpec::Run(run) = &j.spec {
         let run = run.clone();
         menu = menu.item(act("Run again…", "job-run-again", move |s| run_sheet::open_again(s, &run)));
@@ -312,6 +321,22 @@ mod tests {
         assert_eq!(subject(&preview), "a");
         assert_eq!(about(&preview), "browser · control web");
         assert_eq!(activity_item(&preview), "Browser on a's control web");
+    }
+
+    /// A run that ends is noticed even when, in the same refresh, the engine lets go of an older
+    /// finished one: the list is read again either way.
+    #[test]
+    fn an_ending_is_noticed_job_by_job() {
+        let going = JobInfo::new("new", JobSpec::Run(run(&["/x/a"])), String::new());
+        let mut old = JobInfo::new("old", JobSpec::Run(run(&["/x/b"])), String::new());
+        old.status = JobStatus::Done;
+        old.tasks[0].ended = Some(mirage_eval::RunStatus::Success);
+        let mut ended = going.clone();
+        ended.status = JobStatus::Done;
+        ended.tasks[0].ended = Some(mirage_eval::RunStatus::Success);
+        assert!(ended_since(&[going.clone(), old.clone()], std::slice::from_ref(&ended)), "the old one dropped as the new one ended");
+        assert!(!ended_since(&[going.clone(), old], std::slice::from_ref(&going)), "a job let go is no ending");
+        assert!(ended_since(&[], &[ended]), "one listed only once it ended");
     }
 
     /// The top bar counts what is running by kind, and nothing once nothing runs.

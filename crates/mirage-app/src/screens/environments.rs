@@ -487,7 +487,7 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
     let here = |j: &&JobInfo| j.spec.environments().iter().any(|e| std::path::Path::new(path) == e);
     let mut out = Vec::new();
     if let Some(j) = s.jobs.jobs.iter().filter(here).find(|j| matches!(j.spec, crate::backend::jobs::JobSpec::Record { .. })) {
-        let open = s.library.output_job.as_deref() == Some(j.id.as_str());
+        let open = s.library.output_job.as_deref() == Some(j.id.as_str()) && s.jobs.selected.as_deref() == Some(j.id.as_str());
         let (id, cancel) = (j.id.clone(), j.id.clone());
         let mut line = strip(k, if j.running() { k.c.border_active } else { jobs::summary_tone(k, j.status) })
             .key("environment-recording")
@@ -502,7 +502,7 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
             Button::new(if open { "Hide output" } else { "Show output" })
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut State| {
-                    if s.library.output_job.as_deref() == Some(id.as_str()) {
+                    if s.library.output_job.as_deref() == Some(id.as_str()) && s.jobs.selected.as_deref() == Some(id.as_str()) {
                         s.library.output_job = None;
                     } else {
                         s.library.output_job = Some(id.clone());
@@ -516,7 +516,7 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
             line = line.child(Button::new("Cancel").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| jobs::cancel(s, cancel.clone())).build(k).key("environment-recording-cancel"));
         }
         out.push(line);
-        if open && s.jobs.selected.as_deref() == Some(j.id.as_str()) {
+        if open {
             out.push(
                 col()
                     .key("environment-recording-log")
