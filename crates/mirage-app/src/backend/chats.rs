@@ -21,6 +21,23 @@ use crate::model::{ExportResult, ExportSample};
 /// [`Backend::chat_send`]'s refusal when the chat file changed after the screen read it.
 pub const CHAT_CHANGED: &str = "the chat changed in another process";
 
+/// What a client said of its sign-in, and what that comes to for a run or a judge on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInAnswer {
+    /// Its own answer, as Settings › Accounts shows it.
+    pub said: Result<SignIn, String>,
+    /// The answer as a run or a judge reads it (`mirage_chat::Client::usable`): a client that is signed in but
+    /// would start where it can't run, or would read this machine's instructions, can't run or judge.
+    pub usable: Result<SignIn, String>,
+}
+
+impl SignInAnswer {
+    /// An answer that is also what a run or a judge reads (scenes and tests, which check nothing).
+    pub fn as_said(said: Result<SignIn, String>) -> SignInAnswer {
+        SignInAnswer { usable: said.clone(), said }
+    }
+}
+
 impl Backend {
     pub(super) fn chats(&self) -> ChatService {
         read(&self.0.chats)
@@ -69,11 +86,15 @@ impl Backend {
     }
 
     /// Whether `client` is signed in on this machine, and how, as the client says
-    /// (`mirage_chat::Client::ask_sign_in`): a chat on that client runs
-    /// on that sign-in. Asked with the environment the client's turn starts from. `Err` is why
-    /// it couldn't be asked: not installed, too old to say, or the engine quitting.
-    pub fn client_sign_in(&self, client: Client) -> Result<SignIn, String> {
-        self.block((self.0.client_sign_in)(client, self.home(), (*self.env()).clone()))?
+    /// (`mirage_chat::Client::ask_sign_in`): a chat on that client runs on that sign-in. Asked with the
+    /// environment the client's turn starts from, and read as a run or a judge reads it too, as the engine
+    /// does at Start ([`SignInAnswer::usable`]). The answer's `Err` is why it couldn't be asked: not
+    /// installed, too old to say; the call's is the engine quitting.
+    pub fn client_sign_in(&self, client: Client) -> Result<SignInAnswer, String> {
+        let env = self.env();
+        let said = self.block((self.0.client_sign_in)(client, self.home(), (*env).clone()))?;
+        let usable = client.usable(self.home(), &env, said.clone());
+        Ok(SignInAnswer { said, usable })
     }
 
     /// Every chat's summary, most recently updated first.

@@ -1246,14 +1246,14 @@ fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
 /// time: each is a run of its program, and one that hangs holds it for its whole wait.
 #[test]
 fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
-    use mirage_app::ui::model_picker;
+    use mirage_app::clients as asking;
     let clients = FakeClients::default();
     clients.list(Client::Codex, &["gpt-6.3-astra", "gpt-6-luna"]);
     clients.list(Client::ClaudeCode, &["claude-opus-5-5"]);
     let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
     let asked = |clients: &FakeClients| Client::ALL.map(|client| clients.asked(client));
     assert_eq!(asked(&clients), [1, 1], "opening Chat asks each");
-    let listed = |app: &App, client: Client| app.rt.state.models.client(client).list.as_ref().map(|c| c.list.as_ref().map(|l| l.len()).map_err(|e| e.why().to_owned()));
+    let listed = |app: &App, client: Client| app.rt.state.clients.models(client).map(|c| c.list.as_ref().map(|l| l.len()).map_err(|e| e.why().to_owned()));
     assert_eq!((listed(&app, Client::Codex), listed(&app, Client::ClaudeCode)), (Some(Ok(2)), Some(Ok(1))));
     // Asked again while the first asking waits: it isn't started twice. It is asked once more
     // when the first answers, however often it was asked meanwhile, since that answer may be
@@ -1261,16 +1261,16 @@ fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
     app.act(|s| s.enter(Screen::Chat));
     let waiting = app.held.len();
     app.act(|s| s.enter(Screen::Chat));
-    app.act(|s| model_picker::load_client(s, Client::Codex));
+    app.act(|s| asking::ask_models(s, Client::Codex));
     assert_eq!(app.held.len(), waiting + 2, "the chat list and the providers' lists again, and no second asking of a client");
     app.run_all();
     assert_eq!(asked(&clients), [3, 3]);
-    assert!(Client::ALL.iter().all(|client| !app.rt.state.models.client(*client).loading && !app.rt.state.models.client(*client).again));
+    assert!(Client::ALL.iter().all(|client| !app.rt.state.clients.listing(*client)), "nothing asked again is left waiting");
     // The providers' lists asked again (a failed one retried, a key saved), Settings and the Run
     // sheet opened: none of them runs a client.
-    app.act(model_picker::load);
-    app.act(model_picker::reload);
-    app.act(model_picker::ensure);
+    app.act(mirage_app::ui::model_picker::load);
+    app.act(mirage_app::ui::model_picker::reload);
+    app.act(mirage_app::ui::model_picker::ensure);
     app.act(|s| s.enter(Screen::Settings));
     app.act(|s| mirage_app::screens::run_sheet::open(s, None));
     for _ in 0..30 {
@@ -1303,13 +1303,13 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     // environment arriving): not started twice, and asked once more when the first answers,
     // since that answer may be from before.
     let waiting = app.held.len();
-    app.act(settings::check_sign_ins);
-    app.act(settings::check_sign_ins);
+    app.act(mirage_app::clients::ask_sign_ins);
+    app.act(mirage_app::clients::ask_sign_ins);
     assert_eq!(app.held.len(), waiting);
     assert!(app.rt.find("settings-codex-copy").is_none(), "nothing to copy until it has said");
     app.run_all();
     assert_eq!(clients.sign_ins_asked(), [2, 2]);
-    assert!(app.rt.state.settings.sign_ins.iter().all(|asked| !asked.checking && !asked.again));
+    assert!(Client::ALL.iter().all(|client| !app.rt.state.clients.checking(*client)), "nothing asked again is left waiting");
     assert_eq!(said(&app, "settings-claude-code-sign-in").as_deref(), Some("Signed in with a Claude Max subscription"));
     assert!(app.rt.find("settings-claude-code-copy").is_none() && app.rt.find("settings-claude-code-command").is_none());
     assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("Not signed in. Run this in a terminal, then check again:"));

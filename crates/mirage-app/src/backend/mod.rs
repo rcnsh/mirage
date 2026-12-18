@@ -54,8 +54,8 @@ use jobs::{JobSpec, Jobs};
 use outside::{ClientJudges, ClientModels, ClientSignIn, Executable, ShellEnv};
 
 pub use change::{Failure, Outcome, Status};
-pub use chats::CHAT_CHANGED;
 use chats::make_chats;
+pub use chats::{CHAT_CHANGED, SignInAnswer};
 use command::mirage_program;
 pub use connections::{ClientSetup, CodexSetup};
 pub use engines::{NoList, ProviderModels};

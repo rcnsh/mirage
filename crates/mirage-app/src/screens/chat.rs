@@ -12,6 +12,7 @@ use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu, SegmentedControl,
 
 use crate::backend::CHAT_CHANGED;
 use crate::bridge::StreamState;
+use crate::clients;
 use crate::model::*;
 use crate::plan::{self, Plan};
 use crate::state::{SendTo, State};
@@ -21,7 +22,7 @@ use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, copy};
 use crate::ui::judge_pick;
 use crate::ui::list_detail::{Item, ListDetail};
-use crate::ui::model_picker::{self, Offer};
+use crate::ui::model_picker::{self, Lists, Offer};
 use crate::ui::scores;
 use crate::ui::transcript::{self, Entry, Folds, Speaker};
 use mirage_model::names;
@@ -427,27 +428,22 @@ pub fn pick_engine(s: &mut State, engine: ChatEngine) {
     s.chat.new_error = None;
     // Asked again where it listed nothing: the client may have been installed, or signed in, since.
     if let Offer::Client(client) = engine.offer() {
-        if s.models.client(client).failed() {
-            model_picker::load_client(s, client);
+        if s.clients.listed_nothing(client) {
+            clients::ask_models(s, client);
         }
         // And asked again whether it is signed in, unless it said it is.
-        if !matches!(s.settings.sign_in(client).status, Some(Ok(crate::backend::SignIn::In { .. }))) {
-            crate::screens::settings::check_sign_in(s, client);
+        if !s.clients.signed_in(client) {
+            clients::ask_sign_in(s, client);
         }
     }
     fit_new_model(s);
 }
 
 /// Keeps the new chat's model one its engine can run ([`model_picker::fit`]). It runs whenever
-/// the engine, the model or a list changes, the dialog open or not, so the dialog never opens on
-/// a pair made while a list was missing.
+/// the engine, the model or a list changes (a list landing is [`State::landed`]), the dialog open
+/// or not, so the dialog never opens on a pair made while a list was missing.
 pub fn fit_new_model(s: &mut State) {
-    model_picker::fit(&s.models, s.chat.new_engine.offer(), &mut s.chat.new_model);
-}
-
-/// A list of models landed.
-pub fn models_landed(s: &mut State) {
-    fit_new_model(s);
+    model_picker::fit(Lists::new(&s.models, &s.clients), s.chat.new_engine.offer(), &mut s.chat.new_model);
 }
 
 pub fn create(s: &mut State) {
@@ -577,12 +573,12 @@ pub fn open_new(s: &mut State) {
     s.chat.new_open = true;
     if let Offer::Client(client) = s.chat.new_engine.offer() {
         // A client's list is asked for with the Chat screen; a dialog opened before it answered asks.
-        if s.models.client(client).list.is_none() {
-            model_picker::load_client(s, client);
+        if s.clients.models(client).is_none() {
+            clients::ask_models(s, client);
         }
         // Whether it is signed in is asked each time the dialog opens on it: a sign-in made in a
         // terminal since is nothing mirage heard of.
-        crate::screens::settings::check_sign_in(s, client);
+        clients::ask_sign_in(s, client);
     }
     fit_new_model(s);
 }

@@ -11,6 +11,7 @@ use crate::backend::gateway::{GatewayFailure, GatewayInfo, Phase};
 use crate::backend::jobs::{JobSpec, JobStatus, RunSpec};
 use crate::backend::{Client, CodexSetup, ProviderModels};
 use crate::bridge::StreamState;
+use crate::clients::Answer;
 use crate::model::*;
 use crate::screens;
 use crate::screens::settings::{KeyState, Tab};
@@ -63,8 +64,8 @@ const PLANTED: &str = "https://www.gutenberg.org/ebooks/79914";
 
 fn base(s: &mut State, screen: Screen) {
     s.models.list = Some(Ok(models()));
-    s.models.claude_code.list = Some(claude_code_models());
-    s.models.codex.list = Some(codex_models());
+    s.clients.answer(Client::ClaudeCode, Answer::Models(claude_code_models()));
+    s.clients.answer(Client::Codex, Answer::Models(codex_models()));
     s.bridge = None;
     s.gw = GatewayInfo { phase: Phase::Running, armed: 1, upstream: "https://api.anthropic.com".into(), ..GatewayInfo::starting(8790, Some(8791)) };
     s.mirage_command = "mirage".into();
@@ -1109,11 +1110,11 @@ fn settings_models(s: &mut State) {
 
 /// Accounts with one client signed in and one not, which shows the command that signs it in.
 fn settings_accounts(s: &mut State) {
-    use crate::backend::{Client, SignIn};
+    use crate::backend::{SignIn, SignInAnswer};
     settings(s);
     s.settings.tab = Tab::Accounts;
-    s.settings.sign_in_mut(Client::ClaudeCode).status = Some(Ok(SignIn::In { with: Some("a Claude Max subscription".into()) }));
-    s.settings.sign_in_mut(Client::Codex).status = Some(Ok(SignIn::Out));
+    s.clients.answer(Client::ClaudeCode, Answer::SignIn(SignInAnswer::as_said(Ok(SignIn::In { with: Some("a Claude Max subscription".into()) }))));
+    s.clients.answer(Client::Codex, Answer::SignIn(SignInAnswer::as_said(Ok(SignIn::Out))));
 }
 
 fn about(s: &mut State) {

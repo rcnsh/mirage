@@ -13,9 +13,10 @@ use rune_kit::{AnsiLog, MenuState, SelectState, TableState};
 use crate::ui::judge_pick::JudgePick;
 use crate::ui::model_picker::{ModelChoice, Models};
 
-use crate::backend::Backend;
 use crate::backend::gateway::GatewayInfo;
+use crate::backend::{Backend, Client};
 use crate::bridge::{Bridge, Generation, StreamState};
+use crate::clients::Clients;
 use crate::model::*;
 use crate::screens::settings::SettingsScreen;
 use crate::settings::Settings;
@@ -96,6 +97,19 @@ pub struct State {
     pub settings: SettingsScreen,
     /// The models the credentials can use, which every model picker offers.
     pub models: Models,
+    /// What each client offers and said of its sign-in ([`crate::clients`]).
+    pub clients: Clients,
+}
+
+/// An answer the app was waiting on landed ([`State::landed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landed {
+    /// The providers' lists of models ([`crate::ui::model_picker::load`]).
+    ApiModels,
+    /// A client's list of the models it offers ([`crate::clients::ask_models`]).
+    ClientModels(Client),
+    /// What a client said of its sign-in ([`crate::clients::ask_sign_in`]).
+    SignIn(Client),
 }
 
 pub struct ChatScreen {
@@ -526,6 +540,7 @@ impl State {
             jobs: JobsScreen { jobs_error: None, jobs: Vec::new() },
             settings: SettingsScreen::new(&settings),
             models: Models::default(),
+            clients: Clients::default(),
         };
         s.use_settings_defaults(&settings);
         if let Some(b) = &s.bridge {
@@ -583,8 +598,22 @@ impl State {
         self.environments.iter().find(|r| r.name == name).map(|r| r.path.clone()).unwrap_or_else(|| format!("environments/{name}"))
     }
 
+    /// The lists a model picker reads: the providers' and each client's.
+    pub fn lists(&self) -> crate::ui::model_picker::Lists<'_> {
+        crate::ui::model_picker::Lists::new(&self.models, &self.clients)
+    }
+
     pub fn environment_names(&self) -> Vec<String> {
         self.environments.iter().map(|r| r.name.clone()).collect()
+    }
+
+    /// `what` landed: the screens that follow it are told. A list of models changes what the New chat dialog's
+    /// model can be, whether it shows or not; a sign-in is read where it shows, as each view draws.
+    pub fn landed(&mut self, what: Landed) {
+        match what {
+            Landed::ApiModels | Landed::ClientModels(_) => crate::screens::chat::fit_new_model(self),
+            Landed::SignIn(_) => {}
+        }
     }
 
     /// Everything the app shows at start.
@@ -646,11 +675,11 @@ impl State {
                 crate::screens::chat::load_list(self);
                 // Fetched each time, so a new key or a newly released model shows without a restart.
                 crate::ui::model_picker::load(self);
-                for client in mirage_chat::Client::ALL {
-                    crate::ui::model_picker::load_client(self, client);
+                for client in Client::ALL {
+                    crate::clients::ask_models(self, client);
                 }
                 // A new chat on a client says when that client isn't signed in.
-                crate::screens::settings::check_sign_ins(self);
+                crate::clients::ask_sign_ins(self);
             }
             Screen::Connections => {
                 self.load_environments();

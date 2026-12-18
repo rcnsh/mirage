@@ -12,7 +12,7 @@ use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
 use rune::{El, Tx, text};
 use rune_kit::Kit;
 
-use crate::backend::{Client, SignIn};
+use crate::backend::Client;
 use crate::state::State;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
@@ -90,7 +90,7 @@ const ASK_AGAIN_TICKS: u64 = 10;
 /// nothing.
 pub fn follow(s: &mut State, choice: &JudgeChoice) {
     match walk(s, choice) {
-        Walked::Waiting(client) if !s.settings.sign_in(client).checking => crate::screens::settings::check_sign_in(s, client),
+        Walked::Waiting(client) if !s.clients.checking(client) => crate::clients::ask_sign_in(s, client),
         Walked::Refused(_) if s.tick.is_multiple_of(ASK_AGAIN_TICKS) => engines::ask(s, &Choosing::Judge(choice)),
         _ => {}
     }
@@ -101,14 +101,6 @@ fn named(judging: &Judging) -> String {
     match judging.engine {
         JudgeEngine::Api => format!("{} on the API", judging.model),
         _ => judging.label(),
-    }
-}
-
-/// Whose sign-in a client's verdicts run on, as the client said it ("a Claude Max subscription").
-fn sign_in_of(s: &State, client: Client) -> Option<&str> {
-    match &s.settings.sign_in(client).status {
-        Some(Ok(SignIn::In { with: Some(with) })) => Some(with.as_str()),
-        _ => None,
     }
 }
 
@@ -124,7 +116,7 @@ pub fn line(s: &State, choice: &JudgeChoice, verdicts: Option<usize>) -> (String
             let count = format!("{n} verdict{}", if n == 1 { "" } else { "s" });
             let line = match Client::of(judging.engine) {
                 None => format!("{count} by {}", named(&judging)),
-                Some(client) => match sign_in_of(s, client) {
+                Some(client) => match s.clients.signed_in_with(client) {
                     Some(with) => format!("{count} by {}, one run of it each, on {with}", named(&judging)),
                     None => format!("{count} by {}, one run of it each, on its own sign-in", named(&judging)),
                 },
@@ -182,16 +174,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{NoList, ProviderModels};
-    use crate::screens::settings::ClientSignIn;
+    use crate::backend::{NoList, ProviderModels, SignIn, SignInAnswer};
+    use crate::clients::Answer;
     use mirage_model::Provider;
 
-    fn said(status: Result<SignIn, String>) -> ClientSignIn {
-        ClientSignIn { status: Some(status), ..ClientSignIn::default() }
+    fn said(s: &mut State, client: Client, status: Result<SignIn, String>) {
+        s.clients.answer(client, Answer::SignIn(SignInAnswer::as_said(status)));
     }
 
-    fn signed_in(with: &str) -> ClientSignIn {
-        said(Ok(SignIn::In { with: Some(with.to_owned()) }))
+    fn signed_in(s: &mut State, client: Client, with: &str) {
+        said(s, client, Ok(SignIn::In { with: Some(with.to_owned()) }));
     }
 
     /// A state whose Anthropic models can't be called (no key) and whose OpenAI ones can.
@@ -219,17 +211,17 @@ mod tests {
         let mut s = no_claude_key();
         assert_eq!(walk(&s, &automatic), Walked::Waiting(Client::ClaudeCode));
         assert_eq!(line(&s, &automatic, None), ("Asking Claude Code whether it is signed in…".to_owned(), false));
-        *s.settings.sign_in_mut(Client::ClaudeCode) = signed_in("a Claude Max subscription");
+        signed_in(&mut s, Client::ClaudeCode, "a Claude Max subscription");
         assert_eq!(line(&s, &automatic, None), ("Judges with sonnet-5-5 via Claude Code".to_owned(), false));
         assert_eq!(line(&s, &automatic, Some(1)), ("1 verdict by sonnet-5-5 via Claude Code, one run of it each, on a Claude Max subscription".to_owned(), false));
         assert_eq!(shown_engine(&s, &automatic), JudgeEngine::ClaudeCode);
 
         // Signed out: on to Codex, which hasn't said; then it has.
-        *s.settings.sign_in_mut(Client::ClaudeCode) = said(Ok(SignIn::Out));
+        said(&mut s, Client::ClaudeCode, Ok(SignIn::Out));
         assert_eq!(walk(&s, &automatic), Walked::Waiting(Client::Codex));
-        *s.settings.sign_in_mut(Client::Codex) = said(Ok(SignIn::In { with: None }));
+        said(&mut s, Client::Codex, Ok(SignIn::In { with: None }));
         assert_eq!(line(&s, &automatic, Some(4)), ("4 verdicts by gpt-6.1-terra via Codex, one run of it each, on its own sign-in".to_owned(), false));
-        *s.settings.sign_in_mut(Client::Codex) = said(Err("no `codex` on PATH".into()));
+        said(&mut s, Client::Codex, Err("no `codex` on PATH".into()));
         let (nothing, problem) = line(&s, &automatic, None);
         assert!(problem && nothing.starts_with("Nothing can judge: sonnet-5-5 can't be called: no Anthropic credentials"), "{nothing}");
         assert!(nothing.ends_with("Claude Code isn't signed in: run `claude auth login` in a terminal; Codex can't judge: no `codex` on PATH."), "{nothing}");
@@ -240,6 +232,14 @@ mod tests {
         assert_eq!(line(&s, &api, None), ("Judges with gpt-6-luna on the API".to_owned(), false));
         let codex = JudgeChoice { with: JudgeWith::Codex, ..JudgeChoice::default() };
         assert_eq!(line(&s, &codex, None), ("Codex can't judge: no `codex` on PATH.".to_owned(), true));
+
+        // Signed in, but where a verdict would read this machine's own instructions: the form says what Start
+        // would, though Accounts shows the sign-in.
+        let why = "it would read the AGENTS.md in your Codex home";
+        let refused = SignInAnswer { said: Ok(SignIn::In { with: Some("ChatGPT".into()) }), usable: Err(why.into()) };
+        s.clients.answer(Client::Codex, Answer::SignIn(refused));
+        assert!(s.clients.signed_in(Client::Codex));
+        assert_eq!(line(&s, &codex, None), (format!("Codex can't judge: {why}."), true));
     }
 
     /// A form's choice is what it holds, with an engine's default for a model left blank.

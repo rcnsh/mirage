@@ -1,6 +1,7 @@
 //! The app's view driven headlessly from its scenes: no window, no engine.
 
 use mirage_app::app::view;
+use mirage_app::clients::Answer;
 use mirage_app::scenes::SCENES;
 use mirage_app::screens::chat::ChatEngine;
 use mirage_app::screens::connections::ClientKind;
@@ -1693,6 +1694,11 @@ fn shows(rt: &Runtime<State>, line: &str) -> bool {
     rt.elements().iter().any(|e| e.text.as_deref() == Some(line))
 }
 
+/// `client` answers that it is `said` of its sign-in, as if asked (a scene has no engine to ask).
+fn says(state: &mut State, client: mirage_chat::Client, said: Result<mirage_app::backend::SignIn, String>) {
+    state.clients.answer(client, Answer::SignIn(mirage_app::backend::SignInAnswer::as_said(said)));
+}
+
 /// The judge in Settings is what its verdicts go through, with a model for each engine, and a line that says
 /// what that comes to on this machine now.
 #[test]
@@ -1706,7 +1712,9 @@ fn the_judge_in_settings_is_an_engine_with_a_model_for_each() {
     assert!(shows(&rt, "Judges with sonnet-5-5 on the API"), "Automatic, on a machine with credentials for the judge");
     // A pick is an event, so the view draws again with what the client has said by then.
     let pick = |rt: &mut Runtime<State>, segment: usize, codex: Option<SignIn>| {
-        rt.state.settings.sign_in_mut(Client::Codex).status = codex.map(Ok);
+        if let Some(said) = codex {
+            says(&mut rt.state, Client::Codex, Ok(said));
+        }
         rt.click(&format!("settings-judge-with/segment{segment}"));
         rt.frame(DT);
     };
@@ -1738,7 +1746,7 @@ fn the_run_sheet_says_what_judges_and_on_whose_sign_in() {
     let mut rt = scene("run-sheet", false);
     // One environment, two models, one epoch, both webs.
     assert!(shows(&rt, "4 verdicts by sonnet-5-5 on the API"), "{:?}", rt.elements().iter().filter_map(|e| e.text.clone()).filter(|t| t.contains("verdict")).collect::<Vec<_>>());
-    rt.state.settings.sign_in_mut(Client::ClaudeCode).status = Some(Ok(SignIn::In { with: Some("a Claude Max subscription".into()) }));
+    says(&mut rt.state, Client::ClaudeCode, Ok(SignIn::In { with: Some("a Claude Max subscription".into()) }));
     rt.click("run-judge-with/segment2");
     rt.frame(DT);
     assert!(shows(&rt, "4 verdicts by sonnet-5-5 via Claude Code, one run of it each, on a Claude Max subscription"));
@@ -1747,7 +1755,7 @@ fn the_run_sheet_says_what_judges_and_on_whose_sign_in() {
     let JobRequest::Run { judge, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
     assert_eq!(judge, JudgeChoice { with: JudgeWith::ClaudeCode, claude_code: "opus-5-5".into(), ..JudgeChoice::default() });
     // A judge nothing can reach turns Start off, and the line says what would let it judge.
-    rt.state.settings.sign_in_mut(Client::ClaudeCode).status = Some(Ok(SignIn::Out));
+    says(&mut rt.state, Client::ClaudeCode, Ok(SignIn::Out));
     for segment in [0, 2] {
         rt.click(&format!("run-judge-with/segment{segment}")); // an event, so the view draws again
         rt.frame(DT);
@@ -1861,7 +1869,7 @@ fn the_run_sheet_refuses_a_model_it_cant_call() {
     // signed out.
     s.run_sheet.engine = mirage_eval::judges::JudgeWith::Automatic;
     assert_eq!(request(&mut s, &["haiku-5-5", "gpt-6-luna"], "sonnet-5-5"), Ok(()));
-    s.settings.sign_in_mut(mirage_chat::Client::Codex).status = Some(Ok(mirage_app::backend::SignIn::Out));
+    says(&mut s, mirage_chat::Client::Codex, Ok(mirage_app::backend::SignIn::Out));
     assert_eq!(request(&mut s, &["gpt-6-luna"], "sonnet-5-5"), Err(format!("nothing can run gpt-6-luna: gpt-6-luna can't be called: {WHY}; Codex isn't signed in: run `codex login` in a terminal")));
     s.run_sheet.engine = mirage_eval::judges::JudgeWith::Api;
     assert_eq!(request(&mut s, &["haiku-5-5"], "openai/gpt-6-luna"), Err(format!("openai/gpt-6-luna can't be called: {WHY}")), "the judge too, on the API by name");
@@ -2641,19 +2649,20 @@ fn new_chats_model_list_follows_its_engine() {
 #[test]
 fn a_codex_that_lists_nothing_says_so_under_the_picker() {
     use mirage_app::backend::{Client, NoList, ProviderModels};
-    let mut rt = scene_with("chat-new", (1280.0, 800.0), |s| s.models.codex.list = Some(ProviderModels::of(Client::Codex, Err(NoList::Failed("no `codex` on PATH".into())))));
+    let mut rt = scene_with("chat-new", (1280.0, 800.0), |s| s.clients.answer(Client::Codex, Answer::Models(ProviderModels::of(Client::Codex, Err(NoList::Failed("no `codex` on PATH".into()))))));
     rt.click("new-engine/segment2");
     rt.frame(DT);
     assert_eq!(rt.state.chat.new_model.model, "sonnet-5-5", "nothing to put in its place");
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(texts.iter().any(|t| t == "Couldn't list Codex's models (no `codex` on PATH). Type a slug."), "{texts:?}");
     // The list lands (Codex was installed meanwhile): the open dialog's model becomes one it runs.
-    rt.state.models.codex.list = SCENES.iter().find(|(n, _)| *n == "chat-new").map(|(_, seed)| {
+    let listed = SCENES.iter().find(|(n, _)| *n == "chat-new").and_then(|(_, seed)| {
         let mut s = State::new(None);
         seed(&mut s);
-        s.models.codex.list.expect("the scene has Codex's list")
+        s.clients.models(Client::Codex).cloned()
     });
-    mirage_app::screens::chat::models_landed(&mut rt.state);
+    rt.state.clients.answer(Client::Codex, Answer::Models(listed.expect("the scene has Codex's list")));
+    rt.state.landed(mirage_app::state::Landed::ClientModels(Client::Codex));
     assert_eq!(rt.state.chat.new_model.model, "gpt-6.3-astra");
 }
 
