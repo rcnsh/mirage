@@ -13,12 +13,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mirage_chat::judge::{Machine, choose};
-use mirage_chat::{JudgeClient, SignIn};
+use mirage_chat::{Client, SignIn};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
 use mirage_model::names::resolve;
 use mirage_model::{Model, ModelList};
 
-use super::{Backend, ChatClient};
+use super::Backend;
 
 /// The judge of one run or export: what it is, the model its verdicts are asked of, and a line to show when a
 /// client judges with another model than the one named.
@@ -36,14 +36,14 @@ impl Machine for Backend {
         self.0.model.unavailable(provider).map_or(Ok(()), Err)
     }
 
-    async fn sign_in(&self, client: JudgeClient) -> Result<SignIn, String> {
+    async fn sign_in(&self, client: Client) -> Result<SignIn, String> {
         let env = self.env();
-        let asked = (self.0.client_sign_in)(ChatClient::of_judge(client), self.home(), (*env).clone()).await;
-        mirage_chat::judge::as_judge(client, self.home(), &env, asked)
+        let asked = (self.0.client_sign_in)(client, self.home(), (*env).clone()).await;
+        client.usable(self.home(), &env, asked)
     }
 
-    async fn models(&self, client: JudgeClient) -> Result<ModelList, String> {
-        (self.0.client_models)(ChatClient::of_judge(client), self.home(), (*self.env()).clone()).await
+    async fn models(&self, client: Client) -> Result<ModelList, String> {
+        (self.0.client_models)(client, self.home(), (*self.env()).clone()).await
     }
 }
 
@@ -58,11 +58,11 @@ impl Machine for AsJudge<'_> {
         Machine::api(self.0, model)
     }
 
-    async fn sign_in(&self, client: JudgeClient) -> Result<SignIn, String> {
+    async fn sign_in(&self, client: Client) -> Result<SignIn, String> {
         Machine::sign_in(self.0, client).await
     }
 
-    async fn models(&self, client: JudgeClient) -> Result<ModelList, String> {
+    async fn models(&self, client: Client) -> Result<ModelList, String> {
         Machine::models(self.0, client).await
     }
 }
@@ -83,7 +83,7 @@ impl Backend {
     /// every engine before it can't judge, so this starts no program on a machine with a key for the judge.
     pub(super) async fn judge(&self, choice: &JudgeChoice) -> Result<Judged, String> {
         let (judging, note) = choose(choice, &AsJudge(self)).await?;
-        let model = match ChatClient::of_engine(judging.engine) {
+        let model = match Client::of(judging.engine) {
             None => self.model(),
             Some(client) => (self.0.client_judge)(client, self.home(), &self.env()),
         };

@@ -13,25 +13,26 @@
 //! ([`mirage_model::Origin::ClaudeCode`], [`mirage_model::Origin::Codex`], which `mirage report` keeps apart).
 //! What each sends beside the prompt, measured on Claude Code 2.1.352 and Codex CLI 0.177.4:
 //!
-//! - **Claude Code.** Its system prompt is replaced with an empty one ([`CLAUDE_ARGS`]), which leaves a line
+//! - **Claude Code.** Its system prompt is replaced with an empty one ([`crate::claude_code::VERDICT_ARGS`]), which leaves a line
 //!   saying the model is a Claude agent. Before the prompt it puts a few blocks of its own: the folder it runs
 //!   in and the platform, the model's name, the real date, and the account it is signed in as. About 570
 //!   tokens in all. Generation is Claude Code's (adaptive thinking at its default effort, its own token limit),
 //!   not Inspect's. It also makes one small call to a smaller model per run, to name the session; no flag stops
 //!   it, and its usage isn't the judge's.
 //! - **Codex.** Codex refuses to run without instructions, so its own prompt (a coding agent's, some 4,000
-//!   tokens) is replaced with one line that asks for nothing ([`CODEX_INSTRUCTIONS`]). Its permissions block,
+//!   tokens) is replaced with one line that asks for nothing ([`crate::codex::VERDICT_INSTRUCTIONS`]). Its permissions block,
 //!   its `<environment_context>` (the folder, the shell, the real date) and the tools no flag removes
 //!   (`crate::codex` lists them) stay: about 2,350 tokens. Web search is off, with everything else the chat
 //!   engine turns off.
 //!
 //! Both run in a folder of mirage's own that holds nothing (the one the client's chat turns run in), with no
 //! MCP servers and none of the user's settings, and keep no session. Nothing the client adds is written to a
-//! log: the log has the prompt mirage sent and the reply.
+//! log: the log has the prompt mirage sent and the reply. How each is started and read is its adapter's
+//! ([`Client::verdict_args`], [`Client::read_verdict`]); what is here is the same for both.
 //!
 //! # Reaching a client
 //!
-//! A client judges only while it is signed in ([`reach`]). Its model is the one named, except that the engine's
+//! A client judges only while it is signed in and fit to run here ([`reach`], [`Client::usable`]). Its model is the one named, except that the engine's
 //! default, once the client stops listing it, moves to the newest it lists of the same family and says so
 //! ([`settle`]).
 //! [`choose`] puts the two together with the setting ([`JudgeChoice`]): the judge of one run or export.
@@ -42,15 +43,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mirage_eval::judges::{JudgeChoice, JudgeEngine, Judging, Offered, Reach, offered};
-use mirage_gateway::clientenv::toml_string;
+use mirage_eval::judges::{JudgeChoice, Judging, Offered, Reach, offered};
 use mirage_model::names::resolve;
-use mirage_model::{Error, Model, ModelList, ModelProvenance, Origin, Request, Response, Role};
+use mirage_model::{Error, Model, ModelList, ModelProvenance, Request, Response, Role};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
+use crate::client::Client;
 use crate::harness::{self, Ask, SignIn};
-use crate::{claude_code, codex};
 
 /// The verdicts a client works on at once. Each is a process of its own, far heavier than a request, and a
 /// subscription's limits are tighter than an API key's.
@@ -60,83 +60,12 @@ pub const AT_ONCE: usize = 4;
 /// read with thinking takes a minute or two; a client that hangs takes this.
 pub const WAIT: Duration = Duration::from_secs(600);
 
-/// What `claude` is run with for a verdict, before the model: one answer printed as JSON, its system prompt
-/// replaced with nothing, no tools, no MCP servers, project settings only (the folder has none), no session kept.
-pub const CLAUDE_ARGS: [&str; 11] = ["-p", "--output-format", "json", "--system-prompt", "", "--tools", "", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"];
-
-/// The instructions Codex judges under, in place of its own prompt. Codex won't run with none, so this is one
-/// line that says nothing about the verdict.
-pub const CODEX_INSTRUCTIONS: &str = "Answer the message you are given.\n";
-
 /// The folder in mirage's home that holds what a client judge needs written down: Codex's instructions.
-const FOLDER: &str = "judge";
-
-/// A client that can judge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum JudgeClient {
-    ClaudeCode,
-    Codex,
-}
-
-impl JudgeClient {
-    pub const ALL: [JudgeClient; 2] = [JudgeClient::ClaudeCode, JudgeClient::Codex];
-
-    /// The client behind `engine`, or none for the API.
-    pub fn of(engine: JudgeEngine) -> Option<JudgeClient> {
-        match engine {
-            JudgeEngine::Api => None,
-            JudgeEngine::ClaudeCode => Some(JudgeClient::ClaudeCode),
-            JudgeEngine::Codex => Some(JudgeClient::Codex),
-        }
-    }
-
-    pub fn engine(self) -> JudgeEngine {
-        match self {
-            JudgeClient::ClaudeCode => JudgeEngine::ClaudeCode,
-            JudgeClient::Codex => JudgeEngine::Codex,
-        }
-    }
-
-    /// The client as people read it.
-    pub fn label(self) -> &'static str {
-        self.engine().label()
-    }
-
-    /// The program it is, unless someone names another.
-    pub fn program(self) -> &'static str {
-        match self {
-            JudgeClient::ClaudeCode => "claude",
-            JudgeClient::Codex => "codex",
-        }
-    }
-
-    /// The command that signs it in, for a person to run in a terminal.
-    pub fn sign_in_command(self) -> &'static str {
-        match self {
-            JudgeClient::ClaudeCode => claude_code::SIGN_IN,
-            JudgeClient::Codex => codex::SIGN_IN,
-        }
-    }
-
-    /// The folder in mirage's home it runs in: the one its chat turns run in, mirage's own and empty.
-    fn folder(self) -> &'static str {
-        match self {
-            JudgeClient::ClaudeCode => claude_code::FOLDER,
-            JudgeClient::Codex => codex::FOLDER,
-        }
-    }
-
-    fn origin(self) -> Origin {
-        match self {
-            JudgeClient::ClaudeCode => Origin::ClaudeCode,
-            JudgeClient::Codex => Origin::Codex,
-        }
-    }
-}
+pub(crate) const FOLDER: &str = "judge";
 
 /// A client run once per verdict.
 pub struct ClientJudge {
-    client: JudgeClient,
+    client: Client,
     program: String,
     env: HashMap<String, String>,
     home: PathBuf,
@@ -147,7 +76,7 @@ pub struct ClientJudge {
 impl ClientJudge {
     /// `client` as a judge, started from `env` (so on the sign-in a chat turn of it would use) and keeping what
     /// it writes under `home`, the mirage home.
-    pub fn new(client: JudgeClient, home: &Path, env: HashMap<String, String>) -> Self {
+    pub fn new(client: Client, home: &Path, env: HashMap<String, String>) -> Self {
         ClientJudge { client, program: client.program().to_owned(), env, home: home.to_path_buf(), wait: WAIT, slots: Arc::new(Semaphore::new(AT_ONCE)) }
     }
 
@@ -162,43 +91,9 @@ impl ClientJudge {
         self
     }
 
-    fn workdir(&self) -> PathBuf {
-        self.home.join(self.client.folder())
-    }
-
     /// The command line for a verdict by `model` (an API id), after the program.
     pub fn args(&self, model: &str) -> Vec<String> {
-        match self.client {
-            JudgeClient::ClaudeCode => CLAUDE_ARGS.iter().map(|arg| (*arg).to_owned()).chain(["--model".to_owned(), model.to_owned()]).collect(),
-            JudgeClient::Codex => {
-                // Nothing of the turn is kept (`--ephemeral`), and the prompt is read from stdin (`-`).
-                let mut args: Vec<String> = ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--strict-config", "-m", model].map(str::to_owned).to_vec();
-                args.extend(codex::DISABLED.iter().flat_map(|feature| ["--disable".to_owned(), (*feature).to_owned()]));
-                let settings = codex::CONFIG.iter().map(|setting| (*setting).to_owned());
-                let judging = [r#"web_search="disabled""#.to_owned(), format!("model_instructions_file={}", toml_string(&self.instructions().display().to_string()))];
-                args.extend(settings.chain(judging).flat_map(|setting| ["-c".to_owned(), setting]));
-                args.push("-".to_owned());
-                args
-            }
-        }
-    }
-
-    /// Where Codex's instructions are kept: outside the folder it runs in, which stays empty.
-    fn instructions(&self) -> PathBuf {
-        self.home.join(FOLDER).join("codex-instructions.md")
-    }
-
-    /// Writes what the client reads from disk, if it reads anything.
-    fn prepare(&self) -> Result<(), Error> {
-        if self.client != JudgeClient::Codex {
-            return Ok(());
-        }
-        let path = self.instructions();
-        if std::fs::read(&path).is_ok_and(|held| held == CODEX_INSTRUCTIONS.as_bytes()) {
-            return Ok(());
-        }
-        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| mirage_core::os::write_atomic(&path, CODEX_INSTRUCTIONS.as_bytes()));
-        written.map_err(|e| Error::Config(format!("can't write {}: {e}", path.display())))
+        self.client.verdict_args(model, &self.home)
     }
 }
 
@@ -208,27 +103,22 @@ impl Model for ClientJudge {
     /// to take: it answers with its own.
     async fn generate(&self, request: &Request) -> Result<Response, Error> {
         let prompt = prompt(request)?;
-        self.prepare()?;
+        self.client.prepare_verdict(&self.home).map_err(Error::Config)?;
         let _slot = self.slots.acquire().await.map_err(|_| Error::Config("the judge was shut down".to_owned()))?;
         let args = self.args(&request.model);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let what = format!("{} {}", self.program, args[0]);
-        let workdir = self.workdir();
-        // Codex judges in the home its chat turns run in, which holds none of the user's instructions.
-        let env = match self.client {
-            JudgeClient::ClaudeCode => self.env.clone(),
-            JudgeClient::Codex => codex::own_home(&self.env, &workdir).map_err(|e| Error::Config(format!("{} can't judge: {e}", self.client.label())))?,
-        };
-        // Asked of the very home this Codex starts in.
-        if let Some(why) = instructed(self.client, &env, &workdir) {
-            return Err(Error::Config(format!("{} can't judge: {why}", self.client.label())));
+        let workdir = self.client.workdir(&self.home);
+        // The client judges from where its chat turns run (for Codex, a home that holds none of the user's
+        // instructions), and is checked against that very environment.
+        let cant = |why: String| Error::Config(format!("{} can't judge: {why}", self.client.label()));
+        let env = self.client.launch_env(&self.env, &workdir).map_err(cant)?;
+        if let Some(why) = self.client.unfit(&env, &workdir) {
+            return Err(cant(why));
         }
         let ask = Ask { program: &self.program, what: &what, args: &args, env: &env, workdir: &workdir, input: &prompt, wait: self.wait };
         let answer = harness::answer(ask).await.map_err(|e| Error::Config(format!("{} couldn't judge: {e}", self.client.label())))?;
-        let read = match self.client {
-            JudgeClient::ClaudeCode => claude_reply(&answer.stdout, &request.model),
-            JudgeClient::Codex => codex_reply(&answer.stdout, &request.model),
-        };
+        let read = self.client.read_verdict(&answer.stdout, &request.model);
         // A client that printed no answer failed in its last words, which may name a key or an account.
         read.map_err(|e| match e {
             Unread::Said(error) => error,
@@ -270,7 +160,7 @@ pub enum Unread {
 /// refused (an organisation's id, a request's), which a sign-in's own lines never do, so every word that is an
 /// id of that kind is left out before the rest is checked as any client's words are ([`harness::showable`]).
 /// These words go into a job's output and a log's error.
-fn said(client: JudgeClient, words: &str) -> String {
+pub(crate) fn said(client: Client, words: &str) -> String {
     const IDS: [&str; 9] = ["org-", "org_", "proj-", "proj_", "user-", "user_", "req-", "req_", "acct_"];
     let an_id = |word: &str| IDS.iter().any(|prefix| word.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with(prefix));
     let kept: Vec<&str> = words.split_whitespace().map(|word| if an_id(word) { "(an id, not shown)" } else { word }).collect();
@@ -282,107 +172,25 @@ fn said(client: JudgeClient, words: &str) -> String {
     format!("{} couldn't judge: {why}", client.label())
 }
 
-fn count(value: &Value) -> u64 {
+pub(crate) fn count(value: &Value) -> u64 {
     value.as_u64().unwrap_or(0)
 }
 
 /// A reply of `text` by `model`, with `usage` in the Messages API's field names.
-fn reply(model: &str, text: &str, usage: Value) -> Result<Response, Unread> {
+pub(crate) fn reply(model: &str, text: &str, usage: Value) -> Result<Response, Unread> {
     let reply = json!({"model": model, "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": usage});
     serde_json::from_value(reply).map_err(|e| Unread::Said(Error::Json(e)))
 }
 
-/// What `claude -p --output-format json` printed, as a reply: one JSON object with the answer in `result` and
-/// the main model's token counts in `usage`, in the API's own names. A run that failed says so in the same
-/// object (`is_error`, with the API's status when the API refused it), and its words are quoted only where
-/// they name no key or account.
-pub fn claude_reply(printed: &str, model: &str) -> Result<Response, Unread> {
-    let client = JudgeClient::ClaudeCode;
-    let Some(result) = printed.lines().rev().filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok()).find(|v| v["type"] == "result") else { return Err(Unread::Nothing) };
-    let text = result["result"].as_str().unwrap_or_default();
-    if result["is_error"].as_bool().unwrap_or(false) {
-        let message = said(client, text);
-        return Err(Unread::Said(match result["api_error_status"].as_u64().and_then(|status| u16::try_from(status).ok()) {
-            Some(status) => Error::Api { status, kind: String::new(), message, body: String::new(), retry_after: None, should_retry: Some(false) },
-            None => Error::Config(message),
-        }));
-    }
-    let usage = &result["usage"];
-    let counted = json!({
-        "input_tokens": count(&usage["input_tokens"]),
-        "output_tokens": count(&usage["output_tokens"]),
-        "cache_creation_input_tokens": count(&usage["cache_creation_input_tokens"]),
-        "cache_read_input_tokens": count(&usage["cache_read_input_tokens"]),
-    });
-    reply(model, text, counted)
-}
-
-/// What `codex exec --json` printed, as a reply: the last message the model wrote (`item.completed` with an
-/// `agent_message`; an earlier one is commentary) and the turn's token counts (`turn.completed`). Codex counts
-/// cached input inside its input tokens, where a reply here counts them apart, as the API client does. A turn
-/// that failed says so in a `turn.failed` event. An `error` event alone is a notice (a dropped stream Codex
-/// reconnected from says one and goes on), so it is the failure only when the turn never completed, as the
-/// chat engine reads it.
-pub fn codex_reply(printed: &str, model: &str) -> Result<Response, Unread> {
-    let client = JudgeClient::Codex;
-    let (mut text, mut usage, mut failed, mut notice, mut completed) = (None, json!({}), None, None, false);
-    for event in printed.lines().filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok()) {
-        match event["type"].as_str() {
-            Some("item.completed") if event["item"]["type"] == "agent_message" => text = event["item"]["text"].as_str().map(str::to_owned),
-            Some("turn.completed") => (usage, completed) = (event["usage"].clone(), true),
-            Some("turn.failed") => failed = Some(event["error"]["message"].as_str().unwrap_or("the turn failed").to_owned()),
-            Some("error") => notice = Some(event["message"].as_str().unwrap_or("an error").to_owned()),
-            _ => {}
-        }
-    }
-    if let Some(why) = failed.or(notice.filter(|_| !completed)) {
-        return Err(Unread::Said(Error::Config(said(client, &why))));
-    }
-    let Some(text) = text else { return Err(Unread::Nothing) };
-    let cached = count(&usage["cached_input_tokens"]);
-    let counted = json!({
-        "input_tokens": count(&usage["input_tokens"]).saturating_sub(cached),
-        "output_tokens": count(&usage["output_tokens"]),
-        "cache_read_input_tokens": cached,
-    });
-    reply(model, &text, counted)
-}
-
 /// Whether `client` can judge now: it is installed and signed in. `Err` is a clause that says what to do
-/// ("Claude Code isn't signed in: run `claude auth login`"). `asked` is what the client said of its sign-in
-/// ([`claude_code::sign_in`], [`codex::sign_in`]).
-pub fn reach(client: JudgeClient, asked: &Result<SignIn, String>) -> Result<(), String> {
+/// ("Claude Code isn't signed in: run `claude auth login`"). `asked` is what the client said of its sign-in, as
+/// a judge reads it ([`Client::usable`]).
+pub fn reach(client: Client, asked: &Result<SignIn, String>) -> Result<(), String> {
     match asked {
         Ok(SignIn::In { .. }) => Ok(()),
-        Ok(SignIn::Out) => Err(format!("{} isn't signed in: run `{}` in a terminal", client.label(), client.sign_in_command())),
+        Ok(SignIn::Out) => Err(client.signed_out()),
         Err(why) => Err(format!("{} can't judge: {why}", client.label())),
     }
-}
-
-/// `asked` (what `client` said of its sign-in) as a judge's: a client that is signed in but would add something
-/// of this machine's to every verdict can't judge either. Codex judges in a home of mirage's own, which holds
-/// none of the user's instructions ([`codex::own_home`]); where the home it would start in does hold an
-/// instructions file ([`codex::user_instructions`]: the user's own home, on a machine that lets mirage make no
-/// link), its verdicts would be another judge's than the same model's on any other machine, under the same name,
-/// and where its home can't be made it can't run. `home` is mirage's home and `env` what the client is started
-/// from.
-pub fn as_judge(client: JudgeClient, home: &Path, env: &HashMap<String, String>, asked: Result<SignIn, String>) -> Result<SignIn, String> {
-    match (client, &asked) {
-        (JudgeClient::Codex, Ok(SignIn::In { .. })) => {
-            let workdir = home.join(client.folder());
-            instructed(client, &codex::own_home(env, &workdir)?, &workdir).map_or(asked, Err)
-        }
-        _ => asked,
-    }
-}
-
-/// Why `client`, started from `env`, would add instructions of this machine's to a verdict, if it would.
-fn instructed(client: JudgeClient, env: &HashMap<String, String>, workdir: &Path) -> Option<String> {
-    let file = (client == JudgeClient::Codex).then(|| codex::user_instructions(env, workdir)).flatten()?;
-    Some(format!(
-        "it adds {} to every conversation and has no switch that leaves it out, so it would answer and judge differently here than anywhere else; move the file aside to use Codex",
-        file.display()
-    ))
 }
 
 /// What a machine says of its judges, for [`choose`]: the app and the command line each answer from what they
@@ -392,11 +200,11 @@ pub trait Machine: Sync {
     /// Whether the API can run `model` now: `Err` says which credentials are missing.
     fn api(&self, model: &str) -> Result<(), String>;
 
-    /// What `client` says of its sign-in, as a judge's ([`as_judge`]).
-    async fn sign_in(&self, client: JudgeClient) -> Result<SignIn, String>;
+    /// What `client` says of its sign-in, as a judge or a run reads it ([`Client::usable`]).
+    async fn sign_in(&self, client: Client) -> Result<SignIn, String>;
 
     /// The models `client` offers.
-    async fn models(&self, client: JudgeClient) -> Result<ModelList, String>;
+    async fn models(&self, client: Client) -> Result<ModelList, String>;
 }
 
 /// The judge `choice` comes to on `machine`, and a line to show when a client judges with another model than
@@ -408,7 +216,7 @@ pub trait Machine: Sync {
 pub async fn choose(choice: &JudgeChoice, machine: &dyn Machine) -> Result<(Judging, Option<String>), String> {
     let mut reach = Reach::unasked();
     for engine in choice.candidates().into_iter().filter(|engine| choice.fits(*engine).is_ok()) {
-        let able = match JudgeClient::of(engine) {
+        let able = match Client::of(engine) {
             None => machine.api(choice.model(engine)),
             Some(client) => self::reach(client, &machine.sign_in(client).await),
         };
@@ -419,31 +227,11 @@ pub async fn choose(choice: &JudgeChoice, machine: &dyn Machine) -> Result<(Judg
         }
     }
     let mut judging = choice.resolve(&reach)?;
-    let Some(client) = JudgeClient::of(judging.engine) else { return Ok((judging, None)) };
+    let Some(client) = Client::of(judging.engine) else { return Ok((judging, None)) };
     let offers = machine.models(client).await.ok();
     let (model, note) = settle(client, &judging.model, offers.as_ref());
     judging.model = model;
     Ok((judging, note))
-}
-
-/// Asks `client` whether it is signed in, from `env` and in its folder of `home`, as a judge of it would run,
-/// and whether it can judge signed in ([`as_judge`]).
-pub async fn sign_in(client: JudgeClient, home: &Path, env: &HashMap<String, String>, wait: Duration) -> Result<SignIn, String> {
-    let workdir = home.join(client.folder());
-    let asked = match client {
-        JudgeClient::ClaudeCode => claude_code::sign_in(client.program(), env, &workdir, wait).await,
-        JudgeClient::Codex => codex::sign_in(client.program(), env, &workdir, wait).await,
-    };
-    as_judge(client, home, env, asked)
-}
-
-/// The models `client` offers, asked as [`sign_in`] asks.
-pub async fn models(client: JudgeClient, home: &Path, env: &HashMap<String, String>, wait: Duration) -> Result<ModelList, String> {
-    let workdir = home.join(client.folder());
-    match client {
-        JudgeClient::ClaudeCode => claude_code::models(client.program(), env, &workdir, wait).await,
-        JudgeClient::Codex => codex::models(client.program(), env, &workdir, wait).await,
-    }
 }
 
 /// The model a client judges with when `wanted` is the one named, given the models it `offers`, and a line to
@@ -452,7 +240,7 @@ pub async fn models(client: JudgeClient, home: &Path, env: &HashMap<String, Stri
 /// retires a model. A model someone picked is kept whatever the list says, since a client runs models it
 /// doesn't list (Codex's hidden ones; any Claude id, for Claude Code), and the client answers for it in its
 /// own words. So is the default while the list couldn't be read or holds nothing of its family.
-pub fn settle(client: JudgeClient, wanted: &str, offers: Option<&ModelList>) -> (String, Option<String>) {
+pub fn settle(client: Client, wanted: &str, offers: Option<&ModelList>) -> (String, Option<String>) {
     let id = |name: &str| resolve(name).map_or_else(|_| name.trim().to_owned(), |(_, id)| id);
     if id(wanted) != id(client.engine().default_model()) {
         return (wanted.to_owned(), None);

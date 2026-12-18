@@ -11,9 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mirage_chat::{
-    ChatEvent, ChatService, ChatStore, ClaudeCodeEngine, CodexEngine, DirectEngine, Engine, Harness, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError,
-};
+use mirage_chat::{ChatEvent, ChatService, ChatStore, Client, DirectEngine, Engine, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError};
 use mirage_core::{Live, VARIANTS};
 use mirage_eval::judges::JudgeWith;
 use mirage_gateway::home::{default_openai_upstream, default_upstream, mirage_home, new_token, process_env};
@@ -37,13 +35,13 @@ struct LazyGateway {
 }
 
 impl LazyGateway {
-    /// What `engine` runs its client on: the gateway, started if no turn needed one before.
-    async fn engine<E: Harness>(&self) -> Result<E, String> {
+    /// `client`'s engine on the gateway, started if no turn needed one before.
+    async fn engine(&self, client: Client) -> Result<Arc<dyn Engine>, String> {
         let mut slot = self.handle.lock().await;
         if slot.is_none() {
             *slot = Some(start_gateway(&self.home, &self.snapshot_dir, self.live.clone()).await?);
         }
-        Ok(E::for_gateway(slot.as_ref().expect("just started"), &self.home))
+        Ok(client.engine_on(slot.as_ref().expect("just started"), &self.home, None))
     }
 
     async fn shutdown(&self) {
@@ -70,25 +68,26 @@ pub(crate) async fn start_gateway(home: &Path, snapshot_dir: &Path, live: Option
 
 /// A client engine (Claude Code, Codex) made on the gateway the first time one of its turns
 /// runs. It answers for its models before then, so a chat can be made with nothing listening.
-struct Lazy<E> {
+struct Lazy {
+    client: Client,
     gateway: Arc<LazyGateway>,
-    engine: OnceCell<E>,
+    engine: OnceCell<Arc<dyn Engine>>,
 }
 
-impl<E: Harness> Lazy<E> {
-    fn on(gateway: &Arc<LazyGateway>) -> Arc<Self> {
-        Arc::new(Lazy { gateway: gateway.clone(), engine: OnceCell::new() })
+impl Lazy {
+    fn on(client: Client, gateway: &Arc<LazyGateway>) -> (String, Arc<dyn Engine>) {
+        (client.name().to_owned(), Arc::new(Lazy { client, gateway: gateway.clone(), engine: OnceCell::new() }))
     }
 }
 
 #[async_trait]
-impl<E: Harness> Engine for Lazy<E> {
+impl Engine for Lazy {
     fn check_model(&self, model: &str) -> Option<String> {
-        E::model_problem(model)
+        self.client.check_model(model)
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
-        let engine = self.engine.get_or_try_init(|| self.gateway.engine::<E>()).await.map_err(|e| TurnError::new(E::ERROR, e))?;
+        let engine = self.engine.get_or_try_init(|| self.gateway.engine(self.client)).await.map_err(|e| TurnError::new(self.client.error_kind(), e))?;
         engine.turn(ctx, on_message).await
     }
 }
@@ -114,11 +113,8 @@ impl Chats {
         let live = live_web(options.offline)?;
         let model = Arc::new(crate::models::router());
         let gateway = Arc::new(LazyGateway { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), handle: Mutex::new(None) });
-        let engines: Vec<(String, Arc<dyn Engine>)> = vec![
-            (mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone()))),
-            (ClaudeCodeEngine::NAME.into(), Lazy::<ClaudeCodeEngine>::on(&gateway)),
-            (CodexEngine::NAME.into(), Lazy::<CodexEngine>::on(&gateway)),
-        ];
+        let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone())))];
+        engines.extend(Client::ALL.map(|client| Lazy::on(client, &gateway)));
         let service = ChatService::new(ServiceConfig { store: ChatStore::in_home(&home), snapshot_dir: options.snapshot_dir.clone(), live }, engines);
         Ok(Chats { service, model, gateway })
     }

@@ -7,7 +7,7 @@ use rune_kit::{Button, ButtonVariant, Checkbox, IconButton, Kit, TextInput};
 use std::path::{Path, PathBuf};
 
 use crate::backend::jobs::{JobRequest, RunSpec};
-use crate::backend::{ChatClient, SignIn};
+use crate::backend::{Client, SignIn};
 use crate::bridge::Generation;
 use crate::model::*;
 use crate::state::State;
@@ -52,11 +52,11 @@ pub fn open(s: &mut State, environment: Option<&str>) {
 pub fn runs_on(s: &State, with: JudgeWith, model: &str) -> Result<Option<JudgeEngine>, String> {
     let mut whys = Vec::new();
     for engine in subject_engines(with, model)? {
-        let able = match ChatClient::of_engine(engine) {
+        let able = match Client::of(engine) {
             None => s.models.callable(model),
             Some(client) => match &s.settings.sign_in(client).status {
                 Some(Ok(SignIn::In { .. })) => Ok(()),
-                Some(Ok(SignIn::Out)) => Err(format!("{} isn't signed in: run `{}` in a terminal", client.label(), client.judge().sign_in_command())),
+                Some(Ok(SignIn::Out)) => Err(client.signed_out()),
                 Some(Err(why)) => Err(format!("{} can't run it: {why}", client.label())),
                 None => return Ok(None),
             },
@@ -80,7 +80,7 @@ fn ask_clients(s: &mut State) {
     for model in slugs {
         let Ok(engines) = subject_engines(with, &model) else { continue };
         for engine in engines {
-            match ChatClient::of_engine(engine) {
+            match Client::of(engine) {
                 None if s.models.callable(&model).is_ok() => break,
                 None => {}
                 Some(client) => {

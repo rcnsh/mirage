@@ -3,6 +3,7 @@
 //!
 //! Each engine keeps what is its own: its command line, the variables its client reads, its
 //! event reader, the key it keeps its session under, its error kind and which models it runs.
+//! A caller reaches either through [`crate::Client`].
 //! Here is the rest. Where the client runs and on which gateway ([`Setup`]); the session a turn
 //! is named ([`session`]) and the web lent to it for as long as it runs ([`Setup::lend`]); the
 //! child itself ([`run`]): started from a cleared environment, given the prompt on stdin, its
@@ -50,22 +51,6 @@ fn tail(text: &str, keep: usize) -> String {
     let text = text.trim();
     let n = text.chars().count();
     text.chars().skip(n.saturating_sub(keep)).collect()
-}
-
-/// An engine that runs a real client through a gateway: what a caller that starts the gateway
-/// only when a chat needs it (the CLI, the app) asks of the engine before one runs.
-pub trait Harness: crate::engines::Engine + Sized {
-    /// The engine's name, as chats record it.
-    const NAME: &'static str;
-    /// The kind its turn errors carry.
-    const ERROR: &'static str;
-
-    /// Why the engine can't run `model`, if it can't: what its
-    /// [`check_model`](crate::engines::Engine::check_model) answers, without an engine to ask.
-    fn model_problem(model: &str) -> Option<String>;
-
-    /// An engine on a running gateway, keeping what it writes under `home` (the mirage home).
-    fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self;
 }
 
 /// The session a turn's client runs as: the connection its web is lent to.
@@ -134,8 +119,8 @@ impl Setup {
     }
 }
 
-/// One run of a client.
-pub(crate) struct Client<'a> {
+/// One run of a client for a turn.
+pub(crate) struct Run<'a> {
     /// What messages call the client: `claude`, `codex`.
     pub name: &'a str,
     /// The program as the engine was given it, which a failure to start it names.
@@ -169,7 +154,7 @@ impl Exit {
 /// Nothing of the client outlives the run: however it ends, and when the future is dropped, the
 /// client and every process it started are killed (`mirage_core::os::spawn_group`). An error is
 /// why it couldn't be started, read or waited for, worded for the turn's error.
-pub(crate) async fn run(client: Client<'_>, mut event: impl FnMut(&Map<String, Value>)) -> Result<Exit, String> {
+pub(crate) async fn run(client: Run<'_>, mut event: impl FnMut(&Map<String, Value>)) -> Result<Exit, String> {
     let name = client.name;
     let mut command = mirage_core::os::command(client.program);
     command.args(client.args).current_dir(client.workdir).env_clear().envs(client.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());

@@ -63,6 +63,13 @@
 //! (`Lease::take_searches`). A search reads in the chat as a call of `web.run` with its commands
 //! and a result holding what the model read: the form a direct chat on a GPT model and an eval
 //! sample have, so a log and the judge read all three alike.
+//!
+//! # The adapter
+//!
+//! This is the Codex adapter of [`Client`]: what is Codex's own (its program, folder and sign-in
+//! command, its home, how it is asked its sign-in and its models, how a verdict is run and read)
+//! is here, and a caller reaches it through [`Client::Codex`], which starts every run of Codex
+//! from [`Client::launch_env`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -71,20 +78,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mirage_gateway::clientenv::{self, Existing, codex_env};
+use mirage_gateway::clientenv::{self, Existing, codex_env, toml_string};
 use mirage_gateway::{CodexSearch, Gateway, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
-use mirage_model::{ModelInfo, ModelList};
+use mirage_model::{Error, ModelInfo, ModelList, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::client::Client;
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
-use crate::harness::{self, Ask, Client, Harness, Setup, SignIn};
+use crate::harness::{self, Ask, Run, Setup, SignIn};
+use crate::judge::{Unread, count, reply, said};
 
 /// The engine name of [`CodexEngine`], as chats record it and the CLI and the app offer it.
-pub const CODEX: &str = "codex";
+pub const CODEX: &str = Client::Codex.name();
+/// The program Codex is, unless someone names another.
+pub const PROGRAM: &str = "codex";
+/// The kind a turn's errors carry.
+pub const ERROR: &str = "CodexError";
 /// The tool a search reads as in a chat: the model's own name for it, outside Codex's code mode.
 pub const WEB_RUN: &str = mirage_core::tools::openai::WEB_RUN;
 /// The folder in mirage's home that Codex runs in: mirage's own, and empty.
@@ -113,7 +126,7 @@ pub const CONFIG: [&str; 8] = [
 ];
 
 fn error(message: impl Into<String>) -> TurnError {
-    TurnError::new(CodexEngine::ERROR, message)
+    TurnError::new(ERROR, message)
 }
 
 pub struct CodexEngine {
@@ -124,13 +137,13 @@ impl CodexEngine {
     /// An engine on `gateway`, which clients reach at `gateway_url`. Codex runs in `workdir`
     /// (made when needed) and the CA files it trusts are written to `ca_dir`.
     pub fn new(gateway: Arc<Gateway>, gateway_url: impl Into<String>, workdir: impl Into<PathBuf>, ca_dir: impl Into<PathBuf>) -> Self {
-        CodexEngine { setup: Setup { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), program: "codex".into(), env: None } }
+        CodexEngine { setup: Setup { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), program: PROGRAM.into(), env: None } }
     }
 
     /// An engine on a running gateway, with Codex working in `<home>/codex` and its CA files in
     /// `<home>/ca/clients`.
     pub fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
-        CodexEngine { setup: Setup::for_gateway(handle, home, FOLDER, "codex") }
+        CodexEngine { setup: Setup::for_gateway(handle, home, FOLDER, PROGRAM) }
     }
 
     /// Run this `codex` (a name on `PATH` or a path) instead of `codex`.
@@ -174,9 +187,9 @@ impl CodexEngine {
     }
 
     /// The environment every Codex this engine starts gets: the process's, in a Codex home of
-    /// mirage's own ([`own_home`]).
+    /// mirage's own ([`Client::launch_env`]).
     fn base_env(&self) -> Result<HashMap<String, String>, TurnError> {
-        own_home(&self.setup.base_env(), &self.setup.workdir).map_err(error)
+        Client::Codex.launch_env(&self.setup.base_env(), &self.setup.workdir).map_err(error)
     }
 
     /// The environment Codex starts from, on the gateway as `session`.
@@ -220,10 +233,9 @@ pub fn check_model(model: &str) -> Option<String> {
 /// is the one the user's sign-in gets. mirage reads no credential for it. Codex prints a file it
 /// keeps, and asks OpenAI for a newer one only once that file is old, so `wait` is how long a
 /// Codex that hangs is given before it is killed with everything it started. It runs in
-/// `workdir`, the folder its turns run in ([`FOLDER`] in mirage's home), and in the home they
-/// run in ([`own_home`]).
-pub async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
-    let env = &own_home(env, workdir)?;
+/// `workdir`, the folder its turns run in ([`FOLDER`] in mirage's home), from `env`, which is
+/// already in the home they run in ([`Client::launch_env`]).
+pub(crate) async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
     let what = format!("{program} debug models");
     catalogue(&harness::ask(Ask { program, what: &what, args: &["debug", "models"], env, workdir, input: "", wait }).await?)
 }
@@ -232,11 +244,10 @@ pub async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path
 pub const SIGN_IN: &str = "codex login";
 
 /// Whether this machine's Codex is signed in, and how: what `codex login status` says, read by
-/// [`signed_in`]. It is asked as a turn would run: from `env`, in `workdir` (the folder its turns
-/// run in) and in the home they run in ([`own_home`]), whose link leads to the user's sign-in.
-/// mirage reads no credential for it.
-pub async fn sign_in(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<SignIn, String> {
-    let env = &own_home(env, workdir)?;
+/// [`signed_in`]. It is asked as a turn would run: from `env`, which is already in the home they
+/// run in ([`Client::launch_env`]), whose link leads to the user's sign-in, and in `workdir` (the
+/// folder its turns run in). mirage reads no credential for it.
+pub(crate) async fn sign_in(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<SignIn, String> {
     let what = format!("{program} login status");
     let answer = harness::answer(Ask { program, what: &what, args: &["login", "status"], env, workdir, input: "", wait }).await?;
     signed_in(answer.ok, &format!("{}\n{}", answer.stderr, answer.stdout)).map_err(|said| format!("`{what}` failed: {said}"))
@@ -362,6 +373,9 @@ fn no_links(e: &std::io::Error) -> bool {
 /// as it would in their shell, and [`user_instructions`] reads the same `env`. Any other failure
 /// is an error and no Codex starts: one that ran in the user's home for a failure of the moment
 /// would keep its session there, where the chat's next turn couldn't fork it.
+///
+/// Every run of Codex gets its environment from here through [`Client::launch_env`], and from
+/// nowhere else.
 pub fn own_home(env: &HashMap<String, String>, workdir: &Path) -> Result<HashMap<String, String>, String> {
     let mut env = env.clone();
     let Some((own, users)) = homes(&env, workdir) else { return Ok(env) };
@@ -422,17 +436,79 @@ pub fn user_instructions(env: &HashMap<String, String>, workdir: &Path) -> Optio
     ["AGENTS.override.md", "AGENTS.md"].into_iter().map(|name| home.join(name)).find(|path| path.is_file() && std::fs::read(path).is_ok_and(|bytes| !bytes.trim_ascii().is_empty()))
 }
 
-impl Harness for CodexEngine {
-    const NAME: &'static str = CODEX;
-    const ERROR: &'static str = "CodexError";
+/// Why a Codex started from `env` in `workdir` would read differently here than anywhere else,
+/// if it would ([`user_instructions`]), as a clause that follows its caller's words ("Codex
+/// can't judge: …"): what [`Client::unfit`] says for Codex.
+pub(crate) fn unfit(env: &HashMap<String, String>, workdir: &Path) -> Option<String> {
+    let file = user_instructions(env, workdir)?;
+    Some(format!(
+        "it adds {} to every conversation and has no switch that leaves it out, and mirage couldn't give it a home without that file here, so it would read differently here than anywhere else; move the file aside to use Codex",
+        file.display()
+    ))
+}
 
-    fn model_problem(model: &str) -> Option<String> {
-        check_model(model)
-    }
+/// The instructions Codex judges under (`crate::judge`), in place of its own prompt. Codex won't
+/// run with none, so this is one line that says nothing about the verdict.
+pub const VERDICT_INSTRUCTIONS: &str = "Answer the message you are given.\n";
 
-    fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
-        CodexEngine::for_gateway(handle, home)
+/// Where [`VERDICT_INSTRUCTIONS`] are kept in `home` (the mirage home): outside the folder Codex
+/// runs in, which stays empty.
+fn verdict_instructions(home: &Path) -> PathBuf {
+    home.join(crate::judge::FOLDER).join("codex-instructions.md")
+}
+
+/// The command line for a verdict by `model` (an API id), after the program: a turn's fixed setup,
+/// search off, nothing of the turn kept (`--ephemeral`), [`VERDICT_INSTRUCTIONS`] in place of
+/// Codex's prompt, and the prompt read from stdin (`-`).
+pub(crate) fn verdict_args(model: &str, home: &Path) -> Vec<String> {
+    let mut args: Vec<String> = ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--strict-config", "-m", model].map(str::to_owned).to_vec();
+    args.extend(DISABLED.iter().flat_map(|feature| ["--disable".to_owned(), (*feature).to_owned()]));
+    let settings = CONFIG.iter().map(|setting| (*setting).to_owned());
+    let judging = [r#"web_search="disabled""#.to_owned(), format!("model_instructions_file={}", toml_string(&verdict_instructions(home).display().to_string()))];
+    args.extend(settings.chain(judging).flat_map(|setting| ["-c".to_owned(), setting]));
+    args.push("-".to_owned());
+    args
+}
+
+/// Writes [`VERDICT_INSTRUCTIONS`] where a verdict reads them, unless they are there already.
+pub(crate) fn prepare_verdict(home: &Path) -> Result<(), String> {
+    let path = verdict_instructions(home);
+    if std::fs::read(&path).is_ok_and(|held| held == VERDICT_INSTRUCTIONS.as_bytes()) {
+        return Ok(());
     }
+    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| mirage_core::os::write_atomic(&path, VERDICT_INSTRUCTIONS.as_bytes()));
+    written.map_err(|e| format!("can't write {}: {e}", path.display()))
+}
+
+/// What `codex exec --json` printed, as a reply: the last message the model wrote (`item.completed` with an
+/// `agent_message`; an earlier one is commentary) and the turn's token counts (`turn.completed`). Codex counts
+/// cached input inside its input tokens, where a reply here counts them apart, as the API client does. A turn
+/// that failed says so in a `turn.failed` event. An `error` event alone is a notice (a dropped stream Codex
+/// reconnected from says one and goes on), so it is the failure only when the turn never completed, as the
+/// chat engine reads it.
+pub fn verdict_reply(printed: &str, model: &str) -> Result<Response, Unread> {
+    let client = Client::Codex;
+    let (mut text, mut usage, mut failed, mut notice, mut completed) = (None, json!({}), None, None, false);
+    for event in printed.lines().filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok()) {
+        match event["type"].as_str() {
+            Some("item.completed") if event["item"]["type"] == "agent_message" => text = event["item"]["text"].as_str().map(str::to_owned),
+            Some("turn.completed") => (usage, completed) = (event["usage"].clone(), true),
+            Some("turn.failed") => failed = Some(event["error"]["message"].as_str().unwrap_or("the turn failed").to_owned()),
+            Some("error") => notice = Some(event["message"].as_str().unwrap_or("an error").to_owned()),
+            _ => {}
+        }
+    }
+    if let Some(why) = failed.or(notice.filter(|_| !completed)) {
+        return Err(Unread::Said(Error::Config(said(client, &why))));
+    }
+    let Some(text) = text else { return Err(Unread::Nothing) };
+    let cached = count(&usage["cached_input_tokens"]);
+    let counted = json!({
+        "input_tokens": count(&usage["input_tokens"]).saturating_sub(cached),
+        "output_tokens": count(&usage["output_tokens"]),
+        "cache_read_input_tokens": cached,
+    });
+    reply(model, &text, counted)
 }
 
 #[async_trait]
@@ -454,11 +530,8 @@ impl Engine for CodexEngine {
             // would give the model a different conversation from the one the chat (and the judge) shows.
             return Err(error("a turn above this one failed or was cut short, so Codex's session lacks it; regenerate that turn, or send below the last finished one"));
         }
-        if let Some(file) = user_instructions(&base, &self.setup.workdir) {
-            return Err(error(format!(
-                "Codex adds {} to every conversation and has no switch that leaves it out, and mirage couldn't give Codex a home without it here, so this chat would read differently than anywhere else; move the file aside to use this engine",
-                file.display()
-            )));
+        if let Some(why) = Client::Codex.unfit(&base, &self.setup.workdir) {
+            return Err(error(format!("Codex can't run here: {why}")));
         }
         let prompt = ctx.history.last().map(ChatMessage::text).unwrap_or_default();
         let session = harness::session(&ctx);
@@ -469,7 +542,7 @@ impl Engine for CodexEngine {
 
         let model = resolve(&ctx.model).map_or_else(|_| ctx.model.clone(), |(_, id)| id);
         let mut reader = EventReader::new(on_message, &model);
-        let client = Client { name: "codex", given: &self.setup.program, program: &codex, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt };
+        let client = Run { name: PROGRAM, given: &self.setup.program, program: &codex, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt };
         let exit = harness::run(client, |event| {
             // What the gateway answered since the last event: a search's event comes after its answer.
             reader.answered(lease.take_searches());

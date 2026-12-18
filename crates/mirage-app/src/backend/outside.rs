@@ -22,24 +22,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mirage_chat::{ClaudeCodeEngine, ClientJudge, CodexEngine, Engine, SignIn};
+use mirage_chat::{Client, ClientJudge, Engine, SignIn};
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, Search, WebLive};
 use mirage_gateway::GatewayHandle;
 use mirage_gateway::home::process_env;
 use mirage_model::names::API_URL;
-use mirage_model::{Auth, Client, ClientConfig, Model, ModelList, Provider, openai};
+use mirage_model::{Auth, ClientConfig, Model, ModelList, Provider, openai};
 use rune::LoginItemStatus;
 use rune::credentials::Credentials;
 
-use super::engines::ChatClient;
 use crate::settings::model_key;
 use crate::shellenv;
 
 /// One provider's API client: what calls its models, and lists them for the model picker.
 #[derive(Clone)]
 pub enum ApiClient {
-    Anthropic(Client),
+    Anthropic(mirage_model::Client),
     OpenAi(openai::Client),
 }
 
@@ -114,16 +113,16 @@ pub type ClientEngine = Arc<dyn Fn(&GatewayHandle, &Path, &HashMap<String, Strin
 /// Lists the models a client on this machine offers (Claude Code, Codex), run in its folder of
 /// mirage's home (the second argument is the home) and started from the environment given: the list a chat on that client is picked from, which is the client's own
 /// and no API key's.
-pub type ClientModels = Arc<dyn Fn(ChatClient, &Path, HashMap<String, String>) -> BoxFuture<'static, Result<ModelList, String>> + Send + Sync>;
+pub type ClientModels = Arc<dyn Fn(Client, &Path, HashMap<String, String>) -> BoxFuture<'static, Result<ModelList, String>> + Send + Sync>;
 
 /// Asks a client on this machine (Claude Code, Codex) whether it is signed in, as
 /// [`ClientModels`] asks for its models: in its folder of mirage's home, from the environment
 /// given. The client answers for itself, so no credential of its is read.
-pub type ClientSignIn = Arc<dyn Fn(ChatClient, &Path, HashMap<String, String>) -> BoxFuture<'static, Result<SignIn, String>> + Send + Sync>;
+pub type ClientSignIn = Arc<dyn Fn(Client, &Path, HashMap<String, String>) -> BoxFuture<'static, Result<SignIn, String>> + Send + Sync>;
 
 /// Makes the model a client judges as (`mirage_chat::judge`): one run of the client per verdict, in its folder
 /// of mirage's home (the second argument is the home), started from the environment given.
-pub type ClientJudges = Arc<dyn Fn(ChatClient, &Path, &HashMap<String, String>) -> Arc<dyn Model> + Send + Sync>;
+pub type ClientJudges = Arc<dyn Fn(Client, &Path, &HashMap<String, String>) -> Arc<dyn Model> + Send + Sync>;
 
 /// How long a client that doesn't answer a question (its models, its sign-in) is waited for.
 const CLIENT_WAIT: Duration = Duration::from_secs(15);
@@ -247,27 +246,17 @@ impl Outside {
         Outside {
             models: Arc::new(|provider, key, env| client_for(provider, key, env).map(ModelCalls::through)),
             web: Arc::new(|search| Arc::new(WebLive::new(search))),
-            claude_code: Arc::new(|gateway, home, env| Arc::new(ClaudeCodeEngine::for_gateway(gateway, home).with_env(env.clone()))),
-            codex: Arc::new(|gateway, home, env| Arc::new(CodexEngine::for_gateway(gateway, home).with_env(env.clone()))),
+            claude_code: Arc::new(|gateway, home, env| Client::ClaudeCode.engine_on(gateway, home, Some(env.clone()))),
+            codex: Arc::new(|gateway, home, env| Client::Codex.engine_on(gateway, home, Some(env.clone()))),
             client_models: Arc::new(|client, home, env| {
                 let home = home.to_path_buf();
-                Box::pin(async move {
-                    match client {
-                        ChatClient::ClaudeCode => mirage_chat::claude_code::models("claude", &env, &home.join(mirage_chat::claude_code::FOLDER), CLIENT_WAIT).await,
-                        ChatClient::Codex => mirage_chat::codex::models("codex", &env, &home.join(mirage_chat::codex::FOLDER), CLIENT_WAIT).await,
-                    }
-                })
+                Box::pin(async move { client.ask_models(&home, &env, CLIENT_WAIT).await })
             }),
             client_sign_in: Arc::new(|client, home, env| {
                 let home = home.to_path_buf();
-                Box::pin(async move {
-                    match client {
-                        ChatClient::ClaudeCode => mirage_chat::claude_code::sign_in("claude", &env, &home.join(mirage_chat::claude_code::FOLDER), CLIENT_WAIT).await,
-                        ChatClient::Codex => mirage_chat::codex::sign_in("codex", &env, &home.join(mirage_chat::codex::FOLDER), CLIENT_WAIT).await,
-                    }
-                })
+                Box::pin(async move { client.ask_sign_in(&home, &env, CLIENT_WAIT).await })
             }),
-            client_judge: Arc::new(|client, home, env| Arc::new(ClientJudge::new(client.judge(), home, env.clone()))),
+            client_judge: Arc::new(|client, home, env| Arc::new(ClientJudge::new(client, home, env.clone()))),
             listen: Listen::Ports,
             credentials: Credentials::system(),
             login_item: Arc::new(SystemLoginItem),
@@ -291,7 +280,7 @@ fn client_for(provider: Provider, key: Option<&str>, env: &HashMap<String, Strin
                 Some(key) => ClientConfig::new(API_URL, Auth::ApiKey(key.to_owned())),
                 None => ClientConfig::from_vars(var).map_err(or_save)?,
             };
-            Client::new(config).map(ApiClient::Anthropic).map_err(|e| e.to_string())
+            mirage_model::Client::new(config).map(ApiClient::Anthropic).map_err(|e| e.to_string())
         }
         Provider::OpenAi => {
             let config = match key {
@@ -399,7 +388,7 @@ mod tests {
     fn only_main_and_the_live_tests_ask_for_the_real_outside() {
         const HERE: &str = "src/backend/outside.rs";
         // Each name as it is written in code (comment lines aren't read), and the files that may write it.
-        let real: [(&str, &[&str]); 18] = [
+        let real: [(&str, &[&str]); 17] = [
             ("Outside::system(", &[HERE, "src/main.rs", "tests/live.rs"]),
             // Either provider's client: `openai::Client::new(` holds `Client::new(`, and is listed
             // by its own name too, so the list says both are meant.
@@ -409,12 +398,12 @@ mod tests {
             ("openai::Client::from_env(", &[HERE]),
             ("ModelCalls::through(", &[HERE]),
             ("WebLive::new(", &[HERE]),
+            // A client, through the one type that runs one (`mirage_chat::Client`), or its engine made by hand.
+            (".engine_on(", &[HERE]),
             ("ClaudeCodeEngine::for_gateway(", &[HERE]),
             ("CodexEngine::for_gateway(", &[HERE]),
-            ("codex::models(", &[HERE]),
-            ("claude_code::models(", &[HERE]),
-            ("codex::sign_in(", &[HERE]),
-            ("claude_code::sign_in(", &[HERE]),
+            (".ask_models(", &[HERE]),
+            (".ask_sign_in(", &[HERE]),
             ("ClientJudge::new(", &[HERE]),
             ("Credentials::system(", &[HERE]),
             ("login_item::", &[HERE]),

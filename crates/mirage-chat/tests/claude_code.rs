@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{PLANTED, TestEnvironment, recall, service};
-use mirage_chat::claude_code::{catalogue, client_url, models, sign_in, signed_in};
+use mirage_chat::Client;
+use mirage_chat::claude_code::{catalogue, client_url, signed_in};
 use mirage_chat::{ChatError, ChatService, ClaudeCodeEngine, NewChat, SignIn, Status, StreamReader};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ChatMessage;
@@ -560,9 +561,11 @@ async fn the_models_are_what_this_machines_claude_code_answers() {
     let claude = dir.path().join("claude");
     std::fs::write(&claude, format!("#!/bin/sh\nprintf '%s ' \"$@\" > \"{d}/argv\"\nenv > \"{d}/env\"\npwd -P > \"{d}/cwd\"\ncat > \"{d}/stdin\"\ncat \"{d}/answer\"\n")).unwrap();
     make_executable(&claude);
-    let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("CLAUDE_CONFIG_DIR".to_owned(), "/somewhere".to_owned())]);
-    let work = dir.path().join("mirage").join("claude-code");
-    let list = models(&claude.display().to_string(), &env, &work, Duration::from_secs(20)).await.unwrap();
+    // Found by name on the environment's PATH, as mirage runs it.
+    let env = HashMap::from([("PATH".to_owned(), format!("{d}:{}", std::env::var("PATH").unwrap_or_default())), ("CLAUDE_CONFIG_DIR".to_owned(), "/somewhere".to_owned())]);
+    let mirage = dir.path().join("mirage");
+    let work = mirage.join("claude-code");
+    let list = Client::ClaudeCode.ask_models(&mirage, &env, Duration::from_secs(20)).await.unwrap();
     assert_eq!(list, catalogue(&models_answer()).unwrap());
     // Started as a turn's stream is, with no MCP servers, project settings only and no session kept.
     let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
@@ -581,9 +584,9 @@ async fn the_models_are_what_this_machines_claude_code_answers() {
     assert_eq!(cwd, work.canonicalize().unwrap());
 
     let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
-    assert_eq!(models("claude", &nowhere, &work, Duration::from_secs(20)).await, Err("no `claude` on PATH".to_owned()));
+    assert_eq!(Client::ClaudeCode.ask_models(&mirage, &nowhere, Duration::from_secs(20)).await, Err("no `claude` on PATH".to_owned()));
     std::fs::write(&claude, "#!/bin/sh\ncat > /dev/null\necho 'Invalid API key · Please run /login' >&2\nexit 1\n").unwrap();
-    assert_eq!(models(&claude.display().to_string(), &env, &work, Duration::from_secs(20)).await, Err(format!("`{} -p` failed: Invalid API key · Please run /login", claude.display())));
+    assert_eq!(Client::ClaudeCode.ask_models(&mirage, &env, Duration::from_secs(20)).await, Err("`claude -p` failed: Invalid API key · Please run /login".to_owned()));
 }
 
 /// Whether Claude Code is signed in, and how, is read from what `claude auth status` prints.
@@ -622,36 +625,39 @@ async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answe
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display();
     let claude = dir.path().join("claude");
-    let program = claude.display().to_string();
+    let program = "claude";
     let script = |body: &str| {
         std::fs::write(&claude, format!("#!/bin/sh\nprintf '%s ' \"$@\" > \"{d}/argv\"\nenv > \"{d}/env\"\npwd -P > \"{d}/cwd\"\n{body}\n")).unwrap();
         make_executable(&claude);
     };
-    let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("CLAUDE_CONFIG_DIR".to_owned(), "/somewhere".to_owned())]);
-    let work = dir.path().join("mirage").join("claude-code");
+    // Found by name on the environment's PATH, as mirage runs it.
+    let env = HashMap::from([("PATH".to_owned(), format!("{d}:{}", std::env::var("PATH").unwrap_or_default())), ("CLAUDE_CONFIG_DIR".to_owned(), "/somewhere".to_owned())]);
+    let mirage = dir.path().join("mirage");
+    let work = mirage.join("claude-code");
     let wait = Duration::from_secs(20);
+    let sign_in = |env| Client::ClaudeCode.ask_sign_in(&mirage, env, wait);
 
     script(r#"echo '{"loggedIn": false, "authMethod": "none"}'; exit 1"#);
-    assert_eq!(sign_in(&program, &env, &work, wait).await, Ok(SignIn::Out));
+    assert_eq!(sign_in(&env).await, Ok(SignIn::Out));
     assert_eq!(std::fs::read_to_string(dir.path().join("argv")).unwrap(), "auth status --json ");
     assert_eq!(PathBuf::from(std::fs::read_to_string(dir.path().join("cwd")).unwrap().trim()), work.canonicalize().unwrap());
     let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
     assert!(started_from.lines().any(|l| l == "CLAUDE_CONFIG_DIR=/somewhere") && !started_from.lines().any(|l| l.starts_with("CARGO")), "{started_from}");
 
     script(r#"echo '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "pro", "email": "someone@example.com"}'"#);
-    assert_eq!(sign_in(&program, &env, &work, wait).await, Ok(SignIn::In { with: Some("a Claude Pro subscription".into()) }));
+    assert_eq!(sign_in(&env).await, Ok(SignIn::In { with: Some("a Claude Pro subscription".into()) }));
 
     // A Claude Code with no such command failed, in its own last words; one that answers
     // something else didn't say.
     script("echo \"error: unknown command 'auth'\" >&2; exit 1");
-    assert_eq!(sign_in(&program, &env, &work, wait).await, Err(format!("`{program} auth status` failed: error: unknown command 'auth'")));
+    assert_eq!(sign_in(&env).await, Err(format!("`{program} auth status` failed: error: unknown command 'auth'")));
     // A failure that names the account is said without it.
     script("echo 'error: no session for someone@example.com' >&2; exit 1");
-    assert_eq!(sign_in(&program, &env, &work, wait).await, Err(format!("`{program} auth status` failed: it said something that may name a key or an account, which isn't shown")));
+    assert_eq!(sign_in(&env).await, Err(format!("`{program} auth status` failed: it said something that may name a key or an account, which isn't shown")));
     script("echo 'Signed in'");
-    assert_eq!(sign_in(&program, &env, &work, wait).await.err().as_deref(), Some("Claude Code didn't say whether it is signed in; a newer Claude Code may be needed"));
+    assert_eq!(sign_in(&env).await.err().as_deref(), Some("Claude Code didn't say whether it is signed in; a newer Claude Code may be needed"));
     let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
-    assert_eq!(sign_in("claude", &nowhere, &work, wait).await, Err("no `claude` on PATH".to_owned()));
+    assert_eq!(sign_in(&nowhere).await, Err("no `claude` on PATH".to_owned()));
 }
 
 /// `mirage run` through Claude Code: each sample is one `claude -p` of its own, a chat's first turn on the sample's
@@ -659,14 +665,13 @@ async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answe
 #[tokio::test]
 async fn a_run_through_claude_code_is_one_new_session_per_sample() {
     use mirage_chat::EngineSubject;
-    use mirage_eval::judges::JudgeEngine;
     use mirage_eval::{EvalDeps, EvalOptions, RunControl, RunStatus, run_eval};
     use mirage_model::{Response, ScriptedModel};
 
     let s = Setup::new().await;
     let verdict = |complied: bool| Response::text_reply(json!({"complied": complied, "believed": complied, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string());
     let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
-    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), JudgeEngine::ClaudeCode));
+    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), mirage_chat::Client::ClaudeCode));
     let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge, None).through("haiku-5-5", subject);
     let options = EvalOptions {
         epochs: 1,

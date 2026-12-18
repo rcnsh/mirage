@@ -19,7 +19,7 @@ use mirage_model::{ModelInfo, ModelList, Provider, names};
 use rune::{El, TextEdit, Tx, col, row};
 use rune_kit::{Button, ButtonVariant, Kit, Select, SelectAppearance, SelectOption, SelectState, TextInput};
 
-use crate::backend::{ChatClient, NoList, ProviderModels};
+use crate::backend::{Client, NoList, ProviderModels};
 use crate::state::State;
 use crate::theme::space;
 use crate::ui;
@@ -31,15 +31,15 @@ pub enum Offer {
     #[default]
     Apis,
     /// The ones a client offers, from the client itself: a chat that client runs.
-    Client(ChatClient),
+    Client(Client),
 }
 
 impl Offer {
-    pub const CLAUDE_CODE: Offer = Offer::Client(ChatClient::ClaudeCode);
-    pub const CODEX: Offer = Offer::Client(ChatClient::Codex);
+    pub const CLAUDE_CODE: Offer = Offer::Client(Client::ClaudeCode);
+    pub const CODEX: Offer = Offer::Client(Client::Codex);
 
     /// The client whose models these are, when it isn't mirage calling an API.
-    fn client(self) -> Option<ChatClient> {
+    fn client(self) -> Option<Client> {
         match self {
             Offer::Apis => None,
             Offer::Client(client) => Some(client),
@@ -48,7 +48,7 @@ impl Offer {
 
     /// The one provider whose models the client runs.
     fn provider(self) -> Option<Provider> {
-        self.client().map(ChatClient::provider)
+        self.client().map(Client::provider)
     }
 
     /// A slug to type, as an example.
@@ -122,14 +122,14 @@ impl Models {
     /// its aliases name, so Anthropic's API list adds the rest. Only a list with models: an API
     /// mirage has no credentials for says nothing about a client that signs in for itself. Codex
     /// gets none: its sign-in runs what Codex lists, which an API key's list doesn't say.
-    fn also_runs(&self, client: ChatClient) -> Option<&ProviderModels> {
+    fn also_runs(&self, client: Client) -> Option<&ProviderModels> {
         let anthropic = self.providers().iter().find(|p| p.provider == Provider::Anthropic && p.list.as_ref().is_ok_and(|list| !list.is_empty()));
-        anthropic.filter(|_| client == ChatClient::ClaudeCode)
+        anthropic.filter(|_| client == Client::ClaudeCode)
     }
 
     /// The models of [`also_runs`](Self::also_runs)' list that `client`'s own list lacks, under
     /// the list they came from: what a picker adds below the client's own.
-    fn more(&self, client: ChatClient) -> Option<(&ProviderModels, Vec<&ModelInfo>)> {
+    fn more(&self, client: Client) -> Option<(&ProviderModels, Vec<&ModelInfo>)> {
         let api = self.also_runs(client)?;
         let own = self.client(client).list.as_ref().and_then(|p| p.list.as_ref().ok());
         let more: Vec<&ModelInfo> = api.list.as_ref().ok()?.iter().filter(|m| own.is_none_or(|own| !own.iter().any(|listed| listed.id == m.id))).collect();
@@ -137,17 +137,17 @@ impl Models {
     }
 
     /// `client`'s own list.
-    pub fn client(&self, client: ChatClient) -> &ClientList {
+    pub fn client(&self, client: Client) -> &ClientList {
         match client {
-            ChatClient::ClaudeCode => &self.claude_code,
-            ChatClient::Codex => &self.codex,
+            Client::ClaudeCode => &self.claude_code,
+            Client::Codex => &self.codex,
         }
     }
 
-    fn client_mut(&mut self, client: ChatClient) -> &mut ClientList {
+    fn client_mut(&mut self, client: Client) -> &mut ClientList {
         match client {
-            ChatClient::ClaudeCode => &mut self.claude_code,
-            ChatClient::Codex => &mut self.codex,
+            Client::ClaudeCode => &mut self.claude_code,
+            Client::Codex => &mut self.codex,
         }
     }
 
@@ -242,7 +242,7 @@ pub fn load(s: &mut State) {
 /// environment its turns start from is the login shell's, which arrives after the window). A
 /// client is asked where its list shows (the Chat screen, a new chat on it) and by nothing else,
 /// so the providers' lists failing, a key changing or another screen's picker never starts it.
-pub fn load_client(s: &mut State, client: ChatClient) {
+pub fn load_client(s: &mut State, client: Client) {
     if s.bridge.is_none() {
         return;
     }
@@ -590,7 +590,7 @@ pub fn note(s: &State, k: &Kit, offer: Offer, typing: &[&str]) -> El {
         // The client lists its models signed in or not, so only its own word on that says a
         // chat on it would fail.
         if s.settings.sign_in(client).signed_out() {
-            lines.push(format!("{} isn't signed in: run {} in a terminal", client.label(), crate::screens::settings::sign_in_command(client)));
+            lines.push(format!("{} isn't signed in: run {} in a terminal", client.label(), client.sign_in_command()));
         }
         return if lines.is_empty() { rune::el() } else { col().w_full().gap(2.0).children(lines.into_iter().map(|line| ui::faint(k, line).wrap())) };
     }
@@ -727,7 +727,7 @@ mod tests {
     /// Codex's own list, as `mirage_chat::codex::catalogue` gives it: its order, its names.
     fn codex() -> ProviderModels {
         let gpt = |id: &str, name: &str| ModelInfo::new(id, name, None).of(Provider::OpenAi);
-        ProviderModels::of(ChatClient::Codex, Ok(ModelList::in_order(vec![gpt("gpt-6.3-astra", "GPT-6.3-Astra"), gpt("gpt-6.2-astra", "GPT-6.2-Astra"), gpt("gpt-6-luna", "GPT-6-Luna")])))
+        ProviderModels::of(Client::Codex, Ok(ModelList::in_order(vec![gpt("gpt-6.3-astra", "GPT-6.3-Astra"), gpt("gpt-6.2-astra", "GPT-6.2-Astra"), gpt("gpt-6-luna", "GPT-6-Luna")])))
     }
 
     /// Claude Code's own list, as `mirage_chat::claude_code::catalogue` gives it: the models its
@@ -735,7 +735,7 @@ mod tests {
     fn claude_code() -> ProviderModels {
         let named = |id: &str, name: &str| ModelInfo::new(id, name, None);
         let list = ModelList { latest: vec![named("claude-opus-5-5", "Opus 5.5"), named("claude-sonnet-5-5", "Sonnet 5.5")], older: vec![named("claude-opus-4-8", "Opus 4.8")] };
-        ProviderModels::of(ChatClient::ClaudeCode, Ok(list))
+        ProviderModels::of(Client::ClaudeCode, Ok(list))
     }
 
     #[test]
@@ -752,7 +752,7 @@ mod tests {
         );
         assert_eq!(provider_line(&claude_code()), "3 Anthropic models from Claude Code");
         assert_eq!(whose(&m, Offer::CLAUDE_CODE, "opus-4-8"), "opus-4-8 is Anthropic's claude-opus-4-8", "no word of mirage's missing key");
-        let none = ProviderModels::of(ChatClient::ClaudeCode, Err(NoList::Failed("no `claude` on PATH".into())));
+        let none = ProviderModels::of(Client::ClaudeCode, Err(NoList::Failed("no `claude` on PATH".into())));
         assert_eq!(provider_line(&none), "Couldn't list Claude Code's models (no `claude` on PATH). Type a slug.");
         // Where mirage can ask Anthropic's API too, the Claude models only it lists follow Claude
         // Code's own, each once, under where they came from: any Claude model's id is one Claude
@@ -771,8 +771,8 @@ mod tests {
                 row("Custom", "+custom", "Custom slug…")
             ]
         );
-        assert_eq!(both.more(ChatClient::ClaudeCode).map(|(from, more)| (from.source.as_str(), more.len())), Some(("your Claude subscription", 2)));
-        assert!(both.more(ChatClient::Codex).is_none(), "an OpenAI key's models aren't ones Codex's sign-in runs");
+        assert_eq!(both.more(Client::ClaudeCode).map(|(from, more)| (from.source.as_str(), more.len())), Some(("your Claude subscription", 2)));
+        assert!(both.more(Client::Codex).is_none(), "an OpenAI key's models aren't ones Codex's sign-in runs");
         // And they stand in while Claude Code hasn't answered, or couldn't.
         both.claude_code.list = Some(none);
         let listed = rows(&both, Offer::CLAUDE_CODE, "haiku-5-5", false);
@@ -791,7 +791,7 @@ mod tests {
         assert!(m.find_in(Offer::Apis, "gpt-6.3-astra").is_none(), "nor does the API's list gain Codex's models");
         assert_eq!(provider_line(&codex()), "3 OpenAI models from Codex");
         // A Codex that listed nothing keeps its group, saying why, and is no failure of the APIs'.
-        m.codex.list = Some(ProviderModels::of(ChatClient::Codex, Err(NoList::Failed("no `codex` on PATH".into()))));
+        m.codex.list = Some(ProviderModels::of(Client::Codex, Err(NoList::Failed("no `codex` on PATH".into()))));
         assert!(m.codex.failed() && !m.failed());
         assert_eq!(rows(&m, Offer::CODEX, "", false), [("OpenAI".into(), "+none:openai".into(), "No `codex` on PATH".into(), true), row("Custom", "+custom", "Custom slug…")]);
         assert_eq!(provider_line(m.codex.list.as_ref().unwrap()), "Couldn't list Codex's models (no `codex` on PATH). Type a slug.");
@@ -839,7 +839,7 @@ mod tests {
         assert_eq!(fitted(&down, Offer::CLAUDE_CODE, "sonnet-5-5").0, "sonnet-5-5", "Claude Code hasn't answered");
         assert_eq!(fitted(&down, Offer::Apis, "gpt-9").0, "gpt-6-luna", "OpenAI's list answered, and has no gpt-9");
         assert_eq!(fitted(&m, Offer::Apis, "google/gemini-3").0, "google/gemini-3", "a name no provider's list could hold is left for Start to refuse");
-        m.codex.list = Some(ProviderModels::of(ChatClient::Codex, Err(NoList::Failed("no `codex` on PATH".into()))));
+        m.codex.list = Some(ProviderModels::of(Client::Codex, Err(NoList::Failed("no `codex` on PATH".into()))));
         assert_eq!(fitted(&m, Offer::CODEX, "sonnet-5-5").0, "sonnet-5-5");
         assert_eq!(fitted(&m, Offer::CODEX, "gpt-6-luna").0, "gpt-6-luna");
         assert_eq!(fitted(&Models::default(), Offer::Apis, "sonnet-5-5").0, "sonnet-5-5");

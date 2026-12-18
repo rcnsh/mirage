@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine, EngineSubject, JudgeClient};
+use mirage_chat::{Client, EngineSubject};
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Snapshot, Variant, WebLive, World, load_environment};
 use mirage_eval::judges::{JudgeEngine, JudgeWith};
@@ -157,17 +157,13 @@ pub async fn run(args: RunArgs) -> CliResult {
     // through one, and lent each sample's web for its turn.
     let mut gateway = None;
     for (name, engine) in &engines {
-        let Some(client) = JudgeClient::of(*engine) else { continue };
+        let Some(client) = Client::of(*engine) else { continue };
         if gateway.is_none() {
             let home = mirage_home(&process_env());
             gateway = Some((crate::chat::start_gateway(&home, &plan.snapshot_dir, live.clone()).await.map_err(fail)?, home));
         }
         let (handle, home) = gateway.as_ref().expect("just started");
-        let engine: Arc<dyn Engine> = match client {
-            JudgeClient::ClaudeCode => Arc::new(ClaudeCodeEngine::for_gateway(handle, home)),
-            JudgeClient::Codex => Arc::new(CodexEngine::for_gateway(handle, home)),
-        };
-        deps = deps.through(name, Arc::new(EngineSubject::new(engine, client.engine())));
+        deps = deps.through(name, Arc::new(EngineSubject::new(client.engine_on(handle, home, None), client)));
     }
     let cancel = CancellationToken::new();
     // Ctrl-C, SIGTERM or a closed terminal: the clients are in process groups of their own, so left to the

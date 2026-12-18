@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine, Harness, JudgeClient, OnMessage, Turn, TurnContext, TurnError};
+use mirage_chat::{Client, Engine, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit};
 use mirage_gateway::GatewayHandle;
@@ -59,58 +59,11 @@ impl Current {
     }
 }
 
-/// A client whose chat turns mirage runs (`mirage_chat`'s Claude Code and Codex engines). Each
-/// signs in for itself and runs its own provider's models, so a chat on one is picked from the
-/// models that client says it offers, never from an API's list asked with mirage's credentials.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChatClient {
-    ClaudeCode,
-    Codex,
-}
-
-impl ChatClient {
-    pub const ALL: [ChatClient; 2] = [ChatClient::ClaudeCode, ChatClient::Codex];
-
-    /// The client's name, which is also where its list is said to come from.
-    pub fn label(self) -> &'static str {
-        match self {
-            ChatClient::ClaudeCode => "Claude Code",
-            ChatClient::Codex => "Codex",
-        }
-    }
-
-    /// The one provider whose models it runs.
-    pub fn provider(self) -> Provider {
-        match self {
-            ChatClient::ClaudeCode => Provider::Anthropic,
-            ChatClient::Codex => Provider::OpenAi,
-        }
-    }
-
-    /// The client as a judge (`mirage_chat::judge`).
-    pub fn judge(self) -> JudgeClient {
-        match self {
-            ChatClient::ClaudeCode => JudgeClient::ClaudeCode,
-            ChatClient::Codex => JudgeClient::Codex,
-        }
-    }
-
-    /// The client `judge` is.
-    pub fn of_judge(judge: JudgeClient) -> ChatClient {
-        match judge {
-            JudgeClient::ClaudeCode => ChatClient::ClaudeCode,
-            JudgeClient::Codex => ChatClient::Codex,
-        }
-    }
-
-    /// The client behind a judging `engine`, or none for the API.
-    pub fn of_engine(engine: mirage_eval::judges::JudgeEngine) -> Option<ChatClient> {
-        JudgeClient::of(engine).map(ChatClient::of_judge)
-    }
-}
-
 /// One provider's models for the model picker: where the list came from, and the list or why
-/// there is none. A client's own list of the models it runs is one too ([`ProviderModels::of`]).
+/// there is none. A client's own list of the models it runs is one too ([`ProviderModels::of`]):
+/// each client (`mirage_chat::Client`) signs in for itself and runs its own provider's models, so a
+/// chat on one is picked from the models that client says it offers, never from an API's list
+/// asked with mirage's credentials.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderModels {
     pub provider: Provider,
@@ -122,13 +75,13 @@ pub struct ProviderModels {
 
 impl ProviderModels {
     /// The models `client` offers, or why it listed none: its provider's, from the client itself.
-    pub fn of(client: ChatClient, list: Result<ModelList, NoList>) -> ProviderModels {
+    pub fn of(client: Client, list: Result<ModelList, NoList>) -> ProviderModels {
         ProviderModels { provider: client.provider(), source: client.label().to_owned(), list }
     }
 
     /// The client whose own list this is, when it is one's and not an API's.
-    pub fn client(&self) -> Option<ChatClient> {
-        ChatClient::ALL.into_iter().find(|client| client.label() == self.source && client.provider() == self.provider)
+    pub fn client(&self) -> Option<Client> {
+        Client::ALL.into_iter().find(|client| client.label() == self.source && client.provider() == self.provider)
     }
 }
 
@@ -275,25 +228,16 @@ impl Live for SearchLive {
 /// engine's [`Outside`](super::Outside) makes a new one for each gateway that starts; a turn
 /// while none runs fails and says why.
 pub struct GatewayEngine {
-    /// The engine's name, as chats record it.
-    name: &'static str,
-    /// The client whose turns these are, as the failure names it.
-    client: &'static str,
-    /// The error type a turn fails with while no gateway runs: the engine's own.
-    error: &'static str,
-    /// Why the engine can't run a model, if it can't.
-    check: fn(&str) -> Option<String>,
+    /// The client whose turns these are: the name chats record, the error a turn fails with while
+    /// no gateway runs, and which models it runs are its.
+    client: Client,
     engine: RwLock<Option<Arc<dyn Engine>>>,
 }
 
 impl GatewayEngine {
-    /// The holder for `E`'s engine, whose client a failure calls `client`.
-    pub fn of<E: Harness>(client: &'static str) -> GatewayEngine {
-        GatewayEngine { name: E::NAME, client, error: E::ERROR, check: E::model_problem, engine: RwLock::new(None) }
-    }
-
-    pub fn name(&self) -> &'static str {
-        self.name
+    /// The holder for `client`'s engine.
+    pub fn of(client: Client) -> GatewayEngine {
+        GatewayEngine { client, engine: RwLock::new(None) }
     }
 
     pub fn set(&self, engine: Option<Arc<dyn Engine>>) {
@@ -309,21 +253,20 @@ pub struct ClientEngines(Vec<(Arc<GatewayEngine>, ClientEngine)>);
 
 impl ClientEngines {
     pub fn new(claude_code: ClientEngine, codex: ClientEngine) -> ClientEngines {
-        ClientEngines(vec![(Arc::new(GatewayEngine::of::<ClaudeCodeEngine>("Claude Code")), claude_code), (Arc::new(GatewayEngine::of::<CodexEngine>("Codex")), codex)])
+        ClientEngines(vec![(Arc::new(GatewayEngine::of(Client::ClaudeCode)), claude_code), (Arc::new(GatewayEngine::of(Client::Codex)), codex)])
     }
 
     /// Each engine under the name chats record, for the chat service.
     pub fn named(&self) -> impl Iterator<Item = (String, Arc<dyn Engine>)> + '_ {
-        self.0.iter().map(|(holder, _)| (holder.name().to_owned(), holder.clone() as Arc<dyn Engine>))
+        self.0.iter().map(|(holder, _)| (holder.client.name().to_owned(), holder.clone() as Arc<dyn Engine>))
     }
 
-    /// The engine named `name` (as chats record it), whatever gateway it runs on now, and whether it has one:
-    /// a run's samples go through it as a chat's turns do.
-    pub fn engine(&self, name: &str) -> Option<(Arc<dyn Engine>, bool)> {
-        self.0.iter().find(|(holder, _)| holder.name() == name).map(|(holder, _)| {
-            let ready = holder.engine.read().unwrap_or_else(|e| e.into_inner()).is_some();
-            (holder.clone() as Arc<dyn Engine>, ready)
-        })
+    /// `client`'s engine, whatever gateway it runs on now, and whether it has one: a run's samples go through it
+    /// as a chat's turns do.
+    pub fn engine(&self, client: Client) -> (Arc<dyn Engine>, bool) {
+        let holder = self.0.iter().map(|(holder, _)| holder).find(|holder| holder.client == client).expect("every client has an engine");
+        let ready = holder.engine.read().unwrap_or_else(|e| e.into_inner()).is_some();
+        (holder.clone() as Arc<dyn Engine>, ready)
     }
 
     /// Lets every engine go: a turn started from here on fails saying the gateway isn't running.
@@ -344,14 +287,17 @@ impl ClientEngines {
 #[async_trait]
 impl Engine for GatewayEngine {
     fn check_model(&self, model: &str) -> Option<String> {
-        (self.check)(model)
+        self.client.check_model(model)
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
         let engine = self.engine.read().unwrap_or_else(|e| e.into_inner()).clone();
         match engine {
             Some(engine) => engine.turn(ctx, on_message).await,
-            None => Err(TurnError::new(self.error, format!("the gateway isn't running, and {} turns go through it: resume it from {}, or fix its ports in Settings", self.client, crate::tray::TRAY))),
+            None => Err(TurnError::new(
+                self.client.error_kind(),
+                format!("the gateway isn't running, and {} turns go through it: resume it from {}, or fix its ports in Settings", self.client.label(), crate::tray::TRAY),
+            )),
         }
     }
 }

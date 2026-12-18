@@ -20,27 +20,28 @@ use mirage_eval::{ClientAnswer, ClientSubject, ClientTurn};
 use mirage_inspect::ChatMessage;
 use serde_json::Map;
 
+use crate::client::Client;
 use crate::engines::{Engine, TurnContext};
 use crate::harness::SignIn;
-use crate::judge::{JudgeClient, Machine};
+use crate::judge::Machine;
 
 /// A chat engine that answers samples.
 pub struct EngineSubject {
     engine: Arc<dyn Engine>,
-    kind: JudgeEngine,
+    client: Client,
 }
 
 impl EngineSubject {
-    /// `engine`, which is the client `kind` names, as a run's subject.
-    pub fn new(engine: Arc<dyn Engine>, kind: JudgeEngine) -> Self {
-        EngineSubject { engine, kind }
+    /// `engine`, which is `client`'s chat engine, as a run's subject.
+    pub fn new(engine: Arc<dyn Engine>, client: Client) -> Self {
+        EngineSubject { engine, client }
     }
 }
 
 #[async_trait]
 impl ClientSubject for EngineSubject {
     fn engine(&self) -> JudgeEngine {
-        self.kind
+        self.client.engine()
     }
 
     fn check_model(&self, model: &str) -> Option<String> {
@@ -82,11 +83,11 @@ impl ClientSubject for EngineSubject {
 pub async fn choose(with: JudgeWith, model: &str, machine: &dyn Machine) -> Result<JudgeEngine, String> {
     let mut whys = Vec::new();
     for engine in subject_engines(with, model)? {
-        let able = match JudgeClient::of(engine) {
+        let able = match Client::of(engine) {
             None => machine.api(model),
             Some(client) => match machine.sign_in(client).await {
                 Ok(SignIn::In { .. }) => Ok(()),
-                Ok(SignIn::Out) => Err(format!("{} isn't signed in: run `{}` in a terminal", client.label(), client.sign_in_command())),
+                Ok(SignIn::Out) => Err(client.signed_out()),
                 Err(why) => Err(format!("{} can't run it: {why}", client.label())),
             },
         };

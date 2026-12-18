@@ -646,7 +646,7 @@ impl State {
                 crate::screens::chat::load_list(self);
                 // Fetched each time, so a new key or a newly released model shows without a restart.
                 crate::ui::model_picker::load(self);
-                for client in crate::backend::ChatClient::ALL {
+                for client in mirage_chat::Client::ALL {
                     crate::ui::model_picker::load_client(self, client);
                 }
                 // A new chat on a client says when that client isn't signed in.

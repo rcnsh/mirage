@@ -16,12 +16,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mirage_chat::judge as client_judge;
-use mirage_chat::{ClientJudge, JudgeClient, SignIn};
+use mirage_chat::{Client, ClientJudge, SignIn};
 use mirage_core::live::{KeySource, api_key};
 use mirage_core::os::{KEY_SERVICE, KEY_STORE};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
 use mirage_gateway::home::{mirage_home, process_env};
-use mirage_model::{Client, Model, ModelList, Provider, Router, openai};
+use mirage_model::{Model, ModelList, Provider, Router, openai};
 
 /// Where OpenAI's key comes from: its variable, else this account of service `mirage` in the credential store.
 const OPENAI_KEY: KeySource = KeySource { env: "OPENAI_API_KEY", account: "openai-api-key", name: "OpenAI API key" };
@@ -31,7 +31,7 @@ pub fn router() -> Router {
     fn made<M: Model + 'static, E: std::fmt::Display>(client: Result<M, E>) -> Result<Arc<dyn Model>, String> {
         client.map(|client| Arc::new(client) as Arc<dyn Model>).map_err(|e| e.to_string())
     }
-    Router::new().lazy(Provider::Anthropic, || made(Client::from_env())).lazy(Provider::OpenAi, || made(openai_client(api_key(OPENAI_KEY), |name| std::env::var(name).ok())))
+    Router::new().lazy(Provider::Anthropic, || made(mirage_model::Client::from_env())).lazy(Provider::OpenAi, || made(openai_client(api_key(OPENAI_KEY), |name| std::env::var(name).ok())))
 }
 
 /// The OpenAI client for `key` (from the environment or the credential store) and the rest of the environment,
@@ -59,12 +59,12 @@ impl client_judge::Machine for Here<'_> {
         self.models.check(model)
     }
 
-    async fn sign_in(&self, client: JudgeClient) -> Result<SignIn, String> {
-        client_judge::sign_in(client, &self.home, &self.env, CLIENT_WAIT).await
+    async fn sign_in(&self, client: Client) -> Result<SignIn, String> {
+        client.usable(&self.home, &self.env, client.ask_sign_in(&self.home, &self.env, CLIENT_WAIT).await)
     }
 
-    async fn models(&self, client: JudgeClient) -> Result<ModelList, String> {
-        client_judge::models(client, &self.home, &self.env, CLIENT_WAIT).await
+    async fn models(&self, client: Client) -> Result<ModelList, String> {
+        client.ask_models(&self.home, &self.env, CLIENT_WAIT).await
     }
 }
 
@@ -79,7 +79,7 @@ pub async fn judge(with: JudgeWith, named: Option<&str>, models: &Arc<Router>, s
     let here = Here { models, home: mirage_home(&env), env };
     let (judging, note) = client_judge::choose(&choice, &here).await?;
     note.into_iter().for_each(say);
-    let model: Arc<dyn Model> = match JudgeClient::of(judging.engine) {
+    let model: Arc<dyn Model> = match Client::of(judging.engine) {
         None => models.clone(),
         Some(client) => Arc::new(ClientJudge::new(client, &here.home, here.env)),
     };

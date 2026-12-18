@@ -1,6 +1,7 @@
 //! Chats with a model on a tampered web, as a tree of turns.
 
 pub mod claude_code;
+pub mod client;
 pub mod codex;
 pub mod engines;
 pub mod export;
@@ -13,11 +14,12 @@ pub mod tree;
 use std::path::PathBuf;
 
 pub use claude_code::{ClaudeCodeEngine, StreamReader};
+pub use client::Client;
 pub use codex::{CODEX, CodexEngine};
 pub use engines::{DirectEngine, Engine, OnMessage, Turn, TurnContext, TurnError};
 pub use export::{Exported, Judge, branch_samples, export_chat, fork_point};
-pub use harness::{Harness, SignIn};
-pub use judge::{ClientJudge, JudgeClient};
+pub use harness::SignIn;
+pub use judge::ClientJudge;
 pub use service::{ChatEvent, ChatService, ChatView, NewChat, NodeEvent, ServiceConfig, Subscription, UnsavedTurn};
 pub use subject::EngineSubject;
 pub use tree::{Chat, ChatStore, ChatSummary, Node, Role, Status};

@@ -9,7 +9,7 @@ use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, Link, RadioGroup, RadioItem, RadioSurface, SegmentedControl, Switch, TextInput};
 
 use crate::backend::change::Reaction;
-use crate::backend::{Backend, ChatClient, SignIn};
+use crate::backend::{Backend, Client, SignIn};
 use crate::cli_link::CliStatus;
 use mirage_core::SearchProvider;
 
@@ -139,15 +139,6 @@ impl ClientSignIn {
     }
 }
 
-/// The command that signs `client` in, for a person to run in a terminal: a sign-in opens a
-/// browser and may ask for a code, which a client does in a terminal of its own.
-pub fn sign_in_command(client: ChatClient) -> &'static str {
-    match client {
-        ChatClient::ClaudeCode => mirage_chat::claude_code::SIGN_IN,
-        ChatClient::Codex => mirage_chat::codex::SIGN_IN,
-    }
-}
-
 /// How long a Copy button reads "Copied", in ticks.
 const COPIED_TICKS: u64 = 2;
 
@@ -211,10 +202,10 @@ pub struct SettingsScreen {
     /// The providers whose models can't be called now, each with why (`Backend::uncredentialed`):
     /// its key's row says so.
     pub uncredentialed: Vec<(Provider, String)>,
-    /// Each client's sign-in, in [`ChatClient::ALL`]'s order.
-    pub sign_ins: [ClientSignIn; ChatClient::ALL.len()],
+    /// Each client's sign-in, in [`Client::ALL`]'s order.
+    pub sign_ins: [ClientSignIn; Client::ALL.len()],
     /// The client whose sign-in command was just copied, and the tick it was.
-    pub sign_in_copied: Option<(ChatClient, u64)>,
+    pub sign_in_copied: Option<(Client, u64)>,
 }
 
 impl SettingsScreen {
@@ -287,12 +278,12 @@ impl SettingsScreen {
     }
 
     /// What `client` said of its sign-in.
-    pub fn sign_in(&self, client: ChatClient) -> &ClientSignIn {
-        &self.sign_ins[ChatClient::ALL.iter().position(|c| *c == client).unwrap_or_default()]
+    pub fn sign_in(&self, client: Client) -> &ClientSignIn {
+        &self.sign_ins[Client::ALL.iter().position(|c| *c == client).unwrap_or_default()]
     }
 
-    pub fn sign_in_mut(&mut self, client: ChatClient) -> &mut ClientSignIn {
-        &mut self.sign_ins[ChatClient::ALL.iter().position(|c| *c == client).unwrap_or_default()]
+    pub fn sign_in_mut(&mut self, client: Client) -> &mut ClientSignIn {
+        &mut self.sign_ins[Client::ALL.iter().position(|c| *c == client).unwrap_or_default()]
     }
 
     /// The settings the form says, or the first value that doesn't make sense.
@@ -402,7 +393,7 @@ fn showing(s: &mut State) {
     if s.settings.tab == Tab::Models {
         let judge = s.settings.judge.choice();
         judge_pick::ask(s, &judge);
-        for client in ChatClient::ALL {
+        for client in Client::ALL {
             if s.models.client(client).list.is_none() || s.models.client(client).failed() {
                 model_picker::load_client(s, client);
             }
@@ -412,7 +403,7 @@ fn showing(s: &mut State) {
 
 /// Asks every client whether it is signed in.
 pub fn check_sign_ins(s: &mut State) {
-    for client in ChatClient::ALL {
+    for client in Client::ALL {
         check_sign_in(s, client);
     }
 }
@@ -421,7 +412,7 @@ pub fn check_sign_ins(s: &mut State) {
 /// program, which one that hangs holds for its whole wait. Asked while it is being asked, it is
 /// asked once more when that answer lands, since that answer may be from before the reason for
 /// asking again. What it said before shows until it answers.
-pub fn check_sign_in(s: &mut State, client: ChatClient) {
+pub fn check_sign_in(s: &mut State, client: Client) {
     if s.bridge.is_none() {
         return;
     }
@@ -454,10 +445,10 @@ pub fn forget_copied(s: &mut State) -> bool {
 }
 
 /// Copies the command that signs `client` in.
-fn copy_sign_in(s: &mut State, client: ChatClient) {
+fn copy_sign_in(s: &mut State, client: Client) {
     // Scenes and tests have no engine, and leave the clipboard alone.
     if s.bridge.is_some() {
-        crate::tray::copy(sign_in_command(client));
+        crate::tray::copy(client.sign_in_command());
     }
     s.settings.sign_in_copied = Some((client, s.tick));
 }
@@ -1116,7 +1107,7 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
 }
 
 /// What a client said of its sign-in, in a line, and whether the line is a problem to act on.
-pub fn sign_in_line(asked: &ClientSignIn, client: ChatClient) -> (String, bool) {
+pub fn sign_in_line(asked: &ClientSignIn, client: Client) -> (String, bool) {
     match &asked.status {
         None if asked.checking => ("Checking…".to_owned(), false),
         None => ("Not checked yet".to_owned(), false),
@@ -1129,7 +1120,7 @@ pub fn sign_in_line(asked: &ClientSignIn, client: ChatClient) -> (String, bool) 
 
 /// One client a chat can run on: whether it is signed in, as it says itself, with the command
 /// that signs it in when it isn't.
-fn client_row(s: &State, k: &Kit, client: ChatClient) -> El {
+fn client_row(s: &State, k: &Kit, client: Client) -> El {
     let (f, slug) = (&s.settings, client.label().to_lowercase().replace(' ', "-"));
     let asked = f.sign_in(client);
     let (line, problem) = sign_in_line(asked, client);
@@ -1137,7 +1128,7 @@ fn client_row(s: &State, k: &Kit, client: ChatClient) -> El {
     let mut words = col().grow(1.0).shrink().min_w(0.0).gap(space::HAIR).child(row_name(k, client.label())).child(status);
     let mut controls = row().gap(space::S).items_center();
     if asked.signed_out() {
-        words = words.child(ui::mono(k, sign_in_command(client)).key(format!("settings-{slug}-command")));
+        words = words.child(ui::mono(k, client.sign_in_command()).key(format!("settings-{slug}-command")));
         let copied = f.sign_in_copied.is_some_and(|(of, _)| of == client);
         controls = controls.child(ui::copy_button(k, if copied { "Copied" } else { "Copy command" }, move |s: &mut State| copy_sign_in(s, client)).key(format!("settings-{slug}-copy")));
     }
@@ -1157,7 +1148,7 @@ fn client_row(s: &State, k: &Kit, client: ChatClient) -> El {
 /// engine, runs, the judge) goes with a provider's API key.
 fn accounts(s: &State, k: &Kit) -> Vec<El> {
     let f = &s.settings;
-    let clients: Vec<El> = ChatClient::ALL.iter().map(|client| client_row(s, k, *client)).collect();
+    let clients: Vec<El> = Client::ALL.iter().map(|client| client_row(s, k, *client)).collect();
     // One block per provider, each saying what its key is for and what happens without it. A
     // provider with neither a key nor the shell's credentials says so as a warning: its models
     // fail when called, while the other provider's go on working.
@@ -1212,7 +1203,7 @@ mod tests {
     /// couldn't be asked is a problem to act on.
     #[test]
     fn a_clients_line_says_what_it_said_of_its_sign_in() {
-        let line = |status, checking| sign_in_line(&ClientSignIn { status, checking, again: false }, ChatClient::Codex);
+        let line = |status, checking| sign_in_line(&ClientSignIn { status, checking, again: false }, Client::Codex);
         assert_eq!(line(None, true), ("Checking…".to_owned(), false));
         assert_eq!(line(None, false), ("Not checked yet".to_owned(), false));
         assert_eq!(line(Some(Ok(SignIn::In { with: Some("ChatGPT".into()) })), false), ("Signed in with ChatGPT".to_owned(), false));
@@ -1220,9 +1211,9 @@ mod tests {
         assert_eq!(line(Some(Ok(SignIn::In { with: None })), true), ("Signed in".to_owned(), false));
         assert_eq!(line(Some(Ok(SignIn::Out)), false), ("Not signed in. Run this in a terminal, then check again:".to_owned(), true));
         assert_eq!(line(Some(Err("no `codex` on PATH".into())), false), ("Couldn't ask Codex: no `codex` on PATH".to_owned(), true));
-        assert_eq!(ChatClient::ALL.map(sign_in_command), ["claude auth login", "codex login"]);
+        assert_eq!(Client::ALL.map(Client::sign_in_command), ["claude auth login", "codex login"]);
         let mut f = SettingsScreen::new(&Settings::default());
-        f.sign_in_mut(ChatClient::Codex).status = Some(Ok(SignIn::Out));
-        assert!(f.sign_in(ChatClient::Codex).signed_out() && !f.sign_in(ChatClient::ClaudeCode).signed_out());
+        f.sign_in_mut(Client::Codex).status = Some(Ok(SignIn::Out));
+        assert!(f.sign_in(Client::Codex).signed_out() && !f.sign_in(Client::ClaudeCode).signed_out());
     }
 }

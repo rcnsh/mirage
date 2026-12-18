@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mirage_chat::{ClientJudge, JudgeClient};
+use mirage_chat::{Client, ClientJudge};
 use mirage_core::Environment;
 use mirage_eval::judges::{JudgeEngine, JudgeWith};
 use mirage_eval::{JudgeInput, QUESTIONS, SCORER, judge_sample, web_log};
@@ -98,7 +98,7 @@ async fn main() {
     let n: usize = flag("--n").and_then(|n| n.parse().ok()).unwrap_or(50);
 
     let env = process_env();
-    let judge: Arc<dyn Model> = match JudgeClient::of(engine) {
+    let judge: Arc<dyn Model> = match Client::of(engine) {
         Some(client) => Arc::new(ClientJudge::new(client, &mirage_home(&env), env)),
         None => Arc::new(mirage_model::Client::from_env().unwrap_or_else(|e| {
             eprintln!("{e}");

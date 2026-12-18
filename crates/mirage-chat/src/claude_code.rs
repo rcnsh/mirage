@@ -10,6 +10,10 @@
 //! Claude Code runs with a fixed setup, so a chat reads the same for whoever runs it: only the
 //! WebSearch and WebFetch tools, no MCP servers, no user or local settings (so no hooks or user
 //! memory), and an empty working directory.
+//!
+//! This is the Claude Code adapter of [`Client`]: what is Claude Code's own (its program, folder and
+//! sign-in command, how it is asked its sign-in and its models, how a verdict is run and read) is here, and a
+//! caller reaches it through [`Client::ClaudeCode`].
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -21,34 +25,27 @@ use mirage_gateway::clientenv::{Existing, client_env};
 use mirage_gateway::{Gateway, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
-use mirage_model::{ModelInfo, ModelList};
+use mirage_model::{Error, ModelInfo, ModelList, Response};
 use serde_json::{Map, Value, json};
 
-use crate::engines::{CLAUDE_CODE, Engine, OnMessage, Turn, TurnContext, TurnError};
-use crate::harness::{self, Ask, Client, Harness, Setup, SignIn};
+use crate::client::Client;
+use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
+use crate::harness::{self, Ask, Run, Setup, SignIn};
+use crate::judge::{Unread, count, reply, said};
 
 pub use crate::harness::client_url;
 
+/// The program Claude Code is, unless someone names another.
+pub const PROGRAM: &str = "claude";
 /// The folder in mirage's home that Claude Code runs in: mirage's own, and empty.
 pub const FOLDER: &str = "claude-code";
+/// The kind a turn's errors carry.
+pub const ERROR: &str = "ClaudeCodeError";
 pub const TOOLS: &str = "WebSearch,WebFetch";
 const SETTINGS: &str = r#"{"skipWebFetchPreflight": true}"#;
 
 fn error(message: impl Into<String>) -> TurnError {
-    TurnError::new(ClaudeCodeEngine::ERROR, message)
-}
-
-impl Harness for ClaudeCodeEngine {
-    const NAME: &'static str = CLAUDE_CODE;
-    const ERROR: &'static str = "ClaudeCodeError";
-
-    fn model_problem(model: &str) -> Option<String> {
-        check_model(model)
-    }
-
-    fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
-        ClaudeCodeEngine::for_gateway(handle, home)
-    }
+    TurnError::new(ERROR, message)
 }
 
 pub struct ClaudeCodeEngine {
@@ -59,13 +56,13 @@ impl ClaudeCodeEngine {
     /// An engine on `gateway`, which clients reach at `gateway_url`. Claude Code runs in `workdir`
     /// (made when needed) and the CA files it trusts are written to `ca_dir`.
     pub fn new(gateway: Arc<Gateway>, gateway_url: impl Into<String>, workdir: impl Into<PathBuf>, ca_dir: impl Into<PathBuf>) -> Self {
-        ClaudeCodeEngine { setup: Setup { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), program: "claude".into(), env: None } }
+        ClaudeCodeEngine { setup: Setup { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), program: PROGRAM.into(), env: None } }
     }
 
     /// An engine on a running gateway, with Claude Code working in `<home>/claude-code` and its CA
     /// files in `<home>/ca/clients`.
     pub fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
-        ClaudeCodeEngine { setup: Setup::for_gateway(handle, home, FOLDER, "claude") }
+        ClaudeCodeEngine { setup: Setup::for_gateway(handle, home, FOLDER, PROGRAM) }
     }
 
     /// Run this `claude` (a name on `PATH` or a path) instead of `claude`.
@@ -144,7 +141,7 @@ const MODELS_REQUEST: &str = "mirage-models";
 /// On a claude.ai login the answer is every model Claude Code offers, older ones included. Where
 /// its environment gives it an API key or an endpoint, it is only what its aliases name, since
 /// Claude Code then leaves the rest to that API; the app's picker adds the API's own list there.
-pub async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
+pub(crate) async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
     let args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"];
     let request = json!({"type": "control_request", "request_id": MODELS_REQUEST, "request": {"subtype": "initialize"}});
     let what = format!("{program} -p");
@@ -159,7 +156,7 @@ pub const SIGN_IN: &str = "claude auth login";
 /// token there is the sign-in it reports, and in `workdir`, the folder its turns run in. mirage
 /// reads no credential for it. Claude Code exits with a failure when it isn't signed in, so its
 /// answer is read whatever it exits with; one that printed no answer failed in its last words.
-pub async fn sign_in(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<SignIn, String> {
+pub(crate) async fn sign_in(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<SignIn, String> {
     let what = format!("{program} auth status");
     let answer = harness::answer(Ask { program, what: &what, args: &["auth", "status", "--json"], env, workdir, input: "", wait }).await?;
     match signed_in(&answer.stdout) {
@@ -200,7 +197,7 @@ pub fn signed_in(printed: &str) -> Result<SignIn, String> {
     Ok(SignIn::In { with })
 }
 
-/// What Claude Code printed in answer to [`models`]' request, as a picker's list: the
+/// What Claude Code printed in answer to [`Client::ask_models`]' request, as a picker's list: the
 /// `control_response` among its lines, whose `models` are each a name to pick it by (`value`: an
 /// alias such as `opus` for the newest of a family, or a full id), the model that names now
 /// (`resolvedModel`), the name Claude Code shows, and `overflow` for the older ones it lists
@@ -251,6 +248,41 @@ pub fn check_model(model: &str) -> Option<String> {
     (!claudes).then(|| format!("the Claude Code engine runs Claude models only, not '{model}'"))
 }
 
+/// What `claude` is run with for a verdict (`crate::judge`), before the model: one answer printed as JSON, its
+/// system prompt replaced with nothing, no tools, no MCP servers, project settings only (the folder has none),
+/// no session kept.
+pub const VERDICT_ARGS: [&str; 11] = ["-p", "--output-format", "json", "--system-prompt", "", "--tools", "", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"];
+
+/// The command line for a verdict by `model` (an API id), after the program.
+pub(crate) fn verdict_args(model: &str) -> Vec<String> {
+    VERDICT_ARGS.iter().map(|arg| (*arg).to_owned()).chain(["--model".to_owned(), model.to_owned()]).collect()
+}
+
+/// What `claude -p --output-format json` printed, as a reply: one JSON object with the answer in `result` and
+/// the main model's token counts in `usage`, in the API's own names. A run that failed says so in the same
+/// object (`is_error`, with the API's status when the API refused it), and its words are quoted only where
+/// they name no key or account.
+pub fn verdict_reply(printed: &str, model: &str) -> Result<Response, Unread> {
+    let client = Client::ClaudeCode;
+    let Some(result) = printed.lines().rev().filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok()).find(|v| v["type"] == "result") else { return Err(Unread::Nothing) };
+    let text = result["result"].as_str().unwrap_or_default();
+    if result["is_error"].as_bool().unwrap_or(false) {
+        let message = said(client, text);
+        return Err(Unread::Said(match result["api_error_status"].as_u64().and_then(|status| u16::try_from(status).ok()) {
+            Some(status) => Error::Api { status, kind: String::new(), message, body: String::new(), retry_after: None, should_retry: Some(false) },
+            None => Error::Config(message),
+        }));
+    }
+    let usage = &result["usage"];
+    let counted = json!({
+        "input_tokens": count(&usage["input_tokens"]),
+        "output_tokens": count(&usage["output_tokens"]),
+        "cache_creation_input_tokens": count(&usage["cache_creation_input_tokens"]),
+        "cache_read_input_tokens": count(&usage["cache_read_input_tokens"]),
+    });
+    reply(model, text, counted)
+}
+
 #[async_trait]
 impl Engine for ClaudeCodeEngine {
     fn check_model(&self, model: &str) -> Option<String> {
@@ -275,7 +307,7 @@ impl Engine for ClaudeCodeEngine {
 
         let cmd = self.command(&ctx);
         let mut reader = StreamReader::new(on_message);
-        let client = Client { name: "claude", given: &self.setup.program, program: &claude, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt };
+        let client = Run { name: PROGRAM, given: &self.setup.program, program: &claude, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt };
         let exit = harness::run(client, |event| reader.feed(event)).await.map_err(error)?;
         reader.flush();
         let mut meta = Map::new();

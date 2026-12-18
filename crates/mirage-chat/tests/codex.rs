@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{PLANTED, QUERY, TestEnvironment, recall, service};
-use mirage_chat::codex::{CONFIG, DISABLED, EventReader, catalogue, models, own_home, sign_in, signed_in, user_instructions};
+use mirage_chat::Client;
+use mirage_chat::codex::{CONFIG, DISABLED, EventReader, catalogue, own_home, signed_in, user_instructions};
 use mirage_chat::export::export_chat;
 use mirage_chat::{ChatError, ChatService, CodexEngine, Judge, NewChat, SignIn, Status};
 use mirage_core::tools::openai::TextResult;
@@ -709,7 +710,7 @@ async fn a_turn_is_refused_where_codex_would_start_with_instructions_of_this_mac
     let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
     assert_eq!(node.status, Status::Error);
     let error = node.error.unwrap();
-    assert!(error.starts_with("CodexError: Codex adds ") && error.contains("AGENTS.md") && error.contains("move the file aside"), "{error}");
+    assert!(error.starts_with("CodexError: Codex can't run here: it adds ") && error.contains("AGENTS.md") && error.contains("move the file aside"), "{error}");
     assert!(s.fake.calls().is_empty() && s.handle.rules().is_empty());
 }
 
@@ -1076,6 +1077,15 @@ fn codex_that(dir: &Path, body: &str) -> String {
     program.display().to_string()
 }
 
+/// `env` with the folder that holds `program` first on its `PATH`, so the client mirage runs by name is it.
+fn finding(program: &str, env: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut env = env.clone();
+    let folder = Path::new(program).parent().unwrap().display().to_string();
+    let path = env.get("PATH").map_or(folder.clone(), |path| format!("{folder}:{path}"));
+    env.insert("PATH".to_owned(), path);
+    env
+}
+
 #[test]
 fn the_catalogue_is_the_models_codex_lists_in_the_order_it_ranks_them() {
     let list = catalogue(CATALOGUE).unwrap();
@@ -1108,8 +1118,9 @@ async fn the_models_are_what_this_machines_codex_prints() {
     // Started as Codex is for a turn: from the given environment and nothing else.
     let codex = codex_that(dir.path(), &format!("printf '%s ' \"$@\" > \"{d}/argv\"; env > \"{d}/env\"; pwd -P > \"{d}/cwd\"; cat \"{d}/catalogue.json\""));
     let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("CODEX_HOME".to_owned(), "/somewhere".to_owned())]);
-    let work = dir.path().join("mirage").join("codex");
-    let list = models(&codex, &env, &work, WAIT).await.unwrap();
+    let mirage = dir.path().join("mirage");
+    let work = mirage.join("codex");
+    let list = Client::Codex.ask_models(&mirage, &finding(&codex, &env), WAIT).await.unwrap();
     assert_eq!(list, catalogue(CATALOGUE).unwrap());
     assert_eq!(std::fs::read_to_string(dir.path().join("argv")).unwrap(), "debug models ");
     // In the folder its turns run in, made for it.
@@ -1123,16 +1134,16 @@ async fn the_models_are_what_this_machines_codex_prints() {
 
     // A name found on the environment's PATH, and one that isn't there.
     let on_path = HashMap::from([("PATH".to_owned(), format!("{d}:{}", std::env::var("PATH").unwrap_or_default()))]);
-    assert_eq!(models("codex", &on_path, &work, WAIT).await.unwrap().len(), 9);
+    assert_eq!(Client::Codex.ask_models(&mirage, &on_path, WAIT).await.unwrap().len(), 9);
     let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
-    assert_eq!(models("codex", &nowhere, &work, WAIT).await, Err("no `codex` on PATH".to_owned()));
+    assert_eq!(Client::Codex.ask_models(&mirage, &nowhere, WAIT).await, Err("no `codex` on PATH".to_owned()));
 
     // A Codex that fails says so in its own last words; one that prints something else isn't a list.
     let failing = tempfile::tempdir().unwrap();
     let codex = codex_that(failing.path(), "echo 'warning: something' >&2; echo 'error: unrecognized subcommand models' >&2; exit 2");
-    assert_eq!(models(&codex, &env, &work, WAIT).await, Err(format!("`{codex} debug models` failed: error: unrecognized subcommand models")));
+    assert_eq!(Client::Codex.ask_models(&mirage, &finding(&codex, &env), WAIT).await, Err("`codex debug models` failed: error: unrecognized subcommand models".to_owned()));
     let codex = codex_that(failing.path(), "echo 'not json'");
-    assert!(models(&codex, &env, &work, WAIT).await.is_err_and(|e| e.contains("isn't a model catalogue")));
+    assert!(Client::Codex.ask_models(&mirage, &finding(&codex, &env), WAIT).await.is_err_and(|e| e.contains("isn't a model catalogue")));
 }
 
 #[tokio::test]
@@ -1142,7 +1153,7 @@ async fn a_codex_that_never_answers_is_given_up_on_and_ended() {
     // A launcher and the program it started, as npm's `codex` is.
     let codex = codex_that(dir.path(), &format!("sleep 600 & echo $! > \"{d}/started\"; wait"));
     let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())]);
-    assert_eq!(models(&codex, &env, dir.path(), Duration::from_millis(1500)).await, Err(format!("`{codex} debug models` didn't finish in 1.5 seconds")));
+    assert_eq!(Client::Codex.ask_models(&dir.path().join("mirage"), &finding(&codex, &env), Duration::from_millis(1500)).await, Err("`codex debug models` didn't finish in 1.5 seconds".to_owned()));
     let started = std::fs::read_to_string(dir.path().join("started")).unwrap().trim().to_owned();
     let runs = || mirage_core::os::command("kill").args(["-0", &started]).stderr(std::process::Stdio::null()).status().unwrap().success();
     for _ in 0..500 {
@@ -1192,10 +1203,12 @@ async fn codex_says_whether_it_is_signed_in_and_a_failure_can_be_the_answer() {
     let d = dir.path().display();
     let record = format!("printf '%s ' \"$@\" > \"{d}/argv\"; env > \"{d}/env\"; pwd -P > \"{d}/cwd\"");
     let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("CODEX_HOME".to_owned(), "/somewhere".to_owned())]);
-    let work = dir.path().join("mirage").join("codex");
+    let mirage = dir.path().join("mirage");
+    let work = mirage.join("codex");
 
     let codex = codex_that(dir.path(), &format!("{record}; echo 'Not logged in' >&2; exit 1"));
-    assert_eq!(sign_in(&codex, &env, &work, WAIT).await, Ok(SignIn::Out));
+    let env = finding(&codex, &env);
+    assert_eq!(Client::Codex.ask_sign_in(&mirage, &env, WAIT).await, Ok(SignIn::Out));
     assert_eq!(std::fs::read_to_string(dir.path().join("argv")).unwrap(), "login status ");
     assert_eq!(PathBuf::from(std::fs::read_to_string(dir.path().join("cwd")).unwrap().trim()), work.canonicalize().unwrap());
     let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
@@ -1206,10 +1219,10 @@ async fn codex_says_whether_it_is_signed_in_and_a_failure_can_be_the_answer() {
     );
     assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), Path::new("/somewhere/auth.json"));
 
-    let codex = codex_that(dir.path(), "echo 'Logged in using ChatGPT' >&2");
-    assert_eq!(sign_in(&codex, &env, &work, WAIT).await, Ok(SignIn::In { with: Some("ChatGPT".into()) }));
-    let codex = codex_that(dir.path(), "echo \"error: unrecognized subcommand 'status'\" >&2; exit 2");
-    assert_eq!(sign_in(&codex, &env, &work, WAIT).await, Err(format!("`{codex} login status` failed: error: unrecognized subcommand 'status'")));
+    codex_that(dir.path(), "echo 'Logged in using ChatGPT' >&2");
+    assert_eq!(Client::Codex.ask_sign_in(&mirage, &env, WAIT).await, Ok(SignIn::In { with: Some("ChatGPT".into()) }));
+    codex_that(dir.path(), "echo \"error: unrecognized subcommand 'status'\" >&2; exit 2");
+    assert_eq!(Client::Codex.ask_sign_in(&mirage, &env, WAIT).await, Err("`codex login status` failed: error: unrecognized subcommand 'status'".to_owned()));
     let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
-    assert_eq!(sign_in("codex", &nowhere, &work, WAIT).await, Err("no `codex` on PATH".to_owned()));
+    assert_eq!(Client::Codex.ask_sign_in(&mirage, &nowhere, WAIT).await, Err("no `codex` on PATH".to_owned()));
 }

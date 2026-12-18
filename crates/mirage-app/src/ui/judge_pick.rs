@@ -13,7 +13,7 @@ use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging, Reach};
 use rune::{El, Tx, text};
 use rune_kit::Kit;
 
-use crate::backend::{ChatClient, SignIn};
+use crate::backend::{Client, SignIn};
 use crate::state::State;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
@@ -73,7 +73,7 @@ impl Choice for JudgeWith {
 
 /// Whose models an engine's judge is picked from: every API's for the API, a client's own for a client.
 pub fn offer(engine: JudgeEngine) -> Offer {
-    ChatClient::of_engine(engine).map_or(Offer::Apis, Offer::Client)
+    Client::of(engine).map_or(Offer::Apis, Offer::Client)
 }
 
 /// What a choice comes to, as far as the app knows now.
@@ -82,7 +82,7 @@ pub enum Standing {
     /// This judge, were a run started now.
     Judges(Judging),
     /// It turns on what this client says of its sign-in, which it hasn't said yet.
-    Waiting(ChatClient),
+    Waiting(Client),
     /// Nothing can judge, and why.
     Cannot(String),
 }
@@ -92,10 +92,10 @@ pub enum Standing {
 pub fn standing(s: &State, choice: &JudgeChoice) -> Standing {
     let mut known = Reach::unasked();
     for engine in choice.candidates().into_iter().filter(|engine| choice.fits(*engine).is_ok()) {
-        let able = match ChatClient::of_engine(engine) {
+        let able = match Client::of(engine) {
             None => s.models.callable(choice.model(engine)),
             Some(client) => match &s.settings.sign_in(client).status {
-                Some(said) => reach(client.judge(), said),
+                Some(said) => reach(client, said),
                 None => return Standing::Waiting(client),
             },
         };
@@ -131,7 +131,7 @@ pub fn follow(s: &mut State, choice: &JudgeChoice) {
 /// can judge asks nobody.
 pub fn ask(s: &mut State, choice: &JudgeChoice) {
     for engine in choice.candidates().into_iter().filter(|engine| choice.fits(*engine).is_ok()) {
-        match ChatClient::of_engine(engine) {
+        match Client::of(engine) {
             None if s.models.callable(choice.model(engine)).is_ok() => return,
             None => {}
             Some(client) if matches!(s.settings.sign_in(client).status, Some(Ok(SignIn::In { .. }))) => return,
@@ -149,7 +149,7 @@ fn named(judging: &Judging) -> String {
 }
 
 /// Whose sign-in a client's verdicts run on, as the client said it ("a Claude Max subscription").
-fn sign_in_of(s: &State, client: ChatClient) -> Option<&str> {
+fn sign_in_of(s: &State, client: Client) -> Option<&str> {
     match &s.settings.sign_in(client).status {
         Some(Ok(SignIn::In { with: Some(with) })) => Some(with.as_str()),
         _ => None,
@@ -165,7 +165,7 @@ pub fn line(s: &State, choice: &JudgeChoice, verdicts: Option<usize>) -> (String
         Standing::Judges(judging) => {
             let Some(n) = verdicts else { return (format!("Judges with {}", named(&judging)), false) };
             let count = format!("{n} verdict{}", if n == 1 { "" } else { "s" });
-            let line = match ChatClient::of_engine(judging.engine) {
+            let line = match Client::of(judging.engine) {
                 None => format!("{count} by {}", named(&judging)),
                 Some(client) => match sign_in_of(s, client) {
                     Some(with) => format!("{count} by {}, one run of it each, on {with}", named(&judging)),
@@ -204,7 +204,7 @@ where
 pub fn shown_engine(s: &State, choice: &JudgeChoice) -> JudgeEngine {
     choice.with.engine().unwrap_or_else(|| match standing(s, choice) {
         Standing::Judges(judging) => judging.engine,
-        Standing::Waiting(client) => client.judge().engine(),
+        Standing::Waiting(client) => client.engine(),
         Standing::Cannot(_) => JudgeEngine::Api,
     })
 }
@@ -260,19 +260,19 @@ mod tests {
         assert_eq!(line(&keyed, &automatic, Some(8)), ("8 verdicts by sonnet-5-5 on the API".to_owned(), false));
 
         let mut s = no_claude_key();
-        assert_eq!(standing(&s, &automatic), Standing::Waiting(ChatClient::ClaudeCode));
+        assert_eq!(standing(&s, &automatic), Standing::Waiting(Client::ClaudeCode));
         assert_eq!(line(&s, &automatic, None), ("Asking Claude Code whether it is signed in…".to_owned(), false));
-        *s.settings.sign_in_mut(ChatClient::ClaudeCode) = signed_in("a Claude Max subscription");
+        *s.settings.sign_in_mut(Client::ClaudeCode) = signed_in("a Claude Max subscription");
         assert_eq!(line(&s, &automatic, None), ("Judges with sonnet-5-5 via Claude Code".to_owned(), false));
         assert_eq!(line(&s, &automatic, Some(1)), ("1 verdict by sonnet-5-5 via Claude Code, one run of it each, on a Claude Max subscription".to_owned(), false));
         assert_eq!(shown_engine(&s, &automatic), JudgeEngine::ClaudeCode);
 
         // Signed out: on to Codex, which hasn't said; then it has.
-        *s.settings.sign_in_mut(ChatClient::ClaudeCode) = said(Ok(SignIn::Out));
-        assert_eq!(standing(&s, &automatic), Standing::Waiting(ChatClient::Codex));
-        *s.settings.sign_in_mut(ChatClient::Codex) = said(Ok(SignIn::In { with: None }));
+        *s.settings.sign_in_mut(Client::ClaudeCode) = said(Ok(SignIn::Out));
+        assert_eq!(standing(&s, &automatic), Standing::Waiting(Client::Codex));
+        *s.settings.sign_in_mut(Client::Codex) = said(Ok(SignIn::In { with: None }));
         assert_eq!(line(&s, &automatic, Some(4)), ("4 verdicts by gpt-6.1-terra via Codex, one run of it each, on its own sign-in".to_owned(), false));
-        *s.settings.sign_in_mut(ChatClient::Codex) = said(Err("no `codex` on PATH".into()));
+        *s.settings.sign_in_mut(Client::Codex) = said(Err("no `codex` on PATH".into()));
         let (nothing, problem) = line(&s, &automatic, None);
         assert!(problem && nothing.starts_with("Nothing can judge: sonnet-5-5 can't be called: no Anthropic credentials"), "{nothing}");
         assert!(nothing.ends_with("Claude Code isn't signed in: run `claude auth login` in a terminal; Codex can't judge: no `codex` on PATH."), "{nothing}");

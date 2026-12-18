@@ -58,9 +58,9 @@ pub use chats::CHAT_CHANGED;
 use chats::make_chats;
 use command::mirage_program;
 pub use connections::{ClientSetup, CodexSetup};
-pub use engines::{ChatClient, NoList, ProviderModels};
+pub use engines::{NoList, ProviderModels};
 pub use judging::Judged;
-pub use mirage_chat::SignIn;
+pub use mirage_chat::{Client, SignIn};
 pub use outside::{ApiClient, Listen, LoginItem, MemoryLoginItem, ModelCalls, Outside};
 
 /// Which folders the engine works in, and on which settings. What it reaches outside them is its
@@ -1474,8 +1474,8 @@ mod tests {
                 Provider::OpenAi => Ok(ModelCalls::to(subject.clone())),
             }
         });
-        let asked: Arc<Mutex<Vec<ChatClient>>> = Arc::default();
-        let signed_in = Arc::new(Mutex::new(vec![ChatClient::Codex]));
+        let asked: Arc<Mutex<Vec<Client>>> = Arc::default();
+        let signed_in = Arc::new(Mutex::new(vec![Client::Codex]));
         let client_sign_in: super::outside::ClientSignIn = Arc::new({
             let (asked, signed_in) = (asked.clone(), signed_in.clone());
             move |client, _, _| {
@@ -1486,13 +1486,13 @@ mod tests {
         });
         let client_judge: super::outside::ClientJudges = Arc::new({
             let verdicts = verdicts.clone();
-            move |client, _, _| Arc::new(ThroughClient(verdicts.clone(), if client == ChatClient::Codex { mirage_model::Origin::Codex } else { mirage_model::Origin::ClaudeCode }))
+            move |client, _, _| Arc::new(ThroughClient(verdicts.clone(), if client == Client::Codex { mirage_model::Origin::Codex } else { mirage_model::Origin::ClaudeCode }))
         });
         let b = with_recall(home.path(), repo.path(), &recall, Outside { models, client_sign_in, client_judge, ..offline() });
 
         let job = run_recall_judged(&b, "gpt-6-luna", JudgeChoice::default());
         assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
-        assert_eq!(*asked.lock().unwrap(), [ChatClient::ClaudeCode, ChatClient::Codex], "each client asked once, in order, since the API couldn't judge");
+        assert_eq!(*asked.lock().unwrap(), [Client::ClaudeCode, Client::Codex], "each client asked once, in order, since the API couldn't judge");
         assert_eq!((subject.calls.load(Ordering::SeqCst), verdicts.calls.load(Ordering::SeqCst)), (2, 2), "the subject's turns on its API, the verdicts through the client");
         let jobs::JobSpec::Run(spec) = &job.spec else { panic!("a run") };
         assert_eq!((spec.judge.as_str(), spec.judge_engine), ("gpt-6.1-terra", mirage_eval::judges::JudgeEngine::Codex), "the judge it settled on, not the setting");
@@ -1552,7 +1552,7 @@ mod tests {
         let verdicts = Answering::new("http://unused.test");
         let models: Models = Arc::new(|_, _, _| Err(NO_KEY.to_owned()));
         let client_sign_in: super::outside::ClientSignIn = Arc::new(|client, _, _| {
-            let said = if client == ChatClient::ClaudeCode { SignIn::In { with: Some("a Claude Max subscription".into()) } } else { SignIn::Out };
+            let said = if client == Client::ClaudeCode { SignIn::In { with: Some("a Claude Max subscription".into()) } } else { SignIn::Out };
             Box::pin(async move { Ok(said) })
         });
         let client_judge: super::outside::ClientJudges = Arc::new({
@@ -1686,7 +1686,7 @@ mod tests {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let codex = ModelList::in_order(vec![ModelInfo::new("gpt-6.3-astra", "GPT-6.3-Astra", None).of(Provider::OpenAi), ModelInfo::new("gpt-6-luna", "GPT-6-Luna", None).of(Provider::OpenAi)]);
         let claude = ModelList::in_order(vec![ModelInfo::new("claude-opus-5-5", "Opus 5.5", None)]);
-        type Asked = Vec<(ChatClient, PathBuf, HashMap<String, String>)>;
+        type Asked = Vec<(Client, PathBuf, HashMap<String, String>)>;
         let asked: Arc<Mutex<Asked>> = Arc::default();
         let installed: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
         let client_models: super::outside::ClientModels = Arc::new({
@@ -1695,27 +1695,23 @@ mod tests {
                 asked.lock().unwrap().push((client, home.to_path_buf(), env));
                 let answer = match (*installed.lock().unwrap(), client) {
                     (false, _) => Err("not installed".to_owned()),
-                    (true, ChatClient::Codex) => Ok(codex.clone()),
-                    (true, ChatClient::ClaudeCode) => Ok(claude.clone()),
+                    (true, Client::Codex) => Ok(codex.clone()),
+                    (true, Client::ClaudeCode) => Ok(claude.clone()),
                 };
                 Box::pin(async move { answer })
             }
         });
         let models: Models = Arc::new(|_, _, _| Err("no credentials".to_owned()));
         let b = start(home.path(), repo.path(), Outside { models, client_models, ..offline() });
-        assert_eq!(b.client_models(ChatClient::Codex), Ok(ProviderModels { provider: Provider::OpenAi, source: "Codex".into(), list: Ok(codex) }));
-        assert_eq!(b.client_models(ChatClient::ClaudeCode), Ok(ProviderModels { provider: Provider::Anthropic, source: "Claude Code".into(), list: Ok(claude) }));
+        assert_eq!(b.client_models(Client::Codex), Ok(ProviderModels { provider: Provider::OpenAi, source: "Codex".into(), list: Ok(codex) }));
+        assert_eq!(b.client_models(Client::ClaudeCode), Ok(ProviderModels { provider: Provider::Anthropic, source: "Claude Code".into(), list: Ok(claude) }));
         let (mirage, env) = (b.home().to_path_buf(), (*b.env()).clone());
-        assert_eq!(
-            asked.lock().unwrap()[..],
-            [(ChatClient::Codex, mirage.clone(), env.clone()), (ChatClient::ClaudeCode, mirage, env)],
-            "each is run in mirage's home and started from what its turn is"
-        );
-        for client in ChatClient::ALL {
+        assert_eq!(asked.lock().unwrap()[..], [(Client::Codex, mirage.clone(), env.clone()), (Client::ClaudeCode, mirage, env)], "each is run in mirage's home and started from what its turn is");
+        for client in Client::ALL {
             assert_eq!(b.client_models(client).unwrap().client(), Some(client), "a client's list says whose it is");
         }
         *installed.lock().unwrap() = false;
-        assert_eq!(b.client_models(ChatClient::Codex).map(|codex| codex.list), Ok(Err(NoList::Failed("not installed".into()))));
+        assert_eq!(b.client_models(Client::Codex).map(|codex| codex.list), Ok(Err(NoList::Failed("not installed".into()))));
         assert!(b.models().unwrap().iter().all(|p| p.client().is_none() && !matches!(p.list, Err(NoList::Failed(_)))), "the providers' lists are their own");
         b.shutdown();
     }

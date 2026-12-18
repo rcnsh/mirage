@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mirage_app::app::view;
-use mirage_app::backend::{Backend, ChatClient, Listen, MemoryLoginItem, ModelCalls, Options, Outside};
+use mirage_app::backend::{Backend, Client, Listen, MemoryLoginItem, ModelCalls, Options, Outside};
 use mirage_app::bridge::{Bridge, Held, Update};
 use mirage_app::scenes::SCENES;
 use mirage_app::screens::{chat, connections, environments, settings};
@@ -1138,12 +1138,12 @@ fn the_model_list_comes_from_the_engines_outside_not_the_environment() {
 /// was asked, and what it says.
 #[derive(Clone, Default)]
 struct FakeClients {
-    asked: Arc<Mutex<Vec<ChatClient>>>,
+    asked: Arc<Mutex<Vec<Client>>>,
     /// What each lists; a client with no entry isn't installed.
     lists: Arc<Mutex<HashMap<&'static str, Vec<&'static str>>>>,
     /// Each asking of a client whether it is signed in, and what each says; one with no entry
     /// isn't installed.
-    sign_ins_asked: Arc<Mutex<Vec<ChatClient>>>,
+    sign_ins_asked: Arc<Mutex<Vec<Client>>>,
     sign_ins: Arc<Mutex<HashMap<&'static str, mirage_app::backend::SignIn>>>,
 }
 
@@ -1168,21 +1168,21 @@ impl FakeClients {
     }
 
     /// What `client` says of its sign-in from here on.
-    fn sign_in(&self, client: ChatClient, said: mirage_app::backend::SignIn) {
+    fn sign_in(&self, client: Client, said: mirage_app::backend::SignIn) {
         self.sign_ins.lock().unwrap().insert(client.label(), said);
     }
 
     /// How often each client was asked whether it is signed in.
     fn sign_ins_asked(&self) -> [usize; 2] {
-        ChatClient::ALL.map(|client| self.sign_ins_asked.lock().unwrap().iter().filter(|asked| **asked == client).count())
+        Client::ALL.map(|client| self.sign_ins_asked.lock().unwrap().iter().filter(|asked| **asked == client).count())
     }
 
     /// How often `client` was asked for its models.
-    fn asked(&self, client: ChatClient) -> usize {
+    fn asked(&self, client: Client) -> usize {
         self.asked.lock().unwrap().iter().filter(|asked| **asked == client).count()
     }
 
-    fn list(&self, client: ChatClient, models: &[&'static str]) {
+    fn list(&self, client: Client, models: &[&'static str]) {
         self.lists.lock().unwrap().insert(client.label(), models.to_vec());
     }
 }
@@ -1198,7 +1198,7 @@ fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
     use mirage_model::Provider;
     const WHY: &str = "no Anthropic credentials: save an Anthropic API key in Settings › Accounts";
     let clients = FakeClients::default();
-    for client in ChatClient::ALL {
+    for client in Client::ALL {
         clients.sign_in(client, SignIn::Out);
     }
     let scripted: Arc<dyn mirage_model::Model> = Arc::new(mirage_model::ScriptedModel::default());
@@ -1227,7 +1227,7 @@ fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
     assert!(refused.starts_with("nothing can judge: ") && refused.ends_with("Codex isn't signed in: run `codex login` in a terminal"), "{refused}");
 
     // Signed in, in a terminal: the sheet hears of it on its own.
-    clients.sign_in(ChatClient::ClaudeCode, SignIn::In { with: Some("a Claude Max subscription".into()) });
+    clients.sign_in(Client::ClaudeCode, SignIn::In { with: Some("a Claude Max subscription".into()) });
     for _ in 0..12 {
         tick(&mut app);
     }
@@ -1247,24 +1247,24 @@ fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
 fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
     use mirage_app::ui::model_picker;
     let clients = FakeClients::default();
-    clients.list(ChatClient::Codex, &["gpt-6.3-astra", "gpt-6-luna"]);
-    clients.list(ChatClient::ClaudeCode, &["claude-opus-5-5"]);
+    clients.list(Client::Codex, &["gpt-6.3-astra", "gpt-6-luna"]);
+    clients.list(Client::ClaudeCode, &["claude-opus-5-5"]);
     let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
-    let asked = |clients: &FakeClients| ChatClient::ALL.map(|client| clients.asked(client));
+    let asked = |clients: &FakeClients| Client::ALL.map(|client| clients.asked(client));
     assert_eq!(asked(&clients), [1, 1], "opening Chat asks each");
-    let listed = |app: &App, client: ChatClient| app.rt.state.models.client(client).list.as_ref().map(|c| c.list.as_ref().map(|l| l.len()).map_err(|e| e.why().to_owned()));
-    assert_eq!((listed(&app, ChatClient::Codex), listed(&app, ChatClient::ClaudeCode)), (Some(Ok(2)), Some(Ok(1))));
+    let listed = |app: &App, client: Client| app.rt.state.models.client(client).list.as_ref().map(|c| c.list.as_ref().map(|l| l.len()).map_err(|e| e.why().to_owned()));
+    assert_eq!((listed(&app, Client::Codex), listed(&app, Client::ClaudeCode)), (Some(Ok(2)), Some(Ok(1))));
     // Asked again while the first asking waits: it isn't started twice. It is asked once more
     // when the first answers, however often it was asked meanwhile, since that answer may be
     // from before the reason for asking again (the login shell's environment arriving).
     app.act(|s| s.enter(Screen::Chat));
     let waiting = app.held.len();
     app.act(|s| s.enter(Screen::Chat));
-    app.act(|s| model_picker::load_client(s, ChatClient::Codex));
+    app.act(|s| model_picker::load_client(s, Client::Codex));
     assert_eq!(app.held.len(), waiting + 2, "the chat list and the providers' lists again, and no second asking of a client");
     app.run_all();
     assert_eq!(asked(&clients), [3, 3]);
-    assert!(ChatClient::ALL.iter().all(|client| !app.rt.state.models.client(*client).loading && !app.rt.state.models.client(*client).again));
+    assert!(Client::ALL.iter().all(|client| !app.rt.state.models.client(*client).loading && !app.rt.state.models.client(*client).again));
     // The providers' lists asked again (a failed one retried, a key saved), Settings and the Run
     // sheet opened: none of them runs a client.
     app.act(model_picker::load);
@@ -1289,9 +1289,9 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     use mirage_app::backend::SignIn;
     use mirage_app::screens::settings::{self, Tab};
     let clients = FakeClients::default();
-    clients.list(ChatClient::Codex, &["gpt-6-luna"]);
-    clients.sign_in(ChatClient::ClaudeCode, SignIn::In { with: Some("a Claude Max subscription".into()) });
-    clients.sign_in(ChatClient::Codex, SignIn::Out);
+    clients.list(Client::Codex, &["gpt-6-luna"]);
+    clients.sign_in(Client::ClaudeCode, SignIn::In { with: Some("a Claude Max subscription".into()) });
+    clients.sign_in(Client::Codex, SignIn::Out);
     let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Settings);
     assert_eq!(clients.sign_ins_asked(), [0, 0], "another tab shows: no client is run");
     let said = |app: &App, key: &str| app.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text);
@@ -1338,7 +1338,7 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     let texts = settled(&mut app);
     assert!(texts.iter().any(|t| t == "1 OpenAI model from Codex") && texts.iter().any(|t| t == "Codex isn't signed in: run codex login in a terminal"), "{texts:?}");
     // Signed in from a terminal since: the dialog opened again asks again, and the line goes.
-    clients.sign_in(ChatClient::Codex, SignIn::In { with: Some("ChatGPT".into()) });
+    clients.sign_in(Client::Codex, SignIn::In { with: Some("ChatGPT".into()) });
     let before = clients.sign_ins_asked();
     app.click("new-chat-cancel");
     app.click("chat-new");
@@ -1360,7 +1360,7 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     assert_eq!(clients.sign_ins_asked(), [before[0] + 1, before[1] + 1]);
     assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("Signed in with ChatGPT"));
     assert!(app.rt.find("settings-codex-copy").is_none());
-    clients.sign_ins.lock().unwrap().remove(ChatClient::ClaudeCode.label());
+    clients.sign_ins.lock().unwrap().remove(Client::ClaudeCode.label());
     app.click("settings-claude-code-check");
     app.run_all();
     assert_eq!(clients.sign_ins_asked(), [before[0] + 2, before[1] + 1]);
@@ -1373,7 +1373,7 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
 #[test]
 fn a_claude_code_chat_is_picked_from_claude_codes_models_whatever_mirages_credentials() {
     let clients = FakeClients::default();
-    clients.list(ChatClient::ClaudeCode, &["claude-opus-5-5", "claude-sonnet-5-5"]);
+    clients.list(Client::ClaudeCode, &["claude-opus-5-5", "claude-sonnet-5-5"]);
     let models: mirage_app::backend::outside::Models = Arc::new(|provider, _, _| Err(provider.no_credentials().to_owned()));
     let mut app = App::on(Outside { models, ..clients.outside() }, Settings::default(), (1280.0, 800.0), Screen::Chat);
     // The texts once a change of engine has settled: the lines it replaced fade out first.
@@ -1402,7 +1402,7 @@ fn a_claude_code_chat_is_picked_from_claude_codes_models_whatever_mirages_creden
 fn a_new_chats_model_is_one_its_engine_runs_and_a_typed_one_stays() {
     use rune::{Key, KeyEvent, Mods};
     let clients = FakeClients::default();
-    let codex = |clients: &FakeClients| clients.asked(ChatClient::Codex);
+    let codex = |clients: &FakeClients| clients.asked(Client::Codex);
     let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
     // No Codex yet: the dialog on Codex keeps the model it had, there being none to offer.
     app.click("chat-new");
@@ -1412,7 +1412,7 @@ fn a_new_chats_model_is_one_its_engine_runs_and_a_typed_one_stays() {
     assert_eq!(app.rt.state.chat.new_model.model, "sonnet-5-5");
     app.click("new-chat-cancel");
     // Codex is installed, and its list lands while the dialog is closed.
-    clients.list(ChatClient::Codex, &["gpt-6.3-astra", "gpt-6-luna"]);
+    clients.list(Client::Codex, &["gpt-6.3-astra", "gpt-6-luna"]);
     app.act(|s| s.enter(Screen::Settings));
     app.act(|s| s.enter(Screen::Chat));
     app.run_all();

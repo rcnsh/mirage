@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::backend::gateway::{GatewayFailure, GatewayInfo, Phase};
 use crate::backend::jobs::{JobSpec, JobStatus, RunSpec};
-use crate::backend::{ChatClient, CodexSetup, ProviderModels};
+use crate::backend::{Client, CodexSetup, ProviderModels};
 use crate::bridge::StreamState;
 use crate::model::*;
 use crate::screens;
@@ -304,7 +304,7 @@ fn claude_code_models() -> ProviderModels {
     let named = |(id, name): &(&str, &str)| ModelInfo::new(id, name, None);
     let latest = [("claude-opus-5-5", "Opus 5.5"), ("claude-fable-5-2", "Fable 5.2"), ("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-haiku-5-5", "Haiku 5.5")];
     let older = [("claude-sonnet-5", "Sonnet 5"), ("claude-opus-5", "Opus 5"), ("claude-opus-4-8", "Opus 4.8")];
-    ProviderModels::of(ChatClient::ClaudeCode, Ok(ModelList { latest: latest.iter().map(named).collect(), older: older.iter().map(named).collect() }))
+    ProviderModels::of(Client::ClaudeCode, Ok(ModelList { latest: latest.iter().map(named).collect(), older: older.iter().map(named).collect() }))
 }
 
 /// The models Codex offers, in the order its catalogue ranks them.
@@ -312,7 +312,7 @@ fn codex_models() -> ProviderModels {
     use mirage_model::{ModelInfo, ModelList, Provider};
     let gpt = |id: &str, name: &str| ModelInfo::new(id, name, None).of(Provider::OpenAi);
     ProviderModels::of(
-        ChatClient::Codex,
+        Client::Codex,
         Ok(ModelList::in_order(vec![
             gpt("gpt-6.3-astra", "GPT-6.3-Astra"),
             gpt("gpt-6.2-astra", "GPT-6.2-Astra"),
@@ -1109,11 +1109,11 @@ fn settings_models(s: &mut State) {
 
 /// Accounts with one client signed in and one not, which shows the command that signs it in.
 fn settings_accounts(s: &mut State) {
-    use crate::backend::{ChatClient, SignIn};
+    use crate::backend::{Client, SignIn};
     settings(s);
     s.settings.tab = Tab::Accounts;
-    s.settings.sign_in_mut(ChatClient::ClaudeCode).status = Some(Ok(SignIn::In { with: Some("a Claude Max subscription".into()) }));
-    s.settings.sign_in_mut(ChatClient::Codex).status = Some(Ok(SignIn::Out));
+    s.settings.sign_in_mut(Client::ClaudeCode).status = Some(Ok(SignIn::In { with: Some("a Claude Max subscription".into()) }));
+    s.settings.sign_in_mut(Client::Codex).status = Some(Ok(SignIn::Out));
 }
 
 fn about(s: &mut State) {

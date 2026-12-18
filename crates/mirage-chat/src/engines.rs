@@ -23,7 +23,7 @@ use serde_json::{Map, Value};
 /// name a run's provenance gives the same turn.
 pub use mirage_eval::turn::DIRECT;
 /// The engine name of [`crate::ClaudeCodeEngine`].
-pub const CLAUDE_CODE: &str = "claude-code";
+pub const CLAUDE_CODE: &str = crate::Client::ClaudeCode.name();
 
 /// Hears each message of a turn as it is added: an assistant message, or one tool result.
 pub type OnMessage<'a> = &'a (dyn Fn(ChatMessage) + Send + Sync);

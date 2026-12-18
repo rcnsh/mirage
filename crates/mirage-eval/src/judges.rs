@@ -41,8 +41,9 @@ impl JudgeEngine {
     /// judge's prompt, so a machine with a key is judged as it always was whatever is signed in beside it.
     pub const ALL: [JudgeEngine; 3] = [JudgeEngine::Api, JudgeEngine::ClaudeCode, JudgeEngine::Codex];
 
-    /// The engine as a setting and a flag spell it: `api`, `claude-code`, `codex`.
-    pub fn as_str(self) -> &'static str {
+    /// The engine as a setting and a flag spell it: `api`, `claude-code`, `codex`. A client's is also the name its
+    /// chat engine is recorded by (`mirage_chat::Client::name`).
+    pub const fn as_str(self) -> &'static str {
         match self {
             JudgeEngine::Api => "api",
             JudgeEngine::ClaudeCode => "claude-code",
@@ -90,11 +91,7 @@ impl JudgeEngine {
     /// the API for everything else (`direct`, a log from before provenance).
     pub fn subject_of_log(log: &EvalLog) -> JudgeEngine {
         let engine = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).and_then(|p| p.get("engine")).and_then(Value::as_str);
-        match engine {
-            Some("claude-code") => JudgeEngine::ClaudeCode,
-            Some("codex") => JudgeEngine::Codex,
-            _ => JudgeEngine::Api,
-        }
+        JudgeEngine::ALL.into_iter().find(|kind| *kind != JudgeEngine::Api && Some(kind.as_str()) == engine).unwrap_or(JudgeEngine::Api)
     }
 
     /// The engine that judged `log`, as its provenance says where the judge's calls went: a client where it

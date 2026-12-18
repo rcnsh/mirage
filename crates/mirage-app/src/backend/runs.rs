@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use mirage_chat::EngineSubject;
+use mirage_chat::{Client, EngineSubject};
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
 use mirage_eval::judges::JudgeEngine;
@@ -16,7 +16,6 @@ use mirage_gateway::clientenv::Shell;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::engines::ChatClient;
 use super::jobs::{self, JobInfo, JobRequest, JobSpec, JobStatus, RunSpec, Tail};
 use super::{Backend, Judged, err, read};
 use crate::settings;
@@ -140,8 +139,8 @@ impl Backend {
     fn run_clients(&self, models: &[String], engines: &[JudgeEngine]) -> Result<RunClients, String> {
         let mut clients = Vec::new();
         for (model, engine) in models.iter().zip(engines) {
-            let Some(client) = ChatClient::of_engine(*engine) else { continue };
-            let (holder, ready) = self.0.clients.engine(engine.as_str()).ok_or_else(|| format!("no {} engine", client.label()))?;
+            let Some(client) = Client::of(*engine) else { continue };
+            let (holder, ready) = self.0.clients.engine(client);
             if !ready {
                 return Err(format!(
                     "{model} runs through {}, whose turns go through the gateway, and the gateway isn't running: resume it from {}, or fix its ports in Settings",
@@ -149,7 +148,7 @@ impl Backend {
                     crate::tray::TRAY
                 ));
             }
-            clients.push((model.clone(), Arc::new(EngineSubject::new(holder, *engine)) as Arc<dyn ClientSubject>));
+            clients.push((model.clone(), Arc::new(EngineSubject::new(holder, client)) as Arc<dyn ClientSubject>));
         }
         Ok(clients)
     }

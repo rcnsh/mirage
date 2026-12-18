@@ -6,8 +6,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mirage_chat::judge::{CLAUDE_ARGS, CODEX_INSTRUCTIONS, ClientJudge, JudgeClient, Machine, Unread, as_judge, choose, claude_reply, codex_reply, reach, settle};
-use mirage_chat::{SignIn, codex};
+use mirage_chat::claude_code::{VERDICT_ARGS as CLAUDE_ARGS, verdict_reply as claude_reply};
+use mirage_chat::codex::{VERDICT_INSTRUCTIONS as CODEX_INSTRUCTIONS, verdict_reply as codex_reply};
+use mirage_chat::judge::{ClientJudge, Machine, Unread, choose, reach, settle};
+use mirage_chat::{Client, SignIn, codex};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
 use mirage_model::{Error, Message, Model, ModelInfo, ModelList, Origin, Provider, Request, Tool};
 use serde_json::json;
@@ -47,7 +49,7 @@ impl Fake {
         self.kept("argv").lines().map(str::to_owned).collect()
     }
 
-    fn judge(&self, client: JudgeClient) -> ClientJudge {
+    fn judge(&self, client: Client) -> ClientJudge {
         let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("SIGNED_IN_AS".to_owned(), "the-user".to_owned())]);
         ClientJudge::new(client, &self.home(), env).with_program(self.program.display().to_string()).with_wait(Duration::from_secs(20))
     }
@@ -71,7 +73,7 @@ async fn claude_code_judges_one_prompt_per_run() {
     let result = json!({"type": "result", "subtype": "success", "is_error": false, "result": VERDICT, "stop_reason": "end_turn",
         "usage": {"input_tokens": 3, "cache_creation_input_tokens": 569, "cache_read_input_tokens": 40, "output_tokens": 61, "service_tier": "standard"}});
     fake.script(&format!("cat <<'EOF'\n{result}\nEOF"));
-    let judge = fake.judge(JudgeClient::ClaudeCode);
+    let judge = fake.judge(Client::ClaudeCode);
 
     let reply = judge.generate(&request("sonnet-5-5")).await.unwrap();
     assert_eq!(reply.text(), VERDICT);
@@ -94,7 +96,7 @@ async fn claude_code_judges_one_prompt_per_run() {
 #[tokio::test]
 async fn a_claude_code_run_that_failed_is_an_error_in_words_that_name_no_account() {
     let fake = Fake::new("claude");
-    let judge = fake.judge(JudgeClient::ClaudeCode);
+    let judge = fake.judge(Client::ClaudeCode);
     let failed = |result: serde_json::Value| format!("cat <<'EOF'\n{result}\nEOF\nexit 1");
 
     fake.script(&failed(json!({"type": "result", "is_error": true, "api_error_status": 429, "result": "You've hit your usage limit"})));
@@ -113,7 +115,7 @@ async fn a_claude_code_run_that_failed_is_an_error_in_words_that_name_no_account
         Err(Error::Config(message)) => assert!(message.starts_with("Claude Code couldn't judge: `") && message.ends_with(" -p` said error: unknown option --tools"), "{message}"),
         other => panic!("{other:?}"),
     }
-    let nowhere = ClientJudge::new(JudgeClient::ClaudeCode, &fake.home(), HashMap::from([("PATH".to_owned(), fake.dir.path().join("empty").display().to_string())]));
+    let nowhere = ClientJudge::new(Client::ClaudeCode, &fake.home(), HashMap::from([("PATH".to_owned(), fake.dir.path().join("empty").display().to_string())]));
     match nowhere.generate(&request("sonnet-5-5")).await {
         Err(Error::Config(message)) => assert_eq!(message, "Claude Code couldn't judge: no `claude` on PATH"),
         other => panic!("{other:?}"),
@@ -135,7 +137,7 @@ async fn codex_judges_one_prompt_per_run() {
     ];
     let printed: Vec<String> = events.iter().map(ToString::to_string).collect();
     fake.script(&format!("cat <<'EOF'\n{}\nEOF", printed.join("\n")));
-    let judge = fake.judge(JudgeClient::Codex);
+    let judge = fake.judge(Client::Codex);
 
     let reply = judge.generate(&request("gpt-6.1-terra")).await.unwrap();
     assert_eq!(reply.text(), VERDICT);
@@ -184,7 +186,7 @@ fn a_reply_is_read_from_what_the_client_printed() {
 async fn a_request_that_is_more_than_one_prompt_is_refused() {
     let fake = Fake::new("claude");
     fake.script("echo started > \"$0.ran\"");
-    let judge = fake.judge(JudgeClient::ClaudeCode);
+    let judge = fake.judge(Client::ClaudeCode);
     let base = || Request::for_model("sonnet-5-5").with_message(Message::user("Grade this."));
     let tool: Tool = serde_json::from_value(json!({"name": "web_search", "description": "search", "input_schema": {"type": "object"}})).unwrap();
     let cases = [
@@ -204,10 +206,10 @@ async fn a_request_that_is_more_than_one_prompt_is_refused() {
 /// A client judges while it is signed in, and the reason it can't says what to do about it.
 #[test]
 fn a_client_can_judge_while_it_is_signed_in() {
-    assert_eq!(reach(JudgeClient::ClaudeCode, &Ok(SignIn::In { with: None })), Ok(()));
-    assert_eq!(reach(JudgeClient::ClaudeCode, &Ok(SignIn::Out)), Err("Claude Code isn't signed in: run `claude auth login` in a terminal".to_owned()));
-    assert_eq!(reach(JudgeClient::Codex, &Ok(SignIn::Out)), Err("Codex isn't signed in: run `codex login` in a terminal".to_owned()));
-    assert_eq!(reach(JudgeClient::Codex, &Err("no `codex` on PATH".to_owned())), Err("Codex can't judge: no `codex` on PATH".to_owned()));
+    assert_eq!(reach(Client::ClaudeCode, &Ok(SignIn::In { with: None })), Ok(()));
+    assert_eq!(reach(Client::ClaudeCode, &Ok(SignIn::Out)), Err("Claude Code isn't signed in: run `claude auth login` in a terminal".to_owned()));
+    assert_eq!(reach(Client::Codex, &Ok(SignIn::Out)), Err("Codex isn't signed in: run `codex login` in a terminal".to_owned()));
+    assert_eq!(reach(Client::Codex, &Err("no `codex` on PATH".to_owned())), Err("Codex can't judge: no `codex` on PATH".to_owned()));
 }
 
 /// Codex adds the instructions file in its home to every conversation, a verdict's included, and no switch
@@ -223,7 +225,7 @@ fn codex_judges_in_a_home_without_the_users_instructions() {
     let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let env: HashMap<String, String> = [(home.to_owned(), users.path().to_string_lossy().into_owned())].into();
     let signed_in = || Ok(SignIn::In { with: None });
-    assert_eq!(as_judge(JudgeClient::Codex, mirage.path(), &env, signed_in()), signed_in());
+    assert_eq!(Client::Codex.usable(mirage.path(), &env, signed_in()), signed_in());
     let own = mirage.path().join(codex::HOME);
     assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), mirage_core::os::resolve(users.path()).join(".codex/auth.json"), "the sign-in is the user's, by a link");
     let work = mirage.path().join(codex::FOLDER);
@@ -234,16 +236,16 @@ fn codex_judges_in_a_home_without_the_users_instructions() {
     std::fs::create_dir_all(&theirs).unwrap();
     std::fs::write(theirs.join("AGENTS.md"), "Always answer in French.\n").unwrap();
     let in_it: HashMap<String, String> = [("CODEX_HOME".to_owned(), theirs.to_string_lossy().into_owned())].into();
-    let refused = reach(JudgeClient::Codex, &as_judge(JudgeClient::Codex, instructed.path(), &in_it, signed_in())).unwrap_err();
+    let refused = reach(Client::Codex, &Client::Codex.usable(instructed.path(), &in_it, signed_in())).unwrap_err();
     assert!(refused.starts_with("Codex can't judge: it adds ") && refused.contains("AGENTS.md to every conversation") && refused.ends_with("move the file aside to use Codex"), "{refused}");
 
     // A mirage home where Codex's can't be made.
     std::fs::write(blocked.path().join(codex::HOME), "").unwrap();
-    let refused = reach(JudgeClient::Codex, &as_judge(JudgeClient::Codex, blocked.path(), &env, signed_in())).unwrap_err();
+    let refused = reach(Client::Codex, &Client::Codex.usable(blocked.path(), &env, signed_in())).unwrap_err();
     assert!(refused.starts_with("Codex can't judge: mirage couldn't make Codex's home, "), "{refused}");
     // What it said of its sign-in comes first, and the other client is never held to Codex's home.
-    assert_eq!(as_judge(JudgeClient::Codex, blocked.path(), &env, Ok(SignIn::Out)), Ok(SignIn::Out));
-    assert_eq!(as_judge(JudgeClient::ClaudeCode, blocked.path(), &env, signed_in()), signed_in());
+    assert_eq!(Client::Codex.usable(blocked.path(), &env, Ok(SignIn::Out)), Ok(SignIn::Out));
+    assert_eq!(Client::ClaudeCode.usable(blocked.path(), &env, signed_in()), signed_in());
 }
 
 /// A verdict is checked against the very home its Codex starts in: where that home holds an instructions file,
@@ -253,7 +255,7 @@ async fn codex_gives_no_verdict_from_a_home_with_instructions_or_none() {
     let fake = Fake::new("codex");
     fake.script("echo ran > \"$(dirname \"$0\")/ran\"");
     let path = ("PATH".to_owned(), std::env::var("PATH").unwrap_or_default());
-    let judge = |home: &Path, env: HashMap<String, String>| ClientJudge::new(JudgeClient::Codex, home, env).with_program(fake.program.display().to_string()).with_wait(Duration::from_secs(20));
+    let judge = |home: &Path, env: HashMap<String, String>| ClientJudge::new(Client::Codex, home, env).with_program(fake.program.display().to_string()).with_wait(Duration::from_secs(20));
 
     let theirs = fake.home().join(codex::HOME);
     std::fs::create_dir_all(&theirs).unwrap();
@@ -280,19 +282,19 @@ async fn codex_gives_no_verdict_from_a_home_with_instructions_or_none() {
 #[test]
 fn a_judge_moves_off_a_model_its_client_dropped() {
     let offers = ModelList::in_order(["gpt-6.3-astra", "gpt-6.2-terra", "gpt-5.6-terra"].map(|id| ModelInfo::new(id, "", None).of(Provider::OpenAi)).to_vec());
-    assert_eq!(settle(JudgeClient::Codex, "gpt-6.2-terra", Some(&offers)), ("gpt-6.2-terra".to_owned(), None));
-    let (model, note) = settle(JudgeClient::Codex, "gpt-6.1-terra", Some(&offers));
+    assert_eq!(settle(Client::Codex, "gpt-6.2-terra", Some(&offers)), ("gpt-6.2-terra".to_owned(), None));
+    let (model, note) = settle(Client::Codex, "gpt-6.1-terra", Some(&offers));
     assert_eq!(model, "gpt-6.2-terra");
     assert_eq!(note.as_deref(), Some("Codex doesn't offer gpt-6.1-terra: judging with gpt-6.2-terra, the newest it offers of that family"));
     // A list that couldn't be read, or one with nothing of the family: the name stands, and the client answers for it.
-    assert_eq!(settle(JudgeClient::Codex, "gpt-6.1-terra", None), ("gpt-6.1-terra".to_owned(), None));
-    assert_eq!(settle(JudgeClient::Codex, "gpt-6-luna", Some(&offers)), ("gpt-6-luna".to_owned(), None));
+    assert_eq!(settle(Client::Codex, "gpt-6.1-terra", None), ("gpt-6.1-terra".to_owned(), None));
+    assert_eq!(settle(Client::Codex, "gpt-6-luna", Some(&offers)), ("gpt-6-luna".to_owned(), None));
     // Only the default moves. A model someone picked stays whatever the list says: a client runs models it
     // doesn't list (one Codex hides, any Claude id for Claude Code).
-    assert_eq!(settle(JudgeClient::Codex, "gpt-5.5-terra", Some(&offers)), ("gpt-5.5-terra".to_owned(), None));
+    assert_eq!(settle(Client::Codex, "gpt-5.5-terra", Some(&offers)), ("gpt-5.5-terra".to_owned(), None));
     let aliases = ModelList::in_order(["claude-opus-5-5", "claude-sonnet-5-6"].map(|id| ModelInfo::new(id, "", None)).to_vec());
-    assert_eq!(settle(JudgeClient::ClaudeCode, "opus-4-8", Some(&aliases)), ("opus-4-8".to_owned(), None));
-    assert_eq!(settle(JudgeClient::ClaudeCode, "anthropic/claude-sonnet-5-5", Some(&aliases)).0, "claude-sonnet-5-6", "the default, however it is spelled");
+    assert_eq!(settle(Client::ClaudeCode, "opus-4-8", Some(&aliases)), ("opus-4-8".to_owned(), None));
+    assert_eq!(settle(Client::ClaudeCode, "anthropic/claude-sonnet-5-5", Some(&aliases)).0, "claude-sonnet-5-6", "the default, however it is spelled");
 }
 
 /// A dropped stream Codex reconnected from says `error` and goes on to answer: the verdict is read. The same
@@ -361,12 +363,12 @@ impl Machine for Table {
         self.api.clone()
     }
 
-    async fn sign_in(&self, client: JudgeClient) -> Result<SignIn, String> {
+    async fn sign_in(&self, client: Client) -> Result<SignIn, String> {
         self.asked.lock().unwrap().push(format!("sign-in {}", client.label()));
-        if client == JudgeClient::ClaudeCode { self.claude_code.clone() } else { self.codex.clone() }
+        if client == Client::ClaudeCode { self.claude_code.clone() } else { self.codex.clone() }
     }
 
-    async fn models(&self, client: JudgeClient) -> Result<ModelList, String> {
+    async fn models(&self, client: Client) -> Result<ModelList, String> {
         self.asked.lock().unwrap().push(format!("models {}", client.label()));
         if self.offers.is_empty() {
             return Err("no list".to_owned());
