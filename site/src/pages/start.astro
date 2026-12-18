@@ -33,7 +33,7 @@ const page = pages.find((p) => p.path === "/start/")!;
       <div class="main">
         <Code code={install} label="Install the mirage command from a checkout" />
         <p class="copy small">
-          Model calls read <code>ANTHROPIC_API_KEY</code>. Search needs no key; the Brave Search API and Google through
+          Model calls read <code>ANTHROPIC_API_KEY</code>, or <code>OPENAI_API_KEY</code> for a GPT model. Search needs no key; the Brave Search API and Google through
           Serper are options.
         </p>
       </div>

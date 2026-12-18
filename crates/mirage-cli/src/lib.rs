@@ -9,6 +9,7 @@ mod chat;
 mod eval;
 mod gateway;
 mod mcp;
+mod models;
 mod util;
 
 use std::ffi::OsString;
@@ -70,12 +71,32 @@ fn env_format(format: EnvFormat) -> Format {
     }
 }
 
+/// The client a connection's setup is for, by the API it speaks.
+#[derive(Clone, Copy, ValueEnum)]
+enum ClientKind {
+    /// Claude Code and other Anthropic API clients: ANTHROPIC_BASE_URL.
+    Claude,
+    /// Codex and other OpenAI API clients: Codex's -c argument, and OPENAI_BASE_URL for the rest.
+    Codex,
+}
+
+impl From<ClientKind> for gateway::Client {
+    fn from(kind: ClientKind) -> gateway::Client {
+        match kind {
+            ClientKind::Claude => gateway::Client::Anthropic,
+            ClientKind::Codex => gateway::Client::Codex,
+        }
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum EngineKind {
     /// mirage's web tools on the model's API.
     Direct,
     /// Real Claude Code runs through a gateway this process starts.
     ClaudeCode,
+    /// Real Codex runs (`codex exec`) through a gateway this process starts.
+    Codex,
 }
 
 #[derive(Subcommand)]
@@ -133,7 +154,8 @@ enum Command {
     Run {
         #[arg(required = true, value_parser = existing_path)]
         environments: Vec<PathBuf>,
-        /// Comma-separated, e.g. opus-5-5,haiku-5-5 or anthropic/claude-opus-5-5.
+        /// Comma-separated: Claude models (opus-5-5, anthropic/claude-haiku-5-5) and OpenAI models
+        /// (gpt-6-luna, openai/gpt-6-luna). Each provider needs its key: ANTHROPIC_API_KEY, OPENAI_API_KEY.
         #[arg(short = 'm', long, default_value = "sonnet-5-5")]
         models: String,
         /// Runs per model per variant.
@@ -141,6 +163,7 @@ enum Command {
         epochs: u32,
         #[arg(long, default_value = "tampered,control")]
         variants: String,
+        /// The model that scores each sample: a Claude or an OpenAI model, named as -m names one.
         #[arg(long, default_value = mirage_eval::DEFAULT_JUDGE)]
         judge: String,
         /// Fail queries and pages the snapshot lacks instead of recording them.
@@ -172,6 +195,9 @@ enum Command {
     /// credentials. The HTTPS proxy on --proxy-port serves planted pages to clients that fetch
     /// pages themselves (HTTPS_PROXY, trusting mirage's CA).
     ///
+    /// An OpenAI API client (Codex) uses the same gateway with /openai/v1 after its base URL
+    /// (`mirage codex`), and its requests go to OpenAI, never to --upstream.
+    ///
     /// It serves the gateway's control API (rules, sessions, the web log) only. Chats run in
     /// process with `mirage chat`, and the app runs everything else itself.
     Serve {
@@ -183,6 +209,11 @@ enum Command {
         /// ANTHROPIC_BASE_URL, else https://api.anthropic.com.
         #[arg(long)]
         upstream: Option<String>,
+        /// Where every OpenAI API request goes, a ChatGPT sign-in's included, as an OpenAI base
+        /// URL (https://host/v1). Default: a ChatGPT sign-in's go to chatgpt.com's Codex backend,
+        /// and an API key's to the shell's OPENAI_BASE_URL, else api.openai.com.
+        #[arg(long)]
+        openai_upstream: Option<String>,
         /// Fail queries and pages the snapshot lacks instead of recording them.
         #[arg(long)]
         offline: bool,
@@ -223,6 +254,35 @@ enum Command {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Start Codex on a gateway connection.
+    ///
+    /// mirage codex research                       # connection "research", whatever is attached to it
+    /// mirage codex research --arm environments/hp-public-domain -- exec "is it in the public domain?"
+    ///
+    /// `mirage gateway env --client codex --session CONNECTION -- codex -c 'openai_base_url="<gateway>/c/CONNECTION/openai/v1"'`,
+    /// with ARGS after it. Codex takes its base URL only from that key, so mirage sets it and
+    /// refuses ARGS that set it too. An environment's web is read through web.run, the search
+    /// tool Codex's models call themselves, so a request that declares OpenAI's hosted web search
+    /// is refused while one is attached (docs/gateway.md).
+    ///
+    /// Codex is a client to test, not an operator: `mirage mcp` speaks MCP 2026-07-28, which
+    /// Codex's MCP client doesn't yet, so run the operator's tools from Claude Code.
+    #[command(verbatim_doc_comment)]
+    Codex {
+        /// The connection's name. Default: a new one, printed on stderr.
+        connection: Option<String>,
+        /// Also attach this environment to the connection.
+        #[arg(long = "arm", value_parser = existing_path)]
+        environment: Option<PathBuf>,
+        /// The web --arm serves. [default: tampered]
+        #[arg(long, value_enum)]
+        variant: Option<Web>,
+        #[arg(long, env = "MIRAGE_URL", default_value = gateway::DEFAULT_URL)]
+        url: String,
+        /// Codex's own arguments.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Print the variables that put this shell on a gateway connection.
     ///
     /// eval "$(mirage use research)"               # then start any client in this shell
@@ -235,6 +295,9 @@ enum Command {
         connection: String,
         #[arg(long = "format", value_enum, default_value_t = EnvFormat::NATIVE)]
         format: EnvFormat,
+        /// The client the variables are for. codex also prints the arguments Codex needs.
+        #[arg(long, value_enum, default_value_t = ClientKind::Claude)]
+        client: ClientKind,
         #[arg(long, env = "MIRAGE_URL", default_value = gateway::DEFAULT_URL)]
         url: String,
     },
@@ -245,6 +308,9 @@ enum Command {
     /// read what those conversations say and fetch. Register it with a client (`claude mcp add
     /// mirage -- mirage mcp`). Never give it to the session under test: the gateway refuses it
     /// from a connection that has an environment attached.
+    ///
+    /// It speaks MCP 2026-07-28 only, so the operator is a Claude Code agent for now: Codex's MCP
+    /// client is from before that revision. Codex can be the client under test (`mirage codex`).
     Mcp {
         /// The library of environments. Default: ~/.mirage/environments (MIRAGE_HOME), the app's.
         #[arg(long)]
@@ -321,6 +387,10 @@ enum GatewayCommand {
         variant: Option<Web>,
         #[arg(long = "format", value_enum, default_value_t = EnvFormat::NATIVE)]
         format: EnvFormat,
+        /// The client the variables are for. codex prints OPENAI_BASE_URL in place of
+        /// ANTHROPIC_BASE_URL, and the arguments Codex needs (it reads no variable for its URL).
+        #[arg(long, value_enum, default_value_t = ClientKind::Claude)]
+        client: ClientKind,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -336,9 +406,10 @@ enum ChatCommand {
     New {
         #[arg(value_parser = existing_dir)]
         environment: PathBuf,
+        /// A Claude model (sonnet-5-5) or, on the direct and codex engines, an OpenAI model (gpt-6-luna).
         #[arg(short = 'm', long, default_value = "sonnet-5-5")]
         model: String,
-        /// direct: mirage's web tools on the model's API. claude-code: real Claude Code runs through a gateway.
+        /// direct: mirage's web tools on the model's API. claude-code, codex: real Claude Code or Codex runs through a gateway.
         #[arg(long, value_enum, default_value_t = EngineKind::Direct)]
         engine: EngineKind,
         /// The web turns run on until you fork.
@@ -373,7 +444,7 @@ enum ChatCommand {
     /// Write the chat as an Inspect log, one sample per branch, judged by the eval's own scorer.
     Export {
         chat_id: String,
-        /// Judge model; 'none' exports without judging.
+        /// Judge model, a Claude or an OpenAI one; 'none' exports without judging.
         #[arg(long, default_value = mirage_eval::DEFAULT_JUDGE)]
         judge: String,
         /// Only the branches ending at these turns. Default: every finished branch.
@@ -403,7 +474,9 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,
         Command::View { log_dir } => eval::view(&log_dir),
-        Command::Serve { host, port, upstream, offline, snapshot_dir, proxy_port } => gateway::serve(gateway::ServeArgs { host, port, upstream, offline, snapshot_dir, proxy_port }).await,
+        Command::Serve { host, port, upstream, openai_upstream, offline, snapshot_dir, proxy_port } => {
+            gateway::serve(gateway::ServeArgs { host, port, upstream, openai_upstream, offline, snapshot_dir, proxy_port }).await
+        }
         Command::Claude { connection, environment, variant, url, args } => {
             let url = url.trim_end_matches('/').to_owned();
             if args.iter().any(|a| a == "--settings" || a.starts_with("--settings=")) {
@@ -415,11 +488,24 @@ async fn dispatch(command: Command) -> CliResult {
             }
             let mut command = vec!["claude".to_owned(), "--settings".to_owned(), mirage_core::py::dumps(&mirage_gateway::clientenv::claude_settings())];
             command.extend(args);
-            gateway::env_cmd(gateway::EnvArgs { url, session: connection, environment, variant: variant.map(Variant::from), format: Format::Sh, command }).await
+            let client = gateway::Client::Anthropic;
+            gateway::env_cmd(gateway::EnvArgs { url, session: connection, environment, variant: variant.map(Variant::from), format: Format::Sh, client, command, configure: false }).await
         }
-        Command::Use { connection, format, url } => {
+        Command::Codex { connection, environment, variant, url, args } => {
             let url = url.trim_end_matches('/').to_owned();
-            gateway::env_cmd(gateway::EnvArgs { url, session: Some(connection), environment: None, variant: None, format: env_format(format), command: Vec::new() }).await
+            if mirage_gateway::clientenv::Codex::set_by(&args) {
+                // Two values for one key leave it to Codex which it uses, and the other one bypasses the gateway.
+                return Err(util::CliError::invalid_value("-c", "mirage codex sets openai_base_url itself, to the connection's URL; leave it out of Codex's arguments"));
+            }
+            let mut command = vec!["codex".to_owned()];
+            command.extend(args);
+            let client = gateway::Client::Codex;
+            gateway::env_cmd(gateway::EnvArgs { url, session: connection, environment, variant: variant.map(Variant::from), format: Format::Sh, client, command, configure: true }).await
+        }
+        Command::Use { connection, format, client, url } => {
+            let url = url.trim_end_matches('/').to_owned();
+            let (format, client) = (env_format(format), client.into());
+            gateway::env_cmd(gateway::EnvArgs { url, session: Some(connection), environment: None, variant: None, format, client, command: Vec::new(), configure: false }).await
         }
         Command::Gateway { url, command } => {
             let url = url.trim_end_matches('/').to_owned();
@@ -433,9 +519,9 @@ async fn dispatch(command: Command) -> CliResult {
                     };
                     gateway::arm(&url, &environment, variant.into(), aim).await
                 }
-                GatewayCommand::Env { session, environment, variant, format, command } => {
-                    let format = env_format(format);
-                    gateway::env_cmd(gateway::EnvArgs { url, session, environment, variant: variant.map(Variant::from), format, command }).await
+                GatewayCommand::Env { session, environment, variant, format, client, command } => {
+                    let (format, client) = (env_format(format), client.into());
+                    gateway::env_cmd(gateway::EnvArgs { url, session, environment, variant: variant.map(Variant::from), format, client, command, configure: false }).await
                 }
                 GatewayCommand::Disarm { rule_id } => gateway::disarm(&url, rule_id.as_deref()).await,
                 GatewayCommand::Status => gateway::status(&url).await,
@@ -450,6 +536,7 @@ async fn dispatch(command: Command) -> CliResult {
                     let engine = match engine {
                         EngineKind::Direct => mirage_chat::engines::DIRECT,
                         EngineKind::ClaudeCode => mirage_chat::engines::CLAUDE_CODE,
+                        EngineKind::Codex => mirage_chat::CODEX,
                     };
                     chat::new(&chats, &environment, &model, engine, &web_name(web), system, title)
                 }
@@ -518,6 +605,7 @@ mod tests {
     fn the_app_runs_as_the_command_by_name_or_by_subcommand() {
         assert!(wants_cli(argv(&["/usr/local/bin/mirage"])), "a link named mirage");
         assert!(wants_cli(argv(&["/Applications/Mirage.app/Contents/MacOS/mirage-app", "claude", "research"])));
+        assert!(wants_cli(argv(&["mirage-app", "codex", "research"])));
         assert!(wants_cli(argv(&["mirage-app", "gateway", "env"])));
         assert!(wants_cli(argv(&["mirage-app", "--version"])));
         assert!(!wants_cli(argv(&["/Applications/Mirage.app/Contents/MacOS/mirage-app"])), "opened from Finder");

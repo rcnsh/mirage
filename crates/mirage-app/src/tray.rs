@@ -47,6 +47,7 @@ pub fn menu(info: &GatewayInfo) -> Vec<TrayItem> {
         TrayItem::Separator,
         TrayItem::action("open", "Open Mirage"),
         TrayItem::action("copy-env", "Copy `mirage claude` command").enabled(info.running()),
+        TrayItem::action("copy-codex", "Copy `mirage codex` command").enabled(info.running()),
         toggle,
         TrayItem::Separator,
         TrayItem::action("settings", "Settings…"),
@@ -79,6 +80,7 @@ impl MenuBar {
             TrayEvent::Menu(id) => match id.as_str() {
                 "open" => open_window(&events_app),
                 "copy-env" => copy(&events_backend.env_command()),
+                "copy-codex" => copy(&events_backend.codex_command()),
                 "pause" => {
                     let b = events_backend.clone();
                     std::thread::spawn(move || b.pause_gateway());
@@ -192,13 +194,15 @@ mod tests {
         let mut info = GatewayInfo { phase: Phase::Running, armed: 2, ..GatewayInfo::starting(8790, Some(8791)) };
         let ids = |items: &[TrayItem]| items.iter().filter_map(|i| if let TrayItem::Action { id, .. } = i { Some(id.clone()) } else { None }).collect::<Vec<_>>();
         let m = menu(&info);
-        assert_eq!(ids(&m), ["status", "open", "copy-env", "pause", "settings", "quit"]);
+        assert_eq!(ids(&m), ["status", "open", "copy-env", "copy-codex", "pause", "settings", "quit"]);
         assert!(matches!(&m[0], TrayItem::Action { label, enabled: false, .. } if label == "Gateway on :8790, proxy on :8791 · 2 rules armed"));
         info.phase = Phase::Failed(crate::backend::gateway::GatewayFailure::PortInUse(8790));
         let m = menu(&info);
         assert!(ids(&m).contains(&"resume".to_owned()));
         assert!(matches!(&m[0], TrayItem::Action { label, .. } if label == "Gateway stopped: port 8790 is in use"));
-        assert!(matches!(&m[3], TrayItem::Action { enabled: false, .. }), "no env command without a gateway");
+        for item in [&m[3], &m[4]] {
+            assert!(matches!(item, TrayItem::Action { enabled: false, .. }), "no client command without a gateway");
+        }
     }
 
     #[test]

@@ -93,6 +93,11 @@ impl Backend {
     pub fn env_command(&self) -> String {
         format!("{} claude", self.mirage_command())
     }
+
+    /// The command that starts Codex on this gateway as a new session.
+    pub fn codex_command(&self) -> String {
+        format!("{} codex", self.mirage_command())
+    }
 }
 
 /// Where `executable` is now, links resolved, or why it can't be found.

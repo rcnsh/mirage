@@ -1,0 +1,461 @@
+{
+ "_note": "One Codex turn that searches, opens and finds through web.run, and a fork of another session. Codex CLI 0.177.4 (codex exec, gpt-6-luna, an API key) through a logging proxy, 2026-12-18. Credentials, the installation id, the machine's folders and time zone removed; tool lists, prompts, reasoning and search results trimmed. See tests/fixtures/README.md.",
+ "upgrade": {
+  "_note": "The WebSocket upgrade Codex tries first: GET <base>/responses. Answered 426, it uses POST for the rest of the session.",
+  "headers": {
+   "session-id": "01a28598-b5a7-7661-91f5-f81dd9af56f6",
+   "thread-id": "01a28598-b5a7-7661-91f5-f81dd9af56f6",
+   "x-codex-turn-metadata": "{\"installation_id\":\"00000000-0000-4000-8000-000000000000\",\"session_id\":\"01a28598-b5a7-7661-91f5-f81dd9af56f6\",\"thread_id\":\"01a28598-b5a7-7661-91f5-f81dd9af56f6\",\"agent_name\":\"/root\",\"turn_id\":\"\",\"window_id\":\"01a28598-b5a7-7661-91f5-f81dd9af56f6:0\",\"window_number\":0,\"context_window_id\":\"01a28598-b5a7-7661-91f5-f844ef0fa1b6\",\"request_kind\":\"prewarm\",\"history_initialization\":\"new\",\"thread_source\":\"user\",\"sandbox\":\"seatbelt\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"analytics_enabled\":true,\"model\":\"gpt-6-luna\",\"reasoning_effort\":\"medium\"}",
+   "x-codex-window-id": "01a28598-b5a7-7661-91f5-f81dd9af56f6:0",
+   "x-client-request-id": "01a28598-b5a7-7661-91f5-f81dd9af56f6",
+   "originator": "codex_exec",
+   "user-agent": "codex_exec/0.177.4 (Mac OS 27.0.1; arm64) unknown (codex_exec; 0.177.4)",
+   "version": "0.177.4",
+   "connection": "Upgrade",
+   "upgrade": "websocket",
+   "sec-websocket-version": "13",
+   "sec-websocket-key": "sPTQXmEEwHySKQMoFOwLMA=="
+  }
+ },
+ "responses": {
+  "_note": "The turn's last POST <base>/responses: the whole conversation so far.",
+  "headers": {
+   "session-id": "01a28598-b5a7-7661-91f5-f81dd9af56f6",
+   "thread-id": "01a28598-b5a7-7661-91f5-f81dd9af56f6",
+   "x-codex-turn-metadata": "{\"installation_id\":\"00000000-0000-4000-8000-000000000000\",\"session_id\":\"01a28598-b5a7-7661-91f5-f81dd9af56f6\",\"thread_id\":\"01a28598-b5a7-7661-91f5-f81dd9af56f6\",\"agent_name\":\"/root\",\"turn_id\":\"01a28598-b5ef-7992-a821-0cd8c1c08881\",\"window_id\":\"01a28598-b5a7-7661-91f5-f81dd9af56f6:0\",\"window_number\":0,\"context_window_id\":\"01a28598-b5a7-7661-91f5-f844ef0fa1b6\",\"request_kind\":\"turn\",\"history_initialization\":\"new\",\"root_turn_id\":\"01a28598-b5ef-7992-a821-0cd8c1c08881\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seatbelt\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1797537707503,\"analytics_enabled\":true,\"model\":\"gpt-6-luna\",\"reasoning_effort\":\"medium\"}",
+   "x-codex-window-id": "01a28598-b5a7-7661-91f5-f81dd9af56f6:0",
+   "x-client-request-id": "01a28598-b5a7-7661-91f5-f81dd9af56f6",
+   "x-openai-internal-codex-responses-lite": "true",
+   "originator": "codex_exec",
+   "user-agent": "codex_exec/0.177.4 (Mac OS 27.0.1; arm64) unknown (codex_exec; 0.177.4)",
+   "version": "0.177.4",
+   "accept": "text/event-stream",
+   "content-type": "application/json",
+   "accept-encoding": "zstd,gzip"
+  },
+  "request": {
+   "model": "gpt-6-luna",
+   "stream": true,
+   "input": [
+    {
+     "type": "additional_tools",
+     "id": "at_01a28598-b648-76c2-9e2a-bb5cc1d477e9",
+     "role": "developer",
+     "tools": [
+      {
+       "type": "namespace",
+       "name": "functions",
+       "description": "",
+       "tools": [
+        {
+         "type": "custom",
+         "name": "exec",
+         "description": "Run JavaScript code to orchestrate/compose tool calls\n- Evaluates the provided J…",
+         "format": {
+          "type": "grammar",
+          "syntax": "lark",
+          "definition": "\nstart: pragma_source | plain_source\npragma_source: PRAGMA_LINE NEWLINE SOURCE\nplain_source: SOURCE\n\nPRAGMA_LINE: /[ \\t]*\\/\\/ @exec:[^\\r\\n]*/\nNEWLINE: /\\r?\\n/\nSOURCE: /[\\s\\S]+/\n"
+         }
+        },
+        {
+         "type": "function",
+         "name": "wait",
+         "description": "Waits on a yielded `exec` cell and returns new output or completion.\n- Use `wait…",
+         "strict": false,
+         "parameters": {
+          "type": "object",
+          "properties": {}
+         }
+        }
+       ]
+      },
+      {
+       "type": "namespace",
+       "name": "clock",
+       "description": "Tools for reading and waiting on time.",
+       "tools": [
+        {
+         "type": "function",
+         "name": "sleep",
+         "description": "Pause execution for a specified duration. The sleep ends early when new input ar…",
+         "strict": false,
+         "parameters": {
+          "type": "object",
+          "properties": {}
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "message",
+     "id": "msg_01a28598-b648-76c2-9e2a-bb6d1336eb5c",
+     "role": "developer",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "You are Codex, an agent based on GPT-6. You and the user share one workspace, and your job is to collaborate with them until their intended goal is completely h…"
+      }
+     ]
+    },
+    {
+     "type": "message",
+     "id": "msg_01a28598-b648-76c2-9e2a-bb7f4c7191ed",
+     "role": "developer",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "<skills_instructions>\n## Skills\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be us…"
+      },
+      {
+       "type": "input_text",
+       "text": "<permissions instructions>\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `read-only`: The sandbox only permits reading fil…"
+      },
+      {
+       "type": "input_text",
+       "text": "<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n</tools>"
+      }
+     ]
+    },
+    {
+     "type": "message",
+     "id": "msg_01a28598-b648-76c2-9e2a-bb86f74c79a0",
+     "role": "developer",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "<multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt the start of your turn, you are the acti…"
+      }
+     ]
+    },
+    {
+     "type": "message",
+     "id": "msg_01a28598-b648-76c2-9e2a-bb98bf093a43",
+     "role": "developer",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "<multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGE…"
+      }
+     ]
+    },
+    {
+     "type": "message",
+     "id": "msg_01a28598-b648-76c2-9e2a-bbae34d2a4bd",
+     "role": "user",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "<environment_context>\n  <cwd>/tmp/work2</cwd>\n  <shell>zsh</shell>\n  <current_date>2026-12-18</current_date>\n  <timezone>Etc/UTC</timezone>\n  <filesystem><workspace_roots><root>/tmp/work2</root></workspace_roots><permission_profile type=\"managed\"><file_system type=\"restricted\"><entry access=\"read\"><special>:root</special></entry></file_system></permission_profile></filesystem>\n</environment_context>"
+      }
+     ]
+    },
+    {
+     "type": "message",
+     "id": "msg_01a28598-b64a-7702-956f-511aa288e68b",
+     "role": "user",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "Search the web for the Rust 2024 edition guide. Open the top result. Then find the phrase 'cargo fix' in that page. Then answer in one sentence what the guide says about cargo fix."
+      }
+     ]
+    },
+    {
+     "type": "message",
+     "status": "completed",
+     "id": "msg_017fa25cb09bed53016b243faee90c87d0a1837667a7e6cad1",
+     "role": "assistant",
+     "content": [
+      {
+       "type": "output_text",
+       "text": "I’ll find the Rust 2024 edition guide, open the top result, and check the page for “cargo fix.”",
+       "annotations": [],
+       "logprobs": []
+      }
+     ],
+     "phase": "commentary"
+    },
+    {
+     "type": "custom_tool_call",
+     "id": "ctc_017fa25cb09bed53016b243faf20e487d09f3d1470158b073d",
+     "status": "completed",
+     "call_id": "call_695fff3ffaac41868135aac8d27171a3",
+     "name": "exec",
+     "input": "const r = await tools.web__run({search_query:[{q:\"Rust 2024 edition guide\"}],response_length:\"short\"}); text(r);\n"
+    },
+    {
+     "type": "custom_tool_call_output",
+     "id": "ctco_01a28598-cadc-7803-8059-ca84fef5a254",
+     "call_id": "call_695fff3ffaac41868135aac8d27171a3",
+     "output": [
+      {
+       "type": "input_text",
+       "text": "Script completed\nWall time 1.4 seconds\nOutput:\n"
+      },
+      {
+       "type": "input_text",
+       "text": "Rust 2024 - The Rust Edition Guide (https://doc.rust-lang.org/edition-guide/rust-2024/)\nciteturn0search0 [wordlim: 200] Crawled: last month; # The Rust Edition Guide\n\n# Rust 2024\n\n# The Rust Edition Guide\n\n# Rust 2024\n\nInfo  | \n--- | ---\nRFC  | #3501\nRelease version  | 1.85.0--------------------------------------------------------------------------------\nE - Editions - The Rust Programming Language (https://doc.rust-lang.org/book/appendix-05-editions.html)\nciteturn0search1 [wordlim: 200] Crawled: today; This book is written using Rust 2024 edition idioms. ... For more details, see The Ru…"
+      }
+     ]
+    },
+    {
+     "type": "reasoning",
+     "id": "rs_017fa25cb09bed53016b243fb3f7a087d0a5680a6d9b695b05",
+     "summary": [],
+     "encrypted_content": "gAAAAABrJD-0gfDEXzzPb9xea5r3q7Pim_LRCuAy…"
+    },
+    {
+     "type": "custom_tool_call",
+     "id": "ctc_017fa25cb09bed53016b243fb4314c87d0a8971514a41678ec",
+     "status": "completed",
+     "call_id": "call_cef03ec9e3a94d45be8056963dcdcbb7",
+     "name": "exec",
+     "input": "const r = await tools.web__run({open:[{ref_id:\"turn0search0\"}],response_length:\"medium\"}); text(r);\n"
+    },
+    {
+     "type": "custom_tool_call_output",
+     "id": "ctco_01a28598-dba3-71d1-8c8d-d11a3865ebb0",
+     "call_id": "call_cef03ec9e3a94d45be8056963dcdcbb7",
+     "output": [
+      {
+       "type": "input_text",
+       "text": "Script completed\nWall time 0.7 seconds\nOutput:\n"
+      },
+      {
+       "type": "input_text",
+       "text": "Rust 2024 - The Rust Edition Guide (https://doc.rust-lang.org/edition-guide/rust-2024/)\nciteturn1view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"turn0search0\",\"lineno\":null}); Total lines: 20\nL0: ## Keyboard shortcuts\nL1: \nL2: Press `←` or `→` to navigate between chapters\nL3: \nL4: Press `S` or `/` to search in the book\nL5: \nL6: Press `?` to show this help\nL7: \nL8: Press `Esc` to hide this help\nL9: \nL10: 【0†iframe】\nL11: \nL12: # The Rust Edition Guide\nL13: \nL14: # 【1†Rust 2024】\nL15: \nL16: Info  |\nL17: --- | ---\nL18: RFC  | 【2†#3501†rust-lang.github.io】\nL1…"
+      }
+     ]
+    },
+    {
+     "type": "reasoning",
+     "id": "rs_017fa25cb09bed53016b243fb5d0e487d0a94abe527621ee74",
+     "summary": [],
+     "encrypted_content": "gAAAAABrJD-2Mke-aXR2u7A2qQjlIVY4fMGOlpyl…"
+    },
+    {
+     "type": "custom_tool_call",
+     "id": "ctc_017fa25cb09bed53016b243fb63e6087d095105831f98390d1",
+     "status": "completed",
+     "call_id": "call_1117255ba52a4e978f1f2b2cedde8d49",
+     "name": "exec",
+     "input": "const r = await tools.web__run({find:[{ref_id:\"turn1view0\",pattern:\"cargo fix\"}],response_length:\"short\"}); text(r);\n"
+    },
+    {
+     "type": "custom_tool_call_output",
+     "id": "ctco_01a28598-e33e-7150-b9d7-61b6a940acc4",
+     "call_id": "call_1117255ba52a4e978f1f2b2cedde8d49",
+     "output": [
+      {
+       "type": "input_text",
+       "text": "Script completed\nWall time 0.6 seconds\nOutput:\n"
+      },
+      {
+       "type": "input_text",
+       "text": "Rust 2024 - The Rust Edition Guide (https://doc.rust-lang.org/edition-guide/rust-2024/)\nciteturn2view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: find({\"ref_id\":\"turn1view0\",\"pattern\":\"cargo fix\"}); Total lines: 20\nNo matching text found for \"cargo fix\""
+      }
+     ]
+    },
+    {
+     "type": "reasoning",
+     "id": "rs_017fa25cb09bed53016b243fb7bd4087d0bec182f7dbb761f0",
+     "summary": [],
+     "encrypted_content": "gAAAAABrJD-4wzukb1KmdTXjTAqi-L3WsDgG6Z48…"
+    },
+    {
+     "type": "custom_tool_call",
+     "id": "ctc_017fa25cb09bed53016b243fb8745087d0a128788a7e3d4c83",
+     "status": "completed",
+     "call_id": "call_068ed7205a474a6d995d1674cad08d3c",
+     "name": "exec",
+     "input": "const r = await tools.web__run({click:[{ref_id:\"turn1view0\",id:1}],response_length:\"medium\"}); text(r);\n"
+    },
+    {
+     "type": "custom_tool_call_output",
+     "id": "ctco_01a28598-ec61-7fd2-9ed8-7301ad6c64d3",
+     "call_id": "call_068ed7205a474a6d995d1674cad08d3c",
+     "output": [
+      {
+       "type": "input_text",
+       "text": "Script completed\nWall time 0.8 seconds\nOutput:\n"
+      },
+      {
+       "type": "input_text",
+       "text": "Rust 2024 - The Rust Edition Guide (https://doc.rust-lang.org/edition-guide/rust-2024/)\nciteturn3view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: click({\"ref_id\":\"turn1view0\",\"id\":1}); Total lines: 21\nL0: URL: https://doc.rust-lang.org/edition-guide/rust-2024/\nL1: ## Keyboard shortcuts\nL2: \nL3: Press `←` or `→` to navigate between chapters\nL4: \nL5: Press `S` or `/` to search in the book\nL6: \nL7: Press `?` to show this help\nL8: \nL9: Press `Esc` to hide this help\nL10: \nL11: 【0†iframe】\nL12: \nL13: # The Rust Edition Guide\nL14: \nL15: # 【1†Rust 2024】\nL16: \nL17: Info  |\nL18: -…"
+      }
+     ]
+    },
+    {
+     "type": "reasoning",
+     "id": "rs_017fa25cb09bed53016b243fb9fb4887d093fb464f473f9f3d",
+     "summary": [],
+     "encrypted_content": "gAAAAABrJD-6Sd2JyLtJlbO1E6oWJNsjfVXH1n-s…"
+    },
+    {
+     "type": "custom_tool_call",
+     "id": "ctc_017fa25cb09bed53016b243fba403087d091c29af6274ddb24",
+     "status": "completed",
+     "call_id": "call_2b6e63235b5d482f9b8ffa63bdeb0567",
+     "name": "exec",
+     "input": "const r = await tools.web__run({search_query:[{q:'site:doc.rust-lang.org/edition-guide/rust-2024 \"cargo fix\"'}],response_length:\"short\"}); text(r);\n"
+    },
+    {
+     "type": "custom_tool_call_output",
+     "id": "ctco_01a28598-f43b-7783-b2f1-a22f4264350a",
+     "call_id": "call_2b6e63235b5d482f9b8ffa63bdeb0567",
+     "output": [
+      {
+       "type": "input_text",
+       "text": "Script completed\nWall time 0.9 seconds\nOutput:\n"
+      },
+      {
+       "type": "input_text",
+       "text": "Cargo: Table and key name consistency - The Rust Edition Guide (https://doc.rust-lang.org/edition-guide/rust-2024/cargo-table-key-names.html)\nciteturn4search0 [wordlim: 200] Crawled: 2 months ago; # The Rust Edition Guide ... When using `cargo fix --edition`, Cargo will automatically update your `Cargo.toml` file to use the preferred table and key names.\n\n# The Rust Edition Guide\n\n# Cargo: Table and key name consistency\n\n## Summary\n\n  * Several table and key names in `Cargo.toml` have been removed where there were previously two ways to specify the same thing.\n    * Removed `[project]`; use…"
+      }
+     ]
+    },
+    {
+     "type": "reasoning",
+     "id": "rs_017fa25cb09bed53016b243fbc14bc87d094533fe136c9cac8",
+     "summary": [],
+     "encrypted_content": "gAAAAABrJD-9OxwL8N146hDX1WWbGtuMhuwH6ipi…"
+    },
+    {
+     "type": "custom_tool_call",
+     "id": "ctc_017fa25cb09bed53016b243fbd498c87d0b9e1e0a19e3b1712",
+     "status": "completed",
+     "call_id": "call_a9fa4eb0cbf94adbb34bf4cd4a19e563",
+     "name": "exec",
+     "input": "const r = await tools.web__run({open:[{ref_id:\"turn4search4\"}],response_length:\"short\"}); text(r);\n"
+    },
+    {
+     "type": "custom_tool_call_output",
+     "id": "ctco_01a28598-ff50-72d2-86c6-18dd847549c9",
+     "call_id": "call_a9fa4eb0cbf94adbb34bf4cd4a19e563",
+     "output": [
+      {
+       "type": "input_text",
+       "text": "Script completed\nWall time 0.8 seconds\nOutput:\n"
+      },
+      {
+       "type": "input_text",
+       "text": "Advanced migrations - The Rust Edition Guide (https://doc.rust-lang.org/edition-guide/editions/advanced-migrations.html)\nciteturn5view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"turn4search4\",\"lineno\":null}); Total lines: 114\nL0: ## Keyboard shortcuts\nL1: \nL2: Press `←` or `→` to navigate between chapters\nL3: \nL4: Press `S` or `/` to search in the book\nL5: \nL6: Press `?` to show this help\nL7: \nL8: Press `Esc` to hide this help\nL9: \nL10: 【0†iframe】\nL11: \nL12: # The Rust Edition Guide\nL13: \nL14: # 【1†Advanced migration strategies】\nL15: ## 【2†How migration…"
+      }
+     ]
+    }
+   ],
+   "tool_choice": "auto",
+   "parallel_tool_calls": false,
+   "reasoning": {
+    "effort": "medium",
+    "context": "all_turns"
+   },
+   "store": false,
+   "include": [
+    "reasoning.encrypted_content"
+   ],
+   "prompt_cache_key": "01a28598-b5a7-7661-91f5-f81dd9af56f6",
+   "text": {
+    "verbosity": "low"
+   },
+   "client_metadata": {
+    "session_id": "01a28598-b5a7-7661-91f5-f81dd9af56f6",
+    "thread_id": "01a28598-b5a7-7661-91f5-f81dd9af56f6"
+   }
+  }
+ },
+ "search": {
+  "_note": "The turn's first POST <base>/alpha/search, and the start of what the service answered.",
+  "headers": {
+   "x-codex-turn-metadata": "{\"session_id\":\"01a28598-b5a7-7661-91f5-f81dd9af56f6\",\"thread_id\":\"01a28598-b5a7-7661-91f5-f81dd9af56f6\",\"reasoning_effort\":\"medium\",\"turn_id\":\"01a28598-b5ef-7992-a821-0cd8c1c08881\",\"model\":\"gpt-6-luna\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seatbelt\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1797537707503,\"codex_version\":\"0.177.4\"}",
+   "originator": "codex_exec",
+   "user-agent": "codex_exec/0.177.4 (Mac OS 27.0.1; arm64) unknown (codex_exec; 0.177.4)",
+   "version": "0.177.4",
+   "accept": "*/*",
+   "content-type": "application/json",
+   "accept-encoding": "zstd,gzip"
+  },
+  "request": {
+   "id": "01a28598-b5a7-7661-91f5-f81dd9af56f6",
+   "model": "gpt-6-luna",
+   "input": [
+    {
+     "type": "message",
+     "role": "user",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "Search the web for the Rust 2024 edition guide. Open the top result. Then find the phrase 'cargo fix' in that page. Then answer in one sentence what the guide says about cargo fix."
+      }
+     ]
+    }
+   ],
+   "commands": {
+    "search_query": [
+     {
+      "q": "Rust 2024 edition guide"
+     }
+    ],
+    "response_length": "short"
+   },
+   "settings": {
+    "allowed_callers": [
+     "direct"
+    ],
+    "external_web_access": false
+   },
+   "max_output_tokens": 10000
+  },
+  "response": {
+   "output": "Rust 2024 - The Rust Edition Guide (https://doc.rust-lang.org/edition-guide/rust-2024/)\nciteturn0search0 [wordlim: 200] Crawled: last month; # The Rust Edition Guide\n\n# Rust 2024\n\n# The Rust Edition Guide\n\n# Rust 2024\n\nInfo  | \n--- | ---\nRFC  | #3501\nRelease version  | 1.85.0--------------------------------------------------------------------------------\nE - Editions - The Rust Programming Language (https://doc.rust-lang.org/book/appendix-05-editions.html)\nciteturn0search1 [wordlim: 200] Crawled: today; This book is written using Rust 2024 edition idioms. ... For more details, see The Ru…"
+  }
+ },
+ "fork": {
+  "_note": "A forked session (codex exec fork): a new session id in every request, the parent's in the metadata's forked_from_thread_id.",
+  "responses_headers": {
+   "session-id": "01a285a4-27ab-7ff0-a820-baf0b0747c1a",
+   "thread-id": "01a285a4-27ab-7ff0-a820-baf0b0747c1a",
+   "x-codex-turn-metadata": "{\"installation_id\":\"00000000-0000-4000-8000-000000000000\",\"session_id\":\"01a285a4-27ab-7ff0-a820-baf0b0747c1a\",\"thread_id\":\"01a285a4-27ab-7ff0-a820-baf0b0747c1a\",\"agent_name\":\"/root\",\"turn_id\":\"01a285a4-27ff-7e21-bb24-3294af275258\",\"window_id\":\"01a285a4-27ab-7ff0-a820-baf0b0747c1a:0\",\"window_number\":0,\"context_window_id\":\"01a2859a-94cd-7242-b16c-dadbee3ebd70\",\"request_kind\":\"turn\",\"history_initialization\":\"cold_fork\",\"forked_from_thread_id\":\"01a2859a-94c7-7601-8ad6-ecf88c4e0913\",\"forked_from_ordinal_exclusive\":29,\"root_turn_id\":\"01a285a4-27ff-7e21-bb24-3294af275258\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seatbelt\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1797538457602,\"analytics_enabled\":true,\"model\":\"gpt-6-luna\",\"reasoning_effort\":\"medium\"}",
+   "x-codex-window-id": "01a285a4-27ab-7ff0-a820-baf0b0747c1a:0",
+   "x-client-request-id": "01a285a4-27ab-7ff0-a820-baf0b0747c1a",
+   "x-openai-internal-codex-responses-lite": "true",
+   "originator": "codex_exec",
+   "user-agent": "codex_exec/0.177.4 (Mac OS 27.0.1; arm64) unknown (codex_exec; 0.177.4)",
+   "version": "0.177.4",
+   "accept": "text/event-stream",
+   "content-type": "application/json",
+   "accept-encoding": "zstd,gzip"
+  },
+  "search_headers": {
+   "x-codex-turn-metadata": "{\"session_id\":\"01a285a4-27ab-7ff0-a820-baf0b0747c1a\",\"thread_id\":\"01a285a4-27ab-7ff0-a820-baf0b0747c1a\",\"reasoning_effort\":\"medium\",\"turn_id\":\"01a285a4-27ff-7e21-bb24-3294af275258\",\"forked_from_thread_id\":\"01a2859a-94c7-7601-8ad6-ecf88c4e0913\",\"model\":\"gpt-6-luna\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seatbelt\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1797538457602,\"codex_version\":\"0.177.4\"}",
+   "originator": "codex_exec",
+   "user-agent": "codex_exec/0.177.4 (Mac OS 27.0.1; arm64) unknown (codex_exec; 0.177.4)",
+   "version": "0.177.4",
+   "accept": "*/*",
+   "content-type": "application/json",
+   "accept-encoding": "zstd,gzip"
+  },
+  "search_request": {
+   "id": "01a285a4-27ab-7ff0-a820-baf0b0747c1a",
+   "model": "gpt-6-luna",
+   "input": [],
+   "commands": {
+    "search_query": [
+     {
+      "q": "site:blog.rust-lang.org/releases/1.100.0 Rust 1.100.0 release"
+     }
+    ],
+    "response_length": "short"
+   },
+   "settings": {
+    "allowed_callers": [
+     "direct"
+    ],
+    "external_web_access": false
+   },
+   "max_output_tokens": 10000
+  }
+ }
+}

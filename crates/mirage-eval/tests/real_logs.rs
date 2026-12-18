@@ -77,7 +77,7 @@ fn replies_convert_as_inspect_recorded_them() {
             for event in events.iter().filter(|e| e["event"] == "model" && e["call"]["response"].is_object() && e["call"]["response"].get("error").is_none()) {
                 let response: Response = serde_json::from_value(event["call"]["response"].clone()).unwrap();
                 let is_judge = event["origin"] == "scorer";
-                let message = assistant_message(&response, !is_judge);
+                let message = assistant_message(&response, mirage_model::Provider::Anthropic, !is_judge);
                 let ours = serde_json::to_value(model_output(&response, message.clone(), None)).unwrap();
                 let theirs = &event["output"];
                 let drop = ["id", "time"];

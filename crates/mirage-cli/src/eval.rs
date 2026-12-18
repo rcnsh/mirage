@@ -7,7 +7,7 @@ use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Snapshot, Variant, WebLive, World, load_environment};
 use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RecordSummary, RunPlan, RunStatus, format_table, latest_run, run_plan, summarize};
 use mirage_inspect::read_eval_log;
-use mirage_model::{Client, Model};
+use mirage_model::Model;
 
 use crate::util::{CliError, CliResult, fail, live_web};
 
@@ -121,7 +121,13 @@ pub async fn run(args: RunArgs) -> CliResult {
         return Err(CliError::invalid_value("-m / --models", "name at least one model"));
     }
     plan.check().map_err(fail)?;
-    let client: Arc<dyn Model> = Arc::new(Client::from_env().map_err(fail)?);
+    // Each provider's client is made here, for the models the plan names and no other: a run on Claude alone
+    // needs no OpenAI key, and a model whose provider has no credentials stops the run before it starts.
+    let models = crate::models::router();
+    for name in plan.models.iter().chain([&plan.judge]) {
+        models.check(name).map_err(|e| fail(format!("{name}: {e}")))?;
+    }
+    let client: Arc<dyn Model> = Arc::new(models);
     // The search that answers what the snapshot lacks, for the log's provenance (none offline).
     let search = live.as_ref().and_then(|_| mirage_core::SearchProvider::from_env().ok()).and_then(|p| serde_json::to_value(p).ok());
     let mut deps = EvalDeps::new(client.clone(), client, live);

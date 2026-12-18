@@ -9,7 +9,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Response as HttpResponse};
 use axum::routing::post;
 use mirage_model::stream::StreamEvent;
-use mirage_model::{Auth, Backoff, Client, ClientConfig, Error, LoopConfig, LoopEnd, Message, Request, events_for, run_tool_loop};
+use mirage_model::{Auth, Backoff, Client, ClientConfig, Error, LoopConfig, LoopEnd, Message, Model, Request, events_for, run_tool_loop};
 use serde_json::{Value, json};
 
 struct Canned {
@@ -75,6 +75,18 @@ async fn fake_api(replies: Vec<Canned>, max_retries: u32) -> (Client, Seen) {
 
 fn request() -> Request {
     Request::for_model("haiku-5-5").with_message(Message::user("say ok"))
+}
+
+/// A client speaks one API, so another provider's model never reaches it under a name that API might answer:
+/// what a caller holding only this client (no router) gets for a GPT model.
+#[tokio::test]
+async fn another_providers_model_is_refused_before_any_call() {
+    let (client, seen) = fake_api(vec![sse_reply(&events_for(&message("ok")))], 0).await;
+    let err = client.generate(&Request::for_model("gpt-6-luna").with_message(Message::user("say ok"))).await.unwrap_err();
+    assert!(matches!(&err, Error::Config(m) if m == "gpt-6-luna is one of OpenAI's models, and this client calls Anthropic's"), "{err}");
+    assert!(seen.lock().unwrap().is_empty());
+    // A name that says it is Anthropic's is, whatever the id: how a proxy's own model is reached.
+    assert_eq!(client.generate(&Request::for_model("anthropic/gpt-6-luna").with_message(Message::user("say ok"))).await.unwrap().text(), "ok");
 }
 
 #[tokio::test]

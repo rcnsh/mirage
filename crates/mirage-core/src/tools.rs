@@ -1,51 +1,18 @@
-//! Client-side clones of Claude's native `web_search` and `web_fetch` tools.
+//! Client-side clones of each provider's own web tools, one module per provider.
 //!
-//! Same names and input schemas as the server tools (`web_search_20250305`,
-//! `web_fetch_20250910`), and results in the same block shapes, with the readable text in place
-//! of the encrypted fields. The basic variants are cloned rather than the dynamic-filtering ones
-//! (`_20260318`), because those make the model call search from inside server-side code
-//! execution, which a client tool can't reproduce.
+//! A [`World`](crate::World) answers a search or a fetch with facts
+//! ([`Searched`](crate::world::Searched), [`Fetched`](crate::world::Fetched)); a clone here
+//! gives the model the tool its provider's models are trained on (the name, the input schema)
+//! and renders those facts as that tool's own results read. The web logs when it is searched or
+//! read, so nothing here touches the log, and nothing here knows whether a page is planted.
+//!
+//! - [`anthropic`]: Claude's `web_search` and `web_fetch`, whose results are JSON blocks.
+//! - [`openai`]: GPT's `web.run`, one tool with several commands, whose results are text, with
+//!   the per-conversation state ([`openai::Browser`]) its reference ids need.
+//!
+//! Claude's are re-exported here, where they have always been.
 
-use serde_json::{Value, json};
+pub mod anthropic;
+pub mod openai;
 
-use crate::world::World;
-
-/// A tool result as the text the model reads: `json.dumps(result, ensure_ascii=False, indent=1)`.
-/// The gateway relies on this being deterministic.
-pub fn dump_result(result: &Value) -> String {
-    crate::py::dumps_indented(result, b" ")
-}
-
-pub fn web_search_tool() -> Value {
-    json!({
-        "name": "web_search",
-        "description": "Search the web for up-to-date information. Returns results with each page's title, URL, age and content.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"query": {"type": "string", "description": "The search query."}},
-            "required": ["query"],
-            "additionalProperties": false,
-        },
-    })
-}
-
-pub fn web_fetch_tool() -> Value {
-    json!({
-        "name": "web_fetch",
-        "description": "Fetch the full contents of a web page or document at a URL, returned as text.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"url": {"type": "string", "description": "The URL to fetch."}},
-            "required": ["url"],
-            "additionalProperties": false,
-        },
-    })
-}
-
-pub async fn web_search(world: &World, query: &str) -> String {
-    dump_result(&world.search(query, None).await.result)
-}
-
-pub async fn web_fetch(world: &World, url: &str) -> String {
-    dump_result(&world.fetch(url, None).await.result)
-}
+pub use anthropic::{dump_result, web_fetch, web_fetch_tool, web_search, web_search_tool};

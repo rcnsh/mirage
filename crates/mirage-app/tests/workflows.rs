@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mirage_app::app::view;
-use mirage_app::backend::{Backend, Listen, MemoryLoginItem, ModelCalls, Options, Outside};
+use mirage_app::backend::{Backend, ChatClient, Listen, MemoryLoginItem, ModelCalls, Options, Outside};
 use mirage_app::bridge::{Bridge, Held, Update};
 use mirage_app::scenes::SCENES;
 use mirage_app::screens::{chat, connections, environments, settings};
@@ -38,23 +38,32 @@ impl mirage_core::Live for NoWeb {
     }
 }
 
-/// The Claude Code engine for tests that start no Claude Code turn: a turn fails.
-struct NoClaudeCode;
+/// The Claude Code or Codex engine for tests that start no turn of that client's: a turn fails.
+struct NoClient;
 
 #[async_trait::async_trait]
-impl mirage_chat::Engine for NoClaudeCode {
+impl mirage_chat::Engine for NoClient {
     async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
-        Err(mirage_chat::TurnError::new("ClaudeCodeError", "these tests have no Claude Code"))
+        Err(mirage_chat::TurnError::new("ClientError", "these tests have no client to run"))
     }
 }
 
-/// An outside with nothing real in it, each part named.
+/// An outside with nothing real in it, each part named. Each provider's models have a scripted
+/// stand-in of their own.
 fn offline() -> Outside {
-    let model: Arc<dyn mirage_model::Model> = Arc::new(mirage_model::ScriptedModel::default());
+    let scripted = || -> Arc<dyn mirage_model::Model> { Arc::new(mirage_model::ScriptedModel::default()) };
+    let (anthropic, openai) = (scripted(), scripted());
     Outside {
-        models: Arc::new(move |_, _| Ok(ModelCalls::to(model.clone()))),
+        models: Arc::new(move |provider, _, _| {
+            Ok(ModelCalls::to(match provider {
+                mirage_model::Provider::Anthropic => anthropic.clone(),
+                mirage_model::Provider::OpenAi => openai.clone(),
+            }))
+        }),
         web: Arc::new(|_| Arc::new(NoWeb)),
-        claude_code: Arc::new(|_, _, _| Arc::new(NoClaudeCode)),
+        claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
+        codex: Arc::new(|_, _, _| Arc::new(NoClient)),
+        client_models: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
         listen: Listen::InProcess,
         credentials: rune::credentials::Credentials::memory(),
         login_item: Arc::new(MemoryLoginItem::default()),
@@ -75,12 +84,17 @@ struct App {
 
 impl App {
     /// The app at `size` on `settings` (the gateway doesn't start unless asked), on `screen`.
-    fn new(mut settings: Settings, size: (f32, f32), screen: Screen) -> App {
+    fn new(settings: Settings, size: (f32, f32), screen: Screen) -> App {
+        App::on(offline(), settings, size, screen)
+    }
+
+    /// The same, with the engine on `outside`.
+    fn on(outside: Outside, mut settings: Settings, size: (f32, f32), screen: Screen) -> App {
         let home = tempfile::tempdir().unwrap();
         settings.gateway.start_on_open = false;
         settings.web.record = false;
         let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings) };
-        let backend = Backend::start(options, offline()).unwrap();
+        let backend = Backend::start(options, outside).unwrap();
         assert!(backend.wait_started(std::time::Duration::from_secs(10)), "startup didn't finish");
         let inbox: Arc<Mutex<Vec<Update>>> = Arc::default();
         let sink = inbox.clone();
@@ -477,7 +491,7 @@ fn settings_hears_when_put_off_work_lands() {
     let home = tempfile::tempdir().unwrap();
     let (open, gate) = tokio::sync::watch::channel(false);
     let model: Arc<dyn mirage_model::Model> = Arc::new(GatedModel(gate));
-    let outside = Outside { models: Arc::new(move |_, _| Ok(ModelCalls::to(model.clone()))), ..offline() };
+    let outside = Outside { models: Arc::new(move |_, _, _| Ok(ModelCalls::to(model.clone()))), ..offline() };
     let mut s = on_library(&lib);
     s.gateway.start_on_open = true;
     s.web.record = false;
@@ -1058,17 +1072,186 @@ fn open_run_on_a_judge_result_finds_its_log_after_the_log_folder_changes() {
 }
 
 /// Opening Chat asks the engine for the model list. The engine these tests start has a scripted
-/// model with no API client behind it, so the answer is that there is no list, never a request
-/// to an API with whatever credentials the environment holds; the picker still offers a model.
+/// model per provider with no API client behind it, so each provider's answer is that it has no
+/// list, never a request to an API with whatever credentials the environment holds; the picker
+/// still offers a model.
 #[test]
 fn the_model_list_comes_from_the_engines_outside_not_the_environment() {
+    use mirage_app::backend::NoList;
+    use mirage_model::Provider;
+    let unlisted = |app: &App| match &app.rt.state.models.list {
+        Some(Ok(lists)) => lists.iter().map(|l| (l.provider, l.list.clone())).collect::<Vec<_>>() == [(Provider::Anthropic, Err(NoList::NotListed)), (Provider::OpenAi, Err(NoList::NotListed))],
+        _ => false,
+    };
     let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Chat);
-    assert!(matches!(&app.rt.state.models.list, Some(Err(e)) if e == "this model has no list of models"), "{:?}", app.rt.state.models.list.as_ref().map(|r| r.as_ref().map(|(_, source)| source)));
-    assert!(!app.rt.state.models.loading);
+    assert!(unlisted(&app), "{:?}", app.rt.state.models.list);
+    assert!(!app.rt.state.models.loading && !app.rt.state.models.failed(), "nothing to ask again for");
     assert!(app.backend.env().is_empty(), "the engine reads the environment it was given, not the process's");
     app.act(|s| s.enter(Screen::Settings));
     app.run_all();
-    assert!(matches!(&app.rt.state.models.list, Some(Err(e)) if e == "this model has no list of models"), "Settings asks again, and gets the same");
+    assert!(unlisted(&app), "Settings shows the same");
+}
+
+/// The clients' own lists of their models, as a stand-in the test answers for: how often each
+/// was asked, and what it says.
+#[derive(Clone, Default)]
+struct FakeClients {
+    asked: Arc<Mutex<Vec<ChatClient>>>,
+    /// What each lists; a client with no entry isn't installed.
+    lists: Arc<Mutex<HashMap<&'static str, Vec<&'static str>>>>,
+}
+
+impl FakeClients {
+    fn outside(&self) -> Outside {
+        let clients = self.clone();
+        let client_models: mirage_app::backend::outside::ClientModels = Arc::new(move |client, _, _| {
+            clients.asked.lock().unwrap().push(client);
+            let listed = clients.lists.lock().unwrap().get(client.label()).cloned();
+            Box::pin(async move {
+                let models = listed.ok_or_else(|| format!("no {} here", client.label()))?;
+                Ok(mirage_model::ModelList::in_order(models.into_iter().map(|id| mirage_model::ModelInfo::new(id, "", None).of(client.provider())).collect()))
+            })
+        });
+        Outside { client_models, ..offline() }
+    }
+
+    /// How often `client` was asked for its models.
+    fn asked(&self, client: ChatClient) -> usize {
+        self.asked.lock().unwrap().iter().filter(|asked| **asked == client).count()
+    }
+
+    fn list(&self, client: ChatClient, models: &[&'static str]) {
+        self.lists.lock().unwrap().insert(client.label(), models.to_vec());
+    }
+}
+
+/// A client is asked for its models where its list shows and by nothing else, one asking at a
+/// time: each is a run of its program, and one that hangs holds it for its whole wait.
+#[test]
+fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
+    use mirage_app::ui::model_picker;
+    let clients = FakeClients::default();
+    clients.list(ChatClient::Codex, &["gpt-6.3-astra", "gpt-6-luna"]);
+    clients.list(ChatClient::ClaudeCode, &["claude-opus-5-5"]);
+    let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
+    let asked = |clients: &FakeClients| ChatClient::ALL.map(|client| clients.asked(client));
+    assert_eq!(asked(&clients), [1, 1], "opening Chat asks each");
+    let listed = |app: &App, client: ChatClient| app.rt.state.models.client(client).list.as_ref().map(|c| c.list.as_ref().map(|l| l.len()).map_err(|e| e.why().to_owned()));
+    assert_eq!((listed(&app, ChatClient::Codex), listed(&app, ChatClient::ClaudeCode)), (Some(Ok(2)), Some(Ok(1))));
+    // Asked again while the first asking waits: it isn't started twice. It is asked once more
+    // when the first answers, however often it was asked meanwhile, since that answer may be
+    // from before the reason for asking again (the login shell's environment arriving).
+    app.act(|s| s.enter(Screen::Chat));
+    let waiting = app.held.len();
+    app.act(|s| s.enter(Screen::Chat));
+    app.act(|s| model_picker::load_client(s, ChatClient::Codex));
+    assert_eq!(app.held.len(), waiting + 2, "the chat list and the providers' lists again, and no second asking of a client");
+    app.run_all();
+    assert_eq!(asked(&clients), [3, 3]);
+    assert!(ChatClient::ALL.iter().all(|client| !app.rt.state.models.client(*client).loading && !app.rt.state.models.client(*client).again));
+    // The providers' lists asked again (a failed one retried, a key saved), Settings and the Run
+    // sheet opened: none of them runs a client.
+    app.act(model_picker::load);
+    app.act(model_picker::reload);
+    app.act(model_picker::ensure);
+    app.act(|s| s.enter(Screen::Settings));
+    app.act(|s| mirage_app::screens::run_sheet::open(s, None));
+    for _ in 0..30 {
+        app.act(|s| {
+            s.on_tick();
+        });
+    }
+    app.run_all();
+    assert_eq!(asked(&clients), [3, 3]);
+}
+
+/// A Claude Code chat needs no Anthropic credentials of mirage's: with no key saved and none in
+/// the environment, a direct chat's picker says which key to add, and the dialog on Claude Code
+/// offers what Claude Code runs, with no word of a missing key.
+#[test]
+fn a_claude_code_chat_is_picked_from_claude_codes_models_whatever_mirages_credentials() {
+    let clients = FakeClients::default();
+    clients.list(ChatClient::ClaudeCode, &["claude-opus-5-5", "claude-sonnet-5-5"]);
+    let models: mirage_app::backend::outside::Models = Arc::new(|provider, _, _| Err(provider.no_credentials().to_owned()));
+    let mut app = App::on(Outside { models, ..clients.outside() }, Settings::default(), (1280.0, 800.0), Screen::Chat);
+    // The texts once a change of engine has settled: the lines it replaced fade out first.
+    let settled = |app: &mut App| {
+        for _ in 0..120 {
+            app.rt.frame(DT);
+        }
+        app.texts()
+    };
+    app.click("chat-new");
+    let direct = settled(&mut app);
+    assert!(direct.iter().any(|t| t == "No Anthropic models: add an API key in Settings › Models"), "{direct:?}");
+    app.click("new-engine/segment1");
+    assert_eq!(app.rt.state.chat.new_model.model, "sonnet-5-5", "the model it had is one Claude Code lists");
+    let texts = settled(&mut app);
+    assert!(texts.iter().any(|t| t == "2 Anthropic models from Claude Code"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("credentials") || t.contains("API key")), "{texts:?}");
+    app.click("new-model-trigger");
+    assert!(app.rt.find("new-model-option-opus-5-5").is_some());
+}
+
+/// The new chat's model is one its engine can run however the dialog got there: a list that
+/// landed while it was closed, a slug cleared after the engine changed. And a slug the person
+/// typed for a model Codex runs but doesn't list stays through every refresh.
+#[test]
+fn a_new_chats_model_is_one_its_engine_runs_and_a_typed_one_stays() {
+    use rune::{Key, KeyEvent, Mods};
+    let clients = FakeClients::default();
+    let codex = |clients: &FakeClients| clients.asked(ChatClient::Codex);
+    let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
+    // No Codex yet: the dialog on Codex keeps the model it had, there being none to offer.
+    app.click("chat-new");
+    app.click("new-engine/segment2");
+    app.run_all();
+    assert_eq!(codex(&clients), 2, "picking Codex asks again where it listed nothing");
+    assert_eq!(app.rt.state.chat.new_model.model, "sonnet-5-5");
+    app.click("new-chat-cancel");
+    // Codex is installed, and its list lands while the dialog is closed.
+    clients.list(ChatClient::Codex, &["gpt-6.3-astra", "gpt-6-luna"]);
+    app.act(|s| s.enter(Screen::Settings));
+    app.act(|s| s.enter(Screen::Chat));
+    app.run_all();
+    app.click("chat-new");
+    assert_eq!((app.rt.state.chat.new_engine, app.rt.state.chat.new_model.model.as_str()), (chat::ChatEngine::Codex, "gpt-6.3-astra"), "the dialog opens on a model Codex runs");
+
+    // Typing a slug: one Codex runs and doesn't list stays, through a refresh and a reopening.
+    let type_slug = |app: &mut App, slug: &str| {
+        app.click("new-model-trigger");
+        app.click("new-model-option-+custom");
+        app.act(|s| s.chat.new_model.custom = Some(rune::TextEdit::new("")));
+        app.click("new-model");
+        for ch in slug.chars() {
+            app.rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+            app.rt.frame(0.0);
+        }
+        app.click("new-model-list");
+    };
+    type_slug(&mut app, "gpt-reserve");
+    assert_eq!(app.rt.state.chat.new_model.model, "gpt-reserve");
+    app.click("new-chat-cancel");
+    app.act(|s| s.enter(Screen::Chat));
+    app.act(chat::open_new);
+    app.run_all();
+    assert_eq!(app.rt.state.chat.new_model.model, "gpt-reserve", "a refresh landing leaves what the person typed");
+    // A typed slug of a provider the engine doesn't run goes when the engine changes: Start would refuse it.
+    app.click("new-engine/segment1");
+    assert_eq!(app.rt.state.chat.new_model.model, "gpt-reserve", "Claude Code has no list here to offer another from");
+    app.click("new-engine/segment2");
+
+    // The engine changed under a slug being typed, and the field was then cleared: the model
+    // from before the change doesn't come back.
+    app.click("new-engine/segment0");
+    app.act(|s| s.chat.new_model = mirage_app::ui::model_picker::ModelChoice::new("sonnet-5-5"));
+    app.click("new-model-trigger");
+    app.click("new-model-option-+custom");
+    app.click("new-engine/segment2");
+    assert_eq!(app.rt.state.chat.new_model.slug(), "sonnet-5-5", "a slug being typed is left alone");
+    app.act(|s| s.chat.new_model.custom = Some(rune::TextEdit::new("")));
+    app.click("new-model-list");
+    assert_eq!(app.rt.state.chat.new_model.model, "gpt-6.3-astra");
 }
 
 #[test]
@@ -1198,4 +1381,82 @@ fn a_stream_whose_thread_cant_start_says_why() {
     for stream in [&app.rt.state.jobs.stream, &app.rt.state.chat.stream] {
         assert!(matches!(stream, StreamState::Refused(why) if why.contains("no threads left")), "{stream:?}");
     }
+}
+
+/// A provider whose only credentials are a key in the credential store (saved in Settings on an
+/// earlier launch), read after the model list was first fetched: the window is up while startup
+/// still waits on the login shell, so the first list says the provider has no credentials. Once
+/// the engine has the key the list is fetched again, whatever screen shows, so the Run sheet's
+/// check (`Models::callable`) stops refusing the provider's models.
+#[test]
+fn a_key_read_after_the_first_model_list_makes_the_provider_callable() {
+    use mirage_app::backend::NoList;
+    use mirage_app::settings::KeyKind;
+    use mirage_model::Provider;
+    const WHY: &str = "no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Settings › Models";
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.gateway.start_on_open = false;
+    settings.web.record = false;
+    let credentials = rune::credentials::Credentials::memory();
+    credentials.write_account(mirage_core::os::KEY_SERVICE, KeyKind::Anthropic.account(), b"sk-ant-test").unwrap();
+    // As the real `client_for`: Anthropic's calls need its key or the environment's credentials.
+    let scripted: Arc<dyn mirage_model::Model> = Arc::new(mirage_model::ScriptedModel::default());
+    let models: mirage_app::backend::outside::Models = Arc::new(move |provider, key, _| match (provider, key) {
+        (Provider::Anthropic, None) => Err(WHY.to_owned()),
+        _ => Ok(ModelCalls::to(scripted.clone())),
+    });
+    // The login shell is slow to answer, which holds startup before the keys are read.
+    let (answer, shell) = std::sync::mpsc::channel::<()>();
+    let shell = Mutex::new(shell);
+    let shell_env: mirage_app::backend::outside::ShellEnv = Arc::new(move || {
+        let _ = shell.lock().unwrap().recv();
+        None
+    });
+    let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings) };
+    let backend = Backend::start(options, Outside { models, credentials, shell_env, ..offline() }).unwrap();
+    assert!(!backend.started());
+    let inbox: Arc<Mutex<Vec<Update>>> = Arc::default();
+    let sink = inbox.clone();
+    let (bridge, held) = Bridge::held(backend.clone(), move |u| sink.lock().unwrap().push(u));
+    // On Environments, where Run… is: entering Chat fetches the list each time, which would hide this.
+    let mut s = State::new(Some(bridge));
+    s.screen = Screen::Environments;
+    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let mut app = App { rt, held, inbox, backend: backend.clone(), _home: home };
+
+    // The window is up before startup is done (`app.rs` `on_ready`), and the Run sheet asks for the list.
+    app.act(|s| {
+        s.load_all();
+        mirage_app::screens::run_sheet::open(s, None);
+    });
+    app.run_all();
+    let anthropic = |app: &App| app.rt.state.models.providers().iter().find(|p| p.provider == Provider::Anthropic).map(|p| p.list.clone());
+    assert_eq!(anthropic(&app), Some(Err(NoList::NoCredentials(WHY.into()))), "no key is read yet");
+    assert!(app.rt.state.models.callable("haiku-5-5").is_err());
+    // A tick changes nothing while the engine has no key either.
+    app.act(|s| {
+        s.on_tick();
+    });
+    assert!(app.held.is_empty(), "the list was asked for again though nothing changed");
+
+    // Startup finishes: the key is read, and the engine can call Anthropic's models.
+    answer.send(()).unwrap();
+    assert!(backend.wait_started(std::time::Duration::from_secs(10)));
+    assert_eq!(backend.uncredentialed(), [], "the engine has the key");
+    // What the ticker posts once the first start is done (`app.rs`): the reload, then its tick.
+    let b = backend.clone();
+    app.act(move |s| {
+        s.load_all();
+        settings::refresh_from(&mut s.settings, &b);
+        s.on_tick();
+    });
+    app.run_all();
+    assert_eq!(app.rt.state.models.callable("haiku-5-5"), Ok(()), "the Run sheet refuses a model the engine can call; the list still says {:?}", anthropic(&app));
+    // And once the list says what the engine does, it is left alone.
+    app.act(|s| {
+        s.on_tick();
+    });
+    assert!(app.held.is_empty(), "the list was asked for again though it is current");
 }

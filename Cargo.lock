@@ -1887,6 +1887,7 @@ name = "mirage-chat"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "futures",
  "hex",
  "indexmap",
@@ -1896,6 +1897,7 @@ dependencies = [
  "mirage-inspect",
  "mirage-model",
  "rand",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -1903,6 +1905,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -1950,6 +1953,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
  "wreq",
  "wreq-util",
 ]
@@ -1967,6 +1971,7 @@ dependencies = [
  "mirage-inspect",
  "mirage-model",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -2002,10 +2007,12 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "toml",
  "tower",
  "tracing",
  "url",
  "webpki-root-certs",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -2030,6 +2037,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "chrono",
  "futures",
  "rand",
  "reqwest",

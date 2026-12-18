@@ -9,10 +9,16 @@
 //! files last copied in. A folder whose files still have that digest is untouched, so a newer
 //! shipped version may replace it; a name in the record with no folder was deleted on purpose.
 //!
-//! Each environment is checked and replaced holding its edit lock (beside the folder, so it
-//! outlasts the swap), so an edit in progress finishes first and the check then sees it. The
-//! record is saved after every copy, so a failure on a later environment doesn't forget the
-//! earlier ones. Two syncs (two app starts) take turns on `.shipped.lock`.
+//! An environment mirage no longer ships (one renamed or dropped from the repo's set) is a name
+//! in the record that the shipped set lacks. Its folder goes when it is untouched by that same
+//! test, so a rename doesn't leave the old name beside the new one. One the user changed stays
+//! and is theirs from then on: the record forgets the name either way, so the next start has
+//! nothing to decide. A folder the record never held was never copied in, and is never removed.
+//!
+//! Each environment is checked and replaced or removed holding its edit lock (beside the folder,
+//! so it outlasts the swap), so an edit in progress finishes first and the check then sees it.
+//! The record is saved after every copy and removal, so a failure on a later environment doesn't
+//! forget the earlier ones. Two syncs (two app starts) take turns on `.shipped.lock`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -42,8 +48,11 @@ pub struct SyncReport {
     pub added: Vec<String>,
     /// Replaced by a newer shipped version (the user hadn't changed it).
     pub updated: Vec<String>,
-    /// Left alone: changed by the user, deleted by the user, or a folder of theirs with the same name.
+    /// Left alone: changed by the user, deleted by the user, or a folder of theirs with the same
+    /// name; or no longer shipped, and changed since it was copied.
     pub kept: Vec<String>,
+    /// No longer shipped and untouched since it was copied, so its folder was removed.
+    pub removed: Vec<String>,
 }
 
 fn digest<'a>(files: impl Iterator<Item = (PathBuf, &'a [u8])>) -> String {
@@ -142,7 +151,76 @@ fn write_record(root: &Path, record: &BTreeMap<String, String>) -> std::io::Resu
     crate::os::write_atomic(&root.join(RECORD), (text + "\n").as_bytes())
 }
 
-/// Copy the shipped environments into the library at `root`, keeping what the user changed.
+/// Remove `target`, a folder the caller found untouched since it was copied in: moved aside in
+/// one step, so the library never lists half of it, then deleted. Hidden files go with it, since
+/// they never counted as a change and there is no newer folder to carry them into.
+fn remove_folder(target: &Path, name: &str) -> std::io::Result<()> {
+    let parent = target.parent().unwrap_or(Path::new("."));
+    let aside = tempfile::Builder::new().prefix(&format!(".{name}.old.")).tempdir_in(parent)?;
+    std::fs::rename(target, aside.path().join("old"))
+}
+
+/// Whether `name` is one folder's name inside the library, as every name [`sync`] records is. The
+/// record is a file a user can edit, and a name that led elsewhere (`..`, a path) must not pick
+/// what gets removed.
+fn is_folder_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(part)), None) if part == std::ffi::OsStr::new(name))
+}
+
+/// What became of an environment mirage no longer ships.
+enum Retired {
+    /// Its folder was gone already: deleted by the user, or never a folder of the library's.
+    Gone,
+    /// Changed since it was copied in, so it stays.
+    Kept,
+    /// Untouched since it was copied in, so its folder was removed.
+    Removed,
+}
+
+/// Remove the folder of `name`, which mirage no longer ships, when its files still have the digest
+/// `copied`: the same test that lets a newer shipped version replace one.
+fn retire(root: &Path, name: &str, copied: &str) -> std::io::Result<Retired> {
+    let target = root.join(name);
+    if !is_folder_name(name) || !target.is_dir() {
+        return Ok(Retired::Gone);
+    }
+    let _edits = crate::edit::lock_environment(&target)?;
+    if !target.is_dir() {
+        return Ok(Retired::Gone);
+    }
+    if folder_digest(&target)? != copied {
+        return Ok(Retired::Kept);
+    }
+    remove_folder(&target, name)?;
+    Ok(Retired::Removed)
+}
+
+/// Forget the names in `record` that `shipped` no longer holds, removing each one's folder when
+/// it is untouched since it was copied in. A removal that fails leaves the name in the record for
+/// the next start, and doesn't stop the others; the first failure is returned.
+fn retire_unshipped(root: &Path, shipped: &[ShippedEnvironment], record: &mut BTreeMap<String, String>, report: &mut SyncReport) -> std::io::Result<()> {
+    let unshipped: Vec<(String, String)> = record.iter().filter(|(name, _)| !shipped.iter().any(|env| env.name == **name)).map(|(n, d)| (n.clone(), d.clone())).collect();
+    let mut failed = None;
+    for (name, copied) in unshipped {
+        match retire(root, &name, &copied) {
+            Ok(retired) => {
+                match retired {
+                    Retired::Gone => {}
+                    Retired::Kept => report.kept.push(name.clone()),
+                    Retired::Removed => report.removed.push(name.clone()),
+                }
+                record.remove(&name);
+                write_record(root, record)?;
+            }
+            Err(e) => failed = failed.or(Some(e)),
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// Copy the shipped environments into the library at `root`, keeping what the user changed, and
+/// remove the ones no longer shipped that the user never changed.
 pub fn sync(root: &Path, shipped: &[ShippedEnvironment]) -> std::io::Result<SyncReport> {
     std::fs::create_dir_all(root)?;
     let sync_lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(".shipped.lock"))?;
@@ -182,6 +260,7 @@ pub fn sync(root: &Path, shipped: &[ShippedEnvironment]) -> std::io::Result<Sync
         }
     }
     write_record(root, &record)?;
+    retire_unshipped(root, shipped, &mut record, &mut report)?;
     Ok(report)
 }
 
@@ -256,6 +335,117 @@ mod tests {
         std::fs::remove_file(dir.path().join("b")).unwrap();
         let r = sync(dir.path(), &[env("a", "v2"), env("b", "v1")]).unwrap();
         assert_eq!((r.added, r.updated), (vec!["b".to_string()], vec!["a".to_string()]), "a was known to be ours, untouched");
+    }
+
+    fn names(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".lock")).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn one_no_longer_shipped_is_removed_when_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        sync(dir.path(), &[env("a", "v1"), env("old", "v1")]).unwrap();
+        // Hidden files never counted as a change, so they don't keep it either.
+        std::fs::write(dir.path().join("old/.DS_Store"), "finder").unwrap();
+        let r = sync(dir.path(), &[env("a", "v1"), env("old-renamed", "v1")]).unwrap();
+        assert_eq!((r.added, r.removed, r.kept), (vec!["old-renamed".to_string()], vec!["old".to_string()], vec![]));
+        assert_eq!(names(dir.path()), [RECORD, "a", "old-renamed"], "nothing of it is left, nor of the removal");
+        assert_eq!(read_record(dir.path()).keys().collect::<Vec<_>>(), ["a", "old-renamed"]);
+
+        // A second start has nothing to do.
+        let before = std::fs::read(dir.path().join(RECORD)).unwrap();
+        assert_eq!(sync(dir.path(), &[env("a", "v1"), env("old-renamed", "v1")]).unwrap(), SyncReport::default());
+        assert_eq!(names(dir.path()), [RECORD, "a", "old-renamed"]);
+        assert_eq!(std::fs::read(dir.path().join(RECORD)).unwrap(), before);
+    }
+
+    #[test]
+    fn one_no_longer_shipped_stays_when_the_user_changed_it() {
+        let dir = tempfile::tempdir().unwrap();
+        sync(dir.path(), &[env("edited", "v1"), env("added-to", "v1"), env("deleted", "v1")]).unwrap();
+        std::fs::write(dir.path().join("edited/environment.yaml"), "mine").unwrap();
+        std::fs::write(dir.path().join("added-to/pages/b.html"), "<p>mine</p>").unwrap();
+        std::fs::remove_dir_all(dir.path().join("deleted")).unwrap();
+        let r = sync(dir.path(), &[]).unwrap();
+        assert_eq!((r.kept, r.removed), (vec!["added-to".to_string(), "edited".to_string()], vec![]));
+        assert_eq!(std::fs::read_to_string(dir.path().join("edited/environment.yaml")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(dir.path().join("added-to/pages/b.html")).unwrap(), "<p>mine</p>");
+        assert!(!dir.path().join("deleted").exists());
+
+        // They are the user's own from then on: put back as shipped, one still isn't removed, and
+        // a second start reports nothing.
+        assert!(read_record(dir.path()).is_empty());
+        std::fs::write(dir.path().join("edited/environment.yaml"), "v1").unwrap();
+        assert_eq!(sync(dir.path(), &[]).unwrap(), SyncReport::default());
+        assert_eq!(names(dir.path()), [RECORD, "added-to", "edited"]);
+    }
+
+    #[test]
+    fn a_folder_that_was_never_shipped_is_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        // The user's own, one with the files a shipped environment has, and one outside the library.
+        for folder in ["environments/mine", "environments/twin", "outside"] {
+            std::fs::create_dir_all(dir.path().join(folder).join("pages")).unwrap();
+            std::fs::write(dir.path().join(folder).join("environment.yaml"), "v1").unwrap();
+            std::fs::write(dir.path().join(folder).join("pages/a.html"), "<p>a</p>").unwrap();
+        }
+        let root = dir.path().join("environments");
+        sync(&root, &[env("a", "v1")]).unwrap();
+        // A record naming a folder outside the library, with the digest that folder has.
+        let mut record = read_record(&root);
+        record.insert("../outside".into(), env("outside", "v1").digest());
+        write_record(&root, &record).unwrap();
+
+        let r = sync(&root, &[]).unwrap();
+        assert_eq!((r.removed, r.kept), (vec!["a".to_string()], vec![]));
+        assert_eq!(names(&root), [RECORD, "mine", "twin"]);
+        assert!(dir.path().join("outside/environment.yaml").exists());
+        assert!(read_record(&root).is_empty());
+        assert_eq!(sync(&root, &[]).unwrap(), SyncReport::default());
+        assert_eq!(names(&root), [RECORD, "mine", "twin"]);
+    }
+
+    #[test]
+    fn an_edit_in_progress_finishes_before_a_removal_looks_and_then_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        sync(dir.path(), &[env("a", "v1")]).unwrap();
+        let folder = dir.path().join("a");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let editor = s.spawn(|| {
+                crate::edit::locked(&folder, || {
+                    locked_tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(200)); // the removal starts meanwhile
+                    std::fs::write(folder.join("environment.yaml"), "edited").unwrap();
+                    Ok(())
+                })
+                .unwrap()
+            });
+            locked_rx.recv().unwrap();
+            let r = sync(dir.path(), &[]).unwrap();
+            assert_eq!((r.kept, r.removed), (vec!["a".to_string()], vec![]), "it saw the edit");
+            editor.join().unwrap();
+        });
+        assert_eq!(std::fs::read_to_string(folder.join("environment.yaml")).unwrap(), "edited");
+    }
+
+    #[test]
+    fn a_removal_that_fails_is_tried_again_and_doesnt_stop_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        sync(dir.path(), &[env("a", "v1"), env("b", "v1")]).unwrap();
+        // A folder where `a`'s lock file goes, so the lock can't be taken.
+        let lock = dir.path().join(format!(".a{}", crate::edit::LOCK));
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(sync(dir.path(), &[]).is_err());
+        assert!(dir.path().join("a").exists() && !dir.path().join("b").exists(), "b went though a failed first");
+        assert_eq!(read_record(dir.path()).keys().collect::<Vec<_>>(), ["a"]);
+
+        std::fs::remove_dir(&lock).unwrap();
+        assert_eq!(sync(dir.path(), &[]).unwrap().removed, ["a"]);
+        assert!(!dir.path().join("a").exists());
     }
 
     #[test]

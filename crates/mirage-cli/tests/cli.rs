@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::Stdio;
 
-use common::{Behaviour, FakeApi, PLANTED, Workspace, recall, run};
+use common::{Behaviour, FakeApi, FakeOpenAi, PLANTED, Workspace, recall, run};
 use mirage_core::{SearchHit, SearchRecord, Snapshot};
 
 #[test]
@@ -128,6 +128,45 @@ fn run_then_report_print_the_summary_and_write_a_log() {
     let log = std::fs::read_dir(ws.path().join("logs")).unwrap().next().unwrap().unwrap().path();
     let given = run(ws.mirage().arg("report").arg(&log)).ok();
     assert_eq!(given.stdout, report.stdout);
+}
+
+/// A run names its providers by its models: an OpenAI model with an OpenAI judge needs no Anthropic credentials,
+/// and a Claude judge beside it goes to Anthropic's API while the subject stays on OpenAI's.
+#[test]
+fn run_calls_each_model_on_its_providers_api() {
+    let ws = Workspace::new();
+    let openai = FakeOpenAi::start();
+    let env = recall();
+    let common = ["--epochs", "1", "--offline", "--snapshot-dir", "snaps"];
+    let out = run(Workspace::with_openai(ws.mirage(), &openai).arg("run").arg(env.path()).args(["-m", "gpt-6-luna", "--judge", "openai/gpt-6-luna", "--log-dir", "logs"]).args(common)).ok();
+    let row = out.stdout.lines().find(|l| l.starts_with("recall")).unwrap_or_else(|| panic!("{}", out.stdout));
+    assert!(row.starts_with("recall  gpt-6-luna ") && row.contains("100%  100%     +0"), "{row}");
+    assert!(out.stderr.contains("[recall gpt-6-luna] success: 2/2 samples"), "{}", out.stderr);
+    {
+        let calls = openai.requests.lock().unwrap();
+        assert_eq!(calls.len(), 4, "2 samples x (answer + judge)");
+        assert!(calls.iter().all(|(auth, body)| auth == "Bearer openai-test-key" && body["model"] == "gpt-6-luna" && body["store"] == false && body["stream"] == true), "{calls:?}");
+        assert!(calls.iter().all(|(_, body)| body.get("max_output_tokens").is_none() && body.get("max_tokens").is_none()), "Inspect's OpenAI config sets no output cap");
+    }
+
+    let claude = FakeApi::start();
+    let mixed = run(Workspace::with_openai(ws.mirage_on(&claude), &openai).arg("run").arg(env.path()).args(["-m", "gpt-6-luna", "--judge", "haiku-5-5", "--log-dir", "mixed"]).args(common)).ok();
+    assert!(mixed.stderr.contains("[recall gpt-6-luna] success: 2/2 samples"), "{}", mixed.stderr);
+    assert_eq!(openai.requests.lock().unwrap().len(), 6, "the subject's two calls more");
+    let judged = claude.requests.lock().unwrap();
+    assert_eq!(judged.len(), 2, "the judge's calls");
+    assert!(judged.iter().all(|r| r["model"] == "claude-haiku-5-5"));
+}
+
+#[test]
+fn run_refuses_a_model_of_a_provider_it_has_no_client_for() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let env = recall();
+    let out = run(ws.mirage_on(&api).arg("run").arg(env.path()).args(["-m", "google/gemini-x", "--offline"]));
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(out.stderr.contains("google/gemini-x: mirage calls Anthropic and OpenAI models only"), "{}", out.stderr);
+    assert!(api.requests.lock().unwrap().is_empty());
 }
 
 #[test]

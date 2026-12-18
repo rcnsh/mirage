@@ -192,7 +192,7 @@ fn results(samples: &[EvalSample], judged: Option<(&Environment, &str)>) -> Eval
 fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
     let mut out = Map::new();
     if let Some(judge) = judge {
-        out.insert("judge".into(), serde_json::to_value(judge.model.provenance()).unwrap_or(Value::Null));
+        out.insert("judge".into(), serde_json::to_value(judge.model.provenance_for(judge.name)).unwrap_or(Value::Null));
     }
     out.insert("engine".into(), Value::from(chat.engine.as_str()));
     if let Some(judge) = judge {

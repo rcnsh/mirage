@@ -22,6 +22,12 @@ pub const SESSION_HEADER: &str = "X-Mirage-Session";
 /// connection `name`, as if it sent [`SESSION_HEADER`]. A client that can only be given a base URL
 /// needs nothing else for its API calls.
 pub const CONNECTION_PREFIX: &str = "/c/";
+/// The path under the gateway, or under a connection's [`CONNECTION_PREFIX`], that OpenAI's API
+/// is served on: a request under it is an OpenAI API request, and every other an Anthropic one.
+pub const OPENAI_PREFIX: &str = "/openai";
+/// What an OpenAI client's base URL ends with ([`openai_base_url`]): the client adds
+/// `/responses` and the rest, as it does to `https://api.openai.com/v1`.
+pub const OPENAI_BASE_PATH: &str = "/openai/v1";
 /// What a client that launches Claude Code (an app's provider settings, the Agent SDK) sets: the
 /// base URL, the proxy and the CA Node reads. The rest of [`client_env`] is spellings other tools
 /// read and the CA variables for Python and curl. `NO_PROXY` isn't needed: Claude Code 2.x
@@ -33,15 +39,118 @@ pub fn connection_url(gateway_url: &str, session: &str) -> String {
     format!("{}{CONNECTION_PREFIX}{session}", gateway_url.trim_end_matches('/'))
 }
 
-/// The connection a base URL names ([`connection_url`]), if it names one. Only a path that is
-/// exactly `/c/<name>` (or with a trailing slash) counts: an HTTP client resolves `.` and `..`
-/// segments before it sends, so `/c/x/../y` reaches the gateway as connection `y`.
+/// The connection a base URL names ([`connection_url`], or [`openai_base_url`] for an OpenAI
+/// client's), if it names one. Only a path that is exactly `/c/<name>` or `/c/<name>/openai/v1`
+/// (or either with a trailing slash) counts: an HTTP client resolves `.` and `..` segments
+/// before it sends, so `/c/x/../y` reaches the gateway as connection `y`.
 pub fn connection_in_url(base_url: &str) -> Option<String> {
     let path = urlsplit(base_url.trim(), "").ok()?.path;
     let rest = path.strip_prefix(CONNECTION_PREFIX)?;
-    let name = rest.strip_suffix('/').unwrap_or(rest);
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let name = rest.strip_suffix(OPENAI_BASE_PATH).unwrap_or(rest);
     check_session(name).ok().map(str::to_owned)
 }
+
+/// The base URL that puts an OpenAI API client on connection `session`, or with `None` on none.
+/// OpenAI's SDKs read it from `OPENAI_BASE_URL`; Codex reads it only from its configuration
+/// ([`Codex`]).
+pub fn openai_base_url(gateway_url: &str, session: Option<&str>) -> String {
+    let root = session.map_or_else(|| gateway_url.trim_end_matches('/').to_string(), |session| connection_url(gateway_url, session));
+    format!("{root}{OPENAI_BASE_PATH}")
+}
+
+/// The variable mirage sets for a client it starts (`mirage claude`, `mirage codex`, `mirage
+/// gateway env -- command`): the connection's URL ([`connection_url`]), which names the gateway
+/// and the connection whichever API the client speaks. `mirage mcp` reads it to know the
+/// connection it runs on.
+pub const CONNECTION_VARIABLE: &str = "MIRAGE_CONNECTION";
+
+/// The key in Codex's configuration that holds its OpenAI base URL. Codex takes the URL from
+/// nowhere else: it ignores `OPENAI_BASE_URL`.
+pub const CODEX_BASE_URL_KEY: &str = "openai_base_url";
+
+/// `text` as a TOML basic string, the value of a Codex `-c key=value` argument or a `config.toml`
+/// line. A JSON string is one, but for DEL: both escape `"`, `\` and the control characters below
+/// a space the same way (`\n`, `\t`, `\uXXXX`), and TOML alone refuses a bare DEL.
+pub fn toml_string(text: &str) -> String {
+    serde_json::to_string(text).expect("a string serializes").replace('\u{7f}', "\\u007F")
+}
+
+/// What puts Codex on a connection. Codex is configured with arguments or its `config.toml`, not
+/// variables, so this is the one place that spells them: `mirage codex`, `mirage gateway env
+/// --client codex` and the app all ask it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Codex {
+    base_url: String,
+}
+
+impl Codex {
+    /// Codex on connection `session` of the gateway at `gateway_url`.
+    pub fn new(gateway_url: &str, session: &str) -> Result<Codex, SessionError> {
+        Ok(Codex { base_url: openai_base_url(gateway_url, Some(check_session(session)?)) })
+    }
+
+    /// The base URL Codex adds `/responses`, `/alpha/search` and `/models` to.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn toml_url(&self) -> String {
+        toml_string(&self.base_url)
+    }
+
+    /// The arguments that set it for one run, as a program is given them: `-c`, then
+    /// `openai_base_url="<url>"` (Codex reads the value as TOML).
+    pub fn args(&self) -> [String; 2] {
+        ["-c".into(), format!("{CODEX_BASE_URL_KEY}={}", self.toml_url())]
+    }
+
+    /// [`args`](Self::args) as typed in `shell`: `-c 'openai_base_url="<url>"'`.
+    pub fn typed_args(&self, shell: Shell) -> String {
+        let [flag, value] = self.args();
+        format!("{flag} {}", shell.quote(&value))
+    }
+
+    /// The line that sets it in Codex's `config.toml`, for a client that only reads that:
+    /// `openai_base_url = "<url>"`.
+    pub fn config_line(&self) -> String {
+        format!("{CODEX_BASE_URL_KEY} = {}", self.toml_url())
+    }
+
+    /// Whether Codex's own arguments `args` set the base URL too, which would leave it open
+    /// which one Codex uses: the later value wins, and the user's bypasses the gateway.
+    ///
+    /// Each argument is read as Codex's parser (clap) reads its `-c, --config <key=value>`
+    /// option, in every form it takes (checked against Codex CLI 0.177.4): the value is the next
+    /// argument (`-c V`, `--config V`), or joined on (`-cV`, `--config=V`), and a short option's
+    /// joined value may start with an `=` that isn't part of it (`-c=V`). Codex then takes the
+    /// key as what stands before the value's first `=`, without the spaces around it, so
+    /// `-c= openai_base_url = x` sets it too. A key in quotes is another key to Codex, which
+    /// refuses it itself.
+    ///
+    /// clap also lets short options share a dash (`-xc=V`). Codex has none today that could
+    /// stand before `c` and still run (`-h` and `-V` end it), but one added later would open the
+    /// same hole, so a `c` after other letters is read as the option too: refusing an argument
+    /// Codex would read otherwise costs a clear error, and missing one costs the session its web.
+    pub fn set_by(args: &[String]) -> bool {
+        let sets = |value: &str| value.split('=').next().is_some_and(|key| key.trim() == CODEX_BASE_URL_KEY);
+        args.iter().enumerate().any(|(i, arg)| {
+            let next = || args.get(i + 1).is_some_and(|value| sets(value));
+            match arg.strip_prefix("--") {
+                Some("config") => next(),
+                Some(long) => long.strip_prefix("config=").is_some_and(sets),
+                None => arg.strip_prefix('-').is_some_and(|shorts| {
+                    let options = shorts.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(shorts.len());
+                    shorts[..options].match_indices('c').any(|(at, _)| match &shorts[at + 1..] {
+                        "" => next(),
+                        joined => sets(joined.strip_prefix('=').unwrap_or(joined)),
+                    })
+                }),
+            }
+        })
+    }
+}
+
 /// Proxy usernames that name no session, for clients that need some username to send.
 pub const ANONYMOUS_PROXY_USERS: [&str; 3] = ["", "mirage", "-"];
 /// CA files a client may already trust, which the variables [`client_env`] sets would otherwise replace.
@@ -211,13 +320,39 @@ pub fn client_env(gateway_url: &str, session: &str, proxy: Option<&str>, ca_cert
         // gateway would refuse next to a different one in the path.
         env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), without_session_header(Some(headers)).join("\n"));
     }
-    let Some(proxy) = proxy else { return Ok(env) };
+    proxy_env(&mut env, gateway_url, session, proxy, ca_cert, bundle, existing.no_proxy);
+    Ok(env)
+}
+
+/// [`client_env`] for Codex and other OpenAI API clients: the variables that go with a
+/// [`Codex`]'s arguments. `OPENAI_BASE_URL` is for OpenAI's SDKs and whatever the client starts
+/// (Codex itself ignores it), the proxy and CA variables are [`client_env`]'s, so a page fetched
+/// from Codex's shell reads the same web its searches do, and `CODEX_CA_CERTIFICATE` is the
+/// bundle again, where Codex's own HTTP client looks first. [`CONNECTION_VARIABLE`] is among
+/// them, since no other variable here would tell `mirage mcp` the connection.
+pub fn codex_env(gateway_url: &str, session: &str, proxy: Option<&str>, ca_cert: Option<&str>, bundle: Option<&str>, existing: Existing<'_>) -> Result<IndexMap<String, String>, SessionError> {
+    check_session(session)?;
+    let mut env = IndexMap::new();
+    env.insert("OPENAI_BASE_URL".into(), openai_base_url(gateway_url, Some(session)));
+    env.insert(CONNECTION_VARIABLE.into(), connection_url(gateway_url, session));
+    proxy_env(&mut env, gateway_url, session, proxy, ca_cert, bundle, existing.no_proxy);
+    if let Some(bundle) = bundle.filter(|_| proxy.is_some()) {
+        env.insert("CODEX_CA_CERTIFICATE".into(), bundle.into());
+    }
+    Ok(env)
+}
+
+/// The variables that send a client's own page fetches through the proxy as `session`, added to
+/// `env`: nothing when the gateway runs no proxy. The gateway's host and loopback are excluded,
+/// so API calls to the gateway never go through the proxy.
+fn proxy_env(env: &mut IndexMap<String, String>, gateway_url: &str, session: &str, proxy: Option<&str>, ca_cert: Option<&str>, bundle: Option<&str>, no_proxy: Option<&str>) {
+    let Some(proxy) = proxy else { return };
     let u = urlsplit(proxy, "").unwrap_or_default();
     // The session rides in the proxy URL's username; some clients send credentials only with a password.
     let named = format!("{}://{session}:x@{}", u.scheme, u.netloc);
     let gateway_host = urlsplit(gateway_url, "").ok().and_then(|g| g.hostname()).unwrap_or_default();
     let mut hosts: Vec<String> = vec![gateway_host, "127.0.0.1".into(), "localhost".into(), "::1".into()];
-    hosts.extend(existing.no_proxy.unwrap_or_default().split(',').map(|h| h.trim().to_string()));
+    hosts.extend(no_proxy.unwrap_or_default().split(',').map(|h| h.trim().to_string()));
     let excluded: IndexSet<String> = hosts.into_iter().filter(|h| !h.is_empty()).collect();
     let excluded = excluded.into_iter().collect::<Vec<_>>().join(",");
     // Both spellings: curl and Python's urllib prefer the lowercase ones when both are set.
@@ -235,7 +370,6 @@ pub fn client_env(gateway_url: &str, session: &str, proxy: Option<&str>, ca_cert
             env.insert(name.into(), bundle.into());
         }
     }
-    Ok(env)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +473,41 @@ impl Shell {
             Shell::PowerShell => Format::PowerShell,
         }
     }
+}
+
+/// [`render`] for a Codex client's variables ([`codex_env`]): the same forms, with Codex's
+/// arguments where Claude Code's settings are. A shell script ends with how to load it and the
+/// arguments as that shell types them, JSON has them under `codex` (`base_url`, `args`, and
+/// `config`, the `config.toml` line), and `env` is the variables alone.
+pub fn render_codex(env: &IndexMap<String, String>, format: Format, session: &str, codex: &Codex) -> String {
+    let command = "mirage gateway env --client codex";
+    let mut lines: Vec<String> = match format {
+        Format::Env => return env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"),
+        Format::Json => {
+            let out = json!({"session": session, "env": env, "codex": {"base_url": codex.base_url(), "args": codex.args(), "config": codex.config_line()}});
+            return serde_json::to_string_pretty(&out).expect("JSON values serialize");
+        }
+        Format::Fish => {
+            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("set -gx {k} {}", fish_quote(v))).collect();
+            lines.push(format!("# load with: {command} --format fish | source"));
+            let [flag, value] = codex.args();
+            lines.push(format!("# Codex: codex {flag} {}", fish_quote(&value)));
+            return lines.join("\n");
+        }
+        Format::Sh => {
+            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("export {k}={}", sh_quote(v))).collect();
+            lines.push(format!("# load with: eval \"$({command})\""));
+            lines
+        }
+        Format::PowerShell => {
+            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("$env:{k} = {}", ps_quote(v))).collect();
+            lines.push(format!("# load with: {}", Shell::PowerShell.load(&format!("{command} --format powershell"))));
+            lines
+        }
+    };
+    let shell = if format == Format::PowerShell { Shell::PowerShell } else { Shell::Posix };
+    lines.push(format!("# Codex: codex {}", codex.typed_args(shell)));
+    lines.join("\n")
 }
 
 /// The variables as a shell script (with a hint on loading them and Claude Code's settings) or JSON.

@@ -4,10 +4,17 @@
 //! `GenerateConfig(internal_tools=False)` with nothing else set): `max_tokens` 32000, no `temperature`,
 //! `tool_choice` auto, no `thinking` unless the model binds thinking blocks (then adaptive thinking with
 //! `drop_block` and the `thinking-binding-controls-2026-08-01` beta), streamed, and prompt caching on.
+//!
+//! An OpenAI model gets what Inspect's Responses provider sends with the same config
+//! (`completion_params_responses`): `store` false, no `max_output_tokens`, no reasoning effort (the model's
+//! own default), `tool_choice` auto, and for a model with reasoning options
+//! ([`has_reasoning_options`]) its encrypted reasoning (`include: ["reasoning.encrypted_content"]`, which is
+//! what lets a reply be sent back with `store` off) and a reasoning summary (`reasoning.summary` auto).
+//! Nothing marks a cache breakpoint: OpenAI caches a prompt's prefix by itself.
 
 use serde_json::{Value, json};
 
-use crate::names::{api_id, binds_thinking};
+use crate::names::{Provider, binds_thinking, has_reasoning_options, resolve};
 use crate::types::{Content, ContentBlock, Message, Request, System, Tool, ToolChoice};
 
 /// Inspect's `max_tokens` for Claude models when the config sets none (`ANTHROPIC_MAX_TOKENS`).
@@ -17,17 +24,49 @@ pub const DEFAULT_MAX_TOKENS: u32 = 32_000;
 pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 
 impl Request {
-    /// A request for `model` (any form `names::api_id` takes) with Inspect's defaults for it.
+    /// A request for `model` (any form [`resolve`] takes) with Inspect's defaults for it and its provider. A
+    /// name whose provider mirage can't call gets Claude's, under the name as given; no client takes it.
     pub fn for_model(model: &str) -> Request {
-        let model = api_id(model).unwrap_or_else(|| model.to_owned());
-        let mut request = Request { max_tokens: DEFAULT_MAX_TOKENS, ..Request::default() };
-        if binds_thinking(&model) {
-            // Adaptive thinking is these models' default, so naming it changes nothing but allows the binding.
-            request.thinking = Some(json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}));
-            request.betas.push(THINKING_BINDING_BETA.to_owned());
+        let (provider, model) = resolve(model).unwrap_or_else(|_| (Provider::Anthropic, model.to_owned()));
+        let mut request = Request { provider, ..Request::default() };
+        match provider {
+            Provider::Anthropic => {
+                request.max_tokens = DEFAULT_MAX_TOKENS;
+                if binds_thinking(&model) {
+                    // Adaptive thinking is these models' default, so naming it changes nothing but allows the binding.
+                    request.thinking = Some(json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}));
+                    request.betas.push(THINKING_BINDING_BETA.to_owned());
+                }
+            }
+            // The Responses fields have no place of their own in a Messages-shaped request, so they are its
+            // `extra`, which the OpenAI client sends as it is.
+            Provider::OpenAi => {
+                let reasons = has_reasoning_options(&model);
+                request.extra.insert("include".into(), if reasons { json!(["reasoning.encrypted_content"]) } else { json!([]) });
+                request.extra.insert("store".into(), false.into());
+                if reasons {
+                    request.extra.insert("reasoning".into(), json!({"summary": "auto"}));
+                }
+            }
         }
         request.model = model;
         request
+    }
+
+    /// The generation config this request sends, as a run's provenance records it: the body its provider's
+    /// client would send, without the conversation (the messages, the system prompt, the tools), its metadata
+    /// and `stream`.
+    pub fn generation(&self) -> Value {
+        let (mut body, conversation): (Value, &[&str]) = match self.provider {
+            Provider::Anthropic => (serde_json::to_value(self).unwrap_or(Value::Null), &["messages", "system", "tools", "metadata", "stream"]),
+            Provider::OpenAi => (crate::openai::body(self), &["input", "instructions", "tools", "stream"]),
+        };
+        if let Some(map) = body.as_object_mut() {
+            for key in conversation {
+                map.remove(*key);
+            }
+        }
+        body
     }
 
     pub fn with_system(mut self, system: impl Into<System>) -> Request {
@@ -54,8 +93,13 @@ impl Request {
     /// A request that already carries marks keeps them in place of the automatic and lookback ones, and the
     /// system and tools are marked only where their scope has none, while there is room under the API's four.
     /// Inspect refuses a request with more than four; this leaves it for the API to reject.
+    ///
+    /// Only Anthropic's API takes the marks, so a request for another provider comes back without any.
     pub fn with_cache_breakpoints(&self) -> Request {
         let mut request = self.without_empty_system();
+        if request.provider != Provider::Anthropic {
+            return request;
+        }
         let system_marks = match &request.system {
             Some(System::Blocks(blocks)) => marked(blocks),
             _ => 0,
@@ -188,6 +232,49 @@ mod tests {
         let req = Request::for_model("anthropic/claude-sonnet-4-5");
         assert_eq!(req.model, "claude-sonnet-4-5");
         assert!(req.thinking.is_none() && req.betas.is_empty());
+    }
+
+    #[test]
+    fn an_openai_model_gets_what_inspects_responses_provider_sends() {
+        for name in ["gpt-6-luna", "openai/gpt-6-luna"] {
+            let req = Request::for_model(name);
+            assert_eq!((req.provider, req.model.as_str(), req.max_tokens), (Provider::OpenAi, "gpt-6-luna", 0), "{name}");
+            assert!(req.thinking.is_none() && req.betas.is_empty() && req.cache_control.is_none(), "nothing of Claude's");
+            assert_eq!(Value::Object(req.extra), json!({"include": ["reasoning.encrypted_content"], "store": false, "reasoning": {"summary": "auto"}}));
+        }
+        // A model without reasoning options is asked for none.
+        let req = Request::for_model("gpt-4.1");
+        assert_eq!(req.provider, Provider::OpenAi);
+        assert_eq!(Value::Object(req.extra), json!({"include": [], "store": false}));
+        // One named by its provider alone is still OpenAI's, and a name Inspect can't place gets what the
+        // current frontier model gets.
+        let req = Request::for_model("openai/llama-3");
+        assert_eq!(req.provider, Provider::OpenAi);
+        assert_eq!(Value::Object(req.extra), json!({"include": ["reasoning.encrypted_content"], "store": false, "reasoning": {"summary": "auto"}}));
+        assert_eq!(Request::for_model("openai/llama-3").model, "llama-3");
+        assert_eq!(Request::for_model("haiku-5-5").provider, Provider::Anthropic);
+    }
+
+    #[test]
+    fn the_recorded_generation_config_is_what_each_provider_is_sent() {
+        let claude = Request::for_model("haiku-5-5").with_system("The date.").with_tools(web_tools()).with_message(Message::user("hi")).generation();
+        assert_eq!(
+            claude,
+            json!({"model": "claude-haiku-5-5", "max_tokens": 32000, "tool_choice": {"type": "auto"}, "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}})
+        );
+        let gpt = Request::for_model("gpt-6-luna").with_system("The date.").with_tools(web_tools()).with_message(Message::user("hi")).generation();
+        assert_eq!(gpt, json!({"model": "gpt-6-luna", "tool_choice": "auto", "include": ["reasoning.encrypted_content"], "store": false, "reasoning": {"summary": "auto"}}));
+        assert_eq!(Request::for_model("gpt-6-luna").generation(), json!({"model": "gpt-6-luna", "include": ["reasoning.encrypted_content"], "store": false, "reasoning": {"summary": "auto"}}));
+    }
+
+    #[test]
+    fn only_anthropics_requests_get_cache_breakpoints() {
+        let req = Request::for_model("gpt-6-luna").with_system("The date.").with_tools(web_tools()).with_message(Message::user("question"));
+        let sent = req.with_cache_breakpoints();
+        assert_eq!(sent, req);
+        assert!(!serde_json::to_string(&sent).unwrap().contains("cache_control"));
+        let unsystemed = Request { system: Some(System::Text(String::new())), ..req };
+        assert_eq!(unsystemed.with_cache_breakpoints().system, None, "an empty system prompt is still dropped");
     }
 
     #[test]

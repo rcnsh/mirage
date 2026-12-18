@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use mirage_core::Variant;
 use mirage_gateway::clientenv::{self, Existing, Format};
-use mirage_gateway::home::{default_upstream, load_token, mirage_home, process_env, token_path};
+use mirage_gateway::home::{default_openai_upstream, default_upstream, load_token, mirage_home, process_env, token_path};
+use mirage_gateway::upstream::{CHATGPT_CODEX_URL, OpenAiUpstream, Origin};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayProblem, StartError, TOKEN_HEADER, Target};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -178,11 +179,27 @@ pub async fn disarm(url: &str, rule_id: Option<&str>) -> CliResult {
     Ok(())
 }
 
+/// The gateway's OpenAI upstream as `serve` and `status` print it: its URL, and for the shell's
+/// `OPENAI_BASE_URL`, which takes requests with an API key only, where the rest go. One chosen
+/// on purpose takes every request, so its URL says it all.
+fn openai_upstream_line(url: &str, origin: Option<Origin>) -> String {
+    match origin {
+        Some(Origin::Shell) => format!("{url} for an API key (the shell's OPENAI_BASE_URL), {CHATGPT_CODEX_URL} for a ChatGPT sign-in"),
+        // No origin: a gateway from before there was one, which sent every request there.
+        Some(Origin::Chosen) | None => url.to_owned(),
+    }
+}
+
 /// `mirage gateway status`: rules, then the sessions the gateway has seen.
 pub async fn status(url: &str) -> CliResult {
     let control = Control::new(url)?;
     let info = control.call(Method::GET, "status", None).await?;
     println!("upstream {}", s(&info, "upstream"));
+    // Only when the gateway has one: without one, OpenAI requests go to OpenAI's own hosts.
+    if let Some(openai) = info.get("openai_upstream").and_then(Value::as_str) {
+        let origin = info.get("openai_upstream_origin").and_then(|origin| serde_json::from_value::<Origin>(origin.clone()).ok());
+        println!("openai upstream {}", openai_upstream_line(openai, origin));
+    }
     // Read as the gateway's own type, so each says what it is; a kind this build doesn't know
     // (a newer gateway) is printed as the gateway sent it.
     for p in info.get("problems").and_then(Value::as_array).into_iter().flatten() {
@@ -211,13 +228,26 @@ pub async fn status(url: &str) -> CliResult {
     Ok(())
 }
 
+/// The client a connection's setup is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Client {
+    /// An Anthropic API client: it is pointed at the gateway by `ANTHROPIC_BASE_URL`.
+    Anthropic,
+    /// Codex, or another OpenAI API client: Codex by its arguments, the rest by `OPENAI_BASE_URL`.
+    Codex,
+}
+
 pub struct EnvArgs {
     pub url: String,
     pub session: Option<String>,
     pub environment: Option<PathBuf>,
     pub variant: Option<Variant>,
     pub format: Format,
+    pub client: Client,
     pub command: Vec<String>,
+    /// `command` is the client itself, to be given what points it at the connection as
+    /// arguments, after its name (Codex's `-c`): `mirage codex`.
+    pub configure: bool,
 }
 
 /// `mirage gateway env`: point a client at the gateway as one session, by running a command with
@@ -263,16 +293,41 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
     let existing =
         Existing { headers: vars.get("ANTHROPIC_CUSTOM_HEADERS").map(String::as_str), no_proxy: vars.get("no_proxy").filter(|v| !v.is_empty()).or_else(|| vars.get("NO_PROXY")).map(String::as_str) };
     let (bundle, node) = files.as_ref().map_or((None, None), |(b, n)| (Some(b.as_str()), Some(n.as_str())));
-    let client = clientenv::client_env(&args.url, &session, proxy.as_deref(), node, bundle, existing).map_err(|e| CliError::invalid_value("--session", e))?;
+    let bad_session = |e| CliError::invalid_value("--session", e);
+    let codex = match args.client {
+        Client::Codex => Some(clientenv::Codex::new(&args.url, &session).map_err(bad_session)?),
+        Client::Anthropic => None,
+    };
+    let mut client = match args.client {
+        Client::Anthropic => clientenv::client_env(&args.url, &session, proxy.as_deref(), node, bundle, existing),
+        Client::Codex => clientenv::codex_env(&args.url, &session, proxy.as_deref(), node, bundle, existing),
+    }
+    .map_err(bad_session)?;
     if let Some((program, rest)) = args.command.split_first() {
-        return run_client(program, rest, &client).await;
+        // A client mirage starts is told its connection whichever API it speaks (`mirage mcp` reads it).
+        client.insert(clientenv::CONNECTION_VARIABLE.into(), clientenv::connection_url(&args.url, &session));
+        let configured = codex.as_ref().filter(|_| args.configure).map(|codex| codex.args().to_vec()).unwrap_or_default();
+        let arguments: Vec<String> = configured.into_iter().chain(rest.iter().cloned()).collect();
+        return run_client(program, &arguments, &client).await;
     }
+    let Some(codex) = codex else {
+        if args.format == Format::Env {
+            // Those lines hold variables only; Claude Code's settings go in a home of its own.
+            let home = clientenv::ensure_claude_home(&mirage_home(&vars)).map_err(|e| fail(format!("can't make the Claude Code home: {e}")))?;
+            eprintln!(
+                "Claude Code: also set CLAUDE_CONFIG_DIR={} (its settings.json skips WebFetch's domain preflight), or run claude with --settings '{}'",
+                home.display(),
+                clientenv::claude_settings()
+            );
+        }
+        println!("{}", clientenv::render(&client, args.format, &session));
+        return Ok(());
+    };
     if args.format == Format::Env {
-        // Those lines hold variables only; Claude Code's settings go in a home of its own.
-        let home = clientenv::ensure_claude_home(&mirage_home(&vars)).map_err(|e| fail(format!("can't make the Claude Code home: {e}")))?;
-        eprintln!("Claude Code: also set CLAUDE_CONFIG_DIR={} (its settings.json skips WebFetch's domain preflight), or run claude with --settings '{}'", home.display(), clientenv::claude_settings());
+        // Those lines hold variables only, and Codex reads its base URL from none of them.
+        eprintln!("Codex: also run it with {}, or put this line in its config.toml: {}", codex.typed_args(clientenv::Shell::native()), codex.config_line());
     }
-    println!("{}", clientenv::render(&client, args.format, &session));
+    println!("{}", clientenv::render_codex(&client, args.format, &session, &codex));
     Ok(())
 }
 
@@ -304,6 +359,7 @@ pub struct ServeArgs {
     pub host: String,
     pub port: u16,
     pub upstream: Option<String>,
+    pub openai_upstream: Option<String>,
     pub offline: bool,
     pub snapshot_dir: PathBuf,
     pub proxy_port: u16,
@@ -321,8 +377,12 @@ pub async fn serve(args: ServeArgs) -> CliResult {
     config.port = args.port;
     config.proxy_port = (args.proxy_port != 0).then_some(args.proxy_port);
     config.upstream = args.upstream.clone().unwrap_or_else(|| default_upstream(&vars, args.port));
+    // The flag is an upstream chosen on purpose, which takes every OpenAI request; the shell's
+    // takes requests with an API key only (`mirage_gateway::upstream`).
+    config.openai_upstream = args.openai_upstream.as_deref().map(OpenAiUpstream::chosen).or_else(|| default_openai_upstream(&vars, args.port));
     config.live = live;
     let upstream = config.upstream.clone();
+    let openai_upstream = config.openai_upstream.clone();
     let handle = match Gateway::start(config).await {
         Ok(handle) => handle,
         Err(StartError::Bind { addr, .. }) if args.proxy_port != 0 && addr == format!("127.0.0.1:{}", args.proxy_port) => {
@@ -334,6 +394,10 @@ pub async fn serve(args: ServeArgs) -> CliResult {
         println!("mirage proxy on http://127.0.0.1:{} (loopback only), CA {}", addr.port(), ca.display());
     }
     let host = if args.host.contains(':') { format!("[{}]", args.host) } else { args.host.clone() };
+    // Before the gateway's own line, which stays the last: scripts wait for it and read no further.
+    if let Some(openai) = &openai_upstream {
+        println!("mirage gateway's OpenAI requests (/openai/v1) -> {}", openai_upstream_line(openai.url(), Some(openai.origin())));
+    }
     println!("mirage gateway on http://{host}:{} -> {upstream}", handle.addr().port());
     let stopped = tokio::select! {
         reason = handle.stopped() => Some(reason),

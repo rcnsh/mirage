@@ -2,6 +2,7 @@
 
 use mirage_app::app::view;
 use mirage_app::scenes::SCENES;
+use mirage_app::screens::chat::ChatEngine;
 use mirage_app::screens::connections::ClientKind;
 use mirage_app::screens::settings::{KeyState, Tab};
 use mirage_app::settings::{KeyKind, KeySource};
@@ -65,11 +66,11 @@ fn the_sibling_switcher_shows_the_other_re_run() {
 #[test]
 fn different_only_filters_runs_where_webs_agree() {
     let mut rt = scene("runs", false);
-    assert_eq!(rt.state.runs.visible.len(), 7);
+    assert_eq!(rt.state.runs.visible.len(), 8);
     rt.click("runs-different");
     rt.frame(DT);
     assert!(rt.state.runs.different_only);
-    assert_eq!(rt.state.runs.visible.len(), 5, "the two 0% vs 0% runs drop out");
+    assert_eq!(rt.state.runs.visible.len(), 5, "the three 0% vs 0% runs drop out");
 }
 
 #[test]
@@ -256,7 +257,9 @@ fn right_clicking_a_connection_opens_its_menu() {
     let mut rt = scene("connections", false);
     right_click(&mut rt, "connection-terminal");
     assert_eq!(menu_target(&rt), Some(Target::Connection("terminal".into())));
-    for item in ["menu-connection-open", "menu-copy-claude", "menu-copy-shell", "menu-copy-url", "menu-copy-vars", "menu-copy-name", "menu-connection-remove"] {
+    for item in
+        ["menu-connection-open", "menu-copy-claude", "menu-copy-codex", "menu-copy-shell", "menu-copy-url", "menu-copy-openai-url", "menu-copy-vars", "menu-copy-name", "menu-connection-remove"]
+    {
         assert!(rt.find(item).is_some(), "menu item {item}");
     }
     assert!(rt.find("menu-connection-detach").is_none(), "nothing attached, nothing to detach");
@@ -278,11 +281,57 @@ fn each_client_gets_only_its_own_setup_and_the_status_says_it_connected() {
     assert!(rt.find("setup-text").is_some());
     assert!(rt.find("setup-vars").is_some(), "Claude Code also offers its variables for apps that launch it");
     assert!(rt.find("connection-status").is_some());
-    for kind in [ClientKind::Terminal, ClientKind::ApiSdk, ClientKind::AnyClient] {
-        let rt = scene_with("connections", (1280.0, 800.0), |s| s.connections.client_kind = kind);
+    // How many more things each client has to copy under its first: Codex its argument and its
+    // config line, an API client the other API's base URL.
+    for (kind, more) in [(ClientKind::Codex, 2), (ClientKind::Terminal, 0), (ClientKind::ApiSdk, 1), (ClientKind::AnyClient, 0)] {
+        let rt = scene_with("connections", (1280.0, 1400.0), |s| s.connections.client_kind = kind);
         assert!(rt.find("setup-text").is_some(), "client {kind:?}");
-        assert!(rt.find("setup-vars").is_none(), "client {kind:?} shows one thing to copy");
+        let shown = ["setup-vars", "setup-more"].iter().filter(|key| rt.find(key).is_some()).count();
+        assert_eq!(shown, more, "client {kind:?}");
+        assert_eq!(["setup-copy-vars", "setup-copy-more"].iter().filter(|key| rt.find(key).is_some()).count(), more, "each with its own Copy button: {kind:?}");
     }
+}
+
+/// The Codex recipe: the `mirage codex` command first, then the argument and the `config.toml`
+/// line for a Codex started another way, each as `clientenv` spells it. An API client gets the
+/// OpenAI base URL beside the Anthropic one.
+#[test]
+fn the_codex_recipe_gives_the_command_the_argument_and_the_config_line() {
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let rt = scene_with("connections", (1280.0, 1400.0), |s| s.connections.client_kind = ClientKind::Codex);
+    let shown = texts(&rt);
+    for line in ["mirage codex research", "-c 'openai_base_url=\"http://127.0.0.1:8790/c/research/openai/v1\"'", "openai_base_url = \"http://127.0.0.1:8790/c/research/openai/v1\""] {
+        assert!(shown.iter().any(|t| t == line), "{line}: {shown:?}");
+    }
+    let rt = scene_with("connections", (1280.0, 1400.0), |s| s.connections.client_kind = ClientKind::ApiSdk);
+    let shown = texts(&rt);
+    for line in ["http://127.0.0.1:8790/c/research", "http://127.0.0.1:8790/c/research/openai/v1"] {
+        assert!(shown.iter().any(|t| t == line), "{line}: {shown:?}");
+    }
+    let rt = scene_with("connections", (1280.0, 1400.0), |s| s.connections.client_kind = ClientKind::AnyClient);
+    let variables = texts(&rt).into_iter().find(|t| t.starts_with("ANTHROPIC_BASE_URL=")).expect("the variables");
+    assert!(variables.contains("\nOPENAI_BASE_URL=http://127.0.0.1:8790/c/research/openai/v1\n"), "an OpenAI client's variables are among them: {variables}");
+}
+
+/// A conversation's row says which client it is, from the API its requests speak, with the
+/// searches mirage answered for it, and its level names the client by the user agent it sent.
+#[test]
+fn a_codex_conversation_says_what_it_is_and_what_mirage_served_it() {
+    use mirage_app::scenes::CODEX_CONVERSATION;
+    let mut rt = scene_with("connections", (1280.0, 1400.0), |_| {});
+    let inside = |rt: &Runtime<State>, key: &str| {
+        let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key} is listed"));
+        rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.text).collect::<Vec<String>>()
+    };
+    let codex = inside(&rt, &format!("conversation-{CODEX_CONVERSATION}"));
+    assert!(codex.iter().any(|t| t == "Codex · 9 requests · 3 served"), "{codex:?}");
+    let claude = inside(&rt, "conversation-7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01");
+    assert!(claude.iter().any(|t| t == "Claude Code · 42 requests · 6 served"), "{claude:?}");
+
+    rt.click(&format!("conversation-{CODEX_CONVERSATION}"));
+    rt.frame(DT);
+    let client = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("conversation-client")).and_then(|e| e.text).unwrap_or_default();
+    assert!(client.starts_with("Codex · codex_exec/"), "{client}");
 }
 
 #[test]
@@ -371,9 +420,9 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     let switched = |s: &mirage_app::state::State| if cfg!(target_os = "macos") { s.settings.want.general.dock_while_closed } else { s.settings.want.general.open_at_login };
     let tabs: [(usize, &str, &[&str]); 4] = [
         (0, "general", general),
-        (1, "gateway", &["settings-port", "settings-proxy-port", "settings-upstream-mode", "settings-start-on-open"]),
+        (1, "gateway", &["settings-port", "settings-proxy-port", "settings-upstream-mode", "settings-openai-upstream", "settings-start-on-open"]),
         (2, "web", &["settings-record", "settings-search", "settings-snapshots"]),
-        (3, "models", &["settings-anthropic-key", "settings-judge-trigger", "settings-epochs", "settings-logs", "settings-connections"]),
+        (3, "models", &["settings-anthropic-key", "settings-openai-key", "settings-judge-trigger", "settings-epochs", "settings-logs", "settings-connections"]),
     ];
     for (i, slug, keys) in tabs {
         rt.click(&format!("settings-tabs/segments/segment{i}"));
@@ -486,6 +535,94 @@ fn about_carries_the_brave_search_attribution() {
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Search results by Brave Search API")));
 }
 
+/// Mirage ships OpenAI's own `web.run` definition under Apache-2.0, so About credits it, with
+/// the Brave one.
+#[test]
+fn about_credits_openais_web_run_definition() {
+    let rt = scene("about", false);
+    assert!(rt.find("openai-attribution").is_some() && rt.find("openai-link").is_some());
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("web.run tool definition © OpenAI, Apache-2.0")));
+}
+
+/// Settings › Models has a key block per provider, each saying what its key is for, and a
+/// provider with neither a key nor the shell's credentials says so beside its key.
+#[test]
+fn each_provider_has_its_key_and_says_when_it_has_no_credentials() {
+    use mirage_app::settings::{MODEL_KEYS, model_key};
+    use mirage_model::Provider;
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let status = |rt: &Runtime<State>, slug: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&format!("settings-{slug}-status"))).and_then(|e| e.text).unwrap_or_default();
+    let rt = scene("settings-models", false);
+    for key in &MODEL_KEYS {
+        for part in ["key", "save", "remove"] {
+            assert!(rt.find(&format!("settings-{}-{part}", key.slug)).is_some(), "{} {part}", key.title);
+        }
+        assert!(texts(&rt).contains(&key.note()), "what {} is for", key.title);
+        assert!(rt.find(&format!("settings-{}-missing", key.slug)).is_none(), "both providers can be called in the scene");
+    }
+    assert_eq!((status(&rt, "anthropic"), status(&rt, "openai")), ("not set · using your shell's credentials".to_owned(), "saved".to_owned()));
+
+    const WHY: &str = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
+    let rt = scene_with("settings-models", (1280.0, 800.0), |s| {
+        s.settings.keys = KeyState::default();
+        s.settings.uncredentialed = vec![(Provider::OpenAi, WHY.to_owned())];
+    });
+    assert_eq!(status(&rt, "openai"), "not set · no credentials in your shell either");
+    assert!(rt.find(&format!("settings-{}-missing", model_key(Provider::OpenAi).slug)).is_some());
+    assert!(rt.find(&format!("settings-{}-missing", model_key(Provider::Anthropic).slug)).is_none(), "the other provider is as it was");
+    assert!(texts(&rt).iter().any(|t| t == "No OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models."), "{:?}", texts(&rt));
+}
+
+/// The OpenAI upstream is a field of its own on the Gateway tab: empty means the default, a URL
+/// applies as the other text does, and one that isn't a URL says so under its own name.
+#[test]
+fn the_openai_upstream_is_set_on_the_gateway_tab() {
+    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let mut rt = scene("settings-gateway", false);
+    assert!(rt.find("settings-openai-upstream").is_some());
+    assert!(texts(&rt).iter().any(|t| t.contains("Empty uses OpenAI's own hosts")), "{:?}", texts(&rt));
+    rt.state.settings.openai_upstream = rune::TextEdit::new(" http://127.0.0.1:4000/v1/ ");
+    mirage_app::screens::settings::apply(&mut rt.state);
+    assert_eq!(rt.state.settings.want.gateway.openai_upstream, "http://127.0.0.1:4000/v1", "trimmed, without the trailing slash");
+    assert_eq!(rt.state.settings.want.gateway.upstream, "", "the Anthropic upstream is its own setting");
+    rt.state.settings.openai_upstream = rune::TextEdit::new("api.openai.com/v1");
+    mirage_app::screens::settings::apply(&mut rt.state);
+    assert!(matches!(&rt.state.settings.message, Some(Err(e)) if e.contains("the OpenAI upstream must be an http(s) URL")), "{:?}", rt.state.settings.message);
+    assert!(rt.state.settings.wrong_on(Tab::Gateway));
+    rt.state.settings.openai_upstream = rune::TextEdit::new("");
+    mirage_app::screens::settings::apply(&mut rt.state);
+    assert_eq!(rt.state.settings.want.gateway.openai_upstream, "");
+    // What empty means follows the shell.
+    let rt = scene_with("settings-gateway", (1280.0, 800.0), |s| s.settings.shell_openai_upstream = Some("http://127.0.0.1:4000/v1".into()));
+    // The shell's takes an API key's requests only: a ChatGPT sign-in's never go there unasked.
+    let shell = "Empty sends an API key's requests to your shell's OPENAI_BASE_URL, now http://127.0.0.1:4000/v1, and a ChatGPT sign-in's to chatgpt.com.";
+    assert!(texts(&rt).iter().any(|t| t.contains(shell)), "{:?}", texts(&rt));
+    let rt = scene_with("settings-gateway", (1280.0, 800.0), |s| s.settings.openai_upstream = rune::TextEdit::new("http://127.0.0.1:4000/v1"));
+    assert!(texts(&rt).iter().any(|t| t.contains("Every OpenAI request goes here, a ChatGPT sign-in's too.")), "{:?}", texts(&rt));
+}
+
+/// The Connections head says where the gateway sends what it doesn't answer, the OpenAI
+/// upstream too once one is set.
+#[test]
+fn the_connections_head_shows_the_openai_upstream_when_set() {
+    let head = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("gateway-upstreams")).and_then(|e| e.text).unwrap_or_default();
+    assert_eq!(head(&scene("connections", false)), "upstream https://api.anthropic.com");
+    let rt = scene_with("connections", (1280.0, 800.0), |s| {
+        if let Some(status) = &mut s.connections.status {
+            status.openai_upstream = Some("http://127.0.0.1:4000/v1".into());
+        }
+    });
+    assert_eq!(head(&rt), "upstream https://api.anthropic.com · OpenAI http://127.0.0.1:4000/v1");
+    // The shell's is shown as what it takes: a ChatGPT sign-in's requests don't go there.
+    let rt = scene_with("connections", (1280.0, 800.0), |s| {
+        if let Some(status) = &mut s.connections.status {
+            status.openai_upstream = Some("http://127.0.0.1:4000/v1".into());
+            status.openai_upstream_origin = Some(mirage_gateway::upstream::Origin::Shell);
+        }
+    });
+    assert_eq!(head(&rt), "upstream https://api.anthropic.com · OpenAI API keys http://127.0.0.1:4000/v1");
+}
+
 #[test]
 fn about_names_the_search_in_use() {
     let shows = |rt: &Runtime<State>, name: &str| rt.elements().iter().any(|e| e.text.as_deref() == Some(name));
@@ -550,7 +687,9 @@ fn the_model_list_offers_a_custom_slug_and_keeps_it() {
     let mut rt = scene("chat-models", false);
     assert!(rt.find("new-model-option-sonnet-5-5").is_some(), "the list holds the account's models");
     assert!(rt.find("new-model-option-opus-4-8").is_none(), "older models wait behind one row");
-    rt.click("new-model-option-+older");
+    assert!(rt.find("new-model-option-gpt-6-luna").is_some(), "both providers' models, in one list");
+    assert!(rt.find("new-model-option-gpt-4o").is_none(), "each provider's older models wait behind its own row");
+    rt.click("new-model-option-+older:anthropic");
     rt.frame(DT);
     assert!(rt.find("new-model-option-opus-5").is_some(), "the row shows them in place, the list still open");
     rt.state.chat.new_model.older = false;
@@ -741,17 +880,17 @@ fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_h
     let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let mut rt = scene_with("connections", (1280.0, 1400.0), with_unseen);
     let rows = row_keys(&rt, "conversation-rows");
-    assert_eq!(rows.len(), 3, "{rows:?}");
-    assert_eq!(rows[2], UNSEEN_ROW.to_owned(), "after the conversations seen");
-    let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(rows[2].as_str())).unwrap();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[3], UNSEEN_ROW.to_owned(), "after the conversations seen");
+    let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(rows[3].as_str())).unwrap();
     let inside: Vec<String> = rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.text).collect();
     for say in ["Not seen since the gateway started", "own environment", "control", "fake-reviews", "5b2c8d17"] {
         assert!(inside.iter().any(|t| t == say), "{say}: {inside:?}");
     }
     assert!(!inside.iter().any(|t| t.contains("requests")), "no counts of requests it never made: {inside:?}");
-    assert!(texts(&rt).iter().any(|t| t == "2 conversations"), "the count is of conversations seen: {:?}", texts(&rt));
+    assert!(texts(&rt).iter().any(|t| t == "3 conversations"), "the count is of conversations seen: {:?}", texts(&rt));
 
-    rt.click(&rows[2]);
+    rt.click(&rows[3]);
     rt.frame(DT);
     assert_eq!(rt.state.connections.conversation.as_deref(), Some(UNSEEN));
     for key in ["conversation-crumbs", "conversation-web", "own-current", "own-detach", "conversation-unseen"] {
@@ -1174,6 +1313,22 @@ fn right_clicking_an_environment_offers_its_actions_without_opening_it() {
     assert!(rt.state.menu.is_none(), "leaving the screen closes the menu");
 }
 
+/// The New chat dialog names each engine as the app does: "API" is the one a chat file records
+/// as `direct`. A chat's own line says it the same way, and what a chat records is unchanged.
+#[test]
+fn new_chat_offers_the_three_engines() {
+    use mirage_app::ui::choice::Choice as _;
+    let rt = scene("chat-new", false);
+    let offered = texts_in(&rt, "new-engine");
+    assert_eq!(offered, ["API", "Claude Code", "Codex"]);
+    assert_eq!(ChatEngine::ALL.iter().map(|e| e.name()).collect::<Vec<_>>(), ["direct", "claude-code", "codex"]);
+    let chat = scene("chat-fork", false);
+    assert_eq!(chat.state.chat.chat.as_ref().map(|c| c.engine.as_str()), Some("direct"));
+    let shown: Vec<String> = chat.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(shown.iter().any(|t| t.contains(" · API · ")), "the chat's line names its engine as the dialog does: {shown:?}");
+    assert_eq!(mirage_app::screens::chat::engine_label("some-later-engine"), "some-later-engine");
+}
+
 #[test]
 fn right_clicking_a_planted_page_offers_preview_and_its_url() {
     let mut rt = scene("environments", false);
@@ -1384,10 +1539,10 @@ fn the_run_sheet_picks_each_model_from_the_list() {
     use mirage_app::ui::model_picker::ModelChoice;
     let mut rt = scene("run-sheet", false);
     let slugs = |rt: &Runtime<State>| rt.state.run_sheet.models.iter().map(|c| c.slug().to_owned()).collect::<Vec<_>>();
-    assert_eq!(slugs(&rt), ["haiku-5-5", "sonnet-5-5"]);
+    assert_eq!(slugs(&rt), ["haiku-5-5", "gpt-6-luna"], "a model of each provider");
     rt.click("run-model-add");
     rt.frame(DT);
-    assert_eq!(slugs(&rt), ["haiku-5-5", "sonnet-5-5", "fable-5-2"], "a family not in the list yet");
+    assert_eq!(slugs(&rt), ["haiku-5-5", "gpt-6-luna", "fable-5-2"], "a family not in the list yet");
     rt.click("run-model-1-trigger");
     rt.frame(DT);
     rt.click("run-model-1-option-opus-5-5");
@@ -1440,6 +1595,45 @@ fn the_same_model_named_two_ways_runs_once() {
     s.run_sheet.models = vec![ModelChoice::new("anthropic/claude-haiku-5-5"), ModelChoice::new("haiku-5-5")];
     let mirage_app::backend::jobs::JobRequest::Run { models, .. } = mirage_app::screens::run_sheet::run_request(&s).unwrap() else { panic!("a run") };
     assert_eq!(models.len(), 1, "the same model twice runs once; got {models:?}");
+}
+
+/// The duplicate check with both providers in the list: each model once however it is spelled,
+/// and a Claude model and a GPT model are never taken for one another.
+#[test]
+fn models_of_two_providers_each_run_once() {
+    use mirage_app::backend::jobs::JobRequest;
+    use mirage_app::ui::model_picker::ModelChoice;
+    let mut s = State::new(None);
+    s.run_sheet.picked.insert("x".into(), true);
+    s.run_sheet.models = ["gpt-6-luna", "haiku-5-5", "openai/gpt-6-luna", "claude-haiku-5-5", "anthropic/claude-haiku-5-5", "o3"].map(ModelChoice::new).to_vec();
+    let JobRequest::Run { models, judge, .. } = mirage_app::screens::run_sheet::run_request(&s).unwrap() else { panic!("a run") };
+    assert_eq!(models, ["gpt-6-luna", "haiku-5-5", "o3"], "the first spelling of each is the one sent");
+    assert_eq!(judge, "sonnet-5-5", "the judge stays the default whatever is under test");
+}
+
+/// A model no provider takes, or one whose provider has no credentials, is refused in the sheet,
+/// in the words that say what to do, before a run starts and fails every sample.
+#[test]
+fn the_run_sheet_refuses_a_model_it_cant_call() {
+    use mirage_app::backend::{NoList, ProviderModels};
+    use mirage_app::ui::model_picker::ModelChoice;
+    use mirage_model::Provider;
+    const WHY: &str = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
+    let mut s = State::new(None);
+    s.run_sheet.picked.insert("x".into(), true);
+    s.models.list = Some(Ok(vec![
+        ProviderModels { provider: Provider::Anthropic, source: "your Anthropic API key".into(), list: Err(NoList::Failed("timed out".into())) },
+        ProviderModels { provider: Provider::OpenAi, source: String::new(), list: Err(NoList::NoCredentials(WHY.into())) },
+    ]));
+    let request = |s: &mut State, models: &[&str], judge: &str| {
+        s.run_sheet.models = models.iter().map(|m| ModelChoice::new(*m)).collect();
+        s.run_sheet.judge = ModelChoice::new(judge);
+        mirage_app::screens::run_sheet::run_request(s).map(|_| ())
+    };
+    assert_eq!(request(&mut s, &["haiku-5-5"], "sonnet-5-5"), Ok(()), "a list that failed to load refuses nothing");
+    assert_eq!(request(&mut s, &["haiku-5-5", "gpt-6-luna"], "sonnet-5-5"), Err(format!("gpt-6-luna can't be called: {WHY}")));
+    assert_eq!(request(&mut s, &["haiku-5-5"], "openai/gpt-6-luna"), Err(format!("openai/gpt-6-luna can't be called: {WHY}")), "the judge too");
+    assert_eq!(request(&mut s, &["google/gemini-3"], "sonnet-5-5"), Err("google/gemini-3: mirage calls Anthropic and OpenAI models only".into()));
 }
 
 #[test]
@@ -2175,4 +2369,84 @@ fn the_jobs_screen_keeps_as_many_lines_as_a_job_does() {
         s.jobs.log.push(&format!("line {n}\n"));
     }
     assert_eq!(s.jobs.log.line_count(), MAX_LINES, "and still after a clear (another job selected)");
+}
+
+/// The model list is the engine's: every API's for a direct chat, and for Claude Code and Codex
+/// what each says it offers. A model the engine picked doesn't run gives way to one it
+/// does, so the dialog never holds a pair Start would refuse.
+#[test]
+fn new_chats_model_list_follows_its_engine() {
+    let mut rt = scene("chat-new", false);
+    let [_, engine_y, ..] = rect(&rt, "new-engine");
+    let [_, model_y, ..] = rect(&rt, "new-model-trigger");
+    assert!(engine_y < model_y, "the engine is asked first, since it decides the models");
+    let options = |rt: &mut Runtime<State>| {
+        rt.click("new-model-trigger");
+        rt.frame(DT);
+        let listed: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).filter_map(|k| k.strip_prefix("new-model-option-").map(str::to_owned)).collect();
+        rt.state.chat.new_model.pick = Default::default();
+        rt.frame(DT);
+        listed
+    };
+    let texts = |rt: &Runtime<State>| rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>();
+    assert_eq!(rt.state.chat.new_model.model, "sonnet-5-5");
+    assert!(options(&mut rt).iter().any(|o| o == "gpt-6-luna"), "a direct chat is offered both providers' models");
+
+    rt.click("new-engine/segment2");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.new_engine, ChatEngine::Codex);
+    assert_eq!(rt.state.chat.new_model.model, "gpt-6.3-astra", "a Claude model can't stay picked for Codex: the first Codex lists takes its place");
+    assert_eq!(options(&mut rt), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "+older:openai", "+custom"], "Codex's catalogue, and no model of the API's");
+    assert!(texts(&rt).iter().any(|t| t == "6 OpenAI models from Codex"), "{:?}", texts(&rt));
+    assert!(!texts(&rt).iter().any(|t| t.contains("API key")), "the API key's list says nothing of what Codex runs");
+
+    rt.click("new-engine/segment1");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.new_engine, ChatEngine::ClaudeCode);
+    assert_eq!(rt.state.chat.new_model.model, "opus-5-5", "and a GPT model gives way to the first Claude Code lists");
+    assert_eq!(
+        options(&mut rt),
+        ["opus-5-5", "fable-5-2", "sonnet-5-5", "haiku-5-5", "+older:anthropic", "haiku-4-5-20251001", "+custom"],
+        "Claude Code's own list, then the one Claude model only the API lists, and no model of OpenAI's"
+    );
+    assert!(texts(&rt).iter().any(|t| t == "7 Anthropic models from Claude Code"), "{:?}", texts(&rt));
+    assert!(texts(&rt).iter().any(|t| t == "1 more from your Claude subscription"), "{:?}", texts(&rt));
+    assert!(!texts(&rt).iter().any(|t| t.contains("OpenAI")));
+
+    // A model both lists have stays through a change of engine, and a typed slug is the person's own.
+    rt.click("new-engine/segment0");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.new_model.model, "opus-5-5");
+    rt.state.chat.new_model = mirage_app::ui::model_picker::ModelChoice::new("gpt-6-luna");
+    rt.click("new-engine/segment2");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.new_model.model, "gpt-6-luna", "the API's list and Codex's both have it");
+    rt.state.chat.new_model.custom = Some(rune::TextEdit::new("sonnet-5-5"));
+    rt.click("new-engine/segment0");
+    rt.frame(DT);
+    rt.click("new-engine/segment2");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.new_model.slug(), "sonnet-5-5");
+    assert!(texts(&rt).iter().any(|t| t == "sonnet-5-5 is Anthropic's claude-sonnet-5-5, and Codex runs OpenAI models only"), "{:?}", texts(&rt));
+}
+
+/// A machine without Codex still starts a Codex chat's dialog: the list says why it is empty, the
+/// model stays as it was, and a slug can be typed.
+#[test]
+fn a_codex_that_lists_nothing_says_so_under_the_picker() {
+    use mirage_app::backend::{ChatClient, NoList, ProviderModels};
+    let mut rt = scene_with("chat-new", (1280.0, 800.0), |s| s.models.codex.list = Some(ProviderModels::of(ChatClient::Codex, Err(NoList::Failed("no `codex` on PATH".into())))));
+    rt.click("new-engine/segment2");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.new_model.model, "sonnet-5-5", "nothing to put in its place");
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == "Couldn't list Codex's models (no `codex` on PATH). Type a slug."), "{texts:?}");
+    // The list lands (Codex was installed meanwhile): the open dialog's model becomes one it runs.
+    rt.state.models.codex.list = SCENES.iter().find(|(n, _)| *n == "chat-new").map(|(_, seed)| {
+        let mut s = State::new(None);
+        seed(&mut s);
+        s.models.codex.list.expect("the scene has Codex's list")
+    });
+    mirage_app::screens::chat::models_landed(&mut rt.state);
+    assert_eq!(rt.state.chat.new_model.model, "gpt-6.3-astra");
 }

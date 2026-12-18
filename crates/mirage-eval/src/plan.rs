@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use mirage_core::{Environment, Variant, check_eval, load_environment};
 use mirage_inspect::EvalLog;
-use mirage_model::names::{api_id, inspect_name};
+use mirage_model::names::{inspect_name, resolve};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -19,7 +19,8 @@ use crate::task::{CallBudget, EvalDeps, EvalOptions, Progress, ProgressFn, RunCo
 pub struct RunPlan {
     /// Environment folders, run in order, each once.
     pub environments: Vec<PathBuf>,
-    /// Models, run side by side on each environment, each once (`haiku-5-5` and `anthropic/claude-haiku-5-5` are one).
+    /// Models, run side by side on each environment, each once (`haiku-5-5` and `anthropic/claude-haiku-5-5` are
+    /// one), from any provider mirage calls (`gpt-6-luna`).
     pub models: Vec<String>,
     /// The webs to run, in order, each once.
     pub variants: Vec<Variant>,
@@ -106,16 +107,12 @@ impl RunPlan {
         }
         check_settings(&self.variants, self.epochs, self.max_connections, 1)?;
         for (i, model) in self.models.iter().enumerate() {
-            if api_id(model).is_none() {
-                return Err(format!("{model}: only Anthropic models can be run"));
-            }
+            resolve(model).map_err(|e| e.to_string())?;
             if let Some(earlier) = self.models[..i].iter().find(|m| inspect_name(m) == inspect_name(model)) {
                 return Err(format!("{earlier} and {model} name the same model"));
             }
         }
-        if api_id(&self.judge).is_none() {
-            return Err(format!("{}: only Anthropic models can judge", self.judge));
-        }
+        resolve(&self.judge).map_err(|e| format!("the judge {e}"))?;
         let mut prepared: Vec<(PathBuf, Arc<Environment>)> = Vec::new();
         for path in &self.environments {
             let mut environment = load_environment(path).map_err(|e| e.to_string())?;

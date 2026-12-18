@@ -2,8 +2,8 @@
 //! process and folders, handed to [`Backend::start`](super::Backend::start) as one [`Outside`]
 //! beside its [`Options`](super::Options).
 //!
-//! The engine decides none of it. Where model calls go, the live web, the Claude Code engine,
-//! whether the gateway binds its ports, the credential store, the login item, the environment and
+//! The engine decides none of it. Where model calls go, the live web, the Claude Code and Codex
+//! engines, whether the gateway binds its ports, the credential store, the login item, the environment and
 //! the app's own executable all come in here: the app builds them from the OS in one place
 //! ([`Outside::system`]), and a test names a stand-in for each.
 //!
@@ -13,32 +13,76 @@
 //! sources for the usual spellings of it and of what it is built from, anywhere else.
 //!
 //! Each part is the smallest thing with a production and a test form: a function where one call
-//! makes the part (a model for a key, a web for a search, an engine for a gateway), a value where
-//! the choice is one (Rune's [`Credentials`], which is the platform's store or one in memory), and
-//! one trait, [`LoginItem`], whose in-memory form is [`MemoryLoginItem`].
+//! makes the part (a provider's model for its key, a web for a search, an engine for a gateway), a
+//! value where the choice is one (Rune's [`Credentials`], which is the platform's store or one in
+//! memory), and one trait, [`LoginItem`], whose in-memory form is [`MemoryLoginItem`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mirage_chat::{ClaudeCodeEngine, Engine};
+use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine};
+use mirage_core::live::BoxFuture;
 use mirage_core::{Live, Search, WebLive};
 use mirage_gateway::GatewayHandle;
 use mirage_gateway::home::process_env;
 use mirage_model::names::API_URL;
-use mirage_model::{Auth, Client, ClientConfig, Model};
+use mirage_model::{Auth, Client, ClientConfig, Model, ModelList, Provider, openai};
 use rune::LoginItemStatus;
 use rune::credentials::Credentials;
 
+use super::engines::ChatClient;
+use crate::settings::model_key;
 use crate::shellenv;
 
-/// Where model calls go: the model that answers, and the API client behind it when there is one
-/// (the model picker lists that client's models).
+/// One provider's API client: what calls its models, and lists them for the model picker.
+#[derive(Clone)]
+pub enum ApiClient {
+    Anthropic(Client),
+    OpenAi(openai::Client),
+}
+
+impl ApiClient {
+    /// The client as the model its provider's calls go to.
+    pub fn model(&self) -> Arc<dyn Model> {
+        match self {
+            ApiClient::Anthropic(client) => Arc::new(client.clone()),
+            ApiClient::OpenAi(client) => Arc::new(client.clone()),
+        }
+    }
+
+    /// Whose credentials it carries, as the model picker says where a list came from: a key at
+    /// the provider's own API, a Claude subscription's token there, or another endpoint by its
+    /// address.
+    pub fn source(&self) -> String {
+        let elsewhere = |base_url: &str| base_url.trim_start_matches("https://").trim_start_matches("http://").to_owned();
+        match self {
+            ApiClient::Anthropic(client) => match &client.config().auth {
+                Auth::ApiKey(_) if client.config().base_url == API_URL => "your Anthropic API key".to_owned(),
+                _ if client.config().base_url == API_URL => "your Claude subscription".to_owned(),
+                _ => elsewhere(&client.config().base_url),
+            },
+            ApiClient::OpenAi(client) if client.config().base_url == openai::API_URL => "your OpenAI API key".to_owned(),
+            ApiClient::OpenAi(client) => elsewhere(&client.config().base_url),
+        }
+    }
+
+    /// The models its credentials can use that a picker offers.
+    pub async fn list_models(&self) -> Result<ModelList, mirage_model::Error> {
+        match self {
+            ApiClient::Anthropic(client) => client.list_models().await,
+            ApiClient::OpenAi(client) => client.list_models().await,
+        }
+    }
+}
+
+/// Where one provider's model calls go: the model that answers, and the API client behind it
+/// when there is one (the model picker lists that client's models).
 #[derive(Clone)]
 pub struct ModelCalls {
     pub model: Arc<dyn Model>,
-    pub client: Option<Client>,
+    pub client: Option<ApiClient>,
 }
 
 impl ModelCalls {
@@ -46,20 +90,34 @@ impl ModelCalls {
     pub fn to(model: Arc<dyn Model>) -> ModelCalls {
         ModelCalls { model, client: None }
     }
+
+    /// Calls sent through `client`.
+    pub fn through(client: ApiClient) -> ModelCalls {
+        ModelCalls { model: client.model(), client: Some(client) }
+    }
 }
 
-/// Works out where model calls go, from the Anthropic key Settings holds (if any) and the
-/// environment; an error when neither gives credentials. The engine asks at start and again each
-/// time the key or the environment changes.
-pub type Models = Arc<dyn Fn(Option<&str>, &HashMap<String, String>) -> Result<ModelCalls, String> + Send + Sync>;
+/// Works out where one provider's model calls go, from the key Settings holds for it (if any) and
+/// the environment; an error, naming the key to add, when neither gives credentials. The engine
+/// asks for every provider at start and again each time a key or the environment changes, and
+/// routes each model call to its provider's answer.
+pub type Models = Arc<dyn Fn(Provider, Option<&str>, &HashMap<String, String>) -> Result<ModelCalls, String> + Send + Sync>;
 
 /// Makes the live web on one search. The engine asks again each time Settings or a key changes
 /// the search in use.
 pub type Web = Arc<dyn Fn(Search) -> Arc<dyn Live> + Send + Sync>;
 
-/// Makes the engine Claude Code turns run on, for a gateway whose servers started: the gateway,
-/// mirage's home, and the environment Claude Code starts from.
-pub type ClaudeCode = Arc<dyn Fn(&GatewayHandle, &Path, &HashMap<String, String>) -> Arc<dyn Engine> + Send + Sync>;
+/// Makes the engine a real client's chat turns run on (Claude Code's, Codex's), for a gateway
+/// whose servers started: the gateway, mirage's home, and the environment the client starts from.
+pub type ClientEngine = Arc<dyn Fn(&GatewayHandle, &Path, &HashMap<String, String>) -> Arc<dyn Engine> + Send + Sync>;
+
+/// Lists the models a client on this machine offers (Claude Code, Codex), run in its folder of
+/// mirage's home (the second argument is the home) and started from the environment given: the list a chat on that client is picked from, which is the client's own
+/// and no API key's.
+pub type ClientModels = Arc<dyn Fn(ChatClient, &Path, HashMap<String, String>) -> BoxFuture<'static, Result<ModelList, String>> + Send + Sync>;
+
+/// How long a client that doesn't answer keeps the model picker waiting for its list.
+const CLIENT_MODELS_WAIT: Duration = Duration::from_secs(15);
 
 /// Reads the login shell's environment (slow: it runs the shell); `None` where there is none to read.
 pub type ShellEnv = Arc<dyn Fn() -> Option<HashMap<String, String>> + Send + Sync>;
@@ -74,8 +132,8 @@ pub enum Listen {
     /// The API gateway and the HTTPS proxy bind the ports Settings names (0 lets the OS pick).
     Ports,
     /// No server: the gateway's connections, rules and conversations are there for the engine's
-    /// own calls, and no client can reach it. For a test that needs no HTTP. Claude Code reaches
-    /// the gateway over HTTP, so there is no Claude Code engine either.
+    /// own calls, and no client can reach it. For a test that needs no HTTP. Claude Code and
+    /// Codex reach the gateway over HTTP, so there is no engine for either.
     InProcess,
 }
 
@@ -142,12 +200,16 @@ impl LoginItem for MemoryLoginItem {
 /// What the engine reaches outside itself. Every field is named by whoever starts the engine.
 #[derive(Clone)]
 pub struct Outside {
-    /// Where model calls go, for a key and an environment.
+    /// Where a provider's model calls go, for its key and an environment.
     pub models: Models,
     /// The live web, for a search.
     pub web: Web,
     /// The engine for Claude Code turns, for a gateway that started.
-    pub claude_code: ClaudeCode,
+    pub claude_code: ClientEngine,
+    /// The engine for Codex turns, for a gateway that started.
+    pub codex: ClientEngine,
+    /// The models a client offers, for an environment.
+    pub client_models: ClientModels,
     /// Whether the gateway binds its ports.
     pub listen: Listen,
     /// Where the API keys are kept (service `mirage`, one account per key).
@@ -164,15 +226,25 @@ pub struct Outside {
 }
 
 impl Outside {
-    /// The real one, as the app runs on it: model calls to the Anthropic API or the shell's
-    /// endpoint, the live web and its searches, Claude Code through the gateway on its ports, the
-    /// platform's credential store and login item, this process's environment with the login
-    /// shell's, and this executable.
+    /// The real one, as the app runs on it: each provider's model calls to its API or the
+    /// shell's endpoint for it, the live web and its searches, Claude Code and Codex through the
+    /// gateway on its ports, each of the two's own list of its models, the platform's credential store and login item, this process's environment with
+    /// the login shell's, and this executable.
     pub fn system() -> Outside {
         Outside {
-            models: Arc::new(|key, env| client_for(key, env).map(|client| ModelCalls { model: Arc::new(client.clone()), client: Some(client) })),
+            models: Arc::new(|provider, key, env| client_for(provider, key, env).map(ModelCalls::through)),
             web: Arc::new(|search| Arc::new(WebLive::new(search))),
             claude_code: Arc::new(|gateway, home, env| Arc::new(ClaudeCodeEngine::for_gateway(gateway, home).with_env(env.clone()))),
+            codex: Arc::new(|gateway, home, env| Arc::new(CodexEngine::for_gateway(gateway, home).with_env(env.clone()))),
+            client_models: Arc::new(|client, home, env| {
+                let home = home.to_path_buf();
+                Box::pin(async move {
+                    match client {
+                        ChatClient::ClaudeCode => mirage_chat::claude_code::models("claude", &env, &home.join(mirage_chat::claude_code::FOLDER), CLIENT_MODELS_WAIT).await,
+                        ChatClient::Codex => mirage_chat::codex::models("codex", &env, &home.join(mirage_chat::codex::FOLDER), CLIENT_MODELS_WAIT).await,
+                    }
+                })
+            }),
             listen: Listen::Ports,
             credentials: Credentials::system(),
             login_item: Arc::new(SystemLoginItem),
@@ -183,13 +255,29 @@ impl Outside {
     }
 }
 
-/// The client for `key` (sent to the API), else the one `env`'s credentials describe.
-fn client_for(key: Option<&str>, env: &HashMap<String, String>) -> Result<Client, String> {
-    let config = match key.map(str::trim).filter(|k| !k.is_empty()) {
-        Some(key) => ClientConfig::new(API_URL, Auth::ApiKey(key.to_owned())),
-        None => ClientConfig::from_vars(|name| env.get(name).cloned()).map_err(|e| format!("{e} (or save an Anthropic API key in Settings)"))?,
-    };
-    Client::new(config).map_err(|e| e.to_string())
+/// `provider`'s client for `key` (sent to the provider's own API), else the one `env`'s
+/// credentials for that provider describe. With neither, the error names the variable to set and
+/// the key to save.
+fn client_for(provider: Provider, key: Option<&str>, env: &HashMap<String, String>) -> Result<ApiClient, String> {
+    let key = key.map(str::trim).filter(|k| !k.is_empty());
+    let var = |name: &str| env.get(name).cloned();
+    let or_save = |e: mirage_model::Error| format!("{e}, or save an {} in Settings › Models", model_key(provider).title);
+    match provider {
+        Provider::Anthropic => {
+            let config = match key {
+                Some(key) => ClientConfig::new(API_URL, Auth::ApiKey(key.to_owned())),
+                None => ClientConfig::from_vars(var).map_err(or_save)?,
+            };
+            Client::new(config).map(ApiClient::Anthropic).map_err(|e| e.to_string())
+        }
+        Provider::OpenAi => {
+            let config = match key {
+                Some(key) => openai::ClientConfig::new(openai::API_URL, Auth::Bearer(key.to_owned())),
+                None => openai::ClientConfig::from_vars(var).map_err(or_save)?,
+            };
+            openai::Client::new(config).map(ApiClient::OpenAi).map_err(|e| e.to_string())
+        }
+    }
 }
 
 /// One account of service [`KEY_SERVICE`](mirage_core::os::KEY_SERVICE) from the platform's
@@ -205,16 +293,50 @@ pub fn stored_key(account: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    /// The client's base URL, how it signs in, and where the picker says its list came from.
+    fn made(client: Result<ApiClient, String>) -> (String, Auth, String) {
+        let client = client.unwrap_or_else(|e| panic!("no client: {e}"));
+        let source = client.source();
+        match client {
+            ApiClient::Anthropic(c) => (c.config().base_url.clone(), c.config().auth.clone(), source),
+            ApiClient::OpenAi(c) => (c.config().base_url.clone(), c.config().auth.clone(), source),
+        }
+    }
+
     #[test]
     fn a_settings_key_goes_to_the_api_and_otherwise_the_shell_decides() {
-        let env: HashMap<String, String> = [("ANTHROPIC_BASE_URL", "http://127.0.0.1:9999"), ("ANTHROPIC_AUTH_TOKEN", "tok")].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
-        let c = client_for(Some("sk-test"), &env).unwrap();
-        assert_eq!(c.config().base_url, API_URL);
-        assert!(matches!(c.config().auth, Auth::ApiKey(_)));
-        let c = client_for(None, &env).unwrap();
-        assert_eq!(c.config().base_url, "http://127.0.0.1:9999");
-        assert!(matches!(c.config().auth, Auth::Bearer(_)));
-        assert!(client_for(None, &HashMap::new()).unwrap_err().contains("Settings"));
+        let shell = env(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:9999"), ("ANTHROPIC_AUTH_TOKEN", "tok"), ("OPENAI_BASE_URL", "http://127.0.0.1:4000/v1"), ("OPENAI_API_KEY", "sk-shell")]);
+        let key = |k: &str| Auth::ApiKey(k.to_owned());
+        let bearer = |k: &str| Auth::Bearer(k.to_owned());
+        assert_eq!(made(client_for(Provider::Anthropic, Some(" sk-ant-test "), &shell)), (API_URL.to_owned(), key("sk-ant-test"), "your Anthropic API key".to_owned()));
+        assert_eq!(made(client_for(Provider::Anthropic, None, &shell)), ("http://127.0.0.1:9999".to_owned(), bearer("tok"), "127.0.0.1:9999".to_owned()));
+        assert_eq!(made(client_for(Provider::OpenAi, Some("sk-test"), &shell)), (openai::API_URL.to_owned(), bearer("sk-test"), "your OpenAI API key".to_owned()), "a saved key goes to OpenAI's API");
+        assert_eq!(made(client_for(Provider::OpenAi, None, &shell)), ("http://127.0.0.1:4000/v1".to_owned(), bearer("sk-shell"), "127.0.0.1:4000/v1".to_owned()));
+        // The shell's credentials at each provider's own API.
+        let api = env(&[("ANTHROPIC_AUTH_TOKEN", "tok"), ("OPENAI_API_KEY", "sk-shell")]);
+        assert_eq!(made(client_for(Provider::Anthropic, None, &api)).2, "your Claude subscription");
+        assert_eq!(made(client_for(Provider::OpenAi, None, &api)), (openai::API_URL.to_owned(), bearer("sk-shell"), "your OpenAI API key".to_owned()));
+        // A blank key is no key.
+        assert_eq!(made(client_for(Provider::OpenAi, Some("  "), &shell)).0, "http://127.0.0.1:4000/v1");
+    }
+
+    /// One provider's credentials are never another's: each client is made from its own key and
+    /// its own variables, and without them says which key to add.
+    #[test]
+    fn a_provider_without_credentials_says_which_key_to_add() {
+        let only_claude = env(&[("ANTHROPIC_API_KEY", "sk-ant-shell")]);
+        assert!(client_for(Provider::Anthropic, None, &only_claude).is_ok());
+        assert_eq!(client_for(Provider::OpenAi, None, &only_claude).err().as_deref(), Some("no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models"));
+        let only_gpt = env(&[("OPENAI_API_KEY", "sk-shell")]);
+        assert!(client_for(Provider::OpenAi, None, &only_gpt).is_ok());
+        assert_eq!(
+            client_for(Provider::Anthropic, None, &only_gpt).err().as_deref(),
+            Some("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Settings › Models")
+        );
     }
 
     #[test]
@@ -245,7 +367,7 @@ mod tests {
     }
 
     /// A tripwire for the offline guarantee, as a check on the source: the usual spelling of what
-    /// makes a real client, web, Claude Code engine, credential store, login item or shell
+    /// makes a real client, web, Claude Code or Codex engine, either's model list, credential store, login item or shell
     /// environment appears in this file only, and of the real `Outside` in the app's `main` and
     /// the live tests only. A test (or engine code) that writes one fails here, whether or not it
     /// would have called it. It reads text, so a renamed import gets past it: it catches the slip,
@@ -254,12 +376,20 @@ mod tests {
     fn only_main_and_the_live_tests_ask_for_the_real_outside() {
         const HERE: &str = "src/backend/outside.rs";
         // Each name as it is written in code (comment lines aren't read), and the files that may write it.
-        let real: [(&str, &[&str]); 9] = [
+        let real: [(&str, &[&str]); 15] = [
             ("Outside::system(", &[HERE, "src/main.rs", "tests/live.rs"]),
+            // Either provider's client: `openai::Client::new(` holds `Client::new(`, and is listed
+            // by its own name too, so the list says both are meant.
             ("Client::new(", &[HERE]),
             ("Client::from_env(", &[HERE]),
+            ("openai::Client::new(", &[HERE]),
+            ("openai::Client::from_env(", &[HERE]),
+            ("ModelCalls::through(", &[HERE]),
             ("WebLive::new(", &[HERE]),
             ("ClaudeCodeEngine::for_gateway(", &[HERE]),
+            ("CodexEngine::for_gateway(", &[HERE]),
+            ("codex::models(", &[HERE]),
+            ("claude_code::models(", &[HERE]),
             ("Credentials::system(", &[HERE]),
             ("login_item::", &[HERE]),
             ("login_shell_env(", &[HERE, "src/shellenv.rs"]),

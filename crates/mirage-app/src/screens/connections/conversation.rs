@@ -4,7 +4,7 @@
 use rune::{El, Tx, col, row, text};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu};
 
-use crate::model::{ConversationRow, Tier, UnseenConversation, short_name};
+use crate::model::{Api, Conversation, ConversationRow, Tier, UnseenConversation, short_name};
 use crate::state::{EVERY_CLIENT, State};
 use crate::ui;
 use crate::ui::Crumb;
@@ -146,6 +146,25 @@ fn prompt_of(x: &ConversationRow) -> String {
     if prompt.trim().is_empty() { "(no prompt yet)".to_owned() } else { prompt.replace('\n', " ") }
 }
 
+/// Which client a conversation is. The API its requests speak is the gateway's answer and always
+/// known; the two clients mirage starts are named by the user agent each sends, and any other is
+/// its API's.
+pub(super) fn client_of(x: &Conversation) -> &'static str {
+    let agent = x.client.to_ascii_lowercase();
+    match x.api {
+        Api::OpenAi if agent.starts_with("codex") => "Codex",
+        Api::OpenAi => "OpenAI API client",
+        Api::Anthropic if agent.starts_with("claude-cli") => "Claude Code",
+        Api::Anthropic => "Anthropic API client",
+    }
+}
+
+/// The client beside a conversation's id: which it is, then the user agent it sent, when it
+/// sent one.
+fn client_line(x: &Conversation) -> String {
+    if x.client.is_empty() { client_of(x).to_owned() } else { format!("{} · {}", client_of(x), x.client) }
+}
+
 /// What the gateway can say of a conversation it has no row for, in the words its row, its
 /// breadcrumb and its level use. The gateway keeps one row per conversation id: with none under
 /// the id, this conversation hasn't made a request; with one that belongs to another
@@ -224,7 +243,7 @@ pub(super) fn conversations_panel(k: &Kit, conversations: &[ConversationRow], un
         if x.own_rule() {
             tags = tags.child(ui::badge(k, "own environment", BadgeVariant::Warning));
         }
-        tags = tags.child(ui::faint(k, format!("{} requests · {} served", seen.requests, seen.served)));
+        tags = tags.child(ui::faint(k, format!("{} · {} requests · {} served", client_of(seen), seen.requests, seen.served)).shrink().truncate());
         let trailing = row().gap(8.0).items_center().child(ui::mono(k, short_id(&seen.id))).child(ui::faint(k, "›").a11y_hidden());
         Item::new(seen.id.clone(), format!("conversation-{}", seen.id), prompt_of(x))
             .primary_el(text(prompt_of(x)).font(k.ty.ui).color(k.c.text_base).shrink().truncate())
@@ -343,7 +362,7 @@ pub(super) fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut bo
                 .gap(8.0)
                 .items_center()
                 .child(ui::mono(k, x.conversation.id.clone()).selectable(true).shrink().truncate())
-                .child(ui::faint(k, x.conversation.client.clone()).shrink().truncate()),
+                .child(ui::faint(k, client_line(&x.conversation)).shrink().truncate().key("conversation-client")),
         );
     if let Some(m) = message(s, k) {
         body = body.child(m);

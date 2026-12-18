@@ -12,7 +12,7 @@ use mirage_model::Model;
 use serde_json::Value;
 
 use super::change::Web;
-use super::engines::{GatewayClaudeCode, SearchLive, SettingsModel};
+use super::engines::{ChatClient, ClientEngines, NoList, ProviderModels, SearchLive, SettingsModel};
 use super::{Backend, err, read, write};
 use crate::model::{ExportResult, ExportSample};
 
@@ -42,15 +42,27 @@ impl Backend {
     pub(super) fn replace_chats(&self, web: &Web) {
         let chats = {
             let _enter = self.0.rt.enter();
-            make_chats(self.home(), web, &self.0.model, &self.0.live, &self.0.claude)
+            make_chats(self.home(), web, &self.0.model, &self.0.live, &self.0.clients)
         };
         write(&self.0.chats, chats);
         self.0.chat_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The models the chat engines' credentials can use (`GET /v1/models`) and where they came from.
-    pub fn models(&self) -> Result<(mirage_model::ModelList, String), String> {
-        self.block(self.0.model.list())?
+    /// Each provider's models that its credentials can use (its `GET /v1/models`) and where they
+    /// came from, or why it has none to list: one entry per provider, in [`mirage_model::Provider::ALL`]'s
+    /// order. The error is the engine's alone (it is quitting), never one provider's.
+    pub fn models(&self) -> Result<Vec<ProviderModels>, String> {
+        self.block(self.0.model.list())
+    }
+
+    /// The models `client` offers on this machine (`mirage_chat`'s `claude_code::models` and
+    /// `codex::models`), or why it has none to list: what a chat on that client is picked from,
+    /// since its turns run on the client's own sign-in and never on the key an API's list came
+    /// from. Asked with the environment the client's turn starts from. The error is the engine's
+    /// alone, as [`models`](Self::models)'s is.
+    pub fn client_models(&self, client: ChatClient) -> Result<ProviderModels, String> {
+        let list = self.block((self.0.client_models)(client, self.home(), (*self.env()).clone()))?;
+        Ok(ProviderModels::of(client, list.map_err(NoList::Failed)))
     }
 
     /// Every chat's summary, most recently updated first.
@@ -152,10 +164,13 @@ fn export_sample(s: &mirage_inspect::EvalSample) -> ExportSample {
     }
 }
 
-pub(super) fn make_chats(home: &Path, web: &Web, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, claude: &Arc<GatewayClaudeCode>) -> ChatService {
+/// The chat service on `web`, with the engines a chat can name: Direct on the app's model (every
+/// provider's models, each on its own client), and the real clients through the gateway
+/// ([`ClientEngines`]: Claude Code and Codex). The engine list is here and nowhere else.
+pub(super) fn make_chats(home: &Path, web: &Web, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, clients: &ClientEngines) -> ChatService {
     let live = web.record.then(|| live.clone() as Arc<dyn Live>);
-    let engines: Vec<(String, Arc<dyn Engine>)> =
-        vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>))), (mirage_chat::engines::CLAUDE_CODE.into(), claude.clone() as Arc<dyn Engine>)];
+    let direct: (String, Arc<dyn Engine>) = (mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>)));
+    let engines: Vec<_> = std::iter::once(direct).chain(clients.named()).collect();
     ChatService::new(ServiceConfig { store: ChatStore::in_home(home), snapshot_dir: web.snapshots.clone(), live }, engines)
 }
 

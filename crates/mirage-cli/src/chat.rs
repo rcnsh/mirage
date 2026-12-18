@@ -1,92 +1,88 @@
 //! `mirage chat`: chats from the terminal, run in this process on the chats in
 //! `<mirage home>/chats`, the same files the app reads.
 //!
-//! Turns on the direct engine call the model with this process's Anthropic credentials. Turns on
-//! the Claude Code engine need a gateway and proxy, so the first such turn starts one in this
-//! process on free loopback ports; nothing listens otherwise.
+//! Turns on the direct engine call the model with this process's credentials for its provider
+//! ([`crate::models`]). Turns on the Claude Code and Codex engines need a gateway and proxy, so
+//! the first such turn starts one in this process on free loopback ports, for both engines;
+//! nothing listens otherwise.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use mirage_chat::{ChatEvent, ChatService, ChatStore, ClaudeCodeEngine, DirectEngine, Engine, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError};
+use mirage_chat::{
+    ChatEvent, ChatService, ChatStore, ClaudeCodeEngine, CodexEngine, DirectEngine, Engine, Harness, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError,
+};
 use mirage_core::{Live, VARIANTS};
-use mirage_gateway::home::{default_upstream, mirage_home, new_token, process_env};
+use mirage_gateway::home::{default_openai_upstream, default_upstream, mirage_home, new_token, process_env};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ScoreValue;
-use mirage_model::{Client, Model, Request, Response};
+use mirage_model::Router;
 use serde_json::Value;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 
 use mirage_core::py::{dumps as py_dumps, repr, value_str as py_value};
 
 use crate::util::{CliError, CliResult, fail, file_name, live_web};
 
-/// The Anthropic client the environment describes, or why there is none, as a [`Model`]: a chat
-/// that never calls the model (listing, showing) needs no credentials.
-pub struct EnvModel(Result<Client, String>);
-
-impl EnvModel {
-    pub fn from_env() -> Self {
-        EnvModel(Client::from_env().map_err(|e| e.to_string()))
-    }
-}
-
-#[async_trait]
-impl Model for EnvModel {
-    async fn generate(&self, request: &Request) -> Result<Response, mirage_model::Error> {
-        match &self.0 {
-            Ok(client) => client.generate(request).await,
-            Err(e) => Err(mirage_model::Error::Config(e.clone())),
-        }
-    }
-}
-
-/// The Claude Code engine on a gateway this process starts the first time a turn needs it.
-struct LazyClaudeCode {
+/// The gateway this process starts the first time a client engine's turn needs one: one gateway
+/// and proxy for Claude Code's turns and Codex's alike, each API on its own upstream.
+struct LazyGateway {
     home: PathBuf,
     snapshot_dir: PathBuf,
     live: Option<Arc<dyn Live>>,
-    engine: OnceCell<ClaudeCodeEngine>,
     handle: Mutex<Option<GatewayHandle>>,
 }
 
-impl LazyClaudeCode {
-    async fn engine(&self) -> Result<&ClaudeCodeEngine, TurnError> {
-        self.engine
-            .get_or_try_init(|| async {
-                let vars = process_env();
-                // A token of its own: nothing outside this process calls its control API.
-                let mut config = GatewayConfig::new(new_token(), &self.home, &self.snapshot_dir);
-                config.port = 0;
-                config.proxy_port = Some(0);
-                config.upstream = default_upstream(&vars, 0);
-                config.live = self.live.clone();
-                let handle = Gateway::start(config).await.map_err(|e| TurnError::new("ClaudeCodeError", format!("can't start the gateway: {e}")))?;
-                let engine = ClaudeCodeEngine::for_gateway(&handle, &self.home);
-                *self.handle.lock().expect("gateway slot poisoned") = Some(handle);
-                Ok(engine)
-            })
-            .await
+impl LazyGateway {
+    /// What `engine` runs its client on: the gateway, started if no turn needed one before.
+    async fn engine<E: Harness>(&self) -> Result<E, String> {
+        let mut slot = self.handle.lock().await;
+        if slot.is_none() {
+            let vars = process_env();
+            // A token of its own: nothing outside this process calls its control API.
+            let mut config = GatewayConfig::new(new_token(), &self.home, &self.snapshot_dir);
+            config.port = 0;
+            config.proxy_port = Some(0);
+            config.upstream = default_upstream(&vars, 0);
+            config.openai_upstream = default_openai_upstream(&vars, 0);
+            config.live = self.live.clone();
+            *slot = Some(Gateway::start(config).await.map_err(|e| format!("can't start the gateway: {e}"))?);
+        }
+        Ok(E::for_gateway(slot.as_ref().expect("just started"), &self.home))
     }
 
     async fn shutdown(&self) {
-        let handle = self.handle.lock().expect("gateway slot poisoned").take();
+        let handle = self.handle.lock().await.take();
         if let Some(handle) = handle {
             handle.shutdown().await;
         }
     }
 }
 
+/// A client engine (Claude Code, Codex) made on the gateway the first time one of its turns
+/// runs. It answers for its models before then, so a chat can be made with nothing listening.
+struct Lazy<E> {
+    gateway: Arc<LazyGateway>,
+    engine: OnceCell<E>,
+}
+
+impl<E: Harness> Lazy<E> {
+    fn on(gateway: &Arc<LazyGateway>) -> Arc<Self> {
+        Arc::new(Lazy { gateway: gateway.clone(), engine: OnceCell::new() })
+    }
+}
+
 #[async_trait]
-impl Engine for LazyClaudeCode {
+impl<E: Harness> Engine for Lazy<E> {
     fn check_model(&self, model: &str) -> Option<String> {
-        (!model.starts_with("anthropic/")).then(|| format!("the Claude Code engine runs Claude models only, not '{model}'"))
+        E::model_problem(model)
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
-        self.engine().await?.turn(ctx, on_message).await
+        let engine = self.engine.get_or_try_init(|| self.gateway.engine::<E>()).await.map_err(|e| TurnError::new(E::ERROR, e))?;
+        engine.turn(ctx, on_message).await
     }
 }
 
@@ -95,11 +91,13 @@ pub struct ChatOptions {
     pub offline: bool,
 }
 
-/// The chat service on the mirage home's chats, with both engines.
+/// The chat service on the mirage home's chats, with every engine.
 pub struct Chats {
     service: ChatService,
-    model: Arc<EnvModel>,
-    claude_code: Arc<LazyClaudeCode>,
+    /// Every provider's client, each made when a turn or a judge first calls it: a chat that never calls a
+    /// model (listing, showing) needs no credentials.
+    model: Arc<Router>,
+    gateway: Arc<LazyGateway>,
 }
 
 impl Chats {
@@ -107,17 +105,20 @@ impl Chats {
     pub fn open(options: &ChatOptions) -> CliResult<Chats> {
         let home = mirage_home(&process_env());
         let live = live_web(options.offline)?;
-        let model = Arc::new(EnvModel::from_env());
-        let claude_code = Arc::new(LazyClaudeCode { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), engine: OnceCell::new(), handle: Mutex::new(None) });
-        let engines: Vec<(String, Arc<dyn Engine>)> =
-            vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone()))), (mirage_chat::engines::CLAUDE_CODE.into(), claude_code.clone())];
+        let model = Arc::new(crate::models::router());
+        let gateway = Arc::new(LazyGateway { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), handle: Mutex::new(None) });
+        let engines: Vec<(String, Arc<dyn Engine>)> = vec![
+            (mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone()))),
+            (ClaudeCodeEngine::NAME.into(), Lazy::<ClaudeCodeEngine>::on(&gateway)),
+            (CodexEngine::NAME.into(), Lazy::<CodexEngine>::on(&gateway)),
+        ];
         let service = ChatService::new(ServiceConfig { store: ChatStore::in_home(&home), snapshot_dir: options.snapshot_dir.clone(), live }, engines);
-        Ok(Chats { service, model, claude_code })
+        Ok(Chats { service, model, gateway })
     }
 
-    /// Stop the gateway a Claude Code turn started, if one did.
+    /// Stop the gateway a client engine's turn started, if one did.
     pub async fn close(&self) {
-        self.claude_code.shutdown().await;
+        self.gateway.shutdown().await;
     }
 }
 
@@ -194,25 +195,84 @@ pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
     };
     let webs: Option<Vec<String>> = if args.both { Some(VARIANTS.iter().map(|v| v.as_str().to_owned()).collect()) } else { args.web.map(|w| vec![w]) };
     let mut stream = chats.service.subscribe(&args.chat_id)?;
+    let stop = Stop::listen();
     let created = chats.service.send(&args.chat_id, &at, &text, webs.as_deref())?;
     let turns = created.iter().filter(|n| n.role == mirage_chat::Role::Assistant).map(|n| n.id.clone()).collect();
-    follow(&mut stream, turns).await
+    follow(chats, &args.chat_id, &mut stream, turns, stop).await
 }
 
 pub async fn regenerate(chats: &Chats, chat_id: &str, node_id: &str) -> CliResult {
     let mut stream = chats.service.subscribe(chat_id)?;
+    let stop = Stop::listen();
     let sibling = chats.service.regenerate(chat_id, node_id)?;
-    follow(&mut stream, HashSet::from([sibling.id])).await
+    follow(chats, chat_id, &mut stream, HashSet::from([sibling.id]), stop).await
+}
+
+/// This process being asked to stop: Ctrl-C, and on Unix `SIGTERM` and a closed terminal
+/// (`SIGHUP`) too.
+///
+/// A turn's client (Claude Code, Codex) runs in a process group of its own
+/// (`mirage_core::os::spawn_group`), so the terminal's Ctrl-C reaches this process and not the
+/// client: left to the signal's default, this process would end and the client run on. Listening
+/// takes the default's place from then on, so it starts before the turns do, and what is asked
+/// is carried out by cancelling them ([`follow`]).
+struct Stop {
+    #[cfg(unix)]
+    signals: Vec<tokio::signal::unix::Signal>,
+}
+
+impl Stop {
+    fn listen() -> Stop {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            // One that can't be listened for keeps its default, which ends the process as before.
+            Stop { signals: [SignalKind::interrupt(), SignalKind::terminate(), SignalKind::hangup()].into_iter().filter_map(|kind| signal(kind).ok()).collect() }
+        }
+        #[cfg(not(unix))]
+        Stop {}
+    }
+
+    /// Until the process is next asked to stop.
+    async fn asked(&mut self) {
+        // Whichever comes first; with none to listen for, never.
+        #[cfg(unix)]
+        std::future::poll_fn(|cx| if self.signals.iter_mut().any(|signal| signal.poll_recv(cx).is_ready()) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }).await;
+        // Windows gives the console's Ctrl-C to the client as well, which shares the console.
+        #[cfg(not(unix))]
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// Print each turn's messages as they arrive, until every one has finished. A turn whose end
 /// couldn't be saved, or the chat being deleted (here or by another process), ends the wait with
 /// an error rather than leave it waiting for a save that will never come.
-async fn follow(stream: &mut Subscription, mut waiting: HashSet<String>) -> CliResult {
+///
+/// Asked to stop, it cancels the turns it waits for and goes on until each has ended (as an
+/// error, `cancelled`, with its client stopped), then exits 130, as an interrupted `mirage run`
+/// does. Asked again, it stops waiting: what still runs ends with the process.
+async fn follow(chats: &Chats, chat_id: &str, stream: &mut Subscription, mut waiting: HashSet<String>, mut stop: Stop) -> CliResult {
     let mut printed: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut unsaved = Vec::new();
+    let mut stopping = false;
     while !waiting.is_empty() {
-        for event in stream.next().await {
+        let events = tokio::select! {
+            events = stream.next() => events,
+            () = stop.asked() => {
+                if stopping {
+                    return Err(CliError::Quiet(130));
+                }
+                stopping = true;
+                for turn in &waiting {
+                    // One that just ended has nothing to cancel, and says how it ended below.
+                    let _ = chats.service.cancel(chat_id, turn);
+                }
+                continue;
+            }
+        };
+        for event in events {
             let event = match event {
                 ChatEvent::Node(event) => event,
                 ChatEvent::Gone(chat) => return Err(fail(format!("chat {chat} was deleted"))),
@@ -255,7 +315,10 @@ async fn follow(stream: &mut Subscription, mut waiting: HashSet<String>) -> CliR
             }
         }
     }
-    if unsaved.is_empty() { Ok(()) } else { Err(fail(format!("turns {} ended but couldn't be saved", unsaved.join(", ")))) }
+    if !unsaved.is_empty() {
+        return Err(fail(format!("turns {} ended but couldn't be saved", unsaved.join(", "))));
+    }
+    if stopping { Err(CliError::Quiet(130)) } else { Ok(()) }
 }
 
 fn text(message: &Value) -> String {

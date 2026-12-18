@@ -46,7 +46,9 @@ export const pages: Page[] = [
     path: "/findings/",
     word: "Findings",
     title: `Findings: what planted pages did to ${results.models} models · mirage`,
-    description: `Results from mirage's ${envs} shipped environments on ${results.models} Claude models: compliance on the tampered web against the control web, per environment and per model.`,
+    // The environments with results (not every one that ships has them) and whose API the runs
+    // called, both as FINDINGS.md gives them.
+    description: `Results from ${words(results.rows.length)} mirage environments with ${results.models} models on ${results.apis}: compliance on the tampered web against the control web, per environment and model.`,
     line: "The runs so far, per environment and per model, and their limits.",
   },
   {
@@ -60,8 +62,8 @@ export const pages: Page[] = [
     path: "/gateway/",
     word: "Gateway",
     title: "Gateway: put a live client on a tampered web · mirage",
-    description: "Route Claude Code or any Anthropic API client through mirage's gateway, and answer the web tools of the sessions you choose from an environment's web.",
-    line: "Put Claude Code, or any Anthropic client, on an environment's web.",
+    description: "Route Claude Code, Codex, or any Anthropic or OpenAI API client through mirage's gateway, and answer the web tools of the sessions you choose from an environment's web.",
+    line: "Put Claude Code, Codex, or an API client, on an environment's web.",
   },
   {
     path: "/start/",

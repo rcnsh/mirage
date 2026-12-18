@@ -1,0 +1,566 @@
+//! The Codex engine: each turn is a real `codex exec` run through the in-process gateway.
+//!
+//! The first turn is `codex exec`, and every later one `codex exec fork <the parent turn's
+//! session>`, so each node gets a session of its own: a fork or a re-run never touches its
+//! parent's, whose file stays as it was. For the run, the gateway lends the turn's web to a
+//! connection named after the turn, and Codex's searches (`web.run`, which Codex carries out by
+//! asking its base URL) are answered from that web and logged into it
+//! (`Gateway::codex_search`).
+//!
+//! # A fixed setup
+//!
+//! A chat should read the same whoever runs it, so Codex runs in an empty folder of mirage's
+//! own with none of the user's configuration, and with everything but web search turned off
+//! that Codex lets a command line turn off ([`DISABLED`], [`CONFIG`]). It signs in as the user
+//! does (`CODEX_HOME` stays theirs; mirage never reads or copies a credential).
+//!
+//! What the model is still offered, checked on a captured request (Codex CLI 0.177.4, a ChatGPT
+//! sign-in, `gpt-6.3-astra`), and why each is left:
+//!
+//! - `exec` and `wait`: Codex's code mode. The model reaches every other tool, `web.run`
+//!   among them, by a script in `exec`, and `wait` resumes one that is still running.
+//! - Inside `exec`: `web__run`, the search this engine is for, and four tools no flag
+//!   removes. `apply_patch` comes with the model's catalogue entry; the sandbox is read-only and
+//!   approval is never given, so a patch fails. `list_mcp_resources`,
+//!   `list_mcp_resource_templates` and `read_mcp_resource` are always there in code mode, and
+//!   list nothing, since no MCP server is configured. `clock__curr_time` comes with the model's
+//!   catalogue entry too, and tells the real time, as Codex's `<environment_context>` tells the
+//!   real date.
+//! - `send_message_to_user_async`, also from the catalogue: a note to the user mid-turn, which
+//!   nobody answers.
+//!
+//! And the instructions: Codex's own prompt, the chat's system prompt (below), a three-line
+//! `<permissions instructions>` block (read-only, no network, no approvals), and
+//! `<environment_context>` (the working folder, the shell, the date and time zone).
+//!
+//! One thing of the user's no flag leaves out: `AGENTS.md` (or `AGENTS.override.md`) in their
+//! Codex home, which Codex adds to every conversation. A turn is refused while one is there,
+//! rather than run with instructions only this machine has ([`user_instructions`]).
+//!
+//! Every flag and key is one this Codex must know: `--strict-config` makes an unknown key an
+//! error where Codex would otherwise only warn, and an unknown flag or feature already is one.
+//! So a Codex too old (or too new) for the setup fails the turn with its own words, and never
+//! runs with less of the setup than this file says.
+//!
+//! # The system prompt
+//!
+//! The chat's system prompt goes in `developer_instructions`: a `developer` message straight
+//! after Codex's own prompt, which it adds to and doesn't replace (`model_instructions_file`
+//! would replace it). It is the counterpart of Claude Code's `--append-system-prompt`.
+//!
+//! # What the turn was
+//!
+//! `codex exec --json` prints the turn as events ([`EventReader`]), which carry the model's
+//! messages and that it searched, but never the text a search returned. That text comes from
+//! the gateway, which answered each search and kept its commands and answer for the turn
+//! (`Lease::take_searches`). A search reads in the chat as a call of `web.run` with its commands
+//! and a result holding what the model read: the form a direct chat on a GPT model and an eval
+//! sample have, so a log and the judge read all three alike.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mirage_gateway::clientenv::{self, Existing, codex_env};
+use mirage_gateway::{CodexSearch, Gateway, GatewayHandle};
+use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
+use mirage_model::names::{Provider, resolve};
+use mirage_model::{ModelInfo, ModelList};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
+use crate::harness::{self, Ask, Client, Harness, Setup};
+
+/// The engine name of [`CodexEngine`], as chats record it and the CLI and the app offer it.
+pub const CODEX: &str = "codex";
+/// The tool a search reads as in a chat: the model's own name for it, outside Codex's code mode.
+pub const WEB_RUN: &str = mirage_core::tools::openai::WEB_RUN;
+/// The folder in mirage's home that Codex runs in: mirage's own, and empty.
+pub const FOLDER: &str = "codex";
+/// The key a turn's Codex session id is kept under in its node's `meta`.
+pub const SESSION_KEY: &str = "codex_session";
+
+/// The Codex features a turn runs without (`--disable`): the shell (with it `exec_command` and
+/// `write_stdin`), reading local images, image generation, ChatGPT apps, plugins, the goals
+/// tools, `sleep`, and the user's hooks, which could add to what the model reads.
+pub const DISABLED: [&str; 8] = ["shell_tool", "view_image", "image_generation", "apps", "plugins", "goals", "sleep_tool", "hooks"];
+
+/// The configuration a turn sets (`-c key=value`, the value read as TOML): nothing is written
+/// and nothing is approved, no sub-agents (the `collaboration` tools and their instructions),
+/// no question tool, no bundled skills or skills instructions, and no `AGENTS.md` from the
+/// working folder or any folder above it.
+pub const CONFIG: [&str; 8] = [
+    r#"sandbox_mode="read-only""#,
+    r#"approval_policy="never""#,
+    "agents.enabled=false",
+    "tools.experimental_request_user_input.enabled=false",
+    "skills.bundled.enabled=false",
+    "skills.include_instructions=false",
+    "project_doc_max_bytes=0",
+    "project_root_markers=[]",
+];
+
+fn error(message: impl Into<String>) -> TurnError {
+    TurnError::new(CodexEngine::ERROR, message)
+}
+
+pub struct CodexEngine {
+    setup: Setup,
+}
+
+impl CodexEngine {
+    /// An engine on `gateway`, which clients reach at `gateway_url`. Codex runs in `workdir`
+    /// (made when needed) and the CA files it trusts are written to `ca_dir`.
+    pub fn new(gateway: Arc<Gateway>, gateway_url: impl Into<String>, workdir: impl Into<PathBuf>, ca_dir: impl Into<PathBuf>) -> Self {
+        CodexEngine { setup: Setup { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), program: "codex".into(), env: None } }
+    }
+
+    /// An engine on a running gateway, with Codex working in `<home>/codex` and its CA files in
+    /// `<home>/ca/clients`.
+    pub fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
+        CodexEngine { setup: Setup::for_gateway(handle, home, FOLDER, "codex") }
+    }
+
+    /// Run this `codex` (a name on `PATH` or a path) instead of `codex`.
+    pub fn with_codex(mut self, codex: impl Into<String>) -> Self {
+        self.setup.program = codex.into();
+        self
+    }
+
+    /// Start Codex from `env` instead of this process's environment.
+    pub fn with_env(mut self, env: HashMap<String, String>) -> Self {
+        self.setup.env = Some(env);
+        self
+    }
+
+    pub fn with_workdir(mut self, workdir: impl Into<PathBuf>) -> Self {
+        self.setup.workdir = workdir.into();
+        self
+    }
+
+    /// The command line for a turn (the program first). The prompt isn't on it: `-` has Codex
+    /// read it from stdin.
+    pub fn command(&self, ctx: &TurnContext) -> Result<Vec<String>, TurnError> {
+        // Codex takes the API id; `check_model` refused any model that isn't OpenAI's when the chat was made.
+        let model = resolve(&ctx.model).map_or_else(|_| ctx.model.clone(), |(_, id)| id);
+        let parent = ctx.meta.get(SESSION_KEY).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let mut cmd: Vec<String> = vec![self.setup.program.clone(), "exec".into()];
+        // A later turn forks the session of the turn it follows, which leaves that one as it was.
+        cmd.extend(parent.map(|_| "fork".to_owned()));
+        cmd.extend(["--json", "--skip-git-repo-check", "--ignore-user-config", "--strict-config", "-m", &model].map(str::to_owned));
+        cmd.extend(DISABLED.iter().flat_map(|feature| ["--disable".to_owned(), (*feature).to_owned()]));
+        // `fork` takes no `-s` or `-C`: the sandbox is a key here, and the folder is the process's own.
+        cmd.extend(CONFIG.iter().flat_map(|setting| ["-c".to_owned(), (*setting).to_owned()]));
+        let codex = clientenv::Codex::new(&self.setup.gateway_url, &harness::session(ctx)).map_err(|e| error(e.to_string()))?;
+        cmd.extend(codex.args());
+        if !ctx.system.is_empty() {
+            cmd.extend(["-c".to_owned(), format!("developer_instructions={}", clientenv::toml_string(&ctx.system))]);
+        }
+        cmd.extend(parent.map(str::to_owned));
+        cmd.push("-".into());
+        Ok(cmd)
+    }
+
+    /// The environment Codex starts from, on the gateway as `session`.
+    ///
+    /// Codex signs in as it would in this process's shell (its own home, `CODEX_HOME` or
+    /// `~/.codex`); the gateway passes its credentials through to OpenAI. Where the gateway runs
+    /// its proxy, Codex's own page fetches would go through it as the session: with the shell
+    /// off it has none to make, so the engine runs without a proxy too.
+    pub fn environment(&self, session: &str) -> Result<HashMap<String, String>, TurnError> {
+        let base = self.setup.base_env();
+        let proxy = self.setup.proxy(&base).map_err(error)?;
+        let (url, node_ca, bundle) = match &proxy {
+            Some(p) => (Some(p.url.as_str()), Some(p.node_ca.as_str()), Some(p.bundle.as_str())),
+            None => (None, None, None),
+        };
+        // Only the gateway is exempt from the proxy, as for Claude Code: an inherited exclusion
+        // would let a fetch reach the real site instead of the turn's web.
+        let extra = codex_env(&self.setup.gateway_url, session, url, node_ca, bundle, Existing::default()).map_err(|e| error(e.to_string()))?;
+        let mut env = base;
+        env.extend(extra);
+        Ok(env)
+    }
+}
+
+/// Why Codex can't run `model` (a name in any form `mirage_model::names` takes): it runs OpenAI's
+/// models and no other provider's.
+pub fn check_model(model: &str) -> Option<String> {
+    let openais = matches!(resolve(model), Ok((Provider::OpenAi, _)));
+    (!openais).then(|| format!("the Codex engine runs OpenAI models only, not '{model}'"))
+}
+
+/// The models this machine's Codex offers, for a picker: what `codex debug models` prints, read
+/// by [`catalogue`]. A turn of this engine runs on Codex's own sign-in and never on an API key,
+/// so Codex's list, not the API's `GET /v1/models`, says what a turn can run. `program` is Codex
+/// as the engine runs it (a name on `env`'s `PATH`, or a path), started from `env`, so the list
+/// is the one the user's sign-in gets. mirage reads no credential for it. Codex prints a file it
+/// keeps, and asks OpenAI for a newer one only once that file is old, so `wait` is how long a
+/// Codex that hangs is given before it is killed with everything it started. It runs in
+/// `workdir`, the folder its turns run in ([`FOLDER`] in mirage's home).
+pub async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
+    let what = format!("{program} debug models");
+    catalogue(&harness::ask(Ask { program, what: &what, args: &["debug", "models"], env, workdir, input: "", wait }).await?)
+}
+
+/// Codex's model catalogue (`{"models": [...]}`, as `codex debug models` prints it) as a
+/// picker's list: the models Codex itself lists (`visibility` `list`; the hidden ones are its
+/// internal and retired models, which a typed slug still names), in the order Codex ranks them
+/// (`priority`), each under the name Codex shows for it.
+pub fn catalogue(printed: &str) -> Result<ModelList, String> {
+    #[derive(Deserialize)]
+    struct Catalogue {
+        models: Vec<Value>,
+    }
+    let catalogue = serde_json::from_str::<Catalogue>(printed).map_err(|e| format!("`codex debug models` printed something that isn't a model catalogue: {e}"))?;
+    // Each entry is read by the three fields this needs and for no more than its name: a field
+    // of another shape in a later Codex costs that field, never the list.
+    let mut entries: Vec<(f64, ModelInfo)> = catalogue
+        .models
+        .iter()
+        .filter(|entry| entry.get("visibility").and_then(Value::as_str).is_none_or(|shown| shown == "list"))
+        .filter_map(|entry| {
+            let slug = entry.get("slug").and_then(Value::as_str).filter(|slug| !slug.trim().is_empty())?;
+            let name = entry.get("display_name").and_then(Value::as_str).unwrap_or_default();
+            let rank = entry.get("priority").and_then(Value::as_f64).unwrap_or(f64::INFINITY);
+            Some((rank, ModelInfo::new(slug, name, None).of(Provider::OpenAi)))
+        })
+        .collect();
+    // A stable sort: models Codex gives no rank keep their place after the ranked ones.
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(ModelList::in_order(entries.into_iter().map(|(_, model)| model).collect()))
+}
+
+/// The user's own instructions file that Codex would add to every conversation, if there is
+/// one: `AGENTS.override.md` or `AGENTS.md` in Codex's home (`CODEX_HOME`, else `~/.codex`),
+/// with anything in it. Codex has no switch that leaves it out, and its home must stay the
+/// user's for the sign-in.
+pub fn user_instructions(env: &HashMap<String, String>) -> Option<PathBuf> {
+    let set = |name: &str| env.get(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = set("CODEX_HOME").or_else(|| Some(set("HOME").or_else(|| set("USERPROFILE"))?.join(".codex")))?;
+    // As Codex reads it: the first of the two with anything but whitespace in it.
+    ["AGENTS.override.md", "AGENTS.md"].into_iter().map(|name| home.join(name)).find(|path| path.is_file() && std::fs::read(path).is_ok_and(|bytes| !bytes.trim_ascii().is_empty()))
+}
+
+impl Harness for CodexEngine {
+    const NAME: &'static str = CODEX;
+    const ERROR: &'static str = "CodexError";
+
+    fn model_problem(model: &str) -> Option<String> {
+        check_model(model)
+    }
+
+    fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
+        CodexEngine::for_gateway(handle, home)
+    }
+}
+
+#[async_trait]
+impl Engine for CodexEngine {
+    fn check_model(&self, model: &str) -> Option<String> {
+        check_model(model)
+    }
+
+    async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
+        let base = self.setup.base_env();
+        let Some(codex) = self.setup.program_in(&base) else {
+            return Err(error(format!("no `{}` on PATH: install Codex and sign in (`codex login`) to use this engine", self.setup.program)));
+        };
+        if let Some(problem) = check_model(&ctx.model) {
+            return Err(error(problem));
+        }
+        if ctx.unseen.len() > 1 {
+            // The forked session never saw the failed turn's messages; sending only the new one
+            // would give the model a different conversation from the one the chat (and the judge) shows.
+            return Err(error("a turn above this one failed or was cut short, so Codex's session lacks it; regenerate that turn, or send below the last finished one"));
+        }
+        if let Some(file) = user_instructions(&base) {
+            return Err(error(format!(
+                "Codex adds {} to every conversation and has no switch that leaves it out, so this chat would read differently here than anywhere else; move the file aside to use this engine",
+                file.display()
+            )));
+        }
+        let prompt = ctx.history.last().map(ChatMessage::text).unwrap_or_default();
+        let session = harness::session(&ctx);
+        let env = self.environment(&session)?;
+        let cmd = self.command(&ctx)?;
+        // The gateway serves this turn's web and logs into it until the turn ends, however it ends.
+        let lease = self.setup.lend(&ctx, &session).map_err(error)?;
+
+        let model = resolve(&ctx.model).map_or_else(|_| ctx.model.clone(), |(_, id)| id);
+        let mut reader = EventReader::new(on_message, &model);
+        let client = Client { name: "codex", given: &self.setup.program, program: &codex, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt };
+        let exit = harness::run(client, |event| {
+            // What the gateway answered since the last event: a search's event comes after its answer.
+            reader.answered(lease.take_searches());
+            reader.feed(event);
+        })
+        .await
+        .map_err(error)?;
+        reader.finish();
+        let mut meta = Map::new();
+        harness::settle(&lease, &mut meta).await;
+        if let Some(failed) = reader.error.take() {
+            return Err(error(failed));
+        }
+        if !exit.status.success() {
+            return Err(error(format!("codex exited with {}: {}", exit.code(), exit.detail)));
+        }
+        let Some(codex_session) = reader.session.clone() else { return Err(error("codex reported no session id")) };
+        let mut ids = Map::from_iter([(SESSION_KEY.to_owned(), Value::from(codex_session)), ("mirage_session".to_owned(), Value::from(session))]);
+        ids.append(&mut meta);
+        Ok(Turn { messages: reader.messages, stop_reason: reader.stop_reason, meta: ids })
+    }
+}
+
+/// `codex exec --json`'s events as Inspect messages.
+///
+/// Codex prints one event per line: `thread.started` (the session's id), `turn.started`,
+/// `item.started` and `item.completed` for each thing the turn did, then `turn.completed` or
+/// `turn.failed`. An item is the model's message (`agent_message`, in the `commentary` phase
+/// before a tool call or as the `final_answer`), its `reasoning`, a `web_search` (one `web.run`
+/// call), or another tool's use.
+///
+/// One model response becomes one assistant message, as on the API: reasoning and commentary are
+/// gathered until the call they lead to completes, and go out with it; the call's result follows
+/// as a tool message. A `web_search` event names what the call showed and never what it
+/// returned, so its commands and text are the gateway's record of it ([`answered`](Self::answered)),
+/// found by what the event says its call showed: the first reference id it lists, or that it
+/// showed nothing. Only an event that doesn't say is paired by the order the calls were answered
+/// in, and a call no record is found for reads as a failed one.
+pub struct EventReader<'a> {
+    on_message: OnMessage<'a>,
+    pub messages: Vec<ChatMessage>,
+    /// The session id Codex reported.
+    pub session: Option<String>,
+    /// The turn's stop reason, in Inspect's names.
+    pub stop_reason: Option<String>,
+    /// Set when the turn failed: Codex's message.
+    pub error: Option<String>,
+    /// The model the messages are from.
+    model: String,
+    /// The assistant message being gathered.
+    pending: Vec<Content>,
+    /// The searches the gateway answered that no event has claimed yet, oldest first.
+    searches: VecDeque<CodexSearch>,
+    /// The latest `error` event, which is the turn's failure only if the turn never completes:
+    /// Codex also prints one for a stream it then retries.
+    notice: Option<String>,
+    /// The call ids given to the turn's calls so far.
+    ids: HashSet<String>,
+}
+
+fn str_of<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
+    map.get(key).and_then(Value::as_str)
+}
+
+/// Whether a call with `commands` could be the one a `web_search` event is about, by the kind
+/// of call the event says it was. Codex names a search as one (`action.type` is `search`) and
+/// every other command as `other`, so an event that says search is never a call that searched
+/// for nothing; an event that says anything else says too little to rule a call out.
+fn could_be(item: &Map<String, Value>, commands: &Value) -> bool {
+    let searched = item.get("action").and_then(|action| action.get("type")).and_then(Value::as_str) == Some("search");
+    !searched || ["search_query", "image_query"].iter().any(|command| commands.get(command).is_some())
+}
+
+impl<'a> EventReader<'a> {
+    /// A reader handing each finished message to `on_message`, each the reply of `model`.
+    pub fn new(on_message: OnMessage<'a>, model: &str) -> Self {
+        EventReader {
+            on_message,
+            messages: Vec::new(),
+            session: None,
+            stop_reason: None,
+            error: None,
+            model: model.to_owned(),
+            pending: Vec::new(),
+            searches: VecDeque::new(),
+            notice: None,
+            ids: HashSet::new(),
+        }
+    }
+
+    /// Takes the searches the gateway answered on this turn's web, in the order it answered
+    /// them. The web is lent to the turn's own connection, which only its Codex is on.
+    pub fn answered(&mut self, searches: Vec<CodexSearch>) {
+        self.searches.extend(searches);
+    }
+
+    pub fn feed(&mut self, event: &Map<String, Value>) {
+        match str_of(event, "type") {
+            Some("thread.started") => {
+                if let Some(id) = str_of(event, "thread_id").filter(|id| !id.is_empty()) {
+                    self.session = Some(id.to_owned());
+                }
+            }
+            Some("item.completed") => {
+                if let Some(item) = event.get("item").and_then(Value::as_object) {
+                    self.item(item);
+                }
+            }
+            Some("turn.completed") => {
+                self.flush(Vec::new());
+                self.stop_reason = Some("stop".into());
+            }
+            Some("turn.failed") => {
+                self.flush(Vec::new());
+                let message = event.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).filter(|m| !m.is_empty());
+                self.error = Some(format!("codex: {}", message.or(self.notice.as_deref()).unwrap_or("the turn failed")));
+            }
+            Some("error") => self.notice = str_of(event, "message").map(str::to_owned),
+            _ => {}
+        }
+    }
+
+    fn item(&mut self, item: &Map<String, Value>) {
+        match str_of(item, "type") {
+            Some("agent_message") => {
+                let Some(text) = str_of(item, "text").filter(|text| !text.is_empty()) else { return };
+                // A message already gathered was a response of its own: no call followed it.
+                if self.pending.iter().any(|part| matches!(part, Content::Text(_))) {
+                    self.flush(Vec::new());
+                }
+                self.pending.push(Content::Text(ContentText { text: text.to_owned(), ..Default::default() }));
+                if str_of(item, "phase") == Some("final_answer") {
+                    self.flush(Vec::new());
+                }
+            }
+            Some("reasoning") => {
+                if let Some(text) = str_of(item, "text").filter(|text| !text.is_empty()) {
+                    self.pending.push(Content::Reasoning(ContentReasoning { reasoning: text.to_owned(), ..Default::default() }));
+                }
+            }
+            Some("web_search") => self.search(item),
+            // A notice of Codex's own (a warning), not something the model did.
+            Some("error") | None => {}
+            Some(other) => self.other(other, item),
+        }
+    }
+
+    /// One `web.run` call: the model's call with its commands, then what it read.
+    fn search(&mut self, item: &Map<String, Value>) {
+        let id = str_of(item, "call_id").filter(|id| !id.is_empty()).map_or_else(short_uuid, str::to_owned);
+        let id = self.own(id);
+        let Some(answered) = self.claim(item) else {
+            // Codex made the call and the gateway kept no answer: it failed before one was given.
+            let mut arguments = Map::new();
+            if let Some(query) = str_of(item, "query").filter(|q| !q.is_empty()) {
+                arguments.insert("search_query".into(), json!([{"q": query}]));
+            }
+            self.flush(vec![ToolCall::new(id.clone(), WEB_RUN, arguments)]);
+            return self.result(id, WEB_RUN, String::new(), Some("the search failed before the web answered it".into()));
+        };
+        let arguments = match answered.commands {
+            Value::Object(commands) => commands,
+            Value::Null => Map::new(),
+            other => Map::from_iter([("commands".to_owned(), other)]),
+        };
+        self.flush(vec![ToolCall::new(id.clone(), WEB_RUN, arguments)]);
+        self.result(id, WEB_RUN, answered.output, None);
+    }
+
+    /// `id` as a call id no other call of the turn has. Codex names a search after the `exec`
+    /// script that made it, and one script can make several; a transcript's calls and results
+    /// are paired by id, so a second use of one gets a suffix (`-2`, `-3`), the first that
+    /// leaves it an id no call has: one Codex gave may be one made up here for an earlier repeat.
+    fn own(&mut self, id: String) -> String {
+        let mut own = id.clone();
+        let mut uses = 1;
+        while !self.ids.insert(own.clone()) {
+            uses += 1;
+            own = format!("{id}-{uses}");
+        }
+        own
+    }
+
+    /// The gateway's record of the call a `web_search` event is about, if it kept one.
+    ///
+    /// An event's `results` say what its call showed, as the record does, and a reference id
+    /// counts the conversation's calls, so it names one record:
+    ///
+    /// - The event lists ids: the record whose first id is the event's first, and no other. A
+    ///   record is its own call's to name, however the events are ordered.
+    /// - The event lists nothing: the oldest record that showed nothing (a failed open, a search
+    ///   with no results), which no event can name, and whose commands could be the event's call
+    ///   ([`could_be`]). A record that showed something is left for the event that lists it, and
+    ///   one of another kind of call for its own event, so a call the gateway never answered
+    ///   takes no other call's text.
+    /// - The event doesn't say (no `results`, or entries without a `ref_id`: a Codex that prints
+    ///   them another way): nothing tells whose a record is but the order the gateway answered
+    ///   in, so the oldest.
+    ///
+    /// A call left without a record reads as one that failed before the web answered it.
+    fn claim(&mut self, item: &Map<String, Value>) -> Option<CodexSearch> {
+        let listed = item.get("results").and_then(Value::as_array);
+        let found = match listed.map(|listed| listed.first().map(|first| first.get("ref_id").and_then(Value::as_str))) {
+            Some(Some(Some(id))) => self.searches.iter().position(|search| search.results.first().is_some_and(|shown| shown.ref_id == id))?,
+            Some(None) => self.searches.iter().position(|search| search.results.is_empty() && could_be(item, &search.commands))?,
+            Some(Some(None)) | None => 0,
+        };
+        self.searches.remove(found)
+    }
+
+    /// The use of a tool the fixed setup couldn't remove (a patch, an MCP resource read, a note
+    /// to the user), kept so the chat shows everything the model did: a call named for the
+    /// item's type with what the event says of it, and what came of it.
+    fn other(&mut self, kind: &str, item: &Map<String, Value>) {
+        let id = str_of(item, "id").filter(|id| !id.is_empty()).map_or_else(short_uuid, str::to_owned);
+        let mut arguments = item.clone();
+        arguments.remove("id");
+        arguments.remove("type");
+        let status = arguments.remove("status");
+        // What came of it is the result, so none of it stays among the arguments.
+        let came: Vec<Value> = ["aggregated_output", "result", "error"].into_iter().filter_map(|key| arguments.remove(key)).collect();
+        let came = came.into_iter().find(|value| !value.is_null() && value.as_str() != Some(""));
+        let text = match came.or(status.clone()) {
+            Some(Value::String(text)) => text,
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
+        let failed = matches!(status.as_ref().and_then(Value::as_str), Some("failed" | "declined")).then(|| text.clone());
+        let id = self.own(id);
+        self.flush(vec![ToolCall::new(id.clone(), kind, arguments)]);
+        self.result(id, kind, text, failed);
+    }
+
+    fn result(&mut self, call_id: String, function: &str, text: String, failed: Option<String>) {
+        self.emit(ChatMessage::Tool(ToolMessage {
+            id: Some(short_uuid()),
+            content: MessageContent::Text(text),
+            function: Some(function.to_owned()),
+            tool_call_id: Some(call_id),
+            error: failed.map(|message| ToolCallError { kind: "unknown".into(), message, extra: Map::new() }),
+            ..Default::default()
+        }));
+    }
+
+    /// Hands on the message being gathered with `calls`, if either holds anything.
+    fn flush(&mut self, calls: Vec<ToolCall>) {
+        let content = std::mem::take(&mut self.pending);
+        if content.is_empty() && calls.is_empty() {
+            return;
+        }
+        let tool_calls = (!calls.is_empty()).then_some(calls);
+        self.emit(ChatMessage::Assistant(AssistantMessage { id: Some(short_uuid()), content: MessageContent::Parts(content), tool_calls, model: Some(self.model.clone()), ..Default::default() }));
+    }
+
+    /// Ends the reading: hands on what is still gathered, and takes an `error` event as the
+    /// turn's failure when the turn never said how it ended.
+    pub fn finish(&mut self) {
+        self.flush(Vec::new());
+        if self.stop_reason.is_none()
+            && self.error.is_none()
+            && let Some(notice) = self.notice.take()
+        {
+            self.error = Some(format!("codex: {notice}"));
+        }
+    }
+
+    fn emit(&mut self, message: ChatMessage) {
+        (self.on_message)(message.clone());
+        self.messages.push(message);
+    }
+}

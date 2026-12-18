@@ -38,6 +38,13 @@ pub(crate) fn strip_query(key: &str) -> &str {
     key.split_once('?').map_or(key, |(k, _)| k)
 }
 
+/// Whether a page of this media type (lowercase, without its parameters) is rendered as HTML:
+/// its text is then the document [`html_to_document`] makes. The one list of those types, for
+/// whoever records a page and whoever reads a page's text by its form.
+pub fn is_html(media_type: &str) -> bool {
+    matches!(media_type, "text/html" | "application/xhtml+xml")
+}
+
 /// The native-fetch document for an HTML page fetched from `url`, and the page's title
 /// (`og:title` when it has one, as native fetch reports it).
 pub fn html_to_document(html: &str, url: &str) -> (String, Option<String>) {

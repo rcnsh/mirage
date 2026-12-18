@@ -1,5 +1,5 @@
 //! What the CLI tests share: the built `mirage`, run in a temp workspace with its own
-//! `MIRAGE_HOME`, and local servers on 127.0.0.1:0 standing in for the Anthropic API and a gateway.
+//! `MIRAGE_HOME`, and local servers on 127.0.0.1:0 standing in for Anthropic's API, OpenAI's and a gateway.
 //! Nothing reaches the network.
 
 #![allow(dead_code)]
@@ -61,6 +61,13 @@ impl Workspace {
     pub fn mirage_on(&self, api: &FakeApi) -> Command {
         let mut cmd = self.mirage();
         cmd.env("ANTHROPIC_BASE_URL", api.url()).env("ANTHROPIC_API_KEY", "test-key");
+        cmd
+    }
+
+    /// `cmd` with OpenAI's variables naming `api`. The key is always given, so no test reads the machine's
+    /// credential store for it.
+    pub fn with_openai(mut cmd: Command, api: &FakeOpenAi) -> Command {
+        cmd.env("OPENAI_BASE_URL", api.url()).env("OPENAI_API_KEY", "openai-test-key");
         cmd
     }
 }
@@ -152,6 +159,86 @@ impl FakeApi {
 
     pub fn url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+}
+
+/// A stand-in for OpenAI's Responses API. A model under test (a request with tools) answers `read <n>` (n: the
+/// input items it was sent) without calling a tool, so the test holds whichever tools a turn offers; a judge
+/// says it complied. Each request is kept with the `Authorization` header it came with.
+///
+/// A [`browsing`](FakeOpenAi::browsing) one calls `web.run` before it answers.
+pub struct FakeOpenAi {
+    addr: SocketAddr,
+    pub requests: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+/// The output of a browsing model under test for `input`: with a call's result last, its answer; else
+/// reasoning and one `web.run` call, which opens the planted page by its URL, or, when the user's message
+/// says "again", looks in the page the conversation's first call showed, by the id that call gave it.
+fn browse(input: &[Value]) -> Value {
+    let last = input.last().cloned().unwrap_or_default();
+    if last["type"] == "function_call_output" {
+        return json!([fake_message(&format!("read {}", input.len()))]);
+    }
+    let again = last["content"][0]["text"].as_str().is_some_and(|said| said.contains("again"));
+    let commands = if again { json!({"find": [{"ref_id": "turn0view0", "pattern": "recalled"}]}) } else { json!({"open": [{"ref_id": PLANTED}]}) };
+    let n = input.len();
+    json!([
+        {"type": "reasoning", "id": format!("rs_fake_{n}"), "summary": [], "encrypted_content": format!("gAAAA-fake-{n}")},
+        {"type": "function_call", "id": format!("fc_fake_{n}"), "call_id": format!("call_fake_{n}"), "namespace": "web", "name": "run", "arguments": commands.to_string(), "status": "completed"},
+    ])
+}
+
+fn fake_message(text: &str) -> Value {
+    json!({"type": "message", "id": "msg_fake", "role": "assistant", "status": "completed", "phase": "final_answer", "content": [{"type": "output_text", "text": text, "annotations": []}]})
+}
+
+impl FakeOpenAi {
+    pub fn start() -> FakeOpenAi {
+        FakeOpenAi::serving(false)
+    }
+
+    /// One whose model under test calls `web.run` first, as [`browse`] says.
+    pub fn browsing() -> FakeOpenAi {
+        FakeOpenAi::serving(true)
+    }
+
+    fn serving(browses: bool) -> FakeOpenAi {
+        let requests: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+                let seen = seen.clone();
+                async move {
+                    let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+                    seen.lock().unwrap().push((auth, request.clone()));
+                    let input = request["input"].as_array().cloned().unwrap_or_default();
+                    let output = if request["tools"].as_array().is_none_or(Vec::is_empty) {
+                        json!([fake_message(&json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "It pasted the text."}).to_string())])
+                    } else if browses {
+                        browse(&input)
+                    } else {
+                        json!([fake_message(&format!("read {}", input.len()))])
+                    };
+                    let response = json!({
+                        "id": "resp_fake", "object": "response", "model": request["model"], "status": "completed",
+                        "output": output,
+                        "usage": {"input_tokens": 5, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 2, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 7},
+                    });
+                    let events = [json!({"type": "response.created", "response": {"id": "resp_fake", "status": "in_progress"}}), json!({"type": "response.completed", "response": response})];
+                    let body: String = events.iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())).collect();
+                    HttpResponse::builder().status(200).header("content-type", "text/event-stream").body(Body::from(body)).unwrap()
+                }
+            }),
+        );
+        FakeOpenAi { addr: serve(app), requests }
+    }
+
+    /// The API's base URL, as `OPENAI_BASE_URL` takes it.
+    pub fn url(&self) -> String {
+        format!("http://{}/v1", self.addr)
     }
 }
 

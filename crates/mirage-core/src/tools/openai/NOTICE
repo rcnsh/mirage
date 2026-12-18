@@ -1,0 +1,27 @@
+Third-party files in this folder
+================================
+
+`web_run_description.md`, `web_run_compact_description.md` and `web_run_schema.json` are
+OpenAI's own definition of its `web.run` tool, taken from OpenAI Codex
+(https://github.com/openai/codex) at commit b9f16f9ac8d5218d0d5a2dc6d2b9de715e7a5550
+(2026-12-17), and licensed under the Apache License, Version 2.0, a copy of which is `LICENSE`
+in this folder.
+
+- `web_run_description.md` and `web_run_compact_description.md` are copies, unchanged, of the
+  files of the same names in `codex-rs/ext/web-search/`. Which model gets which follows
+  `codex-rs/ext/web-search/src/description.rs`.
+- `web_run_schema.json` is the tool's parameter schema as Codex sends it for its current models
+  (its snapshot test's, with `literature_search_query` removed as Codex removes it for them),
+  written as indented JSON.
+
+Mirage sends them to a model so that the tool it reads is the one it was trained on: the API
+refuses any other schema under this name. Nothing else in this folder's parent is OpenAI's.
+
+Codex's own NOTICE reads:
+
+    OpenAI Codex
+    Copyright 2025 OpenAI
+
+    This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
+    Copyright (c) 2016-2022 Florian Dehau
+    Copyright (c) 2023-2025 The Ratatui Developers

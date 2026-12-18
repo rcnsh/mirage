@@ -1,5 +1,5 @@
-//! About: the logo, what Mirage is, the search in use, and the Brave Search attribution its free
-//! credit asks for.
+//! About: the logo, what Mirage is, the search in use, the Brave Search attribution its free
+//! credit asks for, and the credit for OpenAI's `web.run` tool definition, which mirage ships.
 
 use std::sync::OnceLock;
 
@@ -63,6 +63,13 @@ fn facts(k: &Kit, data: &str, search: &str) -> El {
         .build(k)
         .key("brave-link")
         .min_h(24.0);
+    let codex = Link::new("github.com/openai/codex")
+        .on_press(|_: &mut State, tx: &mut Tx| {
+            let _ = tx.open_url("https://github.com/openai/codex");
+        })
+        .build(k)
+        .key("openai-link")
+        .min_h(24.0);
     col()
         .key("about-facts")
         .w_full()
@@ -76,6 +83,10 @@ fn facts(k: &Kit, data: &str, search: &str) -> El {
         .child(el().w_full().h(1.0).fill(k.c.border_weak))
         // Shown whichever search is picked: snapshots recorded through Brave keep being served.
         .child(fact(k, "Search results by Brave Search API", brave).key("brave-attribution"))
+        .child(el().w_full().h(1.0).fill(k.c.border_weak))
+        // Mirage ships OpenAI's own definition of `web.run` (`mirage-core`'s `tools/openai/`,
+        // with its NOTICE), which Apache-2.0 asks to be credited wherever it is distributed.
+        .child(fact(k, "web.run tool definition © OpenAI, Apache-2.0", codex).key("openai-attribution"))
 }
 
 fn fact(k: &Kit, label: &str, value: El) -> El {

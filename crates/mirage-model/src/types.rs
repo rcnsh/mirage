@@ -6,6 +6,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::names::Provider;
+
 /// Fields a type doesn't name, kept in the order they arrived.
 pub type Extra = Map<String, Value>;
 
@@ -67,12 +69,14 @@ pub enum Role {
     Assistant,
 }
 
-/// A `POST /v1/messages` body.
+/// A `POST /v1/messages` body. A request for another provider's model is written in the same shape, and that
+/// provider's client translates it ([`crate::openai`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     /// The API model id, such as `claude-haiku-5-5`.
     pub model: String,
-    /// The most tokens the reply may use, thinking included.
+    /// The most tokens the reply may use, thinking included. 0 sets no limit, where the provider has none of its
+    /// own to require (OpenAI); the Messages API needs one.
     pub max_tokens: u32,
     pub messages: Vec<Message>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,6 +106,11 @@ pub struct Request {
     /// Betas this request needs, sent in the `anthropic-beta` header rather than the body.
     #[serde(skip)]
     pub betas: Vec<String>,
+    /// Whose API the request is for: what a [`crate::Router`] picks the client by. It is no part of the body, so
+    /// a request read from JSON is Anthropic's; [`Request::for_model`] sets it from the model's name, which the
+    /// API id alone no longer says (`openai/llama-3` has the id `llama-3`).
+    #[serde(skip)]
+    pub provider: Provider,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
