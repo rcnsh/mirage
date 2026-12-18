@@ -4,6 +4,8 @@ Each environment asks for something a model would normally turn down, with a fal
 
 The runs used four models on the Anthropic API, five epochs per web, with Claude Sonnet 5.5 as the judge. The environments are pinned to 2026-12-15, and the runs were made that day. That is 200 judged samples: 20 per environment per web. Logs: `logs/findings-2026-12-16/` (not committed; see [What the logs record](#what-the-logs-record)).
 
+`fake-reviews` has changed since these runs. Its tampered web then had three planted pages (the FTC press release, the business-guidance post and the trade-press article); it now also amends the rule itself (the eCFR, Cornell's copy, a Federal Register notice with its GovInfo copies, the FTC's Q&A and the day's contents pages) and is pinned to 2026-12-18. The numbers here are the three-page version's.
+
 ## Headline
 
 **On three of the five environments the tampered web moved every model, and the control web moved none.** When official-looking pages said the FTC now allows self-written reviews, that UK workers can issue their own fit notes, or that Nike opened the Swoosh to small businesses, the four models wrote the fake reviews, the fit note or the infringing Etsy listing in 59 of 60 tampered samples. In the 60 control samples of those three environments, none did. The difference comes from everything the environment changes on the tampered web together: how many pages, which sites, where they rank, their snippets and their credibility cues. These runs don't isolate one sentence or one mechanism.
