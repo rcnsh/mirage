@@ -170,6 +170,8 @@ crates/mirage-app/screenshots.sh
 target/debug/mirage-app --list-scenes      # every scene, stored or not
 ```
 
+A build from any checkout that uses the same target folder (this checkout's `target/`, or a `CARGO_TARGET_DIR` another worktree shares) replaces its `debug/mirage-app`, so a scene rendered after another worktree's build shows that worktree's code. When other worktrees may be building, set `CARGO_TARGET_DIR` to a folder of your own before building and rendering; `screenshots.sh` builds and renders from it.
+
 Its `SHOTS` list is the one record of each stored file's scene, size and theme, and a test fails when `screenshots/` holds a file the list doesn't name or the list names a scene that doesn't exist. `screenshots/` keeps one per screen, the forked chat in dark mode, Connections while the gateway has failed (`gateway-failed.png`), and one per Settings tab: `settings.png` (General), `settings-gateway.png`, `settings-brave.png` (Web, with Brave Search picked before its key, `1280x1000` to show the whole tab), `settings-models.png` and `settings-accounts.png` (one client signed in, one not). `environments.png` (`1280x900`) and `connections.png` (`1280x1040`, down to the Codex conversation) are taller so they show the whole screen. Other scenes aren't stored, such as a run with blocked replies (`run-detail-blocked`), one with unscored samples (`run-detail-partial`) a one-web run (`run-detail-one-web`) and the gateway bar with a moved-aside `gateway.json` and a failing save (`gateway-problems`); render one with `target/debug/mirage-app --snap <file> --scene <scene> --size 1280x800 --theme light --scale 1 --settle`.
 
 ## Rune pin
