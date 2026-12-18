@@ -371,9 +371,10 @@ fn symlink(target: &Path, at: &Path) -> std::io::Result<()> {
 
 /// Makes `at` a link to `target`, which needn't exist. A link already there is left when it
 /// leads to `target`; a file there that is no link is one Codex made, and is left to it. A link
-/// that leads elsewhere (the user's home folder moved) is replaced in one step, by a link made
-/// beside it and moved over it: `at` leads somewhere at every moment, and two callers at once
-/// both find it made.
+/// that leads elsewhere (the user's home folder moved) is replaced by a link made beside it and
+/// moved over it, never taken away first: two callers at once both find it made, where removing
+/// it sent one of them to the user's own home. A reader can still miss the name for the instant
+/// of the move (macOS doesn't hide it), which a caller here reads as a link to make.
 fn link(target: &Path, at: &Path) -> std::io::Result<()> {
     static MADE: AtomicU64 = AtomicU64::new(0);
     match std::fs::symlink_metadata(at) {

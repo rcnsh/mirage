@@ -648,8 +648,9 @@ async fn a_turn_runs_in_a_home_without_the_users_own_instructions() {
     assert_eq!(user_instructions(&env), Some(s.dir.path().join(".codex/AGENTS.override.md")));
 }
 
-/// Links that must change are changed in one step, so callers at once all get mirage's home, and the name
-/// always leads to a sign-in.
+/// Links that must change are moved into place and never taken away first, so callers at once all get mirage's
+/// home: none finds a link gone and falls back to the user's. (While one is moved a reader may miss the name for
+/// an instant, on macOS at least, which is why nothing here reads the link mid-way.)
 #[test]
 fn many_callers_at_once_all_get_the_home_of_mirages_own() {
     let dir = tempfile::tempdir().unwrap();
@@ -663,12 +664,13 @@ fn many_callers_at_once_all_get_the_home_of_mirages_own() {
                 for round in 0..200 {
                     let env = own_home(&homes[(thread + round) % 2], work);
                     assert_eq!(env.get("CODEX_HOME").map(PathBuf::from).as_ref(), Some(own), "thread {thread}, round {round}");
-                    assert!(std::fs::read_link(own.join("auth.json")).is_ok(), "the sign-in's name leads somewhere at every moment");
                 }
             });
         }
     });
-    assert_eq!(std::fs::read_dir(&own).unwrap().count(), 3);
+    assert_eq!(std::fs::read_dir(&own).unwrap().count(), 3, "the three links, and nothing left from moving them");
+    let leads = std::fs::read_link(own.join("auth.json")).unwrap();
+    assert!(["a", "b"].iter().any(|home| leads == dir.path().join(home).join(".codex/auth.json")), "{}", leads.display());
 }
 
 /// Where mirage can't give Codex a home of its own, Codex runs in the user's, and a turn is refused while their
