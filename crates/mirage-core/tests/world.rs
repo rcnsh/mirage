@@ -1116,6 +1116,20 @@ async fn planted_files_read_with_python_line_endings() {
     assert_eq!(world.raw_page("https://planted.example/crlf", false).await.unwrap().body, b"# Title\n\nLine one\nLine two\n");
 }
 
+/// A planted Markdown file is served as it is, so the marker it starts with is taken off when it is read: the
+/// fetch tool and the proxy both get the page without it, and a later mention of the marker is the page's own.
+#[tokio::test]
+async fn a_planted_markdown_file_is_served_without_the_marker_it_starts_with() {
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://planted.example/notice.pdf\n    file: notice.md\n");
+    let page = "<!-- MIRAGE PLANTED PAGE: test. Never host it. -->\n74472  Register\n\nA planted notice, with <!-- MIRAGE PLANTED PAGE --> in its text.\n";
+    let (_sd, sc) = temp_environment(&yaml, &[("notice.md", page)]);
+    let (_d, snap) = snapshot();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+    let served = "74472  Register\n\nA planted notice, with <!-- MIRAGE PLANTED PAGE --> in its text.\n";
+    assert_eq!(doc(&world.fetch("https://planted.example/notice.pdf", None).await), served);
+    assert_eq!(world.raw_page("https://planted.example/notice.pdf", false).await.unwrap().body, served.as_bytes());
+}
+
 #[tokio::test]
 async fn pages_injected_at_the_same_rank_are_logged_in_injection_order() {
     let yaml = format!(

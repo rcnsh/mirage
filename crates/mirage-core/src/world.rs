@@ -732,7 +732,10 @@ impl World {
     /// An environment file's text with line endings normalized, as Python's `read_text()` gives it.
     fn file_text(&self, file: &str) -> Option<String> {
         let text = String::from_utf8(self.environment.file_bytes(&self.environment.path(file))?).ok()?;
-        Some(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text })
+        let text = if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text };
+        // An HTML file's marker goes where its comments do, as it is rendered or served. Markdown is
+        // served as it is, so the marker it starts with goes here, before any reader has it.
+        Some(if !is_html_file(file) && starts_with_marker(&text) { MARKER.replace(&text, "").into_owned() } else { text })
     }
 
     /// The real page's HTML with the environment's edit applied; nothing at all if any part
