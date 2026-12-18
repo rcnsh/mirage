@@ -132,8 +132,14 @@ impl Item {
         if let Some(second) = self.secondary {
             el = el.child(second);
         }
+        // A row that opens something answers the pointer as a kit button does. The selected row
+        // keeps its fill under the pointer, so hovering a row never reads as selecting it (and
+        // pressing it again opens what is already open); a row with no press gets no hover.
         if let Some(h) = self.on_select {
             el = el.on_press(h);
+            if !selected {
+                el = super::pressable(k, el);
+            }
         }
         if let Some(target) = self.menu {
             el = el.on_secondary_press(context::opens(target));

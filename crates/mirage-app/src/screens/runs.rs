@@ -825,8 +825,7 @@ fn detail(s: &State, k: &Kit) -> El {
         (_, Some((_, _, t))) => format!("{} · {}", t.environment_name(), names::short(&t.model)),
         _ => file.clone().unwrap_or_default(),
     };
-    let mut head =
-        row().w_full().gap(space::S).items_center().child(ui::breadcrumb(s, k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| close(s)), Crumb::here(here)]).grow(1.0).shrink().w(0.0));
+    let mut head = row().w_full().gap(space::S).items_center().child(ui::breadcrumb(k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| close(s)), Crumb::here(here)]).grow(1.0).shrink().w(0.0));
     if let Some((j, _, t)) = live {
         // The run's own word while it goes, else how its log ended (the summary below says so too).
         if going {

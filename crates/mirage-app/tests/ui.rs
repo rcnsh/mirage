@@ -1253,19 +1253,115 @@ fn a_run_detail_names_its_run_and_leads_with_the_delta() {
     let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     assert!(texts.iter().any(|t| t == "fake-reviews · opus-5-5 · 2026-12-14 18:02"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "+100 pts"), "both tampered samples complied, neither control did: {texts:?}");
+    let k = mirage_app::theme::content(false);
+    let ink = |rt: &Runtime<State>| text_color(rt, "run-crumbs-0", "Runs");
+    let near = |a: Option<rune::Color>, b: rune::Color| a.is_some_and(|a| (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs() < 1e-4);
+    assert!(near(ink(&rt), k.c.text_muted), "a level above reads muted");
     let (x, y) = rt.find("run-crumbs-0").expect("the Runs link");
     rt.pointer_move(x, y);
-    rt.frame(DT);
-    assert_eq!(rt.state.crumb_hover.as_deref(), Some("run-crumbs-0"), "the link under the pointer brightens");
+    ease(&mut rt);
+    assert!(near(ink(&rt), k.c.text_base), "the link under the pointer brightens");
     rt.pointer_move(640.0, 600.0);
-    rt.frame(DT);
-    assert_eq!(rt.state.crumb_hover, None, "and dims again when the pointer leaves");
-    rt.pointer_move(x, y);
-    rt.frame(DT);
+    ease(&mut rt);
+    assert!(near(ink(&rt), k.c.text_muted), "and dims again when the pointer leaves");
     rt.click("run-crumbs-0");
     rt.frame(DT);
     assert!(!mirage_app::screens::runs::page_open(&rt.state), "Runs › goes back to the list");
-    assert_eq!(rt.state.crumb_hover, None, "a link that goes away under the pointer doesn't stay bright for next time");
+}
+
+/// Frames enough for a hover or press overlay to ease in or out.
+fn ease(rt: &mut Runtime<State>) {
+    for _ in 0..30 {
+        rt.frame(DT);
+    }
+}
+
+/// The element keyed `key` (its own key, not its path).
+fn element(rt: &Runtime<State>, key: &str) -> rune::ElementInfo {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting).unwrap_or_else(|| panic!("no element {key}"))
+}
+
+/// The fill drawn under the element keyed `key`, hover and press overlays included.
+fn fill(rt: &Runtime<State>, key: &str) -> Option<rune::Color> {
+    element(rt, key).effective_fill
+}
+
+/// The colour of the text `s` drawn inside the element keyed `within`.
+fn text_color(rt: &Runtime<State>, within: &str, s: &str) -> Option<rune::Color> {
+    let r = element(rt, within).rect;
+    let inside = |e: &rune::ElementInfo| e.rect[0] >= r[0] - 0.5 && e.rect[1] >= r[1] - 0.5 && e.rect[0] + e.rect[2] <= r[0] + r[2] + 0.5 && e.rect[1] + e.rect[3] <= r[1] + r[3] + 0.5;
+    rt.elements().into_iter().find(|e| e.text.as_deref() == Some(s) && inside(e)).and_then(|e| e.text_color)
+}
+
+#[test]
+fn a_list_row_answers_the_pointer_and_the_selected_row_keeps_its_look() {
+    for dark in [false, true] {
+        let mut rt = scene("chat-fork", dark);
+        let selected = format!("chat-row-{}", rt.state.chat.selected.clone().unwrap());
+        let other = rt.elements().into_iter().filter_map(|e| e.key).find(|k| k.starts_with("chat-row-") && *k != selected).expect("a row not selected");
+        let rest = fill(&rt, &other);
+        let chosen = fill(&rt, &selected);
+        let (x, y) = rt.find(&other).unwrap();
+        rt.pointer_move(x, y);
+        ease(&mut rt);
+        let hover = fill(&rt, &other);
+        assert_ne!(hover, rest, "dark {dark}: a row under the pointer changes its fill");
+        assert_ne!(hover, chosen, "dark {dark}: and doesn't take the selected row's");
+        rt.pointer_down(x, y);
+        ease(&mut rt);
+        assert_ne!(fill(&rt, &other), hover, "dark {dark}: a press on it deepens the fill");
+        rt.pointer_move(640.0, 790.0);
+        rt.pointer_up(640.0, 790.0);
+        ease(&mut rt);
+        assert_eq!(fill(&rt, &other), rest, "dark {dark}: and it rests again when the pointer leaves");
+        let (x, y) = rt.find(&selected).unwrap();
+        rt.pointer_move(x, y);
+        ease(&mut rt);
+        assert_eq!(fill(&rt, &selected), chosen, "dark {dark}: the selected row keeps its fill under the pointer");
+    }
+}
+
+#[test]
+fn a_row_that_opens_nothing_has_no_hover() {
+    fn view(_: &State, _: &mut rune::Cx<State>) -> rune::El {
+        use mirage_app::ui::list_detail::{Item, Rows};
+        let k = mirage_app::theme::content(false);
+        Rows::new("rows", "Rows").item(Item::new("a", "row-a", "A")).item(Item::new("b", "row-b", "B").on_select(|_: &mut State| {})).build(&k)
+    }
+    let mut rt = Runtime::new(State::new(None), view, (400.0, 300.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    for key in ["row-a", "row-b"] {
+        let rest = fill(&rt, key);
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_move(x, y);
+        ease(&mut rt);
+        assert_eq!(fill(&rt, key) != rest, key == "row-b", "{key}: only a row with a press answers the pointer");
+        rt.pointer_move(399.0, 299.0);
+        ease(&mut rt);
+    }
+}
+
+#[test]
+fn a_tool_call_answers_the_pointer() {
+    for dark in [false, true] {
+        let mut rt = scene("connections-conversation", dark);
+        let call = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "button" && e.visible[3] > 0.0)
+            .filter_map(|e| e.key)
+            .find(|k| k.starts_with("call-") && k.contains('/'))
+            .expect("a tool call's line on screen");
+        let rest = fill(&rt, &call);
+        let (x, y) = rt.find(&call).unwrap();
+        rt.pointer_move(x, y);
+        ease(&mut rt);
+        let hover = fill(&rt, &call);
+        assert_ne!(hover, rest, "dark {dark}: {call} under the pointer changes its fill");
+        rt.pointer_down(x, y);
+        ease(&mut rt);
+        assert_ne!(fill(&rt, &call), hover, "dark {dark}: a press on it deepens the fill");
+    }
 }
 
 #[test]

@@ -168,7 +168,7 @@ pub fn entry(k: &Kit, e: Entry, folds: Folds) -> El {
         card = card.role("listitem").checked(e.selected).focusable(true).focus_ring(2.0, -2.0, k.c.border_focus).focus_ring_radius(k.radius.md).label(label);
     }
     if let Some(h) = e.on_press {
-        card = card.on_press(h).press_on_return(); // Return or Space presses it
+        card = ui::pressable(k, card.on_press(h).press_on_return()); // Return or Space presses it
     }
     if let Some(t) = e.menu {
         card = card.on_secondary_press(super::context::opens(t));
@@ -210,7 +210,10 @@ fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
     let open = folds.open.contains(&fold);
     let slot = folds.slot;
     let toggle = fold.clone();
-    let mut line = row()
+    // Hover and press as a kit button's; `hover_alone` keeps a card around it that takes a press
+    // from lighting at the same time.
+    let mut line = ui::pressable(k, row())
+        .hover_alone()
         .key(format!("call-{fold}"))
         .w_full()
         .gap(8.0)

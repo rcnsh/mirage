@@ -10,10 +10,9 @@ pub mod output;
 pub mod scores;
 pub mod transcript;
 
-use rune::{El, Tx, TxHandler, col, el, row, text};
+use rune::{El, TxHandler, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Kit, Progress};
 
-use crate::state::State;
 use crate::theme::space;
 
 /// A section, card or detail title, in the display face (Jost).
@@ -222,6 +221,13 @@ pub fn dialog_footer(buttons: impl IntoIterator<Item = El>) -> El {
     buttons.into_iter().fold(row().gap(8.0).child(spacer()), El::child)
 }
 
+/// Gives a surface the app draws itself and the user presses (a list row, a tool call) the kit's
+/// hover and press overlays (`c.hover`, then `c.pressed` while held), the ones kit buttons and the
+/// sidebar's rows show, so every pressable answers the pointer alike.
+pub fn pressable(k: &Kit, e: El) -> El {
+    k.interactive(e)
+}
+
 /// A step of a [`breadcrumb`]: a level above (a link back to it) or the one shown.
 pub enum Crumb {
     Link(String, TxHandler),
@@ -240,28 +246,21 @@ impl Crumb {
 /// Where a nested detail is (a connection › a conversation): each level above is a link back,
 /// the last is the title. Keyed `key`; link `i` is `{key}-{i}`, a link Tab reaches and Return
 /// follows. The last crumb cuts to fit.
-pub fn breadcrumb(s: &State, k: &Kit, key: &str, crumbs: Vec<Crumb>) -> El {
+pub fn breadcrumb(k: &Kit, key: &str, crumbs: Vec<Crumb>) -> El {
     let mut r = row().key(key.to_owned()).w_full().gap(8.0).items_center();
     let n = crumbs.len();
     for (i, c) in crumbs.into_iter().enumerate() {
         r = match c {
             // A level above reads as part of the title (same face and size, muted), so the path
             // is one line of type rather than a small button beside a large heading. It
-            // brightens to the title's colour under the pointer.
+            // brightens to the title's colour under the pointer: the link is a pointer-only
+            // hover group and its text takes `text_base` while the group is lit, so Rune draws
+            // the hover with no state of the app's.
             Crumb::Link(label, h) => {
                 let link = format!("{key}-{i}");
-                let ink = if s.crumb_hover.as_deref() == Some(link.as_str()) { k.c.text_base } else { k.c.text_muted };
-                let id = link.clone();
-                let hover = move |s: &mut State, on: bool, _: &mut Tx| {
-                    if on {
-                        s.crumb_hover = Some(id.clone());
-                    } else if s.crumb_hover.as_deref() == Some(id.as_str()) {
-                        s.crumb_hover = None;
-                    }
-                };
                 // A link a keyboard reaches (Tab, then Return or Space), at least 24 points tall
                 // so it's easy to hit; the ring shows only for keyboard focus.
-                let face = text(label.clone()).font(crate::theme::title_style(k)).color(ink);
+                let face = text(label.clone()).font(crate::theme::title_style(k)).color(k.c.text_muted).group_color(k.c.text_base);
                 r.child(
                     row()
                         .key(link)
@@ -274,7 +273,7 @@ pub fn breadcrumb(s: &State, k: &Kit, key: &str, crumbs: Vec<Crumb>) -> El {
                         .min_h(24.0)
                         .items_center()
                         .cursor(rune::Cursor::Pointer)
-                        .on_hover_change(hover)
+                        .hover_group_pointer()
                         .on_press(h)
                         .child(face),
                 )

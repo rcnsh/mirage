@@ -316,7 +316,7 @@ pub(super) fn unseen_level(s: &State, k: &Kit, mut body: El, connection: &str, x
     let say = Unseen::of(x);
     let crumbs = vec![Crumb::link(connection.to_owned(), |s: &mut State| leave_conversation(s)), Crumb::here(say.title)];
     body = body
-        .child(row().key("conversation-head").w_full().gap(8.0).items_center().child(col().grow(1.0).shrink().w(0.0).child(ui::breadcrumb(s, k, "conversation-crumbs", crumbs))))
+        .child(row().key("conversation-head").w_full().gap(8.0).items_center().child(col().grow(1.0).shrink().w(0.0).child(ui::breadcrumb(k, "conversation-crumbs", crumbs))))
         .child(row().w_full().gap(8.0).items_center().child(ui::mono(k, x.id.clone()).selectable(true).shrink().truncate()).child(ui::faint(k, say.note).shrink().truncate()));
     if let Some(m) = message(s, k) {
         body = body.child(m);
@@ -354,7 +354,7 @@ pub(super) fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut bo
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .child(col().grow(1.0).shrink().w(0.0).child(ui::breadcrumb(s, k, "conversation-crumbs", crumbs)))
+                .child(col().grow(1.0).shrink().w(0.0).child(ui::breadcrumb(k, "conversation-crumbs", crumbs)))
                 .child(eval.build(k).key("eval-open")),
         )
         .child(

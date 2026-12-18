@@ -77,8 +77,6 @@ pub struct State {
     pub gw_help_hover: bool,
     /// Where each moved-aside `gateway.json` the user dismissed from the top bar went.
     pub gw_dismissed: HashSet<String>,
-    /// The breadcrumb link under the pointer (its key), which brightens.
-    pub crumb_hover: Option<String>,
     /// The top bar's list of what is running, open.
     pub activity: MenuState,
     /// The right-click menu open on a job, environment, run, conversation, page, call or message
@@ -380,7 +378,6 @@ impl State {
             gw,
             gw_help_hover: false,
             gw_dismissed: HashSet::new(),
-            crumb_hover: None,
             activity: MenuState::default(),
             menu: None,
             notice: None,
