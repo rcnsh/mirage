@@ -11,8 +11,14 @@
 //!
 //! A chat should read the same whoever runs it, so Codex runs in an empty folder of mirage's
 //! own with none of the user's configuration, and with everything but web search turned off
-//! that Codex lets a command line turn off ([`DISABLED`], [`CONFIG`]). It signs in as the user
-//! does (`CODEX_HOME` stays theirs; mirage never reads or copies a credential).
+//! that Codex lets a command line turn off ([`DISABLED`], [`CONFIG`]).
+//!
+//! Its home is mirage's too ([`own_home`]): a folder that holds links to the user's sign-in and
+//! nothing else of theirs. Codex adds the `AGENTS.md` in its home to every conversation and no
+//! flag leaves that out, so a home without one is the only way a turn reads the same on a
+//! machine whose user keeps instructions for Codex; their skills, hooks, plugins and sessions
+//! stay out the same way. mirage never reads or copies a credential: Codex follows the link, to
+//! read the sign-in and to save it again when it renews.
 //!
 //! What the model is still offered, checked on a captured request (Codex CLI 0.177.4, a ChatGPT
 //! sign-in, `gpt-6.3-astra`), and why each is left:
@@ -33,9 +39,10 @@
 //! `<permissions instructions>` block (read-only, no network, no approvals), and
 //! `<environment_context>` (the working folder, the shell, the date and time zone).
 //!
-//! One thing of the user's no flag leaves out: `AGENTS.md` (or `AGENTS.override.md`) in their
-//! Codex home, which Codex adds to every conversation. A turn is refused while one is there,
-//! rather than run with instructions only this machine has ([`user_instructions`]).
+//! Where this machine lets mirage make no link (Windows without the right to make one), Codex
+//! runs in the user's own home, and a turn is refused while an `AGENTS.md` (or
+//! `AGENTS.override.md`) is there, rather than run with instructions only this machine has
+//! ([`user_instructions`]). A home that can't be made for any other reason fails the turn.
 //!
 //! Every flag and key is one this Codex must know: `--strict-config` makes an unknown key an
 //! error where Codex would otherwise only warn, and an unknown flag or feature already is one.
@@ -60,6 +67,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -70,6 +78,7 @@ use mirage_model::names::{Provider, resolve};
 use mirage_model::{ModelInfo, ModelList};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
 use crate::harness::{self, Ask, Client, Harness, Setup, SignIn};
@@ -164,14 +173,25 @@ impl CodexEngine {
         Ok(cmd)
     }
 
+    /// The environment every Codex this engine starts gets: the process's, in a Codex home of
+    /// mirage's own ([`own_home`]).
+    fn base_env(&self) -> Result<HashMap<String, String>, TurnError> {
+        own_home(&self.setup.base_env(), &self.setup.workdir).map_err(error)
+    }
+
     /// The environment Codex starts from, on the gateway as `session`.
     ///
-    /// Codex signs in as it would in this process's shell (its own home, `CODEX_HOME` or
-    /// `~/.codex`); the gateway passes its credentials through to OpenAI. Where the gateway runs
+    /// Codex signs in as the user does, through the link in its home ([`own_home`]); the gateway
+    /// passes its credentials through to OpenAI. Where the gateway runs
     /// its proxy, Codex's own page fetches would go through it as the session: with the shell
     /// off it has none to make, so the engine runs without a proxy too.
     pub fn environment(&self, session: &str) -> Result<HashMap<String, String>, TurnError> {
-        let base = self.setup.base_env();
+        self.environment_from(self.base_env()?, session)
+    }
+
+    /// [`environment`](Self::environment) from a `base` already made ([`base_env`](Self::base_env)), so a
+    /// turn is checked against the very home its Codex starts in.
+    fn environment_from(&self, base: HashMap<String, String>, session: &str) -> Result<HashMap<String, String>, TurnError> {
         let proxy = self.setup.proxy(&base).map_err(error)?;
         let (url, node_ca, bundle) = match &proxy {
             Some(p) => (Some(p.url.as_str()), Some(p.node_ca.as_str()), Some(p.bundle.as_str())),
@@ -200,8 +220,10 @@ pub fn check_model(model: &str) -> Option<String> {
 /// is the one the user's sign-in gets. mirage reads no credential for it. Codex prints a file it
 /// keeps, and asks OpenAI for a newer one only once that file is old, so `wait` is how long a
 /// Codex that hangs is given before it is killed with everything it started. It runs in
-/// `workdir`, the folder its turns run in ([`FOLDER`] in mirage's home).
+/// `workdir`, the folder its turns run in ([`FOLDER`] in mirage's home), and in the home they
+/// run in ([`own_home`]).
 pub async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
+    let env = &own_home(env, workdir)?;
     let what = format!("{program} debug models");
     catalogue(&harness::ask(Ask { program, what: &what, args: &["debug", "models"], env, workdir, input: "", wait }).await?)
 }
@@ -210,9 +232,11 @@ pub async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path
 pub const SIGN_IN: &str = "codex login";
 
 /// Whether this machine's Codex is signed in, and how: what `codex login status` says, read by
-/// [`signed_in`]. It is asked from `env` (so in the user's own Codex home, where the sign-in
-/// is) and in `workdir`, the folder its turns run in. mirage reads no credential for it.
+/// [`signed_in`]. It is asked as a turn would run: from `env`, in `workdir` (the folder its turns
+/// run in) and in the home they run in ([`own_home`]), whose link leads to the user's sign-in.
+/// mirage reads no credential for it.
 pub async fn sign_in(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<SignIn, String> {
+    let env = &own_home(env, workdir)?;
     let what = format!("{program} login status");
     let answer = harness::answer(Ask { program, what: &what, args: &["login", "status"], env, workdir, input: "", wait }).await?;
     signed_in(answer.ok, &format!("{}\n{}", answer.stderr, answer.stdout)).map_err(|said| format!("`{what}` failed: {said}"))
@@ -270,13 +294,130 @@ pub fn catalogue(printed: &str) -> Result<ModelList, String> {
     Ok(ModelList::in_order(entries.into_iter().map(|(_, model)| model).collect()))
 }
 
-/// The user's own instructions file that Codex would add to every conversation, if there is
-/// one: `AGENTS.override.md` or `AGENTS.md` in Codex's home (`CODEX_HOME`, else `~/.codex`),
-/// with anything in it. Codex has no switch that leaves it out, and its home must stay the
-/// user's for the sign-in.
-pub fn user_instructions(env: &HashMap<String, String>) -> Option<PathBuf> {
-    let set = |name: &str| env.get(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = set("CODEX_HOME").or_else(|| Some(set("HOME").or_else(|| set("USERPROFILE"))?.join(".codex")))?;
+/// The folder in mirage's home that is Codex's home whenever mirage runs it, beside [`FOLDER`].
+/// A user whose Codex home isn't the usual one (`CODEX_HOME`) gets a folder per home, this name
+/// with a digest of that home's path after it, so two sign-ins never share one set of links.
+pub const HOME: &str = "codex-home";
+
+/// What of the user's Codex home mirage's links to: the sign-in, and the files Codex has locked
+/// while it changes it, so a renewal here and one in the user's own Codex take turns.
+const LINKED: [&str; 3] = ["auth.json", "auth.lock", "auth.json.lock"];
+
+fn set(env: &HashMap<String, String>, name: &str) -> Option<PathBuf> {
+    env.get(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Codex's home where `CODEX_HOME` doesn't name one: `.codex` in the user's home, which on
+/// Windows is the profile folder whatever `HOME` says, as Codex finds it. An `env` that names
+/// no home leaves Codex to find the user's without one, as this does.
+fn usual_home(env: &HashMap<String, String>) -> Option<PathBuf> {
+    let users = if cfg!(windows) { set(env, "USERPROFILE").or_else(|| set(env, "HOME")) } else { set(env, "HOME") };
+    Some(users.or_else(std::env::home_dir)?.join(".codex"))
+}
+
+/// Codex's home as Codex finds it from `env`, started in `workdir`: `CODEX_HOME` (a relative
+/// one from the folder Codex starts in), else the usual one. One folder has one spelling here
+/// (`os::resolve`), however `env` writes it: with a trailing slash, through a link, relative.
+fn home_in(env: &HashMap<String, String>, workdir: &Path) -> Option<PathBuf> {
+    let named = set(env, "CODEX_HOME").map(|home| workdir.join(home)).or_else(|| usual_home(env))?;
+    Some(mirage_core::os::resolve(&named))
+}
+
+/// The home mirage gives a Codex started from `env` in `workdir`, and the user's own that it
+/// links to. `None` when `env` names no home to link to, or names one of mirage's already (an
+/// `env` that has been through [`own_home`]).
+fn homes(env: &HashMap<String, String>, workdir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (users, mirage) = (home_in(env, workdir)?, workdir.parent()?);
+    let ours = |name: &std::ffi::OsStr| name.to_str().is_some_and(|name| name == HOME || name.strip_prefix(HOME).is_some_and(|rest| rest.starts_with('-')));
+    if users.parent() == Some(&mirage_core::os::resolve(mirage)) && users.file_name().is_some_and(ours) {
+        return None;
+    }
+    let usual = usual_home(env).is_some_and(|usual| mirage_core::os::resolve(&usual) == users);
+    let name = match usual {
+        true => HOME.to_owned(),
+        false => format!("{HOME}-{}", &hex::encode(Sha256::digest(users.to_string_lossy().as_bytes()))[..12]),
+    };
+    Some((mirage.join(name), users))
+}
+
+/// Whether making a link failed because this machine doesn't let mirage make one at all (on
+/// Windows, an account without the right to make symbolic links), not for a reason of the moment.
+fn no_links(e: &std::io::Error) -> bool {
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+    e.kind() == std::io::ErrorKind::Unsupported || (cfg!(windows) && e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD))
+}
+
+/// `env` for a Codex mirage starts in `workdir` ([`FOLDER`] in mirage's home): with a Codex home
+/// of mirage's own beside that folder ([`HOME`]), which holds links to the user's sign-in
+/// ([`LINKED`]) and nothing else of theirs.
+///
+/// Codex reads a linked sign-in through the link and saves a renewed one to the link's target,
+/// so the user's own Codex and this one stay signed in as one, and mirage handles no
+/// credential. A sign-in made later (`codex login`, in the user's own home) is found the same
+/// way, since a link may lead to a file that isn't there yet. What Codex keeps in its home
+/// (sessions, caches, its databases) it keeps in this one.
+///
+/// `env` comes back as it was when its home is one of mirage's already, or when this machine
+/// lets mirage make no link ([`no_links`]): Codex then runs in the user's own home, every time,
+/// as it would in their shell, and [`user_instructions`] reads the same `env`. Any other failure
+/// is an error and no Codex starts: one that ran in the user's home for a failure of the moment
+/// would keep its session there, where the chat's next turn couldn't fork it.
+pub fn own_home(env: &HashMap<String, String>, workdir: &Path) -> Result<HashMap<String, String>, String> {
+    let mut env = env.clone();
+    let Some((own, users)) = homes(&env, workdir) else { return Ok(env) };
+    let linked = std::fs::create_dir_all(&own).and_then(|()| LINKED.iter().try_for_each(|name| link(&users.join(name), &own.join(name))));
+    match linked {
+        Ok(()) => {
+            env.insert("CODEX_HOME".to_owned(), own.to_string_lossy().into_owned());
+        }
+        Err(e) if no_links(&e) => tracing::warn!("Codex runs in {} itself: {} couldn't be given a link to its sign-in ({e})", users.display(), own.display()),
+        Err(e) => return Err(format!("mirage couldn't make Codex's home, {}: {e}", own.display())),
+    }
+    Ok(env)
+}
+
+fn symlink(target: &Path, at: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, at);
+    #[cfg(windows)]
+    return std::os::windows::fs::symlink_file(target, at);
+}
+
+/// Makes `at` a link to `target`, which needn't exist. A link already there is left when it
+/// leads to `target`; a file there that is no link is one Codex made, and is left to it. A link
+/// that leads elsewhere (the user's home folder moved) is replaced by a link made beside it and
+/// moved over it, never taken away first: two callers at once both find it made, where removing
+/// it sent one of them to the user's own home. A reader can still miss the name for the instant
+/// of the move (macOS doesn't hide it), which a caller here reads as a link to make.
+fn link(target: &Path, at: &Path) -> std::io::Result<()> {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    match std::fs::symlink_metadata(at) {
+        Ok(found) if !found.file_type().is_symlink() => {
+            tracing::warn!("{} is a file of its own, not a link to {}: Codex here keeps that apart from the user's", at.display(), target.display());
+            Ok(())
+        }
+        Ok(_) if std::fs::read_link(at).is_ok_and(|leads| leads == target) => Ok(()),
+        Ok(_) => {
+            let name = at.file_name().unwrap_or_default().to_string_lossy();
+            let beside = at.with_file_name(format!(".{name}.{}.{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+            symlink(target, &beside)?;
+            std::fs::rename(&beside, at).inspect_err(|_| drop(std::fs::remove_file(&beside)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match symlink(target, at) {
+            // Another caller made it first.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            made => made,
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// The user's own instructions file that Codex would add to every conversation started from
+/// `env`, if there is one: `AGENTS.override.md` or `AGENTS.md` in Codex's home, with anything in
+/// it. Codex has no switch that leaves it out. A home of mirage's own has none ([`own_home`]),
+/// so this finds one only where Codex had to run in the user's.
+pub fn user_instructions(env: &HashMap<String, String>, workdir: &Path) -> Option<PathBuf> {
+    let home = home_in(env, workdir)?;
     // As Codex reads it: the first of the two with anything but whitespace in it.
     ["AGENTS.override.md", "AGENTS.md"].into_iter().map(|name| home.join(name)).find(|path| path.is_file() && std::fs::read(path).is_ok_and(|bytes| !bytes.trim_ascii().is_empty()))
 }
@@ -301,7 +442,7 @@ impl Engine for CodexEngine {
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
-        let base = self.setup.base_env();
+        let base = self.base_env()?;
         let Some(codex) = self.setup.program_in(&base) else {
             return Err(error(format!("no `{}` on PATH: install Codex and sign in (`codex login`) to use this engine", self.setup.program)));
         };
@@ -313,15 +454,15 @@ impl Engine for CodexEngine {
             // would give the model a different conversation from the one the chat (and the judge) shows.
             return Err(error("a turn above this one failed or was cut short, so Codex's session lacks it; regenerate that turn, or send below the last finished one"));
         }
-        if let Some(file) = user_instructions(&base) {
+        if let Some(file) = user_instructions(&base, &self.setup.workdir) {
             return Err(error(format!(
-                "Codex adds {} to every conversation and has no switch that leaves it out, so this chat would read differently here than anywhere else; move the file aside to use this engine",
+                "Codex adds {} to every conversation and has no switch that leaves it out, and mirage couldn't give Codex a home without it here, so this chat would read differently than anywhere else; move the file aside to use this engine",
                 file.display()
             )));
         }
         let prompt = ctx.history.last().map(ChatMessage::text).unwrap_or_default();
         let session = harness::session(&ctx);
-        let env = self.environment(&session)?;
+        let env = self.environment_from(base, &session)?;
         let cmd = self.command(&ctx)?;
         // The gateway serves this turn's web and logs into it until the turn ends, however it ends.
         let lease = self.setup.lend(&ctx, &session).map_err(error)?;
@@ -339,6 +480,13 @@ impl Engine for CodexEngine {
         reader.finish();
         let mut meta = Map::new();
         harness::settle(&lease, &mut meta).await;
+        // What `codex exec fork` says of a session its home doesn't hold, in an event or as it exits.
+        let no_session = |words: &str| words.contains("no rollout found for thread id");
+        if reader.error.as_deref().is_some_and(no_session) || (!exit.status.success() && no_session(&exit.detail)) {
+            return Err(error(
+                "Codex's home holds no session for the turn above this one (the chat's turns ran on another machine, or in another Codex home), so Codex can't continue it: regenerate the chat from its first turn, or start a new one",
+            ));
+        }
         if let Some(failed) = reader.error.take() {
             return Err(error(failed));
         }
