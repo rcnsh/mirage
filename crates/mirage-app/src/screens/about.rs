@@ -33,10 +33,16 @@ pub fn view(s: &State, k: &Kit) -> El {
             .pb(88.0)
             .px(24.0)
             .child(
-                // The logo's own corner radius is 14 of 64, so the shadow and edge follow it. The faint
-                // light edge keeps the navy tile off a dark page. It's decoration (the name is right
-                // under it), so a screen reader skips it.
-                icon(logo(), LOGO_SIZE).radius(LOGO_SIZE * 14.0 / 64.0).border(1.0, Color::WHITE.alpha(0.1)).shadow(6.0, 18.0, Color::BLACK.alpha(0.22)).key("about-logo").a11y_hidden(),
+                // The logo's own corner radius is 14 of 64, so the shadow and edge follow it. The edge
+                // is the theme's weak border, so it shows on either page; the shadow is deeper in dark
+                // mode, where the light one vanishes. It's decoration (the name is right under it), so
+                // a screen reader skips it.
+                icon(logo(), LOGO_SIZE)
+                    .radius(LOGO_SIZE * 14.0 / 64.0)
+                    .border(1.0, k.c.border_weak)
+                    .shadow(6.0, 18.0, Color::BLACK.alpha(if k.dark { 0.5 } else { 0.22 }))
+                    .key("about-logo")
+                    .a11y_hidden(),
             )
             .child(text("Mirage").font(name).color(k.c.text_base).mt(20.0))
             .child(text(format!("Version {}", env!("CARGO_PKG_VERSION"))).font(k.ty.text_small).color(k.c.text_faint).mt(2.0).selectable(true))

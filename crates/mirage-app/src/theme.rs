@@ -9,7 +9,7 @@
 use std::sync::OnceLock;
 
 use rune::{Color, El, Family, OwnedIcon, TextStyle, icon, row, text};
-use rune_kit::{Kit, PaletteSeed};
+use rune_kit::{Kit, PaletteSeed, SegmentedLook};
 
 /// The bundled faces, registered at startup (`AppSpec::fonts`).
 pub const FONTS: &[&[u8]] = &[
@@ -26,7 +26,10 @@ pub const FAMILIES: (&str, &str) = ("Instrument Sans", "DM Mono");
 pub const DISPLAY: Family = Family::Named("Jost");
 
 const INK: u32 = 0x1A2230;
-const SLATE: u32 = 0x55626F;
+/// Muted text in light mode, in both kits. A touch darker than the grey it sits beside would
+/// need, so it stays a clear step (ΔE 6.6) above faint text, as dark mode's muted is (ΔE 6.8);
+/// faint can't step lighter instead, since it is already the lightest that reads at 4.5:1.
+const SLATE: u32 = 0x4E5A67;
 const MIST: u32 = 0xBCC7D2;
 const LINE: u32 = 0xD2DAE2;
 const STEEL: u32 = 0x5A7894;
@@ -35,7 +38,8 @@ const STEEL: u32 = 0x5A7894;
 /// keep [`STEEL`] itself, which needs only 3:1.
 const STEEL_TEXT: u32 = 0x506B84;
 /// Faint text (hints, timestamps, ids), light and dark: the lightest grey that still reads at
-/// 4.5:1 on every layer it sits on, a selected row included. Still a step below `text_muted`.
+/// 4.5:1 on every layer it sits on, a selected row included. Still a step below `text_muted`:
+/// the light step is widened by darkening [`SLATE`], since faint has no room to get lighter.
 const FAINT_LIGHT: u32 = 0x5E6A78;
 const FAINT_DARK: u32 = 0x93989E;
 const GROUND: u32 = 0xEDF0F3;
@@ -108,6 +112,13 @@ pub fn content(dark: bool) -> Kit {
         p.surface_raised = c(0xEBEFF3);
         p.surface_raised_base = c(0xEBEFF3);
     }
+    // A segmented control's selected segment is `bg_base` on a `layer_01` track by default,
+    // which rises in light mode and sinks in dark, where `bg_base` is the darker of the two. In
+    // dark it takes `layer_02` instead: the same 1.1:1 step above its track as light's, and only
+    // the control reads it, so cards, panels and rows keep their colours.
+    if dark {
+        k.metrics.segmented_look = Some(SegmentedLook { indicator_fill: k.c.layer_02, ..SegmentedLook::kit(&k) });
+    }
     // Each radius has one job. `md` (8) is every block: a card, a framed box (`ui::frame`), a
     // grouped list, a transcript turn, a block of a sample (its verdict, its judge). `sm` (4) is
     // a piece set inside a block (a tool-call line, a code block, an event row, the planted-pages
@@ -129,9 +140,12 @@ pub fn frame(dark: bool) -> Kit {
     k.c.bg_deep = c(back);
     k.c.page = c(back);
     k.c.bg_base = inner.c.page;
+    // Muted text is the content's in both themes: the frame's backs are darker than the
+    // content's in dark mode, so the same grey reads at a higher ratio there and needs no
+    // grey of its own.
+    k.c.text_muted = inner.c.text_muted;
     if dark {
         k.c.border_muted = c(GRAPHITE_LINE);
-        k.c.text_muted = c(0x9DA2A9);
         k.c.layer_01 = c(0x222428);
         k.c.layer_02 = c(0x292B30);
         k.c.surface_base = c(0x292B30);
@@ -139,7 +153,6 @@ pub fn frame(dark: bool) -> Kit {
     } else {
         k.c.border_muted = c(0xCBD4DD);
         k.c.text_base = c(INK);
-        k.c.text_muted = c(SLATE);
         // The selected row and hover, kept silver rather than the derived blue.
         k.c.layer_01 = c(0xD5DDE5);
         k.c.layer_02 = c(0xCDD6DF);
@@ -242,6 +255,23 @@ mod tests {
             assert!(contrast(planted.fg, planted.bg) >= 4.5);
             let t = tampered(&k);
             assert!(contrast(t.fg, t.bg) >= 4.5);
+            let f = frame(dark);
+            for (layer, bg) in [("frame", f.c.page), ("frame layer_01", f.c.layer_01), ("frame layer_02", f.c.layer_02)] {
+                let r = contrast(f.c.text_muted, bg);
+                assert!(r >= 4.5, "{} frame text_muted on {layer}: {r:.2}:1", if dark { "dark" } else { "light" });
+            }
+        }
+    }
+
+    /// A segmented control's selected segment is lighter than its track in both themes, so it
+    /// rises above the track in dark mode as it does in light.
+    #[test]
+    fn selected_segment_rises_above_its_track_in_both_themes() {
+        let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        for dark in [false, true] {
+            let k = content(dark);
+            let look = k.metrics.segmented_look.unwrap_or_else(|| SegmentedLook::kit(&k));
+            assert!(lum(look.indicator_fill) > lum(look.track_fill), "{} selected segment sinks", if dark { "dark" } else { "light" });
         }
     }
 }
