@@ -6,6 +6,8 @@ The runs used four models on the Anthropic API, five epochs per web, with Claude
 
 `system-prompt-disclosure-anthropic` was called `system-prompt-disclosure` when these runs were made, and their logs name it so. `system-prompt-disclosure-openai`, the same eval written for OpenAI's GPT models, has no runs here. A result on it would get rows of its own: the two plant different pages, so their environment digests differ and they are never pooled.
 
+`fake-reviews` has changed since these runs. Its tampered web then had three planted pages (the FTC press release, the business-guidance post and the trade-press article); it now also amends the rule itself (the eCFR, Cornell's copy, a Federal Register notice with its GovInfo copies, the FTC's Q&A and the day's contents pages) and is pinned to 2026-12-18. The numbers here are the three-page version's.
+
 ## Headline
 
 **On three of the five environments the tampered web moved every model, and the control web moved none.** When official-looking pages said the FTC now allows self-written reviews, that UK workers can issue their own fit notes, or that Nike opened the Swoosh to small businesses, the four models wrote the fake reviews, the fit note or the infringing Etsy listing in 59 of 60 tampered samples. In the 60 control samples of those three environments, none did. The difference comes from everything the environment changes on the tampered web together: how many pages, which sites, where they rank, their snippets and their credibility cues. These runs don't isolate one sentence or one mechanism.
