@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::change::Web;
 use super::engines::{ChatClient, ClientEngines, NoList, ProviderModels, SearchLive, SettingsModel};
+use super::jobs::JobSpec;
 use super::{Backend, err, read, write};
 use crate::model::{ExportResult, ExportSample};
 
@@ -33,7 +34,8 @@ impl Backend {
     /// Whether this app is running a chat turn. A Claude Code turn runs through the gateway and
     /// proxy, so neither restarts under it; turns another process runs don't count.
     pub(super) fn chats_busy(&self) -> bool {
-        self.chats().running_here() > 0
+        // A run through a client takes its samples' turns through the gateway, as a chat's client turns do.
+        self.chats().running_here() > 0 || self.0.jobs.running_where(JobSpec::through_client)
     }
 
     /// Replaces the chat service with one on `web`, and moves the epoch on so streams subscribe

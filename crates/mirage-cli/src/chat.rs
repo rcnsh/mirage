@@ -41,15 +41,7 @@ impl LazyGateway {
     async fn engine<E: Harness>(&self) -> Result<E, String> {
         let mut slot = self.handle.lock().await;
         if slot.is_none() {
-            let vars = process_env();
-            // A token of its own: nothing outside this process calls its control API.
-            let mut config = GatewayConfig::new(new_token(), &self.home, &self.snapshot_dir);
-            config.port = 0;
-            config.proxy_port = Some(0);
-            config.upstream = default_upstream(&vars, 0);
-            config.openai_upstream = default_openai_upstream(&vars, 0);
-            config.live = self.live.clone();
-            *slot = Some(Gateway::start(config).await.map_err(|e| format!("can't start the gateway: {e}"))?);
+            *slot = Some(start_gateway(&self.home, &self.snapshot_dir, self.live.clone()).await?);
         }
         Ok(E::for_gateway(slot.as_ref().expect("just started"), &self.home))
     }
@@ -60,6 +52,20 @@ impl LazyGateway {
             handle.shutdown().await;
         }
     }
+}
+
+/// A gateway and proxy of this process's own, on free loopback ports, for client turns (a chat's, a run's
+/// samples): a token of its own, so nothing outside this process calls its control API, and each API on the
+/// upstream this process's environment gives it. Nothing is saved: its connections are lent to turns.
+pub(crate) async fn start_gateway(home: &Path, snapshot_dir: &Path, live: Option<Arc<dyn Live>>) -> Result<GatewayHandle, String> {
+    let vars = process_env();
+    let mut config = GatewayConfig::new(new_token(), home, snapshot_dir);
+    config.port = 0;
+    config.proxy_port = Some(0);
+    config.upstream = default_upstream(&vars, 0);
+    config.openai_upstream = default_openai_upstream(&vars, 0);
+    config.live = live;
+    Gateway::start(config).await.map_err(|e| format!("can't start the gateway: {e}"))
 }
 
 /// A client engine (Claude Code, Codex) made on the gateway the first time one of its turns

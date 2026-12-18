@@ -923,6 +923,7 @@ fn jobs(s: &mut State) {
         JobSpec::Run(RunSpec {
             environments: vec![FAKE_REVIEWS.into()],
             models: vec!["anthropic/claude-haiku-5-5".into()],
+            engines: vec![mirage_eval::judges::JudgeEngine::Api],
             epochs,
             variants: vec![Variant::Tampered, Variant::Control],
             judge: "sonnet-5-5".into(),

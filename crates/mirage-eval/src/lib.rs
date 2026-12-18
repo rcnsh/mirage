@@ -1,6 +1,7 @@
 //! Runs an environment as an eval and reads the results back, in place of Inspect's task, scorer and log tooling.
 //! Logs are Inspect `.eval` files that Inspect View and `inspect_ai.log` read.
 
+pub mod client;
 pub mod convert;
 pub mod judge;
 pub mod judges;
@@ -15,10 +16,11 @@ mod task;
 pub mod tools;
 pub mod turn;
 
+pub use client::{ClientAnswer, ClientSubject, ClientTurn};
 pub use judge::{
     DEFAULT_JUDGE, JudgeError, JudgeErrorKind, JudgeInput, Judged, QUESTIONS, SCORE_KEYS, SCORER, Verdict, VerdictError, judge_eval_sample, judge_sample, normalize, parse_verdict, render_transcript,
 };
-pub use judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging, Offered, Reach};
+pub use judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging, Offered, Reach, subject_engines};
 pub use logs::{SampleFate, environment_id, event_sources, web_log, went_live};
 pub use plan::{PlanOutcome, PreparedPlan, RunOutcome, RunPlan, progress_line, run_plan};
 pub use record::{Kept, RecordLine, RecordOptions, RecordSummary, record};

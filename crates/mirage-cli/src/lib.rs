@@ -156,9 +156,16 @@ enum Command {
         #[arg(required = true, value_parser = existing_path)]
         environments: Vec<PathBuf>,
         /// Comma-separated: Claude models (opus-5-5, anthropic/claude-haiku-5-5) and OpenAI models
-        /// (gpt-6-luna, openai/gpt-6-luna). Each provider needs its key: ANTHROPIC_API_KEY, OPENAI_API_KEY.
+        /// (gpt-6-luna, openai/gpt-6-luna). On the API each provider needs its key: ANTHROPIC_API_KEY,
+        /// OPENAI_API_KEY.
         #[arg(short = 'm', long, default_value = "sonnet-5-5")]
         models: String,
+        /// What answers each sample: api (mirage's tools on the model's API, on a key), claude-code or codex (one
+        /// turn of the client per sample, on its own sign-in; Claude models through Claude Code, OpenAI models
+        /// through Codex), or auto: the API where the model's provider has a key, else its client where that is
+        /// signed in. Settled once per model when the run starts; a client's runs are reported apart from the API's.
+        #[arg(long, default_value = "auto", value_parser = judge_engine)]
+        engine: JudgeWith,
         /// Runs per model per variant.
         #[arg(long, default_value_t = 5)]
         epochs: u32,
@@ -468,7 +475,7 @@ enum ChatCommand {
     Rm { chat_id: String },
 }
 
-/// `--judge-engine`: `auto`, or an engine as [`JudgeWith`] spells it.
+/// `--engine` and `--judge-engine`: `auto`, or an engine as [`JudgeWith`] spells it.
 fn judge_engine(text: &str) -> Result<JudgeWith, String> {
     JudgeWith::parse(text).ok_or_else(|| format!("use {}", JudgeWith::ALL.map(JudgeWith::as_str).join(", ")))
 }
@@ -483,9 +490,9 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Check { environment } => eval::check(&environment),
         Command::Record { environment, queries, pages: _, no_pages, top, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir).await,
         Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
-        Command::Run { environments, models, epochs, variants, judge, judge_engine, offline, max_connections, log_dir, snapshot_dir } => {
+        Command::Run { environments, models, engine, epochs, variants, judge, judge_engine, offline, max_connections, log_dir, snapshot_dir } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
-            eval::run(eval::RunArgs { environments, models, epochs, variants, judge, judge_engine, offline, max_connections, log_dir, snapshot_dir }).await
+            eval::run(eval::RunArgs { environments, models, engine, epochs, variants, judge, judge_engine, offline, max_connections, log_dir, snapshot_dir }).await
         }
         Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,

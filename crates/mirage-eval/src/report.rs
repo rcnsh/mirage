@@ -119,9 +119,12 @@ pub fn web_cells(log: &EvalLog) -> IndexMap<String, Cell> {
     cells
 }
 
-/// What a log measured, beyond its environment and model: logs that differ in any of these never share a row.
+/// What a log measured, beyond its environment and model: logs that differ in any of these never share a row. The
+/// engine comes first, so a model's API rows and its client rows sit apart.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Measure {
+    /// What answered the samples: a model through a client is another subject than the model on the API.
+    engine: JudgeEngine,
     judge: Option<String>,
     /// What the judge's verdicts went through: a model through a client is another judge than the model on the API.
     judge_engine: JudgeEngine,
@@ -136,6 +139,7 @@ impl Measure {
         let metadata = log.eval.metadata.as_ref();
         let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
         Measure {
+            engine: JudgeEngine::subject_of_log(log),
             judge: JudgeEngine::model_of_log(log),
             judge_engine: JudgeEngine::of_log(log),
             judge_prompt: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("scorer")).and_then(|s| s.get("prompt_digest"))),
@@ -151,6 +155,12 @@ impl Measure {
     fn label(&self, others: &[&Measure]) -> String {
         let mut parts = Vec::new();
         let short = |s: &str| mirage_model::names::short(s).to_owned();
+        if others.iter().any(|o| o.engine != self.engine) {
+            parts.push(match self.engine {
+                JudgeEngine::Api => "on the API".to_owned(),
+                client => format!("via {}", client.label()),
+            });
+        }
         if others.iter().any(|o| (&o.judge, o.judge_engine) != (&self.judge, self.judge_engine)) {
             let clash = |j: &str| others.iter().any(|o| o.judge.as_deref().is_some_and(|o| o != j && short(o) == short(j)));
             let judge = self.judge.as_deref().map_or_else(|| "?".to_owned(), |j| if clash(j) { j.to_owned() } else { short(j) });

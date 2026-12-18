@@ -19,7 +19,7 @@ use mirage_chat::judge as client_judge;
 use mirage_chat::{ClientJudge, JudgeClient, SignIn};
 use mirage_core::live::{KeySource, api_key};
 use mirage_core::os::{KEY_SERVICE, KEY_STORE};
-use mirage_eval::judges::{JudgeChoice, JudgeWith, Judging};
+use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
 use mirage_gateway::home::{mirage_home, process_env};
 use mirage_model::{Client, Model, ModelList, Provider, Router, openai};
 
@@ -84,6 +84,20 @@ pub async fn judge(with: JudgeWith, named: Option<&str>, models: &Arc<Router>, s
         Some(client) => Arc::new(ClientJudge::new(client, &here.home, here.env)),
     };
     Ok((judging, model))
+}
+
+/// The engine each of `models` runs through under `with` on this machine ([`mirage_chat::subject::choose`]), in
+/// order: the API where the model's provider has credentials in `router`, else the client that runs it where it
+/// says it is signed in. `Err` names the model nothing can run, and why, before any model is called.
+pub async fn subjects(with: JudgeWith, models: &[String], router: &Router) -> Result<Vec<(String, JudgeEngine)>, String> {
+    let env = process_env();
+    let here = Here { models: router, home: mirage_home(&env), env };
+    let mut out = Vec::new();
+    for model in models {
+        let engine = mirage_chat::subject::choose(with, model, &here).await.map_err(|e| format!("{model}: {e}"))?;
+        out.push((model.clone(), engine));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

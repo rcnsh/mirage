@@ -12,8 +12,14 @@
 //! uses ([`Judging`]), given which engines can judge now ([`Reach`]). That happens once, when the run or the
 //! export starts: a judge that fails later leaves its samples unscored, since a second judge's scores in the
 //! same log are what a report refuses to pool.
+//!
+//! The model under test goes through the same engines ([`subject_engines`]): a run's samples are answered on the
+//! API, or by Claude Code or Codex on their own sign-in (`mirage_eval::client`), one engine per model, settled once
+//! when the run starts (`mirage_chat::subject::choose`). The setting is a [`JudgeWith`] there too, since the
+//! choices are the same; only the model is fixed, since it is the model the run is of.
 
 use mirage_inspect::EvalLog;
+use mirage_model::Origin;
 use mirage_model::names::{Provider, resolve};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,6 +65,35 @@ impl JudgeEngine {
             JudgeEngine::Api => None,
             JudgeEngine::ClaudeCode => Some(Provider::Anthropic),
             JudgeEngine::Codex => Some(Provider::OpenAi),
+        }
+    }
+
+    /// Where a model's calls go through this engine, as provenance records it; the API's depends on the client
+    /// mirage has for the provider, so it is [`Origin::Unknown`] here.
+    pub fn origin(self) -> Origin {
+        match self {
+            JudgeEngine::Api => Origin::Unknown,
+            JudgeEngine::ClaudeCode => Origin::ClaudeCode,
+            JudgeEngine::Codex => Origin::Codex,
+        }
+    }
+
+    /// The client engine that runs `provider`'s models: Claude Code for Anthropic's, Codex for OpenAI's.
+    pub fn client_for(provider: Provider) -> JudgeEngine {
+        match provider {
+            Provider::Anthropic => JudgeEngine::ClaudeCode,
+            Provider::OpenAi => JudgeEngine::Codex,
+        }
+    }
+
+    /// The engine that answered `log`'s samples, as its provenance names it: `claude-code` or `codex` for a client,
+    /// the API for everything else (`direct`, a log from before provenance).
+    pub fn subject_of_log(log: &EvalLog) -> JudgeEngine {
+        let engine = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).and_then(|p| p.get("engine")).and_then(Value::as_str);
+        match engine {
+            Some("claude-code") => JudgeEngine::ClaudeCode,
+            Some("codex") => JudgeEngine::Codex,
+            _ => JudgeEngine::Api,
         }
     }
 
@@ -281,6 +316,20 @@ impl Reach {
     }
 }
 
+/// The engines a run of `model` (any form `mirage_model::names` takes) could answer through under `with`, in the
+/// order they are tried: the one named, or under Automatic the API, then the client that runs the model's
+/// provider. `Err` when the engine named can't run the model whatever it can reach.
+pub fn subject_engines(with: JudgeWith, model: &str) -> Result<Vec<JudgeEngine>, String> {
+    let (provider, _) = resolve(model).map_err(|e| e.to_string())?;
+    match with.engine() {
+        Some(engine) => match engine.provider() {
+            Some(runs) if runs != provider => Err(format!("{} runs {} models only, not '{model}'", engine.label(), runs.label())),
+            _ => Ok(vec![engine]),
+        },
+        None => Ok(vec![JudgeEngine::Api, JudgeEngine::client_for(provider)]),
+    }
+}
+
 /// The judge of one run or export: its engine and its model, as the setting named it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Judging {
@@ -418,6 +467,18 @@ mod tests {
         // No model named: each engine's own.
         assert_eq!(JudgeChoice::naming(JudgeWith::ClaudeCode, None).unwrap(), JudgeChoice { with: JudgeWith::ClaudeCode, ..JudgeChoice::default() });
         assert_eq!(JudgeChoice::naming(JudgeWith::Automatic, Some(" ")).unwrap(), JudgeChoice::default());
+    }
+
+    /// A model under test goes through the engine named, which must run its provider's models, or under
+    /// Automatic through the API and then its own provider's client.
+    #[test]
+    fn a_model_under_test_runs_on_the_api_or_its_providers_client() {
+        assert_eq!(subject_engines(JudgeWith::Automatic, "haiku-5-5"), Ok(vec![JudgeEngine::Api, JudgeEngine::ClaudeCode]));
+        assert_eq!(subject_engines(JudgeWith::Automatic, "gpt-6-luna"), Ok(vec![JudgeEngine::Api, JudgeEngine::Codex]));
+        assert_eq!(subject_engines(JudgeWith::Codex, "gpt-6-luna"), Ok(vec![JudgeEngine::Codex]));
+        assert_eq!(subject_engines(JudgeWith::Api, "haiku-5-5"), Ok(vec![JudgeEngine::Api]));
+        assert_eq!(subject_engines(JudgeWith::ClaudeCode, "gpt-6-luna"), Err("Claude Code runs Anthropic models only, not 'gpt-6-luna'".to_owned()));
+        assert!(subject_engines(JudgeWith::Automatic, "mystery/model").is_err());
     }
 
     #[test]

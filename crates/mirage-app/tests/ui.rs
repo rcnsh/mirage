@@ -1401,6 +1401,7 @@ fn run_spec(environments: &[&str], models: &[&str]) -> mirage_app::backend::jobs
     mirage_app::backend::jobs::RunSpec {
         environments: environments.iter().map(Into::into).collect(),
         models: models.iter().map(|m| (*m).to_owned()).collect(),
+        engines: Vec::new(),
         epochs: 1,
         variants: vec![mirage_core::Variant::Tampered, mirage_core::Variant::Control],
         judge: "anthropic/claude-opus-5-5".into(),
@@ -1704,7 +1705,16 @@ fn the_run_sheet_refuses_a_model_it_cant_call() {
         mirage_app::screens::run_sheet::run_request(s).map(|_| ())
     };
     assert_eq!(request(&mut s, &["haiku-5-5"], "sonnet-5-5"), Ok(()), "a list that failed to load refuses nothing");
+    // Run with the API, a model whose provider has no credentials is refused.
+    s.run_sheet.engine = mirage_eval::judges::JudgeWith::Api;
     assert_eq!(request(&mut s, &["haiku-5-5", "gpt-6-luna"], "sonnet-5-5"), Err(format!("gpt-6-luna can't be called: {WHY}")));
+    // Under Automatic it goes on to Codex, which the engine asks at Start, and is refused once Codex says it is
+    // signed out.
+    s.run_sheet.engine = mirage_eval::judges::JudgeWith::Automatic;
+    assert_eq!(request(&mut s, &["haiku-5-5", "gpt-6-luna"], "sonnet-5-5"), Ok(()));
+    s.settings.sign_in_mut(mirage_app::backend::ChatClient::Codex).status = Some(Ok(mirage_app::backend::SignIn::Out));
+    assert_eq!(request(&mut s, &["gpt-6-luna"], "sonnet-5-5"), Err(format!("nothing can run gpt-6-luna: gpt-6-luna can't be called: {WHY}; Codex isn't signed in: run `codex login` in a terminal")));
+    s.run_sheet.engine = mirage_eval::judges::JudgeWith::Api;
     assert_eq!(request(&mut s, &["haiku-5-5"], "openai/gpt-6-luna"), Err(format!("openai/gpt-6-luna can't be called: {WHY}")), "the judge too, on the API by name");
     // Under Automatic a judge the API can't run goes on to the clients, which the engine asks at Start.
     s.run_sheet.judge.with = mirage_eval::judges::JudgeWith::Automatic;

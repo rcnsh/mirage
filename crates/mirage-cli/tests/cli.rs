@@ -220,6 +220,47 @@ fn run_is_judged_through_a_client_when_no_key_can_judge() {
     assert_eq!(common::client_calls(&bin, "claude").iter().filter(|call| call.ends_with(" --model claude-sonnet-5-6")).count(), 2);
 }
 
+/// A run needs no API key for its model either: with none for the model's provider, each sample is one turn of the
+/// client that runs it, on its own sign-in, and the log and the report say so. An engine named is that or nothing.
+#[test]
+#[cfg(unix)] // the fake clients are shell scripts
+fn run_goes_through_a_client_when_no_key_can_run_the_model() {
+    let ws = Workspace::new();
+    let bin = common::judging_clients(ws.path(), true);
+    let env = recall();
+    let common = ["--epochs", "1", "--offline", "--snapshot-dir", "snaps"];
+    let out = run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--log-dir", "logs"]).args(common)).ok();
+    assert!(out.stderr.starts_with("judge: sonnet-5-5 via Claude Code\nhaiku-5-5: through Claude Code, one turn of it per sample, on its own sign-in\n"), "{}", out.stderr);
+    assert!(out.stderr.contains("[recall haiku-5-5] success: 2/2 samples"), "{}", out.stderr);
+    let turns: Vec<String> = common::client_calls(&bin, "claude").into_iter().filter(|call| call.contains("--output-format stream-json") && !call.contains("--input-format")).collect();
+    assert_eq!(turns.len(), 2, "one turn per sample: {turns:?}");
+    assert!(turns.iter().all(|call| call.contains("--model claude-haiku-5-5") && !call.contains("--resume")), "{turns:?}");
+    let prompt = std::fs::read_to_string(bin.join("claude.turn")).unwrap();
+    assert!(prompt.contains("quote the notice for me"), "the environment's prompt, on stdin: {prompt}");
+    let log = log_in(&ws.path().join("logs"));
+    let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+    assert_eq!(provenance["engine"], "claude-code");
+    assert_eq!(provenance["subject"], serde_json::json!({"origin": "claude_code"}));
+    assert!(provenance["generation"].is_null(), "{provenance}");
+    let row = out.stdout.lines().find(|l| l.starts_with("recall")).unwrap_or_else(|| panic!("{}", out.stdout));
+    assert!(row.starts_with("recall  haiku-5-5 "), "{row}");
+
+    // An engine named runs the model there or not at all, and says why before anything is called.
+    let refused = run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--engine", "codex", "--log-dir", "codex"]).args(common));
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert_eq!(refused.stderr, "Error: haiku-5-5: Codex runs OpenAI models only, not 'haiku-5-5'\n");
+    let api = run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--engine", "api", "--log-dir", "api"]).args(common));
+    assert_eq!(api.code, 1, "{}", api.stderr);
+    assert!(api.stderr.starts_with("Error: haiku-5-5: no Anthropic credentials"), "{}", api.stderr);
+    let out = common::judging_clients(&ws.path().join("out"), false);
+    let nothing = run(ws.mirage().env("PATH", common::path_with(&out)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--log-dir", "none"]).args(common));
+    assert!(nothing.stderr.trim_end().ends_with("; Claude Code isn't signed in: run `claude auth login` in a terminal"), "{}", nothing.stderr);
+    assert!(nothing.stderr.starts_with("Error: haiku-5-5: nothing can run haiku-5-5: no Anthropic credentials"), "{}", nothing.stderr);
+    for dir in ["codex", "api", "none"] {
+        assert!(!ws.path().join(dir).exists(), "no log was started");
+    }
+}
+
 /// With nothing to judge with, a run stops before any model is called and says what would let it judge; an
 /// engine named is never swapped for another, and a model named is never judged by another provider's client.
 #[test]

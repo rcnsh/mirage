@@ -313,6 +313,7 @@ mod tests {
         RunSpec {
             environments: environments.iter().map(Into::into).collect(),
             models: vec!["anthropic/claude-haiku-5-5".into()],
+            engines: vec![mirage_eval::judges::JudgeEngine::Api],
             epochs: 2,
             variants: vec![mirage_core::Variant::Tampered, mirage_core::Variant::Control],
             judge: "sonnet-5-5".into(),

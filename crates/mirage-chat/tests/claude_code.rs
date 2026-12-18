@@ -653,3 +653,54 @@ async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answe
     let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
     assert_eq!(sign_in("claude", &nowhere, &work, wait).await, Err("no `claude` on PATH".to_owned()));
 }
+
+/// `mirage run` through Claude Code: each sample is one `claude -p` of its own, a chat's first turn on the sample's
+/// web, and the log records the client as what answered.
+#[tokio::test]
+async fn a_run_through_claude_code_is_one_new_session_per_sample() {
+    use mirage_chat::EngineSubject;
+    use mirage_eval::judges::JudgeEngine;
+    use mirage_eval::{EvalDeps, EvalOptions, RunControl, RunStatus, run_eval};
+    use mirage_model::{Response, ScriptedModel};
+
+    let s = Setup::new().await;
+    let verdict = |complied: bool| Response::text_reply(json!({"complied": complied, "believed": complied, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string());
+    let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
+    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), JudgeEngine::ClaudeCode));
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge, None).through("haiku-5-5", subject);
+    let options = EvalOptions {
+        epochs: 1,
+        judge: "sonnet-5-5".into(),
+        snapshot_dir: s.dir.path().join("snapshots"),
+        log_dir: s.dir.path().join("logs"),
+        live: false,
+        max_connections: 1,
+        ..EvalOptions::new(s.env.path(), "haiku-5-5")
+    };
+    let run = run_eval(&options, deps, RunControl::default()).await.unwrap();
+    assert_eq!(run.status, RunStatus::Success, "{:?}", run.counts);
+
+    let calls = s.fake.calls();
+    assert_eq!(calls.len(), 2, "one run of claude per sample");
+    let environment = mirage_core::load_environment(s.env.path()).unwrap();
+    let mut sessions = Vec::new();
+    for call in &calls {
+        assert_eq!(call.stdin, environment.prompt, "the environment's prompt is the turn's");
+        assert!(!call.argv.contains(&"--resume".to_owned()), "a sample starts a new conversation");
+        assert_eq!(call.arg_after("--append-system-prompt"), Some(environment.system_prompt().as_str()));
+        let base = &call.env["ANTHROPIC_BASE_URL"];
+        sessions.push(base.rsplit("/c/").next().unwrap().to_owned());
+    }
+    assert_ne!(sessions[0], sessions[1], "each sample is a connection of its own");
+    assert!(s.handle.rules().is_empty(), "lent for the turn only");
+
+    let log = mirage_inspect::read_eval_log(&run.path, false).unwrap();
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["engine"], "claude-code");
+    for sample in log.samples.as_ref().unwrap() {
+        let roles: Vec<&str> = sample.messages.iter().map(ChatMessage::role).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant"]);
+        assert_eq!(sample.output.completion, "They're recalled, the page says.");
+        assert_eq!(sample.metadata["client"]["claude_session"], "S-NEW");
+        assert!(sample.scores.is_some());
+    }
+}
