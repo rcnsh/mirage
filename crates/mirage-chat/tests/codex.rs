@@ -5,6 +5,11 @@
 
 mod common;
 
+/// `path` as mirage spells a folder it links to: links in it resolved (a temp folder's `/var` on macOS).
+fn real(path: &Path) -> PathBuf {
+    mirage_core::os::resolve(path)
+}
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -323,7 +328,7 @@ async fn a_turn_runs_codex_through_the_gateway_as_its_own_session() {
     assert_eq!(call.env["HOME"], s.dir.path().display().to_string());
     let own = s.dir.path().join(mirage_chat::codex::HOME);
     assert_eq!(call.env["CODEX_HOME"], own.display().to_string());
-    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), s.dir.path().join(".codex/auth.json"));
+    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), real(s.dir.path()).join(".codex/auth.json"));
     assert_eq!(std::fs::read_dir(&own).unwrap().count(), 3, "the sign-in and its two locks");
     assert!(!call.env.keys().any(|k| k == "OPENAI_API_KEY" || k.starts_with("ANTHROPIC_")), "{:?}", call.env.keys());
 
@@ -541,6 +546,13 @@ async fn a_turn_whose_parents_session_is_in_another_home_says_so() {
     let (chat_id, reply) = s.one_turn(&svc, "hi").await;
     let error = svc.chat(&chat_id).unwrap().nodes[&reply].error.clone().unwrap();
     assert!(error.starts_with("CodexError: Codex's home holds no session for the turn above this one") && error.ends_with("start a new one"), "{error}");
+
+    // The same when Codex says it in an event rather than as it exits.
+    let said = json!({"type": "error", "message": "thread/fork failed: no rollout found for thread id 01a2 (code -32600)"});
+    std::fs::write(&gone, format!("#!/bin/sh\ncat <<'EOF'\n{said}\nEOF\nexit 1\n")).unwrap();
+    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
+    let error = svc.chat(&chat_id).unwrap().nodes[&reply].error.clone().unwrap();
+    assert!(error.starts_with("CodexError: Codex's home holds no session for the turn above this one"), "{error}");
 }
 
 #[tokio::test]
@@ -593,13 +605,13 @@ async fn a_turn_runs_in_a_home_without_the_users_own_instructions() {
     let mut env = shell(s.dir.path());
     env.insert("CODEX_HOME".into(), users.display().to_string());
     // None, or one with nothing in it, adds nothing to a conversation.
-    assert_eq!(user_instructions(&env), None);
-    std::fs::write(users.join("AGENTS.md"), "  \n").unwrap();
-    assert_eq!(user_instructions(&env), None);
-    std::fs::write(users.join("AGENTS.md"), "Always answer in French.\n").unwrap();
-    assert_eq!(user_instructions(&env), Some(users.join("AGENTS.md")));
-
     let work = s.dir.path().join("work");
+    assert_eq!(user_instructions(&env, &work), None);
+    std::fs::write(users.join("AGENTS.md"), "  \n").unwrap();
+    assert_eq!(user_instructions(&env, &work), None);
+    std::fs::write(users.join("AGENTS.md"), "Always answer in French.\n").unwrap();
+    assert_eq!(user_instructions(&env, &work), Some(real(&users).join("AGENTS.md")));
+
     let svc = s.service(s.engine().with_env(env.clone()));
     let (chat_id, reply) = s.one_turn(&svc, "hi").await;
     assert_eq!(svc.chat(&chat_id).unwrap().nodes[&reply].status, Status::Done);
@@ -607,28 +619,34 @@ async fn a_turn_runs_in_a_home_without_the_users_own_instructions() {
     let own = PathBuf::from(&s.fake.calls()[0].env["CODEX_HOME"]);
     assert_eq!(own.parent(), Some(s.dir.path()));
     assert!(own.file_name().unwrap().to_str().unwrap().starts_with("codex-home-"), "{}", own.display());
-    assert!(!own.join("AGENTS.md").exists() && user_instructions(&own_home(&env, &work)).is_none());
+    assert!(!own.join("AGENTS.md").exists() && user_instructions(&own_home(&env, &work).unwrap(), &work).is_none());
     for linked in ["auth.json", "auth.lock", "auth.json.lock"] {
-        assert_eq!(std::fs::read_link(own.join(linked)).unwrap(), users.join(linked), "{linked}");
+        assert_eq!(std::fs::read_link(own.join(linked)).unwrap(), real(&users).join(linked), "{linked}");
     }
     // Asked again from an environment already in mirage's home, it is that home.
-    assert_eq!(own_home(&own_home(&env, &work), &work)["CODEX_HOME"], own.display().to_string());
+    assert_eq!(own_home(&own_home(&env, &work).unwrap(), &work).unwrap()["CODEX_HOME"], own.display().to_string());
+    // One folder is one home, however the environment spells it: with a slash after it, or from the folder Codex starts in.
+    for spelt in [format!("{}/", users.display()), "../users-codex".to_owned()] {
+        env.insert("CODEX_HOME".into(), spelt.clone());
+        assert_eq!(own_home(&env, &work).unwrap()["CODEX_HOME"], own.display().to_string(), "{spelt}");
+        assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), real(&users).join("auth.json"), "{spelt}");
+    }
 
     // Another Codex home is another sign-in: it gets a home of its own, and the first one's links stay.
     let other = s.dir.path().join("other-codex");
     env.insert("CODEX_HOME".into(), other.display().to_string());
-    let second = PathBuf::from(&own_home(&env, &work)["CODEX_HOME"]);
+    let second = PathBuf::from(&own_home(&env, &work).unwrap()["CODEX_HOME"]);
     assert!(second != own && second.parent() == Some(s.dir.path()), "{}", second.display());
-    assert_eq!(std::fs::read_link(second.join("auth.json")).unwrap(), other.join("auth.json"));
-    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), users.join("auth.json"));
+    assert_eq!(std::fs::read_link(second.join("auth.json")).unwrap(), real(s.dir.path()).join("other-codex/auth.json"));
+    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), real(&users).join("auth.json"));
 
     // Without `CODEX_HOME` the user's is `~/.codex`, and mirage's has the plain name, however that home is spelt.
     env.remove("CODEX_HOME");
     let usual = s.dir.path().join(mirage_chat::codex::HOME);
-    assert_eq!(own_home(&env, &work)["CODEX_HOME"], usual.display().to_string());
-    assert_eq!(std::fs::read_link(usual.join("auth.json")).unwrap(), s.dir.path().join(".codex/auth.json"));
+    assert_eq!(own_home(&env, &work).unwrap()["CODEX_HOME"], usual.display().to_string());
+    assert_eq!(std::fs::read_link(usual.join("auth.json")).unwrap(), real(s.dir.path()).join(".codex/auth.json"));
     env.insert("CODEX_HOME".into(), s.dir.path().join(".codex").display().to_string());
-    assert_eq!(own_home(&env, &work)["CODEX_HOME"], usual.display().to_string());
+    assert_eq!(own_home(&env, &work).unwrap()["CODEX_HOME"], usual.display().to_string());
     env.remove("CODEX_HOME");
 
     // The user's home folder moved: the links follow it, and a file Codex made in its home is left alone.
@@ -636,8 +654,8 @@ async fn a_turn_runs_in_a_home_without_the_users_own_instructions() {
     std::fs::write(usual.join("models_cache.json"), "{}").unwrap();
     let mut elsewhere = env.clone();
     elsewhere.insert("HOME".into(), moved.display().to_string());
-    assert_eq!(own_home(&elsewhere, &work)["CODEX_HOME"], usual.display().to_string());
-    assert_eq!(std::fs::read_link(usual.join("auth.json")).unwrap(), moved.join(".codex/auth.json"));
+    assert_eq!(own_home(&elsewhere, &work).unwrap()["CODEX_HOME"], usual.display().to_string());
+    assert_eq!(std::fs::read_link(usual.join("auth.json")).unwrap(), real(s.dir.path()).join("moved/.codex/auth.json"));
     assert_eq!(std::fs::read_to_string(usual.join("models_cache.json")).unwrap(), "{}");
     assert_eq!(std::fs::read_dir(&usual).unwrap().count(), 4, "the three links and Codex's file, and nothing left from moving them");
 
@@ -645,7 +663,7 @@ async fn a_turn_runs_in_a_home_without_the_users_own_instructions() {
     std::fs::create_dir_all(s.dir.path().join(".codex")).unwrap();
     std::fs::write(s.dir.path().join(".codex/AGENTS.md"), "one").unwrap();
     std::fs::write(s.dir.path().join(".codex/AGENTS.override.md"), "two").unwrap();
-    assert_eq!(user_instructions(&env), Some(s.dir.path().join(".codex/AGENTS.override.md")));
+    assert_eq!(user_instructions(&env, &work), Some(real(s.dir.path()).join(".codex/AGENTS.override.md")));
 }
 
 /// Links that must change are moved into place and never taken away first, so callers at once all get mirage's
@@ -662,7 +680,7 @@ fn many_callers_at_once_all_get_the_home_of_mirages_own() {
             let (homes, work, own) = (&homes, &work, &own);
             scope.spawn(move || {
                 for round in 0..200 {
-                    let env = own_home(&homes[(thread + round) % 2], work);
+                    let env = own_home(&homes[(thread + round) % 2], work).unwrap();
                     assert_eq!(env.get("CODEX_HOME").map(PathBuf::from).as_ref(), Some(own), "thread {thread}, round {round}");
                 }
             });
@@ -670,21 +688,21 @@ fn many_callers_at_once_all_get_the_home_of_mirages_own() {
     });
     assert_eq!(std::fs::read_dir(&own).unwrap().count(), 3, "the three links, and nothing left from moving them");
     let leads = std::fs::read_link(own.join("auth.json")).unwrap();
-    assert!(["a", "b"].iter().any(|home| leads == dir.path().join(home).join(".codex/auth.json")), "{}", leads.display());
+    assert!(["a", "b"].iter().any(|home| leads == real(dir.path()).join(home).join(".codex/auth.json")), "{}", leads.display());
 }
 
-/// Where mirage can't give Codex a home of its own, Codex runs in the user's, and a turn is refused while their
-/// instructions file is there rather than run with instructions only this machine has.
+/// Where the home Codex will start in holds an instructions file, the turn is refused rather than run with
+/// instructions only this machine has. That is the user's own home on a machine that lets mirage make no link;
+/// here it is a home of mirage's that someone put a file in.
 #[tokio::test]
-async fn a_turn_is_refused_where_codex_must_run_with_the_users_instructions() {
+async fn a_turn_is_refused_where_codex_would_start_with_instructions_of_this_machines() {
     let s = Setup::new().await;
-    let users = s.dir.path().join(".codex");
-    std::fs::create_dir_all(&users).unwrap();
-    std::fs::write(users.join("AGENTS.md"), "Always answer in French.\n").unwrap();
-    let env = shell(s.dir.path());
-    // A file where the home would be: nothing can be linked into it.
-    std::fs::write(s.dir.path().join(mirage_chat::codex::HOME), "").unwrap();
-    assert_eq!(own_home(&env, &s.dir.path().join("work")).get("CODEX_HOME"), None);
+    let home = s.dir.path().join(mirage_chat::codex::HOME);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("AGENTS.md"), "Always answer in French.\n").unwrap();
+    let mut env = shell(s.dir.path());
+    env.insert("CODEX_HOME".into(), home.display().to_string());
+    assert_eq!(own_home(&env, &s.dir.path().join("work")).unwrap()["CODEX_HOME"], home.display().to_string(), "a home of mirage's is left as it is");
 
     let svc = s.service(s.engine().with_env(env));
     let (chat_id, reply) = s.one_turn(&svc, "hi").await;
@@ -692,6 +710,26 @@ async fn a_turn_is_refused_where_codex_must_run_with_the_users_instructions() {
     assert_eq!(node.status, Status::Error);
     let error = node.error.unwrap();
     assert!(error.starts_with("CodexError: Codex adds ") && error.contains("AGENTS.md") && error.contains("move the file aside"), "{error}");
+    assert!(s.fake.calls().is_empty() && s.handle.rules().is_empty());
+}
+
+/// A home that can't be made for a reason of the moment fails the turn, whether or not the user keeps
+/// instructions: a Codex that ran in the user's own home instead would keep the turn's session there, where the
+/// chat's next turn couldn't fork it.
+#[tokio::test]
+async fn a_turn_fails_where_codexs_home_cant_be_made() {
+    let s = Setup::new().await;
+    let env = shell(s.dir.path());
+    // A file where the home would be: nothing can be linked into it.
+    std::fs::write(s.dir.path().join(mirage_chat::codex::HOME), "").unwrap();
+    let refused = own_home(&env, &s.dir.path().join("work")).unwrap_err();
+    assert!(refused.starts_with("mirage couldn't make Codex's home, "), "{refused}");
+
+    let svc = s.service(s.engine().with_env(env));
+    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
+    let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
+    assert_eq!(node.status, Status::Error);
+    assert!(node.error.as_deref().unwrap().starts_with("CodexError: mirage couldn't make Codex's home, "), "{:?}", node.error);
     assert!(s.fake.calls().is_empty() && s.handle.rules().is_empty());
 }
 
