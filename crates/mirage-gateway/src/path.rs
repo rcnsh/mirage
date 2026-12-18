@@ -22,30 +22,25 @@ fn unreserved(byte: u8) -> bool {
 /// `path` with every percent-escape of an unreserved character decoded, until none is left:
 /// decoding can spell a new escape (`%%34%31` is `%41`, then `A`), and an upstream that decodes
 /// twice must find nothing the gateway didn't read.
+///
+/// One pass, in time that grows with the path's length: an escape is decoded as its last
+/// character is written, and the character it becomes is looked at again as the end of an
+/// escape before it. Decoding again from the start after each escape took a pass per escape,
+/// and a path of escapes that each spell the next (`%3%3%3…1`) held a worker for seconds.
 fn decoded(path: &str) -> String {
-    let mut text = path.to_owned();
-    loop {
-        let bytes = text.as_bytes();
-        let mut out = String::with_capacity(text.len());
-        let (mut at, mut plain) = (0, 0);
-        while at < bytes.len() {
-            let escaped = (bytes[at] == b'%').then(|| text.get(at + 1..at + 3)).flatten().and_then(|hex| u8::from_str_radix(hex, 16).ok()).filter(|byte| unreserved(*byte));
-            match escaped {
-                Some(byte) => {
-                    out.push_str(&text[plain..at]);
-                    out.push(char::from(byte));
-                    at += 3;
-                    plain = at;
-                }
-                None => at += 1,
-            }
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut out: Vec<u8> = Vec::with_capacity(path.len());
+    for &byte in path.as_bytes() {
+        out.push(byte);
+        while let [.., b'%', high, low] = out[..] {
+            let escaped = hex(high).zip(hex(low)).and_then(|(high, low)| u8::try_from(high * 16 + low).ok()).filter(|byte| unreserved(*byte));
+            let Some(byte) = escaped else { break };
+            out.truncate(out.len() - 3);
+            out.push(byte);
         }
-        if plain == 0 {
-            return text;
-        }
-        out.push_str(&text[plain..]);
-        text = out;
     }
+    // Only ASCII was taken out and put in, so the text is still the UTF-8 it was.
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `path` (a request's, without its query) in the one form the gateway reads and forwards.
@@ -149,6 +144,16 @@ mod tests {
             all.extend(last.iter().cloned());
         }
         all
+    }
+
+    #[test]
+    fn escapes_that_spell_escapes_are_decoded_in_one_pass() {
+        assert_eq!(normal("/%%34%31/%%%33%334%31/%2%65"), "/A/41", "an escape spelled by escapes, to any depth, a `.` among them");
+        assert_eq!(normal("/x/%%32%65%%32%65/alpha"), "/alpha", "a `..` spelled by escapes of escapes is resolved");
+        assert_eq!(normal("/%%3G/%zz/%2/%"), "/%%3G/%zz/%2/%", "what is no escape stays");
+        assert_eq!(normal("/caf%C3%A9/é"), "/caf%C3%A9/é", "other escapes and other letters stay as written");
+        // Each escape here spells the next once decoded: 30,000 of them, read in one pass.
+        assert_eq!(normal(&format!("/{}1", "%3".repeat(30_000))), "/1");
     }
 
     #[test]

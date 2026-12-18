@@ -800,6 +800,15 @@ fn a_call_the_gateway_never_answered_doesnt_take_anothers_text() {
 }
 
 #[test]
+fn a_search_the_gateway_never_answered_doesnt_take_the_record_of_an_open() {
+    // Both showed nothing, so neither event can name its record, and the search's event comes
+    // first. It says it was a search, and the one record is an open's.
+    let open = vec![answered(json!({"open": [{"ref_id": "turn9search9"}]}), "Error: no such reference", &[])];
+    let (out, ..) = read(vec![(open, event(searched("b", "two", &[]))), (vec![], event(searched("a", "", &[])))]);
+    assert_eq!(results(&out), [("exec-b".to_owned(), String::new(), true), ("exec-a".to_owned(), "Error: no such reference".to_owned(), false)]);
+}
+
+#[test]
 fn a_call_that_names_a_record_the_gateway_doesnt_hold_takes_no_other() {
     let one = vec![answered(json!({"search_query": [{"q": "one"}]}), "results of one", &["turn0search0"])];
     let (out, ..) = read(vec![(one, event(searched("b", "two", &["turn7search0"]))), (vec![], event(searched("a", "one", &["turn0search0"])))]);

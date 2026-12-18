@@ -33,7 +33,7 @@ use crate::clientenv::CONNECTION_PREFIX;
 use crate::clientfetch::Tap;
 use crate::gateway::{Api, CALLER_HEADER, Gateway, Published, SESSION_HEADER, Summary, TOKEN_HEADER, Target, who};
 use crate::messages::{UpstreamError, accumulate, render_sse, sse_events, truthy};
-use crate::upstream::{Provider, misdirected, openai_url};
+use crate::upstream::{Provider, chatgpt_sign_in, misdirected, openai_url};
 use crate::webtools;
 
 /// Hop-by-hop headers and ones the gateway sets itself.
@@ -190,8 +190,18 @@ fn upstream_url(upstream: &str, parts: &Parts) -> String {
 /// URL there. An OpenAI request whose upstream has no place for its path is a 404, and one that
 /// would carry a provider's credentials to the other provider's host is refused
 /// ([`crate::upstream`]); nothing is sent for either.
+///
+/// A ChatGPT sign-in on a path that isn't OpenAI's is refused whatever the Anthropic upstream
+/// is: that upstream is the shell's `ANTHROPIC_BASE_URL` unless one was chosen, often a host
+/// that is neither provider's, and the sign-in's token goes to `chatgpt.com` or to an upstream
+/// chosen for it, never to one nobody chose for it.
 fn bound_for(gw: &Gateway, api: Api, parts: &Parts) -> Result<(String, String), Response> {
+    let openai_base = "an OpenAI client's base URL is the gateway's, or its connection's (/c/<name>), followed by /openai/v1";
     let (upstream, url) = match api {
+        Api::Anthropic if chatgpt_sign_in(&parts.headers) => {
+            let message = format!("this request carries a ChatGPT sign-in and its path is the Anthropic API's; mirage doesn't send a sign-in's token there: {openai_base}");
+            return Err(error(Api::OpenAi, 400, &message));
+        }
         Api::Anthropic => {
             let upstream = gw.upstream();
             let url = upstream_url(&upstream, parts);
@@ -210,7 +220,7 @@ fn bound_for(gw: &Gateway, api: Api, parts: &Parts) -> Result<(String, String), 
     // The client's API is its credentials', whatever path it was pointed at.
     let (client, base) = match wrong.credentials {
         Provider::Anthropic => (Api::Anthropic, "an Anthropic client's base URL is the gateway's, or its connection's (/c/<name>), with nothing after it"),
-        Provider::OpenAi => (Api::OpenAi, "an OpenAI client's base URL is the gateway's, or its connection's (/c/<name>), followed by /openai/v1"),
+        Provider::OpenAi => (Api::OpenAi, openai_base),
     };
     let message = format!(
         "this request carries {} credentials and its path goes to {} ({upstream}); mirage doesn't hand one provider's credentials to the other: {base}",

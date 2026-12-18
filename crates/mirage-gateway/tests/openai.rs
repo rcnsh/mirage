@@ -779,6 +779,23 @@ async fn the_status_reports_each_apis_upstream() {
     assert_eq!((status().await["openai_upstream"].as_str(), status().await["openai_upstream_origin"].as_str()), (Some("http://127.0.0.1:9/v1"), Some("shell")));
 }
 
+/// A ChatGPT sign-in on a path that isn't OpenAI's never reaches the Anthropic upstream, which
+/// here is a host that is neither provider's, as the shell's `ANTHROPIC_BASE_URL` often is: the
+/// request is refused in OpenAI's envelope, with where an OpenAI client's base URL goes.
+#[tokio::test]
+async fn a_chatgpt_sign_in_on_an_anthropic_path_is_refused_before_anything_is_sent() {
+    let h = harness(vec![ok(), ok(), ok()]).await;
+    let chatgpt = vec![("authorization".to_string(), "Bearer eyJ-chatgpt-token".to_string()), ("chatgpt-account-id".to_string(), "acct".to_string())];
+    for path in ["/v1/responses", "/c/desk/v1/responses", "/c/desk/responses", "/c/desk/v1/messages"] {
+        let refused = h.post_raw(path, b"{\"input\": \"hi\"}".to_vec(), Some(chatgpt.clone())).await;
+        let status = refused.status();
+        let body: Value = refused.json().await.unwrap();
+        assert_eq!(status, 400, "{path}: {body}");
+        assert!(body["error"]["message"].as_str().is_some_and(|message| message.contains("/openai/v1")), "{path}: {body}");
+    }
+    assert!(h.upstream.requests().is_empty(), "nothing was sent");
+}
+
 /// The shell's `OPENAI_BASE_URL` is where the shell's API key goes. Codex ignores it, so a
 /// ChatGPT sign-in's token reaches chatgpt.com and nothing else unless an upstream was chosen
 /// for it. Where a ChatGPT sign-in is bound with the shell's upstream is `server.rs`'s and

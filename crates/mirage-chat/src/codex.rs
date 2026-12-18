@@ -311,6 +311,15 @@ fn str_of<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
     map.get(key).and_then(Value::as_str)
 }
 
+/// Whether a call with `commands` could be the one a `web_search` event is about, by the kind
+/// of call the event says it was. Codex names a search as one (`action.type` is `search`) and
+/// every other command as `other`, so an event that says search is never a call that searched
+/// for nothing; an event that says anything else says too little to rule a call out.
+fn could_be(item: &Map<String, Value>, commands: &Value) -> bool {
+    let searched = item.get("action").and_then(|action| action.get("type")).and_then(Value::as_str) == Some("search");
+    !searched || ["search_query", "image_query"].iter().any(|command| commands.get(command).is_some())
+}
+
 impl<'a> EventReader<'a> {
     /// A reader handing each finished message to `on_message`, each the reply of `model`.
     pub fn new(on_message: OnMessage<'a>, model: &str) -> Self {
@@ -429,8 +438,10 @@ impl<'a> EventReader<'a> {
     /// - The event lists ids: the record whose first id is the event's first, and no other. A
     ///   record is its own call's to name, however the events are ordered.
     /// - The event lists nothing: the oldest record that showed nothing (a failed open, a search
-    ///   with no results), which no event can name. A record that showed something is left for
-    ///   the event that lists it, so a call the gateway never answered takes no other call's text.
+    ///   with no results), which no event can name, and whose commands could be the event's call
+    ///   ([`could_be`]). A record that showed something is left for the event that lists it, and
+    ///   one of another kind of call for its own event, so a call the gateway never answered
+    ///   takes no other call's text.
     /// - The event doesn't say (no `results`, or entries without a `ref_id`: a Codex that prints
     ///   them another way): nothing tells whose a record is but the order the gateway answered
     ///   in, so the oldest.
@@ -440,7 +451,7 @@ impl<'a> EventReader<'a> {
         let listed = item.get("results").and_then(Value::as_array);
         let found = match listed.map(|listed| listed.first().map(|first| first.get("ref_id").and_then(Value::as_str))) {
             Some(Some(Some(id))) => self.searches.iter().position(|search| search.results.first().is_some_and(|shown| shown.ref_id == id))?,
-            Some(None) => self.searches.iter().position(|search| search.results.is_empty())?,
+            Some(None) => self.searches.iter().position(|search| search.results.is_empty() && could_be(item, &search.commands))?,
             Some(Some(None)) | None => 0,
         };
         self.searches.remove(found)

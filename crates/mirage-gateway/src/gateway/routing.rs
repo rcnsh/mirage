@@ -82,7 +82,7 @@ impl Api {
                 let from_body = || named(body?.get("id")?);
                 let from_turn = || named(serde_json::from_str::<Value>(&header(headers, CODEX_TURN_HEADER)?).ok()?.get("session_id")?);
                 let conversation = header(headers, CODEX_SESSION_HEADER).or_else(from_body).or_else(from_turn);
-                Who { connection: header(headers, SESSION_HEADER), conversation }
+                Who { connection: self::named(header(headers, SESSION_HEADER)), conversation: self::named(conversation) }
             }
         }
     }
@@ -301,6 +301,15 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()).map(str::to_string)
 }
 
+/// A connection's or a conversation's name, as a client gave it. `.` and `..` name nothing: the
+/// control API reads a name from a path (`/mirage/api/sessions/<id>/messages`), where those two
+/// are steps and never a segment ([`crate::path::normal`]), so a client that took one for its
+/// conversation would be listed and couldn't be read. It is its connection instead, as a client
+/// that names none is.
+fn named(name: Option<String>) -> Option<String> {
+    name.filter(|name| !matches!(name.as_str(), "." | ".."))
+}
+
 /// Who an Anthropic API request is from ([`Api::who`] reads either API's): the connection in
 /// `X-Mirage-Session`, and the conversation in Claude Code's `X-Claude-Code-Session-Id`.
 ///
@@ -308,12 +317,12 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
 /// instead. One with a connection isn't split on it: side calls (a WebFetch summary) carry no
 /// metadata, and must land in the same conversation as the turn that made them.
 pub fn who(headers: &HeaderMap, body: Option<&Value>) -> Who {
-    let connection = header(headers, SESSION_HEADER);
+    let connection = named(header(headers, SESSION_HEADER));
     let from_metadata = || {
         let user_id = body?.get("metadata")?.get("user_id")?.as_str()?;
         serde_json::from_str::<Value>(user_id).ok()?.get("session_id")?.as_str().map(str::to_string)
     };
-    let conversation = header(headers, CONVERSATION_HEADER).or_else(|| if connection.is_none() { from_metadata() } else { None });
+    let conversation = named(header(headers, CONVERSATION_HEADER).or_else(|| if connection.is_none() { from_metadata() } else { None }));
     Who { connection, conversation }
 }
 
@@ -1043,6 +1052,11 @@ mod tests {
         // Side calls carry no metadata, so a client with a connection is never split on it.
         assert_eq!(from(connection, Some(&metadata)), only("c"));
         assert_eq!(from(&[(SESSION_HEADER, "")], None), Who::default(), "an empty header names nothing");
+        // Nor does `.` or `..`, which a path can't hold as a segment: the client is its connection.
+        assert_eq!((from(&[(SESSION_HEADER, "c"), (CONVERSATION_HEADER, "..")], None), from(&[(SESSION_HEADER, "c"), (CONVERSATION_HEADER, ".")], None)), (only("c"), only("c")));
+        assert_eq!(from(&[(SESSION_HEADER, "..")], Some(&json!({"metadata": {"user_id": "{\"session_id\": \".\"}"}}))), Who::default());
+        let codex = |id: &'static str| Api::OpenAi.who(&[(http::HeaderName::from_static(CODEX_SESSION_HEADER), http::HeaderValue::from_static(id))].into_iter().collect(), None);
+        assert_eq!((codex(".."), codex("."), codex("s")), (Who::default(), Who::default(), loose("s")));
         assert_eq!((on("c", "x").key(), only("c").key(), Who::default().key()), (Some("x"), Some("c"), None));
     }
 

@@ -117,6 +117,11 @@ pub fn openai_url(configured: Option<&OpenAiUpstream>, headers: &HeaderMap, path
     Ok(format!("{}{rest}{query}", base.trim_end_matches('/')))
 }
 
+/// Whether a request carries a ChatGPT sign-in: the account its token is for.
+pub fn chatgpt_sign_in(headers: &HeaderMap) -> bool {
+    headers.contains_key(CHATGPT_ACCOUNT_HEADER)
+}
+
 /// Whose a credential or a host is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
