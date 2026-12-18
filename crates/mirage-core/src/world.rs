@@ -671,6 +671,9 @@ pub struct World {
     /// Shared with every reloaded copy, so a request still holding the old web logs where the
     /// new one reads.
     events: Arc<Mutex<Vec<WebEvent>>>,
+    /// Whether the HTTPS proxy serves a real page a client's model asked for from this web too
+    /// ([`World::serving_every_page`]), rather than letting the client reach the real site.
+    every_page: bool,
 }
 
 /// The first of `pages` that answers `url` (normalized as `key`): its URL matches exactly, or
@@ -695,7 +698,22 @@ impl World {
     pub fn new(environment: impl Into<Arc<Environment>>, variant: Variant, snapshot: Snapshot, live: Option<Arc<dyn Live>>) -> Self {
         let environment = environment.into();
         let pages = environment.pages(variant).to_vec();
-        World { environment, variant, snapshot, live, pages, events: Arc::default() }
+        World { environment, variant, snapshot, live, pages, events: Arc::default(), every_page: false }
+    }
+
+    /// This web with the HTTPS proxy serving every page a client's model asks for from it: a real
+    /// page from the recorded web (and the live web, where this web has one), as a tool reads it,
+    /// rather than the real site. A run's sample is one ([`World::served_page`]): it reads a frozen
+    /// web, the same on both webs and in a replay, and offline means offline. A chat's web isn't,
+    /// so a live chat reads the real site as it is.
+    pub fn serving_every_page(mut self) -> Self {
+        self.every_page = true;
+        self
+    }
+
+    /// Whether the proxy serves real pages from this web ([`serving_every_page`](Self::serving_every_page)).
+    pub fn serves_every_page(&self) -> bool {
+        self.every_page
     }
 
     pub fn environment(&self) -> &Environment {
@@ -709,6 +727,7 @@ impl World {
     pub fn reloaded(&self, environment: impl Into<Arc<Environment>>, snapshot: Snapshot) -> World {
         let mut world = World::new(environment, self.variant, snapshot, self.live.clone());
         world.events = self.events.clone();
+        world.every_page = self.every_page;
         world
     }
 
@@ -1010,6 +1029,22 @@ impl World {
         let (_, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
         let read = Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }) };
         self.log(read.event(Reach::Shown));
+    }
+
+    /// The real page at `url` as the HTTPS proxy serves it from a web that serves every page
+    /// ([`serving_every_page`](Self::serving_every_page)): the recorded page, or the live web's
+    /// where this web has one and the snapshot lacks it, logged as [`observe`](Self::observe) logs
+    /// a read. The page is the raw one the site sent (its HTML, else the text the model reads),
+    /// with its status and type; a page the recorded web lacks (offline) is a 502, as a site that
+    /// can't be reached is.
+    pub async fn served_page(&self, url: &str) -> RawPage {
+        let (record, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
+        let read = Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }) };
+        self.log(read.event(Reach::Shown));
+        let Some(record) = record else { return RawPage::empty(502) };
+        let content_type = record.content_type.clone().unwrap_or_else(|| format!("{HTML}; charset=utf-8"));
+        let body = record.html.clone().or_else(|| record.document.clone()).unwrap_or_default().into_bytes();
+        RawPage { status: record.status, body, content_type }
     }
 
     /// Whether this web plants anything at `url`, including a page that exists only on the other web.

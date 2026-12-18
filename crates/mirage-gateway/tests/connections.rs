@@ -811,3 +811,43 @@ async fn the_control_api_says_what_a_name_could_name() {
     assert_eq!(readings("?name=desk%20one").await, (200, json!({"name": "desk one", "readings": []})));
     assert_eq!(readings("").await.0, 400);
 }
+
+/// A run's web serves the real page its model asked for from the recorded web, never the real site:
+/// a page the snapshot holds is that record, an offline web's miss is a 502, both are logged, and
+/// the client's own traffic still goes to the real web.
+#[tokio::test]
+async fn a_runs_web_serves_the_real_pages_its_model_asked_for_from_the_recorded_web() {
+    let (kept, missing, other) = ("https://example.org/kept", "https://example.org/missing", "https://example.org/telemetry");
+    let fetch = |url: &str| -> common::Reply { msg(vec![json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": url, "prompt": "q"}})], "tool_use", None).into() };
+    let h = harness(vec![fetch(kept), fetch(missing)]).await;
+    let env = h.env.load();
+    let snapshot = mirage_core::Snapshot::new(h.snapshots.path().join(env.web_name()));
+    let mut record = mirage_core::PageRecord::ok(kept.to_string(), "the recorded page".to_string(), Some("Kept".to_string()));
+    record.html = Some("<html><body>the recorded page</body></html>".into());
+    snapshot.put_page(&record).unwrap();
+    // Offline: no live web.
+    let world = std::sync::Arc::new(mirage_core::World::new(env, Tampered, snapshot, None).serving_every_page());
+    let _lease = h.gw.gateway().lend(h.env.path(), world.clone(), "turn", "run 1").unwrap();
+    let main = json!({"model": "claude-opus-5-5", "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "read it"}]});
+    h.post(&main, only_session("turn")).await.text().await.unwrap();
+    let page = h.gw.proxy_answer(Some("turn"), "GET", kept).await.expect("served from the recorded web");
+    assert_eq!((page.status, String::from_utf8_lossy(&page.body).into_owned()), (200, "<html><body>the recorded page</body></html>".to_owned()));
+    h.post(&main, only_session("turn")).await.text().await.unwrap();
+    let page = h.gw.proxy_answer(Some("turn"), "GET", missing).await.expect("an offline miss is never the real site");
+    assert_eq!(page.status, 502);
+    assert!(h.gw.proxy_answer(Some("turn"), "GET", other).await.is_none(), "what the model didn't ask for is the client's own");
+    let read: Vec<(String, String)> = world.events().iter().map(|e| (e.target.clone(), serde_json::to_value(e.source).unwrap().as_str().unwrap_or_default().to_owned())).collect();
+    assert_eq!(read, [(kept.to_owned(), "snapshot".to_owned()), (missing.to_owned(), "missing".to_owned())]);
+}
+
+/// A web lent to a turn is the caller's copy of its environment: lending it doesn't read the
+/// folder again, so a run whose environment was deleted or broken since it started carries on.
+#[tokio::test]
+async fn lending_a_web_reads_its_own_environment_not_the_folder() {
+    let h = harness(vec![]).await;
+    let env = h.env.load();
+    let snapshot = mirage_core::Snapshot::new(h.snapshots.path().join(env.web_name()));
+    let world = std::sync::Arc::new(mirage_core::World::new(env, Tampered, snapshot, None));
+    std::fs::write(h.env.path().join("environment.yaml"), "not: [valid").unwrap();
+    assert!(h.gw.gateway().lend(h.env.path(), world, "turn", "run 1").is_ok());
+}

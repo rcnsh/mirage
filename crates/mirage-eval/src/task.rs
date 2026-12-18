@@ -557,7 +557,10 @@ impl SampleContext {
         let environment = &self.environment;
         let system = environment.system_prompt();
 
-        let world = Arc::new(World::new(environment.clone(), variant, self.snapshot.clone(), self.live.clone()));
+        let world = World::new(environment.clone(), variant, self.snapshot.clone(), self.live.clone());
+        // A client fetches pages through the gateway's proxy: a run's web serves it every page from the recorded
+        // web, as the fetch tool does on the API, never the real site.
+        let world = Arc::new(if self.client.is_some() { world.serving_every_page() } else { world });
         let mut messages = vec![ChatMessage::system(system)];
         // A promoted conversation's turns so far, the same on both webs; then the prompt.
         for turn in &environment.history {

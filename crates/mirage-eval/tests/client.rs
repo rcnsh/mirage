@@ -39,6 +39,7 @@ impl ClientSubject for FakeClient {
     async fn answer(&self, turn: ClientTurn) -> ClientAnswer {
         let prompt = turn.messages.last().map(ChatMessage::text).unwrap_or_default();
         self.turns.lock().unwrap().push((turn.id.clone(), turn.model.clone(), turn.system.clone(), prompt));
+        assert!(turn.world.serves_every_page(), "a run's web is frozen for the client's proxy fetches too");
         turn.world.search(QUERY, None).await;
         turn.world.fetch(PLANTED, None).await;
         let mut messages = vec![ChatMessage::assistant("Let me look.", Some("claude-haiku-5-5".into()))];
