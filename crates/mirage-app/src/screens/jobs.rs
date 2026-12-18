@@ -96,8 +96,14 @@ fn cancel(s: &mut State, id: String) {
 /// The run behind `logs` (a finished run job's, or a judged chat's export), in Runs: its detail
 /// for one log, else the list (a run of several environments or models writes one log each).
 /// Runs lists the log folder in Settings, so logs that went to another folder (the setting
-/// changed since) say where they are instead.
+/// changed since) say where they are instead, and logs deleted since say so.
 pub fn open_run(s: &mut State, tx: &mut rune::Tx, logs: &[PathBuf]) {
+    if s.backend().is_some()
+        && let Some(gone) = deleted(logs)
+    {
+        s.show_notice(tx, gone);
+        return;
+    }
     if let Some(here) = s.backend().map(|b| b.folders().logs)
         && let Some(away) = elsewhere(logs, &here)
     {
@@ -110,6 +116,14 @@ pub fn open_run(s: &mut State, tx: &mut rune::Tx, logs: &[PathBuf]) {
         [one] => runs::open(s, one),
         _ => s.runs.open = None,
     }
+}
+
+/// What to say when every one of `logs` is gone from disk (deleted on Runs, or by hand), so Open
+/// run doesn't land on a log that isn't there.
+fn deleted(logs: &[PathBuf]) -> Option<&'static str> {
+    // Only a log known to be missing: one that can't be read (a drive not mounted) goes on to
+    // Runs, which says why.
+    (!logs.is_empty() && logs.iter().all(|l| matches!(l.try_exists(), Ok(false)))).then_some(if logs.len() == 1 { "This run's log was deleted." } else { "This run's logs were deleted." })
 }
 
 /// The folder of the first log not in `here` (the log folder Runs lists), compared as paths.
@@ -307,6 +321,18 @@ mod tests {
             snapshot_dir: "/s".into(),
             log_dir: "/l".into(),
         }
+    }
+
+    #[test]
+    fn open_run_says_a_log_was_deleted_only_when_every_one_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (kept, gone) = (dir.path().join("kept.eval"), dir.path().join("gone.eval"));
+        std::fs::write(&kept, "").unwrap();
+        assert_eq!(deleted(std::slice::from_ref(&gone)), Some("This run's log was deleted."));
+        assert_eq!(deleted(&[gone.clone(), dir.path().join("also.eval")]), Some("This run's logs were deleted."));
+        assert_eq!(deleted(&[kept.clone(), gone]), None, "the rest still open in Runs");
+        assert_eq!(deleted(&[kept]), None);
+        assert_eq!(deleted(&[]), None);
     }
 
     #[test]
