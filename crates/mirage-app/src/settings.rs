@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use mirage_core::os::KEY_SERVICE;
 use mirage_core::{Search, SearchProvider};
+use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith};
 use mirage_model::Provider;
 use rune::credentials::Credentials;
 use serde::{Deserialize, Serialize};
@@ -91,7 +92,15 @@ pub struct FolderSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EvalSettings {
+    /// The model the API judges with. It was the one judge before a client could judge, so settings saved then
+    /// keep theirs here.
     pub judge: String,
+    /// What the judge's verdicts go through: the first engine that can judge (`automatic`), or one by name.
+    pub judge_with: JudgeWith,
+    /// The model Claude Code judges with.
+    pub judge_claude_code: String,
+    /// The model Codex judges with.
+    pub judge_codex: String,
     pub epochs: u32,
     /// Samples at once, and model calls in flight per model.
     pub max_connections: usize,
@@ -99,7 +108,29 @@ pub struct EvalSettings {
 
 impl Default for EvalSettings {
     fn default() -> Self {
-        EvalSettings { judge: mirage_eval::DEFAULT_JUDGE.into(), epochs: 1, max_connections: 8 }
+        // The judge's defaults are `mirage_eval::judges`', the command line's too.
+        let judge = JudgeChoice::default();
+        EvalSettings { judge: judge.api, judge_with: judge.with, judge_claude_code: judge.claude_code, judge_codex: judge.codex, epochs: 1, max_connections: 8 }
+    }
+}
+
+impl EvalSettings {
+    /// The judge these settings name: how its engine is picked and each engine's model. A model left blank is
+    /// that engine's default.
+    pub fn judge_choice(&self) -> JudgeChoice {
+        let named = |model: &str, engine: JudgeEngine| Some(model.trim()).filter(|m| !m.is_empty()).unwrap_or(engine.default_model()).to_owned();
+        JudgeChoice {
+            with: self.judge_with,
+            api: named(&self.judge, JudgeEngine::Api),
+            claude_code: named(&self.judge_claude_code, JudgeEngine::ClaudeCode),
+            codex: named(&self.judge_codex, JudgeEngine::Codex),
+        }
+    }
+
+    /// These settings with `choice` as their judge.
+    pub fn with_judge(mut self, choice: JudgeChoice) -> EvalSettings {
+        (self.judge_with, self.judge, self.judge_claude_code, self.judge_codex) = (choice.with, choice.api, choice.claude_code, choice.codex);
+        self
     }
 }
 
@@ -513,6 +544,24 @@ pub fn write_key(store: &Credentials, kind: KeyKind, value: Option<&str>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The judge in a settings file: one saved before a client could judge keeps its model as the API's and
+    /// gets the defaults for the rest, and Judge with is spelled as `--judge-engine` spells it.
+    #[test]
+    fn the_judge_reads_from_a_file_saved_before_and_is_spelled_as_the_flag() {
+        let before: Settings = toml::from_str("[evals]\njudge = \"opus-5-5\"\nepochs = 3\n").unwrap();
+        assert_eq!(before.evals.judge_choice(), JudgeChoice { api: "opus-5-5".into(), ..JudgeChoice::default() });
+        assert_eq!(before.evals.epochs, 3);
+        for with in JudgeWith::ALL {
+            let named: Settings = toml::from_str(&format!("[evals]\njudge_with = \"{}\"\n", with.as_str())).unwrap();
+            assert_eq!(named.evals.judge_with, with);
+            assert!(toml::to_string(&named).unwrap().contains(&format!("judge_with = \"{}\"", with.as_str())));
+        }
+        // A model left blank is its engine's default, never no judge.
+        let blank = EvalSettings { judge: " ".into(), judge_codex: String::new(), ..EvalSettings::default() };
+        assert_eq!(blank.judge_choice(), JudgeChoice::default());
+        assert_eq!(EvalSettings::default().with_judge(JudgeChoice { with: JudgeWith::Codex, ..JudgeChoice::default() }).judge_with, JudgeWith::Codex);
+    }
 
     /// Keys already saved are found only under the same service and accounts. The OpenAI key's
     /// is the one the `mirage` command reads (`mirage-cli`'s `models.rs`).

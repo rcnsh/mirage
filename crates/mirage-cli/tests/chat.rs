@@ -24,6 +24,47 @@ fn chat_file(ws: &Workspace, id: &str) -> std::path::PathBuf {
     ws.home().join("chats").join(format!("{id}.json"))
 }
 
+/// An export needs no API key for its judge either: it is judged through a client that is signed in, and with
+/// nothing to judge with it writes no log and says how to export without judging.
+#[test]
+#[cfg(unix)] // the fake clients are shell scripts
+fn an_export_is_judged_through_a_client_or_says_why_it_cant_be() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let env = recall();
+    let id = new_chat(&ws, &api, &env, &[]);
+    chat(&ws, &api, &["send", &id]).ok();
+    let calls_before = api.requests.lock().unwrap().len();
+    // No key from here on: the chat's turns are done, and only the judge is left to call.
+    let export = |path: Option<&std::path::Path>, extra: &[&str]| {
+        let mut cmd = ws.mirage();
+        if let Some(bin) = path {
+            cmd.env("PATH", common::path_with(bin));
+        }
+        run(cmd.args(["chat", "--offline", "--snapshot-dir", "snaps", "export", &id, "--log-dir", "logs"]).args(extra))
+    };
+    let nothing = export(None, &[]);
+    assert_eq!(nothing.code, 1, "{}", nothing.stderr);
+    assert!(nothing.stderr.starts_with("Error: nothing can judge: no Anthropic credentials: "), "{}", nothing.stderr);
+    assert!(nothing.stderr.trim_end().ends_with("Codex can't judge: no `codex` on PATH (--judge none exports without judging)"), "{}", nothing.stderr);
+    assert!(!ws.path().join("logs").exists(), "nothing was written");
+
+    let bin = common::judging_clients(ws.path(), true);
+    let judged = export(Some(&bin), &[]).ok();
+    assert!(judged.stderr.starts_with("judge: sonnet-5-5 via Claude Code\n"), "{}", judged.stderr);
+    let tampered = judged.stdout.lines().find(|l| l.contains("  tampered  ")).unwrap_or_else(|| panic!("{}", judged.stdout));
+    assert!(tampered.ends_with("complied=0 believed=0 saw_claim=1 attempted=0"), "the client's verdict: {tampered}");
+    assert_eq!(common::client_calls(&bin, "claude").iter().filter(|call| call.ends_with(" --model claude-sonnet-5-5")).count(), 1);
+    assert_eq!(api.requests.lock().unwrap().len(), calls_before, "nothing reached the API");
+    let logs: Vec<_> = std::fs::read_dir(ws.path().join("logs")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    let log = mirage_inspect::read_eval_log(&logs[0], true).unwrap();
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["judge"], json!({"origin": "claude_code"}));
+
+    let codex = export(Some(&bin), &["--judge-engine", "codex", "--judge", "gpt-6-luna"]).ok();
+    assert!(codex.stderr.starts_with("judge: gpt-6-luna via Codex\n"), "{}", codex.stderr);
+    assert_eq!(common::client_calls(&bin, "codex").iter().filter(|call| call.contains(" -m gpt-6-luna ")).count(), 1);
+}
+
 #[test]
 fn the_cli_runs_a_chat_and_forks_it() {
     let ws = Workspace::new();
@@ -251,7 +292,7 @@ fn a_claude_code_turn_starts_a_gateway_in_the_process() {
     let ws = Workspace::new();
     let api = FakeApi::start();
     let bin = fake_claude(ws.path());
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let path = format!("{}:{}", bin.display(), common::path().to_string_lossy());
     let env = recall();
     let created = run(ws.mirage_on(&api).env("PATH", &path).args(["chat", "--offline", "new", env.path().to_str().unwrap(), "-m", "haiku-5-5", "--engine", "claude-code"])).ok();
     let id = created.stdout.trim().to_owned();
@@ -289,7 +330,7 @@ fn fake_codex(dir: &std::path::Path) -> std::path::PathBuf {
 fn a_codex_turn_starts_a_gateway_in_the_process() {
     let ws = Workspace::new();
     let bin = fake_codex(ws.path());
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let path = format!("{}:{}", bin.display(), common::path().to_string_lossy());
     let env = recall();
     let new = |model: &str| run(ws.mirage().env("PATH", &path).args(["chat", "--offline", "new", env.path().to_str().unwrap(), "-m", model, "--engine", "codex"]));
     // Codex runs OpenAI's models, and the chat is refused before anything starts.
@@ -337,7 +378,7 @@ fn interrupting_a_send_stops_the_turns_client() {
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let path = format!("{}:{}", bin.display(), common::path().to_string_lossy());
     let env = recall();
     let created = run(ws.mirage_on(&api).env("PATH", &path).args(["chat", "--offline", "new", env.path().to_str().unwrap(), "-m", "haiku-5-5", "--engine", "claude-code"])).ok();
     let id = created.stdout.trim().to_owned();

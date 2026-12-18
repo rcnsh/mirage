@@ -182,6 +182,10 @@ impl ToolCall {
 pub struct ExportResult {
     /// The log's full path: the log folder may change after.
     pub log: String,
+    /// What judged it, as a line names it ("sonnet-5-5 via Claude Code"); `None` when nothing did.
+    pub judge: Option<String>,
+    /// Why it wasn't judged, when nothing could judge: the export is kept all the same.
+    pub unjudged: Option<String>,
     pub status: mirage_inspect::EvalStatus,
     pub samples: Vec<ExportSample>,
     /// The chat's turns and their status as exported, which the result is of: the chat shown

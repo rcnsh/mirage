@@ -10,6 +10,7 @@ use rune_kit::diff::DiffState;
 use rune_kit::shell::PaneState;
 use rune_kit::{AnsiLog, MenuState, SelectState, TableState};
 
+use crate::ui::judge_pick::JudgePick;
 use crate::ui::model_picker::{ModelChoice, Models};
 
 use crate::backend::Backend;
@@ -297,7 +298,8 @@ pub struct RunSheet {
     /// The models to run, one picker each.
     pub models: Vec<ModelChoice>,
     pub epochs: TextEdit,
-    pub judge: ModelChoice,
+    /// The judge: what its verdicts go through, and each engine's model.
+    pub judge: JudgePick,
     pub tampered: bool,
     pub control: bool,
     pub offline: bool,
@@ -463,7 +465,7 @@ impl State {
                 models: vec![ModelChoice::new("haiku-5-5")],
                 epochs: TextEdit::new("1"),
                 // `use_settings_defaults` below picks the judge Settings name.
-                judge: ModelChoice::default(),
+                judge: JudgePick::default(),
                 tampered: true,
                 control: true,
                 offline: false,
@@ -495,7 +497,7 @@ impl State {
 
     pub fn use_settings_defaults(&mut self, settings: &Settings) {
         self.run_sheet.epochs = TextEdit::new(settings.evals.epochs.to_string());
-        self.run_sheet.judge = ModelChoice::new(settings.evals.judge.clone());
+        self.run_sheet.judge = JudgePick::of(&settings.evals.judge_choice());
         self.run_sheet.offline = !settings.web.record;
     }
 
@@ -649,6 +651,18 @@ impl State {
         // The keys arrive after launch, under a model list already fetched: it is fetched again
         // once the engine has credentials the list says a provider lacks.
         crate::ui::model_picker::follow_credentials(self);
+        // A form that shows a judge asks the client its judge turns on, one at a time.
+        let judge = if self.run_sheet.open {
+            Some(self.run_sheet.judge.choice())
+        } else if self.screen == Screen::Settings && self.settings.tab == crate::screens::settings::Tab::Models {
+            Some(self.settings.judge.choice())
+        } else {
+            // The chat screen's Judge button says what would judge.
+            (self.screen == Screen::Chat).then(|| self.settings.saved.evals.judge_choice())
+        };
+        if let Some(judge) = judge {
+            crate::ui::judge_pick::follow(self, &judge);
+        }
         // A list a provider's API didn't answer for is tried again, while a picker shows.
         let picker_shown = self.run_sheet.open || self.screen == Screen::Chat || (self.screen == Screen::Settings && self.settings.tab == crate::screens::settings::Tab::Models);
         if self.tick.is_multiple_of(10) && picker_shown && self.models.failed() {

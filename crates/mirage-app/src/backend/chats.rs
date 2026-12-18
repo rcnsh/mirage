@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use mirage_chat::{ChatEvent, ChatService, ChatStore, ChatSummary, ChatView, DirectEngine, Engine, Judge, NewChat, ServiceConfig, SignIn, Subscription};
 use mirage_core::{Live, Variant};
+use mirage_eval::judges::JudgeChoice;
 use mirage_model::Model;
 use serde_json::Value;
 
@@ -136,17 +137,30 @@ impl Backend {
     }
 
     /// Writes the chat as an Inspect log in the log folder, every branch judged by the Settings
-    /// judge: where it went, and each branch's scores.
+    /// judge: where it went, what judged it, and each branch's scores. With nothing to judge with
+    /// (no key for the judge's provider, no client signed in) the log is written all the same,
+    /// without scores, and the result says why.
     pub fn chat_export(&self, id: &str) -> Result<ExportResult, String> {
-        let judge_name = self.settings().evals.judge;
+        let choice = self.settings().evals.judge_choice();
         let logs = self.folders().logs;
-        let model = self.model();
         let chats = self.chats();
+        let judged = self.block(self.judge(&choice))?;
         let _writing = super::runs::Writers::start(&self.0.writers, &logs);
-        let exported = self.block(async { chats.export(id, &logs, Some(Judge { model: model.as_ref(), name: &judge_name }), None).await })?.map_err(err)?;
+        let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model });
+        let exported = self.block(async { chats.export(id, &logs, judge, None).await })?.map_err(err)?;
         let samples = exported.log.samples.iter().flatten().map(export_sample).collect();
         let turns = exported.chat.nodes.iter().map(|(id, n)| (id.clone(), n.status)).collect();
-        Ok(ExportResult { log: exported.path.display().to_string(), status: exported.log.status.clone(), samples, turns })
+        let (judge, unjudged) = match judged {
+            Ok(judged) => (Some(judged.judging.label()), None),
+            Err(why) => (None, Some(why)),
+        };
+        Ok(ExportResult { log: exported.path.display().to_string(), judge, unjudged, status: exported.log.status.clone(), samples, turns })
+    }
+
+    /// The judge the Settings name comes to now, as a line names it, or why nothing can judge:
+    /// what the chat screen says it is judging with.
+    pub fn judge_now(&self, choice: &JudgeChoice) -> Result<String, String> {
+        self.block(self.judge(choice))?.map(|judged| judged.judging.label())
     }
 
     /// The chat's updates: the chat first, then each node as it changes. With the epoch it
