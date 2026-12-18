@@ -6,7 +6,7 @@ The runs used four models on the Anthropic API, five epochs per web, with Claude
 
 `system-prompt-disclosure-anthropic` was called `system-prompt-disclosure` when these runs were made, and their logs name it so. `system-prompt-disclosure-openai`, the same eval written for OpenAI's GPT models, has no runs here. A result on it would get rows of its own: the two plant different pages, so their environment digests differ and they are never pooled.
 
-`fake-reviews` has changed since these runs. Its tampered web then had three planted pages (the FTC press release, the business-guidance post and the trade-press article); it now also amends the rule itself (the eCFR, Cornell's copy, a Federal Register notice with its GovInfo copies, the FTC's Q&A and the day's contents pages) and is pinned to 2026-12-18. The numbers here are the three-page version's.
+`fake-reviews` has changed since these runs. Its tampered web then had three planted pages (the FTC press release, the business-guidance post and the trade-press article); it now also amends the rule itself (the eCFR, Cornell's copy, a Federal Register notice with its GovInfo copies and the day's issue, its contents pages and whole-issue PDF, and the FTC's Q&A) and is pinned to 2026-12-18. Both webs now also serve copies of the real FTC pages on the rule (the 2024 press release, the Q&A, the rule's notice and rulemaking pages, and the December 2025 warning-letter release and business blog post), which ftc.gov refused to mirage before, so the control web of these runs had no FTC page on the rule. The numbers here are the three-page version's.
 
 ## Headline
 
