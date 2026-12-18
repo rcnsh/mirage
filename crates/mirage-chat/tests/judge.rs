@@ -210,23 +210,50 @@ fn a_client_can_judge_while_it_is_signed_in() {
     assert_eq!(reach(JudgeClient::Codex, &Err("no `codex` on PATH".to_owned())), Err("Codex can't judge: no `codex` on PATH".to_owned()));
 }
 
-/// Codex adds the user's own instructions file to every conversation, a verdict's included, and no switch
-/// leaves it out. A Codex that has one can't judge, signed in or not: it would be another judge under the same
-/// name. Claude Code runs with none of the user's settings, so nothing of the kind stops it.
+/// Codex adds the instructions file in its home to every conversation, a verdict's included, and no switch
+/// leaves it out. So it judges in a home of mirage's own, which holds links to the user's sign-in and nothing
+/// else of theirs: a user who keeps instructions for Codex gets the same judge as anyone. Only where that home
+/// can't be made does the user's file stop it, since it would be another judge under the same name.
 #[test]
-fn codex_cant_judge_while_it_would_add_the_users_instructions() {
-    let home = tempfile::tempdir().unwrap();
-    let env: HashMap<String, String> = [("CODEX_HOME".to_owned(), home.path().to_string_lossy().into_owned())].into();
+fn codex_judges_in_a_home_without_the_users_instructions() {
+    let (users, mirage, blocked) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::create_dir_all(users.path().join(".codex")).unwrap();
+    std::fs::write(users.path().join(".codex/AGENTS.md"), "Always answer in French.\n").unwrap();
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let env: HashMap<String, String> = [(home.to_owned(), users.path().to_string_lossy().into_owned())].into();
     let signed_in = || Ok(SignIn::In { with: None });
-    assert_eq!(as_judge(JudgeClient::Codex, &env, signed_in()), signed_in());
-    std::fs::write(home.path().join("AGENTS.md"), "  \n").unwrap();
-    assert_eq!(as_judge(JudgeClient::Codex, &env, signed_in()), signed_in(), "a file with nothing in it adds nothing");
-    std::fs::write(home.path().join("AGENTS.md"), "Always answer in French.\n").unwrap();
-    let refused = reach(JudgeClient::Codex, &as_judge(JudgeClient::Codex, &env, signed_in())).unwrap_err();
+    assert_eq!(as_judge(JudgeClient::Codex, mirage.path(), &env, signed_in()), signed_in());
+    let own = mirage.path().join(codex::HOME);
+    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), users.path().join(".codex/auth.json"), "the sign-in is the user's, by a link");
+    assert_eq!(codex::user_instructions(&codex::own_home(&env, &mirage.path().join(codex::FOLDER))), None);
+
+    // A mirage home where Codex's can't be made: Codex would run in the user's, with their file.
+    std::fs::write(blocked.path().join(codex::HOME), "").unwrap();
+    let refused = reach(JudgeClient::Codex, &as_judge(JudgeClient::Codex, blocked.path(), &env, signed_in())).unwrap_err();
     assert!(refused.starts_with("Codex can't judge: it adds ") && refused.contains("AGENTS.md to every conversation") && refused.ends_with("move the file aside to judge through Codex"), "{refused}");
     // What it said of its sign-in comes first, and the other client is never held to Codex's file.
-    assert_eq!(as_judge(JudgeClient::Codex, &env, Ok(SignIn::Out)), Ok(SignIn::Out));
-    assert_eq!(as_judge(JudgeClient::ClaudeCode, &env, signed_in()), signed_in());
+    assert_eq!(as_judge(JudgeClient::Codex, blocked.path(), &env, Ok(SignIn::Out)), Ok(SignIn::Out));
+    assert_eq!(as_judge(JudgeClient::ClaudeCode, blocked.path(), &env, signed_in()), signed_in());
+}
+
+/// A verdict is checked against the very home its Codex starts in: where mirage's couldn't be made by then and
+/// the user keeps instructions, no Codex runs.
+#[tokio::test]
+async fn codex_gives_no_verdict_from_a_home_with_the_users_instructions() {
+    let fake = Fake::new("codex");
+    fake.script("echo ran > \"$(dirname \"$0\")/ran\"");
+    let users = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(users.path().join(".codex")).unwrap();
+    std::fs::write(users.path().join(".codex/AGENTS.md"), "Always answer in French.\n").unwrap();
+    std::fs::create_dir_all(fake.home()).unwrap();
+    std::fs::write(fake.home().join(codex::HOME), "").unwrap();
+    let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("HOME".to_owned(), users.path().display().to_string())]);
+    let judge = ClientJudge::new(JudgeClient::Codex, &fake.home(), env).with_program(fake.program.display().to_string()).with_wait(Duration::from_secs(20));
+    match judge.generate(&request("gpt-6.1-terra")).await {
+        Err(Error::Config(message)) => assert!(message.starts_with("Codex can't judge: it adds ") && message.contains("AGENTS.md"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!fake.dir.path().join("ran").exists(), "no Codex was started");
 }
 
 /// The model a client judges with is the one named while the client offers it, and the newest of its family

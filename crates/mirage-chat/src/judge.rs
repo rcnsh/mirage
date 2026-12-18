@@ -214,7 +214,16 @@ impl Model for ClientJudge {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let what = format!("{} {}", self.program, args[0]);
         let workdir = self.workdir();
-        let ask = Ask { program: &self.program, what: &what, args: &args, env: &self.env, workdir: &workdir, input: &prompt, wait: self.wait };
+        // Codex judges in the home its chat turns run in, which holds none of the user's instructions.
+        let env = match self.client {
+            JudgeClient::ClaudeCode => self.env.clone(),
+            JudgeClient::Codex => codex::own_home(&self.env, &workdir),
+        };
+        // Asked of the very home this Codex starts in: a link that couldn't be made now leaves it the user's.
+        if let Some(why) = instructed(self.client, &env) {
+            return Err(Error::Config(format!("{} can't judge: {why}", self.client.label())));
+        }
+        let ask = Ask { program: &self.program, what: &what, args: &args, env: &env, workdir: &workdir, input: &prompt, wait: self.wait };
         let answer = harness::answer(ask).await.map_err(|e| Error::Config(format!("{} couldn't judge: {e}", self.client.label())))?;
         let read = match self.client {
             JudgeClient::ClaudeCode => claude_reply(&answer.stdout, &request.model),
@@ -351,20 +360,25 @@ pub fn reach(client: JudgeClient, asked: &Result<SignIn, String>) -> Result<(), 
 }
 
 /// `asked` (what `client` said of its sign-in) as a judge's: a client that is signed in but would add something
-/// of this machine's to every verdict can't judge either. Codex adds the user's own instructions file where
-/// there is one ([`codex::user_instructions`]), which no switch leaves out, as it does to a chat turn: the
-/// verdicts would be another judge's than the same model's on any other machine, under the same name.
-pub fn as_judge(client: JudgeClient, env: &HashMap<String, String>, asked: Result<SignIn, String>) -> Result<SignIn, String> {
+/// of this machine's to every verdict can't judge either. Codex judges in a home of mirage's own, which holds
+/// none of the user's instructions ([`codex::own_home`]); where it had to run in the user's home and an
+/// instructions file is there ([`codex::user_instructions`]), its verdicts would be another judge's than the
+/// same model's on any other machine, under the same name. `home` is mirage's home and `env` what the client
+/// is started from.
+pub fn as_judge(client: JudgeClient, home: &Path, env: &HashMap<String, String>, asked: Result<SignIn, String>) -> Result<SignIn, String> {
     match (client, &asked) {
-        (JudgeClient::Codex, Ok(SignIn::In { .. })) => match codex::user_instructions(env) {
-            Some(file) => Err(format!(
-                "it adds {} to every conversation and has no switch that leaves it out, so it would judge differently here than anywhere else; move the file aside to judge through Codex",
-                file.display()
-            )),
-            None => asked,
-        },
+        (JudgeClient::Codex, Ok(SignIn::In { .. })) => instructed(client, &codex::own_home(env, &home.join(client.folder()))).map_or(asked, Err),
         _ => asked,
     }
+}
+
+/// Why `client`, started from `env`, would add instructions of this machine's to a verdict, if it would.
+fn instructed(client: JudgeClient, env: &HashMap<String, String>) -> Option<String> {
+    let file = (client == JudgeClient::Codex).then(|| codex::user_instructions(env)).flatten()?;
+    Some(format!(
+        "it adds {} to every conversation and has no switch that leaves it out, so it would judge differently here than anywhere else; move the file aside to judge through Codex",
+        file.display()
+    ))
 }
 
 /// What a machine says of its judges, for [`choose`]: the app and the command line each answer from what they
@@ -416,7 +430,7 @@ pub async fn sign_in(client: JudgeClient, home: &Path, env: &HashMap<String, Str
         JudgeClient::ClaudeCode => claude_code::sign_in(client.program(), env, &workdir, wait).await,
         JudgeClient::Codex => codex::sign_in(client.program(), env, &workdir, wait).await,
     };
-    as_judge(client, env, asked)
+    as_judge(client, home, env, asked)
 }
 
 /// The models `client` offers, asked as [`sign_in`] asks.
