@@ -122,6 +122,14 @@ rune bundle                                  # ../../target/bundle/Mirage.app, f
 open ../../target/bundle/Mirage.app          # or copy it to /Applications
 ```
 
+`open` hands the app the environment of the shell it is run in, and variables Mirage was started with win over the login shell's ([Where Mirage keeps things](#where-mirage-keeps-things)). From a shell whose variables aren't the ones you'd run Mirage on (one that points `ANTHROPIC_BASE_URL` at a proxy or sets `CLAUDE_CONFIG_DIR`, as a coding agent's shell does), start it with the environment Finder would give it:
+
+```sh
+env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" SHELL="$SHELL" TMPDIR="$TMPDIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin open ../../target/bundle/Mirage.app
+```
+
+The Connections screen's gateway line shows the upstream the gateway came up with, which says which environment the app got.
+
 `[package.metadata.rune.bundle]` asks for the macOS `.app`. On Linux or Windows name the formats and the PNG icon (the `.icns` is macOS's): `rune bundle --format linux-dir,deb --icon assets/icon.png` (also `tar-gz`, `appimage`), or `rune bundle --format win-dir,win-zip --icon assets/icon.png` (also `msix`).
 
 The icon is `docs/logo.svg`. `assets/render-icon.sh` turns it into `assets/icon.icns` (for the bundle) and `assets/icon.png` (set at launch, so `cargo run` shows it too); run it again after changing the logo.
