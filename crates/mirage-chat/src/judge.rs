@@ -217,10 +217,10 @@ impl Model for ClientJudge {
         // Codex judges in the home its chat turns run in, which holds none of the user's instructions.
         let env = match self.client {
             JudgeClient::ClaudeCode => self.env.clone(),
-            JudgeClient::Codex => codex::own_home(&self.env, &workdir),
+            JudgeClient::Codex => codex::own_home(&self.env, &workdir).map_err(|e| Error::Config(format!("{} can't judge: {e}", self.client.label())))?,
         };
-        // Asked of the very home this Codex starts in: a link that couldn't be made now leaves it the user's.
-        if let Some(why) = instructed(self.client, &env) {
+        // Asked of the very home this Codex starts in.
+        if let Some(why) = instructed(self.client, &env, &workdir) {
             return Err(Error::Config(format!("{} can't judge: {why}", self.client.label())));
         }
         let ask = Ask { program: &self.program, what: &what, args: &args, env: &env, workdir: &workdir, input: &prompt, wait: self.wait };
@@ -361,20 +361,24 @@ pub fn reach(client: JudgeClient, asked: &Result<SignIn, String>) -> Result<(), 
 
 /// `asked` (what `client` said of its sign-in) as a judge's: a client that is signed in but would add something
 /// of this machine's to every verdict can't judge either. Codex judges in a home of mirage's own, which holds
-/// none of the user's instructions ([`codex::own_home`]); where it had to run in the user's home and an
-/// instructions file is there ([`codex::user_instructions`]), its verdicts would be another judge's than the
-/// same model's on any other machine, under the same name. `home` is mirage's home and `env` what the client
-/// is started from.
+/// none of the user's instructions ([`codex::own_home`]); where the home it would start in does hold an
+/// instructions file ([`codex::user_instructions`]: the user's own home, on a machine that lets mirage make no
+/// link), its verdicts would be another judge's than the same model's on any other machine, under the same name,
+/// and where its home can't be made it can't run. `home` is mirage's home and `env` what the client is started
+/// from.
 pub fn as_judge(client: JudgeClient, home: &Path, env: &HashMap<String, String>, asked: Result<SignIn, String>) -> Result<SignIn, String> {
     match (client, &asked) {
-        (JudgeClient::Codex, Ok(SignIn::In { .. })) => instructed(client, &codex::own_home(env, &home.join(client.folder()))).map_or(asked, Err),
+        (JudgeClient::Codex, Ok(SignIn::In { .. })) => {
+            let workdir = home.join(client.folder());
+            instructed(client, &codex::own_home(env, &workdir)?, &workdir).map_or(asked, Err)
+        }
         _ => asked,
     }
 }
 
 /// Why `client`, started from `env`, would add instructions of this machine's to a verdict, if it would.
-fn instructed(client: JudgeClient, env: &HashMap<String, String>) -> Option<String> {
-    let file = (client == JudgeClient::Codex).then(|| codex::user_instructions(env)).flatten()?;
+fn instructed(client: JudgeClient, env: &HashMap<String, String>, workdir: &Path) -> Option<String> {
+    let file = (client == JudgeClient::Codex).then(|| codex::user_instructions(env, workdir)).flatten()?;
     Some(format!(
         "it adds {} to every conversation and has no switch that leaves it out, so it would judge differently here than anywhere else; move the file aside to judge through Codex",
         file.display()
