@@ -28,6 +28,11 @@ pub fn load_jobs(s: &mut State) {
                 let finished = ended_since(&s.jobs.jobs, &jobs);
                 s.jobs.jobs = jobs;
                 s.jobs.jobs_error = None;
+                // With nothing left running the top bar's list has no button to hang from, so it mustn't
+                // come back open with the next job.
+                if activity_line(s).is_none() {
+                    s.activity = Default::default();
+                }
                 runs::refilter(s);
                 if finished && matches!(s.screen, Screen::Runs | Screen::Environments) {
                     runs::load(s);
@@ -99,6 +104,11 @@ fn on_event(s: &mut State, event: JobEvent) {
             runs::refresh_open(s);
         }
     }
+}
+
+/// What cancelling job `j` says: a plan of several environments or models stops every run of it.
+pub fn cancel_label(j: &JobInfo) -> String {
+    if j.tasks.len() > 1 { format!("Cancel all {} runs", j.tasks.len()) } else { "Cancel".to_owned() }
 }
 
 pub fn cancel(s: &mut State, id: String) {
@@ -205,7 +215,7 @@ pub fn menu(s: &State, id: &str, task: usize, mut menu: Menu) -> Option<Menu> {
     menu = menu.item(copy("Copy job ID", "job-copy-id", j.id.clone()));
     if j.running() {
         let id = j.id.clone();
-        menu = menu.separator().item(act("Cancel", "job-cancel", move |s| cancel(s, id.clone())).danger(true));
+        menu = menu.separator().item(act(&cancel_label(j), "job-cancel", move |s| cancel(s, id.clone())).danger(true));
     }
     Some(menu)
 }

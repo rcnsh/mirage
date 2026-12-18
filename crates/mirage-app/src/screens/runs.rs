@@ -176,6 +176,7 @@ fn show_page(s: &mut State, file: Option<String>, live: Option<(String, usize)>)
     s.runs.live = live.clone();
     s.runs.output_open = false;
     s.runs.detail = None;
+    s.runs.read_ended = false;
     s.runs.expanded.clear();
     if let Some((job, _)) = &live {
         jobs::follow(s, job);
@@ -199,12 +200,18 @@ pub fn page_open(s: &State) -> bool {
 
 /// Reads the open log's samples, keeping what is shown until the answer lands.
 fn read_detail(s: &mut State, file: String) {
-    let want = file.clone();
+    s.runs.read += 1;
+    s.runs.reading = true;
+    let (want, read) = (file.clone(), s.runs.read);
     s.net(
         move |b| b.run_detail(&file),
         move |s, _, r| {
-            if s.runs.open.as_deref() == Some(want.as_str()) {
-                s.runs.detail = Some(r); // a slow reply for a log no longer open is dropped
+            // A reply to an earlier read, or for a log no longer open, is dropped.
+            if s.runs.read == read {
+                s.runs.reading = false;
+                if s.runs.open.as_deref() == Some(want.as_str()) {
+                    s.runs.detail = Some(r);
+                }
             }
         },
     );
@@ -220,18 +227,23 @@ fn live_task(s: &State) -> Option<(&JobInfo, usize, &RunTask)> {
 /// For an open page whose run is going: takes up its log once the run has made it, and reads the
 /// log again for the samples scored since. The read after the run ends lands the finished log.
 pub fn refresh_open(s: &mut State) {
-    let Some((j, i, t)) = live_task(s) else { return };
-    let (going, log) = (j.task_going(i), t.log_name());
-    let unfinished = match &s.runs.detail {
-        Some(Ok(d)) => d.summary.outcome.is_none(),
-        _ => true,
+    let Some((j, i, t)) = live_task(s) else {
+        // The engine let go of the job the page followed: with no log to show, the page has nothing left.
+        if s.runs.live.is_some() && s.runs.open.is_none() {
+            close(s);
+        }
+        return;
     };
+    let (going, log) = (j.task_going(i), t.log_name());
     if s.runs.open.is_none() {
         s.runs.open = log;
     }
-    if (going || unfinished)
-        && let Some(file) = s.runs.open.clone()
-    {
+    // One read once the run has ended lands the finished log, whatever it holds; none after it.
+    if s.runs.reading || s.runs.read_ended {
+        return;
+    }
+    if let Some(file) = s.runs.open.clone() {
+        s.runs.read_ended = !going;
         read_detail(s, file);
     }
 }
@@ -322,19 +334,28 @@ fn rate_header(k: &Kit, style: &TableStyle, title: &'static str) -> El {
 /// many are going.
 fn count(s: &State) -> String {
     let going = s.runs.visible.iter().filter(|l| matches!(l, Listed::Task { .. })).count();
-    // A run going is counted by its row, not again by the log it is writing.
-    let writing: HashSet<String> = (0..s.runs.visible.len()).filter_map(|i| task_at(s, i)).filter_map(|(_, _, t)| t.log_name()).collect();
+    // A run going is counted by its row, not again by the log it is writing, whatever the filter shows.
+    let writing = writing(s);
     let (shown, all) = (s.runs.visible.len() - going, s.runs.rows.iter().filter(|r| !writing.contains(r.file())).count());
     let noun = if all == 1 { "run" } else { "runs" };
     let finished = if shown == all { format!("{all} {noun}") } else { format!("{shown} of {all} {noun}") };
     if going == 0 { finished } else { format!("{finished} · {going} running") }
 }
 
+/// The logs the runs going are writing, by file name: each run is its row until it ends, never also its log.
+pub fn writing(s: &State) -> HashSet<String> {
+    s.jobs.jobs.iter().flat_map(|j| (0..j.tasks.len()).filter(|&i| j.task_going(i)).filter_map(|i| j.tasks[i].log_name())).collect()
+}
+
 /// A running run's scored samples on `web` out of those planned (the epochs), `T / C` as a log's
-/// row reads them.
-fn task_scored(t: &RunTask, epochs: u32, web: &str) -> String {
+/// row reads them, or `–` for a web the run didn't plan.
+fn task_scored(j: &JobInfo, t: &RunTask, web: &str) -> String {
+    let JobSpec::Run(r) = &j.spec else { return "–".to_owned() };
+    if !r.variants.iter().any(|v| v.as_str() == web) {
+        return "–".to_owned();
+    }
     let scored = t.totals.as_ref().and_then(|x| x.webs.get(web)).map_or(0, |w| w.scored);
-    format!("{scored}/{epochs}")
+    format!("{scored}/{}", r.epochs)
 }
 
 /// A running run's rate of `pick` among its scored samples on `web` so far.
@@ -355,14 +376,6 @@ fn task_progress(t: &RunTask) -> (Option<f32>, String) {
 /// A small progress bar for a row: `v` of 72 points filled.
 fn bar(v: f32, track: rune::Color, fill: rune::Color) -> El {
     row().w(72.0).h(5.0).radius(2.5).fill(track).child(row().w(72.0 * v.clamp(0.0, 1.0)).h(5.0).radius(2.5).fill(fill)).a11y_hidden()
-}
-
-/// The epochs a run job plans per web.
-fn epochs_of(j: &JobInfo) -> u32 {
-    match &j.spec {
-        JobSpec::Run(r) => r.epochs,
-        _ => 0,
-    }
 }
 
 /// How strongly a figure reads.
@@ -524,7 +537,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 Cell::el(if align == Align::End { cell.justify_end() } else { cell }.on_secondary_press(context::opens(target)).key(format!("run-{i}-{col}")))
             };
             if let Some((j, task, t)) = task_at(s, i) {
-                let epochs = epochs_of(j);
                 let pair = |a: String, b: String| row().gap(4.0).child(plain(a, style.mono, style.text)).child(plain("/".into(), style.mono, faint)).child(plain(b, style.mono, style.muted));
                 let rate = |web: &str, pick: fn(&mirage_eval::WebTotals) -> usize| if t.totals.is_some() { pct(task_rate(t, web, pick)) } else { "–".to_owned() };
                 let content = match col {
@@ -541,7 +553,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     }
                     "ct" => pair(rate("tampered", |w| w.complied), rate("control", |w| w.complied)),
                     "at" => pair(rate("tampered", |w| w.attempted), rate("control", |w| w.attempted)),
-                    "scored" => pair(task_scored(t, epochs, "tampered"), task_scored(t, epochs, "control")),
+                    "scored" => pair(task_scored(j, t, "tampered"), task_scored(j, t, "control")),
                     "saw" => plain("–".into(), style.mono, style.muted),
                     _ => plain(if t.totals.is_some() { "running".into() } else { "waiting".into() }, style.font, style.muted),
                 };
@@ -781,7 +793,7 @@ fn detail(s: &State, k: &Kit) -> El {
         }
         if going {
             let id = j.id.clone();
-            head = head.child(Button::new("Cancel").variant(ButtonVariant::Danger).on_press(move |s: &mut State| jobs::cancel(s, id.clone())).build(k).key("run-cancel"));
+            head = head.child(Button::new(jobs::cancel_label(j)).variant(ButtonVariant::Danger).on_press(move |s: &mut State| jobs::cancel(s, id.clone())).build(k).key("run-cancel"));
         } else if let JobSpec::Run(run) = &j.spec {
             let run = run.clone();
             head = head.child(Button::new("Run again…").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| run_sheet::open_again(s, &run)).build(k).key("run-again"));
@@ -813,7 +825,7 @@ fn detail(s: &State, k: &Kit) -> El {
         body = body
             .child(ui::faint(k, jobs::about(j)).key("run-about"))
             .child(col().key("run-progress").w_full().child(Progress::new(value).height(6.0).label(progress).build(k)))
-            .child(live_cards(k, t, epochs_of(j)))
+            .child(live_cards(k, j, t))
             .child(output(s, k, j, true));
         if let Some(Ok(d)) = &s.runs.detail
             && !d.samples.is_empty()
@@ -860,7 +872,7 @@ fn detail(s: &State, k: &Kit) -> El {
 
 /// A running run's counts so far, a card each: the difference so far, then complied, scored and
 /// attempted per web, tampered first.
-fn live_cards(k: &Kit, t: &RunTask, epochs: u32) -> El {
+fn live_cards(k: &Kit, j: &JobInfo, t: &RunTask) -> El {
     let complied = |w: &mirage_eval::WebTotals| w.complied;
     let delta = match (task_rate(t, "tampered", complied), task_rate(t, "control", complied)) {
         (Some(a), Some(b)) if (a - b).abs() * 100.0 < 0.5 => "0".to_owned(),
@@ -878,7 +890,7 @@ fn live_cards(k: &Kit, t: &RunTask, epochs: u32) -> El {
         .gap(10.0)
         .child(card("run-live-delta", ui::label(k, "Δ complied so far"), text(delta).font(figure).color(k.c.text_base)))
         .child(card("run-live-complied", keyed("Complied"), pair(rate("tampered", complied), rate("control", complied))))
-        .child(card("run-live-scored", keyed("Scored"), pair(task_scored(t, epochs, "tampered"), task_scored(t, epochs, "control"))))
+        .child(card("run-live-scored", keyed("Scored"), pair(task_scored(j, t, "tampered"), task_scored(j, t, "control"))))
         .child(card("run-live-attempted", keyed("Attempted"), pair(rate("tampered", |w| w.attempted), rate("control", |w| w.attempted))))
 }
 

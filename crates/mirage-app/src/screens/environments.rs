@@ -567,7 +567,9 @@ fn strip(k: &Kit, tone: rune::Color) -> El {
 /// press from its page: where an eval's results are, from the eval.
 fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
     let id = d.loaded.as_ref().map_or(d.name.as_str(), |l| l.id.as_str());
-    let mine: Vec<&RunSummary> = s.runs.rows.iter().filter_map(RunRow::summary).filter(|r| r.environment == id && r.chat.is_none()).collect();
+    // A run going is on Runs as its own row: the log it is writing isn't a run of this eval yet.
+    let writing = crate::screens::runs::writing(s);
+    let mine: Vec<&RunSummary> = s.runs.rows.iter().filter(|r| !writing.contains(r.file())).filter_map(RunRow::summary).filter(|r| r.environment == id && r.chat.is_none()).collect();
     let latest = mine.first()?;
     let n = mine.len();
     let file = latest.file.clone();

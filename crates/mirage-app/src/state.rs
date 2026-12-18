@@ -252,6 +252,13 @@ pub struct RunsScreen {
     /// The finished page's output is unfolded.
     pub output_open: bool,
     pub detail: Option<Result<RunDetail, String>>,
+    /// The latest read of the open log, by number: a reply to an earlier one is dropped, so a
+    /// slow read of a growing log never replaces a newer one.
+    pub read: u64,
+    /// A read of the open log is under way, so the page's refresh doesn't ask again.
+    pub reading: bool,
+    /// The open page's run had ended when its log was last read, so nothing it reads would change.
+    pub read_ended: bool,
     pub view_error: Option<String>,
     pub viewing: bool,
     /// Tool calls in the run's transcripts opened to show their result.
@@ -454,6 +461,9 @@ impl State {
                 live: None,
                 output_open: false,
                 detail: None,
+                read: 0,
+                reading: false,
+                read_ended: false,
                 view_error: None,
                 viewing: false,
                 expanded: HashSet::new(),

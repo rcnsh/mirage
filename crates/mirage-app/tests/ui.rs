@@ -2602,3 +2602,56 @@ fn a_running_runs_log_isnt_counted_twice() {
     });
     assert_eq!(texts_in(&rt, "runs-count"), ["8 runs · 2 running"]);
 }
+
+/// The count leaves out the log a run going is writing under every filter, Chats too, where the
+/// run's own row isn't shown.
+#[test]
+fn a_running_runs_log_isnt_counted_under_chats_either() {
+    let mut rt = scene_with("runs-running", (1280.0, 800.0), |s| {
+        s.runs.rows.push(mirage_app::model::RunRow::Unreadable { file: "2026-12-19T02-31-08_mirage.eval".into(), error: "still being written".into() });
+        mirage_app::screens::runs::refilter(s);
+    });
+    rt.click("runs-filter-chats");
+    rt.frame(DT);
+    assert_eq!(texts_in(&rt, "runs-count"), ["1 of 8 runs"]);
+}
+
+/// A run going on one web shows no scored count for the web it didn't plan, as a log's row doesn't.
+#[test]
+fn a_running_run_on_one_web_shows_nothing_scored_on_the_other() {
+    let rt = scene_with("runs-running", (1280.0, 800.0), |s| {
+        for j in &mut s.jobs.jobs {
+            if let mirage_app::backend::jobs::JobSpec::Run(r) = &mut j.spec {
+                r.variants = vec![mirage_core::Variant::Tampered];
+            }
+        }
+    });
+    let scored = texts_in(&rt, "run-0-scored");
+    assert_eq!(scored.last().map(String::as_str), Some("–"), "{scored:?}");
+}
+
+/// Once its run has ended, an open page reads its log once more and then stops, whatever that read
+/// found (a log left unfinished, or one that can't be read); and it never asks again while a read
+/// is under way.
+#[test]
+fn an_ended_runs_page_reads_its_log_once_more_then_stops() {
+    let mut rt = scene_with("runs-running", (1280.0, 800.0), |s| {
+        mirage_app::screens::runs::open_task(s, "7d3e01aa", 0);
+    });
+    let s = &mut rt.state;
+    assert!(s.runs.reading, "the page asked for its log");
+    let first = s.runs.read;
+    mirage_app::screens::runs::refresh_open(s);
+    assert_eq!(s.runs.read, first, "no second read while one is under way");
+    s.runs.reading = false;
+    s.runs.detail = Some(Err("unreadable".into()));
+    let job = s.jobs.jobs.iter_mut().find(|j| j.id == "7d3e01aa").unwrap();
+    job.status = mirage_app::backend::jobs::JobStatus::Error;
+    mirage_app::screens::runs::refresh_open(s);
+    assert_eq!(s.runs.read, first + 1, "one read after the end");
+    s.runs.reading = false;
+    for _ in 0..3 {
+        mirage_app::screens::runs::refresh_open(s);
+    }
+    assert_eq!(s.runs.read, first + 1, "none after it");
+}
