@@ -11,7 +11,7 @@ use crate::bridge::Generation;
 use crate::model::*;
 use crate::state::State;
 use crate::ui;
-use crate::ui::model_picker::{self, ModelChoice};
+use crate::ui::model_picker::{self, ModelChoice, Offer};
 use mirage_core::Variant;
 use mirage_model::names::inspect_name;
 
@@ -246,7 +246,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         TextInput::new(edit).label(name.to_owned()).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned())
     };
     let models = models_field(s, k, layer);
-    let judge = model_picker::picker(s, k, layer, "run-judge", "Judge model", &l.judge, |s| Some(&mut s.run_sheet.judge), model_picker::nothing, start);
+    let judge = model_picker::picker(s, k, layer, "run-judge", "Judge model", &l.judge, Offer::Apis, |s| Some(&mut s.run_sheet.judge), model_picker::nothing, start);
     let mut form = col()
         .key("run-form")
         .w_full()
@@ -306,7 +306,8 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let l = &s.run_sheet;
     let mut rows = col().key("run-models").w_full().gap(6.0);
     for (i, choice) in l.models.iter().enumerate() {
-        let picker = model_picker::picker(s, k, layer, &format!("run-model-{i}"), &format!("Model {}", i + 1), choice, move |s| s.run_sheet.models.get_mut(i), model_picker::nothing, start);
+        let picker =
+            model_picker::picker(s, k, layer, &format!("run-model-{i}"), &format!("Model {}", i + 1), choice, Offer::Apis, move |s| s.run_sheet.models.get_mut(i), model_picker::nothing, start);
         let mut line = row().key(format!("run-model-{i}-row")).w_full().gap(6.0).items_center().child(col().grow(1.0).shrink().w(0.0).child(picker));
         if l.models.len() > 1 {
             line = line.child(
@@ -339,7 +340,7 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .build(k)
         .key("run-model-add");
     let typing: Vec<&str> = l.models.iter().chain([&l.judge]).filter_map(|c| c.custom.as_ref().map(|edit| edit.text.as_str())).collect();
-    rows.child(row().w_full().gap(8.0).items_center().child(add).child(ui::spacer())).child(model_picker::note(s, k, &typing))
+    rows.child(row().w_full().gap(8.0).items_center().child(add).child(ui::spacer())).child(model_picker::note(s, k, Offer::Apis, &typing))
 }
 
 #[cfg(test)]

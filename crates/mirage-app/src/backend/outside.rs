@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine};
+use mirage_core::live::BoxFuture;
 use mirage_core::{Live, Search, WebLive};
 use mirage_gateway::GatewayHandle;
 use mirage_gateway::home::process_env;
@@ -108,6 +109,13 @@ pub type Web = Arc<dyn Fn(Search) -> Arc<dyn Live> + Send + Sync>;
 /// Makes the engine a real client's chat turns run on (Claude Code's, Codex's), for a gateway
 /// whose servers started: the gateway, mirage's home, and the environment the client starts from.
 pub type ClientEngine = Arc<dyn Fn(&GatewayHandle, &Path, &HashMap<String, String>) -> Arc<dyn Engine> + Send + Sync>;
+
+/// Lists the models this machine's Codex offers, started from the environment given: the list a
+/// Codex chat's model is picked from, which is Codex's own and no API key's.
+pub type CodexModels = Arc<dyn Fn(HashMap<String, String>) -> BoxFuture<'static, Result<ModelList, String>> + Send + Sync>;
+
+/// How long a Codex that doesn't answer keeps the model picker waiting for its list.
+const CODEX_MODELS_WAIT: Duration = Duration::from_secs(15);
 
 /// Reads the login shell's environment (slow: it runs the shell); `None` where there is none to read.
 pub type ShellEnv = Arc<dyn Fn() -> Option<HashMap<String, String>> + Send + Sync>;
@@ -198,6 +206,8 @@ pub struct Outside {
     pub claude_code: ClientEngine,
     /// The engine for Codex turns, for a gateway that started.
     pub codex: ClientEngine,
+    /// The models Codex offers, for an environment.
+    pub codex_models: CodexModels,
     /// Whether the gateway binds its ports.
     pub listen: Listen,
     /// Where the API keys are kept (service `mirage`, one account per key).
@@ -216,7 +226,7 @@ pub struct Outside {
 impl Outside {
     /// The real one, as the app runs on it: each provider's model calls to its API or the
     /// shell's endpoint for it, the live web and its searches, Claude Code and Codex through the
-    /// gateway on its ports, the platform's credential store and login item, this process's environment with
+    /// gateway on its ports, Codex's own list of its models, the platform's credential store and login item, this process's environment with
     /// the login shell's, and this executable.
     pub fn system() -> Outside {
         Outside {
@@ -224,6 +234,7 @@ impl Outside {
             web: Arc::new(|search| Arc::new(WebLive::new(search))),
             claude_code: Arc::new(|gateway, home, env| Arc::new(ClaudeCodeEngine::for_gateway(gateway, home).with_env(env.clone()))),
             codex: Arc::new(|gateway, home, env| Arc::new(CodexEngine::for_gateway(gateway, home).with_env(env.clone()))),
+            codex_models: Arc::new(|env| Box::pin(async move { mirage_chat::codex::models("codex", &env, CODEX_MODELS_WAIT).await })),
             listen: Listen::Ports,
             credentials: Credentials::system(),
             login_item: Arc::new(SystemLoginItem),
@@ -346,7 +357,7 @@ mod tests {
     }
 
     /// A tripwire for the offline guarantee, as a check on the source: the usual spelling of what
-    /// makes a real client, web, Claude Code or Codex engine, credential store, login item or shell
+    /// makes a real client, web, Claude Code or Codex engine, Codex's model list, credential store, login item or shell
     /// environment appears in this file only, and of the real `Outside` in the app's `main` and
     /// the live tests only. A test (or engine code) that writes one fails here, whether or not it
     /// would have called it. It reads text, so a renamed import gets past it: it catches the slip,
@@ -355,7 +366,7 @@ mod tests {
     fn only_main_and_the_live_tests_ask_for_the_real_outside() {
         const HERE: &str = "src/backend/outside.rs";
         // Each name as it is written in code (comment lines aren't read), and the files that may write it.
-        let real: [(&str, &[&str]); 13] = [
+        let real: [(&str, &[&str]); 14] = [
             ("Outside::system(", &[HERE, "src/main.rs", "tests/live.rs"]),
             // Either provider's client: `openai::Client::new(` holds `Client::new(`, and is listed
             // by its own name too, so the list says both are meant.
@@ -367,6 +378,7 @@ mod tests {
             ("WebLive::new(", &[HERE]),
             ("ClaudeCodeEngine::for_gateway(", &[HERE]),
             ("CodexEngine::for_gateway(", &[HERE]),
+            ("codex::models(", &[HERE]),
             ("Credentials::system(", &[HERE]),
             ("login_item::", &[HERE]),
             ("login_shell_env(", &[HERE, "src/shellenv.rs"]),

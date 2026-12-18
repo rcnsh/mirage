@@ -11,14 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{PLANTED, QUERY, TestEnvironment, recall, service};
-use mirage_chat::codex::{CONFIG, DISABLED, EventReader, user_instructions};
+use mirage_chat::codex::{CONFIG, DISABLED, EventReader, catalogue, models, user_instructions};
 use mirage_chat::export::export_chat;
 use mirage_chat::{ChatError, ChatService, CodexEngine, Judge, NewChat, Status};
 use mirage_core::tools::openai::TextResult;
 use mirage_core::{SearchHit, SearchRecord, Snapshot};
 use mirage_gateway::{CodexSearch, Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::{ChatMessage, read_eval_log};
-use mirage_model::{Response, ScriptedModel};
+use mirage_model::{ModelInfo, Provider, Response, ScriptedModel};
 use serde_json::{Value, json};
 
 const MODEL: &str = "gpt-6-luna";
@@ -921,4 +921,90 @@ fn another_tools_use_is_kept_as_a_call_named_for_it() {
     assert_eq!((call.id.as_str(), call.function.as_str()), ("item_3", "file_change"));
     assert_eq!(serde_json::to_value(&call.arguments).unwrap(), json!({"changes": [{"path": "notes.txt", "kind": "add"}]}));
     assert_eq!((result.function.as_deref(), out[1].text().as_str(), result.error.as_ref().map(|e| e.message.as_str())), (Some("file_change"), "failed", Some("failed")));
+}
+
+/// What a real `codex debug models` printed (`tests/fixtures/codex_models.json`).
+const CATALOGUE: &str = include_str!("../../../tests/fixtures/codex_models.json");
+
+/// Longer than a fake needs to print its list.
+const WAIT: Duration = Duration::from_secs(20);
+
+/// A `codex` in `dir` that is the shell script `body`.
+fn codex_that(dir: &Path, body: &str) -> String {
+    let program = dir.join("codex");
+    std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
+    make_executable(&program);
+    program.display().to_string()
+}
+
+#[test]
+fn the_catalogue_is_the_models_codex_lists_in_the_order_it_ranks_them() {
+    let list = catalogue(CATALOGUE).unwrap();
+    let named = |models: &[ModelInfo]| models.iter().map(|m| (m.id.clone(), m.label().to_owned())).collect::<Vec<_>>();
+    let pair = |id: &str, label: &str| (id.to_owned(), label.to_owned());
+    // The first of each family, as Codex ranks them, under the names Codex shows.
+    assert_eq!(named(&list.latest), [pair("gpt-6.3-astra", "GPT-6.3-Astra"), pair("gpt-6.2-sol", "GPT-6.2-Sol"), pair("gpt-6.1-terra", "GPT-6.1 Terra"), pair("gpt-6-luna", "GPT-6-Luna")]);
+    assert_eq!(list.older.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-5.6-luna"]);
+    assert!(list.iter().all(|m| m.provider == Provider::OpenAi), "each is OpenAI's, so each is one the engine runs");
+    // The models Codex hides (its internal and retired ones) aren't offered.
+    for hidden in ["gpt-reserve", "gpt-5.6-sol", "codex-auto-review"] {
+        assert!(CATALOGUE.contains(&format!("\"{hidden}\"")) && list.find(hidden).is_none(), "{hidden}");
+    }
+    // A model with no rank or visibility is listed, after the ranked ones.
+    let list = catalogue(r#"{"models": [{"slug": "gpt-7"}, {"slug": "gpt-6-luna", "priority": 2}, {"slug": "gpt-6.3-astra", "priority": 1, "visibility": "list"}]}"#).unwrap();
+    assert_eq!(list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.3-astra", "gpt-6-luna", "gpt-7"]);
+    // A field of another shape costs that field and an entry with no name that entry, never the list.
+    let odd =
+        catalogue(r#"{"models": [{"slug": "gpt-6-luna", "display_name": null, "priority": 2.5}, {"display_name": "Nameless"}, {"slug": "gpt-6.3-astra", "priority": "first", "visibility": 3}]}"#)
+            .unwrap();
+    assert_eq!(odd.iter().map(|m| (m.id.as_str(), m.label())).collect::<Vec<_>>(), [("gpt-6-luna", "gpt-6-luna"), ("gpt-6.3-astra", "gpt-6.3-astra")]);
+    assert_eq!(catalogue("error: unrecognized subcommand").err().map(|e| e.starts_with("`codex debug models` printed something that isn't a model catalogue")), Some(true));
+}
+
+#[tokio::test]
+async fn the_models_are_what_this_machines_codex_prints() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("catalogue.json"), CATALOGUE).unwrap();
+    let d = dir.path().display();
+    // Started as Codex is for a turn: from the given environment and nothing else.
+    let codex = codex_that(dir.path(), &format!("printf '%s ' \"$@\" > \"{d}/argv\"; env > \"{d}/env\"; cat \"{d}/catalogue.json\""));
+    let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("CODEX_HOME".to_owned(), "/somewhere".to_owned())]);
+    let list = models(&codex, &env, WAIT).await.unwrap();
+    assert_eq!(list, catalogue(CATALOGUE).unwrap());
+    assert_eq!(std::fs::read_to_string(dir.path().join("argv")).unwrap(), "debug models ");
+    let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
+    assert!(started_from.lines().any(|l| l == "CODEX_HOME=/somewhere"), "{started_from}");
+    assert!(!started_from.lines().any(|l| l.starts_with("CARGO")), "nothing of this process's environment: {started_from}");
+
+    // A name found on the environment's PATH, and one that isn't there.
+    let on_path = HashMap::from([("PATH".to_owned(), format!("{d}:{}", std::env::var("PATH").unwrap_or_default()))]);
+    assert_eq!(models("codex", &on_path, WAIT).await.unwrap().len(), 9);
+    let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
+    assert_eq!(models("codex", &nowhere, WAIT).await, Err("no `codex` on PATH".to_owned()));
+
+    // A Codex that fails says so in its own last words; one that prints something else isn't a list.
+    let failing = tempfile::tempdir().unwrap();
+    let codex = codex_that(failing.path(), "echo 'warning: something' >&2; echo 'error: unrecognized subcommand models' >&2; exit 2");
+    assert_eq!(models(&codex, &env, WAIT).await, Err(format!("`{codex} debug models` failed: error: unrecognized subcommand models")));
+    let codex = codex_that(failing.path(), "echo 'not json'");
+    assert!(models(&codex, &env, WAIT).await.is_err_and(|e| e.contains("isn't a model catalogue")));
+}
+
+#[tokio::test]
+async fn a_codex_that_never_answers_is_given_up_on_and_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    // A launcher and the program it started, as npm's `codex` is.
+    let codex = codex_that(dir.path(), &format!("sleep 600 & echo $! > \"{d}/started\"; wait"));
+    let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())]);
+    assert_eq!(models(&codex, &env, Duration::from_millis(1500)).await, Err(format!("`{codex} debug models` didn't finish in 1.5 seconds")));
+    let started = std::fs::read_to_string(dir.path().join("started")).unwrap().trim().to_owned();
+    let runs = || mirage_core::os::command("kill").args(["-0", &started]).stderr(std::process::Stdio::null()).status().unwrap().success();
+    for _ in 0..500 {
+        if !runs() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("what the launcher started (pid {started}) runs on");
 }

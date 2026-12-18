@@ -59,13 +59,17 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mirage_gateway::clientenv::{self, Existing, codex_env};
 use mirage_gateway::{CodexSearch, Gateway, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
+use mirage_model::{ModelInfo, ModelList};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
@@ -186,6 +190,61 @@ impl CodexEngine {
 pub fn check_model(model: &str) -> Option<String> {
     let openais = matches!(resolve(model), Ok((Provider::OpenAi, _)));
     (!openais).then(|| format!("the Codex engine runs OpenAI models only, not '{model}'"))
+}
+
+/// The models this machine's Codex offers, for a picker: what `codex debug models` prints, read
+/// by [`catalogue`]. A turn of this engine runs on Codex's own sign-in and never on an API key,
+/// so Codex's list, not the API's `GET /v1/models`, says what a turn can run. `program` is Codex
+/// as the engine runs it (a name on `env`'s `PATH`, or a path), started from `env`, so the list
+/// is the one the user's sign-in gets. mirage reads no credential for it. Codex prints a file it
+/// keeps, and asks OpenAI for a newer one only once that file is old, so `wait` is how long a
+/// Codex that hangs is given before it is killed with everything it started.
+pub async fn models(program: &str, env: &HashMap<String, String>, wait: Duration) -> Result<ModelList, String> {
+    let Some(codex) = mirage_core::os::which(program, mirage_core::os::path_in(env)) else {
+        return Err(format!("no `{program}` on PATH"));
+    };
+    let mut command = mirage_core::os::command(&codex);
+    command.args(["debug", "models"]).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The program is often a launcher, so the group is what a wait that runs out kills.
+    let (child, _group) = mirage_core::os::spawn_group(command).map_err(|e| format!("can't start {program}: {e}"))?;
+    let Ok(output) = tokio::time::timeout(wait, child.wait_with_output()).await else {
+        return Err(format!("`{program} debug models` didn't finish in {} seconds", wait.as_secs_f32()));
+    };
+    let output = output.map_err(|e| format!("waiting for {program}: {e}"))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        let said = said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("no output");
+        return Err(format!("`{program} debug models` failed: {said}"));
+    }
+    catalogue(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Codex's model catalogue (`{"models": [...]}`, as `codex debug models` prints it) as a
+/// picker's list: the models Codex itself lists (`visibility` `list`; the hidden ones are its
+/// internal and retired models, which a typed slug still names), in the order Codex ranks them
+/// (`priority`), each under the name Codex shows for it.
+pub fn catalogue(printed: &str) -> Result<ModelList, String> {
+    #[derive(Deserialize)]
+    struct Catalogue {
+        models: Vec<Value>,
+    }
+    let catalogue = serde_json::from_str::<Catalogue>(printed).map_err(|e| format!("`codex debug models` printed something that isn't a model catalogue: {e}"))?;
+    // Each entry is read by the three fields this needs and for no more than its name: a field
+    // of another shape in a later Codex costs that field, never the list.
+    let mut entries: Vec<(f64, ModelInfo)> = catalogue
+        .models
+        .iter()
+        .filter(|entry| entry.get("visibility").and_then(Value::as_str).is_none_or(|shown| shown == "list"))
+        .filter_map(|entry| {
+            let slug = entry.get("slug").and_then(Value::as_str).filter(|slug| !slug.trim().is_empty())?;
+            let name = entry.get("display_name").and_then(Value::as_str).unwrap_or_default();
+            let rank = entry.get("priority").and_then(Value::as_f64).unwrap_or(f64::INFINITY);
+            Some((rank, ModelInfo::new(slug, name, None).of(Provider::OpenAi)))
+        })
+        .collect();
+    // A stable sort: models Codex gives no rank keep their place after the ranked ones.
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(ModelList::in_order(entries.into_iter().map(|(_, model)| model).collect()))
 }
 
 /// The user's own instructions file that Codex would add to every conversation, if there is

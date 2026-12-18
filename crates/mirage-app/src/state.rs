@@ -603,6 +603,7 @@ impl State {
                 crate::screens::chat::load_list(self);
                 // Fetched each time, so a new key or a newly released model shows without a restart.
                 crate::ui::model_picker::load(self);
+                crate::ui::model_picker::load_codex(self);
             }
             Screen::Connections => {
                 self.load_environments();

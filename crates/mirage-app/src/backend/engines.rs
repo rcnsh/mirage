@@ -60,7 +60,7 @@ impl Current {
 }
 
 /// One provider's models for the model picker: where the list came from, and the list or why
-/// there is none.
+/// there is none. Codex's own list of the models it runs is one too ([`ProviderModels::codex`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderModels {
     pub provider: Provider,
@@ -68,6 +68,16 @@ pub struct ProviderModels {
     /// there are none.
     pub source: String,
     pub list: Result<ModelList, NoList>,
+}
+
+impl ProviderModels {
+    /// Where Codex's list is said to come from.
+    pub const CODEX: &'static str = "Codex";
+
+    /// The models Codex offers, or why it listed none: OpenAI's, from Codex's own catalogue.
+    pub fn codex(list: Result<ModelList, NoList>) -> ProviderModels {
+        ProviderModels { provider: Provider::OpenAi, source: Self::CODEX.to_owned(), list }
+    }
 }
 
 /// Why a provider's models couldn't be listed.

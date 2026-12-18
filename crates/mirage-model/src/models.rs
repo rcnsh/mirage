@@ -98,10 +98,19 @@ impl ModelList {
         // Newest first; models with no date go last, by id descending, which puts a family's
         // higher version first (`opus-5-5`, `opus-5`, `opus-4-8`).
         models.sort_by(|a, b| b.created_at.is_some().cmp(&a.created_at.is_some()).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| b.id.cmp(&a.id)));
-        models.dedup_by(|a, b| a.id == b.id && a.provider == b.provider);
+        ModelList::in_order(models)
+    }
+
+    /// The models as a list that is already in the order it means: the first of each family leads, and the
+    /// rest follow as the older ones, both as given. For a catalogue that ranks its own models (Codex's),
+    /// where a date or an id would say less than the order does. A model named twice is kept once.
+    pub fn in_order(models: Vec<ModelInfo>) -> ModelList {
         let mut list = ModelList::default();
         let mut seen = Vec::new();
         for m in models {
+            if list.iter().any(|kept| kept.id == m.id && kept.provider == m.provider) {
+                continue;
+            }
             let family = (m.provider, m.family());
             if seen.contains(&family) {
                 list.older.push(m);
@@ -161,6 +170,16 @@ mod tests {
         let list = ModelList::new(vec![m("claude-opus-4-8", None), m("claude-opus-5-5", None), m("claude-opus-5", None)]);
         assert_eq!(list.latest.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-opus-5-5"]);
         assert_eq!(list.older.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-opus-5", "claude-opus-4-8"]);
+    }
+
+    #[test]
+    fn a_ranked_list_keeps_its_order() {
+        let gpt = |id: &str| m(id, None).of(Provider::OpenAi);
+        // Codex's order: by id alone `gpt-6.2-sol` would come before `gpt-6.2-astra`.
+        let list = ModelList::in_order(vec![gpt("gpt-6.3-astra"), gpt("gpt-6.2-astra"), gpt("gpt-6.2-sol"), gpt("gpt-6-luna"), gpt("gpt-6.2-sol"), gpt("gpt-5.6-luna")]);
+        let ids = |v: &[ModelInfo]| v.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&list.latest), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"]);
+        assert_eq!(ids(&list.older), ["gpt-6.2-astra", "gpt-5.6-luna"], "a model named twice is kept once");
     }
 
     #[test]

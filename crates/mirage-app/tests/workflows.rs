@@ -63,6 +63,7 @@ fn offline() -> Outside {
         web: Arc::new(|_| Arc::new(NoWeb)),
         claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
         codex: Arc::new(|_, _, _| Arc::new(NoClient)),
+        codex_models: Arc::new(|_| Box::pin(async { Err("a test has no Codex".to_owned()) })),
         listen: Listen::InProcess,
         credentials: rune::credentials::Credentials::memory(),
         login_item: Arc::new(MemoryLoginItem::default()),
@@ -83,12 +84,17 @@ struct App {
 
 impl App {
     /// The app at `size` on `settings` (the gateway doesn't start unless asked), on `screen`.
-    fn new(mut settings: Settings, size: (f32, f32), screen: Screen) -> App {
+    fn new(settings: Settings, size: (f32, f32), screen: Screen) -> App {
+        App::on(offline(), settings, size, screen)
+    }
+
+    /// The same, with the engine on `outside`.
+    fn on(outside: Outside, mut settings: Settings, size: (f32, f32), screen: Screen) -> App {
         let home = tempfile::tempdir().unwrap();
         settings.gateway.start_on_open = false;
         settings.web.record = false;
         let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings) };
-        let backend = Backend::start(options, offline()).unwrap();
+        let backend = Backend::start(options, outside).unwrap();
         assert!(backend.wait_started(std::time::Duration::from_secs(10)), "startup didn't finish");
         let inbox: Arc<Mutex<Vec<Update>>> = Arc::default();
         let sink = inbox.clone();
@@ -1084,6 +1090,132 @@ fn the_model_list_comes_from_the_engines_outside_not_the_environment() {
     app.act(|s| s.enter(Screen::Settings));
     app.run_all();
     assert!(unlisted(&app), "Settings shows the same");
+}
+
+/// Codex's models, as a stand-in the test answers for: how often it was asked, and what it says.
+#[derive(Clone, Default)]
+struct FakeCodexModels {
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+    /// What it lists, or `None` for a machine with no Codex.
+    lists: Arc<Mutex<Option<Vec<&'static str>>>>,
+}
+
+impl FakeCodexModels {
+    fn outside(&self) -> Outside {
+        let codex = self.clone();
+        let codex_models: mirage_app::backend::outside::CodexModels = Arc::new(move |_| {
+            codex.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let listed = codex.lists.lock().unwrap().clone();
+            Box::pin(async move {
+                let models = listed.ok_or_else(|| "no `codex` on PATH".to_owned())?;
+                Ok(mirage_model::ModelList::in_order(models.into_iter().map(|id| mirage_model::ModelInfo::new(id, "", None).of(mirage_model::Provider::OpenAi)).collect()))
+            })
+        });
+        Outside { codex_models, ..offline() }
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn list(&self, models: Option<&[&'static str]>) {
+        *self.lists.lock().unwrap() = models.map(<[_]>::to_vec);
+    }
+}
+
+/// Codex is asked for its models where its list shows and by nothing else, one asking at a time:
+/// each is a `codex` process, and a Codex that hangs holds one for its whole wait.
+#[test]
+fn codex_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
+    use mirage_app::ui::model_picker;
+    let codex = FakeCodexModels::default();
+    codex.list(Some(&["gpt-6.3-astra", "gpt-6-luna"]));
+    let mut app = App::on(codex.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
+    assert_eq!(codex.asked(), 1, "opening Chat asks");
+    assert_eq!(app.rt.state.models.codex.as_ref().map(|c| c.list.as_ref().map(|l| l.len()).map_err(|e| e.why().to_owned())), Some(Ok(2)));
+    // Asked again while the first asking waits: it isn't started twice.
+    app.act(|s| s.enter(Screen::Chat));
+    let waiting = app.held.len();
+    app.act(|s| s.enter(Screen::Chat));
+    app.act(model_picker::load_codex);
+    assert_eq!(app.held.len(), waiting + 2, "the chat list and the providers' lists again, and no second asking of Codex");
+    app.run_all();
+    assert_eq!(codex.asked(), 2);
+    assert!(!app.rt.state.models.codex_loading);
+    // The providers' lists asked again (a failed one retried, a key saved), Settings and the Run
+    // sheet opened: none of them runs Codex.
+    app.act(model_picker::load);
+    app.act(model_picker::reload);
+    app.act(model_picker::ensure);
+    app.act(|s| s.enter(Screen::Settings));
+    app.act(|s| mirage_app::screens::run_sheet::open(s, None));
+    for _ in 0..30 {
+        app.act(|s| {
+            s.on_tick();
+        });
+    }
+    app.run_all();
+    assert_eq!(codex.asked(), 2);
+}
+
+/// The new chat's model is one its engine can run however the dialog got there: a list that
+/// landed while it was closed, a slug cleared after the engine changed. And a slug the person
+/// typed for a model Codex runs but doesn't list stays through every refresh.
+#[test]
+fn a_new_chats_model_is_one_its_engine_runs_and_a_typed_one_stays() {
+    use rune::{Key, KeyEvent, Mods};
+    let codex = FakeCodexModels::default();
+    let mut app = App::on(codex.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
+    // No Codex yet: the dialog on Codex keeps the model it had, there being none to offer.
+    app.click("chat-new");
+    app.click("new-engine/segment2");
+    app.run_all();
+    assert_eq!(codex.asked(), 2, "picking Codex asks again where it listed nothing");
+    assert_eq!(app.rt.state.chat.new_model.model, "sonnet-5-5");
+    app.click("new-chat-cancel");
+    // Codex is installed, and its list lands while the dialog is closed.
+    codex.list(Some(&["gpt-6.3-astra", "gpt-6-luna"]));
+    app.act(|s| s.enter(Screen::Settings));
+    app.act(|s| s.enter(Screen::Chat));
+    app.run_all();
+    app.click("chat-new");
+    assert_eq!((app.rt.state.chat.new_engine, app.rt.state.chat.new_model.model.as_str()), (chat::ChatEngine::Codex, "gpt-6.3-astra"), "the dialog opens on a model Codex runs");
+
+    // Typing a slug: one Codex runs and doesn't list stays, through a refresh and a reopening.
+    let type_slug = |app: &mut App, slug: &str| {
+        app.click("new-model-trigger");
+        app.click("new-model-option-+custom");
+        app.act(|s| s.chat.new_model.custom = Some(rune::TextEdit::new("")));
+        app.click("new-model");
+        for ch in slug.chars() {
+            app.rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+            app.rt.frame(0.0);
+        }
+        app.click("new-model-list");
+    };
+    type_slug(&mut app, "gpt-reserve");
+    assert_eq!(app.rt.state.chat.new_model.model, "gpt-reserve");
+    app.click("new-chat-cancel");
+    app.act(|s| s.enter(Screen::Chat));
+    app.act(chat::open_new);
+    app.run_all();
+    assert_eq!(app.rt.state.chat.new_model.model, "gpt-reserve", "a refresh landing leaves what the person typed");
+    // A typed slug of a provider the engine doesn't run goes when the engine changes: Start would refuse it.
+    app.click("new-engine/segment1");
+    assert_eq!(app.rt.state.chat.new_model.model, "gpt-reserve", "Claude Code has no list here to offer another from");
+    app.click("new-engine/segment2");
+
+    // The engine changed under a slug being typed, and the field was then cleared: the model
+    // from before the change doesn't come back.
+    app.click("new-engine/segment0");
+    app.act(|s| s.chat.new_model = mirage_app::ui::model_picker::ModelChoice::new("sonnet-5-5"));
+    app.click("new-model-trigger");
+    app.click("new-model-option-+custom");
+    app.click("new-engine/segment2");
+    assert_eq!(app.rt.state.chat.new_model.slug(), "sonnet-5-5", "a slug being typed is left alone");
+    app.act(|s| s.chat.new_model.custom = Some(rune::TextEdit::new("")));
+    app.click("new-model-list");
+    assert_eq!(app.rt.state.chat.new_model.model, "gpt-6.3-astra");
 }
 
 #[test]

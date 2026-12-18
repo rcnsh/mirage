@@ -60,6 +60,7 @@ const PLANTED: &str = "https://www.gutenberg.org/ebooks/79914";
 
 fn base(s: &mut State, screen: Screen) {
     s.models.list = Some(Ok(models()));
+    s.models.codex = Some(codex_models());
     s.bridge = None;
     s.gw = GatewayInfo { phase: Phase::Running, armed: 1, upstream: "https://api.anthropic.com".into(), ..GatewayInfo::starting(8790, Some(8791)) };
     s.mirage_command = "mirage".into();
@@ -290,6 +291,20 @@ fn models() -> Vec<ProviderModels> {
         ProviderModels { provider: Provider::Anthropic, source: "your Claude subscription".into(), list: Ok(anthropic) },
         ProviderModels { provider: Provider::OpenAi, source: "your OpenAI API key".into(), list: Ok(openai) },
     ]
+}
+
+/// The models Codex offers, in the order its catalogue ranks them.
+fn codex_models() -> ProviderModels {
+    use mirage_model::{ModelInfo, ModelList, Provider};
+    let gpt = |id: &str, name: &str| ModelInfo::new(id, name, None).of(Provider::OpenAi);
+    ProviderModels::codex(Ok(ModelList::in_order(vec![
+        gpt("gpt-6.3-astra", "GPT-6.3-Astra"),
+        gpt("gpt-6.2-astra", "GPT-6.2-Astra"),
+        gpt("gpt-6.2-sol", "GPT-6.2-Sol"),
+        gpt("gpt-6.1-terra", "GPT-6.1 Terra"),
+        gpt("gpt-6-luna", "GPT-6-Luna"),
+        gpt("gpt-5.6-luna", "GPT-5.6-Luna"),
+    ])))
 }
 
 /// The New chat dialog.

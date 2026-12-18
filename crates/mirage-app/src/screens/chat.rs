@@ -19,7 +19,7 @@ use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, copy};
 use crate::ui::list_detail::{Item, ListDetail};
-use crate::ui::model_picker;
+use crate::ui::model_picker::{self, Offer};
 use crate::ui::scores;
 use crate::ui::transcript::{self, Entry, Folds, Speaker};
 use mirage_model::names;
@@ -326,6 +326,42 @@ impl Choice for ChatEngine {
     }
 }
 
+impl ChatEngine {
+    /// Whose models a chat on this engine is picked from: the ones mirage calls for a direct
+    /// chat, and for a client's the ones that client runs.
+    pub fn offer(self) -> Offer {
+        match self {
+            ChatEngine::Direct => Offer::Apis,
+            ChatEngine::ClaudeCode => Offer::Claude,
+            ChatEngine::Codex => Offer::Codex,
+        }
+    }
+}
+
+/// Picks the engine a new chat runs. The model list is the engine's from here on, so a model the
+/// engine can't run gives way to one it lists: a Claude model can't stay picked for Codex.
+pub fn pick_engine(s: &mut State, engine: ChatEngine) {
+    s.chat.new_engine = engine;
+    s.chat.new_error = None;
+    // Asked again where it listed nothing: Codex may have been installed, or signed in, since.
+    if engine == ChatEngine::Codex && s.models.codex_failed() {
+        model_picker::load_codex(s);
+    }
+    fit_new_model(s);
+}
+
+/// Keeps the new chat's model one its engine can run ([`model_picker::fit`]). It runs whenever
+/// the engine, the model or a list changes, the dialog open or not, so the dialog never opens on
+/// a pair made while a list was missing.
+pub fn fit_new_model(s: &mut State) {
+    model_picker::fit(&s.models, s.chat.new_engine.offer(), &mut s.chat.new_model);
+}
+
+/// A list of models landed.
+pub fn models_landed(s: &mut State) {
+    fit_new_model(s);
+}
+
 pub fn create(s: &mut State) {
     let Some(name) = s.chat.new_environment.clone() else {
         s.chat.new_error = Some("pick an environment".into());
@@ -451,6 +487,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 pub fn open_new(s: &mut State) {
     s.chat.new_error = None;
     s.chat.new_open = true;
+    // Codex's list is asked for with the Chat screen; a dialog opened before it answered asks.
+    if s.models.codex.is_none() {
+        model_picker::load_codex(s);
+    }
+    fit_new_model(s);
 }
 
 /// A chat's right-click menu. `None` once it has left the list.
@@ -498,7 +539,7 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     rune::el()
 }
 
-/// The New chat dialog: environment, model, engine and starting web.
+/// The New chat dialog: the engine, the model (from the ones that engine runs), the environment and its starting web.
 fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     // The selects open over the dialog, so they draw into a layer above it.
     let mut popups = Vec::new();
@@ -512,18 +553,20 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .appearance(rune_kit::SelectAppearance::Field)
         .fill()
         .build(k, &mut popups);
-    let model = model_picker::field(s, k, &mut popups, "new-model", "Model", &s.chat.new_model, |s| Some(&mut s.chat.new_model), model_picker::nothing, model_picker::nothing);
+    let model = model_picker::field(s, k, &mut popups, "new-model", "Model", &s.chat.new_model, s.chat.new_engine.offer(), |s| Some(&mut s.chat.new_model), fit_new_model, model_picker::nothing);
     let mut form = col()
         .key("new-chat")
         .w_full()
         .gap(10.0)
-        .child(ui::field(k, "Environment", environment))
-        .child(ui::field(k, "Model", model))
+        // The engine comes before the model, since it decides which models there are to pick,
+        // and the two lead: the model's list is long, and opens downward over the fields below.
         .child(ui::field(
             k,
             "Engine",
-            choice::segmented(s.chat.new_engine).label("Engine").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_engine = ChatEngine::at(i)).build(k).key("new-engine"),
+            choice::segmented(s.chat.new_engine).label("Engine").width(None).on_pick(|s: &mut State, i, _: &mut Tx| pick_engine(s, ChatEngine::at(i))).build(k).key("new-engine"),
         ))
+        .child(ui::field(k, "Model", model))
+        .child(ui::field(k, "Environment", environment))
         .child(ui::field(
             k,
             "Starting web",

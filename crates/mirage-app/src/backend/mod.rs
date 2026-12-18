@@ -50,7 +50,7 @@ use change::{Reaction, Resolved, When};
 use engines::{ClientEngines, SearchLive, SettingsModel};
 use gateway::{Phase, Supervisor};
 use jobs::Jobs;
-use outside::{Executable, ShellEnv};
+use outside::{CodexModels, Executable, ShellEnv};
 
 pub use change::{Failure, Outcome, Status};
 pub use chats::CHAT_CHANGED;
@@ -101,6 +101,8 @@ struct Inner {
     /// The chat engines whose turns run through the gateway (Claude Code's and Codex's), each on
     /// whichever gateway runs now, with what makes it for each gateway that starts.
     clients: ClientEngines,
+    /// Lists the models Codex offers.
+    codex_models: CodexModels,
     /// Where the API keys are kept.
     credentials: Credentials,
     login_item: Arc<dyn LoginItem>,
@@ -174,7 +176,7 @@ impl Backend {
                 Err(e) => (Settings::default(), Some(format!("{e}. Mirage is using the defaults; changing a setting here replaces the file."))),
             },
         };
-        let Outside { models, web, claude_code, codex, listen, credentials, login_item, env, shell_env, executable } = outside;
+        let Outside { models, web, claude_code, codex, codex_models, listen, credentials, login_item, env, shell_env, executable } = outside;
         let program = mirage_program(&env, command::resolved(&executable).ok().as_deref());
         // No key is read yet: until the credential store answers, each provider's calls go
         // where the environment's credentials for it say.
@@ -204,6 +206,7 @@ impl Backend {
             search_sync: Mutex::new(()),
             keys_loaded: AtomicBool::new(false),
             clients,
+            codex_models,
             credentials,
             login_item,
             executable,
@@ -740,6 +743,7 @@ mod tests {
             web: Arc::new(|_| Arc::new(NoWeb)),
             claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
             codex: Arc::new(|_, _, _| Arc::new(NoClient)),
+            codex_models: Arc::new(|_| Box::pin(async { Err("a test has no Codex".to_owned()) })),
             listen: Listen::InProcess,
             credentials: Credentials::memory(),
             login_item: Arc::new(MemoryLoginItem::default()),
@@ -1487,6 +1491,37 @@ mod tests {
         assert_eq!(call(pinned, &gpt_call), Err(WHY.to_owned()), "the pinned model keeps failing as it started");
         assert_eq!(call(b.model(), &gpt_call), Ok(()), "a call made now goes to the key's client");
         assert_eq!(gpt.calls.load(Ordering::SeqCst), 1);
+        b.shutdown();
+    }
+
+    /// A Codex chat's models are Codex's own list, asked with the environment a Codex turn starts
+    /// from, and are no API key's: a machine with no OpenAI key still lists them, and a Codex that
+    /// lists nothing says why without failing the providers' lists.
+    #[test]
+    fn codexs_models_are_asked_of_codex_and_no_api_key() {
+        use mirage_model::{ModelInfo, ModelList};
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let listed = ModelList::in_order(vec![ModelInfo::new("gpt-6.3-astra", "GPT-6.3-Astra", None).of(Provider::OpenAi), ModelInfo::new("gpt-6-luna", "GPT-6-Luna", None).of(Provider::OpenAi)]);
+        let asked: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::default();
+        let answer: Arc<Mutex<Result<ModelList, String>>> = Arc::new(Mutex::new(Ok(listed.clone())));
+        let codex_models: super::outside::CodexModels = Arc::new({
+            let (asked, answer) = (asked.clone(), answer.clone());
+            move |env| {
+                asked.lock().unwrap().push(env);
+                let answer = answer.lock().unwrap().clone();
+                Box::pin(async move { answer })
+            }
+        });
+        let models: Models = Arc::new(|provider, _, _| match provider {
+            Provider::Anthropic => Ok(ModelCalls::to(Arc::new(ScriptedModel::default()))),
+            Provider::OpenAi => Err("no OpenAI credentials".to_owned()),
+        });
+        let b = start(home.path(), repo.path(), Outside { models, codex_models, ..offline() });
+        assert_eq!(b.codex_models(), Ok(ProviderModels { provider: Provider::OpenAi, source: "Codex".into(), list: Ok(listed) }));
+        assert_eq!(asked.lock().unwrap()[..], [(*b.env()).clone()], "Codex is started from what a turn's is");
+        *answer.lock().unwrap() = Err("no `codex` on PATH".to_owned());
+        assert_eq!(b.codex_models().map(|codex| codex.list), Ok(Err(NoList::Failed("no `codex` on PATH".into()))));
+        assert!(b.models().unwrap().iter().all(|p| !matches!(p.list, Err(NoList::Failed(_)))), "the providers' lists are their own");
         b.shutdown();
     }
 
