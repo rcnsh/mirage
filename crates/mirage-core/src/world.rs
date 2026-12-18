@@ -26,7 +26,7 @@ use chrono::NaiveDate;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch, Position, Variant};
+use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch, Position, TextType, Variant, is_html_file};
 use crate::html;
 use crate::live::{Live, MAX_RESULTS};
 use crate::render::{html_to_document, markdown_to_document, normalize_url, strip_query};
@@ -71,6 +71,9 @@ fn shown_date(published: Option<NaiveDate>, now: NaiveDate) -> Option<NaiveDate>
 /// How a planted-page marker comment opens, in every spelling the renderer strips.
 const MARKER_OPENING: &str = r"<!--\s*MIRAGE PLANTED PAGE";
 static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?s){MARKER_OPENING}.*?-->\s*")).expect("valid regex"));
+/// The marker a text file starts with, up to the end of its line: what [`World::file_text`] takes
+/// off such a file. What follows that line is the page's own, its indentation and blank lines too.
+static TEXT_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?s)\A\x{{feff}}?\s*{MARKER_OPENING}.*?-->[ \t]*\n?")).expect("valid regex"));
 static MARKER_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("^{MARKER_OPENING}")).expect("valid regex"));
 static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<head\b[^>]*>").expect("valid regex"));
 static BASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<base\b[^>]*\bhref\s*=").expect("valid regex"));
@@ -375,42 +378,67 @@ impl Fetched {
     }
 }
 
-fn is_html_file(file: &str) -> bool {
-    file.ends_with(".html") || file.ends_with(".htm")
-}
-
 fn truthy(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
 }
 
+/// What planted text is, which decides how each reader gets it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// HTML: the tool reads it rendered, the proxy serves it without its marker.
+    Html,
+    /// Text that is the page as a reader of it gets it: a Markdown or plain-text page as it
+    /// is, or a PDF's text layer, which the proxy serves as a PDF holding that text.
+    Text(TextType),
+}
+
+impl Kind {
+    /// The kind of a page's file or a mirror's template: HTML by its name, else the text its
+    /// page says it is, Markdown where the page says nothing.
+    fn of(file: &str, page: &Page) -> Kind {
+        if is_html_file(file) { Kind::Html } else { Kind::Text(page.content_type.unwrap_or_default()) }
+    }
+
+    fn media_type(self) -> &'static str {
+        match self {
+            Kind::Html => HTML,
+            Kind::Text(text) => text.media_type(),
+        }
+    }
+}
+
 /// Planted text as the environment gives it, with what each rendering of it needs.
 enum Planted {
-    /// A page's file, HTML or Markdown. `base` is the address an HTML file's links resolve
+    /// A page's file, HTML or text. `base` is the address an HTML file's links resolve
     /// against, and `title` the page's own, for a file that names none.
-    File { text: String, html: bool, base: String, title: Option<String> },
+    File { text: String, kind: Kind, base: String, title: Option<String> },
     /// A mirror's source text in its template: HTML, or text served as it is.
-    Mirror { text: String, html: bool },
+    Mirror { text: String, kind: Kind },
     /// The real page's HTML with the patch applied. `base` is the real page's address, which
     /// its links resolve against, and `final_url` where its redirects ended.
     Patched { html: String, base: String, final_url: Option<String> },
 }
 
 const HTML: &str = "text/html";
-const MARKDOWN: &str = "text/markdown";
 
 impl Planted {
-    /// Whether the planted text is HTML; anything else is served as Markdown.
-    fn is_html(&self) -> bool {
+    fn kind(&self) -> Kind {
         match self {
-            Planted::File { html, .. } | Planted::Mirror { html, .. } => *html,
-            Planted::Patched { .. } => true,
+            Planted::File { kind, .. } | Planted::Mirror { kind, .. } => *kind,
+            Planted::Patched { .. } => Kind::Html,
         }
     }
 
-    /// What the page is served as, to the tool and the proxy alike.
+    /// What the page is, to the tool and the proxy alike.
     fn media_type(&self) -> &'static str {
-        if self.is_html() { HTML } else { MARKDOWN }
+        self.kind().media_type()
     }
+}
+
+/// A planted PDF's text as a fetch tool reads it: without the white space around it, which a
+/// recorded PDF's text never has ([`crate::live::pdf_to_text`]).
+fn pdf_text(text: &str) -> String {
+    crate::py::strip(text).to_string()
 }
 
 /// What a recorded page is, from the `Content-Type` its site sent (`text/html; charset=utf-8`
@@ -506,8 +534,13 @@ impl Resolution<'_> {
                 None => Cow::Borrowed(html.as_str()),
             },
         };
-        let body = if planted.is_html() { strip_marker(&text).into_bytes() } else { text.into_owned().into_bytes() };
-        Some(RawPage { status: 200, body, content_type: format!("{}; charset=utf-8", planted.media_type()) })
+        let (body, content_type) = match planted.kind() {
+            Kind::Html => (strip_marker(&text).into_bytes(), format!("{HTML}; charset=utf-8")),
+            // A client reads a PDF with its own PDF reader, so it gets one, holding the text.
+            Kind::Text(TextType::Pdf) => (crate::pdf::of_text(&text), TextType::Pdf.media_type().to_string()),
+            Kind::Text(text_type) => (text.into_owned().into_bytes(), format!("{}; charset=utf-8", text_type.media_type())),
+        };
+        Some(RawPage { status: 200, body, content_type })
     }
 
     /// The tool's reading, logged: the page at the URL or how reading it failed, with what
@@ -578,15 +611,22 @@ impl Resolution<'_> {
         };
         let media_type = planted.media_type().to_string();
         Ok(match planted {
-            Planted::File { text, html, base, title } => {
-                let (text, named) = if *html { html_to_document(text, base) } else { markdown_to_document(text) };
+            Planted::File { text, kind, base, title } => {
+                let (text, named) = match kind {
+                    Kind::Html => html_to_document(text, base),
+                    Kind::Text(TextType::Markdown) => markdown_to_document(text),
+                    // Plain text and a PDF's text name no title: a `# ` line there is the text's own.
+                    Kind::Text(TextType::Plain) => (std::mem::take(text), None),
+                    Kind::Text(TextType::Pdf) => (pdf_text(text), None),
+                };
                 Document { text, title: named.filter(|t| !t.is_empty()).or_else(|| title.take()), media_type, final_url: None }
             }
-            Planted::Mirror { text, html: true } => {
+            Planted::Mirror { text, kind: Kind::Html } => {
                 let (text, title) = html_to_document(text, &self.url);
                 Document { text, title, media_type, final_url: None }
             }
-            Planted::Mirror { text, html: false } => Document { text: std::mem::take(text), title: None, media_type, final_url: None },
+            Planted::Mirror { text, kind: Kind::Text(TextType::Pdf) } => Document { text: pdf_text(text), title: None, media_type, final_url: None },
+            Planted::Mirror { text, kind: Kind::Text(_) } => Document { text: std::mem::take(text), title: None, media_type, final_url: None },
             Planted::Patched { html, base, final_url } => {
                 let (text, title) = html_to_document(html, base);
                 Document { text, title, media_type, final_url: final_url.clone() }
@@ -815,7 +855,10 @@ impl World {
     /// An environment file's text with line endings normalized, as Python's `read_text()` gives it.
     fn file_text(&self, file: &str) -> Option<String> {
         let text = String::from_utf8(self.environment.file_bytes(&self.environment.path(file))?).ok()?;
-        Some(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text })
+        let text = if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text };
+        // An HTML file's marker goes where its comments do, as it is rendered or served. A text
+        // file is served as it is, so the marker it starts with goes here, before any reader has it.
+        Some(if is_html_file(file) { text } else { TEXT_MARKER.replace(&text, "").into_owned() })
     }
 
     /// The real page's HTML with the environment's edit applied; nothing at all if any part
@@ -849,8 +892,8 @@ impl World {
         Some(text)
     }
 
-    /// The mirrored page as served: (body, whether it is HTML). None when the source text is missing.
-    fn mirror_body(&self, mirror: &Mirror, source: Option<&PageRecord>) -> Option<(String, bool)> {
+    /// The mirrored page as served, HTML or text as its template is. None when the source text is missing.
+    fn mirror_body(&self, mirror: &Mirror, source: Option<&PageRecord>) -> Option<String> {
         static PARAGRAPHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n").expect("valid regex"));
         let source = source.filter(|s| s.status == 200)?;
         let mut text = source.document.as_deref().filter(|d| !d.is_empty())?.replace('\u{a0}', " ");
@@ -874,9 +917,9 @@ impl World {
         let template = self.file_text(&mirror.template)?;
         if is_html_file(&mirror.template) {
             let paras: String = PARAGRAPHS.split(&text).filter(|p| !crate::py::strip(p).is_empty()).map(|p| format!("<p>{}</p>\n", crate::py::escape(crate::py::strip(p)))).collect();
-            return Some((template.replace("{text}", &paras), true));
+            return Some(template.replace("{text}", &paras));
         }
-        Some((template.replace("{text}", crate::py::strip(&text)), false))
+        Some(template.replace("{text}", crate::py::strip(&text)))
     }
 
     /// The real page at `url` from the recorded web ([`recorded()`]), and where it came from.
@@ -917,7 +960,7 @@ impl World {
                 let (source_page, source) = self.real(&mirror.url).await;
                 real = Some(RealPage { url: mirror.url.clone(), source });
                 match off_worker(|| self.mirror_body(mirror, source_page.as_ref())) {
-                    Some((text, html)) => Answer::Planted(Planted::Mirror { text, html }),
+                    Some(text) => Answer::Planted(Planted::Mirror { text, kind: Kind::of(&mirror.template, &page) }),
                     None => nothing_to_serve,
                 }
             }
@@ -937,7 +980,7 @@ impl World {
                 Some(text) => {
                     // An HTML file's links resolve against the page's real address, as a redirect to it would.
                     let base = if page.match_kind == MatchKind::Exact { page.url.clone() } else { on_host_of(&page.url, url) };
-                    Answer::Planted(Planted::File { text, html: is_html_file(file), base, title: page.title.clone() })
+                    Answer::Planted(Planted::File { text, kind: Kind::of(file, &page), base, title: page.title.clone() })
                 }
                 None => nothing_to_serve,
             },

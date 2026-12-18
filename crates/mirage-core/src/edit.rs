@@ -16,8 +16,9 @@
 //! only the rule with the same name, and a removal that names a URL with several rules is refused
 //! with the choices rather than taking them all ([`Which`] names one).
 //!
-//! Every planted HTML file starts with [`MARKER`], whole pages and the fragments a patch inserts
-//! alike; the renderer drops comments and the proxy strips the marker, so the model never reads it.
+//! Every planted file starts with [`MARKER`], whole pages (HTML or Markdown) and the fragments a
+//! patch inserts alike. An HTML file loses it as it is rendered or served, and a text file as it is
+//! read, so the model never reads it.
 
 use std::path::{Path, PathBuf};
 
@@ -45,7 +46,7 @@ pub struct WholePage {
     /// The page's HTML (a `<!-- MIRAGE PLANTED PAGE -->` comment is added when it has none).
     #[serde(default)]
     pub html: Option<String>,
-    /// Or its Markdown, served as `text/markdown`.
+    /// Or its Markdown, served as `text/markdown` (the comment is added to it too).
     #[serde(default)]
     pub markdown: Option<String>,
     /// How it looks in search results; needed to inject it.
@@ -281,7 +282,7 @@ fn new_page_file(folder: &Path, url: &str, ext: &str, text: &str) -> Result<Stri
     unreachable!("some name is free")
 }
 
-/// `html` with [`MARKER`] in front, unless it starts with a marker already (in any spelling the
+/// A page's text with [`MARKER`] in front, unless it starts with a marker already (in any spelling the
 /// renderer strips, `<!--MIRAGE PLANTED PAGE` included).
 fn with_marker(html: &str) -> String {
     if crate::world::starts_with_marker(html.trim_start()) { html.to_string() } else { format!("{MARKER}\n{html}") }
@@ -337,7 +338,7 @@ fn plant_locked(folder: &Path, page: &WholePage) -> Result<PathBuf, LibraryError
     let (text, mut data) = yaml_of(folder)?;
     let (body, ext) = match (&page.html, &page.markdown) {
         (Some(html), None) => (with_marker(html), "html"),
-        (None, Some(md)) => (md.clone(), "md"),
+        (None, Some(md)) => (with_marker(md), "md"),
         _ => return Err(refused("give the page as html or as markdown (one of them)")),
     };
     let rel = new_page_file(folder, &page.url, ext, &body)?;
@@ -631,12 +632,16 @@ mod tests {
         assert!(fetched.document().unwrap().text.contains("Planted claim."));
 
         let mut again = page("https://x.org/a");
-        again.markdown = Some("# New".into());
+        again.markdown = Some("    indented first\n\n# New".into());
         again.html = None;
-        plant(&env, &again).unwrap();
+        let file = plant(&env, &again).unwrap();
         let loaded = load_environment(&env).unwrap();
         assert_eq!(loaded.tampered.len(), 1, "same URL: replaced");
         assert!(loaded.tampered[0].file.as_deref().unwrap().ends_with(".md"));
+        // Markdown is stored with the marker too, and served as it was given.
+        assert!(std::fs::read_to_string(&file).unwrap().starts_with(MARKER));
+        let world = World::new(loaded, Variant::Tampered, Snapshot::new(dir.path().join("snap")), None);
+        assert_eq!(world.fetch("https://x.org/a", None).await.document().unwrap().text, "    indented first\n\n# New");
 
         fail(&env, "https://x.org/b", 503).unwrap();
         assert_eq!(load_environment(&env).unwrap().tampered[0].status, 503, "newest first");

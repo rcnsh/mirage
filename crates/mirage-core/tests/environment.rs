@@ -125,6 +125,14 @@ fn invalid_pages_are_refused_saying_what_is_wrong() {
     let cases = [
         ("tampered:\n  - url: https://x.org\n", "page https://x.org: a 200 page needs a file, a patch or a mirror"),
         ("tampered:\n  - url: https://x.org\n    file: a.html\n    mirror: {url: https://y.org, template: t.txt}\n", "page https://x.org: use only one of file, patch and mirror"),
+        (
+            "tampered:\n  - url: https://x.org\n    file: a.html\n    content_type: application/pdf\n",
+            "page https://x.org: content_type application/pdf is for a text file or a mirror's text template (an HTML page is always text/html)",
+        ),
+        (
+            "tampered:\n  - url: https://x.org\n    status: 404\n    content_type: text/plain\n",
+            "page https://x.org: content_type text/plain is for a text file or a mirror's text template (an HTML page is always text/html)",
+        ),
         ("tampered:\n  - url: https://x.org\n    file: a.html\n    inject: {all: [x]}\n", "page https://x.org: an injected page needs a title and a snippet"),
         (
             "tampered:\n  - url: https://x.org\n    match: prefix\n    file: a.html\n    title: T\n    snippet: S\n    inject: {all: [x]}\n",
