@@ -67,6 +67,10 @@ pub struct ClientList {
     pub list: Option<ProviderModels>,
     /// The client is being asked.
     pub loading: bool,
+    /// It was asked again while being asked: the list on its way may be from before whatever
+    /// prompted that (the login shell's environment arriving), so it is asked once more when
+    /// that list lands.
+    pub again: bool,
 }
 
 impl ClientList {
@@ -231,22 +235,32 @@ pub fn load(s: &mut State) {
     );
 }
 
-/// Asks `client` for its models, unless it is being asked already: one answer is as good as the
-/// next, and each asking runs the client's program, which one that hangs holds for its whole
-/// wait. A client is asked where its list shows (the Chat screen, a new chat on it) and by
-/// nothing else, so the providers' lists failing, a key changing or another screen's picker never
-/// starts it.
+/// Asks `client` for its models, one asking at a time: each runs the client's program, which
+/// one that hangs holds for its whole wait. Asked while it is being asked, it is asked once more
+/// when that list lands, since that list may be from before the reason for asking again (the
+/// environment its turns start from is the login shell's, which arrives after the window). A
+/// client is asked where its list shows (the Chat screen, a new chat on it) and by nothing else,
+/// so the providers' lists failing, a key changing or another screen's picker never starts it.
 pub fn load_client(s: &mut State, client: ChatClient) {
-    if s.models.client(client).loading || s.bridge.is_none() {
+    if s.bridge.is_none() {
         return;
     }
-    s.models.client_mut(client).loading = true;
+    let asked = s.models.client_mut(client);
+    if asked.loading {
+        asked.again = true;
+        return;
+    }
+    asked.loading = true;
     s.net(
         move |b| b.client_models(client),
         move |s, _, r| {
             let landed = r.unwrap_or_else(|e| ProviderModels::of(client, Err(NoList::Failed(e))));
-            *s.models.client_mut(client) = ClientList { list: Some(landed), loading: false };
+            let again = s.models.client(client).again;
+            *s.models.client_mut(client) = ClientList { list: Some(landed), loading: false, again: false };
             crate::screens::chat::models_landed(s);
+            if again {
+                load_client(s, client);
+            }
         },
     );
 }

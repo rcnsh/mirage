@@ -1138,15 +1138,17 @@ fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
     assert_eq!(asked(&clients), [1, 1], "opening Chat asks each");
     let listed = |app: &App, client: ChatClient| app.rt.state.models.client(client).list.as_ref().map(|c| c.list.as_ref().map(|l| l.len()).map_err(|e| e.why().to_owned()));
     assert_eq!((listed(&app, ChatClient::Codex), listed(&app, ChatClient::ClaudeCode)), (Some(Ok(2)), Some(Ok(1))));
-    // Asked again while the first asking waits: it isn't started twice.
+    // Asked again while the first asking waits: it isn't started twice. It is asked once more
+    // when the first answers, however often it was asked meanwhile, since that answer may be
+    // from before the reason for asking again (the login shell's environment arriving).
     app.act(|s| s.enter(Screen::Chat));
     let waiting = app.held.len();
     app.act(|s| s.enter(Screen::Chat));
     app.act(|s| model_picker::load_client(s, ChatClient::Codex));
     assert_eq!(app.held.len(), waiting + 2, "the chat list and the providers' lists again, and no second asking of a client");
     app.run_all();
-    assert_eq!(asked(&clients), [2, 2]);
-    assert!(ChatClient::ALL.iter().all(|client| !app.rt.state.models.client(*client).loading));
+    assert_eq!(asked(&clients), [3, 3]);
+    assert!(ChatClient::ALL.iter().all(|client| !app.rt.state.models.client(*client).loading && !app.rt.state.models.client(*client).again));
     // The providers' lists asked again (a failed one retried, a key saved), Settings and the Run
     // sheet opened: none of them runs a client.
     app.act(model_picker::load);
@@ -1160,7 +1162,7 @@ fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
         });
     }
     app.run_all();
-    assert_eq!(asked(&clients), [2, 2]);
+    assert_eq!(asked(&clients), [3, 3]);
 }
 
 /// A Claude Code chat needs no Anthropic credentials of mirage's: with no key saved and none in
