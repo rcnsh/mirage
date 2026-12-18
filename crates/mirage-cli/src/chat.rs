@@ -15,6 +15,7 @@ use mirage_chat::{
     ChatEvent, ChatService, ChatStore, ClaudeCodeEngine, CodexEngine, DirectEngine, Engine, Harness, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError,
 };
 use mirage_core::{Live, VARIANTS};
+use mirage_eval::judges::JudgeWith;
 use mirage_gateway::home::{default_openai_upstream, default_upstream, mirage_home, new_token, process_env};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ScoreValue;
@@ -379,9 +380,19 @@ pub fn show(chats: &Chats, chat_id: &str) -> CliResult {
     Ok(())
 }
 
-/// `mirage chat export`: the chat as an Inspect log, one sample per branch, judged unless `judge` is `none`.
-pub async fn export(chats: &Chats, chat_id: &str, judge: &str, leaves: &[String], log_dir: &Path) -> CliResult {
-    let judge = (judge != "none").then_some(Judge { model: chats.model.as_ref(), name: judge });
+/// `mirage chat export`: the chat as an Inspect log, one sample per branch, judged unless `judge` is `none`. With
+/// nothing to judge with (no key for the judge's provider, no client signed in), it stops before it writes
+/// anything, and says what would let it judge.
+pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, engine: JudgeWith, leaves: &[String], log_dir: &Path) -> CliResult {
+    let judged = match judge {
+        Some("none") => None,
+        named => {
+            let judged = crate::models::judge(engine, named, &chats.model, |line| eprintln!("{line}")).await.map_err(|why| fail(format!("{why} (--judge none exports without judging)")))?;
+            eprintln!("judge: {}", judged.0.label());
+            Some(judged)
+        }
+    };
+    let judge = judged.as_ref().map(|(judging, model)| Judge { model: model.as_ref(), name: &judging.model });
     let leaves = (!leaves.is_empty()).then_some(leaves);
     let exported = chats.service.export(chat_id, log_dir, judge, leaves).await?;
     for sample in exported.log.samples.iter().flatten() {

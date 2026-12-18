@@ -127,6 +127,8 @@ pub struct RunSummary {
     pub provisional: bool,
     /// The chat it was exported from, for a chat export.
     pub chat: Option<Value>,
+    /// What judged it, as a line names it (`sonnet-5-5`, `sonnet-5-5 via Claude Code`); None when nothing did.
+    pub judge: Option<String>,
     /// Samples in the log, scored or not ([`WebRates`] counts each web's). [`RunDetail::samples`] holds them.
     pub sample_count: usize,
     /// Rates and counts per web, every planned web included, in the order the webs first appear.
@@ -440,6 +442,7 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
         unjudged,
         status,
         chat: log.eval.metadata.as_ref().and_then(|m| m.get("chat")).cloned(),
+        judge: crate::judges::judge_of_log(log).filter(|_| !unjudged),
         sample_count: samples.len(),
         webs: cells.iter().map(|(web, cell)| (web.clone(), WebRates::from_cell(cell))).collect(),
         web: web_sources(samples),

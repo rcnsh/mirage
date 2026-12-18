@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine, Harness, OnMessage, Turn, TurnContext, TurnError};
+use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine, Harness, JudgeClient, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit};
 use mirage_gateway::GatewayHandle;
@@ -85,6 +85,27 @@ impl ChatClient {
             ChatClient::ClaudeCode => Provider::Anthropic,
             ChatClient::Codex => Provider::OpenAi,
         }
+    }
+
+    /// The client as a judge (`mirage_chat::judge`).
+    pub fn judge(self) -> JudgeClient {
+        match self {
+            ChatClient::ClaudeCode => JudgeClient::ClaudeCode,
+            ChatClient::Codex => JudgeClient::Codex,
+        }
+    }
+
+    /// The client `judge` is.
+    pub fn of_judge(judge: JudgeClient) -> ChatClient {
+        match judge {
+            JudgeClient::ClaudeCode => ChatClient::ClaudeCode,
+            JudgeClient::Codex => ChatClient::Codex,
+        }
+    }
+
+    /// The client behind a judging `engine`, or none for the API.
+    pub fn of_engine(engine: mirage_eval::judges::JudgeEngine) -> Option<ChatClient> {
+        JudgeClient::of(engine).map(ChatClient::of_judge)
     }
 }
 

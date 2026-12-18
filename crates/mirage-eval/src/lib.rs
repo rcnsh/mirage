@@ -3,6 +3,7 @@
 
 pub mod convert;
 pub mod judge;
+pub mod judges;
 pub mod logs;
 mod plan;
 pub mod record;
@@ -17,13 +18,14 @@ pub mod turn;
 pub use judge::{
     DEFAULT_JUDGE, JudgeError, JudgeErrorKind, JudgeInput, Judged, QUESTIONS, SCORE_KEYS, SCORER, Verdict, VerdictError, judge_eval_sample, judge_sample, normalize, parse_verdict, render_transcript,
 };
+pub use judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging, Offered, Reach};
 pub use logs::{SampleFate, environment_id, event_sources, web_log, went_live};
 pub use plan::{PlanOutcome, PreparedPlan, RunOutcome, RunPlan, progress_line, run_plan};
 pub use record::{Kept, RecordLine, RecordOptions, RecordSummary, record};
 pub use report::{Cell, LatestRun, Table, format_table, latest_run, score_values, summarize, web_cells};
 pub use results::{DIFFERENCE, comparison, grouped_metrics, headline, log_results, reduce_samples, scorer_metrics};
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, ViewCommand, WebRates, view_command};
-pub use spec::{generation, scorer_digest, scorer_params, scorer_provenance};
+pub use spec::{generation, judge_generation, scorer_digest, scorer_params, scorer_provenance};
 pub use task::{CallBudget, Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, RunCounts, RunStatus, Totals, WebTotals, run_eval, run_prepared};
 pub use tokio_util::sync::CancellationToken;
 pub use turn::{TurnFailure, WebTurn, web_turn};

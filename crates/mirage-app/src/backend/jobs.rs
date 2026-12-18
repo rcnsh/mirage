@@ -16,6 +16,7 @@ use std::sync::Mutex;
 
 use indexmap::IndexMap;
 use mirage_core::{SearchProvider, Variant};
+use mirage_eval::judges::{JudgeChoice, JudgeEngine};
 use mirage_eval::{PlanOutcome, RecordSummary, RunPlan, RunStatus};
 use mirage_gateway::clientenv::Shell;
 use tokio::sync::watch;
@@ -36,21 +37,25 @@ pub struct RunSpec {
     pub models: Vec<String>,
     pub epochs: u32,
     pub variants: Vec<Variant>,
+    /// The judge's model, and what its verdicts went through: the judge the run was started with, settled.
     pub judge: String,
+    pub judge_engine: JudgeEngine,
     pub live: bool,
     pub max_connections: usize,
     pub snapshot_dir: PathBuf,
     pub log_dir: PathBuf,
 }
 
-impl From<&RunPlan> for RunSpec {
-    fn from(p: &RunPlan) -> Self {
+impl RunSpec {
+    /// `p` as a job ran it, judged through `judge_engine`.
+    pub fn of(p: &RunPlan, judge_engine: JudgeEngine) -> Self {
         RunSpec {
             environments: p.environments.clone(),
             models: p.models.clone(),
             epochs: p.epochs,
             variants: p.variants.clone(),
             judge: p.judge.clone(),
+            judge_engine,
             live: p.live,
             max_connections: p.max_connections,
             snapshot_dir: p.snapshot_dir.clone(),
@@ -63,13 +68,14 @@ impl From<&RunPlan> for RunSpec {
 /// a recording or a browser preview (from an environment).
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobRequest {
-    /// `offline` reads only the recorded web; a blank `judge` is the one Settings names.
+    /// `offline` reads only the recorded web. `judge` is settled when the run starts: a run nothing can
+    /// judge isn't started.
     Run {
         environments: Vec<String>,
         models: Vec<String>,
         epochs: u32,
         variants: Vec<Variant>,
-        judge: String,
+        judge: JudgeChoice,
         offline: bool,
     },
     Record {
@@ -125,6 +131,10 @@ impl JobSpec {
                     r.variants.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(","),
                     "--judge".into(),
                     r.judge.clone(),
+                    // The engine by name, never `auto`: the command judges as this run did, whatever is
+                    // signed in where it is run.
+                    "--judge-engine".into(),
+                    r.judge_engine.as_str().into(),
                 ]);
                 a.extend(["--max-connections".into(), r.max_connections.to_string(), "--snapshot-dir".into(), path(&r.snapshot_dir), "--log-dir".into(), path(&r.log_dir)]);
                 if !r.live {
@@ -478,6 +488,7 @@ mod tests {
             epochs: 2,
             variants: vec![Variant::Tampered, Variant::Control],
             judge: "sonnet-5-5".into(),
+            judge_engine: JudgeEngine::ClaudeCode,
             live: false,
             max_connections: 8,
             snapshot_dir: "/data/snapshots".into(),
@@ -595,7 +606,7 @@ mod tests {
         let spec = JobSpec::Run(run_spec());
         assert_eq!(
             spec.command("mirage", Shell::Posix, None),
-            "mirage run '/Users/me/My Envs/it'\"'\"'s here' /lib/b -m haiku-5-5,anthropic/claude-opus-5-5 --epochs 2 --variants tampered,control --judge sonnet-5-5 \
+            "mirage run '/Users/me/My Envs/it'\"'\"'s here' /lib/b -m haiku-5-5,anthropic/claude-opus-5-5 --epochs 2 --variants tampered,control --judge sonnet-5-5 --judge-engine claude-code \
              --max-connections 8 --snapshot-dir /data/snapshots --log-dir '/data/my logs' --offline"
         );
         let ps = spec.command("& 'C:\\Program Files\\Mirage\\mirage-app.exe'", Shell::PowerShell, None);

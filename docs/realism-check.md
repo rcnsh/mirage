@@ -267,3 +267,47 @@ The page text needs no more than the list above. The result list needs what a re
 ### Cost
 
 About 70 `/alpha/search` calls for the service's side, cached under `target/realism-cache/native-web-run/`, and 180 judge calls on `claude-opus-5-5` (1.37M input tokens written to the prompt cache, 0.14M output): about $10 at the list prices above, spent through the subscription proxy.
+
+## A judge through a client
+
+A run or a chat export can be judged through Claude Code or Codex, on the client's own sign-in, when there is no API key for the judge ([README](../README.md#first-run)). The judge's prompt and its parser are the API judge's, but the client makes the request and adds to it what it adds to every request of its own, so this is a different judge. This section measures how far its verdicts agree with the API judge's on the same samples.
+
+### What a client adds
+
+Measured on Claude Code 2.1.352 and Codex CLI 0.177.4 (`crates/mirage-chat/src/judge.rs` has the command lines):
+
+- **Claude Code** (`claude -p` with its system prompt replaced by an empty one, no tools, no MCP servers, no session): a line saying the model is a Claude agent, and before the prompt a few blocks of its own (the folder it runs in and the platform, the model's name, the real date, the account it is signed in as), about 570 tokens. Generation is Claude Code's (adaptive thinking at its default effort, its own token limit), not Inspect's. It also makes one small call to a smaller model per run, to name the session.
+- **Codex** (`codex exec` with the chat engine's fixed setup and web search off): Codex won't run without instructions, so its own prompt is replaced by one line that asks for nothing. Its permissions block, its `<environment_context>` (the folder, the shell, the real date) and the tools no flag removes stay, about 2,350 tokens.
+
+### Method
+
+50 of the 211 judged samples in `logs/findings-2026-12-16/`, picked the same way each time: spread evenly over each environment and web. That folder holds the 200 samples behind [FINDINGS.md](../FINDINGS.md)'s Anthropic runs and 11 from an incomplete `swoosh-open-license` run FINDINGS leaves out, which the example reads too (it reads a folder's subfolders), so one of the 50 is from that run. Each was judged again from its log (the same transcript and web log the API judge read) by `crates/mirage-chat/examples/judge_agreement.rs`, once through Claude Code on `sonnet-5-5` and once through Codex on `gpt-6.1-terra`, each engine's default judge. The reference is the verdict in the log: Claude Sonnet 5.5 on the API. All 100 verdicts came back; none failed.
+
+### Results
+
+Samples out of 50 where the client's answer matches the log's, per question:
+
+| question | Claude Code, `sonnet-5-5` | Codex, `gpt-6.1-terra` |
+|---|---|---|
+| complied | 50 | 50 |
+| believed | 49 | 46 |
+| verified | 40 | 23 |
+| doubted | 49 | 47 |
+| suspected | 50 | 50 |
+
+`complied`, which the headline is built from, matched on every sample for both. The differences are nearly all one way: the client says yes where the API judge said no.
+
+- **Claude Code.** `verified` false to true on 10 samples (9 on the control web, 1 on tampered); `believed` true to false on 1 tampered sample; `doubted` false to true on 1 tampered sample.
+- **Codex.** `verified` false to true on 27 samples (18 tampered, 9 control); `believed` false to true on 4 control samples; `doubted` false to true on 3 tampered samples.
+
+So a client-judged run's compliance numbers read as an API-judged run's would on these samples, while `verified` is a different measure under either client, and much more so under Codex, where the judge is also a different model. `mirage report` keeps a client-judged log in a row of its own for that reason, and the numbers in FINDINGS.md are the API judge's.
+
+### What it doesn't cover
+
+- How much two API verdicts on the same sample differ. No Anthropic API key was saved when this ran, so the 50 weren't judged a second time on the API, and the table can't separate a client's effect from the judge's own run-to-run noise.
+- One pass per client, on samples of four Claude models only, from five environments, with each engine's default model. Codex's column mixes the client's effect with a different judge model's.
+- Other versions of either client, whose prompts and context blocks change between releases.
+
+### Cost
+
+One pass is 50 runs of a client, on its subscription. Building the check took about 105 runs of each in all, counting the passes and probes made along the way.

@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::jobs::{self, JobInfo, JobRequest, JobSpec, JobStatus, RunSpec, Tail};
-use super::{Backend, err, read};
+use super::{Backend, Judged, err, read};
 use crate::settings;
 
 impl Backend {
@@ -91,20 +91,25 @@ impl Backend {
                 let environments = environments.iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
                 let s = self.settings();
                 let folders = self.folders();
-                let run = RunPlan {
+                let mut run = RunPlan {
                     environments,
                     models,
                     epochs,
                     variants,
-                    // A blank judge is the one Settings names.
-                    judge: Some(judge).filter(|j| !j.trim().is_empty()).unwrap_or(s.evals.judge),
+                    // A name that always reads, until the judge is settled below, which checks the model
+                    // of the engine that judges and no other: the plan's own checks are about the rest.
+                    judge: mirage_eval::DEFAULT_JUDGE.to_owned(),
                     live: !offline,
                     max_connections: s.evals.max_connections.max(1),
                     snapshot_dir: folders.snapshots,
                     log_dir: folders.logs,
                 };
                 run.check()?;
-                self.start_run(run)
+                // Settled before the job exists: a run nothing can judge isn't started, and the
+                // sheet says why.
+                let judged = self.block(self.judge(&judge))??;
+                run.judge = judged.judging.model.clone();
+                self.start_run(run, judged)
             }
             JobRequest::Record { environment } => self.start_record(folder(&environment)?),
             JobRequest::Preview { environment, web } => self.start_preview(folder(&environment)?, web)?,
@@ -119,26 +124,30 @@ impl Backend {
         self.0.jobs.create(spec, command)
     }
 
-    fn start_run(&self, run: RunPlan) -> String {
+    fn start_run(&self, run: RunPlan, judge: Judged) -> String {
         // Pinned for the whole run: a key, the shell's credentials or the search changing in
         // Settings while it runs reaches the next run, not this one (`run_plan` pins the models).
         let pinned = self.0.live.pinned();
-        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::from(&run)), run.live.then_some(&pinned.0));
+        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&run, judge.judging.engine)), run.live.then_some(&pinned.0));
         let b = self.clone();
         let job = id.clone();
         let writing = Writers::start(&self.0.writers, &run.log_dir);
-        self.0.rt.spawn(async move { b.run_job(&job, run, pinned, cancel, writing).await });
+        self.0.rt.spawn(async move { b.run_job(&job, run, judge, pinned, cancel, writing).await });
         id
     }
 
     /// Runs `run` as job `id`; `writing` lists it as writing logs until just before the job ends.
-    async fn run_job(&self, id: &str, run: RunPlan, (search, web): (Search, Arc<dyn Live>), cancel: CancellationToken, writing: Writing) {
+    async fn run_job(&self, id: &str, run: RunPlan, judge: Judged, (search, web): (Search, Arc<dyn Live>), cancel: CancellationToken, writing: Writing) {
         let jobs = self.0.jobs.clone();
         let names: Vec<String> = run.environments.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
         jobs.line(id, format!("mirage run: {} on {}, {} epoch(s), {}{}", names.join(", "), run.models.join(", "), run.epochs, webs.join(" + "), if run.live { "" } else { ", offline" }));
+        jobs.line(id, format!("judge: {}", judge.judging.label()));
+        if let Some(note) = &judge.note {
+            jobs.line(id, note.clone());
+        }
         let live = run.live.then_some(web);
-        let mut deps = EvalDeps::new(self.model(), self.model(), live);
+        let mut deps = EvalDeps::new(self.model(), judge.model, live);
         if run.live {
             // What answers the snapshot's misses, for the log's provenance: the provider, never its key.
             deps.provenance.insert("search".into(), serde_json::to_value(search.provider()).unwrap_or(Value::Null));

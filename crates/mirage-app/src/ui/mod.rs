@@ -2,6 +2,7 @@
 
 pub mod choice;
 pub mod context;
+pub mod judge_pick;
 pub mod list_detail;
 pub mod model_picker;
 pub mod scores;

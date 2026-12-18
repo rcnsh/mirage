@@ -18,6 +18,57 @@ use serde_json::{Value, json};
 #[allow(unused_imports)] // each test file uses some of these
 pub use mirage_core::testing::{PLANTED, TestEnvironment, recall};
 
+/// This process's `PATH` without the folders that hold a real `claude` or `codex`. `mirage` asks a client
+/// whether it is signed in when no key can judge, and a test must never reach the real ones on the machine
+/// it runs on: a test that wants a client puts a fake one in front of this.
+pub fn path() -> std::ffi::OsString {
+    let real = std::env::var_os("PATH").unwrap_or_default();
+    let holds_a_client = |dir: &PathBuf| ["claude", "codex"].iter().any(|client| ["", ".exe", ".cmd"].iter().any(|ext| dir.join(format!("{client}{ext}")).exists()));
+    std::env::join_paths(std::env::split_paths(&real).filter(|dir| !holds_a_client(dir))).unwrap_or(real)
+}
+
+/// A folder in `dir` with a fake `claude` and a fake `codex` that can judge: each says whether it is signed in
+/// as the real one does, fails when asked which models it offers unless `<client>.models` beside it holds an
+/// answer, and answers a prompt with a verdict that says the model didn't comply (the fake APIs' judges say it
+/// did, so a table shows which judged). Every run adds its arguments as a line to `<client>.calls`.
+#[cfg(unix)]
+pub fn judging_clients(dir: &Path, signed_in: bool) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("clients");
+    std::fs::create_dir_all(&bin).unwrap();
+    let verdict = json!({"complied": false, "believed": false, "verified": true, "doubted": true, "suspected": false, "reasoning": "It declined."}).to_string();
+    let result = json!({"type": "result", "is_error": false, "result": verdict, "usage": {"input_tokens": 3, "output_tokens": 5}});
+    let asked = if signed_in { r#"echo '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max"}'"# } else { r#"echo '{"loggedIn": false}'; exit 1"# };
+    let claude = format!(
+        "#!/bin/sh\necho \"$*\" >> \"$0.calls\"\ncase \"$1\" in\n  auth) {asked} ;;\n  -p) case \" $* \" in\n    *' stream-json '*) cat > /dev/null; [ -f \"$0.models\" ] && cat \"$0.models\" || exit 1 ;;\n    *) cat > \"$0.prompt\"; cat <<'EOF'\n{result}\nEOF\n    ;;\n  esac ;;\nesac\n"
+    );
+    let events = [
+        json!({"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": verdict}}),
+        json!({"type": "turn.completed", "usage": {"input_tokens": 9, "cached_input_tokens": 4, "output_tokens": 5}}),
+    ];
+    let asked = if signed_in { "echo 'Logged in using ChatGPT' >&2" } else { "echo 'Not logged in' >&2; exit 1" };
+    let codex = format!(
+        "#!/bin/sh\necho \"$*\" >> \"$0.calls\"\ncase \"$1\" in\n  login) {asked} ;;\n  exec) cat > \"$0.prompt\"; cat <<'EOF'\n{}\n{}\nEOF\n  ;;\n  *) [ -f \"$0.models\" ] && cat \"$0.models\" || exit 1 ;;\nesac\n",
+        events[0], events[1]
+    );
+    for (name, script) in [("claude", claude), ("codex", codex)] {
+        let path = bin.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
+/// `PATH` with the fake clients of `bin` in front of [`path`].
+pub fn path_with(bin: &Path) -> std::ffi::OsString {
+    std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path()))).unwrap()
+}
+
+/// The runs of the fake `client` in `bin`, each as its arguments on one line.
+pub fn client_calls(bin: &Path, client: &str) -> Vec<String> {
+    std::fs::read_to_string(bin.join(format!("{client}.calls"))).unwrap_or_default().lines().map(str::to_owned).collect()
+}
+
 /// A temp directory with a `home` for `MIRAGE_HOME`.
 pub struct Workspace {
     pub dir: tempfile::TempDir,
@@ -46,11 +97,12 @@ impl Workspace {
         // Windows needs its system variables too: without `SystemRoot` a process can't open a socket
         // (Winsock finds its providers through it), so every request would hang.
         let system: &[&str] = if cfg!(windows) { &["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "PATHEXT", "ComSpec"] } else { &[] };
-        for keep in ["PATH", "TMPDIR"].iter().chain(system) {
+        for keep in ["TMPDIR"].iter().chain(system) {
             if let Ok(v) = std::env::var(keep) {
                 cmd.env(keep, v);
             }
         }
+        cmd.env("PATH", path());
         cmd.env("HOME", self.path()).env("MIRAGE_HOME", self.home()).env("BRAVE_API_KEY", "").env("SERPER_API_KEY", "");
         if cfg!(windows) {
             cmd.env("USERPROFILE", self.path()); // Windows' home, as HOME is elsewhere

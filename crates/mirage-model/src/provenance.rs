@@ -1,6 +1,6 @@
 //! Where a model's calls go, as a run records it: a provider's own API, another endpoint (a local proxy, a
-//! gateway), a scripted model, or unknown. It never carries credentials: a base URL loses its user, password,
-//! query and fragment.
+//! gateway), a client run for the call (Claude Code, Codex), a scripted model, or unknown. It never carries
+//! credentials: a base URL loses its user, password, query and fragment.
 
 use serde::Serialize;
 
@@ -14,10 +14,22 @@ pub enum Origin {
     OpenAiApi,
     /// Any other base URL: a local subscription proxy, mirage's gateway, a compatible endpoint.
     Custom,
+    /// Claude Code, run on its own sign-in: a call carries what Claude Code adds to every one of its own.
+    ClaudeCode,
+    /// Codex, run on its own sign-in, likewise.
+    Codex,
     /// Canned replies (`ScriptedModel`), for tests.
     Scripted,
     /// A model that doesn't say.
     Unknown,
+}
+
+impl Origin {
+    /// Whether a client made the calls, on its own sign-in and with its own generation settings, where every
+    /// other origin is sent the request as mirage built it.
+    pub fn is_client(self) -> bool {
+        matches!(self, Origin::ClaudeCode | Origin::Codex)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -35,6 +47,11 @@ impl ModelProvenance {
 
     pub fn openai_api() -> Self {
         ModelProvenance { origin: Origin::OpenAiApi, base_url: None }
+    }
+
+    /// A client run for the call, named by its origin ([`Origin::ClaudeCode`], [`Origin::Codex`]).
+    pub fn client(origin: Origin) -> Self {
+        ModelProvenance { origin, base_url: None }
     }
 
     pub fn scripted() -> Self {
@@ -99,5 +116,8 @@ mod tests {
         assert_eq!(serde_json::to_value(gateway).unwrap(), serde_json::json!({"origin": "custom", "base_url": "http://127.0.0.1:8790/c/run/openai/v1"}));
         // Each API is its own provider's only: an Anthropic client pointed at OpenAI's host is a custom endpoint.
         assert_eq!(ModelProvenance::for_base_url("https://api.openai.com/v1").origin, Origin::Custom);
+        // A client is named in a log by the same words the chat engines are.
+        assert_eq!(serde_json::to_value(ModelProvenance::client(Origin::ClaudeCode)).unwrap(), serde_json::json!({"origin": "claude_code"}));
+        assert_eq!(serde_json::to_value(ModelProvenance::client(Origin::Codex)).unwrap(), serde_json::json!({"origin": "codex"}));
     }
 }

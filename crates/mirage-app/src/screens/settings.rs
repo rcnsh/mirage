@@ -19,7 +19,9 @@ use crate::settings::{EvalSettings, Folders, KeyKind, KeySource, Keys, MODEL_KEY
 use crate::state::State;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
-use crate::ui::model_picker::{self, ModelChoice};
+use crate::ui::judge_pick::{self, JudgePick};
+use crate::ui::model_picker;
+use mirage_eval::judges::JudgeEngine;
 
 const UPSTREAM: [&str; 2] = ["Shell default", "Custom URL"];
 
@@ -171,7 +173,8 @@ pub struct SettingsScreen {
     pub environments: TextEdit,
     pub snapshots: TextEdit,
     pub logs: TextEdit,
-    pub judge: ModelChoice,
+    /// The judge: what its verdicts go through, and each engine's model.
+    pub judge: JudgePick,
     pub epochs: TextEdit,
     pub max_connections: TextEdit,
     /// What is typed in each key's field, by [`KeyKind::index`].
@@ -233,7 +236,7 @@ impl SettingsScreen {
             environments: TextEdit::new(""),
             snapshots: TextEdit::new(""),
             logs: TextEdit::new(""),
-            judge: ModelChoice::default(),
+            judge: JudgePick::default(),
             epochs: TextEdit::new(""),
             max_connections: TextEdit::new(""),
             key_edits: KeyKind::ALL.map(|_| TextEdit::new("")),
@@ -277,7 +280,7 @@ impl SettingsScreen {
         self.environments = TextEdit::new(s.folders.environments.clone());
         self.snapshots = TextEdit::new(s.folders.snapshots.clone());
         self.logs = TextEdit::new(s.folders.logs.clone());
-        self.judge = ModelChoice::new(s.evals.judge.clone());
+        self.judge = JudgePick::of(&s.evals.judge_choice());
         self.epochs = TextEdit::new(s.evals.epochs.to_string());
         self.max_connections = TextEdit::new(s.evals.max_connections.to_string());
     }
@@ -345,12 +348,12 @@ impl SettingsScreen {
 
     /// The Models tab's eval defaults.
     fn eval_fields(&self) -> Result<EvalSettings, String> {
-        let judge = self.judge.slug();
-        Ok(EvalSettings {
-            judge: if judge.is_empty() { EvalSettings::default().judge } else { judge.to_owned() },
+        let fields = EvalSettings {
             epochs: self.epochs.text.trim().parse().ok().filter(|e| (1..=100).contains(e)).ok_or("default epochs must be from 1 to 100")?,
             max_connections: self.max_connections.text.trim().parse().ok().filter(|c| (1..=64).contains(c)).ok_or("concurrent calls must be from 1 to 64")?,
-        })
+            ..EvalSettings::default()
+        };
+        Ok(fields.with_judge(self.judge.choice()))
     }
 
     pub fn dirty(&self) -> bool {
@@ -388,10 +391,21 @@ pub fn load(s: &mut State) {
 }
 
 /// A tab came into view. Accounts asks each client again: a sign-in changes in a terminal,
-/// where mirage hears nothing of it.
+/// where mirage hears nothing of it. Models asks each for the models it offers, which that
+/// client's judge is picked from, and for its sign-in only where the judge turns on it
+/// ([`judge_pick::ask`]).
 fn showing(s: &mut State) {
     if s.settings.tab == Tab::Accounts {
         check_sign_ins(s);
+    }
+    if s.settings.tab == Tab::Models {
+        let judge = s.settings.judge.choice();
+        judge_pick::ask(s, &judge);
+        for client in ChatClient::ALL {
+            if s.models.client(client).list.is_none() || s.models.client(client).failed() {
+                model_picker::load_client(s, client);
+            }
+        }
     }
 }
 
@@ -534,10 +548,18 @@ fn toggled(s: &mut State) {
     w.gateway.start_on_open = f.start_on_open;
     w.web.record = f.record;
     w.web.search = f.search;
+    w.evals.judge_with = f.judge.with;
     if !f.upstream_custom {
         w.gateway.upstream.clear();
     }
     push(s);
+}
+
+/// Judge with was picked: it applies as a switch does, and the clients the new choice turns on are asked.
+fn judge_with_picked(s: &mut State) {
+    toggled(s);
+    let judge = s.settings.judge.choice();
+    judge_pick::ask(s, &judge);
 }
 
 /// The form's text, if it makes sense, becomes the target.
@@ -1063,13 +1085,31 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
 
 fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     let f = &s.settings;
+    // One judge grades a run or a chat: the engine picked here, with that engine's model below.
+    // Four choices are too wide to sit beside their words, so the control has a line of its own under them.
+    let with = col()
+        .w_full()
+        .py(10.0)
+        .gap(8.0)
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(text("Judge with").font(k.ty.ui).color(k.c.text_base))
+                .child(text("Automatic: the API when the judge's provider has a key, else Claude Code, else Codex, whichever is signed in.").font(k.ty.text_small).color(k.c.text_faint).wrap()),
+        )
+        .child(row().w(440.0).child(judge_pick::with_control(k, &f.judge, "settings-judge-with", |s| &mut s.settings.judge, judge_with_picked)))
+        .child(judge_pick::line_el(s, k, &f.judge.choice(), None, "settings-judge-line"));
+    let model = |layer: &mut Vec<El>, engine: JudgeEngine, title: &str, detail: &str, key: &str| {
+        setting(k, title, Some(detail.into()), col().w(240.0).child(judge_pick::model(s, k, layer, key, &f.judge, engine, |s| &mut s.settings.judge, apply, apply)))
+    };
+    let judge = vec![
+        with,
+        model(layer, JudgeEngine::Api, "On the API", "Mirage's own call on a key: the request holds the judge's prompt and nothing else.", "settings-judge"),
+        model(layer, JudgeEngine::ClaudeCode, "Through Claude Code", "On Claude Code's sign-in, one run of it per verdict. Claude Code adds its own context to each.", "settings-judge-claude-code"),
+        model(layer, JudgeEngine::Codex, "Through Codex", "On Codex's sign-in, one run of it per verdict. Codex adds its own context to each.", "settings-judge-codex"),
+    ];
     let evals = vec![
-        setting(
-            k,
-            "Judge model",
-            Some("Grades runs and chats. A run can pick another.".into()),
-            col().w(240.0).child(model_picker::picker(s, k, layer, "settings-judge", "Judge model", &f.judge, model_picker::Offer::Apis, |s| Some(&mut s.settings.judge), apply, apply)),
-        ),
         setting(k, "Epochs", Some("How many times a run repeats each variant.".into()), input(k, "settings-epochs", "Default epochs", &f.epochs, "1".into(), 72.0, |s| &mut s.settings.epochs)),
         setting(
             k,
@@ -1082,7 +1122,8 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         ),
     ];
     let logs = folder(k, "settings-logs", "Log folder", "Where runs write their .eval logs.", &f.logs, default_folder(f, |d| &d.logs), |s| &mut s.settings.logs);
-    vec![section(k, "Eval defaults", None, evals), section(k, "Logs", None, vec![logs])]
+    let judge_note = "Grades runs and chats. A run can pick another. Results judged through a client are kept apart from the API's, since the client adds to what the judge reads.";
+    vec![section(k, "Judge", Some(judge_note), judge), section(k, "Eval defaults", None, evals), section(k, "Logs", None, vec![logs])]
 }
 
 /// What a client said of its sign-in, in a line, and whether the line is a problem to act on.

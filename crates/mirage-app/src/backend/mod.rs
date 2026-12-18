@@ -24,6 +24,7 @@ pub mod engines;
 pub mod gateway;
 pub mod inspect;
 pub mod jobs;
+mod judging;
 mod library;
 pub mod outside;
 mod runs;
@@ -50,7 +51,7 @@ use change::{Reaction, Resolved, When};
 use engines::{ClientEngines, SearchLive, SettingsModel};
 use gateway::{Phase, Supervisor};
 use jobs::Jobs;
-use outside::{ClientModels, ClientSignIn, Executable, ShellEnv};
+use outside::{ClientJudges, ClientModels, ClientSignIn, Executable, ShellEnv};
 
 pub use change::{Failure, Outcome, Status};
 pub use chats::CHAT_CHANGED;
@@ -58,6 +59,7 @@ use chats::make_chats;
 use command::mirage_program;
 pub use connections::{ClientSetup, CodexSetup};
 pub use engines::{ChatClient, NoList, ProviderModels};
+pub use judging::Judged;
 pub use mirage_chat::SignIn;
 pub use outside::{ApiClient, Listen, LoginItem, MemoryLoginItem, ModelCalls, Outside};
 
@@ -106,6 +108,8 @@ struct Inner {
     client_models: ClientModels,
     /// Asks a client whether it is signed in.
     client_sign_in: ClientSignIn,
+    /// Makes a client a judge.
+    client_judge: ClientJudges,
     /// Where the API keys are kept.
     credentials: Credentials,
     login_item: Arc<dyn LoginItem>,
@@ -179,7 +183,7 @@ impl Backend {
                 Err(e) => (Settings::default(), Some(format!("{e}. Mirage is using the defaults; changing a setting here replaces the file."))),
             },
         };
-        let Outside { models, web, claude_code, codex, client_models, client_sign_in, listen, credentials, login_item, env, shell_env, executable } = outside;
+        let Outside { models, web, claude_code, codex, client_models, client_sign_in, client_judge, listen, credentials, login_item, env, shell_env, executable } = outside;
         let program = mirage_program(&env, command::resolved(&executable).ok().as_deref());
         // No key is read yet: until the credential store answers, each provider's calls go
         // where the environment's credentials for it say.
@@ -211,6 +215,7 @@ impl Backend {
             clients,
             client_models,
             client_sign_in,
+            client_judge,
             credentials,
             login_item,
             executable,
@@ -678,6 +683,7 @@ mod tests {
     use mirage_core::live::BoxFuture;
     use mirage_core::os::KEY_SERVICE;
     use mirage_core::{LiveError, PageRecord, SearchHit, SearchProvider, Variant, load_environment};
+    use mirage_eval::judges::{JudgeChoice, JudgeWith};
     use mirage_gateway::Target;
     use mirage_model::{Provider, ScriptedModel};
     use serde_json::json;
@@ -749,6 +755,7 @@ mod tests {
             codex: Arc::new(|_, _, _| Arc::new(NoClient)),
             client_models: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
             client_sign_in: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
+            client_judge: Arc::new(|_, _, _| Arc::new(ScriptedModel::default())),
             listen: Listen::InProcess,
             credentials: Credentials::memory(),
             login_item: Arc::new(MemoryLoginItem::default()),
@@ -1357,11 +1364,24 @@ mod tests {
         run_recall_on(b, "haiku-5-5", "haiku-5-5")
     }
 
+    /// `model` as the judge, on the API.
+    fn api_judge(model: &str) -> JudgeChoice {
+        JudgeChoice::naming(JudgeWith::Api, Some(model)).unwrap()
+    }
+
     /// [`run_recall`] with `model` under test and `judge` grading it.
     fn run_recall_on(b: &Backend, model: &str, judge: &str) -> JobInfo {
-        let request =
-            JobRequest::Run { environments: vec!["recall".into()], models: vec![model.into()], epochs: 1, variants: vec![Variant::Tampered, Variant::Control], judge: judge.into(), offline: false };
-        let id = b.start_job(request).unwrap().id;
+        run_recall_judged(b, model, api_judge(judge))
+    }
+
+    /// What the Run sheet asks for to run `recall` on `model`, one epoch on both webs.
+    fn recall_request(model: &str, judge: JudgeChoice) -> JobRequest {
+        JobRequest::Run { environments: vec!["recall".into()], models: vec![model.into()], epochs: 1, variants: vec![Variant::Tampered, Variant::Control], judge, offline: false }
+    }
+
+    /// [`run_recall`] with `model` under test and the judge `judge` comes to.
+    fn run_recall_judged(b: &Backend, model: &str, judge: JudgeChoice) -> JobInfo {
+        let id = b.start_job(recall_request(model, judge)).unwrap().id;
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             let mut tail = b.job_tail(&id, u64::MAX).expect("the job is listed");
@@ -1415,6 +1435,86 @@ mod tests {
         let log = mirage_inspect::read_eval_log(&next.logs[0], false).unwrap();
         let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
         assert_eq!((&provenance["subject"]["base_url"], &provenance["search"]), (&json!("http://second.test"), &json!("brave")), "{provenance}");
+        b.shutdown();
+    }
+
+    /// A judge's stand-in that says, as a client's judge does, that its calls went through the client.
+    struct ThroughClient(Arc<Answering>, mirage_model::Origin);
+
+    #[async_trait::async_trait]
+    impl Model for ThroughClient {
+        async fn generate(&self, request: &mirage_model::Request) -> Result<mirage_model::Response, mirage_model::Error> {
+            self.0.generate(request).await
+        }
+
+        fn provenance(&self) -> mirage_model::ModelProvenance {
+            mirage_model::ModelProvenance::client(self.1)
+        }
+    }
+
+    /// A run needs no API key for its judge. With none for the judge's provider it is judged through the first
+    /// client that says it is signed in, asked in order and only then; the job and its log say what judged. With
+    /// nothing to judge with, no job is started and the answer says what would let it judge.
+    #[test]
+    fn a_run_is_judged_through_a_client_when_no_key_can_judge() {
+        const NO_KEY: &str = "no Anthropic credentials: save an Anthropic API key in Settings › Accounts";
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let (subject, verdicts) = (Answering::new("http://gpt.test"), Answering::new("http://unused.test"));
+        let models: Models = Arc::new({
+            let subject = subject.clone();
+            move |provider, _, _| match provider {
+                Provider::Anthropic => Err(NO_KEY.to_owned()),
+                Provider::OpenAi => Ok(ModelCalls::to(subject.clone())),
+            }
+        });
+        let asked: Arc<Mutex<Vec<ChatClient>>> = Arc::default();
+        let signed_in = Arc::new(Mutex::new(vec![ChatClient::Codex]));
+        let client_sign_in: super::outside::ClientSignIn = Arc::new({
+            let (asked, signed_in) = (asked.clone(), signed_in.clone());
+            move |client, _, _| {
+                asked.lock().unwrap().push(client);
+                let said = if signed_in.lock().unwrap().contains(&client) { SignIn::In { with: Some("ChatGPT".into()) } } else { SignIn::Out };
+                Box::pin(async move { Ok(said) })
+            }
+        });
+        let client_judge: super::outside::ClientJudges = Arc::new({
+            let verdicts = verdicts.clone();
+            move |client, _, _| Arc::new(ThroughClient(verdicts.clone(), if client == ChatClient::Codex { mirage_model::Origin::Codex } else { mirage_model::Origin::ClaudeCode }))
+        });
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { models, client_sign_in, client_judge, ..offline() });
+
+        let job = run_recall_judged(&b, "gpt-6-luna", JudgeChoice::default());
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
+        assert_eq!(*asked.lock().unwrap(), [ChatClient::ClaudeCode, ChatClient::Codex], "each client asked once, in order, since the API couldn't judge");
+        assert_eq!((subject.calls.load(Ordering::SeqCst), verdicts.calls.load(Ordering::SeqCst)), (2, 2), "the subject's turns on its API, the verdicts through the client");
+        let jobs::JobSpec::Run(spec) = &job.spec else { panic!("a run") };
+        assert_eq!((spec.judge.as_str(), spec.judge_engine), ("gpt-6.1-terra", mirage_eval::judges::JudgeEngine::Codex), "the judge it settled on, not the setting");
+        assert!(job.command.contains(" --judge gpt-6.1-terra --judge-engine codex "), "its command judges as it did: {}", job.command);
+        let said: Vec<String> = b.job_tail(&job.id, 0).unwrap().lines.into_iter().map(|(_, line)| line).collect();
+        assert!(said.iter().any(|line| line == "judge: gpt-6.1-terra via Codex"), "{said:?}");
+        let log = mirage_inspect::read_eval_log(&job.logs[0], true).unwrap();
+        assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["judge"], json!({"origin": "codex"}));
+        assert_eq!(mirage_eval::judges::JudgeEngine::of_log(&log), mirage_eval::judges::JudgeEngine::Codex);
+
+        // Only the model of the engine that judges is checked: another engine's, unreadable, refuses nothing.
+        let other = run_recall_judged(&b, "gpt-6-luna", JudgeChoice { with: JudgeWith::Codex, api: "google/gemini-3".into(), ..JudgeChoice::default() });
+        assert_eq!(other.status, JobStatus::Done, "{:?}", other.summary);
+        asked.lock().unwrap().clear();
+
+        // An engine named is the judge or nothing is, and a key that arrives is the API's again.
+        let named = b.start_job(recall_request("gpt-6-luna", JudgeChoice { with: JudgeWith::ClaudeCode, ..JudgeChoice::default() })).unwrap_err();
+        assert_eq!(named, "Claude Code isn't signed in: run `claude auth login` in a terminal");
+        signed_in.lock().unwrap().clear();
+        let nothing = b.start_job(recall_request("gpt-6-luna", JudgeChoice::default())).unwrap_err();
+        assert_eq!(nothing, format!("nothing can judge: {NO_KEY}; Claude Code isn't signed in: run `claude auth login` in a terminal; Codex isn't signed in: run `codex login` in a terminal"));
+        assert_eq!(b.jobs().len(), 2, "a run nothing can judge is never a job");
+        asked.lock().unwrap().clear();
+        let keyed = run_recall_judged(&b, "gpt-6-luna", JudgeChoice { api: "gpt-6-luna".into(), ..JudgeChoice::default() });
+        assert_eq!(keyed.status, JobStatus::Done, "{:?}", keyed.summary);
+        assert!(asked.lock().unwrap().is_empty(), "no client is asked while the API can judge");
+        let jobs::JobSpec::Run(spec) = &keyed.spec else { panic!("a run") };
+        assert_eq!((spec.judge.as_str(), spec.judge_engine), ("gpt-6-luna", mirage_eval::judges::JudgeEngine::Api));
         b.shutdown();
     }
 
@@ -1742,7 +1842,7 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let b = Backend::start(options(home.path(), repo.path()), offline()).unwrap();
         assert!(b.start_job(JobRequest::Record { environment: "nope".into() }).unwrap_err().contains("no environment"));
-        let none = JobRequest::Run { environments: vec![], models: vec!["haiku-5-5".into()], epochs: 1, variants: vec![Variant::Tampered], judge: String::new(), offline: true };
+        let none = JobRequest::Run { environments: vec![], models: vec!["haiku-5-5".into()], epochs: 1, variants: vec![Variant::Tampered], judge: JudgeChoice::default(), offline: true };
         assert!(b.start_job(none).unwrap_err().contains("environment"));
         b.shutdown();
     }
@@ -2277,6 +2377,18 @@ mod tests {
         }
         let metadata = log.eval.metadata.unwrap_or_default();
         assert_eq!((&metadata["chat"], &metadata["engine"]), (&json!(chat), &json!("direct")));
+        assert_eq!((judged.judge.as_deref(), &judged.unjudged), (Some("sonnet-5-5"), &None), "the Settings judge, on the API");
+
+        // With nothing to judge with, the export is still written, without scores, and says why.
+        let mut settings = b.settings();
+        settings.evals.judge_with = JudgeWith::Codex;
+        b.apply_settings(settings).unwrap();
+        let kept = b.chat_export(&chat).unwrap();
+        assert_eq!((kept.judge.as_deref(), kept.unjudged.as_deref()), (None, Some("Codex can't judge: a test has no client")));
+        assert!(kept.samples.len() == 2 && kept.samples.iter().all(|s| s.scores.is_none()), "{:?}", kept.samples);
+        assert_ne!(kept.log, judged.log, "a log of its own");
+        let row = b.run_list().into_iter().find(|r| kept.log.ends_with(r.file())).expect("Runs lists it");
+        assert!(row.summary().is_some_and(|r| r.unjudged), "as Not judged, never as a failed run");
         b.shutdown();
     }
 }
