@@ -12,7 +12,7 @@ use mirage_model::Model;
 use serde_json::Value;
 
 use super::change::Web;
-use super::engines::{ClientEngines, NoList, ProviderModels, SearchLive, SettingsModel};
+use super::engines::{ChatClient, ClientEngines, NoList, ProviderModels, SearchLive, SettingsModel};
 use super::{Backend, err, read, write};
 use crate::model::{ExportResult, ExportSample};
 
@@ -55,13 +55,14 @@ impl Backend {
         self.block(self.0.model.list())
     }
 
-    /// The models this machine's Codex offers (`mirage_chat::codex::models`), or why it has none
-    /// to list: what a Codex chat's model is picked from, since its turns run on Codex's own
-    /// sign-in and never on the OpenAI key the API's list came from. Asked with the environment
-    /// a Codex turn starts from. The error is the engine's alone, as [`models`](Self::models)'s is.
-    pub fn codex_models(&self) -> Result<ProviderModels, String> {
-        let list = self.block((self.0.codex_models)((*self.env()).clone()))?;
-        Ok(ProviderModels::codex(list.map_err(NoList::Failed)))
+    /// The models `client` offers on this machine (`mirage_chat`'s `claude_code::models` and
+    /// `codex::models`), or why it has none to list: what a chat on that client is picked from,
+    /// since its turns run on the client's own sign-in and never on the key an API's list came
+    /// from. Asked with the environment the client's turn starts from. The error is the engine's
+    /// alone, as [`models`](Self::models)'s is.
+    pub fn client_models(&self, client: ChatClient) -> Result<ProviderModels, String> {
+        let list = self.block((self.0.client_models)(client, self.home(), (*self.env()).clone()))?;
+        Ok(ProviderModels::of(client, list.map_err(NoList::Failed)))
     }
 
     /// Every chat's summary, most recently updated first.

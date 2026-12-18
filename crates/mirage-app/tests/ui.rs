@@ -2363,8 +2363,8 @@ fn the_jobs_screen_keeps_as_many_lines_as_a_job_does() {
     assert_eq!(s.jobs.log.line_count(), MAX_LINES, "and still after a clear (another job selected)");
 }
 
-/// The model list is the engine's: every API's for a direct chat, Claude's alone for Claude Code,
-/// and Codex's own catalogue for Codex. A model the engine picked doesn't run gives way to one it
+/// The model list is the engine's: every API's for a direct chat, and for Claude Code and Codex
+/// what each says it offers. A model the engine picked doesn't run gives way to one it
 /// does, so the dialog never holds a pair Start would refuse.
 #[test]
 fn new_chats_model_list_follows_its_engine() {
@@ -2395,16 +2395,20 @@ fn new_chats_model_list_follows_its_engine() {
     rt.click("new-engine/segment1");
     rt.frame(DT);
     assert_eq!(rt.state.chat.new_engine, ChatEngine::ClaudeCode);
-    assert_eq!(rt.state.chat.new_model.model, "fable-5-2", "and a GPT model gives way to a Claude one for Claude Code");
-    let offered = options(&mut rt);
-    assert!(offered.iter().any(|o| o == "sonnet-5-5") && !offered.iter().any(|o| o.starts_with("gpt-") || o == "+older:openai"), "{offered:?}");
-    assert!(texts(&rt).iter().any(|t| t == "8 Anthropic models from your Claude subscription"));
+    assert_eq!(rt.state.chat.new_model.model, "opus-5-5", "and a GPT model gives way to the first Claude Code lists");
+    assert_eq!(
+        options(&mut rt),
+        ["opus-5-5", "fable-5-2", "sonnet-5-5", "haiku-5-5", "+older:anthropic", "haiku-4-5-20251001", "+custom"],
+        "Claude Code's own list, then the one Claude model only the API lists, and no model of OpenAI's"
+    );
+    assert!(texts(&rt).iter().any(|t| t == "7 Anthropic models from Claude Code"), "{:?}", texts(&rt));
+    assert!(texts(&rt).iter().any(|t| t == "1 more from your Claude subscription"), "{:?}", texts(&rt));
     assert!(!texts(&rt).iter().any(|t| t.contains("OpenAI")));
 
     // A model both lists have stays through a change of engine, and a typed slug is the person's own.
     rt.click("new-engine/segment0");
     rt.frame(DT);
-    assert_eq!(rt.state.chat.new_model.model, "fable-5-2");
+    assert_eq!(rt.state.chat.new_model.model, "opus-5-5");
     rt.state.chat.new_model = mirage_app::ui::model_picker::ModelChoice::new("gpt-6-luna");
     rt.click("new-engine/segment2");
     rt.frame(DT);
@@ -2422,18 +2426,18 @@ fn new_chats_model_list_follows_its_engine() {
 /// model stays as it was, and a slug can be typed.
 #[test]
 fn a_codex_that_lists_nothing_says_so_under_the_picker() {
-    use mirage_app::backend::{NoList, ProviderModels};
-    let mut rt = scene_with("chat-new", (1280.0, 800.0), |s| s.models.codex = Some(ProviderModels::codex(Err(NoList::Failed("no `codex` on PATH".into())))));
+    use mirage_app::backend::{ChatClient, NoList, ProviderModels};
+    let mut rt = scene_with("chat-new", (1280.0, 800.0), |s| s.models.codex.list = Some(ProviderModels::of(ChatClient::Codex, Err(NoList::Failed("no `codex` on PATH".into())))));
     rt.click("new-engine/segment2");
     rt.frame(DT);
     assert_eq!(rt.state.chat.new_model.model, "sonnet-5-5", "nothing to put in its place");
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(texts.iter().any(|t| t == "Couldn't list Codex's models (no `codex` on PATH). Type a slug."), "{texts:?}");
     // The list lands (Codex was installed meanwhile): the open dialog's model becomes one it runs.
-    rt.state.models.codex = SCENES.iter().find(|(n, _)| *n == "chat-new").map(|(_, seed)| {
+    rt.state.models.codex.list = SCENES.iter().find(|(n, _)| *n == "chat-new").map(|(_, seed)| {
         let mut s = State::new(None);
         seed(&mut s);
-        s.models.codex.expect("the scene has Codex's list")
+        s.models.codex.list.expect("the scene has Codex's list")
     });
     mirage_app::screens::chat::models_landed(&mut rt.state);
     assert_eq!(rt.state.chat.new_model.model, "gpt-6.3-astra");

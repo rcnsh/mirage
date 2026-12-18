@@ -14,19 +14,23 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mirage_gateway::clientenv::{Existing, client_env};
 use mirage_gateway::{Gateway, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
-use serde_json::{Map, Value};
+use mirage_model::{ModelInfo, ModelList};
+use serde_json::{Map, Value, json};
 
 use crate::engines::{CLAUDE_CODE, Engine, OnMessage, Turn, TurnContext, TurnError};
-use crate::harness::{self, Client, Harness, Setup};
+use crate::harness::{self, Ask, Client, Harness, Setup};
 
 pub use crate::harness::client_url;
 
+/// The folder in mirage's home that Claude Code runs in: mirage's own, and empty.
+pub const FOLDER: &str = "claude-code";
 pub const TOOLS: &str = "WebSearch,WebFetch";
 const SETTINGS: &str = r#"{"skipWebFetchPreflight": true}"#;
 
@@ -61,7 +65,7 @@ impl ClaudeCodeEngine {
     /// An engine on a running gateway, with Claude Code working in `<home>/claude-code` and its CA
     /// files in `<home>/ca/clients`.
     pub fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
-        ClaudeCodeEngine { setup: Setup::for_gateway(handle, home, "claude-code", "claude") }
+        ClaudeCodeEngine { setup: Setup::for_gateway(handle, home, FOLDER, "claude") }
     }
 
     /// Run this `claude` (a name on `PATH` or a path) instead of `claude`.
@@ -117,6 +121,78 @@ impl ClaudeCodeEngine {
         env.extend(extra);
         Ok(env)
     }
+}
+
+/// The id of the request [`models`] sends, which the answer names.
+const MODELS_REQUEST: &str = "mirage-models";
+
+/// The models this machine's Claude Code offers, for a picker, read by [`catalogue`]. A turn of
+/// this engine runs on Claude Code's own login (or whatever credentials its environment gives
+/// it) and never on a key mirage holds, so Claude Code's list, not the API's `GET /v1/models`
+/// asked with mirage's credentials, says what a turn can run. mirage reads no credential for it.
+///
+/// Claude Code has no command that prints its models. It answers the question on the control
+/// channel its SDK uses: started as for a turn's stream (`-p` with `stream-json` both ways), it
+/// reads an `initialize` control request on stdin and answers with what it offers, then exits when
+/// stdin closes. No model is called. It is started as a turn's is, apart from the gateway: no
+/// MCP servers, project settings only, and no session kept, in `workdir`, the folder its turns
+/// run in ([`FOLDER`] in mirage's home): Claude Code runs the hooks of a project's settings
+/// without asking, so it is asked nowhere another program could have left some. `program` is
+/// Claude Code as the engine runs it (a name on `env`'s `PATH`, or a path), and `wait` how long
+/// one that hangs is given before it is killed with everything it started.
+///
+/// On a claude.ai login the answer is every model Claude Code offers, older ones included. Where
+/// its environment gives it an API key or an endpoint, it is only what its aliases name, since
+/// Claude Code then leaves the rest to that API; the app's picker adds the API's own list there.
+pub async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
+    let args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"];
+    let request = json!({"type": "control_request", "request_id": MODELS_REQUEST, "request": {"subtype": "initialize"}});
+    let what = format!("{program} -p");
+    catalogue(&harness::ask(Ask { program, what: &what, args: &args, env, workdir, input: &format!("{request}\n"), wait }).await?)
+}
+
+/// What Claude Code printed in answer to [`models`]' request, as a picker's list: the
+/// `control_response` among its lines, whose `models` are each a name to pick it by (`value`: an
+/// alias such as `opus` for the newest of a family, or a full id), the model that names now
+/// (`resolvedModel`), the name Claude Code shows, and `overflow` for the older ones it lists
+/// below the rest. A model is listed by its id, once, in Claude Code's order: the aliases lead
+/// and the older ones follow. `default` is usually another name for one of the others and adds
+/// no row; where it alone names its model (a setup that restricts the models offered), that
+/// model leads, as Claude Code puts it first. A name with no version in it (`Opus`, as Claude
+/// Code names an alias when an API key or an endpoint is set) is no name for one model, so
+/// such a model is shown by its id.
+pub fn catalogue(printed: &str) -> Result<ModelList, String> {
+    let answer = printed
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["type"] == "control_response" && event["response"]["request_id"] == MODELS_REQUEST)
+        .ok_or("Claude Code didn't answer which models it offers; a newer Claude Code may be needed")?;
+    let answer = &answer["response"];
+    if answer["subtype"] != "success" {
+        return Err(format!("Claude Code couldn't say which models it offers: {}", answer["error"].as_str().unwrap_or("no reason given")));
+    }
+    let offered = answer["response"]["models"].as_array().ok_or("Claude Code's answer lists no models; a newer Claude Code may be needed")?;
+    let mut list = ModelList::default();
+    let mut default = None;
+    for model in offered {
+        let named = model["value"].as_str().unwrap_or_default();
+        // An alias with no model behind it names nothing a chat could record.
+        let Some(id) = model["resolvedModel"].as_str().or(Some(named).filter(|name| name.starts_with("claude-"))).filter(|id| !id.trim().is_empty()) else { continue };
+        if named == "default" {
+            default = Some(id);
+            continue;
+        }
+        if list.iter().any(|kept| kept.id == id) {
+            continue;
+        }
+        let name = model["displayName"].as_str().filter(|name| name.chars().any(|c| c.is_ascii_digit())).unwrap_or_default();
+        let info = ModelInfo::new(id, name, None);
+        if model["overflow"] == true { list.older.push(info) } else { list.latest.push(info) }
+    }
+    if let Some(id) = default.filter(|id| !list.iter().any(|kept| kept.id == *id)) {
+        list.latest.insert(0, ModelInfo::new(id, "", None));
+    }
+    Ok(list)
 }
 
 /// Why Claude Code can't run `model` (a name in any form `mirage_model::names` takes): it runs Anthropic's

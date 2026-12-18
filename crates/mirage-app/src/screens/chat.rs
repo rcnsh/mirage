@@ -332,8 +332,8 @@ impl ChatEngine {
     pub fn offer(self) -> Offer {
         match self {
             ChatEngine::Direct => Offer::Apis,
-            ChatEngine::ClaudeCode => Offer::Claude,
-            ChatEngine::Codex => Offer::Codex,
+            ChatEngine::ClaudeCode => Offer::CLAUDE_CODE,
+            ChatEngine::Codex => Offer::CODEX,
         }
     }
 }
@@ -343,9 +343,11 @@ impl ChatEngine {
 pub fn pick_engine(s: &mut State, engine: ChatEngine) {
     s.chat.new_engine = engine;
     s.chat.new_error = None;
-    // Asked again where it listed nothing: Codex may have been installed, or signed in, since.
-    if engine == ChatEngine::Codex && s.models.codex_failed() {
-        model_picker::load_codex(s);
+    // Asked again where it listed nothing: the client may have been installed, or signed in, since.
+    if let Offer::Client(client) = engine.offer()
+        && s.models.client(client).failed()
+    {
+        model_picker::load_client(s, client);
     }
     fit_new_model(s);
 }
@@ -487,9 +489,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 pub fn open_new(s: &mut State) {
     s.chat.new_error = None;
     s.chat.new_open = true;
-    // Codex's list is asked for with the Chat screen; a dialog opened before it answered asks.
-    if s.models.codex.is_none() {
-        model_picker::load_codex(s);
+    // A client's list is asked for with the Chat screen; a dialog opened before it answered asks.
+    if let Offer::Client(client) = s.chat.new_engine.offer()
+        && s.models.client(client).list.is_none()
+    {
+        model_picker::load_client(s, client);
     }
     fit_new_model(s);
 }

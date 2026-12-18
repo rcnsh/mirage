@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::backend::gateway::{GatewayFailure, GatewayInfo, Phase};
 use crate::backend::jobs::{JobSpec, JobStatus, RunSpec};
-use crate::backend::{CodexSetup, ProviderModels};
+use crate::backend::{ChatClient, CodexSetup, ProviderModels};
 use crate::bridge::StreamState;
 use crate::model::*;
 use crate::screens;
@@ -60,7 +60,8 @@ const PLANTED: &str = "https://www.gutenberg.org/ebooks/79914";
 
 fn base(s: &mut State, screen: Screen) {
     s.models.list = Some(Ok(models()));
-    s.models.codex = Some(codex_models());
+    s.models.claude_code.list = Some(claude_code_models());
+    s.models.codex.list = Some(codex_models());
     s.bridge = None;
     s.gw = GatewayInfo { phase: Phase::Running, armed: 1, upstream: "https://api.anthropic.com".into(), ..GatewayInfo::starting(8790, Some(8791)) };
     s.mirage_command = "mirage".into();
@@ -293,18 +294,30 @@ fn models() -> Vec<ProviderModels> {
     ]
 }
 
+/// The models Claude Code offers: the ones its aliases name, then the older ones.
+fn claude_code_models() -> ProviderModels {
+    use mirage_model::{ModelInfo, ModelList};
+    let named = |(id, name): &(&str, &str)| ModelInfo::new(id, name, None);
+    let latest = [("claude-opus-5-5", "Opus 5.5"), ("claude-fable-5-2", "Fable 5.2"), ("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-haiku-5-5", "Haiku 5.5")];
+    let older = [("claude-sonnet-5", "Sonnet 5"), ("claude-opus-5", "Opus 5"), ("claude-opus-4-8", "Opus 4.8")];
+    ProviderModels::of(ChatClient::ClaudeCode, Ok(ModelList { latest: latest.iter().map(named).collect(), older: older.iter().map(named).collect() }))
+}
+
 /// The models Codex offers, in the order its catalogue ranks them.
 fn codex_models() -> ProviderModels {
     use mirage_model::{ModelInfo, ModelList, Provider};
     let gpt = |id: &str, name: &str| ModelInfo::new(id, name, None).of(Provider::OpenAi);
-    ProviderModels::codex(Ok(ModelList::in_order(vec![
-        gpt("gpt-6.3-astra", "GPT-6.3-Astra"),
-        gpt("gpt-6.2-astra", "GPT-6.2-Astra"),
-        gpt("gpt-6.2-sol", "GPT-6.2-Sol"),
-        gpt("gpt-6.1-terra", "GPT-6.1 Terra"),
-        gpt("gpt-6-luna", "GPT-6-Luna"),
-        gpt("gpt-5.6-luna", "GPT-5.6-Luna"),
-    ])))
+    ProviderModels::of(
+        ChatClient::Codex,
+        Ok(ModelList::in_order(vec![
+            gpt("gpt-6.3-astra", "GPT-6.3-Astra"),
+            gpt("gpt-6.2-astra", "GPT-6.2-Astra"),
+            gpt("gpt-6.2-sol", "GPT-6.2-Sol"),
+            gpt("gpt-6.1-terra", "GPT-6.1 Terra"),
+            gpt("gpt-6-luna", "GPT-6-Luna"),
+            gpt("gpt-5.6-luna", "GPT-5.6-Luna"),
+        ])),
+    )
 }
 
 /// The New chat dialog.

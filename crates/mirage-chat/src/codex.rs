@@ -59,7 +59,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,12 +72,14 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
-use crate::harness::{self, Client, Harness, Setup};
+use crate::harness::{self, Ask, Client, Harness, Setup};
 
 /// The engine name of [`CodexEngine`], as chats record it and the CLI and the app offer it.
 pub const CODEX: &str = "codex";
 /// The tool a search reads as in a chat: the model's own name for it, outside Codex's code mode.
 pub const WEB_RUN: &str = mirage_core::tools::openai::WEB_RUN;
+/// The folder in mirage's home that Codex runs in: mirage's own, and empty.
+pub const FOLDER: &str = "codex";
 /// The key a turn's Codex session id is kept under in its node's `meta`.
 pub const SESSION_KEY: &str = "codex_session";
 
@@ -120,7 +121,7 @@ impl CodexEngine {
     /// An engine on a running gateway, with Codex working in `<home>/codex` and its CA files in
     /// `<home>/ca/clients`.
     pub fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
-        CodexEngine { setup: Setup::for_gateway(handle, home, "codex", "codex") }
+        CodexEngine { setup: Setup::for_gateway(handle, home, FOLDER, "codex") }
     }
 
     /// Run this `codex` (a name on `PATH` or a path) instead of `codex`.
@@ -198,25 +199,11 @@ pub fn check_model(model: &str) -> Option<String> {
 /// as the engine runs it (a name on `env`'s `PATH`, or a path), started from `env`, so the list
 /// is the one the user's sign-in gets. mirage reads no credential for it. Codex prints a file it
 /// keeps, and asks OpenAI for a newer one only once that file is old, so `wait` is how long a
-/// Codex that hangs is given before it is killed with everything it started.
-pub async fn models(program: &str, env: &HashMap<String, String>, wait: Duration) -> Result<ModelList, String> {
-    let Some(codex) = mirage_core::os::which(program, mirage_core::os::path_in(env)) else {
-        return Err(format!("no `{program}` on PATH"));
-    };
-    let mut command = mirage_core::os::command(&codex);
-    command.args(["debug", "models"]).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // The program is often a launcher, so the group is what a wait that runs out kills.
-    let (child, _group) = mirage_core::os::spawn_group(command).map_err(|e| format!("can't start {program}: {e}"))?;
-    let Ok(output) = tokio::time::timeout(wait, child.wait_with_output()).await else {
-        return Err(format!("`{program} debug models` didn't finish in {} seconds", wait.as_secs_f32()));
-    };
-    let output = output.map_err(|e| format!("waiting for {program}: {e}"))?;
-    if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr);
-        let said = said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("no output");
-        return Err(format!("`{program} debug models` failed: {said}"));
-    }
-    catalogue(&String::from_utf8_lossy(&output.stdout))
+/// Codex that hangs is given before it is killed with everything it started. It runs in
+/// `workdir`, the folder its turns run in ([`FOLDER`] in mirage's home).
+pub async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
+    let what = format!("{program} debug models");
+    catalogue(&harness::ask(Ask { program, what: &what, args: &["debug", "models"], env, workdir, input: "", wait }).await?)
 }
 
 /// Codex's model catalogue (`{"models": [...]}`, as `codex debug models` prints it) as a

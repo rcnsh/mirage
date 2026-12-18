@@ -221,6 +221,58 @@ pub(crate) async fn run(client: Client<'_>, mut event: impl FnMut(&Map<String, V
     Ok(Exit { status, detail })
 }
 
+/// A question put to a client outside any turn: which models it offers.
+pub(crate) struct Ask<'a> {
+    /// The client's program as it was given: a name on `env`'s `PATH`, or a path.
+    pub program: &'a str,
+    /// What is being run, as a failure names it: `codex debug models`.
+    pub what: &'a str,
+    pub args: &'a [&'a str],
+    /// The whole environment it starts from, as a turn's client does.
+    pub env: &'a HashMap<String, String>,
+    /// The folder it runs in (made when needed): the one the client's turns run in, which is
+    /// mirage's own and empty. A client reads settings from where it runs, and some of them run
+    /// commands (Claude Code's hooks), so it is never a folder anyone else could write to.
+    pub workdir: &'a Path,
+    /// What it reads on stdin, which is then closed.
+    pub input: &'a str,
+    /// How long it may take before it is killed with everything it started.
+    pub wait: std::time::Duration,
+}
+
+/// Runs a client once for an answer and gives back what it printed. Nothing of it outlives the
+/// question: the program is often a launcher, so its whole group is killed when the wait runs out
+/// and when it has answered ([`mirage_core::os::spawn_group`]). An error says why there is no
+/// answer, in words a picker can show.
+pub(crate) async fn ask(ask: Ask<'_>) -> Result<String, String> {
+    let Ask { program, what, .. } = ask;
+    let Some(path) = mirage_core::os::which(program, mirage_core::os::path_in(ask.env)) else {
+        return Err(format!("no `{program}` on PATH"));
+    };
+    std::fs::create_dir_all(ask.workdir).map_err(|e| format!("can't make {}: {e}", ask.workdir.display()))?;
+    let mut command = mirage_core::os::command(&path);
+    command.args(ask.args).current_dir(ask.workdir).env_clear().envs(ask.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child, _group) = mirage_core::os::spawn_group(command).map_err(|e| format!("can't start {program}: {e}"))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let input = ask.input.to_owned();
+    let answered = async {
+        // The client may quit before it reads this; its exit code and stderr say why.
+        let _ = stdin.write_all(input.as_bytes()).await;
+        drop(stdin);
+        child.wait_with_output().await
+    };
+    let Ok(output) = tokio::time::timeout(ask.wait, answered).await else {
+        return Err(format!("`{what}` didn't finish in {} seconds", ask.wait.as_secs_f32()));
+    };
+    let output = output.map_err(|e| format!("waiting for {program}: {e}"))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        let said = said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("no output");
+        return Err(format!("`{what}` failed: {said}"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 /// Waits a while for the real pages the model read through the proxy to land in the lent web's
 /// log (each is logged once mirage has recorded it too), since the turn's log is saved when the
 /// turn returns. Those that never came are counted in `meta` as `unlogged_fetches`.

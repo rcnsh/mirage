@@ -967,27 +967,30 @@ async fn the_models_are_what_this_machines_codex_prints() {
     std::fs::write(dir.path().join("catalogue.json"), CATALOGUE).unwrap();
     let d = dir.path().display();
     // Started as Codex is for a turn: from the given environment and nothing else.
-    let codex = codex_that(dir.path(), &format!("printf '%s ' \"$@\" > \"{d}/argv\"; env > \"{d}/env\"; cat \"{d}/catalogue.json\""));
+    let codex = codex_that(dir.path(), &format!("printf '%s ' \"$@\" > \"{d}/argv\"; env > \"{d}/env\"; pwd -P > \"{d}/cwd\"; cat \"{d}/catalogue.json\""));
     let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("CODEX_HOME".to_owned(), "/somewhere".to_owned())]);
-    let list = models(&codex, &env, WAIT).await.unwrap();
+    let work = dir.path().join("mirage").join("codex");
+    let list = models(&codex, &env, &work, WAIT).await.unwrap();
     assert_eq!(list, catalogue(CATALOGUE).unwrap());
     assert_eq!(std::fs::read_to_string(dir.path().join("argv")).unwrap(), "debug models ");
+    // In the folder its turns run in, made for it.
+    assert_eq!(PathBuf::from(std::fs::read_to_string(dir.path().join("cwd")).unwrap().trim()), work.canonicalize().unwrap());
     let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
     assert!(started_from.lines().any(|l| l == "CODEX_HOME=/somewhere"), "{started_from}");
     assert!(!started_from.lines().any(|l| l.starts_with("CARGO")), "nothing of this process's environment: {started_from}");
 
     // A name found on the environment's PATH, and one that isn't there.
     let on_path = HashMap::from([("PATH".to_owned(), format!("{d}:{}", std::env::var("PATH").unwrap_or_default()))]);
-    assert_eq!(models("codex", &on_path, WAIT).await.unwrap().len(), 9);
+    assert_eq!(models("codex", &on_path, &work, WAIT).await.unwrap().len(), 9);
     let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
-    assert_eq!(models("codex", &nowhere, WAIT).await, Err("no `codex` on PATH".to_owned()));
+    assert_eq!(models("codex", &nowhere, &work, WAIT).await, Err("no `codex` on PATH".to_owned()));
 
     // A Codex that fails says so in its own last words; one that prints something else isn't a list.
     let failing = tempfile::tempdir().unwrap();
     let codex = codex_that(failing.path(), "echo 'warning: something' >&2; echo 'error: unrecognized subcommand models' >&2; exit 2");
-    assert_eq!(models(&codex, &env, WAIT).await, Err(format!("`{codex} debug models` failed: error: unrecognized subcommand models")));
+    assert_eq!(models(&codex, &env, &work, WAIT).await, Err(format!("`{codex} debug models` failed: error: unrecognized subcommand models")));
     let codex = codex_that(failing.path(), "echo 'not json'");
-    assert!(models(&codex, &env, WAIT).await.is_err_and(|e| e.contains("isn't a model catalogue")));
+    assert!(models(&codex, &env, &work, WAIT).await.is_err_and(|e| e.contains("isn't a model catalogue")));
 }
 
 #[tokio::test]
@@ -997,7 +1000,7 @@ async fn a_codex_that_never_answers_is_given_up_on_and_ended() {
     // A launcher and the program it started, as npm's `codex` is.
     let codex = codex_that(dir.path(), &format!("sleep 600 & echo $! > \"{d}/started\"; wait"));
     let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())]);
-    assert_eq!(models(&codex, &env, Duration::from_millis(1500)).await, Err(format!("`{codex} debug models` didn't finish in 1.5 seconds")));
+    assert_eq!(models(&codex, &env, dir.path(), Duration::from_millis(1500)).await, Err(format!("`{codex} debug models` didn't finish in 1.5 seconds")));
     let started = std::fs::read_to_string(dir.path().join("started")).unwrap().trim().to_owned();
     let runs = || mirage_core::os::command("kill").args(["-0", &started]).stderr(std::process::Stdio::null()).status().unwrap().success();
     for _ in 0..500 {

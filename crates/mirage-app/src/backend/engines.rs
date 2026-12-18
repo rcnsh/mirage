@@ -59,8 +59,37 @@ impl Current {
     }
 }
 
+/// A client whose chat turns mirage runs (`mirage_chat`'s Claude Code and Codex engines). Each
+/// signs in for itself and runs its own provider's models, so a chat on one is picked from the
+/// models that client says it offers, never from an API's list asked with mirage's credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatClient {
+    ClaudeCode,
+    Codex,
+}
+
+impl ChatClient {
+    pub const ALL: [ChatClient; 2] = [ChatClient::ClaudeCode, ChatClient::Codex];
+
+    /// The client's name, which is also where its list is said to come from.
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatClient::ClaudeCode => "Claude Code",
+            ChatClient::Codex => "Codex",
+        }
+    }
+
+    /// The one provider whose models it runs.
+    pub fn provider(self) -> Provider {
+        match self {
+            ChatClient::ClaudeCode => Provider::Anthropic,
+            ChatClient::Codex => Provider::OpenAi,
+        }
+    }
+}
+
 /// One provider's models for the model picker: where the list came from, and the list or why
-/// there is none. Codex's own list of the models it runs is one too ([`ProviderModels::codex`]).
+/// there is none. A client's own list of the models it runs is one too ([`ProviderModels::of`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderModels {
     pub provider: Provider,
@@ -71,12 +100,14 @@ pub struct ProviderModels {
 }
 
 impl ProviderModels {
-    /// Where Codex's list is said to come from.
-    pub const CODEX: &'static str = "Codex";
+    /// The models `client` offers, or why it listed none: its provider's, from the client itself.
+    pub fn of(client: ChatClient, list: Result<ModelList, NoList>) -> ProviderModels {
+        ProviderModels { provider: client.provider(), source: client.label().to_owned(), list }
+    }
 
-    /// The models Codex offers, or why it listed none: OpenAI's, from Codex's own catalogue.
-    pub fn codex(list: Result<ModelList, NoList>) -> ProviderModels {
-        ProviderModels { provider: Provider::OpenAi, source: Self::CODEX.to_owned(), list }
+    /// The client whose own list this is, when it is one's and not an API's.
+    pub fn client(&self) -> Option<ChatClient> {
+        ChatClient::ALL.into_iter().find(|client| client.label() == self.source && client.provider() == self.provider)
     }
 }
 

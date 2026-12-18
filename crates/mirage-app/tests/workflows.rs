@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mirage_app::app::view;
-use mirage_app::backend::{Backend, Listen, MemoryLoginItem, ModelCalls, Options, Outside};
+use mirage_app::backend::{Backend, ChatClient, Listen, MemoryLoginItem, ModelCalls, Options, Outside};
 use mirage_app::bridge::{Bridge, Held, Update};
 use mirage_app::scenes::SCENES;
 use mirage_app::screens::{chat, connections, environments, settings};
@@ -63,7 +63,7 @@ fn offline() -> Outside {
         web: Arc::new(|_| Arc::new(NoWeb)),
         claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
         codex: Arc::new(|_, _, _| Arc::new(NoClient)),
-        codex_models: Arc::new(|_| Box::pin(async { Err("a test has no Codex".to_owned()) })),
+        client_models: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
         listen: Listen::InProcess,
         credentials: rune::credentials::Credentials::memory(),
         login_item: Arc::new(MemoryLoginItem::default()),
@@ -1092,58 +1092,63 @@ fn the_model_list_comes_from_the_engines_outside_not_the_environment() {
     assert!(unlisted(&app), "Settings shows the same");
 }
 
-/// Codex's models, as a stand-in the test answers for: how often it was asked, and what it says.
+/// The clients' own lists of their models, as a stand-in the test answers for: how often each
+/// was asked, and what it says.
 #[derive(Clone, Default)]
-struct FakeCodexModels {
-    asked: Arc<std::sync::atomic::AtomicUsize>,
-    /// What it lists, or `None` for a machine with no Codex.
-    lists: Arc<Mutex<Option<Vec<&'static str>>>>,
+struct FakeClients {
+    asked: Arc<Mutex<Vec<ChatClient>>>,
+    /// What each lists; a client with no entry isn't installed.
+    lists: Arc<Mutex<HashMap<&'static str, Vec<&'static str>>>>,
 }
 
-impl FakeCodexModels {
+impl FakeClients {
     fn outside(&self) -> Outside {
-        let codex = self.clone();
-        let codex_models: mirage_app::backend::outside::CodexModels = Arc::new(move |_| {
-            codex.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let listed = codex.lists.lock().unwrap().clone();
+        let clients = self.clone();
+        let client_models: mirage_app::backend::outside::ClientModels = Arc::new(move |client, _, _| {
+            clients.asked.lock().unwrap().push(client);
+            let listed = clients.lists.lock().unwrap().get(client.label()).cloned();
             Box::pin(async move {
-                let models = listed.ok_or_else(|| "no `codex` on PATH".to_owned())?;
-                Ok(mirage_model::ModelList::in_order(models.into_iter().map(|id| mirage_model::ModelInfo::new(id, "", None).of(mirage_model::Provider::OpenAi)).collect()))
+                let models = listed.ok_or_else(|| format!("no {} here", client.label()))?;
+                Ok(mirage_model::ModelList::in_order(models.into_iter().map(|id| mirage_model::ModelInfo::new(id, "", None).of(client.provider())).collect()))
             })
         });
-        Outside { codex_models, ..offline() }
+        Outside { client_models, ..offline() }
     }
 
-    fn asked(&self) -> usize {
-        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    /// How often `client` was asked for its models.
+    fn asked(&self, client: ChatClient) -> usize {
+        self.asked.lock().unwrap().iter().filter(|asked| **asked == client).count()
     }
 
-    fn list(&self, models: Option<&[&'static str]>) {
-        *self.lists.lock().unwrap() = models.map(<[_]>::to_vec);
+    fn list(&self, client: ChatClient, models: &[&'static str]) {
+        self.lists.lock().unwrap().insert(client.label(), models.to_vec());
     }
 }
 
-/// Codex is asked for its models where its list shows and by nothing else, one asking at a time:
-/// each is a `codex` process, and a Codex that hangs holds one for its whole wait.
+/// A client is asked for its models where its list shows and by nothing else, one asking at a
+/// time: each is a run of its program, and one that hangs holds it for its whole wait.
 #[test]
-fn codex_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
+fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
     use mirage_app::ui::model_picker;
-    let codex = FakeCodexModels::default();
-    codex.list(Some(&["gpt-6.3-astra", "gpt-6-luna"]));
-    let mut app = App::on(codex.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
-    assert_eq!(codex.asked(), 1, "opening Chat asks");
-    assert_eq!(app.rt.state.models.codex.as_ref().map(|c| c.list.as_ref().map(|l| l.len()).map_err(|e| e.why().to_owned())), Some(Ok(2)));
+    let clients = FakeClients::default();
+    clients.list(ChatClient::Codex, &["gpt-6.3-astra", "gpt-6-luna"]);
+    clients.list(ChatClient::ClaudeCode, &["claude-opus-5-5"]);
+    let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
+    let asked = |clients: &FakeClients| ChatClient::ALL.map(|client| clients.asked(client));
+    assert_eq!(asked(&clients), [1, 1], "opening Chat asks each");
+    let listed = |app: &App, client: ChatClient| app.rt.state.models.client(client).list.as_ref().map(|c| c.list.as_ref().map(|l| l.len()).map_err(|e| e.why().to_owned()));
+    assert_eq!((listed(&app, ChatClient::Codex), listed(&app, ChatClient::ClaudeCode)), (Some(Ok(2)), Some(Ok(1))));
     // Asked again while the first asking waits: it isn't started twice.
     app.act(|s| s.enter(Screen::Chat));
     let waiting = app.held.len();
     app.act(|s| s.enter(Screen::Chat));
-    app.act(model_picker::load_codex);
-    assert_eq!(app.held.len(), waiting + 2, "the chat list and the providers' lists again, and no second asking of Codex");
+    app.act(|s| model_picker::load_client(s, ChatClient::Codex));
+    assert_eq!(app.held.len(), waiting + 2, "the chat list and the providers' lists again, and no second asking of a client");
     app.run_all();
-    assert_eq!(codex.asked(), 2);
-    assert!(!app.rt.state.models.codex_loading);
+    assert_eq!(asked(&clients), [2, 2]);
+    assert!(ChatClient::ALL.iter().all(|client| !app.rt.state.models.client(*client).loading));
     // The providers' lists asked again (a failed one retried, a key saved), Settings and the Run
-    // sheet opened: none of them runs Codex.
+    // sheet opened: none of them runs a client.
     app.act(model_picker::load);
     app.act(model_picker::reload);
     app.act(model_picker::ensure);
@@ -1155,7 +1160,35 @@ fn codex_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
         });
     }
     app.run_all();
-    assert_eq!(codex.asked(), 2);
+    assert_eq!(asked(&clients), [2, 2]);
+}
+
+/// A Claude Code chat needs no Anthropic credentials of mirage's: with no key saved and none in
+/// the environment, a direct chat's picker says which key to add, and the dialog on Claude Code
+/// offers what Claude Code runs, with no word of a missing key.
+#[test]
+fn a_claude_code_chat_is_picked_from_claude_codes_models_whatever_mirages_credentials() {
+    let clients = FakeClients::default();
+    clients.list(ChatClient::ClaudeCode, &["claude-opus-5-5", "claude-sonnet-5-5"]);
+    let models: mirage_app::backend::outside::Models = Arc::new(|provider, _, _| Err(provider.no_credentials().to_owned()));
+    let mut app = App::on(Outside { models, ..clients.outside() }, Settings::default(), (1280.0, 800.0), Screen::Chat);
+    // The texts once a change of engine has settled: the lines it replaced fade out first.
+    let settled = |app: &mut App| {
+        for _ in 0..120 {
+            app.rt.frame(DT);
+        }
+        app.texts()
+    };
+    app.click("chat-new");
+    let direct = settled(&mut app);
+    assert!(direct.iter().any(|t| t.starts_with("No Anthropic models: no Anthropic credentials")), "{direct:?}");
+    app.click("new-engine/segment1");
+    assert_eq!(app.rt.state.chat.new_model.model, "sonnet-5-5", "the model it had is one Claude Code lists");
+    let texts = settled(&mut app);
+    assert!(texts.iter().any(|t| t == "2 Anthropic models from Claude Code"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("credentials") || t.contains("API key")), "{texts:?}");
+    app.click("new-model-trigger");
+    assert!(app.rt.find("new-model-option-opus-5-5").is_some());
 }
 
 /// The new chat's model is one its engine can run however the dialog got there: a list that
@@ -1164,17 +1197,18 @@ fn codex_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
 #[test]
 fn a_new_chats_model_is_one_its_engine_runs_and_a_typed_one_stays() {
     use rune::{Key, KeyEvent, Mods};
-    let codex = FakeCodexModels::default();
-    let mut app = App::on(codex.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
+    let clients = FakeClients::default();
+    let codex = |clients: &FakeClients| clients.asked(ChatClient::Codex);
+    let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
     // No Codex yet: the dialog on Codex keeps the model it had, there being none to offer.
     app.click("chat-new");
     app.click("new-engine/segment2");
     app.run_all();
-    assert_eq!(codex.asked(), 2, "picking Codex asks again where it listed nothing");
+    assert_eq!(codex(&clients), 2, "picking Codex asks again where it listed nothing");
     assert_eq!(app.rt.state.chat.new_model.model, "sonnet-5-5");
     app.click("new-chat-cancel");
     // Codex is installed, and its list lands while the dialog is closed.
-    codex.list(Some(&["gpt-6.3-astra", "gpt-6-luna"]));
+    clients.list(ChatClient::Codex, &["gpt-6.3-astra", "gpt-6-luna"]);
     app.act(|s| s.enter(Screen::Settings));
     app.act(|s| s.enter(Screen::Chat));
     app.run_all();

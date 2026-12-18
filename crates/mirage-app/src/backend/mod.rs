@@ -50,14 +50,14 @@ use change::{Reaction, Resolved, When};
 use engines::{ClientEngines, SearchLive, SettingsModel};
 use gateway::{Phase, Supervisor};
 use jobs::Jobs;
-use outside::{CodexModels, Executable, ShellEnv};
+use outside::{ClientModels, Executable, ShellEnv};
 
 pub use change::{Failure, Outcome, Status};
 pub use chats::CHAT_CHANGED;
 use chats::make_chats;
 use command::mirage_program;
 pub use connections::{ClientSetup, CodexSetup};
-pub use engines::{NoList, ProviderModels};
+pub use engines::{ChatClient, NoList, ProviderModels};
 pub use outside::{ApiClient, Listen, LoginItem, MemoryLoginItem, ModelCalls, Outside};
 
 /// Which folders the engine works in, and on which settings. What it reaches outside them is its
@@ -101,8 +101,8 @@ struct Inner {
     /// The chat engines whose turns run through the gateway (Claude Code's and Codex's), each on
     /// whichever gateway runs now, with what makes it for each gateway that starts.
     clients: ClientEngines,
-    /// Lists the models Codex offers.
-    codex_models: CodexModels,
+    /// Lists the models a client offers.
+    client_models: ClientModels,
     /// Where the API keys are kept.
     credentials: Credentials,
     login_item: Arc<dyn LoginItem>,
@@ -176,7 +176,7 @@ impl Backend {
                 Err(e) => (Settings::default(), Some(format!("{e}. Mirage is using the defaults; changing a setting here replaces the file."))),
             },
         };
-        let Outside { models, web, claude_code, codex, codex_models, listen, credentials, login_item, env, shell_env, executable } = outside;
+        let Outside { models, web, claude_code, codex, client_models, listen, credentials, login_item, env, shell_env, executable } = outside;
         let program = mirage_program(&env, command::resolved(&executable).ok().as_deref());
         // No key is read yet: until the credential store answers, each provider's calls go
         // where the environment's credentials for it say.
@@ -206,7 +206,7 @@ impl Backend {
             search_sync: Mutex::new(()),
             keys_loaded: AtomicBool::new(false),
             clients,
-            codex_models,
+            client_models,
             credentials,
             login_item,
             executable,
@@ -743,7 +743,7 @@ mod tests {
             web: Arc::new(|_| Arc::new(NoWeb)),
             claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
             codex: Arc::new(|_, _, _| Arc::new(NoClient)),
-            codex_models: Arc::new(|_| Box::pin(async { Err("a test has no Codex".to_owned()) })),
+            client_models: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
             listen: Listen::InProcess,
             credentials: Credentials::memory(),
             login_item: Arc::new(MemoryLoginItem::default()),
@@ -1494,34 +1494,46 @@ mod tests {
         b.shutdown();
     }
 
-    /// A Codex chat's models are Codex's own list, asked with the environment a Codex turn starts
-    /// from, and are no API key's: a machine with no OpenAI key still lists them, and a Codex that
-    /// lists nothing says why without failing the providers' lists.
+    /// A client's chat is picked from the client's own list, asked with the environment its turn
+    /// starts from, and from no API key's: a machine with no key for either provider still lists
+    /// them, and a client that lists nothing says why without failing the providers' lists.
     #[test]
-    fn codexs_models_are_asked_of_codex_and_no_api_key() {
+    fn a_clients_models_are_asked_of_the_client_and_no_api_key() {
         use mirage_model::{ModelInfo, ModelList};
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let listed = ModelList::in_order(vec![ModelInfo::new("gpt-6.3-astra", "GPT-6.3-Astra", None).of(Provider::OpenAi), ModelInfo::new("gpt-6-luna", "GPT-6-Luna", None).of(Provider::OpenAi)]);
-        let asked: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::default();
-        let answer: Arc<Mutex<Result<ModelList, String>>> = Arc::new(Mutex::new(Ok(listed.clone())));
-        let codex_models: super::outside::CodexModels = Arc::new({
-            let (asked, answer) = (asked.clone(), answer.clone());
-            move |env| {
-                asked.lock().unwrap().push(env);
-                let answer = answer.lock().unwrap().clone();
+        let codex = ModelList::in_order(vec![ModelInfo::new("gpt-6.3-astra", "GPT-6.3-Astra", None).of(Provider::OpenAi), ModelInfo::new("gpt-6-luna", "GPT-6-Luna", None).of(Provider::OpenAi)]);
+        let claude = ModelList::in_order(vec![ModelInfo::new("claude-opus-5-5", "Opus 5.5", None)]);
+        type Asked = Vec<(ChatClient, PathBuf, HashMap<String, String>)>;
+        let asked: Arc<Mutex<Asked>> = Arc::default();
+        let installed: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
+        let client_models: super::outside::ClientModels = Arc::new({
+            let (asked, installed, codex, claude) = (asked.clone(), installed.clone(), codex.clone(), claude.clone());
+            move |client, home, env| {
+                asked.lock().unwrap().push((client, home.to_path_buf(), env));
+                let answer = match (*installed.lock().unwrap(), client) {
+                    (false, _) => Err("not installed".to_owned()),
+                    (true, ChatClient::Codex) => Ok(codex.clone()),
+                    (true, ChatClient::ClaudeCode) => Ok(claude.clone()),
+                };
                 Box::pin(async move { answer })
             }
         });
-        let models: Models = Arc::new(|provider, _, _| match provider {
-            Provider::Anthropic => Ok(ModelCalls::to(Arc::new(ScriptedModel::default()))),
-            Provider::OpenAi => Err("no OpenAI credentials".to_owned()),
-        });
-        let b = start(home.path(), repo.path(), Outside { models, codex_models, ..offline() });
-        assert_eq!(b.codex_models(), Ok(ProviderModels { provider: Provider::OpenAi, source: "Codex".into(), list: Ok(listed) }));
-        assert_eq!(asked.lock().unwrap()[..], [(*b.env()).clone()], "Codex is started from what a turn's is");
-        *answer.lock().unwrap() = Err("no `codex` on PATH".to_owned());
-        assert_eq!(b.codex_models().map(|codex| codex.list), Ok(Err(NoList::Failed("no `codex` on PATH".into()))));
-        assert!(b.models().unwrap().iter().all(|p| !matches!(p.list, Err(NoList::Failed(_)))), "the providers' lists are their own");
+        let models: Models = Arc::new(|_, _, _| Err("no credentials".to_owned()));
+        let b = start(home.path(), repo.path(), Outside { models, client_models, ..offline() });
+        assert_eq!(b.client_models(ChatClient::Codex), Ok(ProviderModels { provider: Provider::OpenAi, source: "Codex".into(), list: Ok(codex) }));
+        assert_eq!(b.client_models(ChatClient::ClaudeCode), Ok(ProviderModels { provider: Provider::Anthropic, source: "Claude Code".into(), list: Ok(claude) }));
+        let (mirage, env) = (b.home().to_path_buf(), (*b.env()).clone());
+        assert_eq!(
+            asked.lock().unwrap()[..],
+            [(ChatClient::Codex, mirage.clone(), env.clone()), (ChatClient::ClaudeCode, mirage, env)],
+            "each is run in mirage's home and started from what its turn is"
+        );
+        for client in ChatClient::ALL {
+            assert_eq!(b.client_models(client).unwrap().client(), Some(client), "a client's list says whose it is");
+        }
+        *installed.lock().unwrap() = false;
+        assert_eq!(b.client_models(ChatClient::Codex).map(|codex| codex.list), Ok(Err(NoList::Failed("not installed".into()))));
+        assert!(b.models().unwrap().iter().all(|p| p.client().is_none() && !matches!(p.list, Err(NoList::Failed(_)))), "the providers' lists are their own");
         b.shutdown();
     }
 
