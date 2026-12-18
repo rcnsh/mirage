@@ -265,10 +265,12 @@ impl Harness {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
         let head = format!("{method} {target} HTTP/1.1\r\nhost: {addr}\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n", body.len());
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(body).await.unwrap();
+        // In one write, and a reset after the answer is the answer's end: the gateway refuses
+        // some of these before it reads their body, and closing on a body still arriving resets
+        // the connection, which is no fault in what it answered.
+        stream.write_all(&[head.as_bytes(), body].concat()).await.unwrap();
         let mut reply = Vec::new();
-        stream.read_to_end(&mut reply).await.unwrap();
+        let _ = stream.read_to_end(&mut reply).await;
         let reply = String::from_utf8_lossy(&reply).into_owned();
         let status = reply.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("no answer to {method} {target}: {reply:?}"));
         (status, reply.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default())
