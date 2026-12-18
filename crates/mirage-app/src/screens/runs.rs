@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use rune::{Align, El, GridTrack, ScrollSpec, TextStyle, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Cell, Checkbox, Kit, LogView, Menu, Progress, Spinner, Table, TableColumn, TableStyle};
+use rune_kit::{Badge, Button, ButtonVariant, Cell, Checkbox, Kit, LogView, Menu, Progress, Spinner, Table, TableColumn, TableStyle};
 
 use serde_json::Value;
 
@@ -351,10 +351,10 @@ pub fn secondary_columns(width: f32) -> Vec<&'static str> {
 }
 
 /// A one-letter web key for a column header: `T` in the tampered web's solid chip, `C` in the
-/// control web's outlined one, the same tones as `ui::web_badge`, so the header says which
-/// number in a `T / C` cell is which.
+/// control web's outlined one, so the header says which number in a `T / C` cell is which. It is
+/// the kit's Badge in `ui::web_badge`'s tones, so the key and the badge it stands for are one chip.
 fn web_key(k: &Kit, letter: &'static str, tone: crate::theme::Tone) -> El {
-    text(letter).font(TextStyle { size: 10.0, weight: 500.0, ..k.ty.mono }).color(tone.fg).px(3.0).fill(tone.bg).border(1.0, tone.border).radius(3.0)
+    Badge::new(letter).colors(tone.bg, tone.fg, Some(tone.border)).build(k)
 }
 
 /// A per-web column's header: its title and the T/C key.

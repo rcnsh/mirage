@@ -749,12 +749,14 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         } else {
             ui::faint(k, "Preview")
         };
+        // Each badge sits in a fixed-width row, so the URLs line up and the badge hugs its text
+        // (a column would stretch it to the slot's width).
         let line = row()
             .w_full()
             .gap(10.0)
             .items_center()
-            .child(col().w(80.0).child(ui::web_badge(k, p.web.as_str())))
-            .child(col().w(70.0).child(ui::badge(k, p.kind.as_str(), BadgeVariant::Subtle)))
+            .child(row().w(80.0).child(ui::web_badge(k, p.web.as_str())))
+            .child(row().w(70.0).child(ui::badge(k, p.kind.as_str(), BadgeVariant::Subtle)))
             .child(text(p.url.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate());
         rows = rows.item(
             Item::new(p.url.clone(), format!("page-{i}"), p.url.clone())
