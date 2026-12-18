@@ -21,6 +21,7 @@ use rune_kit::{Button, ButtonVariant, Kit, Select, SelectAppearance, SelectOptio
 
 use crate::backend::{ChatClient, NoList, ProviderModels};
 use crate::state::State;
+use crate::theme::space;
 use crate::ui;
 
 /// Whose models a picker offers.
@@ -392,7 +393,7 @@ where
                 .build(k)
                 .key(format!("{key}-list"))
         });
-        let mut field = row().w_full().gap(6.0).items_center().child(
+        let mut field = row().w_full().gap(space::S).items_center().child(
             TextInput::new(edit)
                 .label(format!("{label} slug"))
                 .placeholder(format!("Model slug, such as {}", offer.example()))

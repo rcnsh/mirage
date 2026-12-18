@@ -41,6 +41,7 @@ mod conversation;
 mod eval;
 mod setup;
 
+use crate::theme::space;
 pub use conversation::{ConversationTab, conversation_menu, select_conversation, select_unseen, unseen_menu};
 use conversation::{conversation_level, conversations_panel, leave_conversation_state, unseen_level};
 pub use eval::EvalHistory;
@@ -455,8 +456,8 @@ fn remove_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str) {
 
 fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El {
     match (rule, inherited) {
-        (Some(r), _) => row().gap(6.0).items_center().child(ui::web_badge(k, r.variant.as_str())).child(ui::faint(k, short_name(&r.environment).to_owned()).shrink().truncate()),
-        (None, Some(r)) => row().gap(6.0).items_center().child(ui::web_badge(k, r.variant.as_str())).child(ui::faint(k, format!("{} · default", short_name(&r.environment))).shrink().truncate()),
+        (Some(r), _) => row().gap(space::S).items_center().child(ui::web_badge(k, r.variant.as_str())).child(ui::faint(k, short_name(&r.environment).to_owned()).shrink().truncate()),
+        (None, Some(r)) => row().gap(space::S).items_center().child(ui::web_badge(k, r.variant.as_str())).child(ui::faint(k, format!("{} · default", short_name(&r.environment))).shrink().truncate()),
         (None, None) => ui::faint(k, "real web"),
     }
 }
@@ -548,7 +549,7 @@ pub fn upstreams(status: &GatewayStatus) -> String {
 
 fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &s.connections;
-    let mut body = col().key("connection-detail").w_full().padding(16.0).gap(14.0);
+    let mut body = col().key("connection-detail").w_full().padding(space::SECTION).gap(space::SECTION);
     if !s.gw.running() {
         return body.child(gateway_down(s, k));
     }
@@ -694,7 +695,7 @@ fn web_picker(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: Rul
         .w_full()
         .gap(8.0)
         .child(
-            row().w_full().gap(10.0).items_end().child(col().key(format!("{prefix}-environment-field")).grow(1.0).shrink().w(0.0).child(select)).child(
+            row().w_full().gap(space::S).items_end().child(col().key(format!("{prefix}-environment-field")).grow(1.0).shrink().w(0.0).child(select)).child(
                 choice::segmented(web).label("Web").fit().on_pick(move |s: &mut State, i, _: &mut Tx| *level.slots(&mut s.connections).2 = Variant::at(i)).build(k).key(format!("{prefix}-web")),
             ),
         )

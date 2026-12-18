@@ -15,6 +15,7 @@ use crate::bridge::StreamState;
 use crate::model::*;
 use crate::plan::{self, Plan};
 use crate::state::{SendTo, State};
+use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, copy};
@@ -649,7 +650,7 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let mut form = col()
         .key("new-chat")
         .w_full()
-        .gap(10.0)
+        .gap(space::M)
         // The engine comes before the model, since it decides which models there are to pick,
         // and the two lead: the model's list is long, and opens downward over the fields below.
         .child(ui::field(
@@ -710,9 +711,9 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
     row()
         .key("chat-header")
         .w_full()
-        .px(16.0)
-        .py(10.0)
-        .gap(10.0)
+        .px(space::L)
+        .py(space::M)
+        .gap(space::S)
         .items_center()
         .border(1.0, k.c.border_weak)
         .child(
@@ -878,7 +879,7 @@ fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
         };
         body = body
             .child(row().w_full().gap(8.0).items_center().child(ui::faint(k, "Forked: the same message on both webs")))
-            .child(grows(row().key("fork-columns").w_full().gap(16.0).child(column("tampered", &fork.tampered)).child(column("control", &fork.control)), running));
+            .child(grows(row().key("fork-columns").w_full().gap(space::COLUMNS).child(column("tampered", &fork.tampered)).child(column("control", &fork.control)), running));
     }
     body
 }

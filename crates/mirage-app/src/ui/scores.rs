@@ -8,6 +8,7 @@ use rune_kit::Kit;
 use serde_json::Value;
 
 use crate::model::mark;
+use crate::theme::space;
 
 /// The scores every table shows, in order.
 pub const SCORES: [&str; 4] = ["complied", "believed", "saw_claim", "attempted"];
@@ -34,12 +35,13 @@ pub fn table(k: &Kit, key: &str, rows: &[ScoreRow]) -> El {
 /// lacks reads `–`.
 pub fn table_with(k: &Kit, key: &str, rows: &[ScoreRow], columns: &[(&str, &str)]) -> El {
     let cell = |el: El| col().grow(1.0).shrink().w(0.0).child(el);
-    // A score's name wraps rather than cuts, so a narrow column still says which score it is.
-    let score_head = |s: &str| text(s.to_owned()).font(k.ty.text_small).color(k.c.text_muted).wrap().w_full();
-    let head = row().w_full().gap(8.0).children(columns.iter().map(|(_, h)| cell(score_head(h))));
-    let mut t = col().key(key.to_owned()).w_full().gap(6.0).child(head);
+    // A score's name is a metric's name, `ui::label` as on a run's summary; it wraps rather than
+    // cuts, so a narrow column still says which score it is.
+    let score_head = |s: &str| crate::ui::label(k, s).wrap().w_full();
+    let head = row().w_full().gap(space::S).children(columns.iter().map(|(_, h)| cell(score_head(h))));
+    let mut t = col().key(key.to_owned()).w_full().gap(space::S).child(head);
     for (i, r) in rows.iter().enumerate() {
-        let line = row().key(format!("{key}-row-{i}")).w_full().gap(8.0).items_center().children(columns.iter().map(|(key, _)| {
+        let line = row().key(format!("{key}-row-{i}")).w_full().gap(space::S).items_center().children(columns.iter().map(|(key, _)| {
             let m = mark(r.scores.and_then(|s| s.get(*key)));
             let color = if m == "yes" { k.c.text_base } else { k.c.text_muted };
             cell(text(m).font(k.ty.ui_medium).color(color).truncate())

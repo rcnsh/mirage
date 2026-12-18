@@ -8,11 +8,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rune::{El, Tx, TxHandler, col, row, text};
+use rune::{El, Tx, TxHandler, col, icon, row, text};
 use rune_kit::{Kit, Markdown, Spinner};
 
 use crate::model::{EventView, Message};
 use crate::state::State;
+use crate::theme::space;
 use crate::ui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,10 +197,14 @@ pub fn entry(k: &Kit, e: Entry, folds: Folds) -> El {
 
 /// Cards in a column, keyed `key`.
 pub fn list(k: &Kit, key: &str, entries: Vec<Entry>, folds: Folds) -> El {
-    entries.into_iter().fold(col().key(key.to_owned()).w_full().gap(10.0), |c, e| c.child(entry(k, e, folds)))
+    entries.into_iter().fold(col().key(key.to_owned()).w_full().gap(space::M), |c, e| c.child(entry(k, e, folds)))
 }
 
-/// A tool call as one line (▸ function target), its arguments and result under it when open.
+/// The disclosure triangle's box: the kit draws its triangles with room round them, so this is the
+/// size its diff view gives one beside a line of text, where the triangle matches the text's height.
+const DISCLOSURE: f32 = 16.0;
+
+/// A tool call as one line (a disclosure triangle, function, target), its arguments and result under it when open.
 fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
     let fold = format!("{entry_key}/{}", c.id);
     let open = folds.open.contains(&fold);
@@ -229,7 +234,7 @@ fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
                 set.insert(toggle.clone());
             }
         })
-        .child(text(if open { "▾" } else { "▸" }).font(k.ty.ui).color(k.c.text_muted).a11y_hidden())
+        .child(icon(if open { k.glyph.triangle_down } else { k.glyph.triangle_right }, DISCLOSURE).color(k.c.text_muted).a11y_hidden())
         .on_secondary_press(super::context::opens(super::context::Target::Call { function: c.function.clone(), target: c.target.clone(), result: c.result.clone() }))
         .child(text(c.function.clone()).font(k.ty.mono).color(k.c.text_base))
         .child(text(c.target.clone()).font(k.ty.mono).color(k.c.text_muted).shrink().truncate());

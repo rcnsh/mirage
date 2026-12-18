@@ -14,12 +14,14 @@ use rune::{El, Tx, TxHandler, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Kit, Progress};
 
 use crate::state::State;
+use crate::theme::space;
 
 /// A section, card or detail title, in the display face (Jost).
 pub fn title(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(crate::theme::title_style(k)).color(k.c.text_base)
 }
 
+/// A field's or a metric's name (Model, Complied, a score's column): small, medium weight, muted.
 pub fn label(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.small_medium).color(k.c.text_muted)
 }
@@ -28,6 +30,7 @@ pub fn muted(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.ui).color(k.c.text_muted)
 }
 
+/// A row's detail, a hint, a count or a time: reading size, faint.
 pub fn faint(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.text_small).color(k.c.text_faint)
 }
@@ -167,7 +170,7 @@ pub fn empty(k: &Kit, s: impl Into<String>) -> El {
 /// what the screen is for, and the one button that starts it. A pane or list with nothing in it
 /// is [`empty`].
 pub fn first_run(k: &Kit, key: &str, title: &str, about: &str, action: El) -> El {
-    col().key(key.to_owned()).w_full().h_full().center().padding(24.0).gap(10.0).child(self::title(k, title)).child(muted(k, about).wrap().max_w(440.0)).child(action)
+    col().key(key.to_owned()).w_full().h_full().center().padding(space::XL).gap(space::M).child(self::title(k, title)).child(muted(k, about).wrap().max_w(440.0)).child(action)
 }
 
 pub fn pair(k: &Kit, label: &str, value: impl Into<String>) -> El {

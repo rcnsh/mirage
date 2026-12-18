@@ -17,6 +17,7 @@ use mirage_model::Provider;
 
 use crate::settings::{EvalSettings, Folders, KeyKind, KeySource, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, search_choice};
 use crate::state::State;
+use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::judge_pick::{self, JudgePick};
@@ -709,7 +710,7 @@ fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let f = &s.settings;
     let tabs = choice::segmented(f.tab).label("Settings").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| pick_tab(s, Tab::at(i))).build(k).key("settings-tabs");
-    let mut view = col().key("settings-view").w_full().h_full().min_h(0.0).child(col().w_full().max_w(760.0).px(16.0).pt(14.0).child(tabs));
+    let mut view = col().key("settings-view").w_full().h_full().min_h(0.0).child(col().w_full().max_w(760.0).px(space::L).pt(space::M).child(tabs));
     if let Some(e) = &f.load_error {
         view = view.child(col().key("settings-load-error").w_full().max_w(760.0).px(16.0).pt(12.0).child(ui::warning(k, e)));
     }
@@ -727,7 +728,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         Tab::Models => models(s, k, layer),
         Tab::Accounts => accounts(s, k),
     };
-    let body = col().key(format!("settings-{}", f.tab.slug())).w_full().max_w(760.0).padding(16.0).gap(22.0).children(sections);
+    let body = col().key(format!("settings-{}", f.tab.slug())).w_full().max_w(760.0).padding(space::SECTION).gap(space::GROUP).children(sections);
     view.child(col().key("settings-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
@@ -781,11 +782,16 @@ fn apply_on_enter(s: &mut State, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
     false
 }
 
+/// A setting row's name: reading size, in the base colour, as every row in a group names itself.
+fn row_name(k: &Kit, name: &str) -> El {
+    text(name.to_owned()).font(k.ty.ui).color(k.c.text_base)
+}
+
 /// One setting as System Settings lays it out.
 fn setting(k: &Kit, title: &str, detail: Option<String>, control: El) -> El {
-    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(text(title.to_owned()).font(k.ty.ui).color(k.c.text_base));
+    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(space::HAIR).child(row_name(k, title));
     if let Some(d) = detail {
-        words = words.child(text(d).font(k.ty.text_small).color(k.c.text_faint).wrap());
+        words = words.child(ui::faint(k, d).wrap());
     }
     ui::group::item(words, control)
 }
@@ -904,7 +910,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     ));
     if f.upstream_custom {
         upstream = upstream.child(
-            col().w_full().pb(10.0).child(
+            col().w_full().pb(space::M).child(
                 TextInput::new(&f.upstream)
                     .label("Custom upstream")
                     .placeholder("https://api.anthropic.com")
@@ -965,10 +971,10 @@ fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
     let (set, key, from_env) = (f.keys.set(kind), kind.slug(), f.keys.from_env(kind));
     let edit = &f.key_edits[kind.index()];
     let status = key_status(f, kind);
-    col().w_full().gap(4.0).child(row().gap(8.0).items_center().child(ui::label(k, kind.title())).child(ui::faint(k, status).key(format!("settings-{key}-status")))).child(
+    col().w_full().gap(space::XS).child(row().gap(space::S).items_center().child(row_name(k, kind.title())).child(ui::faint(k, status).key(format!("settings-{key}-status")))).child(
         row()
             .w_full()
-            .gap(8.0)
+            .gap(space::S)
             .items_center()
             .child(
                 col().grow(1.0).shrink().child(
@@ -989,7 +995,7 @@ fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
 }
 
 fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
-    let mut b = col().w_full().gap(8.0).child(key_row(f, k, kind));
+    let mut b = col().w_full().gap(space::S).child(key_row(f, k, kind));
     if let Some(var) = kind.env_var().filter(|_| f.keys.from_env(kind)) {
         b = b.child(ui::faint(k, format!("Set in your shell. Unset {var} to remove it.")));
     }
@@ -1002,7 +1008,7 @@ fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
             .build(k)
             .key(format!("settings-{}-get-key", kind.slug()))
             .min_h(24.0);
-        b = b.child(row().gap(6.0).items_center().child(get).child(ui::faint(k, note)));
+        b = b.child(row().gap(space::S).items_center().child(get).child(ui::faint(k, note)));
     }
     // One credential store problem covers every key, so on a tab with several key blocks (the
     // model providers') only the first says it.
@@ -1023,12 +1029,15 @@ fn search_detail(f: &SettingsScreen) -> String {
     if f.record { what.to_owned() } else { format!("{what} The live web is off, so nothing is searched now.") }
 }
 
-fn search_item(f: &SettingsScreen, c: &'static SearchChoice) -> RadioItem {
+fn search_item(f: &SettingsScreen, k: &Kit, c: &'static SearchChoice) -> RadioItem {
     let mut about = c.setup.to_owned();
     if let Some((who, _)) = c.same_index_as {
         about.push_str(&format!(" Same index as {who}."));
     }
-    RadioItem::new(c.name, f.search == c.provider).description(about).on_select(move |s: &mut State| {
+    // The row's name and detail as every other setting row has them (13, base and faint), in place
+    // of the kit's 11 description; the item keeps both for VoiceOver.
+    let words = col().gap(space::HAIR).child(row_name(k, c.name)).child(ui::faint(k, about.clone()).wrap());
+    RadioItem::new(c.name, f.search == c.provider).description(about).content(words).on_select(move |s: &mut State| {
         s.settings.search = c.provider;
         // An old message about the key no longer describes the choice.
         s.settings.key_message = None;
@@ -1043,18 +1052,18 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
         Some("Off: only pages and searches already in the snapshot. Model and judge calls still go to their provider.".into()),
         switch(k, f.record, "Use the live web for anything not yet recorded", "settings-record", |s| s.settings.record = !s.settings.record),
     );
-    let choices = SEARCHES.iter().fold(RadioGroup::new().surface(RadioSurface::Base), |g, c| g.item(search_item(f, c)));
-    let mut search = col().w_full().gap(2.0).py(10.0).child(choices.build(k).key("settings-search"));
-    let notes: Vec<El> = SEARCHES.iter().filter_map(|c| c.same_index_as).map(|(_, why)| text(why).font(k.ty.text_small).color(k.c.text_faint).wrap()).collect();
+    let choices = SEARCHES.iter().fold(RadioGroup::new().surface(RadioSurface::Base), |g, c| g.item(search_item(f, k, c)));
+    let mut search = col().w_full().gap(space::HAIR).py(space::M).child(choices.build(k).key("settings-search"));
+    let notes: Vec<El> = SEARCHES.iter().filter_map(|c| c.same_index_as).map(|(_, why)| ui::faint(k, why).wrap()).collect();
     if !notes.is_empty() {
-        search = search.child(col().w_full().pt(10.0).gap(2.0).children(notes));
+        search = search.child(col().w_full().pt(space::M).gap(space::HAIR).children(notes));
     }
     // A key sits under the list while a choice that needs one is picked. Picking it without the
     // key never breaks search: it stays keyless, and says so, until the key is saved.
     if let Some(kind) = KeyKind::for_search(f.search) {
-        search = search.child(col().w_full().pt(10.0).gap(8.0).child(key_block(f, k, kind)));
+        search = search.child(col().w_full().pt(space::M).gap(space::S).child(key_block(f, k, kind)));
         if !f.keys.set(kind) {
-            search = search.child(col().w_full().pt(8.0).key(format!("settings-{}-pending", kind.slug())).child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
+            search = search.child(col().w_full().pt(space::S).key(format!("settings-{}-pending", kind.slug())).child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
         }
     }
     let snapshots =
@@ -1069,14 +1078,14 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     // Four choices are too wide to sit beside their words, so the control has a line of its own under them.
     let with = col()
         .w_full()
-        .py(10.0)
-        .gap(8.0)
+        .py(space::M)
+        .gap(space::S)
         .child(
             col()
                 .w_full()
-                .gap(2.0)
-                .child(text("Judge with").font(k.ty.ui).color(k.c.text_base))
-                .child(text("Automatic: the API when the judge's provider has a key, else Claude Code, else Codex, whichever is signed in.").font(k.ty.text_small).color(k.c.text_faint).wrap()),
+                .gap(space::HAIR)
+                .child(row_name(k, "Judge with"))
+                .child(ui::faint(k, "Automatic: the API when the judge's provider has a key, else Claude Code, else Codex, whichever is signed in.").wrap()),
         )
         .child(row().w(440.0).child(judge_pick::with_control(k, &f.judge, "settings-judge-with", |s| &mut s.settings.judge, judge_with_picked)))
         .child(judge_pick::line_el(s, k, &f.judge.choice(), None, "settings-judge-line"));
@@ -1124,9 +1133,9 @@ fn client_row(s: &State, k: &Kit, client: ChatClient) -> El {
     let (f, slug) = (&s.settings, client.label().to_lowercase().replace(' ', "-"));
     let asked = f.sign_in(client);
     let (line, problem) = sign_in_line(asked, client);
-    let status = text(line).font(k.ty.text_small).color(if problem { k.c.text_base } else { k.c.text_faint }).wrap().key(format!("settings-{slug}-sign-in"));
-    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(text(client.label()).font(k.ty.ui).color(k.c.text_base)).child(status);
-    let mut controls = row().gap(8.0).items_center();
+    let status = if problem { text(line).font(k.ty.text_small).color(k.c.text_base).wrap() } else { ui::faint(k, line).wrap() }.key(format!("settings-{slug}-sign-in"));
+    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(space::HAIR).child(row_name(k, client.label())).child(status);
+    let mut controls = row().gap(space::S).items_center();
     if asked.signed_out() {
         words = words.child(ui::mono(k, sign_in_command(client)).key(format!("settings-{slug}-command")));
         let copied = f.sign_in_copied.is_some_and(|(of, _)| of == client);
@@ -1155,7 +1164,7 @@ fn accounts(s: &State, k: &Kit) -> Vec<El> {
     let keys: Vec<El> = MODEL_KEYS
         .iter()
         .map(|key| {
-            let mut block = col().w_full().gap(8.0).py(10.0).child(key_block(f, k, key.kind)).child(text(key.note()).font(k.ty.text_small).color(k.c.text_faint).wrap());
+            let mut block = col().w_full().gap(space::S).py(space::M).child(key_block(f, k, key.kind)).child(ui::faint(k, key.note()).wrap());
             if let Some((_, why)) = f.uncredentialed.iter().find(|(p, _)| *p == key.provider) {
                 block = block.child(col().w_full().key(format!("settings-{}-missing", key.slug)).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
             }

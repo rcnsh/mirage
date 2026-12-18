@@ -180,7 +180,7 @@ pub fn line(s: &State, choice: &JudgeChoice, verdicts: Option<usize>) -> (String
 /// The line as a form shows it.
 pub fn line_el(s: &State, k: &Kit, choice: &JudgeChoice, verdicts: Option<usize>, key: &str) -> El {
     let (line, problem) = line(s, choice, verdicts);
-    text(line).font(k.ty.text_small).color(if problem { k.c.text_base } else { k.c.text_faint }).wrap().key(key.to_owned())
+    if problem { text(line).font(k.ty.text_small).color(k.c.text_base).wrap() } else { ui::faint(k, line).wrap() }.key(key.to_owned())
 }
 
 /// The "Judge with" control over `pick`, keyed `key`: picking sets the form's choice and runs `changed`.

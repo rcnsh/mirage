@@ -209,23 +209,70 @@ pub fn display(style: TextStyle) -> TextStyle {
     TextStyle { family: DISPLAY, ..style }
 }
 
+// The type scale. Text is the kit's styles and nothing else: `ty.small` 11 (a field's or a
+// metric's name, `ui::label`), `ty.mono` 12 (anything a machine reads), `ty.ui` / `ty.text_small`
+// 13 (reading text, a row's name and its detail, `ui::faint`), `ty.body` 14 (a chat turn, About's
+// tagline) and `title_style` 16. Above that are the display sizes in Jost, [`display_size`]: a
+// figure sits at the title's size, and two larger steps are for a run's headline and the names.
+
+/// The display sizes above the text styles, each a step of about one and a half.
+pub mod display_size {
+    /// A figure in a table or a card (a rate, a count): the title's size, so it lines up with it.
+    pub const FIGURE: f32 = 16.0;
+    /// A headline in words (a run's Δ when it has no number) and the sidebar's wordmark.
+    pub const LARGE: f32 = 24.0;
+    /// The one number a screen is about (a run's Δ) and the app's name on About.
+    pub const HERO: f32 = 34.0;
+}
+
 /// A screen or card title in Jost.
 pub fn title_style(k: &Kit) -> TextStyle {
     let base = k.ty.body_medium;
     TextStyle { family: DISPLAY, size: base.size + 2.0, weight: 450.0, ..base }
 }
 
+/// A number at `size` (one of [`display_size`]) in Jost, with tabular figures so columns line up.
+pub fn figure(k: &Kit, size: f32) -> TextStyle {
+    TextStyle { size, line_height: 0.0, family: DISPLAY, weight: 400.0, ..k.ty.body_medium }.features("'tnum' 1")
+}
+
+/// The wordmark's face (Jost light) at `size`, one of [`display_size`]: the sidebar's "mirage"
+/// and About's "Mirage".
+pub fn wordmark(k: &Kit, size: f32) -> TextStyle {
+    TextStyle { family: DISPLAY, size, weight: 300.0, line_height: 0.0, ..k.ty.ui }
+}
+
+/// The spacing scale: every gap, padding and margin is one of these. `HAIR` only between lines
+/// of text that belong together (a row's name and its detail); the rest double up to `L`, then
+/// step by half again. The named steps below are layout measures that recur across screens.
+pub mod space {
+    pub const HAIR: f32 = 2.0;
+    pub const XS: f32 = 4.0;
+    pub const S: f32 = 8.0;
+    pub const M: f32 = 12.0;
+    pub const L: f32 = 16.0;
+    pub const XL: f32 = 24.0;
+    pub const XXL: f32 = 32.0;
+    /// Between the sections of a detail pane (Runs, Environments, Connections) and a page's edge.
+    pub const SECTION: f32 = L;
+    /// Between Settings' titled groups: a step above [`SECTION`], since each group has a title.
+    pub const GROUP: f32 = XL;
+    /// Between two webs side by side (a fork in Chat, a run's sample pair, a preview).
+    pub const COLUMNS: f32 = L;
+}
+
 /// The Horizon mark and the wordmark, for the top of the sidebar.
 pub fn lockup(k: &Kit) -> El {
     row()
         .key("lockup")
-        .gap(9.0)
+        .gap(space::S)
         .items_center()
-        .px(10.0)
-        .pt(4.0)
-        .pb(10.0)
+        // The kit's sidebar rows inset their text 8, so the mark starts where their names do.
+        .px(space::S)
+        .pt(space::XS)
+        .pb(space::M)
         .child(icon(mark(k.dark), 22.0))
-        .child(text("mirage").font(TextStyle { family: DISPLAY, size: 21.0, weight: 300.0, ..k.ty.ui }).color(k.c.text_base))
+        .child(text("mirage").font(wordmark(k, display_size::LARGE)).color(k.c.text_base))
 }
 
 /// The Horizon mark, `docs/mark.svg` itself in light mode (ink and steel) and recoloured light

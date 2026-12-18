@@ -98,7 +98,8 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if failed {
         line = line.child(Button::new("Settings").variant(ButtonVariant::Ghost).on_press(|s: &mut State| screens::settings::open(s, screens::settings::Tab::Gateway)).build(k).key("gw-settings"));
     }
-    let mut bar = rune::col().key("gw-bar").w_full().px(16.0).py(8.0).gap(6.0).fill(k.c.bg_base).border(1.0, k.c.border_weak).child(line).children(problem_rows(s, k));
+    let mut bar =
+        rune::col().key("gw-bar").w_full().px(theme::space::L).py(theme::space::S).gap(theme::space::S).fill(k.c.bg_base).border(1.0, k.c.border_weak).child(line).children(problem_rows(s, k));
     if let Some(n) = &s.notice {
         bar = bar.child(
             row()

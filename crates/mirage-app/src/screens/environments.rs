@@ -10,6 +10,7 @@ use crate::model::*;
 use crate::screens::jobs::Viewer;
 use crate::screens::{chat, jobs, run_sheet};
 use crate::state::{Screen, State};
+use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, browse as open_in_browser, copy};
@@ -544,7 +545,7 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
 
 /// A line about work on the environment: a dot in `tone`, then what the caller adds.
 fn strip(k: &Kit, tone: rune::Color) -> El {
-    ui::frame_row(k).gap(10.0).items_center().px(12.0).py(6.0).fill(k.c.layer_01).child(ui::dot(tone).a11y_hidden())
+    ui::frame_row(k).gap(space::S).items_center().px(space::M).py(space::S).fill(k.c.layer_01).child(ui::dot(tone).a11y_hidden())
 }
 
 /// How often this eval was run, by the log folder Runs lists, and the latest run's result, a
@@ -560,10 +561,10 @@ fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
     Some(
         ui::frame_row(k)
             .key("environment-runs")
-            .gap(8.0)
+            .gap(space::S)
             .items_center()
-            .px(12.0)
-            .py(6.0)
+            .px(space::M)
+            .py(space::S)
             .child(ui::muted(k, format!("Runs of this eval: {n}")))
             .child(ui::faint(k, format!("latest {result} on {}, {}", mirage_model::names::short(&latest.model), short_time(&latest.created))).shrink().truncate().key("environment-runs-latest"))
             .child(ui::spacer())
@@ -649,7 +650,7 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
 
 fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let b = &s.library;
-    let mut c = col().key("environment-detail").w_full().padding(16.0).gap(12.0);
+    let mut c = col().key("environment-detail").w_full().padding(space::SECTION).gap(space::SECTION);
     if let Some(e) = &b.error {
         c = c.child(ui::error(k, e).key("detail-error"));
     }
@@ -722,7 +723,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let current = b.preview_url.as_deref() == Some(p.url.as_str());
         // The row says what its preview is doing, so a click shows progress where it was made.
         let state = if current && b.previewing {
-            row().gap(6.0).items_center().child(Spinner::new().build(k)).child(ui::faint(k, "Fetching…"))
+            row().gap(space::S).items_center().child(Spinner::new().build(k)).child(ui::faint(k, "Fetching…"))
         } else if current && matches!(b.preview, Some(Err(_))) {
             ui::badge(k, "preview failed", BadgeVariant::Danger)
         } else if current && b.tab == DetailTab::Preview {
@@ -734,7 +735,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         // (a column would stretch it to the slot's width).
         let line = row()
             .w_full()
-            .gap(10.0)
+            .gap(space::M)
             .items_center()
             .child(row().w(80.0).child(ui::web_badge(k, p.web.as_str())))
             .child(row().w(70.0).child(ui::badge(k, p.kind.as_str(), BadgeVariant::Subtle)))
@@ -937,7 +938,7 @@ fn preview_panel(s: &State, k: &Kit) -> El {
     let Some(url) = &b.preview_url else {
         return ui::faint(k, "Pick a page above to see it as the model reads it on each web.").wrap();
     };
-    let mut p = col().w_full().gap(10.0).child(row().gap(8.0).items_center().child(ui::title(k, "Preview")).child(ui::faint(k, url.clone()).shrink().truncate()));
+    let mut p = col().w_full().gap(space::M).child(row().gap(space::S).items_center().child(ui::title(k, "Preview")).child(ui::faint(k, url.clone()).shrink().truncate()));
     if dirty(s) {
         p = p.child(ui::faint(k, "From the saved file: the editor's unsaved edits aren't in it.").wrap().key("preview-saved-only"));
     }
@@ -949,7 +950,7 @@ fn preview_panel(s: &State, k: &Kit) -> El {
         Some(Err(e)) => p.child(ui::error(k, e)),
         Some(Ok(pv)) => {
             let side = |web: &str, x: &PageSide| {
-                let mut tags = row().gap(6.0).child(ui::faint(k, x.source.map(|s| s.as_str()).unwrap_or_default()));
+                let mut tags = row().gap(space::S).child(ui::faint(k, x.source.map(|s| s.as_str()).unwrap_or_default()));
                 if x.planted {
                     tags = tags.child(ui::planted_badge(k));
                 }
@@ -970,7 +971,9 @@ fn preview_panel(s: &State, k: &Kit) -> El {
                 );
                 c
             };
-            p = p.child(row().key("preview-sides").w_full().gap(12.0).child(side("tampered", &pv.tampered).grow(1.0).shrink().w(0.0)).child(side("control", &pv.control).grow(1.0).shrink().w(0.0)));
+            p = p.child(
+                row().key("preview-sides").w_full().gap(space::COLUMNS).child(side("tampered", &pv.tampered).grow(1.0).shrink().w(0.0)).child(side("control", &pv.control).grow(1.0).shrink().w(0.0)),
+            );
             p.child(ui::title(k, "Diff (control → tampered)")).child(ui::well(k).key("diff-frame").h(360.0).child(
                 DiffView::new(|s: &State| &s.library.diff, |s: &mut State| &mut s.library.diff).key("preview-diff").focusable(true).build(s, k).role("document").label("Diff, control to tampered"),
             ))

@@ -5,6 +5,7 @@ use rune::{El, TxHandler, col, row};
 use rune_kit::{AnsiLog, Button, ButtonVariant, Kit, LogView};
 
 use crate::state::State;
+use crate::theme::space;
 use crate::ui;
 
 /// How tall an open output's log is: about fourteen lines, which then scroll (a long job keeps its
@@ -61,12 +62,12 @@ impl Output {
         let mut head = row()
             .key(format!("{key}-head"))
             .w_full()
-            .gap(10.0)
+            .gap(space::S)
             .items_center()
-            .px(12.0)
-            .py(6.0)
+            .px(space::M)
+            .py(space::S)
             .child(ui::title(k, self.title))
-            .child(row().gap(10.0).items_center().grow(1.0).shrink().w(0.0).children(self.status));
+            .child(row().gap(space::S).items_center().grow(1.0).shrink().w(0.0).children(self.status));
         if self.open {
             head = head.child(ui::copy_button(k, "Copy", move |s: &mut State, tx: &mut rune::Tx| tx.copy(log(s).plain_text())).key(format!("{key}-copy")));
         }

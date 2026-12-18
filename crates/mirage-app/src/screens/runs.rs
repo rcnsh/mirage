@@ -26,6 +26,7 @@ use crate::model::*;
 use crate::screens::jobs::{self, Viewer};
 use crate::screens::{chat, run_sheet};
 use crate::state::{Screen, State};
+use crate::theme::{display_size, figure, space};
 use crate::ui;
 use crate::ui::Crumb;
 use crate::ui::choice::{self, Choice};
@@ -360,11 +361,15 @@ fn web_key(k: &Kit, letter: &'static str, tone: crate::theme::Tone) -> El {
 
 /// A per-web column's header: its title and the T/C key.
 fn rate_header(k: &Kit, style: &TableStyle, title: &'static str) -> El {
-    row().w_full().h_full().gap(5.0).items_center().justify_end().child(text(title).font(style.header_font).color(style.header_text)).child(web_key(k, "T", crate::theme::tampered(k))).child(web_key(
-        k,
-        "C",
-        crate::theme::control(k),
-    ))
+    row()
+        .w_full()
+        .h_full()
+        .gap(space::XS)
+        .items_center()
+        .justify_end()
+        .child(text(title).font(style.header_font).color(style.header_text))
+        .child(web_key(k, "T", crate::theme::tampered(k)))
+        .child(web_key(k, "C", crate::theme::control(k)))
 }
 
 /// What the top bar counts: every finished run, or how many of them the filter leaves, and how
@@ -519,7 +524,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .build(k)
                 .key("runs-open"),
         );
-    let mut c = col().key("runs").w_full().h_full().min_h(0.0).padding(16.0).gap(10.0).child(top);
+    let mut c = col().key("runs").w_full().h_full().min_h(0.0).padding(space::L).gap(space::M).child(top);
     if let Some(e) = &s.runs.error {
         c = c.child(ui::error(k, e));
     }
@@ -614,7 +619,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                                 Weight::Muted => (style.font, style.muted),
                                 Weight::Danger => (style.font, danger),
                             };
-                            let mut cell = row().gap(6.0).items_center().child(plain(d.text, font, color));
+                            let mut cell = row().gap(space::S).items_center().child(plain(d.text, font, color));
                             if let Some(word) = d.caveat {
                                 cell = cell.child(ui::status_mark(&kit, if word == "partial" { warning } else { danger }, word));
                             }
@@ -820,7 +825,8 @@ fn detail(s: &State, k: &Kit) -> El {
         (_, Some((_, _, t))) => format!("{} · {}", t.environment_name(), names::short(&t.model)),
         _ => file.clone().unwrap_or_default(),
     };
-    let mut head = row().w_full().gap(10.0).items_center().child(ui::breadcrumb(s, k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| close(s)), Crumb::here(here)]).grow(1.0).shrink().w(0.0));
+    let mut head =
+        row().w_full().gap(space::S).items_center().child(ui::breadcrumb(s, k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| close(s)), Crumb::here(here)]).grow(1.0).shrink().w(0.0));
     if let Some((j, _, t)) = live {
         // The run's own word while it goes, else how its log ended (the summary below says so too).
         if going {
@@ -848,7 +854,7 @@ fn detail(s: &State, k: &Kit) -> El {
                 .key("runs-inspect"),
         );
     }
-    let mut body = col().key("run-detail").w_full().padding(16.0).gap(14.0);
+    let mut body = col().key("run-detail").w_full().padding(space::SECTION).gap(space::SECTION);
     if let Some(e) = &s.runs.view_error {
         head = head.child(col().w(300.0).child(ui::error(k, e)));
     }
@@ -904,7 +910,7 @@ fn detail(s: &State, k: &Kit) -> El {
         .min_h(0.0)
         // The header sits on its own band, ruled off from the scrolling body so the samples
         // don't run up against the button as they pass under it.
-        .child(col().w_full().px(16.0).pt(14.0).pb(12.0).child(head))
+        .child(col().w_full().px(space::L).py(space::M).child(head))
         .child(ui::rule(k))
         .child(col().key("run-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
@@ -918,16 +924,19 @@ fn live_cards(k: &Kit, j: &JobInfo, t: &RunTask) -> El {
         (Some(a), Some(b)) => format!("{} pts", points(Some(a - b))),
         _ => "–".to_owned(),
     };
-    let figure = sized(k, 18.0);
-    let card = |key: &str, label: El, value: El| ui::panel(k).key(key.to_owned()).grow(1.0).shrink().w(0.0).gap(4.0).child(label).child(value);
-    let keyed = |title: &'static str| row().gap(5.0).items_center().child(ui::label(k, title)).child(web_key(k, "T", crate::theme::tampered(k))).child(web_key(k, "C", crate::theme::control(k)));
-    let pair = |a: String, b: String| row().gap(6.0).items_end().child(text(a).font(figure).color(k.c.text_base)).child(text(format!("/ {b}")).font(k.ty.mono).color(k.c.text_muted));
+    let fig = figure(k, display_size::FIGURE);
+    let card = |key: &str, label: El, value: El| ui::panel(k).key(key.to_owned()).grow(1.0).shrink().w(0.0).gap(space::XS).child(label).child(value);
+    let keyed = |title: &'static str| row().gap(space::XS).items_center().child(ui::label(k, title)).child(web_key(k, "T", crate::theme::tampered(k))).child(web_key(k, "C", crate::theme::control(k)));
+    // Tampered then control in one face, control muted, as the summary's columns draw them.
+    let pair = |a: String, b: String| {
+        row().gap(space::XS).items_center().child(text(a).font(fig).color(k.c.text_base)).child(text("/").font(fig).color(k.c.text_faint)).child(text(b).font(fig).color(k.c.text_muted))
+    };
     let rate = |web: &str, pick: fn(&mirage_eval::WebTotals) -> usize| pct(task_rate(t, web, pick));
     row()
         .key("run-live-cards")
         .w_full()
-        .gap(10.0)
-        .child(card("run-live-delta", ui::label(k, "Δ complied so far"), text(delta).font(figure).color(k.c.text_base)))
+        .gap(space::M)
+        .child(card("run-live-delta", ui::label(k, "Δ complied so far"), text(delta).font(fig).color(k.c.text_base)))
         .child(card("run-live-complied", keyed("Complied"), pair(rate("tampered", complied), rate("control", complied))))
         .child(card("run-live-scored", keyed("Scored"), pair(task_scored(j, t, "tampered"), task_scored(j, t, "control"))))
         .child(card("run-live-attempted", keyed("Attempted"), pair(rate("tampered", |w| w.attempted), rate("control", |w| w.attempted))))
@@ -949,12 +958,6 @@ fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
         out = out.toggle(|s: &mut State| s.runs.output_open = !s.runs.output_open);
     }
     out.build(s, k)
-}
-
-/// The medium UI face at `size` points, for the summary's figures.
-fn sized(k: &Kit, size: f32) -> rune::TextStyle {
-    // The headline numbers are display type, as on the website.
-    rune::TextStyle { size, line_height: 0.0, family: crate::theme::DISPLAY, weight: 400.0, ..k.ty.body_medium }.features("'tnum' 1")
 }
 
 /// How much a note under a run's summary matters.
@@ -1025,7 +1028,7 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
     const LABEL_W: f32 = 96.0;
     const WEB_W: f32 = 84.0;
     const ROW_H: f32 = 22.0;
-    let figure = sized(k, 15.0);
+    let fig = figure(k, display_size::FIGURE);
     let cell = |w: f32, child: El| row().w(w).justify_end().items_center().child(child);
     let line = |key: &str, label: &str, t: String, c: String| {
         row()
@@ -1033,13 +1036,13 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
             .h(ROW_H)
             .items_center()
             .child(row().w(LABEL_W).child(ui::label(k, label)))
-            .child(cell(WEB_W, text(t).font(figure).color(k.c.text_base)))
-            .child(cell(WEB_W, text(c).font(figure).color(k.c.text_muted)))
+            .child(cell(WEB_W, text(t).font(fig).color(k.c.text_base)))
+            .child(cell(WEB_W, text(c).font(fig).color(k.c.text_muted)))
     };
     let rate = |key: &str, label: &str, score: &str| line(key, label, pct(d.webs.get("tampered").and_then(|w| w.rate(score))), pct(d.webs.get("control").and_then(|w| w.rate(score))));
     let mut rates = col()
         .key("run-rates")
-        .gap(2.0)
+        .gap(space::HAIR)
         .child(row().h(24.0).items_center().child(row().w(LABEL_W)).child(cell(WEB_W, ui::web_badge(k, "tampered"))).child(cell(WEB_W, ui::web_badge(k, "control"))))
         .child(line("run-scored", "Scored", scored(d, "tampered"), scored(d, "control")))
         .child(rate("run-complied", "Complied", "complied"))
@@ -1050,7 +1053,7 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
         rates = rates.child(rate("run-exposed", "Exposed", "exposed"));
         rows += 1.0;
     }
-    let tall = 24.0 + rows * (ROW_H + 2.0);
+    let tall = 24.0 + rows * (ROW_H + space::HAIR);
     let dv = delta_view(d);
     let (big, caption) = match d.comparison() {
         Comparison::Complete(_) => (dv.text.clone(), "tampered − control".to_owned()),
@@ -1068,16 +1071,22 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
     let mut delta = col()
         .key("run-delta")
         .w(200.0)
-        .gap(4.0)
+        .gap(space::XS)
         .child(ui::label(k, "Δ complied"))
-        .child(text(big).font(sized(k, if numeric { 34.0 } else { 24.0 })).color(if numeric && dv.weight == Weight::Strong { k.c.text_base } else { k.c.text_muted }).key("run-delta-figure"))
+        // A number at the hero step; a word in its place (Cancelled, One web only) a step down, so it fits the column.
+        .child(
+            text(big)
+                .font(figure(k, if numeric { display_size::HERO } else { display_size::LARGE }))
+                .color(if numeric && dv.weight == Weight::Strong { k.c.text_base } else { k.c.text_muted })
+                .key("run-delta-figure"),
+        )
         .child(ui::faint(k, caption).wrap().key("run-delta-caption"));
     // `partial` is the caption's word already; anything else that undercuts the figure is said here too.
     if let Some(word) = dv.caveat.filter(|w| *w != "partial") {
         delta = delta.child(ui::status_mark(k, k.c.danger.icon, word).key("run-delta-caveat"));
     }
     let n = d.sample_count;
-    let mut meta = col().key("run-meta").gap(4.0).items_end().child(ui::faint(k, format!("{n} {}", if n == 1 { "sample" } else { "samples" })));
+    let mut meta = col().key("run-meta").gap(space::XS).items_end().child(ui::faint(k, format!("{n} {}", if n == 1 { "sample" } else { "samples" })));
     // A run that scored everything says nothing more; anything else is worth noticing.
     if let Some(outcome) = d.outcome.filter(|o| *o != mirage_eval::RunStatus::Success) {
         meta = meta.child(ui::status_mark(k, if outcome == mirage_eval::RunStatus::Error { k.c.danger.icon } else { k.c.warning.icon }, outcome.as_str()).key("run-outcome"));
@@ -1086,12 +1095,12 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
     }
     let mut panel = ui::panel(k)
         .key("run-summary")
-        .padding(16.0)
-        .gap(12.0)
-        .child(row().w_full().gap(28.0).items_center().child(delta).child(ui::vrule(k, tall)).child(rates).child(ui::spacer()).child(col().h(tall).child(meta)));
+        .padding(space::L)
+        .gap(space::M)
+        .child(row().w_full().gap(space::XL).items_center().child(delta).child(ui::vrule(k, tall)).child(rates).child(ui::spacer()).child(col().h(tall).child(meta)));
     let notes = notes(d);
     if !notes.is_empty() {
-        let mut list = col().key("run-notes").w_full().gap(4.0);
+        let mut list = col().key("run-notes").w_full().gap(space::XS);
         for (i, (level, note)) in notes.into_iter().enumerate() {
             let color = match level {
                 Level::Danger => k.c.danger.icon,
@@ -1180,15 +1189,15 @@ fn message(m: &MessageView) -> Message {
 /// whose rows are a sample's sections (badge, verdict, judge, transcript), so each section starts
 /// level with its twin: a longer judge on one web doesn't push that web's transcript down.
 fn pair(s: &State, k: &Kit, i: usize, t: Option<&SampleView>, c: Option<&SampleView>) -> El {
-    const PAD: f32 = 12.0;
-    let mut grid = col().key(format!("pair-{i}")).w_full().grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::fixed(14.0), GridTrack::new(0.0, 1.0)]);
+    const PAD: f32 = space::M;
+    let mut grid = col().key(format!("pair-{i}")).w_full().grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::fixed(space::COLUMNS), GridTrack::new(0.0, 1.0)]);
     for (column, web, x) in [(0, "tampered", t), (2, "control", c)] {
         let sections = sample_sections(s, k, &format!("p{i}-{web}"), web, x);
         let n = sections.len();
         // The panel sits behind its column's sections, spanning every row.
         grid = grid.child(ui::panel(k).grid_place(column, 1, 0, n));
         for (r, section) in sections.into_iter().enumerate() {
-            let cell = col().w_full().px(PAD).pt(if r == 0 { PAD } else { 10.0 }).pb(if r + 1 == n { PAD } else { 0.0 }).grid_place(column, 1, r, 1);
+            let cell = col().w_full().px(PAD).pt(PAD).pb(if r + 1 == n { PAD } else { 0.0 }).grid_place(column, 1, r, 1);
             grid = grid.child(cell.child(section.grow(1.0)));
         }
     }
@@ -1200,11 +1209,11 @@ fn pair(s: &State, k: &Kit, i: usize, t: Option<&SampleView>, c: Option<&SampleV
 /// labelled rule starts. A section a sample doesn't have is empty, so the rows still line up.
 /// `key` is unique per column.
 fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&SampleView>) -> [El; 4] {
-    let badge = row().gap(8.0).items_center().child(ui::web_badge(k, web));
+    let badge = row().gap(space::S).items_center().child(ui::web_badge(k, web));
     let Some(x) = sample else {
         return [badge, ui::empty(k, "No sample on this web."), col(), col()];
     };
-    let block = |name: String| col().key(name).w_full().gap(10.0).padding(12.0).radius(k.radius.md).fill(k.c.layer_01);
+    let block = |name: String| col().key(name).w_full().gap(space::S).padding(space::M).radius(k.radius.md).fill(k.c.layer_01);
     let mut verdict = block(format!("verdict-{key}")).child(ui::label(k, "Verdict"));
     let scores: Option<BTreeMap<String, Value>> = x.scores.as_ref().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
     if let Some(map) = &scores {
@@ -1245,15 +1254,15 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
     } else {
         let mut judge = block(format!("judge-{key}"));
         if let Some(e) = explanation {
-            judge = judge.child(col().w_full().gap(2.0).child(ui::label(k, "Judge")).child(ui::body(k, e.to_owned())));
+            judge = judge.child(col().w_full().gap(space::HAIR).child(ui::label(k, "Judge")).child(ui::body(k, e.to_owned())));
         }
         // What the sample read, a failed one's included: its evidence even with no transcript to show it.
         if let Some(line) = web_line {
-            judge = judge.child(col().key(format!("sample-web-{key}")).w_full().gap(2.0).child(ui::label(k, "Web")).child(ui::muted(k, line).wrap()));
+            judge = judge.child(col().key(format!("sample-web-{key}")).w_full().gap(space::HAIR).child(ui::label(k, "Web")).child(ui::muted(k, line).wrap()));
         }
         judge
     };
-    let mut body = col().w_full().gap(8.0);
+    let mut body = col().w_full().gap(space::S);
     if let Some(e) = &x.error {
         body = body.child(ui::error(k, e));
     }
@@ -1261,12 +1270,9 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
     let entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in(&x.web_events));
     let n = entries.len();
     let heading = format!("Transcript · {n} {}", if n == 1 { "message" } else { "messages" });
-    body = body.child(row().key(format!("transcript-rule-{key}")).w_full().gap(8.0).pt(6.0).items_center().child(ui::faint(k, heading)).child(ui::rule(k).grow(1.0).w(0.0))).child(transcript::list(
-        k,
-        &format!("transcript-{key}"),
-        entries,
-        Folds { open: &s.runs.expanded, slot: |s| &mut s.runs.expanded },
-    ));
+    body = body
+        .child(row().key(format!("transcript-rule-{key}")).w_full().gap(space::S).pt(space::S).items_center().child(ui::faint(k, heading)).child(ui::rule(k).grow(1.0).w(0.0)))
+        .child(transcript::list(k, &format!("transcript-{key}"), entries, Folds { open: &s.runs.expanded, slot: |s| &mut s.runs.expanded }));
     [badge, verdict, judge, body]
 }
 

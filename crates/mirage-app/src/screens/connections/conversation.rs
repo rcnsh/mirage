@@ -17,6 +17,7 @@ use mirage_core::world::EventSource;
 
 use super::eval::{clear_eval, eval_dialog, open_eval};
 use super::{Level, conversation_row, detach, message, reading, refresh, seed_from, selected_inherits, shown_now, unseen_row, web_picker};
+use crate::theme::space;
 
 /// The conversation level's two views.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -213,7 +214,7 @@ fn unseen_item(k: &Kit, x: &UnseenConversation) -> Item {
     let rule = x.rule.id.clone();
     let title = Unseen::of(x).title;
     let tags = row()
-        .gap(6.0)
+        .gap(space::S)
         .items_center()
         .child(ui::badge(k, "own environment", BadgeVariant::Warning))
         .child(ui::web_badge(k, x.rule.variant.as_str()))
@@ -239,7 +240,7 @@ pub(super) fn conversations_panel(k: &Kit, conversations: &[ConversationRow], un
     let rows = conversations.iter().map(|x| {
         let seen = &x.conversation;
         let id = seen.id.clone();
-        let mut tags = row().gap(6.0).items_center();
+        let mut tags = row().gap(space::S).items_center();
         if x.own_rule() {
             tags = tags.child(ui::badge(k, "own environment", BadgeVariant::Warning));
         }
@@ -465,9 +466,9 @@ fn web_log(s: &State, k: &Kit) -> El {
         let mut r = row()
             .key(format!("event-{i}"))
             .w_full()
-            .gap(10.0)
-            .px(10.0)
-            .py(4.0)
+            .gap(space::S)
+            .px(space::S)
+            .py(space::XS)
             .items_center()
             .radius(k.radius.sm)
             .fill(if planted { crate::theme::planted(k).bg } else { k.c.bg_base })

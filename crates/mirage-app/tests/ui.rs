@@ -1147,7 +1147,7 @@ fn a_running_run_is_a_row_whose_page_follows_it() {
     }
     assert!(rt.find("runs-inspect").is_none(), "Inspect View waits for the log to close");
     let scored = texts_in(&rt, "run-live-scored");
-    assert!(scored.starts_with(&["Scored".into(), "T".into(), "C".into(), "3/4".into(), "/ 2/4".into()]), "{scored:?}");
+    assert!(scored.starts_with(&["Scored".into(), "T".into(), "C".into(), "3/4".into(), "/".into(), "2/4".into()]), "{scored:?}");
     rt.click("run-crumbs-0");
     rt.frame(DT);
     assert!(!mirage_app::screens::runs::page_open(&rt.state), "Runs › goes back to the list");

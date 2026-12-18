@@ -7,6 +7,7 @@ use rune_kit::{Button, ButtonVariant, Kit};
 use crate::backend::ClientSetup;
 use crate::model::ConversationRow;
 use crate::state::{EVERY_CLIENT, State};
+use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 
@@ -208,7 +209,7 @@ pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow],
         col()
             .key(key)
             .w_full()
-            .padding(10.0)
+            .padding(space::M)
             .radius(k.radius.sm)
             .fill(k.c.layer_01)
             .max_h(220.0)
@@ -224,8 +225,8 @@ pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow],
     };
     let mut first = col()
         .w_full()
-        .gap(6.0)
-        .child(row().w_full().gap(8.0).items_center().child(ui::body(k, lead).shrink().grow(1.0)).child(copy_button("Copy", "setup-copy", body.clone())))
+        .gap(space::S)
+        .child(row().w_full().gap(space::S).items_center().child(ui::body(k, lead).shrink().grow(1.0)).child(copy_button("Copy", "setup-copy", body.clone())))
         .child(code("setup-text", body))
         .child(ui::faint(k, note).wrap());
     for (More { say, copy, text }, (key, copy_key)) in more.into_iter().zip(MORE_KEYS) {
@@ -239,7 +240,7 @@ pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow],
 /// A numbered step in the setup panel.
 fn step(k: &Kit, n: &str, content: El) -> El {
     let badge = col().w(20.0).h(20.0).radius(10.0).border(1.0, k.c.border_weak).items_center().justify_center().child(ui::faint(k, n));
-    row().w_full().gap(10.0).items_start().child(badge).child(col().grow(1.0).shrink().w(0.0).child(content))
+    row().w_full().gap(space::M).items_start().child(badge).child(col().grow(1.0).shrink().w(0.0).child(content))
 }
 
 /// Whether a client has used the connection yet: setting one up shouldn't end in a guess.

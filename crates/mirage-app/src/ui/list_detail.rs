@@ -16,6 +16,7 @@
 use rune::{El, ScrollSpec, TxHandler, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
+use crate::theme::space;
 use crate::ui::context::{self, Target};
 
 /// The list's width when the window has room for it.
@@ -93,7 +94,7 @@ impl Item {
             Some(el) => el.shrink().min_w(0.0),
             None => text(self.primary).font(k.ty.ui_medium).color(k.c.text_base).shrink().truncate(),
         };
-        let mut first = row().w_full().gap(6.0).items_center().child(primary);
+        let mut first = row().w_full().gap(space::S).items_center().child(primary);
         if let Some(t) = self.trailing {
             first = first.child(rune::row().grow(1.0)).child(t);
         }
@@ -109,9 +110,10 @@ impl Item {
             .focus_ring(ring, -ring, k.c.border_focus)
             .focus_ring_radius(k.radius.md)
             .w_full()
-            .px(10.0)
-            .py(8.0)
-            .gap(3.0)
+            // The list's header insets its text 12 too, so a row's name starts under it.
+            .px(space::M)
+            .py(space::S)
+            .gap(space::HAIR)
             .radius(k.radius.md)
             .fill(if selected {
                 k.c.layer_02
@@ -288,9 +290,9 @@ impl ListDetail {
         list = list.child(Rows::new(format!("{}-rows", self.list_key), name).items(self.items).selected(self.selected.as_deref()).build(k));
         let mut frame = col().key(self.list_key.clone()).w(LIST_WIDTH).max_w_frac(LIST_MAX_SHARE).h_full().min_h(0.0).fill(k.c.bg_base).border(1.0, k.c.border_weak);
         if self.title.is_some() || self.new.is_some() {
-            let mut head = row().key(format!("{}-head", self.list_key)).w_full().px(12.0).pt(10.0).pb(4.0).gap(8.0).items_center();
+            let mut head = row().key(format!("{}-head", self.list_key)).w_full().px(space::M).pt(space::M).pb(space::XS).gap(space::S).items_center();
             if let Some(t) = self.title {
-                head = head.child(text(t).font(k.ty.small_medium).color(k.c.text_muted).shrink().truncate());
+                head = head.child(crate::ui::label(k, t).shrink().truncate());
             }
             head = head.child(row().grow(1.0));
             if let Some((key, h)) = self.new {

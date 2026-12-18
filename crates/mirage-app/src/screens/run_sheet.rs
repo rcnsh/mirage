@@ -11,6 +11,7 @@ use crate::backend::{ChatClient, SignIn};
 use crate::bridge::Generation;
 use crate::model::*;
 use crate::state::State;
+use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::judge_pick::{self, Standing};
@@ -343,7 +344,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let judge = col()
         .key("run-judge-field")
         .w_full()
-        .gap(6.0)
+        .gap(space::S)
         .child(judge_pick::with_control(k, &l.judge, "run-judge-with", |s| &mut s.run_sheet.judge, ask_judge))
         .child(judge_pick::model(s, k, layer, "run-judge", &l.judge, engine, |s| &mut s.run_sheet.judge, model_picker::nothing, start))
         .child(judge_pick::line_el(s, k, &choice, verdicts, "run-judge-line"));
@@ -399,11 +400,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
 /// list's note.
 fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let l = &s.run_sheet;
-    let mut rows = col().key("run-models").w_full().gap(6.0);
+    let mut rows = col().key("run-models").w_full().gap(space::S);
     for (i, choice) in l.models.iter().enumerate() {
         let picker =
             model_picker::picker(s, k, layer, &format!("run-model-{i}"), &format!("Model {}", i + 1), choice, Offer::Apis, move |s| s.run_sheet.models.get_mut(i), model_picker::nothing, start);
-        let mut line = row().key(format!("run-model-{i}-row")).w_full().gap(6.0).items_center().child(col().grow(1.0).shrink().w(0.0).child(picker));
+        let mut line = row().key(format!("run-model-{i}-row")).w_full().gap(space::S).items_center().child(col().grow(1.0).shrink().w(0.0).child(picker));
         if l.models.len() > 1 {
             line = line.child(
                 IconButton::new(&rune_kit::glyphs::CLOSE)
@@ -445,7 +446,7 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .build(k)
         .key("run-engine");
     let (line, problem) = engines_line(s, &slugs);
-    let line = text(line).font(k.ty.text_small).color(if problem { k.c.text_base } else { k.c.text_faint }).wrap().key("run-engine-line");
+    let line = if problem { text(line).font(k.ty.text_small).color(k.c.text_base).wrap() } else { ui::faint(k, line).wrap() }.key("run-engine-line");
     let typing: Vec<&str> = l.models.iter().filter_map(|c| c.custom.as_ref().map(|edit| edit.text.as_str())).chain(l.judge.typing()).collect();
     rows.child(row().w_full().gap(8.0).items_center().child(add).child(ui::spacer())).child(model_picker::note(s, k, Offer::Apis, &typing)).child(with).child(line)
 }

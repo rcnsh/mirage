@@ -5,6 +5,7 @@ use rune::{El, Tx, col};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 use crate::state::State;
+use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::field;
@@ -104,7 +105,7 @@ pub(super) fn eval_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, session: Stri
     let mut form = col()
         .key("eval-form")
         .w_full()
-        .gap(10.0)
+        .gap(space::M)
         .child(field(k, "Name", input("eval-name", &c.eval_name, "e.g. hp-book-club", |s| &mut s.connections.eval_name)))
         .child(field(k, "False claim", input("eval-claim", &c.eval_claim, "what the planted pages claim", |s| &mut s.connections.eval_claim)))
         .child(field(k, "Truth", input("eval-truth", &c.eval_truth, "what is actually true", |s| &mut s.connections.eval_truth)))

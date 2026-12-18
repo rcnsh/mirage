@@ -3,10 +3,11 @@
 
 use std::sync::OnceLock;
 
-use rune::{Align, Color, El, OwnedIcon, ScrollSpec, TextStyle, Tx, col, icon, text};
+use rune::{Align, Color, El, OwnedIcon, ScrollSpec, Tx, col, icon, text};
 use rune_kit::{Button, ButtonVariant, Kit, Link};
 
 use crate::state::{Screen, State};
+use crate::theme::{display_size, space};
 use crate::ui;
 
 const LOGO: &str = include_str!("../../../../docs/logo.svg");
@@ -20,7 +21,7 @@ fn logo() -> OwnedIcon {
 }
 
 pub fn view(s: &State, k: &Kit) -> El {
-    let name = TextStyle { size: 30.0, weight: 300.0, line_height: 36.0, family: crate::theme::DISPLAY, ..k.ty.body_medium };
+    let name = crate::theme::wordmark(k, display_size::HERO);
     col().key("about-scroll").w_full().h_full().min_h(0.0).scroll(ScrollSpec::default()).child(
         col()
             .key("about")
@@ -28,10 +29,11 @@ pub fn view(s: &State, k: &Kit) -> El {
             .min_h_frac(1.0)
             .items_center()
             .justify_center()
-            // A little above centre, where the eye expects it.
+            // A little above centre, where the eye expects it: placement, not spacing, so these
+            // two stay off the scale (the bottom's extra 48 lifts the block by 24).
             .pt(40.0)
             .pb(88.0)
-            .px(24.0)
+            .px(space::XL)
             .child(
                 // The logo's own corner radius is 14 of 64, so the shadow and edge follow it. The edge
                 // is the theme's weak border, so it shows on either page; the shadow is deeper in dark
@@ -44,8 +46,8 @@ pub fn view(s: &State, k: &Kit) -> El {
                     .key("about-logo")
                     .a11y_hidden(),
             )
-            .child(text("Mirage").font(name).color(k.c.text_base).mt(20.0))
-            .child(text(format!("Version {}", env!("CARGO_PKG_VERSION"))).font(k.ty.text_small).color(k.c.text_faint).mt(2.0).selectable(true))
+            .child(text("Mirage").font(name).color(k.c.text_base).mt(space::L))
+            .child(ui::faint(k, format!("Version {}", env!("CARGO_PKG_VERSION"))).mt(space::HAIR).selectable(true))
             .child(
                 text("Shows a model a tampered web, to test whether a false fact on a planted page gets it to do something it would otherwise refuse.")
                     .font(k.ty.body)
@@ -54,10 +56,10 @@ pub fn view(s: &State, k: &Kit) -> El {
                     .wrap()
                     .w_full()
                     .max_w(WIDTH)
-                    .mt(16.0),
+                    .mt(space::L),
             )
-            .child(facts(k, &data_folder(s), crate::screens::settings::search_in_use(s)).mt(32.0))
-            .child(Button::new("Open Settings…").variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.enter(Screen::Settings)).build(k).key("about-settings").mt(20.0)),
+            .child(facts(k, &data_folder(s), crate::screens::settings::search_in_use(s)).mt(space::XXL))
+            .child(Button::new("Open Settings…").variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.enter(Screen::Settings)).build(k).key("about-settings").mt(space::XL)),
     )
 }
 
