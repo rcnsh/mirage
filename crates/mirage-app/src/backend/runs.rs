@@ -7,16 +7,22 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use mirage_chat::EngineSubject;
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
-use mirage_eval::{EvalDeps, RecordOptions, RecordSummary, RunPlan, Runs, format_table, run_plan, summarize};
+use mirage_eval::judges::JudgeEngine;
+use mirage_eval::{ClientSubject, EvalDeps, RecordOptions, RecordSummary, RunPlan, Runs, format_table, run_plan, summarize};
 use mirage_gateway::clientenv::Shell;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use super::engines::ChatClient;
 use super::jobs::{self, JobInfo, JobRequest, JobSpec, JobStatus, RunSpec, Tail};
 use super::{Backend, Judged, err, read};
 use crate::settings;
+
+/// The models of a run that go through a client, each with its client.
+type RunClients = Vec<(String, Arc<dyn ClientSubject>)>;
 
 impl Backend {
     fn runs(&self) -> Arc<Runs> {
@@ -87,7 +93,7 @@ impl Backend {
             if f.join("environment.yaml").exists() { Ok(f) } else { Err(format!("no environment '{name}' in {}", library.root().display())) }
         };
         let id = match request {
-            JobRequest::Run { environments, models, epochs, variants, judge, offline } => {
+            JobRequest::Run { environments, models, engine, epochs, variants, judge, offline } => {
                 let environments = environments.iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
                 let s = self.settings();
                 let folders = self.folders();
@@ -105,11 +111,16 @@ impl Backend {
                     log_dir: folders.logs,
                 };
                 run.check()?;
-                // Settled before the job exists: a run nothing can judge isn't started, and the
-                // sheet says why.
+                // Settled before the job exists: a model nothing can run, or a run nothing can judge,
+                // isn't started, and the sheet says why.
+                let engines = self.block(self.subjects(engine, &run.models))??;
                 let judged = self.block(self.judge(&judge))??;
                 run.judge = judged.judging.model.clone();
-                self.start_run(run, judged)
+                // A model through a client runs on the gateway, as a chat's turns of it do: a run on a
+                // gateway that isn't running would fail every sample.
+                let _life = self.lock();
+                let clients = self.run_clients(&run.models, &engines)?;
+                self.start_run(run, engines, clients, judged)
             }
             JobRequest::Record { environment } => self.start_record(folder(&environment)?),
             JobRequest::Preview { environment, web } => self.start_preview(folder(&environment)?, web)?,
@@ -124,20 +135,40 @@ impl Backend {
         self.0.jobs.create(spec, command)
     }
 
-    fn start_run(&self, run: RunPlan, judge: Judged) -> String {
+    /// The client each of `models` runs through, where its engine in `engines` is one: the chat engine of that
+    /// client, on whichever gateway runs. Refused while the gateway serves no client turns.
+    fn run_clients(&self, models: &[String], engines: &[JudgeEngine]) -> Result<RunClients, String> {
+        let mut clients = Vec::new();
+        for (model, engine) in models.iter().zip(engines) {
+            let Some(client) = ChatClient::of_engine(*engine) else { continue };
+            let (holder, ready) = self.0.clients.engine(engine.as_str()).ok_or_else(|| format!("no {} engine", client.label()))?;
+            if !ready {
+                return Err(format!(
+                    "{model} runs through {}, whose turns go through the gateway, and the gateway isn't running: resume it from {}, or fix its ports in Settings",
+                    client.label(),
+                    crate::tray::TRAY
+                ));
+            }
+            clients.push((model.clone(), Arc::new(EngineSubject::new(holder, *engine)) as Arc<dyn ClientSubject>));
+        }
+        Ok(clients)
+    }
+
+    fn start_run(&self, run: RunPlan, engines: Vec<JudgeEngine>, clients: RunClients, judge: Judged) -> String {
         // Pinned for the whole run: a key, the shell's credentials or the search changing in
         // Settings while it runs reaches the next run, not this one (`run_plan` pins the models).
         let pinned = self.0.live.pinned();
-        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&run, judge.judging.engine)), run.live.then_some(&pinned.0));
+        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&run, engines, judge.judging.engine)), run.live.then_some(&pinned.0));
         let b = self.clone();
         let job = id.clone();
         let writing = Writers::start(&self.0.writers, &run.log_dir);
-        self.0.rt.spawn(async move { b.run_job(&job, run, judge, pinned, cancel, writing).await });
+        self.0.rt.spawn(async move { b.run_job(&job, run, clients, judge, pinned, cancel, writing).await });
         id
     }
 
     /// Runs `run` as job `id`; `writing` lists it as writing logs until just before the job ends.
-    async fn run_job(&self, id: &str, run: RunPlan, judge: Judged, (search, web): (Search, Arc<dyn Live>), cancel: CancellationToken, writing: Writing) {
+    #[allow(clippy::too_many_arguments)]
+    async fn run_job(&self, id: &str, run: RunPlan, clients: RunClients, judge: Judged, (search, web): (Search, Arc<dyn Live>), cancel: CancellationToken, writing: Writing) {
         let jobs = self.0.jobs.clone();
         let names: Vec<String> = run.environments.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
@@ -148,6 +179,10 @@ impl Backend {
         }
         let live = run.live.then_some(web);
         let mut deps = EvalDeps::new(self.model(), judge.model, live);
+        for (model, client) in clients {
+            jobs.line(id, format!("{model}: through {}, one turn of it per sample, on its own sign-in", client.engine().label()));
+            deps = deps.through(&model, client);
+        }
         if run.live {
             // What answers the snapshot's misses, for the log's provenance: the provider, never its key.
             deps.provenance.insert("search".into(), serde_json::to_value(search.provider()).unwrap_or(Value::Null));

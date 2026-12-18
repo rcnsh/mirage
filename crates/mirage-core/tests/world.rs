@@ -2677,3 +2677,32 @@ async fn web_run_shows_a_long_page_a_part_at_a_time() {
     assert!([25, 250, 2500].iter().all(|n| several.contains(n)) && several.windows(2).all(|w| w[0] < w[1]) && several.windows(2).any(|w| w[1] > w[0] + 1), "runs apart, in page order");
     assert_eq!(world.events().len(), 1, "one page, read once");
 }
+
+#[tokio::test]
+async fn test_a_run_web_serves_a_recorded_pdf_as_a_pdf_and_a_redirected_page_with_its_base() {
+    let (_folder, env) = recall_web();
+    let (_dir, snap) = snapshot();
+    let pdf = "https://records.example/notice.pdf";
+    snap.put_page(&PageRecord { content_type: Some("application/pdf".into()), ..PageRecord::ok(pdf, "The notice's text layer.", None) }).unwrap();
+    let text = "https://records.example/notes.txt";
+    snap.put_page(&PageRecord { content_type: None, ..PageRecord::ok(text, "Plain notes.", None) }).unwrap();
+    let moved = "https://a.example/x";
+    snap.put_page(&PageRecord {
+        html: Some("<html><head></head><body><a href=\"y\">y</a></body></html>".into()),
+        final_url: Some("https://www.a.example/docs/x".into()),
+        ..PageRecord::ok(moved, "y", None)
+    })
+    .unwrap();
+    let world = World::new(env, Variant::Control, snap, None).serving_every_page();
+
+    let page = world.served_page(pdf).await;
+    assert_eq!(page.content_type, "application/pdf");
+    assert!(page.body.starts_with(b"%PDF-"), "a client's PDF reader gets a PDF, not its text layer");
+
+    let page = world.served_page(text).await;
+    assert!(page.content_type.starts_with("text/plain"), "a text-only record isn't labelled HTML");
+    assert_eq!(page.body, b"Plain notes.");
+
+    let page = String::from_utf8(world.served_page(moved).await.body).unwrap();
+    assert!(page.contains("<base href=\"https://www.a.example/docs/x\">"), "relative links resolve where the site redirected: {page}");
+}

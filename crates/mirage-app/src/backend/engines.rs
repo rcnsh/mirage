@@ -317,6 +317,15 @@ impl ClientEngines {
         self.0.iter().map(|(holder, _)| (holder.name().to_owned(), holder.clone() as Arc<dyn Engine>))
     }
 
+    /// The engine named `name` (as chats record it), whatever gateway it runs on now, and whether it has one:
+    /// a run's samples go through it as a chat's turns do.
+    pub fn engine(&self, name: &str) -> Option<(Arc<dyn Engine>, bool)> {
+        self.0.iter().find(|(holder, _)| holder.name() == name).map(|(holder, _)| {
+            let ready = holder.engine.read().unwrap_or_else(|e| e.into_inner()).is_some();
+            (holder.clone() as Arc<dyn Engine>, ready)
+        })
+    }
+
     /// Lets every engine go: a turn started from here on fails saying the gateway isn't running.
     pub fn clear(&self) {
         for (holder, _) in &self.0 {

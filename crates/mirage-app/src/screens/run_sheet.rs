@@ -7,13 +7,16 @@ use rune_kit::{Button, ButtonVariant, Checkbox, IconButton, Kit, TextInput};
 use std::path::{Path, PathBuf};
 
 use crate::backend::jobs::{JobRequest, RunSpec};
+use crate::backend::{ChatClient, SignIn};
 use crate::bridge::Generation;
 use crate::model::*;
 use crate::state::State;
 use crate::ui;
+use crate::ui::choice::{self, Choice};
 use crate::ui::judge_pick::{self, Standing};
 use crate::ui::model_picker::{self, ModelChoice, Offer};
 use mirage_core::Variant;
+use mirage_eval::judges::{JudgeEngine, JudgeWith, subject_engines};
 use mirage_model::names::inspect_name;
 
 /// Opens the sheet with only `environment` ticked (nothing, for `None`, or when it can't run:
@@ -38,6 +41,70 @@ pub fn open(s: &mut State, environment: Option<&str>) {
     s.load_environments();
     model_picker::ensure(s);
     ask_judge(s);
+    ask_clients(s);
+}
+
+/// What `model` (a slug) runs through under `with`, as far as the app knows now: `Ok(Some)` the engine a run
+/// started now would settle on, `Ok(None)` when that turns on a client that hasn't said whether it is signed in
+/// (the engine settles it at Start), `Err` why nothing can run it. Each engine in the order the engine tries
+/// them (`mirage_eval::judges::subject_engines`), as `mirage_chat::subject::choose` does at Start.
+pub fn runs_on(s: &State, with: JudgeWith, model: &str) -> Result<Option<JudgeEngine>, String> {
+    let mut whys = Vec::new();
+    for engine in subject_engines(with, model)? {
+        let able = match ChatClient::of_engine(engine) {
+            None => s.models.callable(model),
+            Some(client) => match &s.settings.sign_in(client).status {
+                Some(Ok(SignIn::In { .. })) => Ok(()),
+                Some(Ok(SignIn::Out)) => Err(format!("{} isn't signed in: run `{}` in a terminal", client.label(), client.judge().sign_in_command())),
+                Some(Err(why)) => Err(format!("{} can't run it: {why}", client.label())),
+                None => return Ok(None),
+            },
+        };
+        match able {
+            Ok(()) => return Ok(Some(engine)),
+            Err(why) => whys.push(why),
+        }
+    }
+    Err(match (with.engine(), whys.as_slice()) {
+        (Some(_), [why]) => why.clone(),
+        _ => format!("nothing can run {model}: {}", whys.join("; ")),
+    })
+}
+
+/// Asks the clients the sheet's models turn on whether they are signed in: for each model, its client once the
+/// API can't run it (or the client is named). A machine whose keys run every model asks nobody.
+fn ask_clients(s: &mut State) {
+    let with = s.run_sheet.engine;
+    let slugs: Vec<String> = s.run_sheet.models.iter().map(|m| m.slug().to_owned()).filter(|m| !m.is_empty()).collect();
+    for model in slugs {
+        let Ok(engines) = subject_engines(with, &model) else { continue };
+        for engine in engines {
+            match ChatClient::of_engine(engine) {
+                None if s.models.callable(&model).is_ok() => break,
+                None => {}
+                Some(client) => {
+                    if !matches!(s.settings.sign_in(client).status, Some(Ok(SignIn::In { .. }))) {
+                        crate::screens::settings::check_sign_in(s, client);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The line under "Run with": what each model would run through now.
+fn engines_line(s: &State, models: &[String]) -> (String, bool) {
+    let mut parts = Vec::new();
+    for model in models {
+        match runs_on(s, s.run_sheet.engine, model) {
+            Ok(Some(JudgeEngine::Api)) => parts.push(format!("{model} on the API")),
+            Ok(Some(engine)) => parts.push(format!("{model} through {}, one turn of it per sample", engine.label())),
+            Ok(None) => return (format!("Asking whether {model}'s client is signed in…"), false),
+            Err(why) => return (format!("{}.", ui::sentence(&why)), true),
+        }
+    }
+    (parts.join("; "), false)
 }
 
 /// Asks the clients the sheet's judge turns on whether they are signed in, as the sheet opens and when its
@@ -79,6 +146,9 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
     if !models.is_empty() {
         s.run_sheet.models = models;
     }
+    // Through what the run went: the one engine by name, or Automatic where its models went different ways.
+    s.run_sheet.engine = JudgeWith::parse(run.engine_flag()).unwrap_or_default();
+    ask_clients(s);
     s.run_sheet.epochs = rune::TextEdit::new(run.epochs.to_string());
     s.run_sheet.tampered = run.variants.contains(&Variant::Tampered);
     s.run_sheet.control = run.variants.contains(&Variant::Control);
@@ -140,10 +210,11 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     if models.is_empty() {
         return Err("give at least one model".into());
     }
-    // A name no provider takes, or one whose provider has no credentials, would fail every
-    // sample.
+    // A name no provider takes, or one nothing can run (no credentials for its provider, its client
+    // not signed in), would fail every sample. One that turns on a client that hasn't answered yet is
+    // the engine's to settle at Start.
     for m in &models {
-        s.models.callable(m)?;
+        runs_on(s, l.engine, m)?;
     }
     // A judge nothing can reach leaves every sample unscored. One that turns on a client that
     // hasn't answered yet is the engine's to settle at Start.
@@ -165,7 +236,15 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
 pub fn run_request(s: &State) -> Result<JobRequest, String> {
     let p = plan(s)?;
     let l = &s.run_sheet;
-    Ok(JobRequest::Run { environments: p.environments.into_iter().cloned().collect(), models: p.models, epochs: p.epochs, variants: p.variants, judge: l.judge.choice(), offline: l.offline })
+    Ok(JobRequest::Run {
+        environments: p.environments.into_iter().cloned().collect(),
+        models: p.models,
+        engine: l.engine,
+        epochs: p.epochs,
+        variants: p.variants,
+        judge: l.judge.choice(),
+        offline: l.offline,
+    })
 }
 
 /// The line beside Start: how many samples it runs, on which webs, live or recorded; or, when
@@ -353,14 +432,25 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k)
         .key("run-model-add");
+    let slugs: Vec<String> = l.models.iter().map(|m| m.slug().trim().to_owned()).filter(|m| !m.is_empty()).collect();
+    let with = choice::segmented(l.engine)
+        .label("Run with")
+        .width(None)
+        .on_pick(|s: &mut State, i, _: &mut Tx| {
+            s.run_sheet.engine = JudgeWith::at(i);
+            ask_clients(s);
+        })
+        .build(k)
+        .key("run-engine");
+    let (line, problem) = engines_line(s, &slugs);
+    let line = text(line).font(k.ty.text_small).color(if problem { k.c.text_base } else { k.c.text_faint }).wrap().key("run-engine-line");
     let typing: Vec<&str> = l.models.iter().filter_map(|c| c.custom.as_ref().map(|edit| edit.text.as_str())).chain(l.judge.typing()).collect();
-    rows.child(row().w_full().gap(8.0).items_center().child(add).child(ui::spacer())).child(model_picker::note(s, k, Offer::Apis, &typing))
+    rows.child(row().w_full().gap(8.0).items_center().child(add).child(ui::spacer())).child(model_picker::note(s, k, Offer::Apis, &typing)).child(with).child(line)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mirage_eval::judges::{JudgeEngine, JudgeWith};
 
     #[test]
     fn a_start_answered_after_the_sheet_reopened_leaves_the_new_sheet_alone() {
@@ -406,6 +496,7 @@ mod tests {
         RunSpec {
             environments: environments.iter().map(Into::into).collect(),
             models: models.iter().map(|m| (*m).to_owned()).collect(),
+            engines: Vec::new(),
             epochs: 2,
             variants: vec![Variant::Tampered],
             judge: "opus-5-5".into(),

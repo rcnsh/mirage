@@ -7,10 +7,11 @@ use std::path::Path;
 use indexmap::IndexMap;
 use mirage_core::Environment;
 use mirage_inspect::{EvalConfig, EvalDataset, EvalPlan, EvalPlanStep, EvalRevision, EvalScorer, EvalSpec};
-use mirage_model::Request;
+use mirage_model::{ModelProvenance, Request};
 use serde_json::{Map, Value, json};
 
 use crate::judge::{JUDGE_PROMPT, SCORE_KEYS, SCORER};
+use crate::judges::JudgeEngine;
 use crate::results::scorer_metrics;
 use crate::task::{EvalDeps, EvalOptions};
 
@@ -49,16 +50,22 @@ pub fn scorer_provenance() -> Value {
 
 /// What a run records about where its inputs came from: where the subject's and the judge's calls go (the client
 /// each model's provider has, never credentials), the engine, the generation config each model is sent, the
-/// scorer's version, the recorded web, and the caller's own notes.
-fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps) -> Value {
+/// scorer's version, the recorded web, and the caller's own notes. A subject that runs through a client (`client`)
+/// is recorded as that client: its calls go where the client sends them, with the client's own generation
+/// settings and its own limits, so `generation` and `max_model_calls` are null.
+fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps, client: Option<JudgeEngine>) -> Value {
     let judge = deps.judge.provenance_for(&options.judge);
+    let (subject, engine, generation, max_model_calls) = match client {
+        None => (deps.model.provenance_for(&options.model), crate::turn::DIRECT, generation(&options.model), Value::from(options.max_model_calls)),
+        Some(engine) => (ModelProvenance::client(engine.origin()), engine.as_str(), Value::Null, Value::Null),
+    };
     let mut out = Map::from_iter([
-        ("subject".to_owned(), serde_json::to_value(deps.model.provenance_for(&options.model)).unwrap_or(Value::Null)),
+        ("subject".to_owned(), serde_json::to_value(subject).unwrap_or(Value::Null)),
         ("judge".to_owned(), serde_json::to_value(&judge).unwrap_or(Value::Null)),
-        ("engine".to_owned(), Value::from(crate::turn::DIRECT)),
-        ("generation".to_owned(), generation(&options.model)),
+        ("engine".to_owned(), Value::from(engine)),
+        ("generation".to_owned(), generation),
         ("judge_generation".to_owned(), judge_generation(&judge, &options.judge)),
-        ("max_model_calls".to_owned(), Value::from(options.max_model_calls)),
+        ("max_model_calls".to_owned(), max_model_calls),
         ("scorer".to_owned(), scorer_provenance()),
         ("snapshot".to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string()})),
         ("live".to_owned(), Value::from(options.live && deps.live.is_some())),
@@ -69,7 +76,7 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps)
     Value::Object(out)
 }
 
-pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str, judge_name: &str, deps: &EvalDeps) -> EvalSpec {
+pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str, judge_name: &str, deps: &EvalDeps, client: Option<JudgeEngine>) -> EvalSpec {
     let task = format!("mirage/{}", environment.id);
     let mut eval = EvalSpec::new(task.clone(), model_name);
     if let Some(run_id) = &options.run_id {
@@ -104,7 +111,7 @@ pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_
         ("environment".to_owned(), Value::from(environment.id.as_str())),
         ("now".to_owned(), Value::from(environment.now.to_string())),
         ("environment_digest".to_owned(), Value::from(environment.digest())),
-        ("provenance".to_owned(), provenance(options, environment, deps)),
+        ("provenance".to_owned(), provenance(options, environment, deps, client)),
     ]));
     eval.scorers = Some(vec![EvalScorer::new(SCORER, scorer_params(environment, judge_name), Value::Object(scorer_metrics()))]);
     eval

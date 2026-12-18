@@ -679,9 +679,14 @@ impl Gateway {
 
     /// [`arm`](Self::arm), and in the same step the web lent to the rule, if one is: no request
     /// the rule applies to can make a web of its own first.
+    ///
+    /// A lent web is checked as it is, never read again from `path`: it is the caller's copy of the environment
+    /// (a run's frozen one, a chat turn's), which an edit or a deletion of the folder since doesn't change.
     fn arm_with(&self, path: &Path, variant: Variant, aim: Aim<'_>, owner: Option<&str>, lent: Option<Arc<World>>) -> Result<RuleRow, ArmError> {
-        let sc = load_environment(path).map_err(|e| ArmError(e.to_string()))?;
-        let problems = check_environment(&sc);
+        let problems = match &lent {
+            Some(world) => check_environment(world.environment()),
+            None => check_environment(&load_environment(path).map_err(|e| ArmError(e.to_string()))?),
+        };
         if !problems.is_empty() {
             return Err(ArmError(format!("{} has problems: {}", path.display(), problems.join("; "))));
         }

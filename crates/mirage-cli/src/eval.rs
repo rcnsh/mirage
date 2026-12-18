@@ -3,10 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine, EngineSubject, JudgeClient};
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Snapshot, Variant, WebLive, World, load_environment};
-use mirage_eval::judges::JudgeWith;
+use mirage_eval::judges::{JudgeEngine, JudgeWith};
 use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RecordSummary, RunPlan, RunStatus, format_table, latest_run, run_plan, summarize};
+use mirage_gateway::home::{mirage_home, process_env};
 use mirage_inspect::read_eval_log;
 use mirage_model::Model;
 
@@ -81,6 +83,8 @@ pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline:
 pub struct RunArgs {
     pub environments: Vec<PathBuf>,
     pub models: String,
+    /// What answers each sample: the API, a client, or whichever can.
+    pub engine: JudgeWith,
     pub epochs: u32,
     pub variants: String,
     /// The judge's model, when one is named.
@@ -126,31 +130,59 @@ pub async fn run(args: RunArgs) -> CliResult {
     }
     plan.check().map_err(fail)?;
     // Each provider's client is made here, for the models the plan names and no other: a run on Claude alone
-    // needs no OpenAI key, and a model whose provider has no credentials stops the run before it starts.
+    // needs no OpenAI key, and a model nothing can run (no credentials for its provider, its client not signed
+    // in) stops the run before it starts. Each model's engine is settled here, once.
     let models = Arc::new(crate::models::router());
-    for name in &plan.models {
-        models.check(name).map_err(|e| fail(format!("{name}: {e}")))?;
+    let engines = crate::models::subjects(args.engine, &plan.models, &models).await.map_err(fail)?;
+    for (name, engine) in &engines {
+        if *engine == JudgeEngine::Api {
+            models.check(name).map_err(|e| fail(format!("{name}: {e}")))?;
+        }
     }
     // The judge is settled before any model call: with nothing to judge with, the run would have no result.
     let (judging, judge) = crate::models::judge(args.judge_engine, args.judge.as_deref(), &models, |line| eprintln!("{line}")).await.map_err(fail)?;
     eprintln!("judge: {}", judging.label());
+    for (name, engine) in engines.iter().filter(|(_, engine)| *engine != JudgeEngine::Api) {
+        eprintln!("{name}: {}", engine_line(*engine));
+    }
     plan.judge = judging.model.clone();
     let client: Arc<dyn Model> = models;
     // The search that answers what the snapshot lacks, for the log's provenance (none offline).
     let search = live.as_ref().and_then(|_| mirage_core::SearchProvider::from_env().ok()).and_then(|p| serde_json::to_value(p).ok());
-    let mut deps = EvalDeps::new(client, judge, live);
+    let mut deps = EvalDeps::new(client, judge, live.clone());
     if let Some(search) = search {
         deps.provenance.insert("search".into(), search);
     }
-    let cancel = CancellationToken::new();
-    let on_ctrl_c = cancel.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("stopping: the logs so far are kept, marked cancelled");
-            on_ctrl_c.cancel();
+    // A client's turns run through a gateway and proxy of this process's own, started only when a model runs
+    // through one, and lent each sample's web for its turn.
+    let mut gateway = None;
+    for (name, engine) in &engines {
+        let Some(client) = JudgeClient::of(*engine) else { continue };
+        if gateway.is_none() {
+            let home = mirage_home(&process_env());
+            gateway = Some((crate::chat::start_gateway(&home, &plan.snapshot_dir, live.clone()).await.map_err(fail)?, home));
         }
+        let (handle, home) = gateway.as_ref().expect("just started");
+        let engine: Arc<dyn Engine> = match client {
+            JudgeClient::ClaudeCode => Arc::new(ClaudeCodeEngine::for_gateway(handle, home)),
+            JudgeClient::Codex => Arc::new(CodexEngine::for_gateway(handle, home)),
+        };
+        deps = deps.through(name, Arc::new(EngineSubject::new(engine, client.engine())));
+    }
+    let cancel = CancellationToken::new();
+    // Ctrl-C, SIGTERM or a closed terminal: the clients are in process groups of their own, so left to the
+    // signal's default this process would end and their turns run on.
+    let on_stop = cancel.clone();
+    let mut stop = crate::chat::Stop::listen();
+    tokio::spawn(async move {
+        stop.asked().await;
+        eprintln!("stopping: the logs so far are kept, marked cancelled");
+        on_stop.cancel();
     });
     let outcome = run_plan(&plan, deps, cancel, Arc::new(|line| eprintln!("{line}"))).await;
+    if let Some((handle, _)) = gateway {
+        handle.shutdown().await;
+    }
     if !outcome.logs.is_empty() {
         println!();
         println!("{}", format_table(&summarize(&outcome.logs)));
@@ -166,6 +198,14 @@ pub async fn run(args: RunArgs) -> CliResult {
             Some(e) => e.clone(),
             None => "the run failed: no sample was scored; see above".to_owned(),
         })),
+    }
+}
+
+/// What answers a model's samples, as the run's first lines say it.
+fn engine_line(engine: JudgeEngine) -> String {
+    match engine {
+        JudgeEngine::Api => "on the API".to_owned(),
+        client => format!("through {}, one turn of it per sample, on its own sign-in", client.label()),
     }
 }
 

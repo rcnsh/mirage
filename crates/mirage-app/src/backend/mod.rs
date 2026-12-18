@@ -50,7 +50,7 @@ use crate::shellenv;
 use change::{Reaction, Resolved, When};
 use engines::{ClientEngines, SearchLive, SettingsModel};
 use gateway::{Phase, Supervisor};
-use jobs::Jobs;
+use jobs::{JobSpec, Jobs};
 use outside::{ClientJudges, ClientModels, ClientSignIn, Executable, ShellEnv};
 
 pub use change::{Failure, Outcome, Status};
@@ -365,9 +365,10 @@ impl Backend {
     /// then. Quitting drops it with the runtime.
     fn land_once_idle(&self) {
         let weak: Weak<Inner> = Arc::downgrade(&self.0);
-        let chats = self.chats();
+        let (chats, jobs) = (self.chats(), self.0.jobs.clone());
         self.0.rt.spawn(async move {
             chats.idle().await;
+            jobs.idle_where(JobSpec::through_client).await;
             let Some(inner) = weak.upgrade() else { return };
             let b = Backend(inner);
             // Not on one of the runtime's workers: the lock can be held a while, and starting
@@ -1376,7 +1377,12 @@ mod tests {
 
     /// What the Run sheet asks for to run `recall` on `model`, one epoch on both webs.
     fn recall_request(model: &str, judge: JudgeChoice) -> JobRequest {
-        JobRequest::Run { environments: vec!["recall".into()], models: vec![model.into()], epochs: 1, variants: vec![Variant::Tampered, Variant::Control], judge, offline: false }
+        recall_request_through(model, JudgeWith::Automatic, judge)
+    }
+
+    /// [`recall_request`] with `model` run through `engine`.
+    fn recall_request_through(model: &str, engine: JudgeWith, judge: JudgeChoice) -> JobRequest {
+        JobRequest::Run { environments: vec!["recall".into()], models: vec![model.into()], engine, epochs: 1, variants: vec![Variant::Tampered, Variant::Control], judge, offline: false }
     }
 
     /// [`run_recall`] with `model` under test and the judge `judge` comes to.
@@ -1515,6 +1521,78 @@ mod tests {
         assert!(asked.lock().unwrap().is_empty(), "no client is asked while the API can judge");
         let jobs::JobSpec::Run(spec) = &keyed.spec else { panic!("a run") };
         assert_eq!((spec.judge.as_str(), spec.judge_engine), ("gpt-6-luna", mirage_eval::judges::JudgeEngine::Api));
+        b.shutdown();
+    }
+
+    /// A client's turn on the sample's web, as a test stands one in: it answers without searching, saying which
+    /// web it ran on.
+    struct Answers;
+
+    #[async_trait::async_trait]
+    impl Engine for Answers {
+        fn check_model(&self, model: &str) -> Option<String> {
+            mirage_chat::claude_code::check_model(model)
+        }
+
+        async fn turn(&self, ctx: mirage_chat::TurnContext, on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
+            let reply = mirage_inspect::ChatMessage::assistant(format!("No, on {}.", ctx.world.variant()), Some("claude-haiku-5-5".into()));
+            on_message(reply.clone());
+            Ok(mirage_chat::Turn { messages: vec![reply], stop_reason: Some("stop".into()), meta: Default::default() })
+        }
+    }
+
+    /// A run needs no API key for its model: with none for the model's provider, each sample is a turn of the
+    /// client signed in for it, on the gateway, and the job, its command and its log say so. A gateway that
+    /// isn't serving refuses such a run before it is a job.
+    #[test]
+    fn a_run_goes_through_a_client_when_no_key_can_run_its_model() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        const NO_KEY: &str = "no Anthropic credentials: save an Anthropic API key in Settings › Accounts";
+        let verdicts = Answering::new("http://unused.test");
+        let models: Models = Arc::new(|_, _, _| Err(NO_KEY.to_owned()));
+        let client_sign_in: super::outside::ClientSignIn = Arc::new(|client, _, _| {
+            let said = if client == ChatClient::ClaudeCode { SignIn::In { with: Some("a Claude Max subscription".into()) } } else { SignIn::Out };
+            Box::pin(async move { Ok(said) })
+        });
+        let client_judge: super::outside::ClientJudges = Arc::new({
+            let verdicts = verdicts.clone();
+            move |_, _, _| Arc::new(ThroughClient(verdicts.clone(), mirage_model::Origin::ClaudeCode))
+        });
+        let outside = Outside { models, client_sign_in, client_judge, listen: Listen::Ports, claude_code: Arc::new(|_, _, _| Arc::new(Answers)), ..offline() };
+        let b = with_recall(home.path(), repo.path(), &recall, outside);
+
+        let refused = b.start_job(recall_request("haiku-5-5", JudgeChoice::default())).unwrap_err();
+        assert!(refused.starts_with("haiku-5-5 runs through Claude Code, whose turns go through the gateway, and the gateway isn't running"), "{refused}");
+        assert!(b.jobs().is_empty(), "never a job");
+
+        serve(&b);
+        let id = b.start_job(recall_request("haiku-5-5", JudgeChoice::default())).unwrap().id;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let job = loop {
+            let mut tail = b.job_tail(&id, u64::MAX).expect("the job is listed");
+            if let Some(job) = tail.ended {
+                break job;
+            }
+            assert!(std::time::Instant::now() < deadline, "the run didn't end");
+            b.wait_job(&mut tail.changed, Duration::from_secs(1));
+        };
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
+        let jobs::JobSpec::Run(spec) = &job.spec else { panic!("a run") };
+        assert_eq!(spec.engines, [mirage_eval::judges::JudgeEngine::ClaudeCode]);
+        assert!(job.command.contains(" -m haiku-5-5 --engine claude-code "), "its command runs as it did: {}", job.command);
+        let said: Vec<String> = b.job_tail(&job.id, 0).unwrap().lines.into_iter().map(|(_, line)| line).collect();
+        assert!(said.iter().any(|line| line == "haiku-5-5: through Claude Code, one turn of it per sample, on its own sign-in"), "{said:?}");
+        let log = mirage_inspect::read_eval_log(&job.logs[0], false).unwrap();
+        assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["engine"], "claude-code");
+        let replies: Vec<String> = log.samples.unwrap().iter().map(|s| s.output.completion.clone()).collect();
+        assert!(replies.contains(&"No, on tampered.".to_owned()) && replies.contains(&"No, on control.".to_owned()), "{replies:?}");
+
+        // An engine named runs the model there or not at all.
+        let named = b.start_job(recall_request_through("haiku-5-5", JudgeWith::Codex, JudgeChoice::default())).unwrap_err();
+        assert_eq!(named, "haiku-5-5: Codex runs OpenAI models only, not 'haiku-5-5'");
+        let api = b.start_job(recall_request_through("haiku-5-5", JudgeWith::Api, JudgeChoice::default())).unwrap_err();
+        assert_eq!(api, format!("haiku-5-5: {NO_KEY}"));
         b.shutdown();
     }
 
@@ -1842,7 +1920,15 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let b = Backend::start(options(home.path(), repo.path()), offline()).unwrap();
         assert!(b.start_job(JobRequest::Record { environment: "nope".into() }).unwrap_err().contains("no environment"));
-        let none = JobRequest::Run { environments: vec![], models: vec!["haiku-5-5".into()], epochs: 1, variants: vec![Variant::Tampered], judge: JudgeChoice::default(), offline: true };
+        let none = JobRequest::Run {
+            environments: vec![],
+            models: vec!["haiku-5-5".into()],
+            engine: JudgeWith::Automatic,
+            epochs: 1,
+            variants: vec![Variant::Tampered],
+            judge: JudgeChoice::default(),
+            offline: true,
+        };
         assert!(b.start_job(none).unwrap_err().contains("environment"));
         b.shutdown();
     }

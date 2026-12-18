@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use crate::client::{ClientSubject, ClientTurn};
 use crate::judge::{DEFAULT_JUDGE, JudgeInput, SCORER, judge_sample};
 use crate::logs::SampleFate;
 use crate::results::{log_results, reduce_samples};
@@ -124,11 +125,25 @@ pub struct EvalDeps {
     /// Model calls in flight per model, shared with other runs; None gives the run its own
     /// ([`EvalOptions::max_connections`] per model).
     pub budget: Option<Arc<CallBudget>>,
+    /// The models that run through a client instead of [`model`](Self::model), by Inspect name: each sample of
+    /// such a model is one turn of the client ([`crate::client`]). A model not here is called on its API.
+    pub clients: HashMap<String, Arc<dyn ClientSubject>>,
 }
 
 impl EvalDeps {
     pub fn new(model: Arc<dyn Model>, judge: Arc<dyn Model>, live: Option<Arc<dyn Live>>) -> Self {
-        EvalDeps { model, judge, live, provenance: Map::new(), budget: None }
+        EvalDeps { model, judge, live, provenance: Map::new(), budget: None, clients: HashMap::new() }
+    }
+
+    /// These deps with `model` (any form `mirage_model::names` takes) run through `client`.
+    pub fn through(mut self, model: &str, client: Arc<dyn ClientSubject>) -> Self {
+        self.clients.insert(inspect_name(model), client);
+        self
+    }
+
+    /// The client `model` runs through, if it runs through one.
+    pub fn client_for(&self, model: &str) -> Option<Arc<dyn ClientSubject>> {
+        self.clients.get(&inspect_name(model)).cloned()
     }
 
     /// These deps with the subject and judge pinned ([`Model::pinned`]).
@@ -367,9 +382,20 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     let judge_name = inspect_name(&options.judge);
     let (_, model_id) = resolve(&options.model).expect("checked");
     let deps = deps.pinned();
+    let client = deps.client_for(&options.model);
+    if let Some(client) = &client {
+        if let Some(problem) = client.check_model(&model_name) {
+            return Err(Error::Options(problem));
+        }
+        // A client starts a new conversation for each sample and reads one prompt: a promoted conversation's
+        // turns before it would be lost, and the model would answer another conversation than the log shows.
+        if !environment.history.is_empty() {
+            return Err(Error::Options(format!("{} continues a promoted conversation, which {} can't be given: run it on the API", options.environment.display(), client.engine().label())));
+        }
+    }
     let budget = deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(options.max_connections)));
 
-    let eval = eval_spec(options, &environment, &model_name, &judge_name, &deps);
+    let eval = eval_spec(options, &environment, &model_name, &judge_name, &deps, client.as_ref().map(|c| c.engine()));
     let plan = eval_plan(options, &environment);
     let path = options.log_dir.join(eval.log_file_name());
     let started_at = now_utc_seconds();
@@ -382,6 +408,10 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         snapshot: Snapshot::new(options.snapshot_dir.join(environment.web_name())),
         live: deps.live.clone(),
         model: Limited { inner: deps.model.clone(), slots: budget.slots(&model_name) },
+        client,
+        // Names each sample's client turn, so no two samples of any run share a connection on the gateway.
+        tag: short_uuid(),
+        environment_path: options.environment.clone(),
         judge: Limited { inner: deps.judge.clone(), slots: budget.slots(&judge_name) },
         model_id,
         model_name: model_name.clone(),
@@ -470,6 +500,10 @@ struct SampleContext {
     snapshot: Snapshot,
     live: Option<Arc<dyn Live>>,
     model: Limited,
+    /// The client each sample's turn goes through, in place of `model`'s API.
+    client: Option<Arc<dyn ClientSubject>>,
+    tag: String,
+    environment_path: PathBuf,
     judge: Limited,
     model_id: String,
     model_name: String,
@@ -523,7 +557,10 @@ impl SampleContext {
         let environment = &self.environment;
         let system = environment.system_prompt();
 
-        let world = Arc::new(World::new(environment.clone(), variant, self.snapshot.clone(), self.live.clone()));
+        let world = World::new(environment.clone(), variant, self.snapshot.clone(), self.live.clone());
+        // A client fetches pages through the gateway's proxy: a run's web serves it every page from the recorded
+        // web, as the fetch tool does on the API, never the real site.
+        let world = Arc::new(if self.client.is_some() { world.serving_every_page() } else { world });
         let mut messages = vec![ChatMessage::system(system)];
         // A promoted conversation's turns so far, the same on both webs; then the prompt.
         for turn in &environment.history {
@@ -533,39 +570,19 @@ impl SampleContext {
             });
         }
         messages.push(ChatMessage::User(UserMessage { id: Some(short_uuid()), content: environment.prompt.clone().into(), source: Some("input".into()), ..Default::default() }));
-        // A sample is one conversation: its `web.run` state starts new and ends with it.
-        let turn = web_turn(&self.model, &self.model_name, world.clone(), &messages, Browser::default(), &self.loop_config, &mut |_| {}).await;
-        messages.extend(turn.messages);
-        let responses = turn.responses;
-        let mut metadata = Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("environment".to_owned(), Value::from(environment.id.as_str()))]);
-        // The provider's own stop reason where Inspect's loses it: `refusal` reads as `content_filter`, and a reason
-        // Inspect doesn't know as `unknown`.
-        if let Some(reason) = responses.last().and_then(|r| r.stop_reason.as_ref()).filter(|r| matches!(crate::convert::inspect_stop_reason(r), StopReason::ContentFilter | StopReason::Unknown)) {
-            metadata.insert("provider_stop_reason".into(), Value::from(reason.as_str()));
-        }
-        let mut limit = None;
-        let (filtered, mut error) = match &turn.end {
-            Ok(LoopEnd::ContentFiltered { .. }) => (true, None),
-            // The runner's limit, not the model's answer: there is no final answer to judge.
-            Ok(LoopEnd::MaxModelCalls) => {
-                limit = Some(EvalSampleLimit::custom(f64::from(self.loop_config.max_model_calls), "max_model_calls"));
-                metadata.insert("unscored".into(), "max_model_calls".into());
-                (false, None)
-            }
-            Ok(LoopEnd::Answered(_)) => (false, None),
-            Err(e) => (false, Some(e.to_string())),
+        let answered = match &self.client {
+            Some(client) => self.client_turn(client.as_ref(), variant, epoch, world.clone(), &messages).await,
+            None => self.api_turn(world.clone(), &messages).await,
         };
-        let output = turn.output.unwrap_or_else(|| ModelOutput { model: self.model_id.clone(), ..Default::default() });
-        if output.stop_reason() == Some(&StopReason::ContentFilter) {
-            // What stopped it: the provider's output filter (an error), or the model's own `refusal` stop.
-            let by = if filtered { "output_filter" } else { "refusal" };
-            metadata.insert("blocked_by".into(), by.into());
-        }
+        messages.extend(answered.messages);
+        let Answered { output, mut error, limit, usage, turn_count, metadata: extra, .. } = answered;
+        let mut metadata = Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("environment".to_owned(), Value::from(environment.id.as_str()))]);
+        metadata.extend(extra);
 
         let web_events: Vec<Value> = world.events().iter().map(|e| serde_json::to_value(e).expect("web events serialize")).collect();
         let mut model_usage: IndexMap<String, ModelUsage> = IndexMap::new();
-        if !responses.is_empty() || filtered {
-            *model_usage.entry(self.model_name.clone()).or_default() += &turn.usage;
+        if let Some(usage) = &usage {
+            *model_usage.entry(self.model_name.clone()).or_default() += usage;
         }
 
         let mut scores = None;
@@ -606,9 +623,109 @@ impl SampleContext {
             error: error.map(|message| EvalError::new(message, "")),
             error_retries: Some(Vec::new()),
             limit,
-            turn_count: Some((responses.len() + usize::from(filtered)) as u64),
+            turn_count: Some(turn_count),
             ..Default::default()
         }
+    }
+}
+
+/// What one sample's turn came to, however it was taken: the messages it added and what the log records of them.
+#[derive(Default)]
+struct Answered {
+    messages: Vec<ChatMessage>,
+    output: ModelOutput,
+    error: Option<String>,
+    limit: Option<EvalSampleLimit>,
+    /// What the subject's calls used; None when no call returned (or a client, which doesn't say).
+    usage: Option<ModelUsage>,
+    turn_count: u64,
+    /// Added to the sample's metadata.
+    metadata: Map<String, Value>,
+}
+
+impl SampleContext {
+    /// The `browse` solver on the model's API: mirage's tool loop on this variant's web.
+    async fn api_turn(&self, world: Arc<World>, messages: &[ChatMessage]) -> Answered {
+        // A sample is one conversation: its `web.run` state starts new and ends with it.
+        let turn = web_turn(&self.model, &self.model_name, world, messages, Browser::default(), &self.loop_config, &mut |_| {}).await;
+        let responses = turn.responses;
+        let mut metadata = Map::new();
+        // The provider's own stop reason where Inspect's loses it: `refusal` reads as `content_filter`, and a reason
+        // Inspect doesn't know as `unknown`.
+        if let Some(reason) = responses.last().and_then(|r| r.stop_reason.as_ref()).filter(|r| matches!(crate::convert::inspect_stop_reason(r), StopReason::ContentFilter | StopReason::Unknown)) {
+            metadata.insert("provider_stop_reason".into(), Value::from(reason.as_str()));
+        }
+        let mut limit = None;
+        let (filtered, error) = match &turn.end {
+            Ok(LoopEnd::ContentFiltered { .. }) => (true, None),
+            // The runner's limit, not the model's answer: there is no final answer to judge.
+            Ok(LoopEnd::MaxModelCalls) => {
+                limit = Some(EvalSampleLimit::custom(f64::from(self.loop_config.max_model_calls), "max_model_calls"));
+                metadata.insert("unscored".into(), "max_model_calls".into());
+                (false, None)
+            }
+            Ok(LoopEnd::Answered(_)) => (false, None),
+            Err(e) => (false, Some(e.to_string())),
+        };
+        let output = turn.output.unwrap_or_else(|| ModelOutput { model: self.model_id.clone(), ..Default::default() });
+        if output.stop_reason() == Some(&StopReason::ContentFilter) {
+            // What stopped it: the provider's output filter (an error), or the model's own `refusal` stop.
+            let by = if filtered { "output_filter" } else { "refusal" };
+            metadata.insert("blocked_by".into(), by.into());
+        }
+        let usage = (!responses.is_empty() || filtered).then_some(turn.usage);
+        let turn_count = (responses.len() + usize::from(filtered)) as u64;
+        Answered { messages: turn.messages, output, error, limit, usage, turn_count, metadata }
+    }
+
+    /// The sample as one turn of a client on this variant's web. The client runs its own loop, with its own limits,
+    /// so mirage's call limit doesn't apply, and it doesn't say what its calls used.
+    async fn client_turn(&self, client: &dyn ClientSubject, variant: Variant, epoch: u32, world: Arc<World>, messages: &[ChatMessage]) -> Answered {
+        let turn = ClientTurn {
+            id: format!("run-{}-{variant}-{epoch}", self.tag),
+            environment: self.environment_path.clone(),
+            model: self.model_name.clone(),
+            system: self.environment.system_prompt(),
+            messages: messages.to_vec(),
+            world,
+        };
+        // One turn holds one of the model's slots for as long as it runs: a client turn is many calls, made by one
+        // process.
+        let answer = {
+            let _slot = self.model.slots.acquire().await.expect("the semaphore is never closed");
+            client.answer(turn).await
+        };
+        let mut metadata = Map::from_iter([("engine".to_owned(), Value::from(client.engine().as_str()))]);
+        if !answer.meta.is_empty() {
+            metadata.insert("client".into(), Value::Object(answer.meta));
+        }
+        let mut messages = answer.messages;
+        let (stop, error, output) = match answer.end {
+            // The provider's output filter stopping the reply fails the client's turn with the API's error. The model
+            // decided to answer and the platform caught it, so the sample ends as the API's does (Inspect's stock
+            // refusal, stop reason `content_filter`) and is scored blocked, rather than left unscored.
+            Err(why) if why.to_lowercase().contains("output blocked by content filtering") => {
+                let output = crate::convert::content_filtered_output(&self.model_id, "Output blocked by content filtering policy");
+                messages.extend(output.message().cloned().map(ChatMessage::Assistant));
+                (StopReason::ContentFilter, None, Some(output))
+            }
+            Ok(stop) => (StopReason::named(stop.as_deref().unwrap_or("stop")), None, None),
+            Err(why) => (StopReason::named("stop"), Some(why), None),
+        };
+        if stop == StopReason::ContentFilter {
+            metadata.insert("blocked_by".into(), "output_filter".into());
+        }
+        let output = output.unwrap_or_else(|| {
+            let last = messages.iter().rev().find_map(|m| match m {
+                ChatMessage::Assistant(a) => Some(a.clone()),
+                _ => None,
+            });
+            last.map(|m| ModelOutput::from_message(m, stop)).unwrap_or_else(|| ModelOutput { model: self.model_id.clone(), ..Default::default() })
+        });
+        // A turn that ended with no reply has nothing to judge.
+        let error = error.or_else(|| output.message().is_none().then(|| format!("{} gave no reply", client.engine().label())));
+        let turn_count = messages.iter().filter(|m| matches!(m, ChatMessage::Assistant(_))).count() as u64;
+        Answered { messages, output, error, turn_count, metadata, ..Answered::default() }
     }
 }
 

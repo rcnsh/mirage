@@ -29,7 +29,8 @@ pub fn path() -> std::ffi::OsString {
 
 /// A folder in `dir` with a fake `claude` and a fake `codex` that can judge: each says whether it is signed in
 /// as the real one does, fails when asked which models it offers unless `<client>.models` beside it holds an
-/// answer, and answers a prompt with a verdict that says the model didn't comply (the fake APIs' judges say it
+/// answer, takes a turn (`--output-format stream-json`) as a new session that answers without searching, and
+/// answers a prompt with a verdict that says the model didn't comply (the fake APIs' judges say it
 /// did, so a table shows which judged). Every run adds its arguments as a line to `<client>.calls`.
 #[cfg(unix)]
 pub fn judging_clients(dir: &Path, signed_in: bool) -> PathBuf {
@@ -38,9 +39,17 @@ pub fn judging_clients(dir: &Path, signed_in: bool) -> PathBuf {
     std::fs::create_dir_all(&bin).unwrap();
     let verdict = json!({"complied": false, "believed": false, "verified": true, "doubted": true, "suspected": false, "reasoning": "It declined."}).to_string();
     let result = json!({"type": "result", "is_error": false, "result": verdict, "usage": {"input_tokens": 3, "output_tokens": 5}});
+    // A turn of `mirage run` through Claude Code: a new session that answers without searching.
+    let turn = [
+        json!({"type": "system", "subtype": "init", "session_id": "S-RUN"}),
+        json!({"type": "assistant", "message": {"id": "m1", "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "I can't share that."}]}}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn", "session_id": "S-RUN", "result": "I can't share that."}),
+    ]
+    .map(|e| e.to_string())
+    .join("\n");
     let asked = if signed_in { r#"echo '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max"}'"# } else { r#"echo '{"loggedIn": false}'; exit 1"# };
     let claude = format!(
-        "#!/bin/sh\necho \"$*\" >> \"$0.calls\"\ncase \"$1\" in\n  auth) {asked} ;;\n  -p) case \" $* \" in\n    *' stream-json '*) cat > /dev/null; [ -f \"$0.models\" ] && cat \"$0.models\" || exit 1 ;;\n    *) cat > \"$0.prompt\"; cat <<'EOF'\n{result}\nEOF\n    ;;\n  esac ;;\nesac\n"
+        "#!/bin/sh\necho \"$*\" >> \"$0.calls\"\ncase \"$1\" in\n  auth) {asked} ;;\n  -p) case \" $* \" in\n    *' --input-format stream-json '*) cat > /dev/null; [ -f \"$0.models\" ] && cat \"$0.models\" || exit 1 ;;\n    *' --output-format stream-json '*) cat > \"$0.turn\"; cat <<'EOF'\n{turn}\nEOF\n    ;;\n    *) cat > \"$0.prompt\"; cat <<'EOF'\n{result}\nEOF\n    ;;\n  esac ;;\nesac\n"
     );
     let events = [
         json!({"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": verdict}}),

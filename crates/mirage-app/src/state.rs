@@ -308,6 +308,8 @@ pub struct RunSheet {
     pub picked: BTreeMap<String, bool>,
     /// The models to run, one picker each.
     pub models: Vec<ModelChoice>,
+    /// What answers the samples: the API, a client, or whichever can for each model.
+    pub engine: mirage_eval::judges::JudgeWith,
     pub epochs: TextEdit,
     /// The judge: what its verdicts go through, and each engine's model.
     pub judge: JudgePick,
@@ -475,6 +477,7 @@ impl State {
                 open: false,
                 picked: BTreeMap::new(),
                 models: vec![ModelChoice::new("haiku-5-5")],
+                engine: mirage_eval::judges::JudgeWith::Automatic,
                 epochs: TextEdit::new("1"),
                 // `use_settings_defaults` below picks the judge Settings name.
                 judge: JudgePick::default(),

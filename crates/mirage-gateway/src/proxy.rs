@@ -136,6 +136,15 @@ impl Gateway {
         self.publish(session, &rule.id);
         let page = match page {
             Ok(Some(page)) => page,
+            // A run's web serves the real page its model asked for too, from the recorded web, so the
+            // sample reads the frozen web a replay does and an offline run stays offline.
+            // It is no planted page, so nothing of it goes in `served.json`.
+            Ok(None) if get && asked && world.serves_every_page() => {
+                let page = world.served_page(url).await;
+                self.publish(session, &rule.id);
+                let content_length = page.body.len();
+                return Some(ProxyReply { status: page.status, content_type: page.content_type, body: page.body, content_length });
+            }
             Ok(None) => {
                 // The real web answers. A page the session's model asked for (its WebFetch call
                 // streamed past) goes in its log and its recorded web; the client's other traffic

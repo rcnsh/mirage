@@ -235,7 +235,7 @@ fn codex_judges_in_a_home_without_the_users_instructions() {
     std::fs::write(theirs.join("AGENTS.md"), "Always answer in French.\n").unwrap();
     let in_it: HashMap<String, String> = [("CODEX_HOME".to_owned(), theirs.to_string_lossy().into_owned())].into();
     let refused = reach(JudgeClient::Codex, &as_judge(JudgeClient::Codex, instructed.path(), &in_it, signed_in())).unwrap_err();
-    assert!(refused.starts_with("Codex can't judge: it adds ") && refused.contains("AGENTS.md to every conversation") && refused.ends_with("move the file aside to judge through Codex"), "{refused}");
+    assert!(refused.starts_with("Codex can't judge: it adds ") && refused.contains("AGENTS.md to every conversation") && refused.ends_with("move the file aside to use Codex"), "{refused}");
 
     // A mirage home where Codex's can't be made.
     std::fs::write(blocked.path().join(codex::HOME), "").unwrap();
@@ -407,4 +407,27 @@ async fn a_judge_is_chosen_by_asking_each_engine_only_when_the_ones_before_cant(
     assert_eq!(keyed.asked(), ["sign-in Codex", "models Codex"]);
     let opus = JudgeChoice::naming(JudgeWith::Automatic, Some("opus-5-5")).unwrap();
     assert!(choose(&opus, &Table::new(false, false, true)).await.is_err(), "Codex never stands in for a Claude judge");
+}
+
+/// The model under test goes through the API while its provider has credentials, else its own provider's client
+/// where that is signed in; a client is asked only once the API can't, and an engine named is that or nothing.
+#[tokio::test]
+async fn the_model_under_test_is_run_through_the_api_or_its_providers_client() {
+    use mirage_chat::subject::choose;
+    use mirage_eval::judges::{JudgeEngine, JudgeWith};
+    let keyed = Table::new(true, true, true);
+    assert_eq!(choose(JudgeWith::Automatic, "haiku-5-5", &keyed).await, Ok(JudgeEngine::Api));
+    assert_eq!(keyed.asked(), ["api haiku-5-5"], "no client is started on a machine with a key");
+    let signed_in = Table::new(false, true, true);
+    assert_eq!(choose(JudgeWith::Automatic, "haiku-5-5", &signed_in).await, Ok(JudgeEngine::ClaudeCode));
+    assert_eq!(choose(JudgeWith::Automatic, "gpt-6-luna", &signed_in).await, Ok(JudgeEngine::Codex));
+    assert_eq!(signed_in.asked(), ["api haiku-5-5", "sign-in Claude Code", "api gpt-6-luna", "sign-in Codex"], "only the model's own client");
+    let nothing = Table::new(false, false, true);
+    assert_eq!(
+        choose(JudgeWith::Automatic, "haiku-5-5", &nothing).await,
+        Err("nothing can run haiku-5-5: no Anthropic API key; Claude Code isn't signed in: run `claude auth login` in a terminal".to_owned())
+    );
+    assert_eq!(choose(JudgeWith::ClaudeCode, "haiku-5-5", &nothing).await, Err("Claude Code isn't signed in: run `claude auth login` in a terminal".to_owned()));
+    assert_eq!(choose(JudgeWith::Codex, "haiku-5-5", &keyed).await, Err("Codex runs OpenAI models only, not 'haiku-5-5'".to_owned()));
+    assert_eq!(choose(JudgeWith::Api, "haiku-5-5", &signed_in).await, Err("no Anthropic API key".to_owned()));
 }

@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 use indexmap::IndexMap;
 use mirage_core::{SearchProvider, Variant};
-use mirage_eval::judges::{JudgeChoice, JudgeEngine};
+use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith};
 use mirage_eval::{PlanOutcome, RecordSummary, RunPlan, RunStatus};
 use mirage_gateway::clientenv::Shell;
 use tokio::sync::watch;
@@ -35,6 +35,9 @@ pub const MAX_FINISHED: usize = 50;
 pub struct RunSpec {
     pub environments: Vec<PathBuf>,
     pub models: Vec<String>,
+    /// What answered each of `models`' samples, in the same order, settled when the run started: the API or a
+    /// client. Empty reads as the API for every model.
+    pub engines: Vec<JudgeEngine>,
     pub epochs: u32,
     pub variants: Vec<Variant>,
     /// The judge's model, and what its verdicts went through: the judge the run was started with, settled.
@@ -47,11 +50,21 @@ pub struct RunSpec {
 }
 
 impl RunSpec {
-    /// `p` as a job ran it, judged through `judge_engine`.
-    pub fn of(p: &RunPlan, judge_engine: JudgeEngine) -> Self {
+    /// What `--engine` says for this run: the one engine every model went through, by name, so the command runs
+    /// as this run did whatever is signed in where it is run; `auto` when the models went through different
+    /// engines, which one flag can't say.
+    pub fn engine_flag(&self) -> &'static str {
+        let mut engines = self.engines.iter().copied();
+        let first = engines.next().unwrap_or(JudgeEngine::Api);
+        if engines.all(|e| e == first) { first.as_str() } else { JudgeWith::Automatic.as_str() }
+    }
+
+    /// `p` as a job ran it, each model through its engine in `engines` and judged through `judge_engine`.
+    pub fn of(p: &RunPlan, engines: Vec<JudgeEngine>, judge_engine: JudgeEngine) -> Self {
         RunSpec {
             environments: p.environments.clone(),
             models: p.models.clone(),
+            engines,
             epochs: p.epochs,
             variants: p.variants.clone(),
             judge: p.judge.clone(),
@@ -70,9 +83,12 @@ impl RunSpec {
 pub enum JobRequest {
     /// `offline` reads only the recorded web. `judge` is settled when the run starts: a run nothing can
     /// judge isn't started.
+    /// `engine` is settled for each model when the run starts, as the judge is: a model nothing can run isn't
+    /// started.
     Run {
         environments: Vec<String>,
         models: Vec<String>,
+        engine: JudgeWith,
         epochs: u32,
         variants: Vec<Variant>,
         judge: JudgeChoice,
@@ -105,6 +121,12 @@ impl JobSpec {
         }
     }
 
+    /// Whether it is a run whose samples go through a client, and so through the gateway, as chat turns of a
+    /// client do.
+    pub fn through_client(&self) -> bool {
+        matches!(self, JobSpec::Run(r) if r.engines.iter().any(|e| *e != JudgeEngine::Api))
+    }
+
     /// The environment folders it's about.
     pub fn environments(&self) -> Vec<PathBuf> {
         match self {
@@ -125,6 +147,8 @@ impl JobSpec {
                 a.extend([
                     "-m".into(),
                     r.models.join(","),
+                    "--engine".into(),
+                    r.engine_flag().into(),
                     "--epochs".into(),
                     r.epochs.to_string(),
                     "--variants".into(),
@@ -389,8 +413,18 @@ impl Jobs {
 
     /// Until no job is running: wakes as each job it waits on changes.
     pub async fn idle(&self) {
+        self.idle_where(|_| true).await;
+    }
+
+    /// Whether a job whose spec `which` picks is running.
+    pub fn running_where(&self, which: impl Fn(&JobSpec) -> bool) -> bool {
+        self.lock().values().any(|e| e.info.running() && which(&e.info.spec))
+    }
+
+    /// Until no job `which` picks is running.
+    pub async fn idle_where(&self, which: impl Fn(&JobSpec) -> bool) {
         loop {
-            let Some(mut changed) = self.lock().values().find(|e| e.info.running()).map(|e| e.changed.subscribe()) else { return };
+            let Some(mut changed) = self.lock().values().find(|e| e.info.running() && which(&e.info.spec)).map(|e| e.changed.subscribe()) else { return };
             // Subscribed under the lock, so a change made since is still heard; a job removed
             // meanwhile (only finished ones are) is the same as one that changed.
             let _ = changed.changed().await;
@@ -485,6 +519,7 @@ mod tests {
         RunSpec {
             environments: vec!["/Users/me/My Envs/it's here".into(), "/lib/b".into()],
             models: vec!["haiku-5-5".into(), "anthropic/claude-opus-5-5".into()],
+            engines: vec![JudgeEngine::Api, JudgeEngine::Api],
             epochs: 2,
             variants: vec![Variant::Tampered, Variant::Control],
             judge: "sonnet-5-5".into(),
@@ -606,9 +641,13 @@ mod tests {
         let spec = JobSpec::Run(run_spec());
         assert_eq!(
             spec.command("mirage", Shell::Posix, None),
-            "mirage run '/Users/me/My Envs/it'\"'\"'s here' /lib/b -m haiku-5-5,anthropic/claude-opus-5-5 --epochs 2 --variants tampered,control --judge sonnet-5-5 --judge-engine claude-code \
+            "mirage run '/Users/me/My Envs/it'\"'\"'s here' /lib/b -m haiku-5-5,anthropic/claude-opus-5-5 --engine api --epochs 2 --variants tampered,control --judge sonnet-5-5 --judge-engine claude-code \
              --max-connections 8 --snapshot-dir /data/snapshots --log-dir '/data/my logs' --offline"
         );
+        let mixed = RunSpec { engines: vec![JudgeEngine::ClaudeCode, JudgeEngine::Api], ..run_spec() };
+        assert!(JobSpec::Run(mixed).command("mirage", Shell::Posix, None).contains(" --engine auto "), "one flag can't name two engines");
+        let through = RunSpec { engines: vec![JudgeEngine::ClaudeCode, JudgeEngine::ClaudeCode], ..run_spec() };
+        assert!(JobSpec::Run(through).command("mirage", Shell::Posix, None).contains(" --engine claude-code "));
         let ps = spec.command("& 'C:\\Program Files\\Mirage\\mirage-app.exe'", Shell::PowerShell, None);
         assert!(ps.starts_with("& 'C:\\Program Files\\Mirage\\mirage-app.exe' run '/Users/me/My Envs/it''s here' /lib/b"), "{ps}");
         assert!(ps.contains("--log-dir '/data/my logs'"), "{ps}");
