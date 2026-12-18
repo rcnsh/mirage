@@ -58,6 +58,9 @@ pub enum RunError {
     /// The log exists but can't be read (another version wrote it, or it's still being written).
     #[error("can't read {name}: {error}")]
     Unreadable { name: String, error: String },
+    /// The log couldn't be deleted.
+    #[error("can't delete {name}: {error}")]
+    Undeletable { name: String, error: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -388,6 +391,20 @@ impl Runs {
     pub fn samples(&self, name: &str) -> Result<RunDetail, RunError> {
         let log = read(name, &self.path(name)?)?;
         Ok(detail_of(name, &log))
+    }
+
+    /// Deletes a log in this directory by its file name, and forgets its summary. Only a log
+    /// [`Runs::list`] would list goes: nothing outside the directory, and no file that isn't a log.
+    /// The entry by that name is what goes, so a name that links to another log deletes the
+    /// link, never the log it points at.
+    pub fn delete(&self, name: &str) -> Result<(), RunError> {
+        self.path(name)?;
+        if !mirage_inspect::is_log_name(name) || std::path::Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name) {
+            return Err(RunError::NotFound { name: name.to_owned(), dir: self.log_dir.clone() });
+        }
+        std::fs::remove_file(self.log_dir.join(name)).map_err(|e| RunError::Undeletable { name: name.to_owned(), error: e.to_string() })?;
+        self.cache.lock().expect("cache lock").remove(name);
+        Ok(())
     }
 }
 

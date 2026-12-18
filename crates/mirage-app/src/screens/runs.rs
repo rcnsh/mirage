@@ -26,6 +26,8 @@ use mirage_model::names;
 
 pub fn load(s: &mut State) {
     if s.runs.loading {
+        // The listing under way may have been read before what changed: read again once it lands.
+        s.runs.reload = true;
         return;
     }
     s.runs.loading = true;
@@ -40,6 +42,9 @@ pub fn load(s: &mut State) {
                     refilter(s);
                 }
                 Err(e) => s.runs.error = Some(e),
+            }
+            if std::mem::take(&mut s.runs.reload) {
+                load(s);
             }
         },
     );
@@ -217,7 +222,8 @@ fn caveat(k: &Kit, color: rune::Color, word: &str) -> El {
     row().gap(4.0).items_center().child(ui::dot(color).a11y_hidden()).child(text(word.to_owned()).font(k.ty.text_small).color(k.c.text_muted))
 }
 
-pub fn view(s: &State, k: &Kit) -> El {
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    delete_dialog(s, k, layer);
     if s.runs.open.is_some() {
         return detail(s, k);
     }
@@ -386,7 +392,7 @@ fn library_folder<'a>(s: &'a State, id: &str) -> Option<&'a EnvironmentRow> {
 }
 
 /// A run's right-click menu: open it, run its environment again on its model, open the chat it
-/// was exported from, copy its log's name. `None` once it has left the list.
+/// was exported from, copy its log's name, delete its log. `None` once it has left the list.
 pub fn menu(s: &State, file: &str, mut menu: Menu) -> Option<Menu> {
     let row_ = s.runs.rows.iter().find(|r| r.file() == file)?;
     let f = file.to_owned();
@@ -409,7 +415,44 @@ pub fn menu(s: &State, file: &str, mut menu: Menu) -> Option<Menu> {
             }));
         }
     }
-    Some(menu.separator().item(copy("Copy log file name", "run-copy-file", file)))
+    let del = file.to_owned();
+    Some(menu.separator().item(copy("Copy log file name", "run-copy-file", file)).separator().item(act("Delete…", "run-delete", move |s| s.runs.deleting = Some(del.clone())).danger(true)))
+}
+
+/// Deletes the log the confirmation is for, closing it if it's open.
+pub fn delete(s: &mut State) {
+    let Some(file) = s.runs.deleting.take() else { return };
+    let gone = file.clone();
+    s.net(
+        move |b| b.run_delete(&gone),
+        move |s, _, r| match r {
+            Ok(()) => {
+                if s.runs.open.as_deref() == Some(file.as_str()) {
+                    s.runs.open = None;
+                    s.runs.detail = None;
+                }
+                s.runs.rows.retain(|r| r.file() != file);
+                refilter(s);
+                load(s);
+            }
+            Err(e) => s.runs.error = Some(format!("delete failed: {e}")),
+        },
+    );
+}
+
+/// The delete confirmation; it draws into the overlay layer.
+fn delete_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(file) = &s.runs.deleting else { return };
+    let what =
+        s.runs.rows.iter().find(|r| r.file() == file).and_then(RunRow::summary).map(|r| format!("The {} run on {}", r.environment, names::short(&r.model))).unwrap_or_else(|| "This run".to_owned());
+    ui::dialog("delete-run", "Delete run?", 420.0)
+        .description(format!("{what} goes with its log, {file}, from the log folder. This can't be undone."))
+        .footer(ui::dialog_footer([
+            ui::cancel(k, |s: &mut State| s.runs.deleting = None).key("delete-run-cancel"),
+            Button::new("Delete").variant(ButtonVariant::Danger).on_press(|s: &mut State| delete(s)).build(k).key("delete-run-confirm"),
+        ]))
+        .on_close(|s: &mut State| s.runs.deleting = None)
+        .build(k, layer);
 }
 
 /// The list with no runs: what a run is, and a way to start one.

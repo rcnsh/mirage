@@ -238,6 +238,10 @@ pub struct RunsScreen {
     pub expanded: HashSet<String>,
     /// The table's width, as last laid out: the narrower it is, the fewer columns it shows.
     pub width: f32,
+    /// The log the delete confirmation is for.
+    pub deleting: Option<String>,
+    /// A load was asked for while one was under way, so the list is read again once it lands.
+    pub reload: bool,
 }
 
 pub struct LibraryScreen {
@@ -423,6 +427,8 @@ impl State {
                 viewing: false,
                 expanded: HashSet::new(),
                 width: 0.0,
+                deleting: None,
+                reload: false,
             },
             library: LibraryScreen {
                 drafts: Default::default(),

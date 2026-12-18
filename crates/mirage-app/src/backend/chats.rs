@@ -122,6 +122,7 @@ impl Backend {
         let logs = self.folders().logs;
         let model = self.model();
         let chats = self.chats();
+        let _exporting = self.0.exporting.enter();
         let exported = self.block(async { chats.export(id, &logs, Some(Judge { model: model.as_ref(), name: &judge_name }), None).await })?.map_err(err)?;
         let samples = exported.log.samples.iter().flatten().map(export_sample).collect();
         let turns = exported.chat.nodes.iter().map(|(id, n)| (id.clone(), n.status)).collect();

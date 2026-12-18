@@ -125,6 +125,8 @@ struct Inner {
     /// environment arrives and after an install or uninstall, not on every redraw.
     program: RwLock<String>,
     closed: AtomicBool,
+    /// Chat exports writing their log now: like a run's, it is `started` until the judge is done.
+    exporting: InFlight,
     /// Calls running on the runtime from other threads. Quitting waits for them before it stops
     /// the runtime, which would otherwise panic their timers.
     in_flight: InFlight,
@@ -216,6 +218,7 @@ impl Backend {
             started: Latch::default(),
             program: RwLock::new(program),
             closed: AtomicBool::new(false),
+            exporting: Default::default(),
             in_flight: Default::default(),
             quitting: CancellationToken::new(),
         };
@@ -631,6 +634,11 @@ impl InFlight {
     #[cfg(test)]
     fn count(&self) -> usize {
         *self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether any call is counted now.
+    fn busy(&self) -> bool {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) > 0
     }
 
     /// Waits up to `limit` for every call to end; whether they have.
@@ -1473,6 +1481,44 @@ mod tests {
         model.fail.store(2, Ordering::SeqCst);
         let job = run_recall(&b);
         assert_eq!((job.status, job.exit_code, job.summary.as_deref()), (JobStatus::Error, Some(1), Some("0 of 2 samples scored: 2 failed")));
+        b.shutdown();
+    }
+
+    #[test]
+    fn a_run_log_deletes_unless_a_run_going_may_be_writing_it() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { models: answered_by(Answering::new("http://first.test")), ..offline() });
+        let job = run_recall(&b);
+        let done = job.logs[0].file_name().unwrap().to_string_lossy().into_owned();
+        let partial = "partial.eval";
+        std::fs::write(b.folders().logs.join(partial), b"PK\x03\x04 not finished").unwrap();
+
+        // A run going: the finished log goes, the one that may be its own stays.
+        let plan = mirage_eval::RunPlan {
+            environments: vec![recall.path().to_owned()],
+            models: vec!["haiku-5-5".into()],
+            epochs: 1,
+            variants: vec![Variant::Tampered],
+            judge: "haiku-5-5".into(),
+            live: false,
+            max_connections: 1,
+            snapshot_dir: b.folders().snapshots,
+            log_dir: b.folders().logs,
+        };
+        let (going, _) = b.0.jobs.create(jobs::JobSpec::Run(jobs::RunSpec::from(&plan)), String::new());
+        assert!(b.run_delete(partial).unwrap_err().contains("once that ends"));
+        b.run_delete(&done).unwrap();
+        assert!(!job.logs[0].exists());
+
+        b.0.jobs.finish(&going, JobStatus::Cancelled);
+        // A chat export writing its log keeps an unfinished log the same way.
+        let exporting = b.0.exporting.enter();
+        assert!(b.run_delete(partial).unwrap_err().contains("once that ends"));
+        drop(exporting);
+        b.run_delete(partial).unwrap();
+        assert!(b.run_list().is_empty());
+        assert!(b.run_delete("../settings.json").is_err(), "nothing outside the log folder");
         b.shutdown();
     }
 

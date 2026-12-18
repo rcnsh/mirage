@@ -1187,10 +1187,25 @@ fn right_clicking_a_run_anywhere_on_its_row_opens_its_menu() {
     let mut rt = scene("runs", false);
     right_click(&mut rt, "run-0-ct");
     assert!(matches!(menu_target(&rt), Some(Target::Run(_))));
-    assert_items(&rt, &["menu-run-open", "menu-run-copy-file"]);
+    assert_items(&rt, &["menu-run-open", "menu-run-copy-file", "menu-run-delete"]);
     rt.click("menu-run-open");
     rt.frame(DT);
     assert!(rt.state.runs.open.is_some(), "Open opens the run");
+}
+
+#[test]
+fn deleting_a_run_asks_first() {
+    let mut rt = scene("runs", false);
+    let rows = rt.state.runs.rows.len();
+    right_click(&mut rt, "run-0-ct");
+    rt.click("menu-run-delete");
+    rt.frame(DT);
+    assert!(rt.state.runs.deleting.is_some());
+    assert!(rt.find("delete-run-confirm").is_some());
+    rt.click("delete-run-cancel");
+    rt.frame(DT);
+    assert!(rt.state.runs.deleting.is_none());
+    assert_eq!(rt.state.runs.rows.len(), rows, "nothing deleted");
 }
 
 #[test]

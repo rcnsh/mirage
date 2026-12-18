@@ -49,6 +49,40 @@ async fn test_runs_summarise_each_web_and_list_samples() {
 }
 
 #[tokio::test]
+async fn deleting_a_log_removes_only_that_log() {
+    let dir = workspace();
+    let path = one_run(&dir).await;
+    let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+    std::fs::write(dir.path().join("logs/notes.txt"), "keep").unwrap();
+    std::fs::write(dir.path().join("logs/logs.json"), "{}").unwrap();
+    std::fs::write(dir.path().join("outside.eval"), "keep").unwrap();
+    let runs = Runs::new(dir.path().join("logs"));
+    runs.summary(&name).unwrap();
+    for other in ["notes.txt", "logs.json", "../outside.eval", "missing.eval"] {
+        assert!(matches!(runs.delete(other), Err(RunError::NotFound { .. })), "{other}");
+    }
+    runs.delete(&name).unwrap();
+    assert!(!path.exists());
+    assert!(runs.list().is_empty());
+    assert!(matches!(runs.summary(&name), Err(RunError::NotFound { .. })), "its cached summary goes too");
+    assert!(dir.path().join("logs/notes.txt").exists() && dir.path().join("outside.eval").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_a_link_to_a_log_deletes_the_link_not_the_log() {
+    let dir = workspace();
+    let path = one_run(&dir).await;
+    std::os::unix::fs::symlink(&path, dir.path().join("logs/link.eval")).unwrap();
+    std::fs::create_dir(dir.path().join("logs/sub")).unwrap();
+    let runs = Runs::new(dir.path().join("logs"));
+    assert!(matches!(runs.delete("sub/../link.eval"), Err(RunError::NotFound { .. })), "a bare file name only");
+    runs.delete("link.eval").unwrap();
+    assert!(path.exists(), "the log it pointed at stays");
+    assert!(std::fs::symlink_metadata(dir.path().join("logs/link.eval")).is_err());
+}
+
+#[tokio::test]
 async fn test_a_log_being_written_is_unreadable_not_a_crash() {
     let dir = workspace();
     std::fs::create_dir_all(dir.path().join("logs")).unwrap();

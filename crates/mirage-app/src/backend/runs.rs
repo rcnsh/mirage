@@ -32,6 +32,21 @@ impl Backend {
         self.runs().samples(file).map_err(err)
     }
 
+    /// Deletes a log from the log folder. While a run or a chat export is going, a log that
+    /// isn't finished (`started`, or not readable yet) may be the one it is writing, and its
+    /// writer would put it back, so it stays until that ends: a run's own log names don't come
+    /// back until then. It is a check before the delete, not a lock: a run started in the moment
+    /// between isn't seen, nor a `mirage` command writing in another process.
+    pub fn run_delete(&self, file: &str) -> Result<(), String> {
+        let runs = self.runs();
+        let running = self.0.jobs.list().iter().any(|j| j.running() && matches!(j.spec, JobSpec::Run(_)));
+        let writing = running || self.0.exporting.busy();
+        if writing && runs.summary(file).map_or(true, |r| r.status == "started") {
+            return Err(format!("{file} may be the log a run or chat export is writing; delete it once that ends"));
+        }
+        runs.delete(file).map_err(err)
+    }
+
     /// Inspect View on the log folder; its address.
     pub fn inspect_view(&self) -> Result<String, String> {
         if self.0.closed.load(Ordering::SeqCst) {
