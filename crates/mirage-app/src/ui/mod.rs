@@ -267,7 +267,7 @@ pub fn breadcrumb(s: &State, k: &Kit, key: &str, crumbs: Vec<Crumb>) -> El {
                         .focusable(true)
                         .press_on_return()
                         .focus_ring(2.0, 2.0, k.c.border_focus)
-                        .focus_ring_radius(4.0)
+                        .focus_ring_radius(k.radius.sm)
                         .min_h(24.0)
                         .items_center()
                         .cursor(rune::Cursor::Pointer)

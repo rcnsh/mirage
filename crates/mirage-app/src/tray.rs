@@ -140,9 +140,10 @@ impl MenuBar {
 pub fn icon(running: bool) -> TrayIcon {
     let mut px = glyph(if running { 1.0 } else { 0.35 });
     if !cfg!(target_os = "macos") {
-        // Steel (#5A7894): no OS tints it, and black would vanish on a dark taskbar.
+        // Steel: no OS tints it, and black would vanish on a dark taskbar.
+        let [_, r, g, b] = crate::theme::STEEL.to_be_bytes();
         for p in px.chunks_mut(4) {
-            p[..3].copy_from_slice(&[0x5A, 0x78, 0x94]);
+            p[..3].copy_from_slice(&[r, g, b]);
         }
     }
     TrayIcon::rgba(SIZE, SIZE, px).template(cfg!(target_os = "macos"))
