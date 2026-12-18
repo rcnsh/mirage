@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{PLANTED, QUERY, TestEnvironment, recall, service};
-use mirage_chat::codex::{CONFIG, DISABLED, EventReader, catalogue, models, user_instructions};
+use mirage_chat::codex::{CONFIG, DISABLED, EventReader, catalogue, models, sign_in, signed_in, user_instructions};
 use mirage_chat::export::export_chat;
-use mirage_chat::{ChatError, ChatService, CodexEngine, Judge, NewChat, Status};
+use mirage_chat::{ChatError, ChatService, CodexEngine, Judge, NewChat, SignIn, Status};
 use mirage_core::tools::openai::TextResult;
 use mirage_core::{SearchHit, SearchRecord, Snapshot};
 use mirage_gateway::{CodexSearch, Gateway, GatewayConfig, GatewayHandle};
@@ -1010,4 +1010,58 @@ async fn a_codex_that_never_answers_is_given_up_on_and_ended() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("what the launcher started (pid {started}) runs on");
+}
+
+/// Whether Codex is signed in, and how, is read from the line `codex login status` says. The
+/// line for an API key shows part of the key, which is never kept.
+#[test]
+fn a_sign_in_is_read_from_what_codex_says_and_never_its_key() {
+    let with = |how: &str| SignIn::In { with: Some(how.to_owned()) };
+    assert_eq!(signed_in(true, "Logged in using ChatGPT\n"), Ok(with("ChatGPT")));
+    for line in ["API key configured - sk-proj-abc***xyz\nAuthentication is checked when you send a request.", "Logged in using an API key - sk-proj-abc***xyz"] {
+        let read = signed_in(true, line).unwrap();
+        assert_eq!(read, with("an API key"));
+        assert!(!format!("{read:?}").contains("sk-"), "{read:?}");
+    }
+    // A way of signing in this build has no words for is named as Codex names it.
+    assert_eq!(signed_in(true, "Logged in using an access token - eyJ…"), Ok(with("an access token")));
+    assert_eq!(signed_in(true, ""), Ok(SignIn::In { with: None }));
+    assert_eq!(signed_in(false, "\nNot logged in\n"), Ok(SignIn::Out));
+    assert_eq!(signed_in(false, "warning: something\nerror: unrecognized subcommand 'status'"), Err("error: unrecognized subcommand 'status'".to_owned()));
+    assert_eq!(signed_in(false, ""), Err("no output".to_owned()));
+    // The line that says how is read before another that only mentions a key.
+    assert_eq!(signed_in(true, "WARNING: OPENAI_API_KEY is set; the API key is ignored\nLogged in using ChatGPT"), Ok(with("ChatGPT")));
+    // Words Codex doesn't say today: whatever could hold part of a key or name the account is
+    // left out, of the sign-in and of a failure alike.
+    for telling in ["Logged in using sk-proj-abc***xyz", "Logged in using a key: sk-proj-abcdef", "Logged in using ChatGPT (someone@example.com)", "Logged in using eyJhbGciOiJIUzI1NiJ9"] {
+        assert_eq!(signed_in(true, telling), Ok(SignIn::In { with: None }), "{telling}");
+    }
+    const WITHHELD: &str = "it said something that may name a key or an account, which isn't shown";
+    assert_eq!(signed_in(false, "API key configured - sk-proj-abc***xyz"), Err(WITHHELD.to_owned()));
+    assert_eq!(signed_in(false, "error: no account for someone@example.com"), Err(WITHHELD.to_owned()));
+}
+
+/// Codex is asked in the folder its turns run in, from the environment they start from (the
+/// user's Codex home, where the sign-in is), and "Not logged in" with a failure is an answer.
+#[tokio::test]
+async fn codex_says_whether_it_is_signed_in_and_a_failure_can_be_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    let record = format!("printf '%s ' \"$@\" > \"{d}/argv\"; env > \"{d}/env\"; pwd -P > \"{d}/cwd\"");
+    let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("CODEX_HOME".to_owned(), "/somewhere".to_owned())]);
+    let work = dir.path().join("mirage").join("codex");
+
+    let codex = codex_that(dir.path(), &format!("{record}; echo 'Not logged in' >&2; exit 1"));
+    assert_eq!(sign_in(&codex, &env, &work, WAIT).await, Ok(SignIn::Out));
+    assert_eq!(std::fs::read_to_string(dir.path().join("argv")).unwrap(), "login status ");
+    assert_eq!(PathBuf::from(std::fs::read_to_string(dir.path().join("cwd")).unwrap().trim()), work.canonicalize().unwrap());
+    let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
+    assert!(started_from.lines().any(|l| l == "CODEX_HOME=/somewhere") && !started_from.lines().any(|l| l.starts_with("CARGO")), "{started_from}");
+
+    let codex = codex_that(dir.path(), "echo 'Logged in using ChatGPT' >&2");
+    assert_eq!(sign_in(&codex, &env, &work, WAIT).await, Ok(SignIn::In { with: Some("ChatGPT".into()) }));
+    let codex = codex_that(dir.path(), "echo \"error: unrecognized subcommand 'status'\" >&2; exit 2");
+    assert_eq!(sign_in(&codex, &env, &work, WAIT).await, Err(format!("`{codex} login status` failed: error: unrecognized subcommand 'status'")));
+    let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
+    assert_eq!(sign_in("codex", &nowhere, &work, WAIT).await, Err("no `codex` on PATH".to_owned()));
 }

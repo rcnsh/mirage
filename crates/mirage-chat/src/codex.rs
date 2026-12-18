@@ -72,7 +72,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
-use crate::harness::{self, Ask, Client, Harness, Setup};
+use crate::harness::{self, Ask, Client, Harness, Setup, SignIn};
 
 /// The engine name of [`CodexEngine`], as chats record it and the CLI and the app offer it.
 pub const CODEX: &str = "codex";
@@ -204,6 +204,42 @@ pub fn check_model(model: &str) -> Option<String> {
 pub async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
     let what = format!("{program} debug models");
     catalogue(&harness::ask(Ask { program, what: &what, args: &["debug", "models"], env, workdir, input: "", wait }).await?)
+}
+
+/// The command that signs Codex in, for a person to run in a terminal.
+pub const SIGN_IN: &str = "codex login";
+
+/// Whether this machine's Codex is signed in, and how: what `codex login status` says, read by
+/// [`signed_in`]. It is asked from `env` (so in the user's own Codex home, where the sign-in
+/// is) and in `workdir`, the folder its turns run in. mirage reads no credential for it.
+pub async fn sign_in(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<SignIn, String> {
+    let what = format!("{program} login status");
+    let answer = harness::answer(Ask { program, what: &what, args: &["login", "status"], env, workdir, input: "", wait }).await?;
+    signed_in(answer.ok, &format!("{}\n{}", answer.stderr, answer.stdout)).map_err(|said| format!("`{what}` failed: {said}"))
+}
+
+/// What `codex login status` said (a line on stderr, and its exit code) as a sign-in: "Logged
+/// in using ChatGPT", "API key configured" and more, or "Not logged in" with a failure. The
+/// line for an API key ends in part of the key, so only that it is a key is read, and any other
+/// way of signing in is named only where what Codex calls it reads as a short name
+/// ([`harness::named`]): nothing of a key or an account is kept. `Err` is what a Codex that
+/// failed for another reason said last, under the same rule.
+pub fn signed_in(ok: bool, printed: &str) -> Result<SignIn, String> {
+    let said: Vec<&str> = printed.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    if !ok {
+        return match said.iter().any(|line| line.eq_ignore_ascii_case("not logged in")) {
+            true => Ok(SignIn::Out),
+            false => Err(said.last().map_or("no output", |last| harness::showable(last).unwrap_or(harness::WITHHELD)).to_owned()),
+        };
+    }
+    let about_a_key = |words: &str| words.to_ascii_lowercase().contains("api key");
+    // The line that says how comes before any other that mentions a key (a warning about one).
+    let with = match said.iter().find_map(|line| line.strip_prefix("Logged in using ")) {
+        Some(how) if about_a_key(how) => Some("an API key".to_owned()),
+        Some(how) => harness::named(how.split(" - ").next().unwrap_or(how)).map(str::to_owned),
+        None => said.iter().any(|line| line.to_ascii_lowercase().starts_with("api key configured")).then(|| "an API key".to_owned()),
+    };
+    Ok(SignIn::In { with })
 }
 
 /// Codex's model catalogue (`{"models": [...]}`, as `codex debug models` prints it) as a

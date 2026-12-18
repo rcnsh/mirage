@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use mirage_chat::{ChatEvent, ChatService, ChatStore, ChatSummary, ChatView, DirectEngine, Engine, Judge, NewChat, ServiceConfig, Subscription};
+use mirage_chat::{ChatEvent, ChatService, ChatStore, ChatSummary, ChatView, DirectEngine, Engine, Judge, NewChat, ServiceConfig, SignIn, Subscription};
 use mirage_core::{Live, Variant};
 use mirage_model::Model;
 use serde_json::Value;
@@ -63,6 +63,14 @@ impl Backend {
     pub fn client_models(&self, client: ChatClient) -> Result<ProviderModels, String> {
         let list = self.block((self.0.client_models)(client, self.home(), (*self.env()).clone()))?;
         Ok(ProviderModels::of(client, list.map_err(NoList::Failed)))
+    }
+
+    /// Whether `client` is signed in on this machine, and how, as the client says
+    /// (`mirage_chat`'s `claude_code::sign_in` and `codex::sign_in`): a chat on that client runs
+    /// on that sign-in. Asked with the environment the client's turn starts from. `Err` is why
+    /// it couldn't be asked: not installed, too old to say, or the engine quitting.
+    pub fn client_sign_in(&self, client: ChatClient) -> Result<SignIn, String> {
+        self.block((self.0.client_sign_in)(client, self.home(), (*self.env()).clone()))?
     }
 
     /// Every chat's summary, most recently updated first.
