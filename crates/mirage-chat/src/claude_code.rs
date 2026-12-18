@@ -25,7 +25,7 @@ use mirage_model::{ModelInfo, ModelList};
 use serde_json::{Map, Value, json};
 
 use crate::engines::{CLAUDE_CODE, Engine, OnMessage, Turn, TurnContext, TurnError};
-use crate::harness::{self, Ask, Client, Harness, Setup};
+use crate::harness::{self, Ask, Client, Harness, Setup, SignIn};
 
 pub use crate::harness::client_url;
 
@@ -149,6 +149,55 @@ pub async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path
     let request = json!({"type": "control_request", "request_id": MODELS_REQUEST, "request": {"subtype": "initialize"}});
     let what = format!("{program} -p");
     catalogue(&harness::ask(Ask { program, what: &what, args: &args, env, workdir, input: &format!("{request}\n"), wait }).await?)
+}
+
+/// The command that signs Claude Code in, for a person to run in a terminal.
+pub const SIGN_IN: &str = "claude auth login";
+
+/// Whether this machine's Claude Code is signed in, and how: what `claude auth status` prints,
+/// read by [`signed_in`]. It is asked from `env`, as a turn's Claude Code starts, so a key or a
+/// token there is the sign-in it reports, and in `workdir`, the folder its turns run in. mirage
+/// reads no credential for it. Claude Code exits with a failure when it isn't signed in, so its
+/// answer is read whatever it exits with; one that printed no answer failed in its last words.
+pub async fn sign_in(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<SignIn, String> {
+    let what = format!("{program} auth status");
+    let answer = harness::answer(Ask { program, what: &what, args: &["auth", "status", "--json"], env, workdir, input: "", wait }).await?;
+    match signed_in(&answer.stdout) {
+        Err(_) if !answer.ok => Err(format!("`{what}` failed: {}", harness::showable(answer.last_words()).unwrap_or(harness::WITHHELD))),
+        read => read,
+    }
+}
+
+/// What `claude auth status --json` printed, as a sign-in. Its answer also names the account
+/// (an email, an organisation); only whether it is signed in, by what (`authMethod`) and on
+/// which plan (`subscriptionType`) are read, so nothing that names a person is kept or shown.
+/// Each of those is kept only where it reads as a short name ([`harness::named`]), so a later
+/// Claude Code that put something else in one of them still shows nothing of an account or key.
+pub fn signed_in(printed: &str) -> Result<SignIn, String> {
+    const UNSAID: &str = "Claude Code didn't say whether it is signed in; a newer Claude Code may be needed";
+    let status: Value = serde_json::from_str(printed.trim()).map_err(|_| UNSAID)?;
+    if !status["loggedIn"].as_bool().ok_or(UNSAID)? {
+        return Ok(SignIn::Out);
+    }
+    let said = |key: &str| status[key].as_str().and_then(harness::named);
+    let with = match said("authMethod") {
+        Some("claude.ai") => Some(match said("subscriptionType") {
+            // "max" is the Max plan.
+            Some(plan) => {
+                let mut rest = plan.chars();
+                let first: String = rest.next().into_iter().flat_map(char::to_uppercase).collect();
+                format!("a Claude {first}{} subscription", rest.as_str())
+            }
+            None => "a Claude subscription".to_owned(),
+        }),
+        // The source is a variable's or a setting's name, never the key.
+        Some("api_key") => Some(said("apiKeySource").map_or("an API key".to_owned(), |source| format!("an API key ({source})"))),
+        Some("oauth_token") => Some("an OAuth token".to_owned()),
+        Some(other) => Some(other.to_owned()),
+        // No method, or one that isn't a name: signed in, and no more is said.
+        None => None,
+    };
+    Ok(SignIn::In { with })
 }
 
 /// What Claude Code printed in answer to [`models`]' request, as a picker's list: the

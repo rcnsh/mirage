@@ -360,10 +360,14 @@ pub fn pick_engine(s: &mut State, engine: ChatEngine) {
     s.chat.new_engine = engine;
     s.chat.new_error = None;
     // Asked again where it listed nothing: the client may have been installed, or signed in, since.
-    if let Offer::Client(client) = engine.offer()
-        && s.models.client(client).failed()
-    {
-        model_picker::load_client(s, client);
+    if let Offer::Client(client) = engine.offer() {
+        if s.models.client(client).failed() {
+            model_picker::load_client(s, client);
+        }
+        // And asked again whether it is signed in, unless it said it is.
+        if !matches!(s.settings.sign_in(client).status, Some(Ok(crate::backend::SignIn::In { .. }))) {
+            crate::screens::settings::check_sign_in(s, client);
+        }
     }
     fit_new_model(s);
 }
@@ -505,11 +509,14 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 pub fn open_new(s: &mut State) {
     s.chat.new_error = None;
     s.chat.new_open = true;
-    // A client's list is asked for with the Chat screen; a dialog opened before it answered asks.
-    if let Offer::Client(client) = s.chat.new_engine.offer()
-        && s.models.client(client).list.is_none()
-    {
-        model_picker::load_client(s, client);
+    if let Offer::Client(client) = s.chat.new_engine.offer() {
+        // A client's list is asked for with the Chat screen; a dialog opened before it answered asks.
+        if s.models.client(client).list.is_none() {
+            model_picker::load_client(s, client);
+        }
+        // Whether it is signed in is asked each time the dialog opens on it: a sign-in made in a
+        // terminal since is nothing mirage heard of.
+        crate::screens::settings::check_sign_in(s, client);
     }
     fit_new_model(s);
 }

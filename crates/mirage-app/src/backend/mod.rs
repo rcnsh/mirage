@@ -50,7 +50,7 @@ use change::{Reaction, Resolved, When};
 use engines::{ClientEngines, SearchLive, SettingsModel};
 use gateway::{Phase, Supervisor};
 use jobs::Jobs;
-use outside::{ClientModels, Executable, ShellEnv};
+use outside::{ClientModels, ClientSignIn, Executable, ShellEnv};
 
 pub use change::{Failure, Outcome, Status};
 pub use chats::CHAT_CHANGED;
@@ -58,6 +58,7 @@ use chats::make_chats;
 use command::mirage_program;
 pub use connections::{ClientSetup, CodexSetup};
 pub use engines::{ChatClient, NoList, ProviderModels};
+pub use mirage_chat::SignIn;
 pub use outside::{ApiClient, Listen, LoginItem, MemoryLoginItem, ModelCalls, Outside};
 
 /// Which folders the engine works in, and on which settings. What it reaches outside them is its
@@ -103,6 +104,8 @@ struct Inner {
     clients: ClientEngines,
     /// Lists the models a client offers.
     client_models: ClientModels,
+    /// Asks a client whether it is signed in.
+    client_sign_in: ClientSignIn,
     /// Where the API keys are kept.
     credentials: Credentials,
     login_item: Arc<dyn LoginItem>,
@@ -176,7 +179,7 @@ impl Backend {
                 Err(e) => (Settings::default(), Some(format!("{e}. Mirage is using the defaults; changing a setting here replaces the file."))),
             },
         };
-        let Outside { models, web, claude_code, codex, client_models, listen, credentials, login_item, env, shell_env, executable } = outside;
+        let Outside { models, web, claude_code, codex, client_models, client_sign_in, listen, credentials, login_item, env, shell_env, executable } = outside;
         let program = mirage_program(&env, command::resolved(&executable).ok().as_deref());
         // No key is read yet: until the credential store answers, each provider's calls go
         // where the environment's credentials for it say.
@@ -207,6 +210,7 @@ impl Backend {
             keys_loaded: AtomicBool::new(false),
             clients,
             client_models,
+            client_sign_in,
             credentials,
             login_item,
             executable,
@@ -744,6 +748,7 @@ mod tests {
             claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
             codex: Arc::new(|_, _, _| Arc::new(NoClient)),
             client_models: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
+            client_sign_in: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
             listen: Listen::InProcess,
             credentials: Credentials::memory(),
             login_item: Arc::new(MemoryLoginItem::default()),
@@ -1464,7 +1469,7 @@ mod tests {
     fn a_provider_without_credentials_fails_its_models_and_names_the_key() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let recall = mirage_core::testing::recall();
-        const WHY: &str = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
+        const WHY: &str = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts";
         let (claude, gpt) = (Answering::new("http://claude.test"), Answering::new("http://gpt.test"));
         let models: Models = Arc::new({
             let (claude, gpt) = (claude.clone(), gpt.clone());

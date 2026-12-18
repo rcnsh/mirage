@@ -48,6 +48,7 @@ pub const SCENES: &[Scene] = &[
     ("settings-gateway", settings_gateway),
     ("settings-brave", settings_brave),
     ("settings-models", settings_models),
+    ("settings-accounts", settings_accounts),
     ("about", about),
     ("gateway-failed", gateway_failed),
     ("gateway-problems", gateway_problems),
@@ -1013,6 +1014,15 @@ fn settings_brave(s: &mut State) {
 fn settings_models(s: &mut State) {
     settings(s);
     s.settings.tab = Tab::Models;
+}
+
+/// Accounts with one client signed in and one not, which shows the command that signs it in.
+fn settings_accounts(s: &mut State) {
+    use crate::backend::{ChatClient, SignIn};
+    settings(s);
+    s.settings.tab = Tab::Accounts;
+    s.settings.sign_in_mut(ChatClient::ClaudeCode).status = Some(Ok(SignIn::In { with: Some("a Claude Max subscription".into()) }));
+    s.settings.sign_in_mut(ChatClient::Codex).status = Some(Ok(SignIn::Out));
 }
 
 fn about(s: &mut State) {

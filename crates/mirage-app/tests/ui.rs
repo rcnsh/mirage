@@ -418,11 +418,12 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
         ("settings-login", &["settings-on-close", "settings-login", "settings-environments"])
     };
     let switched = |s: &mirage_app::state::State| if cfg!(target_os = "macos") { s.settings.want.general.dock_while_closed } else { s.settings.want.general.open_at_login };
-    let tabs: [(usize, &str, &[&str]); 4] = [
+    let tabs: [(usize, &str, &[&str]); 5] = [
         (0, "general", general),
         (1, "gateway", &["settings-port", "settings-proxy-port", "settings-upstream-mode", "settings-openai-upstream", "settings-start-on-open"]),
         (2, "web", &["settings-record", "settings-search", "settings-snapshots"]),
-        (3, "models", &["settings-anthropic-key", "settings-openai-key", "settings-judge-trigger", "settings-epochs", "settings-logs", "settings-connections"]),
+        (3, "models", &["settings-judge-trigger", "settings-epochs", "settings-logs", "settings-connections"]),
+        (4, "accounts", &["settings-claude-code-sign-in", "settings-claude-code-check", "settings-codex-sign-in", "settings-codex-check", "settings-anthropic-key", "settings-openai-key"]),
     ];
     for (i, slug, keys) in tabs {
         rt.click(&format!("settings-tabs/segments/segment{i}"));
@@ -544,7 +545,7 @@ fn about_credits_openais_web_run_definition() {
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("web.run tool definition © OpenAI, Apache-2.0")));
 }
 
-/// Settings › Models has a key block per provider, each saying what its key is for, and a
+/// Settings › Accounts has a key block per provider, each saying what its key is for, and a
 /// provider with neither a key nor the shell's credentials says so beside its key.
 #[test]
 fn each_provider_has_its_key_and_says_when_it_has_no_credentials() {
@@ -552,7 +553,7 @@ fn each_provider_has_its_key_and_says_when_it_has_no_credentials() {
     use mirage_model::Provider;
     let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let status = |rt: &Runtime<State>, slug: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&format!("settings-{slug}-status"))).and_then(|e| e.text).unwrap_or_default();
-    let rt = scene("settings-models", false);
+    let rt = scene("settings-accounts", false);
     for key in &MODEL_KEYS {
         for part in ["key", "save", "remove"] {
             assert!(rt.find(&format!("settings-{}-{part}", key.slug)).is_some(), "{} {part}", key.title);
@@ -562,15 +563,15 @@ fn each_provider_has_its_key_and_says_when_it_has_no_credentials() {
     }
     assert_eq!((status(&rt, "anthropic"), status(&rt, "openai")), ("not set · using your shell's credentials".to_owned(), "saved".to_owned()));
 
-    const WHY: &str = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
-    let rt = scene_with("settings-models", (1280.0, 800.0), |s| {
+    const WHY: &str = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts";
+    let rt = scene_with("settings-accounts", (1280.0, 800.0), |s| {
         s.settings.keys = KeyState::default();
         s.settings.uncredentialed = vec![(Provider::OpenAi, WHY.to_owned())];
     });
     assert_eq!(status(&rt, "openai"), "not set · no credentials in your shell either");
     assert!(rt.find(&format!("settings-{}-missing", model_key(Provider::OpenAi).slug)).is_some());
     assert!(rt.find(&format!("settings-{}-missing", model_key(Provider::Anthropic).slug)).is_none(), "the other provider is as it was");
-    assert!(texts(&rt).iter().any(|t| t == "No OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models."), "{:?}", texts(&rt));
+    assert!(texts(&rt).iter().any(|t| t == "No OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts."), "{:?}", texts(&rt));
 }
 
 /// The OpenAI upstream is a field of its own on the Gateway tab: empty means the default, a URL
@@ -1618,7 +1619,7 @@ fn the_run_sheet_refuses_a_model_it_cant_call() {
     use mirage_app::backend::{NoList, ProviderModels};
     use mirage_app::ui::model_picker::ModelChoice;
     use mirage_model::Provider;
-    const WHY: &str = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
+    const WHY: &str = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts";
     let mut s = State::new(None);
     s.run_sheet.picked.insert("x".into(), true);
     s.models.list = Some(Ok(vec![

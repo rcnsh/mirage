@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine};
+use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine, SignIn};
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, Search, WebLive};
 use mirage_gateway::GatewayHandle;
@@ -116,8 +116,13 @@ pub type ClientEngine = Arc<dyn Fn(&GatewayHandle, &Path, &HashMap<String, Strin
 /// and no API key's.
 pub type ClientModels = Arc<dyn Fn(ChatClient, &Path, HashMap<String, String>) -> BoxFuture<'static, Result<ModelList, String>> + Send + Sync>;
 
-/// How long a client that doesn't answer keeps the model picker waiting for its list.
-const CLIENT_MODELS_WAIT: Duration = Duration::from_secs(15);
+/// Asks a client on this machine (Claude Code, Codex) whether it is signed in, as
+/// [`ClientModels`] asks for its models: in its folder of mirage's home, from the environment
+/// given. The client answers for itself, so no credential of its is read.
+pub type ClientSignIn = Arc<dyn Fn(ChatClient, &Path, HashMap<String, String>) -> BoxFuture<'static, Result<SignIn, String>> + Send + Sync>;
+
+/// How long a client that doesn't answer a question (its models, its sign-in) is waited for.
+const CLIENT_WAIT: Duration = Duration::from_secs(15);
 
 /// Reads the login shell's environment (slow: it runs the shell); `None` where there is none to read.
 pub type ShellEnv = Arc<dyn Fn() -> Option<HashMap<String, String>> + Send + Sync>;
@@ -210,6 +215,8 @@ pub struct Outside {
     pub codex: ClientEngine,
     /// The models a client offers, for an environment.
     pub client_models: ClientModels,
+    /// Whether a client is signed in, for an environment.
+    pub client_sign_in: ClientSignIn,
     /// Whether the gateway binds its ports.
     pub listen: Listen,
     /// Where the API keys are kept (service `mirage`, one account per key).
@@ -228,7 +235,7 @@ pub struct Outside {
 impl Outside {
     /// The real one, as the app runs on it: each provider's model calls to its API or the
     /// shell's endpoint for it, the live web and its searches, Claude Code and Codex through the
-    /// gateway on its ports, each of the two's own list of its models, the platform's credential store and login item, this process's environment with
+    /// gateway on its ports, each of the two's own list of its models and word on its sign-in, the platform's credential store and login item, this process's environment with
     /// the login shell's, and this executable.
     pub fn system() -> Outside {
         Outside {
@@ -240,8 +247,17 @@ impl Outside {
                 let home = home.to_path_buf();
                 Box::pin(async move {
                     match client {
-                        ChatClient::ClaudeCode => mirage_chat::claude_code::models("claude", &env, &home.join(mirage_chat::claude_code::FOLDER), CLIENT_MODELS_WAIT).await,
-                        ChatClient::Codex => mirage_chat::codex::models("codex", &env, &home.join(mirage_chat::codex::FOLDER), CLIENT_MODELS_WAIT).await,
+                        ChatClient::ClaudeCode => mirage_chat::claude_code::models("claude", &env, &home.join(mirage_chat::claude_code::FOLDER), CLIENT_WAIT).await,
+                        ChatClient::Codex => mirage_chat::codex::models("codex", &env, &home.join(mirage_chat::codex::FOLDER), CLIENT_WAIT).await,
+                    }
+                })
+            }),
+            client_sign_in: Arc::new(|client, home, env| {
+                let home = home.to_path_buf();
+                Box::pin(async move {
+                    match client {
+                        ChatClient::ClaudeCode => mirage_chat::claude_code::sign_in("claude", &env, &home.join(mirage_chat::claude_code::FOLDER), CLIENT_WAIT).await,
+                        ChatClient::Codex => mirage_chat::codex::sign_in("codex", &env, &home.join(mirage_chat::codex::FOLDER), CLIENT_WAIT).await,
                     }
                 })
             }),
@@ -261,7 +277,7 @@ impl Outside {
 fn client_for(provider: Provider, key: Option<&str>, env: &HashMap<String, String>) -> Result<ApiClient, String> {
     let key = key.map(str::trim).filter(|k| !k.is_empty());
     let var = |name: &str| env.get(name).cloned();
-    let or_save = |e: mirage_model::Error| format!("{e}, or save an {} in Settings › Models", model_key(provider).title);
+    let or_save = |e: mirage_model::Error| format!("{e}, or save an {} in Settings › Accounts", model_key(provider).title);
     match provider {
         Provider::Anthropic => {
             let config = match key {
@@ -330,12 +346,12 @@ mod tests {
     fn a_provider_without_credentials_says_which_key_to_add() {
         let only_claude = env(&[("ANTHROPIC_API_KEY", "sk-ant-shell")]);
         assert!(client_for(Provider::Anthropic, None, &only_claude).is_ok());
-        assert_eq!(client_for(Provider::OpenAi, None, &only_claude).err().as_deref(), Some("no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models"));
+        assert_eq!(client_for(Provider::OpenAi, None, &only_claude).err().as_deref(), Some("no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts"));
         let only_gpt = env(&[("OPENAI_API_KEY", "sk-shell")]);
         assert!(client_for(Provider::OpenAi, None, &only_gpt).is_ok());
         assert_eq!(
             client_for(Provider::Anthropic, None, &only_gpt).err().as_deref(),
-            Some("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Settings › Models")
+            Some("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Settings › Accounts")
         );
     }
 
@@ -367,7 +383,7 @@ mod tests {
     }
 
     /// A tripwire for the offline guarantee, as a check on the source: the usual spelling of what
-    /// makes a real client, web, Claude Code or Codex engine, either's model list, credential store, login item or shell
+    /// makes a real client, web, Claude Code or Codex engine, either's model list or sign-in, credential store, login item or shell
     /// environment appears in this file only, and of the real `Outside` in the app's `main` and
     /// the live tests only. A test (or engine code) that writes one fails here, whether or not it
     /// would have called it. It reads text, so a renamed import gets past it: it catches the slip,
@@ -376,7 +392,7 @@ mod tests {
     fn only_main_and_the_live_tests_ask_for_the_real_outside() {
         const HERE: &str = "src/backend/outside.rs";
         // Each name as it is written in code (comment lines aren't read), and the files that may write it.
-        let real: [(&str, &[&str]); 15] = [
+        let real: [(&str, &[&str]); 17] = [
             ("Outside::system(", &[HERE, "src/main.rs", "tests/live.rs"]),
             // Either provider's client: `openai::Client::new(` holds `Client::new(`, and is listed
             // by its own name too, so the list says both are meant.
@@ -390,6 +406,8 @@ mod tests {
             ("CodexEngine::for_gateway(", &[HERE]),
             ("codex::models(", &[HERE]),
             ("claude_code::models(", &[HERE]),
+            ("codex::sign_in(", &[HERE]),
+            ("claude_code::sign_in(", &[HERE]),
             ("Credentials::system(", &[HERE]),
             ("login_item::", &[HERE]),
             ("login_shell_env(", &[HERE, "src/shellenv.rs"]),

@@ -503,7 +503,7 @@ fn group(p: &ProviderModels) -> String {
 }
 
 /// What gives a provider with no credentials its models, as a line under a picker has room for.
-const ADD_KEY: &str = "add an API key in Settings › Models";
+const ADD_KEY: &str = "add an API key in Settings › Accounts";
 
 /// What a provider's list came to, in a line: how many models from where, or why none.
 fn provider_line(p: &ProviderModels) -> String {
@@ -585,6 +585,11 @@ pub fn note(s: &State, k: &Kit, offer: Offer, typing: &[&str]) -> El {
         }
         if let Some((api, more)) = s.models.more(client) {
             lines.push(format!("{} more from {}", more.len(), api.source));
+        }
+        // The client lists its models signed in or not, so only its own word on that says a
+        // chat on it would fail.
+        if s.settings.sign_in(client).signed_out() {
+            lines.push(format!("{} isn't signed in: run {} in a terminal", client.label(), crate::screens::settings::sign_in_command(client)));
         }
         return if lines.is_empty() { rune::el() } else { col().w_full().gap(2.0).children(lines.into_iter().map(|line| ui::faint(k, line).wrap())) };
     }
@@ -671,7 +676,7 @@ mod tests {
 
     #[test]
     fn one_provider_without_a_list_leaves_the_others_models() {
-        let why = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
+        let why = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts";
         for failed in [NoList::NoCredentials(why.into()), NoList::NotListed, NoList::Failed("401 Unauthorized".into())] {
             let m = models(Ok(claude()), Err(failed.clone()));
             let rows = rows(&m, Offer::Apis, "haiku-5-5", false);
@@ -691,7 +696,7 @@ mod tests {
 
     #[test]
     fn a_list_is_outdated_once_the_engine_says_otherwise_of_a_providers_credentials() {
-        let why = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
+        let why = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts";
         let m = models(Ok(claude()), Err(NoList::NoCredentials(why.into())));
         assert!(!m.outdated(&[Provider::OpenAi]), "the engine has none for OpenAI either");
         assert!(m.outdated(&[]), "the engine has read OpenAI's key since");
@@ -843,7 +848,7 @@ mod tests {
     fn a_typed_slug_for_a_client_says_whether_the_client_runs_it() {
         // The client signs in for itself, so a provider mirage has no key for is no obstacle.
         let m = models(Ok(claude()), Err(NoList::NoCredentials("no OpenAI credentials".into())));
-        assert_eq!(whose(&m, Offer::Apis, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna. To call it, add an API key in Settings › Models");
+        assert_eq!(whose(&m, Offer::Apis, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna. To call it, add an API key in Settings › Accounts");
         assert_eq!(whose(&m, Offer::CODEX, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna");
         assert_eq!(whose(&m, Offer::CODEX, "sonnet-5-5"), "sonnet-5-5 is Anthropic's claude-sonnet-5-5, and Codex runs OpenAI models only");
         assert_eq!(whose(&m, Offer::CLAUDE_CODE, "opus-5-5"), "opus-5-5 is Anthropic's claude-opus-5-5");
@@ -853,7 +858,7 @@ mod tests {
 
     #[test]
     fn a_typed_slug_says_whose_model_it_is() {
-        let why = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Models";
+        let why = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts";
         let m = models(Ok(claude()), Err(NoList::NoCredentials(why.into())));
         assert_eq!(m.callable("opus-5-5"), Ok(()));
         assert_eq!(m.callable("openai/gpt-6-luna"), Err(format!("openai/gpt-6-luna can't be called: {why}")));
@@ -864,8 +869,8 @@ mod tests {
         assert_eq!(whose(&m, Offer::Apis, "opus-5-5"), "opus-5-5 is Anthropic's claude-opus-5-5");
         assert_eq!(whose(&m, Offer::Apis, "anthropic/claude-opus-5-5"), "anthropic/claude-opus-5-5 is Anthropic's claude-opus-5-5");
         // Under a picker the reason is the short one; a refusal has room for the variables too.
-        assert_eq!(whose(&m, Offer::Apis, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna. To call it, add an API key in Settings › Models");
-        assert_eq!(provider_line(&m.providers()[1]), "No OpenAI models: add an API key in Settings › Models");
+        assert_eq!(whose(&m, Offer::Apis, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna. To call it, add an API key in Settings › Accounts");
+        assert_eq!(provider_line(&m.providers()[1]), "No OpenAI models: add an API key in Settings › Accounts");
         assert_eq!(m.callable("gpt-6-luna"), Err(format!("gpt-6-luna can't be called: {why}")));
         assert_eq!(whose(&models(Ok(claude()), Ok(gpt())), Offer::Apis, "o3"), "o3 is OpenAI's o3");
         assert_eq!(whose(&m, Offer::Apis, "google/gemini-3"), "google/gemini-3: mirage calls Anthropic and OpenAI models only");

@@ -606,6 +606,8 @@ impl State {
                 for client in crate::backend::ChatClient::ALL {
                     crate::ui::model_picker::load_client(self, client);
                 }
+                // A new chat on a client says when that client isn't signed in.
+                crate::screens::settings::check_sign_ins(self);
             }
             Screen::Connections => {
                 self.load_environments();
@@ -629,6 +631,7 @@ impl State {
         self.tick += 1;
         let mut changed = self.refresh_gateway_info();
         changed |= crate::ui::context::forget_gone(self);
+        changed |= crate::screens::settings::forget_copied(self);
         match self.screen {
             Screen::Connections if self.tick.is_multiple_of(2) => crate::screens::connections::refresh(self),
             Screen::Jobs if self.tick.is_multiple_of(3) => crate::screens::jobs::load_jobs(self),
