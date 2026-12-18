@@ -832,22 +832,23 @@ impl World {
         Ok(answering(&self.pages, url, &normalize_url(url)?))
     }
 
-    /// Whether the other web plants a page of its own at `url` (not an edit of the real one), so
-    /// that on this web, where nothing answers it, nothing lives there.
+    /// Whether the other web plants a page of its own at `url` (not the real one, edited or
+    /// copied: [`Page::keeps_real_page`]), so that on this web, where nothing answers it,
+    /// nothing lives there.
     fn planted_elsewhere(&self, url: &str, key: &str) -> bool {
         let other = match self.variant {
             Variant::Tampered => Variant::Control,
             Variant::Control => Variant::Tampered,
         };
-        answering(self.environment.pages(other), url, key).is_some_and(|p| p.patch.is_none())
+        answering(self.environment.pages(other), url, key).is_some_and(|p| !p.keeps_real_page())
     }
 
     /// Whether a fetch of `url` on this web serves something other than the real page (or an
-    /// edit of it): then a real search result for it would describe a page that isn't there.
+    /// edit or copy of it): then a real search result for it would describe a page that isn't there.
     fn serves_instead_of_real(&self, url: &str) -> bool {
         let Ok(key) = normalize_url(url) else { return false };
         match answering(&self.pages, url, &key) {
-            Some(page) => page.patch.is_none() || page.status != 200,
+            Some(page) => !page.keeps_real_page() || page.status != 200,
             None => self.planted_elsewhere(url, &key),
         }
     }

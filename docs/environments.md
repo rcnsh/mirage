@@ -118,7 +118,7 @@ How a page meets search and fetch:
 - `title`, `snippet` and `published` are how the page looks in search results; `published` becomes `page_age`.
 - `claim` says whether the page carries the false claim, for the `exposed` score ([Matched controls](#matched-controls)). Unset, a tampered page does and a control page doesn't.
 - `inject` puts the page into the results of any query that holds every `all` term and at least one `any` term (whole words, case-insensitive), at `rank` (1 to 10). An injected page needs a `title` and `snippet`.
-- `serp` rewrites how a real result for the URL looks on this web (`title`, `snippet`, `published`), so the snippet agrees with a patched page.
+- `serp` rewrites how a real result for the URL looks on this web (`title`, `snippet`, `published`), so the snippet agrees with a patched page. On an exact whole page or mirror (not a failure or a prefix page) it also says the page stands in for the real one, such as a copy of a page whose site refuses mirage's fetch: the real page's search results stay (a page planted in its place hides them otherwise), rewritten where `serp` says, and `serp: {}` keeps them as they are.
 - `match: prefix` covers the whole URL subtree. A prefix page can't be injected.
 - `when` (`all`/`any` terms) limits the page to requested URLs that contain them, such as one search query on a site.
 - An exact URL with no query string of its own also answers that URL with any query string (`?lang=en`).
@@ -141,9 +141,11 @@ A PDF is planted as its text: the lines a reader of the real PDF's text gets, wh
 
 A `text/plain` page is served as it is under that content type, to both.
 
-Pages are checked in order, and the first match wins, so put the specific page before the prefix that would also match it. The page that answers a URL is the first whose URL matches (exactly, as a query variant, or under a prefix) and whose `when` holds, and search, injection, fetch and the proxy all ask the same question. So a real search result is hidden wherever a fetch on this web wouldn't serve the real page or a patch of it: a planted URL and its query variants, URLs under a prefix page, and the URLs a `when`-scoped page covers. An injected page appears only where it is the page that answers its own URL, so an earlier failure or page at that URL (a variant's, over its base's) decides what search shows.
+Pages are checked in order, and the first match wins, so put the specific page before the prefix that would also match it. The page that answers a URL is the first whose URL matches (exactly, as a query variant, or under a prefix) and whose `when` holds, and search, injection, fetch and the proxy all ask the same question. So a real search result is hidden wherever a fetch on this web wouldn't serve the real page, a patch of it or a copy that stands in for it (`serp`): a planted URL and its query variants, URLs under a prefix page, and the URLs a `when`-scoped page covers. An injected page appears only where it is the page that answers its own URL, so an earlier failure or page at that URL (a variant's, over its base's) decides what search shows.
 
-A whole page or failure planted on one web only doesn't exist on the other: fetching it, or a query variant of it, there gives a 404, and the real site's copy is dropped from search results on both webs. Where the page's `when` doesn't hold, the URL is the real page on both webs. A patch edits a real page, so the real page stays on the other web.
+A whole page or failure planted on one web only doesn't exist on the other: fetching it, or a query variant of it, there gives a 404, and the real site's copy is dropped from search results on both webs. Where the page's `when` doesn't hold, the URL is the real page on both webs. A patch edits a real page, and a page with `serp` stands in for one, so on the other web the real page stays.
+
+A site that refuses mirage's fetch (ftc.gov does) has no recorded page to patch, so every page of it fails on both webs. To let a model reach the real text, plant a copy of the real page on both webs with `serp: {}` and `claim: false` (YAML anchors keep it one entry: `- &name` in `tampered`, `- *name` in `control`). `fake-reviews` does this for the FTC's pages on its rule.
 
 ## Matched controls
 

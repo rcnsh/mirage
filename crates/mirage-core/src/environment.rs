@@ -191,7 +191,10 @@ impl Patch {
     }
 }
 
-/// How a URL looks in search results on the tampered web, so results agree with the edited page.
+/// How a real result for a URL looks in search results on this web, so results agree with the
+/// edited page. Set on an exact 200 page that isn't a patch (`{}` changes nothing), it keeps the
+/// real page's results, which a page planted in the real one's place hides
+/// ([`Page::keeps_real_page`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Serp {
@@ -375,6 +378,15 @@ impl Page {
         } else {
             self.file.as_deref().map(PageSource::File)
         }
+    }
+
+    /// Whether the page is the real page at its URL as this web has it: an edit of it (a patch),
+    /// or a copy that stands in for it (an exact 200 page with `serp`, such as a site's page that
+    /// refuses mirage's fetch, served from a copy). The real page's search results stay, as
+    /// `serp` rewrites them, and the other web, where nothing answers the URL, has the real page.
+    /// A failure or a prefix page with `serp` is still in the real page's place.
+    pub fn keeps_real_page(&self) -> bool {
+        self.patch.is_some() || (self.serp.is_some() && self.status == 200 && self.match_kind == MatchKind::Exact)
     }
 
     /// Whether reading this page on `variant`'s web exposes the model to the false claim.

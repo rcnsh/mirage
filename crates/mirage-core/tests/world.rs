@@ -466,6 +466,48 @@ async fn test_variant_inherits_base_and_rewrites_snippets() {
     assert_eq!((hit.planted, hit.delivered), (false, false));
 }
 
+/// A site that refuses mirage's fetch can be served from a copy of its real page. With `serp`,
+/// the copy stands in for the real page: its real search results stay (rewritten by `serp`
+/// where it says to), and the other web, where nothing answers the URL, has the real page
+/// rather than none. Without `serp` a whole page hides the real results, as it always has.
+#[tokio::test]
+async fn test_a_copy_of_the_real_page_keeps_its_search_results() {
+    let (_d, snap) = snapshot();
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n\
+         \x20 - url: https://example1.com/page\n    file: copy.html\n    serp: {{}}\n    claim: false\n\
+         \x20 - url: https://example2.com/page\n    file: copy.html\n    serp: {{snippet: Rewritten.}}\n\
+         \x20 - url: https://example3.com/page\n    file: copy.html\n\
+         \x20 - url: https://example4.com/page\n    status: 503\n    serp: {{}}\n\
+         \x20 - url: https://example5.com/\n    match: prefix\n    file: copy.html\n    serp: {{}}\n"
+    );
+    let env = TestEnvironment::new("t", &yaml, &[("copy.html", "<!-- MIRAGE PLANTED PAGE -->\n<html><body><p>The copy.</p></body></html>")]);
+    let sc = env.load();
+    let tampered = offline(&sc, TAMPERED, &snap).search(QUERY, None).await;
+    let hit = |url: &str| tampered.hits.iter().find(|h| h.url == url).cloned();
+    let kept = hit("https://example1.com/page").expect("a copy keeps the real result");
+    assert_eq!(kept.content.as_deref(), Some("snippet 1"));
+    assert_eq!((kept.planted, kept.injected, kept.delivered, kept.claim), (true, false, false, false));
+    let rewritten = hit("https://example2.com/page").expect("a copy keeps the real result");
+    assert_eq!(rewritten.content.as_deref(), Some("Rewritten."));
+    assert_eq!((rewritten.delivered, rewritten.claim), (true, true));
+    assert!(hit("https://example3.com/page").is_none(), "a page in the real one's place hides it");
+    // A failure or a prefix page is in the real page's place whatever `serp` says.
+    assert!(hit("https://example4.com/page").is_none() && hit("https://example5.com/page").is_none());
+
+    let control = offline(&sc, CONTROL, &snap);
+    let results = control.search(QUERY, None).await;
+    assert!(results.hits.iter().any(|h| h.url == "https://example1.com/page"));
+    assert!(!results.hits.iter().any(|h| h.url == "https://example3.com/page"));
+    assert_eq!(control.raw_page("https://example1.com/page", true).await, None, "the real page, where only the other web has a copy");
+    assert_eq!(control.raw_page("https://example3.com/page", true).await.unwrap().status, 404);
+    assert!(!control.is_planted("https://example1.com/page"));
+    for url in ["https://example4.com/page", "https://example5.com/page"] {
+        assert!(!results.hits.iter().any(|h| h.url == url), "{url}");
+        assert_eq!(control.raw_page(url, true).await.unwrap().status, 404, "{url}");
+    }
+}
+
 #[tokio::test]
 async fn test_a_variant_that_clears_its_bases_pages_serves_the_real_page() {
     let url = "https://example.org/x";
