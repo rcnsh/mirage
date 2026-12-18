@@ -23,6 +23,7 @@ jobs               jobs               1280x800   light
 run-detail         run-detail         1280x800   light
 runs               runs               1280x800   light
 settings           settings           1280x800   light
+settings-accounts  settings-accounts  1280x800   light
 settings-brave     settings-brave     1280x1000  light
 settings-gateway   settings-gateway   1280x800   light
 settings-models    settings-models    1280x800   light

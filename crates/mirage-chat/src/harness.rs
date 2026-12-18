@@ -221,7 +221,7 @@ pub(crate) async fn run(client: Client<'_>, mut event: impl FnMut(&Map<String, V
     Ok(Exit { status, detail })
 }
 
-/// A question put to a client outside any turn: which models it offers.
+/// A question put to a client outside any turn: which models it offers, whether it is signed in.
 pub(crate) struct Ask<'a> {
     /// The client's program as it was given: a name on `env`'s `PATH`, or a path.
     pub program: &'a str,
@@ -240,11 +240,57 @@ pub(crate) struct Ask<'a> {
     pub wait: std::time::Duration,
 }
 
-/// Runs a client once for an answer and gives back what it printed. Nothing of it outlives the
-/// question: the program is often a launcher, so its whole group is killed when the wait runs out
-/// and when it has answered ([`mirage_core::os::spawn_group`]). An error says why there is no
-/// answer, in words a picker can show.
-pub(crate) async fn ask(ask: Ask<'_>) -> Result<String, String> {
+/// Whether a client is signed in, as the client itself says when asked. mirage reads no
+/// credential to learn it, and keeps nothing that names the account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignIn {
+    /// Signed in. `with` is how, in words that follow "Signed in with": "a Claude Max
+    /// subscription", "ChatGPT", "an API key"; `None` where the client doesn't say.
+    In { with: Option<String> },
+    /// Not signed in: a turn on this client would fail until the person signs in.
+    Out,
+}
+
+/// What a client printed in answer to an [`Ask`], and whether it exited with success.
+pub(crate) struct Answer {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Answer {
+    /// The last thing it said on stderr, as a failure quotes it.
+    pub fn last_words(&self) -> &str {
+        self.stderr.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("no output")
+    }
+}
+
+/// What stands in for words a client said that [`showable`] withholds.
+pub(crate) const WITHHELD: &str = "it said something that may name a key or an account, which isn't shown";
+
+/// What a client said about its sign-in, when it can be shown. A client's own words there can
+/// hold part of a key (Codex prints a masked one) or name the account, and what the app shows
+/// ends up in screenshots and bug reports, so anything that looks like either is withheld: an
+/// address, a masked or whole key, a token.
+pub(crate) fn showable(said: &str) -> Option<&str> {
+    let telling = said.contains('@') || said.contains('*') || said.contains("sk-") || said.contains("eyJ");
+    (!telling).then_some(said)
+}
+
+/// A short name a client gave (a way of signing in, a plan, where a key came from), when it
+/// reads as a name: a few plain words, and nothing [`showable`] withholds.
+pub(crate) fn named(said: &str) -> Option<&str> {
+    let said = said.trim();
+    let plain = !said.is_empty() && said.chars().count() <= 40 && said.chars().all(|c| c.is_alphanumeric() || " ._-/".contains(c));
+    showable(said).filter(|_| plain)
+}
+
+/// Runs a client once for an answer and gives back what it printed, whatever it exited with
+/// (some answers are an exit code: a client that isn't signed in says so with a failure).
+/// Nothing of it outlives the question: the program is often a launcher, so its whole group is
+/// killed when the wait runs out and when it has answered ([`mirage_core::os::spawn_group`]). An
+/// error says why there is no answer, in words a picker can show.
+pub(crate) async fn answer(ask: Ask<'_>) -> Result<Answer, String> {
     let Ask { program, what, .. } = ask;
     let Some(path) = mirage_core::os::which(program, mirage_core::os::path_in(ask.env)) else {
         return Err(format!("no `{program}` on PATH"));
@@ -265,12 +311,18 @@ pub(crate) async fn ask(ask: Ask<'_>) -> Result<String, String> {
         return Err(format!("`{what}` didn't finish in {} seconds", ask.wait.as_secs_f32()));
     };
     let output = output.map_err(|e| format!("waiting for {program}: {e}"))?;
-    if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr);
-        let said = said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("no output");
-        return Err(format!("`{what}` failed: {said}"));
+    Ok(Answer { ok: output.status.success(), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() })
+}
+
+/// [`answer`] for a question a failure can't answer: what the client printed, or why it failed
+/// in its own last words.
+pub(crate) async fn ask(ask: Ask<'_>) -> Result<String, String> {
+    let what = ask.what;
+    let answer = answer(ask).await?;
+    if !answer.ok {
+        return Err(format!("`{what}` failed: {}", answer.last_words()));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(answer.stdout)
 }
 
 /// Waits a while for the real pages the model read through the proxy to land in the lent web's

@@ -264,7 +264,7 @@ pub fn search_choice(p: SearchProvider) -> &'static SearchChoice {
     SEARCHES.iter().find(|c| c.provider == p).expect("every provider has a choice")
 }
 
-/// One provider's API key, as Settings › Models lists it and the credential store keeps it.
+/// One provider's API key, as Settings › Accounts lists it and the credential store keeps it.
 /// Calling another provider's models takes its `mirage_model::Provider` variant, a [`KeyKind`]
 /// variant and one entry here: the key's block in Settings, its note, its account and what the
 /// engine says when the provider has no credentials all read from here.

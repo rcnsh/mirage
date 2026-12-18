@@ -64,6 +64,7 @@ fn offline() -> Outside {
         claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
         codex: Arc::new(|_, _, _| Arc::new(NoClient)),
         client_models: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
+        client_sign_in: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
         listen: Listen::InProcess,
         credentials: rune::credentials::Credentials::memory(),
         login_item: Arc::new(MemoryLoginItem::default()),
@@ -1099,6 +1100,10 @@ struct FakeClients {
     asked: Arc<Mutex<Vec<ChatClient>>>,
     /// What each lists; a client with no entry isn't installed.
     lists: Arc<Mutex<HashMap<&'static str, Vec<&'static str>>>>,
+    /// Each asking of a client whether it is signed in, and what each says; one with no entry
+    /// isn't installed.
+    sign_ins_asked: Arc<Mutex<Vec<ChatClient>>>,
+    sign_ins: Arc<Mutex<HashMap<&'static str, mirage_app::backend::SignIn>>>,
 }
 
 impl FakeClients {
@@ -1112,7 +1117,23 @@ impl FakeClients {
                 Ok(mirage_model::ModelList::in_order(models.into_iter().map(|id| mirage_model::ModelInfo::new(id, "", None).of(client.provider())).collect()))
             })
         });
-        Outside { client_models, ..offline() }
+        let clients = self.clone();
+        let client_sign_in: mirage_app::backend::outside::ClientSignIn = Arc::new(move |client, _, _| {
+            clients.sign_ins_asked.lock().unwrap().push(client);
+            let said = clients.sign_ins.lock().unwrap().get(client.label()).cloned();
+            Box::pin(async move { said.ok_or_else(|| format!("no {} here", client.label())) })
+        });
+        Outside { client_models, client_sign_in, ..offline() }
+    }
+
+    /// What `client` says of its sign-in from here on.
+    fn sign_in(&self, client: ChatClient, said: mirage_app::backend::SignIn) {
+        self.sign_ins.lock().unwrap().insert(client.label(), said);
+    }
+
+    /// How often each client was asked whether it is signed in.
+    fn sign_ins_asked(&self) -> [usize; 2] {
+        ChatClient::ALL.map(|client| self.sign_ins_asked.lock().unwrap().iter().filter(|asked| **asked == client).count())
     }
 
     /// How often `client` was asked for its models.
@@ -1165,6 +1186,92 @@ fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
     assert_eq!(asked(&clients), [3, 3]);
 }
 
+/// Accounts asks each client whether it is signed in when the tab comes into view and on Check
+/// again, one asking at a time, and says what the client said; a new chat on a client that said
+/// it isn't signed in says so under its picker.
+#[test]
+fn accounts_says_what_each_client_says_of_its_sign_in() {
+    use mirage_app::backend::SignIn;
+    use mirage_app::screens::settings::{self, Tab};
+    let clients = FakeClients::default();
+    clients.list(ChatClient::Codex, &["gpt-6-luna"]);
+    clients.sign_in(ChatClient::ClaudeCode, SignIn::In { with: Some("a Claude Max subscription".into()) });
+    clients.sign_in(ChatClient::Codex, SignIn::Out);
+    let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Settings);
+    assert_eq!(clients.sign_ins_asked(), [0, 0], "another tab shows: no client is run");
+    let said = |app: &App, key: &str| app.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text);
+    app.click("settings-tabs/segments/segment4");
+    assert_eq!(app.rt.state.settings.tab, Tab::Accounts);
+    assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("Checking…"));
+    // Asked again while the first asking waits (the tab left and shown again, the login shell's
+    // environment arriving): not started twice, and asked once more when the first answers,
+    // since that answer may be from before.
+    let waiting = app.held.len();
+    app.act(settings::check_sign_ins);
+    app.act(settings::check_sign_ins);
+    assert_eq!(app.held.len(), waiting);
+    assert!(app.rt.find("settings-codex-copy").is_none(), "nothing to copy until it has said");
+    app.run_all();
+    assert_eq!(clients.sign_ins_asked(), [2, 2]);
+    assert!(app.rt.state.settings.sign_ins.iter().all(|asked| !asked.checking && !asked.again));
+    assert_eq!(said(&app, "settings-claude-code-sign-in").as_deref(), Some("Signed in with a Claude Max subscription"));
+    assert!(app.rt.find("settings-claude-code-copy").is_none() && app.rt.find("settings-claude-code-command").is_none());
+    assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("Not signed in. Run this in a terminal, then check again:"));
+    assert_eq!(said(&app, "settings-codex-command").as_deref(), Some("codex login"));
+    app.click("settings-codex-copy");
+    assert!(app.texts().iter().any(|t| t == "Copied"), "{:?}", app.texts());
+    // The button reads Copy command again a moment later, by the clock alone, as the app's
+    // ticker runs it: nothing else on this screen draws it again.
+    for _ in 0..4 {
+        app.rt.update_if(|s, _| s.on_tick());
+        app.rt.frame(DT);
+    }
+    assert!(app.texts().iter().any(|t| t == "Copy command") && !app.texts().iter().any(|t| t == "Copied"), "{:?}", app.texts());
+
+    // A new chat on Codex says it isn't signed in, though Codex listed its models all the same.
+    app.act(|s| s.enter(Screen::Chat));
+    app.run_all();
+    app.click("chat-new");
+    app.click("new-engine/segment2");
+    app.run_all();
+    let settled = |app: &mut App| {
+        for _ in 0..120 {
+            app.rt.frame(DT);
+        }
+        app.texts()
+    };
+    let texts = settled(&mut app);
+    assert!(texts.iter().any(|t| t == "1 OpenAI model from Codex") && texts.iter().any(|t| t == "Codex isn't signed in: run codex login in a terminal"), "{texts:?}");
+    // Signed in from a terminal since: the dialog opened again asks again, and the line goes.
+    clients.sign_in(ChatClient::Codex, SignIn::In { with: Some("ChatGPT".into()) });
+    let before = clients.sign_ins_asked();
+    app.click("new-chat-cancel");
+    app.click("chat-new");
+    app.run_all();
+    assert_eq!(clients.sign_ins_asked(), [before[0], before[1] + 1], "the client the dialog is on, alone");
+    let texts = settled(&mut app);
+    assert!(texts.iter().any(|t| t == "1 OpenAI model from Codex") && !texts.iter().any(|t| t.contains("isn't signed in")), "{texts:?}");
+    // A client that said it is signed in isn't asked again for picking its engine.
+    app.click("new-engine/segment1");
+    app.run_all();
+    assert_eq!(clients.sign_ins_asked(), [before[0], before[1] + 1]);
+    let texts = settled(&mut app);
+    assert!(!texts.iter().any(|t| t.contains("isn't signed in")), "Claude Code said it is: {texts:?}");
+
+    // The tab asks each as it comes into view again, and Check again asks its client alone.
+    let before = clients.sign_ins_asked();
+    app.act(|s| settings::open(s, Tab::Accounts));
+    app.run_all();
+    assert_eq!(clients.sign_ins_asked(), [before[0] + 1, before[1] + 1]);
+    assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("Signed in with ChatGPT"));
+    assert!(app.rt.find("settings-codex-copy").is_none());
+    clients.sign_ins.lock().unwrap().remove(ChatClient::ClaudeCode.label());
+    app.click("settings-claude-code-check");
+    app.run_all();
+    assert_eq!(clients.sign_ins_asked(), [before[0] + 2, before[1] + 1]);
+    assert_eq!(said(&app, "settings-claude-code-sign-in").as_deref(), Some("Couldn't ask Claude Code: no Claude Code here"));
+}
+
 /// A Claude Code chat needs no Anthropic credentials of mirage's: with no key saved and none in
 /// the environment, a direct chat's picker says which key to add, and the dialog on Claude Code
 /// offers what Claude Code runs, with no word of a missing key.
@@ -1183,7 +1290,7 @@ fn a_claude_code_chat_is_picked_from_claude_codes_models_whatever_mirages_creden
     };
     app.click("chat-new");
     let direct = settled(&mut app);
-    assert!(direct.iter().any(|t| t == "No Anthropic models: add an API key in Settings › Models"), "{direct:?}");
+    assert!(direct.iter().any(|t| t == "No Anthropic models: add an API key in Settings › Accounts"), "{direct:?}");
     app.click("new-engine/segment1");
     assert_eq!(app.rt.state.chat.new_model.model, "sonnet-5-5", "the model it had is one Claude Code lists");
     let texts = settled(&mut app);
@@ -1393,7 +1500,7 @@ fn a_key_read_after_the_first_model_list_makes_the_provider_callable() {
     use mirage_app::backend::NoList;
     use mirage_app::settings::KeyKind;
     use mirage_model::Provider;
-    const WHY: &str = "no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Settings › Models";
+    const WHY: &str = "no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Settings › Accounts";
     let home = tempfile::tempdir().unwrap();
     let mut settings = Settings::default();
     settings.gateway.start_on_open = false;

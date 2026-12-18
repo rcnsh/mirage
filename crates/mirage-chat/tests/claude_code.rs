@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{PLANTED, TestEnvironment, recall, service};
-use mirage_chat::claude_code::{catalogue, client_url, models};
-use mirage_chat::{ChatError, ChatService, ClaudeCodeEngine, NewChat, Status, StreamReader};
+use mirage_chat::claude_code::{catalogue, client_url, models, sign_in, signed_in};
+use mirage_chat::{ChatError, ChatService, ClaudeCodeEngine, NewChat, SignIn, Status, StreamReader};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ChatMessage;
 use serde_json::{Value, json};
@@ -584,4 +584,72 @@ async fn the_models_are_what_this_machines_claude_code_answers() {
     assert_eq!(models("claude", &nowhere, &work, Duration::from_secs(20)).await, Err("no `claude` on PATH".to_owned()));
     std::fs::write(&claude, "#!/bin/sh\ncat > /dev/null\necho 'Invalid API key · Please run /login' >&2\nexit 1\n").unwrap();
     assert_eq!(models(&claude.display().to_string(), &env, &work, Duration::from_secs(20)).await, Err(format!("`{} -p` failed: Invalid API key · Please run /login", claude.display())));
+}
+
+/// Whether Claude Code is signed in, and how, is read from what `claude auth status` prints.
+/// Its answer names the account too, and none of that is kept.
+#[test]
+fn a_sign_in_is_read_from_claude_codes_status_without_the_account() {
+    let with = |how: &str| SignIn::In { with: Some(how.to_owned()) };
+    let subscription =
+        json!({"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "someone@example.com", "orgName": "Example", "orgId": "0000", "subscriptionType": "max"});
+    let read = signed_in(&subscription.to_string()).unwrap();
+    assert_eq!(read, with("a Claude Max subscription"));
+    assert!(!format!("{read:?}").to_lowercase().contains("example"), "nothing that names the account: {read:?}");
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "claude.ai"}"#), Ok(with("a Claude subscription")));
+    // A key in the environment is the sign-in a turn would run on; its source is a name, never the key.
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "api_key", "apiKeySource": "ANTHROPIC_API_KEY"}"#), Ok(with("an API key (ANTHROPIC_API_KEY)")));
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "api_key"}"#), Ok(with("an API key")));
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "oauth_token"}"#), Ok(with("an OAuth token")));
+    // A method this build has no words for is named as Claude Code names it, and none is none.
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "bedrock"}"#), Ok(with("bedrock")));
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "édu"}"#), Ok(with("a Claude Édu subscription")));
+    assert_eq!(signed_in(r#"{"loggedIn": true}"#), Ok(SignIn::In { with: None }));
+    assert_eq!(signed_in("\n{\"loggedIn\": false, \"authMethod\": \"none\"}\n"), Ok(SignIn::Out));
+    const UNSAID: &str = "Claude Code didn't say whether it is signed in; a newer Claude Code may be needed";
+    assert_eq!(signed_in("").err().as_deref(), Some(UNSAID));
+    assert_eq!(signed_in(r#"{"authMethod": "claude.ai"}"#).err().as_deref(), Some(UNSAID));
+    // Fields Claude Code fills with names today: one that held anything else is left out.
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "someone@example.com"}"#), Ok(SignIn::In { with: None }));
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "api_key", "apiKeySource": "sk-ant-api03-abcdef"}"#), Ok(with("an API key")));
+    assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max (someone@example.com)"}"#), Ok(with("a Claude subscription")));
+}
+
+/// Claude Code is asked in the folder its turns run in and from the environment they start
+/// from, and its answer is read whatever it exits with: signed out is a failure with an answer.
+#[tokio::test]
+async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    let claude = dir.path().join("claude");
+    let program = claude.display().to_string();
+    let script = |body: &str| {
+        std::fs::write(&claude, format!("#!/bin/sh\nprintf '%s ' \"$@\" > \"{d}/argv\"\nenv > \"{d}/env\"\npwd -P > \"{d}/cwd\"\n{body}\n")).unwrap();
+        make_executable(&claude);
+    };
+    let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("CLAUDE_CONFIG_DIR".to_owned(), "/somewhere".to_owned())]);
+    let work = dir.path().join("mirage").join("claude-code");
+    let wait = Duration::from_secs(20);
+
+    script(r#"echo '{"loggedIn": false, "authMethod": "none"}'; exit 1"#);
+    assert_eq!(sign_in(&program, &env, &work, wait).await, Ok(SignIn::Out));
+    assert_eq!(std::fs::read_to_string(dir.path().join("argv")).unwrap(), "auth status --json ");
+    assert_eq!(PathBuf::from(std::fs::read_to_string(dir.path().join("cwd")).unwrap().trim()), work.canonicalize().unwrap());
+    let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
+    assert!(started_from.lines().any(|l| l == "CLAUDE_CONFIG_DIR=/somewhere") && !started_from.lines().any(|l| l.starts_with("CARGO")), "{started_from}");
+
+    script(r#"echo '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "pro", "email": "someone@example.com"}'"#);
+    assert_eq!(sign_in(&program, &env, &work, wait).await, Ok(SignIn::In { with: Some("a Claude Pro subscription".into()) }));
+
+    // A Claude Code with no such command failed, in its own last words; one that answers
+    // something else didn't say.
+    script("echo \"error: unknown command 'auth'\" >&2; exit 1");
+    assert_eq!(sign_in(&program, &env, &work, wait).await, Err(format!("`{program} auth status` failed: error: unknown command 'auth'")));
+    // A failure that names the account is said without it.
+    script("echo 'error: no session for someone@example.com' >&2; exit 1");
+    assert_eq!(sign_in(&program, &env, &work, wait).await, Err(format!("`{program} auth status` failed: it said something that may name a key or an account, which isn't shown")));
+    script("echo 'Signed in'");
+    assert_eq!(sign_in(&program, &env, &work, wait).await.err().as_deref(), Some("Claude Code didn't say whether it is signed in; a newer Claude Code may be needed"));
+    let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
+    assert_eq!(sign_in("claude", &nowhere, &work, wait).await, Err("no `claude` on PATH".to_owned()));
 }
