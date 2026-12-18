@@ -634,7 +634,7 @@ fn push(s: &mut State) {
                         crate::screens::environments::web_changed(s);
                     }
                     if moved(Reaction::Runs) {
-                        s.runs.open = None;
+                        crate::screens::runs::folder_moved(s);
                     }
                     if moved(Reaction::Library) || moved(Reaction::Web) || moved(Reaction::Runs) {
                         crate::screens::chat::load_list(s);

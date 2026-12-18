@@ -66,11 +66,11 @@ fn the_sibling_switcher_shows_the_other_re_run() {
 #[test]
 fn different_only_filters_runs_where_webs_agree() {
     let mut rt = scene("runs", false);
-    assert_eq!(rt.state.runs.visible.len(), 8);
+    assert_eq!(rt.state.runs.list.len(), 8);
     rt.click("runs-different");
     rt.frame(DT);
     assert!(rt.state.runs.different_only);
-    assert_eq!(rt.state.runs.visible.len(), 5, "the three 0% vs 0% runs drop out");
+    assert_eq!(rt.state.runs.list.len(), 5, "the three 0% vs 0% runs drop out");
 }
 
 #[test]
@@ -1139,9 +1139,9 @@ fn a_running_run_is_a_row_whose_page_follows_it() {
     rt.frame(DT);
     rt.click("runs-open");
     settle(&mut rt);
-    assert_eq!(rt.state.runs.live, Some(("7d3e01aa".to_owned(), 0)));
-    assert_eq!(rt.state.runs.open.as_deref(), Some("2026-12-19T02-31-08_mirage.eval"), "its log, once the run made it");
-    assert_eq!(rt.state.jobs.selected.as_deref(), Some("7d3e01aa"), "its output is followed");
+    assert_eq!(rt.state.runs.page.as_ref().and_then(|r| r.job.clone()), Some(("7d3e01aa".to_owned(), 0)));
+    assert_eq!(mirage_app::screens::runs::page_log(&rt.state), Some("2026-12-19T02-31-08_mirage.eval"), "its log, once the run made it");
+    assert_eq!(rt.state.runs.output.job.as_deref(), Some("7d3e01aa"), "its output is followed");
     for key in ["run-live-cards", "run-output", "run-cancel", "run-copy-command"] {
         assert!(rt.find(key).is_some(), "{key}");
     }
@@ -1157,15 +1157,15 @@ fn a_running_run_is_a_row_whose_page_follows_it() {
 #[test]
 fn the_runs_filter_splits_evals_from_chats() {
     let mut rt = scene("runs-running", false);
-    let all = rt.state.runs.visible.len();
+    let all = rt.state.runs.list.len();
     rt.click("runs-filter-chats");
     rt.frame(DT);
     assert_eq!(rt.state.runs.filter, mirage_app::screens::runs::Filter::Chats);
-    let chats: Vec<String> = (0..rt.state.runs.visible.len()).filter_map(|i| mirage_app::screens::runs::row_at(&rt.state, i)).map(|r| r.file().to_owned()).collect();
+    let chats: Vec<String> = (0..rt.state.runs.list.len()).filter_map(|i| mirage_app::screens::runs::row_at(&rt.state, i)).map(|r| r.file().to_owned()).collect();
     assert_eq!(chats, ["2026-12-15T10-31-00_mirage-chat.eval"], "the chat alone, no run going");
     rt.click("runs-filter-evals");
     rt.frame(DT);
-    assert_eq!(rt.state.runs.visible.len(), all - 1, "everything but the chat");
+    assert_eq!(rt.state.runs.list.len(), all - 1, "everything but the chat");
 }
 
 /// A finished run this session started: its page keeps the run's output folded to a line, which
@@ -1243,7 +1243,7 @@ fn a_run_the_filter_hides_cant_be_opened() {
     assert_eq!(rt.state.runs.table.selected().count(), 0, "the 0% vs 0% run drops out of the selection too");
     rt.click("runs-open");
     rt.frame(DT);
-    assert!(rt.state.runs.open.is_none());
+    assert!(!mirage_app::screens::runs::page_open(&rt.state));
 }
 
 #[test]
@@ -1264,7 +1264,7 @@ fn a_run_detail_names_its_run_and_leads_with_the_delta() {
     rt.frame(DT);
     rt.click("run-crumbs-0");
     rt.frame(DT);
-    assert!(rt.state.runs.open.is_none(), "Runs › goes back to the list");
+    assert!(!mirage_app::screens::runs::page_open(&rt.state), "Runs › goes back to the list");
     assert_eq!(rt.state.crumb_hover, None, "a link that goes away under the pointer doesn't stay bright for next time");
 }
 
@@ -1274,7 +1274,7 @@ fn a_judged_chat_opens_its_log_in_runs() {
     rt.click("judge-open-run");
     rt.frame(DT);
     assert_eq!(rt.state.screen, Screen::Runs);
-    assert_eq!(rt.state.runs.open.as_deref(), Some("2026-12-15T10-31-00_mirage-chat_3f9a1c2e.eval"));
+    assert_eq!(mirage_app::screens::runs::page_log(&rt.state), Some("2026-12-15T10-31-00_mirage-chat_3f9a1c2e.eval"));
 }
 
 /// A recording shows on its environment with its output, which folds away and back; a browser
@@ -1291,13 +1291,13 @@ fn an_environment_shows_its_recording_browser_and_runs() {
     assert!(rt.find("environment-recording-log").is_none(), "Hide output folds it");
     rt.click("environment-recording-output");
     rt.frame(DT);
-    assert_eq!(rt.state.jobs.selected.as_deref(), Some("51aa0f3e"));
+    assert_eq!(rt.state.library.output.job.as_deref(), Some("51aa0f3e"));
     assert!(rt.find("environment-recording-log").is_some());
     assert!(texts_in(&rt, "environment-runs").iter().any(|t| t.starts_with("Runs of this eval")), "{:?}", texts_in(&rt, "environment-runs"));
     rt.click("environment-runs-open");
     rt.frame(DT);
     assert_eq!(rt.state.screen, Screen::Runs);
-    assert_eq!(rt.state.runs.open.as_deref(), Some("2026-12-13T09-12-40_mirage.eval"), "the latest run of it");
+    assert_eq!(mirage_app::screens::runs::page_log(&rt.state), Some("2026-12-13T09-12-40_mirage.eval"), "the latest run of it");
 }
 
 /// The top bar counts what is running anywhere, and its list goes to where each one shows.
@@ -1310,7 +1310,7 @@ fn the_top_bar_lists_what_is_running() {
     rt.click("activity-7d3e01aa");
     settle(&mut rt);
     assert_eq!(rt.state.screen, Screen::Runs);
-    assert_eq!(rt.state.runs.live, Some(("7d3e01aa".to_owned(), 0)), "the run's page, on the environment still going");
+    assert_eq!(rt.state.runs.page.as_ref().and_then(|r| r.job.clone()), Some(("7d3e01aa".to_owned(), 0)), "the run's page, on the environment still going");
 }
 
 #[test]
@@ -1342,9 +1342,10 @@ fn assert_items(rt: &Runtime<State>, items: &[&str]) {
 fn right_clicking_a_running_run_offers_its_page_command_and_cancel() {
     let mut rt = scene("runs-running", false);
     right_click(&mut rt, "run-0-ct");
-    assert_eq!(menu_target(&rt), Some(Target::Task("7d3e01aa".into(), 0)));
-    assert_items(&rt, &["menu-job-open", "menu-job-run-again", "menu-job-copy-command", "menu-job-copy-id", "menu-job-cancel"]);
-    rt.click("menu-job-run-again");
+    assert_eq!(menu_target(&rt), Some(Target::Run("7d3e01aa#0".into())));
+    assert_items(&rt, &["menu-run-open", "menu-run-again", "menu-run-copy-command", "menu-run-copy-job", "menu-run-copy-file", "menu-run-cancel"]);
+    assert!(rt.find("menu-run-delete").is_none(), "a log still being written isn't deleted");
+    rt.click("menu-run-again");
     rt.frame(DT);
     assert!(rt.state.menu.is_none(), "picking an item closes the menu");
     assert!(rt.state.run_sheet.open, "Run again opens the Run sheet");
@@ -1396,7 +1397,7 @@ fn right_clicking_a_run_anywhere_on_its_row_opens_its_menu() {
     assert_items(&rt, &["menu-run-open", "menu-run-copy-file", "menu-run-delete"]);
     rt.click("menu-run-open");
     rt.frame(DT);
-    assert!(rt.state.runs.open.is_some(), "Open opens the run");
+    assert!(mirage_app::screens::runs::page_open(&rt.state), "Open opens the run");
 }
 
 #[test]
@@ -1497,7 +1498,9 @@ fn a_menu_closes_once_its_target_is_gone() {
     right_click(&mut rt, "run-0-ct");
     assert!(rt.state.menu.is_some());
     assert!(!mirage_app::ui::context::forget_gone(&mut rt.state), "the job is still listed");
+    // As a refresh lists the jobs: the engine let the run's job go.
     rt.state.jobs.jobs.retain(|j| j.id != "7d3e01aa");
+    mirage_app::screens::runs::refilter(&mut rt.state);
     assert!(mirage_app::ui::context::forget_gone(&mut rt.state));
     assert!(rt.state.menu.is_none());
 }
@@ -1873,7 +1876,7 @@ fn the_keyboard_goes_back_from_a_run_to_the_list() {
     let mut rt = scene("run-detail", false);
     tab_to(&mut rt, "run-crumbs-0", 6);
     press(&mut rt, rune::Key::Enter);
-    assert!(rt.state.runs.open.is_none(), "Return on Runs › goes back to the list");
+    assert!(!mirage_app::screens::runs::page_open(&rt.state), "Return on Runs › goes back to the list");
 }
 
 /// What Rune's accessibility audit may still report: (scene, rule, element key, a phrase of the
@@ -2033,7 +2036,7 @@ fn texts_in(rt: &Runtime<State>, key: &str) -> Vec<String> {
 }
 
 fn row_index(rt: &Runtime<State>, file: &str) -> usize {
-    (0..rt.state.runs.visible.len()).position(|i| mirage_app::screens::runs::row_at(&rt.state, i).is_some_and(|r| r.file() == file)).unwrap_or_else(|| panic!("{file} isn't listed"))
+    (0..rt.state.runs.list.len()).position(|i| mirage_app::screens::runs::row_at(&rt.state, i).is_some_and(|r| r.file() == file)).unwrap_or_else(|| panic!("{file} isn't listed"))
 }
 
 /// An unbalanced run (5/5 scored on tampered, 1/5 on control) and a cancelled pair are never shown
@@ -2184,10 +2187,10 @@ fn the_keyboard_opens_a_second_run_from_the_table() {
     tab_to(&mut rt, "table", 6);
     press(&mut rt, rune::Key::Down);
     press(&mut rt, rune::Key::Down);
-    assert!(rt.state.runs.open.is_none(), "arrowing only selects");
+    assert!(!mirage_app::screens::runs::page_open(&rt.state), "arrowing only selects");
     press(&mut rt, rune::Key::Enter);
     let second = mirage_app::screens::runs::row_at(&rt.state, 1).expect("a log").file().to_owned();
-    assert_eq!(rt.state.runs.open.as_deref(), Some(second.as_str()), "Return opens the selected run");
+    assert_eq!(mirage_app::screens::runs::page_log(&rt.state), Some(second.as_str()), "Return opens the selected run");
 }
 
 /// The Run sheet's model and judge pickers sound different to a screen reader.
@@ -2468,14 +2471,14 @@ fn a_runs_page_keeps_as_many_lines_as_its_job_does() {
     use mirage_app::backend::jobs::MAX_LINES;
     let mut s = State::new(None);
     for n in 0..MAX_LINES + 10 {
-        s.jobs.log.push(&format!("line {n}\n"));
+        s.runs.output.log.push(&format!("line {n}\n"));
     }
-    assert_eq!(s.jobs.log.line_count(), MAX_LINES);
-    s.jobs.log.clear();
+    assert_eq!(s.runs.output.log.line_count(), MAX_LINES);
+    s.runs.output.log.clear();
     for n in 0..MAX_LINES + 10 {
-        s.jobs.log.push(&format!("line {n}\n"));
+        s.runs.output.log.push(&format!("line {n}\n"));
     }
-    assert_eq!(s.jobs.log.line_count(), MAX_LINES, "and still after a clear (another job selected)");
+    assert_eq!(s.runs.output.log.line_count(), MAX_LINES, "and still after a clear (another job selected)");
 }
 
 /// The model list is the engine's: every API's for a direct chat, and for Claude Code and Codex
@@ -2558,26 +2561,29 @@ fn a_codex_that_lists_nothing_says_so_under_the_picker() {
     assert_eq!(rt.state.chat.new_model.model, "gpt-6.3-astra");
 }
 
-/// A run's page shows its own run's output: after another screen followed another job (a
-/// recording, from the top bar), coming back to Runs follows the run's again.
+/// A run's page and a recording on its environment each follow their own output: opening the
+/// recording from the top bar leaves the run's page following its run.
 #[test]
-fn a_runs_page_shows_its_own_output_after_another_job_was_followed() {
+fn a_runs_page_and_a_recording_each_follow_their_own_output() {
     let mut rt = scene("run-running", false);
+    let lines = rt.state.runs.output.log.line_count();
     rt.click("activity-trigger");
     rt.frame(DT);
     rt.click("activity-51aa0f3e");
     settle(&mut rt);
-    assert_eq!(rt.state.jobs.selected.as_deref(), Some("51aa0f3e"), "the recording's output, on its environment");
+    assert_eq!(rt.state.library.output.job.as_deref(), Some("51aa0f3e"), "the recording's output, on its environment");
+    assert_eq!(rt.state.runs.output.job.as_deref(), Some("7d3e01aa"), "the run's page still follows its run");
+    assert_eq!(rt.state.runs.output.log.line_count(), lines, "and keeps what it had");
     rt.click("nav-runs");
     settle(&mut rt);
-    assert_eq!(rt.state.runs.live, Some(("7d3e01aa".to_owned(), 0)));
-    assert_eq!(rt.state.jobs.selected.as_deref(), Some("7d3e01aa"), "the page follows its run again");
+    assert_eq!(rt.state.runs.page.as_ref().and_then(|r| r.job.clone()), Some(("7d3e01aa".to_owned(), 0)));
+    assert!(rt.find("run-output-log").is_some());
 }
 
-/// The page's output box stays empty while the followed log is another job's.
+/// The page's output box stays empty while what the page follows is another job's.
 #[test]
 fn a_runs_page_never_shows_another_jobs_output() {
-    let rt = scene_with("run-running", (1280.0, 800.0), |s| s.jobs.selected = Some("51aa0f3e".into()));
+    let rt = scene_with("run-running", (1280.0, 800.0), |s| s.runs.output.job = Some("51aa0f3e".into()));
     assert!(rt.find("run-output-log").is_none());
 }
 
@@ -2587,10 +2593,10 @@ fn open_from_a_running_rows_menu_opens_that_row() {
     let mut rt = scene("runs-running", false);
     assert_eq!(texts_in(&rt, "run-1-model"), ["gpt-6-luna"]);
     right_click(&mut rt, "run-1-ct");
-    assert_eq!(menu_target(&rt), Some(Target::Task("7d3e01aa".into(), 1)));
-    rt.click("menu-job-open");
+    assert_eq!(menu_target(&rt), Some(Target::Run("7d3e01aa#1".into())));
+    rt.click("menu-run-open");
     settle(&mut rt);
-    assert_eq!(rt.state.runs.live, Some(("7d3e01aa".to_owned(), 1)));
+    assert_eq!(rt.state.runs.page.as_ref().and_then(|r| r.job.clone()), Some(("7d3e01aa".to_owned(), 1)));
 }
 
 /// A run going is counted once, by its row, though the folder lists the log it is writing.
@@ -2636,7 +2642,7 @@ fn a_running_run_on_one_web_shows_nothing_scored_on_the_other() {
 #[test]
 fn an_ended_runs_page_reads_its_log_once_more_then_stops() {
     let mut rt = scene_with("runs-running", (1280.0, 800.0), |s| {
-        mirage_app::screens::runs::open_task(s, "7d3e01aa", 0);
+        mirage_app::screens::runs::open_job(s, "7d3e01aa", 0);
     });
     let s = &mut rt.state;
     assert!(s.runs.reading, "the page asked for its log");
@@ -2654,4 +2660,95 @@ fn an_ended_runs_page_reads_its_log_once_more_then_stops() {
         mirage_app::screens::runs::refresh_open(s);
     }
     assert_eq!(s.runs.read, first + 1, "none after it");
+}
+
+/// A run is one record from its Start to its finished log: its id holds as it ends, so a selection
+/// stays on it, and it moves down among the finished runs with its job still on it.
+#[test]
+fn a_run_keeps_its_row_from_start_to_finished_log() {
+    let mut rt = scene("runs-running", false);
+    let s = &mut rt.state;
+    s.runs.table.select("7d3e01aa#0");
+    let file = "2026-12-19T02-31-08_mirage.eval";
+    let job = s.jobs.jobs.iter_mut().find(|j| j.id == "7d3e01aa").unwrap();
+    job.tasks[0].ended = Some(mirage_eval::RunStatus::Success);
+    s.runs.rows.insert(0, mirage_app::model::RunRow::Unreadable { file: file.into(), error: "made up".into() });
+    mirage_app::screens::runs::refilter(s);
+    let ended = s.runs.list.iter().position(|r| r.id == "7d3e01aa#0").expect("still listed by the same id");
+    assert!(ended > 0, "below the run still going");
+    assert_eq!(s.runs.list[ended].log.as_deref(), Some(file));
+    assert!(s.runs.list.iter().all(|r| r.id != file), "its log isn't a second row");
+    assert!(s.runs.table.selected().any(|id| id == "7d3e01aa#0"), "the selection stays on it");
+}
+
+/// The open page is the run as it stands now: it takes up the log once the run has made it, keeps
+/// the log alone once the engine lets the job go, and closes when there's neither.
+#[test]
+fn a_runs_page_follows_its_run_as_jobs_and_logs_come_and_go() {
+    use mirage_app::screens::runs;
+    let mut rt = scene("runs-running", false);
+    let s = &mut rt.state;
+    s.jobs.jobs.iter_mut().find(|j| j.id == "7d3e01aa").unwrap().tasks[1].log = None;
+    runs::refilter(s);
+    runs::open_job(s, "7d3e01aa", 1);
+    assert_eq!(runs::page_log(s), None, "no log yet");
+    s.jobs.jobs.iter_mut().find(|j| j.id == "7d3e01aa").unwrap().tasks[1].log = Some("/Users/me/mirage/logs/gpt.eval".into());
+    runs::refilter(s);
+    assert_eq!(runs::page_log(s), Some("gpt.eval"), "the log, once the run made it");
+    s.jobs.jobs.retain(|j| j.id != "7d3e01aa");
+    runs::refilter(s);
+    assert_eq!(s.runs.page.as_ref().map(|r| (r.job.clone(), r.log.clone())), Some((None, Some("gpt.eval".into()))), "the log alone once the job is gone");
+
+    let mut rt = scene("runs-running", false);
+    let s = &mut rt.state;
+    s.jobs.jobs.iter_mut().find(|j| j.id == "7d3e01aa").unwrap().tasks[1].log = None;
+    runs::refilter(s);
+    runs::open_job(s, "7d3e01aa", 1);
+    s.jobs.jobs.retain(|j| j.id != "7d3e01aa");
+    runs::refilter(s);
+    assert!(!runs::page_open(s), "nothing left to show");
+    assert_eq!(s.runs.output.job, None, "and nothing followed");
+}
+
+/// A run of a plan that has ended, while the plan's next run goes on: its menu deletes its log and
+/// cancels nothing, since Cancel would stop the run still going.
+#[test]
+fn a_finished_run_of_a_plan_still_going_offers_delete_not_cancel() {
+    let file = "2026-12-19T02-31-08_mirage.eval";
+    let mut rt = scene_with("runs-running", (1280.0, 800.0), |s| {
+        s.jobs.jobs.iter_mut().find(|j| j.id == "7d3e01aa").unwrap().tasks[0].ended = Some(mirage_eval::RunStatus::Success);
+        s.runs.rows.insert(0, mirage_app::model::RunRow::Unreadable { file: file.into(), error: "made up".into() });
+        mirage_app::screens::runs::refilter(s);
+    });
+    let i = rt.state.runs.list.iter().position(|r| r.id == "7d3e01aa#0").expect("listed");
+    right_click(&mut rt, &format!("run-{i}-environment"));
+    assert_items(&rt, &["menu-run-open", "menu-run-copy-command", "menu-run-delete"]);
+    assert!(rt.find("menu-run-cancel").is_none(), "Cancel would stop the plan's run still going");
+}
+
+/// The finished runs are in the folder's order, newest first, whether or not a job of this session
+/// wrote them: an environment's latest run is the newest log.
+#[test]
+fn finished_runs_are_in_the_folders_order() {
+    let mut rt = scene("runs-running", false);
+    let s = &mut rt.state;
+    s.jobs.jobs.iter_mut().find(|j| j.id == "7d3e01aa").unwrap().tasks[0].ended = Some(mirage_eval::RunStatus::Success);
+    s.runs.rows.insert(1, mirage_app::model::RunRow::Unreadable { file: "2026-12-19T02-31-08_mirage.eval".into(), error: "made up".into() });
+    mirage_app::screens::runs::refilter(s);
+    let files: Vec<&str> = mirage_app::screens::runs::finished(s).iter().map(|r| r.file()).collect();
+    let folder: Vec<&str> = s.runs.rows.iter().map(|r| r.file()).collect();
+    assert_eq!(files, folder);
+}
+
+/// A new log folder closes a finished run's page but leaves a run going on its own, following it.
+#[test]
+fn a_new_log_folder_leaves_a_run_going_on_its_page() {
+    let mut rt = scene("run-running", false);
+    mirage_app::screens::runs::folder_moved(&mut rt.state);
+    assert_eq!(rt.state.runs.page.as_ref().and_then(|r| r.job.clone()), Some(("7d3e01aa".to_owned(), 0)));
+    assert_eq!(mirage_app::screens::runs::page_log(&rt.state), None);
+    assert_eq!(rt.state.runs.output.job.as_deref(), Some("7d3e01aa"), "still followed");
+    let mut rt = scene("run-detail", false);
+    mirage_app::screens::runs::folder_moved(&mut rt.state);
+    assert!(!mirage_app::screens::runs::page_open(&rt.state));
 }

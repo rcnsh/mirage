@@ -799,7 +799,7 @@ fn open_made(s: &mut State, run: MadeRun) {
         s.runs.rows.insert(0, RunRow::Run(Box::new(detail.summary.clone())));
         screens::runs::refilter(s);
     }
-    s.runs.open = Some(run.file.to_owned());
+    screens::runs::open_log(s, run.file);
     s.runs.detail = Some(Ok(detail));
 }
 
@@ -1020,12 +1020,10 @@ fn run_running(s: &mut State) {
     runs_running(s);
     let (run, job) = running_run();
     let path = format!("{LOGS}/{}", run.file);
+    screens::runs::open_job(s, &job.id, 0);
     for line in output_of(&run.log(), &path, 4, false) {
-        s.jobs.log.push(&format!("{line}\n"));
+        s.runs.output.log.push(&format!("{line}\n"));
     }
-    s.jobs.selected = Some(job.id.clone());
-    s.runs.open = Some(run.file.to_owned());
-    s.runs.live = Some((job.id.clone(), 0));
     s.runs.detail = Some(Ok(run.detail()));
 }
 
@@ -1037,14 +1035,12 @@ fn run_output(s: &mut State) {
     job.tasks[0].log = Some(path.clone().into());
     job.tasks[0].ended = Some(mirage_eval::RunStatus::Success);
     job.logs = vec![path.clone().into()];
+    s.jobs.jobs = vec![job.clone()];
     open_made(s, MadeRun::new(done.file, done.environment, done.model, done.created, opus_samples()));
     for line in output_of(&done.log(), &path, 2, true) {
-        s.jobs.log.push(&format!("{line}\n"));
+        s.runs.output.log.push(&format!("{line}\n"));
     }
-    s.jobs.jobs = vec![job.clone()];
-    s.jobs.selected = Some(job.id.clone());
-    s.jobs.ended = Some(job.clone());
-    s.runs.live = Some((job.id, 0));
+    s.runs.output.ended = Some(job);
     s.runs.output_open = true;
 }
 
@@ -1060,8 +1056,7 @@ fn environment_work(s: &mut State) {
     let (_, run) = running_run();
     s.jobs.jobs = vec![recording_job(), preview, run];
     s.runs.rows = run_rows();
-    s.library.output_job = Some("51aa0f3e".into());
-    s.jobs.selected = Some("51aa0f3e".into());
+    screens::jobs::follow(s, screens::jobs::Viewer::Recording, "51aa0f3e");
     for line in [
         "Searching with Yahoo (no account needed).",
         "search: is harry potter and the philosopher's stone public domain",
@@ -1069,7 +1064,7 @@ fn environment_work(s: &mut State) {
         "search: harry potter philosopher's stone project gutenberg",
         "  9 results, 2 pages fetched",
     ] {
-        s.jobs.log.push(&format!("{line}\n"));
+        s.library.output.log.push(&format!("{line}\n"));
     }
 }
 

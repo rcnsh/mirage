@@ -12,10 +12,9 @@ use std::sync::atomic::Ordering;
 use crate::backend::jobs::{JobInfo, JobSpec, JobStatus};
 use crate::bridge::{JobEvent, StreamState};
 use crate::model::*;
-use crate::screens::{environments, run_sheet, runs};
-use crate::state::{Screen, State};
+use crate::screens::{environments, runs};
+use crate::state::{Followed, Screen, State};
 use crate::ui;
-use crate::ui::context::{act, copy};
 use mirage_model::names;
 use rune::El;
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu, MenuItem};
@@ -26,7 +25,7 @@ pub fn load_jobs(s: &mut State) {
         |s, _, r| match r {
             Ok(jobs) => {
                 let finished = ended_since(&s.jobs.jobs, &jobs);
-                s.jobs.jobs = jobs;
+                s.jobs.jobs = listed_with(&s.jobs.jobs, jobs);
                 s.jobs.jobs_error = None;
                 // With nothing left running the top bar's list has no button to hang from, so it mustn't
                 // come back open with the next job.
@@ -41,6 +40,15 @@ pub fn load_jobs(s: &mut State) {
             Err(e) => s.jobs.jobs_error = Some(e),
         },
     );
+}
+
+/// The jobs as the engine listed them, with the ones going that the listing lacks: the engine only
+/// lets finished jobs go, so a job going that a listing lacks started after the listing was read
+/// (its reply landed after the job's Start), and dropping it would close its run's page.
+fn listed_with(before: &[JobInfo], mut now: Vec<JobInfo>) -> Vec<JobInfo> {
+    let newer: Vec<JobInfo> = before.iter().filter(|j| j.running() && !now.iter().any(|n| n.id == j.id)).cloned().collect();
+    now.splice(0..0, newer);
+    now
 }
 
 /// Whether a job or one of a run's environments has ended between `before` and `now` (a job
@@ -68,36 +76,86 @@ pub fn job<'a>(s: &'a State, id: &str) -> Option<&'a JobInfo> {
     s.jobs.jobs.iter().find(|j| j.id == id)
 }
 
-/// Follows job `id`'s output into `s.jobs.log`, from its first line, unless it is the one followed.
-pub fn follow(s: &mut State, id: &str) {
-    if s.jobs.selected.as_deref() == Some(id) {
-        return;
+/// Who follows a job's output: each has its own, so neither shows or stops the other's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Viewer {
+    /// The run on its page on Runs.
+    Run,
+    /// The recording on its environment.
+    Recording,
+}
+
+impl Viewer {
+    fn of(self, s: &mut State) -> &mut Followed {
+        match self {
+            Viewer::Run => &mut s.runs.output,
+            Viewer::Recording => &mut s.library.output,
+        }
     }
-    s.jobs.selected = Some(id.to_owned());
-    s.jobs.log.clear();
-    s.jobs.log_next = 0;
-    s.jobs.ended = None;
-    let mine = s.jobs.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Some(b) = &s.bridge {
-        b.follow_job(id.to_owned(), s.jobs.stream_gen.clone(), mine, on_event, |s, st| s.jobs.stream = st);
+
+    /// What `viewer` follows now.
+    pub fn following(self, s: &State) -> Option<&str> {
+        match self {
+            Viewer::Run => s.runs.output.job.as_deref(),
+            Viewer::Recording => s.library.output.job.as_deref(),
+        }
     }
 }
 
-fn on_event(s: &mut State, event: JobEvent) {
+/// Follows job `id`'s output for `viewer`, from its first line, unless it is the one `viewer` follows.
+pub fn follow(s: &mut State, viewer: Viewer, id: &str) {
+    if viewer.following(s) == Some(id) {
+        return;
+    }
+    let f = viewer.of(s);
+    f.job = Some(id.to_owned());
+    f.log.clear();
+    f.next = 0;
+    f.ended = None;
+    f.stream = StreamState::Idle;
+    let (generation, mine) = (f.generation.clone(), f.generation.fetch_add(1, Ordering::SeqCst) + 1);
+    // Each viewer's own handlers, as the stream takes them: plain functions, so one per viewer.
+    let on_event: fn(&mut State, JobEvent) = match viewer {
+        Viewer::Run => |s, e| on_event(s, Viewer::Run, e),
+        Viewer::Recording => |s, e| on_event(s, Viewer::Recording, e),
+    };
+    let on_state: fn(&mut State, StreamState) = match viewer {
+        Viewer::Run => |s, st| s.runs.output.stream = st,
+        Viewer::Recording => |s, st| s.library.output.stream = st,
+    };
+    if let Some(b) = &s.bridge {
+        b.follow_job(id.to_owned(), generation, mine, on_event, on_state);
+    }
+}
+
+/// Stops following for `viewer`: its stream lands nowhere and its output is forgotten.
+pub fn unfollow(s: &mut State, viewer: Viewer) {
+    let f = viewer.of(s);
+    f.generation.fetch_add(1, Ordering::SeqCst);
+    f.job = None;
+    f.log.clear();
+    f.next = 0;
+    f.ended = None;
+    f.stream = StreamState::Idle;
+}
+
+fn on_event(s: &mut State, viewer: Viewer, event: JobEvent) {
     match event {
         JobEvent::Line(n, line) => {
-            if n < s.jobs.log_next {
+            let f = viewer.of(s);
+            if n < f.next {
                 return; // a reconnect replays what we have
             }
-            s.jobs.log_next = n + 1;
-            s.jobs.log.push(&format!("{line}\n"));
+            f.next = n + 1;
+            f.log.push(&format!("{line}\n"));
         }
         JobEvent::End(job) => {
             if let Some(slot) = s.jobs.jobs.iter_mut().find(|x| x.id == job.id) {
                 *slot = (*job).clone();
             }
-            s.jobs.ended = Some(*job);
-            s.jobs.stream = StreamState::Idle;
+            let f = viewer.of(s);
+            f.ended = Some(*job);
+            f.stream = StreamState::Idle;
             runs::refilter(s);
             runs::load(s);
             // A run's page open on it reads its finished log.
@@ -141,7 +199,7 @@ pub fn open_run(s: &mut State, tx: &mut rune::Tx, logs: &[PathBuf]) {
     let names: Vec<String> = logs.iter().map(|l| short_name(&l.to_string_lossy()).to_owned()).collect();
     s.enter(Screen::Runs);
     match names.as_slice() {
-        [one] => runs::open(s, one),
+        [one] => runs::open_log(s, one),
         _ => runs::close(s),
     }
 }
@@ -198,28 +256,6 @@ pub fn summary_tone(k: &Kit, status: JobStatus) -> rune::Color {
     }
 }
 
-/// A running run's right-click menu on Runs (task `task` of job `id`): open that row's page, run
-/// the plan again, copy its command or the job's id, cancel it. `None` once the job has left the
-/// list.
-pub fn menu(s: &State, id: &str, task: usize, mut menu: Menu) -> Option<Menu> {
-    let j = job(s, id)?;
-    let open = j.id.clone();
-    menu = menu.item(act("Open", "job-open", move |s| runs::open_task(s, &open, task)));
-    if let JobSpec::Run(run) = &j.spec {
-        let run = run.clone();
-        menu = menu.item(act("Run again…", "job-run-again", move |s| run_sheet::open_again(s, &run)));
-    }
-    if !j.command.is_empty() {
-        menu = menu.separator().item(copy("Copy command", "job-copy-command", j.command.clone()));
-    }
-    menu = menu.item(copy("Copy job ID", "job-copy-id", j.id.clone()));
-    if j.running() {
-        let id = j.id.clone();
-        menu = menu.separator().item(act(&cancel_label(j), "job-cancel", move |s| cancel(s, id.clone())).danger(true));
-    }
-    Some(menu)
-}
-
 /// Shows job `id` where it lives: a run's page on Runs (its first environment still to end, else
 /// its first), a recording or a preview on its environment.
 pub fn show(s: &mut State, id: &str) {
@@ -228,7 +264,7 @@ pub fn show(s: &mut State, id: &str) {
         JobSpec::Run(_) => {
             let task = (0..j.tasks.len()).find(|&i| j.task_going(i)).unwrap_or(0);
             s.enter(Screen::Runs);
-            runs::open_task(s, &j.id, task);
+            runs::open_job(s, &j.id, task);
         }
         JobSpec::Record { environment, .. } | JobSpec::Preview { environment, .. } => {
             let name = s.environments.iter().find(|r| Path::new(&r.path) == environment).map(|r| r.name.clone());
@@ -237,8 +273,7 @@ pub fn show(s: &mut State, id: &str) {
                 environments::open(s, &name);
             }
             if matches!(j.spec, JobSpec::Record { .. }) {
-                s.library.output_job = Some(j.id.clone());
-                follow(s, &j.id);
+                follow(s, Viewer::Recording, &j.id);
             }
         }
     }
@@ -347,6 +382,18 @@ mod tests {
         assert!(ended_since(&[going.clone(), old.clone()], std::slice::from_ref(&ended)), "the old one dropped as the new one ended");
         assert!(!ended_since(&[going.clone(), old], std::slice::from_ref(&going)), "a job let go is no ending");
         assert!(ended_since(&[], &[ended]), "one listed only once it ended");
+    }
+
+    /// A listing read before a job started lands after its Start without it: the job going stays
+    /// listed. A finished job a listing lacks is one the engine let go.
+    #[test]
+    fn a_listing_from_before_a_start_keeps_the_job_started() {
+        let started = JobInfo::new("new", JobSpec::Run(run(&["/x/a"])), String::new());
+        let mut gone = JobInfo::new("gone", JobSpec::Run(run(&["/x/b"])), String::new());
+        gone.status = JobStatus::Done;
+        let kept = JobInfo::new("kept", JobSpec::Run(run(&["/x/c"])), String::new());
+        let ids = |jobs: Vec<JobInfo>| jobs.into_iter().map(|j| j.id).collect::<Vec<_>>();
+        assert_eq!(ids(listed_with(&[started, gone, kept.clone()], vec![kept])), ["new", "kept"]);
     }
 
     /// The top bar counts what is running by kind, and nothing once nothing runs.

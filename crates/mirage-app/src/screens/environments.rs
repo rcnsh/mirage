@@ -7,6 +7,7 @@ use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Kit, Markdown, M
 use crate::backend::jobs::JobRequest;
 
 use crate::model::*;
+use crate::screens::jobs::Viewer;
 use crate::screens::{chat, jobs, run_sheet};
 use crate::state::{Screen, State};
 use crate::ui;
@@ -95,7 +96,6 @@ fn leave_detail(s: &mut State) {
     b.preview_url = None;
     b.previewing = false;
     b.action_message = None;
-    b.output_job = None;
     b.save_message = None;
     b.checked = None;
     b.saving = false;
@@ -103,6 +103,8 @@ fn leave_detail(s: &mut State) {
     b.after_load = None;
     b.tab = DetailTab::Yaml;
     b.tab_leaves = false;
+    // Another environment's recording isn't this one's to show.
+    jobs::unfollow(s, Viewer::Recording);
 }
 
 pub fn open(s: &mut State, name: &str) {
@@ -396,10 +398,9 @@ fn record(s: &mut State) {
             Ok(j) => {
                 // The recording's line says how it goes, with its output open under it.
                 s.library.action_message = None;
-                s.library.output_job = Some(j.id.clone());
                 let id = j.id.clone();
                 jobs::add(s, j);
-                jobs::follow(s, &id);
+                jobs::follow(s, Viewer::Recording, &id);
             }
             Err(e) => s.library.action_message = Some(Err(e)),
         },
@@ -487,7 +488,7 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
     let here = |j: &&JobInfo| j.spec.environments().iter().any(|e| std::path::Path::new(path) == e);
     let mut out = Vec::new();
     if let Some(j) = s.jobs.jobs.iter().filter(here).find(|j| matches!(j.spec, crate::backend::jobs::JobSpec::Record { .. })) {
-        let open = s.library.output_job.as_deref() == Some(j.id.as_str()) && s.jobs.selected.as_deref() == Some(j.id.as_str());
+        let open = s.library.output.job.as_deref() == Some(j.id.as_str());
         let (id, cancel) = (j.id.clone(), j.id.clone());
         let mut line = strip(k, if j.running() { k.c.border_active } else { jobs::summary_tone(k, j.status) })
             .key("environment-recording")
@@ -502,11 +503,10 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
             Button::new(if open { "Hide output" } else { "Show output" })
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut State| {
-                    if s.library.output_job.as_deref() == Some(id.as_str()) && s.jobs.selected.as_deref() == Some(id.as_str()) {
-                        s.library.output_job = None;
+                    if s.library.output.job.as_deref() == Some(id.as_str()) {
+                        jobs::unfollow(s, Viewer::Recording);
                     } else {
-                        s.library.output_job = Some(id.clone());
-                        jobs::follow(s, &id);
+                        jobs::follow(s, Viewer::Recording, &id);
                     }
                 })
                 .build(k)
@@ -526,7 +526,7 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
                     .border(1.0, k.c.border_weak)
                     .clip_rounded(k.radius.md)
                     .fill(k.c.bg_base)
-                    .child(rune_kit::LogView::new(|s: &State| &s.jobs.log).stick_bottom(true).line_numbers(true).build(s, k).grow(1.0).min_h(0.0)),
+                    .child(rune_kit::LogView::new(|s: &State| &s.library.output.log).stick_bottom(true).line_numbers(true).build(s, k).grow(1.0).min_h(0.0)),
             );
         }
     }
@@ -568,8 +568,7 @@ fn strip(k: &Kit, tone: rune::Color) -> El {
 fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
     let id = d.loaded.as_ref().map_or(d.name.as_str(), |l| l.id.as_str());
     // A run going is on Runs as its own row: the log it is writing isn't a run of this eval yet.
-    let writing = crate::screens::runs::writing(s);
-    let mine: Vec<&RunSummary> = s.runs.rows.iter().filter(|r| !writing.contains(r.file())).filter_map(RunRow::summary).filter(|r| r.environment == id && r.chat.is_none()).collect();
+    let mine: Vec<&RunSummary> = crate::screens::runs::finished(s).into_iter().filter_map(RunRow::summary).filter(|r| r.environment == id && r.chat.is_none()).collect();
     let latest = mine.first()?;
     let n = mine.len();
     let file = latest.file.clone();
@@ -592,7 +591,7 @@ fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
                     .variant(ButtonVariant::Ghost)
                     .on_press(move |s: &mut State| {
                         s.enter(Screen::Runs);
-                        crate::screens::runs::open(s, &file);
+                        crate::screens::runs::open_log(s, &file);
                     })
                     .build(k)
                     .key("environment-runs-open"),

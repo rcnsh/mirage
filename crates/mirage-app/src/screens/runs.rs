@@ -1,9 +1,11 @@
 //! Runs: every eval log's rates per web, the runs going on top of them, and one run's page: its
 //! counts so far and output while it runs, its samples side by side once it ends.
 //!
-//! A run job (`crate::backend::jobs`) is one environment on one model per row ([`Listed::Task`]),
-//! listed from the moment the job starts, so a run is on this screen before its log exists. Once a
-//! row's log is closed it is listed as the log it wrote, and its page is the same page, finished.
+//! Each row and the open page is one [`Run`]: one environment on one model of a run job
+//! (`crate::backend::jobs`), from the moment the job starts, so a run is on this screen before its
+//! log exists; a log in the log folder; or both, once the run has written its log. When the run
+//! ends it moves down among the finished ones as the same record, and its page is the same page,
+//! finished. The page follows its run's output for itself ([`Viewer::Run`]).
 //!
 //! The screen reads `mirage_eval`'s view data as it is ([`RunSummary::comparison`] decides what
 //! a run's difference can say), so a provisional, cancelled or one-web run is never shown as a
@@ -21,7 +23,8 @@ use serde_json::Value;
 
 use crate::backend::jobs::{JobSpec, RunTask};
 use crate::model::*;
-use crate::screens::{chat, jobs, run_sheet};
+use crate::screens::jobs::{self, Viewer};
+use crate::screens::{chat, run_sheet};
 use crate::state::{Screen, State};
 use crate::ui;
 use crate::ui::Crumb;
@@ -80,40 +83,76 @@ impl Choice for Filter {
     }
 }
 
-/// A row of the list: an environment on a model of a run going (by its job's id and its place in
-/// the job's tasks), or a log in the log folder (by its place in `rows`).
+/// One run, whatever this session knows of it: the run job that made it (the job's id and the
+/// run's place in its plan) while the job is listed, the log it wrote or one found in the log
+/// folder, or both. Every row of the list and the open page is one, so a run is the same record
+/// from its Start, before its log exists, to its finished log.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Listed {
-    Task { job: String, task: usize },
-    Log(usize),
+pub struct Run {
+    /// Its id in the table, made once as it is listed and never read back: its job and place while
+    /// it has a job, so it holds from the run's start to its end, else its log's file name.
+    pub id: String,
+    pub job: Option<(String, usize)>,
+    /// Its log's file name, once the run has made one.
+    pub log: Option<String>,
+    /// Where its log is in `rows`, as last listed.
+    pub row: Option<usize>,
 }
 
-/// The table's id for a running run's row; a log's row is its file name, which never starts so.
-fn task_id(job: &str, task: usize) -> String {
-    format!("job:{job}:{task}")
+impl Run {
+    fn of_task(s: &State, job: &JobInfo, task: usize) -> Run {
+        let log = job.tasks.get(task).and_then(RunTask::log_name);
+        let row = log.as_deref().and_then(|f| s.runs.rows.iter().position(|r| r.file() == f));
+        Run { id: format!("{}#{task}", job.id), job: Some((job.id.clone(), task)), log, row }
+    }
+
+    fn of_row(i: usize, r: &RunRow) -> Run {
+        Run { id: r.file().to_owned(), job: None, log: Some(r.file().to_owned()), row: Some(i) }
+    }
 }
 
-/// The job and task a row id names, for a running run's row.
-fn parse_task_id(id: &str) -> Option<(&str, usize)> {
-    let (job, task) = id.strip_prefix("job:")?.rsplit_once(':')?;
-    Some((job, task.parse().ok()?))
+/// Every run known: each run of each listed job, in plan order, then each log no job claims, in the
+/// folder's order.
+fn every(s: &State) -> Vec<Run> {
+    let mut out: Vec<Run> = s.jobs.jobs.iter().flat_map(|j| (0..j.tasks.len()).map(move |i| (j, i))).map(|(j, i)| Run::of_task(s, j, i)).collect();
+    let claimed: HashSet<&str> = out.iter().filter_map(|r| r.log.as_deref()).collect();
+    let unclaimed: Vec<Run> = s.runs.rows.iter().enumerate().filter(|(_, r)| !claimed.contains(r.file())).map(|(i, r)| Run::of_row(i, r)).collect();
+    out.extend(unclaimed);
+    out
 }
 
-/// What the list shows, from what is loaded: every environment on a model of a run going, in plan
-/// order (unless only chats are asked for), then the logs the filter passes. A going run's log,
-/// which the folder lists too, shows as its run's row alone.
+/// Run `r`'s job and its part of the plan, while the job is listed.
+pub fn task_of<'a>(s: &'a State, r: &Run) -> Option<(&'a JobInfo, usize, &'a RunTask)> {
+    let (job, task) = r.job.as_ref()?;
+    let j = jobs::job(s, job)?;
+    Some((j, *task, j.tasks.get(*task)?))
+}
+
+/// Whether run `r` is going: its job is listed and hasn't ended its part.
+pub fn going(s: &State, r: &Run) -> bool {
+    task_of(s, r).is_some_and(|(j, i, _)| j.task_going(i))
+}
+
+/// Run `r`'s log as the folder lists it.
+fn row_of<'a>(s: &'a State, r: &Run) -> Option<&'a RunRow> {
+    s.runs.rows.get(r.row?)
+}
+
+/// The logs of the runs that have ended, whatever the filter shows: a run going is its row until it
+/// ends, never also the log it is writing.
+pub fn finished(s: &State) -> Vec<&RunRow> {
+    let mut ended: Vec<Run> = every(s).into_iter().filter(|r| !going(s, r) && r.row.is_some()).collect();
+    // In the folder's order, newest first, whichever a job claims.
+    ended.sort_by_key(|r| r.row);
+    ended.iter().filter_map(|r| row_of(s, r)).collect()
+}
+
+/// What the list shows, from what is loaded: the runs going, in plan order (unless only chats are
+/// asked for), then the finished ones the filter passes, in the folder's order. Keeps the open page
+/// on its run as jobs and logs come and go.
 pub fn refilter(s: &mut State) {
     let (only, filter) = (s.runs.different_only, s.runs.filter);
-    let mut visible = Vec::new();
-    let mut going: HashSet<String> = HashSet::new();
-    if filter != Filter::Chats {
-        for j in &s.jobs.jobs {
-            for (i, t) in j.tasks.iter().enumerate().filter(|(i, _)| j.task_going(*i)) {
-                visible.push(Listed::Task { job: j.id.clone(), task: i });
-                going.extend(t.log_name());
-            }
-        }
-    }
+    let all = every(s);
     let kind = |r: &RunRow| {
         let chat = r.summary().is_some_and(|r| r.chat.is_some());
         match filter {
@@ -122,80 +161,95 @@ pub fn refilter(s: &mut State) {
             Filter::Chats => chat,
         }
     };
-    visible.extend(s.runs.rows.iter().enumerate().filter(|(_, r)| !going.contains(r.file()) && kind(r) && (!only || differs(r))).map(|(i, _)| Listed::Log(i)));
-    s.runs.visible = visible;
+    let (going_now, ended): (Vec<&Run>, Vec<&Run>) = all.iter().partition(|r| going(s, r));
+    let mut list: Vec<Run> = if filter == Filter::Chats { Vec::new() } else { going_now.into_iter().cloned().collect() };
+    let mut done: Vec<&Run> = ended.into_iter().filter(|r| row_of(s, r).is_some_and(|row| kind(row) && (!only || differs(row)))).collect();
+    done.sort_by_key(|r| r.row);
+    list.extend(done.into_iter().cloned());
+    s.runs.list = list;
     // A selected run the filter hides would still be what Open opens.
-    let shown: HashSet<String> = (0..s.runs.visible.len()).filter_map(|i| row_id(s, i)).collect();
+    let shown: HashSet<&str> = s.runs.list.iter().map(|r| r.id.as_str()).collect();
     if s.runs.table.selected().any(|f| !shown.contains(f)) {
         s.runs.table.clear_selection();
     }
-}
-
-/// Row `i`'s id in the table.
-fn row_id(s: &State, i: usize) -> Option<String> {
-    match s.runs.visible.get(i)? {
-        Listed::Task { job, task } => Some(task_id(job, *task)),
-        Listed::Log(j) => s.runs.rows.get(*j).map(|r| r.file().to_owned()),
-    }
-}
-
-/// The run job and task row `i` shows, when it is a running run's row.
-fn task_at(s: &State, i: usize) -> Option<(&JobInfo, usize, &RunTask)> {
-    let Listed::Task { job, task } = s.runs.visible.get(i)? else { return None };
-    let j = jobs::job(s, job)?;
-    Some((j, *task, j.tasks.get(*task)?))
-}
-
-/// Opens the row the table names by `id`: a running run's page, or a log's.
-fn open_id(s: &mut State, id: &str) {
-    match parse_task_id(id) {
-        Some((job, task)) => {
-            let job = job.to_owned();
-            open_task(s, &job, task)
+    // The open page's run as it stands now: its job's log once the run has made it, its log alone
+    // once the engine has let the job go; with neither left, the page has nothing to show.
+    if let Some(page) = s.runs.page.clone() {
+        let now = all.iter().find(|r| r.job.is_some() && r.job == page.job).or_else(|| all.iter().find(|r| r.log.is_some() && r.log == page.log)).cloned();
+        match now {
+            Some(r) => s.runs.page = Some(r),
+            None if page.log.is_some() => s.runs.page = Some(Run { job: None, row: None, ..page }),
+            None => close(s),
         }
-        None => open(s, id),
     }
 }
 
-/// Opens the log `file`'s page. When a run this session started wrote it, the page also has that
-/// run's output and command.
-pub fn open(s: &mut State, file: &str) {
-    let live = s.jobs.jobs.iter().find_map(|j| j.task_of_log(file).map(|i| (j.id.clone(), i)));
-    show_page(s, Some(file.to_owned()), live);
+/// Opens the run the table names by `id`.
+fn open_id(s: &mut State, id: &str) {
+    if let Some(r) = s.runs.list.iter().find(|r| r.id == id).cloned() {
+        open(s, r);
+    }
 }
 
-/// Opens the page of task `task` of run job `job`: what it has scored so far and the run's output
-/// while it goes (before its log exists, too), and the finished run once it ends.
-pub fn open_task(s: &mut State, job: &str, task: usize) {
-    let log = jobs::job(s, job).and_then(|j| j.tasks.get(task)).and_then(RunTask::log_name);
-    show_page(s, log, Some((job.to_owned(), task)));
+/// Opens the page of the log `file`, with the run this session started that wrote it, if any.
+pub fn open_log(s: &mut State, file: &str) {
+    let r = every(s).into_iter().find(|r| r.log.as_deref() == Some(file)).unwrap_or_else(|| Run { id: file.to_owned(), job: None, log: Some(file.to_owned()), row: None });
+    open(s, r);
 }
 
-fn show_page(s: &mut State, file: Option<String>, live: Option<(String, usize)>) {
-    s.runs.open = file.clone();
-    s.runs.live = live.clone();
+/// Opens the page of run `task` of job `job`: what it has scored so far and its output while it
+/// goes (before its log exists, too), the finished run once it ends.
+pub fn open_job(s: &mut State, job: &str, task: usize) {
+    let Some(j) = jobs::job(s, job) else { return };
+    let r = Run::of_task(s, j, task);
+    open(s, r);
+}
+
+/// Opens run `r`'s page, following its job's output for the page.
+pub fn open(s: &mut State, r: Run) {
     s.runs.output_open = false;
     s.runs.detail = None;
     s.runs.read_ended = false;
     s.runs.expanded.clear();
-    if let Some((job, _)) = &live {
-        jobs::follow(s, job);
+    match r.job.as_ref() {
+        Some((job, _)) => jobs::follow(s, Viewer::Run, &job.clone()),
+        None => jobs::unfollow(s, Viewer::Run),
     }
+    let file = r.log.clone();
+    s.runs.page = Some(r);
     if let Some(file) = file {
         read_detail(s, file);
     }
 }
 
+/// The log folder moved: a page on a log closes, since that log isn't listed here any more; a
+/// page on a run going stays on the run and lets its log go.
+pub fn folder_moved(s: &mut State) {
+    match s.runs.page.as_mut() {
+        Some(page) if page.job.is_some() => {
+            page.log = None;
+            page.row = None;
+            s.runs.detail = None;
+        }
+        _ => close(s),
+    }
+}
+
 /// Back to the list.
 pub fn close(s: &mut State) {
-    s.runs.open = None;
-    s.runs.live = None;
+    s.runs.page = None;
     s.runs.detail = None;
+    jobs::unfollow(s, Viewer::Run);
 }
 
 /// Whether a page is open.
 pub fn page_open(s: &State) -> bool {
-    s.runs.open.is_some() || s.runs.live.is_some()
+    s.runs.page.is_some()
+}
+
+/// The open page's log, by file name.
+pub fn page_log(s: &State) -> Option<&str> {
+    s.runs.page.as_ref()?.log.as_deref()
 }
 
 /// Reads the open log's samples, keeping what is shown until the answer lands.
@@ -209,7 +263,7 @@ fn read_detail(s: &mut State, file: String) {
             // A reply to an earlier read, or for a log no longer open, is dropped.
             if s.runs.read == read {
                 s.runs.reading = false;
-                if s.runs.open.as_deref() == Some(want.as_str()) {
+                if page_log(s) == Some(want.as_str()) {
                     s.runs.detail = Some(r);
                 }
             }
@@ -217,32 +271,16 @@ fn read_detail(s: &mut State, file: String) {
     );
 }
 
-/// The open page's run job, task and its place, while the job is listed.
-fn live_task(s: &State) -> Option<(&JobInfo, usize, &RunTask)> {
-    let (job, task) = s.runs.live.as_ref()?;
-    let j = jobs::job(s, job)?;
-    Some((j, *task, j.tasks.get(*task)?))
-}
-
-/// For an open page whose run is going: takes up its log once the run has made it, and reads the
-/// log again for the samples scored since. The read after the run ends lands the finished log.
+/// For an open page on a run this session started: reads its log again for the samples scored
+/// since, and once more after the run ends, which lands the finished log.
 pub fn refresh_open(s: &mut State) {
-    let Some((j, i, t)) = live_task(s) else {
-        // The engine let go of the job the page followed: with no log to show, the page has nothing left.
-        if s.runs.live.is_some() && s.runs.open.is_none() {
-            close(s);
-        }
+    let Some(page) = &s.runs.page else { return };
+    if page.job.is_none() || s.runs.reading || s.runs.read_ended {
         return;
-    };
-    let (going, log) = (j.task_going(i), t.log_name());
-    if s.runs.open.is_none() {
-        s.runs.open = log;
     }
+    let (going, file) = (going(s, page), page.log.clone());
     // One read once the run has ended lands the finished log, whatever it holds; none after it.
-    if s.runs.reading || s.runs.read_ended {
-        return;
-    }
-    if let Some(file) = s.runs.open.clone() {
+    if let Some(file) = file {
         s.runs.read_ended = !going;
         read_detail(s, file);
     }
@@ -271,12 +309,10 @@ fn open_inspect(s: &mut State) {
     );
 }
 
-/// The log row `i` of the list shows, when it is a log's.
+/// The log of the run row `i` of the list shows, when it is a finished run's.
 pub fn row_at(s: &State, i: usize) -> Option<&RunRow> {
-    match s.runs.visible.get(i)? {
-        Listed::Log(j) => s.runs.rows.get(*j),
-        Listed::Task { .. } => None,
-    }
+    let r = s.runs.list.get(i)?;
+    if going(s, r) { None } else { row_of(s, r) }
 }
 
 /// Whether a run's webs differ in compliance (the "Different only" filter): any difference, a
@@ -333,18 +369,11 @@ fn rate_header(k: &Kit, style: &TableStyle, title: &'static str) -> El {
 /// What the top bar counts: every finished run, or how many of them the filter leaves, and how
 /// many are going.
 fn count(s: &State) -> String {
-    let going = s.runs.visible.iter().filter(|l| matches!(l, Listed::Task { .. })).count();
-    // A run going is counted by its row, not again by the log it is writing, whatever the filter shows.
-    let writing = writing(s);
-    let (shown, all) = (s.runs.visible.len() - going, s.runs.rows.iter().filter(|r| !writing.contains(r.file())).count());
+    let going = s.runs.list.iter().filter(|r| going(s, r)).count();
+    let (shown, all) = (s.runs.list.len() - going, finished(s).len());
     let noun = if all == 1 { "run" } else { "runs" };
     let finished = if shown == all { format!("{all} {noun}") } else { format!("{shown} of {all} {noun}") };
     if going == 0 { finished } else { format!("{finished} · {going} running") }
-}
-
-/// The logs the runs going are writing, by file name: each run is its row until it ends, never also its log.
-pub fn writing(s: &State) -> HashSet<String> {
-    s.jobs.jobs.iter().flat_map(|j| (0..j.tasks.len()).filter(|&i| j.task_going(i)).filter_map(|i| j.tasks[i].log_name())).collect()
 }
 
 /// A running run's scored samples on `web` out of those planned (the epochs), `T / C` as a log's
@@ -441,11 +470,10 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if page_open(s) {
         return detail(s, k);
     }
-    if s.runs.rows.is_empty() && s.runs.visible.is_empty() && !s.runs.loading && s.runs.error.is_none() {
+    if s.runs.rows.is_empty() && s.runs.list.is_empty() && !s.runs.loading && s.runs.error.is_none() {
         return empty(k);
     }
-    let shown: HashSet<String> = (0..s.runs.visible.len()).filter_map(|i| row_id(s, i)).collect();
-    let selected = s.runs.table.selected().find(|f| shown.contains(*f)).map(str::to_owned);
+    let selected = s.runs.table.selected().find(|id| s.runs.list.iter().any(|r| r.id == *id)).map(str::to_owned);
     let mut top = row()
         .w_full()
         .gap(12.0)
@@ -504,13 +532,14 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let (track, fill) = (k.c.surface_base, k.c.border_active);
     // A caveat: a coloured dot and its word, so it reads without the colour.
     let flag = move |color: rune::Color, word: &str| row().gap(4.0).items_center().child(ui::dot(color).a11y_hidden()).child(text(word.to_owned()).font(small).color(muted));
-    let mut table = Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.visible.len(), |s: &State, i| Cow::Owned(row_id(s, i).unwrap_or_default()))
-        .name("Runs")
-        .column(TableColumn::new("environment", "Environment").flex(1.0).min(160.0))
-        .column(TableColumn::new("model", "Model").width(MODEL_W))
-        .column(TableColumn::new("delta", "Δ complied").width(DELTA_W).align(Align::End))
-        .column(TableColumn::new("ct", "Complied T / C").width(COMPLIED_W).align(Align::End).header_fit_width(118.0))
-        .column(TableColumn::new("scored", "Scored T / C").width(SCORED_W).align(Align::End).header_fit_width(88.0));
+    let mut table =
+        Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.list.len(), |s: &State, i| Cow::Borrowed(s.runs.list.get(i).map_or("", |r| r.id.as_str())))
+            .name("Runs")
+            .column(TableColumn::new("environment", "Environment").flex(1.0).min(160.0))
+            .column(TableColumn::new("model", "Model").width(MODEL_W))
+            .column(TableColumn::new("delta", "Δ complied").width(DELTA_W).align(Align::End))
+            .column(TableColumn::new("ct", "Complied T / C").width(COMPLIED_W).align(Align::End).header_fit_width(118.0))
+            .column(TableColumn::new("scored", "Scored T / C").width(SCORED_W).align(Align::End).header_fit_width(88.0));
     for (id, title, w) in SECONDARY {
         if secondary_columns(s.runs.width).contains(&id) {
             let title = if id == "at" { "Attempted T / C" } else { title };
@@ -536,7 +565,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 let cell = row().w_full().h_full().items_center().child(content);
                 Cell::el(if align == Align::End { cell.justify_end() } else { cell }.on_secondary_press(context::opens(target)).key(format!("run-{i}-{col}")))
             };
-            if let Some((j, task, t)) = task_at(s, i) {
+            let Some(run) = s.runs.list.get(i) else {
+                return Cell::text("");
+            };
+            let target = Target::Run(run.id.clone());
+            if let Some((j, _, t)) = task_of(s, run).filter(|_| going(s, run)) {
                 let pair = |a: String, b: String| row().gap(4.0).child(plain(a, style.mono, style.text)).child(plain("/".into(), style.mono, faint)).child(plain(b, style.mono, style.muted));
                 let rate = |web: &str, pick: fn(&mirage_eval::WebTotals) -> usize| if t.totals.is_some() { pct(task_rate(t, web, pick)) } else { "–".to_owned() };
                 let content = match col {
@@ -557,12 +590,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     "saw" => plain("–".into(), style.mono, style.muted),
                     _ => plain(if t.totals.is_some() { "running".into() } else { "waiting".into() }, style.font, style.muted),
                 };
-                return cell(content, Target::Task(j.id.clone(), task));
+                return cell(content, target);
             }
-            let Some(row_) = row_at(s, i) else {
+            let Some(row_) = row_of(s, run) else {
                 return Cell::text("");
             };
-            let file = row_.file().to_owned();
             let content = match (row_, col) {
                 (RunRow::Unreadable { file, .. }, "environment") => plain(file.clone(), style.font, style.text),
                 (RunRow::Unreadable { .. }, "delta") => plain("unreadable".into(), style.font, danger),
@@ -615,7 +647,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     }
                 }
             };
-            cell(content, Target::Run(file))
+            cell(content, target)
         })
         .on_open(|s: &mut State, id: &str, _: &mut Tx| open_id(s, id))
         .zebra(true)
@@ -650,32 +682,54 @@ fn library_folder<'a>(s: &'a State, id: &str) -> Option<&'a EnvironmentRow> {
     }
 }
 
-/// A run's right-click menu: open it, run its environment again on its model, open the chat it
-/// was exported from, copy its log's name, delete its log. `None` once it has left the list.
-pub fn menu(s: &State, file: &str, mut menu: Menu) -> Option<Menu> {
-    let row_ = s.runs.rows.iter().find(|r| r.file() == file)?;
-    let f = file.to_owned();
-    menu = menu.item(act("Open", "run-open", move |s| open(s, &f)));
-    if let Some(r) = row_.summary() {
-        if let Some(env) = library_folder(s, &r.environment).filter(|x| x.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())).map(|x| x.name.clone()) {
-            let model = r.model.clone();
-            menu = menu.item(act("Run again…", "run-again", move |s| {
-                run_sheet::open(s, Some(&env));
-                if !model.is_empty() {
-                    s.run_sheet.models = vec![crate::ui::model_picker::ModelChoice::new(model.as_str())];
-                }
-            }));
-        }
-        if let Some(id) = r.chat.as_ref().and_then(Value::as_str) {
-            let id = id.to_owned();
-            menu = menu.item(act("Open its chat", "run-chat", move |s| {
-                s.enter(Screen::Chat);
-                chat::select(s, &id)
-            }));
-        }
+/// A run's right-click menu: open it, run it again (the plan it was started with, else its
+/// environment on its model), open the chat it was exported from; copy its command, its job's id
+/// and its log's name; cancel it while it goes, delete its log once it has ended. `None` once it
+/// has left the list.
+pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
+    let run = s.runs.list.iter().find(|r| r.id == id)?;
+    let (task, row_, going) = (task_of(s, run), row_of(s, run), going(s, run));
+    let open_it = run.clone();
+    menu = menu.item(act("Open", "run-open", move |s| open(s, open_it.clone())));
+    if let Some(JobSpec::Run(spec)) = task.map(|(j, _, _)| &j.spec) {
+        let spec = spec.clone();
+        menu = menu.item(act("Run again…", "run-again", move |s| run_sheet::open_again(s, &spec)));
+    } else if let Some(r) = row_.and_then(RunRow::summary)
+        && let Some(env) = library_folder(s, &r.environment).filter(|x| x.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())).map(|x| x.name.clone())
+    {
+        let model = r.model.clone();
+        menu = menu.item(act("Run again…", "run-again", move |s| {
+            run_sheet::open(s, Some(&env));
+            if !model.is_empty() {
+                s.run_sheet.models = vec![crate::ui::model_picker::ModelChoice::new(model.as_str())];
+            }
+        }));
     }
-    let del = file.to_owned();
-    Some(menu.separator().item(copy("Copy log file name", "run-copy-file", file)).separator().item(act("Delete…", "run-delete", move |s| s.runs.deleting = Some(del.clone())).danger(true)))
+    if let Some(id) = row_.and_then(RunRow::summary).and_then(|r| r.chat.as_ref()).and_then(Value::as_str) {
+        let id = id.to_owned();
+        menu = menu.item(act("Open its chat", "run-chat", move |s| {
+            s.enter(Screen::Chat);
+            chat::select(s, &id)
+        }));
+    }
+    menu = menu.separator();
+    if let Some((j, _, _)) = task {
+        if !j.command.is_empty() {
+            menu = menu.item(copy("Copy command", "run-copy-command", j.command.clone()));
+        }
+        menu = menu.item(copy("Copy job ID", "run-copy-job", j.id.clone()));
+    }
+    if let Some(file) = &run.log {
+        menu = menu.item(copy("Copy log file name", "run-copy-file", file.clone()));
+    }
+    // Cancel stops the whole plan, so only a run still going offers it; one that has ended offers its log's Delete.
+    if let Some((j, _, _)) = task.filter(|_| going) {
+        let job = j.id.clone();
+        menu = menu.separator().item(act(&jobs::cancel_label(j), "run-cancel", move |s| jobs::cancel(s, job.clone())).danger(true));
+    } else if let Some(file) = run.log.clone().filter(|_| !going && row_.is_some()) {
+        menu = menu.separator().item(act("Delete…", "run-delete", move |s| s.runs.deleting = Some(file.clone())).danger(true));
+    }
+    Some(menu)
 }
 
 /// Deletes the log the confirmation is for, closing it if it's open.
@@ -686,7 +740,7 @@ pub fn delete(s: &mut State) {
         move |b| b.run_delete(&gone),
         move |s, _, r| match r {
             Ok(()) => {
-                if s.runs.open.as_deref() == Some(file.as_str()) {
+                if page_log(s) == Some(file.as_str()) {
                     close(s);
                 }
                 s.runs.rows.retain(|r| r.file() != file);
@@ -762,9 +816,10 @@ pub fn groups(samples: &[SampleView]) -> Vec<(String, Option<&SampleView>, Optio
 }
 
 fn detail(s: &State, k: &Kit) -> El {
-    let live = live_task(s);
-    let going = live.is_some_and(|(j, i, _)| j.task_going(i));
-    let file = s.runs.open.clone();
+    let page = s.runs.page.as_ref();
+    let live = page.and_then(|r| task_of(s, r));
+    let going = page.is_some_and(|r| going(s, r));
+    let file = page.and_then(|r| r.log.clone());
     let here = match (&s.runs.detail, live) {
         (Some(Ok(d)), _) if !going => {
             let r = &d.summary;
@@ -898,11 +953,10 @@ fn live_cards(k: &Kit, j: &JobInfo, t: &RunTask) -> El {
 /// (Show) with Copy, so the samples stay at the top. The box holds about fourteen lines and
 /// scrolls; a long run keeps its newest 10,000.
 fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
-    // The log holds the followed job's output: until this run's is followed again (on coming back
-    // to Runs), it isn't this run's to show.
-    let ours = s.jobs.selected.as_deref() == Some(j.id.as_str());
+    // The page follows its own run's output, so what it holds is this run's.
+    let ours = s.runs.output.job.as_deref() == Some(j.id.as_str());
     let open = (going || s.runs.output_open) && ours;
-    let n = if ours { s.jobs.log.line_count() } else { 0 };
+    let n = if ours { s.runs.output.log.line_count() } else { 0 };
     let mut line = row().key("run-output-head").w_full().gap(10.0).items_center().child(text("Output").font(k.ty.ui_medium).color(k.c.text_base));
     if !going {
         line = line.child(ui::faint(k, format!("{n} {}", if n == 1 { "line" } else { "lines" })));
@@ -913,7 +967,7 @@ fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
     line = line.child(ui::spacer());
     if !going {
         if open {
-            line = line.child(Button::new("Copy").variant(ButtonVariant::Ghost).on_press(|s: &mut State, tx: &mut Tx| tx.copy(s.jobs.log.plain_text())).build(k).key("run-output-copy"));
+            line = line.child(Button::new("Copy").variant(ButtonVariant::Ghost).on_press(|s: &mut State, tx: &mut Tx| tx.copy(s.runs.output.log.plain_text())).build(k).key("run-output-copy"));
         }
         line = line.child(
             Button::new(if open { "Hide ▾" } else { "Show ▸" }).variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.runs.output_open = !s.runs.output_open).build(k).key("run-output-toggle"),
@@ -921,7 +975,9 @@ fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
     }
     let mut c = col().key("run-output").w_full().radius(k.radius.md).border(1.0, k.c.border_weak).fill(k.c.bg_base).clip_rounded(k.radius.md).child(line.px(12.0).py(6.0));
     if open {
-        c = c.child(rule(k)).child(col().key("run-output-log").w_full().h(300.0).child(LogView::new(|s: &State| &s.jobs.log).stick_bottom(true).line_numbers(true).build(s, k).grow(1.0).min_h(0.0)));
+        c = c
+            .child(rule(k))
+            .child(col().key("run-output-log").w_full().h(300.0).child(LogView::new(|s: &State| &s.runs.output.log).stick_bottom(true).line_numbers(true).build(s, k).grow(1.0).min_h(0.0)));
     }
     c
 }

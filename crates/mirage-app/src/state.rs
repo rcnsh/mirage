@@ -235,20 +235,19 @@ pub struct ConnectionsScreen {
 
 pub struct RunsScreen {
     pub rows: Vec<RunRow>,
-    /// What the list shows, in order: the runs going on top, then the logs that pass the filter.
-    pub visible: Vec<crate::screens::runs::Listed>,
+    /// What the list shows, in order: the runs going on top, then the finished ones the filter passes.
+    pub list: Vec<crate::screens::runs::Run>,
     pub different_only: bool,
     /// Every run, evals only, or chats only.
     pub filter: crate::screens::runs::Filter,
     pub table: TableState,
     pub error: Option<String>,
     pub loading: bool,
-    /// The log open, by file name.
-    pub open: Option<String>,
-    /// The run job and its task the open page follows (a run this session started), by job id
-    /// and the task's place: set for a run going, whose log may not exist yet, and for a finished
-    /// one whose job is still listed, for its output and command.
-    pub live: Option<(String, usize)>,
+    /// The run whose page is open: a log, a run this session started (before its log exists too),
+    /// or both, kept current as jobs and logs are listed again.
+    pub page: Option<crate::screens::runs::Run>,
+    /// The output of the open page's run, followed for this page alone.
+    pub output: Followed,
     /// The finished page's output is unfolded.
     pub output_open: bool,
     pub detail: Option<Result<RunDetail, String>>,
@@ -312,8 +311,9 @@ pub struct LibraryScreen {
     pub previewing: bool,
     pub diff: DiffState,
     pub action_message: Option<Result<String, String>>,
-    /// The recording whose output shows under its line on the environment.
-    pub output_job: Option<String>,
+    /// The recording whose output shows under its line on the environment, followed for this screen
+    /// alone: its job is the recording shown, none when its output is folded.
+    pub output: Followed,
 }
 
 /// The Run sheet's form: what `mirage run` takes.
@@ -340,18 +340,31 @@ pub struct RunSheet {
     pub session: Generation,
 }
 
-/// The app's jobs, and the output of the one a screen follows (a run's page, a recording on its
-/// environment): no screen of their own.
+/// The app's jobs: no screen of their own.
 pub struct JobsScreen {
     pub jobs: Vec<JobInfo>,
     pub jobs_error: Option<String>,
+}
+
+/// One job's output as one screen follows it (a run on its page, a recording on its environment):
+/// each screen follows its own, so one never shows, or stops, another's.
+pub struct Followed {
     /// The job whose output `log` holds.
-    pub selected: Option<String>,
+    pub job: Option<String>,
     pub log: AnsiLog,
-    pub log_next: u64,
+    /// The number of the next line due: a reconnect replays what is already here.
+    pub next: u64,
     pub stream: StreamState,
-    pub stream_gen: Arc<AtomicU64>,
+    /// Moves on with each job followed, so a stream nobody watches lands nowhere.
+    pub generation: Arc<AtomicU64>,
+    /// The job as it ended, once its stream says so.
     pub ended: Option<JobInfo>,
+}
+
+impl Default for Followed {
+    fn default() -> Self {
+        Followed { job: None, log: AnsiLog::with_max_lines(crate::backend::jobs::MAX_LINES), next: 0, stream: StreamState::Idle, generation: Arc::new(AtomicU64::new(0)), ended: None }
+    }
 }
 
 impl State {
@@ -451,14 +464,14 @@ impl State {
             },
             runs: RunsScreen {
                 rows: Vec::new(),
-                visible: Vec::new(),
+                list: Vec::new(),
                 different_only: false,
                 filter: Default::default(),
                 table: TableState::new(),
                 error: None,
                 loading: false,
-                open: None,
-                live: None,
+                page: None,
+                output: Followed::default(),
                 output_open: false,
                 detail: None,
                 read: 0,
@@ -496,7 +509,7 @@ impl State {
                 previewing: false,
                 diff: DiffState::new(Vec::new()),
                 action_message: None,
-                output_job: None,
+                output: Followed::default(),
             },
             run_sheet: RunSheet {
                 open: false,
@@ -513,16 +526,7 @@ impl State {
                 starting: false,
                 session: Generation::default(),
             },
-            jobs: JobsScreen {
-                jobs_error: None,
-                jobs: Vec::new(),
-                selected: None,
-                log: AnsiLog::with_max_lines(crate::backend::jobs::MAX_LINES),
-                log_next: 0,
-                stream: StreamState::Idle,
-                stream_gen: Arc::new(AtomicU64::new(0)),
-                ended: None,
-            },
+            jobs: JobsScreen { jobs_error: None, jobs: Vec::new() },
             settings: SettingsScreen::new(&settings),
             models: Models::default(),
         };
@@ -658,20 +662,12 @@ impl State {
             Screen::Runs => {
                 crate::screens::runs::load(self);
                 crate::screens::jobs::load_jobs(self);
-                // The page left open follows its run's output again: another screen may have
-                // followed another job's meanwhile.
-                if let Some((job, _)) = self.runs.live.clone() {
-                    crate::screens::jobs::follow(self, &job);
-                }
             }
             Screen::Environments => {
                 self.load_environments();
                 // Its runs, for the line that says how often an eval ran; its recordings and previews.
                 crate::screens::runs::load(self);
                 crate::screens::jobs::load_jobs(self);
-                if let Some(job) = self.library.output_job.clone() {
-                    crate::screens::jobs::follow(self, &job);
-                }
                 if let Some(name) = self.library.selected.clone() {
                     crate::screens::environments::open(self, &name);
                 }

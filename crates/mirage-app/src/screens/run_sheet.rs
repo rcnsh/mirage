@@ -486,14 +486,15 @@ mod tests {
         assert!(!s.run_sheet.starting);
         assert_eq!(s.screen, crate::state::Screen::Chat, "no jump to Runs");
         assert_eq!(s.jobs.jobs.first().map(|j| j.id.as_str()), Some("j1"), "the run still shows on Runs");
-        assert!(s.runs.visible.iter().any(|l| matches!(l, crate::screens::runs::Listed::Task { job, .. } if job == "j1")));
+        assert!(s.runs.list.iter().any(|r| r.job.as_ref().is_some_and(|(job, _)| job == "j1")));
 
         let now = s.run_sheet.session;
         s.run_sheet.starting = true;
         started(&mut s, &mut Tx::default(), now, Ok(run("j2")));
         assert!(!s.run_sheet.open);
         assert_eq!(s.screen, crate::state::Screen::Runs);
-        assert_eq!(s.runs.live, Some(("j2".to_owned(), 0)), "the run's page opens");
+        assert_eq!(s.runs.page.as_ref().and_then(|r| r.job.clone()), Some(("j2".to_owned(), 0)), "the run's page opens");
+        assert_eq!(s.runs.output.job.as_deref(), Some("j2"), "and follows its output");
     }
 
     #[test]

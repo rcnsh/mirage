@@ -404,7 +404,7 @@ fn a_new_log_folder_leaves_an_unsaved_edit_alone() {
 #[test]
 fn the_default_log_folder_typed_out_keeps_the_open_run() {
     let (mut app, dir, _lib) = environments_app((1280.0, 800.0));
-    app.act(|s| s.runs.open = Some("a-run.eval".into()));
+    app.act(|s| mirage_app::screens::runs::open_log(s, "a-run.eval"));
     assert_eq!(app.rt.state.settings.saved.folders.logs, "", "the log folder is the default one");
     let default = app.backend.folders().logs.display().to_string();
     let typed = default.clone();
@@ -414,7 +414,7 @@ fn the_default_log_folder_typed_out_keeps_the_open_run() {
     });
     app.run_all();
     assert_eq!(app.rt.state.settings.saved.folders.logs, default, "saved as typed: {:?}", app.rt.state.settings.message);
-    assert_eq!(app.rt.state.runs.open.as_deref(), Some("a-run.eval"), "the same folder closes nothing");
+    assert_eq!(mirage_app::screens::runs::page_log(&app.rt.state), Some("a-run.eval"), "the same folder closes nothing");
     assert_eq!(app.rt.state.library.selected.as_deref(), Some("recall"));
     let elsewhere = dir.path().join("elsewhere").display().to_string();
     app.act(move |s| {
@@ -422,7 +422,7 @@ fn the_default_log_folder_typed_out_keeps_the_open_run() {
         settings::apply(s);
     });
     app.run_all();
-    assert_eq!(app.rt.state.runs.open, None, "another folder closes the run it can't show");
+    assert_eq!(mirage_app::screens::runs::page_log(&app.rt.state), None, "another folder closes the run it can't show");
     assert_eq!(app.rt.state.library.selected.as_deref(), Some("recall"), "and nothing else");
 }
 
@@ -1099,7 +1099,7 @@ fn open_run_on_a_judge_result_finds_its_log_after_the_log_folder_changes() {
     app.click("judge-open-run");
     app.run_all();
     assert_eq!(app.rt.state.screen, Screen::Runs);
-    assert_eq!(app.rt.state.runs.open.as_deref(), Some(file.as_str()));
+    assert_eq!(mirage_app::screens::runs::page_log(&app.rt.state), Some(file.as_str()));
     assert!(matches!(app.rt.state.runs.detail, Some(Ok(_))), "{:?}", app.rt.state.runs.detail);
 
     let mut settings = app.backend.settings();
@@ -1577,10 +1577,10 @@ fn a_stream_whose_thread_cant_start_says_why() {
     let (bridge, _held) = Bridge::held(app.backend.clone(), move |u| sink.lock().unwrap().push(u));
     let bridge = bridge.refusing_streams("no threads left");
     let generation = Arc::new(AtomicU64::new(1));
-    bridge.follow_job("job".into(), generation.clone(), 1, |_, _| {}, |s, st| s.jobs.stream = st);
+    bridge.follow_job("job".into(), generation.clone(), 1, |_, _| {}, |s, st| s.runs.output.stream = st);
     bridge.follow_chat("chat".into(), generation, 1, |_, _, _| {}, |s, st| s.chat.stream = st);
     app.deliver();
-    for stream in [&app.rt.state.jobs.stream, &app.rt.state.chat.stream] {
+    for stream in [&app.rt.state.runs.output.stream, &app.rt.state.chat.stream] {
         assert!(matches!(stream, StreamState::Refused(why) if why.contains("no threads left")), "{stream:?}");
     }
 }
