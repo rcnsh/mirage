@@ -8,7 +8,6 @@ use std::process::Stdio;
 
 use common::{Behaviour, FakeApi, FakeOpenAi, PLANTED, Workspace, recall, run};
 use mirage_core::{SearchHit, SearchRecord, Snapshot};
-use mirage_inspect::read_eval_log;
 
 #[test]
 fn check_says_ok_with_the_page_counts() {
@@ -159,10 +158,12 @@ fn run_calls_each_model_on_its_providers_api() {
     assert!(judged.iter().all(|r| r["model"] == "claude-haiku-5-5"));
 }
 
+/// The one log in `dir`.
+#[cfg(unix)] // only the tests with fake clients read a log back
 fn log_in(dir: &std::path::Path) -> mirage_inspect::EvalLog {
     let logs: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
     assert_eq!(logs.len(), 1, "{logs:?}");
-    read_eval_log(&logs[0], true).unwrap()
+    mirage_inspect::read_eval_log(&logs[0], true).unwrap()
 }
 
 /// A run needs no API key for its judge. With no key for the judge's provider, the run is judged through the
