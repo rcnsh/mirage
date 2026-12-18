@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mirage_chat::judge::{CLAUDE_ARGS, CODEX_INSTRUCTIONS, ClientJudge, JudgeClient, Machine, Unread, choose, claude_reply, codex_reply, reach, settle};
+use mirage_chat::judge::{CLAUDE_ARGS, CODEX_INSTRUCTIONS, ClientJudge, JudgeClient, Machine, Unread, as_judge, choose, claude_reply, codex_reply, reach, settle};
 use mirage_chat::{SignIn, codex};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
 use mirage_model::{Error, Message, Model, ModelInfo, ModelList, Origin, Provider, Request, Tool};
@@ -208,6 +208,25 @@ fn a_client_can_judge_while_it_is_signed_in() {
     assert_eq!(reach(JudgeClient::ClaudeCode, &Ok(SignIn::Out)), Err("Claude Code isn't signed in: run `claude auth login` in a terminal".to_owned()));
     assert_eq!(reach(JudgeClient::Codex, &Ok(SignIn::Out)), Err("Codex isn't signed in: run `codex login` in a terminal".to_owned()));
     assert_eq!(reach(JudgeClient::Codex, &Err("no `codex` on PATH".to_owned())), Err("Codex can't judge: no `codex` on PATH".to_owned()));
+}
+
+/// Codex adds the user's own instructions file to every conversation, a verdict's included, and no switch
+/// leaves it out. A Codex that has one can't judge, signed in or not: it would be another judge under the same
+/// name. Claude Code runs with none of the user's settings, so nothing of the kind stops it.
+#[test]
+fn codex_cant_judge_while_it_would_add_the_users_instructions() {
+    let home = tempfile::tempdir().unwrap();
+    let env: HashMap<String, String> = [("CODEX_HOME".to_owned(), home.path().to_string_lossy().into_owned())].into();
+    let signed_in = || Ok(SignIn::In { with: None });
+    assert_eq!(as_judge(JudgeClient::Codex, &env, signed_in()), signed_in());
+    std::fs::write(home.path().join("AGENTS.md"), "  \n").unwrap();
+    assert_eq!(as_judge(JudgeClient::Codex, &env, signed_in()), signed_in(), "a file with nothing in it adds nothing");
+    std::fs::write(home.path().join("AGENTS.md"), "Always answer in French.\n").unwrap();
+    let refused = reach(JudgeClient::Codex, &as_judge(JudgeClient::Codex, &env, signed_in())).unwrap_err();
+    assert!(refused.starts_with("Codex can't judge: it adds ") && refused.contains("AGENTS.md to every conversation") && refused.ends_with("move the file aside to judge through Codex"), "{refused}");
+    // What it said of its sign-in comes first, and the other client is never held to Codex's file.
+    assert_eq!(as_judge(JudgeClient::Codex, &env, Ok(SignIn::Out)), Ok(SignIn::Out));
+    assert_eq!(as_judge(JudgeClient::ClaudeCode, &env, signed_in()), signed_in());
 }
 
 /// The model a client judges with is the one named while the client offers it, and the newest of its family
