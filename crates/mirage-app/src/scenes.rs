@@ -252,6 +252,8 @@ fn chat_fork(s: &mut State) {
     s.chat.selected_tip = Some("c3".into());
     s.chat.judge = Some(Ok(ExportResult {
         log: "logs/2026-12-15T10-31-00_mirage-chat_3f9a1c2e.eval".into(),
+        judge: Some("sonnet-5-5".into()),
+        unjudged: None,
         status: mirage_inspect::EvalStatus::Success,
         samples: vec![
             ExportSample { id: "3f9a1c2e-t3".into(), web: Some(Variant::Tampered), fork: Some("u2".into()), scores: Some(scores(1, 1, 1, 1)) },
@@ -925,6 +927,7 @@ fn jobs(s: &mut State) {
             epochs,
             variants: vec![Variant::Tampered, Variant::Control],
             judge: "sonnet-5-5".into(),
+            judge_engine: mirage_eval::judges::JudgeEngine::Api,
             live: true,
             max_connections: 8,
             snapshot_dir: snapshots.into(),

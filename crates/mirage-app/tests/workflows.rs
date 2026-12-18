@@ -65,6 +65,7 @@ fn offline() -> Outside {
         codex: Arc::new(|_, _, _| Arc::new(NoClient)),
         client_models: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
         client_sign_in: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
+        client_judge: Arc::new(|_, _, _| Arc::new(mirage_model::ScriptedModel::default())),
         listen: Listen::InProcess,
         credentials: rune::credentials::Credentials::memory(),
         login_item: Arc::new(MemoryLoginItem::default()),
@@ -1146,6 +1147,60 @@ impl FakeClients {
     }
 }
 
+/// The Run sheet's judge follows what the clients say while it is open. With no key for the judge's provider
+/// it asks Claude Code, then Codex; with both signed out it says nothing can judge and keeps Start off, and
+/// asks again now and then, so a sign-in made in a terminal turns Start back on without leaving the sheet.
+#[test]
+fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
+    use mirage_app::backend::SignIn;
+    use mirage_app::screens::run_sheet;
+    use mirage_app::ui::judge_pick::{self, Standing};
+    use mirage_model::Provider;
+    const WHY: &str = "no Anthropic credentials: save an Anthropic API key in Settings › Accounts";
+    let clients = FakeClients::default();
+    for client in ChatClient::ALL {
+        clients.sign_in(client, SignIn::Out);
+    }
+    let scripted: Arc<dyn mirage_model::Model> = Arc::new(mirage_model::ScriptedModel::default());
+    let models: mirage_app::backend::outside::Models = Arc::new(move |provider, _, _| match provider {
+        Provider::Anthropic => Err(WHY.to_owned()),
+        Provider::OpenAi => Ok(ModelCalls::to(scripted.clone())),
+    });
+    let mut app = App::on(Outside { models, ..clients.outside() }, Settings::default(), (1280.0, 800.0), Screen::Environments);
+    app.run_all();
+    assert_eq!(clients.sign_ins_asked(), [0, 0], "nothing asks a client before a judge turns on it");
+    let tick = |app: &mut App| {
+        app.act(|s| {
+            s.on_tick();
+        });
+        app.run_all();
+    };
+    app.act(|s| run_sheet::open(s, None));
+    app.run_all();
+    for _ in 0..3 {
+        tick(&mut app);
+    }
+    assert_eq!(clients.sign_ins_asked(), [1, 1], "each once, in turn, since the API can't judge");
+    // What the sheet's line and its Start go by.
+    let standing = |app: &App| judge_pick::standing(&app.rt.state, &app.rt.state.run_sheet.judge.choice());
+    let Standing::Cannot(refused) = standing(&app) else { panic!("{:?}", standing(&app)) };
+    assert!(refused.starts_with("nothing can judge: ") && refused.ends_with("Codex isn't signed in: run `codex login` in a terminal"), "{refused}");
+
+    // Signed in, in a terminal: the sheet hears of it on its own.
+    clients.sign_in(ChatClient::ClaudeCode, SignIn::In { with: Some("a Claude Max subscription".into()) });
+    for _ in 0..12 {
+        tick(&mut app);
+    }
+    assert_eq!(standing(&app), Standing::Judges(mirage_eval::judges::Judging { engine: mirage_eval::judges::JudgeEngine::ClaudeCode, model: "sonnet-5-5".into() }), "Start is back on");
+    let asked = clients.sign_ins_asked();
+    assert!(asked[0] >= 2, "Claude Code was asked again: {asked:?}");
+    // And once something can judge, nobody is asked any more.
+    for _ in 0..25 {
+        tick(&mut app);
+    }
+    assert_eq!(clients.sign_ins_asked(), asked);
+}
+
 /// A client is asked for its models where its list shows and by nothing else, one asking at a
 /// time: each is a run of its program, and one that hangs holds it for its whole wait.
 #[test]
@@ -1537,6 +1592,9 @@ fn a_key_read_after_the_first_model_list_makes_the_provider_callable() {
     app.act(|s| {
         s.load_all();
         mirage_app::screens::run_sheet::open(s, None);
+        // Judged on the API by name: under Automatic the sheet would ask Claude Code whether it could judge
+        // instead, which is a question of its own and not the list's.
+        s.run_sheet.judge.with = mirage_eval::judges::JudgeWith::Api;
     });
     app.run_all();
     let anthropic = |app: &App| app.rt.state.models.providers().iter().find(|p| p.provider == Provider::Anthropic).map(|p| p.list.clone());

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mirage_chat::{ClaudeCodeEngine, CodexEngine, Engine, SignIn};
+use mirage_chat::{ClaudeCodeEngine, ClientJudge, CodexEngine, Engine, SignIn};
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, Search, WebLive};
 use mirage_gateway::GatewayHandle;
@@ -121,6 +121,10 @@ pub type ClientModels = Arc<dyn Fn(ChatClient, &Path, HashMap<String, String>) -
 /// given. The client answers for itself, so no credential of its is read.
 pub type ClientSignIn = Arc<dyn Fn(ChatClient, &Path, HashMap<String, String>) -> BoxFuture<'static, Result<SignIn, String>> + Send + Sync>;
 
+/// Makes the model a client judges as (`mirage_chat::judge`): one run of the client per verdict, in its folder
+/// of mirage's home (the second argument is the home), started from the environment given.
+pub type ClientJudges = Arc<dyn Fn(ChatClient, &Path, &HashMap<String, String>) -> Arc<dyn Model> + Send + Sync>;
+
 /// How long a client that doesn't answer a question (its models, its sign-in) is waited for.
 const CLIENT_WAIT: Duration = Duration::from_secs(15);
 
@@ -217,6 +221,8 @@ pub struct Outside {
     pub client_models: ClientModels,
     /// Whether a client is signed in, for an environment.
     pub client_sign_in: ClientSignIn,
+    /// A client as a judge, for an environment.
+    pub client_judge: ClientJudges,
     /// Whether the gateway binds its ports.
     pub listen: Listen,
     /// Where the API keys are kept (service `mirage`, one account per key).
@@ -235,7 +241,7 @@ pub struct Outside {
 impl Outside {
     /// The real one, as the app runs on it: each provider's model calls to its API or the
     /// shell's endpoint for it, the live web and its searches, Claude Code and Codex through the
-    /// gateway on its ports, each of the two's own list of its models and word on its sign-in, the platform's credential store and login item, this process's environment with
+    /// gateway on its ports, each of the two's own list of its models and word on its sign-in, either as a judge, the platform's credential store and login item, this process's environment with
     /// the login shell's, and this executable.
     pub fn system() -> Outside {
         Outside {
@@ -261,6 +267,7 @@ impl Outside {
                     }
                 })
             }),
+            client_judge: Arc::new(|client, home, env| Arc::new(ClientJudge::new(client.judge(), home, env.clone()))),
             listen: Listen::Ports,
             credentials: Credentials::system(),
             login_item: Arc::new(SystemLoginItem),
@@ -383,7 +390,7 @@ mod tests {
     }
 
     /// A tripwire for the offline guarantee, as a check on the source: the usual spelling of what
-    /// makes a real client, web, Claude Code or Codex engine, either's model list or sign-in, credential store, login item or shell
+    /// makes a real client, web, Claude Code or Codex engine, either's model list, sign-in or judge, credential store, login item or shell
     /// environment appears in this file only, and of the real `Outside` in the app's `main` and
     /// the live tests only. A test (or engine code) that writes one fails here, whether or not it
     /// would have called it. It reads text, so a renamed import gets past it: it catches the slip,
@@ -392,7 +399,7 @@ mod tests {
     fn only_main_and_the_live_tests_ask_for_the_real_outside() {
         const HERE: &str = "src/backend/outside.rs";
         // Each name as it is written in code (comment lines aren't read), and the files that may write it.
-        let real: [(&str, &[&str]); 17] = [
+        let real: [(&str, &[&str]); 18] = [
             ("Outside::system(", &[HERE, "src/main.rs", "tests/live.rs"]),
             // Either provider's client: `openai::Client::new(` holds `Client::new(`, and is listed
             // by its own name too, so the list says both are meant.
@@ -408,6 +415,7 @@ mod tests {
             ("claude_code::models(", &[HERE]),
             ("codex::sign_in(", &[HERE]),
             ("claude_code::sign_in(", &[HERE]),
+            ("ClientJudge::new(", &[HERE]),
             ("Credentials::system(", &[HERE]),
             ("login_item::", &[HERE]),
             ("login_shell_env(", &[HERE, "src/shellenv.rs"]),

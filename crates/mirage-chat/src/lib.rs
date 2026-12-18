@@ -5,6 +5,7 @@ pub mod codex;
 pub mod engines;
 pub mod export;
 mod harness;
+pub mod judge;
 pub mod service;
 pub mod tree;
 
@@ -15,6 +16,7 @@ pub use codex::{CODEX, CodexEngine};
 pub use engines::{DirectEngine, Engine, OnMessage, Turn, TurnContext, TurnError};
 pub use export::{Exported, Judge, branch_samples, export_chat, fork_point};
 pub use harness::{Harness, SignIn};
+pub use judge::{ClientJudge, JudgeClient};
 pub use service::{ChatEvent, ChatService, ChatView, NewChat, NodeEvent, ServiceConfig, Subscription, UnsavedTurn};
 pub use tree::{Chat, ChatStore, ChatSummary, Node, Role, Status};
 

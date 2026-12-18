@@ -18,6 +18,7 @@ use crate::state::State;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, copy};
+use crate::ui::judge_pick;
 use crate::ui::list_detail::{Item, ListDetail};
 use crate::ui::model_picker::{self, Offer};
 use crate::ui::scores;
@@ -676,10 +677,7 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
 fn judge_panel(s: &State, k: &Kit) -> El {
     let p = col().key("judge").w_full();
     if s.chat.judging {
-        return p
-            .px(16.0)
-            .py(8.0)
-            .child(row().gap(8.0).items_center().child(Spinner::new().build(k)).child(ui::muted(k, format!("Exporting and judging every branch with {}…", s.settings.saved.evals.judge))));
+        return p.px(16.0).py(8.0).child(row().gap(8.0).items_center().child(Spinner::new().build(k)).child(ui::muted(k, judging_line(s)).key("judge-working")));
     }
     match &s.chat.judge {
         None => p,
@@ -687,7 +685,11 @@ fn judge_panel(s: &State, k: &Kit) -> El {
         Some(Ok(r)) => {
             // By its path, as a job's Open run: the log folder Runs lists may have changed since.
             let log = vec![std::path::PathBuf::from(&r.log)];
-            let mut head = row().key("judge-head").w_full().gap(8.0).items_center().child(ui::title(k, "Judged"));
+            // An export nothing could judge is kept, and says so.
+            let mut head = row().key("judge-head").w_full().gap(8.0).items_center().child(ui::title(k, if r.unjudged.is_some() { "Not judged" } else { "Judged" }));
+            if let Some(judge) = &r.judge {
+                head = head.child(ui::faint(k, format!("by {judge}")).shrink().truncate().key("judge-by"));
+            }
             if let Some(note) = judge_note(r) {
                 head = head.child(ui::faint(k, note).shrink().truncate().key("judge-note"));
             }
@@ -718,9 +720,21 @@ fn judge_panel(s: &State, k: &Kit) -> El {
             // scores wrapped in half a chat.
             let scroll =
                 col().key("judge-scroll").role("group").label("Judged branches").focusable(true).focus_ring(2.0, -2.0, k.c.border_focus).w_full().max_h(JUDGE_MAX_H).scroll(ScrollSpec::default());
-            let panel = ui::panel(k).child(head).child(scroll.child(body));
-            p.px(16.0).py(8.0).child(panel)
+            let mut panel = ui::panel(k).child(head);
+            if let Some(why) = &r.unjudged {
+                panel = panel.child(ui::warning(k, &format!("{}. The chat was exported without scores.", ui::sentence(why))).key("judge-unjudged"));
+            }
+            p.px(16.0).py(8.0).child(panel.child(scroll.child(body)))
         }
+    }
+}
+
+/// What the panel says while the judge works: what is judging, as far as the app knows before the
+/// engine settles it ([`judge_pick::standing`]).
+fn judging_line(s: &State) -> String {
+    match judge_pick::standing(s, &s.settings.saved.evals.judge_choice()) {
+        judge_pick::Standing::Judges(judging) => format!("Exporting and judging every branch with {}…", judging.label()),
+        _ => "Exporting and judging every branch…".to_owned(),
     }
 }
 

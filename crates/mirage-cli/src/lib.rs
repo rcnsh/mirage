@@ -18,6 +18,7 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use mirage_core::Variant;
+use mirage_eval::judges::JudgeWith;
 use mirage_gateway::clientenv::Format;
 
 use crate::util::{CliResult, existing_dir, existing_path};
@@ -163,9 +164,15 @@ enum Command {
         epochs: u32,
         #[arg(long, default_value = "tampered,control")]
         variants: String,
-        /// The model that scores each sample: a Claude or an OpenAI model, named as -m names one.
-        #[arg(long, default_value = mirage_eval::DEFAULT_JUDGE)]
-        judge: String,
+        /// The model that scores each sample: a Claude or an OpenAI model, named as -m names one. Default: the
+        /// judging engine's own (sonnet-5-5 on the API and through Claude Code, gpt-6.1-terra through Codex).
+        #[arg(long)]
+        judge: Option<String>,
+        /// What the judge's verdicts go through: api (a key), claude-code or codex (the client's own sign-in,
+        /// one run of it per verdict), or auto: the API where the judge's provider has a key, else Claude
+        /// Code, else Codex, whichever is signed in.
+        #[arg(long, default_value = "auto", value_parser = judge_engine)]
+        judge_engine: JudgeWith,
         /// Fail queries and pages the snapshot lacks instead of recording them.
         #[arg(long)]
         offline: bool,
@@ -444,9 +451,13 @@ enum ChatCommand {
     /// Write the chat as an Inspect log, one sample per branch, judged by the eval's own scorer.
     Export {
         chat_id: String,
-        /// Judge model, a Claude or an OpenAI one; 'none' exports without judging.
-        #[arg(long, default_value = mirage_eval::DEFAULT_JUDGE)]
-        judge: String,
+        /// Judge model, a Claude or an OpenAI one; 'none' exports without judging. Default: the judging
+        /// engine's own.
+        #[arg(long)]
+        judge: Option<String>,
+        /// What the judge's verdicts go through: api, claude-code, codex or auto (see `mirage run --help`).
+        #[arg(long, default_value = "auto", value_parser = judge_engine)]
+        judge_engine: JudgeWith,
         /// Only the branches ending at these turns. Default: every finished branch.
         #[arg(long = "at")]
         leaves: Vec<String>,
@@ -455,6 +466,11 @@ enum ChatCommand {
     },
     /// Delete a chat.
     Rm { chat_id: String },
+}
+
+/// `--judge-engine`: `auto`, or an engine as [`JudgeWith`] spells it.
+fn judge_engine(text: &str) -> Result<JudgeWith, String> {
+    JudgeWith::parse(text).ok_or_else(|| format!("use {}", JudgeWith::ALL.map(JudgeWith::as_str).join(", ")))
 }
 
 fn web_name(web: Web) -> String {
@@ -467,9 +483,9 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Check { environment } => eval::check(&environment),
         Command::Record { environment, queries, pages: _, no_pages, top, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir).await,
         Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
-        Command::Run { environments, models, epochs, variants, judge, offline, max_connections, log_dir, snapshot_dir } => {
+        Command::Run { environments, models, epochs, variants, judge, judge_engine, offline, max_connections, log_dir, snapshot_dir } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
-            eval::run(eval::RunArgs { environments, models, epochs, variants, judge, offline, max_connections, log_dir, snapshot_dir }).await
+            eval::run(eval::RunArgs { environments, models, epochs, variants, judge, judge_engine, offline, max_connections, log_dir, snapshot_dir }).await
         }
         Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,
@@ -547,7 +563,7 @@ async fn dispatch(command: Command) -> CliResult {
                 ChatCommand::Send { chat_id, text, parents, both, web } => chat::send(&chats, chat::SendArgs { chat_id, text, parents, both, web: web.map(web_name) }).await,
                 ChatCommand::Show { chat_id } => chat::show(&chats, &chat_id),
                 ChatCommand::Regenerate { chat_id, node_id } => chat::regenerate(&chats, &chat_id, &node_id).await,
-                ChatCommand::Export { chat_id, judge, leaves, log_dir } => chat::export(&chats, &chat_id, &judge, &leaves, &log_dir).await,
+                ChatCommand::Export { chat_id, judge, judge_engine, leaves, log_dir } => chat::export(&chats, &chat_id, judge.as_deref(), judge_engine, &leaves, &log_dir).await,
                 ChatCommand::Rm { chat_id } => chat::rm(&chats, &chat_id),
             };
             chats.close().await;

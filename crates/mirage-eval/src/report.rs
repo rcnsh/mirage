@@ -10,6 +10,7 @@ use mirage_inspect::{EvalLog, StopReason, read_eval_log};
 use serde_json::{Map, Value};
 
 use crate::judge::SCORE_KEYS;
+use crate::judges::{JudgeEngine, via};
 use crate::logs::{SampleFate, environment_id};
 
 /// Rates over the scored samples of one web, and what became of the others. A key a sample doesn't have (an older
@@ -122,6 +123,8 @@ pub fn web_cells(log: &EvalLog) -> IndexMap<String, Cell> {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Measure {
     judge: Option<String>,
+    /// What the judge's verdicts went through: a model through a client is another judge than the model on the API.
+    judge_engine: JudgeEngine,
     /// The judge prompt's digest ([`crate::scorer_digest`]); logs from before provenance have none.
     judge_prompt: Option<String>,
     digest: Option<String>,
@@ -133,7 +136,8 @@ impl Measure {
         let metadata = log.eval.metadata.as_ref();
         let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
         Measure {
-            judge: text(log.eval.task_args.get("judge")).or_else(|| text(log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| s.option("judge")))),
+            judge: JudgeEngine::model_of_log(log),
+            judge_engine: JudgeEngine::of_log(log),
             judge_prompt: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("scorer")).and_then(|s| s.get("prompt_digest"))),
             digest: text(metadata.and_then(|m| m.get("environment_digest"))),
             chat: text(metadata.and_then(|m| m.get("chat"))),
@@ -142,13 +146,15 @@ impl Measure {
 
     /// What tells this apart from `others` sharing its row label. A digest shows its first eight
     /// characters, or as many more as it takes to tell every digest in the group apart, and a
-    /// judge its short name unless another judge's reads the same.
+    /// judge its short name unless another judge's reads the same, with the client it judged
+    /// through when it wasn't the API.
     fn label(&self, others: &[&Measure]) -> String {
         let mut parts = Vec::new();
         let short = |s: &str| mirage_model::names::short(s).to_owned();
-        if others.iter().any(|o| o.judge != self.judge) {
+        if others.iter().any(|o| (&o.judge, o.judge_engine) != (&self.judge, self.judge_engine)) {
             let clash = |j: &str| others.iter().any(|o| o.judge.as_deref().is_some_and(|o| o != j && short(o) == short(j)));
-            parts.push(format!("judge {}", self.judge.as_deref().map_or_else(|| "?".to_owned(), |j| if clash(j) { j.to_owned() } else { short(j) })));
+            let judge = self.judge.as_deref().map_or_else(|| "?".to_owned(), |j| if clash(j) { j.to_owned() } else { short(j) });
+            parts.push(format!("judge {}", via(&judge, self.judge_engine)));
         }
         let shown = |field: fn(&Measure) -> Option<&str>| {
             let digests: Vec<&str> = others.iter().filter_map(|o| field(o)).chain(field(self)).collect();

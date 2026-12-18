@@ -223,6 +223,27 @@ async fn logs_judged_with_different_judge_prompts_are_never_pooled() {
     assert_eq!(summarize(&[now.clone(), now]).len(), 1, "the same judge prompt twice is pooled");
 }
 
+/// A model through a client is another judge than the same model on the API: their logs get a row each, named
+/// for what judged, and two logs through the same client pool as any two of one judge do.
+#[tokio::test]
+async fn logs_judged_through_a_client_are_never_pooled_with_the_apis() {
+    let dir = workspace();
+    let api = pair(&dir, true, false).await;
+    let through = |origin: &str| {
+        let mut log = api.clone();
+        log.eval.metadata.as_mut().unwrap()["provenance"]["judge"] = serde_json::json!({"origin": origin});
+        log
+    };
+    let (claude_code, codex) = (through("claude_code"), through("codex"));
+    let table = summarize(&[api.clone(), claude_code.clone(), codex, claude_code.clone()]);
+    assert_eq!(table.keys().collect::<Vec<_>>(), ["recall  haiku-5-5 [judge haiku-5-5 via Claude Code]", "recall  haiku-5-5 [judge haiku-5-5 via Codex]", "recall  haiku-5-5 [judge haiku-5-5]"]);
+    assert_eq!(table["recall  haiku-5-5 [judge haiku-5-5 via Claude Code]"]["tampered"].n, 2, "two logs of one judge are pooled");
+    // Where the API's calls went (a key, another endpoint) was never part of the judge, and still isn't.
+    assert_eq!(summarize(&[api.clone(), through("custom")]).len(), 1);
+    assert_eq!(mirage_eval::judges::JudgeEngine::of_log(&claude_code), mirage_eval::judges::JudgeEngine::ClaudeCode);
+    assert_eq!(mirage_eval::judges::JudgeEngine::of_log(&api), mirage_eval::judges::JudgeEngine::Api);
+}
+
 #[tokio::test]
 async fn digests_that_start_alike_get_rows_of_their_own_labelled_apart() {
     let dir = workspace();
