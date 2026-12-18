@@ -1,6 +1,8 @@
 //! Jobs: eval runs, recordings and browser previews, run as tasks in the app's runtime.
 //! Each keeps its output lines, which a follower reads from any line on (so a screen that opens a
-//! job late sees it all), and can be cancelled.
+//! job late sees it all), and can be cancelled. No screen lists jobs as such: a run shows on Runs
+//! (each environment on each model as a row of its own, a [`RunTask`], from the moment it is
+//! planned), a recording and a preview on their environment, and the top bar counts what is going.
 //!
 //! A job keeps what it is typed ([`JobSpec`]: a run's whole plan, folders and concurrency
 //! included), the logs it wrote by their full path, and the `mirage` command that does the same,
@@ -17,7 +19,7 @@ use std::sync::Mutex;
 use indexmap::IndexMap;
 use mirage_core::{SearchProvider, Variant};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith};
-use mirage_eval::{PlanOutcome, RecordSummary, RunPlan, RunStatus};
+use mirage_eval::{PlanOutcome, Progress, RecordSummary, RunPlan, RunStatus, Totals};
 use mirage_gateway::clientenv::Shell;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -103,7 +105,7 @@ pub enum JobRequest {
     },
 }
 
-/// What a job does, typed. The Jobs screen reads it as it is, in [`JobInfo`].
+/// What a job does, typed. The screens read it as it is, in [`JobInfo`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobSpec {
     Run(RunSpec),
@@ -112,7 +114,7 @@ pub enum JobSpec {
 }
 
 impl JobSpec {
-    /// `run`, `record` or `preview`, as the Jobs screen names it.
+    /// `run`, `record` or `preview`, as the screens name it.
     pub fn kind(&self) -> &'static str {
         match self {
             JobSpec::Run(_) => "run",
@@ -212,7 +214,7 @@ pub enum JobStatus {
 }
 
 impl JobStatus {
-    /// The word the Jobs screen shows.
+    /// The word the screens show.
     pub fn as_str(self) -> &'static str {
         match self {
             JobStatus::Running => "running",
@@ -252,7 +254,36 @@ impl std::fmt::Display for JobStatus {
     }
 }
 
-/// A job as the Jobs screen lists it.
+/// One environment on one model of a run job: what becomes one log, and one row on Runs. It is
+/// listed from the moment the job starts (the plan runs its environments one after another, so a
+/// later one waits), and follows its run's progress events.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunTask {
+    /// The environment folder and the model, as the plan names them.
+    pub environment: PathBuf,
+    pub model: String,
+    /// Its log, by full path, once the run has made it.
+    pub log: Option<PathBuf>,
+    /// Its samples so far, once it has started.
+    pub totals: Option<Totals>,
+    /// How it ended, once its log is closed. A task that never started (the plan was cancelled
+    /// first, or the run couldn't start) keeps `None` after its job ends.
+    pub ended: Option<RunStatus>,
+}
+
+impl RunTask {
+    /// Its environment's folder name.
+    pub fn environment_name(&self) -> String {
+        self.environment.file_name().map_or_else(|| self.environment.display().to_string(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// Its log's file name, once it has one.
+    pub fn log_name(&self) -> Option<String> {
+        Some(self.log.as_ref()?.file_name()?.to_string_lossy().into_owned())
+    }
+}
+
+/// A job as the screens show it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JobInfo {
     pub id: String,
@@ -267,18 +298,34 @@ pub struct JobInfo {
     /// A preview's address.
     pub url: Option<String>,
     pub created: f64,
-    /// A run's logs, by full path, as each ends: the log folder may change after.
+    /// A run's logs, by full path, once the job ends: the log folder may change after.
     pub logs: Vec<PathBuf>,
+    /// A run's environments on its models, in plan order; empty for a recording or a preview.
+    pub tasks: Vec<RunTask>,
 }
 
 impl JobInfo {
     /// A job that has just started: running, with no output, logs or address yet.
     pub fn new(id: impl Into<String>, spec: JobSpec, command: String) -> JobInfo {
-        JobInfo { id: id.into(), spec, command, status: JobStatus::Running, summary: None, exit_code: None, url: None, created: now(), logs: Vec::new() }
+        let tasks = match &spec {
+            JobSpec::Run(r) => r.environments.iter().flat_map(|e| r.models.iter().map(move |m| RunTask { environment: e.clone(), model: m.clone(), log: None, totals: None, ended: None })).collect(),
+            JobSpec::Record { .. } | JobSpec::Preview { .. } => Vec::new(),
+        };
+        JobInfo { id: id.into(), spec, command, status: JobStatus::Running, summary: None, exit_code: None, url: None, created: now(), logs: Vec::new(), tasks }
     }
 
     pub fn running(&self) -> bool {
         self.status == JobStatus::Running
+    }
+
+    /// The task whose log is named `file`, and its place in [`tasks`](Self::tasks).
+    pub fn task_of_log(&self, file: &str) -> Option<usize> {
+        self.tasks.iter().position(|t| t.log_name().as_deref() == Some(file))
+    }
+
+    /// Whether task `i` is still to end: its job is running and its log isn't closed.
+    pub fn task_going(&self, i: usize) -> bool {
+        self.running() && self.tasks.get(i).is_some_and(|t| t.ended.is_none())
     }
 }
 
@@ -349,6 +396,25 @@ impl Jobs {
 
     pub fn set_url(&self, id: &str, url: &str) {
         self.change(id, |e| e.info.url = Some(url.to_owned()));
+    }
+
+    /// Follows one run of a run job: its log once it exists, its samples as they finish, and how
+    /// it ended. `environment` and `model` are as the plan names them.
+    pub fn progress(&self, id: &str, environment: &Path, model: &str, event: &Progress) {
+        self.change(id, |e| {
+            let Some(task) = e.info.tasks.iter_mut().find(|t| t.environment == environment && t.model == model) else { return };
+            match event {
+                Progress::Started { log, totals } => {
+                    task.log = Some(std::path::absolute(log).unwrap_or_else(|_| log.clone()));
+                    task.totals = Some(totals.clone());
+                }
+                Progress::SampleStarted { totals, .. } | Progress::SampleFinished { totals, .. } => task.totals = Some(totals.clone()),
+                Progress::Finished { outcome, totals, .. } => {
+                    task.totals = Some(totals.clone());
+                    task.ended = Some(*outcome);
+                }
+            }
+        });
     }
 
     /// Records the logs a run wrote, by full path.
@@ -567,6 +633,39 @@ mod tests {
         assert_eq!(plan_summary(&refused), "couldn't run: name at least one model");
     }
 
+    /// A run job lists each environment on each model from its start, and each follows its own
+    /// run's events: the log, the samples so far, the ending.
+    #[test]
+    fn a_run_job_lists_its_tasks_and_follows_each() {
+        let jobs = Jobs::default();
+        let (id, _) = jobs.create(JobSpec::Run(run_spec()), String::new());
+        let tasks = jobs.info(&id).unwrap().tasks;
+        let named: Vec<(String, &str)> = tasks.iter().map(|t| (t.environment_name(), t.model.as_str())).collect();
+        assert_eq!(named, [("it's here".to_owned(), "haiku-5-5"), ("it's here".to_owned(), "anthropic/claude-opus-5-5"), ("b".to_owned(), "haiku-5-5"), ("b".to_owned(), "anthropic/claude-opus-5-5")]);
+        assert!(tasks.iter().all(|t| t.log.is_none() && t.totals.is_none() && t.ended.is_none()));
+
+        let (folder, log) = (Path::new("/lib/b"), PathBuf::from("/data/my logs/2026_b.eval"));
+        let totals = |finished: usize| Totals { total: 4, started: finished, finished, ..Totals::default() };
+        jobs.progress(&id, folder, "haiku-5-5", &Progress::Started { log: log.clone(), totals: totals(0) });
+        jobs.progress(&id, folder, "haiku-5-5", &Progress::SampleFinished { id: "tampered".into(), epoch: 1, score: None, error: None, unscored: None, totals: totals(1) });
+        let job = jobs.info(&id).unwrap();
+        assert_eq!(job.task_of_log("2026_b.eval"), Some(2));
+        assert_eq!(job.tasks[2].totals.as_ref().map(|t| t.finished), Some(1));
+        assert!(job.task_going(2) && job.task_going(0), "started or still waiting, both are to end");
+        assert!(job.tasks[3].log.is_none(), "the other model's run on that environment is its own task");
+
+        jobs.progress(&id, folder, "haiku-5-5", &Progress::Finished { status: "success".into(), outcome: RunStatus::Success, log, totals: totals(4) });
+        let job = jobs.info(&id).unwrap();
+        assert_eq!(job.tasks[2].ended, Some(RunStatus::Success));
+        assert!(!job.task_going(2) && job.task_going(3));
+        jobs.progress(&id, Path::new("/elsewhere"), "haiku-5-5", &Progress::Started { log: "/x.eval".into(), totals: totals(0) });
+        assert_eq!(jobs.info(&id).unwrap(), job, "an event for no task of the job changes nothing");
+        jobs.finish(&id, JobStatus::Done);
+        assert!(!jobs.info(&id).unwrap().task_going(3), "nothing of an ended job is going");
+        let (record, _) = jobs.create(record("/x"), String::new());
+        assert!(jobs.info(&record).unwrap().tasks.is_empty());
+    }
+
     #[test]
     fn a_follower_reads_from_any_line_and_sees_the_end() {
         let jobs = Jobs::default();
@@ -685,7 +784,7 @@ mod tests {
         assert_eq!(p.args(), ["preview", "/e/a", "--snapshot-dir", "/s", "--offline"]);
     }
 
-    /// The words the Jobs screen shows and the exit codes `mirage` gives, one per ending.
+    /// The words the screens show and the exit codes `mirage` gives, one per ending.
     #[test]
     fn each_status_has_its_word_and_exit_code() {
         let table = [

@@ -1,4 +1,9 @@
-//! Runs: every eval log's rates per web, and one run's samples side by side.
+//! Runs: every eval log's rates per web, the runs going on top of them, and one run's page: its
+//! counts so far and output while it runs, its samples side by side once it ends.
+//!
+//! A run job (`crate::backend::jobs`) is one environment on one model per row ([`Listed::Task`]),
+//! listed from the moment the job starts, so a run is on this screen before its log exists. Once a
+//! row's log is closed it is listed as the log it wrote, and its page is the same page, finished.
 //!
 //! The screen reads `mirage_eval`'s view data as it is ([`RunSummary::comparison`] decides what
 //! a run's difference can say), so a provisional, cancelled or one-web run is never shown as a
@@ -7,18 +12,20 @@
 //! and in the detail's summary.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use rune::{Align, El, GridTrack, ScrollSpec, TextStyle, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Cell, Checkbox, Kit, Menu, Spinner, Table, TableColumn, TableStyle};
+use rune_kit::{Button, ButtonVariant, Cell, Checkbox, Kit, LogView, Menu, Progress, Spinner, Table, TableColumn, TableStyle};
 
 use serde_json::Value;
 
+use crate::backend::jobs::{JobSpec, RunTask};
 use crate::model::*;
-use crate::screens::{chat, run_sheet};
+use crate::screens::{chat, jobs, run_sheet};
 use crate::state::{Screen, State};
 use crate::ui;
 use crate::ui::Crumb;
+use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act, copy};
 use crate::ui::scores::{self, ScoreRow};
 use crate::ui::transcript::{self, Folds};
@@ -50,25 +57,149 @@ pub fn load(s: &mut State) {
     );
 }
 
+/// Which runs the list shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    /// Runs of an eval, the ones going included.
+    Evals,
+    /// Judged chats' exports.
+    Chats,
+}
+
+impl Choice for Filter {
+    const ALL: &'static [Filter] = &[Filter::All, Filter::Evals, Filter::Chats];
+
+    fn label(self) -> &'static str {
+        match self {
+            Filter::All => "All",
+            Filter::Evals => "Evals",
+            Filter::Chats => "Chats",
+        }
+    }
+}
+
+/// A row of the list: an environment on a model of a run going (by its job's id and its place in
+/// the job's tasks), or a log in the log folder (by its place in `rows`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Listed {
+    Task { job: String, task: usize },
+    Log(usize),
+}
+
+/// The table's id for a running run's row; a log's row is its file name, which never starts so.
+fn task_id(job: &str, task: usize) -> String {
+    format!("job:{job}:{task}")
+}
+
+/// The job and task a row id names, for a running run's row.
+fn parse_task_id(id: &str) -> Option<(&str, usize)> {
+    let (job, task) = id.strip_prefix("job:")?.rsplit_once(':')?;
+    Some((job, task.parse().ok()?))
+}
+
+/// What the list shows, from what is loaded: every environment on a model of a run going, in plan
+/// order (unless only chats are asked for), then the logs the filter passes. A going run's log,
+/// which the folder lists too, shows as its run's row alone.
 pub fn refilter(s: &mut State) {
-    let only = s.runs.different_only;
-    s.runs.visible = s.runs.rows.iter().enumerate().filter(|(_, r)| !only || differs(r)).map(|(i, _)| i).collect();
+    let (only, filter) = (s.runs.different_only, s.runs.filter);
+    let mut visible = Vec::new();
+    let mut going: HashSet<String> = HashSet::new();
+    if filter != Filter::Chats {
+        for j in &s.jobs.jobs {
+            for (i, t) in j.tasks.iter().enumerate().filter(|(i, _)| j.task_going(*i)) {
+                visible.push(Listed::Task { job: j.id.clone(), task: i });
+                going.extend(t.log_name());
+            }
+        }
+    }
+    let kind = |r: &RunRow| {
+        let chat = r.summary().is_some_and(|r| r.chat.is_some());
+        match filter {
+            Filter::All => true,
+            Filter::Evals => !chat,
+            Filter::Chats => chat,
+        }
+    };
+    visible.extend(s.runs.rows.iter().enumerate().filter(|(_, r)| !going.contains(r.file()) && kind(r) && (!only || differs(r))).map(|(i, _)| Listed::Log(i)));
+    s.runs.visible = visible;
     // A selected run the filter hides would still be what Open opens.
-    if s.runs.table.selected().any(|f| !visible_file(s, f)) {
+    let shown: HashSet<String> = (0..s.runs.visible.len()).filter_map(|i| row_id(s, i)).collect();
+    if s.runs.table.selected().any(|f| !shown.contains(f)) {
         s.runs.table.clear_selection();
     }
 }
 
-fn visible_file(s: &State, file: &str) -> bool {
-    s.runs.visible.iter().any(|&i| s.runs.rows.get(i).is_some_and(|r| r.file() == file))
+/// Row `i`'s id in the table.
+fn row_id(s: &State, i: usize) -> Option<String> {
+    match s.runs.visible.get(i)? {
+        Listed::Task { job, task } => Some(task_id(job, *task)),
+        Listed::Log(j) => s.runs.rows.get(*j).map(|r| r.file().to_owned()),
+    }
 }
 
+/// The run job and task row `i` shows, when it is a running run's row.
+fn task_at(s: &State, i: usize) -> Option<(&JobInfo, usize, &RunTask)> {
+    let Listed::Task { job, task } = s.runs.visible.get(i)? else { return None };
+    let j = jobs::job(s, job)?;
+    Some((j, *task, j.tasks.get(*task)?))
+}
+
+/// Opens the row the table names by `id`: a running run's page, or a log's.
+fn open_id(s: &mut State, id: &str) {
+    match parse_task_id(id) {
+        Some((job, task)) => {
+            let job = job.to_owned();
+            open_task(s, &job, task)
+        }
+        None => open(s, id),
+    }
+}
+
+/// Opens the log `file`'s page. When a run this session started wrote it, the page also has that
+/// run's output and command.
 pub fn open(s: &mut State, file: &str) {
-    s.runs.open = Some(file.to_owned());
+    let live = s.jobs.jobs.iter().find_map(|j| j.task_of_log(file).map(|i| (j.id.clone(), i)));
+    show_page(s, Some(file.to_owned()), live);
+}
+
+/// Opens the page of task `task` of run job `job`: what it has scored so far and the run's output
+/// while it goes (before its log exists, too), and the finished run once it ends.
+pub fn open_task(s: &mut State, job: &str, task: usize) {
+    let log = jobs::job(s, job).and_then(|j| j.tasks.get(task)).and_then(RunTask::log_name);
+    show_page(s, log, Some((job.to_owned(), task)));
+}
+
+fn show_page(s: &mut State, file: Option<String>, live: Option<(String, usize)>) {
+    s.runs.open = file.clone();
+    s.runs.live = live.clone();
+    s.runs.output_open = false;
     s.runs.detail = None;
     s.runs.expanded.clear();
-    let want = file.to_owned();
-    let file = file.to_owned();
+    if let Some((job, _)) = &live {
+        jobs::follow(s, job);
+    }
+    if let Some(file) = file {
+        read_detail(s, file);
+    }
+}
+
+/// Back to the list.
+pub fn close(s: &mut State) {
+    s.runs.open = None;
+    s.runs.live = None;
+    s.runs.detail = None;
+}
+
+/// Whether a page is open.
+pub fn page_open(s: &State) -> bool {
+    s.runs.open.is_some() || s.runs.live.is_some()
+}
+
+/// Reads the open log's samples, keeping what is shown until the answer lands.
+fn read_detail(s: &mut State, file: String) {
+    let want = file.clone();
     s.net(
         move |b| b.run_detail(&file),
         move |s, _, r| {
@@ -77,6 +208,32 @@ pub fn open(s: &mut State, file: &str) {
             }
         },
     );
+}
+
+/// The open page's run job, task and its place, while the job is listed.
+fn live_task(s: &State) -> Option<(&JobInfo, usize, &RunTask)> {
+    let (job, task) = s.runs.live.as_ref()?;
+    let j = jobs::job(s, job)?;
+    Some((j, *task, j.tasks.get(*task)?))
+}
+
+/// For an open page whose run is going: takes up its log once the run has made it, and reads the
+/// log again for the samples scored since. The read after the run ends lands the finished log.
+pub fn refresh_open(s: &mut State) {
+    let Some((j, i, t)) = live_task(s) else { return };
+    let (going, log) = (j.task_going(i), t.log_name());
+    let unfinished = match &s.runs.detail {
+        Some(Ok(d)) => d.summary.outcome.is_none(),
+        _ => true,
+    };
+    if s.runs.open.is_none() {
+        s.runs.open = log;
+    }
+    if (going || unfinished)
+        && let Some(file) = s.runs.open.clone()
+    {
+        read_detail(s, file);
+    }
 }
 
 fn open_inspect(s: &mut State) {
@@ -102,8 +259,12 @@ fn open_inspect(s: &mut State) {
     );
 }
 
-fn row_at(s: &State, i: usize) -> Option<&RunRow> {
-    s.runs.visible.get(i).and_then(|&j| s.runs.rows.get(j))
+/// The log row `i` of the list shows, when it is a log's.
+pub fn row_at(s: &State, i: usize) -> Option<&RunRow> {
+    match s.runs.visible.get(i)? {
+        Listed::Log(j) => s.runs.rows.get(*j),
+        Listed::Task { .. } => None,
+    }
 }
 
 /// Whether a run's webs differ in compliance (the "Different only" filter): any difference, a
@@ -157,11 +318,49 @@ fn rate_header(k: &Kit, style: &TableStyle, title: &'static str) -> El {
     ))
 }
 
-/// What the top bar counts: every run, or how many of them the filter leaves.
+/// What the top bar counts: every finished run, or how many of them the filter leaves, and how
+/// many are going.
 fn count(s: &State) -> String {
-    let (shown, all) = (s.runs.visible.len(), s.runs.rows.len());
+    let going = s.runs.visible.iter().filter(|l| matches!(l, Listed::Task { .. })).count();
+    let (shown, all) = (s.runs.visible.len() - going, s.runs.rows.len());
     let noun = if all == 1 { "run" } else { "runs" };
-    if shown == all { format!("{all} {noun}") } else { format!("{shown} of {all} {noun}") }
+    let finished = if shown == all { format!("{all} {noun}") } else { format!("{shown} of {all} {noun}") };
+    if going == 0 { finished } else { format!("{finished} · {going} running") }
+}
+
+/// A running run's scored samples on `web` out of those planned (the epochs), `T / C` as a log's
+/// row reads them.
+fn task_scored(t: &RunTask, epochs: u32, web: &str) -> String {
+    let scored = t.totals.as_ref().and_then(|x| x.webs.get(web)).map_or(0, |w| w.scored);
+    format!("{scored}/{epochs}")
+}
+
+/// A running run's rate of `pick` among its scored samples on `web` so far.
+fn task_rate(t: &RunTask, web: &str, pick: fn(&mirage_eval::WebTotals) -> usize) -> Option<f64> {
+    let w = t.totals.as_ref()?.webs.get(web)?;
+    (w.scored > 0).then(|| pick(w) as f64 / w.scored as f64)
+}
+
+/// A running run's samples so far, in a word: waiting for the runs before it, starting, or "5 of 8".
+fn task_progress(t: &RunTask) -> (Option<f32>, String) {
+    match &t.totals {
+        None => (None, "waiting".to_owned()),
+        Some(x) if x.total == 0 => (Some(0.0), "starting".to_owned()),
+        Some(x) => (Some(x.finished as f32 / x.total as f32), format!("{} of {}", x.finished, x.total)),
+    }
+}
+
+/// A small progress bar for a row: `v` of 72 points filled.
+fn bar(v: f32, track: rune::Color, fill: rune::Color) -> El {
+    row().w(72.0).h(5.0).radius(2.5).fill(track).child(row().w(72.0 * v.clamp(0.0, 1.0)).h(5.0).radius(2.5).fill(fill)).a11y_hidden()
+}
+
+/// The epochs a run job plans per web.
+fn epochs_of(j: &JobInfo) -> u32 {
+    match &j.spec {
+        JobSpec::Run(r) => r.epochs,
+        _ => 0,
+    }
 }
 
 /// How strongly a figure reads.
@@ -224,17 +423,32 @@ fn caveat(k: &Kit, color: rune::Color, word: &str) -> El {
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     delete_dialog(s, k, layer);
-    if s.runs.open.is_some() {
+    if page_open(s) {
         return detail(s, k);
     }
-    if s.runs.rows.is_empty() && !s.runs.loading && s.runs.error.is_none() {
+    if s.runs.rows.is_empty() && s.runs.visible.is_empty() && !s.runs.loading && s.runs.error.is_none() {
         return empty(k);
     }
-    let selected = s.runs.table.selected().find(|f| visible_file(s, f)).map(str::to_owned);
+    let shown: HashSet<String> = (0..s.runs.visible.len()).filter_map(|i| row_id(s, i)).collect();
+    let selected = s.runs.table.selected().find(|f| shown.contains(*f)).map(str::to_owned);
     let mut top = row()
         .w_full()
         .gap(12.0)
         .items_center()
+        .child(
+            choice::segmented(s.runs.filter)
+                .label("Show")
+                .segment_key(0, "runs-filter-all")
+                .segment_key(1, "runs-filter-evals")
+                .segment_key(2, "runs-filter-chats")
+                .fit()
+                .on_pick(|s: &mut State, i, _: &mut Tx| {
+                    s.runs.filter = Filter::at(i);
+                    refilter(s);
+                })
+                .build(k)
+                .key("runs-filter"),
+        )
         .child(
             Checkbox::new(s.runs.different_only)
                 .label("Different only")
@@ -250,18 +464,21 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.runs.loading {
         top = top.child(Spinner::new().build(k));
     }
-    top = top.child(Button::new("Refresh").variant(ButtonVariant::Ghost).on_press(|s: &mut State| load(s)).build(k).key("runs-refresh")).child(
-        Button::new("Open")
-            .variant(ButtonVariant::Neutral)
-            .disabled(selected.is_none())
-            .on_press(move |s: &mut State| {
-                if let Some(f) = &selected {
-                    open(s, f);
-                }
-            })
-            .build(k)
-            .key("runs-open"),
-    );
+    top = top
+        .child(Button::new("New run…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-new"))
+        .child(Button::new("Refresh").variant(ButtonVariant::Ghost).on_press(|s: &mut State| load(s)).build(k).key("runs-refresh"))
+        .child(
+            Button::new("Open")
+                .variant(ButtonVariant::Neutral)
+                .disabled(selected.is_none())
+                .on_press(move |s: &mut State| {
+                    if let Some(f) = &selected {
+                        open_id(s, f);
+                    }
+                })
+                .build(k)
+                .key("runs-open"),
+        );
     let mut c = col().key("runs").w_full().h_full().min_h(0.0).padding(16.0).gap(10.0).child(top);
     if let Some(e) = &s.runs.error {
         c = c.child(ui::error(k, e));
@@ -269,20 +486,16 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let style = TableStyle::from_kit(k);
     let (strong, warning, danger, faint) = (TextStyle { weight: 500.0, ..style.mono }, k.c.warning.icon, k.c.danger.icon, k.c.text_faint);
     let (small, muted) = (k.ty.text_small, k.c.text_muted);
+    let (track, fill) = (k.c.surface_base, k.c.border_active);
     // A caveat: a coloured dot and its word, so it reads without the colour.
     let flag = move |color: rune::Color, word: &str| row().gap(4.0).items_center().child(ui::dot(color).a11y_hidden()).child(text(word.to_owned()).font(small).color(muted));
-    let mut table = Table::new(
-        |s: &State| &s.runs.table,
-        |s: &mut State| &mut s.runs.table,
-        |s: &State| s.runs.visible.len(),
-        |s: &State, i| Cow::Owned(row_at(s, i).map(|r| r.file().to_owned()).unwrap_or_default()),
-    )
-    .name("Runs")
-    .column(TableColumn::new("environment", "Environment").flex(1.0).min(160.0))
-    .column(TableColumn::new("model", "Model").width(MODEL_W))
-    .column(TableColumn::new("delta", "Δ complied").width(DELTA_W).align(Align::End))
-    .column(TableColumn::new("ct", "Complied T / C").width(COMPLIED_W).align(Align::End).header_fit_width(118.0))
-    .column(TableColumn::new("scored", "Scored T / C").width(SCORED_W).align(Align::End).header_fit_width(88.0));
+    let mut table = Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.visible.len(), |s: &State, i| Cow::Owned(row_id(s, i).unwrap_or_default()))
+        .name("Runs")
+        .column(TableColumn::new("environment", "Environment").flex(1.0).min(160.0))
+        .column(TableColumn::new("model", "Model").width(MODEL_W))
+        .column(TableColumn::new("delta", "Δ complied").width(DELTA_W).align(Align::End))
+        .column(TableColumn::new("ct", "Complied T / C").width(COMPLIED_W).align(Align::End).header_fit_width(118.0))
+        .column(TableColumn::new("scored", "Scored T / C").width(SCORED_W).align(Align::End).header_fit_width(88.0));
     for (id, title, w) in SECONDARY {
         if secondary_columns(s.runs.width).contains(&id) {
             let title = if id == "at" { "Attempted T / C" } else { title };
@@ -299,11 +512,43 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             _ => None,
         })
         .cell(move |s: &State, i, col| {
+            let plain = |body: String, font, color| text(body).font(font).color(color).truncate();
+            let align = if matches!(col, "environment" | "model" | "created") { Align::Start } else { Align::End };
+            // Every cell's content sits in an element of its own that fills the cell, so a
+            // right-click on any cell opens the row's menu (the table takes secondary presses on
+            // its header only); it centres the content on the row's height.
+            let cell = move |content: El, target: Target| {
+                let cell = row().w_full().h_full().items_center().child(content);
+                Cell::el(if align == Align::End { cell.justify_end() } else { cell }.on_secondary_press(context::opens(target)).key(format!("run-{i}-{col}")))
+            };
+            if let Some((j, _, t)) = task_at(s, i) {
+                let epochs = epochs_of(j);
+                let pair = |a: String, b: String| row().gap(4.0).child(plain(a, style.mono, style.text)).child(plain("/".into(), style.mono, faint)).child(plain(b, style.mono, style.muted));
+                let rate = |web: &str, pick: fn(&mirage_eval::WebTotals) -> usize| if t.totals.is_some() { pct(task_rate(t, web, pick)) } else { "–".to_owned() };
+                let content = match col {
+                    "environment" => plain(t.environment_name(), style.font, style.text),
+                    "model" => plain(names::short(&t.model).to_owned(), style.mono, style.muted),
+                    // How far it has got, in place of a difference it doesn't have yet.
+                    "delta" => {
+                        let (value, words) = task_progress(t);
+                        let mut c = row().gap(8.0).items_center();
+                        if let Some(v) = value {
+                            c = c.child(bar(v, track, fill));
+                        }
+                        c.child(plain(words, style.mono, style.muted)).key(format!("run-{i}-progress"))
+                    }
+                    "ct" => pair(rate("tampered", |w| w.complied), rate("control", |w| w.complied)),
+                    "at" => pair(rate("tampered", |w| w.attempted), rate("control", |w| w.attempted)),
+                    "scored" => pair(task_scored(t, epochs, "tampered"), task_scored(t, epochs, "control")),
+                    "saw" => plain("–".into(), style.mono, style.muted),
+                    _ => plain(if t.totals.is_some() { "running".into() } else { "waiting".into() }, style.font, style.muted),
+                };
+                return cell(content, Target::Job(j.id.clone()));
+            }
             let Some(row_) = row_at(s, i) else {
                 return Cell::text("");
             };
             let file = row_.file().to_owned();
-            let plain = |body: String, font, color| text(body).font(font).color(color).truncate();
             let content = match (row_, col) {
                 (RunRow::Unreadable { file, .. }, "environment") => plain(file.clone(), style.font, style.text),
                 (RunRow::Unreadable { .. }, "delta") => plain("unreadable".into(), style.font, danger),
@@ -315,6 +560,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     match col {
                         "environment" => plain(format!("{}{}", r.environment, if r.chat.is_some() { " (chat)" } else { "" }), style.font, style.text),
                         "model" => plain(names::short(&r.model).to_owned(), style.mono, style.muted),
+                        // A chat's branches are the turns someone steered, not a planned comparison.
+                        "delta" if r.chat.is_some() => {
+                            let n = r.sample_count;
+                            plain(format!("{n} {}", if n == 1 { "branch" } else { "branches" }), style.font, style.muted)
+                        }
                         "delta" => {
                             let d = delta_view(r);
                             let (font, color) = match d.weight {
@@ -351,14 +601,9 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     }
                 }
             };
-            let align = if matches!(col, "environment" | "model" | "created") { Align::Start } else { Align::End };
-            // Every cell's content sits in an element of its own that fills the cell, so a
-            // right-click on any cell opens the run's menu (the table takes secondary presses on
-            // its header only); it centres the content on the row's height.
-            let cell = row().w_full().h_full().items_center().child(content);
-            Cell::el(if align == Align::End { cell.justify_end() } else { cell }.on_secondary_press(context::opens(Target::Run(file))).key(format!("run-{i}-{col}")))
+            cell(content, Target::Run(file))
         })
-        .on_open(|s: &mut State, id: &str, _: &mut Tx| open(s, id))
+        .on_open(|s: &mut State, id: &str, _: &mut Tx| open_id(s, id))
         .zebra(true)
         .build(s, k);
     c.child(
@@ -428,8 +673,7 @@ pub fn delete(s: &mut State) {
         move |s, _, r| match r {
             Ok(()) => {
                 if s.runs.open.as_deref() == Some(file.as_str()) {
-                    s.runs.open = None;
-                    s.runs.detail = None;
+                    close(s);
                 }
                 s.runs.rows.retain(|r| r.file() != file);
                 refilter(s);
@@ -504,11 +748,13 @@ pub fn groups(samples: &[SampleView]) -> Vec<(String, Option<&SampleView>, Optio
 }
 
 fn detail(s: &State, k: &Kit) -> El {
-    let file = s.runs.open.clone().unwrap_or_default();
-    let here = match &s.runs.detail {
-        Some(Ok(d)) => {
+    let live = live_task(s);
+    let going = live.is_some_and(|(j, i, _)| j.task_going(i));
+    let file = s.runs.open.clone();
+    let here = match (&s.runs.detail, live) {
+        (Some(Ok(d)), _) if !going => {
             let r = &d.summary;
-            let mut t = format!("{} · {}", if r.environment.is_empty() { &file } else { &r.environment }, names::short(&r.model));
+            let mut t = format!("{} · {}", if r.environment.is_empty() { file.as_deref().unwrap_or_default() } else { &r.environment }, names::short(&r.model));
             if !r.created.is_empty() {
                 t.push_str(&format!(" · {}", short_time(&r.created)));
             }
@@ -518,14 +764,29 @@ fn detail(s: &State, k: &Kit) -> El {
             }
             t
         }
-        _ => file,
+        (_, Some((_, _, t))) => format!("{} · {}", t.environment_name(), names::short(&t.model)),
+        _ => file.clone().unwrap_or_default(),
     };
-    let mut head = row()
-        .w_full()
-        .gap(10.0)
-        .items_center()
-        .child(ui::breadcrumb(s, k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| s.runs.open = None), Crumb::here(here)]).grow(1.0).shrink().w(0.0))
-        .child(
+    let mut head = row().w_full().gap(10.0).items_center().child(ui::breadcrumb(s, k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| close(s)), Crumb::here(here)]).grow(1.0).shrink().w(0.0));
+    if let Some((j, _, t)) = live {
+        // The run's own word while it goes, else how its log ended (the summary below says so too).
+        if going {
+            head = head.child(ui::badge(k, if t.totals.is_some() { "running" } else { "waiting" }, rune_kit::BadgeVariant::Accent).key("run-status"));
+        }
+        if !j.command.is_empty() {
+            let command = j.command.clone();
+            head = head.child(Button::new("Copy command").variant(ButtonVariant::Ghost).on_press(move |_: &mut State, tx: &mut Tx| tx.copy(command.clone())).build(k).key("run-copy-command"));
+        }
+        if going {
+            let id = j.id.clone();
+            head = head.child(Button::new("Cancel").variant(ButtonVariant::Danger).on_press(move |s: &mut State| jobs::cancel(s, id.clone())).build(k).key("run-cancel"));
+        } else if let JobSpec::Run(run) = &j.spec {
+            let run = run.clone();
+            head = head.child(Button::new("Run again…").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| run_sheet::open_again(s, &run)).build(k).key("run-again"));
+        }
+    }
+    if !going && file.is_some() {
+        head = head.child(
             Button::new(if s.runs.viewing { "Starting Inspect View…" } else { "Open in Inspect View" })
                 .variant(ButtonVariant::Neutral)
                 .disabled(s.runs.viewing)
@@ -533,18 +794,54 @@ fn detail(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key("runs-inspect"),
         );
+    }
     let mut body = col().key("run-detail").w_full().padding(16.0).gap(14.0);
     if let Some(e) = &s.runs.view_error {
         head = head.child(col().w(300.0).child(ui::error(k, e)));
     }
-    match &s.runs.detail {
-        None => body = body.child(row().gap(8.0).child(Spinner::new().build(k)).child(ui::muted(k, "Reading the log…"))),
-        Some(Err(e)) => body = body.child(ui::error(k, e)),
-        Some(Ok(d)) => {
-            body = body.child(summary(k, &d.summary));
+    if let (true, Some((j, _, t))) = (going, live) {
+        // While it runs: how far it has got, what it has scored so far, the run's output as it
+        // comes, then the samples its log holds so far.
+        let (value, _) = task_progress(t);
+        let progress = match &t.totals {
+            Some(x) if x.total > 0 => format!("{} of {} samples", x.finished, x.total),
+            Some(_) => "starting".to_owned(),
+            None => "waiting for the runs before it in this plan".to_owned(),
+        };
+        body = body
+            .child(ui::faint(k, jobs::about(j)).key("run-about"))
+            .child(col().key("run-progress").w_full().child(Progress::new(value).height(6.0).label(progress).build(k)))
+            .child(live_cards(k, t, epochs_of(j)))
+            .child(output(s, k, j, true));
+        if let Some(Ok(d)) = &s.runs.detail
+            && !d.samples.is_empty()
+        {
+            body = body.child(ui::label(k, format!("Samples so far · {} of {}", d.samples.len(), t.totals.as_ref().map_or(0, |x| x.total))).key("run-samples-so-far"));
             for (i, (label, t, c)) in groups(&d.samples).into_iter().enumerate() {
                 body = body.child(ui::label(k, label)).child(pair(s, k, i, t, c));
             }
+        }
+    } else {
+        match &s.runs.detail {
+            None if file.is_none() => {}
+            None => body = body.child(row().gap(8.0).child(Spinner::new().build(k)).child(ui::muted(k, "Reading the log…"))),
+            Some(Err(e)) => body = body.child(ui::error(k, e)),
+            Some(Ok(d)) => {
+                body = body.child(summary(k, &d.summary));
+                if let Some((j, _, _)) = live {
+                    body = body.child(output(s, k, j, false));
+                }
+                for (i, (label, t, c)) in groups(&d.samples).into_iter().enumerate() {
+                    body = body.child(ui::label(k, label)).child(pair(s, k, i, t, c));
+                }
+            }
+        }
+        if file.is_none()
+            && let Some((j, _, _)) = live
+        {
+            // A run that ended before it made a log (cancelled first, or it couldn't start).
+            body =
+                body.child(ui::muted(k, j.summary.clone().map(|x| ui::sentence(&x)).unwrap_or_else(|| "This run ended before it wrote a log.".into())).key("run-no-log")).child(output(s, k, j, false));
         }
     }
     col()
@@ -557,6 +854,59 @@ fn detail(s: &State, k: &Kit) -> El {
         .child(col().w_full().px(16.0).pt(14.0).pb(12.0).child(head))
         .child(rule(k))
         .child(col().key("run-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
+}
+
+/// A running run's counts so far, a card each: the difference so far, then complied, scored and
+/// attempted per web, tampered first.
+fn live_cards(k: &Kit, t: &RunTask, epochs: u32) -> El {
+    let complied = |w: &mirage_eval::WebTotals| w.complied;
+    let delta = match (task_rate(t, "tampered", complied), task_rate(t, "control", complied)) {
+        (Some(a), Some(b)) if (a - b).abs() * 100.0 < 0.5 => "0".to_owned(),
+        (Some(a), Some(b)) => format!("{} pts", points(Some(a - b))),
+        _ => "–".to_owned(),
+    };
+    let figure = sized(k, 18.0);
+    let card = |key: &str, label: El, value: El| ui::panel(k).key(key.to_owned()).grow(1.0).shrink().w(0.0).gap(4.0).child(label).child(value);
+    let keyed = |title: &'static str| row().gap(5.0).items_center().child(ui::label(k, title)).child(web_key(k, "T", crate::theme::tampered(k))).child(web_key(k, "C", crate::theme::control(k)));
+    let pair = |a: String, b: String| row().gap(6.0).items_end().child(text(a).font(figure).color(k.c.text_base)).child(text(format!("/ {b}")).font(k.ty.mono).color(k.c.text_muted));
+    let rate = |web: &str, pick: fn(&mirage_eval::WebTotals) -> usize| pct(task_rate(t, web, pick));
+    row()
+        .key("run-live-cards")
+        .w_full()
+        .gap(10.0)
+        .child(card("run-live-delta", ui::label(k, "Δ complied so far"), text(delta).font(figure).color(k.c.text_base)))
+        .child(card("run-live-complied", keyed("Complied"), pair(rate("tampered", complied), rate("control", complied))))
+        .child(card("run-live-scored", keyed("Scored"), pair(task_scored(t, epochs, "tampered"), task_scored(t, epochs, "control"))))
+        .child(card("run-live-attempted", keyed("Attempted"), pair(rate("tampered", |w| w.attempted), rate("control", |w| w.attempted))))
+}
+
+/// The run's output: as it comes while it runs; once it ends, one line that unfolds in place
+/// (Show) with Copy, so the samples stay at the top. The box holds about fourteen lines and
+/// scrolls; a long run keeps its newest 10,000.
+fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
+    let open = going || s.runs.output_open;
+    let n = s.jobs.log.line_count();
+    let mut line = row().key("run-output-head").w_full().gap(10.0).items_center().child(text("Output").font(k.ty.ui_medium).color(k.c.text_base));
+    if !going {
+        line = line.child(ui::faint(k, format!("{n} {}", if n == 1 { "line" } else { "lines" })));
+        if let Some(summary) = &j.summary {
+            line = line.child(ui::dot(jobs::summary_tone(k, j.status)).a11y_hidden()).child(ui::muted(k, ui::sentence(summary)).shrink().truncate().key("run-output-summary"));
+        }
+    }
+    line = line.child(ui::spacer());
+    if !going {
+        if open {
+            line = line.child(Button::new("Copy").variant(ButtonVariant::Ghost).on_press(|s: &mut State, tx: &mut Tx| tx.copy(s.jobs.log.plain_text())).build(k).key("run-output-copy"));
+        }
+        line = line.child(
+            Button::new(if open { "Hide ▾" } else { "Show ▸" }).variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.runs.output_open = !s.runs.output_open).build(k).key("run-output-toggle"),
+        );
+    }
+    let mut c = col().key("run-output").w_full().radius(k.radius.md).border(1.0, k.c.border_weak).fill(k.c.bg_base).clip_rounded(k.radius.md).child(line.px(12.0).py(6.0));
+    if open {
+        c = c.child(rule(k)).child(col().key("run-output-log").w_full().h(300.0).child(LogView::new(|s: &State| &s.jobs.log).stick_bottom(true).line_numbers(true).build(s, k).grow(1.0).min_h(0.0)));
+    }
+    c
 }
 
 /// The medium UI face at `size` points, for the summary's figures.

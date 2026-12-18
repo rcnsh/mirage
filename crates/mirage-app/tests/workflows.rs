@@ -1572,7 +1572,7 @@ fn a_turn_that_couldnt_be_saved_says_so() {
 fn a_stream_whose_thread_cant_start_says_why() {
     use mirage_app::bridge::StreamState;
     use std::sync::atomic::AtomicU64;
-    let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Jobs);
+    let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Runs);
     let sink = app.inbox.clone();
     let (bridge, _held) = Bridge::held(app.backend.clone(), move |u| sink.lock().unwrap().push(u));
     let bridge = bridge.refusing_streams("no threads left");

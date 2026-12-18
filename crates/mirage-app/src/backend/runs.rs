@@ -1,5 +1,5 @@
 //! Runs and the other jobs (a recording, a preview of a web), and the logs they write, as the
-//! Runs and Jobs screens read them.
+//! screens read them.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use mirage_chat::EngineSubject;
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
 use mirage_eval::judges::JudgeEngine;
-use mirage_eval::{ClientSubject, EvalDeps, RecordOptions, RecordSummary, RunPlan, Runs, format_table, run_plan, summarize};
+use mirage_eval::{ClientSubject, EvalDeps, PlanProgress, RecordOptions, RecordSummary, RunPlan, Runs, format_table, run_plan_watched, summarize};
 use mirage_gateway::clientenv::Shell;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -188,7 +188,10 @@ impl Backend {
             deps.provenance.insert("search".into(), serde_json::to_value(search.provider()).unwrap_or(Value::Null));
         }
         let (lines, job) = (jobs.clone(), id.to_owned());
-        let outcome = run_plan(&run, deps, cancel, Arc::new(move |line| lines.line(&job, line))).await;
+        // Each run's events as they are, beside the lines: its row on Runs follows them.
+        let (watching, watched) = (jobs.clone(), id.to_owned());
+        let watch = Arc::new(move |p: PlanProgress<'_>| watching.progress(&watched, p.environment, p.model, p.event));
+        let outcome = run_plan_watched(&run, deps, cancel, Arc::new(move |line| lines.line(&job, line)), Some(watch)).await;
         if !outcome.logs.is_empty() {
             jobs.line(id, "");
             jobs.line(id, format_table(&summarize(&outcome.logs)));

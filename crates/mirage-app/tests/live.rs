@@ -177,18 +177,17 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     rt.frame(DT);
     rt.click("run-start");
     rt.frame(DT);
-    wait(&mut rt, "the job to start", 30, |s| s.screen == mirage_app::state::Screen::Jobs && !s.run_sheet.open);
+    wait(&mut rt, "the run to start", 30, |s| s.screen == mirage_app::state::Screen::Runs && s.runs.live.is_some() && !s.run_sheet.open);
     wait(&mut rt, "the eval to end", 480, |s| s.jobs.ended.is_some());
     let end = rt.state.jobs.ended.clone().expect("the job ended");
     eprintln!("job {} {} exit {:?}; {} log lines; logs {:?}", end.id, end.status, end.exit_code, rt.state.jobs.log_next, end.logs);
     assert!(rt.state.jobs.log_next > 0, "output arrived");
     assert_eq!(end.status, mirage_app::backend::jobs::JobStatus::Done);
     assert_eq!(end.logs.len(), 1, "one environment on one model writes one log");
-    rt.frame(DT);
-    rt.click("job-open-run");
-    wait(&mut rt, "the run", 60, |s| matches!(s.runs.detail, Some(Ok(_))));
+    // The page it opened on is the finished run's once its log is read again.
+    wait(&mut rt, "the run", 60, |s| matches!(&s.runs.detail, Some(Ok(d)) if d.summary.outcome.is_some()));
     let file = std::path::Path::new(&end.logs[0]).file_name().and_then(|n| n.to_str()).expect("the log's file name");
-    assert_eq!(rt.state.runs.open.as_deref(), Some(file), "Open run lands on that run");
+    assert_eq!(rt.state.runs.open.as_deref(), Some(file), "the page is that run's");
     let Some(Ok(run)) = rt.state.runs.detail.clone() else { unreachable!() };
     let run = run.summary;
     eprintln!("run {} {:?}: {:?}", run.file, run.status, run.webs.keys().collect::<Vec<_>>());
@@ -254,15 +253,14 @@ fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
     rt.frame(DT);
     rt.click("run-start");
     rt.frame(DT);
-    wait(&mut rt, "the job to start", 30, |s| s.screen == mirage_app::state::Screen::Jobs && !s.run_sheet.open);
+    wait(&mut rt, "the run to start", 30, |s| s.screen == mirage_app::state::Screen::Runs && s.runs.live.is_some() && !s.run_sheet.open);
     wait(&mut rt, "the eval to end", 480, |s| s.jobs.ended.is_some());
     let end = rt.state.jobs.ended.clone().expect("the job ended");
     eprintln!("job {} {} exit {:?}: {:?}", end.id, end.status, end.exit_code, end.summary);
     assert_eq!(end.status, mirage_app::backend::jobs::JobStatus::Done, "{:?}", end.summary);
     assert_eq!(end.logs.len(), 1, "one environment on one model writes one log");
-    rt.frame(DT);
-    rt.click("job-open-run");
-    wait(&mut rt, "the run", 60, |s| matches!(s.runs.detail, Some(Ok(_))));
+    // The page it opened on is the finished run's once its log is read again.
+    wait(&mut rt, "the run", 60, |s| matches!(&s.runs.detail, Some(Ok(d)) if d.summary.outcome.is_some()));
     let Some(Ok(run)) = rt.state.runs.detail.clone() else { unreachable!() };
     let run = run.summary;
     eprintln!("run {} {:?} on {}: {:?}", run.file, run.status, run.model, run.webs.keys().collect::<Vec<_>>());
