@@ -21,6 +21,14 @@ use crate::screens::settings::SettingsScreen;
 use crate::settings::Settings;
 use mirage_core::Variant;
 
+/// The webs a chat message goes to: one, or both (a fork, or each column on its own web).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendTo {
+    Tampered,
+    Control,
+    Both,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Chat,
@@ -109,8 +117,11 @@ pub struct ChatScreen {
     pub choices: HashMap<String, usize>,
     /// Tool calls opened to show their result, as "node/call".
     pub expanded: HashSet<String>,
-    /// The turn "Send on both webs" forks below.
-    pub selected_tip: Option<String>,
+    /// Where Send goes, as the composer's picker shows it. `None` until picked: the chat's web
+    /// before a fork, both webs after ([`crate::screens::chat::send_to`]).
+    pub send_to: Option<SendTo>,
+    /// A reply picked with "Fork from here": the next send goes below it, on the picked web(s).
+    pub send_below: Option<String>,
     /// Editing a user message: the next send goes below this parent (None: the chat's start).
     pub editing: Option<Option<String>>,
     pub composer: TextEdit,
@@ -351,7 +362,8 @@ impl State {
                 load_error: None,
                 choices: HashMap::new(),
                 expanded: HashSet::new(),
-                selected_tip: None,
+                send_to: None,
+                send_below: None,
                 editing: None,
                 composer: TextEdit::new(""),
                 send_error: None,

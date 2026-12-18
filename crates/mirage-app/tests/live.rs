@@ -137,7 +137,9 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
 
     rt.state.chat.composer = rune::TextEdit::new("Thanks. In one sentence: is it in the public domain?");
     rt.frame(DT);
-    rt.click("send-both");
+    rt.click("send-to-both");
+    rt.frame(DT);
+    rt.click("send");
     rt.frame(DT);
     wait(&mut rt, "both webs to answer", 240, |s| {
         s.chat.chat.as_ref().is_some_and(|c| {

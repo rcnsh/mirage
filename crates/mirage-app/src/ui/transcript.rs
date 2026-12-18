@@ -66,12 +66,12 @@ pub struct Entry {
     pub footer: Vec<El>,
     /// Still being written: the last text streams and a call without a result spins.
     pub running: bool,
-    /// Drawn with a focus border (the turn "Send on both webs" forks below).
+    /// Drawn with a focus border (the reply the next message goes below, from Fork from here).
     pub selected: bool,
     pub on_press: Option<TxHandler>,
     /// What a right-click on the card opens a menu on ([`super::context`]).
     pub menu: Option<super::context::Target>,
-    /// What a screen reader calls a pressable card (without it: the speaker and the start of
+    /// What a screen reader calls a card it can focus (without it: the speaker and the start of
     /// its text).
     pub label: Option<String>,
 }
@@ -161,11 +161,13 @@ pub fn entry(k: &Kit, e: Entry, folds: Folds) -> El {
     }
     let mut card = col().key(format!("turn-{}", e.key)).w_full().padding(12.0).gap(8.0).radius(k.radius.md);
     card = if you { card.fill(k.c.layer_02) } else { card.fill(k.c.bg_base).border(1.0, if e.selected { k.c.border_focus } else { k.c.border_weak }) };
+    if e.on_press.is_some() || e.menu.is_some() {
+        // A card with a press or a menu is a Tab stop (the Menu key opens its menu), named by what
+        // it is and marked when selected. A list item, not a button: it holds buttons of its own.
+        card = card.role("listitem").checked(e.selected).focusable(true).focus_ring(2.0, -2.0, k.c.border_focus).focus_ring_radius(k.radius.md).label(label);
+    }
     if let Some(h) = e.on_press {
-        // A pressable card is a Tab stop (Return or Space presses it; the Menu key opens its
-        // menu), named by what it is and marked when selected. A list item, not a button: it
-        // holds buttons of its own.
-        card = card.on_press(h).role("listitem").checked(e.selected).focusable(true).press_on_return().focus_ring(2.0, -2.0, k.c.border_focus).focus_ring_radius(k.radius.md).label(label);
+        card = card.on_press(h).press_on_return(); // Return or Space presses it
     }
     if let Some(t) = e.menu {
         card = card.on_secondary_press(super::context::opens(t));

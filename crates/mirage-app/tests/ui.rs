@@ -1393,7 +1393,8 @@ fn right_clicking_a_chat_turn_or_its_tool_call_opens_the_right_menu() {
     assert_items(&rt, &["menu-message-select", "menu-message-copy-id"]);
     rt.click("menu-message-select");
     rt.frame(DT);
-    assert_eq!(rt.state.chat.selected_tip.as_deref(), Some("t2"));
+    assert_eq!(rt.state.chat.send_below.as_deref(), Some("t2"));
+    assert_eq!(rt.state.chat.send_to, Some(mirage_app::state::SendTo::Both), "Fork from here forks");
 }
 
 fn run_spec(environments: &[&str], models: &[&str]) -> mirage_app::backend::jobs::RunSpec {

@@ -249,7 +249,6 @@ fn chat_fork(s: &mut State) {
     s.chat.chat = Some(forked_chat());
     s.chat.stream = StreamState::Live;
     s.chat.expanded.insert("t2/f1".into());
-    s.chat.selected_tip = Some("c3".into());
     s.chat.judge = Some(Ok(ExportResult {
         log: "logs/2026-12-15T10-31-00_mirage-chat_3f9a1c2e.eval".into(),
         judge: Some("sonnet-5-5".into()),

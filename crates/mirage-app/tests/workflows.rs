@@ -960,7 +960,7 @@ fn turn(id: &str, parent: Option<&str>, role: &str, web: Option<&str>, created: 
     mirage_app::model::Node { id: id.into(), parent: parent.map(Into::into), role, web: web.map(Into::into), status: mirage_chat::Status::Done, created, ..Default::default() }
 }
 
-/// A chat on one web, two replies deep, with the first reply picked to fork from.
+/// A chat on one web, two replies deep.
 fn one_branch(s: &mut State) {
     let mut nodes = std::collections::BTreeMap::new();
     for (i, (id, parent, role)) in [("u1", None, "user"), ("a1", Some("u1"), "assistant"), ("u2", Some("a1"), "user"), ("a2", Some("u2"), "assistant")].into_iter().enumerate() {
@@ -971,7 +971,6 @@ fn one_branch(s: &mut State) {
     }
     s.chat.chat = Some(mirage_app::model::Chat { id: "c1".into(), web: "tampered".into(), nodes, ..Default::default() });
     s.chat.selected = Some("c1".into());
-    s.chat.selected_tip = Some("a1".into());
 }
 
 fn cut(rt: &Runtime<State>, key: &str) -> bool {
@@ -979,28 +978,69 @@ fn cut(rt: &Runtime<State>, key: &str) -> bool {
 }
 
 #[test]
-fn the_composer_names_where_each_button_sends() {
-    let rt = scene("chat-empty", (1280.0, 800.0), one_branch);
-    // Picking an earlier reply moves the fork, not the plain send, and the line says both.
-    assert_eq!(chat::targets(&rt.state, true), Ok(vec![Some("a1".to_owned())]));
-    assert_eq!(chat::targets(&rt.state, false), Ok(vec![Some("a2".to_owned())]));
-    let line = chat::composer_line(&rt.state);
-    assert!(line.contains("Send: below a2 (tampered)") && line.contains("Both\u{a0}webs: below a1 (tampered)"), "{line}");
+fn the_web_picker_says_where_send_goes() {
+    use mirage_app::state::SendTo;
+    let both = || Some(vec!["tampered".to_owned(), "control".to_owned()]);
+    let mut rt = scene("chat-empty", (1280.0, 800.0), one_branch);
+    // One branch: the picker starts on its web, and the other web or both go below the same tip.
+    assert_eq!(chat::send_to(&rt.state), SendTo::Tampered);
+    assert_eq!(chat::targets(&rt.state), Ok((vec![Some("a2".to_owned())], Some(vec!["tampered".to_owned()]))));
+    rt.click("send-to-control");
+    rt.frame(DT);
+    assert_eq!(chat::targets(&rt.state), Ok((vec![Some("a2".to_owned())], Some(vec!["control".to_owned()]))));
+    rt.click("send-to-both");
+    rt.frame(DT);
+    assert_eq!(chat::targets(&rt.state), Ok((vec![Some("a2".to_owned())], both())), "both webs forks the tip");
+    // Fork from here on an earlier reply: the next message goes below it, and Clear undoes that.
+    let mut rt = scene("chat-empty", (1280.0, 800.0), |s| {
+        one_branch(s);
+        s.chat.send_below = Some("a1".into());
+        s.chat.send_to = Some(SendTo::Both);
+    });
+    assert_eq!(chat::targets(&rt.state), Ok((vec![Some("a1".to_owned())], both())));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("send-below")), "the composer names it");
+    rt.click("send-below-clear");
+    rt.frame(DT);
+    assert_eq!(chat::targets(&rt.state), Ok((vec![Some("a2".to_owned())], Some(vec!["tampered".to_owned()]))), "Clear undoes the Both webs it picked");
 
-    // Forked: each tip with its web, at the smallest window without cutting the line.
-    let rt = scene("chat-fork", (900.0, 560.0), |s| s.chat.chat.as_mut().unwrap().nodes.get_mut("t3b").unwrap().status = mirage_chat::Status::Done);
-    let line = chat::composer_line(&rt.state);
-    assert!(line.contains("t3b (tampered) and c3 (control)") && line.contains("Both\u{a0}webs: below c3 (control)"), "{line}");
-    assert!(!cut(&rt, "composer-target"), "the line wraps at 900x560 rather than cut off");
+    // Edit says where the message goes, so it replaces a pin.
+    let mut rt = scene("chat-empty", (1280.0, 2400.0), |s| {
+        one_branch(s);
+        s.chat.send_below = Some("a1".into());
+        s.chat.send_to = Some(SendTo::Both);
+    });
+    rt.click("edit-u2");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.send_below, None);
+    assert_eq!(chat::targets(&rt.state), Ok((vec![Some("a1".to_owned())], Some(vec!["tampered".to_owned()]))));
 
-    // A branch still running: the line stays at two lines, so the composer keeps its room.
-    let rt = scene("chat-fork", (900.0, 560.0), |_| {});
-    let line = chat::composer_line(&rt.state);
-    assert!(line.starts_with("Send: waits for the running branch"), "{line}");
-    assert!(!cut(&rt, "composer-target"));
-    let one = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("send")).unwrap().rect[3];
-    let target = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("composer-target")).unwrap().rect[3];
-    assert!(target <= 2.0 * one, "the line is {target} tall beside a {one}-point button: more than two lines");
+    // A pin ‹ › hides is refused rather than sent somewhere else.
+    let rt = scene("chat-fork", (1280.0, 800.0), |s| s.chat.send_below = Some("t3".into()));
+    assert!(chat::targets(&rt.state).unwrap_err().contains("isn't shown"));
+
+    // Forked: both webs continues each column on its own web, and one web only its column.
+    let mut rt = scene("chat-fork", (900.0, 560.0), |s| s.chat.chat.as_mut().unwrap().nodes.get_mut("t3b").unwrap().status = mirage_chat::Status::Done);
+    assert_eq!(chat::send_to(&rt.state), SendTo::Both);
+    assert_eq!(chat::targets(&rt.state), Ok((vec![Some("t3b".to_owned()), Some("c3".to_owned())], None)));
+    rt.click("send-to-control");
+    rt.frame(DT);
+    assert_eq!(chat::targets(&rt.state), Ok((vec![Some("c3".to_owned())], Some(vec!["control".to_owned()]))));
+    assert!(!cut(&rt, "send-to"), "the picker reads whole at 900x560");
+    // Edit picks the message's web; Stop editing goes back to the default.
+    let mut rt = scene("chat-fork", (1280.0, 2400.0), |s| s.chat.chat.as_mut().unwrap().nodes.get_mut("t3b").unwrap().status = mirage_chat::Status::Done);
+    rt.click("edit-u3c");
+    rt.frame(DT);
+    assert_eq!(chat::send_to(&rt.state), SendTo::Control);
+    rt.click("edit-stop");
+    rt.frame(DT);
+    assert_eq!(chat::send_to(&rt.state), SendTo::Both);
+
+    // A column still running: only a send that would go below it is refused.
+    let mut rt = scene("chat-fork", (900.0, 560.0), |_| {});
+    assert!(chat::targets(&rt.state).unwrap_err().contains("still running"));
+    rt.click("send-to-control");
+    rt.frame(DT);
+    assert_eq!(chat::targets(&rt.state).map(|t| t.0), Ok(vec![Some("c3".to_owned())]));
 }
 
 #[test]
@@ -1490,7 +1530,7 @@ fn a_chat_changed_or_deleted_by_another_process_reaches_the_open_chat() {
     app.act(|s| {
         s.chat.editing = Some(Some("no-such-turn".into()));
         s.chat.composer = rune::TextEdit::new("mine");
-        chat::send(s, false);
+        chat::send(s);
     });
     let sending = app.held.len() - 1;
     app.run(sending);

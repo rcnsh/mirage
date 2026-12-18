@@ -1,4 +1,4 @@
-//! Chat: talk to a model on an environment's web, fork a turn onto both webs, and judge the branches.
+//! Chat: talk to a model on an environment's web, send each message on one web or both, and judge the branches.
 
 use std::sync::atomic::Ordering;
 
@@ -8,13 +8,13 @@ use mirage_chat::engines::{CLAUDE_CODE, DIRECT};
 use mirage_core::Variant;
 use mirage_inspect::EvalStatus;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu, Select, Spinner, TextArea, TextInput};
+use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu, SegmentedControl, Select, Spinner, TextArea, TextInput};
 
 use crate::backend::CHAT_CHANGED;
 use crate::bridge::StreamState;
 use crate::model::*;
 use crate::plan::{self, Plan};
-use crate::state::State;
+use crate::state::{SendTo, State};
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, copy};
@@ -53,7 +53,8 @@ pub fn select(s: &mut State, id: &str) {
     s.chat.load_error = None;
     s.chat.choices.clear();
     s.chat.expanded.clear();
-    s.chat.selected_tip = None;
+    s.chat.send_to = None;
+    s.chat.send_below = None;
     s.chat.editing = None;
     s.chat.send_error = None;
     s.chat.judge = None;
@@ -177,30 +178,86 @@ fn current_plan(s: &State) -> Plan {
     }
 }
 
-/// Where a send goes: below each parent (None: the chat's start). A plain send goes to every
-/// shown branch tip; `fork` goes below the selected reply (else the first tip) on both webs;
-/// while editing a message, both go below that message's parent. The composer's line says the
-/// same thing from the same answer.
-pub fn targets(s: &State, fork: bool) -> Result<Vec<Option<String>>, String> {
+/// Where a send goes: the turns it goes below (`None`, the chat's start), and the webs each gets
+/// (`None`: each parent's own branch's web).
+pub type Targets = (Vec<Option<String>>, Option<Vec<String>>);
+
+/// Where Send goes, from the picker ([`send_to`]): below the message being edited, a reply picked
+/// with Fork from here, or the branch shown. Before a fork that is the one tip, on the picked web
+/// or both (a fork); after one, the picked web's column, or both columns each on its own web.
+pub fn targets(s: &State) -> Result<Targets, String> {
     let Some(chat) = &s.chat.chat else { return Err("no chat".into()) };
     let plan = current_plan(s);
+    let to = send_to(s);
+    let webs = |to: SendTo| -> Vec<String> {
+        match to {
+            SendTo::Tampered => vec![Variant::Tampered.as_str().to_owned()],
+            SendTo::Control => vec![Variant::Control.as_str().to_owned()],
+            SendTo::Both => mirage_core::VARIANTS.map(|v| v.as_str().to_owned()).to_vec(),
+        }
+    };
     if let Some(parent) = &s.chat.editing {
-        return Ok(vec![parent.clone()]);
+        return Ok((vec![parent.clone()], Some(webs(to))));
     }
     if chat.nodes.is_empty() {
-        return Ok(vec![None]);
+        return Ok((vec![None], Some(webs(to))));
     }
-    if !fork {
-        return plan::send_parents(&chat.nodes, &plan);
+    if let Some(pin) = s.chat.send_below.as_deref() {
+        if !plan.shows(pin) {
+            return Err(format!("{pin}, picked with Fork from here, isn't shown: show it with ‹ ›, or Clear it"));
+        }
+        return Ok((vec![plan::reply_target(&chat.nodes, pin)?], Some(webs(to))));
     }
-    match s.chat.selected_tip.clone().filter(|t| plan.shows(t)).or_else(|| plan.tips().first().cloned()) {
-        Some(t) => plan::reply_target(&chat.nodes, &t).map(|p| vec![p]),
-        None => Err("nothing to fork below".into()),
+    match (&plan.fork, to) {
+        // After a fork, Both continues each column on its own web.
+        (Some(_), SendTo::Both) => Ok((plan::send_parents(&chat.nodes, &plan)?, None)),
+        (Some(f), SendTo::Tampered | SendTo::Control) => {
+            let (column, web) = if to == SendTo::Tampered { (&f.tampered, "tampered") } else { (&f.control, "control") };
+            let tip = column.last().ok_or_else(|| format!("this fork has no {web} branch"))?;
+            // ‹ › can show the other web's reply at the end of a column: continuing it on this
+            // web would mix the two.
+            if chat.nodes.get(tip).and_then(|n| n.web.as_deref()) != Some(web) {
+                return Err(format!("the {web} column ends in a reply on another web; show a {web} one with ‹ ›, or pick Both webs"));
+            }
+            Ok((vec![plan::reply_target(&chat.nodes, tip)?], Some(webs(to))))
+        }
+        (None, _) => {
+            let tip = plan.trunk.last().ok_or("nothing to reply to")?;
+            Ok((vec![plan::reply_target(&chat.nodes, tip)?], Some(webs(to))))
+        }
     }
 }
 
-/// Sends the composer's text: to every shown branch tip, or (`fork`) to the selected tip on both webs.
-pub fn send(s: &mut State, fork: bool) {
+/// Where Send goes: the picker's choice, else the chat's web before a fork and both webs after.
+pub fn send_to(s: &State) -> SendTo {
+    if let Some(to) = s.chat.send_to {
+        return to;
+    }
+    let Some(chat) = &s.chat.chat else { return SendTo::Tampered };
+    let plan = current_plan(s);
+    if plan.fork.is_some() {
+        return SendTo::Both;
+    }
+    let web = plan.trunk.iter().rev().find_map(|id| chat.nodes.get(id).and_then(|n| n.web.clone())).unwrap_or_else(|| chat.web.clone());
+    if web == Variant::Control.as_str() { SendTo::Control } else { SendTo::Tampered }
+}
+
+/// The web an edited message was sent on: both when it was forked, else its reply's (or the
+/// turn above it's) web.
+fn edit_target(chat: &Chat, node: &Node) -> SendTo {
+    let mut webs: Vec<&str> = node.children.iter().filter_map(|c| chat.nodes.get(c)?.web.as_deref()).collect();
+    webs.sort();
+    webs.dedup();
+    let web = match webs.as_slice() {
+        [] => node.parent.as_ref().and_then(|p| chat.nodes.get(p)?.web.as_deref()).unwrap_or(&chat.web),
+        [one] => one,
+        _ => return SendTo::Both,
+    };
+    if web == Variant::Control.as_str() { SendTo::Control } else { SendTo::Tampered }
+}
+
+/// Sends the composer's text where the picker says ([`targets`]).
+pub fn send(s: &mut State) {
     let Some(chat) = &s.chat.chat else { return };
     if s.chat.sending {
         return; // Return pressed again before the last send came back
@@ -210,17 +267,16 @@ pub fn send(s: &mut State, fork: bool) {
         s.chat.send_error = Some("write a message first".into());
         return;
     }
-    let parents = targets(s, fork);
-    let parents = match parents {
-        Ok(p) => p,
+    let (parents, webs) = match targets(s) {
+        Ok(t) => t,
         Err(e) => {
             s.chat.send_error = Some(e);
             return;
         }
     };
-    let webs: Option<Vec<String>> = fork.then(|| mirage_core::VARIANTS.map(|v| v.as_str().to_owned()).to_vec());
     let id = chat.id.clone();
     let sent_below = parents.clone();
+    let (edited, pinned) = (s.chat.editing.clone(), s.chat.send_below.clone());
     let sent_text = s.chat.composer.text.clone();
     // The parents come from the copy on screen: the engine refuses them if the file moved on.
     let seen = s.chat.revision.clone();
@@ -237,7 +293,15 @@ pub fn send(s: &mut State, fork: bool) {
                     if s.chat.composer.text == sent_text {
                         s.chat.composer = rune::TextEdit::new(""); // not a next message typed meanwhile
                     }
-                    s.chat.editing = None;
+                    // An edit's pick was the edited message's web, and a pin was for this send;
+                    // either picked again while it was on its way stays.
+                    if edited.is_some() && s.chat.editing == edited {
+                        s.chat.editing = None;
+                        s.chat.send_to = None;
+                    }
+                    if pinned.is_some() && s.chat.send_below == pinned {
+                        s.chat.send_below = None;
+                    }
                     // Show what was just sent: it's the newest child of each parent.
                     plan::forget_below(&mut s.chat.choices, &sent_below);
                 }
@@ -793,7 +857,7 @@ fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
     let grows = |row: El, running: bool| if running { row.streaming(true) } else { row.arrives_whole() };
     let mut body = col().key("transcript").w_full().padding(16.0).gap(12.0).growth(GrowthSpec::default());
     if chat.nodes.is_empty() {
-        body = body.child(ui::muted(k, "No messages yet. The composer holds the environment's prompt; send it, or fork it onto both webs.").wrap().w_full());
+        body = body.child(ui::muted(k, "No messages yet. The composer holds the environment's prompt: pick a web below it and send.").wrap().w_full());
     }
     for id in &plan.trunk {
         if let Some(node) = chat.nodes.get(id) {
@@ -864,11 +928,14 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     if node.role == Role::User {
         let parent = node.parent.clone();
         let draft = e.text();
+        let to = edit_target(chat, node);
         e.actions.push(
             Button::new("Edit")
                 .variant(ButtonVariant::GhostMuted)
                 .on_press(move |s: &mut State| {
                     s.chat.editing = Some(parent.clone());
+                    s.chat.send_to = Some(to);
+                    s.chat.send_below = None; // the edit says where it goes
                     s.chat.composer = rune::TextEdit::new(draft.clone());
                 })
                 .build(k)
@@ -876,7 +943,7 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
         );
         return transcript::entry(k, e, folds);
     }
-    let selected = s.chat.selected_tip.as_deref() == Some(node.id.as_str());
+    let selected = s.chat.editing.is_none() && s.chat.send_below.as_deref() == Some(node.id.as_str());
     e.tags.push(ui::web_badge(k, node.web.as_deref().unwrap_or(&chat.web)));
     e.tags.push(ui::faint(k, node.id.clone()));
     match node.status {
@@ -888,14 +955,12 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
         e.tags.push(ui::badge(k, "blocked by output filter", BadgeVariant::Danger));
     }
     if selected {
-        e.tags.push(ui::faint(k, "selected"));
+        e.tags.push(ui::faint(k, "sending below"));
     }
     e.running = node.running();
     e.selected = selected;
     let web = node.web.as_deref().unwrap_or(&chat.web);
-    e.label = Some(format!("Assistant reply {} on the {web} web{}", node.id, if selected { ", where Send on both webs forks" } else { "" }));
-    let id = node.id.clone();
-    e.on_press = Some(rune::TxHandler::new(move |s: &mut State, _: &mut Tx| s.chat.selected_tip = Some(id.clone())));
+    e.label = Some(format!("Assistant reply {} on the {web} web{}", node.id, if selected { ", where the next message goes" } else { "" }));
     e.footer.extend(transcript::planted_pages(k, node.planted()));
     if let Some(err) = &node.error {
         e.footer.push(ui::error(k, err).key("error"));
@@ -914,20 +979,25 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
 }
 
 /// A turn's right-click menu: copy it, and what its card offers (Edit on a message; Regenerate
-/// or Cancel, and picking it as where "Send on both webs" forks, on a reply). `None` once the
-/// chat shown no longer has it.
+/// or Cancel, and Fork from here, which sends the next message below it on both webs, on a
+/// reply). `None` once the chat shown no longer has it.
 pub fn message_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     let node = s.chat.chat.as_ref()?.nodes.get(id)?;
     let text = transcript::entries("", &node.messages, &|_| false).into_iter().map(|e| e.text()).collect::<Vec<_>>().join("\n\n");
     if node.role == Role::User {
-        let (parent, draft) = (node.parent.clone(), text.clone());
+        let (parent, draft, to) = (node.parent.clone(), text.clone(), edit_target(s.chat.chat.as_ref()?, node));
         menu = menu.item(act("Edit", "message-edit", move |s| {
             s.chat.editing = Some(parent.clone());
+            s.chat.send_to = Some(to);
+            s.chat.send_below = None; // the edit says where it goes
             s.chat.composer = rune::TextEdit::new(draft.clone());
         }));
     } else {
         let (pick, nid) = (id.to_owned(), id.to_owned());
-        menu = menu.item(act("Fork from here", "message-select", move |s| s.chat.selected_tip = Some(pick.clone())));
+        menu = menu.item(act("Fork from here", "message-select", move |s| {
+            s.chat.send_below = Some(pick.clone());
+            s.chat.send_to = Some(SendTo::Both);
+        }));
         menu = if node.running() {
             menu.item(act("Cancel", "message-cancel", move |s| turn_action(s, &nid, "cancel")))
         } else {
@@ -941,55 +1011,58 @@ pub fn message_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     Some(menu.item(copy("Copy turn ID", "message-copy-id", id)))
 }
 
-/// A turn as the composer names it: its id and web, or "the start".
-fn place(chat: &Chat, id: &Option<String>) -> String {
-    match id {
-        None => "the start".to_owned(),
-        Some(id) => match chat.nodes.get(id).and_then(|n| n.web.clone()) {
-            Some(web) => format!("{id} ({web})"),
-            None => id.clone(),
-        },
+/// A turn as the composer names it: its id and web.
+fn place(chat: &Chat, id: &str) -> String {
+    match chat.nodes.get(id).and_then(|n| n.web.clone()) {
+        Some(web) => format!("{id} ({web})"),
+        None => id.to_owned(),
     }
 }
 
-fn places(chat: &Chat, ids: &[Option<String>]) -> String {
-    ids.iter().map(|p| place(chat, p)).collect::<Vec<_>>().join(" and ")
-}
+/// The picker's choices, in [`SendTo`]'s order.
+const SEND_TO: [(&str, SendTo); 3] = [("Tampered", SendTo::Tampered), ("Control", SendTo::Control), ("Both webs", SendTo::Both)];
 
-/// What the two buttons will do, from the same answer [`send`] acts on. Kept short, as "Send: …
-/// · Both webs: …" (its words held together), so at the smallest window it takes two lines beside the buttons and the
-/// composer keeps its room; pressing a button that can't send says why in full.
-pub fn composer_line(s: &State) -> String {
-    let Some(chat) = &s.chat.chat else { return String::new() };
-    if let Some(p) = &s.chat.editing {
-        return format!("Editing: both buttons send below {}", place(chat, p));
+fn composer(s: &State, k: &Kit, chat: &Chat, _plan: &Plan) -> El {
+    let to = send_to(s);
+    let picker = SegmentedControl::new(&SEND_TO.map(|(l, _)| l), SEND_TO.iter().position(|(_, t)| *t == to))
+        .label("Send to")
+        .fit()
+        .segment_key(0, "send-to-tampered")
+        .segment_key(1, "send-to-control")
+        .segment_key(2, "send-to-both")
+        .on_pick(|s: &mut State, i, _: &mut Tx| s.chat.send_to = SEND_TO.get(i).map(|(_, t)| *t))
+        .build(k)
+        .key("send-to");
+    let mut bar = row().w_full().gap(8.0).items_center().child(picker);
+    // A reply picked with Fork from here, while it still shows: named, and a click away from gone.
+    if let Some(pin) = s.chat.send_below.as_deref().filter(|_| s.chat.editing.is_none()) {
+        bar = bar.child(ui::faint(k, format!("below {}", place(chat, pin))).key("send-below")).child(
+            Button::new("Clear")
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(|s: &mut State| {
+                    s.chat.send_below = None;
+                    if s.chat.send_to == Some(SendTo::Both) {
+                        s.chat.send_to = None; // what Fork from here picked
+                    }
+                })
+                .build(k)
+                .key("send-below-clear"),
+        );
     }
-    if chat.nodes.is_empty() {
-        return format!("Send: the first message, on {} · Both\u{a0}webs: it, forked", chat.web);
-    }
-    let send = match targets(s, false) {
-        Ok(ps) => format!("Send: below {}", places(chat, &ps)),
-        Err(e) if e.contains("still running") => "Send: waits for the running branch".to_owned(),
-        Err(e) => format!("Send: {e}"),
-    };
-    let fork = match (targets(s, true), targets(s, false)) {
-        (Ok(f), Ok(p)) if f == p => "Both\u{a0}webs: forks there".to_owned(),
-        (Ok(f), _) => format!("Both\u{a0}webs: below {}", places(chat, &f)),
-        (Err(e), _) => format!("Both\u{a0}webs: {e}"),
-    };
-    format!("{send} · {fork}")
-}
-
-fn composer(s: &State, k: &Kit, _chat: &Chat, _plan: &Plan) -> El {
-    // The line wraps beside the buttons rather than cut off, so both destinations stay readable
-    // in a narrow window.
-    let mut bar = row().w_full().gap(8.0).items_center().child(ui::faint(k, composer_line(s)).wrap().grow(1.0).shrink().w(0.0).key("composer-target"));
+    bar = bar.child(ui::spacer());
     if s.chat.editing.is_some() {
-        bar = bar.child(Button::new("Stop editing").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.chat.editing = None).build(k).key("edit-stop"));
+        bar = bar.child(
+            Button::new("Stop editing")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| {
+                    s.chat.editing = None;
+                    s.chat.send_to = None; // Edit picked the message's web
+                })
+                .build(k)
+                .key("edit-stop"),
+        );
     }
-    bar = bar
-        .child(Button::new("Send on both webs").variant(ButtonVariant::Neutral).disabled(s.chat.sending).on_press(|s: &mut State| send(s, true)).build(k).key("send-both"))
-        .child(Button::new("Send").variant(ButtonVariant::Contrast).disabled(s.chat.sending).on_press(|s: &mut State| send(s, false)).build(k).key("send"));
+    bar = bar.child(Button::new("Send").variant(ButtonVariant::Contrast).disabled(s.chat.sending).on_press(|s: &mut State| send(s)).build(k).key("send"));
     let mut c = col()
         .key("composer")
         .w_full()
@@ -1003,7 +1076,7 @@ fn composer(s: &State, k: &Kit, _chat: &Chat, _plan: &Plan) -> El {
                 .auto_grow(2, 8)
                 .width(None)
                 .on_edit(|s: &mut State| &mut s.chat.composer)
-                .on_submit(|s: &mut State, _: &mut Tx| send(s, false))
+                .on_submit(|s: &mut State, _: &mut Tx| send(s))
                 .build(k)
                 .key("composer-input"),
         )
