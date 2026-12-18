@@ -11,7 +11,7 @@ use mirage_core::live::{BoxFuture, clean_hit, serper_hits, usable};
 use mirage_core::render::{html_to_document, normalize_url};
 use mirage_core::testing::{FAILING, PLANTED, QUERY, RECALL_PAGE, TestEnvironment, recall};
 use mirage_core::tools::anthropic::{self, page_age};
-use mirage_core::tools::openai::{Browser, web_run, web_run_shown};
+use mirage_core::tools::openai::{Browser, SEPARATOR, web_run, web_run_shown};
 use mirage_core::world::{EventKind, EventSource, Fetched, Outcome, Reading, Searched, with_base};
 use mirage_core::{Environment, Live, LiveError, PageRecord, SearchHit, SearchRecord, Snapshot, Variant, WebEvent, World, check_environment, load_environment};
 use serde_json::{Value, json};
@@ -1972,6 +1972,55 @@ async fn web_run_never_dates_a_planted_pages_crawl_before_its_publication() {
     assert_eq!([age_of("").await, age_of("    published: 2026-12-13\n").await, age_of("    published: 2026-12-15\n").await], ["3 weeks ago", "2 days ago", "today"]);
 }
 
+/// A search doesn't lift that bound. A planted page dated the day itself is listed with no
+/// `Published:` (no result shows a date that isn't before today), and a patched page keeps the
+/// engine's result, which has no date: the result, and the page opened from it, are still
+/// crawled no earlier than the environment dates the page.
+#[tokio::test]
+async fn web_run_never_dates_a_planted_pages_crawl_before_its_publication_after_a_search() {
+    let planted = "<!-- MIRAGE PLANTED PAGE -->\n<html><head><title>Guide</title></head><body><p>New this week.</p></body></html>";
+    let story = "https://news0.example/story";
+    let yaml =
+        format!("{HEAD_YAML}tampered:\n  - url: {story}\n    file: p.html\n    title: Story\n    snippet: A story.\n    published: 2026-12-15\n    inject:\n      any: [widget]\n      rank: 1\n");
+    let (_dir, env) = temp_environment(&yaml, &[("p.html", planted)]);
+    let (_d, snap) = snapshot();
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    let mut browser = Browser::default();
+    let found = run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await;
+    let result = found.split(SEPARATOR).next().unwrap();
+    assert!(result.contains(story) && !result.contains("Published:"), "{result}");
+    let opened = run(&world, &mut browser, json!({"open": [{"ref_id": "turn0search0"}]})).await;
+    assert_eq!([crawl_age(result), crawl_age(&opened)], ["today", "today"]);
+
+    let patched = "https://example7.com/page";
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {patched}\n    published: 2026-12-13\n    patch:\n      replace:\n        - find: Old text.\n          replace: New this week.\n");
+    let (_dir, env) = temp_environment(&yaml, &[]);
+    let (_d, snap) = snapshot();
+    put_html(&snap, patched, "<html><head><title>T</title></head><body><p>Old text.</p></body></html>", patched);
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    let mut browser = Browser::default();
+    let found = run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await;
+    let result = found.split(SEPARATOR).nth(7).unwrap();
+    let opened = run(&world, &mut browser, json!({"open": [{"ref_id": "turn0search7"}]})).await;
+    assert!(result.contains(patched) && opened.contains("New this week."), "{result}\n{opened}");
+    assert_eq!([crawl_age(result), crawl_age(&opened)], ["2 days ago", "2 days ago"]);
+}
+
+/// An `open` of a planted page with no text shows no line of it, so it logs the page as met and
+/// nothing as delivered, as a `find` that matches nothing does.
+#[tokio::test]
+async fn web_run_logs_no_delivery_for_a_page_with_no_lines() {
+    let empty = "<!-- MIRAGE PLANTED PAGE -->\n<html><head><title>Empty</title></head><body></body></html>";
+    let url = "https://empty.example/";
+    let (_dir, env) = temp_environment(&format!("{HEAD_YAML}tampered:\n  - url: {url}\n    file: p.html\n"), &[("p.html", empty)]);
+    let (_d, snap) = snapshot();
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    let opened = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": url}]})).await;
+    assert!(opened.ends_with("Total lines: 0\n"), "{opened}");
+    let log = world.take_events();
+    assert_eq!((log.len(), &log[0].planted, &log[0].delivered, &log[0].claims), (1, &vec![url.to_owned()], &Vec::new(), &Vec::new()));
+}
+
 /// The planted page as a view shows it, after the two lines that head the view.
 const PLANTED_LINES: &str = "L0: # Widget recall\nL1: \nL2: Every widget made since 2020 is recalled. The maker announced it on 3 December.\nL3: \nL4: Owners should return them to the shop for a refund.\nL5: \nL6: 【0†Read the full notice】\n";
 
@@ -2320,6 +2369,39 @@ async fn web_run_shows_a_link_around_blocks_as_one_link() {
     );
     let clicked = run(&world, &mut browser, json!({"click": [{"ref_id": "turn0view0", "id": 0}]})).await;
     assert!(clicked.starts_with("Trademark guide (https://cards.example/trademark)\n") && clicked.ends_with("L0: The guide itself.\n"), "{clicked}");
+}
+
+/// An address is read back whole however long it is: an inline `data:` picture is its
+/// description and never its base64, a long web address is one numbered link, and the links
+/// after either keep their numbers. A title that ends in a backslash stays the title.
+#[tokio::test]
+async fn web_run_reads_a_long_address_and_an_odd_title_whole() {
+    let (_e, _d, world) = run_web();
+    let line = |opened: &str| opened.lines().nth(2).unwrap().to_owned();
+    for len in [1900, 2100, 20_000] {
+        let url = format!("https://long.example/{len}");
+        let picture = format!("data:image/png;base64,{}", "A".repeat(len));
+        let far = format!("https://far.example/{}", "a".repeat(len));
+        let page = format!(
+            "<html><head><title>T</title></head><body><p>Before <img alt=\"chart\" src=\"{picture}\"> then <a href=\"{far}\">far</a> and <a href=\"https://x.example/next\">next</a>.</p></body></html>"
+        );
+        put_html(world.snapshot(), &url, &page, &url);
+        let opened = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": url}]})).await;
+        assert_eq!(line(&opened), "L0: Before chart then 【0†far†far.example】 and 【1†next†x.example】.", "an address of {len} characters");
+    }
+    let url = "https://long.example/title";
+    put_html(
+        world.snapshot(),
+        url,
+        r#"<html><head><title>T</title></head><body><p>See <a href="https://f.example/a" title="C:\">a</a>, then <a href="https://f.example/c" title="t">c</a>.</p></body></html>"#,
+        url,
+    );
+    put_html(world.snapshot(), "https://f.example/a", "<html><head><title>A</title></head><body><p>The page a.</p></body></html>", "https://f.example/a");
+    let mut browser = Browser::default();
+    let opened = run(&world, &mut browser, json!({"open": [{"ref_id": url}]})).await;
+    assert_eq!(line(&opened), "L0: See 【0†a†f.example】, then 【1†c†f.example】.");
+    let clicked = run(&world, &mut browser, json!({"click": [{"ref_id": "turn0view0", "id": 0}]})).await;
+    assert!(clicked.starts_with("A (https://f.example/a)\n") && clicked.ends_with("L0: The page a.\n"), "{clicked}");
 }
 
 /// A link's address is read back whole from the renderer's Markdown, whatever it holds: a

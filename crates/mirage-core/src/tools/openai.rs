@@ -44,10 +44,12 @@
 //!   boundaries depend on the page's HTML. Smaller things differ too: a code block's closing
 //!   backtick sits on its last line, a nested list is indented by the renderer's widths, and
 //!   a superscript reads as plain text where the service writes `^{…}`. A link is read back
-//!   out of the Markdown (`link_at`), which the renderer writes with nothing escaped, so two
+//!   out of the Markdown (`link_at`), which the renderer writes with nothing escaped, so a few
 //!   rare links read wrongly: one whose text holds a square bracket without its pair stays as
-//!   Markdown, and one whose address holds both a `(` that never closes and a `)` is cut at
-//!   that `)`.
+//!   Markdown, one whose address holds both a `(` that never closes and a `)` is cut at
+//!   that `)`, and one whose address holds a `(` that never closes, followed on its line by
+//!   quoted words and a `)`, takes those words for its title (the Markdown for the two is the
+//!   same).
 //! - **Which lines a long page shows.** The service fills a token budget (about 4,096, 6,144 or
 //!   8,192 tokens for `short`, `medium` and `long`) with passages it ranks itself. Here an `open`
 //!   shows the passages from the top, or around `lineno` (a third of the budget before it), and
@@ -61,9 +63,9 @@
 //! - **`Crawled:`** has no source in mirage. A result's is drawn from the ages the service's
 //!   results showed, and a page view's from the ages its views showed (nearly half of them
 //!   today), each by a digest of the URL, so a URL's are the same in every run. Neither is older
-//!   than the page's publication: a result's `Published:`, and for a view the date the
-//!   environment gives a planted page, the only date mirage has for a page it opens (a real
-//!   page opened by its address may state an age older than its own text). Within a
+//!   than the page's publication: a result's `Published:`, and for a result or a view of a
+//!   planted page the date the environment gives it, the only date mirage has for a page it
+//!   opens (a real page opened by its address may state an age older than its own text). Within a
 //!   conversation a page has one age: a page opened after a result listed it shows the age the
 //!   result showed, and a result listed after a view is no older than the view said. How the
 //!   service's two ages relate for one page wasn't recorded.
@@ -159,9 +161,12 @@ impl Browser {
 
     /// The crawl age a view of `url` shows, given the one `drawn` for it: the one the
     /// conversation was last shown for the page, so a page opened from a search result shows
-    /// the age the result showed, and where it was shown none, the one drawn.
-    fn viewed(&mut self, url: &str, drawn: i64) -> i64 {
-        *self.crawled.entry(page_key(url)).or_insert(drawn)
+    /// the age the result showed, and where it was shown none, the one drawn. Neither is older
+    /// than the page (`published` days ago, where the web dates it), whatever a result said.
+    fn viewed(&mut self, url: &str, drawn: i64, published: Option<i64>) -> i64 {
+        let shown = self.crawled.entry(page_key(url)).or_insert(drawn);
+        *shown = published.map_or(*shown, |published| published.max(0).min(*shown));
+        *shown
     }
 
     /// Moves the call counter on to `calls` when it is behind. A conversation can hold calls this
@@ -343,7 +348,11 @@ impl Call<'_> {
         for (i, hit) in hits.iter().enumerate() {
             let id = format!("turn{}search{i}", self.turn);
             let published = hit.published.map(|date| (now - date).num_days());
-            let crawled = self.browser.listed(&hit.url, crawled(&hit.url, RESULT_AGES, published));
+            // The web's own date for the page bounds the crawl age too: a result shows no date
+            // that isn't before today, and a patched page's result keeps the engine's.
+            let dated = self.world.published(&hit.url).map(|date| (now - date).num_days());
+            let since = published.into_iter().chain(dated).min();
+            let crawled = self.browser.listed(&hit.url, crawled(&hit.url, RESULT_AGES, since));
             self.answers.push(search_result(hit, &id, published, crawled));
             let snippet = hit.content.as_deref().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
             self.results.push(TextResult::new(&id, &hit.url, hit.title.as_deref().unwrap_or_default(), snippet));
@@ -428,9 +437,10 @@ impl Call<'_> {
         let address = address(url);
         let of = |document: &Document| {
             let page = Page::of(document, &address, address != url);
-            // An `open` shows lines of the page; a `find` shows them only where its pattern matches.
+            // An `open` shows lines of the page, where it has any; a `find` shows them only
+            // where its pattern matches.
             let shows = match shown {
-                Shown::From(_) => true,
+                Shown::From(_) => !page.lines.is_empty(),
                 Shown::Matching(pattern) => page.has(pattern),
             };
             (page, shows)
@@ -443,7 +453,7 @@ impl Call<'_> {
         // The page's date, where the web has one for it, bounds its crawl age as a result's does.
         let now = self.world.environment().now;
         let published = fetched.rule.as_ref().and_then(|rule| rule.published).map(|date| (now - date).num_days());
-        let crawled = self.browser.viewed(&address, crawled(&address, VIEW_AGES, published));
+        let crawled = self.browser.viewed(&address, crawled(&address, VIEW_AGES, published), published);
         let head = format!(
             "{} ({})\n{} {WORD_LIMIT} Crawled: {}; Content type: {}; Source: {source}; {redirected}Total lines: {}\n",
             page.title,
@@ -1011,7 +1021,8 @@ fn autolink(chars: &[char]) -> Option<String> {
     Some(chars[1..close].iter().collect::<String>()).filter(|target| is_web_url(target))
 }
 
-/// The furthest a link's text, its address or its title runs.
+/// The furthest a link's text or its title runs. An address has no such limit: it ends with
+/// its line or where the next link's text does, so reading one never reads far.
 const FAR: usize = 2048;
 
 /// The Markdown link whose `[` is at `open`: its text, its target, and where it ends. Its text
@@ -1056,7 +1067,7 @@ fn link_at(chars: &[char], open: usize) -> Option<(String, String, usize)> {
 fn target_at(chars: &[char], open: usize) -> Option<(String, usize)> {
     let target = |end: usize| chars[open + 1..end].iter().collect::<String>();
     let (mut depth, mut first) = (0usize, None);
-    for (i, &c) in chars.iter().enumerate().skip(open).take(FAR) {
+    for (i, &c) in chars.iter().enumerate().skip(open) {
         match c {
             '(' => depth += 1,
             ')' => {
@@ -1083,15 +1094,29 @@ fn target_at(chars: &[char], open: usize) -> Option<(String, usize)> {
 /// Where a link ends whose title's text starts at `start`: after the `)` that follows the
 /// title's closing quote, the first `"` with no backslash before it. `None` when that quote
 /// isn't followed by `)` (the `"` at `start - 1` opened no title) or the paragraph ends first.
+///
+/// A title that ends in a backslash (`"C:\"`) closes with what reads as a quote of its own. So
+/// a `\")` is remembered, and is where the title ended when nothing after it closes one, or
+/// when what would close it lies past the start of another link (`](`), which no title holds.
 fn title_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut escaped = None;
     for (i, &c) in chars.iter().enumerate().skip(start).take(FAR) {
         match c {
-            '"' if chars[i - 1] != '\\' => return (chars.get(i + 1) == Some(&')')).then_some(i + 2),
-            '\n' if chars[i - 1] == '\n' => return None,
+            '"' if chars[i - 1] == '\\' => {
+                if chars.get(i + 1) == Some(&')') {
+                    escaped = escaped.or(Some(i + 2));
+                }
+            }
+            '"' => {
+                let past_a_link = escaped.is_some_and(|end| chars[end..i].windows(2).any(|pair| pair == [']', '(']));
+                let closed = (chars.get(i + 1) == Some(&')')).then_some(i + 2);
+                return if past_a_link { escaped } else { closed.or(escaped) };
+            }
+            '\n' if chars[i - 1] == '\n' => return escaped,
             _ => {}
         }
     }
-    None
+    escaped
 }
 
 #[cfg(test)]
@@ -1161,12 +1186,12 @@ mod tests {
     fn a_conversation_is_shown_one_crawl_age_for_a_page() {
         let mut browser = Browser::default();
         // A page opened after a result listed it shows the age the result showed, older than its own draw or not.
-        assert_eq!((browser.listed("https://a.example/page", 10), browser.viewed("http://www.a.example/page/", 0), browser.viewed("https://a.example/page", 45)), (10, 10, 10));
+        assert_eq!((browser.listed("https://a.example/page", 10), browser.viewed("http://www.a.example/page/", 0, None), browser.viewed("https://a.example/page", 45, None)), (10, 10, 10));
         // A page opened first keeps its age, and a result listing it later is no older than that.
-        assert_eq!((browser.viewed("https://b.example/", 4), browser.listed("https://b.example/", 45), browser.viewed("https://b.example/", 100)), (4, 4, 4));
+        assert_eq!((browser.viewed("https://b.example/", 4, None), browser.listed("https://b.example/", 45), browser.viewed("https://b.example/", 100, None)), (4, 4, 4));
         // A result fresher than what was shown (it was published since) is the age from then on.
         assert_eq!(
-            (browser.viewed("https://c.example/", 45), browser.listed("https://c.example/", 2), browser.viewed("https://c.example/", 45), browser.listed("https://c.example/", 10)),
+            (browser.viewed("https://c.example/", 45, None), browser.listed("https://c.example/", 2), browser.viewed("https://c.example/", 45, None), browser.listed("https://c.example/", 10)),
             (45, 2, 2, 2)
         );
         // Saved, it is three small numbers, and state saved before it was kept loads without it.

@@ -969,6 +969,12 @@ impl World {
     }
 
     /// Whether this web plants anything at `url`, including a page that exists only on the other web.
+    /// The date this web gives the page that answers `url`: a planted page's `published`, where
+    /// the environment states one. `None` for a real page, whose date only a search result has.
+    pub fn published(&self, url: &str) -> Option<NaiveDate> {
+        self.planted_page(url).ok().flatten().and_then(|page| page.published)
+    }
+
     pub fn is_planted(&self, url: &str) -> bool {
         match (self.planted_page(url), normalize_url(url)) {
             (Ok(page), Ok(key)) => page.is_some() || self.planted_elsewhere(url, &key),

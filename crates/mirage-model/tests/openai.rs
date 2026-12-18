@@ -325,8 +325,14 @@ fn an_error_event_without_a_code_is_read_by_its_type() {
         Err(e @ Error::Api { status: 400, .. }) => assert!(!e.is_retryable() && e.to_string().contains("invalid_request_error"), "{e}"),
         other => panic!("{other:?}"),
     }
-    let numbered = event(json!({"type": "error", "code": 429, "message": "Slow down."}));
-    assert!(matches!(streamed(&numbered, 4096), Err(e @ Error::Api { status: 429, .. }) if e.is_retryable()));
+    // A code that is a status is the status, as a number or in a string, whatever type the error names.
+    for numbered in [
+        json!({"type": "error", "code": 429, "message": "Slow down."}),
+        json!({"type": "error", "code": "429", "message": "Slow down."}),
+        json!({"type": "error", "error": {"type": "rate_limit_error", "code": 429, "message": "Slow down."}}),
+    ] {
+        assert!(matches!(streamed(&event(numbered.clone()), 4096), Err(e @ Error::Api { status: 429, .. }) if e.is_retryable()), "{numbered}");
+    }
     let bare = event(json!({"type": "error", "code": null, "message": "Something went wrong."}));
     assert!(matches!(streamed(&bare, 4096), Err(e @ Error::Api { status: 500, .. }) if e.is_retryable()));
 }
@@ -342,8 +348,15 @@ fn an_item_without_an_index_comes_after_the_ones_before_it() {
         event
     };
     let done = json!({"type": "response.completed", "response": {"id": "resp_1", "model": MODEL, "status": "completed", "output": []}});
-    let sse: String = [item(Some(1), "one "), item(None, "two"), done].iter().map(|event| format!("data: {event}\n\n")).collect();
-    assert_eq!(streamed(&sse, 64).unwrap().text(), "one two");
+    let read = |items: Vec<Value>| {
+        let sse: String = items.iter().chain([&done]).map(|event| format!("data: {event}\n\n")).collect();
+        streamed(&sse, 64).unwrap().text()
+    };
+    assert_eq!(read(vec![item(Some(1), "one "), item(None, "two")]), "one two");
+    // Nor does a later item that names an index take its place, whatever index that is.
+    assert_eq!(read(vec![item(Some(0), "a "), item(None, "b "), item(Some(1), "c")]), "a b c");
+    assert_eq!(read(vec![item(None, "a "), item(Some(0), "b")]), "a b");
+    assert_eq!(read(vec![item(Some(u64::MAX), "a "), item(None, "b")]), "a b");
 }
 
 #[test]

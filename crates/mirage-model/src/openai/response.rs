@@ -92,16 +92,18 @@ fn usage(raw: &Value) -> Usage {
 /// is whichever object holds its `code` and `message`). Its code stands for a status, which decides whether the
 /// call is tried again: `rate_limit_exceeded` and `server_error` are, as Inspect retries them, and anything
 /// else (a policy block, a bad request) stops. An error with no code is known by its `type`
-/// (`invalid_request_error`), a numeric code is the status itself, and one that says nothing about itself is
-/// taken for the server's.
+/// (`invalid_request_error`), a code that is a status (`429`, as a number or in a string) is the status
+/// itself whatever else the error says, and one that says nothing about itself is taken for the server's.
 pub(super) fn failure(error: &Value) -> Error {
     // An `error` event's own `type` is `error`, which says nothing.
     let kind = error["type"].as_str().filter(|kind| *kind != "error");
-    let number = error["code"].as_u64().and_then(|code| u16::try_from(code).ok()).filter(|code| (400..600).contains(code));
-    let named = error["code"].as_str().or(kind);
+    let written = error["code"].as_str();
+    let number = error["code"].as_u64().or_else(|| written?.parse().ok()).and_then(|code| u16::try_from(code).ok()).filter(|code| (400..600).contains(code));
+    // A code that is a status names nothing, so the error's type is its name.
+    let named = written.filter(|_| number.is_none()).or(kind);
     let code = named.unwrap_or(if number.is_some() { "error" } else { "server_error" });
     let status = match (code, number) {
-        (_, Some(status)) if named.is_none() => status,
+        (_, Some(status)) => status,
         ("rate_limit_exceeded", _) => 429,
         ("server_error", _) => 500,
         _ => 400,

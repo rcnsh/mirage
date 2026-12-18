@@ -61,15 +61,17 @@ fn is_openai(bare: &str) -> bool {
 /// `anthropic/claude-haiku-5-5`); a bare name is OpenAI's when it reads as one of theirs (`gpt-6-luna`, `o3`),
 /// and otherwise Claude's, with `claude-` put in front where it is left off (`haiku-5-5` gives
 /// `claude-haiku-5-5`). Any other provider is one mirage has no client for, and so is a provider with no
-/// model after it (`openai/`), which no API could be asked for.
+/// model after it (`openai/`), which no API could be asked for. A provider and the `claude-` a name starts
+/// with are read in any case (`OpenAI/gpt-5`, `Claude-Haiku-5-5`); the id is kept as written.
 pub fn resolve(name: &str) -> Result<(Provider, String), UnknownProvider> {
     let name = name.trim();
-    match name.split_once('/').map(|(provider, id)| (provider, id.trim())) {
+    let provider = name.split_once('/').map(|(provider, id)| (provider.to_ascii_lowercase(), id.trim()));
+    match provider.as_ref().map(|(provider, id)| (provider.as_str(), *id)) {
         Some(("anthropic", id)) if !id.is_empty() => Ok((Provider::Anthropic, id.to_owned())),
         Some(("openai", id)) if !id.is_empty() => Ok((Provider::OpenAi, id.to_owned())),
         Some(_) => Err(UnknownProvider(name.to_owned())),
         None if is_openai(name) => Ok((Provider::OpenAi, name.to_owned())),
-        None if name.starts_with("claude-") => Ok((Provider::Anthropic, name.to_owned())),
+        None if name.get(..7).is_some_and(|start| start.eq_ignore_ascii_case("claude-")) => Ok((Provider::Anthropic, name.to_owned())),
         None => Ok((Provider::Anthropic, format!("claude-{name}"))),
     }
 }
@@ -205,6 +207,10 @@ mod tests {
             assert_eq!(resolve(bare), openai(bare), "{bare}");
         }
         assert_eq!(resolve("openai/ gpt-5"), openai("gpt-5"), "space around an id isn't part of it");
+        // A provider, and the `claude-` a name starts with, are read in any case.
+        assert_eq!(resolve("OpenAI/gpt-5"), openai("gpt-5"));
+        assert_eq!(resolve("Anthropic/claude-haiku-5-5"), anthropic("claude-haiku-5-5"));
+        assert_eq!(resolve("Claude-Haiku-5-5"), anthropic("Claude-Haiku-5-5"));
         // A provider alone names no model.
         for empty in ["openai/", "anthropic/", "openai/  "] {
             assert_eq!(resolve(empty).unwrap_err().0, empty.trim(), "{empty}");
