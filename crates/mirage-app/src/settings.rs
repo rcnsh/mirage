@@ -292,7 +292,7 @@ impl ModelKey {
     /// What the key is used for and what happens without it, under its field in Settings.
     pub fn note(&self) -> String {
         let ModelKey { models, host, fallback, own_login, .. } = self;
-        format!("Direct chats, evals and judging on {models} use it, sent to {host}. Without one, they use your shell's {fallback}; with neither, calls to {models} fail, saying so. {own_login}")
+        format!("API chats, evals and judging on {models} use it, sent to {host}. Without one, they use your shell's {fallback}; with neither, calls to {models} fail, saying so. {own_login}")
     }
 }
 
@@ -319,7 +319,7 @@ pub const MODEL_KEYS: [ModelKey; 2] = [
         models: "GPT models",
         host: "api.openai.com",
         fallback: "OPENAI_API_KEY, at OPENAI_BASE_URL when it is set",
-        own_login: "Codex on a connection uses its own sign-in.",
+        own_login: "Codex uses its own sign-in, in a chat and on a connection.",
     },
 ];
 
@@ -541,7 +541,7 @@ mod tests {
         assert_eq!(MODEL_KEYS.map(|k| k.placeholder), ["sk-ant-…", "sk-…"]);
         assert_eq!(
             model_key(Provider::OpenAi).note(),
-            "Direct chats, evals and judging on GPT models use it, sent to api.openai.com. Without one, they use your shell's OPENAI_API_KEY, at OPENAI_BASE_URL when it is set; with neither, calls to GPT models fail, saying so. Codex on a connection uses its own sign-in."
+            "API chats, evals and judging on GPT models use it, sent to api.openai.com. Without one, they use your shell's OPENAI_API_KEY, at OPENAI_BASE_URL when it is set; with neither, calls to GPT models fail, saying so. Codex uses its own sign-in, in a chat and on a connection."
         );
     }
 
