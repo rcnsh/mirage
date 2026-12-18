@@ -380,7 +380,7 @@ pub fn as_judge(client: JudgeClient, home: &Path, env: &HashMap<String, String>,
 fn instructed(client: JudgeClient, env: &HashMap<String, String>, workdir: &Path) -> Option<String> {
     let file = (client == JudgeClient::Codex).then(|| codex::user_instructions(env, workdir)).flatten()?;
     Some(format!(
-        "it adds {} to every conversation and has no switch that leaves it out, so it would judge differently here than anywhere else; move the file aside to judge through Codex",
+        "it adds {} to every conversation and has no switch that leaves it out, so it would answer and judge differently here than anywhere else; move the file aside to use Codex",
         file.display()
     ))
 }

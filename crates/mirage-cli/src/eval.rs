@@ -170,12 +170,14 @@ pub async fn run(args: RunArgs) -> CliResult {
         deps = deps.through(name, Arc::new(EngineSubject::new(engine, client.engine())));
     }
     let cancel = CancellationToken::new();
-    let on_ctrl_c = cancel.clone();
+    // Ctrl-C, SIGTERM or a closed terminal: the clients are in process groups of their own, so left to the
+    // signal's default this process would end and their turns run on.
+    let on_stop = cancel.clone();
+    let mut stop = crate::chat::Stop::listen();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("stopping: the logs so far are kept, marked cancelled");
-            on_ctrl_c.cancel();
-        }
+        stop.asked().await;
+        eprintln!("stopping: the logs so far are kept, marked cancelled");
+        on_stop.cancel();
     });
     let outcome = run_plan(&plan, deps, cancel, Arc::new(|line| eprintln!("{line}"))).await;
     if let Some((handle, _)) = gateway {

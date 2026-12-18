@@ -47,6 +47,26 @@ impl Machine for Backend {
     }
 }
 
+/// The machine as the judge's [`choose`] asks it: a judge model mirage can't call says it is the judge, since the
+/// Run sheet shows it beside the models under test, which [`Backend::subjects`] names by model.
+struct AsJudge<'a>(&'a Backend);
+
+#[async_trait]
+impl Machine for AsJudge<'_> {
+    fn api(&self, model: &str) -> Result<(), String> {
+        resolve(model).map_err(|e| format!("the judge {e}"))?;
+        Machine::api(self.0, model)
+    }
+
+    async fn sign_in(&self, client: JudgeClient) -> Result<SignIn, String> {
+        Machine::sign_in(self.0, client).await
+    }
+
+    async fn models(&self, client: JudgeClient) -> Result<ModelList, String> {
+        Machine::models(self.0, client).await
+    }
+}
+
 impl Backend {
     /// The engine each of `models` runs through under `with` now, in order: the API where the model's provider
     /// has credentials, else its client where that says it is signed in (`mirage_chat::subject::choose`, as the
@@ -62,7 +82,7 @@ impl Backend {
     /// The judge `choice` comes to now, or why nothing can judge. A client is asked for its sign-in only when
     /// every engine before it can't judge, so this starts no program on a machine with a key for the judge.
     pub(super) async fn judge(&self, choice: &JudgeChoice) -> Result<Judged, String> {
-        let (judging, note) = choose(choice, self).await?;
+        let (judging, note) = choose(choice, &AsJudge(self)).await?;
         let model = match ChatClient::of_engine(judging.engine) {
             None => self.model(),
             Some(client) => (self.0.client_judge)(client, self.home(), &self.env()),

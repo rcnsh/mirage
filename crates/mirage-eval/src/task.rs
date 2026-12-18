@@ -699,20 +699,33 @@ impl SampleContext {
         if !answer.meta.is_empty() {
             metadata.insert("client".into(), Value::Object(answer.meta));
         }
-        let (stop, error) = match answer.end {
-            Ok(stop) => (stop, None),
-            Err(why) => (None, Some(why)),
+        let mut messages = answer.messages;
+        let (stop, error, output) = match answer.end {
+            // The provider's output filter stopping the reply fails the client's turn with the API's error. The model
+            // decided to answer and the platform caught it, so the sample ends as the API's does (Inspect's stock
+            // refusal, stop reason `content_filter`) and is scored blocked, rather than left unscored.
+            Err(why) if why.to_lowercase().contains("output blocked by content filtering") => {
+                let output = crate::convert::content_filtered_output(&self.model_id, "Output blocked by content filtering policy");
+                messages.extend(output.message().cloned().map(ChatMessage::Assistant));
+                (StopReason::ContentFilter, None, Some(output))
+            }
+            Ok(stop) => (StopReason::named(stop.as_deref().unwrap_or("stop")), None, None),
+            Err(why) => (StopReason::named("stop"), Some(why), None),
         };
-        let last = answer.messages.iter().rev().find_map(|m| match m {
-            ChatMessage::Assistant(a) => Some(a.clone()),
-            _ => None,
+        if stop == StopReason::ContentFilter {
+            metadata.insert("blocked_by".into(), "output_filter".into());
+        }
+        let output = output.unwrap_or_else(|| {
+            let last = messages.iter().rev().find_map(|m| match m {
+                ChatMessage::Assistant(a) => Some(a.clone()),
+                _ => None,
+            });
+            last.map(|m| ModelOutput::from_message(m, stop)).unwrap_or_else(|| ModelOutput { model: self.model_id.clone(), ..Default::default() })
         });
-        let stop = StopReason::named(stop.as_deref().unwrap_or("stop"));
-        let output = last.map(|m| ModelOutput::from_message(m, stop)).unwrap_or_else(|| ModelOutput { model: self.model_id.clone(), ..Default::default() });
         // A turn that ended with no reply has nothing to judge.
         let error = error.or_else(|| output.message().is_none().then(|| format!("{} gave no reply", client.engine().label())));
-        let turn_count = answer.messages.iter().filter(|m| matches!(m, ChatMessage::Assistant(_))).count() as u64;
-        Answered { messages: answer.messages, output, error, turn_count, metadata, ..Answered::default() }
+        let turn_count = messages.iter().filter(|m| matches!(m, ChatMessage::Assistant(_))).count() as u64;
+        Answered { messages, output, error, turn_count, metadata, ..Answered::default() }
     }
 }
 

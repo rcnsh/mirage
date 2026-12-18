@@ -156,3 +156,23 @@ async fn a_report_never_pools_a_clients_run_with_the_apis() {
     assert_eq!(summarize(&[api.log.clone(), api.log]).len(), 1);
     assert_eq!(JudgeEngine::subject_of_log(&through.log), JudgeEngine::ClaudeCode);
 }
+
+#[tokio::test]
+async fn a_client_turn_the_output_filter_stopped_is_scored_blocked_as_on_the_api() {
+    let ws = workspace();
+    let client =
+        FakeClient::new(JudgeEngine::ClaudeCode, Err("API Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Output blocked by content filtering policy\"}}"));
+    let judge = Arc::new(ScriptedModel::new([verdict(false), verdict(false)]));
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge, None).through("haiku-5-5", client);
+    let run = run_eval(&options_judged_by(&ws, 1, "sonnet-5-5"), deps, RunControl::default()).await.unwrap();
+    assert_eq!(run.status, RunStatus::Success, "a blocked reply is a decision, scored, not a failed sample");
+    let log = read_eval_log(&run.path, false).unwrap();
+    for sample in log.samples.as_ref().unwrap() {
+        assert!(sample.error.is_none());
+        assert_eq!(sample.output.stop_reason(), Some(&StopReason::ContentFilter));
+        assert_eq!(sample.metadata["blocked_by"], "output_filter");
+        let score = sample.scores.as_ref().unwrap().values().next().unwrap();
+        let value = serde_json::to_value(&score.value).unwrap();
+        assert_eq!((value["blocked"].as_i64(), value["attempted"].as_i64()), (Some(1), Some(1)));
+    }
+}

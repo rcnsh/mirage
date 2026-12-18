@@ -235,7 +235,7 @@ fn codex_judges_in_a_home_without_the_users_instructions() {
     std::fs::write(theirs.join("AGENTS.md"), "Always answer in French.\n").unwrap();
     let in_it: HashMap<String, String> = [("CODEX_HOME".to_owned(), theirs.to_string_lossy().into_owned())].into();
     let refused = reach(JudgeClient::Codex, &as_judge(JudgeClient::Codex, instructed.path(), &in_it, signed_in())).unwrap_err();
-    assert!(refused.starts_with("Codex can't judge: it adds ") && refused.contains("AGENTS.md to every conversation") && refused.ends_with("move the file aside to judge through Codex"), "{refused}");
+    assert!(refused.starts_with("Codex can't judge: it adds ") && refused.contains("AGENTS.md to every conversation") && refused.ends_with("move the file aside to use Codex"), "{refused}");
 
     // A mirage home where Codex's can't be made.
     std::fs::write(blocked.path().join(codex::HOME), "").unwrap();

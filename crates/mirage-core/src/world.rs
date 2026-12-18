@@ -1042,8 +1042,26 @@ impl World {
         let read = Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }) };
         self.log(read.event(Reach::Shown));
         let Some(record) = record else { return RawPage::empty(502) };
-        let content_type = record.content_type.clone().unwrap_or_else(|| format!("{HTML}; charset=utf-8"));
-        let body = record.html.clone().or_else(|| record.document.clone()).unwrap_or_default().into_bytes();
+        // HTML as the site sent it, with a base where it redirected so its relative links resolve as they
+        // did there; without HTML, the text layer the record keeps, as a PDF for a PDF (a client opens it
+        // with its own reader) and as plain text otherwise.
+        let (body, content_type) = match (&record.html, &record.document) {
+            (Some(html), _) => {
+                let html = match truthy(&record.final_url).filter(|to| *to != record.url) {
+                    Some(to) => with_base(html, to),
+                    None => html.clone(),
+                };
+                (html.into_bytes(), record.content_type.clone().unwrap_or_else(|| format!("{HTML}; charset=utf-8")))
+            }
+            (None, document) => {
+                let text = document.as_deref().unwrap_or_default();
+                if record.content_type.as_deref().is_some_and(|t| t.starts_with(TextType::Pdf.media_type())) {
+                    (crate::pdf::of_text(text), TextType::Pdf.media_type().to_string())
+                } else {
+                    (text.as_bytes().to_vec(), "text/plain; charset=utf-8".to_string())
+                }
+            }
+        };
         RawPage { status: record.status, body, content_type }
     }
 

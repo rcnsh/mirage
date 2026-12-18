@@ -222,14 +222,14 @@ pub async fn regenerate(chats: &Chats, chat_id: &str, node_id: &str) -> CliResul
 /// (`mirage_core::os::spawn_group`), so the terminal's Ctrl-C reaches this process and not the
 /// client: left to the signal's default, this process would end and the client run on. Listening
 /// takes the default's place from then on, so it starts before the turns do, and what is asked
-/// is carried out by cancelling them ([`follow`]).
-struct Stop {
+/// is carried out by cancelling them ([`follow`]). `mirage run` cancels its plan the same way.
+pub(crate) struct Stop {
     #[cfg(unix)]
     signals: Vec<tokio::signal::unix::Signal>,
 }
 
 impl Stop {
-    fn listen() -> Stop {
+    pub(crate) fn listen() -> Stop {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
@@ -241,7 +241,7 @@ impl Stop {
     }
 
     /// Until the process is next asked to stop.
-    async fn asked(&mut self) {
+    pub(crate) async fn asked(&mut self) {
         // Whichever comes first; with none to listen for, never.
         #[cfg(unix)]
         std::future::poll_fn(|cx| if self.signals.iter_mut().any(|signal| signal.poll_recv(cx).is_ready()) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }).await;
