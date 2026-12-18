@@ -1181,7 +1181,7 @@ fn a_claude_code_chat_is_picked_from_claude_codes_models_whatever_mirages_creden
     };
     app.click("chat-new");
     let direct = settled(&mut app);
-    assert!(direct.iter().any(|t| t.starts_with("No Anthropic models: no Anthropic credentials")), "{direct:?}");
+    assert!(direct.iter().any(|t| t == "No Anthropic models: add an API key in Settings › Models"), "{direct:?}");
     app.click("new-engine/segment1");
     assert_eq!(app.rt.state.chat.new_model.model, "sonnet-5-5", "the model it had is one Claude Code lists");
     let texts = settled(&mut app);

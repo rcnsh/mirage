@@ -313,20 +313,30 @@ pub enum ChatEngine {
     Codex,
 }
 
-/// Labelled with the engine's name, as chats record it.
+/// Labelled as the app names an engine. A chat file's `direct` is "API" on screen: mirage calls
+/// the model's API itself there, where the other two run a client.
 impl Choice for ChatEngine {
     const ALL: &'static [ChatEngine] = &[ChatEngine::Direct, ChatEngine::ClaudeCode, ChatEngine::Codex];
 
     fn label(self) -> &'static str {
+        match self {
+            ChatEngine::Direct => "API",
+            ChatEngine::ClaudeCode => "Claude Code",
+            ChatEngine::Codex => "Codex",
+        }
+    }
+}
+
+impl ChatEngine {
+    /// The engine's name as a chat file records it and `mirage chat new --engine` takes it.
+    pub fn name(self) -> &'static str {
         match self {
             ChatEngine::Direct => DIRECT,
             ChatEngine::ClaudeCode => CLAUDE_CODE,
             ChatEngine::Codex => CODEX,
         }
     }
-}
 
-impl ChatEngine {
     /// Whose models a chat on this engine is picked from: the ones mirage calls for a direct
     /// chat, and for a client's the ones that client runs.
     pub fn offer(self) -> Offer {
@@ -336,6 +346,12 @@ impl ChatEngine {
             ChatEngine::Codex => Offer::CODEX,
         }
     }
+}
+
+/// An engine as the app shows it, from the name a chat file records. A name the app has no
+/// label for (a chat another build made) is shown as recorded.
+pub fn engine_label(recorded: &str) -> &str {
+    ChatEngine::ALL.iter().find(|e| e.name() == recorded).map_or(recorded, |e| e.label())
 }
 
 /// Picks the engine a new chat runs. The model list is the engine's from here on, so a model the
@@ -375,7 +391,7 @@ pub fn create(s: &mut State) {
         return;
     }
     let environment = s.environment_path(&name);
-    let (engine, web) = (s.chat.new_engine.label(), s.chat.new_web.as_str());
+    let (engine, web) = (s.chat.new_engine.name(), s.chat.new_web.as_str());
     s.chat.creating = true;
     s.chat.new_error = None;
     s.net(
@@ -634,7 +650,7 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
                 .shrink()
                 .w(0.0)
                 .child(ui::title(k, title).truncate())
-                .child(ui::faint(k, format!("{} · {} · {} · starts on {} · {}", short_name(&chat.environment), names::short(&chat.model), chat.engine, chat.web, chat.id)).truncate()),
+                .child(ui::faint(k, format!("{} · {} · {} · starts on {} · {}", short_name(&chat.environment), names::short(&chat.model), engine_label(&chat.engine), chat.web, chat.id)).truncate()),
         )
         .child(ui::faint(k, s.chat.stream.label()))
         .child(

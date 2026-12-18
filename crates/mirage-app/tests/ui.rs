@@ -1313,12 +1313,20 @@ fn right_clicking_an_environment_offers_its_actions_without_opening_it() {
     assert!(rt.state.menu.is_none(), "leaving the screen closes the menu");
 }
 
-/// The New chat dialog offers each engine by the name chats record: Direct, Claude Code and Codex.
+/// The New chat dialog names each engine as the app does: "API" is the one a chat file records
+/// as `direct`. A chat's own line says it the same way, and what a chat records is unchanged.
 #[test]
 fn new_chat_offers_the_three_engines() {
+    use mirage_app::ui::choice::Choice as _;
     let rt = scene("chat-new", false);
     let offered = texts_in(&rt, "new-engine");
-    assert_eq!(offered, ["direct", "claude-code", "codex"]);
+    assert_eq!(offered, ["API", "Claude Code", "Codex"]);
+    assert_eq!(ChatEngine::ALL.iter().map(|e| e.name()).collect::<Vec<_>>(), ["direct", "claude-code", "codex"]);
+    let chat = scene("chat-fork", false);
+    assert_eq!(chat.state.chat.chat.as_ref().map(|c| c.engine.as_str()), Some("direct"));
+    let shown: Vec<String> = chat.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(shown.iter().any(|t| t.contains(" · API · ")), "the chat's line names its engine as the dialog does: {shown:?}");
+    assert_eq!(mirage_app::screens::chat::engine_label("some-later-engine"), "some-later-engine");
 }
 
 #[test]

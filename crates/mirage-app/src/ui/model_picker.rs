@@ -488,6 +488,9 @@ fn group(p: &ProviderModels) -> String {
     format!("{} · {}", p.provider.label(), p.source)
 }
 
+/// What gives a provider with no credentials its models, as a line under a picker has room for.
+const ADD_KEY: &str = "add an API key in Settings › Models";
+
 /// What a provider's list came to, in a line: how many models from where, or why none.
 fn provider_line(p: &ProviderModels) -> String {
     let name = p.provider.label();
@@ -496,7 +499,8 @@ fn provider_line(p: &ProviderModels) -> String {
         Err(NoList::Failed(why)) if p.client().is_some() => format!("Couldn't list {}'s models ({}). Type a slug.", p.source, ui::clip(why, 80)),
         Ok(list) if list.len() == 1 => format!("1 {name} model from {}", p.source),
         Ok(list) => format!("{} {name} models from {}", list.len(), p.source),
-        Err(NoList::NoCredentials(why)) => format!("No {name} models: {why}"),
+        // The variables that would do instead are in Settings and in a refusal ([`Models::callable`]).
+        Err(NoList::NoCredentials(_)) => format!("No {name} models: {ADD_KEY}"),
         Err(NoList::NotListed) => format!("No list of {name} models: type a slug"),
         Err(NoList::Failed(why)) => format!("Couldn't list {name} models ({})", ui::clip(why, 80)),
     }
@@ -537,7 +541,7 @@ pub fn whose(models: &Models, offer: Offer, slug: &str) -> String {
         Some(client) if client.provider() != provider => format!("{is}, and {} runs {} models only", client.label(), client.provider().label()),
         Some(_) => is,
         None => match models.uncallable(provider) {
-            Some(why) => format!("{is}, which can't be called: {why}"),
+            Some(_) => format!("{is}. To call it, {ADD_KEY}"),
             None => is,
         },
     }
@@ -825,7 +829,7 @@ mod tests {
     fn a_typed_slug_for_a_client_says_whether_the_client_runs_it() {
         // The client signs in for itself, so a provider mirage has no key for is no obstacle.
         let m = models(Ok(claude()), Err(NoList::NoCredentials("no OpenAI credentials".into())));
-        assert_eq!(whose(&m, Offer::Apis, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna, which can't be called: no OpenAI credentials");
+        assert_eq!(whose(&m, Offer::Apis, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna. To call it, add an API key in Settings › Models");
         assert_eq!(whose(&m, Offer::CODEX, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna");
         assert_eq!(whose(&m, Offer::CODEX, "sonnet-5-5"), "sonnet-5-5 is Anthropic's claude-sonnet-5-5, and Codex runs OpenAI models only");
         assert_eq!(whose(&m, Offer::CLAUDE_CODE, "opus-5-5"), "opus-5-5 is Anthropic's claude-opus-5-5");
@@ -845,7 +849,10 @@ mod tests {
         assert_eq!(models(Ok(claude()), Err(NoList::Failed("timed out".into()))).callable("gpt-6-luna"), Ok(()));
         assert_eq!(whose(&m, Offer::Apis, "opus-5-5"), "opus-5-5 is Anthropic's claude-opus-5-5");
         assert_eq!(whose(&m, Offer::Apis, "anthropic/claude-opus-5-5"), "anthropic/claude-opus-5-5 is Anthropic's claude-opus-5-5");
-        assert_eq!(whose(&m, Offer::Apis, "gpt-6-luna"), format!("gpt-6-luna is OpenAI's gpt-6-luna, which can't be called: {why}"));
+        // Under a picker the reason is the short one; a refusal has room for the variables too.
+        assert_eq!(whose(&m, Offer::Apis, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna. To call it, add an API key in Settings › Models");
+        assert_eq!(provider_line(&m.providers()[1]), "No OpenAI models: add an API key in Settings › Models");
+        assert_eq!(m.callable("gpt-6-luna"), Err(format!("gpt-6-luna can't be called: {why}")));
         assert_eq!(whose(&models(Ok(claude()), Ok(gpt())), Offer::Apis, "o3"), "o3 is OpenAI's o3");
         assert_eq!(whose(&m, Offer::Apis, "google/gemini-3"), "google/gemini-3: mirage calls Anthropic and OpenAI models only");
     }
