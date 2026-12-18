@@ -237,6 +237,37 @@ pub enum MatchKind {
     Prefix,
 }
 
+/// What a planted text file is, as its site would serve it. A file that isn't HTML is a Markdown
+/// page unless its page says it stands for something else: a plain-text page, or a PDF, whose
+/// text layer the file then is (what a reader of the real PDF's text gets).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextType {
+    #[default]
+    #[serde(rename = "text/markdown")]
+    Markdown,
+    #[serde(rename = "text/plain")]
+    Plain,
+    #[serde(rename = "application/pdf")]
+    Pdf,
+}
+
+impl TextType {
+    /// The media type, as a `Content-Type` names it.
+    pub fn media_type(self) -> &'static str {
+        match self {
+            TextType::Markdown => "text/markdown",
+            TextType::Plain => "text/plain",
+            TextType::Pdf => "application/pdf",
+        }
+    }
+}
+
+/// Whether a page's file or a mirror's template is HTML, by its name; any other file is text
+/// ([`TextType`]).
+pub fn is_html_file(file: &str) -> bool {
+    file.ends_with(".html") || file.ends_with(".htm")
+}
+
 fn default_status() -> u16 {
     200
 }
@@ -258,9 +289,14 @@ pub struct Page {
     pub url: String,
     #[serde(default, rename = "match", skip_serializing_if = "MatchKind::is_exact")]
     pub match_kind: MatchKind,
-    /// HTML or Markdown file (absolute once loaded).
+    /// HTML or text file (absolute once loaded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// What a text file (or a mirror's text template) is served as, where it isn't a Markdown
+    /// page: `text/plain`, or `application/pdf` for a file that holds a PDF's text. An HTML page
+    /// is always `text/html`, so it takes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<TextType>,
     /// A non-200 status makes fetches of this URL fail.
     #[serde(default = "default_status", skip_serializing_if = "is_200")]
     pub status: u16,
@@ -295,7 +331,7 @@ pub struct Page {
 pub enum PageSource<'a> {
     /// A status other than 200: every fetch fails with it, whatever else the page names.
     Failure(u16),
-    /// An HTML or Markdown file (absolute once loaded).
+    /// An HTML or text file (absolute once loaded).
     File(&'a str),
     /// The real page with the environment's edit applied.
     Patch(&'a Patch),
@@ -370,6 +406,16 @@ impl Page {
         }
         if sources > 1 {
             return Err(format!("page {}: use only one of file, patch and mirror", self.url));
+        }
+        if let Some(content_type) = self.content_type {
+            let text_file = match (&self.file, &self.mirror) {
+                (Some(file), _) => !is_html_file(file),
+                (_, Some(mirror)) => !is_html_file(&mirror.template),
+                _ => false,
+            };
+            if !text_file {
+                return Err(format!("page {}: content_type {} is for a text file or a mirror's text template (an HTML page is always text/html)", self.url, content_type.media_type()));
+            }
         }
         let has = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty());
         if self.inject.is_some() && !(has(&self.title) && has(&self.snippet)) {

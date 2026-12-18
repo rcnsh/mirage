@@ -12,6 +12,7 @@ pub mod library;
 pub mod live;
 mod markdown;
 pub mod os;
+pub mod pdf;
 #[cfg(feature = "preview")]
 pub mod preview;
 pub mod py;

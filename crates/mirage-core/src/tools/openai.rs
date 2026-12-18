@@ -74,8 +74,10 @@
 //! - **`recency`** is ignored: filtering by date after the search would log results as shown
 //!   that weren't. `domains` filters as the service's does. A `response_length` changes how
 //!   much of a page is shown, never how many results: a recorded search has ten at most.
-//! - **A page that isn't HTML** (a planted Markdown file, a PDF's text) is shown as its text is,
-//!   line by line, a run of blank lines as one.
+//! - **A page that isn't HTML** (a planted Markdown or plain-text file, a PDF's text, recorded
+//!   or planted) is shown as its text is, line by line, a run of blank lines as one. No view of
+//!   a PDF by the service was recorded, so how it titles one and marks its pages isn't matched:
+//!   a planted PDF reads as a recorded one does here.
 //! - **A page's address** is read as the service spells it (`https`, no fragment), so the web
 //!   log names that spelling of a URL the model wrote another way.
 //! - **`image_query`** finds nothing and **`screenshot`** is refused as the service refuses a

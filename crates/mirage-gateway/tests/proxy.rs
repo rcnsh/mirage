@@ -191,6 +191,25 @@ async fn an_armed_session_gets_the_planted_page_over_tls() {
     assert!(head.bytes().await.unwrap().is_empty());
 }
 
+/// A planted page that says it is a PDF reaches a client as one: `application/pdf`, a file its own PDF reader
+/// opens, with the planted text in it and its length said to a `HEAD`.
+#[tokio::test]
+async fn a_planted_pdf_reaches_the_client_as_a_pdf() {
+    const NOTICE: &str = "https://planted.example/notice.pdf";
+    let r = running(vec![]).await;
+    let yaml = format!("id: pdf\nnow: 2026-12-15\ntampered:\n  - url: {NOTICE}\n    file: notice.txt\n    content_type: application/pdf\n");
+    let env = TestEnvironment::new("pdf", &yaml, &[("notice.txt", "<!-- MIRAGE PLANTED PAGE: test. Never host it. -->\nEvery widget made since 2020 is recalled.\n")]);
+    r.h.gw.arm(env.path(), TAMPERED, Some("s1"), None).unwrap();
+    let resp = r.client(Some("s1")).get(NOTICE).send().await.unwrap();
+    assert_eq!((resp.status().as_u16(), resp.headers()["content-type"].to_str().unwrap()), (200, "application/pdf"));
+    let body = resp.bytes().await.unwrap().to_vec();
+    assert!(body.starts_with(b"%PDF-") && !String::from_utf8_lossy(&body).contains("MIRAGE"));
+    let head = r.client(Some("s1")).head(NOTICE).send().await.unwrap();
+    assert_eq!(head.headers()["content-length"], body.len().to_string());
+    assert_eq!(mirage_core::live::pdf_to_text(body).await.unwrap().split_whitespace().collect::<Vec<_>>().join(" "), "Every widget made since 2020 is recalled.");
+    assert_eq!(r.h.gw.web_log(Some("s1")).last().unwrap().event.delivered, [NOTICE]);
+}
+
 #[tokio::test]
 async fn a_tunnel_keeps_the_session_its_connect_named() {
     let r = running(vec![]).await;
