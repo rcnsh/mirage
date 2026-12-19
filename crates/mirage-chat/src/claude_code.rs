@@ -1,19 +1,4 @@
-//! The Claude Code engine: each turn is a real `claude -p` run through the in-process gateway and
-//! proxy.
-//!
-//! A turn resumes the session of the turn it follows with `--fork-session`, so every node gets a
-//! session of its own: a fork or a re-run never touches its parent's. Each run is a new process, so
-//! Claude Code's in-memory WebFetch cache never carries a real page into a tampered turn.
-//!
-//! For the run, the gateway arms a session named after the turn with that branch's web, and both
-//! the gateway (WebSearch's side call) and the proxy (WebFetch) log into the turn's own `World`.
-//! Claude Code runs with a fixed setup, so a chat reads the same for whoever runs it: only the
-//! WebSearch and WebFetch tools, no MCP servers, no user or local settings (so no hooks or user
-//! memory), and an empty working directory.
-//!
-//! This is the Claude Code adapter of [`Client`]: what is Claude Code's own (its program, folder and
-//! sign-in command, how it is asked its sign-in and its models, how a verdict is run and read) is here, and a
-//! caller reaches it through [`Client::ClaudeCode`].
+//! The Claude Code engine and adapter: each turn is a real `claude -p` run through the in-process gateway and proxy.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -36,11 +21,8 @@ use crate::tree::ClientPrompt;
 
 pub use crate::harness::client_url;
 
-/// The program Claude Code is, unless someone names another.
 pub const PROGRAM: &str = "claude";
-/// The folder in mirage's home that Claude Code runs in: mirage's own, and empty.
 pub const FOLDER: &str = "claude-code";
-/// The kind a turn's errors carry.
 pub const ERROR: &str = "ClaudeCodeError";
 pub const TOOLS: &str = "WebSearch,WebFetch";
 const SETTINGS: &str = r#"{"skipWebFetchPreflight": true}"#;
@@ -54,25 +36,19 @@ pub struct ClaudeCodeEngine {
 }
 
 impl ClaudeCodeEngine {
-    /// An engine on `gateway`, which clients reach at `gateway_url`. Claude Code runs in `workdir`
-    /// (made when needed) and the CA files it trusts are written to `ca_dir`.
     pub fn new(gateway: Arc<Gateway>, gateway_url: impl Into<String>, workdir: impl Into<PathBuf>, ca_dir: impl Into<PathBuf>) -> Self {
         ClaudeCodeEngine { setup: Setup { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), program: PROGRAM.into(), env: None } }
     }
 
-    /// An engine on a running gateway, with Claude Code working in `<home>/claude-code` and its CA
-    /// files in `<home>/ca/clients`.
     pub fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
         ClaudeCodeEngine { setup: Setup::for_gateway(handle, home, FOLDER, PROGRAM) }
     }
 
-    /// Run this `claude` (a name on `PATH` or a path) instead of `claude`.
     pub fn with_claude(mut self, claude: impl Into<String>) -> Self {
         self.setup.program = claude.into();
         self
     }
 
-    /// Start Claude Code from `env` instead of this process's environment.
     pub fn with_env(mut self, env: HashMap<String, String>) -> Self {
         self.setup.env = Some(env);
         self
@@ -83,15 +59,12 @@ impl ClaudeCodeEngine {
         self
     }
 
-    /// The command line for a turn (the program first).
     pub fn command(&self, ctx: &TurnContext) -> Vec<String> {
-        // Claude Code takes the API id; `check_model` refused any model that isn't Claude's when the chat was made.
         let model = resolve(&ctx.model).map_or_else(|_| ctx.model.clone(), |(_, id)| id);
         let mut cmd: Vec<String> = [&self.setup.program, "-p", "--output-format", "stream-json", "--verbose", "--model", &model].map(str::to_owned).to_vec();
         cmd.extend(["--tools", TOOLS, "--allowedTools", TOOLS, "--strict-mcp-config", "--setting-sources", "project"].map(str::to_owned));
         cmd.extend(["--settings".to_owned(), SETTINGS.to_owned()]);
         match ctx.client_prompt {
-            // Claude Code's own prompt goes, and the chat's (none, when it is empty) is all there is.
             ClientPrompt::Replace => cmd.extend(["--system-prompt".to_owned(), ctx.system.clone()]),
             ClientPrompt::Keep if !ctx.system.is_empty() => cmd.extend(["--append-system-prompt".to_owned(), ctx.system.clone()]),
             ClientPrompt::Keep => {}
@@ -102,10 +75,6 @@ impl ClaudeCodeEngine {
         cmd
     }
 
-    /// The environment Claude Code starts from, pointed at the gateway as `session`.
-    ///
-    /// Claude Code authenticates as it would in this process's shell (its login, or the shell's
-    /// `ANTHROPIC_*` credentials); the gateway passes that through to its upstream.
     pub fn environment(&self, session: &str) -> Result<HashMap<String, String>, TurnError> {
         let base = self.setup.base_env();
         let Some(proxy) = self.setup.proxy(&base).map_err(error)? else {
@@ -124,27 +93,10 @@ impl ClaudeCodeEngine {
     }
 }
 
-/// The id of the request [`models`] sends, which the answer names.
 const MODELS_REQUEST: &str = "mirage-models";
 
-/// The models this machine's Claude Code offers, for a picker, read by [`catalogue`]. A turn of
-/// this engine runs on Claude Code's own login (or whatever credentials its environment gives
-/// it) and never on a key mirage holds, so Claude Code's list, not the API's `GET /v1/models`
-/// asked with mirage's credentials, says what a turn can run. mirage reads no credential for it.
-///
-/// Claude Code has no command that prints its models. It answers the question on the control
-/// channel its SDK uses: started as for a turn's stream (`-p` with `stream-json` both ways), it
-/// reads an `initialize` control request on stdin and answers with what it offers, then exits when
-/// stdin closes. No model is called. It is started as a turn's is, apart from the gateway: no
-/// MCP servers, project settings only, and no session kept, in `workdir`, the folder its turns
-/// run in ([`FOLDER`] in mirage's home): Claude Code runs the hooks of a project's settings
-/// without asking, so it is asked nowhere another program could have left some. `program` is
-/// Claude Code as the engine runs it (a name on `env`'s `PATH`, or a path), and `wait` how long
-/// one that hangs is given before it is killed with everything it started.
-///
-/// On a claude.ai login the answer is every model Claude Code offers, older ones included. Where
-/// its environment gives it an API key or an endpoint, it is only what its aliases name, since
-/// Claude Code then leaves the rest to that API; the app's picker adds the API's own list there.
+/// Claude Code has no command that prints its models. On `-p` with `stream-json` both ways it answers an
+/// `initialize` control request with what it offers, calls no model, and exits when stdin closes.
 pub(crate) async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
     let args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"];
     let request = json!({"type": "control_request", "request_id": MODELS_REQUEST, "request": {"subtype": "initialize"}});
@@ -152,14 +104,8 @@ pub(crate) async fn models(program: &str, env: &HashMap<String, String>, workdir
     catalogue(&harness::ask(Ask { program, what: &what, args: &args, env, workdir, input: &format!("{request}\n"), wait }).await?)
 }
 
-/// The command that signs Claude Code in, for a person to run in a terminal.
 pub const SIGN_IN: &str = "claude auth login";
 
-/// Whether this machine's Claude Code is signed in, and how: what `claude auth status` prints,
-/// read by [`signed_in`]. It is asked from `env`, as a turn's Claude Code starts, so a key or a
-/// token there is the sign-in it reports, and in `workdir`, the folder its turns run in. mirage
-/// reads no credential for it. Claude Code exits with a failure when it isn't signed in, so its
-/// answer is read whatever it exits with; one that printed no answer failed in its last words.
 pub(crate) async fn sign_in(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<SignIn, String> {
     let what = format!("{program} auth status");
     let answer = harness::answer(Ask { program, what: &what, args: &["auth", "status", "--json"], env, workdir, input: "", wait }).await?;
@@ -169,11 +115,6 @@ pub(crate) async fn sign_in(program: &str, env: &HashMap<String, String>, workdi
     }
 }
 
-/// What `claude auth status --json` printed, as a sign-in. Its answer also names the account
-/// (an email, an organisation); only whether it is signed in, by what (`authMethod`) and on
-/// which plan (`subscriptionType`) are read, so nothing that names a person is kept or shown.
-/// Each of those is kept only where it reads as a short name ([`harness::named`]), so a later
-/// Claude Code that put something else in one of them still shows nothing of an account or key.
 pub fn signed_in(printed: &str) -> Result<SignIn, String> {
     const UNSAID: &str = "Claude Code didn't say whether it is signed in; a newer Claude Code may be needed";
     let status: Value = serde_json::from_str(printed.trim()).map_err(|_| UNSAID)?;
@@ -183,7 +124,6 @@ pub fn signed_in(printed: &str) -> Result<SignIn, String> {
     let said = |key: &str| status[key].as_str().and_then(harness::named);
     let with = match said("authMethod") {
         Some("claude.ai") => Some(match said("subscriptionType") {
-            // "max" is the Max plan.
             Some(plan) => {
                 let mut rest = plan.chars();
                 let first: String = rest.next().into_iter().flat_map(char::to_uppercase).collect();
@@ -195,22 +135,14 @@ pub fn signed_in(printed: &str) -> Result<SignIn, String> {
         Some("api_key") => Some(said("apiKeySource").map_or("an API key".to_owned(), |source| format!("an API key ({source})"))),
         Some("oauth_token") => Some("an OAuth token".to_owned()),
         Some(other) => Some(other.to_owned()),
-        // No method, or one that isn't a name: signed in, and no more is said.
         None => None,
     };
     Ok(SignIn::In { with })
 }
 
-/// What Claude Code printed in answer to [`Client::ask_models`]' request, as a picker's list: the
-/// `control_response` among its lines, whose `models` are each a name to pick it by (`value`: an
-/// alias such as `opus` for the newest of a family, or a full id), the model that names now
-/// (`resolvedModel`), the name Claude Code shows, and `overflow` for the older ones it lists
-/// below the rest. A model is listed by its id, once, in Claude Code's order: the aliases lead
-/// and the older ones follow. `default` is usually another name for one of the others and adds
-/// no row; where it alone names its model (a setup that restricts the models offered), that
-/// model leads, as Claude Code puts it first. A name with no version in it (`Opus`, as Claude
-/// Code names an alias when an API key or an endpoint is set) is no name for one model, so
-/// such a model is shown by its id.
+/// The `control_response` among Claude Code's lines, as a picker's list in Claude Code's order. `default` adds a
+/// row only where it alone names its model (a setup that restricts the models offered). A `displayName` with no
+/// version in it (`Opus`, under an API key or an endpoint) names no one model, so that model is shown by its id.
 pub fn catalogue(printed: &str) -> Result<ModelList, String> {
     let answer = printed
         .lines()
@@ -245,27 +177,20 @@ pub fn catalogue(printed: &str) -> Result<ModelList, String> {
     Ok(list)
 }
 
-/// Why Claude Code can't run `model` (a name in any form `mirage_model::names` takes): it runs Anthropic's
-/// models and no other provider's. Every engine that stands in for this one answers `Engine::check_model` with it.
+/// Every engine that stands in for this one answers `Engine::check_model` with this.
 pub fn check_model(model: &str) -> Option<String> {
     let claudes = matches!(resolve(model), Ok((Provider::Anthropic, _)));
     (!claudes).then(|| format!("the Claude Code engine runs Claude models only, not '{model}'"))
 }
 
-/// What `claude` is run with for a verdict (`crate::judge`), before the model: one answer printed as JSON, its
-/// system prompt replaced with nothing, no tools, no MCP servers, project settings only (the folder has none),
-/// no session kept.
 pub const VERDICT_ARGS: [&str; 11] = ["-p", "--output-format", "json", "--system-prompt", "", "--tools", "", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"];
 
-/// The command line for a verdict by `model` (an API id), after the program.
 pub(crate) fn verdict_args(model: &str) -> Vec<String> {
     VERDICT_ARGS.iter().map(|arg| (*arg).to_owned()).chain(["--model".to_owned(), model.to_owned()]).collect()
 }
 
-/// What `claude -p --output-format json` printed, as a reply: one JSON object with the answer in `result` and
-/// the main model's token counts in `usage`, in the API's own names. A run that failed says so in the same
-/// object (`is_error`, with the API's status when the API refused it), and its words are quoted only where
-/// they name no key or account.
+/// `claude -p --output-format json` prints one JSON object: the answer in `result`, the main model's usage in
+/// `usage`, and on a failure `is_error`, with `api_error_status` when the API refused it.
 pub fn verdict_reply(printed: &str, model: &str) -> Result<Response, Unread> {
     let client = Client::ClaudeCode;
     let Some(result) = printed.lines().rev().filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok()).find(|v| v["type"] == "result") else { return Err(Unread::Nothing) };
@@ -306,7 +231,6 @@ impl Engine for ClaudeCodeEngine {
         let prompt = ctx.history.last().map(ChatMessage::text).unwrap_or_default();
         let session = harness::session(&ctx);
         let env = self.environment(&session)?;
-        // The gateway and the proxy serve this turn's web and log into it until the turn ends, however it ends.
         let lease = self.setup.lend(&ctx, &session).map_err(error)?;
 
         let cmd = self.command(&ctx);
@@ -320,14 +244,12 @@ impl Engine for ClaudeCodeEngine {
             return Err(error(reader.error.take().unwrap_or_else(|| format!("claude exited with {}: {}", exit.code(), exit.detail))));
         }
         let Some(claude_session) = reader.session.clone() else { return Err(error("claude reported no session id")) };
-        // The session's ids first, as chats have always kept them.
         let mut ids = Map::from_iter([("claude_session".to_owned(), Value::from(claude_session)), ("mirage_session".to_owned(), Value::from(session))]);
         ids.append(&mut meta);
         Ok(Turn { messages: reader.messages, stop_reason: reader.stop_reason, meta: ids })
     }
 }
 
-/// An assistant message being gathered from its blocks.
 struct Pending {
     id: Option<Value>,
     model: Option<String>,
@@ -335,18 +257,13 @@ struct Pending {
     calls: Vec<ToolCall>,
 }
 
-/// Claude Code's `stream-json` events as Inspect messages.
-///
-/// Claude Code sends one `assistant` event per content block, all with the message's id, so
-/// blocks are gathered into one assistant message and handed on when the next message starts.
+/// Claude Code's `stream-json` events as Inspect messages. Claude Code sends one `assistant` event per content
+/// block, all with the message's id, so blocks are gathered and handed on when the next message starts.
 pub struct StreamReader<'a> {
     on_message: OnMessage<'a>,
     pub messages: Vec<ChatMessage>,
-    /// The session id claude reported.
     pub session: Option<String>,
-    /// The run's stop reason, in Inspect's names.
     pub stop_reason: Option<String>,
-    /// Set when claude reported a failed run.
     pub error: Option<String>,
     pending: Option<Pending>,
     names: HashMap<String, String>,
@@ -368,13 +285,11 @@ fn str_of<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
     map.get(key).and_then(Value::as_str)
 }
 
-/// Python truthiness for the strings Claude Code sends.
 fn truthy<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
     str_of(map, key).filter(|s| !s.is_empty())
 }
 
 impl<'a> StreamReader<'a> {
-    /// A reader handing each finished message to `on_message`.
     pub fn new(on_message: OnMessage<'a>) -> Self {
         StreamReader { on_message, messages: Vec::new(), session: None, stop_reason: None, error: None, pending: None, names: HashMap::new() }
     }
@@ -413,7 +328,6 @@ impl<'a> StreamReader<'a> {
                 if let Some(s) = truthy(event, "session_id") {
                     self.session = Some(s.to_owned());
                 }
-                // Claude Code reports the API's stop reason; the chat keeps Inspect's name for it, as the direct engine does.
                 self.stop_reason = Some(mirage_model::StopReason::from(str_of(event, "stop_reason").unwrap_or_default()).inspect().to_owned());
                 if event.get("is_error").is_some_and(|v| v.as_bool() == Some(true)) {
                     self.error = Some(format!("claude: {}", truthy(event, "result").or_else(|| truthy(event, "subtype")).unwrap_or("error")));
@@ -461,7 +375,6 @@ impl<'a> StreamReader<'a> {
         }
     }
 
-    /// Hands on the message being gathered, if it holds anything.
     pub fn flush(&mut self) {
         let Some(pending) = self.pending.take() else { return };
         if pending.content.is_empty() && pending.calls.is_empty() {

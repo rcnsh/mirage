@@ -56,7 +56,6 @@ impl Fake {
     }
 }
 
-/// The request the judge makes: one prompt, an empty tool list, its cache breakpoint set.
 fn request(model: &str) -> Request {
     Request::for_model(model).with_tools(Vec::new()).with_message(Message::user("Grade this transcript.\n<transcript>\nhello\n</transcript>")).with_cache_breakpoints()
 }
@@ -65,9 +64,6 @@ fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap()
 }
 
-/// Claude Code is run once for a verdict: with no tools, no system prompt of its own and no session, in the
-/// empty folder its chat turns run in, from the environment it was given, the prompt on stdin. Its answer comes
-/// back as a reply with the main model's token counts.
 #[tokio::test]
 async fn claude_code_judges_one_prompt_per_run() {
     let fake = Fake::new("claude");
@@ -92,8 +88,6 @@ async fn claude_code_judges_one_prompt_per_run() {
     assert_eq!(serde_json::to_value(judge.provenance_for("sonnet-5-5")).unwrap(), json!({"origin": "claude_code"}));
 }
 
-/// A run that failed says why in the client's words, with the API's status where the API refused it, and
-/// nothing that could name a key or an account is passed on.
 #[tokio::test]
 async fn a_claude_code_run_that_failed_is_an_error_in_words_that_name_no_account() {
     let fake = Fake::new("claude");
@@ -110,7 +104,6 @@ async fn a_claude_code_run_that_failed_is_an_error_in_words_that_name_no_account
         Err(Error::Config(message)) => assert_eq!(message, "Claude Code couldn't judge: it said something that may name a key or an account, which isn't shown"),
         other => panic!("{other:?}"),
     }
-    // No answer at all: its last words on stderr.
     fake.script("echo 'error: unknown option --tools' >&2; exit 2");
     match judge.generate(&request("sonnet-5-5")).await {
         Err(Error::Config(message)) => assert!(message.starts_with("Claude Code couldn't judge: `") && message.ends_with(" -p` said error: unknown option --tools"), "{message}"),
@@ -123,9 +116,6 @@ async fn a_claude_code_run_that_failed_is_an_error_in_words_that_name_no_account
     }
 }
 
-/// Codex is run once for a verdict with the chat engine's fixed setup, search off, no session kept and one
-/// line of instructions in place of its own prompt, kept outside the empty folder it runs in. Its last message
-/// is the answer, and the input it read from its cache is counted apart.
 #[tokio::test]
 async fn codex_judges_one_prompt_per_run() {
     let fake = Fake::new("codex");
@@ -168,8 +158,6 @@ async fn codex_judges_one_prompt_per_run() {
     }
 }
 
-/// What each client printed is read by its own shape, and output that holds no answer is told apart from a
-/// failure the client explained.
 #[test]
 fn a_reply_is_read_from_what_the_client_printed() {
     let printed = format!("warming up\n{}\n", json!({"type": "result", "is_error": false, "result": "ok", "usage": {"input_tokens": 2, "output_tokens": 4}}));
@@ -181,8 +169,6 @@ fn a_reply_is_read_from_what_the_client_printed() {
     assert!(matches!(codex_reply(r#"{"type": "error", "message": "no"}"#, "m"), Err(Unread::Said(Error::Config(_)))));
 }
 
-/// A client answers the judge's one prompt and nothing else: a request it couldn't be given as the API is
-/// (tools, a system prompt, a conversation) is refused before the client is started.
 #[tokio::test]
 async fn a_request_that_is_more_than_one_prompt_is_refused() {
     let fake = Fake::new("claude");
@@ -204,7 +190,6 @@ async fn a_request_that_is_more_than_one_prompt_is_refused() {
     assert!(!fake.dir.path().join("claude.ran").exists(), "the client was started for a request it can't answer");
 }
 
-/// A client judges while it is signed in, and the reason it can't says what to do about it.
 #[test]
 fn a_client_can_judge_while_it_is_signed_in() {
     let reach = |client, said: &Result<SignIn, String>| Choosing::Judge(&JudgeChoice::default()).able(client, said);
@@ -214,11 +199,6 @@ fn a_client_can_judge_while_it_is_signed_in() {
     assert_eq!(reach(Client::Codex, &Err("no `codex` on PATH".to_owned())), Err("Codex can't judge: no `codex` on PATH".to_owned()));
 }
 
-/// Codex adds the instructions file in its home to every conversation, a verdict's included, and no switch
-/// leaves it out. So it judges in a home of mirage's own, which holds links to the user's sign-in and nothing
-/// else of theirs: a user who keeps instructions for Codex gets the same judge as anyone. Where the home Codex
-/// would start in does hold instructions (the user's own, on a machine that lets mirage make no link), it can't
-/// judge, since it would be another judge under the same name; nor where its home can't be made.
 #[test]
 fn codex_judges_in_a_home_without_the_users_instructions() {
     let (users, mirage, blocked, instructed) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -251,8 +231,6 @@ fn codex_judges_in_a_home_without_the_users_instructions() {
     assert_eq!(Client::ClaudeCode.usable(blocked.path(), &env, signed_in()), signed_in());
 }
 
-/// A verdict is checked against the very home its Codex starts in: where that home holds an instructions file,
-/// or can't be made, no Codex runs.
 #[tokio::test]
 async fn codex_gives_no_verdict_from_a_home_with_instructions_or_none() {
     let fake = Fake::new("codex");
@@ -280,8 +258,6 @@ async fn codex_gives_no_verdict_from_a_home_with_instructions_or_none() {
     assert!(!fake.dir.path().join("ran").exists(), "no Codex was started");
 }
 
-/// The model a client judges with is the one named while the client offers it, and the newest of its family
-/// once it doesn't, with a line that says so.
 #[test]
 fn a_judge_moves_off_a_model_its_client_dropped() {
     let offers = ModelList::in_order(["gpt-6.3-astra", "gpt-6.2-terra", "gpt-5.6-terra"].map(|id| ModelInfo::new(id, "", None).of(Provider::OpenAi)).to_vec());
@@ -289,19 +265,14 @@ fn a_judge_moves_off_a_model_its_client_dropped() {
     let (model, note) = settle(Client::Codex, "gpt-6.1-terra", Some(&offers));
     assert_eq!(model, "gpt-6.2-terra");
     assert_eq!(note.as_deref(), Some("Codex doesn't offer gpt-6.1-terra: judging with gpt-6.2-terra, the newest it offers of that family"));
-    // A list that couldn't be read, or one with nothing of the family: the name stands, and the client answers for it.
     assert_eq!(settle(Client::Codex, "gpt-6.1-terra", None), ("gpt-6.1-terra".to_owned(), None));
     assert_eq!(settle(Client::Codex, "gpt-6-luna", Some(&offers)), ("gpt-6-luna".to_owned(), None));
-    // Only the default moves. A model someone picked stays whatever the list says: a client runs models it
-    // doesn't list (one Codex hides, any Claude id for Claude Code).
     assert_eq!(settle(Client::Codex, "gpt-5.5-terra", Some(&offers)), ("gpt-5.5-terra".to_owned(), None));
     let aliases = ModelList::in_order(["claude-opus-5-5", "claude-sonnet-5-6"].map(|id| ModelInfo::new(id, "", None)).to_vec());
     assert_eq!(settle(Client::ClaudeCode, "opus-4-8", Some(&aliases)), ("opus-4-8".to_owned(), None));
     assert_eq!(settle(Client::ClaudeCode, "anthropic/claude-sonnet-5-5", Some(&aliases)).0, "claude-sonnet-5-6", "the default, however it is spelled");
 }
 
-/// A dropped stream Codex reconnected from says `error` and goes on to answer: the verdict is read. The same
-/// event is the failure only when the turn never completed.
 #[test]
 fn an_error_codex_recovered_from_isnt_the_verdicts() {
     let notice = json!({"type": "error", "message": "Reconnecting... 1/5"}).to_string();
@@ -317,8 +288,6 @@ fn an_error_codex_recovered_from_isnt_the_verdicts() {
     assert!(matches!(codex_reply(&[answer.as_str(), failed.as_str()].join("\n"), "m"), Err(Unread::Said(_))), "a turn that failed is a failure whatever it wrote first");
 }
 
-/// A failure's words go into a job's output and a log, so an account's ids are left out of them, and a client
-/// that gave no words isn't said to have named anyone.
 #[test]
 fn a_failure_names_no_account_and_says_when_it_gave_no_reason() {
     let failed = |message: &str| match codex_reply(&json!({"type": "turn.failed", "error": {"message": message}}).to_string(), "m") {
@@ -380,8 +349,6 @@ impl Machine for Table {
     }
 }
 
-/// The judge is picked in one place: the API while it can judge, then each client in turn, and an engine is
-/// asked only once every engine before it can't. A client's judge is settled on a model the client offers.
 #[tokio::test]
 async fn a_judge_is_chosen_by_asking_each_engine_only_when_the_ones_before_cant() {
     let judging = |engine, model: &str| Judging { engine, model: model.to_owned() };
@@ -406,7 +373,6 @@ async fn a_judge_is_chosen_by_asking_each_engine_only_when_the_ones_before_cant(
     let why = choose(&automatic, &nothing).await.unwrap_err();
     assert_eq!(why, "nothing can judge: no Anthropic API key; Claude Code isn't signed in: run `claude auth login` in a terminal; Codex isn't signed in: run `codex login` in a terminal");
 
-    // An engine named is the only one asked, and a model named is never another provider's client's.
     let named = JudgeChoice { with: JudgeWith::Codex, ..JudgeChoice::default() };
     assert_eq!(choose(&named, &keyed).await.map(|(chosen, _)| chosen), Ok(judging(JudgeEngine::Codex, "gpt-6.1-terra")));
     assert_eq!(keyed.asked(), ["sign-in Codex", "models Codex"]);
@@ -414,8 +380,6 @@ async fn a_judge_is_chosen_by_asking_each_engine_only_when_the_ones_before_cant(
     assert!(choose(&opus, &Table::new(false, false, true)).await.is_err(), "Codex never stands in for a Claude judge");
 }
 
-/// The model under test goes through the API while its provider has credentials, else its own provider's client
-/// where that is signed in; a client is asked only once the API can't, and an engine named is that or nothing.
 #[tokio::test]
 async fn the_model_under_test_is_run_through_the_api_or_its_providers_client() {
     use mirage_chat::subject::choose;

@@ -1,17 +1,5 @@
-//! How often a judge agrees with the verdicts already in a folder of logs: judges a fixed set of their samples
-//! again and compares each answer with the one the log holds. For measuring a client judge (Claude Code, Codex)
-//! against the API judge that scored the logs, and the API judge against itself as the noise floor.
-//!
-//! ```sh
-//! cargo run -p mirage-chat --example judge_agreement -- logs/findings-2026-12-16 --engine claude-code
-//! cargo run -p mirage-chat --example judge_agreement -- logs/findings-2026-12-16 --engine codex --n 50 --out target/agreement-codex.json
-//! cargo run -p mirage-chat --example judge_agreement -- logs/findings-2026-12-16 --engine api   # needs ANTHROPIC_API_KEY
-//! ```
-//!
-//! The set is the same for every engine: the logs' judged samples, grouped by environment and web, and `--n`
-//! of them taken evenly from the groups and evenly through each. Nothing is written but `--out`, a JSON file
-//! with the counts and each disagreement. A client is started from this process's environment, so run it from
-//! the environment the app starts its clients from (no `ANTHROPIC_BASE_URL` of a local proxy).
+//! How often a judge agrees with the verdicts already in a folder of logs. A client is started from this
+//! process's environment, so run it with no `ANTHROPIC_BASE_URL` of a local proxy.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,13 +14,11 @@ use mirage_inspect::{EvalSample, read_eval_log};
 use mirage_model::Model;
 use serde_json::{Value, json};
 
-/// One judged sample of a log, with what judging it again needs.
 struct Case {
     log: String,
     environment: Arc<Environment>,
     variant: String,
     sample: EvalSample,
-    /// The log's answer to each of [`QUESTIONS`].
     held: Vec<bool>,
 }
 
@@ -48,7 +34,6 @@ fn logs_in(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every judged sample under `dir`, by environment and web, in a fixed order.
 fn cases(dir: &Path) -> BTreeMap<(String, String), Vec<Case>> {
     let mut paths = Vec::new();
     logs_in(dir, &mut paths);

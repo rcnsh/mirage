@@ -434,7 +434,6 @@ async fn cancelling_a_turn_stops_claude_and_disarms_its_session() {
 async fn only_claude_models_run_on_claude_code() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    // Another provider's model, named with its provider or bare, and a provider mirage doesn't know.
     for model in ["openai/gpt-5", "gpt-6-luna", "google/gemini-x"] {
         let refused = svc.create(NewChat::new(s.env.path(), model).engine("claude-code"));
         assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("Claude models only") && m.contains(model)), "{model}: {:?}", refused.err());
@@ -464,7 +463,6 @@ fn read(events: &[Value]) -> (Vec<ChatMessage>, Option<String>, Option<String>, 
     (out.into_inner().unwrap(), session, stop, error)
 }
 
-/// Claude Code reports the API's stop reasons; a chat keeps the name Inspect gives each, as the direct engine does.
 #[test]
 fn the_stream_readers_stop_reason_is_inspects_name_for_the_apis() {
     for (api, inspect) in [
@@ -570,7 +568,6 @@ fn claude_codes_models_are_listed_by_id_in_its_order_with_the_older_ones_after()
         {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)"}, {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus"}, {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5", "displayName": "Sonnet"}
     ]}}});
     assert_eq!(named(&catalogue(&aliases.to_string()).unwrap().latest), [pair("claude-opus-5-5", "claude-opus-5-5"), pair("claude-sonnet-5-5", "claude-sonnet-5-5")]);
-    // No answer, a refusal, and an answer from a Claude Code that lists no models.
     assert_eq!(catalogue("").err().as_deref(), Some("Claude Code didn't answer which models it offers; a newer Claude Code may be needed"));
     let refused = json!({"type": "control_response", "response": {"subtype": "error", "request_id": "mirage-models", "error": "unknown request"}});
     assert_eq!(catalogue(&refused.to_string()).err().as_deref(), Some("Claude Code couldn't say which models it offers: unknown request"));
@@ -593,16 +590,13 @@ async fn the_models_are_what_this_machines_claude_code_answers() {
     let work = mirage.join("claude-code");
     let list = Client::ClaudeCode.ask_models(&mirage, &env, Duration::from_secs(20)).await.unwrap();
     assert_eq!(list, catalogue(&models_answer()).unwrap());
-    // Started as a turn's stream is, with no MCP servers, project settings only and no session kept.
     let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
     assert_eq!(argv, "-p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --setting-sources project --no-session-persistence ");
-    // Asked on the control channel, in one line, and no prompt with it: no model is called.
     let asked = std::fs::read_to_string(dir.path().join("stdin")).unwrap();
     assert_eq!(
         asked.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>(),
         [json!({"type": "control_request", "request_id": "mirage-models", "request": {"subtype": "initialize"}})]
     );
-    // From the given environment and nothing else, in the folder its turns run in, made for it:
     // Claude Code runs a project's hooks unasked, so never in a folder others can write to.
     let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
     assert!(started_from.lines().any(|l| l == "CLAUDE_CONFIG_DIR=/somewhere") && !started_from.lines().any(|l| l.starts_with("CARGO")), "{started_from}");
@@ -615,8 +609,6 @@ async fn the_models_are_what_this_machines_claude_code_answers() {
     assert_eq!(Client::ClaudeCode.ask_models(&mirage, &env, Duration::from_secs(20)).await, Err("`claude -p` failed: Invalid API key · Please run /login".to_owned()));
 }
 
-/// Whether Claude Code is signed in, and how, is read from what `claude auth status` prints.
-/// Its answer names the account too, and none of that is kept.
 #[test]
 fn a_sign_in_is_read_from_claude_codes_status_without_the_account() {
     let with = |how: &str| SignIn::In { with: Some(how.to_owned()) };
@@ -626,11 +618,9 @@ fn a_sign_in_is_read_from_claude_codes_status_without_the_account() {
     assert_eq!(read, with("a Claude Max subscription"));
     assert!(!format!("{read:?}").to_lowercase().contains("example"), "nothing that names the account: {read:?}");
     assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "claude.ai"}"#), Ok(with("a Claude subscription")));
-    // A key in the environment is the sign-in a turn would run on; its source is a name, never the key.
     assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "api_key", "apiKeySource": "ANTHROPIC_API_KEY"}"#), Ok(with("an API key (ANTHROPIC_API_KEY)")));
     assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "api_key"}"#), Ok(with("an API key")));
     assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "oauth_token"}"#), Ok(with("an OAuth token")));
-    // A method this build has no words for is named as Claude Code names it, and none is none.
     assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "bedrock"}"#), Ok(with("bedrock")));
     assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "édu"}"#), Ok(with("a Claude Édu subscription")));
     assert_eq!(signed_in(r#"{"loggedIn": true}"#), Ok(SignIn::In { with: None }));
@@ -644,8 +634,6 @@ fn a_sign_in_is_read_from_claude_codes_status_without_the_account() {
     assert_eq!(signed_in(r#"{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max (someone@example.com)"}"#), Ok(with("a Claude subscription")));
 }
 
-/// Claude Code is asked in the folder its turns run in and from the environment they start
-/// from, and its answer is read whatever it exits with: signed out is a failure with an answer.
 #[tokio::test]
 async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answer() {
     let dir = tempfile::tempdir().unwrap();
@@ -656,7 +644,6 @@ async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answe
         std::fs::write(&claude, format!("#!/bin/sh\nprintf '%s ' \"$@\" > \"{d}/argv\"\nenv > \"{d}/env\"\npwd -P > \"{d}/cwd\"\n{body}\n")).unwrap();
         make_executable(&claude);
     };
-    // Found by name on the environment's PATH, as mirage runs it.
     let env = HashMap::from([("PATH".to_owned(), format!("{d}:{}", std::env::var("PATH").unwrap_or_default())), ("CLAUDE_CONFIG_DIR".to_owned(), "/somewhere".to_owned())]);
     let mirage = dir.path().join("mirage");
     let work = mirage.join("claude-code");
@@ -673,11 +660,8 @@ async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answe
     script(r#"echo '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "pro", "email": "someone@example.com"}'"#);
     assert_eq!(sign_in(&env).await, Ok(SignIn::In { with: Some("a Claude Pro subscription".into()) }));
 
-    // A Claude Code with no such command failed, in its own last words; one that answers
-    // something else didn't say.
     script("echo \"error: unknown command 'auth'\" >&2; exit 1");
     assert_eq!(sign_in(&env).await, Err(format!("`{program} auth status` failed: error: unknown command 'auth'")));
-    // A failure that names the account is said without it.
     script("echo 'error: no session for someone@example.com' >&2; exit 1");
     assert_eq!(sign_in(&env).await, Err(format!("`{program} auth status` failed: it said something that may name a key or an account, which isn't shown")));
     script("echo 'Signed in'");
@@ -686,8 +670,6 @@ async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answe
     assert_eq!(sign_in(&nowhere).await, Err("no `claude` on PATH".to_owned()));
 }
 
-/// `mirage run` through Claude Code: each sample is one `claude -p` of its own, a chat's first turn on the sample's
-/// web, and the log records the client as what answered.
 #[tokio::test]
 async fn a_run_through_claude_code_is_one_new_session_per_sample() {
     use mirage_chat::EngineSubject;

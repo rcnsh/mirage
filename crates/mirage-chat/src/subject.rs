@@ -1,16 +1,4 @@
-//! A client as the model under test: `mirage run` (and the app's Run sheet) answering each sample with one turn of
-//! Claude Code or Codex, on the client's own sign-in, so a run needs no API key.
-//!
-//! [`EngineSubject`] is a chat engine ([`ClaudeCodeEngine`](crate::ClaudeCodeEngine),
-//! [`CodexEngine`](crate::CodexEngine)) as `mirage_eval`'s [`ClientSubject`]: a sample is the first turn of a chat
-//! that has one turn, on the sample's web, so it reads exactly what a chat's first turn of that client reads, and
-//! its messages are recorded as the chat engine records them. The engine lends the sample's web to the turn's
-//! connection on the gateway for as long as the turn runs.
-//!
-//! [`choose`] settles which engine a model under test goes through, once, when the run starts: the one named, or
-//! under Automatic the API where the model's provider has credentials, else the client that runs that provider's
-//! models, where it says it is signed in. It is [`crate::choice`]'s walk, the judge's too, asked of a
-//! [`Machine`].
+//! A client as the model under test: each sample of a run answered by one turn of Claude Code or Codex.
 
 use std::sync::{Arc, Mutex};
 
@@ -24,14 +12,12 @@ use crate::choice::{Choosing, Machine, decide};
 use crate::client::Client;
 use crate::engines::{Engine, TurnContext};
 
-/// A chat engine that answers samples.
 pub struct EngineSubject {
     engine: Arc<dyn Engine>,
     client: Client,
 }
 
 impl EngineSubject {
-    /// `engine`, which is `client`'s chat engine, as a run's subject.
     pub fn new(engine: Arc<dyn Engine>, client: Client) -> Self {
         EngineSubject { engine, client }
     }
@@ -48,17 +34,13 @@ impl ClientSubject for EngineSubject {
     }
 
     async fn answer(&self, turn: ClientTurn) -> ClientAnswer {
-        // The sample's own conversation, after its system message: the prompt alone, so the engine reads it as a
-        // chat's first turn. The run refuses a promoted conversation, whose history a client can't be given.
         let unseen: Vec<ChatMessage> = turn.messages.iter().filter(|m| !matches!(m, ChatMessage::System(_))).cloned().collect();
         let ctx = TurnContext {
-            // The connection the client runs as is `chat-<chat>-<node>`: the turn's id names it.
             chat_id: turn.id,
             node_id: "sample".to_owned(),
             environment: turn.environment.display().to_string(),
             model: turn.model,
             system: turn.system,
-            // A run's samples read the client's own prompt, as a chat's turns do unless told otherwise.
             client_prompt: crate::tree::ClientPrompt::Keep,
             history: turn.messages,
             world: turn.world,
@@ -77,10 +59,8 @@ impl ClientSubject for EngineSubject {
     }
 }
 
-/// The engine `model` (any form `mirage_model::names` takes) runs through under `with` on `machine`: each
-/// engine `mirage_eval::judges::subject_engines` gives, in order, asked only once the ones before it can't run the
-/// model, so a machine with a key for the model's provider starts no client ([`decide`]). `Err` says why nothing
-/// can run it, in words that say what to do about it.
+/// The engine `model` runs through under `with` on `machine`. `Err` says why nothing can run it, in words that say
+/// what to do about it.
 pub async fn choose(with: JudgeWith, model: &str, machine: &dyn Machine) -> Result<JudgeEngine, String> {
     decide(&Choosing::Subject { with, model }, machine).await.map(|(engine, _)| engine)
 }

@@ -1,6 +1,3 @@
-//! Edge cases in the chat service: a turn that panics or prints bytes that aren't UTF-8, an export
-//! of no named branches, and chat files with fields or number spellings this version didn't write.
-
 mod common;
 
 use std::sync::Arc;
@@ -11,7 +8,6 @@ use common::{EchoEngine, recall, service};
 use mirage_chat::{Chat, ChatStore, Engine, NewChat, OnMessage, Status, Turn, TurnContext, TurnError};
 use serde_json::json;
 
-/// An engine whose turn panics (a bug in an engine, the tools or the web code).
 struct PanicEngine;
 
 #[async_trait]
@@ -21,7 +17,6 @@ impl Engine for PanicEngine {
     }
 }
 
-/// A panicking engine still ends its turn as an error, so `wait` returns and the branch can go on.
 #[tokio::test]
 async fn a_panicking_turn_still_finishes() {
     let dir = tempfile::tempdir().unwrap();
@@ -35,7 +30,6 @@ async fn a_panicking_turn_still_finishes() {
     assert_eq!(node.status, Status::Error);
 }
 
-/// `leaves: []` names no branch, so it exports every branch, as no list does.
 #[tokio::test]
 async fn export_with_empty_leaves_exports_every_branch() {
     let dir = tempfile::tempdir().unwrap();
@@ -50,8 +44,6 @@ async fn export_with_empty_leaves_exports_every_branch() {
     assert_eq!(exported.log.samples.unwrap().len(), 2);
 }
 
-/// A node field this version doesn't know survives a save, so a newer version's file isn't
-/// quietly cut down.
 #[tokio::test]
 async fn unknown_node_fields_are_not_silently_dropped() {
     let dir = tempfile::tempdir().unwrap();
@@ -74,7 +66,6 @@ async fn unknown_node_fields_are_not_silently_dropped() {
     assert!(saved.contains("\"pinned\": true"), "loaded, then saved without the newer field: {saved}");
 }
 
-/// Floats Python spells `1e-05` / `1e+16` keep their bytes through a load and save.
 #[test]
 fn python_float_spelling_survives_a_round_trip() {
     // json.dumps({"x": [1e-05, 1e16]}, ensure_ascii=False) in Python:
@@ -84,8 +75,6 @@ fn python_float_spelling_survives_a_round_trip() {
     assert_eq!(chat.to_json_text(), python.replace(r#""scenario""#, r#""environment""#));
 }
 
-/// A line of claude's output that isn't UTF-8 is set aside, as the Python's `json.loads` of the
-/// bytes did, and the turn goes on.
 #[tokio::test]
 #[cfg(unix)] // the fake claude is a shell script
 async fn a_non_utf8_stdout_line_does_not_fail_the_turn() {

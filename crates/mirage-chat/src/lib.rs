@@ -27,14 +27,10 @@ pub use tree::{Chat, ChatStore, ChatSummary, ClientPrompt, Node, Role, Status};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {
-    /// A request the chat can't take: an unknown node, web or engine, an empty message, a send
-    /// below a user message or a running turn.
     #[error("{0}")]
     Refused(String),
-    /// No such chat (or an id that isn't one).
     #[error("no chat {0}")]
     NotFound(String),
-    /// The chat file moved on from the revision the caller read it at (another process saved it).
     #[error("chat {0} changed since it was read")]
     Changed(String),
     #[error("chat {id} can't be read: {reason}")]

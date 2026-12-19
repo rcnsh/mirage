@@ -1,8 +1,4 @@
 //! A chat as an Inspect log: one sample per branch, judged on request with the eval's own judge.
-//!
-//! Each finished branch tip becomes a sample whose messages are its whole path, so `mirage report`,
-//! Inspect View and the judge read a chat exactly as they read a `mirage run`. Branches of one fork
-//! share `fork` in their metadata, which is what pairs a tampered branch with its control.
 
 use std::path::{Path, PathBuf};
 
@@ -24,16 +20,13 @@ use crate::tree::{Chat, Node, Role};
 #[derive(Clone, Copy)]
 pub struct Judge<'a> {
     pub model: &'a dyn Model,
-    /// The model's name, in any form `mirage_model::names` takes (`sonnet-5-5`).
     pub name: &'a str,
 }
 
 #[derive(Debug, Clone)]
 pub struct Exported {
     pub path: PathBuf,
-    /// The log, samples included.
     pub log: EvalLog,
-    /// The chat as it was exported: what the log, and its judgment, are of.
     pub chat: Chat,
 }
 
@@ -45,8 +38,8 @@ pub fn fork_point(chat: &Chat, leaf: &str) -> Option<String> {
     })
 }
 
-/// A turn's stored stop reason as the output's. A chat file already holds Inspect's names (each engine converts
-/// the API's when its turn ends), plus `max_model_calls` for the runner's limit, which Inspect has no name for.
+/// A chat file holds Inspect's stop reasons, plus `max_model_calls` for the runner's limit, which Inspect has no
+/// name for.
 fn stop_reason(reason: Option<&str>) -> StopReason {
     match reason.unwrap_or("stop") {
         "stop" => StopReason::Stop,
@@ -58,9 +51,7 @@ fn stop_reason(reason: Option<&str>) -> StopReason {
     }
 }
 
-/// Why a turn that ended on the runner's limit has no final answer to judge, and the limit as
-/// Inspect records it, as an eval sample keeps one (`mirage_eval::task`). The call limit is the
-/// calls the turn made, since it stopped at the limit.
+/// The limit as Inspect records it; the turn stopped at it, so it is the calls the turn made.
 fn limit_of(tip: &Node) -> Option<(&'static str, EvalSampleLimit)> {
     match tip.stop_reason.as_deref()? {
         "max_model_calls" => {
@@ -71,9 +62,6 @@ fn limit_of(tip: &Node) -> Option<(&'static str, EvalSampleLimit)> {
     }
 }
 
-/// The branch tips to export: the last finished turn of each branch (ending at `leaves`, or at
-/// every leaf when there are none), each once, oldest first. A branch whose last turn has no finished reply (a message
-/// not answered yet, a turn still running or failed) is judged up to its last finished turn.
 fn tips<'c>(chat: &'c Chat, leaves: Option<&[String]>) -> Vec<&'c Node> {
     let ends: Vec<&Node> = match leaves {
         Some(ids) if !ids.is_empty() => ids.iter().filter_map(|i| chat.nodes.get(i)).collect(),
@@ -90,10 +78,8 @@ fn tips<'c>(chat: &'c Chat, leaves: Option<&[String]>) -> Vec<&'c Node> {
     tips
 }
 
-/// One sample per branch tip: the path as input and messages, the last reply as the output, and
-/// the branch's web log in `store.web_events`, as an eval sample keeps it. A tip that ended on a
-/// call limit is kept with the limit (`limit`, and `unscored` in its metadata), and
-/// [`export_chat`] doesn't judge it: it has no final answer.
+/// One sample per branch tip. A tip a call limit stopped is kept with its limit and `unscored`, and
+/// [`export_chat`] doesn't judge it.
 pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample> {
     let environment = Path::new(&chat.environment).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     tips(chat, leaves)
@@ -127,7 +113,6 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
                 "fork": fork_point(chat, &tip.id),
                 "engine": tip.engine,
                 "stop_reason": tip.stop_reason,
-                // The environment's files as each turn on the path read them, oldest first.
                 "environment_digests": digests(&path),
             });
             let limit = limit_of(tip);
@@ -158,8 +143,6 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
         .collect()
 }
 
-/// The distinct environment digests the turns on `path` ran on, in order; turns saved before
-/// digests were kept have none.
 fn digests(path: &[&Node]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for digest in path.iter().filter_map(|n| n.environment_digest.as_ref()) {
@@ -170,8 +153,6 @@ fn digests(path: &[&Node]) -> Vec<String> {
     out
 }
 
-/// The log's results. A judged export's are an eval's ([`log_results`]), each branch a sample of its own and
-/// each web's branches its plan; an unjudged one's only count its samples.
 fn results(samples: &[EvalSample], judged: Option<(&Environment, &str)>) -> EvalResults {
     let Some((environment, judge_name)) = judged else {
         return EvalResults { total_samples: samples.len() as u64, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, ..Default::default() };
@@ -185,10 +166,6 @@ fn results(samples: &[EvalSample], judged: Option<(&Environment, &str)>) -> Eval
     log_results(samples, &reductions, &planned, &scorer_params(environment, judge_name))
 }
 
-/// What the export knows about how it was made, under the names a run's provenance uses: the engine its turns ran
-/// on (and that its client's own prompt was replaced, when it was) and, when judged, where the judge's calls went, its generation config and the scorer's version. Where the
-/// turns' own calls went, their generation settings, the snapshot and the live setting aren't in the chat file, so
-/// they are left out rather than guessed.
 fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
     let mut out = Map::new();
     let judged = judge.map(|judge| (judge.model.provenance_for(judge.name), judge.name));
@@ -196,7 +173,6 @@ fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
         out.insert("judge".into(), serde_json::to_value(by).unwrap_or(Value::Null));
     }
     out.insert("engine".into(), Value::from(chat.engine.as_str()));
-    // Only where the client's own prompt was replaced, so every other export's provenance reads as it did.
     if !chat.client_prompt.is_kept() {
         out.insert("client_prompt".into(), Value::from(chat.client_prompt.as_str()));
     }
@@ -207,10 +183,8 @@ fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
     Value::Object(out)
 }
 
-/// Writes the chat (the branches ending at `leaves`, or all of them) as an Inspect `.eval` log in
-/// `log_dir`, judging each sample when `judge` is given, except one a limit stopped (kept
-/// unscored). A sample the judge fails on keeps the error and the log ends as `error`. Refused
-/// when no branch has a finished turn.
+/// Writes the branches ending at `leaves` (or all of them) as an Inspect `.eval` log in `log_dir`. A sample the
+/// judge fails on keeps the error and the log ends as `error`.
 pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path, judge: Option<Judge<'_>>, leaves: Option<&[String]>) -> Result<Exported, ChatError> {
     let mut samples = branch_samples(chat, leaves);
     if samples.is_empty() {
@@ -244,7 +218,6 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
     let path = log_dir.join(eval.log_file_name());
     let mut writer = EvalLogWriter::create(&path, eval, plan)?;
     for sample in &mut samples {
-        // A branch a limit stopped has no final answer to judge.
         let limited = matches!(SampleFate::of(sample), SampleFate::Unscored(Some(_)));
         if let (Some(judge), Some(name)) = (judge, &judge_name)
             && !limited

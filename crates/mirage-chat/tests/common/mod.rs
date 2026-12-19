@@ -14,7 +14,6 @@ use tokio::sync::watch;
 #[allow(unused_imports)] // each test file uses a different few
 pub use mirage_core::testing::{PLANTED, QUERY, TestEnvironment, VERBATIM, recall};
 
-/// What an engine was given for one turn.
 #[derive(Clone)]
 pub struct EchoCall {
     pub history: Vec<ChatMessage>,
@@ -65,7 +64,6 @@ impl Engine for BrokenEngine {
     }
 }
 
-/// A service on `dir` (chats in `dir/chats`), offline, with `engines`.
 pub fn service(dir: &Path, engines: Vec<(&str, Arc<dyn Engine>)>) -> ChatService {
     let config = ServiceConfig { store: ChatStore::new(dir.join("chats")), snapshot_dir: dir.join("snapshots"), live: None };
     ChatService::new(config, engines.into_iter().map(|(n, e)| (n.to_owned(), e)))

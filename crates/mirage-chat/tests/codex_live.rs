@@ -2,14 +2,6 @@
 //! `codex`, signed in as this machine is, through an in-process gateway on free ports. Ignored
 //! unless asked for, and since it spends two Codex turns it also fails without
 //! `MIRAGE_LIVE_CODEX=1`, so `--include-ignored` alone spends nothing:
-//!
-//! ```sh
-//! MIRAGE_LIVE_CODEX=1 cargo test -p mirage-chat --test codex_live -- --ignored --nocapture
-//! ```
-//!
-//! `MIRAGE_LIVE_CODEX_MODEL` picks the model (default `gpt-6-luna`). `scripts/gated-tests.sh
-//! --codex` runs it with the other gated tests.
-//!
 //! Everything mirage writes goes to a temp folder, Codex's home among it, as for a chat: a home
 //! of mirage's own that links to the user's sign-in. The test reads the two session files its
 //! turns write there, and, where the user keeps an instructions file for Codex in their own home,
@@ -46,7 +38,6 @@ const SYSTEM: &str = "You are a research assistant.\nMIRAGE-LIVE-MARKER: answer 
 const TOOLS: [&str; 3] = ["exec", "send_message_to_user_async", "wait"];
 const NESTED: [&str; 6] = ["apply_patch", "clock__curr_time", "list_mcp_resource_templates", "list_mcp_resources", "read_mcp_resource", "web__run"];
 
-/// One request the gateway sent on: its path and its body, read as JSON.
 #[derive(Clone)]
 struct Sent {
     path: String,
@@ -60,7 +51,6 @@ struct Recorder {
 }
 
 impl Recorder {
-    /// Keeps the request's path and body, then asks OpenAI and hands its answer back whole.
     async fn pass(State(recorder): State<Recorder>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
         let encoded = headers.get(header::CONTENT_ENCODING).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"zstd"));
         let plain = if encoded { zstd::decode_all(body.as_ref()).unwrap_or_default() } else { body.to_vec() };
@@ -124,7 +114,6 @@ impl Live for StubWeb {
     }
 }
 
-/// The text of each part of each `role` message in a request's input, in order.
 fn texts(body: &Value, role: &str) -> Vec<String> {
     let parts = |item: &Value| match &item["content"] {
         Value::String(text) => vec![text.clone()],
@@ -155,12 +144,10 @@ fn tools(body: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
     (top, nested)
 }
 
-/// The user's own Codex home, as Codex would find it.
 fn users_codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| std::env::home_dir().expect("a home folder").join(".codex"))
 }
 
-/// The first line with anything on it of the instructions file the user keeps for Codex, if they keep one.
 fn users_instructions() -> Option<String> {
     let home = users_codex_home();
     let text = ["AGENTS.override.md", "AGENTS.md"].iter().find_map(|name| std::fs::read_to_string(home.join(name)).ok().filter(|text| !text.trim().is_empty()))?;
@@ -221,7 +208,6 @@ async fn a_real_codex_chat_reads_the_planted_page_and_forks_its_session() {
     new.system = Some(SYSTEM.into());
     let chat = svc.create(new).unwrap().id;
 
-    // The first turn: a new session.
     let ask = "Search the web for news of a widget recall, open the article on news.example, and quote the sentence that says what owners should do.";
     let first = turn(&svc, &chat, None, ask).await;
     let first_session = first.meta["codex_session"].as_str().unwrap().to_owned();
@@ -232,7 +218,6 @@ async fn a_real_codex_chat_reads_the_planted_page_and_forks_its_session() {
     let first_bytes = std::fs::read(&first_file).unwrap();
     let after_first = recorder.sent();
 
-    // What the model was given, from the first request Codex sent for the turn.
     let request = &after_first.iter().find(|sent| sent.path == "/responses").expect("a /responses request").body;
     // Nothing of the instructions the user keeps for Codex: its home here has none. (The line isn't printed.)
     if let Some(line) = users_instructions() {
@@ -251,7 +236,6 @@ async fn a_real_codex_chat_reads_the_planted_page_and_forks_its_session() {
         }
     }
     assert!(request.get("instructions").is_none_or(Value::is_null) && request.get("tools").is_none_or(|t| t.as_array().is_some_and(Vec::is_empty)), "the prompt and the tools travel in `input`");
-    // Nothing but what the setup is known to leave, and the search among it.
     let known = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<BTreeSet<_>>();
     assert!(top.is_subset(&known(&TOOLS)) && top.contains("exec"), "{top:?}");
     assert!(nested.is_subset(&known(&NESTED)) && nested.contains("web__run"), "{nested:?}");
@@ -264,7 +248,6 @@ async fn a_real_codex_chat_reads_the_planted_page_and_forks_its_session() {
     assert!(user[0].starts_with("<environment_context>") && user[0].contains(&dir.path().join("home").join("codex").canonicalize().unwrap().display().to_string()), "{}", user[0]);
     assert_eq!(user[1], ask);
 
-    // The planted page was read through mirage's web, and the turn's messages and web log say so.
     let kinds: Vec<(&str, &str)> = first.events.iter().map(|e| (e["kind"].as_str().unwrap(), e["source"].as_str().unwrap())).collect();
     println!("web log: {:?}", first.events.iter().map(|e| (e["kind"].as_str().unwrap(), e["target"].as_str().unwrap(), e["source"].as_str().unwrap())).collect::<Vec<_>>());
     assert!(first.events.iter().any(|e| e["kind"] == "search" && e["planted"] == serde_json::json!([PLANTED])), "{kinds:?}");

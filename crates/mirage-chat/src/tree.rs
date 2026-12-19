@@ -1,13 +1,6 @@
 //! A chat as a tree of turns, stored as a flat map of nodes.
-//!
-//! A user node holds one user message. An assistant node holds the turn the model took in reply:
-//! its assistant messages and the tool results between them, on one web. A fork is a user node
-//! with two assistant children, one per web; re-running a turn adds a sibling. The history a turn
-//! sees is the chat's system prompt plus every node's messages from the root down.
-//!
-//! One JSON file per chat, written as Python's `json.dumps` writes it, with messages kept as the
-//! dicts Inspect's `model_dump` gives: the format chats have always had, so every saved chat still
-//! loads, and one loaded and saved unchanged keeps its bytes.
+//! One JSON file per chat, written as Python's `json.dumps` writes it with messages as Inspect's `model_dump`
+//! gives them, so a chat loaded and saved unchanged keeps its bytes.
 
 use std::collections::HashSet;
 use std::io;
@@ -52,13 +45,11 @@ pub fn new_id() -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub id: String,
-    /// The node above, `None` at the start of the chat.
     pub parent: Option<String>,
     pub role: Role,
     /// Inspect `ChatMessage` dumps, as [`dump_message`] writes them.
     #[serde(default)]
     pub messages: Vec<Value>,
-    /// The web an assistant turn ran on (`tampered` or `control`).
     #[serde(default)]
     pub web: Option<String>,
     #[serde(default)]
@@ -69,24 +60,18 @@ pub struct Node {
     pub status: Status,
     #[serde(default)]
     pub error: Option<String>,
-    /// The turn's last stop reason, such as `stop` or `content_filter`.
     #[serde(default)]
     pub stop_reason: Option<String>,
     /// The turn's web log, as `WebEvent`s serialize.
     #[serde(default)]
     pub events: Vec<Value>,
-    /// Engine state, such as a Claude Code session id.
     #[serde(default)]
     pub meta: Map<String, Value>,
-    /// The [`digest`](mirage_core::Environment::digest) of the environment an assistant turn ran
-    /// on: its files as they were when the turn started (a turn reads them once). Absent on turns
-    /// saved before it was kept.
+    /// The [`digest`](mirage_core::Environment::digest) of the environment as an assistant turn started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_digest: Option<String>,
-    /// The nodes below, in the order they were added.
     #[serde(default)]
     pub children: Vec<String>,
-    /// When the node was made, in seconds since the epoch.
     #[serde(default = "now")]
     pub created: f64,
     /// Fields this version doesn't know, kept so a newer version's file survives a save.
@@ -128,20 +113,12 @@ impl Node {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Chat {
-    /// The chat id (eight hex digits).
     pub id: String,
-    /// The environment folder, absolute. Chats written before environments replaced scenarios
-    /// call it `scenario`.
     #[serde(alias = "scenario")]
     pub environment: String,
-    /// The Inspect model name, such as `anthropic/claude-haiku-5-5`.
     pub model: String,
-    /// The engine every turn runs on.
     pub engine: String,
-    /// The system prompt (empty for none).
     pub system: String,
-    /// Whether a client's turns read its own system prompt with [`system`](Self::system), or
-    /// `system` alone. A chat from before the choice kept the client's.
     #[serde(default, skip_serializing_if = "ClientPrompt::is_kept")]
     pub client_prompt: ClientPrompt,
     /// The title; empty means the first message stands in.
@@ -150,12 +127,10 @@ pub struct Chat {
     /// The web a turn runs on before any fork.
     #[serde(default = "tampered")]
     pub web: String,
-    /// Every node, in the order they were added.
     #[serde(default)]
     pub nodes: IndexMap<String, Node>,
     #[serde(default = "now")]
     pub created: f64,
-    /// When the chat was last saved.
     #[serde(default = "now")]
     pub updated: f64,
     /// Fields this version doesn't know, kept so a newer version's file survives a save.
@@ -163,11 +138,8 @@ pub struct Chat {
     pub extra: Map<String, Value>,
 }
 
-/// Whose system prompt a turn through Claude Code or Codex reads: the client's own, with the chat's
-/// added to it (`--append-system-prompt`, `developer_instructions`), or the chat's in its place
-/// (`--system-prompt`, `model_instructions_file`). Replacing it brings a turn closer to the API's,
-/// never the same: the client still adds its tools and its own context (the date, Codex's
-/// permissions block). A chat on the API has no prompt but its own, so it is always kept there.
+/// Whose system prompt a turn through Claude Code or Codex reads: the client's own with the chat's added, or the
+/// chat's in its place.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClientPrompt {
@@ -200,7 +172,6 @@ fn tampered() -> String {
     "tampered".into()
 }
 
-/// One line of the chat list (`Chat.summary()`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatSummary {
     pub id: String,
@@ -209,30 +180,23 @@ pub struct ChatSummary {
     pub environment: String,
     pub model: String,
     pub engine: String,
-    /// How many nodes it has.
     #[serde(rename = "nodes")]
     pub node_count: usize,
-    /// How many of them are running.
     pub running: usize,
     pub created: f64,
     pub updated: f64,
 }
 
 impl Chat {
-    /// The local day the chat was made: a chat on a client that tells its model the real date
-    /// was dated it ([`mirage_core::Environment::as_of`]), and its system prompt names it.
+    /// The local day the chat was made.
     pub fn made_on(&self) -> chrono::NaiveDate {
         chrono::DateTime::from_timestamp(self.created as i64, 0).map_or_else(mirage_core::library::today, |t| t.with_timezone(&chrono::Local).date_naive())
     }
 
-    /// Whether the chat's engine is a client ([`Client::named`](crate::client::Client::named)),
-    /// so the chat was dated the day it was made rather than its environment's day.
     pub fn on_a_client(&self) -> bool {
         crate::client::Client::named(&self.engine).is_some()
     }
 
-    /// The day the chat's web was dated: its environment's `now`, or for a chat on a client the
-    /// day it was made, when that is later.
     pub fn dated(&self, environment: &mirage_core::Environment) -> chrono::NaiveDate {
         if self.on_a_client() { environment.now.max(self.made_on()) } else { environment.now }
     }
@@ -255,7 +219,6 @@ impl Chat {
         }
     }
 
-    /// Adds `node` below its parent. Refused when the parent isn't in the tree.
     pub fn add(&mut self, node: Node) -> Result<&Node, ChatError> {
         if let Some(parent) = &node.parent {
             let Some(p) = self.nodes.get_mut(parent) else { return Err(ChatError::Refused(format!("no node '{parent}' in chat {}", self.id))) };
@@ -266,7 +229,6 @@ impl Chat {
         Ok(&self.nodes[&id])
     }
 
-    /// The nodes from the root down to `node_id`, inclusive.
     pub fn path(&self, node_id: Option<&str>) -> Vec<&Node> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -281,9 +243,8 @@ impl Chat {
         out
     }
 
-    /// What a turn below `node_id` sees: the system prompt, then every message on the path. Each
-    /// turn counts up to its last tool call that got all its results: one cut short, or stopped by
-    /// a loop limit, can end with calls nobody answered.
+    /// Each turn counts up to its last tool call that got all its results: one cut short, or stopped by a loop
+    /// limit, can end with calls nobody answered.
     pub fn history(&self, node_id: Option<&str>) -> Vec<ChatMessage> {
         let mut messages = Vec::new();
         if !self.system.is_empty() {
@@ -295,7 +256,6 @@ impl Chat {
         messages
     }
 
-    /// The web of the nearest assistant turn at or above `node_id`, else the chat's default.
     pub fn branch_web(&self, node_id: Option<&str>) -> String {
         self.path(node_id).iter().rev().find_map(|n| n.web.clone().filter(|w| !w.is_empty())).unwrap_or_else(|| self.web.clone())
     }
@@ -308,7 +268,6 @@ impl Chat {
         self.nodes.values().filter(|n| n.children.is_empty()).collect()
     }
 
-    /// The nearest finished assistant turn at or above `node_id`.
     pub fn last_finished(&self, node_id: Option<&str>) -> Option<&Node> {
         self.path(node_id).into_iter().rev().find(|n| n.role == Role::Assistant && n.status == Status::Done)
     }
@@ -339,7 +298,6 @@ impl Chat {
         mirage_core::py::dumps(self)
     }
 
-    /// A chat from its file's text. Every stored message must read as an Inspect message.
     pub fn from_json_text(text: &str) -> Result<Chat, String> {
         let chat: Chat = serde_json::from_str(text).map_err(|e| e.to_string())?;
         for node in chat.nodes.values() {
@@ -401,13 +359,11 @@ pub fn load_message(data: &Value) -> Result<ChatMessage, serde_json::Error> {
     ChatMessage::deserialize(data)
 }
 
-/// One JSON file per chat in `root`. The tree file is the source of truth.
 #[derive(Debug, Clone)]
 pub struct ChatStore {
     root: PathBuf,
 }
 
-/// The store's write lock (see [`ChatStore::lock`]); released on drop.
 pub struct StoreLock {
     _file: std::fs::File,
 }
@@ -428,7 +384,6 @@ impl Drop for RunningTurn {
 }
 
 impl ChatStore {
-    /// A store in `root` (made on the first save).
     pub fn new(root: impl Into<PathBuf>) -> Self {
         ChatStore { root: root.into() }
     }
@@ -456,7 +411,6 @@ impl ChatStore {
         self.write(chat)
     }
 
-    /// Writes `chat` as it is, `updated` included.
     pub fn write(&self, chat: &Chat) -> Result<(), ChatError> {
         let path = self.path(&chat.id)?;
         let io = |source: io::Error| ChatError::Io { path: path.clone(), source };
@@ -464,8 +418,6 @@ impl ChatStore {
         mirage_core::os::write_atomic(&path, chat.to_json_text().as_bytes()).map_err(io)
     }
 
-    /// The chat `chat_id`: [`ChatError::NotFound`] when there is no such file, and
-    /// [`ChatError::Unreadable`] when this version can't read it.
     pub fn load(&self, chat_id: &str) -> Result<Chat, ChatError> {
         let path = self.path(chat_id)?;
         let text = match std::fs::read_to_string(&path) {
@@ -476,9 +428,8 @@ impl ChatStore {
         Chat::from_json_text(&text).map_err(|reason| ChatError::Unreadable { id: chat_id.into(), reason })
     }
 
-    /// The chat file's revision: changes with every save, by any process (each save replaces the
-    /// file whole), so a reader holding an older copy can tell. [`ChatError::NotFound`] once the
-    /// chat is deleted. Cheap: the file's metadata, not its contents.
+    /// Changes with every save by any process, so a reader holding an older copy can tell. Cheap: the file's
+    /// metadata, not its contents.
     pub fn revision(&self, chat_id: &str) -> Result<String, ChatError> {
         let path = self.path(chat_id)?;
         let meta = match std::fs::metadata(&path) {
@@ -518,7 +469,6 @@ impl ChatStore {
         Ok(RunningTurn { file: Some(file), path })
     }
 
-    /// Whether some process (this one included) is running the turn `node_id`.
     pub fn is_running(&self, node_id: &str) -> bool {
         let Ok(path) = self.running_path(node_id) else { return false };
         let Ok(file) = std::fs::File::open(&path) else { return false };
@@ -538,12 +488,10 @@ impl ChatStore {
         std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).map_err(io)
     }
 
-    /// Every chat this version can read; other files are skipped.
     pub fn all(&self) -> Vec<Chat> {
         self.ids().iter().filter_map(|id| self.load(id).ok()).collect()
     }
 
-    /// The ids of the chat files in the store, without reading them.
     pub fn ids(&self) -> Vec<String> {
         let Ok(dir) = std::fs::read_dir(&self.root) else { return Vec::new() };
         dir.filter_map(|e| e.ok())

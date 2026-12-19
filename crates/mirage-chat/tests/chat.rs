@@ -152,8 +152,6 @@ async fn sending_below_a_user_message_or_a_running_turn_is_refused() {
     svc.wait(&chat.id).await.unwrap();
 }
 
-/// `idle` returns at once while no turn runs here, and otherwise when the last turn ends,
-/// whichever chat it is in.
 #[tokio::test]
 async fn idle_waits_for_the_turns_of_every_chat() {
     let dir = tempfile::tempdir().unwrap();
@@ -233,8 +231,6 @@ async fn a_new_user_message_is_published_with_its_turns_as_children() {
     let mut sub = svc.subscribe(&chat.id).unwrap();
     let sent = svc.send(&chat.id, &[None], "hi", Some(&["tampered".to_owned(), "control".to_owned()])).unwrap();
     let (user, turns) = (&sent[0], ids(&sent[1..]));
-    // A client that replaces nodes it hears about needs the user node's child list, or it
-    // never finds the turns below it.
     assert_eq!(node_events(&sub.take(), &user.id)[0]["children"], json!(turns));
     svc.wait(&chat.id).await.unwrap();
 }
@@ -395,7 +391,6 @@ async fn the_direct_engine_uses_mirages_tools_on_the_environments_web() {
     assert_eq!(node.status, Status::Done, "{:?}", node.error);
     let roles: Vec<_> = node.messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["assistant", "tool", "assistant"]);
-    // recorded as Inspect records a reply and a tool result
     assert_eq!((node.messages[0]["source"].as_str(), node.messages[0]["model"].as_str()), (Some("generate"), Some("claude-haiku-5-5")));
     assert_eq!(node.messages[0]["tool_calls"][0], json!({"id": "toolu_1", "function": "web_fetch", "arguments": {"url": PLANTED}, "type": "function"}));
     assert_eq!(node.messages[1]["function"], "web_fetch");
@@ -434,7 +429,6 @@ async fn the_next_direct_turn_sends_the_whole_history_back() {
     assert_eq!(last["messages"][4]["content"], "And?");
 }
 
-/// A reply calling `web.run`, as the Responses API client reads one.
 fn web_run_call(id: &str, commands: Value) -> Response {
     let item = json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "namespace": "web", "name": "run", "arguments": commands.to_string(), "status": "completed"});
     mirage_model::openai::reply(&json!({"status": "completed", "output": [item]}), "gpt-6-luna").unwrap()
@@ -482,7 +476,7 @@ async fn a_gpt_chats_turns_keep_the_web_run_state_and_a_fork_leaves_its_parents_
         assert_eq!(chat.nodes[&first.id].meta["web_run"], state);
     }
 
-    // Claude's tools keep no state, so its turns' `meta` is as empty as it always was.
+    // Claude's tools keep no state, so its turns' `meta` is empty.
     let claude = Arc::new(ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_fetch", json!({"url": PLANTED}))]), Response::text_reply("It says so.")]));
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(claude)))]);
     let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
@@ -565,7 +559,6 @@ async fn a_chat_runs_forks_and_continues_every_branch_then_exports_unjudged() {
     let samples = exported.log.samples.unwrap();
     assert_eq!(samples.len(), 2);
     assert!(samples.iter().all(|s| s.metadata["fork"] == json!(forked[0].id) && s.scores.as_ref().unwrap().is_empty()));
-    // Nothing judged: only the engine is known, and the results only count samples.
     assert_eq!(exported.log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "direct"}));
     let results = exported.log.results.unwrap();
     assert!(results.scores.is_empty() && results.metadata.is_none());
@@ -730,7 +723,6 @@ async fn a_chat_written_by_the_python_loads_and_writes_back_unchanged() {
     assert_eq!(chat.to_json_text(), expected);
     store.write(&chat).unwrap();
     assert_eq!(std::fs::read_to_string(dir.path().join("0a1b2c3d.json")).unwrap(), expected);
-    // each message reads as an Inspect message and dumps back as Python dumped it
     for node in chat.nodes.values() {
         for m in &node.messages {
             assert_eq!(&dump_message(&load_message(m).unwrap()), m);
@@ -747,8 +739,6 @@ async fn a_chat_written_by_the_python_loads_and_writes_back_unchanged() {
     assert_eq!(samples, ["a0000001"]);
 }
 
-/// A branch whose last turn stopped on the call limit has no final answer: the export keeps it,
-/// unscored with the limit recorded, and judges only the branch that answered.
 #[tokio::test]
 async fn a_branch_stopped_by_a_limit_is_exported_unscored() {
     let dir = tempfile::tempdir().unwrap();

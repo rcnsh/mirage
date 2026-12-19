@@ -1,13 +1,9 @@
-//! A real chat, end to end, for checking the engines by hand (it calls the model and may reach
-//! the web):
+//! A real chat, end to end, for checking the engines by hand (it calls the model and may reach the web):
 //!
 //!     MIRAGE_HOME=$(mktemp -d) cargo run -p mirage-chat --example live_chat -- \
 //!         direct|claude-code <environment> <snapshot dir> [judge]
 //!
-//! Sends the environment's prompt on the tampered web, forks a follow-up onto both webs, prints each
-//! turn and its web log, and with `direct` exports the chat judged by `judge` (default
-//! `sonnet-5-5`) and reads the log back. Chats go to `$MIRAGE_HOME/chats`; the gateway for
-//! `claude-code` listens on free ports.
+//! With `direct` it exports the chat judged by `judge` (default `sonnet-5-5`).
 
 use std::sync::Arc;
 

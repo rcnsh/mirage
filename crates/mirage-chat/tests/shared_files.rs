@@ -1,5 +1,3 @@
-//! Chat files and environment folders other processes change while a service holds them: an edit
-//! to the environment, a turn sent or a chat deleted by another process, a save that fails.
 //! Every wait is bounded, so a regression fails instead of hanging the suite.
 
 mod common;
@@ -14,7 +12,6 @@ fn echo() -> Vec<(&'static str, Arc<dyn Engine>)> {
     vec![("direct", Arc::new(EchoEngine::default()))]
 }
 
-/// Events from `sub` until `done` says enough, or `limit` passes.
 async fn until(sub: &mut Subscription, limit: Duration, done: impl Fn(&[ChatEvent]) -> bool) -> Vec<ChatEvent> {
     let deadline = tokio::time::Instant::now() + limit;
     let mut seen = Vec::new();
@@ -100,13 +97,11 @@ async fn another_process_changes_reach_a_subscriber_as_the_whole_chat() {
     let ChatEvent::Chat(view) = &opened[0] else { panic!("the chat comes first") };
     assert_eq!(view.revision.as_deref(), Some(app.revision(&chat.id).unwrap().as_str()));
 
-    // This process's own turn arrives as nodes, never as a reload.
     turn(&app, &chat.id, "from the app").await;
     let own = until(&mut sub, Duration::from_millis(1200), |_| false).await;
     assert!(own.iter().any(|e| matches!(e, ChatEvent::Node(_))));
     assert!(!own.iter().any(|e| matches!(e, ChatEvent::Chat(_))), "{own:?}");
 
-    // Another process's turn arrives as the whole chat, read again.
     let before = app.revision(&chat.id).unwrap();
     let cli = service(dir.path(), echo());
     let theirs = turn(&cli, &chat.id, "from the cli").await;
@@ -116,7 +111,6 @@ async fn another_process_changes_reach_a_subscriber_as_the_whole_chat() {
     assert_eq!(reloaded.chat.nodes[&theirs].status, Status::Done);
     assert_eq!(reloaded.revision.as_deref(), Some(app.revision(&chat.id).unwrap().as_str()));
 
-    // And its deletion as `Gone`, once.
     cli.delete(&chat.id).unwrap();
     assert!(matches!(app.revision(&chat.id), Err(ChatError::NotFound(_))));
     let heard = until(&mut sub, Duration::from_secs(3), gone).await;
@@ -194,7 +188,6 @@ async fn the_list_reads_a_chat_again_only_when_it_changed_or_a_turn_stopped() {
     let app = service(dir.path(), echo());
     let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
     assert_eq!(app.list()[0].node_count, 0);
-    // Another process adds a turn: the file changed, so the list reads it again.
     let cli = service(dir.path(), echo());
     turn(&cli, &chat.id, "hi").await;
     assert_eq!(app.list()[0].node_count, 2);
@@ -302,9 +295,6 @@ impl Engine for ReadOnlyWhileSaying {
     }
 }
 
-/// A message whose save failed (a full or briefly read-only disk) is saved with the turn's next
-/// save, a later message's or its end, in the order the turn added them, whether the turn then
-/// finishes or fails.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_message_whose_save_failed_is_saved_with_the_next_save() {
@@ -342,9 +332,6 @@ fn fold(events: Vec<ChatEvent>) -> std::collections::BTreeMap<String, Status> {
     nodes
 }
 
-/// Another process's save, then this one's turn, all before a subscriber reads: the reload the
-/// turn's first save queued comes before the turn's nodes, so the subscriber ends up with the
-/// chat as saved, not with a reload from before the turn.
 #[tokio::test]
 async fn a_reload_reaches_a_late_subscriber_before_the_turns_that_followed_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -365,8 +352,6 @@ async fn a_reload_reaches_a_late_subscriber_before_the_turns_that_followed_it() 
     assert!(sub.wait(Duration::from_millis(1200)).await.is_empty(), "the subscriber is up to date");
 }
 
-/// With no subscriber looking at the file and the model not answering, a turn still notices
-/// its chat was deleted by another process and stops.
 #[tokio::test]
 async fn a_turn_stops_when_another_process_deletes_its_chat_with_no_one_watching() {
     let dir = tempfile::tempdir().unwrap();
@@ -388,8 +373,6 @@ async fn a_turn_stops_when_another_process_deletes_its_chat_with_no_one_watching
     assert!(matches!(app.chat(&chat.id), Err(ChatError::NotFound(_))), "nothing saved it back");
 }
 
-/// A send made from a copy of the chat is refused once another process has saved over that copy,
-/// and adds nothing; one made from the current copy goes ahead.
 #[tokio::test]
 async fn a_send_from_a_copy_another_process_saved_over_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -408,9 +391,6 @@ async fn a_send_from_a_copy_another_process_saved_over_is_refused() {
     tokio::time::timeout(Duration::from_secs(10), app.wait(&chat.id)).await.unwrap().unwrap();
 }
 
-/// Whoever saved last, a subscriber that has read everything is on the file's revision: a turn's
-/// node update is published under the store lock, so it never lands behind a reload newer than it
-/// (which would leave the screen's revision stale, and its next Send refused as changed).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscriber_ends_on_the_files_revision_whoever_saved_last() {
     let trials = (0..24).map(|_| {
