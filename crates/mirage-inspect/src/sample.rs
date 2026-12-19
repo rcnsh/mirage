@@ -15,7 +15,6 @@ use crate::score::Score;
 #[serde(untagged)]
 pub enum SampleId {
     Int(i64),
-    /// A string id (mirage's are `tampered` / `control`, or a chat node id).
     Str(String),
 }
 
@@ -68,7 +67,6 @@ impl From<i64> for SampleId {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Input {
-    /// A prompt, which Inspect turns into one user message.
     Text(String),
     Messages(Vec<ChatMessage>),
 }
@@ -92,10 +90,8 @@ impl Default for Target {
     }
 }
 
-/// An error that ended a sample or an eval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvalError {
-    /// The message, such as `RuntimeError('...')`.
     pub message: String,
     #[serde(default)]
     pub traceback: String,
@@ -113,7 +109,6 @@ impl EvalError {
     }
 }
 
-/// One sample of one epoch.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvalSample {
     pub id: SampleId,
@@ -123,13 +118,10 @@ pub struct EvalSample {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices: Option<Vec<String>>,
     pub target: Target,
-    /// The conversation as it ended.
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
-    /// The last model output.
     #[serde(default)]
     pub output: ModelOutput,
-    /// Scores by scorer name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scores: Option<IndexMap<String, Score>>,
     #[serde(default)]
@@ -137,7 +129,6 @@ pub struct EvalSample {
     /// The sample's store (mirage keeps `web_events` here).
     #[serde(default)]
     pub store: Map<String, Value>,
-    /// Transcript events, kept as written.
     #[serde(default)]
     pub events: Vec<Value>,
     #[serde(default)]
@@ -148,27 +139,21 @@ pub struct EvalSample {
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
-    /// Wall-clock seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_time: Option<f64>,
     /// Seconds spent working (not waiting on limits).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_time: Option<f64>,
-    /// Globally unique id of this sample run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<EvalError>,
-    /// Errors from earlier attempts that were retried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_retries: Option<Vec<Value>>,
-    /// Content that events refer to as `attachment://<hash>`.
     #[serde(default)]
     pub attachments: IndexMap<String, String>,
-    /// Message and call pools that events refer to, kept as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events_data: Option<Value>,
-    /// The limit that stopped the sample, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<EvalSampleLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,7 +179,6 @@ pub struct EvalSampleLimit {
 }
 
 impl EvalSampleLimit {
-    /// A custom limit of `limit`, for `reason`.
     pub fn custom(limit: f64, reason: &str) -> Self {
         Self { kind: "custom".into(), limit: serde_json::Number::from_f64(limit).unwrap_or_else(|| 0.into()), reason: Some(Some(reason.into())), extra: Extra::new() }
     }
@@ -209,16 +193,12 @@ impl EvalSampleLimit {
 pub struct EvalSampleSummary {
     pub id: SampleId,
     pub epoch: u32,
-    /// Input, with long text truncated and media replaced by placeholders.
     pub input: Input,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices: Option<Vec<String>>,
-    /// Target, truncated.
     pub target: Target,
-    /// Metadata, with long values shortened or removed.
     #[serde(default)]
     pub metadata: Map<String, Value>,
-    /// Scores, with long text shortened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scores: Option<IndexMap<String, Score>>,
     #[serde(default)]
@@ -229,18 +209,14 @@ pub struct EvalSampleSummary {
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
-    /// Wall-clock seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_time: Option<f64>,
-    /// Working seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_time: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
-    /// The error message, if the sample failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// The type of limit that stopped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,7 +225,6 @@ pub struct EvalSampleSummary {
     pub completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_count: Option<u64>,
-    /// Fields not modelled here (turn_count, limits, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }

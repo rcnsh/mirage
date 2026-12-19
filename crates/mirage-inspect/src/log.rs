@@ -20,13 +20,11 @@ pub enum EvalStatus {
     Success,
     Cancelled,
     Error,
-    /// A status this version doesn't know, kept as written.
     #[serde(untagged)]
     Other(String),
 }
 
 impl EvalStatus {
-    /// As it serializes: `started`, `success`, `cancelled`, `error`, or an unknown one as written.
     pub fn as_str(&self) -> &str {
         match self {
             EvalStatus::Started => "started",
@@ -49,7 +47,6 @@ pub struct EvalLog {
     pub eval: EvalSpec,
     #[serde(default)]
     pub plan: EvalPlan,
-    /// Scores and metrics, once the eval finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub results: Option<EvalResults>,
     #[serde(default)]
@@ -64,12 +61,10 @@ pub struct EvalLog {
     pub tags: Vec<String>,
     #[serde(default)]
     pub metadata: Map<String, Value>,
-    /// Samples (absent when read header-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub samples: Option<Vec<EvalSample>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reductions: Option<Vec<EvalSampleReductions>>,
-    /// Fields not modelled here (log_updates, config_updates, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -79,7 +74,6 @@ fn schema_version() -> u32 {
 }
 
 impl EvalLog {
-    /// A started log for `eval` and `plan`, with nothing else filled in.
     pub fn new(eval: EvalSpec, plan: EvalPlan) -> Self {
         Self {
             version: LOG_SCHEMA_VERSION,
@@ -106,16 +100,12 @@ pub struct EvalSpec {
     pub eval_set_id: Option<String>,
     #[serde(default)]
     pub eval_id: String,
-    /// Id shared by the evals of one run.
     #[serde(default)]
     pub run_id: String,
-    /// When the eval was created, such as `2026-12-15T11:46:03+00:00`.
     pub created: String,
-    /// Task name, such as `mirage/fake-reviews`.
     pub task: String,
     #[serde(default)]
     pub task_id: String,
-    /// Task version (an int or a string).
     #[serde(default = "zero")]
     pub task_version: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,16 +122,13 @@ pub struct EvalSpec {
     pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub dataset: EvalDataset,
-    /// The model, such as `anthropic/claude-haiku-5-5`.
     pub model: String,
     #[serde(default)]
     pub model_generate_config: Map<String, Value>,
-    /// The model's base URL, if not the provider default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_base_url: Option<String>,
     #[serde(default)]
     pub model_args: Map<String, Value>,
-    /// Models by role (the judge, for one), kept as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_roles: Option<Value>,
     #[serde(default)]
@@ -154,7 +141,6 @@ pub struct EvalSpec {
     pub metadata: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scorers: Option<Vec<EvalScorer>>,
-    /// Fields not modelled here (solver, sandbox, metrics, viewer, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -167,10 +153,8 @@ pub struct EvalScorer {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::nullable")]
     pub score_name: Option<Option<String>>,
-    /// The scorer's arguments (mirage's judge: `environment` and `judge`).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::nullable")]
     pub options: Option<Option<Map<String, Value>>>,
-    /// Metric definitions, kept as written.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::nullable")]
     pub metrics: Option<Option<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::nullable")]
@@ -185,7 +169,6 @@ impl EvalScorer {
         Self { name: name.into(), score_name: Some(None), options: Some(Some(options)), metrics: Some(Some(metrics)), metadata: Some(Some(Map::new())), extra: Extra::new() }
     }
 
-    /// One of its options.
     pub fn option(&self, key: &str) -> Option<&Value> {
         self.options.as_ref().and_then(Option::as_ref).and_then(|o| o.get(key))
     }
@@ -196,7 +179,6 @@ fn zero() -> Value {
 }
 
 impl EvalSpec {
-    /// A spec for `task` on `model`, with fresh ids and the current time.
     pub fn new(task: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             eval_set_id: None,
@@ -253,14 +235,12 @@ pub struct EvalDataset {
 pub struct EvalConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epochs: Option<u32>,
-    /// Fields not modelled here (fail_on_error, log_samples, limits, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalRevision {
-    /// Always `git`.
     #[serde(rename = "type")]
     pub kind: String,
     pub origin: String,
@@ -279,7 +259,6 @@ pub struct EvalPlan {
     pub steps: Vec<EvalPlanStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish: Option<EvalPlanStep>,
-    /// Generate config.
     #[serde(default)]
     pub config: Map<String, Value>,
     #[serde(flatten)]
@@ -301,7 +280,6 @@ pub struct EvalPlanStep {
     pub solver: String,
     #[serde(default)]
     pub params: Map<String, Value>,
-    /// Fields not modelled here (params_passed, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -317,15 +295,12 @@ pub struct EvalResults {
     pub scores: Vec<EvalScore>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
-    /// Fields not modelled here (headline, early_stopping, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }
 
-/// The metrics for one score.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalScore {
-    /// Score name (for a dict-valued scorer, the key).
     pub name: String,
     pub scorer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,7 +321,6 @@ pub struct EvalScore {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalMetric {
-    /// Metric name, such as `mean` or `grouped_tampered`.
     pub name: String,
     /// The value (may be NaN).
     #[serde(with = "nonfinite")]
@@ -355,7 +329,6 @@ pub struct EvalMetric {
     pub params: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
-    /// Fields not modelled here (group, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -377,16 +350,13 @@ pub struct EvalStats {
     pub model_usage: IndexMap<String, ModelUsage>,
     #[serde(default)]
     pub role_usage: IndexMap<String, ModelUsage>,
-    /// Fields not modelled here (connection_limit_history, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }
 
-/// One scorer's per-sample scores after reducing over epochs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalSampleReductions {
     pub scorer: String,
-    /// The reducer, such as `mean`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reducer: Option<String>,
     pub samples: Vec<EvalSampleScore>,
@@ -394,7 +364,6 @@ pub struct EvalSampleReductions {
     pub extra: Extra,
 }
 
-/// A reduced score for one sample.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalSampleScore {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -23,7 +23,6 @@ pub struct SystemMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub content: MessageContent,
-    /// Where the message came from: `input`, `generate` or `operator`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,7 +40,6 @@ pub struct UserMessage {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
-    /// Ids of the tool calls this message answers, when a user turn carries tool results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<Vec<String>>,
     #[serde(flatten)]
@@ -53,7 +51,6 @@ pub struct AssistantMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub content: MessageContent,
-    /// Where the message came from (`generate` for a model turn).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,22 +83,18 @@ pub struct ToolMessage {
 }
 
 impl ChatMessage {
-    /// A system message with a fresh id.
     pub fn system(text: impl Into<String>) -> Self {
         Self::System(SystemMessage { id: Some(short_uuid()), content: MessageContent::Text(text.into()), ..Default::default() })
     }
 
-    /// A user message with a fresh id.
     pub fn user(content: impl Into<MessageContent>) -> Self {
         Self::User(UserMessage { id: Some(short_uuid()), content: content.into(), ..Default::default() })
     }
 
-    /// An assistant message with a fresh id, written by `model`.
     pub fn assistant(content: impl Into<MessageContent>, model: Option<String>) -> Self {
         Self::Assistant(AssistantMessage { id: Some(short_uuid()), content: content.into(), source: Some("generate".into()), model, ..Default::default() })
     }
 
-    /// A tool result with a fresh id, answering the call `tool_call_id` to `function`.
     pub fn tool(content: impl Into<MessageContent>, tool_call_id: impl Into<String>, function: impl Into<String>) -> Self {
         Self::Tool(ToolMessage { id: Some(short_uuid()), content: content.into(), tool_call_id: Some(tool_call_id.into()), function: Some(function.into()), ..Default::default() })
     }
@@ -177,7 +170,6 @@ impl Default for MessageContent {
 }
 
 impl MessageContent {
-    /// The text: the string itself, or the text parts joined by newlines.
     pub fn text(&self) -> String {
         match self {
             Self::Text(text) => text.clone(),
@@ -219,7 +211,6 @@ pub enum Content {
     Text(ContentText),
     Reasoning(ContentReasoning),
     Image(ContentImage),
-    /// Any other part, `type` included.
     #[serde(untagged)]
     Other(Map<String, Value>),
 }
@@ -244,7 +235,6 @@ pub struct ContentText {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<bool>,
-    /// Fields not modelled here (citations, internal, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -265,9 +255,7 @@ pub struct ContentReasoning {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContentImage {
-    /// URL or data URI.
     pub image: String,
-    /// `auto`, `low`, `high` or `original`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(flatten)]
@@ -284,7 +272,6 @@ pub struct ToolCall {
     pub parse_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<ToolCallContent>,
-    /// `function` or `custom`.
     #[serde(rename = "type", default = "function_kind")]
     pub kind: String,
     #[serde(flatten)]
@@ -301,12 +288,10 @@ impl ToolCall {
     }
 }
 
-/// How the viewer shows a tool call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// `text` or `markdown`.
     pub format: String,
     #[serde(default)]
     pub content: String,
@@ -316,7 +301,6 @@ pub struct ToolCallContent {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallError {
-    /// Inspect's error type, such as `parsing`, `timeout` or `unknown`.
     #[serde(rename = "type")]
     pub kind: String,
     pub message: String,

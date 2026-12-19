@@ -22,7 +22,6 @@ pub fn fixture_logs() -> Vec<PathBuf> {
     ["basic.eval", "basic.json", "error.eval", "chat-export.eval"].iter().map(|n| fixture(n)).collect()
 }
 
-/// Parse `raw` as `T`, write it back, and check nothing changed.
 fn same_after_typing<T: DeserializeOwned + Serialize>(raw: &Value, what: &str) {
     let typed: T = serde_json::from_value(raw.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
     let back = serde_json::to_value(&typed).unwrap();
@@ -94,7 +93,6 @@ fn summaries_by_key(reader: &mut EvalLogReader) -> BTreeMap<(String, u32), Value
     reader.summaries().unwrap().into_iter().map(|s| ((s.id.to_string(), s.epoch), serde_json::to_value(&s).unwrap())).collect()
 }
 
-/// The first few paths where two JSON values differ.
 pub fn diff(a: &Value, b: &Value, at: &str) -> String {
     let mut out = Vec::new();
     collect_diff(a, b, at, &mut out);

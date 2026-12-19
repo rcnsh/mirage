@@ -53,7 +53,6 @@ pub enum Error {
     Io { path: PathBuf, source: std::io::Error },
     #[error("zip: {0}")]
     Zip(#[from] zip::result::ZipError),
-    /// A member (or a `.json` log) isn't the JSON Inspect writes.
     #[error("{member}: {source}")]
     Member {
         /// The member name, or the file for a `.json` log.
@@ -107,7 +106,6 @@ pub fn read_eval_log(path: impl AsRef<Path>, header_only: bool) -> Result<EvalLo
     }
 }
 
-/// Write a whole log, as `.eval` or `.json` by the path's extension.
 pub fn write_eval_log(path: impl AsRef<Path>, log: &EvalLog) -> Result<()> {
     let path = path.as_ref();
     match path.extension().and_then(|e| e.to_str()) {

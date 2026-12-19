@@ -5,23 +5,19 @@ use serde_json::{Map, Number, Value};
 
 use crate::message::Extra;
 
-/// A score's value: a number, string, bool, list or dict, as Inspect allows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ScoreValue {
     Bool(bool),
     /// An int or a float (kept as written).
     Number(Number),
-    /// A string, such as Inspect's `C` / `I`.
     String(String),
-    /// A list of scalars.
     List(Vec<Value>),
     /// Named values; mirage's judge scores are dicts of 0/1 ints.
     Dict(Map<String, Value>),
 }
 
 impl ScoreValue {
-    /// The value as a float, for a number or a bool.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Number(n) => n.as_f64(),
@@ -83,7 +79,6 @@ pub struct Score {
     /// Edits made to the score after the fact (Inspect always writes the list).
     #[serde(default)]
     pub history: Vec<Value>,
-    /// Fields not modelled here (reason, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }

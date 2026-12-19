@@ -14,13 +14,6 @@
 //! atomically replaces the log file with it, so the file on disk is always a valid zip, as
 //! Inspect does it. A whole log written at once ([`write_eval_file`]) is published only when it is
 //! complete, so a rewrite that fails leaves the file it would have replaced as it was.
-//!
-//! Each flush copies the whole archive, so flushing after every sample costs time and disk
-//! writes that grow with the square of the sample count. The writer flushes after every sample
-//! until the log holds twenty, then whenever the samples since the last flush reach a twentieth of
-//! the log (`CHECKPOINT_PARTS`), which keeps the copying in proportion to the log's size. A runner
-//! that cancels still finishes the log, so only a killed process loses the unflushed samples.
-//! `cargo run --release -p mirage-inspect --example checkpoint_bench` measures it.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -50,7 +43,8 @@ const ZSTD_LEVEL: i64 = 3;
 
 /// A running log on disk is at most `1 / CHECKPOINT_PARTS` of its samples behind the writer: a
 /// flush waits until the samples since the last one are that fraction of the log, so up to this
-/// many samples every one is flushed as it finishes.
+/// many samples every one is flushed as it finishes. Each flush copies the whole archive;
+/// `cargo run --release -p mirage-inspect --example checkpoint_bench` measures the cost.
 const CHECKPOINT_PARTS: usize = 20;
 
 pub fn sample_member(id: &SampleId, epoch: u32) -> String {
@@ -123,7 +117,6 @@ impl<R: Read + Seek> EvalLogReader<R> {
         Ok(Self { archive, names })
     }
 
-    /// Every member name, in the order the zip lists them.
     pub fn member_names(&self) -> &[String] {
         &self.names
     }
@@ -149,7 +142,6 @@ impl<R: Read + Seek> EvalLogReader<R> {
         json::from_slice(&bytes).map_err(|e| Error::Member { member: name.into(), source: Box::new(e) })
     }
 
-    /// Whether the eval finished writing its log (it has `header.json`).
     pub fn is_finished(&self) -> bool {
         self.has_member(HEADER_JSON)
     }
@@ -207,7 +199,6 @@ impl<R: Read + Seek> EvalLogReader<R> {
         self.member(&sample_member(id, epoch))
     }
 
-    /// The samples one at a time, in Inspect's order.
     pub fn samples(&mut self) -> Samples<'_, R> {
         let keys = self.sample_keys().into_iter();
         Samples { reader: self, keys }
@@ -227,7 +218,6 @@ impl<R: Read + Seek> EvalLogReader<R> {
         Ok(log)
     }
 
-    /// Journal members under `dir`, in write order.
     fn journal(&self, dir: &str) -> Vec<String> {
         let mut entries: Vec<(u64, String)> = self.names.iter().filter_map(|n| n.strip_prefix(dir)?.strip_suffix(".json")?.parse().ok().map(|i| (i, n.clone()))).collect();
         entries.sort();
@@ -235,7 +225,6 @@ impl<R: Read + Seek> EvalLogReader<R> {
     }
 }
 
-/// Iterator over a log's samples; each is read and parsed when it is reached.
 pub struct Samples<'a, R: Read + Seek> {
     reader: &'a mut EvalLogReader<R>,
     keys: std::vec::IntoIter<SampleKey>,
@@ -266,9 +255,7 @@ pub struct LogFinish {
 /// Writes a `.eval` log while the eval runs: samples as they finish, then the results.
 ///
 /// The log file exists from [`create`](Self::create) on and is a readable `started` log after
-/// every flush; [`finish`](Self::finish) makes it final. Samples are flushed as they finish until
-/// the log holds twenty, then in batches of a twentieth of the log (see the module docs).
-/// Dropping the writer without finishing leaves the last flushed state, like an interrupted
+/// every flush; [`finish`](Self::finish) makes it final. Dropping the writer without finishing leaves the last flushed state, like an interrupted
 /// Inspect run. The writer is synchronous; a concurrent runner shares it behind a mutex.
 pub struct EvalLogWriter {
     path: PathBuf,
@@ -305,7 +292,7 @@ impl EvalLogWriter {
     }
 
     /// Flush to disk after at least every `n` samples instead of every one (Inspect's
-    /// `log_buffer`). A log past twenty samples may wait longer, as above.
+    /// `log_buffer`). A log past twenty samples may wait longer (`CHECKPOINT_PARTS`).
     pub fn flush_every(mut self, n: usize) -> Self {
         self.flush_every = n.max(1);
         self
@@ -344,7 +331,6 @@ impl EvalLogWriter {
         if self.live { self.snapshot(false) } else { Ok(()) }
     }
 
-    /// Write the summaries, reductions and header, and close the log.
     pub fn finish(self, finish: LogFinish) -> Result<EvalLog> {
         let mut header = EvalLog::new(self.start.eval.clone(), self.start.plan.clone());
         header.version = self.start.version;

@@ -1,4 +1,4 @@
-//! How long a running log's checkpoints take as it grows (audit finding A5).
+//! How long a running log's checkpoints take as it grows.
 //!
 //! `cargo run --release -p mirage-inspect --example checkpoint_bench [samples…]` writes logs of
 //! 10, 100 and 500 samples (or the counts given), each sample holding about 400 KB of tool
@@ -7,10 +7,6 @@
 //! writer as `mirage run` uses it, "every 10" is Inspect's own `log_buffer`, and "never" is the
 //! writer with no checkpoint before `finish`: the cost of compressing and writing the samples
 //! alone. Logs go to a temporary directory in the system's temp folder.
-//!
-//! On an M-series Mac (December 2026) the default took 0.03 s, 0.46 s and 1.72 s for 10, 100 and
-//! 500 samples; flushing after every sample, as the writer did before, took 0.03 s, 0.78 s and
-//! 12.25 s. The pages here compress about 3×, real logs about 7×, so real logs are smaller.
 
 use std::time::{Duration, Instant};
 

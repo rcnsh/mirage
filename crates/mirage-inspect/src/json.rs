@@ -10,16 +10,12 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// The sentinel string a `NaN` token is read as.
 pub const NAN: &str = "\u{0}NaN";
-/// The sentinel string an `Infinity` token is read as.
 pub const INFINITY: &str = "\u{0}Infinity";
-/// The sentinel string a `-Infinity` token is read as.
 pub const NEG_INFINITY: &str = "\u{0}-Infinity";
 
 const TOKENS: [(&[u8], &[u8]); 3] = [(b"-Infinity", br#""\u0000-Infinity""#), (b"Infinity", br#""\u0000Infinity""#), (b"NaN", br#""\u0000NaN""#)];
 
-/// Parse JSON Inspect wrote, accepting its non-finite float tokens.
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
     match serde_json::from_slice(bytes) {
         Ok(value) => Ok(value),

@@ -10,20 +10,16 @@ use crate::message::{AssistantMessage, Extra};
 pub enum StopReason {
     Stop,
     MaxTokens,
-    /// The input and output hit the model's context length.
     ModelLength,
     ToolCalls,
     ContentFilter,
     #[default]
     Unknown,
-    /// A reason this version doesn't know, kept as written.
     #[serde(untagged)]
     Other(String),
 }
 
 impl StopReason {
-    /// As it serializes: `stop`, `max_tokens`, `model_length`, `tool_calls`, `content_filter`,
-    /// `unknown`, or an unknown one as written.
     pub fn as_str(&self) -> &str {
         match self {
             StopReason::Stop => "stop",
@@ -36,8 +32,6 @@ impl StopReason {
         }
     }
 
-    /// The reason a log spells `name`, read as a log is: a name this version doesn't know is kept
-    /// as written.
     pub fn named(name: &str) -> StopReason {
         StopReason::deserialize(Value::from(name)).unwrap_or_else(|_| StopReason::Other(name.to_owned()))
     }
@@ -50,7 +44,6 @@ pub struct ChatCompletionChoice {
     pub message: AssistantMessage,
     #[serde(default)]
     pub stop_reason: StopReason,
-    /// Fields not modelled here (stop details, logprobs, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -60,22 +53,18 @@ pub struct ChatCompletionChoice {
 pub struct ModelOutput {
     #[serde(default)]
     pub model: String,
-    /// The completion choices (one, for the models mirage uses).
     #[serde(default)]
     pub choices: Vec<ChatCompletionChoice>,
-    /// The first choice's text.
     #[serde(default)]
     pub completion: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ModelUsage>,
-    /// Seconds the call took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Fields not modelled here (response_id, input_context_tokens, ...).
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -88,18 +77,15 @@ impl ModelOutput {
         Self { model, choices: vec![ChatCompletionChoice { message, stop_reason, extra: Extra::new() }], completion, ..Default::default() }
     }
 
-    /// The first choice's message.
     pub fn message(&self) -> Option<&AssistantMessage> {
         self.choices.first().map(|c| &c.message)
     }
 
-    /// The first choice's stop reason.
     pub fn stop_reason(&self) -> Option<&StopReason> {
         self.choices.first().map(|c| &c.stop_reason)
     }
 }
 
-/// Token usage for one call, or summed over a sample or an eval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelUsage {
     /// Input tokens (not counting cache reads and writes).
@@ -116,7 +102,6 @@ pub struct ModelUsage {
     /// Reasoning tokens (part of the output).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
-    /// Cost in dollars, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_cost: Option<f64>,
     #[serde(flatten)]
