@@ -120,6 +120,10 @@ pub struct Chat {
     pub system: String,
     #[serde(default, skip_serializing_if = "ClientPrompt::is_kept")]
     pub client_prompt: ClientPrompt,
+    /// The web tools every turn of a chat on the API gets, settled when it is made. None for a client's chat,
+    /// whose model gets the client's own tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<mirage_model::Profile>,
     /// The title; empty means the first message stands in.
     #[serde(default)]
     pub title: String,
@@ -209,6 +213,7 @@ impl Chat {
             engine: engine.into(),
             system: system.into(),
             client_prompt: ClientPrompt::Keep,
+            profile: None,
             title: String::new(),
             web: tampered(),
             nodes: IndexMap::new(),

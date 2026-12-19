@@ -37,6 +37,8 @@ pub struct RunSpec {
     pub judge: String,
     pub judge_engine: JudgeEngine,
     pub judge_reasoning: bool,
+    /// As asked; None let each model's be settled.
+    pub profile: Option<mirage_model::Profile>,
     pub live: bool,
     pub max_connections: usize,
     pub snapshot_dir: PathBuf,
@@ -60,6 +62,7 @@ impl RunSpec {
             judge: p.judge.clone(),
             judge_engine,
             judge_reasoning: p.judge_reasoning,
+            profile: p.profile,
             live: p.live,
             max_connections: p.max_connections,
             snapshot_dir: p.snapshot_dir.clone(),
@@ -70,9 +73,24 @@ impl RunSpec {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobRequest {
-    Run { environments: Vec<String>, models: Vec<String>, engine: JudgeWith, epochs: u32, variants: Vec<Variant>, judge: JudgeChoice, judge_reasoning: bool, offline: bool },
-    Record { environment: String },
-    Preview { environment: String, web: Variant },
+    Run {
+        environments: Vec<String>,
+        models: Vec<String>,
+        engine: JudgeWith,
+        profile: Option<mirage_model::Profile>,
+        epochs: u32,
+        variants: Vec<Variant>,
+        judge: JudgeChoice,
+        judge_reasoning: bool,
+        offline: bool,
+    },
+    Record {
+        environment: String,
+    },
+    Preview {
+        environment: String,
+        web: Variant,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,11 +129,11 @@ impl JobSpec {
             JobSpec::Run(r) => {
                 let mut a = vec!["run".to_owned()];
                 a.extend(r.environments.iter().map(|p| path(p)));
+                a.extend(["-m".into(), r.models.join(","), "--engine".into(), r.engine_flag().into()]);
+                if let Some(profile) = r.profile {
+                    a.extend(["--profile".into(), profile.as_str().into()]);
+                }
                 a.extend([
-                    "-m".into(),
-                    r.models.join(","),
-                    "--engine".into(),
-                    r.engine_flag().into(),
                     "--epochs".into(),
                     r.epochs.to_string(),
                     "--variants".into(),
@@ -528,6 +546,7 @@ mod tests {
 
     fn run_spec() -> RunSpec {
         RunSpec {
+            profile: None,
             environments: vec!["/Users/me/My Envs/it's here".into(), "/lib/b".into()],
             models: vec!["haiku-5-5".into(), "anthropic/claude-opus-5-5".into()],
             engines: vec![JudgeEngine::Api, JudgeEngine::Api],

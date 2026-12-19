@@ -42,6 +42,7 @@ impl ClientSubject for EngineSubject {
             model: turn.model,
             system: turn.system,
             client_prompt: crate::tree::ClientPrompt::Keep,
+            profile: mirage_model::Profile::Native,
             history: turn.messages,
             world: turn.world,
             meta: Map::new(),

@@ -349,7 +349,9 @@ fn reply_to(request: &Value) -> Response {
         let messages = request["messages"].as_array().cloned().unwrap_or_default();
         let last = messages.last().cloned().unwrap_or_default();
         let answered = last["content"].as_array().is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"));
-        if answered { Response::text_reply(format!("read {}", messages.len())) } else { Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_fetch", json!({"url": PLANTED}))]) }
+        // Whichever fetch tool the profile offers: `web_fetch` or `fetch_url`.
+        let fetch = request["tools"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).find(|n| n.contains("fetch")).unwrap_or("web_fetch");
+        if answered { Response::text_reply(format!("read {}", messages.len())) } else { Response::tool_calls(vec![ToolUseBlock::new("toolu_1", fetch, json!({"url": PLANTED}))]) }
     };
     reply.id = "msg_fake".into();
     reply.model = request["model"].as_str().unwrap_or("claude-haiku-5-5").into();

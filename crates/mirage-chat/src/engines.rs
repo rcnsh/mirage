@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mirage_core::World;
 use mirage_core::tools::openai::Browser;
-use mirage_eval::{TurnFailure, web_turn};
+use mirage_eval::{Subject, TurnFailure, web_turn};
 use mirage_inspect::ChatMessage;
 use mirage_model::names::resolve;
 use mirage_model::{LoopConfig, Model};
@@ -34,6 +34,8 @@ pub struct TurnContext {
     pub model: String,
     pub system: String,
     pub client_prompt: crate::tree::ClientPrompt,
+    /// The web tools a direct turn gives its model; a client's turn gives the client's own.
+    pub profile: mirage_model::Profile,
     /// The system prompt and the path, ending with the new user message.
     pub history: Vec<ChatMessage>,
     pub world: Arc<World>,
@@ -93,7 +95,8 @@ impl Engine for DirectEngine {
             return Err(TurnError::new("ChatError", refused));
         }
         let browser: Browser = ctx.meta.get(WEB_RUN_STATE).and_then(|state| serde_json::from_value(state.clone()).ok()).unwrap_or_default();
-        let turn = web_turn(&*self.model, &ctx.model, ctx.world.clone(), &ctx.history, browser, &LoopConfig::default(), &mut |m| on_message(m.clone())).await;
+        let turn =
+            web_turn(Subject { model: &*self.model, name: &ctx.model, profile: ctx.profile }, ctx.world.clone(), &ctx.history, browser, &LoopConfig::default(), &mut |m| on_message(m.clone())).await;
         let mut meta = Map::new();
         if turn.browser != Browser::default() {
             meta.insert(WEB_RUN_STATE.to_owned(), serde_json::to_value(&turn.browser).unwrap_or(Value::Null));

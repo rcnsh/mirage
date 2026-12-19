@@ -435,10 +435,11 @@ pub fn create(s: &mut State) {
     let (engine, web) = (s.chat.new_engine.name(), s.chat.new_web.as_str());
     // Only a client has a prompt of its own; an API chat keeps the environment's, whatever was picked for a client.
     let client_prompt = if s.chat.new_engine.client().is_some() { s.chat.new_client_prompt } else { ClientPrompt::Keep };
+    let profile = if s.chat.new_engine.client().is_some() { None } else { s.chat.new_profile.profile() };
     s.chat.creating = true;
     s.chat.new_error = None;
     s.net(
-        move |b| b.chat_create(&environment, &model, engine, web, client_prompt, None),
+        move |b| b.chat_create(mirage_chat::NewChat::new(&environment, &model).engine(engine).web(web).client_prompt(client_prompt).profile(profile)),
         |s, _, r| {
             s.chat.creating = false;
             match r {
@@ -633,6 +634,9 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             "Starting web",
             choice::segmented(s.chat.new_web).label("Starting web").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = Variant::at(i)).build(k).key("new-web"),
         ));
+    let model = s.chat.new_model.slug().trim().to_owned();
+    let on_api: Vec<String> = if model.is_empty() || s.chat.new_engine.client().is_some() { Vec::new() } else { vec![model] };
+    form = form.child(ui::field(k, "Tools", ui::profile::field(k, "new-profile", s.chat.new_profile, &on_api, |s| &mut s.chat.new_profile)));
     if let Some(client) = s.chat.new_engine.client() {
         form = form.child(client_prompt_field(s, k, client));
     }
@@ -697,6 +701,9 @@ fn header_meta(chat: &Chat) -> String {
     let mut engine = engine_label(&chat.engine).to_owned();
     if !chat.client_prompt.is_kept() {
         engine.push_str(" · environment's prompt only");
+    }
+    if let Some(profile) = chat.profile {
+        engine.push_str(&format!(" · {profile} tools"));
     }
     format!("{} · {} · {engine} · starts on {} · {}", short_name(&chat.environment), names::short(&chat.model), chat.web, chat.id)
 }

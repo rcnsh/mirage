@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 fn plan(dir: &Workspace) -> RunPlan {
     RunPlan {
+        profile: None,
         environments: vec![dir.environment()],
         models: vec!["haiku-5-5".into()],
         variants: vec![Variant::Tampered, Variant::Control],

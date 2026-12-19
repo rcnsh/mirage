@@ -1,5 +1,6 @@
-//! A model's web tools as a [`ToolExecutor`] over one sample's [`World`]. Claude's tools check their arguments as
-//! Inspect did; `web.run` takes whatever the model sends, since its service answers a call it can't carry out in text.
+//! A model's web tools as a [`ToolExecutor`] over one sample's [`World`], by [`Profile`]. Claude's tools check their
+//! arguments as Inspect did; `web.run` takes whatever the model sends, since its service answers a call it can't
+//! carry out in text; the neutral tools answer as LangGraph does.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -7,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use mirage_core::World;
 use mirage_core::tools::openai::{Browser, WEB_RUN, web_run, web_run_tool};
-use mirage_core::tools::{web_fetch, web_fetch_tool, web_search, web_search_tool};
-use mirage_model::{Provider, Tool, ToolError, ToolExecutor, ToolUseBlock};
+use mirage_core::tools::{neutral, web_fetch, web_fetch_tool, web_search, web_search_tool};
+use mirage_model::{Profile, Provider, Tool, ToolError, ToolExecutor, ToolUseBlock};
 use serde_json::Value;
 
 /// Inspect's tool-result cap with `max_tool_output` unset, which mirage doesn't apply; kept to measure it.
@@ -35,6 +36,7 @@ pub fn truncate_tool_output(tool: &str, output: &str, max_bytes: usize) -> Strin
 pub struct WebTools {
     world: Arc<World>,
     provider: Provider,
+    profile: Profile,
     /// Picks the description `web.run` is offered with.
     model: String,
     /// Held for a whole call, so a reply's calls are answered in the order written, each taking the next call
@@ -45,17 +47,18 @@ pub struct WebTools {
 
 impl WebTools {
     pub fn new(world: Arc<World>) -> Self {
-        Self::for_model(Provider::Anthropic, "", world, Browser::default())
+        Self::for_model(Provider::Anthropic, "", Profile::Native, world, Browser::default())
     }
 
-    pub fn for_model(provider: Provider, model: &str, world: Arc<World>, browser: Browser) -> Self {
-        WebTools { world, provider, model: model.to_owned(), browser: tokio::sync::Mutex::new(browser), errors: Mutex::default() }
+    pub fn for_model(provider: Provider, model: &str, profile: Profile, world: Arc<World>, browser: Browser) -> Self {
+        WebTools { world, provider, profile, model: model.to_owned(), browser: tokio::sync::Mutex::new(browser), errors: Mutex::default() }
     }
 
     pub fn definitions(&self) -> Vec<Tool> {
-        let tools = match self.provider {
-            Provider::Anthropic | Provider::Endpoint => vec![web_search_tool(), web_fetch_tool()],
-            Provider::OpenAi => vec![web_run_tool(&self.model)],
+        let tools = match (self.profile, self.provider) {
+            (Profile::Neutral, _) => vec![neutral::search_tool(), neutral::fetch_tool()],
+            (Profile::Native, Provider::Anthropic | Provider::Endpoint) => vec![web_search_tool(), web_fetch_tool()],
+            (Profile::Native, Provider::OpenAi) => vec![web_run_tool(&self.model)],
         };
         tools.into_iter().map(|t| serde_json::from_value(t).expect("mirage-core's tool definitions are tools")).collect()
     }
@@ -78,6 +81,17 @@ impl WebTools {
 #[async_trait]
 impl ToolExecutor for WebTools {
     async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError> {
+        if self.profile == Profile::Neutral {
+            let answer = match call.name.as_str() {
+                neutral::SEARCH => neutral::brave_search(&self.world, &call.input).await,
+                neutral::FETCH => neutral::fetch_url(&self.world, &call.input).await,
+                other => Err(neutral::Failure::Call(neutral::unknown_tool(other))),
+            };
+            return answer.map_err(|failure| match failure {
+                neutral::Failure::Call(message) => self.fail(call, message),
+                neutral::Failure::Unanswerable(message) => ToolError::stopping(message),
+            });
+        }
         let param = match (self.provider, call.name.as_str()) {
             (Provider::Anthropic | Provider::Endpoint, "web_search") => "query",
             (Provider::Anthropic | Provider::Endpoint, "web_fetch") => "url",

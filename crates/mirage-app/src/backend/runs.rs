@@ -91,7 +91,7 @@ impl Backend {
             if f.join("environment.yaml").exists() { Ok(f) } else { Err(format!("no environment '{name}' in {}", library.root().display())) }
         };
         let id = match request {
-            JobRequest::Run { environments, models, engine, epochs, variants, judge, judge_reasoning, offline } => {
+            JobRequest::Run { environments, models, engine, profile, epochs, variants, judge, judge_reasoning, offline } => {
                 let environments = environments.iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
                 let s = self.settings();
                 let folders = self.folders();
@@ -104,6 +104,7 @@ impl Backend {
                     // of the engine that judges and no other: the plan's own checks are about the rest.
                     judge: mirage_eval::DEFAULT_JUDGE.to_owned(),
                     judge_reasoning,
+                    profile,
                     live: !offline,
                     max_connections: s.evals.max_connections.max(1),
                     snapshot_dir: folders.snapshots,
@@ -113,8 +114,17 @@ impl Backend {
                 // Settled before the job exists: a model nothing can run, or a run nothing can judge,
                 // isn't started, and the sheet says why.
                 let engines = self.block(self.subjects(engine, &run.models))??;
+                for (model, engine) in run.models.iter().zip(&engines) {
+                    if let (Some(profile), Some(client)) = (profile, Client::of(*engine)) {
+                        return Err(format!("{model} runs through {}, which gives it its own tools, so it has no {profile} profile: run it on the API", client.label()));
+                    }
+                }
                 let judged = self.block(self.judge(&judge))??;
                 run.judge = judged.judging.model.clone();
+                let on_api = run.models.iter().zip(&engines).filter(|(_, engine)| **engine == JudgeEngine::Api).map(|(model, _)| model.as_str());
+                if let Some(problem) = run.search_problem(on_api, run.live.then(|| self.search().provider())) {
+                    return Err(format!("{problem} (Settings › Web)"));
+                }
                 // A model through a client runs on the gateway, as a chat's turns of it do: a run on a
                 // gateway that isn't running would fail every sample.
                 let _life = self.lock();

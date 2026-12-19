@@ -44,6 +44,9 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Config(String),
+    /// A client tool that can't go on ([`crate::ToolError::stopping`]).
+    #[error("{0}")]
+    Tool(String),
 }
 
 /// The HTTP status the API documents for each error type, for errors that arrive inside a stream.
@@ -122,7 +125,7 @@ impl Error {
             }
             Error::Http(e) => !e.is_builder(),
             Error::Stream(_) => true,
-            Error::ContentFiltered { .. } | Error::Json(_) | Error::Config(_) => false,
+            Error::ContentFiltered { .. } | Error::Json(_) | Error::Config(_) | Error::Tool(_) => false,
         }
     }
 

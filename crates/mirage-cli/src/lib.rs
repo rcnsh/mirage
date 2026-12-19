@@ -192,6 +192,12 @@ enum Command {
         /// signed in. Settled once per model when the run starts; a client's runs are reported apart from the API's.
         #[arg(long, default_value = "auto", value_parser = judge_engine)]
         engine: JudgeWith,
+        /// The web tools a model on the API gets: native (its maker's own: Claude's web_search and web_fetch,
+        /// GPT's web.run) or neutral (LangChain's brave_search and deepagents' fetch_url, the same for every
+        /// model; its searches need a web recorded through Brave). Default: native where mirage knows the
+        /// model's maker, else neutral. Runs on each profile are reported apart.
+        #[arg(long, value_name = "native|neutral")]
+        profile: Option<mirage_model::Profile>,
         /// Runs per model per variant.
         #[arg(long, default_value_t = 5)]
         epochs: u32,
@@ -479,6 +485,10 @@ enum ChatCommand {
         /// chat's alone (Codex needs a system prompt to put in its place).
         #[arg(long, value_enum, default_value_t = ClientPromptArg::Keep)]
         client_prompt: ClientPromptArg,
+        /// On the direct engine, the web tools every turn gets: native or neutral, as `mirage run --profile`
+        /// takes them. Default: native where mirage knows the model's maker, else neutral.
+        #[arg(long, value_name = "native|neutral")]
+        profile: Option<mirage_model::Profile>,
         #[arg(long, default_value = "")]
         title: String,
     },
@@ -548,9 +558,9 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Check { environment, snapshot_dir } => eval::check(&environment, &snapshot_dir),
         Command::Record { environment, queries, pages: _, no_pages, top, keys, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir, keys).await,
         Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
-        Command::Run { environments, models, api, engine, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, keys, log_dir, snapshot_dir } => {
+        Command::Run { environments, models, api, engine, profile, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, keys, log_dir, snapshot_dir } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
-            eval::run(eval::RunArgs { environments, models, api, engine, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, log_dir, snapshot_dir, keys }).await
+            eval::run(eval::RunArgs { environments, models, api, engine, profile, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, log_dir, snapshot_dir, keys }).await
         }
         Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,
@@ -612,13 +622,13 @@ async fn dispatch(command: Command) -> CliResult {
             let offline = offline || !matches!(command, ChatCommand::New { .. } | ChatCommand::Send { .. } | ChatCommand::Regenerate { .. });
             let chats = chat::Chats::open(chat::ChatOptions { snapshot_dir, offline, keys })?;
             let result = match command {
-                ChatCommand::New { environment, model, engine, web, system, client_prompt, title } => {
+                ChatCommand::New { environment, model, engine, web, system, client_prompt, profile, title } => {
                     let engine = match engine {
                         EngineKind::Direct => mirage_chat::engines::DIRECT,
                         EngineKind::ClaudeCode => mirage_chat::engines::CLAUDE_CODE,
                         EngineKind::Codex => mirage_chat::CODEX,
                     };
-                    let mut new = mirage_chat::NewChat::new(environment, model).engine(engine).web(web_name(web)).client_prompt(client_prompt.into());
+                    let mut new = mirage_chat::NewChat::new(environment, model).engine(engine).web(web_name(web)).client_prompt(client_prompt.into()).profile(profile);
                     (new.system, new.title) = (system, title);
                     chat::new(&chats, new)
                 }

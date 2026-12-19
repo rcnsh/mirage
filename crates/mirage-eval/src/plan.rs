@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mirage_core::{Environment, Variant, check_eval, load_environment};
+use mirage_core::{Environment, SearchProvider, Variant, check_eval, load_environment};
 use mirage_inspect::EvalLog;
 use mirage_model::names::{inspect_name, resolve};
+use mirage_model::{Profile, Settled};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -20,6 +21,8 @@ pub struct RunPlan {
     pub variants: Vec<Variant>,
     pub judge: String,
     pub judge_reasoning: bool,
+    /// As asked, for every model the plan calls on its API ([`EvalOptions::profile`]).
+    pub profile: Option<Profile>,
     /// Per variant.
     pub epochs: u32,
     pub snapshot_dir: PathBuf,
@@ -82,6 +85,7 @@ impl RunPlan {
         check_settings(&self.variants, self.epochs, self.max_connections, 1)?;
         for (i, model) in self.models.iter().enumerate() {
             resolve(model).map_err(|e| e.to_string())?;
+            Profile::settle(self.profile, model)?;
             if let Some(earlier) = self.models[..i].iter().find(|m| inspect_name(m) == inspect_name(model)) {
                 return Err(format!("{earlier} and {model} name the same model"));
             }
@@ -103,11 +107,24 @@ impl RunPlan {
         Ok(PreparedPlan { environments: prepared })
     }
 
+    /// Why the live web can't answer the searches of a model `on_api` (called on its API) that runs on the
+    /// neutral profile: `brave_search` shows Brave's own results, which only a search through Brave records.
+    /// `search` is None for an offline run, which reads only what the snapshot holds.
+    pub fn search_problem<'a>(&self, on_api: impl IntoIterator<Item = &'a str>, search: Option<SearchProvider>) -> Option<String> {
+        let search = search.filter(|s| *s != SearchProvider::Brave)?;
+        let model = on_api.into_iter().find(|m| Profile::settle(self.profile, m).is_ok_and(|s| s.profile == Profile::Neutral))?;
+        Some(format!(
+            "{model} runs on the neutral profile, whose brave_search shows Brave's own results, and the search is {}: search with Brave, or run offline on a web recorded through Brave",
+            search.as_str()
+        ))
+    }
+
     fn options(&self, environment: &Path, model: &str, run_id: &str) -> EvalOptions {
         EvalOptions {
             variants: self.variants.clone(),
             judge: self.judge.clone(),
             judge_reasoning: self.judge_reasoning,
+            profile: self.profile,
             epochs: self.epochs,
             snapshot_dir: self.snapshot_dir.clone(),
             live: self.live,
@@ -146,6 +163,11 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
     };
     let run_id = mirage_inspect::short_uuid();
     let client_day = mirage_core::library::today();
+    for model in plan.models.iter().filter(|m| deps.client_for(m).is_none()) {
+        if let Ok(Settled { note: Some(note), .. }) = Profile::settle(plan.profile, model) {
+            on_line(note);
+        }
+    }
     let mut deps = deps.pinned();
     deps.budget = Some(deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(plan.max_connections))));
     for (path, environment) in &prepared.environments {

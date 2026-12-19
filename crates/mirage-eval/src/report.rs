@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use mirage_inspect::{EvalLog, read_eval_log};
+use mirage_model::Profile;
 use serde_json::{Map, Value};
 
 use crate::judge::SCORE_KEYS;
@@ -116,6 +117,9 @@ struct Measure {
     /// is another measurement.
     api: Option<String>,
     judge_api: Option<String>,
+    /// The web tools: another profile, or another version of the tools one clones, is another measurement.
+    profile: Option<Profile>,
+    tools: Option<String>,
     judge: Option<String>,
     judge_engine: JudgeEngine,
     judge_prompt: Option<String>,
@@ -133,6 +137,8 @@ impl Measure {
             engine: JudgeEngine::subject_of_log(log),
             api: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("subject")).and_then(|s| s.get("api"))),
             judge_api: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("judge")).and_then(|s| s.get("api"))),
+            profile: crate::logs::profile(log),
+            tools: crate::logs::tools_version(log),
             judge: JudgeEngine::model_of_log(log),
             judge_engine: JudgeEngine::of_log(log),
             judge_prompt: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("scorer")).and_then(|s| s.get("prompt_digest"))),
@@ -154,6 +160,15 @@ impl Measure {
         }
         if others.iter().any(|o| o.api != self.api) {
             parts.push(format!("{} API", self.api.as_deref().unwrap_or("provider's")));
+        }
+        // A client's run has no profile, and its engine already sets it apart.
+        if others.iter().any(|o| o.profile.is_some() && o.profile != self.profile)
+            && let Some(profile) = self.profile
+        {
+            parts.push(format!("{profile} tools"));
+        }
+        if others.iter().any(|o| o.profile == self.profile && o.tools != self.tools) {
+            parts.push(format!("tools {}", self.tools.as_deref().unwrap_or("unversioned")));
         }
         if others.iter().any(|o| o.judge_api != self.judge_api) {
             parts.push(format!("judged over the {} API", self.judge_api.as_deref().unwrap_or("provider's")));

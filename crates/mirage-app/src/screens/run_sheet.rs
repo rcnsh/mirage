@@ -12,7 +12,7 @@ use crate::model::*;
 use crate::state::State;
 use crate::theme::space;
 use crate::ui;
-use crate::ui::choice::{self, Choice};
+use crate::ui::choice::{self, Choice, ProfilePick};
 use crate::ui::engines;
 use crate::ui::judge_pick;
 use crate::ui::model_picker::{self, ModelChoice, Offer};
@@ -70,6 +70,11 @@ fn engines_line(s: &State, models: &[String]) -> (String, bool) {
     (parts.join("; "), false)
 }
 
+/// The models the API answers, as far as the sheet knows: one whose client hasn't answered yet counts as neither.
+fn on_api(s: &State, models: &[String]) -> Vec<String> {
+    models.iter().filter(|m| matches!(runs(s, s.run_sheet.engine, m), Walked::Chosen { engine: JudgeEngine::Api, .. })).cloned().collect()
+}
+
 /// One that was signed out when last asked may have been signed in since, in a terminal.
 fn ask_judge(s: &mut State) {
     let judge = s.run_sheet.judge.choice();
@@ -108,6 +113,7 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
         s.run_sheet.models = models;
     }
     s.run_sheet.engine = JudgeWith::parse(run.engine_flag()).unwrap_or_default();
+    s.run_sheet.profile = ProfilePick::of(run.profile);
     ask_clients(s);
     s.run_sheet.epochs = rune::TextEdit::new(run.epochs.to_string());
     s.run_sheet.tampered = run.variants.contains(&Variant::Tampered);
@@ -174,6 +180,7 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
             return Err(why);
         }
     }
+    ui::profile::line(l.profile, &on_api(s, &models))?;
     // A judge nothing can reach leaves every sample unscored.
     if let Walked::Refused(why) = judge_pick::walk(s, &l.judge.choice()) {
         return Err(why);
@@ -196,6 +203,7 @@ pub fn run_request(s: &State) -> Result<JobRequest, String> {
         environments: p.environments.into_iter().cloned().collect(),
         models: p.models,
         engine: l.engine,
+        profile: l.profile.profile(),
         epochs: p.epochs,
         variants: p.variants,
         judge: l.judge.choice(),
@@ -283,6 +291,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         TextInput::new(edit).label(name.to_owned()).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned())
     };
     let models = models_field(s, k, layer);
+    let slugs: Vec<String> = l.models.iter().map(|m| m.slug().trim().to_owned()).filter(|m| !m.is_empty()).collect();
+    let tools = ui::profile::field(k, "run-profile", l.profile, &on_api(s, &slugs), |s| &mut s.run_sheet.profile);
     let choice = l.judge.choice();
     let engine = judge_pick::shown_engine(s, &choice);
     let verdicts = plan(s).ok().map(|p| p.samples());
@@ -310,6 +320,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(ui::field(k, "Models", models))
         .child(col().w(110.0).child(ui::field(k, "Epochs", input(&l.epochs, |s| &mut s.run_sheet.epochs, "run-epochs", "Epochs"))))
         .child(ui::field(k, "Judge", judge))
+        .child(ui::field(k, "Tools", tools))
         .child(ui::field(
             k,
             "Webs",
@@ -418,6 +429,7 @@ mod tests {
             JobInfo::new(
                 id,
                 crate::backend::jobs::JobSpec::Run(crate::backend::jobs::RunSpec {
+                    profile: None,
                     environments: vec!["/e/fake-reviews".into()],
                     models: vec!["haiku-5-5".into()],
                     engines: vec![JudgeEngine::Api],
@@ -473,6 +485,7 @@ mod tests {
 
     pub(crate) fn run(environments: &[&str], models: &[&str]) -> RunSpec {
         RunSpec {
+            profile: None,
             environments: environments.iter().map(Into::into).collect(),
             models: models.iter().map(|m| (*m).to_owned()).collect(),
             engines: Vec::new(),

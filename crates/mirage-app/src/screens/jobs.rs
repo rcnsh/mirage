@@ -296,6 +296,7 @@ mod tests {
 
     fn run(environments: &[&str]) -> RunSpec {
         RunSpec {
+            profile: None,
             environments: environments.iter().map(Into::into).collect(),
             models: vec!["anthropic/claude-haiku-5-5".into()],
             engines: vec![mirage_eval::judges::JudgeEngine::Api],

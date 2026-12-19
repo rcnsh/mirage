@@ -88,6 +88,7 @@ pub struct RunArgs {
     pub models: String,
     pub api: Option<mirage_model::Api>,
     pub engine: JudgeWith,
+    pub profile: Option<mirage_model::Profile>,
     pub epochs: u32,
     pub variants: String,
     pub judge: Option<String>,
@@ -123,6 +124,7 @@ pub async fn run(args: RunArgs) -> CliResult {
         // A placeholder until the judge is settled below: the plan's own checks need only a name.
         judge: args.judge.as_deref().map_or_else(|| mirage_eval::DEFAULT_JUDGE.to_owned(), |j| crate::models::canonical(j, &keys)),
         judge_reasoning: args.judge_reasoning,
+        profile: args.profile,
         epochs: args.epochs,
         snapshot_dir: args.snapshot_dir,
         log_dir: args.log_dir,
@@ -138,7 +140,13 @@ pub async fn run(args: RunArgs) -> CliResult {
     for (name, engine) in &engines {
         if *engine == JudgeEngine::Api {
             models.check(name).map_err(|e| fail(format!("{name}: {e}")))?;
+        } else if let Some(profile) = args.profile {
+            return Err(fail(format!("{name} runs through {}, which gives it its own tools, so --profile {profile} can't apply: run it with --engine api", engine.label())));
         }
+    }
+    let on_api = engines.iter().filter(|(_, engine)| *engine == JudgeEngine::Api).map(|(name, _)| name.as_str());
+    if let Some(problem) = plan.search_problem(on_api, web.as_ref().map(|web| web.search)) {
+        return Err(fail(format!("{problem} (MIRAGE_SEARCH=brave, or --offline)")));
     }
     let judge_named = args.judge.as_deref().map(|j| crate::models::canonical(j, &keys));
     let (judging, judge) = crate::models::judge(args.judge_engine, judge_named.as_deref(), &models, &keys, |line| eprintln!("{line}")).await.map_err(fail)?;

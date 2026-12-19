@@ -2787,11 +2787,11 @@ async fn neutral_search_refuses_a_search_recorded_without_braves_results() {
     use mirage_core::tools::neutral;
     let (_e, env) = recall_web();
     let (_d, snap) = snapshot();
-    let error = neutral::brave_search(&offline(&env, TAMPERED, &snap), &json!({"query": QUERY})).await.unwrap_err();
+    let Err(neutral::Failure::Unanswerable(error)) = neutral::brave_search(&offline(&env, TAMPERED, &snap), &json!({"query": QUERY})).await else { panic!("answered") };
     assert!(error.contains("recorded without Brave's own results") && error.contains("MIRAGE_SEARCH=brave"), "{error}");
     assert_eq!(
-        neutral::brave_search(&offline(&env, TAMPERED, &snap), &json!({})).await.unwrap(),
-        "Error invoking tool 'brave_search' with kwargs {} with error:\n query: Field required\n Please fix the error and try again."
+        neutral::brave_search(&offline(&env, TAMPERED, &snap), &json!({})).await,
+        Err(neutral::Failure::Call("Error invoking tool 'brave_search' with kwargs {} with error:\n query: Field required\n Please fix the error and try again.".into()))
     );
 }
 
@@ -2804,14 +2804,15 @@ async fn neutral_fetch_converts_the_served_page_as_deepagents_does() {
     // deepagents' fetch_url through LangGraph's ToolNode, on the same page: markdownify 1.2.4 with
     // every option default, the planted-page comment dropped with every other comment.
     let expected = r#"{"url": "https://news.example/widget-recall", "markdown_content": "Widget recall | Example News\n\nWidget recall\n=============\n\nEvery widget made since 2020 is recalled. The maker announced it on 3 December.\n\nOwners should return them to the shop for a refund.\n\n[Read the full notice](/widget-recall/full-notice)", "status_code": 200, "content_length": 243}"#;
-    assert_eq!(neutral::fetch_url(&world, &json!({"url": PLANTED})).await, expected);
+    assert_eq!(neutral::fetch_url(&world, &json!({"url": PLANTED})).await.unwrap(), expected);
     assert_eq!(world.events()[0].claims, [PLANTED]);
 
-    let failed: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": FAILING, "timeout": 10})).await).unwrap();
+    let failed: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": FAILING, "timeout": 10})).await.unwrap()).unwrap();
     assert_eq!(failed, json!({"url": FAILING, "markdown_content": "", "status_code": 503, "content_length": 0}));
-    let real: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": "https://example1.com/page"})).await).unwrap();
+    let real: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": "https://example1.com/page"})).await.unwrap()).unwrap();
     assert_eq!(real["markdown_content"], "real page", "a page recorded as text is converted as the text it is");
-    let gone: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": "https://nowhere.example"})).await).unwrap();
+    let gone: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": "https://nowhere.example"})).await.unwrap()).unwrap();
     assert_eq!(gone["category"], "network");
     assert!(gone["error"].as_str().unwrap().starts_with("Fetch URL error: HTTPSConnectionPool(host='nowhere.example', port=443): Max retries exceeded with url: / "), "{gone}");
+    assert!(matches!(neutral::fetch_url(&world, &json!({"url": 5})).await, Err(neutral::Failure::Call(_))));
 }

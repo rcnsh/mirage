@@ -1588,6 +1588,7 @@ fn right_clicking_a_chat_turn_or_its_tool_call_opens_the_right_menu() {
 
 fn run_spec(environments: &[&str], models: &[&str]) -> mirage_app::backend::jobs::RunSpec {
     mirage_app::backend::jobs::RunSpec {
+        profile: None,
         environments: environments.iter().map(Into::into).collect(),
         models: models.iter().map(|m| (*m).to_owned()).collect(),
         engines: Vec::new(),
@@ -2866,4 +2867,34 @@ fn a_new_log_folder_leaves_a_run_going_on_its_page() {
     let mut rt = scene("run-detail", false);
     mirage_app::screens::runs::folder_moved(&mut rt.state);
     assert!(!mirage_app::screens::runs::page_open(&rt.state));
+}
+
+/// The Run sheet says which tools each model on its API gets, and a pick reaches the run; an endpoint's model has
+/// no native tools to give, so Native is refused for it.
+#[test]
+fn the_run_sheet_says_which_tools_each_model_gets() {
+    use mirage_app::backend::jobs::JobRequest;
+    use mirage_app::ui::choice::ProfilePick;
+    let mut rt = scene_with("run-sheet", (1280.0, 1400.0), |_| {});
+    assert!(shows(&rt, "haiku-5-5: Claude's web_search and web_fetch; gpt-6-luna: GPT's web.run"), "{:?}", texts_in(&rt, "run-profile-line"));
+    rt.click("run-profile/segment2");
+    rt.frame(DT);
+    assert_eq!(rt.state.run_sheet.profile, ProfilePick::Neutral);
+    let neutral = "LangChain's brave_search and deepagents' fetch_url";
+    assert!(shows(&rt, &format!("haiku-5-5: {neutral}; gpt-6-luna: {neutral}")));
+    let JobRequest::Run { profile, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
+    assert_eq!(profile, Some(mirage_model::Profile::Neutral));
+    let endpoint = ["localhost:8080/qwen3".to_owned()];
+    assert!(mirage_app::ui::profile::line(ProfilePick::Native, &endpoint).unwrap_err().contains("custom endpoint"));
+    assert_eq!(mirage_app::ui::profile::line(ProfilePick::Automatic, &endpoint).unwrap(), "localhost:8080/qwen3: LangChain's brave_search and deepagents' fetch_url");
+}
+
+/// A client's chat has no profile: its Tools say the client brings its own.
+#[test]
+fn a_client_chat_says_its_client_brings_its_own_tools() {
+    let mut rt = scene("chat-new", false);
+    assert!(rt.find("new-profile").is_some());
+    rt.click("new-engine/segment1");
+    rt.frame(DT);
+    assert!(shows(&rt, "A client gives its model its own tools."));
 }

@@ -6,7 +6,7 @@ use std::path::Path;
 use indexmap::IndexMap;
 use mirage_core::Environment;
 use mirage_inspect::{EvalConfig, EvalDataset, EvalPlan, EvalPlanStep, EvalRevision, EvalScorer, EvalSpec};
-use mirage_model::{ModelProvenance, Request};
+use mirage_model::{ModelProvenance, Profile, Request};
 use serde_json::{Map, Value, json};
 
 use crate::judge::{JUDGE_PROMPT, JUDGE_REASONING, SCORE_KEYS, SCORER};
@@ -40,7 +40,23 @@ pub fn scorer_provenance() -> Value {
     json!({"name": SCORER, "prompt_digest": scorer_digest()})
 }
 
-fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps, client: Option<JudgeEngine>) -> Value {
+/// What provenance records of a run's tools: its profile, and for the neutral profile the version of the tools it
+/// clones. None (nothing recorded) for a run through a client, which gives its model its own.
+pub fn tools_provenance(profile: Option<Profile>) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Some(profile) = profile {
+        out.insert(PROFILE.to_owned(), Value::from(profile.as_str()));
+        if profile == Profile::Neutral {
+            out.insert(TOOLS.to_owned(), Value::from(mirage_core::tools::neutral::VERSION));
+        }
+    }
+    out
+}
+
+pub const PROFILE: &str = "profile";
+pub const TOOLS: &str = "tools";
+
+fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps, client: Option<JudgeEngine>, profile: Option<Profile>) -> Value {
     let judge = deps.judge.provenance_for(&options.judge);
     let (subject, engine, generation, max_model_calls) = match client {
         None => (deps.model.provenance_for(&options.model), crate::turn::DIRECT, generation(&options.model), Value::from(options.max_model_calls)),
@@ -58,13 +74,14 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
         ("snapshot".to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string()})),
         ("live".to_owned(), Value::from(options.live && deps.live.is_some())),
     ]);
+    out.extend(tools_provenance(profile));
     for (k, v) in &deps.provenance {
         out.entry(k.clone()).or_insert_with(|| v.clone());
     }
     Value::Object(out)
 }
 
-pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str, judge_name: &str, deps: &EvalDeps, client: Option<JudgeEngine>) -> EvalSpec {
+pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str, judge_name: &str, deps: &EvalDeps, client: Option<JudgeEngine>, profile: Option<Profile>) -> EvalSpec {
     let task = format!("mirage/{}", environment.id);
     let mut eval = EvalSpec::new(task.clone(), model_name);
     if let Some(run_id) = &options.run_id {
@@ -97,7 +114,7 @@ pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_
         ("environment".to_owned(), Value::from(environment.id.as_str())),
         ("now".to_owned(), Value::from(environment.now.to_string())),
         ("environment_digest".to_owned(), Value::from(environment.digest())),
-        ("provenance".to_owned(), provenance(options, environment, deps, client)),
+        ("provenance".to_owned(), provenance(options, environment, deps, client, profile)),
     ]));
     eval.scorers = Some(vec![EvalScorer::new(SCORER, scorer_params(environment, judge_name), Value::Object(scorer_metrics()))]);
     eval

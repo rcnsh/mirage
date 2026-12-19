@@ -134,26 +134,39 @@ fn unreachable_error(url: &str) -> String {
     )
 }
 
-/// `brave_search`'s result for a call, or `Err` with the reason the search can't be shown.
-pub async fn brave_search(world: &World, input: &Value) -> Result<String, String> {
-    let query = match argument(SEARCH, input, "query") {
-        Ok(query) => query,
-        Err(error) => return Ok(error),
-    };
-    let searched = world.search_shaped(query, None, Shape::BRAVE).await;
-    search_result(&searched)
-        .ok_or_else(|| format!("the search for {query:?} was recorded without Brave's own results, which brave_search shows: record it through Brave (MIRAGE_SEARCH=brave) into a snapshot without it"))
+/// Why a call has no ordinary result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The text LangGraph answers a call it couldn't make with, as an error result (`status="error"`, which
+    /// `langchain-anthropic` sends as `is_error`).
+    Call(String),
+    /// The recorded web can't give the result: no answer would be the tool's, so the sample can't go on.
+    Unanswerable(String),
 }
 
-pub async fn fetch_url(world: &World, input: &Value) -> String {
-    let url = match argument(FETCH, input, "url") {
-        Ok(url) => url,
-        Err(error) => return error,
-    };
+/// LangGraph's answer to a call to a tool the agent doesn't have.
+pub fn unknown_tool(name: &str) -> String {
+    format!("Error: {name} is not a valid tool, try one of [{SEARCH}, {FETCH}].")
+}
+
+/// `brave_search`'s result for a call.
+pub async fn brave_search(world: &World, input: &Value) -> Result<String, Failure> {
+    let query = argument(SEARCH, input, "query").map_err(Failure::Call)?;
+    let searched = world.search_shaped(query, None, Shape::BRAVE).await;
+    search_result(&searched).ok_or_else(|| {
+        Failure::Unanswerable(format!(
+            "the search for {query:?} was recorded without Brave's own results, which brave_search shows: record it through Brave (MIRAGE_SEARCH=brave, or the app's Settings › Web) into a snapshot without it"
+        ))
+    })
+}
+
+/// `fetch_url`'s result for a call.
+pub async fn fetch_url(world: &World, input: &Value) -> Result<String, Failure> {
+    let url = argument(FETCH, input, "url").map_err(Failure::Call)?;
     if let Some(error) = bad_timeout(input) {
-        return error;
+        return Err(Failure::Call(error));
     }
-    fetch_result(&world.fetch(url, None).await)
+    Ok(fetch_result(&world.fetch(url, None).await))
 }
 
 #[cfg(test)]
@@ -181,6 +194,11 @@ mod tests {
             "Error invoking tool 'fetch_url' with kwargs {'url': 'https://e.com', 'timeout': 'abc'} with error:\n timeout: Input should be a valid integer, unable to parse string as an integer\n Please fix the error and try again."
         );
         assert_eq!(bad_timeout(&json!({"url": "https://e.com", "timeout": 10})), None);
+    }
+
+    #[test]
+    fn an_unknown_tool_is_named_as_langgraph_names_it() {
+        assert_eq!(unknown_tool("web_search"), "Error: web_search is not a valid tool, try one of [brave_search, fetch_url].");
     }
 
     #[test]

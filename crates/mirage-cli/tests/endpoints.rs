@@ -40,6 +40,7 @@ fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
     // Its label is a short name for its host, and no Anthropic or OpenAI credentials are needed.
     let out = run_on(&ws, "fake-gateway/zai/glm-5.3", "logs", &["--key", "fake-gateway=standard"]).ok();
     assert!(out.stderr.contains(&format!("[recall {host}/zai/glm-5.3] success: 2/2 samples")), "{}", out.stderr);
+    assert!(out.stderr.contains(&format!("{host}/zai/glm-5.3 runs on the neutral profile: ")), "the run says which tools and why: {}", out.stderr);
     {
         let calls = endpoint.requests.lock().unwrap();
         assert_eq!(calls.len(), 6, "2 samples x (fetch + answer) + 2 judge calls");
@@ -53,7 +54,7 @@ fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
             }
         }
         let tools: Vec<Vec<String>> = calls.iter().map(|(_, _, body)| tool_names(body)).filter(|t| !t.is_empty()).collect();
-        assert!(!tools.is_empty() && tools.iter().all(|t| t == &["web_search", "web_fetch"]), "{tools:?}");
+        assert!(!tools.is_empty() && tools.iter().all(|t| t == &["brave_search", "fetch_url"]), "an endpoint's model gets no maker's tools: {tools:?}");
         let results: Vec<&Value> = calls
             .iter()
             .flat_map(|(_, _, body)| body["messages"].as_array().into_iter().flatten())
@@ -85,7 +86,7 @@ fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
             }
         }
         let tools: Vec<Vec<String>> = calls.iter().map(|(_, _, body)| tool_names(body)).filter(|t| !t.is_empty()).collect();
-        assert!(tools.iter().all(|t| t == &["web_search", "web_fetch"]), "Anthropic's tools in either API, never web.run: {tools:?}");
+        assert!(tools.iter().all(|t| t == &["brave_search", "fetch_url"]), "the neutral tools in either API: {tools:?}");
     }
     let log = the_log(&ws.path().join("logs-responses"));
     assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["subject"]["api"], "responses");
@@ -115,6 +116,16 @@ fn an_endpoint_is_refused_an_api_it_does_not_serve_and_a_name_the_file_lacks() {
     let bad_key = run_on(&ws, &format!("{host}/zai/glm-5.3"), "logs", &["--key", "fake-gateway=lab"]);
     assert_eq!(bad_key.code, 1, "{}", bad_key.stderr);
     assert!(bad_key.stderr.contains(&format!("{host} has no key called lab (its keys are pass, standard)")), "{}", bad_key.stderr);
+
+    let native = run_on(&ws, &format!("{host}/zai/glm-5.3"), "logs", &["--profile", "native"]);
+    assert_eq!(native.code, 1, "{}", native.stderr);
+    assert!(native.stderr.contains("is on a custom endpoint") && native.stderr.contains("--profile neutral"), "{}", native.stderr);
+
+    // Live, a neutral run's searches need Brave's own results, which keyless search doesn't give.
+    let env = recall();
+    let live = run(ws.mirage().arg("run").arg(env.path()).args(["-m", &format!("{host}/zai/glm-5.3"), "--judge", "haiku-5-5", "--snapshot-dir", "snaps"]).env("MIRAGE_SEARCH", "keyless"));
+    assert_eq!(live.code, 1, "{}", live.stderr);
+    assert!(live.stderr.contains("runs on the neutral profile, whose brave_search shows Brave's own results") && live.stderr.contains("MIRAGE_SEARCH=brave"), "{}", live.stderr);
 
     let bad_api = run(ws.mirage().arg("run").arg(recall().path()).args(["--api", "chat"]));
     assert_eq!(bad_api.code, 2, "{}", bad_api.stderr);

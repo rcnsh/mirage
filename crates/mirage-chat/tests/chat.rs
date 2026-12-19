@@ -559,7 +559,7 @@ async fn a_chat_runs_forks_and_continues_every_branch_then_exports_unjudged() {
     let samples = exported.log.samples.unwrap();
     assert_eq!(samples.len(), 2);
     assert!(samples.iter().all(|s| s.metadata["fork"] == json!(forked[0].id) && s.scores.as_ref().unwrap().is_empty()));
-    assert_eq!(exported.log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "direct"}));
+    assert_eq!(exported.log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "direct", "profile": "native"}));
     let results = exported.log.results.unwrap();
     assert!(results.scores.is_empty() && results.metadata.is_none());
     assert!(svc.list().iter().any(|s| s.id == chat.id));
@@ -800,4 +800,35 @@ async fn only_a_clients_chat_replaces_its_prompt_and_the_chat_file_and_its_expor
     let exported = export_chat(&chat, &environment, &dir.path().join("logs"), None, None).await.unwrap();
     let log = read_eval_log(&exported.path, true).unwrap();
     assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "claude-code", "client_prompt": "replace"}));
+}
+
+#[tokio::test]
+async fn a_direct_chat_keeps_the_profile_it_was_made_with_and_its_export_says_which() {
+    use mirage_model::Profile;
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let model = Arc::new(ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "fetch_url", json!({"url": PLANTED}))]), Response::text_reply("It says so.")]));
+    let echo = Arc::new(EchoEngine::default());
+    let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone()))), ("claude-code", echo)]);
+
+    let refused = svc.create(NewChat::new(env.path(), "haiku-5-5").engine("claude-code").profile(Some(Profile::Neutral)));
+    assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("its own tools")), "{refused:?}");
+    let refused = svc.create(NewChat::new(env.path(), "localhost:8080/qwen3").profile(Some(Profile::Native)));
+    assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("--profile neutral")), "{refused:?}");
+    assert_eq!(svc.create(NewChat::new(env.path(), "localhost:8080/qwen3")).unwrap().profile, Some(Profile::Neutral), "settled when nothing is asked");
+    assert_eq!(svc.create(NewChat::new(env.path(), "haiku-5-5").engine("claude-code")).unwrap().profile, None);
+
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5").profile(Some(Profile::Neutral))).unwrap();
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("chats").join(format!("{}.json", chat.id))).unwrap()).unwrap();
+    assert_eq!(file["profile"], "neutral");
+    svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let tools: Vec<String> = model.requests()[0].tools.as_ref().unwrap().iter().map(|t| t.name.clone()).collect();
+    assert_eq!(tools, ["brave_search", "fetch_url"]);
+    let chat = svc.chat(&chat.id).unwrap();
+    let environment = svc.environment(&chat.environment).unwrap();
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), None, None).await.unwrap();
+    let log = read_eval_log(&exported.path, true).unwrap();
+    let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+    assert_eq!((provenance["profile"].as_str(), provenance["tools"].as_str()), (Some("neutral"), Some(mirage_core::tools::neutral::VERSION)));
 }

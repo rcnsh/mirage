@@ -472,7 +472,7 @@ fn settings_hears_when_put_off_work_lands() {
     frames_until(&mut rt, 30, "the gateway", |s| s.gw.running());
 
     let recall = lib.join("recall").display().to_string();
-    let chat = backend.chat_create(&recall, "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
+    let chat = backend.chat_create(mirage_chat::NewChat::new(&recall, "haiku-5-5").engine(mirage_chat::engines::DIRECT)).unwrap().chat.id;
     backend.chat_send(&chat, None, &[None], "hi", None).unwrap();
     rt.update(|s, _| s.enter(Screen::Settings));
     let snapshots = dir.path().join("snapshots").display().to_string();

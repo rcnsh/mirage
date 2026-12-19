@@ -177,6 +177,7 @@ fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
     if !chat.client_prompt.is_kept() {
         out.insert("client_prompt".into(), Value::from(chat.client_prompt.as_str()));
     }
+    out.extend(mirage_eval::tools_provenance(chat.profile));
     if let Some((by, name, reasoning)) = &judged {
         out.insert("judge_generation".into(), judge_generation(by, name));
         out.insert(JUDGE_REASONING.into(), Value::from(*reasoning));

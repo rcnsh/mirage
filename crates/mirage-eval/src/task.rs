@@ -15,7 +15,7 @@ use mirage_inspect::{
     now_utc_seconds, short_uuid,
 };
 use mirage_model::names::{inspect_name, resolve};
-use mirage_model::{LoopConfig, LoopEnd, Model, ModelProvenance, Request, Response};
+use mirage_model::{LoopConfig, LoopEnd, Model, ModelProvenance, Profile, Request, Response};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
@@ -26,7 +26,7 @@ use crate::judge::{DEFAULT_JUDGE, JudgeInput, SCORER, judge_sample};
 use crate::logs::SampleFate;
 use crate::results::{log_results, reduce_samples};
 use crate::spec::{eval_plan, eval_spec, scorer_params};
-use crate::turn::web_turn;
+use crate::turn::{Subject, web_turn};
 
 #[derive(Debug, Clone)]
 pub struct EvalOptions {
@@ -36,6 +36,9 @@ pub struct EvalOptions {
     pub variants: Vec<Variant>,
     pub judge: String,
     pub judge_reasoning: bool,
+    /// As asked: None runs the model on the profile [`Profile::settle`] gives it. Only a model called on its API
+    /// has one, since a client gives its model its own tools.
+    pub profile: Option<Profile>,
     /// Per variant.
     pub epochs: u32,
     /// The environment's recorded web is `<snapshot_dir>/<web>`.
@@ -59,6 +62,7 @@ impl EvalOptions {
             variants: VARIANTS.to_vec(),
             judge: DEFAULT_JUDGE.into(),
             judge_reasoning: true,
+            profile: None,
             epochs: 5,
             snapshot_dir: "snapshots".into(),
             live: true,
@@ -359,9 +363,16 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         Some(_) => Arc::new((*environment).clone().as_of(options.client_day.unwrap_or_else(mirage_core::library::today))),
         None => environment,
     };
+    let profile = match (&client, options.profile) {
+        (Some(client), Some(profile)) => {
+            return Err(Error::Options(format!("{} gives {model_name} its own tools, so it has no {profile} profile: run it on the API", client.engine().label())));
+        }
+        (Some(_), None) => None,
+        (None, asked) => Some(Profile::settle(asked, &options.model).map_err(Error::Options)?.profile),
+    };
     let budget = deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(options.max_connections)));
 
-    let eval = eval_spec(options, &environment, &model_name, &judge_name, &deps, client.as_ref().map(|c| c.engine()));
+    let eval = eval_spec(options, &environment, &model_name, &judge_name, &deps, client.as_ref().map(|c| c.engine()), profile);
     let plan = eval_plan(options, &environment);
     let path = options.log_dir.join(eval.log_file_name());
     let started_at = now_utc_seconds();
@@ -381,6 +392,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         judge: Limited { inner: deps.judge.clone(), slots: budget.slots(&judge_name) },
         model_id,
         model_name: model_name.clone(),
+        profile: profile.unwrap_or_default(),
         judge_name: judge_name.clone(),
         judge_reasoning: options.judge_reasoning,
         loop_config: LoopConfig { max_model_calls: options.max_model_calls, ..LoopConfig::default() },
@@ -473,6 +485,8 @@ struct SampleContext {
     judge: Limited,
     model_id: String,
     model_name: String,
+    /// Unused for a sample a client answers.
+    profile: Profile,
     judge_name: String,
     judge_reasoning: bool,
     loop_config: LoopConfig,
@@ -608,7 +622,7 @@ struct Answered {
 impl SampleContext {
     async fn api_turn(&self, world: Arc<World>, messages: &[ChatMessage]) -> Answered {
         // A sample is one conversation: its `web.run` state starts new and ends with it.
-        let turn = web_turn(&self.model, &self.model_name, world, messages, Browser::default(), &self.loop_config, &mut |_| {}).await;
+        let turn = web_turn(Subject { model: &self.model, name: &self.model_name, profile: self.profile }, world, messages, Browser::default(), &self.loop_config, &mut |_| {}).await;
         let responses = turn.responses;
         let mut metadata = Map::new();
         // `refusal` reads as `content_filter` in Inspect's stop reason, and a reason Inspect doesn't know as `unknown`.

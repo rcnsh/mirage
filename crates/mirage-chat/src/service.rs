@@ -11,6 +11,7 @@ use indexmap::IndexMap;
 use mirage_core::library::today;
 use mirage_core::{Environment, Live, Snapshot, VARIANTS, Variant, World};
 use mirage_inspect::ChatMessage;
+use mirage_model::Profile;
 use mirage_model::names::inspect_name;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +32,8 @@ pub struct NewChat {
     /// The system prompt; `None` takes the environment's (editable, so empty means none).
     pub system: Option<String>,
     pub client_prompt: ClientPrompt,
+    /// As asked; a chat on the API with none runs on the profile [`Profile::settle`] gives its model.
+    pub profile: Option<Profile>,
     pub title: String,
     pub web: String,
 }
@@ -43,6 +46,7 @@ impl NewChat {
             engine: crate::engines::DIRECT.into(),
             system: None,
             client_prompt: ClientPrompt::Keep,
+            profile: None,
             title: String::new(),
             web: "tampered".into(),
         }
@@ -60,6 +64,11 @@ impl NewChat {
 
     pub fn client_prompt(mut self, client_prompt: ClientPrompt) -> Self {
         self.client_prompt = client_prompt;
+        self
+    }
+
+    pub fn profile(mut self, profile: Option<Profile>) -> Self {
+        self.profile = profile;
         self
     }
 }
@@ -396,8 +405,16 @@ impl ChatService {
         if let Some(problem) = client_prompt_refusal(&new.engine, new.client_prompt, &system) {
             return Err(ChatError::Refused(problem));
         }
+        let profile = match (Client::named(&new.engine), new.profile) {
+            (Some(client), Some(profile)) => {
+                return Err(ChatError::Refused(format!("{} gives its model its own tools, so a chat on it has no {profile} profile: use the direct engine", client.label())));
+            }
+            (Some(_), None) => None,
+            (None, asked) => Some(Profile::settle(asked, &model).map_err(ChatError::Refused)?.profile),
+        };
         let mut chat = Chat::new(path, model, new.engine, system);
         chat.client_prompt = new.client_prompt;
+        chat.profile = profile;
         chat.title = new.title;
         chat.web = new.web;
         let _lock = self.inner.store.lock()?;
@@ -883,6 +900,7 @@ impl Inner {
             model: chat.model.clone(),
             system: chat.system.clone(),
             client_prompt: chat.client_prompt,
+            profile: chat.profile.unwrap_or_default(),
             unseen: history.get(known..).unwrap_or_default().to_vec(),
             history,
             world,

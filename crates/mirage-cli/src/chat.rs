@@ -118,7 +118,8 @@ pub fn new(chats: &Chats, mut new: NewChat) -> CliResult {
     let chat = chats.service.create(new)?;
     let view = chats.service.view(&chat.id)?;
     println!("{}", chat.id);
-    eprintln!("{} on the {web} web; the environment's prompt: {}", chat.model, view.prompt.as_deref().map_or_else(|| "None".to_owned(), repr));
+    let tools = chat.profile.map(|profile| format!(", {profile} tools")).unwrap_or_default();
+    eprintln!("{} on the {web} web{tools}; the environment's prompt: {}", chat.model, view.prompt.as_deref().map_or_else(|| "None".to_owned(), repr));
     Ok(())
 }
 
