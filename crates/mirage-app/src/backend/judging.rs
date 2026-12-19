@@ -60,6 +60,13 @@ impl Backend {
         Ok(())
     }
 
+    /// The saved API for an endpoint judge, while its endpoint still serves it; else `None`, its first.
+    pub(super) fn saved_judge_api(&self, choice: &JudgeChoice, api: Option<Api>) -> Option<Api> {
+        let api = api.filter(|_| choice.with.engine() == Some(JudgeEngine::Api))?;
+        let (host, _) = endpoint(&choice.api)?;
+        self.0.model.endpoint_speaks(&host, api).is_none().then_some(api)
+    }
+
     /// `api` is spoken to the judge's endpoint, where it is one.
     pub(super) async fn judge(&self, choice: &JudgeChoice, api: Option<Api>) -> Result<Judged, String> {
         let (judging, note) = choose(choice, self).await?;

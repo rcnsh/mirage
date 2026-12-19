@@ -2504,4 +2504,48 @@ mod tests {
         assert!(row.summary().is_some_and(|r| r.unjudged), "as Not judged, never as a failed run");
         b.shutdown();
     }
+
+    /// An endpoint judge saved with its API is spoken to in that API when a chat is exported, and in the
+    /// endpoint's first once the keys file no longer lists the saved one.
+    #[test]
+    fn a_chat_export_judges_over_the_api_saved_with_the_judge() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let (messages, responses) = (Answering::new("https://messages.test"), Answering::new("https://responses.test"));
+        let endpoints: super::outside::EndpointModels = Arc::new({
+            let (messages, responses) = (messages.clone(), responses.clone());
+            // As `mirage_eval::endpoints::client` does: an API the keys file doesn't list for the endpoint is refused.
+            move |endpoint: &mirage_core::keys::Endpoint, _: Option<&mirage_core::keys::Saved>, api: Option<mirage_model::Api>| {
+                let served: Vec<&str> = endpoint.apis.iter().map(|a| a.as_str()).collect();
+                match api {
+                    Some(api) if !served.contains(&api.as_str()) => Err(format!("{} doesn't serve {}", endpoint.host, api.as_str())),
+                    Some(mirage_model::Api::Responses) => Ok(ModelCalls::to(responses.clone())),
+                    _ => Ok(ModelCalls::to(messages.clone())),
+                }
+            }
+        });
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { models: answered_by(Arc::new(Reader)), endpoints, ..offline() });
+        let both = [mirage_core::keys::Api::Messages, mirage_core::keys::Api::Responses];
+        let host = b.save_endpoint("https://ai-gateway.vercel.sh", Some("Vercel"), &both).unwrap();
+        b.save_endpoint_key(&host, "pass", "vck-pass").unwrap();
+        let mut settings = b.settings();
+        settings.evals = settings.evals.with_judge(JudgeChoice::naming(JudgeWith::Api, Some(&format!("{host}/zai/glm-5.3"))).unwrap());
+        settings.evals.judge_api = Some(mirage_model::Api::Responses);
+        b.apply_settings(settings).unwrap();
+
+        let opened = b.chat_create(recall.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap();
+        let chat = opened.chat.id.clone();
+        b.chat_send(&chat, opened.revision.as_deref(), &[None], &opened.prompt.unwrap(), None).unwrap();
+        settled(&b, &chat);
+        b.chat_export(&chat).unwrap();
+        assert!(responses.calls.load(Ordering::SeqCst) > 0, "judged over the saved API");
+        assert_eq!(messages.calls.load(Ordering::SeqCst), 0, "and never the endpoint's first");
+
+        b.save_endpoint("https://ai-gateway.vercel.sh", Some("Vercel"), &[mirage_core::keys::Api::Messages]).unwrap();
+        let before = responses.calls.load(Ordering::SeqCst);
+        b.chat_export(&chat).unwrap();
+        assert!(messages.calls.load(Ordering::SeqCst) > 0, "the first API the endpoint still serves, not a failure");
+        assert_eq!(responses.calls.load(Ordering::SeqCst), before);
+        b.shutdown();
+    }
 }

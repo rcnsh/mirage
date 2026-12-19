@@ -1737,6 +1737,65 @@ fn says(state: &mut State, client: mirage_chat::Client, said: Result<mirage_app:
     state.clients.answer(client, Answer::SignIn(mirage_app::backend::SignInAnswer::as_said(said)));
 }
 
+/// An endpoint judge in Settings keeps the API it is spoken to in: the toggle shows only for an endpoint that serves
+/// both, picking one saves it, the Run sheet opens on it, and another route clears it.
+#[test]
+fn the_judge_in_settings_keeps_the_api_an_endpoint_is_spoken_to_in() {
+    use mirage_app::backend::ProviderModels;
+    use mirage_app::screens::settings::EndpointState;
+    use mirage_model::{Api, ModelInfo, ModelList, Provider};
+    let mut rt = scene_in("settings-models", false, (1280.0, 1000.0), |s| {
+        let endpoint = |host: &str, label: &str, apis: Vec<&'static str>| EndpointState {
+            host: host.into(),
+            label: Some(label.into()),
+            url: format!("https://{host}"),
+            apis,
+            saved: vec!["main".into()],
+            in_use: Some("main".into()),
+            unclear: None,
+        };
+        s.settings.keys.endpoints = vec![endpoint("ai-gateway.vercel.sh", "Vercel", vec!["messages", "responses"]), endpoint("localhost:8080", "Local", vec!["responses"])];
+        let listed = |host: &str, label: &str, id: &str| ProviderModels {
+            provider: Provider::Endpoint,
+            source: label.into(),
+            endpoint: Some(host.into()),
+            list: Ok(ModelList::new(vec![ModelInfo::new(id, id, None).on(host)])),
+        };
+        if let Some(Ok(lists)) = &mut s.models.list {
+            lists.push(listed("ai-gateway.vercel.sh", "Vercel", "zai/glm-5.3"));
+            lists.push(listed("localhost:8080", "Local", "qwen3"));
+        }
+    });
+    let route = |rt: &mut Runtime<State>, route: &str| {
+        rt.click("settings-judge-route-trigger");
+        rt.frame(DT);
+        rt.click(&format!("settings-judge-route-{route}"));
+        rt.frame(DT);
+    };
+    assert!(rt.find("settings-judge-api").is_none(), "no toggle on the Anthropic API");
+    route(&mut rt, "endpoint-ai-gateway.vercel.sh");
+    assert_eq!(rt.state.settings.judge.api.slug(), "ai-gateway.vercel.sh/zai/glm-5.3");
+    assert!(rt.find("settings-judge-api").is_some(), "Vercel serves both APIs");
+    rt.click("settings-judge-api/segment1");
+    rt.frame(DT);
+    assert_eq!(rt.state.settings.want.evals.judge_api, Some(Api::Responses), "picking applies, as the route does");
+    let saved = rt.state.settings.want.clone();
+    rt.state.use_settings_defaults(&saved);
+    mirage_app::screens::run_sheet::open(&mut rt.state, None);
+    assert_eq!(mirage_app::ui::judge_pick::speaking(&rt.state, &rt.state.run_sheet.judge), Some(Api::Responses), "the Run sheet opens on the saved API");
+    mirage_app::screens::run_sheet::close(&mut rt.state);
+    rt.frame(DT);
+
+    route(&mut rt, "endpoint-localhost:8080");
+    assert!(rt.find("settings-judge-api").is_none(), "an endpoint that serves one API shows no toggle");
+    assert_eq!(rt.state.settings.want.evals.judge_api, None, "another route clears the saved API");
+    route(&mut rt, "endpoint-ai-gateway.vercel.sh");
+    rt.click("settings-judge-api/segment1");
+    rt.frame(DT);
+    route(&mut rt, "anthropic");
+    assert_eq!(rt.state.settings.want.evals.judge_api, None);
+}
+
 /// The judge in Settings is a route and that route's model, with a line that says what that comes to on this
 /// machine now. A route that can't judge now can't be picked.
 #[test]

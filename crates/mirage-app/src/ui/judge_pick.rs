@@ -34,6 +34,16 @@ impl JudgePick {
         self.with.engine().unwrap_or(JudgeEngine::Api)
     }
 
+    /// As Settings saved it.
+    pub fn saved(evals: &crate::settings::EvalSettings) -> JudgePick {
+        JudgePick { speak: evals.judge_api, ..JudgePick::of(&evals.judge_choice()) }
+    }
+
+    /// The API to save with the judge: one is picked only for an endpoint.
+    pub fn saved_api(&self) -> Option<Api> {
+        self.speak.filter(|_| matches!(self.route(), Route::Endpoint(_)))
+    }
+
     pub fn route(&self) -> Route {
         let slug = self.model(self.engine()).slug();
         match &self.picked {
@@ -171,7 +181,10 @@ where
     }
     if speak {
         let on_api = lens.clone();
-        if let Some(control) = route_pick::api_control(s, k, format!("{key}-api"), &route, pick.speak, move |s: &mut State, api| on_api(s).speak = Some(api)) {
+        if let Some(control) = route_pick::api_control(s, k, format!("{key}-api"), &route, pick.speak, move |s: &mut State, api| {
+            on_api(s).speak = Some(api);
+            changed(s);
+        }) {
             field = field.child(control);
         }
     }

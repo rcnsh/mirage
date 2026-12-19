@@ -16,7 +16,7 @@ use crate::types::{Request, Response};
 
 /// The API mirage speaks to an endpoint. A run records it, since the same model read through another API is
 /// another measurement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Api {
     Messages,

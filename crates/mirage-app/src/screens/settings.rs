@@ -327,7 +327,7 @@ impl SettingsScreen {
         self.environments = TextEdit::new(s.folders.environments.clone());
         self.snapshots = TextEdit::new(s.folders.snapshots.clone());
         self.logs = TextEdit::new(s.folders.logs.clone());
-        self.judge = JudgePick::of(&s.evals.judge_choice());
+        self.judge = JudgePick::saved(&s.evals);
         self.judge_reasoning = s.evals.judge_reasoning;
         self.epochs = TextEdit::new(s.evals.epochs.to_string());
         self.max_connections = TextEdit::new(s.evals.max_connections.to_string());
@@ -396,7 +396,7 @@ impl SettingsScreen {
             judge_reasoning: self.judge_reasoning,
             ..EvalSettings::default()
         };
-        Ok(fields.with_judge(self.judge.choice()))
+        Ok(EvalSettings { judge_api: self.judge.saved_api(), ..fields.with_judge(self.judge.choice()) })
     }
 
     pub fn dirty(&self) -> bool {
@@ -562,6 +562,7 @@ fn toggled(s: &mut State) {
     w.web.record = f.record;
     w.web.search = f.search;
     w.evals.judge_with = f.judge.with;
+    w.evals.judge_api = f.judge.saved_api();
     w.evals.judge_reasoning = f.judge_reasoning;
     if !f.upstream_custom {
         w.gateway.upstream.clear();
@@ -1291,7 +1292,7 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         .child(col().w_full().gap(space::HAIR).child(row_name(k, "Judge")).child(
             ui::faint(k, "The model that scores each sample, and what it runs on. Claude Code and Codex judge on their own sign-in, one run per verdict, and add their own context to each.").wrap(),
         ))
-        .child(row().w(440.0).child(judge_pick::route_field(s, k, layer, "settings-judge", &f.judge, |s| &mut s.settings.judge, judge_picked, apply, false)))
+        .child(row().w(440.0).child(judge_pick::route_field(s, k, layer, "settings-judge", &f.judge, |s| &mut s.settings.judge, judge_picked, apply, true)))
         .child(judge_pick::line_el(s, k, &f.judge.choice(), None, "settings-judge-line"));
     let judge = vec![
         judge_field,

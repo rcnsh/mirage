@@ -494,7 +494,7 @@ impl State {
 
     pub fn use_settings_defaults(&mut self, settings: &Settings) {
         self.run_sheet.epochs = TextEdit::new(settings.evals.epochs.to_string());
-        self.run_sheet.judge = JudgePick::of(&settings.evals.judge_choice());
+        self.run_sheet.judge = JudgePick::saved(&settings.evals);
         self.run_sheet.judge_reasoning = settings.evals.judge_reasoning;
         self.run_sheet.offline = !settings.web.record;
     }

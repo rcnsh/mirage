@@ -85,6 +85,9 @@ pub struct EvalSettings {
     pub judge_with: JudgeWith,
     pub judge_claude_code: String,
     pub judge_codex: String,
+    /// The API an endpoint judge is spoken to in; `None` is the endpoint's first, and any other route's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judge_api: Option<mirage_model::Api>,
     pub judge_reasoning: bool,
     pub epochs: u32,
     /// Samples at once, and model calls in flight per model.
@@ -94,7 +97,7 @@ pub struct EvalSettings {
 impl Default for EvalSettings {
     fn default() -> Self {
         let judge = JudgeChoice::default();
-        EvalSettings { judge: judge.api, judge_with: judge.with, judge_claude_code: judge.claude_code, judge_codex: judge.codex, judge_reasoning: true, epochs: 1, max_connections: 8 }
+        EvalSettings { judge: judge.api, judge_with: judge.with, judge_claude_code: judge.claude_code, judge_codex: judge.codex, judge_api: None, judge_reasoning: true, epochs: 1, max_connections: 8 }
     }
 }
 
