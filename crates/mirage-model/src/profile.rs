@@ -43,12 +43,17 @@ impl Profile {
         }
     }
 
-    /// Why `model` has no native profile, or None where it has one. Native tools are the maker's, so they need a
-    /// model whose maker mirage knows: a custom endpoint's model name says nothing mirage can trust about that.
+    /// Why `model` has no native profile, or None where it may have one. Native tools are the maker's, so they
+    /// need a model whose maker mirage knows: an endpoint's model has one only where its id names a model by its
+    /// maker's spelling rule ([`crate::identify`]), and then only if its route carries it, which a run reads before
+    /// its first call.
     pub fn native_unavailable(model: &str) -> Option<String> {
         match resolve(model).map(|(provider, _)| provider) {
             Ok(Provider::Anthropic | Provider::OpenAi) => None,
-            Ok(Provider::Endpoint) => Some(format!("{model} is on a custom endpoint, where mirage can't tell whose model answers, so it has no maker's tools to give")),
+            Ok(Provider::Endpoint) => match crate::names::endpoint(model).and_then(|(_, id)| crate::identify(id, None)) {
+                Some(_) => None,
+                None => Some(Profile::unknown(model)),
+            },
             Err(e) => Some(e.to_string()),
         }
     }
@@ -56,7 +61,23 @@ impl Profile {
     /// The profile `model` runs on: `asked` when given, which may only be native where the model has it; else
     /// native where it can be, else neutral. The note says which and why when nothing was asked.
     pub fn settle(asked: Option<Profile>, model: &str) -> Result<Settled, String> {
-        let unavailable = Profile::native_unavailable(model);
+        Profile::settle_on(asked, model, Profile::native_unavailable(model))
+    }
+
+    /// As [`settle`](Self::settle), for a model on a custom endpoint whose route isn't read (a chat's): its
+    /// model runs neutral, since native needs a route known to carry it.
+    pub fn settle_unrouted(asked: Option<Profile>, model: &str) -> Result<Settled, String> {
+        let unrouted = crate::names::endpoint(model).map(|_| format!("{model} is on a custom endpoint, and only a run reads the route its maker's tools need"));
+        Profile::settle_on(asked, model, unrouted.or_else(|| Profile::native_unavailable(model)))
+    }
+
+    /// Why an endpoint's model whose id names nothing mirage knows has no native profile.
+    pub fn unknown(model: &str) -> String {
+        format!("{model} is on a custom endpoint, and its id names no model whose maker mirage knows, so it has no maker's tools to give")
+    }
+
+    /// As [`settle`](Self::settle), with why native can't be had, where it can't.
+    pub fn settle_on(asked: Option<Profile>, model: &str, unavailable: Option<String>) -> Result<Settled, String> {
         match (asked, unavailable) {
             (Some(Profile::Native), Some(why)) => Err(format!("{why}; run it with --profile neutral")),
             (Some(profile), _) => Ok(Settled { profile, note: None }),
@@ -97,7 +118,11 @@ mod tests {
         assert_eq!(Profile::settle(None, "gpt-6-luna").unwrap().profile, Profile::Native);
         let endpoint = Profile::settle(None, "ai-gateway.vercel.sh/zai/glm-5.3").unwrap();
         assert_eq!(endpoint.profile, Profile::Neutral);
-        assert!(endpoint.note.unwrap().contains("custom endpoint"));
+        assert!(endpoint.note.unwrap().contains("names no model whose maker mirage knows"));
+        assert_eq!(Profile::settle(None, "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5").unwrap().profile, Profile::Native, "until its route says otherwise");
+        let chat = Profile::settle_unrouted(None, "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5").unwrap();
+        assert_eq!(chat.profile, Profile::Neutral);
+        assert!(Profile::settle_unrouted(Some(Profile::Native), "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5").unwrap_err().contains("only a run reads the route"));
     }
 
     #[test]

@@ -131,9 +131,6 @@ impl RunPlan {
         for (i, model) in self.models.iter().enumerate() {
             resolve(model).map_err(|e| e.to_string())?;
             Profile::settle(self.profile, model)?;
-            if !self.reasoning.for_model(model).is_default() && !mirage_model::reasoning::knows(model) {
-                return Err(format!("mirage doesn't know {model}'s reasoning levels, so it can only run at default"));
-            }
             if let Some(earlier) = self.models[..i].iter().find(|m| inspect_name(m) == inspect_name(model)) {
                 return Err(format!("{earlier} and {model} name the same model"));
             }
@@ -233,8 +230,13 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
     let run_id = mirage_inspect::short_uuid();
     let client_day = mirage_core::library::today();
     for model in plan.models.iter().filter(|m| deps.client_for(m).is_none()) {
-        if let Ok(Settled { note: Some(note), .. }) = Profile::settle(plan.profile, model) {
-            on_line(note);
+        match resolved.get(model).and_then(|r: &crate::Resolved| r.route.as_ref()) {
+            Some(routed) => routed.notes.iter().for_each(|note| on_line(note.clone())),
+            None => {
+                if let Ok(Settled { note: Some(note), .. }) = Profile::settle(plan.profile, model) {
+                    on_line(note);
+                }
+            }
         }
     }
     let mut deps = deps.pinned();

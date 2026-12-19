@@ -199,6 +199,11 @@ impl Model for SettingsModel {
         let router = self.current().router;
         router.levels(model).await
     }
+
+    async fn route(&self, model: &str) -> Option<mirage_model::Route> {
+        let router = self.current().router;
+        router.route(model).await
+    }
 }
 
 pub struct SearchLive {

@@ -93,29 +93,44 @@ impl EvalOptions {
     }
 }
 
-/// The levels a run's subject and judge resolved to: the level asked, or the route's default where known.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The levels a run's subject and judge resolved to: the level asked, or the route's default where known; and
+/// for a model on an endpoint, what its route settled.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Resolved {
     pub subject: Option<String>,
     pub judge: Option<String>,
+    pub route: Option<crate::routes::Routed>,
 }
 
 /// The levels `options` asks of its model (through `client` where one answers it) and its judge, or why one of
-/// them lacks its level. Asks each route, which may list a model's levels; makes no model call.
+/// them lacks its level. Asks each route, which may list a model's levels. A model on an endpoint settles its
+/// profile and level over its route, whose probe is the only model call made here.
 pub async fn resolve_levels(options: &EvalOptions, deps: &EvalDeps, client: Option<&dyn ClientSubject>) -> Result<Resolved, String> {
+    let route = match client {
+        Some(_) => None,
+        None => deps.model.route(&options.model).await,
+    };
+    let route = match route {
+        Some(route) => Some(crate::routes::settle(&*deps.model, &options.model, options.profile, &options.reasoning, route).await?),
+        None => None,
+    };
     let subject_levels = match client {
+        _ if route.is_some() => None,
         _ if options.reasoning.is_default() => reasoning::unasked(&options.model, client.is_some()),
         Some(client) => client.levels(&inspect_name(&options.model)).await.or_else(|| reasoning::unasked(&options.model, true)),
         None => deps.model.levels(&options.model).await.or_else(|| reasoning::unasked(&options.model, false)),
     };
-    let subject = reasoning::resolve_level(&options.model, subject_levels.as_ref(), &options.reasoning)?;
+    let subject = match &route {
+        Some(routed) => routed.level.clone(),
+        None => reasoning::resolve_level(&options.model, subject_levels.as_ref(), &options.reasoning)?,
+    };
     let judge_on_client = deps.judge.provenance_for(&options.judge).origin.is_client();
     let judge_levels = match options.judge_level.is_default() {
         true => reasoning::unasked(&options.judge, judge_on_client),
         false => deps.judge.levels(&options.judge).await.or_else(|| reasoning::unasked(&options.judge, judge_on_client)),
     };
     let judge = reasoning::resolve_level(&options.judge, judge_levels.as_ref(), &options.judge_level).map_err(|e| format!("the judge: {e}"))?;
-    Ok(Resolved { subject, judge })
+    Ok(Resolved { subject, judge, route })
 }
 
 pub(crate) fn check_settings(variants: &[Variant], epochs: u32, max_connections: usize, max_model_calls: u32) -> Result<(), String> {
@@ -398,16 +413,17 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         Some(_) => Arc::new((*environment).clone().as_of(options.client_day.unwrap_or_else(mirage_core::library::today))),
         None => environment,
     };
-    let profile = match (&client, options.profile) {
-        (Some(client), Some(profile)) => {
-            return Err(Error::Options(format!("{} gives {model_name} its own tools, so it has no {profile} profile: run it on the API", client.engine().label())));
-        }
-        (Some(_), None) => None,
-        (None, asked) => Some(Profile::settle(asked, &options.model).map_err(Error::Options)?.profile),
-    };
+    if let (Some(client), Some(profile)) = (&client, options.profile) {
+        return Err(Error::Options(format!("{} gives {model_name} its own tools, so it has no {profile} profile: run it on the API", client.engine().label())));
+    }
     let levels = match &options.resolved {
         Some(levels) => levels.clone(),
         None => resolve_levels(options, &deps, client.as_deref()).await.map_err(Error::Options)?,
+    };
+    let profile = match (&client, &levels.route) {
+        (Some(_), _) => None,
+        (None, Some(routed)) => Some(routed.profile.profile),
+        (None, None) => Some(Profile::settle(options.profile, &options.model).map_err(Error::Options)?.profile),
     };
     let budget = deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(options.max_connections)));
 
@@ -432,6 +448,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         model_id,
         model_name: model_name.clone(),
         profile: profile.unwrap_or_default(),
+        route: levels.route.as_ref().and_then(|r| r.speaking().cloned()),
         judge_name: judge_name.clone(),
         judge_reasoning: options.judge_reasoning,
         reasoning: options.reasoning.clone(),
@@ -517,6 +534,10 @@ impl Model for Limited {
     async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
         self.inner.levels(model).await
     }
+
+    async fn route(&self, model: &str) -> Option<mirage_model::Route> {
+        self.inner.route(model).await
+    }
 }
 
 struct SampleContext {
@@ -532,6 +553,8 @@ struct SampleContext {
     model_name: String,
     /// Unused for a sample a client answers.
     profile: Profile,
+    /// The route its requests carry their maker's settings over, where they do.
+    route: Option<mirage_model::Route>,
     judge_name: String,
     judge_reasoning: bool,
     /// As asked: a level is sent as it is, and default sends nothing.
@@ -671,7 +694,7 @@ impl SampleContext {
     async fn api_turn(&self, world: Arc<World>, messages: &[ChatMessage]) -> Answered {
         // A sample is one conversation: its `web.run` state starts new and ends with it.
         let turn = web_turn(
-            Subject { model: &self.model, name: &self.model_name, profile: self.profile, reasoning: self.reasoning.level() },
+            Subject { model: &self.model, name: &self.model_name, profile: self.profile, reasoning: self.reasoning.level(), route: self.route.as_ref() },
             world,
             messages,
             Browser::default(),

@@ -112,6 +112,11 @@ impl Model for Router {
         self.client_for(model).ok()?.levels(model).await
     }
 
+    async fn route(&self, model: &str) -> Option<crate::Route> {
+        endpoint(model)?;
+        self.client_for(model).ok()?.route(model).await
+    }
+
     async fn generate(&self, request: &Request) -> Result<Response, Error> {
         let client = match (request.provider, &request.endpoint) {
             (Provider::Endpoint, Some(host)) => self.endpoint(host),

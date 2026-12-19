@@ -26,8 +26,9 @@ pub struct ModelInfo {
     /// The family (`opus`, `sonnet`, ...); the API sends it, a proxy may not.
     #[serde(default)]
     pub line: Option<String>,
+    /// Whose model the list says it is, where it says (OpenAI's list and an aggregator's do).
     #[serde(default)]
-    owned_by: Option<String>,
+    pub owned_by: Option<String>,
     /// Anthropic's list says which reasoning levels each model takes.
     #[serde(default)]
     capabilities: Option<serde_json::Value>,

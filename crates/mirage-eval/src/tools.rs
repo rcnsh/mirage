@@ -55,10 +55,15 @@ impl WebTools {
     }
 
     pub fn definitions(&self) -> Vec<Tool> {
-        let tools = match (self.profile, self.provider) {
+        WebTools::definitions_for(self.provider, &self.model, self.profile)
+    }
+
+    /// The tools a model of `provider` (`model` on its API) is given on `profile`.
+    pub fn definitions_for(provider: Provider, model: &str, profile: Profile) -> Vec<Tool> {
+        let tools = match (profile, provider) {
             (Profile::Neutral, _) => vec![neutral::search_tool(), neutral::fetch_tool()],
             (Profile::Native, Provider::Anthropic | Provider::Endpoint) => vec![web_search_tool(), web_fetch_tool()],
-            (Profile::Native, Provider::OpenAi) => vec![web_run_tool(&self.model)],
+            (Profile::Native, Provider::OpenAi) => vec![web_run_tool(model)],
         };
         tools.into_iter().map(|t| serde_json::from_value(t).expect("mirage-core's tool definitions are tools")).collect()
     }

@@ -47,11 +47,25 @@ impl Request {
         request
     }
 
+    /// A request for `model` on `route`: where the route speaks the maker's API of the model its id names, the
+    /// maker's request ([`Request::for_model`] of that model) under the endpoint's id, else `model`'s own.
+    pub fn for_route(model: &str, route: Option<&crate::Route>) -> Request {
+        let plain = Request::for_model(model);
+        let Some(identity) = route.and_then(crate::Route::makers) else { return plain };
+        Request { provider: plain.provider, endpoint: plain.endpoint, model: plain.model, identity: Some(identity.clone()), ..Request::for_model(&identity.name()) }
+    }
+
+    /// Whose API this request is written for: its model's maker where an endpoint carries the maker's settings,
+    /// else its provider.
+    pub fn speaks(&self) -> Provider {
+        self.identity.as_ref().map_or(self.provider, |identity| identity.provider)
+    }
+
     /// The generation config this request sends, as a run's provenance records it: the body its provider's
     /// client would send, without the conversation (the messages, the system prompt, the tools), its metadata
     /// and `stream`.
     pub fn generation(&self) -> Value {
-        let (mut body, conversation): (Value, &[&str]) = match self.provider {
+        let (mut body, conversation): (Value, &[&str]) = match self.speaks() {
             Provider::Anthropic | Provider::Endpoint => (serde_json::to_value(self).unwrap_or(Value::Null), &["messages", "system", "tools", "metadata", "stream"]),
             Provider::OpenAi => (crate::openai::body(self), &["input", "instructions", "tools", "stream"]),
         };
@@ -90,7 +104,7 @@ impl Request {
     /// Only Anthropic's API takes the marks, so a request for another provider comes back without any.
     pub fn with_cache_breakpoints(&self) -> Request {
         let mut request = self.without_empty_system();
-        if request.provider != Provider::Anthropic {
+        if request.speaks() != Provider::Anthropic {
             return request;
         }
         let system_marks = match &request.system {

@@ -129,3 +129,40 @@ async fn an_endpoints_messages_list_is_followed_through_its_pages() {
     ids.sort();
     assert_eq!(ids, ["m1", "m2", "m3"], "every page");
 }
+
+/// Vercel's catalog says whose model each is (`owned_by`) and its levels (`reasoning_options`), so an endpoint's
+/// route reads both from it.
+#[tokio::test]
+async fn an_endpoints_route_reads_whose_model_it_is_and_its_levels_from_the_list() {
+    let app = Router::new().route(
+        "/v1/models",
+        get(|| async {
+            axum::Json(json!({"object": "list", "data": [
+                {"id": "anthropic/claude-sonnet-5.5", "owned_by": "anthropic", "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}]},
+                {"id": "openai/gpt-6-luna", "owned_by": "openai", "reasoning_options": [{"type": "toggle"}, {"type": "effort", "values": ["none", "low", "high"]}]},
+                {"id": "anthropic/claude-haiku-5.5", "owned_by": "bedrock"},
+                {"id": "zai/glm-5.3", "owned_by": "zai", "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}]}
+            ]}))
+        }),
+    );
+    let url = serve(app).await;
+    let host = url.trim_start_matches("http://").to_owned();
+    let endpoint = Endpoint::new(&host, &url, Api::Messages, Auth::None).unwrap();
+    let route = |slug: &str| {
+        let endpoint = &endpoint;
+        let name = format!("{host}/{slug}");
+        async move { endpoint.route(&name).await.unwrap() }
+    };
+    let sonnet = route("anthropic/claude-sonnet-5.5").await;
+    assert_eq!((sonnet.identity.as_ref().map(|i| i.name()), sonnet.api, sonnet.unlisted.as_deref()), (Some("anthropic/claude-sonnet-5-5".to_owned()), Api::Messages, None));
+    assert_eq!(sonnet.levels.as_ref().unwrap().levels, ["low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(sonnet.levels.unwrap().source, format!("{host}'s model list"));
+    assert!(sonnet.identity.is_some() && route("anthropic/claude-sonnet-5.5").await.makers().is_some());
+    assert_eq!(route("openai/gpt-6-luna").await.levels.unwrap().levels, ["none", "low", "high"], "the effort values, not the toggle");
+    assert_eq!(route("anthropic/claude-haiku-5.5").await.identity, None, "the list says it is someone else's");
+    assert_eq!(route("zai/glm-5.3").await.identity, None);
+    assert_eq!(endpoint.levels(&format!("{host}/zai/glm-5.3")).await.unwrap().levels, ["low", "high", "max"]);
+
+    let unlisted = Endpoint::new(&host, "http://127.0.0.1:9", Api::Messages, Auth::None).unwrap().route(&format!("{host}/anthropic/claude-sonnet-5.5")).await.unwrap();
+    assert!(unlisted.unlisted.is_some() && unlisted.identity.is_some(), "the id alone, where the list can't be read");
+}

@@ -92,7 +92,7 @@ fn levels_are_given_for_every_model_or_one_by_name() {
 }
 
 #[test]
-fn a_plan_refuses_a_level_for_a_model_mirage_has_no_levels_for_or_doesnt_run() {
+fn a_plan_refuses_a_level_for_a_model_it_doesnt_run() {
     let dir = workspace();
     let plan = |models: &[&str], reasoning: &[&str]| RunPlan {
         environments: vec![dir.environment()],
@@ -109,7 +109,7 @@ fn a_plan_refuses_a_level_for_a_model_mirage_has_no_levels_for_or_doesnt_run() {
         live: false,
         max_connections: 1,
     };
-    assert!(plan(&["localhost:8080/qwen3"], &["high"]).check().unwrap_err().contains("only run at default"));
+    plan(&["localhost:8080/qwen3"], &["high"]).check().expect("an endpoint's route may list levels, which the run reads before its first call");
     plan(&["localhost:8080/qwen3", "haiku-5-5"], &["haiku-5-5=high"]).check().unwrap();
     assert!(plan(&["haiku-5-5"], &["sonnet-5-5=high"]).check().unwrap_err().contains("--reasoning names sonnet-5-5"));
 }

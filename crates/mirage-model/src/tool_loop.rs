@@ -39,6 +39,12 @@ pub trait Model: Send + Sync {
     async fn levels(&self, _model: &str) -> Option<crate::Levels> {
         None
     }
+
+    /// The route `model` is reached by, where it is an endpoint's: what a run reads of it before its first call.
+    /// None for a model on its maker's API. A model that wraps another passes the question on.
+    async fn route(&self, _model: &str) -> Option<crate::Route> {
+        None
+    }
 }
 
 #[async_trait]

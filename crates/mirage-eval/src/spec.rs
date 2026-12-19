@@ -64,6 +64,8 @@ pub fn tools_provenance(profile: Option<Profile>) -> Map<String, Value> {
 
 pub const PROFILE: &str = "profile";
 pub const TOOLS: &str = "tools";
+/// An endpoint model's route as a run read it ([`crate::routes::Routed::provenance`]).
+pub const ROUTE: &str = "route";
 
 /// What a run settled before its first call: the client answering, if one is, its tools' profile and its levels.
 pub(crate) struct Setup<'a> {
@@ -76,7 +78,11 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
     let &Setup { client, profile, levels } = setup;
     let judge = deps.judge.provenance_for(&options.judge);
     let (subject, engine, generation, max_model_calls) = match client {
-        None => (deps.model.provenance_for(&options.model), crate::turn::DIRECT, generation(&options.model, options.reasoning.level()), Value::from(options.max_model_calls)),
+        None => {
+            let route = levels.route.as_ref().and_then(|r| r.speaking());
+            let generation = Request::for_route(&options.model, route).with_reasoning(options.reasoning.level()).generation();
+            (deps.model.provenance_for(&options.model), crate::turn::DIRECT, generation, Value::from(options.max_model_calls))
+        }
         Some(engine) => (ModelProvenance::client(engine.origin()), engine.as_str(), Value::Null, Value::Null),
     };
     let mut out = Map::from_iter([
@@ -94,6 +100,9 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
         ("live".to_owned(), Value::from(options.live && deps.live.is_some())),
     ]);
     out.extend(tools_provenance(profile));
+    if let Some(routed) = &levels.route {
+        out.insert(ROUTE.to_owned(), routed.provenance());
+    }
     for (k, v) in &deps.provenance {
         out.entry(k.clone()).or_insert_with(|| v.clone());
     }

@@ -117,12 +117,6 @@ pub fn unasked(model: &str, on_client: bool) -> Option<Levels> {
     Some(if on_client { Levels { default: None, ..table } } else { table })
 }
 
-/// Whether mirage can know `model`'s levels at all: a provider's model, whose route or table says them. An
-/// endpoint's model has none it can trust.
-pub fn knows(model: &str) -> bool {
-    matches!(resolve(model), Ok((Provider::Anthropic | Provider::OpenAi, _)))
-}
-
 const CLAUDE_TABLE: &str = "mirage's table of Claude models";
 const GPT_TABLE: &str = "mirage's table of GPT models";
 
@@ -181,7 +175,7 @@ impl Request {
     /// Responses API's `reasoning.effort`. None leaves the request as it is.
     pub fn with_reasoning(mut self, level: Option<&str>) -> Request {
         let Some(level) = level else { return self };
-        match self.provider {
+        match self.speaks() {
             Provider::Anthropic | Provider::Endpoint => {
                 self.extra.insert("output_config".into(), json!({"effort": level}));
             }
@@ -197,7 +191,7 @@ impl Request {
 
     /// The level [`Request::with_reasoning`] put in this request, for a route that carries it another way.
     pub fn reasoning_level(&self) -> Option<&str> {
-        let effort = match self.provider {
+        let effort = match self.speaks() {
             Provider::Anthropic | Provider::Endpoint => self.extra.get("output_config"),
             Provider::OpenAi => self.extra.get("reasoning"),
         };

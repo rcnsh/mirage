@@ -30,6 +30,14 @@ pub fn body(request: &Request) -> Value {
     for (key, value) in &request.extra {
         body.entry(key.clone()).or_insert_with(|| value.clone());
     }
+    // A request written for the Messages API asks a level as `output_config.effort`, which the Responses API
+    // takes as `reasoning.effort`.
+    if let Some(effort) = body.remove("output_config").and_then(|config| config.get("effort").cloned()) {
+        let reasoning = body.entry("reasoning").or_insert_with(|| Value::Object(Map::new()));
+        if let Some(reasoning) = reasoning.as_object_mut() {
+            reasoning.entry("effort").or_insert(effort);
+        }
+    }
     Value::Object(body)
 }
 

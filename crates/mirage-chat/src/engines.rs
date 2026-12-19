@@ -107,7 +107,7 @@ impl Engine for DirectEngine {
         }
         let browser: Browser = ctx.meta.get(WEB_RUN_STATE).and_then(|state| serde_json::from_value(state.clone()).ok()).unwrap_or_default();
         let turn = web_turn(
-            Subject { model: &*self.model, name: &ctx.model, profile: ctx.profile, reasoning: ctx.reasoning.level() },
+            Subject { model: &*self.model, name: &ctx.model, profile: ctx.profile, reasoning: ctx.reasoning.level(), route: None },
             ctx.world.clone(),
             &ctx.history,
             browser,

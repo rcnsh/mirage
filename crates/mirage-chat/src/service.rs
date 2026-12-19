@@ -33,7 +33,7 @@ pub struct NewChat {
     /// The system prompt; `None` takes the environment's (editable, so empty means none).
     pub system: Option<String>,
     pub client_prompt: ClientPrompt,
-    /// As asked; a chat on the API with none runs on the profile [`Profile::settle`] gives its model.
+    /// As asked; a chat on the API with none runs on the profile [`Profile::settle_unrouted`] gives its model.
     pub profile: Option<Profile>,
     pub title: String,
     pub web: String,
@@ -411,7 +411,7 @@ impl ChatService {
                 return Err(ChatError::Refused(format!("{} gives its model its own tools, so a chat on it has no {profile} profile: use the direct engine", client.label())));
             }
             (Some(_), None) => None,
-            (None, asked) => Some(Profile::settle(asked, &model).map_err(ChatError::Refused)?.profile),
+            (None, asked) => Some(Profile::settle_unrouted(asked, &model).map_err(ChatError::Refused)?.profile),
         };
         let mut chat = Chat::new(path, model, new.engine, system);
         chat.client_prompt = new.client_prompt;
@@ -496,7 +496,6 @@ impl Inner {
         if text.trim().is_empty() {
             return Err(ChatError::Refused("the message is empty".into()));
         }
-        check_level(chat, reasoning)?;
         if parents.is_empty() {
             return Err(ChatError::Refused("no parent given; use null for the start of the chat".into()));
         }
@@ -551,7 +550,6 @@ impl ChatService {
                 return Err(ChatError::Refused(format!("no assistant turn '{node_id}' in chat {chat_id}")));
             };
             let reasoning = reasoning.cloned().unwrap_or(asked);
-            check_level(chat, &reasoning)?;
             let sibling = add_turn(chat, &parent, &web, &reasoning)?;
             let running = self.inner.store.mark_running(&sibling.id)?;
             Ok((parent, sibling, running))
@@ -639,15 +637,6 @@ fn client_prompt_refusal(engine: &str, client_prompt: ClientPrompt, system: &str
 fn dedup(items: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
     items.retain(|i| seen.insert(i.clone()));
-}
-
-/// Refuses a level the chat's model can't have before any turn is made: one asked of an endpoint's model. Whether
-/// a known model has it is the turn's to check, against the levels its route lists then.
-fn check_level(chat: &Chat, reasoning: &Reasoning) -> Result<(), ChatError> {
-    if reasoning.is_default() || reasoning::knows(&chat.model) {
-        return Ok(());
-    }
-    Err(ChatError::Refused(format!("mirage doesn't know {}'s reasoning levels, so its turns can only run at default", chat.model)))
 }
 
 fn add_turn(chat: &mut Chat, user: &str, web: &str, reasoning: &Reasoning) -> Result<Node, ChatError> {

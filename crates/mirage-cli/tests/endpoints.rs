@@ -41,9 +41,11 @@ fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
     let out = run_on(&ws, "fake-gateway/zai/glm-5.3", "logs", &["--key", "fake-gateway=standard"]).ok();
     assert!(out.stderr.contains(&format!("[recall {host}/zai/glm-5.3] success: 2/2 samples")), "{}", out.stderr);
     assert!(out.stderr.contains(&format!("{host}/zai/glm-5.3 runs on the neutral profile: ")), "the run says which tools and why: {}", out.stderr);
+    assert!(out.stderr.contains(&format!("{host}/zai/glm-5.3 names no model mirage knows; {host} answered its probe")), "and what its route answered: {}", out.stderr);
     {
         let calls = endpoint.requests.lock().unwrap();
-        assert_eq!(calls.len(), 6, "2 samples x (fetch + answer) + 2 judge calls");
+        assert_eq!(calls.len(), 7, "the route's probe, 2 samples x (fetch + answer) + 2 judge calls");
+        assert!(calls[0].2.to_string().contains("connection check"), "the probe comes first");
         for (api, headers, body) in calls.iter() {
             assert_eq!(*api, "messages", "an endpoint's first API");
             assert_eq!(body["model"], "zai/glm-5.3", "the id after the host");
@@ -71,13 +73,14 @@ fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
     let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
     assert_eq!(provenance["subject"], json!({"origin": "endpoint", "base_url": endpoint.url(), "api": "messages"}));
     assert_eq!(provenance["keys"], json!({host.clone(): {"source": "file", "name": "standard"}}));
+    assert_eq!((&provenance["route"]["slug"], &provenance["route"]["identity"], &provenance["route"]["probe"]["answered"]), (&json!("zai/glm-5.3"), &Value::Null, &json!(true)));
 
     // The same model spoken to in its other API goes to that API and is reported apart.
     endpoint.requests.lock().unwrap().clear();
     run_on(&ws, &format!("{host}/zai/glm-5.3"), "logs-responses", &["--api", "responses"]).ok();
     {
         let calls = endpoint.requests.lock().unwrap();
-        assert_eq!(calls.len(), 4, "2 samples x answer + 2 judge calls");
+        assert_eq!(calls.len(), 5, "the probe, 2 samples x answer + 2 judge calls");
         for (api, headers, body) in calls.iter() {
             assert_eq!((*api, body["model"].as_str()), ("responses", Some("zai/glm-5.3")));
             assert_eq!(headers.get("authorization").map(String::as_str), Some("Bearer vck-pass"), "the default key, as the Responses API takes it");
