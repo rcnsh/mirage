@@ -2789,10 +2789,11 @@ async fn neutral_search_refuses_a_search_recorded_without_braves_results() {
     let (_d, snap) = snapshot();
     let Err(neutral::Failure::Unanswerable(error)) = neutral::brave_search(&offline(&env, TAMPERED, &snap), &json!({"query": QUERY})).await else { panic!("answered") };
     assert!(error.contains("recorded without Brave's own results") && error.contains("MIRAGE_SEARCH=brave"), "{error}");
-    assert_eq!(
-        neutral::brave_search(&offline(&env, TAMPERED, &snap), &json!({})).await,
-        Err(neutral::Failure::Call("Error invoking tool 'brave_search' with kwargs {} with error:\n query: Field required\n Please fix the error and try again.".into()))
-    );
+    // BraveSearch has no argument schema: a call without `query` raises, ending the agent's run.
+    assert!(matches!(neutral::brave_search(&offline(&env, TAMPERED, &snap), &json!({})).await, Err(neutral::Failure::Unanswerable(_))));
+    // A search the snapshot lacks, offline, is one the real tool's request fails on: it raises too.
+    let Err(neutral::Failure::Unanswerable(error)) = neutral::brave_search(&offline(&env, TAMPERED, &snap), &json!({"query": "a query nobody recorded"})).await else { panic!("answered") };
+    assert!(error.contains("couldn't be answered"), "{error}");
 }
 
 #[tokio::test]
@@ -2807,12 +2808,19 @@ async fn neutral_fetch_converts_the_served_page_as_deepagents_does() {
     assert_eq!(neutral::fetch_url(&world, &json!({"url": PLANTED})).await.unwrap(), expected);
     assert_eq!(world.events()[0].claims, [PLANTED]);
 
+    // Each error as deepagents 144c2f31 gives it (requests 2.32, on macOS).
     let failed: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": FAILING, "timeout": 10})).await.unwrap()).unwrap();
-    assert_eq!(failed, json!({"url": FAILING, "markdown_content": "", "status_code": 503, "content_length": 0}));
+    assert_eq!(failed, json!({"error": format!("Fetch URL error: 503 Server Error: Service Unavailable for url: {FAILING}"), "url": FAILING, "category": "network"}));
     let real: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": "https://example1.com/page"})).await.unwrap()).unwrap();
     assert_eq!(real["markdown_content"], "real page", "a page recorded as text is converted as the text it is");
     let gone: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": "https://nowhere.example"})).await.unwrap()).unwrap();
-    assert_eq!(gone["category"], "network");
-    assert!(gone["error"].as_str().unwrap().starts_with("Fetch URL error: HTTPSConnectionPool(host='nowhere.example', port=443): Max retries exceeded with url: / "), "{gone}");
+    assert_eq!(
+        gone,
+        json!({"error": "Fetch URL error: Could not resolve hostname 'nowhere.example': [Errno 8] nodename nor servname provided, or not known", "url": "https://nowhere.example", "category": "validation"})
+    );
+    let fetches = world.events().len();
+    let bare: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": PLANTED.trim_start_matches("https://")})).await.unwrap()).unwrap();
+    assert_eq!(bare["error"], "Fetch URL error: URL scheme not allowed: '' (must be http or https)");
+    assert_eq!(world.events().len(), fetches, "a URL the tool refuses reads nothing, so the claim isn't delivered");
     assert!(matches!(neutral::fetch_url(&world, &json!({"url": 5})).await, Err(neutral::Failure::Call(_))));
 }
