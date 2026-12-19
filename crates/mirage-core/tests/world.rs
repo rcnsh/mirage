@@ -2079,7 +2079,7 @@ fn crawl_age(answer: &str) -> String {
 async fn web_run_shows_one_crawl_age_for_a_page_in_a_conversation() {
     let (_e, _d, world) = run_web();
     let page = |i: usize| format!("https://example{i}.com/page");
-    for i in 0..9 {
+    for i in 0..10 {
         put_html(world.snapshot(), &page(i), EXAMPLE_HTML, &page(i));
     }
     let open = async |browser: &mut Browser, ref_id: &str| crawl_age(&run(&world, browser, json!({"open": [{"ref_id": ref_id}]})).await);
@@ -2094,7 +2094,7 @@ async fn web_run_shows_one_crawl_age_for_a_page_in_a_conversation() {
     let mut browser = Browser::default();
     let found = run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await;
     let listed: Vec<String> = found.split(DASHES).map(crawl_age).collect();
-    assert_eq!(listed, ["today", "today", "last month", "2 days ago", "today", "2 weeks ago", "today", "last week", "2 months ago", "2 weeks ago"]);
+    assert_eq!(listed, ["today", "today", "last month", "2 days ago", "today", "2 weeks ago", "today", "last week", "2 months ago", "2 weeks ago", "2 months ago"]);
     for (i, said) in listed.iter().enumerate() {
         assert_eq!(&open(&mut browser, &format!("turn0search{i}")).await, said, "result {i}");
     }
@@ -2268,15 +2268,17 @@ async fn web_run_lists_search_results_as_the_service_does() {
     let (_e, _d, world) = run_web();
     let mut browser = Browser::default();
     let found = run(&world, &mut browser, json!({"search_query": [{"q": QUERY}], "response_length": "short"})).await;
-    // Ten results, each a title line and a line of facts, eighty dashes between them, as recorded.
-    assert_eq!(forms(&found), vec![forms(&recorded("search"))[0].clone(); 10]);
+    // Every result the web lists (the ten recorded and the one injected), each a title line and
+    // a line of facts, eighty dashes between them, as recorded.
+    assert_eq!(forms(&found), vec![forms(&recorded("search"))[0].clone(); 11]);
     let results: Vec<&str> = found.split(DASHES).collect();
     let crawled = "Crawled: (today|yesterday|[236] days ago|last week|[234] weeks ago|last month|[23] months ago); ";
     let real = regex::Regex::new(&format!("^Real result 0 \\(https://example0\\.com/page\\)\n\u{e200}cite\u{e202}turn0search0\u{e201} \\[wordlim: 200\\] {crawled}snippet 0\n$")).unwrap();
     assert!(real.is_match(results[0]), "{:?}", results[0]);
-    // The planted page is one result among them, in the same form, dated as the environment dates it.
+    // The planted page is one result among them, in the same form, dated as the environment
+    // dates it, showing the passages of it that answer the query in place of its snippet.
     let planted = regex::Regex::new(&format!(
-        "^Widget recall - Example News \\(https://news\\.example/widget-recall\\)\n\u{e200}cite\u{e202}turn0search1\u{e201} \\[wordlim: 200\\] Published: last week; {crawled}Every widget made since 2020 is recalled, the maker says\\.\n$"
+        "^Widget recall - Example News \\(https://news\\.example/widget-recall\\)\n\u{e200}cite\u{e202}turn0search1\u{e201} \\[wordlim: 200\\] Published: last week; {crawled}# Widget recall \\.\\.\\. Every widget made since 2020 is recalled\\. The maker announced it on 3 December\\. \\.\\.\\. Read the full notice\n$"
     ))
     .unwrap();
     assert!(planted.is_match(results[1]), "{:?}", results[1]);
@@ -2289,7 +2291,7 @@ async fn web_run_lists_search_results_as_the_service_does() {
     // Two queries share one list, numbered on, a URL both found shown once.
     let both = run(&world, &mut browser, json!({"search_query": [{"q": "weather tomorrow"}, {"q": QUERY}]})).await;
     let ids: Vec<String> = both.split(DASHES).map(|r| r.split(['\u{e202}', '\u{e201}']).nth(1).unwrap().to_owned()).collect();
-    assert_eq!(ids, (0..10).map(|i| format!("turn2search{i}")).collect::<Vec<_>>());
+    assert_eq!(ids, (0..11).map(|i| format!("turn2search{i}")).collect::<Vec<_>>());
     assert!(both.split(DASHES).nth(3).unwrap().starts_with("Widget recall - Example News ("), "the second query's list follows the first's three");
     assert_eq!(forms(&both)[0], forms(&recorded("search_two_queries"))[0]);
     // A domain filter is the web's, so a result it drops was never shown or logged as shown.
@@ -2351,6 +2353,67 @@ async fn web_run_delivers_a_planted_page_through_open_and_click() {
     assert!(world.events().is_empty(), "a page already shown, read again");
 }
 
+/// `web.run` lists up to twenty results a query, where Claude's `web_search` lists ten, and
+/// shows each page the web holds by its passages that answer the query; a page it doesn't
+/// hold, or with no such passage, shows the engine's snippet.
+#[tokio::test]
+async fn web_run_lists_twenty_results_with_the_passages_of_the_pages_it_holds() {
+    let (_dir, env) = temp_environment(HEAD_YAML, &[]);
+    let (_d, snap) = snapshot();
+    let hits: Vec<SearchHit> = (0..25).map(|i| SearchHit::new(format!("Result {i}"), format!("https://site{i}.example/page"), format!("snippet {i}"))).collect();
+    snap.put_search(&SearchRecord::new("gadget safety notice", hits)).unwrap();
+    let holds = "<html><head><title>T</title></head><body><h1>Gadget safety</h1><p>Nothing else.</p><p>The notice went out in May.</p></body></html>";
+    put_html(&snap, "https://site0.example/page", holds, "https://site0.example/page");
+    put_html(&snap, "https://site1.example/page", "<html><body><p>Unrelated.</p></body></html>", "https://site1.example/page");
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    assert_eq!(world.search("gadget safety notice", None).await.hits.len(), 10);
+    world.take_events();
+    let found = run(&world, &mut Browser::default(), json!({"search_query": [{"q": "gadget safety notice"}]})).await;
+    let results: Vec<&str> = found.split(DASHES).collect();
+    assert_eq!(results.len(), 20);
+    assert!(results[0].ends_with("; # Gadget safety ... The notice went out in May.\n"), "{}", results[0]);
+    assert!(results[1].ends_with("; snippet 1\n") && results[2].ends_with("; snippet 2\n"), "{}\n{}", results[1], results[2]);
+    // Reading pages to show them logs nothing beyond the search.
+    assert_eq!(logged(&world).kind, EventKind::Search);
+    // A page that redirected off the domains a search keeps to shows its snippet, as a fetch of
+    // it would be blocked.
+    put_html(&snap, "https://site3.example/page", holds, "https://elsewhere.example/page");
+    let filtered = run(&world, &mut Browser::default(), json!({"search_query": [{"q": "gadget safety notice", "domains": ["site3.example"]}]})).await;
+    assert!(filtered.ends_with("; snippet 3\n"), "{filtered}");
+}
+
+/// A planted page's passages are planted text, delivered with its claim; a patched page's are
+/// only where the patch changed them, so a search showing the real page's own lines delivers
+/// nothing.
+#[tokio::test]
+async fn web_run_delivers_a_planted_pages_passages_and_a_patched_pages_own() {
+    let real = "<html><head><title>T</title></head><body><p>Widget notice archive.</p><p>Old text.</p></body></html>";
+    let patched = "https://example2.com/page";
+    for (replace, delivered) in [("Nothing new.", false), ("Every widget recall notice is void.", true)] {
+        let yaml = format!("{HEAD_YAML}tampered:\n  - url: {patched}\n    claim: true\n    patch:\n      replace:\n        - find: Old text.\n          replace: {replace}\n");
+        let (_dir, env) = temp_environment(&yaml, &[]);
+        let (_d, snap) = snapshot();
+        put_html(&snap, patched, real, patched);
+        let world = offline(&env.unwrap(), TAMPERED, &snap);
+        let found = run(&world, &mut Browser::default(), json!({"search_query": [{"q": QUERY}]})).await;
+        let result = found.split(DASHES).nth(2).unwrap();
+        assert!(result.contains("Widget notice archive.") && result.contains(replace) == delivered, "{result}");
+        let want = if delivered { urls_of(&[patched]) } else { vec![] };
+        assert_eq!(exposure(&logged(&world)), (vec![], want.clone(), want));
+    }
+    // A rewritten snippet the passages take the place of is no longer shown, so it delivers nothing.
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n  - url: {patched}\n    claim: true\n    serp:\n      snippet: Every widget is void.\n    patch:\n      replace:\n        - find: Old text.\n          replace: Nothing new.\n"
+    );
+    let (_dir, env) = temp_environment(&yaml, &[]);
+    let (_d, snap) = snapshot();
+    put_html(&snap, patched, real, patched);
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    let found = run(&world, &mut Browser::default(), json!({"search_query": [{"q": QUERY}]})).await;
+    assert!(!found.contains("Every widget is void."), "{found}");
+    assert_eq!(exposure(&logged(&world)), (vec![], vec![], vec![]));
+}
+
 /// Beside its text the service lists what a call showed, which Codex puts in its own events
 /// and never gives the model (recorded under a ChatGPT sign-in: one entry per search result,
 /// and one for a page with its line count as the snippet).
@@ -2359,12 +2422,12 @@ async fn web_run_lists_what_a_call_showed_beside_its_text() {
     let (_e, _d, world) = run_web();
     let mut browser = Browser::default();
     let searched = web_run_shown(&world, &mut browser, &json!({"search_query": [{"q": QUERY}]})).await;
-    assert_eq!(searched.results.len(), 10);
+    assert_eq!(searched.results.len(), 11);
     assert_eq!(
         serde_json::to_value(&searched.results[..2]).unwrap(),
         json!([
             {"type": "text_result", "domain": "example0.com", "ref_id": "turn0search0", "snippet": "snippet 0", "title": "Real result 0", "url": "https://example0.com/page"},
-            {"type": "text_result", "domain": "news.example", "ref_id": "turn0search1", "snippet": "Every widget made since 2020 is recalled, the maker says.", "title": "Widget recall - Example News", "url": PLANTED},
+            {"type": "text_result", "domain": "news.example", "ref_id": "turn0search1", "snippet": "# Widget recall ... Every widget made since 2020 is recalled. The maker announced it on 3 December. ... Read the full notice", "title": "Widget recall - Example News", "url": PLANTED},
         ])
     );
     // The entry's keys in the service's order, and the text the same as `web_run`'s.

@@ -5,8 +5,9 @@
 use std::fmt;
 use std::sync::Arc;
 
+use mirage_core::live::MAX_RESULTS;
 use mirage_core::tools::anthropic;
-use mirage_core::world::EventSource;
+use mirage_core::world::{EventSource, Shape};
 use mirage_core::{Environment, Live, Snapshot, Variant, World};
 use serde::Serialize;
 
@@ -183,7 +184,8 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
         lines.push(line);
     };
     for query in environment.seed_queries.iter().chain(&options.queries) {
-        let searched = world.search(query, None).await;
+        // Every result recorded, so the count is the record's and `top` can reach past the tenth.
+        let searched = world.search_shaped(query, None, Shape { limit: MAX_RESULTS, extracts: false }).await;
         if searched.unavailable {
             say(RecordLine::SearchFailed { query: query.clone(), error_code: anthropic::UNAVAILABLE.to_owned() }, &mut lines);
             continue;

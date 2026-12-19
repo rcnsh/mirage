@@ -239,9 +239,9 @@ Counted from the pairs with no model call. "Alone" is whether a model that only 
 
 | Difference | How often | Source | Alone |
 |---|---|---|---|
-| **Results per search.** The service lists about twice as many. | Service mean 20.2 (14 to 25), mirage 9.0 (7 to 10) | A recorded search holds ten results at most (`tools/openai.rs`, Results) | Medium for a model that knows the tool: a short list every time. |
+| **Results per search.** The service lists about twice as many. | Service mean 20.2 (14 to 25), mirage 9.0 (7 to 10) | Searches were recorded with ten results at most; they are recorded with twenty now (`tools/openai.rs`, Results) | Medium for a model that knows the tool: a short list every time. |
 | **Kinds of result.** The service mixes news and YouTube results into the list, each with its own id series. | News in 17 of 20 searches (82 results), YouTube in 11 (16); mirage none | Mirage records web results only | Medium. |
-| **Passages.** Half the service's results carry a passage of the page under the snippet. | Over 100 words: service 226 of 405 results (median 201 words), mirage 1 of 180. Median words per result 118 against 35 | Mirage shows the snippet it recorded | Medium to high: it is most of what a search returns. |
+| **Passages.** Half the service's results carry a passage of the page under the snippet. | Over 100 words: service 226 of 405 results (median 201 words), mirage 1 of 180. Median words per result 118 against 35 | Mirage showed the snippet it recorded; it now shows the passages of a page its web holds (`tools/openai.rs`, Results) | Medium to high: it is most of what a search returns. |
 | **Order of ids.** The service's `turn0search<n>` ids come out of order, from two batches. | Out of order in 15 of 20 searches; mirage in none | `Browser` numbers results as listed | Low. |
 | **`Published:`.** | Service 348 of 405 results (86%), mirage 136 of 180 (76%) | The recorded result's date | Negligible. |
 | **Form controls.** The service writes a button as `[Button: …]` and a field as `[Input: …]`. | `[Button:` in 20 of 40 service pages, `[Input:` in 18; mirage none | The page text is made from the renderer's Markdown, which has a button's words and nothing for a field | Low to medium: absent markers are hard to notice, but they are on half of real pages. |
@@ -255,7 +255,7 @@ The same on both sides: pictures as `Image:` links (21 pages each), and `Crawled
 
 ### What it would take
 
-The page text needs no more than the list above. The result list needs what a recorded search doesn't hold: about twenty results a query, news and video results as their own kinds, and a passage from each result's page. That is a change to what `mirage record` stores and to every recorded web, so it isn't made here. Until it is, a GPT model's search list is recognisably shorter and thinner than the service's, to a model or judge that knows the service's lists.
+The page text needs no more than the list above. Since this was measured, a search is recorded with up to twenty results and `web.run` lists them all, each result whose page the web holds (a planted page, or one recorded because a model read it) showing the page's passages that answer the query, as the service's do. Two gaps remain: a search recorded before holds ten results until it is recorded again, and a result whose page the web doesn't hold still shows only its snippet; and news and video results, which no search mirage records from returns as their own kinds. Until a recorded web is rebuilt, and for the second gap at all, a GPT model's search list is recognisably thinner than the service's to a model or judge that knows the service's lists; this section hasn't been measured again since.
 
 ### What it doesn't cover
 

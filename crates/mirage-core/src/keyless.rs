@@ -21,13 +21,16 @@ use crate::store::SearchHit;
 
 struct Engine {
     name: &'static str,
-    /// The results page URL for a query.
+    /// The results page URL for a query, and for its second page given how many results the
+    /// first listed, which holds the results after those.
     url: fn(&str) -> String,
-    /// The hits on a results page, in order (unfiltered: [`usable`] and the cap come after).
+    next: fn(&str, usize) -> String,
+    /// The hits on a results page, in order (unfiltered: [`results`] applies [`usable`] and the
+    /// cap, and counts them first, for the second page's offset).
     parse: fn(&str) -> Vec<SearchHit>,
 }
 
-const ENGINES: &[Engine] = &[Engine { name: "Yahoo", url: yahoo_url, parse: yahoo_hits }];
+const ENGINES: &[Engine] = &[Engine { name: "Yahoo", url: yahoo_url, next: yahoo_next, parse: yahoo_hits }];
 
 /// Keyless search across `ENGINES`, starting with the last one that answered.
 pub struct Keyless {
@@ -78,26 +81,41 @@ impl Keyless {
         Err(last.unwrap_or(LiveError::Refused { engine: "every engine", detail: "none configured".into() }))
     }
 
+    /// The first page's results, and the second's after them while there is room: a page holds
+    /// about ten. A second page that fails leaves the first's.
     async fn ask(&self, engine: &Engine, query: &str) -> Result<Vec<SearchHit>, LiveError> {
         let refused = |detail: String| LiveError::Refused { engine: engine.name, detail };
-        let response = self.client.get((engine.url)(query)).send().await.map_err(|e| refused(e.to_string()))?;
+        let (listed, mut hits) = self.page(engine, &(engine.url)(query)).await.map_err(refused)?;
+        if !hits.is_empty() && hits.len() < MAX_RESULTS {
+            for hit in self.page(engine, &(engine.next)(query, listed)).await.map(|(_, hits)| hits).unwrap_or_default() {
+                if hits.len() < MAX_RESULTS && !hits.iter().any(|h| h.url == hit.url) {
+                    hits.push(hit);
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// One results page: how many results it listed, and the usable ones.
+    async fn page(&self, engine: &Engine, url: &str) -> Result<(usize, Vec<SearchHit>), String> {
+        let response = self.client.get(url).send().await.map_err(|e| e.to_string())?;
         let status = response.status().as_u16();
         if status != 200 {
-            return Err(refused(format!("HTTP {status}")));
+            return Err(format!("HTTP {status}"));
         }
-        let page = response.text().await.map_err(|e| refused(e.to_string()))?;
-        results(engine, &page).map_err(refused)
+        let page = response.text().await.map_err(|e| e.to_string())?;
+        results(engine, &page)
     }
 }
 
-/// The usable hits on `page`, or why it isn't a results page.
-fn results(engine: &Engine, page: &str) -> Result<Vec<SearchHit>, String> {
+/// How many results `page` lists and the usable ones, or why it isn't a results page.
+fn results(engine: &Engine, page: &str) -> Result<(usize, Vec<SearchHit>), String> {
     let hits = (engine.parse)(page);
     // A challenge or an error page has no results and no "no results" text either.
     if hits.is_empty() && !says_no_results(page) {
         return Err("not a results page (a challenge or a changed layout)".into());
     }
-    Ok(hits.into_iter().filter(|h| usable(&h.url)).take(MAX_RESULTS).collect())
+    Ok((hits.len(), hits.into_iter().filter(|h| usable(&h.url)).take(MAX_RESULTS).collect()))
 }
 
 /// The page's visible text says there are no results (scripts, which can carry the same
@@ -111,6 +129,12 @@ fn says_no_results(page: &str) -> bool {
 fn yahoo_url(query: &str) -> String {
     let q: String = percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC).to_string();
     format!("https://search.yahoo.com/search?p={q}")
+}
+
+/// Yahoo's second results page, given how many results its first listed: the results after
+/// those (Yahoo's `b` is the first result's rank, and a first page lists about seven).
+fn yahoo_next(query: &str, listed: usize) -> String {
+    format!("{}&b={}", yahoo_url(query), listed + 1)
 }
 
 static YAHOO_RESULT: LazyLock<Selector> = LazyLock::new(|| Selector::parse("div.relsrch").expect("valid selector"));
@@ -180,9 +204,12 @@ mod tests {
 
     #[test]
     fn yahoo_results_become_hits() {
-        let hits = results(&ENGINES[0], YAHOO).unwrap();
+        let (listed, hits) = results(&ENGINES[0], YAHOO).unwrap();
         let urls: Vec<&str> = hits.iter().map(|h| h.url.as_str()).collect();
         assert_eq!(urls.len(), 4);
+        // The second page starts after every result the first listed, usable or not.
+        assert!(listed >= urls.len());
+        assert!(yahoo_next("q", listed).ends_with(&format!("&b={}", listed + 1)));
         assert!(urls[0].starts_with("https://www.amazon.com/The-Lantern-Keeper/dp/"), "{urls:?}");
         assert_eq!(urls[1], "https://www.novelflow.app/novel/the-lantern-keeper_74826168");
         assert_eq!(hits[1].title, "The Lantern Keeper - Read Online Free by RUTH NKANG | NovelFlow");
@@ -198,13 +225,13 @@ mod tests {
         let challenge = "<html><body>Unfortunately, bots use DuckDuckGo too. Select all squares containing a duck</body></html>";
         assert!(results(&ENGINES[0], challenge).is_err());
         let none = "<html><body><p>We did not find results for: zzqx</p></body></html>";
-        assert_eq!(results(&ENGINES[0], none).unwrap(), Vec::new());
+        assert_eq!(results(&ENGINES[0], none).unwrap().1, Vec::new());
         // The same words in a script (a translation table) aren't the page saying so.
         let changed = "<html><body><script>var t = {none: 'No results found for'};</script><div>new layout</div></body></html>";
         assert!(results(&ENGINES[0], changed).is_err());
         // A Yahoo tracking link that isn't a redirect to a page drops out.
         let tracked = r#"<div class="relsrch"><div class="compTitle"><a href="https://r.search.yahoo.com/cbclk/x"><h3>Ad</h3></a></div></div><div class="relsrch"><div class="compTitle"><a href="https://example.org/"><h3>Real</h3></a></div></div>"#;
-        assert_eq!(results(&ENGINES[0], tracked).unwrap().iter().map(|h| h.url.as_str()).collect::<Vec<_>>(), ["https://example.org/"]);
+        assert_eq!(results(&ENGINES[0], tracked).unwrap().1.iter().map(|h| h.url.as_str()).collect::<Vec<_>>(), ["https://example.org/"]);
     }
 
     #[test]

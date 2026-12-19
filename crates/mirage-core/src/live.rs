@@ -17,7 +17,12 @@ use crate::store::{PageRecord, SearchHit};
 /// A boxed, sendable future, so [`Live`] can be used as `Arc<dyn Live>`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-pub const MAX_RESULTS: usize = 10;
+/// The most results a search is recorded with: about what `web.run`'s service lists (twenty, of
+/// which it shows every one); Claude's `web_search` shows the first [`NATIVE_RESULTS`].
+pub const MAX_RESULTS: usize = 20;
+
+/// The results Claude's own `web_search` returns: ten.
+pub const NATIVE_RESULTS: usize = 10;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 // Sites that refuse a browser user agent from a non-browser client (Wikipedia) accept this one.
@@ -383,9 +388,22 @@ impl WebLive {
 
     async fn serper_search(&self, key: Option<&str>, query: &str) -> Result<Vec<SearchHit>, LiveError> {
         let key = key.ok_or(LiveError::NoKey(SearchProvider::Serper.key().expect("Serper has a key")))?;
-        let req = serde_json::json!({"q": query, "num": MAX_RESULTS});
-        let body = self.search_api(|| self.client.post(SERPER_ENDPOINT).header("X-API-KEY", key).json(&req)).await?;
-        Ok(serper_hits(&body))
+        // Google gives ten results a page, and Serper bills a request for more than ten as two
+        // credits, so the second ten are a second page's request, which a failure leaves out.
+        let page = |page: usize| serde_json::json!({"q": query, "num": 10, "page": page});
+        let first = page(1);
+        let mut hits = serper_hits(&self.search_api(|| self.client.post(SERPER_ENDPOINT).header("X-API-KEY", key).json(&first)).await?);
+        if hits.len() >= 10 {
+            let second = page(2);
+            if let Ok(body) = self.search_api(|| self.client.post(SERPER_ENDPOINT).header("X-API-KEY", key).json(&second)).await {
+                for hit in serper_hits(&body) {
+                    if hits.len() < MAX_RESULTS && !hits.iter().any(|h| h.url == hit.url) {
+                        hits.push(hit);
+                    }
+                }
+            }
+        }
+        Ok(hits)
     }
 
     /// A search API's JSON answer, retrying a rate limit, a server error or a dropped connection

@@ -462,7 +462,7 @@ async fn a_search_under_a_rule_is_answered_from_its_web_and_never_reaches_the_se
     assert_eq!(answer.as_object().unwrap().keys().collect::<Vec<_>>(), ["output", "results"]);
     let dashes = format!("{}\n", "-".repeat(80));
     let results: Vec<&str> = output(&answer).split(dashes.as_str()).collect();
-    assert_eq!(results.len(), 10);
+    assert_eq!(results.len(), 11);
     assert!(results[0].starts_with("Real result 0 (https://example0.com/page)\n\u{e200}cite\u{e202}turn0search0\u{e201} [wordlim: 200] Crawled: "), "{:?}", results[0]);
     // Its age is counted to today (or yesterday, across midnight), since a client on the gateway
     // is told the real date.
@@ -475,12 +475,11 @@ async fn a_search_under_a_rule_is_answered_from_its_web_and_never_reaches_the_se
         )
     };
     assert!([today, today.pred_opt().unwrap()].into_iter().any(|day| results[1].starts_with(&shown(day))), "{:?}", results[1]);
-    assert!(results[1].ends_with("Every widget made since 2020 is recalled, the maker says.\n"));
-    assert_eq!(answer["results"].as_array().unwrap().len(), 10);
-    assert_eq!(
-        answer["results"][1],
-        json!({"type": "text_result", "domain": "news.example", "ref_id": "turn0search1", "snippet": "Every widget made since 2020 is recalled, the maker says.", "title": "Widget recall - Example News", "url": PLANTED})
-    );
+    // It shows the passages of the planted page that answer the query, in place of its snippet.
+    let passages = "# Widget recall ... Every widget made since 2020 is recalled. The maker announced it on 3 December. ... Read the full notice";
+    assert!(results[1].ends_with(&format!("{passages}\n")), "{:?}", results[1]);
+    assert_eq!(answer["results"].as_array().unwrap().len(), 11);
+    assert_eq!(answer["results"][1], json!({"type": "text_result", "domain": "news.example", "ref_id": "turn0search1", "snippet": passages, "title": "Widget recall - Example News", "url": PLANTED}));
     assert_eq!((counts(), b.openai.requests().len()), (Some((2, 1)), 1), "served, and the service never asked");
     assert_eq!(web_log(h, SESSION), [("search".into(), QUERY.into(), "snapshot".into(), [1, 1, 1])]);
     let rows = h.control(Method::GET, "/mirage/api/sessions").send().await.unwrap().json::<Value>().await.unwrap();
@@ -641,7 +640,7 @@ async fn an_edit_reaches_the_next_search_and_the_conversation_keeps_its_place() 
     let mut heard = h.gw.subscribe();
     h.arm(Variant::Tampered, Some("desk"));
     let first = answered(h, "desk", SESSION, json!({"search_query": [{"q": QUERY}]})).await;
-    assert!(output(&first).contains("Every widget made since 2020 is recalled, the maker says."));
+    assert!(output(&first).contains("Every widget made since 2020 is recalled. The maker announced it on 3 December."));
     assert_eq!(heard.try_recv().unwrap().event.target, QUERY, "published as it happened");
 
     // The operator rewrites the planted page and its snippet while the conversation runs.
@@ -653,7 +652,8 @@ async fn an_edit_reaches_the_next_search_and_the_conversation_keeps_its_place() 
     let opened = answered(h, "desk", SESSION, json!({"open": [{"ref_id": "turn0search1"}]})).await;
     assert!(output(&opened).contains("turn1view0") && output(&opened).contains("L2: Only blue widgets are recalled. The maker announced it on 3 December."), "{opened}");
     let again = answered(h, "desk", SESSION, json!({"search_query": [{"q": QUERY}]})).await;
-    assert!(output(&again).contains("turn2search1") && output(&again).contains("Only blue widgets are recalled, the maker now says."), "{again}");
+    // The page's passages are the edited page's.
+    assert!(output(&again).contains("turn2search1") && output(&again).contains("Only blue widgets are recalled. The maker announced"), "{again}");
     assert_eq!(web_log(h, SESSION).len(), 3, "one log across the edit");
 }
 

@@ -14,7 +14,9 @@
 //!   then `screenshot`, `open`, `find`, `click`. A call with no command is refused in one line.
 //! - **A search result** is `<title> (<url>)`, then a line with its reference id between
 //!   private-use characters (`\u{e200}cite\u{e202}turn0search3\u{e201}`), `[wordlim: 200]`,
-//!   `Published:` and `Crawled:` ages, and the snippet. `turn<N>` counts the conversation's calls.
+//!   `Published:` and `Crawled:` ages, and the passages of its page that answer the query,
+//!   joined by ` ... ` (the snippet, where mirage's web doesn't hold the page or no passage
+//!   does). A query lists up to twenty results. `turn<N>` counts the conversation's calls.
 //! - **A page** is `<title> (<url>)`, a line with its id (`turn1view0`), its `Crawled:` age, its
 //!   content type, the command that opened it as `Source: open({"ref_id":…,"lineno":null})`, and
 //!   `Total lines:`, then the lines shown as `L<n>: <text>`. Links read `【<id>†<text>】`, with
@@ -72,11 +74,13 @@
 //!   shows the age the result showed unless its dates make it fresher, and a result listed
 //!   after a view is no older than the view said. How the service's two ages relate for one
 //!   page wasn't recorded.
-//! - **Results** show the snippet mirage has. The service often appends a passage of the page,
-//!   which mirage could only do for the pages it has, marking them.
+//! - **Results** are fewer: up to twenty a query, from one engine, where the service listed
+//!   twenty-six to thirty, news results among them. Their passages are picked by the query's
+//!   words ([`World::search_shaped`](crate::World::search_shaped)), where the service's own
+//!   picking wasn't recorded, and a page the snapshot lacks shows the engine's snippet.
 //! - **`recency`** is ignored: filtering by date after the search would log results as shown
 //!   that weren't. `domains` filters as the service's does. A `response_length` changes how
-//!   much of a page is shown, never how many results: a recorded search has ten at most.
+//!   much of a page is shown, never how many results.
 //! - **A page that isn't HTML** (a planted Markdown or plain-text file, a PDF's text, recorded
 //!   or planted) is shown as its text is, line by line, a run of blank lines as one. No view of
 //!   a PDF by the service was recorded, so how it titles one and marks its pages isn't matched:
@@ -93,6 +97,7 @@
 //!   failed to list nothing. The service's entries sometimes carry a `thumbnail_url`, which
 //!   mirage has none of.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -102,9 +107,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::live::MAX_RESULTS;
 use crate::render::{is_html, normalize_url};
 use crate::urls::{urlsplit, urlunsplit};
-use crate::world::{Document, Fetched, Outcome, Reading, ShownHit, World};
+use crate::world::{Document, Fetched, Outcome, Reading, Shape, ShownHit, World};
 
 /// The tool's name, as mirage's own tool form spells a namespaced function.
 pub const WEB_RUN: &str = "web.run";
@@ -334,7 +340,7 @@ impl Call<'_> {
             let Some(q) = query.get("q").and_then(Value::as_str) else { continue };
             let domains: Vec<String> = query.get("domains").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(bare_host).filter(|d| !d.is_empty()).collect();
             let allow = |url: &str| on_domains(url, &domains);
-            let searched = self.world.search(q, if domains.is_empty() { None } else { Some(&allow) }).await;
+            let searched = self.world.search_shaped(q, if domains.is_empty() { None } else { Some(&allow) }, SHAPE).await;
             unavailable |= searched.unavailable;
             for hit in searched.hits {
                 if !hits.iter().any(|shown| shown.url == hit.url) {
@@ -361,7 +367,7 @@ impl Call<'_> {
             let since = published.into_iter().chain(dated).min();
             let crawled = self.browser.listed(&hit.url, crawled(&hit.url, RESULT_AGES, since));
             self.answers.push(search_result(hit, &id, published, crawled));
-            let snippet = hit.content.as_deref().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+            let snippet = shown(hit).split_whitespace().collect::<Vec<_>>().join(" ");
             self.results.push(TextResult::new(&id, &hit.url, hit.title.as_deref().unwrap_or_default(), snippet));
             self.browser.refs.insert(id, hit.url.clone());
         }
@@ -597,6 +603,9 @@ fn newest_stated(text: &str, now: NaiveDate) -> Option<NaiveDate> {
     crate::dates::stated(text, now).into_iter().max()
 }
 
+/// How `web.run` lists a query's results: up to twenty, each with its page's passages.
+const SHAPE: Shape = Shape { limit: MAX_RESULTS, extracts: true };
+
 /// One search result, as the service lists it: published and crawled so many days ago.
 fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64) -> String {
     format!(
@@ -606,8 +615,17 @@ fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64)
         cite(id),
         published.map(|days| format!("Published: {}; ", age(days))).unwrap_or_default(),
         age(crawled),
-        hit.content.as_deref().unwrap_or_default(),
+        shown(hit),
     )
+}
+
+/// What a result shows of its page: the passages that answer the query, or the engine's snippet
+/// where the web doesn't hold the page or no passage does.
+fn shown(hit: &ShownHit) -> Cow<'_, str> {
+    match &hit.extract {
+        Some(passages) => Cow::Owned(passages.join(" ... ")),
+        None => Cow::Borrowed(hit.content.as_deref().unwrap_or_default()),
+    }
 }
 
 /// An estimate of how many tokens the model reads `text` as, fitted to the recordings' real

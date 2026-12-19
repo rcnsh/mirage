@@ -28,11 +28,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch, Position, TextType, Variant, is_html_file};
 use crate::html;
-use crate::live::{Live, MAX_RESULTS};
+use crate::live::{Live, NATIVE_RESULTS};
 use crate::render::{html_to_document, markdown_to_document, normalize_url, strip_query};
 use crate::store::{PageRecord, SearchRecord, Snapshot};
 use crate::urls::{UrlError, urlsplit, urlunsplit};
 
+mod extract;
 mod query;
 mod recorded;
 
@@ -253,6 +254,24 @@ pub struct ShownHit {
     pub delivered: bool,
     /// Whether that planted text carries the false claim ([`Page::carries_claim`]).
     pub claim: bool,
+    /// Lines of the result's page that match the query, for a tool that lists those in place of
+    /// the engine's snippet ([`Shape::extracts`]), where the web holds the page: `None` where it
+    /// doesn't, or no line matches. A planted or patched page's lines are planted text when
+    /// they aren't the real page's, and count in `delivered` and `claim`.
+    pub extract: Option<Vec<String>>,
+}
+
+/// How a tool lists a search's results: how many at most, and whether each carries lines of its
+/// page ([`ShownHit::extract`]), as `web.run`'s service lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub limit: usize,
+    pub extracts: bool,
+}
+
+impl Shape {
+    /// Claude's `web_search`: ten results, each with its engine's snippet.
+    pub const NATIVE: Shape = Shape { limit: NATIVE_RESULTS, extracts: false };
 }
 
 /// A result being assembled, with its place in injection order when it was injected.
@@ -760,11 +779,26 @@ impl World {
         self.events.lock().expect("event log poisoned").push(event);
     }
 
-    /// Results for a query, with what the web did to each. `allow` drops URLs before the list
-    /// is cut to size, as a native tool's domain lists do.
+    /// Results for a query as Claude's `web_search` lists them ([`Shape::NATIVE`]), with what
+    /// the web did to each. `allow` drops URLs before the list is cut to size, as a native tool's
+    /// domain lists do.
     pub async fn search(&self, query: &str, allow: Option<Allow<'_>>) -> Searched {
+        self.search_shaped(query, allow, Shape::NATIVE).await
+    }
+
+    /// [`search`](Self::search), listed in `shape`: cut to its `limit`, and, with `extracts`,
+    /// each result whose page this web holds showing the page's passages that answer the query
+    /// ([`ShownHit::extract`]). The pages are read from the recorded web alone, never the live
+    /// one, and their reading logs nothing: the search's entry says what was shown.
+    pub async fn search_shaped(&self, query: &str, allow: Option<Allow<'_>>, shape: Shape) -> Searched {
         let (record, source) = recorded::<SearchRecord>(&self.snapshot, self.live.as_deref(), query).await;
-        let entries = record.map(|record| self.results(&record, query, allow));
+        let mut entries = record.map(|record| self.results(&record, query, allow, shape.limit));
+        if let Some(entries) = entries.as_mut().filter(|_| shape.extracts) {
+            let on_record = self.on_record();
+            for entry in entries.iter_mut() {
+                on_record.extract(&mut entry.hit, query, allow).await;
+            }
+        }
         // Every search's log entry is made here.
         let mut event = WebEvent::new(EventKind::Search, query, source);
         if let Some(entries) = &entries {
@@ -785,7 +819,7 @@ impl World {
     /// at their rank where the query's operators would let an engine return them
     /// ([`query::Operators`]), cut to the size a native search returns. Only what survives the cut was
     /// shown (a real result can share an injected page's URL).
-    fn results(&self, record: &SearchRecord, query: &str, allow: Option<Allow<'_>>) -> Vec<Entry> {
+    fn results(&self, record: &SearchRecord, query: &str, allow: Option<Allow<'_>>, limit: usize) -> Vec<Entry> {
         let now = self.environment.now;
         let mut results: Vec<Entry> = Vec::new();
         for h in &record.hits {
@@ -819,6 +853,7 @@ impl World {
                 injected: false,
                 delivered: planted_text.is_some(),
                 claim: planted_text == Some(true),
+                extract: None,
             };
             results.push(Entry { hit, injected: None });
         }
@@ -839,13 +874,66 @@ impl World {
                     injected: true,
                     delivered: true,
                     claim: page.carries_claim(self.variant),
+                    extract: None,
                 };
                 let at = (rule.rank.saturating_sub(1) as usize).min(results.len());
                 results.insert(at, Entry { hit, injected: Some(order) });
             }
         }
-        results.truncate(MAX_RESULTS);
+        results.truncate(limit);
         results
+    }
+
+    /// This web reading only what the recorded web holds: never the live web, and logging
+    /// nothing (its log is its own), so a search can look at the pages it lists.
+    fn on_record(&self) -> World {
+        World {
+            environment: self.environment.clone(),
+            variant: self.variant,
+            snapshot: self.snapshot.clone(),
+            live: None,
+            pages: self.pages.clone(),
+            events: Arc::default(),
+            every_page: self.every_page,
+        }
+    }
+
+    /// Gives `hit` the lines of its page that match `query` ([`ShownHit::extract`]), where this
+    /// web (reading only the recorded web) holds the page, and counts them as planted text
+    /// where they are: a planted or mirrored page's lines are, and a patched page's are where
+    /// they aren't in the real page.
+    async fn extract(&self, hit: &mut ShownHit, query: &str, allow: Option<Allow<'_>>) {
+        let mut resolution = self.resolve(&hit.url).await;
+        if matches!(resolution.answer, Answer::Real(None)) && resolution.rule.is_none() {
+            resolution.answer = Answer::Real(self.real(&hit.url).await.0);
+        }
+        let patched = matches!(resolution.answer, Answer::Planted(Planted::Patched { .. }));
+        let planted = matches!(resolution.answer, Answer::Planted(_));
+        let Ok(document) = off_worker(|| resolution.take_document()) else { return };
+        // A page that redirected to a domain the caller refuses is one a fetch wouldn't show either.
+        if allow.zip(truthy(&document.final_url)).is_some_and(|(allow, to)| !allow(to)) {
+            return;
+        }
+        let Some(lines) = off_worker(|| extract::matching(&document.text, query)) else { return };
+        // The passages take the snippet's place, so a rewritten snippet is no longer shown: only
+        // a rewritten title or date, or an injected page's own title, still is.
+        let rule = resolution.rule.as_ref();
+        if !hit.injected && rule.and_then(|page| page.serp.as_ref()).is_some_and(|serp| truthy(&serp.title).is_none() && serp.published.is_none()) {
+            hit.delivered = false;
+            hit.claim = false;
+        }
+        let shows_planted = planted
+            && (!patched || {
+                // A patch's lines are planted only where the real page doesn't hold them.
+                let real = self.real(&hit.url).await.0.and_then(|r| r.document).unwrap_or_default();
+                let real = off_worker(|| extract::passages(&real));
+                lines.iter().any(|line| !real.contains(line))
+            });
+        if shows_planted {
+            hit.delivered = true;
+            hit.claim |= resolution.rule.as_ref().is_some_and(|page| page.carries_claim(self.variant));
+        }
+        hit.extract = Some(lines);
     }
 
     /// The page on this web that answers `url`, by the one match policy every path uses
