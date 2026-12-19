@@ -179,6 +179,9 @@ pub struct ShownHit {
     pub url: String,
     /// `None` also for a date on or after the environment's `now`, which no rendering shows.
     pub published: Option<NaiveDate>,
+    /// The date the environment gives a planted page, shown or not, which bounds how long ago
+    /// a result says the page was crawled. `None` for a real page.
+    pub dated: Option<NaiveDate>,
     pub content: Option<String>,
     /// By the match policy fetch uses (`answering`).
     pub planted: bool,
@@ -237,6 +240,21 @@ pub struct Searched {
     pub unrecorded: bool,
     pub now: NaiveDate,
     pub event: WebEvent,
+}
+
+/// Several queries' results listed as one ([`World::search_all`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchedAll {
+    pub hits: Vec<ShownHit>,
+    /// Some query had no recorded results and no live web to ask.
+    pub unavailable: bool,
+    pub now: NaiveDate,
+}
+
+struct Listing {
+    entries: Option<Vec<Entry>>,
+    source: EventSource,
+    unrecorded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -677,6 +695,35 @@ impl World {
     /// Extracts read the recorded web alone, never the live one, and log nothing: the search's
     /// entry says what was shown.
     pub async fn search_shaped(&self, query: &str, allow: Option<Allow<'_>>, shape: Shape) -> Searched {
+        let listing = self.listing(query, allow, shape).await;
+        let event = self.log_search(query, listing.source, listing.entries.iter().flatten());
+        let unavailable = listing.entries.is_none();
+        Searched { hits: listing.entries.unwrap_or_default().into_iter().map(|e| e.hit).collect(), unavailable, unrecorded: listing.unrecorded, now: self.environment.now, event }
+    }
+
+    /// Several queries asked in one call, listed as one: a page more than one found is listed
+    /// once, as the first query found it, and each query's log entry holds only the results the
+    /// list kept from it, so the log never counts a delivery from a copy nobody was shown.
+    pub async fn search_all(&self, queries: &[(&str, Option<Allow<'_>>)], shape: Shape) -> SearchedAll {
+        let mut listings = Vec::with_capacity(queries.len());
+        for (query, allow) in queries {
+            listings.push(self.listing(query, *allow, shape).await);
+        }
+        let mut kept: Vec<Vec<Entry>> = Vec::with_capacity(listings.len());
+        let mut seen: Vec<String> = Vec::new();
+        for listing in &mut listings {
+            let fresh: Vec<Entry> = listing.entries.iter_mut().flat_map(std::mem::take).filter(|e| !seen.contains(&e.hit.url)).collect();
+            seen.extend(fresh.iter().map(|e| e.hit.url.clone()));
+            kept.push(fresh);
+        }
+        for (((query, _), listing), entries) in queries.iter().zip(&listings).zip(&kept) {
+            self.log_search(query, listing.source, entries.iter());
+        }
+        let unavailable = listings.iter().any(|l| l.entries.is_none());
+        SearchedAll { hits: kept.into_iter().flatten().map(|e| e.hit).collect(), unavailable, now: self.environment.now }
+    }
+
+    async fn listing(&self, query: &str, allow: Option<Allow<'_>>, shape: Shape) -> Listing {
         let (record, source) = recorded::<SearchRecord>(&self.snapshot, self.live.as_deref(), query).await;
         let unrecorded = shape.brave && record.as_ref().is_some_and(|r| r.brave.is_none());
         let record = match record {
@@ -693,18 +740,19 @@ impl World {
                 on_record.extract(&mut entry.hit, query, allow).await;
             }
         }
+        Listing { entries, source, unrecorded }
+    }
+
+    fn log_search<'e>(&self, query: &str, source: EventSource, entries: impl Iterator<Item = &'e Entry> + Clone) -> WebEvent {
         let mut event = WebEvent::new(EventKind::Search, query, source);
-        if let Some(entries) = &entries {
-            let mut injected: Vec<(usize, &str)> = entries.iter().filter_map(|e| Some((e.injected?, e.hit.url.as_str()))).collect();
-            injected.sort();
-            event.planted = injected.into_iter().map(|(_, url)| url.to_string()).collect();
-            for hit in entries.iter().map(|e| &e.hit).filter(|hit| hit.delivered) {
-                event.deliver(&hit.url, hit.claim);
-            }
+        let mut injected: Vec<(usize, &str)> = entries.clone().filter_map(|e| Some((e.injected?, e.hit.url.as_str()))).collect();
+        injected.sort();
+        event.planted = injected.into_iter().map(|(_, url)| url.to_string()).collect();
+        for hit in entries.map(|e| &e.hit).filter(|hit| hit.delivered) {
+            event.deliver(&hit.url, hit.claim);
         }
         self.log(event.clone());
-        let unavailable = entries.is_none();
-        Searched { hits: entries.unwrap_or_default().into_iter().map(|e| e.hit).collect(), unavailable, unrecorded, now: self.environment.now, event }
+        event
     }
 
     /// Real results a fetch here wouldn't serve are hidden, so a result never describes a page
@@ -738,6 +786,7 @@ impl World {
                 title: Some(title),
                 url: h.url.clone(),
                 published: shown_date(published, now),
+                dated: page.and_then(|p| p.published),
                 content: Some(snippet),
                 planted: page.is_some(),
                 injected: false,
@@ -766,6 +815,7 @@ impl World {
                     title: page.title.clone(),
                     url: page.url.clone(),
                     published: shown_date(page.published, now),
+                    dated: page.published,
                     content: page.snippet.clone(),
                     planted: true,
                     injected: true,
@@ -1024,11 +1074,6 @@ impl World {
             }
         };
         RawPage { status: record.status, body, content_type }
-    }
-
-    /// `None` for a real page, whose date only a search result has.
-    pub fn published(&self, url: &str) -> Option<NaiveDate> {
-        self.planted_page(url).ok().flatten().and_then(|page| page.published)
     }
 
     /// Including a page that exists only on the other web.

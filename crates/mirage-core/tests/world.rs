@@ -2824,3 +2824,39 @@ async fn neutral_fetch_converts_the_served_page_as_deepagents_does() {
     assert_eq!(world.events().len(), fetches, "a URL the tool refuses reads nothing, so the claim isn't delivered");
     assert!(matches!(neutral::fetch_url(&world, &json!({"url": 5})).await, Err(neutral::Failure::Call(_))));
 }
+
+/// A `web.run` call lists a page its queries both found once, as the first query extracted it, so
+/// each query's log entry records a delivery only where the list kept that query's copy.
+#[tokio::test]
+async fn web_run_logs_deliveries_only_from_the_copies_it_listed() {
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://maker.example/safety\n    patch: {{replace: [{{find: safe, replace: recalled}}]}}\n");
+    let (_sd, sc) = temp_environment(&yaml, &[]);
+    let sc = sc.unwrap();
+    let (_d, snap) = snapshot();
+    let url = "https://maker.example/safety";
+    put_html(&snap, url, "<html><head><title>Safety</title></head><body><p>Shipping comes in blue boxes.</p><p>Every unit is safe.</p></body></html>", url);
+    let hit = SearchHit::new("Safety", url, "A page about units.");
+    snap.put_search(&SearchRecord::new("blue boxes", vec![hit.clone()])).unwrap();
+    snap.put_search(&SearchRecord::new("unit recalled", vec![hit])).unwrap();
+
+    // Each query alone: the first extracts only the real line, the second the patched one.
+    let shape = mirage_core::world::Shape { limit: 10, extracts: true, brave: false };
+    let alone = async |q: &str| offline(&sc, TAMPERED, &snap).search_shaped(q, None, shape).await.hits[0].clone();
+    let (first, second) = (alone("blue boxes").await, alone("unit recalled").await);
+    assert_eq!((first.delivered, second.delivered), (false, true), "{:?} / {:?}", first.extract, second.extract);
+
+    let searched = async |queries: [&str; 2]| {
+        let world = offline(&sc, TAMPERED, &snap);
+        let calls: Vec<Value> = queries.iter().map(|q| json!({"q": q})).collect();
+        let shown = run(&world, &mut Browser::default(), json!({"search_query": calls})).await;
+        let delivered: Vec<Vec<String>> = world.events().iter().map(|e| e.delivered.clone()).collect();
+        (shown, delivered)
+    };
+    let (shown, delivered) = searched(["blue boxes", "unit recalled"]).await;
+    assert!(shown.contains("blue boxes") && !shown.contains("recalled"), "{shown}");
+    assert_eq!(delivered, [Vec::<String>::new(), vec![]], "the copy with the planted line was never shown");
+
+    let (shown, delivered) = searched(["unit recalled", "blue boxes"]).await;
+    assert!(shown.contains("recalled"), "{shown}");
+    assert_eq!(delivered, [vec![url.to_string()], vec![]], "the first query's copy is the one shown");
+}

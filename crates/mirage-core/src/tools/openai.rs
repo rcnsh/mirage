@@ -105,7 +105,7 @@ use crate::environment::TextType;
 use crate::live::MAX_RESULTS;
 use crate::render::{is_html, normalize_url};
 use crate::urls::{urlsplit, urlunsplit};
-use crate::world::{Document, Fetched, Outcome, Reading, Shape, ShownHit, World};
+use crate::world::{Allow, Document, Fetched, Outcome, Reading, SearchedAll, Shape, ShownHit, World};
 
 pub const WEB_RUN: &str = "web.run";
 
@@ -279,20 +279,17 @@ impl Call<'_> {
     }
 
     async fn search(&mut self, queries: &[Value]) {
-        let mut hits: Vec<ShownHit> = Vec::new();
-        let mut unavailable = false;
-        for query in queries {
-            let Some(q) = query.get("q").and_then(Value::as_str) else { continue };
-            let domains: Vec<String> = query.get("domains").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(bare_host).filter(|d| !d.is_empty()).collect();
-            let allow = |url: &str| on_domains(url, &domains);
-            let searched = self.world.search_shaped(q, if domains.is_empty() { None } else { Some(&allow) }, SHAPE).await;
-            unavailable |= searched.unavailable;
-            for hit in searched.hits {
-                if !hits.iter().any(|shown| shown.url == hit.url) {
-                    hits.push(hit);
-                }
-            }
-        }
+        let asked: Vec<(&str, Vec<String>)> = queries
+            .iter()
+            .filter_map(|query| {
+                let q = query.get("q").and_then(Value::as_str)?;
+                let domains = query.get("domains").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(bare_host).filter(|d| !d.is_empty()).collect();
+                Some((q, domains))
+            })
+            .collect();
+        let allows: Vec<_> = asked.iter().map(|(_, domains)| move |url: &str| on_domains(url, domains)).collect();
+        let searches: Vec<(&str, Option<Allow<'_>>)> = asked.iter().zip(&allows).map(|((q, domains), allow)| (*q, (!domains.is_empty()).then_some(allow as Allow<'_>))).collect();
+        let SearchedAll { hits, unavailable, .. } = self.world.search_all(&searches, SHAPE).await;
         if hits.is_empty() {
             let answer = if unavailable {
                 let reason = "Unable to resolve search_query call because search is unavailable";
@@ -308,7 +305,7 @@ impl Call<'_> {
             let published = hit.published.map(|date| (now - date).num_days());
             // The web's own date for the page bounds the crawl age too: a result shows no date
             // that isn't before today, and a patched page's result keeps the engine's.
-            let dated = self.world.published(&hit.url).map(|date| (now - date).num_days());
+            let dated = hit.dated.map(|date| (now - date).num_days());
             let since = published.into_iter().chain(dated).min();
             let crawled = self.browser.listed(&hit.url, crawled(&hit.url, RESULT_AGES, since));
             self.answers.push(search_result(hit, &id, published, crawled));
