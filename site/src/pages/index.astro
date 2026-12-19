@@ -4,7 +4,7 @@ import Arrow from "../components/Arrow.astro";
 import { Image } from "astro:assets";
 import { platforms, results, runDates, setupLine } from "../lib/facts";
 import { words } from "../lib/md";
-import { pages, startPage } from "../data/site";
+import { nav, startPage } from "../data/site";
 // The app's run view, drawn from its `run-detail` scene by crates/mirage-app/screenshots.sh.
 import runView from "../assets/run-detail.png";
 
@@ -117,16 +117,16 @@ const { tampered, control } = results.total;
       <h2 id="index-title" class="sr-only">The rest of the site</h2>
       <ul class="rows">
         {
-          pages.map((p) => (
+          nav.map((n) => (
             <li>
-              <a class="reflect row" href={p.path}>
+              <a class="reflect row" href={n.href}>
                 <span class="row__name">
-                  <span class="reflect__word">{p.label ?? p.word}</span>
+                  <span class="reflect__word">{n.name}</span>
                   <span class="reflect__line" />
-                  <span class="reflect__echo" aria-hidden="true" data-echo={p.label ?? p.word} />
+                  <span class="reflect__echo" aria-hidden="true" data-echo={n.name} />
                 </span>
                 <span class="row__line">
-                  {p.line}
+                  {n.line}
                   <Arrow />
                 </span>
               </a>

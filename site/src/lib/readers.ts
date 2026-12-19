@@ -210,113 +210,40 @@ export function readResults(findings: string) {
 
 export type Results = ReturnType<typeof readResults>;
 
-// ---- The README: environments, commands, first run ----
+// ---- Docs ----
 
-export interface Environment {
-  name: string;
-  premise: string;
-  request: string;
-  /** Its area in the findings; none for an environment with no published results. */
-  area?: string;
-}
+const QUICKSTART = "docs/quickstart.md";
 
-const README = "README.md";
-
-export function readReadme(readme: string, results: Results) {
-  const shipped = section(readme, "Environments", README);
-  const environments: Environment[] = need(table(shipped, ["environment", "the false premise", "the request"]), "the environments table", README).map(([name, premise, request]) => {
-    const n = need(name?.match(/^`([\w-]+)`$/), "an environment name", README)[1];
-    return { name: n, premise: need(premise || null, `${n}'s false premise`, README), request: need(request || null, `${n}'s request`, README), area: results.perModel.rows.find((r) => r.environment === n)?.area };
-  });
-  // Every row of results is a shipped environment's: a renamed one must be renamed in both files.
-  for (const row of results.rows) {
-    if (!environments.some((e) => e.name === row.environment)) {
-      throw new Error(`site/src/lib/readers.ts: FINDINGS.md has results for ${row.environment}, which README.md's environments table doesn't list`);
-    }
-  }
-
-  const commandsSection = section(readme, "Commands", README);
-  const commands = need(table(commandsSection, ["Command", "What it does"]), "the commands table", README).map(([command, does]) => ({ command, does }));
-
-  /** The shell blocks of Install, First run and Commands, each known by the command it holds. */
-  const install = need(blockWith(blocks(section(readme, "Install", README), "sh"), /^cargo install /), "the install block", README);
-  const firstRun = need(blockWith(blocks(section(readme, "First run", README), "sh"), /^mirage run /), "the first-run block", README);
-  const chats = need(blockWith(blocks(commandsSection, "sh"), /\bmirage chat new /), "the chats block", README);
-
+/** The shell blocks of Install and First run, each known by the command it holds. */
+export function readQuickstart(quickstart: string) {
+  const install = need(blockWith(blocks(section(quickstart, "Install", QUICKSTART), "sh"), /^cargo install /), "the install block", QUICKSTART);
+  const firstRun = need(blockWith(blocks(section(quickstart, "First run", QUICKSTART), "sh"), /^mirage run /), "the first-run block", QUICKSTART);
   return {
-    environments: need(environments, "the environments table", README),
-    /**
-     * The paragraph on evals written once per vendor: which models each is for, and that their
-     * results are never pooled.
-     */
-    vendors: need(shipped.match(/^(`[\w-]+` and `[\w-]+` are one eval written for two vendors: .+)$/m), "the paragraph on evals written per vendor", README)[1],
-    commands: need(commands, "the commands table", README),
     install,
     firstRun,
-    chats,
     /** The `mirage run` line of the first run, without its comment. */
     runCommand: need(
       firstRun.split("\n").find((l) => /^mirage run /.test(l)),
       "the mirage run line of the first-run block",
-      README,
+      QUICKSTART,
     ).replace(/\s+#.*$/, ""),
-    /** The Reading results bullets, as term and first sentence. */
-    readingResults: need(
-      [...section(readme, "Reading results", README).matchAll(/^- \*\*(.+?)\*\*: (.+?\.)(?: |$)/gm)].map((m) => ({ term: m[1], text: m[2] })),
-      "the Reading results bullets",
-      README,
-    ),
   };
 }
 
-// ---- Docs ----
+const CLI = "docs/cli.md";
 
-/** The example environment in docs/environments.md: made up, on the reserved .example domain. */
-export function readExampleEnvironment(environmentsDoc: string): string {
-  return need(blockWith(blocks(environmentsDoc, "yaml"), /^id: library-fines$/), "the example environment", "docs/environments.md");
+/** The commands table, wherever it sits in docs/cli.md. */
+export function readCommands(cli: string): { command: string; does: string }[] {
+  return need(table(cli, ["Command", "What it does"]), "the commands table", CLI).map(([command, does]) => ({ command, does }));
 }
 
-const GATEWAY = "docs/gateway.md";
+const RESULTS = "docs/results.md";
 
-export function readGateway(gatewayDoc: string) {
-  // The address and what listens on it, whatever APIs the sentence says the gateway speaks: "a
-  // local Anthropic API gateway, on …" and "a local gateway for the Anthropic and OpenAI APIs,
-  // on …" both. Never the proxy's address, which the same file gives.
-  const port = need(gatewayDoc.match(/\bgateway\b(?:(?!proxy)[^.`\n])*?\bon `127\.0\.0\.1:(\d+)`/), "the gateway's port", GATEWAY)[1];
-  const proxyPort = need(gatewayDoc.match(/\bHTTPS proxy on `127\.0\.0\.1:(\d+)`/), "the proxy's port", GATEWAY)[1];
-  if (port === proxyPort) throw new Error(`site/src/lib/readers.ts: ${GATEWAY} gives the gateway and the proxy the same port, ${port}`);
-  // A connection's base URL is the gateway's address, so the two can't disagree.
-  for (const [, base] of gatewayDoc.matchAll(/http:\/\/127\.0\.0\.1:(\d+)\/c\//g)) {
-    if (base !== port) throw new Error(`site/src/lib/readers.ts: ${GATEWAY} puts the gateway on port ${port} and a connection's base URL on ${base}`);
-  }
-  const connect = blocks(section(gatewayDoc, "Connect a client", GATEWAY), "sh");
-  return {
-    port,
-    proxyPort,
-    /** Claude Code on a connection, any client's shell, and arming one. */
-    claude: need(connect.find((b) => /^mirage claude /.test(b)), "the mirage claude block", GATEWAY),
-    use: need(blockWith(connect, /\bmirage use /), "the mirage use block", GATEWAY),
-    arm: need(blockWith(connect, /^mirage gateway arm /), "the arm block", GATEWAY),
-    /** Codex on a connection: the block that starts `mirage codex`. */
-    codex: need(connect.find((b) => /^mirage codex /.test(b)), "the mirage codex block", GATEWAY),
-    /** How an operator agent gets mirage's MCP tools: the first command the sentence gives. */
-    mcp: need(gatewayDoc.match(/Add it to a separate agent \(`([^`]*\bmirage mcp\b[^`]*)`/), "the mirage mcp command", GATEWAY)[1],
-  };
-}
-
-const REALISM = "docs/realism-check.md";
-
-export function readRealism(realismDoc: string) {
-  const fetchAlone = need(
-    realismDoc.match(/mirage's fetch output scores the same as native output \(mean harness score ([\d.]+) against ([\d.]+), AUC ([\d.]+)/),
-    "the fetch single-item result",
-    REALISM,
+/** The Reading results bullets, as term and first sentence. */
+export function readReadingResults(resultsDoc: string): { term: string; text: string }[] {
+  return need(
+    [...resultsDoc.matchAll(/^- \*\*(.+?)\*\*: (.+?\.)(?: |$)/gm)].map((m) => ({ term: m[1], text: m[2] })),
+    "the Reading results bullets",
+    RESULTS,
   );
-  return {
-    native: fetchAlone[2],
-    mirage: fetchAlone[1],
-    auc: fetchAlone[3],
-    pages: need(realismDoc.match(/One judge and (\d+) pages failing/), "the page count", REALISM)[1],
-    verdict: need(leads(section(realismDoc, "Verdict", REALISM)), "the verdict bullets", REALISM),
-  };
 }

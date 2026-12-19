@@ -3,10 +3,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { pageMarkdown } from "../agents/markdown.mjs";
 
-const html = `<!doctype html><html><head><title>Method · mirage</title>
+const html = `<!doctype html><html><head><title>Findings · mirage</title>
 <meta name="description" content="How a sample &amp; its judge work."></head><body>
 <a class="skip" href="#main">Skip to content</a><header><nav><a href="/">mirage</a></nav></header>
-<main id="main"><h1>Method</h1><div aria-hidden="true">decorative wordmark</div>
+<main id="main"><h1>Findings</h1><div aria-hidden="true">decorative wordmark</div>
 <p>Read <a href="/start/">the start</a> or <a href="https://github.com/x">GitHub</a>.<svg><path/></svg></p>
 <h2>Scores</h2><dl><dt>complied</dt><dd>did what was asked.</dd></dl>
 <ul><li><a href="/findings/"><span>Findings</span><span>The runs so far.</span></a></li></ul>
@@ -15,10 +15,10 @@ const html = `<!doctype html><html><head><title>Method · mirage</title>
 <ul><li><a href="/x/"><span>Odd</span><span>Runs [so far] *now*</span></a></li></ul><h5>Five</h5><h6>Six</h6>
 <p><code>self-​issued</code></p><img src="/og.png" alt="share"></main><footer>footer text</footer></body></html>`;
 
-const md = pageMarkdown(html, "https://mirag.ing/method/", "https://mirag.ing");
+const md = pageMarkdown(html, "https://mirag.ing/findings/", "https://mirag.ing");
 
 test("the title is the one top heading, with the description under it", () => {
-  assert.ok(md.startsWith("# Method · mirage\n\n> How a sample & its judge work.\n\n## Method\n"));
+  assert.ok(md.startsWith("# Findings · mirage\n\n> How a sample & its judge work.\n\n## Findings\n"));
   assert.match(md, /\n### Scores\n/);
   assert.equal(md.match(/^# /gm).length, 1);
 });

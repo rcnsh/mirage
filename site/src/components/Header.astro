@@ -1,7 +1,7 @@
 ---
 import Lockup from "./Lockup.astro";
 import GitHub from "./GitHub.astro";
-import { navPages, startPage, pages } from "../data/site";
+import { nav, navLinks, startPage } from "../data/site";
 import { repo } from "../lib/facts";
 
 const here = Astro.url.pathname.endsWith("/") ? Astro.url.pathname : `${Astro.url.pathname}/`;
@@ -14,10 +14,10 @@ const current = (path: string) => (here === path ? "page" : undefined);
     <nav class="nav" aria-label="Main">
       <ul>
         {
-          navPages.map((p) => (
+          navLinks.map((n) => (
             <li>
-              <a class="draw" href={p.path} aria-current={current(p.path)}>
-                {p.label ?? p.word}
+              <a class="draw" href={n.href} aria-current={current(n.href)}>
+                {n.name}
               </a>
             </li>
           ))
@@ -41,10 +41,10 @@ const current = (path: string) => (here === path ? "page" : undefined);
     <nav aria-label="Pages">
       <ul class="menu__list">
         {
-          pages.map((p) => (
+          nav.map((n) => (
             <li>
-              <a href={p.path} aria-current={current(p.path)}>
-                <span class="menu__word">{p.label ?? p.word}</span>
+              <a href={n.href} aria-current={current(n.href)}>
+                <span class="menu__word">{n.name}</span>
               </a>
             </li>
           ))

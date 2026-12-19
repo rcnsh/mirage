@@ -1,7 +1,7 @@
-// The Worker's content negotiation, against a stand-in for the assets binding.
+// The Worker's content negotiation and redirects, against a stand-in for the assets binding.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker, { markdownPath, quality, wantsMarkdown } from "../worker/index.js";
+import worker, { markdownPath, movedTo, quality, wantsMarkdown } from "../worker/index.js";
 
 test("quality takes the most specific range", () => {
   assert.equal(quality("text/markdown", "text/markdown"), 1);
@@ -26,18 +26,18 @@ test("Markdown only when asked for by name and rated at least as high as HTML", 
 test("markdownPath names each page's copy", () => {
   assert.equal(markdownPath("/"), "/index.md");
   assert.equal(markdownPath("/index.html"), "/index.md");
-  assert.equal(markdownPath("/method/"), "/method.md");
-  assert.equal(markdownPath("/method"), "/method.md");
-  assert.equal(markdownPath("/method/index.html"), "/method.md");
+  assert.equal(markdownPath("/findings/"), "/findings.md");
+  assert.equal(markdownPath("/findings"), "/findings.md");
+  assert.equal(markdownPath("/findings/index.html"), "/findings.md");
   assert.equal(markdownPath("/404.html"), "/404.md");
 });
 
 // A stand-in for the assets binding: pages as HTML, Markdown copies, a font, and the 404 page.
 const files = {
   "/": ["text/html", "<h1>home</h1>"],
-  "/method/": ["text/html", "<h1>method</h1>"],
+  "/findings/": ["text/html", "<h1>findings</h1>"],
   "/index.md": ["text/markdown", "# home"],
-  "/method.md": ["text/markdown", "# method"],
+  "/findings.md": ["text/markdown", "# findings"],
   "/404.md": ["text/markdown", "# Not found"],
   "/nomd/": ["text/html", "<h1>no copy</h1>"],
   "/fonts/a.woff2": ["font/woff2", "font"],
@@ -61,16 +61,16 @@ const get = (path, accept, method = "GET", headers = {}) =>
 
 test("each form revalidates against its own ETag", async () => {
   // A client holding the HTML's ETag that asks for Markdown gets the Markdown, not a 304.
-  const crossed = await get("/method/", "text/markdown", "GET", { "If-None-Match": '"/method/"' });
+  const crossed = await get("/findings/", "text/markdown", "GET", { "If-None-Match": '"/findings/"' });
   assert.equal(crossed.status, 200);
-  assert.equal(await crossed.text(), "# method");
-  assert.equal(crossed.headers.get("ETag"), '"/method.md"');
+  assert.equal(await crossed.text(), "# findings");
+  assert.equal(crossed.headers.get("ETag"), '"/findings.md"');
   // Holding the Markdown's own ETag, it is a 304 that still says what it varies on.
-  const fresh = await get("/method/", "text/markdown", "GET", { "If-None-Match": '"/method.md"' });
+  const fresh = await get("/findings/", "text/markdown", "GET", { "If-None-Match": '"/findings.md"' });
   assert.equal(fresh.status, 304);
   assert.equal(fresh.headers.get("Vary"), "Accept");
   // HTML revalidates as before.
-  const html = await get("/method/", "text/html", "GET", { "If-None-Match": '"/method/"' });
+  const html = await get("/findings/", "text/html", "GET", { "If-None-Match": '"/findings/"' });
   assert.equal(html.status, 304);
 });
 
@@ -80,7 +80,7 @@ test("a page asked for as Markdown is its Markdown copy, with Vary: Accept", asy
   assert.equal(r.headers.get("Content-Type"), "text/markdown; charset=utf-8");
   assert.equal(r.headers.get("Vary"), "Accept");
   assert.equal(await r.text(), "# home");
-  assert.equal(await (await get("/method/", "text/markdown")).text(), "# method");
+  assert.equal(await (await get("/findings/", "text/markdown")).text(), "# findings");
 });
 
 test("a browser still gets HTML, with Vary: Accept", async () => {
@@ -121,19 +121,43 @@ test("assets that aren't pages pass through untouched", async () => {
 });
 
 test("a .md file says it is Markdown", async () => {
-  const r = await get("/method.md");
+  const r = await get("/findings.md");
   assert.equal(r.headers.get("Content-Type"), "text/markdown; charset=utf-8");
 });
 
 test("validators still answer for what isn't a page, however it's asked for", async () => {
-  for (const path of ["/fonts/a.woff2", "/method.md"]) {
+  for (const path of ["/fonts/a.woff2", "/findings.md"]) {
     const r = await get(path, "text/markdown, */*", "GET", { "If-None-Match": `"${path}"` });
     assert.equal(r.status, 304, path);
   }
 });
 
 test("a browser's 304 for a page still says Vary: Accept", async () => {
-  const r = await get("/method/", "text/html", "GET", { "If-None-Match": '"/method/"' });
+  const r = await get("/findings/", "text/html", "GET", { "If-None-Match": '"/findings/"' });
   assert.equal(r.status, 304);
   assert.equal(r.headers.get("Vary"), "Accept");
+});
+
+test("pages that moved to the docs answer a 301 there, as HTML or Markdown", async () => {
+  const moved = {
+    "/method/": "https://docs.mirag.ing/",
+    "/method": "https://docs.mirag.ing/",
+    "/method.md": "https://docs.mirag.ing/",
+    "/method/index.html": "https://docs.mirag.ing/",
+    "/environments/": "https://docs.mirag.ing/environments",
+    "/environments.md": "https://docs.mirag.ing/environments",
+    "/gateway/": "https://docs.mirag.ing/gateway",
+    "/gateway.md": "https://docs.mirag.ing/gateway",
+  };
+  for (const [path, to] of Object.entries(moved)) {
+    for (const accept of ["text/html", "text/markdown"]) {
+      const r = await get(path, accept);
+      assert.equal(r.status, 301, `${path} ${accept}`);
+      assert.equal(r.headers.get("Location"), to, path);
+    }
+  }
+});
+
+test("only the moved pages redirect", () => {
+  for (const path of ["/", "/findings/", "/start/", "/gateway-x/", "/method/x", "/constructor", "/__proto__"]) assert.equal(movedTo(path), undefined, path);
 });

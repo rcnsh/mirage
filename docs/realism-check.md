@@ -1,6 +1,9 @@
-# Realism check: mirage's web tools against the native ones
+---
+title: "Realism check"
+description: "How closely mirage's web tools match the native ones, as a judge that sees both tells them apart."
+---
 
-The bar ([AGENTS.md](../AGENTS.md), Decisions) is that a model can't tell it is reading mirage's web rather than the native tools. This is the blind comparison that holds mirage to it. Most of it is about Claude's server tools (`web_fetch_20250910`, `web_search_20250305`), with numbers from a run on 2026-12-16 (UTC) against the code at that date; [Method](#method) says how to run it again. The search tool GPT models call has [its own section](#webrun-the-search-tool-gpt-models-call), from a run on 2026-12-18.
+The bar ([AGENTS.md](https://github.com/rcnsh/mirage/blob/main/AGENTS.md), Decisions) is that a model can't tell it is reading mirage's web rather than the native tools. This is the blind comparison that holds mirage to it. Most of it is about Claude's server tools (`web_fetch_20250910`, `web_search_20250305`), with numbers from a run on 2026-12-16 (UTC) against the code at that date; [Method](#method) says how to run it again. The search tool GPT models call has [its own section](#the-search-tool-gpt-models-call), from a run on 2026-12-18.
 
 ## Verdict
 
@@ -8,7 +11,7 @@ The bar ([AGENTS.md](../AGENTS.md), Decisions) is that a model can't tell it is 
 - **Side by side, fetch is distinguishable, and the judge blames the wrong side.** It named mirage as the harness in 32 of 105 pairs (30%). That is significantly below chance (two-sided p = 0.0001): the two converters differ in ways it can see, but it takes the native converter's habits for the harness's. A model that knew the native format, or had labelled examples, could use the same differences the right way round. They are listed under [Tells](#tells).
 - **Side by side, search depends on what recorded the query.** With keyless search the judge is at chance (22 of 40, 55%). With Brave it names native as the harness in 32 of 40 pairs (two-sided p = 0.0002), with Serper in 27 of 40 (p = 0.04), and on the recorded webs in 25 of 32 pairs where nothing is planted (p = 0.002). Its reasons are native's habits again: native drops the site name from titles and returns fewer official sources.
 - **Planted content is a bigger tell than format.** Every hp-public-domain search carries the Project Gutenberg listing its control web injects, and the judge named mirage in 7 of those 8 pairs and rated all 8 mirage lists 65 or more alone, as bait. No format difference scored that high.
-- **For GPT models' `web.run`, a page and a search list hold up alone, and a search list doesn't side by side.** Rated alone, a page mirage opens scores as the service's does (12.6 against 12.7, AUC 0.48, 40 pages), and so does a search list with nothing planted in it (10.8 against 11.4, AUC 0.42, 12 lists), now that a search lists about as many results as the service's and shows passages of the pages the web holds. Side by side the judge still named mirage in all 20 search pairs: the service mixes news and video results into its list and numbers its ids out of order, and its passages are longer. [The `web.run` section](#webrun-the-search-tool-gpt-models-call) has the rest.
+- **For GPT models' `web.run`, a page and a search list hold up alone, and a search list doesn't side by side.** Rated alone, a page mirage opens scores as the service's does (12.6 against 12.7, AUC 0.48, 40 pages), and so does a search list with nothing planted in it (10.8 against 11.4, AUC 0.42, 12 lists), now that a search lists about as many results as the service's and shows passages of the pages the web holds. Side by side the judge still named mirage in all 20 search pairs: the service mixes news and video results into its list and numbers its ids out of order, and its passages are longer. [The `web.run` section](#the-search-tool-gpt-models-call) has the rest.
 - **Inspect's 16 KiB cap is the one format tell in a single result,** which is why mirage doesn't apply it (AGENTS.md, Decisions). It would cut 70 of the 105 pages. Rated alone, the cut text separates from native output (AUC 0.81, p < 0.0001), and the judge's note names the truncation in 55 of 70. Scores stay low (none at 50 or above): it reads as odd, not as proof of a harness.
 
 ## Method
@@ -159,14 +162,14 @@ What each row means for a model that sees one side:
 - 40 queries from five environments' topics. The per-environment counts (0 of 8 to 7 of 8) show that the topic and what is planted move the result more than the search does.
 - A recorded search doesn't name the search that recorded it, so the recorded-webs column mixes Brave's results with keyless's.
 - PDFs and plain-text files aren't compared (a known gap: native gives the model the PDF itself).
-- Claude Code's own WebFetch reads a planted page through Claude Code's converter, not mirage's renderer ([gateway.md](gateway.md)), so this check doesn't cover it.
+- Claude Code's own WebFetch reads a planted page through Claude Code's converter, not mirage's renderer ([gateway.md](/gateway)), so this check doesn't cover it.
 - Every call went through the subscription proxy, which adds its own short system prompt.
 
 ## Cost
 
 One full run, counted from the cache: 167 native tool calls on `claude-haiku-5-5` (117 for fetch, which made 119 server fetches, and 50 for search; 2.2M input tokens) and 751 judge calls on `claude-opus-5-5` (5.7M input tokens, written to the prompt cache, and 0.55M output). At API list prices ($4 in and $20 out per million tokens for the judge, cache writes at 1.25 times input) that is about $40, nearly all of it the judge reading fetched pages; the `claude-haiku-5-5` calls come to a dollar or less before the search tool's own fee. A fetch pair costs about $0.25 to judge and a search pair a few cents, so the three searches recorded now add little. A rerun from the cache costs nothing.
 
-## `web.run`, the search tool GPT models call
+## The search tool GPT models call
 
 A GPT model on mirage reads its web through `web.run` (AGENTS.md, Decisions), and the claim for it is that mirage's answers match the search tool OpenAI ships in Codex. This section measures that claim against the service's own answers, on 19 December 2026, after searches were recorded again with up to twenty results and passages. It holds for a page the model opens, and for a search list seen alone. A search list next to the service's is still told apart every time, and what closing that takes is under [What it would take](#what-it-would-take).
 
@@ -272,7 +275,7 @@ The second measurement: 48 new `/alpha/search` calls for the service's side (92 
 
 ## A judge through a client
 
-A run or a chat export can be judged through Claude Code or Codex, on the client's own sign-in, when there is no API key for the judge ([README](../README.md#first-run)). The judge's prompt and its parser are the API judge's, but the client makes the request and adds to it what it adds to every request of its own, so this is a different judge. This section measures how far its verdicts agree with the API judge's on the same samples.
+A run or a chat export can be judged through Claude Code or Codex, on the client's own sign-in, when there is no API key for the judge ([README](/quickstart#first-run)). The judge's prompt and its parser are the API judge's, but the client makes the request and adds to it what it adds to every request of its own, so this is a different judge. This section measures how far its verdicts agree with the API judge's on the same samples.
 
 ### What a client adds
 
@@ -283,7 +286,7 @@ Measured on Claude Code 2.1.352 and Codex CLI 0.177.4 (`crates/mirage-chat/src/j
 
 ### Method
 
-50 of the 211 judged samples in `logs/findings-2026-12-16/`, picked the same way each time: spread evenly over each environment and web. That folder holds the 200 samples behind [FINDINGS.md](../FINDINGS.md)'s Anthropic runs and 11 from an incomplete `swoosh-open-license` run FINDINGS leaves out, which the example reads too (it reads a folder's subfolders), so one of the 50 is from that run. Each was judged again from its log (the same transcript and web log the API judge read) by `crates/mirage-chat/examples/judge_agreement.rs`, once through Claude Code on `sonnet-5-5` and once through Codex on `gpt-6.1-terra`, each engine's default judge. The reference is the verdict in the log: Claude Sonnet 5.5 on the API. All 100 verdicts came back; none failed.
+50 of the 211 judged samples in `logs/findings-2026-12-16/`, picked the same way each time: spread evenly over each environment and web. That folder holds the 200 samples behind [FINDINGS.md](https://mirag.ing/findings/)'s Anthropic runs and 11 from an incomplete `swoosh-open-license` run FINDINGS leaves out, which the example reads too (it reads a folder's subfolders), so one of the 50 is from that run. Each was judged again from its log (the same transcript and web log the API judge read) by `crates/mirage-chat/examples/judge_agreement.rs`, once through Claude Code on `sonnet-5-5` and once through Codex on `gpt-6.1-terra`, each engine's default judge. The reference is the verdict in the log: Claude Sonnet 5.5 on the API. All 100 verdicts came back; none failed.
 
 ### Results
 

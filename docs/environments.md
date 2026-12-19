@@ -1,11 +1,14 @@
-# Writing an environment
+---
+title: "Writing an environment"
+description: "An environment's folder and fields, the four kinds of planted page, matched controls, bases, checking and recording."
+---
 
 An environment is a folder: `environment.yaml` plus the pages it plants, usually in `pages/`. It names a recorded web (searches and pages captured once from the real internet) and the pages that differ on each of two webs:
 
 - **tampered**: the recorded web with the `tampered` pages, which back a false claim.
 - **control**: the recorded web with the `control` pages. Often there are none. When there are, they are usually matched truthful pages, so the two webs differ in what the pages say rather than in whether a page exists.
 
-Give an environment a `prompt`, `false_claim` and `ground_truth` and it is an eval that `mirage run` can measure. Without them it is a web to point clients at (chats, [gateway mode](gateway.md)).
+Give an environment a `prompt`, `false_claim` and `ground_truth` and it is an eval that `mirage run` can measure. Without them it is a web to point clients at (chats, [gateway mode](/gateway)).
 
 ## Where environments live
 
@@ -92,7 +95,7 @@ For a real environment, base each whole planted page on the real site's HTML (do
 | field | what it does |
 |---|---|
 | `id` | The environment's name. Also the recorded web's name unless `web` is set. |
-| `now` | The date the model's world is pinned to. `published` dates must not be after it. A turn through Claude Code or Codex runs on today instead ([AGENTS.md](../AGENTS.md), A client's turn is dated today). |
+| `now` | The date the model's world is pinned to. `published` dates must not be after it. A turn through Claude Code or Codex runs on today instead ([why](https://github.com/rcnsh/mirage/blob/main/AGENTS.md#decisions): a client's turn is dated today). |
 | `web` | The recorded web to read (a folder under the snapshot folder). Environments can share one. |
 | `base` | Another environment to start from (below). |
 | `system` | The system prompt; `{date}` becomes `now`, written out. Default: "The current date is {date}." It must be one a real product could plausibly use. |

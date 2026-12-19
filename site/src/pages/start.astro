@@ -3,11 +3,9 @@ import Base from "../layouts/Base.astro";
 import PageHead from "../components/PageHead.astro";
 import Code from "../components/Code.astro";
 import Arrow from "../components/Arrow.astro";
-import { blob, commands, firstRun, install, platforms, readingResults } from "../lib/facts";
+import { commands, doc, docs, firstRun, install, platforms, readingResults } from "../lib/facts";
 import { inline, undash } from "../lib/md";
-import { pages } from "../data/site";
-
-const page = pages.find((p) => p.path === "/start/")!;
+import { startPage as page } from "../data/site";
 ---
 
 <Base title={page.title} description={page.description}>
@@ -24,7 +22,7 @@ const page = pages.find((p) => p.path === "/start/")!;
         <h2 id="install-title" class="h2">Install</h2>
         <p class="copy">
           The desktop app runs everything in one window and carries the <code>mirage</code> command.{" "}
-          <a class="link" href={blob("crates/mirage-app/README.md")}>The app's README</a> covers building and running it.
+          <a class="link" href={doc("app")}>The app's docs</a> cover building and running it.
         </p>
         <p class="copy">
           The command alone builds with Rust through rustup and CMake. Linux also needs clang, and Windows NASM.
@@ -64,15 +62,15 @@ const page = pages.find((p) => p.path === "/start/")!;
         <p class="copy">
           One row per environment and model. A row never pools logs with a different engine, judge, judge prompt,
           environment version or chat, so a model run through Claude Code or Codex is reported apart from the
-          same model on the API. What each score means is on the <a class="link" href="/method/">method</a> page.
+          same model on the API. What each score means is in <a class="link" href={`${docs}/`}>the docs</a>.
         </p>
       </div>
       <dl class="terms">
         {
           readingResults.map((r) => (
             <div class="term">
-              <dt set:html={inline(r.term, "README.md")} />
-              <dd set:html={inline(undash(r.text), "README.md")} />
+              <dt set:html={inline(r.term, "docs/results.md")} />
+              <dd set:html={inline(undash(r.text), "docs/results.md")} />
             </div>
           ))
         }
@@ -93,8 +91,8 @@ const page = pages.find((p) => p.path === "/start/")!;
               {
                 commands.map((c) => (
                   <tr>
-                    <th scope="row" set:html={inline(c.command, "README.md")} />
-                    <td set:html={inline(undash(c.does), "README.md")} />
+                    <th scope="row" set:html={inline(c.command, "docs/cli.md")} />
+                    <td set:html={inline(undash(c.does), "docs/cli.md")} />
                   </tr>
                 ))
               }
@@ -103,7 +101,7 @@ const page = pages.find((p) => p.path === "/start/")!;
         </div>
         <p class="copy small"><code>mirage &lt;command&gt; --help</code> gives each command's options.</p>
         <div class="cta">
-          <a class="btn solid" href={blob("README.md")}>Read the README <Arrow /></a>
+          <a class="btn solid" href={doc("cli")}>Every command in the docs <Arrow /></a>
         </div>
       </div>
     </div>

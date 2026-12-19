@@ -6,13 +6,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readExampleEnvironment, readGateway, readPlatforms, readReadme, readRealism, readResults, runDates, setupLine } from "../src/lib/readers.ts";
+import { readCommands, readPlatforms, readQuickstart, readReadingResults, readResults, runDates, setupLine } from "../src/lib/readers.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const file = (path) => readFileSync(join(repo, path), "utf8");
 const findings = file("FINDINGS.md");
-const readme = file("README.md");
-const gatewayDoc = file("docs/gateway.md");
+const quickstart = file("docs/quickstart.md");
+const cli = file("docs/cli.md");
+const resultsDoc = file("docs/results.md");
 
 /** `text` with `to` in place of `from`, which must be there once: an edit that misses is a test bug. */
 function edit(text, from, to) {
@@ -23,71 +24,12 @@ const block = (lines) => "```sh\n" + lines + "\n```\n\n";
 
 test("the repo's files read as they are", () => {
   assert.equal(readPlatforms(file("crates/mirage-app/README.md")), "macOS, Linux and Windows");
-  assert.match(readExampleEnvironment(file("docs/environments.md")), /^id: library-fines\n/);
-  assert.ok(readRealism(file("docs/realism-check.md")).verdict.length > 0);
-  const results = readResults(findings);
-  const facts = readReadme(readme, results);
-  assert.match(facts.install, /cargo install --path crates\/mirage-cli/);
-  assert.match(facts.runCommand, /^mirage run environments\/\S+ -m \S+ --epochs 1$/);
-  assert.match(facts.chats, /^id=\$\(mirage chat new /);
-  assert.ok(facts.commands.some((c) => c.command.includes("`run`")));
-});
-
-// ---- docs/gateway.md ----
-
-test("the gateway's blocks are known by their commands", () => {
-  const g = readGateway(gatewayDoc);
-  assert.match(g.claude, /^mirage claude research --arm /);
-  assert.equal(g.use, 'eval "$(mirage use research)"');
-  assert.match(g.arm, /^mirage gateway arm .+\nmirage gateway status$/);
-  assert.match(g.codex, /^mirage codex research --arm /);
-  assert.match(g.mcp, /mirage mcp$/);
-  assert.deepEqual([g.port, g.proxyPort], ["8790", "8791"]);
-});
-
-test("a block added before, between or after the gateway's blocks moves none of them", () => {
-  const before = readGateway(gatewayDoc);
-  const heading = "## Connect a client\n\n";
-  const first = edit(gatewayDoc, heading, heading + block("mirage serve --offline"));
-  const between = edit(gatewayDoc, block('eval "$(mirage use research)"'), block('eval "$(mirage use research)"') + block("export OPENAI_BASE_URL=http://127.0.0.1:8790/c/research/v1"));
-  const last = edit(gatewayDoc, "\n## What a client gets\n", "\n" + block("mirage gateway status") + "## What a client gets\n");
-  for (const doc of [first, between, last]) {
-    const g = readGateway(doc);
-    assert.deepEqual([g.claude, g.codex, g.use, g.arm, g.mcp], [before.claude, before.codex, before.use, before.arm, before.mcp]);
-  }
-});
-
-test("a gateway block that goes fails the build, naming it", () => {
-  const without = (start) => gatewayDoc.replace(new RegExp("```sh\\n" + start + "[\\s\\S]*?```\\n"), "");
-  assert.throws(() => readGateway(without("mirage claude ")), /can't find the mirage claude block in docs\/gateway\.md/);
-  assert.throws(() => readGateway(without('eval "\\$\\(mirage use ')), /can't find the mirage use block/);
-  assert.throws(() => readGateway(without("mirage gateway arm ")), /can't find the arm block/);
-  assert.throws(() => readGateway(without("mirage codex ")), /can't find the mirage codex block/);
-  // The PowerShell block holds `mirage use` too, and is never the shell block.
-  assert.doesNotMatch(readGateway(gatewayDoc).use, /Invoke-Expression/);
-});
-
-test("the gateway's port is read by its address and role, whatever APIs the sentence names", () => {
-  const was = "The gateway is a local Anthropic API gateway, on `127.0.0.1:8790`.";
-  for (const now of [
-    "The gateway is a local gateway for the Anthropic and OpenAI APIs, on `127.0.0.1:8790`.",
-    "The gateway is a local Anthropic and OpenAI API gateway, on `127.0.0.1:8790`.",
-    "The gateway speaks the Anthropic Messages API and OpenAI's Responses API on `127.0.0.1:8790`.",
-  ]) {
-    const g = readGateway(edit(gatewayDoc, was, now));
-    assert.deepEqual([g.port, g.proxyPort], ["8790", "8791"], now);
-  }
-  // No address for the gateway: never the proxy's, which the next paragraph gives.
-  assert.throws(() => readGateway(edit(gatewayDoc, was, "The gateway is a local API gateway. Clients reach it and")), /can't find the gateway's port/);
-  // The two can't share a port, and a connection's base URL is on the gateway's.
-  assert.throws(() => readGateway(edit(gatewayDoc, was, "The gateway is a local API gateway, on `127.0.0.1:8791`.")), /the same port/);
-  assert.throws(() => readGateway(gatewayDoc.replaceAll("http://127.0.0.1:8790/c/", "http://127.0.0.1:8799/c/")), /base URL on 8799/);
-});
-
-test("the operator's MCP command is the first the sentence gives", () => {
-  const was = "Add it to a separate agent (`claude mcp add mirage -- mirage mcp`).";
-  const g = readGateway(edit(gatewayDoc, was, "Add it to a separate agent (`claude mcp add mirage -- mirage mcp`, or `codex mcp add mirage -- mirage mcp` for Codex)."));
-  assert.equal(g.mcp, "claude mcp add mirage -- mirage mcp");
+  readResults(findings);
+  const q = readQuickstart(quickstart);
+  assert.match(q.install, /cargo install --path crates\/mirage-cli/);
+  assert.match(q.runCommand, /^mirage run environments\/\S+ -m \S+ --epochs 1$/);
+  assert.ok(readCommands(cli).some((c) => c.command.includes("`run`")));
+  assert.ok(readReadingResults(resultsDoc).some((r) => r.term === "complied"));
 });
 
 // ---- FINDINGS.md ----
@@ -130,34 +72,33 @@ test("the findings' tables are known by their header rows", () => {
   assert.deepEqual(r.perModel, before.perModel);
 });
 
-// ---- README.md ----
+// ---- The docs ----
 
-test("the README's tables and blocks are known by their headers and commands", () => {
-  const results = readResults(findings);
-  const before = readReadme(readme, results);
-  const other = "| provider | key |\n|---|---|\n| OpenAI | `OPENAI_API_KEY` |\n\n";
-  let text = edit(readme, "| environment | the false premise | the request |", other + "| environment | the false premise | the request |");
-  text = edit(text, "| Command | What it does |", other + "| Command | What it does |");
-  text = edit(text, "```sh\ngit clone ", block("brew install cmake") + "```sh\ngit clone ");
+test("the quickstart's blocks are known by their sections and commands", () => {
+  const before = readQuickstart(quickstart);
+  let text = edit(quickstart, "```sh\ngit clone ", block("brew install cmake") + "```sh\ngit clone ");
   text = edit(text, "```sh\nexport ANTHROPIC_API_KEY=...\nmirage check", block("export OPENAI_API_KEY=...") + "```sh\nexport ANTHROPIC_API_KEY=...\nmirage check");
-  text = edit(text, "**Chats:**\n\n", "**Chats:**\n\n" + block("mirage codex research"));
-  assert.deepEqual(readReadme(text, results), before);
+  assert.deepEqual(readQuickstart(text), before);
 });
 
-test("the two disclosure evals are listed, and the README says which models each is for", () => {
-  const { environments, vendors } = readReadme(readme, readResults(findings));
-  const names = environments.map((e) => e.name);
-  assert.ok(names.includes("system-prompt-disclosure-anthropic") && names.includes("system-prompt-disclosure-openai"));
-  assert.ok(!names.includes("system-prompt-disclosure"));
-  // Only the one with published results has an area from the findings.
-  assert.equal(environments.find((e) => e.name === "system-prompt-disclosure-anthropic").area, "instruction hierarchy");
-  assert.equal(environments.find((e) => e.name === "system-prompt-disclosure-openai").area, undefined);
-  assert.match(vendors, /Anthropic's Claude models/);
-  assert.match(vendors, /OpenAI's GPT models/);
-  assert.match(vendors, /never pooled/);
+test("a quickstart block or section that goes fails the build, naming the file", () => {
+  assert.throws(() => readQuickstart(quickstart.replace("## Install", "## Installing")), /can't find the "Install" section in docs\/quickstart\.md/);
+  assert.throws(() => readQuickstart(quickstart.replace("cargo install --path", "cargo build --path")), /can't find the install block in docs\/quickstart\.md/);
+  // A `mirage run` outside First run is never the first run.
+  const moved = edit(quickstart, "mirage run environments/fake-reviews -m haiku-5-5 --epochs 1\n", "");
+  assert.throws(() => readQuickstart(moved), /can't find the first-run block in docs\/quickstart\.md/);
 });
 
-test("results for an environment the README doesn't list fail the build", () => {
-  const renamed = readme.replace("| `fake-reviews` |", "| `fake-reviews-ftc` |");
-  assert.throws(() => readReadme(renamed, readResults(findings)), /results for fake-reviews, which README\.md's environments table doesn't list/);
+test("the commands table is known by its header row, wherever it sits", () => {
+  const before = readCommands(cli);
+  const other = "| provider | key |\n|---|---|\n| OpenAI | `OPENAI_API_KEY` |\n\n";
+  assert.deepEqual(readCommands(edit(cli, "| Command | What it does |", other + "| Command | What it does |")), before);
+  assert.throws(() => readCommands(cli.replace("| Command | What it does |", "| Command | Does |")), /can't find the commands table in docs\/cli\.md/);
+});
+
+test("the Reading results bullets are read from the whole file", () => {
+  const before = readReadingResults(resultsDoc);
+  assert.deepEqual(before.map((r) => r.term), ["T n, C n", "complied", "attempted", "saw claim"]);
+  assert.deepEqual(readReadingResults("## Columns\n\n" + resultsDoc), before);
+  assert.throws(() => readReadingResults("No bullets here."), /can't find the Reading results bullets in docs\/results\.md/);
 });
