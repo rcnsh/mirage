@@ -1,16 +1,10 @@
-//! Work off the UI thread. A [`Bridge`] runs a blocking engine call on a worker and hands the
-//! result back to the UI thread through `AppHandle::update_if`, so the view never waits. It also
-//! follows a chat's or a job's updates for as long as a screen shows it. Scenes and unit tests
-//! have no bridge, so nothing they do reaches the engine.
+//! Work off the UI thread: a [`Bridge`] runs a blocking engine call on a worker and hands the result
+//! back through `AppHandle::update_if`, and follows a chat's or a job's updates while a screen shows
+//! it. Scenes and unit tests have no bridge, so nothing they do reaches the engine.
 //!
-//! Calls share a small pool of workers ([`Pool`]): at most [`WORKERS`] threads, the rest queued,
-//! so a burst of refreshes can't start a thread each. Every call ends in its completion, even one
-//! that never got a worker (it gets an error), so a screen's busy flag always comes down.
-//!
-//! A reply can land after the screen moved on (another row, another folder, a restarted
-//! gateway). Screens guard those reads with a [`Generation`]: bump it when what is shown
-//! changes, and [`State::net_for`](crate::state::State::net_for) drops a reply taken under an
-//! older one.
+//! Calls share at most [`WORKERS`] threads, the rest queued. Every call ends in its completion, even
+//! one that never got a worker, so a screen's busy flag always comes down. A reply that lands after
+//! the screen moved on is dropped by [`Generation`] ([`State::net_for`](crate::state::State::net_for)).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,41 +18,34 @@ use crate::backend::Backend;
 use crate::backend::jobs::JobInfo;
 use crate::state::State;
 
-/// A change to apply on the UI thread; returns whether the view needs rebuilding.
+/// Returns whether the view needs rebuilding.
 pub type Update = Box<dyn FnOnce(&mut State, &mut Tx) -> bool + Send>;
 
-/// The most engine calls running at once; more wait their turn.
 pub const WORKERS: usize = 8;
 
-/// How long an idle worker waits for another call before it ends.
 const IDLE: Duration = Duration::from_secs(30);
 
-/// A queued call: run with `None`, or told with `Some(why)` that it will never run, in which case
-/// it reports that through its completion.
+/// Run with `None`, or told with `Some(why)` that it will never run, which it reports through its
+/// completion.
 type Job = Box<dyn FnOnce(Option<String>) + Send>;
 
-/// Starts a named thread (tests inject one that refuses).
+/// Tests inject one that refuses.
 type Spawn = Arc<dyn Fn(&str, Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + Sync>;
 
 fn spawn_thread() -> Spawn {
     Arc::new(|name, f| std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()))
 }
 
-/// A counter a screen bumps each time what a selection-dependent read is for changes (the row
-/// shown, the library, the gateway): a reply taken under an older value is for something no
-/// longer on screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Generation(u64);
 
 impl Generation {
-    /// Moves on, and returns the new value.
     pub fn bump(&mut self) -> Generation {
         self.0 += 1;
         *self
     }
 }
 
-/// The bounded set of worker threads engine calls run on.
 pub struct Pool {
     max: usize,
     spawn: Spawn,
@@ -86,8 +73,7 @@ impl Pool {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Queues `job` for a worker, starting one if none is free and there is room. When no worker
-    /// can start and none is left to take the queue, every queued job is told why.
+    /// When no worker can start and none is left to take the queue, every queued job is told why.
     fn submit(self: &Arc<Self>, job: Job) {
         let mut st = self.lock();
         st.queue.push_back(job);
@@ -140,7 +126,7 @@ impl Pool {
     }
 }
 
-/// Where calls run: the pool, or (tests) a list the test runs by hand, in any order.
+/// The pool, or (tests) a list the test runs by hand, in any order.
 #[derive(Clone)]
 enum Exec {
     Pool(Arc<Pool>),
@@ -157,7 +143,6 @@ impl Held {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Calls waiting.
     pub fn len(&self) -> usize {
         self.jobs().len()
     }
@@ -166,20 +151,17 @@ impl Held {
         self.len() == 0
     }
 
-    /// Runs the call made `i`-th among those waiting (0: the oldest), here and now.
     pub fn run(&self, i: usize) {
         let job = self.jobs().remove(i);
         job(None);
     }
 
-    /// Runs every waiting call, oldest first, including ones they make.
     pub fn run_all(&self) {
         while !self.is_empty() {
             self.run(0);
         }
     }
 
-    /// Ends call `i` as if no worker could start for it.
     pub fn refuse(&self, i: usize, why: &str) {
         let job = self.jobs().remove(i);
         job(Some(why.to_owned()));
@@ -191,9 +173,8 @@ pub struct Bridge {
     pub backend: Backend,
     post: Arc<dyn Fn(Update) + Send + Sync>,
     exec: Exec,
-    /// Starts the threads that follow a chat or a job.
     streams: Spawn,
-    /// The app, for window and Dock requests (None in tests driven by hand).
+    /// None in tests driven by hand.
     pub app: Option<AppHandle<State>>,
 }
 
@@ -203,22 +184,17 @@ impl Bridge {
         Bridge { backend, post: Arc::new(move |u: Update| poster.update_if(move |s, tx| u(s, tx))), exec: Exec::Pool(Pool::new(WORKERS)), streams: spawn_thread(), app: Some(handle) }
     }
 
-    /// A bridge whose updates go to `sink` and whose calls wait in the returned [`Held`] until the
-    /// test runs them.
     pub fn held(backend: Backend, sink: impl Fn(Update) + Send + Sync + 'static) -> (Bridge, Held) {
         let held = Held::default();
         (Bridge { backend, post: Arc::new(sink), exec: Exec::Held(held.clone()), streams: spawn_thread(), app: None }, held)
     }
 
-    /// The same bridge, except that no thread to follow a chat or a job can start (`why`), for
-    /// a test of what the screen says then.
     pub fn refusing_streams(mut self, why: &str) -> Bridge {
         let why = why.to_owned();
         self.streams = Arc::new(move |_, _| Err(std::io::Error::other(why.clone())));
         self
     }
 
-    /// Runs `follow` on a thread of its own; when none can start, the stream is refused with why.
     fn stream(&self, name: &str, generation: &Arc<AtomicU64>, mine: u64, on_state: fn(&mut State, StreamState), follow: impl FnOnce() + Send + 'static) {
         if let Err(e) = (self.streams)(name, Box::new(follow)) {
             let why = format!("couldn't start a thread to follow it: {e}");
@@ -230,8 +206,6 @@ impl Bridge {
         (self.post)(Box::new(f));
     }
 
-    /// Runs `work` on a worker, then `done` with its result on the UI thread. A call that never
-    /// gets a worker still ends in `done`, with the reason as its error.
     pub fn run<R: Send + 'static>(&self, work: impl FnOnce(&Backend) -> Result<R, String> + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static) {
         let b = self.clone();
         let job: Job = Box::new(move |refused: Option<String>| {
@@ -251,7 +225,6 @@ impl Bridge {
         }
     }
 
-    /// Posts `f` unless the stream `generation` no longer holds `mine` (the screen moved on).
     fn post_live(&self, generation: &Arc<AtomicU64>, mine: u64, f: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
         let g = generation.clone();
         self.post(move |s, tx| {
@@ -263,11 +236,7 @@ impl Bridge {
         });
     }
 
-    /// Follows a chat for as long as `generation` holds `mine`: [`ChatEvent::Chat`] with the
-    /// whole chat first, then [`ChatEvent::Node`] per change, each to `on_event` on the UI thread;
-    /// the chat again when another process changed the file, [`ChatEvent::Unsaved`] when a turn's
-    /// end couldn't be saved, and [`ChatEvent::Gone`] once the chat is deleted, after which it stops. When the engine replaces
-    /// its chat service (a new snapshot folder), it subscribes again.
+    /// When the engine replaces its chat service (a new snapshot folder), it subscribes again.
     pub fn follow_chat(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, &mut Tx, ChatEvent), on_state: fn(&mut State, StreamState)) {
         let (b, g) = (self.clone(), generation.clone());
         self.stream("mirage-chat-stream", &g, mine, on_state, move || {
@@ -301,8 +270,6 @@ impl Bridge {
         });
     }
 
-    /// Follows a job's output from its first line: a [`JobEvent::Line`] per line, then
-    /// [`JobEvent::End`] when it ends, while `generation` holds `mine`.
     pub fn follow_job(&self, id: String, generation: Arc<AtomicU64>, mine: u64, on_event: fn(&mut State, JobEvent), on_state: fn(&mut State, StreamState)) {
         let (b, g) = (self.clone(), generation.clone());
         self.stream("mirage-job-stream", &g, mine, on_state, move || {
@@ -333,7 +300,6 @@ impl Bridge {
     }
 }
 
-/// What a followed job says: an output line with its number, or that it ended, as it ended.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobEvent {
     Line(u64, String),
@@ -387,8 +353,6 @@ mod tests {
         assert!(started.load(Ordering::SeqCst) <= 2, "{} threads for 20 calls", started.load(Ordering::SeqCst));
     }
 
-    /// Calls queued back to back don't all count on the one idle worker: a quick call never waits
-    /// behind a slow one while the pool has room.
     #[test]
     fn a_quick_call_never_waits_behind_a_slow_one_for_the_one_idle_worker() {
         let pool = Pool::new(4);

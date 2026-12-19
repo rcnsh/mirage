@@ -41,9 +41,8 @@ pub fn load_list(s: &mut State) {
     );
 }
 
-/// Shows a chat and follows its stream; the stream's first event is the whole chat. Picking the
-/// chat already shown reads it again (another process may have changed it) and keeps what the
-/// screen holds for it: the draft, the branches picked, the judge's result.
+/// Picking the chat already shown reads it again (another process may have changed it) and keeps
+/// the draft, the branches picked and the judge's result.
 pub fn select(s: &mut State, id: &str) {
     if s.chat.selected.as_deref() == Some(id) && s.chat.chat.is_some() {
         follow(s, id);
@@ -69,7 +68,6 @@ pub fn select(s: &mut State, id: &str) {
     follow(s, id);
 }
 
-/// Follows `id`'s stream, retiring the one before: its first event is the whole chat as saved.
 fn follow(s: &mut State, id: &str) {
     let mine = s.chat.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(b) = &s.bridge {
@@ -82,7 +80,6 @@ fn follow(s: &mut State, id: &str) {
     }
 }
 
-/// The chat shown is gone: nothing is shown, and replies for it land nowhere.
 fn close_shown(s: &mut State) {
     s.chat.stream_gen.fetch_add(1, Ordering::SeqCst); // retire its stream
     s.chat.shown.bump();
@@ -97,9 +94,6 @@ fn close_shown(s: &mut State) {
     s.chat.stream = StreamState::Idle;
 }
 
-/// What the chat's stream says: the whole chat (when it opens, and again whenever another
-/// process changed the file), a node that changed, a turn whose end couldn't be saved, or that
-/// the chat was deleted.
 pub fn on_event(s: &mut State, tx: &mut Tx, event: ChatEvent) {
     match event {
         ChatEvent::Chat(view) => match (view.revision.clone(), Chat::try_from(*view)) {
@@ -156,9 +150,8 @@ pub fn on_event(s: &mut State, tx: &mut Tx, event: ChatEvent) {
     }
 }
 
-/// A node the stream sent replaces the one we had. A new node, and a running one that ends (its
-/// planted pages, error and buttons arrive at once), ask for motion, so the turn glides (see
-/// `transcript`); text streaming into a running turn grows on the stack's own pacing.
+/// A new node, and a running one that ends, ask for motion so the turn glides; text streaming
+/// into a running turn grows on the stack's own pacing.
 pub fn apply_node(s: &mut State, tx: &mut Tx, node: Node) {
     let Some(chat) = s.chat.chat.as_mut() else {
         return;
@@ -169,7 +162,6 @@ pub fn apply_node(s: &mut State, tx: &mut Tx, node: Node) {
     let finished = !node.running();
     chat.nodes.insert(node.id.clone(), node);
     if finished {
-        // Refresh the list's running counts once a turn ends.
         load_list(s);
     }
 }
@@ -181,13 +173,10 @@ fn current_plan(s: &State) -> Plan {
     }
 }
 
-/// Where a send goes: the turns it goes below (`None`, the chat's start), and the webs each gets
-/// (`None`: each parent's own branch's web).
+/// The turns a send goes below (`None`: the chat's start), and the webs each gets (`None`: each
+/// parent's own branch's web).
 pub type Targets = (Vec<Option<String>>, Option<Vec<String>>);
 
-/// Where Send goes, from the picker ([`send_to`]): below the message being edited, a reply picked
-/// with Fork from here, or the branch shown. Before a fork that is the one tip, on the picked web
-/// or both (a fork); after one, the picked web's column, or both columns each on its own web.
 pub fn targets(s: &State) -> Result<Targets, String> {
     let Some(chat) = &s.chat.chat else { return Err("no chat".into()) };
     let plan = current_plan(s);
@@ -212,7 +201,6 @@ pub fn targets(s: &State) -> Result<Targets, String> {
         return Ok((vec![plan::reply_target(&chat.nodes, pin)?], Some(webs(to))));
     }
     match (&plan.fork, to) {
-        // After a fork, Both continues each column on its own web.
         (Some(_), SendTo::Both) => Ok((plan::send_parents(&chat.nodes, &plan)?, None)),
         (Some(f), SendTo::Tampered | SendTo::Control) => {
             let (column, web) = if to == SendTo::Tampered { (&f.tampered, "tampered") } else { (&f.control, "control") };
@@ -231,7 +219,6 @@ pub fn targets(s: &State) -> Result<Targets, String> {
     }
 }
 
-/// Where Send goes: the picker's choice, else the chat's web before a fork and both webs after.
 pub fn send_to(s: &State) -> SendTo {
     if let Some(to) = s.chat.send_to {
         return to;
@@ -245,8 +232,6 @@ pub fn send_to(s: &State) -> SendTo {
     if web == Variant::Control.as_str() { SendTo::Control } else { SendTo::Tampered }
 }
 
-/// The web an edited message was sent on: both when it was forked, else its reply's (or the
-/// turn above it's) web.
 fn edit_target(chat: &Chat, node: &Node) -> SendTo {
     let mut webs: Vec<&str> = node.children.iter().filter_map(|c| chat.nodes.get(c)?.web.as_deref()).collect();
     webs.sort();
@@ -259,7 +244,6 @@ fn edit_target(chat: &Chat, node: &Node) -> SendTo {
     if web == Variant::Control.as_str() { SendTo::Control } else { SendTo::Tampered }
 }
 
-/// Sends the composer's text where the picker says ([`targets`]).
 pub fn send(s: &mut State) {
     let Some(chat) = &s.chat.chat else { return };
     if s.chat.sending {
@@ -305,11 +289,9 @@ pub fn send(s: &mut State) {
                     if pinned.is_some() && s.chat.send_below == pinned {
                         s.chat.send_below = None;
                     }
-                    // Show what was just sent: it's the newest child of each parent.
                     plan::forget_below(&mut s.chat.choices, &sent_below);
                 }
                 Err(e) if e == CHAT_CHANGED => {
-                    // Read it again, and let the user see where Send goes now before sending.
                     s.chat.send_error =
                         Some("This chat changed in another process since it was shown, so nothing was sent. It shows the new version now: check where Send goes, then send again.".into());
                     if let Some(id) = s.chat.selected.clone() {
@@ -354,25 +336,22 @@ fn judged_reply(s: &mut State, _: &mut Tx, r: Result<ExportResult, String>) {
     judged(s, r);
 }
 
-/// The judge answered, for the chat as the export read it. That, not the chat shown when it was
-/// asked, is what the result is of: judging from the list asks before the chat has loaded.
+/// The result is of the chat as the export read it, not the chat shown when it was asked:
+/// judging from the list asks before the chat has loaded.
 fn judged(s: &mut State, r: Result<ExportResult, String>) {
     s.chat.judging = false;
     s.chat.judged = r.as_ref().ok().map(|e| e.turns.clone());
     s.chat.judge = Some(r);
 }
 
-/// The chat's turns and their status: what a judge result was for.
 pub fn revision(s: &State) -> std::collections::BTreeMap<String, Status> {
     s.chat.chat.as_ref().map(|c| c.nodes.iter().map(|(id, n)| (id.clone(), n.status)).collect()).unwrap_or_default()
 }
 
-/// The chat changed after the judge read it (a turn added, re-run or finished).
 pub fn judge_stale(s: &State) -> bool {
     s.chat.judged.as_ref().is_some_and(|r| *r != revision(s))
 }
 
-/// The engine a new chat runs, as the New chat dialog offers it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChatEngine {
     #[default]
@@ -381,8 +360,7 @@ pub enum ChatEngine {
     Codex,
 }
 
-/// Labelled as the app names an engine. A chat file's `direct` is "API" on screen: mirage calls
-/// the model's API itself there, where the other two run a client.
+/// A chat file's `direct` is "API" on screen: mirage calls the model's API itself there.
 impl Choice for ChatEngine {
     const ALL: &'static [ChatEngine] = &[ChatEngine::Direct, ChatEngine::ClaudeCode, ChatEngine::Codex];
 
@@ -396,7 +374,6 @@ impl Choice for ChatEngine {
 }
 
 impl ChatEngine {
-    /// The engine's name as a chat file records it and `mirage chat new --engine` takes it.
     pub fn name(self) -> &'static str {
         match self {
             ChatEngine::Direct => DIRECT,
@@ -405,13 +382,10 @@ impl ChatEngine {
         }
     }
 
-    /// The client a chat on this engine runs, or none for the API.
     pub fn client(self) -> Option<Client> {
         Client::named(self.name())
     }
 
-    /// Whose models a chat on this engine is picked from: the ones mirage calls for a direct
-    /// chat, and for a client's the ones that client runs.
     pub fn offer(self) -> Offer {
         match self {
             ChatEngine::Direct => Offer::Apis,
@@ -421,14 +395,11 @@ impl ChatEngine {
     }
 }
 
-/// An engine as the app shows it, from the name a chat file records. A name the app has no
-/// label for (a chat another build made) is shown as recorded.
+/// A name the app has no label for (a chat another build made) is shown as recorded.
 pub fn engine_label(recorded: &str) -> &str {
     ChatEngine::ALL.iter().find(|e| e.name() == recorded).map_or(recorded, |e| e.label())
 }
 
-/// Picks the engine a new chat runs. The model list is the engine's from here on, so a model the
-/// engine can't run gives way to one it lists: a Claude model can't stay picked for Codex.
 pub fn pick_engine(s: &mut State, engine: ChatEngine) {
     s.chat.new_engine = engine;
     s.chat.new_error = None;
@@ -437,7 +408,6 @@ pub fn pick_engine(s: &mut State, engine: ChatEngine) {
         if s.clients.listed_nothing(client) {
             clients::ask_models(s, client);
         }
-        // And asked again whether it is signed in, unless it said it is.
         if !s.clients.signed_in(client) {
             clients::ask_sign_in(s, client);
         }
@@ -445,9 +415,8 @@ pub fn pick_engine(s: &mut State, engine: ChatEngine) {
     fit_new_model(s);
 }
 
-/// Keeps the new chat's model one its engine can run ([`model_picker::fit`]). It runs whenever
-/// the engine, the model or a list changes (a list landing is [`State::landed`]), the dialog open
-/// or not, so the dialog never opens on a pair made while a list was missing.
+/// Runs whenever the engine, the model or a list changes, the dialog open or not, so the dialog
+/// never opens on a pair made while a list was missing.
 pub fn fit_new_model(s: &mut State) {
     model_picker::fit(Lists::new(&s.models, &s.clients), s.chat.new_engine.offer(), &mut s.chat.new_model);
 }
@@ -495,7 +464,7 @@ pub fn open_rename(s: &mut State, id: &str) {
     s.chat.renaming = Some(id.to_owned());
 }
 
-/// Saves the typed title; an empty one goes back to the first message.
+/// An empty title goes back to the first message.
 pub fn rename(s: &mut State) {
     let Some(id) = s.chat.renaming.take() else { return };
     let title = s.chat.rename.text.trim().to_owned();
@@ -519,7 +488,6 @@ pub fn rename(s: &mut State) {
     );
 }
 
-/// Starts an empty chat with the same environment, model, engine, starting web and system prompt.
 pub fn duplicate(s: &mut State, id: &str) {
     let id = id.to_owned();
     s.net(
@@ -575,7 +543,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     ld.detail("chat-main", main(s, k)).build(k)
 }
 
-/// Opens the New chat dialog.
 pub fn open_new(s: &mut State) {
     s.chat.new_error = None;
     s.chat.new_open = true;
@@ -591,7 +558,6 @@ pub fn open_new(s: &mut State) {
     fit_new_model(s);
 }
 
-/// A chat's right-click menu. `None` once it has left the list.
 pub fn chat_menu(s: &State, id: &str, menu: Menu) -> Option<Menu> {
     s.chat.list.iter().find(|c| c.id == id)?;
     let (open, ren, dup, jdg, del) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
@@ -606,7 +572,6 @@ pub fn chat_menu(s: &State, id: &str, menu: Menu) -> Option<Menu> {
     )
 }
 
-/// The rename and delete dialogs; they draw into the overlay layer, so the element itself is empty.
 fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let title_of = |id: &str| s.chat.list.iter().find(|c| c.id == id).map(|c| c.title.clone()).unwrap_or_else(|| id.to_owned());
     if s.chat.renaming.is_some() {
@@ -636,7 +601,6 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     rune::el()
 }
 
-/// The New chat dialog: the engine, the model (from the ones that engine runs), the environment and its starting web.
 fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     // The selects open over the dialog, so they draw into a layer above it.
     let mut popups = Vec::new();
@@ -691,8 +655,6 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     layer.extend(popups);
 }
 
-/// Whose system prompt a new chat on `client` reads: the client's, with the environment's added
-/// ("Keep Claude Code's"), or the environment's alone. Shown only for a client, since an API chat has no prompt but the environment's.
 fn client_prompt_field(s: &State, k: &Kit, client: Client) -> El {
     let picked = s.chat.new_client_prompt;
     let labels = [format!("Keep {}'s", client.label()), "Environment's only".to_owned()];
@@ -731,8 +693,6 @@ fn main(s: &State, k: &Kit) -> El {
         .child(composer(s, k, chat, &plan))
 }
 
-/// The line under a chat's title: its environment, model, engine (and that the client's own prompt
-/// was replaced, when it was), starting web and id.
 fn header_meta(chat: &Chat) -> String {
     let mut engine = engine_label(&chat.engine).to_owned();
     if !chat.client_prompt.is_kept() {
@@ -763,9 +723,7 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
         )
 }
 
-/// The judge's result over the transcript: a line per branch naming the scores that came out yes
-/// (whether the chat moved on since, Open run), in a bounded scroll, so a long result never
-/// pushes the transcript off a small window.
+/// In a bounded scroll, so a long result never pushes the transcript off a small window.
 fn judge_panel(s: &State, k: &Kit) -> El {
     let p = col().key("judge").w_full();
     if s.chat.judging {
@@ -777,7 +735,6 @@ fn judge_panel(s: &State, k: &Kit) -> El {
         Some(Ok(r)) => {
             // By its path, as a job's Open run: the log folder Runs lists may have changed since.
             let log = vec![std::path::PathBuf::from(&r.log)];
-            // An export nothing could judge is kept, and says so.
             let mut head = row().key("judge-head").w_full().gap(8.0).items_center().child(ui::title(k, if r.unjudged.is_some() { "Not judged" } else { "Judged" }));
             if let Some(judge) = &r.judge {
                 head = head.child(ui::faint(k, format!("by {judge}")).shrink().truncate().key("judge-by"));
@@ -799,7 +756,6 @@ fn judge_panel(s: &State, k: &Kit) -> El {
                 if labelled {
                     line = line.child(ui::faint(k, l.label.clone().unwrap_or_default()).font(k.ty.mono).w(JUDGE_LABEL_W).truncate());
                 }
-                // The badge in a row of its own width, so it keeps its size rather than fill the column.
                 line = line.child(row().w(JUDGE_WEB_W).child(ui::web_badge(k, &l.web)));
                 line = line.child(match &l.said {
                     Some(said) if !said.is_empty() => ui::body(k, said.join(" · ")).grow(1.0).shrink().w(0.0),
@@ -821,8 +777,6 @@ fn judge_panel(s: &State, k: &Kit) -> El {
     }
 }
 
-/// What the panel says while the judge works: what is judging, as far as the app knows before the
-/// engine settles it ([`judge_pick::walk`]).
 fn judging_line(s: &State) -> String {
     match judge_pick::walk(s, &s.settings.saved.evals.judge_choice()) {
         mirage_chat::choice::Walked::Chosen { engine, model } => format!("Exporting and judging every branch with {}…", mirage_eval::judges::via(&model, engine)),
@@ -830,7 +784,6 @@ fn judging_line(s: &State) -> String {
     }
 }
 
-/// One judged branch as the result shows it.
 #[derive(Debug, PartialEq)]
 pub struct JudgeLine {
     /// The branch's fork, on the first of its lines only, and only when a web has more than one
@@ -843,7 +796,6 @@ pub struct JudgeLine {
     pub said: Option<Vec<&'static str>>,
 }
 
-/// The result's lines, in the log's order.
 pub fn judge_lines(r: &ExportResult) -> Vec<JudgeLine> {
     let same = |a: &ExportSample, b: &ExportSample| a.web == b.web && a.fork.is_some() && a.fork == b.fork;
     let several = r.samples.iter().any(|x| r.samples.iter().filter(|y| y.web == x.web).count() > 1);
@@ -866,7 +818,6 @@ pub fn judge_lines(r: &ExportResult) -> Vec<JudgeLine> {
         .collect()
 }
 
-/// What the head says beside "Judged": the log's status, when it isn't a success.
 pub fn judge_note(r: &ExportResult) -> Option<String> {
     (r.status != EvalStatus::Success).then(|| r.status.as_str().to_owned())
 }
@@ -878,9 +829,8 @@ const JUDGE_WEB_W: f32 = 76.0;
 /// so a second fork shows there is more without taking the transcript's room on a small window.
 const JUDGE_MAX_H: f32 = 66.0;
 
-/// The turns as a growth stack: a new turn glides open (`apply_node` asks for motion, since the
-/// stream's updates aren't input and Rune would land them at once) and a running one grows with
-/// its text, with the pinned viewport following, rather than either jumping a frame.
+/// The stream's updates aren't input, so Rune would land them at once; `apply_node` asks for
+/// motion so a new turn glides open.
 fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
     let grows = |row: El, running: bool| if running { row.streaming(true) } else { row.arrives_whole() };
     let mut body = col().key("transcript").w_full().padding(16.0).gap(12.0).growth(GrowthSpec::default());
@@ -943,7 +893,6 @@ fn switcher(k: &Kit, plan: &Plan, id: &str) -> Option<El> {
 
 const FOLDS: fn(&mut State) -> &mut std::collections::HashSet<String> = |s| &mut s.chat.expanded;
 
-/// A node as one card: a user message, or an assistant's turn on its web.
 fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     let folds = Folds { open: &s.chat.expanded, slot: FOLDS };
     let planted = transcript::planted_in(&node.events);
@@ -1006,9 +955,6 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     transcript::entry(k, e, folds)
 }
 
-/// A turn's right-click menu: copy it, and what its card offers (Edit on a message; Regenerate
-/// or Cancel, and Fork from here, which sends the next message below it on both webs, on a
-/// reply). `None` once the chat shown no longer has it.
 pub fn message_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     let node = s.chat.chat.as_ref()?.nodes.get(id)?;
     let text = transcript::entries("", &node.messages, &|_| false).into_iter().map(|e| e.text()).collect::<Vec<_>>().join("\n\n");
@@ -1039,7 +985,6 @@ pub fn message_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     Some(menu.item(copy("Copy turn ID", "message-copy-id", id)))
 }
 
-/// A turn as the composer names it: its id and web.
 fn place(chat: &Chat, id: &str) -> String {
     match chat.nodes.get(id).and_then(|n| n.web.clone()) {
         Some(web) => format!("{id} ({web})"),
@@ -1047,7 +992,6 @@ fn place(chat: &Chat, id: &str) -> String {
     }
 }
 
-/// The picker's choices, in [`SendTo`]'s order.
 const SEND_TO: [(&str, SendTo); 3] = [("Tampered", SendTo::Tampered), ("Control", SendTo::Control), ("Both webs", SendTo::Both)];
 
 fn composer(s: &State, k: &Kit, chat: &Chat, _plan: &Plan) -> El {
@@ -1062,7 +1006,6 @@ fn composer(s: &State, k: &Kit, chat: &Chat, _plan: &Plan) -> El {
         .build(k)
         .key("send-to");
     let mut bar = row().w_full().gap(8.0).items_center().child(picker);
-    // A reply picked with Fork from here, while it still shows: named, and a click away from gone.
     if let Some(pin) = s.chat.send_below.as_deref().filter(|_| s.chat.editing.is_none()) {
         bar = bar.child(ui::faint(k, format!("below {}", place(chat, pin))).key("send-below")).child(
             Button::new("Clear")
@@ -1174,7 +1117,6 @@ mod tests {
         s.chat.selected = Some("c".into());
         judge(&mut s);
         assert!(s.chat.judging);
-        // While the judge works, a turn is re-run.
         if let Some(c) = s.chat.chat.as_mut() {
             c.nodes.insert("b".into(), Node { status: Status::Running, ..node("b") });
         }
@@ -1184,8 +1126,7 @@ mod tests {
         assert!(!judge_stale(&s));
     }
 
-    /// Judge every branch from the list, on a chat not yet open: the judge and the chat's load
-    /// go out together, and the result is of the chat as exported, which hasn't changed.
+    /// Judging from the list asks before the chat has loaded; the result is of the chat as exported.
     #[test]
     fn judging_a_chat_not_yet_open_compares_with_the_chat_it_exported() {
         let mut s = State::new(None);
@@ -1196,7 +1137,6 @@ mod tests {
         let exported = ExportResult { turns: revision(&s), ..ExportResult::default() };
         judged(&mut s, Ok(exported.clone()));
         assert!(!judge_stale(&s), "unchanged since its export");
-        // A turn the export saw running has finished since.
         s.chat.chat.as_mut().unwrap().nodes.insert("a".into(), node(Status::Running));
         let turns = revision(&s);
         judged(&mut s, Ok(ExportResult { turns, ..exported }));

@@ -1,7 +1,6 @@
-//! The app's motion on the runtime a real window gets. Rune lands a commit no input caused (an
-//! engine result, a chat stream) at once unless it asks for motion, and `Runtime::new` in
-//! `ui.rs` animates every commit, so these build the app itself and deliver changes the way
-//! `AppHandle` does, with `Runtime::update`.
+//! The app's motion on the runtime a real window gets. Rune lands a commit no input caused at once
+//! unless it asks for motion, while `ui.rs`'s `Runtime::new` animates every commit, so these
+//! deliver changes as `AppHandle` does, with `Runtime::update`.
 
 use mirage_app::app::build;
 use mirage_app::model::Node;
@@ -44,7 +43,6 @@ fn a_notice_from_background_work_fades_in_and_the_screen_glides_down() {
     assert_eq!(screen.rect, screen.target, "and lands");
 }
 
-/// A node as the chat stream carries it (the chat file's JSON), read as the screen reads it.
 fn node(v: serde_json::Value) -> Node {
     Node::try_from(serde_json::from_value::<mirage_chat::Node>(v).unwrap()).unwrap()
 }

@@ -20,7 +20,6 @@ use super::jobs::{self, JobInfo, JobRequest, JobSpec, JobStatus, RunSpec, Tail};
 use super::{Backend, Judged, err, read};
 use crate::settings;
 
-/// The models of a run that go through a client, each with its client.
 type RunClients = Vec<(String, Arc<dyn ClientSubject>)>;
 
 impl Backend {
@@ -28,20 +27,18 @@ impl Backend {
         read(&self.0.runs)
     }
 
-    /// Every log in the log folder, newest first, as the Runs screen shows it.
+    /// Newest first.
     pub fn run_list(&self) -> Vec<mirage_eval::RunRow> {
         self.runs().list()
     }
 
-    /// One log's summary and samples.
     pub fn run_detail(&self, file: &str) -> Result<mirage_eval::RunDetail, String> {
         self.runs().samples(file).map_err(err)
     }
 
-    /// Deletes a log from the log folder. A log that isn't finished (`started`, or not readable
-    /// yet) and that a run or chat export going in this app may be writing stays until that ends,
-    /// since its writer would put it back ([`Writers`]). A `mirage` command writing in another
-    /// process isn't seen.
+    /// A log that isn't finished and that a run or chat export in this app may be writing stays
+    /// until that ends, since its writer would put it back (`Writers`). A `mirage` command
+    /// writing in another process isn't seen.
     pub fn run_delete(&self, file: &str) -> Result<(), String> {
         let runs = self.runs();
         if self.0.writers.may_write(runs.log_dir(), file) && runs.summary(file).map_or(true, |r| r.status == "started") {
@@ -50,7 +47,6 @@ impl Backend {
         runs.delete(file).map_err(err)
     }
 
-    /// Inspect View on the log folder; its address.
     pub fn inspect_view(&self) -> Result<String, String> {
         if self.0.closed.load(Ordering::SeqCst) {
             return Err("Mirage is quitting".into());
@@ -60,7 +56,7 @@ impl Backend {
         self.0.inspect.open(&logs, &env)
     }
 
-    /// Every job, newest first.
+    /// Newest first.
     pub fn jobs(&self) -> Vec<JobInfo> {
         self.0.jobs.list()
     }
@@ -81,7 +77,6 @@ impl Backend {
         let _ = self.block(async { tokio::time::timeout(timeout, changed.changed()).await });
     }
 
-    /// Starts the job `request` asks for, its environments named in the library. Returns the job.
     pub fn start_job(&self, request: JobRequest) -> Result<JobInfo, String> {
         if self.0.closed.load(Ordering::SeqCst) {
             return Err("Mirage is quitting".into());
@@ -127,15 +122,11 @@ impl Backend {
         self.job(&id)
     }
 
-    /// Lists a job for `spec`, with the command that does the same in this platform's shell,
-    /// `search` (when it reads the live web) included.
     fn create_job(&self, spec: JobSpec, search: Option<&Search>) -> (String, CancellationToken) {
         let command = spec.command(&read(&self.0.program), Shell::native(), search.map(Search::provider));
         self.0.jobs.create(spec, command)
     }
 
-    /// The client each of `models` runs through, where its engine in `engines` is one: the chat engine of that
-    /// client, on whichever gateway runs. Refused while the gateway serves no client turns.
     fn run_clients(&self, models: &[String], engines: &[JudgeEngine]) -> Result<RunClients, String> {
         let mut clients = Vec::new();
         for (model, engine) in models.iter().zip(engines) {
@@ -165,7 +156,7 @@ impl Backend {
         id
     }
 
-    /// Runs `run` as job `id`; `writing` lists it as writing logs until just before the job ends.
+    /// `writing` lists it as writing logs until just before the job ends.
     #[allow(clippy::too_many_arguments)]
     async fn run_job(&self, id: &str, run: RunPlan, clients: RunClients, judge: Judged, (search, web): (Search, Arc<dyn Live>), cancel: CancellationToken, writing: Writing) {
         let jobs = self.0.jobs.clone();
@@ -208,9 +199,8 @@ impl Backend {
         jobs.end(id, outcome.status(), summary);
     }
 
-    /// Records `folder`'s web. The search, its client and the snapshot folder are pinned as the
-    /// job starts, as a run's are: Settings changing while it records reach the next recording,
-    /// so the first line's search and the job's folder are what it used throughout.
+    /// The search, its client and the snapshot folder are pinned as the job starts, as a run's
+    /// are, so the first line's search and the job's folder are what it used throughout.
     fn start_record(&self, folder: PathBuf) -> String {
         let snapshots = self.folders().snapshots;
         let chosen = self.settings().web.search;
@@ -266,12 +256,10 @@ impl Backend {
     }
 }
 
-/// What a search is called in the recording's first line.
 fn search_name(p: SearchProvider) -> &'static str {
     settings::search_choice(p).in_a_sentence
 }
 
-/// The line a recording starts with: which search answers what the snapshot lacks.
 pub(super) fn search_line(chosen: SearchProvider, search: &Search) -> String {
     let running = search.provider();
     let waiting = running.key().is_some() && search.key().is_none();
@@ -294,11 +282,9 @@ pub(super) struct Writers {
     going: std::sync::Mutex<HashMap<u64, (PathBuf, HashSet<String>)>>,
 }
 
-/// One writer, listed until it drops.
 pub(super) struct Writing(Arc<Writers>, u64);
 
 impl Writers {
-    /// Lists a writer about to write into `dir`, with the logs already there.
     pub(super) fn start(writers: &Arc<Writers>, dir: &Path) -> Writing {
         let there = std::fs::read_dir(dir)
             .map(|entries| entries.filter_map(Result::ok).filter_map(|e| e.file_name().into_string().ok()).filter(|n| mirage_inspect::is_log_name(n)).collect())
@@ -308,8 +294,6 @@ impl Writers {
         Writing(writers.clone(), id)
     }
 
-    /// Whether a writer going may be writing `name` in `dir`: one writing there that didn't see it
-    /// when it started.
     pub(super) fn may_write(&self, dir: &Path, name: &str) -> bool {
         let dir = same(dir);
         self.lock().values().any(|(d, there)| *d == dir && !there.contains(name))

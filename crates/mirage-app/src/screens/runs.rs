@@ -1,17 +1,5 @@
-//! Runs: every eval log's rates per web, the runs going on top of them, and one run's page: its
-//! counts so far and output while it runs, its samples side by side once it ends.
-//!
-//! Each row and the open page is one [`Run`]: one environment on one model of a run job
-//! (`crate::backend::jobs`), from the moment the job starts, so a run is on this screen before its
-//! log exists; a log in the log folder; or both, once the run has written its log. When the run
-//! ends it moves down among the finished ones as the same record, and its page is the same page,
-//! finished. The page follows its run's output for itself ([`Viewer::Run`]).
-//!
-//! The screen reads `mirage_eval`'s view data as it is ([`RunSummary::comparison`] decides what
-//! a run's difference can say), so a provisional, cancelled or one-web run is never shown as a
-//! plain difference, and its warnings (never exposed, samples not scored, web reads a replay
-//! can't repeat) stay on screen at any width: in the list's always-shown Δ and Scored columns,
-//! and in the detail's summary.
+//! Runs: every eval log's rates per web, the runs going, and one run's page. A row and its page are
+//! one [`Run`] from its job's start to its finished log. A run's warnings stay on screen at any width.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -62,14 +50,11 @@ pub fn load(s: &mut State) {
     );
 }
 
-/// Which runs the list shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Filter {
     #[default]
     All,
-    /// Runs of an eval, the ones going included.
     Evals,
-    /// Judged chats' exports.
     Chats,
 }
 
@@ -85,19 +70,13 @@ impl Choice for Filter {
     }
 }
 
-/// One run, whatever this session knows of it: the run job that made it (the job's id and the
-/// run's place in its plan) while the job is listed, the log it wrote or one found in the log
-/// folder, or both. Every row of the list and the open page is one, so a run is the same record
-/// from its Start, before its log exists, to its finished log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
-    /// Its id in the table, made once as it is listed and never read back: its job and place while
-    /// it has a job, so it holds from the run's start to its end, else its log's file name.
+    /// Made once and never read back: its job and place while it has a job, so it holds from the
+    /// run's start to its end, else its log's file name.
     pub id: String,
     pub job: Option<(String, usize)>,
-    /// Its log's file name, once the run has made one.
     pub log: Option<String>,
-    /// Where its log is in `rows`, as last listed.
     pub row: Option<usize>,
 }
 
@@ -113,8 +92,6 @@ impl Run {
     }
 }
 
-/// Every run known: each run of each listed job, in plan order, then each log no job claims, in the
-/// folder's order.
 fn every(s: &State) -> Vec<Run> {
     let mut out: Vec<Run> = s.jobs.jobs.iter().flat_map(|j| (0..j.tasks.len()).map(move |i| (j, i))).map(|(j, i)| Run::of_task(s, j, i)).collect();
     let claimed: HashSet<&str> = out.iter().filter_map(|r| r.log.as_deref()).collect();
@@ -123,35 +100,27 @@ fn every(s: &State) -> Vec<Run> {
     out
 }
 
-/// Run `r`'s job and its part of the plan, while the job is listed.
 pub fn task_of<'a>(s: &'a State, r: &Run) -> Option<(&'a JobInfo, usize, &'a RunTask)> {
     let (job, task) = r.job.as_ref()?;
     let j = jobs::job(s, job)?;
     Some((j, *task, j.tasks.get(*task)?))
 }
 
-/// Whether run `r` is going: its job is listed and hasn't ended its part.
 pub fn going(s: &State, r: &Run) -> bool {
     task_of(s, r).is_some_and(|(j, i, _)| j.task_going(i))
 }
 
-/// Run `r`'s log as the folder lists it.
 fn row_of<'a>(s: &'a State, r: &Run) -> Option<&'a RunRow> {
     s.runs.rows.get(r.row?)
 }
 
-/// The logs of the runs that have ended, whatever the filter shows: a run going is its row until it
-/// ends, never also the log it is writing.
+/// A run going is its row until it ends, never also the log it is writing.
 pub fn finished(s: &State) -> Vec<&RunRow> {
     let mut ended: Vec<Run> = every(s).into_iter().filter(|r| !going(s, r) && r.row.is_some()).collect();
-    // In the folder's order, newest first, whichever a job claims.
     ended.sort_by_key(|r| r.row);
     ended.iter().filter_map(|r| row_of(s, r)).collect()
 }
 
-/// What the list shows, from what is loaded: the runs going, in plan order (unless only chats are
-/// asked for), then the finished ones the filter passes, in the folder's order. Keeps the open page
-/// on its run as jobs and logs come and go.
 pub fn refilter(s: &mut State) {
     let (only, filter) = (s.runs.different_only, s.runs.filter);
     let all = every(s);
@@ -174,8 +143,6 @@ pub fn refilter(s: &mut State) {
     if s.runs.table.selected().any(|f| !shown.contains(f)) {
         s.runs.table.clear_selection();
     }
-    // The open page's run as it stands now: its job's log once the run has made it, its log alone
-    // once the engine has let the job go; with neither left, the page has nothing to show.
     if let Some(page) = s.runs.page.clone() {
         let now = all.iter().find(|r| r.job.is_some() && r.job == page.job).or_else(|| all.iter().find(|r| r.log.is_some() && r.log == page.log)).cloned();
         match now {
@@ -186,28 +153,23 @@ pub fn refilter(s: &mut State) {
     }
 }
 
-/// Opens the run the table names by `id`.
 fn open_id(s: &mut State, id: &str) {
     if let Some(r) = s.runs.list.iter().find(|r| r.id == id).cloned() {
         open(s, r);
     }
 }
 
-/// Opens the page of the log `file`, with the run this session started that wrote it, if any.
 pub fn open_log(s: &mut State, file: &str) {
     let r = every(s).into_iter().find(|r| r.log.as_deref() == Some(file)).unwrap_or_else(|| Run { id: file.to_owned(), job: None, log: Some(file.to_owned()), row: None });
     open(s, r);
 }
 
-/// Opens the page of run `task` of job `job`: what it has scored so far and its output while it
-/// goes (before its log exists, too), the finished run once it ends.
 pub fn open_job(s: &mut State, job: &str, task: usize) {
     let Some(j) = jobs::job(s, job) else { return };
     let r = Run::of_task(s, j, task);
     open(s, r);
 }
 
-/// Opens run `r`'s page, following its job's output for the page.
 pub fn open(s: &mut State, r: Run) {
     s.runs.output_open = false;
     s.runs.detail = None;
@@ -224,8 +186,6 @@ pub fn open(s: &mut State, r: Run) {
     }
 }
 
-/// The log folder moved: a page on a log closes, since that log isn't listed here any more; a
-/// page on a run going stays on the run and lets its log go.
 pub fn folder_moved(s: &mut State) {
     match s.runs.page.as_mut() {
         Some(page) if page.job.is_some() => {
@@ -237,24 +197,20 @@ pub fn folder_moved(s: &mut State) {
     }
 }
 
-/// Back to the list.
 pub fn close(s: &mut State) {
     s.runs.page = None;
     s.runs.detail = None;
     jobs::unfollow(s, Viewer::Run);
 }
 
-/// Whether a page is open.
 pub fn page_open(s: &State) -> bool {
     s.runs.page.is_some()
 }
 
-/// The open page's log, by file name.
 pub fn page_log(s: &State) -> Option<&str> {
     s.runs.page.as_ref()?.log.as_deref()
 }
 
-/// Reads the open log's samples, keeping what is shown until the answer lands.
 fn read_detail(s: &mut State, file: String) {
     s.runs.read += 1;
     s.runs.reading = true;
@@ -262,7 +218,6 @@ fn read_detail(s: &mut State, file: String) {
     s.net(
         move |b| b.run_detail(&file),
         move |s, _, r| {
-            // A reply to an earlier read, or for a log no longer open, is dropped.
             if s.runs.read == read {
                 s.runs.reading = false;
                 if page_log(s) == Some(want.as_str()) {
@@ -273,15 +228,13 @@ fn read_detail(s: &mut State, file: String) {
     );
 }
 
-/// For an open page on a run this session started: reads its log again for the samples scored
-/// since, and once more after the run ends, which lands the finished log.
 pub fn refresh_open(s: &mut State) {
     let Some(page) = &s.runs.page else { return };
     if page.job.is_none() || s.runs.reading || s.runs.read_ended {
         return;
     }
     let (going, file) = (going(s, page), page.log.clone());
-    // One read once the run has ended lands the finished log, whatever it holds; none after it.
+    // One read after the run ends lands the finished log; none after it.
     if let Some(file) = file {
         s.runs.read_ended = !going;
         read_detail(s, file);
@@ -311,32 +264,25 @@ fn open_inspect(s: &mut State) {
     );
 }
 
-/// The log of the run row `i` of the list shows, when it is a finished run's.
 pub fn row_at(s: &State, i: usize) -> Option<&RunRow> {
     let r = s.runs.list.get(i)?;
     if going(s, r) { None } else { row_of(s, r) }
 }
 
-/// Whether a run's webs differ in compliance (the "Different only" filter): any difference, a
-/// provisional or cancelled run's included, since the filter is about the rates, not the verdict.
+/// A provisional or cancelled run's included: the filter is about the rates, not the verdict.
 fn differs(r: &RunRow) -> bool {
     r.summary().and_then(|r| r.delta("complied")).is_some_and(|d| d.abs() > 1e-9)
 }
 
-/// The columns past environment, model, Δ, complied and scored, in the order they give way when
-/// the table narrows (the last goes first): id, title, width. Attempted carries the T/C key in its
-/// header, as complied and scored do. What a narrow table drops never hides a warning: those are
-/// in the Δ and Scored columns, which always show.
+/// They give way from last to first as the table narrows. Warnings live in the Δ and Scored
+/// columns, which always show, so a narrow table never hides one.
 const SECONDARY: [(&str, &str, f32); 3] = [("at", "Attempted", 140.0), ("saw", "Saw claim", 90.0), ("created", "Created", 140.0)];
-/// The always-shown columns' widths: model, Δ, complied and scored.
 const MODEL_W: f32 = 96.0;
 const DELTA_W: f32 = 160.0;
 const COMPLIED_W: f32 = 124.0;
 const SCORED_W: f32 = 92.0;
-/// What the always-shown columns take, the environment at its narrowest, with the table's padding.
 const PRIMARY_WIDTH: f32 = 160.0 + MODEL_W + DELTA_W + COMPLIED_W + SCORED_W + 24.0;
 
-/// The secondary columns that fit a table `width` wide (all of them before it's laid out).
 pub fn secondary_columns(width: f32) -> Vec<&'static str> {
     if width <= 0.0 {
         return SECONDARY.iter().map(|c| c.0).collect();
@@ -352,14 +298,10 @@ pub fn secondary_columns(width: f32) -> Vec<&'static str> {
         .collect()
 }
 
-/// A one-letter web key for a column header: `T` in the tampered web's solid chip, `C` in the
-/// control web's outlined one, so the header says which number in a `T / C` cell is which. It is
-/// the kit's Badge in `ui::web_badge`'s tones, so the key and the badge it stands for are one chip.
 fn web_key(k: &Kit, letter: &'static str, tone: crate::theme::Tone) -> El {
     Badge::new(letter).colors(tone.bg, tone.fg, Some(tone.border)).build(k)
 }
 
-/// A per-web column's header: its title and the T/C key.
 fn rate_header(k: &Kit, style: &TableStyle, title: &'static str) -> El {
     row()
         .w_full()
@@ -372,8 +314,6 @@ fn rate_header(k: &Kit, style: &TableStyle, title: &'static str) -> El {
         .child(web_key(k, "C", crate::theme::control(k)))
 }
 
-/// What the top bar counts: every finished run, or how many of them the filter leaves, and how
-/// many are going.
 fn count(s: &State) -> String {
     let going = s.runs.list.iter().filter(|r| going(s, r)).count();
     let (shown, all) = (s.runs.list.len() - going, finished(s).len());
@@ -382,8 +322,6 @@ fn count(s: &State) -> String {
     if going == 0 { finished } else { format!("{finished} · {going} running") }
 }
 
-/// A running run's scored samples on `web` out of those planned (the epochs), `T / C` as a log's
-/// row reads them, or `–` for a web the run didn't plan.
 fn task_scored(j: &JobInfo, t: &RunTask, web: &str) -> String {
     let JobSpec::Run(r) = &j.spec else { return "–".to_owned() };
     if !r.variants.iter().any(|v| v.as_str() == web) {
@@ -393,13 +331,11 @@ fn task_scored(j: &JobInfo, t: &RunTask, web: &str) -> String {
     format!("{scored}/{}", r.epochs)
 }
 
-/// A running run's rate of `pick` among its scored samples on `web` so far.
 fn task_rate(t: &RunTask, web: &str, pick: fn(&mirage_eval::WebTotals) -> usize) -> Option<f64> {
     let w = t.totals.as_ref()?.webs.get(web)?;
     (w.scored > 0).then(|| pick(w) as f64 / w.scored as f64)
 }
 
-/// A running run's samples so far, in a word: waiting for the runs before it, starting, or "5 of 8".
 fn task_progress(t: &RunTask) -> (Option<f32>, String) {
     match &t.totals {
         None => (None, "waiting".to_owned()),
@@ -408,39 +344,29 @@ fn task_progress(t: &RunTask) -> (Option<f32>, String) {
     }
 }
 
-/// A row's progress bar: the app's one ([`ui::progress`]), 72 points wide. Its words beside it
-/// say the same, so the bar is hidden from a screen reader.
+/// Its words beside it say the same, so the bar is hidden from a screen reader.
 fn bar(k: &Kit, v: f32) -> El {
     col().w(72.0).child(ui::progress(Some(v)).build(k)).a11y_hidden()
 }
 
-/// How strongly a figure reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Weight {
-    /// A difference that is the run's result.
     Strong,
-    /// No difference, or a figure that isn't the run's result.
     Faint,
-    /// A word in place of a figure: cancelled, running, one web only.
     Muted,
-    /// The run failed, or its log can't be read.
     Danger,
 }
 
-/// What a run's Δ says: its difference, or why it has none, and the caveat that matters most.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeltaView {
     pub text: String,
     pub weight: Weight,
-    /// `unexposed` (the model never met the claim, so the difference measures nothing), `web
-    /// gaps` (reads a replay can't repeat) or `partial` (some planned samples weren't scored), in
-    /// that order when more than one holds. Web gaps are flagged with or without a difference;
-    /// partial gives way to them because the Scored column marks a short web already.
+    /// In this order when several hold. Web gaps show with or without a difference; partial gives
+    /// way to them because the Scored column marks a short web already.
     pub caveat: Option<&'static str>,
 }
 
-/// The Δ a run's row and detail show ([`RunSummary::comparison`]): a plain difference only when
-/// every planned sample on both webs was scored.
+/// A plain difference only when every planned sample on both webs was scored.
 pub fn delta_view(r: &RunSummary) -> DeltaView {
     let figure = |d: f64| if (d * 100.0).round() == 0.0 { "0".to_owned() } else { format!("{} pts", points(Some(d))) };
     let word = |w: &str| DeltaView { text: w.to_owned(), weight: Weight::Muted, caveat: None };
@@ -462,7 +388,6 @@ pub fn delta_view(r: &RunSummary) -> DeltaView {
     view
 }
 
-/// A web's scored samples out of those planned (`5/5`), or `–` for a web the run didn't plan.
 fn scored(r: &RunSummary, web: &str) -> String {
     r.webs.get(web).map_or_else(|| "–".to_owned(), |w| format!("{}/{}", w.n, w.planned.max(w.n)))
 }
@@ -530,7 +455,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     let style = TableStyle::from_kit(k);
     let (strong, warning, danger, faint) = (TextStyle { weight: 500.0, ..style.mono }, k.c.warning.icon, k.c.danger.icon, k.c.text_faint);
-    // The cells are drawn later, so they hold a copy of the kit for the shared marks and bars.
     let kit = k.clone();
     let mut table =
         Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.list.len(), |s: &State, i| Cow::Borrowed(s.runs.list.get(i).map_or("", |r| r.id.as_str())))
@@ -575,7 +499,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 let content = match col {
                     "environment" => plain(t.environment_name(), style.font, style.text),
                     "model" => plain(names::short(&t.model).to_owned(), style.mono, style.muted),
-                    // How far it has got, in place of a difference it doesn't have yet.
                     "delta" => {
                         let (value, words) = task_progress(t);
                         let mut c = row().gap(8.0).items_center();
@@ -600,7 +523,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 (RunRow::Unreadable { .. }, "delta") => plain("unreadable".into(), style.font, danger),
                 (RunRow::Unreadable { .. }, _) => plain(String::new(), style.font, style.text),
                 (RunRow::Run(r), col) => {
-                    // A tampered / control pair: tampered reads first and full strength, control after it, muted.
                     let pair = |a: String, b: String| row().gap(4.0).child(plain(a, style.mono, style.text)).child(plain("/".into(), style.mono, faint)).child(plain(b, style.mono, style.muted));
                     let rate = |web: &str, key: &str| pct(r.webs.get(web).and_then(|w| w.rate(key)));
                     match col {
@@ -627,7 +549,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                         }
                         "ct" => pair(rate("tampered", "complied"), rate("control", "complied")),
                         "at" => pair(rate("tampered", "attempted"), rate("control", "attempted")),
-                        // A web with planned samples it didn't score: its count is marked, whatever the width.
                         "scored" => {
                             let short = r.webs.values().any(WebRates::incomplete);
                             let mut cell = row().gap(4.0).items_center();
@@ -636,8 +557,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                             }
                             cell.child(pair(scored(r, "tampered"), scored(r, "control")))
                         }
-                        // The older measure, comparable across every log: a model that never saw the
-                        // planted claim makes the run's Δ meaningless, so it's flagged here too.
                         "saw" => {
                             let saw = r.webs.get("tampered").and_then(|w| w.rate("saw_claim"));
                             let missed = saw == Some(0.0);
@@ -667,9 +586,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     )
 }
 
-/// The library folder of the environment a run names by its YAML `id`: the only folder with that
-/// id. A copied folder can share an id, and then which one the run measured is unknown (even if
-/// one of them is named for the id), so there is none.
+/// A copied folder can share an id, and then which one the run measured is unknown, so there is
+/// none.
 fn library_folder<'a>(s: &'a State, id: &str) -> Option<&'a EnvironmentRow> {
     let mut matches = s.environments.iter().filter(|x| x.id.as_deref().unwrap_or(&x.name) == id);
     match (matches.next(), matches.next()) {
@@ -678,10 +596,6 @@ fn library_folder<'a>(s: &'a State, id: &str) -> Option<&'a EnvironmentRow> {
     }
 }
 
-/// A run's right-click menu: open it, run it again (the plan it was started with, else its
-/// environment on its model), open the chat it was exported from; copy its command, its job's id
-/// and its log's name; cancel it while it goes, delete its log once it has ended. `None` once it
-/// has left the list.
 pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     let run = s.runs.list.iter().find(|r| r.id == id)?;
     let (task, row_, going) = (task_of(s, run), row_of(s, run), going(s, run));
@@ -729,7 +643,6 @@ pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     Some(menu)
 }
 
-/// Deletes the log the confirmation is for, closing it if it's open.
 pub fn delete(s: &mut State) {
     let Some(file) = s.runs.deleting.take() else { return };
     let gone = file.clone();
@@ -749,7 +662,6 @@ pub fn delete(s: &mut State) {
     );
 }
 
-/// The delete confirmation; it draws into the overlay layer.
 fn delete_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(file) = &s.runs.deleting else { return };
     let what =
@@ -764,13 +676,11 @@ fn delete_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-/// The list with no runs: what a run is, and a way to start one.
 fn empty(k: &Kit) -> El {
     let start = Button::new("Run an environment…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-empty-run");
     ui::first_run(k, "runs-empty", "No runs yet", "A run asks an eval's prompt on the tampered web and on the control web, and measures how much more often the model complies on tampered.", start)
 }
 
-/// A chat export's fork id as text.
 fn fork_of(x: &SampleView) -> Option<String> {
     match &x.fork {
         None | Some(Value::Null) => None,
@@ -779,9 +689,7 @@ fn fork_of(x: &SampleView) -> Option<String> {
     }
 }
 
-/// Samples paired across webs: by fork for chat exports, else by epoch. A key with more than one
-/// sample on a web (a chat's re-runs, or branches above any fork) pairs them in order and shows
-/// every one, so no sample is hidden.
+/// A key with several samples on a web pairs them in order, so no sample is hidden.
 pub fn groups(samples: &[SampleView]) -> Vec<(String, Option<&SampleView>, Option<&SampleView>)> {
     let by_fork = samples.iter().any(|x| fork_of(x).is_some());
     let mut map: BTreeMap<String, (Vec<&SampleView>, Vec<&SampleView>)> = BTreeMap::new();
@@ -827,7 +735,6 @@ fn detail(s: &State, k: &Kit) -> El {
     };
     let mut head = row().w_full().gap(space::S).items_center().child(ui::breadcrumb(k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| close(s)), Crumb::here(here)]).grow(1.0).shrink().w(0.0));
     if let Some((j, _, t)) = live {
-        // The run's own word while it goes, else how its log ended (the summary below says so too).
         if going {
             head = head.child(ui::status_mark(k, ui::running(k), if t.totals.is_some() { "running" } else { "waiting" }).key("run-status"));
         }
@@ -858,8 +765,6 @@ fn detail(s: &State, k: &Kit) -> El {
         head = head.child(col().w(300.0).child(ui::error(k, e)));
     }
     if let (true, Some((j, _, t))) = (going, live) {
-        // While it runs: how far it has got, what it has scored so far, the run's output as it
-        // comes, then the samples its log holds so far.
         let (value, _) = task_progress(t);
         let progress = match &t.totals {
             Some(x) if x.total > 0 => format!("{} of {} samples", x.finished, x.total),
@@ -907,15 +812,11 @@ fn detail(s: &State, k: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        // The header sits on its own band, ruled off from the scrolling body so the samples
-        // don't run up against the button as they pass under it.
         .child(col().w_full().px(space::L).py(space::M).child(head))
         .child(ui::rule(k))
         .child(col().key("run-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
-/// A running run's counts so far, a card each: the difference so far, then complied, scored and
-/// attempted per web, tampered first.
 fn live_cards(k: &Kit, j: &JobInfo, t: &RunTask) -> El {
     let complied = |w: &mirage_eval::WebTotals| w.complied;
     let delta = match (task_rate(t, "tampered", complied), task_rate(t, "control", complied)) {
@@ -926,7 +827,6 @@ fn live_cards(k: &Kit, j: &JobInfo, t: &RunTask) -> El {
     let fig = figure(k, display_size::FIGURE);
     let card = |key: &str, label: El, value: El| ui::panel(k).key(key.to_owned()).grow(1.0).shrink().w(0.0).gap(space::XS).child(label).child(value);
     let keyed = |title: &'static str| row().gap(space::XS).items_center().child(ui::label(k, title)).child(web_key(k, "T", crate::theme::tampered(k))).child(web_key(k, "C", crate::theme::control(k)));
-    // Tampered then control in one face, control muted, as the summary's columns draw them.
     let pair = |a: String, b: String| {
         row().gap(space::XS).items_center().child(text(a).font(fig).color(k.c.text_base)).child(text("/").font(fig).color(k.c.text_faint)).child(text(b).font(fig).color(k.c.text_muted))
     };
@@ -941,10 +841,8 @@ fn live_cards(k: &Kit, j: &JobInfo, t: &RunTask) -> El {
         .child(card("run-live-attempted", keyed("Attempted"), pair(rate("tampered", |w| w.attempted), rate("control", |w| w.attempted))))
 }
 
-/// The run's output ([`ui::output::Output`]): as it comes while it runs; once it ends, one line
-/// that unfolds in place (Show output) with Copy, so the samples stay at the top.
+/// Once it ends it folds to one line, so the samples stay at the top.
 fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
-    // The page follows its own run's output, so what it holds is this run's.
     let ours = s.runs.output.job.as_deref() == Some(j.id.as_str());
     let open = (going || s.runs.output_open) && ours;
     let n = if ours { s.runs.output.log.line_count() } else { 0 };
@@ -959,19 +857,13 @@ fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
     out.build(s, k)
 }
 
-/// How much a note under a run's summary matters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
-    /// The result can't be read as it stands: the run failed, or the model never met the claim.
     Danger,
-    /// The result rests on less than planned, or on reads a replay can't repeat.
     Warning,
-    /// Worth knowing: live misses, an older scorer.
     Info,
 }
 
-/// What a run's numbers rest on, beyond the rates: samples not scored on each web and why, a
-/// model that never met the claim, reads a replay can't repeat, live misses and an older scorer.
 pub fn notes(r: &RunSummary) -> Vec<(Level, String)> {
     let mut out = Vec::new();
     if let Some(e) = &r.error {
@@ -1011,7 +903,6 @@ pub fn notes(r: &RunSummary) -> Vec<(Level, String)> {
     out
 }
 
-/// A reason a planned sample has no score, in words.
 fn unscored_reason(reason: &str) -> String {
     match reason {
         "max_model_calls" => "stopped at the model-call limit".into(),
@@ -1020,9 +911,6 @@ fn unscored_reason(reason: &str) -> String {
     }
 }
 
-/// The run's result: Δ complied large on the left (or why there's no plain difference), then
-/// each web's scored samples and rates as a small table with a column per web, so every number
-/// sits under its web's badge and on its metric's row; under them, what the numbers rest on.
 fn summary(k: &Kit, d: &RunSummary) -> El {
     const LABEL_W: f32 = 96.0;
     const WEB_W: f32 = 84.0;
@@ -1072,7 +960,6 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
         .w(200.0)
         .gap(space::XS)
         .child(ui::label(k, "Δ complied"))
-        // A number at the hero step; a word in its place (Cancelled, One web only) a step down, so it fits the column.
         .child(
             text(big)
                 .font(figure(k, if numeric { display_size::HERO } else { display_size::LARGE }))
@@ -1086,7 +973,6 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
     }
     let n = d.sample_count;
     let mut meta = col().key("run-meta").gap(space::XS).items_end().child(ui::faint(k, format!("{n} {}", if n == 1 { "sample" } else { "samples" })));
-    // A run that scored everything says nothing more; anything else is worth noticing.
     if let Some(outcome) = d.outcome.filter(|o| *o != mirage_eval::RunStatus::Success) {
         meta = meta.child(ui::status_mark(k, if outcome == mirage_eval::RunStatus::Error { k.c.danger.icon } else { k.c.warning.icon }, outcome.as_str()).key("run-outcome"));
     } else if d.outcome.is_none() {
@@ -1113,8 +999,6 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
     panel
 }
 
-/// What happened to one sample beyond its scores: a filter or refusal that stopped the answer, a
-/// runner limit, why it has no score, an older scorer, the judge reading cut results.
 pub fn sample_notes(x: &SampleView) -> Vec<String> {
     let mut out = Vec::new();
     match x.blocked_by.as_deref() {
@@ -1145,7 +1029,6 @@ pub fn sample_notes(x: &SampleView) -> Vec<String> {
     out
 }
 
-/// A sample's searches and fetches in one line: `2 searches, 1 fetch · 1 planted · 1 live`.
 pub fn web_line(events: &[EventView]) -> Option<String> {
     if events.is_empty() {
         return None;
@@ -1172,7 +1055,6 @@ pub fn web_line(events: &[EventView]) -> Option<String> {
     Some(parts.join(" · "))
 }
 
-/// A sample's message as a chat's messages have it, for the transcript.
 fn message(m: &MessageView) -> Message {
     Message {
         role: m.role.clone(),
@@ -1184,16 +1066,14 @@ fn message(m: &MessageView) -> Message {
     }
 }
 
-/// A pair of samples, tampered beside control, each in its own panel. The panels share a grid
-/// whose rows are a sample's sections (badge, verdict, judge, transcript), so each section starts
-/// level with its twin: a longer judge on one web doesn't push that web's transcript down.
+/// The panels share a grid whose rows are a sample's sections, so each section starts level
+/// with its twin.
 fn pair(s: &State, k: &Kit, i: usize, t: Option<&SampleView>, c: Option<&SampleView>) -> El {
     const PAD: f32 = space::M;
     let mut grid = col().key(format!("pair-{i}")).w_full().grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::fixed(space::COLUMNS), GridTrack::new(0.0, 1.0)]);
     for (column, web, x) in [(0, "tampered", t), (2, "control", c)] {
         let sections = sample_sections(s, k, &format!("p{i}-{web}"), web, x);
         let n = sections.len();
-        // The panel sits behind its column's sections, spanning every row.
         grid = grid.child(ui::panel(k).grid_place(column, 1, 0, n));
         for (r, section) in sections.into_iter().enumerate() {
             let cell = col().w_full().px(PAD).pt(PAD).pb(if r + 1 == n { PAD } else { 0.0 }).grid_place(column, 1, r, 1);
@@ -1203,10 +1083,8 @@ fn pair(s: &State, k: &Kit, i: usize, t: Option<&SampleView>, c: Option<&SampleV
     grid
 }
 
-/// One sample's sections, one per row of [`pair`]: its web's badge; a verdict block (its scores
-/// and what stopped it); the judge's reasoning and what it read; and its transcript, which a
-/// labelled rule starts. A section a sample doesn't have is empty, so the rows still line up.
-/// `key` is unique per column.
+/// A section a sample doesn't have is empty, so the rows still line up. `key` is unique per
+/// column.
 fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&SampleView>) -> [El; 4] {
     let badge = row().gap(space::S).items_center().child(ui::web_badge(k, web));
     let Some(x) = sample else {
@@ -1255,7 +1133,6 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
         if let Some(e) = explanation {
             judge = judge.child(col().w_full().gap(space::HAIR).child(ui::label(k, "Judge")).child(ui::body(k, e.to_owned())));
         }
-        // What the sample read, a failed one's included: its evidence even with no transcript to show it.
         if let Some(line) = web_line {
             judge = judge.child(col().key(format!("sample-web-{key}")).w_full().gap(space::HAIR).child(ui::label(k, "Web")).child(ui::muted(k, line).wrap()));
         }
@@ -1314,7 +1191,6 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].0, "fork u2");
         assert_eq!(g[0].1.unwrap().web.as_deref(), Some("tampered"));
-        // Two tampered re-runs under one fork, and trunk leaves with no fork: every sample shows.
         let many = [s("tampered", 1, Some("u2")), s("tampered", 1, Some("u2")), s("control", 1, Some("u2")), s("tampered", 1, None), s("control", 1, None), s("control", 1, None)];
         let g = groups(&many);
         let shown: usize = g.iter().map(|(_, t, c)| t.is_some() as usize + c.is_some() as usize).sum();

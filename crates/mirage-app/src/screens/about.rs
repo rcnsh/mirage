@@ -12,7 +12,7 @@ use crate::ui;
 
 const LOGO: &str = include_str!("../../../../docs/logo.svg");
 const LOGO_SIZE: f32 = 88.0;
-/// The tagline and the facts share one column; at this width the tagline breaks into two even lines.
+/// At this width the tagline breaks into two even lines.
 const WIDTH: f32 = 460.0;
 
 fn logo() -> OwnedIcon {
@@ -35,10 +35,8 @@ pub fn view(s: &State, k: &Kit) -> El {
             .pb(88.0)
             .px(space::XL)
             .child(
-                // The logo's own corner radius is 14 of 64, so the shadow and edge follow it. The edge
-                // is the theme's weak border, so it shows on either page; the shadow is deeper in dark
-                // mode, where the light one vanishes. It's decoration (the name is right under it), so
-                // a screen reader skips it.
+                // The logo's own corner radius is 14 of 64, so the shadow and edge follow it. It's decoration
+                // (the name is right under it), so a screen reader skips it.
                 icon(logo(), LOGO_SIZE)
                     .radius(LOGO_SIZE * 14.0 / 64.0)
                     .border(1.0, k.c.border_weak)
@@ -63,7 +61,6 @@ pub fn view(s: &State, k: &Kit) -> El {
     )
 }
 
-/// A short grouped list, like a macOS settings pane.
 fn facts(k: &Kit, data: &str, search: &str) -> El {
     let brave = Link::new("brave.com/search/api")
         .on_press(|_: &mut State, tx: &mut Tx| {
@@ -95,7 +92,6 @@ fn fact(k: &Kit, label: &str, value: El) -> El {
     ui::group::item(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted), value)
 }
 
-/// Mirage's home (`MIRAGE_HOME`, else `~/.mirage`), with the user's home folder shown as `~`.
 /// A scene has no engine, so it shows the default.
 fn data_folder(s: &State) -> String {
     let Some(home) = s.backend().map(|b| b.home().to_path_buf()) else {

@@ -36,10 +36,9 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// The executable is a console program, since it is the `mirage` command too. Opened from
-/// Explorer, the Start menu or at login, Windows gives it a console window of its own, and closing
-/// that window would end Mirage with its tray and gateway; so the app lets it go. Started from a
-/// terminal, the console is the terminal's (more than one process on it), and it stays for the log.
+/// Opened outside a terminal, Windows gives this console program a console window of its own, and
+/// closing it would end Mirage with its tray and gateway, so the app lets it go. Started from a
+/// terminal, the console is shared and stays for the log.
 #[cfg(windows)]
 fn leave_own_console() {
     use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};

@@ -1,9 +1,5 @@
-//! Settings, in five tabs: General (the window, the menu bar, the `mirage` command, the
-//! environments folder), Gateway (ports, upstream, startup), Web (the live web, search and its
-//! key, the snapshot folder), Models (eval defaults, the log folder) and Accounts (what mirage
-//! reaches a model with: whether each client a chat can run on is signed in, and each provider's
-//! API key). Each folder sits on the tab of what uses it. Saved to `~/.mirage/settings.toml`; keys
-//! go to the platform's credential store, and a client's sign-in stays the client's.
+//! Settings, in five tabs, saved to `~/.mirage/settings.toml`. Keys go to the platform's credential
+//! store; a client's sign-in stays the client's.
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, Link, RadioGroup, RadioItem, RadioSurface, Switch, TextInput};
@@ -26,7 +22,6 @@ use crate::ui::engines;
 use crate::ui::judge_pick::{self, JudgePick};
 use mirage_eval::judges::JudgeEngine;
 
-/// What closing the window does, as Settings offers it.
 impl Choice for OnClose {
     const ALL: &'static [OnClose] = &[OnClose::KeepRunning, OnClose::Quit];
 
@@ -38,7 +33,6 @@ impl Choice for OnClose {
     }
 }
 
-/// The screen's tabs, in the order the segmented control shows them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
@@ -64,7 +58,6 @@ impl Choice for Tab {
 }
 
 impl Tab {
-    /// The key of the tab's body (`settings-<slug>`).
     pub fn slug(self) -> &'static str {
         match self {
             Tab::General => "general",
@@ -76,8 +69,7 @@ impl Tab {
     }
 }
 
-/// The search that answers now, by its name in the list: the engine's, or with no engine (a
-/// scene) the saved choice when its key is set, else keyless.
+/// With no engine (a scene), the saved choice when its key is set, else keyless.
 pub fn search_in_use(s: &State) -> &'static str {
     let p = match s.backend() {
         Some(b) => b.search().provider(),
@@ -89,7 +81,7 @@ pub fn search_in_use(s: &State) -> &'static str {
     search_choice(p).name
 }
 
-/// What the keys look like to the screen: where each was found, never the key itself.
+/// Where each key was found, never the key itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyState {
     sources: [Option<KeySource>; KeyKind::ALL.len()],
@@ -97,12 +89,10 @@ pub struct KeyState {
 }
 
 impl KeyState {
-    /// The screen's view of `keys`.
     pub fn of(keys: &Keys) -> KeyState {
         KeyState { sources: KeyKind::ALL.map(|kind| keys.source(kind)), error: keys.error.clone() }
     }
 
-    /// This state with `kind` found in `source` (scenes and tests).
     pub fn with(mut self, kind: KeyKind, source: KeySource) -> KeyState {
         self.sources[kind.index()] = Some(source);
         self
@@ -112,20 +102,18 @@ impl KeyState {
         self.sources[kind.index()].is_some()
     }
 
-    /// The key came from the shell's environment, not the credential store, so the screen can't remove it.
+    /// From the shell's environment, not the credential store, so the screen can't remove it.
     pub fn from_env(&self, kind: KeyKind) -> bool {
         self.sources[kind.index()] == Some(KeySource::Env)
     }
 }
 
-/// How long a copied sign-in command reads "Copied" beside it, in ticks.
 const COPIED_TICKS: u64 = 2;
 
 pub struct SettingsScreen {
-    /// The tab showing; kept while the app runs, so Settings reopens where it was left.
     pub tab: Tab,
     pub saved: Settings,
-    /// What should be saved: every switch as clicked, the text as last settled.
+    /// Every switch as clicked, the text as last settled.
     pub want: Settings,
     pub on_close: OnClose,
     pub dock_while_closed: bool,
@@ -134,25 +122,20 @@ pub struct SettingsScreen {
     pub proxy_port: TextEdit,
     pub upstream_custom: bool,
     pub upstream: TextEdit,
-    /// Custom URL picked for OpenAI API requests; off, the default
-    /// ([`SettingsScreen::shell_openai_upstream`] for an API key's, else OpenAI's own hosts).
+    /// Off: the default ([`SettingsScreen::shell_openai_upstream`] for an API key's, else OpenAI's).
     pub openai_upstream_custom: bool,
     pub openai_upstream: TextEdit,
     pub start_on_open: bool,
     pub record: bool,
-    /// The chosen search (one that needs a key applies once its key is set).
     pub search: SearchProvider,
     pub environments: TextEdit,
     pub snapshots: TextEdit,
     pub logs: TextEdit,
-    /// The judge: what its verdicts go through, and each engine's model.
     pub judge: JudgePick,
     pub epochs: TextEdit,
     pub max_connections: TextEdit,
-    /// What is typed in each key's field, by [`KeyKind::index`].
     pub key_edits: [TextEdit; KeyKind::ALL.len()],
     pub keys: KeyState,
-    /// What saving or removing a key did, shown under that key.
     pub key_message: Option<(KeyKind, Result<String, String>)>,
     pub message: Option<Result<String, String>>,
     pub saving: bool,
@@ -163,26 +146,17 @@ pub struct SettingsScreen {
     pub load_error: Option<String>,
     /// Settings the engine refused to apply; not retried until the form changes.
     pub failed: Option<Settings>,
-    /// What the login item still needs from you; empty when nothing.
     pub login_status: String,
-    /// The `mirage` command's link (None until read), or why it can't be installed.
     pub cli: Option<Result<CliStatus, String>>,
-    /// What the last Install or Uninstall did, until the status is read again.
     pub cli_message: Option<Result<String, String>>,
     /// Install or Uninstall is running (it may be waiting on the password dialog).
     pub cli_busy: bool,
     /// The folders an empty setting means.
     pub default_folders: Option<Folders>,
-    /// Where the shell default sends requests.
     pub shell_upstream: String,
-    /// Where an empty OpenAI upstream sends OpenAI API requests with an API key when the shell
-    /// names one (`OPENAI_BASE_URL`); `None` when each goes to OpenAI's own host for its sign-in,
-    /// as a ChatGPT sign-in's do either way.
+    /// The shell's `OPENAI_BASE_URL`, where an empty OpenAI upstream sends API-key requests.
     pub shell_openai_upstream: Option<String>,
-    /// The providers whose models can't be called now, each with why (`Backend::uncredentialed`):
-    /// its key's row says so.
     pub uncredentialed: Vec<(Provider, String)>,
-    /// The client whose sign-in command was just copied, and the tick it was.
     pub sign_in_copied: Option<(Client, u64)>,
 }
 
@@ -256,7 +230,6 @@ impl SettingsScreen {
         self.max_connections = TextEdit::new(s.evals.max_connections.to_string());
     }
 
-    /// The settings the form says, or the first value that doesn't make sense.
     pub fn form(&self) -> Result<Settings, String> {
         let mut s = self.saved.clone();
         s.general.on_close = self.on_close;
@@ -273,8 +246,6 @@ impl SettingsScreen {
         Ok(s)
     }
 
-    /// Whether a value on `tab` doesn't make sense. Only Gateway and Models have text that can
-    /// be wrong.
     pub fn wrong_on(&self, tab: Tab) -> bool {
         match tab {
             Tab::Gateway => self.gateway_fields().is_err(),
@@ -283,8 +254,6 @@ impl SettingsScreen {
         }
     }
 
-    /// The Gateway tab's text: the gateway port, the proxy port, the upstream and the OpenAI
-    /// upstream.
     fn gateway_fields(&self) -> Result<(u16, u16, String, String), String> {
         let port = |what: &str, t: &TextEdit, zero_ok: bool| -> Result<u16, String> {
             let p: u16 = t.text.trim().parse().map_err(|_| format!("the {what} must be a number from 1 to 65535"))?;
@@ -317,7 +286,6 @@ impl SettingsScreen {
         (self.upstream_custom && self.upstream.text.trim().is_empty()) || (self.openai_upstream_custom && self.openai_upstream.text.trim().is_empty())
     }
 
-    /// The Models tab's eval defaults.
     fn eval_fields(&self) -> Result<EvalSettings, String> {
         let fields = EvalSettings {
             epochs: self.epochs.text.trim().parse().ok().filter(|e| (1..=100).contains(e)).ok_or("default epochs must be from 1 to 100")?,
@@ -332,8 +300,6 @@ impl SettingsScreen {
     }
 }
 
-/// What the engine knows that the form shows: key presence, which providers have no credentials,
-/// default folders, the shell's upstreams.
 pub fn refresh_from(screen: &mut SettingsScreen, b: &Backend) {
     let keys = b.keys();
     screen.keys = KeyState::of(&keys);
@@ -344,7 +310,6 @@ pub fn refresh_from(screen: &mut SettingsScreen, b: &Backend) {
     screen.shell_openai_upstream = mirage_gateway::home::default_openai_upstream(&env, screen.saved.gateway.port).map(|shell| shell.url().to_owned());
 }
 
-/// Entering the screen: the saved settings (unless the form has edits) and what the engine knows.
 pub fn load(s: &mut State) {
     if let Some(b) = s.backend().cloned() {
         // Not over edits, nor while a newer target is on its way to the engine.
@@ -361,10 +326,8 @@ pub fn load(s: &mut State) {
     showing(s);
 }
 
-/// A tab came into view. Accounts asks each client again: a sign-in changes in a terminal,
-/// where mirage hears nothing of it. Models asks each for the models it offers, which that
-/// client's judge is picked from, and for its sign-in only where the judge turns on it
-/// ([`engines::ask`]).
+/// Accounts asks each client again: a sign-in changes in a terminal, where mirage hears nothing
+/// of it.
 fn showing(s: &mut State) {
     if s.settings.tab == Tab::Accounts {
         clients::ask_sign_ins(s);
@@ -380,8 +343,7 @@ fn showing(s: &mut State) {
     }
 }
 
-/// Forgets a copied command's "Copied" once its moment is over. True when it did, so the view is
-/// drawn again: nothing else on this screen changes with the clock.
+/// True when it forgot one: nothing else on this screen changes with the clock.
 pub fn forget_copied(s: &mut State) -> bool {
     let over = s.settings.sign_in_copied.is_some_and(|(_, tick)| s.tick > tick + COPIED_TICKS);
     if over {
@@ -390,7 +352,6 @@ pub fn forget_copied(s: &mut State) -> bool {
     over
 }
 
-/// Copies the command that signs `client` in.
 fn copy_sign_in(s: &mut State, client: Client) {
     // Scenes and tests have no engine, and leave the clipboard alone.
     if s.bridge.is_some() {
@@ -403,7 +364,6 @@ fn read_cli(s: &mut State) {
     s.net(|b| Ok(b.cli_status()), |s, _, r: Result<Result<CliStatus, String>, String>| s.settings.cli = Some(r.and_then(|r| r)));
 }
 
-/// Install or Uninstall the `mirage` command, then read its status again.
 fn change_cli(s: &mut State, install: bool) {
     if s.settings.cli_busy {
         return;
@@ -420,7 +380,6 @@ fn change_cli(s: &mut State, install: bool) {
     );
 }
 
-/// While the screen shows: keys read at start arrive, the model client changes.
 pub fn poll(s: &mut State) {
     if let Some(b) = s.backend().cloned() {
         refresh_from(&mut s.settings, &b);
@@ -431,8 +390,6 @@ pub fn poll(s: &mut State) {
 /// pause mid-word doesn't restart the gateway on half a port. Return applies at once.
 const QUIET_TICKS: u32 = 3;
 
-/// Every tick while the screen shows: text that has sat `QUIET_TICKS` applies, or, if it
-/// doesn't make sense, says why. True when the screen changed.
 pub fn settle(s: &mut State) -> bool {
     let form = s.settings.form();
     if s.settings.seen.as_ref() == Some(&form) {
@@ -449,14 +406,12 @@ pub fn settle(s: &mut State) -> bool {
     before != (s.settings.message.clone(), s.settings.saving)
 }
 
-/// Return in a field, or leaving the screen: the text applies now, and a failed apply is tried
-/// again.
 pub fn apply(s: &mut State) {
     take_text(s, true);
 }
 
-/// Leaving the screen: what's typed applies, and a Custom URL pick with no URL goes back to
-/// what's saved, so the screen never shows an upstream the gateway isn't using.
+/// A Custom URL pick with no URL goes back to what's saved, so the screen never shows an upstream
+/// the gateway isn't using.
 pub fn leave(s: &mut State) {
     let f = &mut s.settings;
     if f.upstream_custom && f.upstream.text.trim().is_empty() {
@@ -470,8 +425,6 @@ pub fn leave(s: &mut State) {
     apply(s);
 }
 
-/// Quitting: the settings to save if they aren't yet, with text that hasn't settled if it
-/// makes sense.
 pub fn pending(s: &State) -> Option<Settings> {
     let f = &s.settings;
     let want = f.form().ok().filter(|_| !f.unfinished()).unwrap_or_else(|| f.want.clone());
@@ -499,14 +452,12 @@ fn toggled(s: &mut State) {
     push(s);
 }
 
-/// Judge with was picked: it applies as a switch does, and the clients the new choice turns on are asked.
 fn judge_with_picked(s: &mut State) {
     toggled(s);
     let judge = s.settings.judge.choice();
     engines::ask(s, &Choosing::Judge(&judge));
 }
 
-/// The form's text, if it makes sense, becomes the target.
 fn take_text(s: &mut State, retry: bool) {
     let f = &mut s.settings;
     let unfinished = f.unfinished();
@@ -534,9 +485,8 @@ fn take_text(s: &mut State, retry: bool) {
     push(s);
 }
 
-/// Applies the target if it isn't saved, one apply at a time: one in flight starts the next
-/// when it lands. The engine says what the change moved, and the screens reset for that alone:
-/// nothing here compares the form's text.
+/// One apply at a time: one in flight starts the next when it lands. The screens reset for what
+/// the engine says the change moved, never by comparing the form's text.
 fn push(s: &mut State) {
     let f = &s.settings;
     if f.want == f.saved || f.saving || f.failed.as_ref() == Some(&f.want) || s.backend().is_none() {
@@ -555,7 +505,6 @@ fn push(s: &mut State) {
                     s.settings.load_error = None;
                     s.settings.saved = applied.clone();
                     s.use_settings_defaults(&applied);
-                    // A field that still doesn't make sense keeps saying so.
                     let still_wrong = matches!(s.settings.message, Some(Err(_))) && s.settings.form().is_err();
                     let note = note_now(s);
                     if note.is_some() || !still_wrong {
@@ -596,16 +545,11 @@ fn push(s: &mut State) {
     );
 }
 
-/// What the latest settings change still needs the person to know, read from the engine as it
-/// stands now: work the change put off is gone from it once it has landed.
 fn note_now(s: &State) -> Option<Result<String, String>> {
     let note = s.backend()?.settings_outcome().message();
     (!note.is_empty()).then_some(Ok(note))
 }
 
-/// Work a settings change put off has landed: the note about it goes, or says what became of it
-/// (a gateway that didn't restart), and the top bar shows the gateway as it is. A value that
-/// doesn't make sense keeps its message.
 pub fn landed(s: &mut State) {
     if !matches!(s.settings.message, Some(Err(_))) {
         s.settings.message = note_now(s);
@@ -658,7 +602,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     if let Some(m) = &f.message {
         view = view.child(col().key("settings-message").w_full().max_w(760.0).px(16.0).pt(12.0).child(match m {
-            // Only what needs attention comes back from an apply.
             Ok(t) => ui::warning(k, t),
             Err(e) => ui::error(k, e),
         }));
@@ -674,10 +617,9 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     view.child(col().key("settings-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
-/// Switching tabs: what's typed applies first, as leaving the screen does, since its field
-/// goes out of sight. A value on this tab that doesn't make sense keeps it, saying why. One on
-/// another tab doesn't (the settings file can hold one, which nothing on this tab can fix): the
-/// form applies nothing until it's fixed, and its message, above every tab, says what it is.
+/// What's typed applies first, since its field goes out of sight. A wrong value on another tab
+/// (the settings file can hold one) isn't kept: the form applies nothing until it's fixed, and
+/// its message, above every tab, says what it is.
 pub fn pick_tab(s: &mut State, tab: Tab) {
     if s.settings.tab != tab {
         leave(s);
@@ -688,8 +630,6 @@ pub fn pick_tab(s: &mut State, tab: Tab) {
     }
 }
 
-/// Settings opened on one tab, from another screen or this one (the gateway's Settings links
-/// open Gateway).
 pub fn open(s: &mut State, tab: Tab) {
     if s.screen == crate::state::Screen::Settings {
         pick_tab(s, tab);
@@ -702,12 +642,10 @@ pub fn open(s: &mut State, tab: Tab) {
     }
 }
 
-/// A text box sized to what it holds, for the right side of a [`setting`] row.
 fn input(k: &Kit, key: &str, name: &str, edit: &TextEdit, placeholder: String, width: f32, on_edit: fn(&mut State) -> &mut TextEdit) -> El {
     TextInput::new(edit).label(name).placeholder(placeholder).width(Some(width)).on_edit(on_edit).on_key_preview(apply_on_enter).build(k).key(key)
 }
 
-/// A folder setting; empty means the default, which the placeholder shows.
 fn folder(k: &Kit, key: &str, title: &str, detail: &str, edit: &TextEdit, default: String, on_edit: fn(&mut State) -> &mut TextEdit) -> El {
     setting(k, title, Some(format!("{detail} Empty uses the default.")), input(k, key, title, edit, default, 320.0, on_edit))
 }
@@ -724,12 +662,10 @@ fn apply_on_enter(s: &mut State, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
     false
 }
 
-/// A setting row's name: reading size, in the base colour, as every row in a group names itself.
 fn row_name(k: &Kit, name: &str) -> El {
     text(name.to_owned()).font(k.ty.ui).color(k.c.text_base)
 }
 
-/// One setting as System Settings lays it out.
 fn setting(k: &Kit, title: &str, detail: Option<String>, control: El) -> El {
     let mut words = col().grow(1.0).shrink().min_w(0.0).gap(space::HAIR).child(row_name(k, title));
     if let Some(d) = detail {
@@ -738,8 +674,6 @@ fn setting(k: &Kit, title: &str, detail: Option<String>, control: El) -> El {
     ui::group::item(words, control)
 }
 
-/// A switch whose name the row shows (the switch keeps it for VoiceOver). Flat: plain fills, no
-/// sheen, knob shading or shadows, which read as chrome against the app's flat surfaces.
 fn switch(k: &Kit, on: bool, name: &str, key: &str, toggle: fn(&mut State)) -> El {
     Switch::new(on)
         .flat()
@@ -797,7 +731,6 @@ fn general(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     vec![ui::group::section(k, "Window", None, window), ui::group::section(k, "Command line", None, vec![command_line(f, k)]), ui::group::section(k, "Library", None, vec![library])]
 }
 
-/// The `mirage` command: a link in /usr/local/bin to this app (`cli_link`).
 fn command_line(f: &SettingsScreen, k: &Kit) -> El {
     let (detail, button) = match &f.cli {
         None => ("Checking…".to_owned(), None),
@@ -834,7 +767,6 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
             input(k, "settings-proxy-port", "Proxy port", &f.proxy_port, "8791".into(), 96.0, |s| &mut s.settings.proxy_port),
         ),
     ];
-    // The URL the shell default resolves to; a custom one shows in its field below.
     let resolved = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| from_shell(&f.shell_upstream, f.shell_upstream != mirage_model::names::API_URL));
     let upstream = forwarding_row(
         k,
@@ -872,7 +804,6 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     vec![ui::group::section(k, "Ports", None, ports), ui::group::section(k, "Forwarding", Some(forwarding_note), vec![upstream, openai]), ui::group::section(k, "Startup", None, vec![start])]
 }
 
-/// Where a Forwarding row sends its requests: the default, or the URL in its field.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Forward {
     Default,
@@ -890,8 +821,6 @@ impl Choice for Forward {
     }
 }
 
-/// One Forwarding row: what it forwards, where by default (`detail`, shown while Default is
-/// picked), and the field a custom URL is typed in, shown under the row once Custom URL is.
 struct ForwardingRow<'a> {
     title: &'static str,
     detail: Option<String>,
@@ -920,14 +849,10 @@ fn forwarding_row(k: &Kit, r: ForwardingRow) -> El {
     if !custom {
         return head;
     }
-    // The field sits as close under its row as a key's field under its title (space::XS).
     let field = TextInput::new(field).label(format!("Custom URL for {}", title.to_lowercase())).placeholder(placeholder).width(None).on_edit(edit).on_key_preview(apply_on_enter).build(k).key(key);
     col().w_full().child(head.pb(space::XS)).child(col().w_full().pb(space::M).child(field))
 }
 
-/// Where an API key's OpenAI requests go by default, under the row's title, as the Anthropic
-/// row shows its URL: the shell's `OPENAI_BASE_URL` when it names one, else api.openai.com. A
-/// ChatGPT sign-in's go to chatgpt.com whatever is set here; a custom URL shows in its own field.
 fn openai_upstream_detail(f: &SettingsScreen) -> Option<String> {
     (!f.openai_upstream_custom).then(|| match &f.shell_openai_upstream {
         Some(shell) => from_shell(shell, true),
@@ -935,20 +860,14 @@ fn openai_upstream_detail(f: &SettingsScreen) -> Option<String> {
     })
 }
 
-/// A Default row's URL, and where it came from when that is the login shell's variable rather
-/// than the provider's own API, as a key's row says "using your shell's credentials". Windows
-/// reads no login shell: there it is the user's environment.
+/// Windows reads no login shell: there it is the user's environment.
 fn from_shell(url: &str, shell: bool) -> String {
     let source = if cfg!(windows) { "from your environment" } else { "from your shell" };
     if shell { format!("{url} · {source}") } else { url.to_owned() }
 }
 
-/// Where an API key's OpenAI requests go with no upstream at all.
 const OPENAI_API_URL: &str = "https://api.openai.com/v1";
 
-/// Where a key stands, beside its title. A model provider's key that isn't saved still has the
-/// shell's credentials to fall back on, so its row says which of the two is in use, or that
-/// there is neither.
 fn key_status(f: &SettingsScreen, kind: KeyKind) -> String {
     let set = f.keys.set(kind);
     match (kind.model(), kind.env_var()) {
@@ -964,7 +883,6 @@ fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static str
     let (set, key, from_env) = (f.keys.set(kind), kind.slug(), f.keys.from_env(kind));
     let edit = &f.key_edits[kind.index()];
     let status = key_status(f, kind);
-    // A provider's key is listed under the provider's name, so its row is just the API key.
     let name = if kind.model().is_some() { "API key" } else { kind.title() };
     let head = col().gap(space::HAIR).child(row().gap(space::S).items_center().child(row_name(k, name)).child(ui::faint(k, status).key(format!("settings-{key}-status"))));
     let head = match note {
@@ -1034,12 +952,9 @@ fn search_item(f: &SettingsScreen, k: &Kit, c: &'static SearchChoice) -> RadioIt
     if let Some((who, _)) = c.same_index_as {
         about.push_str(&format!(" Same index as {who}."));
     }
-    // The row's name and detail as every other setting row has them (13, base and faint), in place
-    // of the kit's 11 description; the item keeps both for VoiceOver.
     let words = col().gap(space::HAIR).child(row_name(k, c.name)).child(ui::faint(k, about.clone()).wrap());
     RadioItem::new(c.name, f.search == c.provider).description(about).content(words).on_select(move |s: &mut State| {
         s.settings.search = c.provider;
-        // An old message about the key no longer describes the choice.
         s.settings.key_message = None;
         toggled(s);
     })
@@ -1058,8 +973,6 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     if !notes.is_empty() {
         search = search.child(col().w_full().pt(space::M).gap(space::HAIR).children(notes));
     }
-    // A key sits under the list while a choice that needs one is picked. Picking it without the
-    // key never breaks search: it stays keyless, and says so, until the key is saved.
     if let Some(kind) = KeyKind::for_search(f.search) {
         search = search.child(col().w_full().pt(space::M).gap(space::S).child(key_block(f, k, kind, None)));
         if !f.keys.set(kind) {
@@ -1074,7 +987,6 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
 
 fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     let f = &s.settings;
-    // One judge grades a run or a chat: the engine picked here, with that engine's model below.
     // Four choices are too wide to sit beside their words, so the control has a line of its own under them.
     let with = col()
         .w_full()
@@ -1103,9 +1015,6 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         setting(
             k,
             "Concurrent calls",
-            // As `mirage-eval` runs a plan: environments one after another, models side by side,
-            // each working on this many samples, with one budget of calls per model across the
-            // plan (`CallBudget`), which the judge shares when it is also a model under test.
             Some("Samples a run works on at once, for each model in it, and the most calls in flight to any one model. The judge has its own limit unless it is also a model in the run.".into()),
             input(k, "settings-connections", "Concurrent calls", &f.max_connections, "8".into(), 72.0, |s| &mut s.settings.max_connections),
         ),
@@ -1115,8 +1024,6 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     vec![ui::group::section(k, "Judge", Some(judge_note), judge), ui::group::section(k, "Eval defaults", None, evals), ui::group::section(k, "Logs", None, vec![logs])]
 }
 
-/// What a client said of its sign-in (`said`, while `checking` it again or not), in a line, and
-/// whether the line is a problem to act on.
 pub fn sign_in_line(said: Option<&Result<SignIn, String>>, checking: bool, client: Client) -> (String, bool) {
     match said {
         None if checking => ("Checking…".to_owned(), false),
@@ -1133,14 +1040,11 @@ fn lower_first(s: &str) -> String {
     c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
 }
 
-/// A client's sign-in command, in mono on a chip that copies it when pressed. "Copied" shows
-/// beside it for a moment after, as a copied connection's row says on Connections.
 fn command_chip(k: &Kit, client: Client, slug: &str) -> El {
     let command = client.sign_in_command();
     row()
         .key(format!("settings-{slug}-command-chip"))
         .role("button")
-        // Its accessible name starts with what it shows, then says what pressing it does.
         .label(format!("{command}, copy"))
         .focusable(true)
         .press_on_return()
@@ -1157,7 +1061,6 @@ fn command_chip(k: &Kit, client: Client, slug: &str) -> El {
         .child(ui::mono(k, command).key(format!("settings-{slug}-command")))
 }
 
-/// What a client's sign-in is for, under its name.
 fn client_use(client: Client) -> &'static str {
     match client {
         Client::ClaudeCode => "For Claude Code chats and runs.",
@@ -1165,14 +1068,10 @@ fn client_use(client: Client) -> &'static str {
     }
 }
 
-/// One client a chat can run on: what it is for, and whether it is signed in, as it says itself,
-/// with the command that signs it in when it isn't.
 fn client_row(s: &State, k: &Kit, client: Client) -> El {
     let (f, slug) = (&s.settings, client.label().to_lowercase().replace(' ', "-"));
     let (said, checking) = (s.clients.said(client), s.clients.checking(client));
     let (line, problem) = sign_in_line(said, checking, client);
-    // Beside the name, as a key's status is: the short state; what to do about a problem under it.
-    // Signed out, that is the command, under the purpose (below).
     let (short, more) = match said {
         Some(Ok(SignIn::Out)) => ("not signed in".to_owned(), None),
         Some(Err(_)) => ("couldn't ask".to_owned(), Some(line)),
@@ -1202,16 +1101,10 @@ fn client_row(s: &State, k: &Kit, client: Client) -> El {
     ui::group::item(words, controls)
 }
 
-/// Accounts: what mirage reaches each provider's models with, one section per provider. Its API
-/// key goes with everything mirage calls itself (the API engine, runs, the judge), and its
-/// client (Claude Code for Anthropic, Codex for OpenAI) runs on its own sign-in, which the
-/// client answers for.
 fn accounts(s: &State, k: &Kit) -> Vec<El> {
     let f = &s.settings;
     let mut sections = Vec::new();
     for key in &MODEL_KEYS {
-        // A provider with neither a key nor the shell's credentials says so as a warning: its
-        // models fail when called, while the other provider's go on working.
         let mut block = col().w_full().gap(space::S).py(space::M).child(key_block(f, k, key.kind, Some(key.note())));
         if let Some((_, why)) = f.uncredentialed.iter().find(|(p, _)| *p == key.provider) {
             block = block.child(col().w_full().key(format!("settings-{}-missing", key.slug)).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
@@ -1262,15 +1155,12 @@ mod tests {
         assert!(f.form().is_err());
     }
 
-    /// A client's row says what the client said, and only a sign-in to make or a client that
-    /// couldn't be asked is a problem to act on.
     #[test]
     fn a_clients_line_says_what_it_said_of_its_sign_in() {
         let line = |said: Option<Result<SignIn, String>>, checking| sign_in_line(said.as_ref(), checking, Client::Codex);
         assert_eq!(line(None, true), ("Checking…".to_owned(), false));
         assert_eq!(line(None, false), ("Not checked yet".to_owned(), false));
         assert_eq!(line(Some(Ok(SignIn::In { with: Some("ChatGPT".into()) })), false), ("Signed in with ChatGPT".to_owned(), false));
-        // What it said before shows while it is asked again.
         assert_eq!(line(Some(Ok(SignIn::In { with: None })), true), ("Signed in".to_owned(), false));
         assert_eq!(line(Some(Ok(SignIn::Out)), false), ("Not signed in. Run this in a terminal, then check again:".to_owned(), true));
         assert_eq!(line(Some(Err("no `codex` on PATH".into())), false), ("Couldn't ask Codex: no `codex` on PATH".to_owned(), true));

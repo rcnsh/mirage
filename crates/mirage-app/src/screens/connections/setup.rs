@@ -11,8 +11,6 @@ use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 
-/// The clients the setup panel has a recipe for, each with only what that client needs, in the
-/// order its control shows them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClientKind {
     #[default]
@@ -37,32 +35,26 @@ impl Choice for ClientKind {
     }
 }
 
-/// What the setup panel shows one kind of client: the one thing most of them need, and what a
-/// client started another way takes instead. Every command, URL and variable in it is the
-/// engine's ([`ClientSetup`]); only the words around them are written here.
+/// Every command, URL and variable in it is the engine's ([`ClientSetup`]); only the words around
+/// them are written here.
 #[derive(Debug, PartialEq)]
 pub struct Recipe {
     pub lead: &'static str,
     pub text: String,
     pub note: &'static str,
-    /// At most [`MORE_KEYS`]' worth: each has its own Copy button.
     pub more: Vec<More>,
 }
 
-/// One more thing to copy under a [`Recipe`]'s first.
 #[derive(Debug, PartialEq)]
 pub struct More {
     pub say: String,
-    /// Its Copy button's label.
     pub copy: &'static str,
     pub text: String,
 }
 
-/// The keys of a recipe's further blocks and their Copy buttons, in order.
 const MORE_KEYS: [(&str, &str); 2] = [("setup-vars", "setup-copy-vars"), ("setup-more", "setup-copy-more")];
 
 impl ClientKind {
-    /// This client's recipe on the connection `setup` is for.
     pub fn recipe(self, setup: &ClientSetup) -> Recipe {
         match self {
             ClientKind::ClaudeCode => Recipe {
@@ -117,11 +109,9 @@ impl ClientKind {
     }
 }
 
-/// How long a Copy button reads "Copied", in ticks (seconds).
 const COPIED_TICKS: u64 = 2;
 
-/// The setup names the gateway's port (and its proxy's): when the gateway moved or stopped, the
-/// one shown is out of date, so it goes and is asked for again.
+/// The setup names the gateway's ports, so one shown for a gateway that moved or stopped goes.
 pub(super) fn follow_gateway(s: &mut State) {
     let now = (s.gw.port, s.gw.proxy_port, s.gw.running());
     let c = &mut s.connections;
@@ -135,8 +125,7 @@ pub(super) fn follow_gateway(s: &mut State) {
     }
 }
 
-/// Asks for the selected connection's setup, dropping the one shown: Copy waits for it, so it
-/// never copies another connection's lines or an old port.
+/// Copy waits for it, so it never copies another connection's lines or an old port.
 pub(super) fn load_setup(s: &mut State) {
     s.connections.setup_for.bump();
     s.connections.setup = None;
@@ -146,7 +135,6 @@ pub(super) fn load_setup(s: &mut State) {
     s.net_for(|s| s.connections.setup_for, move |b| b.client_setup(&name), |s, _, r| s.connections.setup = Some(r));
 }
 
-/// Copies `text` and marks `what` (a Copy button's key, or `row:<connection>`) as just copied.
 pub(super) fn copy(s: &mut State, text: String, what: String) {
     // Scenes and tests have no engine, and leave the clipboard alone.
     if s.bridge.is_some() {
@@ -155,16 +143,12 @@ pub(super) fn copy(s: &mut State, text: String, what: String) {
     s.connections.copied = Some((what, s.tick));
 }
 
-/// `what` was copied a moment ago: its button reads "Copied".
 pub(super) fn just_copied(s: &State, what: &str) -> bool {
     s.connections.copied.as_ref().is_some_and(|(w, t)| w == what && s.tick <= t + COPIED_TICKS)
 }
 
-/// The part of a connection's setup a menu's Copy item copies.
 pub(super) type Pick = fn(ClientSetup) -> String;
 
-/// Copies the part `pick` takes of connection `name`'s setup without selecting it: the
-/// right-click and ⋯ menus' Copy items. The connection's row says "Copied".
 pub(super) fn copy_setup(s: &mut State, name: String, pick: Pick) {
     let asked = name.clone();
     s.net(
@@ -180,9 +164,6 @@ pub(super) fn copy_setup(s: &mut State, name: String, pick: Pick) {
     );
 }
 
-/// How a client connects, and whether one has. `folds` says the connection has conversations to
-/// list (seen, or known by an environment of their own), which come first: the setup folds behind
-/// a button.
 pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow], folds: bool) -> El {
     let c = &s.connections;
     let selected = c.selected.clone().unwrap_or_default();
@@ -237,13 +218,11 @@ pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow],
     p.child(connection_status(k, &setup.connection, conversations))
 }
 
-/// A numbered step in the setup panel.
 fn step(k: &Kit, n: &str, content: El) -> El {
     let badge = col().w(20.0).h(20.0).radius(10.0).border(1.0, k.c.border_weak).items_center().justify_center().child(ui::faint(k, n));
     row().w_full().gap(space::M).items_start().child(badge).child(col().grow(1.0).shrink().w(0.0).child(content))
 }
 
-/// Whether a client has used the connection yet: setting one up shouldn't end in a guess.
 fn connection_status(k: &Kit, name: &str, conversations: &[ConversationRow]) -> El {
     let latest = conversations.iter().max_by(|a, b| a.conversation.last_seen.total_cmp(&b.conversation.last_seen));
     let (color, say) = match latest {

@@ -1,16 +1,9 @@
-//! Jobs: eval runs, recordings and browser previews, run as tasks in the app's runtime.
-//! Each keeps its output lines, which a follower reads from any line on (so a screen that opens a
-//! job late sees it all), and can be cancelled. No screen lists jobs as such: a run shows on Runs
-//! (each environment on each model as a row of its own, a [`RunTask`], from the moment it is
-//! planned), a recording and a preview on their environment, and the top bar counts what is going.
+//! Jobs: eval runs, recordings and browser previews, run as tasks in the app's runtime, each with
+//! its output lines and a cancel.
 //!
-//! A job keeps what it is typed ([`JobSpec`]: a run's whole plan, folders and concurrency
-//! included), the logs it wrote by their full path, and the `mirage` command that does the same,
-//! written for this platform's shell. A job ends as its work did, not as its task returned: a
-//! run is `done` only when every planned sample was scored, `partial` when some were, `error` when
-//! none were (or it couldn't start), `cancelled` when stopped; a recording is `partial` or `error`
-//! when the snapshot is short of something it should hold (`RecordSummary::status`). Its [`summary`](JobInfo::summary) says what that rests on. What it keeps is bounded: the newest [`MAX_LINES`] lines of
-//! each job, and the [`MAX_FINISHED`] most recently finished jobs (running ones always stay).
+//! A job ends as its work did, not as its task returned: a run is `done` only when every planned
+//! sample was scored, `partial` when some were, `error` when none were (or it couldn't start); a
+//! recording is `partial` or `error` when the snapshot is short of something it should hold.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -28,21 +21,18 @@ use tokio_util::sync::CancellationToken;
 /// follower that fell behind just resumes at the oldest kept.
 pub const MAX_LINES: usize = 10_000;
 
-/// Finished jobs kept: once there are more, the one that finished longest ago goes.
 pub const MAX_FINISHED: usize = 50;
 
-/// A run's plan as the job ran it: what "Run again…" fills the sheet with and what its command
-/// says, with nothing read back from display text.
+/// What "Run again…" fills the sheet with and what its command says, with nothing read back from
+/// display text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunSpec {
     pub environments: Vec<PathBuf>,
     pub models: Vec<String>,
-    /// What answered each of `models`' samples, in the same order, settled when the run started: the API or a
-    /// client. Empty reads as the API for every model.
+    /// In `models`' order. Empty reads as the API for every model.
     pub engines: Vec<JudgeEngine>,
     pub epochs: u32,
     pub variants: Vec<Variant>,
-    /// The judge's model, and what its verdicts went through: the judge the run was started with, settled.
     pub judge: String,
     pub judge_engine: JudgeEngine,
     pub live: bool,
@@ -52,16 +42,12 @@ pub struct RunSpec {
 }
 
 impl RunSpec {
-    /// What `--engine` says for this run: the one engine every model went through, by name, so the command runs
-    /// as this run did whatever is signed in where it is run; `auto` when the models went through different
-    /// engines, which one flag can't say.
     pub fn engine_flag(&self) -> &'static str {
         let mut engines = self.engines.iter().copied();
         let first = engines.next().unwrap_or(JudgeEngine::Api);
         if engines.all(|e| e == first) { first.as_str() } else { JudgeWith::Automatic.as_str() }
     }
 
-    /// `p` as a job ran it, each model through its engine in `engines` and judged through `judge_engine`.
     pub fn of(p: &RunPlan, engines: Vec<JudgeEngine>, judge_engine: JudgeEngine) -> Self {
         RunSpec {
             environments: p.environments.clone(),
@@ -79,33 +65,13 @@ impl RunSpec {
     }
 }
 
-/// A job a screen asks for, its environments named in the library: a run (from the Run sheet),
-/// a recording or a browser preview (from an environment).
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobRequest {
-    /// `offline` reads only the recorded web. `judge` is settled when the run starts: a run nothing can
-    /// judge isn't started.
-    /// `engine` is settled for each model when the run starts, as the judge is: a model nothing can run isn't
-    /// started.
-    Run {
-        environments: Vec<String>,
-        models: Vec<String>,
-        engine: JudgeWith,
-        epochs: u32,
-        variants: Vec<Variant>,
-        judge: JudgeChoice,
-        offline: bool,
-    },
-    Record {
-        environment: String,
-    },
-    Preview {
-        environment: String,
-        web: Variant,
-    },
+    Run { environments: Vec<String>, models: Vec<String>, engine: JudgeWith, epochs: u32, variants: Vec<Variant>, judge: JudgeChoice, offline: bool },
+    Record { environment: String },
+    Preview { environment: String, web: Variant },
 }
 
-/// What a job does, typed. The screens read it as it is, in [`JobInfo`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobSpec {
     Run(RunSpec),
@@ -114,7 +80,6 @@ pub enum JobSpec {
 }
 
 impl JobSpec {
-    /// `run`, `record` or `preview`, as the screens name it.
     pub fn kind(&self) -> &'static str {
         match self {
             JobSpec::Run(_) => "run",
@@ -123,13 +88,10 @@ impl JobSpec {
         }
     }
 
-    /// Whether it is a run whose samples go through a client, and so through the gateway, as chat turns of a
-    /// client do.
     pub fn through_client(&self) -> bool {
         matches!(self, JobSpec::Run(r) if r.engines.iter().any(|e| *e != JudgeEngine::Api))
     }
 
-    /// The environment folders it's about.
     pub fn environments(&self) -> Vec<PathBuf> {
         match self {
             JobSpec::Run(r) => r.environments.clone(),
@@ -183,11 +145,9 @@ impl JobSpec {
         }
     }
 
-    /// The command line that does the same in `shell`, starting with `program` as the shell
-    /// already reads it (`mirage`, or the app's executable, quoted: `Backend`'s program).
-    /// `search`, for a job that reads the live web, is the search that answered its misses: it
-    /// goes in as `MIRAGE_SEARCH`, since a shell's own default could search elsewhere. Never a
-    /// key: the command reads the one saved in the credential store, or the shell's.
+    /// `program` is as the shell already reads it. `search` goes in as `MIRAGE_SEARCH`, since a
+    /// shell's own default could search elsewhere; never a key: the command reads the saved one,
+    /// or the shell's.
     pub fn command(&self, program: &str, shell: Shell, search: Option<SearchProvider>) -> String {
         let search = search.map(|p| shell.prefix("MIRAGE_SEARCH", p.as_str())).unwrap_or_default();
         let line = std::iter::once(program.to_owned()).chain(self.args().iter().map(|a| quote(shell, a))).collect::<Vec<_>>().join(" ");
@@ -201,7 +161,6 @@ fn quote(shell: Shell, arg: &str) -> String {
     if !arg.is_empty() && arg.chars().all(safe) { arg.to_owned() } else { shell.quote(arg) }
 }
 
-/// Where a job is: running, then how it ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobStatus {
     Running,
@@ -214,7 +173,6 @@ pub enum JobStatus {
 }
 
 impl JobStatus {
-    /// The word the screens show.
     pub fn as_str(self) -> &'static str {
         match self {
             JobStatus::Running => "running",
@@ -225,8 +183,7 @@ impl JobStatus {
         }
     }
 
-    /// The exit code `mirage` gives for the same ending: 0 done, 1 partial or error, 130
-    /// cancelled; none while running.
+    /// What `mirage` exits with for the same ending.
     pub fn exit_code(self) -> Option<i64> {
         match self {
             JobStatus::Running => None,
@@ -254,17 +211,13 @@ impl std::fmt::Display for JobStatus {
     }
 }
 
-/// One environment on one model of a run job: what becomes one log, and one row on Runs. It is
-/// listed from the moment the job starts (the plan runs its environments one after another, so a
-/// later one waits), and follows its run's progress events.
+/// One environment on one model of a run job: one log, one row on Runs. Listed from the moment the
+/// job starts, since the plan runs its environments one after another.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunTask {
-    /// The environment folder and the model, as the plan names them.
     pub environment: PathBuf,
     pub model: String,
-    /// Its log, by full path, once the run has made it.
     pub log: Option<PathBuf>,
-    /// Its samples so far, once it has started.
     pub totals: Option<Totals>,
     /// How it ended, once its log is closed. A task that never started (the plan was cancelled
     /// first, or the run couldn't start) keeps `None` after its job ends.
@@ -272,40 +225,32 @@ pub struct RunTask {
 }
 
 impl RunTask {
-    /// Its environment's folder name.
     pub fn environment_name(&self) -> String {
         self.environment.file_name().map_or_else(|| self.environment.display().to_string(), |n| n.to_string_lossy().into_owned())
     }
 
-    /// Its log's file name, once it has one.
     pub fn log_name(&self) -> Option<String> {
         Some(self.log.as_ref()?.file_name()?.to_string_lossy().into_owned())
     }
 }
 
-/// A job as the screens show it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JobInfo {
     pub id: String,
     pub spec: JobSpec,
-    /// The `mirage` command that does the same, for this platform's shell.
     pub command: String,
     pub status: JobStatus,
-    /// What it came to, in a line, once it ends: a run's samples scored out of planned and why
-    /// the rest weren't; a recording's searches.
     pub summary: Option<String>,
     pub exit_code: Option<i64>,
     /// A preview's address.
     pub url: Option<String>,
     pub created: f64,
-    /// A run's logs, by full path, once the job ends: the log folder may change after.
+    /// By full path: the log folder may change after.
     pub logs: Vec<PathBuf>,
-    /// A run's environments on its models, in plan order; empty for a recording or a preview.
     pub tasks: Vec<RunTask>,
 }
 
 impl JobInfo {
-    /// A job that has just started: running, with no output, logs or address yet.
     pub fn new(id: impl Into<String>, spec: JobSpec, command: String) -> JobInfo {
         let tasks = match &spec {
             JobSpec::Run(r) => r.environments.iter().flat_map(|e| r.models.iter().map(move |m| RunTask { environment: e.clone(), model: m.clone(), log: None, totals: None, ended: None })).collect(),
@@ -318,12 +263,10 @@ impl JobInfo {
         self.status == JobStatus::Running
     }
 
-    /// The task whose log is named `file`, and its place in [`tasks`](Self::tasks).
     pub fn task_of_log(&self, file: &str) -> Option<usize> {
         self.tasks.iter().position(|t| t.log_name().as_deref() == Some(file))
     }
 
-    /// Whether task `i` is still to end: its job is running and its log isn't closed.
     pub fn task_going(&self, i: usize) -> bool {
         self.running() && self.tasks.get(i).is_some_and(|t| t.ended.is_none())
     }
@@ -343,9 +286,7 @@ struct Entry {
 pub struct Tail {
     /// `(n, line)` from the asked-for line on (or the oldest kept, when that one's gone).
     pub lines: Vec<(u64, String)>,
-    /// The job, once it has ended.
     pub ended: Option<JobInfo>,
-    /// Changes when the job does.
     pub changed: watch::Receiver<u64>,
 }
 
@@ -365,7 +306,6 @@ impl Jobs {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Starts listing a job, with `command` as its copyable command line.
     pub fn create(&self, spec: JobSpec, command: String) -> (String, CancellationToken) {
         let id = format!("{:08x}", rand_id());
         let cancel = CancellationToken::new();
@@ -398,9 +338,8 @@ impl Jobs {
         self.change(id, |e| e.info.url = Some(url.to_owned()));
     }
 
-    /// Follows one run of a run job: its log once it exists, its samples as they finish, and how
-    /// it ended. `environment` and `model` are as the plan names them; no event is a run that
-    /// ended without finishing (it couldn't start, or failed part-way), which ends as an error.
+    /// `environment` and `model` are as the plan names them; no event is a run that ended without
+    /// finishing (it couldn't start, or failed part-way), which ends as an error.
     pub fn progress(&self, id: &str, environment: &Path, model: &str, event: Option<&Progress>) {
         self.change(id, |e| {
             let Some(task) = e.info.tasks.iter_mut().find(|t| t.environment == environment && t.model == model) else { return };
@@ -422,12 +361,10 @@ impl Jobs {
         });
     }
 
-    /// Records the logs a run wrote, by full path.
     pub fn set_logs(&self, id: &str, logs: Vec<PathBuf>) {
         self.change(id, |e| e.info.logs = logs);
     }
 
-    /// Ends the job as `status` says its work ended, with the line that says why.
     pub fn end(&self, id: &str, status: RunStatus, summary: String) {
         self.change(id, |e| {
             if e.info.running() {
@@ -437,9 +374,8 @@ impl Jobs {
         self.finish(id, status.into());
     }
 
-    /// Ends the job as `status`, with the exit code `mirage` gives for it (once; a later call
-    /// is ignored). Past [`MAX_FINISHED`] finished jobs, those that finished longest ago go, so
-    /// the one that just ended stays however long ago it started.
+    /// Once; a later call is ignored. Past [`MAX_FINISHED`], those that finished longest ago go,
+    /// so the one that just ended stays however long ago it started.
     pub fn finish(&self, id: &str, status: JobStatus) {
         let mut entries = self.lock();
         let Some(e) = entries.get_mut(id) else { return };
@@ -482,17 +418,14 @@ impl Jobs {
         }
     }
 
-    /// Until no job is running: wakes as each job it waits on changes.
     pub async fn idle(&self) {
         self.idle_where(|_| true).await;
     }
 
-    /// Whether a job whose spec `which` picks is running.
     pub fn running_where(&self, which: impl Fn(&JobSpec) -> bool) -> bool {
         self.lock().values().any(|e| e.info.running() && which(&e.info.spec))
     }
 
-    /// Until no job `which` picks is running.
     pub async fn idle_where(&self, which: impl Fn(&JobSpec) -> bool) {
         loop {
             let Some(mut changed) = self.lock().values().find(|e| e.info.running() && which(&e.info.spec)).map(|e| e.changed.subscribe()) else { return };
@@ -611,8 +544,6 @@ mod tests {
         PlanOutcome { runs, cancelled, ..PlanOutcome::default() }
     }
 
-    /// A plan ends as its samples did: one run scoring everything beside one scoring nothing is
-    /// partial, and the job says so with its counts.
     #[test]
     fn a_job_ends_as_its_plan_did() {
         let jobs = Jobs::default();
@@ -638,8 +569,6 @@ mod tests {
         assert_eq!(plan_summary(&refused), "couldn't run: name at least one model");
     }
 
-    /// A run job lists each environment on each model from its start, and each follows its own
-    /// run's events: the log, the samples so far, the ending.
     #[test]
     fn a_run_job_lists_its_tasks_and_follows_each() {
         let jobs = Jobs::default();
@@ -723,8 +652,6 @@ mod tests {
         assert_eq!(jobs.lock().values().filter(|e| !e.info.running()).count(), MAX_FINISHED);
     }
 
-    /// The limit holds as jobs finish, with none started after, and goes by when each finished:
-    /// a long job started first and finished last stays.
     #[test]
     fn finished_jobs_are_trimmed_as_they_finish() {
         let jobs = Jobs::default();
@@ -761,8 +688,6 @@ mod tests {
         assert!(ps.contains("--log-dir '/data/my logs'"), "{ps}");
     }
 
-    /// A job that read the live web names its search for the shell, never its key; one that
-    /// didn't names none.
     #[test]
     fn a_live_job_copies_with_the_search_it_used() {
         let mut r = run_spec();
@@ -793,7 +718,6 @@ mod tests {
         assert_eq!(p.args(), ["preview", "/e/a", "--snapshot-dir", "/s", "--offline"]);
     }
 
-    /// The words the screens show and the exit codes `mirage` gives, one per ending.
     #[test]
     fn each_status_has_its_word_and_exit_code() {
         let table = [

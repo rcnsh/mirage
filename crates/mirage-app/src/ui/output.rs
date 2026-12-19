@@ -8,15 +8,11 @@ use crate::state::State;
 use crate::theme::space;
 use crate::ui;
 
-/// How tall an open output's log is: about fourteen lines, which then scroll (a long job keeps its
-/// newest 10,000).
+/// About fourteen lines, which then scroll.
 const LOG_H: f32 = 300.0;
 
-/// One bordered card: a head with the job's title (in Jost, as every card title is), what the
-/// caller says about it (its line count, how it ended, that it runs), then Copy, Show/Hide and
-/// the caller's actions at the right; under a rule, the followed job's log while it is open.
-/// The log is the caller's (`log`), since each screen follows its own job (`state::Followed`).
-/// Keyed `key`; its parts `{key}-head`, `{key}-log`, `{key}-copy` and `{key}-toggle`.
+/// The log is the caller's, since each screen follows its own job (`state::Followed`). Keyed
+/// `key`; its parts `{key}-head`, `{key}-log`, `{key}-copy` and `{key}-toggle`.
 pub struct Output {
     key: String,
     title: String,
@@ -32,7 +28,6 @@ impl Output {
         Output { key: key.into(), title: title.into(), log, status: Vec::new(), open: false, toggle: None, actions: Vec::new() }
     }
 
-    /// What the head says after the title.
     pub fn status(mut self, el: El) -> Self {
         self.status.push(el);
         self
@@ -44,13 +39,11 @@ impl Output {
         self
     }
 
-    /// Show output / Hide output, which folds the log to its head line.
     pub fn toggle<M>(mut self, handler: impl rune::IntoPressHandler<M>) -> Self {
         self.toggle = Some(handler.into_tx_handler());
         self
     }
 
-    /// A button at the head's right, after Copy and the toggle (Cancel, for work still going).
     pub fn action(mut self, el: El) -> Self {
         self.actions.push(el);
         self

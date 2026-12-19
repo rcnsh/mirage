@@ -1,6 +1,5 @@
-//! Inspect View on the log folder, started the way `mirage view` does (`inspect` on `PATH`, else
-//! `uvx --from inspect-ai inspect view`): one instance, reused while the folder stays the same,
-//! stopped when the app quits.
+//! Inspect View on the log folder, started as `mirage view` starts it: one instance, reused
+//! while the folder stays the same, stopped when the app quits.
 
 use std::collections::HashMap;
 use std::net::TcpStream;
@@ -11,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use mirage_core::os;
 
-/// The viewer, if one runs. Its lock is held only to start, check or stop the child, never while
-/// it waits for the viewer to listen, so quitting doesn't wait on a slow first start.
+/// Its lock is held only to start, check or stop the child, never while it waits for the viewer
+/// to listen, so quitting doesn't wait on a slow first start.
 #[derive(Default)]
 pub struct InspectView {
     slot: Mutex<Slot>,
@@ -37,7 +36,6 @@ impl Running {
     }
 }
 
-/// The command line that runs Inspect View on `log_dir` at `port`, from what `env`'s `PATH` has.
 pub fn command(log_dir: &Path, port: u16, env: &HashMap<String, String>) -> Result<Vec<String>, String> {
     let Some(view) = mirage_eval::view_command(log_dir, os::path_in(env)) else {
         return Err("neither `inspect` nor `uvx` is on your shell's PATH: install Inspect (`pip install inspect-ai`) or uv to read transcripts".into());
@@ -48,7 +46,6 @@ pub fn command(log_dir: &Path, port: u16, env: &HashMap<String, String>) -> Resu
 }
 
 impl InspectView {
-    /// The viewer's address, starting it (and waiting until it answers) when needed.
     pub fn open(&self, log_dir: &Path, env: &HashMap<String, String>) -> Result<String, String> {
         let (port, pid) = {
             let mut slot = self.lock();
@@ -95,7 +92,7 @@ impl InspectView {
         }
     }
 
-    /// Stops the viewer, and refuses to start another (the app is quitting).
+    /// Also refuses to start another: the app is quitting.
     pub fn shutdown(&self) {
         let mut slot = self.lock();
         slot.closed = true;
@@ -123,8 +120,6 @@ fn spawn(log_dir: &Path, env: &HashMap<String, String>) -> Result<Running, Strin
     Ok(Running { child, log_dir: log_dir.to_path_buf(), port, ready: false })
 }
 
-/// Ends the child and what it started: asks first (TERM to its process group; on Windows
-/// `taskkill /T`, which asks the tree's windows to close), then forces it if it lingers.
 fn stop_group(child: &mut Child) {
     let id = child.id().to_string();
     let signal = |force: bool| {
@@ -197,7 +192,6 @@ mod tests {
             let view = view.clone();
             move || view.open(&logs, &env)
         });
-        // Until the opener has started the viewer and is waiting for it to listen.
         let deadline = Instant::now() + Duration::from_secs(10);
         while view.lock().running.is_none() {
             assert!(Instant::now() < deadline, "the viewer never started");

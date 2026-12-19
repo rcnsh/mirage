@@ -1,6 +1,4 @@
-//! The `mirage` command on Windows: the `mirage.cmd` shim Settings installs runs the app's own
-//! executable, and the shim's `MIRAGE_AS_COMMAND` makes it the command rather than the app.
-//! Windows only, since the shim exists only there (macOS and Linux link to the executable).
+//! The `mirage.cmd` shim Settings installs on Windows runs the app's executable as the command.
 #![cfg(windows)]
 
 use std::collections::HashMap;
@@ -17,9 +15,7 @@ fn the_installed_shim_runs_the_app_as_the_command() {
     let env = HashMap::from([("PATH".to_owned(), bin.display().to_string())]);
     mirage_app::cli_link::install(&link, exe, &env).unwrap();
 
-    // With no arguments the executable is the app, unless the shim's variable says otherwise; the
-    // command with no subcommand prints its usage and exits 2. Should the app open instead, the
-    // test kills it rather than wait for CI's limit.
+    // Should the app open instead of the command, kill it rather than wait for CI's limit.
     let mut child = mirage_core::os::command(&link)
         .env("MIRAGE_HOME", root.path().join("home"))
         .env_remove(mirage_cli::COMMAND_VAR)

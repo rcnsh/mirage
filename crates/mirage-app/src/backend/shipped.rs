@@ -1,6 +1,4 @@
-//! The repo's `environments/` set, built into the app and copied into the user's library at
-//! start (`mirage_core::shipped`), so an installed app has them without a repo checkout and never
-//! writes to the repo's copies.
+//! The repo's `environments/`, built into the app for `mirage_core::shipped` to copy into the library.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

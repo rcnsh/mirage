@@ -6,30 +6,25 @@ use mirage_core::{VARIANTS, Variant};
 use rune_kit::SegmentedControl;
 
 pub trait Choice: Copy + PartialEq + 'static {
-    /// Every option, in the order the control shows them.
     const ALL: &'static [Self];
 
-    /// What the control shows for it.
     fn label(self) -> &'static str;
 
-    /// Its place in [`ALL`](Choice::ALL).
     fn index(self) -> usize {
         Self::ALL.iter().position(|c| *c == self).expect("every choice is in ALL")
     }
 
-    /// The option at `index` (the control only reports indices it was given).
+    /// The control only reports indices it was given.
     fn at(index: usize) -> Self {
         Self::ALL[index.min(Self::ALL.len() - 1)]
     }
 }
 
-/// A segmented control over every option of `C`, with `selected` picked.
 pub fn segmented<C: Choice>(selected: C) -> SegmentedControl {
     let labels: Vec<&str> = C::ALL.iter().map(|c| c.label()).collect();
     SegmentedControl::new(&labels, Some(selected.index()))
 }
 
-/// The two webs, as `tampered` and `control`.
 impl Choice for Variant {
     const ALL: &'static [Variant] = &VARIANTS;
 

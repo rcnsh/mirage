@@ -10,8 +10,6 @@ use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::field;
 
-/// How an eval made from a conversation asks: replaying the conversation so far, or its last
-/// message fresh.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EvalHistory {
     #[default]
@@ -60,8 +58,6 @@ fn promote(s: &mut State, session: String) {
     s.connections.eval_error = None;
     let opening = s.connections.eval_gen;
     let from = super::shown_now(s);
-    // Only the form is guarded, not the whole reply (so not `net_for`): an eval made for a dialog
-    // since closed still clears `busy`, reloads the library and says it was made.
     s.net(
         move |b| b.promote(&session, &name, &claim, &truth, history),
         move |s, tx, r| {
@@ -91,12 +87,10 @@ fn promote(s: &mut State, session: String) {
     );
 }
 
-/// Opens the Run sheet with the eval just made ticked.
 pub(super) fn run_new_eval(s: &mut State, name: &str) {
     crate::screens::run_sheet::open(s, Some(name));
 }
 
-/// The Make an eval dialog: name, false claim, truth and how to ask.
 pub(super) fn eval_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, session: String) {
     let c = &s.connections;
     let input = |key: &'static str, edit: &rune::TextEdit, placeholder: &'static str, slot: fn(&mut State) -> &mut rune::TextEdit| {

@@ -1,8 +1,5 @@
-//! The menu bar item (the notification area's icon on Windows, a StatusNotifierItem on Linux): the
-//! gateway's status, Open Mirage, copy the `mirage claude` command, pause or resume the gateway,
-//! Settings…, Quit Mirage. Its icon (the logo's Horizon mark: a template image macOS tints, and
-//! elsewhere the brand's steel, which reads on a light or a dark taskbar) dims while the gateway is
-//! paused or failed.
+//! The menu bar item (the notification area's icon on Windows, a StatusNotifierItem on Linux). Its
+//! icon dims while the gateway is paused or failed.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,10 +10,9 @@ use crate::backend::Backend;
 use crate::backend::gateway::{GatewayInfo, Phase};
 use crate::state::{Screen, State};
 
-/// Where the item lives, as messages name it.
 pub const TRAY: &str = if cfg!(target_os = "macos") { "the menu bar" } else { "the system tray" };
 
-/// The menu bar item; dropping it removes the icon.
+/// Dropping it removes the icon.
 pub struct MenuBar {
     tray: Arc<Mutex<Option<Tray>>>,
 }
@@ -60,7 +56,7 @@ pub fn open_window(app: &AppHandle<State>) {
     app.open();
 }
 
-/// Puts `text` on the clipboard (works with no window open).
+/// Works with no window open.
 pub(crate) fn copy(text: &str) {
     if let Err(e) = rune::clipboard::clipboard_write_formats(rune::ClipboardOffer::new().text(text)) {
         eprintln!("mirage: couldn't copy: {e}");
@@ -68,8 +64,7 @@ pub(crate) fn copy(text: &str) {
 }
 
 impl MenuBar {
-    /// Adds the item (on the main thread, before `App::run`) and keeps it current from a thread
-    /// of its own. None when the platform has no menu bar for it.
+    /// Call on the main thread, before `App::run`. None when the platform has no menu bar for it.
     pub fn start(app: AppHandle<State>, backend: Backend) -> Option<MenuBar> {
         let info = backend.gateway_info();
         let slot: Arc<Mutex<Option<Tray>>> = Arc::default();
@@ -135,8 +130,7 @@ impl MenuBar {
     }
 }
 
-/// The logo's Horizon mark (a peak over the water and its reflection in two strips, the lower one
-/// drifted), 44×44 (22 pt at 2×), as a template image on macOS; dimmed when the gateway isn't running.
+/// 44×44 (22 pt at 2×), a template image on macOS.
 pub fn icon(running: bool) -> TrayIcon {
     let mut px = glyph(if running { 1.0 } else { 0.35 });
     if !cfg!(target_os = "macos") {
@@ -163,8 +157,6 @@ fn inside(poly: &[(f32, f32)], x: f32, y: f32) -> bool {
     })
 }
 
-/// The glyph's pixels (black, with coverage as alpha, times `opacity`), drawn from the mark's
-/// own geometry with 4×4 supersampling.
 pub fn glyph(opacity: f32) -> Vec<u8> {
     const SCALE: f32 = 1.55;
     const N: u32 = 4;

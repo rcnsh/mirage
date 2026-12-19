@@ -22,7 +22,6 @@ use crate::screens::settings::SettingsScreen;
 use crate::settings::Settings;
 use mirage_core::Variant;
 
-/// The webs a chat message goes to: one, or both (a fork, or each column on its own web).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendTo {
     Tampered,
@@ -70,20 +69,12 @@ pub struct State {
     pub screen: Screen,
     pub sidebar: PaneState,
     pub bridge: Option<Bridge>,
-    /// The gateway as the top bar shows it (refreshed every second).
     pub gw: GatewayInfo,
-    /// `mirage` as the copied commands spell it (see `Backend::mirage_command`).
     pub mirage_command: String,
-    /// The pointer is on the top bar's info icon, so its tip shows.
     pub gw_help_hover: bool,
-    /// Where each moved-aside `gateway.json` the user dismissed from the top bar went.
     pub gw_dismissed: HashSet<String>,
-    /// The top bar's list of what is running, open.
     pub activity: MenuState,
-    /// The right-click menu open on a job, environment, run, conversation, page, call or message
-    /// ([`crate::ui::context`]), and where it opened.
     pub menu: Option<(crate::ui::context::Target, PointerPress)>,
-    /// A one-off message from an action that failed outside any screen's own error slot.
     pub notice: Option<String>,
     pub tick: u64,
     pub environments: Vec<EnvironmentRow>,
@@ -92,23 +83,16 @@ pub struct State {
     pub runs: RunsScreen,
     pub library: LibraryScreen,
     pub jobs: JobsScreen,
-    /// The Run sheet, over whichever screen opened it.
     pub run_sheet: RunSheet,
     pub settings: SettingsScreen,
-    /// The models the credentials can use, which every model picker offers.
     pub models: Models,
-    /// What each client offers and said of its sign-in ([`crate::clients`]).
     pub clients: Clients,
 }
 
-/// An answer the app was waiting on landed ([`State::landed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Landed {
-    /// The providers' lists of models ([`crate::ui::model_picker::load`]).
     ApiModels,
-    /// A client's list of the models it offers ([`crate::clients::ask_models`]).
     ClientModels(Client),
-    /// What a client said of its sign-in ([`crate::clients::ask_sign_in`]).
     SignIn(Client),
 }
 
@@ -117,9 +101,8 @@ pub struct ChatScreen {
     pub list_error: Option<String>,
     pub selected: Option<String>,
     pub chat: Option<Chat>,
-    /// The chat file's revision the shown copy is at (from the stream's `chat` and `node`
-    /// events): a send made from an older copy is refused, so it never goes somewhere the screen
-    /// didn't show.
+    /// A send made from an older revision is refused, so it never goes somewhere the screen didn't
+    /// show.
     pub revision: Option<String>,
     /// Turns that ended without their end saved (node -> why), from the stream's `unsaved`.
     pub unsaved: HashMap<String, String>,
@@ -128,8 +111,7 @@ pub struct ChatScreen {
     pub choices: HashMap<String, usize>,
     /// Tool calls opened to show their result, as "node/call".
     pub expanded: HashSet<String>,
-    /// Where Send goes, as the composer's picker shows it. `None` until picked: the chat's web
-    /// before a fork, both webs after ([`crate::screens::chat::send_to`]).
+    /// `None` until picked: the chat's web before a fork, both webs after.
     pub send_to: Option<SendTo>,
     /// A reply picked with "Fork from here": the next send goes below it, on the picked web(s).
     pub send_below: Option<String>,
@@ -148,22 +130,17 @@ pub struct ChatScreen {
     /// The chat's turns and their status as the shown result exported it, so the result can say
     /// when the chat changed after it.
     pub judged: Option<BTreeMap<String, Status>>,
-    /// The chat the rename dialog is for, and the title being typed.
     pub renaming: Option<String>,
     pub rename: TextEdit,
-    /// The chat the delete confirmation is for.
     pub deleting: Option<String>,
     pub new_environment: Option<String>,
     pub new_environment_pick: SelectState,
-    /// The model a new chat runs.
     pub new_model: ModelChoice,
     pub new_engine: crate::screens::chat::ChatEngine,
     pub new_web: Variant,
-    /// Whether a new chat on Claude Code or Codex replaces the client's own system prompt.
     pub new_client_prompt: mirage_chat::ClientPrompt,
     pub new_error: Option<String>,
     pub creating: bool,
-    /// The New chat dialog is open.
     pub new_open: bool,
 }
 
@@ -172,69 +149,52 @@ pub const EVERY_CLIENT: &str = "";
 
 pub struct ConnectionsScreen {
     pub status: Option<GatewayStatus>,
-    /// What the gateway routes, as one read of it gave it: the default rule, each connection
-    /// with its conversations, and the conversations on no connection, every conversation with
-    /// the rule it reads and that rule's tier.
     pub routing: RoutingView,
-    /// The connection shown ([`EVERY_CLIENT`] for clients with none).
+    /// [`EVERY_CLIENT`] for clients with none.
     pub selected: Option<String>,
-    /// The connection header's ⋯ menu.
     pub actions: MenuState,
-    /// The conversation drilled into: the detail shows it instead of its connection.
     pub conversation: Option<String>,
     /// The id of the rule that names the conversation drilled into, when the gateway has no row
     /// for it. A conversation the gateway has seen can carry the same id, so the id alone doesn't
     /// say which of the two is open.
     pub unseen: Option<String>,
     pub transcript: Option<Result<Vec<Message>, String>>,
-    /// The web log of the conversation shown.
     pub events: Vec<WebLogEntry>,
-    /// The conversation's view.
     pub tab: crate::screens::connections::ConversationTab,
     pub error: Option<String>,
     pub loading: bool,
-    /// The New connection dialog is open, the name typed in it, and why Create failed.
     pub new_open: bool,
     pub new_name: TextEdit,
     pub new_error: Option<String>,
-    /// Tool calls in the transcript opened to show their result.
     pub expanded: HashSet<String>,
-    /// The connection's environment picker: open, and what it holds (seeded from the selected
-    /// connection's rule each time one is selected).
+    /// Seeded from the selected connection's rule each time one is selected.
     pub attach_editing: bool,
     pub attach_environment: Option<String>,
     pub attach_pick: SelectState,
     pub attach_web: Variant,
-    /// The same for the conversation shown (seeded when it is selected).
+    /// Seeded when the conversation is selected.
     pub own_editing: bool,
     pub own_environment: Option<String>,
     pub own_pick: SelectState,
     pub own_web: Variant,
-    /// Which client's recipe the setup panel shows.
     pub client_kind: crate::screens::connections::ClientKind,
-    /// The selected connection's setup; None while it loads (no Copy then, so nothing stale is
-    /// copied).
+    /// None while it loads, so nothing stale is copied.
     pub setup: Option<Result<crate::backend::ClientSetup, String>>,
     /// Moves on when the connection shown or the gateway it is set up for changes, so a setup
     /// asked for before lands nowhere.
     pub setup_for: Generation,
-    /// The gateway the setup was made for (port, proxy port, running).
     pub setup_gateway: Option<(u16, Option<u16>, bool)>,
-    /// The setup panel is folded to one line: a client has used the connection, so its
-    /// conversations matter more than how to start one. Set when a used connection is selected or
-    /// first used.
+    /// Folded to one line once a client has used the connection, whose conversations then matter
+    /// more than how to start one.
     pub setup_folded: bool,
-    /// The connection Remove is asking about.
     pub removing: Option<String>,
     /// What was copied last (a Copy button's key, or `row:<connection>`) and on which tick, so
     /// that button says "Copied" for a moment.
     pub copied: Option<(String, u64)>,
     pub message: Option<Result<String, String>>,
-    /// The eval the last Make eval made, for the message's "Run it…".
     pub made_eval: Option<String>,
     pub busy: bool,
-    /// The Make an eval dialog for the conversation shown: open, its fields (cleared when it
-    /// opens or the conversation changes) and why Make eval failed.
+    /// Its fields are cleared when it opens or the conversation changes.
     pub eval_open: bool,
     /// Moves on with each dialog opening and closing, so a reply for an earlier one doesn't clear a newer form.
     /// It guards only the form, never the whole reply (so not `net_for`): a stale reply still clears `busy`
@@ -249,20 +209,14 @@ pub struct ConnectionsScreen {
 
 pub struct RunsScreen {
     pub rows: Vec<RunRow>,
-    /// What the list shows, in order: the runs going on top, then the finished ones the filter passes.
     pub list: Vec<crate::screens::runs::Run>,
     pub different_only: bool,
-    /// Every run, evals only, or chats only.
     pub filter: crate::screens::runs::Filter,
     pub table: TableState,
     pub error: Option<String>,
     pub loading: bool,
-    /// The run whose page is open: a log, a run this session started (before its log exists too),
-    /// or both, kept current as jobs and logs are listed again.
     pub page: Option<crate::screens::runs::Run>,
-    /// The output of the open page's run, followed for this page alone.
     pub output: Followed,
-    /// The finished page's output is unfolded.
     pub output_open: bool,
     pub detail: Option<Result<RunDetail, String>>,
     /// The latest read of the open log, by number: a reply to an earlier one is dropped, so a
@@ -274,11 +228,8 @@ pub struct RunsScreen {
     pub read_ended: bool,
     pub view_error: Option<String>,
     pub viewing: bool,
-    /// Tool calls in the run's transcripts opened to show their result.
     pub expanded: HashSet<String>,
-    /// The table's width, as last laid out: the narrower it is, the fewer columns it shows.
     pub width: f32,
-    /// The log the delete confirmation is for.
     pub deleting: Option<String>,
     /// A load was asked for while one was under way, so the list is read again once it lands.
     pub reload: bool,
@@ -300,22 +251,17 @@ pub struct LibraryScreen {
     pub shown: Generation,
     pub save_message: Option<Result<String, String>>,
     pub saving: bool,
-    /// What Check found in the editor's text, and that text.
     pub checked: Option<crate::screens::environments::Checked>,
-    /// An action that reads the saved file, asking about unsaved edits first.
     pub confirm: Option<crate::screens::environments::DiskAction>,
     /// An action picked from the list for an environment still loading: it asks about that
     /// environment's kept draft, or goes ahead, once the draft is back in the editor. With the
     /// `shown` its load was asked under: a load asked later (the first one's reply was dropped
     /// when the screen moved on) never does it.
     pub after_load: Option<(Generation, crate::screens::environments::DiskAction)>,
-    /// What changed on disk under unsaved edits (opened → on disk now).
     pub conflict_diff: DiffState,
-    /// Under the pages: the editor or the page preview.
     pub tab: crate::screens::environments::DetailTab,
     /// Esc was pressed in the YAML editor: its next Tab moves focus on instead of indenting.
     pub tab_leaves: bool,
-    /// The New environment dialog is open, the name typed in it, and why Create failed.
     pub new_open: bool,
     pub new_name: TextEdit,
     pub new_error: Option<String>,
@@ -325,22 +271,16 @@ pub struct LibraryScreen {
     pub previewing: bool,
     pub diff: DiffState,
     pub action_message: Option<Result<String, String>>,
-    /// The recording whose output shows under its line on the environment, followed for this screen
-    /// alone: its job is the recording shown, none when its output is folded.
+    /// Its job is the recording shown; none when its output is folded.
     pub output: Followed,
 }
 
-/// The Run sheet's form: what `mirage run` takes.
 pub struct RunSheet {
     pub open: bool,
-    /// Every environment in the library, ticked or not.
     pub picked: BTreeMap<String, bool>,
-    /// The models to run, one picker each.
     pub models: Vec<ModelChoice>,
-    /// What answers the samples: the API, a client, or whichever can for each model.
     pub engine: mirage_eval::judges::JudgeWith,
     pub epochs: TextEdit,
-    /// The judge: what its verdicts go through, and each engine's model.
     pub judge: JudgePick,
     pub tampered: bool,
     pub control: bool,
@@ -354,16 +294,13 @@ pub struct RunSheet {
     pub session: Generation,
 }
 
-/// The app's jobs: no screen of their own.
 pub struct JobsScreen {
     pub jobs: Vec<JobInfo>,
     pub jobs_error: Option<String>,
 }
 
-/// One job's output as one screen follows it (a run on its page, a recording on its environment):
-/// each screen follows its own, so one never shows, or stops, another's.
+/// Each screen follows its own, so one never shows, or stops, another's.
 pub struct Followed {
-    /// The job whose output `log` holds.
     pub job: Option<String>,
     pub log: AnsiLog,
     /// The number of the next line due: a reconnect replays what is already here.
@@ -371,7 +308,6 @@ pub struct Followed {
     pub stream: StreamState,
     /// Moves on with each job followed, so a stream nobody watches lands nowhere.
     pub generation: Arc<AtomicU64>,
-    /// The job as it ended, once its stream says so.
     pub ended: Option<JobInfo>,
 }
 
@@ -382,7 +318,7 @@ impl Default for Followed {
 }
 
 impl State {
-    /// The app as it starts: nothing loaded. `bridge` is None in scenes and unit tests.
+    /// `bridge` is None in scenes and unit tests.
     pub fn new(bridge: Option<Bridge>) -> State {
         let settings = bridge.as_ref().map(|b| b.backend.settings()).unwrap_or_default();
         let gw = bridge.as_ref().map(|b| b.backend.gateway_info()).unwrap_or_else(|| GatewayInfo::starting(settings.gateway.port, Some(settings.gateway.proxy_port)));
@@ -531,7 +467,6 @@ impl State {
                 models: vec![ModelChoice::new("haiku-5-5")],
                 engine: mirage_eval::judges::JudgeWith::Automatic,
                 epochs: TextEdit::new("1"),
-                // `use_settings_defaults` below picks the judge Settings name.
                 judge: JudgePick::default(),
                 tampered: true,
                 control: true,
@@ -564,16 +499,14 @@ impl State {
         self.bridge.as_ref().map(|b| &b.backend)
     }
 
-    /// Shows `msg` under the gateway line. Notices come from background work, which Rune lands at
-    /// once, so this asks for motion: the row fades in and the screen glides down to make room
-    /// instead of jumping a row.
+    /// Notices come from background work, which Rune lands at once, so this asks for motion: the
+    /// row fades in rather than jumping.
     pub fn show_notice(&mut self, tx: &mut Tx, msg: impl Into<String>) {
         self.notice = Some(msg.into());
         tx.animated();
     }
 
-    /// Runs `work` against the engine off the UI thread, then `done` with its result. Without a
-    /// bridge (scenes, unit tests) nothing happens.
+    /// Without a bridge (scenes, unit tests) nothing happens.
     pub fn net<R: Send + 'static>(&self, work: impl FnOnce(&Backend) -> Result<R, String> + Send + 'static, done: impl FnOnce(&mut State, &mut Tx, Result<R, String>) + Send + 'static) {
         let Some(b) = &self.bridge else { return };
         b.run(work, done);
@@ -596,12 +529,10 @@ impl State {
         });
     }
 
-    /// The environment folder to send the engine for an environment name.
     pub fn environment_path(&self, name: &str) -> String {
         self.environments.iter().find(|r| r.name == name).map(|r| r.path.clone()).unwrap_or_else(|| format!("environments/{name}"))
     }
 
-    /// The lists a model picker reads: the providers' and each client's.
     pub fn lists(&self) -> crate::ui::model_picker::Lists<'_> {
         crate::ui::model_picker::Lists::new(&self.models, &self.clients)
     }
@@ -610,8 +541,7 @@ impl State {
         self.environments.iter().map(|r| r.name.clone()).collect()
     }
 
-    /// `what` landed: the screens that follow it are told. A list of models changes what the New chat dialog's
-    /// model can be, whether it shows or not; a sign-in is read where it shows, as each view draws.
+    /// A list of models changes what the New chat dialog's model can be, whether it shows or not.
     pub fn landed(&mut self, what: Landed) {
         match what {
             Landed::ApiModels | Landed::ClientModels(_) => crate::screens::chat::fit_new_model(self),
@@ -619,7 +549,6 @@ impl State {
         }
     }
 
-    /// Everything the app shows at start.
     pub fn load_all(&mut self) {
         self.refresh_gateway_info();
         self.load_environments();
@@ -627,7 +556,6 @@ impl State {
         self.enter(self.screen);
     }
 
-    /// The gateway's state for the top bar, read from the engine (cheap: no thread).
     pub fn refresh_gateway_info(&mut self) -> bool {
         let Some(b) = self.backend() else { return false };
         let (info, mirage) = (b.gateway_info(), b.mirage_command());
@@ -666,7 +594,6 @@ impl State {
         );
     }
 
-    /// Switching to a screen refreshes what it shows.
     pub fn enter(&mut self, screen: Screen) {
         if self.screen == Screen::Settings && screen != Screen::Settings {
             crate::screens::settings::leave(self);
@@ -694,7 +621,6 @@ impl State {
             }
             Screen::Environments => {
                 self.load_environments();
-                // Its runs, for the line that says how often an eval ran; its recordings and previews.
                 crate::screens::runs::load(self);
                 crate::screens::jobs::load_jobs(self);
                 if let Some(name) = self.library.selected.clone() {
@@ -706,7 +632,6 @@ impl State {
         }
     }
 
-    /// Once a second, from the ticker thread: the top bar, and what's on screen and live.
     pub fn on_tick(&mut self) -> bool {
         self.tick += 1;
         let mut changed = self.refresh_gateway_info();
@@ -717,7 +642,6 @@ impl State {
         if self.tick.is_multiple_of(2) && (matches!(self.screen, Screen::Runs | Screen::Environments) || self.jobs.jobs.iter().any(JobInfo::running)) {
             crate::screens::jobs::load_jobs(self);
         }
-        // An open run that is going reads its log again for the samples it has scored since.
         if self.screen == Screen::Runs && self.tick.is_multiple_of(3) {
             crate::screens::runs::refresh_open(self);
         }
@@ -734,22 +658,17 @@ impl State {
             }
             _ => {}
         }
-        // The keys arrive after launch, under a model list already fetched: it is fetched again
-        // once the engine has credentials the list says a provider lacks.
         crate::ui::model_picker::follow_credentials(self);
-        // A form that shows a judge asks the client its judge turns on, one at a time.
         let judge = if self.run_sheet.open {
             Some(self.run_sheet.judge.choice())
         } else if self.screen == Screen::Settings && self.settings.tab == crate::screens::settings::Tab::Models {
             Some(self.settings.judge.choice())
         } else {
-            // The chat screen's Judge button says what would judge.
             (self.screen == Screen::Chat).then(|| self.settings.saved.evals.judge_choice())
         };
         if let Some(judge) = judge {
             crate::ui::judge_pick::follow(self, &judge);
         }
-        // A list a provider's API didn't answer for is tried again, while a picker shows.
         let picker_shown = self.run_sheet.open || self.screen == Screen::Chat || (self.screen == Screen::Settings && self.settings.tab == crate::screens::settings::Tab::Models);
         if self.tick.is_multiple_of(10) && picker_shown && self.models.failed() {
             crate::ui::model_picker::ensure(self);

@@ -21,9 +21,8 @@ use mirage_core::Variant;
 use mirage_eval::judges::{JudgeEngine, JudgeWith};
 use mirage_model::names::inspect_name;
 
-/// Opens the sheet with only `environment` ticked (nothing, for `None`, or when it can't run:
-/// then the sheet says why). The rest of the form keeps what it held last time, so a second run
-/// of the same models is one click.
+/// The rest of the form keeps what it held last time, so a second run of the same models is one
+/// click.
 pub fn open(s: &mut State, environment: Option<&str>) {
     for on in s.run_sheet.picked.values_mut() {
         *on = false;
@@ -46,15 +45,10 @@ pub fn open(s: &mut State, environment: Option<&str>) {
     ask_clients(s);
 }
 
-/// Where `model` (a slug) comes to under `with` on what the app knows now ([`engines::walk`]): the engine a run
-/// started now would settle on, a client that hasn't said whether it is signed in (the engine settles it at
-/// Start), or why nothing can run it.
 fn runs(s: &State, with: JudgeWith, model: &str) -> Walked {
     engines::walk(s, &Choosing::Subject { with, model })
 }
 
-/// Asks the clients the sheet's models turn on whether they are signed in ([`engines::ask`]): for each model, its
-/// client once the API can't run it (or the client is named). A machine whose keys run every model asks nobody.
 fn ask_clients(s: &mut State) {
     let with = s.run_sheet.engine;
     let slugs: Vec<String> = s.run_sheet.models.iter().map(|m| m.slug().to_owned()).filter(|m| !m.is_empty()).collect();
@@ -63,7 +57,6 @@ fn ask_clients(s: &mut State) {
     }
 }
 
-/// The line under "Run with": what each model would run through now.
 fn engines_line(s: &State, models: &[String]) -> (String, bool) {
     let mut parts = Vec::new();
     for model in models {
@@ -77,14 +70,12 @@ fn engines_line(s: &State, models: &[String]) -> (String, bool) {
     (parts.join("; "), false)
 }
 
-/// Asks the clients the sheet's judge turns on whether they are signed in, as the sheet opens and when its
-/// judge changes: one that was signed out when last asked may have been signed in since, in a terminal.
+/// One that was signed out when last asked may have been signed in since, in a terminal.
 fn ask_judge(s: &mut State) {
     let judge = s.run_sheet.judge.choice();
     engines::ask(s, &Choosing::Judge(&judge));
 }
 
-/// Opens the sheet filled in from an earlier run's plan, so it can run again as it was or changed.
 /// Its folders and concurrency come from Settings, as any run's do.
 pub fn open_again(s: &mut State, run: &RunSpec) {
     open(s, None);
@@ -116,13 +107,11 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
     if !models.is_empty() {
         s.run_sheet.models = models;
     }
-    // Through what the run went: the one engine by name, or Automatic where its models went different ways.
     s.run_sheet.engine = JudgeWith::parse(run.engine_flag()).unwrap_or_default();
     ask_clients(s);
     s.run_sheet.epochs = rune::TextEdit::new(run.epochs.to_string());
     s.run_sheet.tampered = run.variants.contains(&Variant::Tampered);
     s.run_sheet.control = run.variants.contains(&Variant::Control);
-    // The judge the run had, engine and model: running again judges the same way, or says it can't.
     if !run.judge.trim().is_empty() {
         s.run_sheet.judge.with = run.judge_engine.into();
         *s.run_sheet.judge.model_mut(run.judge_engine) = ModelChoice::new(run.judge.trim());
@@ -137,14 +126,11 @@ pub fn close(s: &mut State) {
     s.run_sheet.session.bump();
 }
 
-/// Why the library's environment `name` can't run ([`run_blocker`]); `None`
-/// when it can, or when the library hasn't listed it (the engine checks it at Start).
+/// `None` too when the library hasn't listed it: the engine checks it at Start.
 fn blocker(s: &State, name: &str) -> Option<String> {
     s.environments.iter().find(|r| r.name == name).and_then(run_blocker)
 }
 
-/// What the form asks for, checked: the job request is built from it, and the line beside Start
-/// says it.
 struct Plan<'a> {
     environments: Vec<&'a String>,
     models: Vec<String>,
@@ -153,7 +139,6 @@ struct Plan<'a> {
 }
 
 impl Plan<'_> {
-    /// One sample per environment, model, epoch and web.
     fn samples(&self) -> usize {
         self.environments.len() * self.models.len() * self.epochs as usize * self.variants.len()
     }
@@ -188,8 +173,7 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
             return Err(why);
         }
     }
-    // A judge nothing can reach leaves every sample unscored. One that turns on a client that
-    // hasn't answered yet is the engine's to settle at Start.
+    // A judge nothing can reach leaves every sample unscored.
     if let Walked::Refused(why) = judge_pick::walk(s, &l.judge.choice()) {
         return Err(why);
     }
@@ -204,7 +188,6 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     Ok(Plan { environments, models, epochs, variants })
 }
 
-/// The engine's job request for the form, or what's wrong with it.
 pub fn run_request(s: &State) -> Result<JobRequest, String> {
     let p = plan(s)?;
     let l = &s.run_sheet;
@@ -219,8 +202,7 @@ pub fn run_request(s: &State) -> Result<JobRequest, String> {
     })
 }
 
-/// The line beside Start: how many samples it runs, on which webs, live or recorded; or, when
-/// Start is off, why. At the smallest window the webs are below the fold, so this says them.
+/// At the smallest window the webs are below the fold, so this says them.
 pub fn summary(s: &State) -> Result<String, String> {
     let p = plan(s).map_err(|e| format!("{}.", ui::sentence(&e)))?;
     let n = p.samples();
@@ -232,8 +214,6 @@ pub fn summary(s: &State) -> Result<String, String> {
     Ok(format!("{n} sample{} · {webs} · {web}", if n == 1 { "" } else { "s" }))
 }
 
-/// Starts the run; once the engine has the job, the sheet closes on the run's page on Runs
-/// selected (unless it was closed meanwhile, even if it was reopened since).
 fn start(s: &mut State) {
     if s.run_sheet.starting {
         return; // a double click starts one run
@@ -248,12 +228,9 @@ fn start(s: &mut State) {
     s.run_sheet.error = None;
     s.run_sheet.starting = true;
     let session = s.run_sheet.session;
-    // Only the sheet is guarded, not the whole reply (so not `net_for`): a run started from a
-    // sheet since closed still lists on Runs, and its error still shows ([`started`]).
     s.net(move |b| b.start_job(body), move |s, tx, r| started(s, tx, session, r));
 }
 
-/// The engine's answer to a Start sent from sheet `session`.
 fn started(s: &mut State, tx: &mut Tx, session: Generation, r: Result<JobInfo, String>) {
     let current = s.run_sheet.session == session;
     if current {
@@ -262,7 +239,6 @@ fn started(s: &mut State, tx: &mut Tx, session: Generation, r: Result<JobInfo, S
     match r {
         // Closed while it started: the run goes on, but the screen stays where it is.
         Ok(job) if !current => crate::screens::jobs::add(s, job),
-        // Its sheet is gone, so the error goes where any screen shows it.
         Err(e) if !current => s.show_notice(tx, format!("The run didn't start: {e}")),
         Ok(job) => {
             close(s);
@@ -274,8 +250,7 @@ fn started(s: &mut State, tx: &mut Tx, session: Generation, r: Result<JobInfo, S
     }
 }
 
-/// The sheet, into the overlay layer, when it's open. The form scrolls between a pinned header
-/// and footer, so Start shows at the smallest window however many environments there are.
+/// The form scrolls between a pinned header and footer, so Start shows at the smallest window.
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if !s.run_sheet.open {
         return;
@@ -283,7 +258,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let l = &s.run_sheet;
     let mut picks = col().key("run-picks").w_full().gap(4.0);
     for (name, on) in &l.picked {
-        // An environment that can't run is listed, off, with the reason under its name.
         let pick = match blocker(s, name) {
             Some(why) => Checkbox::new(false).label(name.clone()).description(why).wrap().build(k).disabled(true),
             None => {
@@ -307,8 +281,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         TextInput::new(edit).label(name.to_owned()).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned())
     };
     let models = models_field(s, k, layer);
-    // The judge: what its verdicts go through, the model of the engine that would judge, and what
-    // that comes to (how many verdicts, on whose key or sign-in).
     let choice = l.judge.choice();
     let engine = judge_pick::shown_engine(s, &choice);
     let verdicts = plan(s).ok().map(|p| p.samples());
@@ -367,8 +339,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-/// One picker per model, each removable while there's more than one, then Add model and the
-/// list's note.
 fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let l = &s.run_sheet;
     let mut rows = col().key("run-models").w_full().gap(space::S);
@@ -396,7 +366,6 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .variant(ButtonVariant::Ghost)
         .leading_with(|ink| rune::icon(&rune_kit::glyphs::PLUS, 12.0).color(ink))
         .on_press(|s: &mut State| {
-            // The newest model of a family not in the list yet; else a slug to type.
             let next = model_picker::next_model(&s.models, &s.run_sheet.models);
             let choice = match next {
                 Some(m) => ModelChoice::new(m),
@@ -512,7 +481,6 @@ mod tests {
         assert_eq!(s.run_sheet.epochs.text, "2");
         assert!(s.run_sheet.tampered && !s.run_sheet.control && s.run_sheet.offline);
         assert_eq!((s.run_sheet.judge.with, s.run_sheet.judge.api.slug()), (JudgeWith::Api, "opus-5-5"), "the judge the run had, by engine and model");
-        // A run a client judged is run again through that client, its model the client's.
         open_again(&mut s, &RunSpec { judge: "gpt-6.1-terra".into(), judge_engine: JudgeEngine::Codex, ..run(&["/x"], &["haiku-5-5"]) });
         assert_eq!((s.run_sheet.judge.with, s.run_sheet.judge.codex.slug(), s.run_sheet.judge.api.slug()), (JudgeWith::Codex, "gpt-6.1-terra", "opus-5-5"));
     }

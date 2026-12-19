@@ -1,11 +1,6 @@
-//! The judge as a form holds it: what its verdicts go through, and the model each engine judges with. Settings
-//! and the Run sheet both show one, with the line that says what it comes to on this machine now.
-//!
-//! The setting and its defaults are `mirage_eval::judges`' ([`JudgeChoice`]); the engine settles the judge
-//! when a run or an export starts (`Backend::judge`). A form can't wait on that, so it walks what the app
-//! already knows ([`engines::walk`]), and asks a client for its sign-in only once the engines before it can't
-//! judge ([`follow`], [`engines::ask`]), as the engine does, so a machine with a key starts no client to say
-//! what judges. (Settings also lists each client's models, for that client's picker.)
+//! The judge as a form holds it. A form can't wait for the engine to settle the judge at Start, so
+//! it walks what the app already knows ([`engines::walk`]) and asks a client for its sign-in only once
+//! the engines before it can't judge, as the engine does.
 
 use mirage_chat::choice::{Choosing, Walked};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
@@ -19,7 +14,6 @@ use crate::ui::choice::{self, Choice};
 use crate::ui::engines;
 use crate::ui::model_picker::{self, ModelChoice, Offer};
 
-/// The judge a form holds.
 #[derive(Default)]
 pub struct JudgePick {
     pub with: JudgeWith,
@@ -50,19 +44,17 @@ impl JudgePick {
         }
     }
 
-    /// The choice the form says. An engine whose model is left blank judges with its default.
+    /// An engine whose model is left blank judges with its default.
     pub fn choice(&self) -> JudgeChoice {
         let named = |engine: JudgeEngine| Some(self.model(engine).slug().trim()).filter(|m| !m.is_empty()).unwrap_or(engine.default_model()).to_owned();
         JudgeChoice { with: self.with, api: named(JudgeEngine::Api), claude_code: named(JudgeEngine::ClaudeCode), codex: named(JudgeEngine::Codex) }
     }
 
-    /// The slugs being typed, for the note under a form's pickers.
     pub fn typing(&self) -> impl Iterator<Item = &str> {
         JudgeEngine::ALL.into_iter().filter_map(|engine| self.model(engine).custom.as_ref().map(|edit| edit.text.as_str()))
     }
 }
 
-/// "Judge with", as a segmented control offers it.
 impl Choice for JudgeWith {
     const ALL: &'static [JudgeWith] = &JudgeWith::ALL;
 
@@ -71,23 +63,18 @@ impl Choice for JudgeWith {
     }
 }
 
-/// Whose models an engine's judge is picked from: every API's for the API, a client's own for a client.
 pub fn offer(engine: JudgeEngine) -> Offer {
     Client::of(engine).map_or(Offer::Apis, Offer::Client)
 }
 
-/// What `choice` comes to on what the app knows now ([`engines::walk`]).
 pub fn walk(s: &State, choice: &JudgeChoice) -> Walked {
     engines::walk(s, &Choosing::Judge(choice))
 }
 
-/// How often a form with nothing to judge with asks its clients again, in ticks.
 const ASK_AGAIN_TICKS: u64 = 10;
 
-/// Follows `choice` on a tick, while a form that shows a judge is open: it asks the client the choice is
-/// waiting on, so each answer moves on to the next client it turns on, and while nothing can judge it asks
-/// again now and then ([`engines::ask`]), since the fix is a sign-in made in a terminal, where the app hears
-/// nothing.
+/// While nothing can judge it asks again now and then, since the fix is a sign-in made in a
+/// terminal, where the app hears nothing.
 pub fn follow(s: &mut State, choice: &JudgeChoice) {
     match walk(s, choice) {
         Walked::Waiting(client) if !s.clients.checking(client) => crate::clients::ask_sign_in(s, client),
@@ -96,7 +83,6 @@ pub fn follow(s: &mut State, choice: &JudgeChoice) {
     }
 }
 
-/// How a judge reads in a line: its model alone on the API, `<model> via <client>` through a client.
 fn named(judging: &Judging) -> String {
     match judging.engine {
         JudgeEngine::Api => format!("{} on the API", judging.model),
@@ -104,8 +90,6 @@ fn named(judging: &Judging) -> String {
     }
 }
 
-/// The line under a judge: what it comes to now, and whether that is a problem to act on. With `verdicts`, the
-/// number a run would ask for, it says how many and on whose sign-in or key they run.
 pub fn line(s: &State, choice: &JudgeChoice, verdicts: Option<usize>) -> (String, bool) {
     match walk(s, choice) {
         Walked::Waiting(client) => (format!("Asking {} whether it is signed in…", client.label()), false),
@@ -126,13 +110,11 @@ pub fn line(s: &State, choice: &JudgeChoice, verdicts: Option<usize>) -> (String
     }
 }
 
-/// The line as a form shows it.
 pub fn line_el(s: &State, k: &Kit, choice: &JudgeChoice, verdicts: Option<usize>, key: &str) -> El {
     let (line, problem) = line(s, choice, verdicts);
     if problem { text(line).font(k.ty.text_small).color(k.c.text_base).wrap() } else { ui::faint(k, line).wrap() }.key(key.to_owned())
 }
 
-/// The "Judge with" control over `pick`, keyed `key`: picking sets the form's choice and runs `changed`.
 pub fn with_control<L>(k: &Kit, pick: &JudgePick, key: &str, lens: L, changed: fn(&mut State)) -> El
 where
     L: for<'a> Fn(&'a mut State) -> &'a mut JudgePick + Clone + 'static,
@@ -148,8 +130,8 @@ where
         .key(key.to_owned())
 }
 
-/// The engine whose model a compact form shows a picker for: the one named, or under Automatic the one that
-/// would judge now (the API's while nothing can, since a key is what Automatic looks for first).
+/// Under Automatic, the one that would judge now (the API's while nothing can, since a key is what
+/// Automatic looks for first).
 pub fn shown_engine(s: &State, choice: &JudgeChoice) -> JudgeEngine {
     choice.with.engine().unwrap_or_else(|| match walk(s, choice) {
         Walked::Chosen { engine, .. } => engine,
@@ -158,7 +140,6 @@ pub fn shown_engine(s: &State, choice: &JudgeChoice) -> JudgeEngine {
     })
 }
 
-/// The picker for `engine`'s judge model in `pick`, keyed `key`.
 #[allow(clippy::too_many_arguments)]
 pub fn model<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, pick: &JudgePick, engine: JudgeEngine, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
 where
@@ -186,7 +167,6 @@ mod tests {
         said(s, client, Ok(SignIn::In { with: Some(with.to_owned()) }));
     }
 
-    /// A state whose Anthropic models can't be called (no key) and whose OpenAI ones can.
     fn no_claude_key() -> State {
         let mut s = State::new(None);
         let none = ProviderModels {
@@ -199,8 +179,6 @@ mod tests {
         s
     }
 
-    /// The form's line follows the order the engine picks in: the API while its provider has credentials, then
-    /// each client by what it said of its sign-in, waiting on one that hasn't said.
     #[test]
     fn a_form_says_what_its_judge_comes_to_now() {
         let automatic = JudgeChoice::default();
@@ -216,7 +194,6 @@ mod tests {
         assert_eq!(line(&s, &automatic, Some(1)), ("1 verdict by sonnet-5-5 via Claude Code, one run of it each, on a Claude Max subscription".to_owned(), false));
         assert_eq!(shown_engine(&s, &automatic), JudgeEngine::ClaudeCode);
 
-        // Signed out: on to Codex, which hasn't said; then it has.
         said(&mut s, Client::ClaudeCode, Ok(SignIn::Out));
         assert_eq!(walk(&s, &automatic), Walked::Waiting(Client::Codex));
         said(&mut s, Client::Codex, Ok(SignIn::In { with: None }));
@@ -227,14 +204,11 @@ mod tests {
         assert!(nothing.ends_with("Claude Code isn't signed in: run `claude auth login` in a terminal; Codex can't judge: no `codex` on PATH."), "{nothing}");
         assert_eq!(shown_engine(&s, &automatic), JudgeEngine::Api);
 
-        // An engine named is the only one read.
         let api = JudgeChoice { with: JudgeWith::Api, api: "gpt-6-luna".into(), ..JudgeChoice::default() };
         assert_eq!(line(&s, &api, None), ("Judges with gpt-6-luna on the API".to_owned(), false));
         let codex = JudgeChoice { with: JudgeWith::Codex, ..JudgeChoice::default() };
         assert_eq!(line(&s, &codex, None), ("Codex can't judge: no `codex` on PATH.".to_owned(), true));
 
-        // Signed in, but where a verdict would read this machine's own instructions: the form says what Start
-        // would, though Accounts shows the sign-in.
         let why = "it would read the AGENTS.md in your Codex home";
         let refused = SignInAnswer { said: Ok(SignIn::In { with: Some("ChatGPT".into()) }), usable: Err(why.into()) };
         s.clients.answer(Client::Codex, Answer::SignIn(refused));
@@ -242,7 +216,6 @@ mod tests {
         assert_eq!(line(&s, &codex, None), (format!("Codex can't judge: {why}."), true));
     }
 
-    /// A form's choice is what it holds, with an engine's default for a model left blank.
     #[test]
     fn a_pick_is_the_choice_it_holds() {
         let choice = JudgeChoice { with: JudgeWith::Codex, api: "opus-5-5".into(), claude_code: "haiku-5-5".into(), codex: "gpt-6-luna".into() };

@@ -1,26 +1,7 @@
 //! Connections: the clients on the gateway, the environment each one reads, and what its
 //! conversations say and fetch.
-//!
-//! A connection is what a client is launched with (a terminal, a Claude Code command, any client
-//! that takes environment variables); its conversations are the sessions inside it. An environment attached to the
-//! connection applies to all of them; one attached to a conversation applies to it alone.
-//!
-//! The detail has two levels. A connection: its environment, how to connect a client, and its
-//! conversations. A conversation (one picked from that list, under a breadcrumb back): the web it
-//! reads, its transcript or web log, and "Make an eval…". The forms on each level are seeded from
-//! what is selected when it is selected, so nothing typed or picked for one shows under another.
-//!
-//! Every Attach says what it attaches to, from the row it is on: Default everyone, a connection
-//! that connection, a conversation that conversation on its connection (on none under Default).
-//! The gateway stores exactly that, so a conversation named like a connection, or a connection
-//! named like a conversation, can't take an attach meant for the other.
-//!
-//! A conversation's own environment is saved with its connection, so it applies there whether or
-//! not the gateway lists the conversation (after a start it hasn't seen it yet). Such a
-//! conversation is listed after the ones seen, saying what the gateway knows of it, and so is one
-//! under Default whose environment is attached on no connection; its level has the web it reads
-//! and Detach, which removes that rule by its id, and nothing that attaches.
-//!
+//! The forms on each level are seeded from what is selected when it is selected, so nothing typed or
+//! picked for one shows under another.
 //! This file holds the list and a connection's level; `setup` how a client connects,
 //! `conversation` a conversation's level, and `eval` the Make an eval dialog.
 
@@ -48,9 +29,8 @@ use eval::run_new_eval;
 pub use setup::ClientKind;
 use setup::{Pick, copy, copy_setup, follow_gateway, just_copied, load_setup, setup_panel};
 
-/// Reads what the gateway routes (one read, so each conversation's rule and tier are of the same
-/// moment as its connection's and the default rule), its status, and the conversation shown (its
-/// web log, and its transcript while that tab shows). One call takes them all, from one gateway.
+/// One call, so each conversation's rule and tier are of the same moment as its connection's and
+/// the default rule.
 pub fn refresh(s: &mut State) {
     follow_gateway(s);
     if s.connections.loading {
@@ -69,7 +49,6 @@ pub fn refresh(s: &mut State) {
             }
             let status = b.gateway_status()?;
             let routing = b.routing()?;
-            // Only the conversation level shows a web log (and marks planted pages in its transcript).
             let events = match &conversation {
                 Some(c) => b.events_for(Some(c))?,
                 None => Vec::new(),
@@ -107,7 +86,6 @@ pub fn refresh(s: &mut State) {
                     } else if let (Some(name), Some(0)) = (s.connections.selected.clone(), used_before)
                         && conversation_count(s, &name) > 0
                     {
-                        // Its first client just arrived: the conversations come first now.
                         s.connections.setup_folded = true;
                     }
                 }
@@ -132,40 +110,29 @@ pub fn refresh(s: &mut State) {
     );
 }
 
-/// The conversations of connection `name` ([`EVERY_CLIENT`]: those on no connection) seen since
-/// the gateway started, most recent first.
 fn conversations_on<'a>(s: &'a State, name: &str) -> &'a [ConversationRow] {
     let routing = &s.connections.routing;
     if name == EVERY_CLIENT { &routing.loose } else { routing.connection(name).map_or(&[], |x| &x.conversations) }
 }
 
-/// The conversations of connection `name` that have an environment of their own and no row among
-/// the ones seen; for [`EVERY_CLIENT`], those whose environment is attached on no connection and
-/// that have no row it answers.
 fn unseen_on<'a>(s: &'a State, name: &str) -> &'a [UnseenConversation] {
     let routing = &s.connections.routing;
     if name == EVERY_CLIENT { &routing.waiting } else { routing.connection(name).map_or(&[], |x| &x.unseen) }
 }
 
-/// How many conversations connection `name` has had since the gateway started.
 fn conversation_count(s: &State, name: &str) -> usize {
     conversations_on(s, name).len()
 }
 
-/// Whether connection `name` has a conversation to list, seen or not: its conversations come
-/// before its setup.
 fn has_conversations(s: &State, name: &str) -> bool {
     conversation_count(s, name) > 0 || !unseen_on(s, name).is_empty()
 }
 
-/// Shows connection `name` ([`EVERY_CLIENT`] for clients with none), at the connection level.
 pub fn select(s: &mut State, name: &str) {
     shown(s, name);
     refresh(s);
 }
 
-/// Puts connection `name` on screen, with its own forms and setup, without asking the gateway
-/// for its lists.
 fn shown(s: &mut State, name: &str) {
     let c = &mut s.connections;
     c.selected = Some(name.to_owned());
@@ -173,13 +140,11 @@ fn shown(s: &mut State, name: &str) {
     c.message = None;
     c.made_eval = None;
     leave_conversation_state(s);
-    // A connection a client has used shows its conversations first, and its setup a click away.
     s.connections.setup_folded = has_conversations(s, name);
     seed_attach(s);
     load_setup(s);
 }
 
-/// The picker's choice as a rule says it: its environment's name and web.
 fn seed_from(rule: Option<&Rule>, fallback: Option<String>) -> (Option<String>, Variant) {
     match rule {
         Some(r) => (Some(short_name(&r.environment).to_owned()), r.variant),
@@ -187,7 +152,6 @@ fn seed_from(rule: Option<&Rule>, fallback: Option<String>) -> (Option<String>, 
     }
 }
 
-/// The connection's Attach picker starts at what the connection reads now.
 fn seed_attach(s: &mut State) {
     let rule = selected_inherits(s).map(|r| r.rule);
     let (environment, web) = seed_from(rule.as_ref(), s.chat.new_environment.clone());
@@ -198,61 +162,49 @@ fn seed_attach(s: &mut State) {
     c.attach_pick = Default::default();
 }
 
-/// The rule attached to connection `name` itself (for "Default", the default rule).
 fn rule_on<'a>(s: &'a State, name: &str) -> Option<&'a Rule> {
     let routing = &s.connections.routing;
     if name == EVERY_CLIENT { routing.default.as_ref() } else { routing.connection(name)?.rule.as_ref() }
 }
 
-/// The rule attached to the selected connection itself.
 fn selected_rule(s: &State) -> Option<&Rule> {
     rule_on(s, s.connections.selected.as_deref()?)
 }
 
-/// What the selected connection reads, which is what each of its conversations reads without a
-/// rule of its own: the connection rule, else the default rule, as the gateway's view has them.
 fn selected_inherits(s: &State) -> Option<Route> {
     let c = &s.connections;
     c.routing.inherited(c.selected.as_deref().filter(|name| *name != EVERY_CLIENT))
 }
 
-/// The selected connection's conversations seen since the gateway started, most recent first.
 fn conversations_of(s: &State) -> &[ConversationRow] {
     s.connections.selected.as_deref().map_or(&[], |name| conversations_on(s, name))
 }
 
-/// The selected connection's conversations with an environment of their own and no row among
-/// the ones seen.
 fn unseen_of(s: &State) -> &[UnseenConversation] {
     s.connections.selected.as_deref().map_or(&[], |name| unseen_on(s, name))
 }
 
-/// Conversation `id` of the selected connection, with the rule it reads and that rule's tier.
 fn conversation_row<'a>(s: &'a State, id: &str) -> Option<&'a ConversationRow> {
     conversations_of(s).iter().find(|x| x.conversation.id == id)
 }
 
-/// The conversation of the selected connection that rule `rule` names and the gateway has no
-/// row for. It goes by the rule and not by the conversation's id, which a conversation the
-/// gateway has seen can share.
+/// By the rule, not the conversation's id, which a conversation the gateway has seen can share.
 fn unseen_row<'a>(s: &'a State, rule: &str) -> Option<&'a UnseenConversation> {
     unseen_of(s).iter().find(|x| x.rule.id == rule)
 }
 
-/// The unseen conversation drilled into, while the gateway still lists it.
 fn unseen_shown(s: &State) -> Option<&UnseenConversation> {
     s.connections.unseen.as_deref().and_then(|rule| unseen_row(s, rule))
 }
 
-/// What is on screen when an action is asked for: the connection and the conversation shown. An
-/// action's answer belongs to it, not to whatever shows when the answer comes.
+/// What showed when an action was asked for: its answer belongs to that, not to whatever shows
+/// when the answer comes.
 pub(super) type Shown = (Option<String>, Option<String>);
 
 pub(super) fn shown_now(s: &State) -> Shown {
     (s.connections.selected.clone(), s.connections.conversation.clone())
 }
 
-/// What `shown` names, for a notice that lands away from it.
 pub(super) fn named(shown: &Shown) -> String {
     match shown {
         (_, Some(conversation)) => format!("conversation {conversation}"),
@@ -261,10 +213,8 @@ pub(super) fn named(shown: &Shown) -> String {
     }
 }
 
-/// An attach or detach asked for while `from` was shown has its answer. While `from` is still on
-/// screen it goes in the banner there; once the user has moved on, a success says nothing (the
-/// list shows what each one reads) and a failure goes to the app's notice, naming what it was for,
-/// so neither reads as news about what shows now.
+/// While `from` is on screen the answer goes in its banner; once the user has moved on, a success
+/// says nothing and a failure goes to the app's notice, naming what it was for.
 fn done(s: &mut State, tx: &mut Tx, from: Shown, r: Result<String, String>) {
     s.connections.busy = false;
     if shown_now(s) != from {
@@ -309,9 +259,8 @@ fn create(s: &mut State) {
 fn remove(s: &mut State, name: String) {
     s.net(
         move |b| b.connection_remove(&name).map(|_| name),
-        // The row leaving the list is the confirmation: a banner would land on whichever
-        // connection shows next and read as news about that one. A failure goes to the app's
-        // notice for the same reason, since the row may not be the one on screen.
+        // The row leaving the list is the confirmation: a banner would land on whichever connection
+        // shows next.
         |s, tx, r| {
             match r {
                 Ok(name) if s.connections.selected.as_deref() == Some(name.as_str()) => {
@@ -327,7 +276,6 @@ fn remove(s: &mut State, name: String) {
     );
 }
 
-/// Attach `environment` (a name) on `web` to `target`: the row it was asked for on says which.
 fn attach(s: &mut State, environment: Option<String>, web: Variant, target: RuleTarget) {
     let Some(name) = environment else {
         s.connections.message = Some(Err("pick an environment".into()));
@@ -342,16 +290,13 @@ fn attach(s: &mut State, environment: Option<String>, web: Variant, target: Rule
     s.net(move |b| b.arm(&path, web, &target).map(|_| format!("{name} ({web} web) attached.")), move |s, tx, r| done(s, tx, from, r));
 }
 
-/// Detaches `rule`, asked for on `from` (what shows, or the connection whose right-click menu it
-/// was, which needn't be the one shown); `then` says what the target reads afterwards. A rule the
-/// gateway no longer has (another operator, or a client's `mirage gateway disarm`, got there
-/// first) says so instead.
+/// `from` is what shows, or the connection whose right-click menu it was. A rule the gateway no
+/// longer has (another operator got there first) says so.
 fn detach(s: &mut State, from: Shown, rule: Option<String>, then: String) {
     let Some(rule) = rule else { return };
     s.net(move |b| b.disarm(Some(&rule)).map(|removed| if removed == 0 { "It was already detached; nothing changed.".into() } else { then }), move |s, tx, r| done(s, tx, from, r));
 }
 
-/// What a connection reads once its own rule is gone: the default rule's web, else the real web.
 fn connection_falls_back(s: &State, connection: &str) -> String {
     match &s.connections.routing.default {
         Some(_) if connection != EVERY_CLIENT => "Detached: it reads the default for every client again.".into(),
@@ -394,7 +339,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     ld.detail_scrolls("connections-scroll", detail).build(k)
 }
 
-/// The New connection dialog: a name, then Create.
 fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let mut body = col().w_full().gap(8.0).child(
         TextInput::new(&s.connections.new_name)
@@ -418,12 +362,9 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-/// Asks before Remove: the connection's conversations, the environments attached to it and to
-/// them, and their web logs all go, and none of it comes back.
 fn remove_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str) {
     let conversations = conversations_on(s, name);
-    // Rules that go with it: its own, and its conversations' own, seen or not. One a conversation
-    // only inherits (the default rule) stays.
+    // A rule a conversation only inherits (the default rule) stays.
     let own = conversations.iter().filter(|x| x.own_rule()).count() + unseen_on(s, name).len();
     let attached = rule_on(s, name).is_some();
     let mut goes = vec![match conversations.len() {
@@ -461,9 +402,7 @@ fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El
     }
 }
 
-/// The actions on a connection, for its right-click menu (`prefix` "") and its header's ⋯ menu
-/// (`prefix` "actions-"). "Default" (every client's rule) gets only Detach: it has no setup to
-/// copy and can't be removed. `close` closes whichever menu it is.
+/// "Default" gets only Detach: it has no setup to copy and can't be removed.
 fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Rule>, close: fn(&mut State)) -> Menu {
     let every = name == EVERY_CLIENT;
     if !every {
@@ -509,8 +448,6 @@ fn connection_actions(mut menu: Menu, prefix: &str, name: &str, rule: Option<&Ru
     menu
 }
 
-/// A connection's right-click menu: Open, then the actions its ⋯ menu has. `None` once the
-/// connection has gone.
 pub fn connection_menu(s: &State, name: &str, menu: Menu) -> Option<Menu> {
     if name != EVERY_CLIENT {
         s.connections.routing.connection(name)?;
@@ -534,14 +471,10 @@ fn message(s: &State, k: &Kit) -> Option<El> {
     })
 }
 
-/// Where the gateway sends what it doesn't answer: the Anthropic upstream, and the OpenAI one
-/// when it has one (with none, each OpenAI request goes to OpenAI's own host for its sign-in).
-/// The OpenAI upstream takes requests with an API key only, and is shown as that: a ChatGPT
-/// sign-in's still go to chatgpt.com.
 pub fn upstreams(status: &GatewayStatus) -> String {
     match (&status.openai_upstream, status.openai_upstream_origin) {
         (Some(openai), Some(_)) => format!("upstream {} · OpenAI API keys {openai}", status.upstream),
-        // No origin: a gateway from before there was one, which sent every request there.
+        // No origin: an older gateway, which sent every request there.
         (Some(openai), None) => format!("upstream {} · OpenAI {openai}", status.upstream),
         (None, _) => format!("upstream {}", status.upstream),
     }
@@ -576,7 +509,6 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         head = head.child(ui::faint(k, upstreams(st)).shrink().truncate().key("gateway-upstreams"));
     }
     if !every || rule.is_some() {
-        // A regular button (24 points tall), at least as wide, so it is easy to hit.
         let trigger = Button::new("⋯").variant(ButtonVariant::GhostMuted).help("More actions").build(k).label("More actions").min_w(28.0);
         let close: fn(&mut State) = |s| s.connections.actions = MenuState::default();
         let menu = Menu::new("connection-actions").trigger(trigger).open_state(&c.actions, |s: &mut State| &mut s.connections.actions);
@@ -595,7 +527,6 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     body.child(conversations_panel(k, conversations, unseen_of(s), every))
 }
 
-/// The detail while the gateway isn't running: why, and the way to fix it.
 fn gateway_down(s: &State, k: &Kit) -> El {
     let (head, why, action) = match &s.gw.phase {
         Phase::Failed(why) => ("The gateway isn't running", ui::sentence(&why.to_string()) + ".", Some("Retry")),
@@ -604,9 +535,6 @@ fn gateway_down(s: &State, k: &Kit) -> El {
     };
     let mut buttons = row().w_full().gap(8.0).items_center();
     if let Some(label) = action {
-        // The fix's primary action, where the failure is explained in full. The gateway bar's
-        // Retry is the same action as a secondary, Ghost like every button on the bar, so the
-        // pair reads as the bar's shortcut and this page's main button, not two looks for one.
         buttons = buttons.child(Button::new(label).variant(ButtonVariant::Contrast).on_press(|s: &mut State| crate::app::resume_gateway(s)).build(k).key("gateway-retry"));
     }
     if matches!(s.gw.phase, Phase::Failed(_)) {
@@ -618,12 +546,10 @@ fn gateway_down(s: &State, k: &Kit) -> El {
                 .key("gateway-settings"),
         );
     }
-    // The fix the bar's info icon gives, said here in full.
     let help = crate::app::gateway_status(s, k).2.unwrap_or_else(|| "Clients can't connect until it runs.".to_owned());
     ui::panel(k).key("gateway-down").child(ui::title(k, head)).child(ui::body(k, why)).child(ui::faint(k, help).wrap()).child(buttons)
 }
 
-/// What a web frame says it reads: the environment, its web, and where that comes from.
 fn reading(k: &Kit, lead: &str, rule: Option<&Rule>, whence: &str) -> El {
     let mut r = row().w_full().gap(8.0).items_center().child(ui::muted(k, lead.to_owned()));
     match rule {
@@ -638,7 +564,6 @@ fn reading(k: &Kit, lead: &str, rule: Option<&Rule>, whence: &str) -> El {
     r
 }
 
-/// Which picker: the connection's (keys `attach-*`) or the conversation's own (`own-*`).
 #[derive(Clone, Copy)]
 enum Level {
     Connection,
@@ -652,7 +577,6 @@ impl Level {
             Level::Conversation => "own",
         }
     }
-    /// The picker's environment, its open state and its web.
     fn slots(self, c: &mut ConnectionsScreen) -> (&mut Option<String>, &mut rune_kit::SelectState, &mut Variant) {
         match self {
             Level::Connection => (&mut c.attach_environment, &mut c.attach_pick, &mut c.attach_web),
@@ -661,8 +585,6 @@ impl Level {
     }
 }
 
-/// The picker that changes a web: environment and web, then Attach to `target` (and Cancel,
-/// `on_cancel`, when there is something to keep). The same at both levels.
 fn web_picker(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: RuleTarget, on_cancel: Option<fn(&mut State)>) -> El {
     let prefix = level.prefix();
     let c = &s.connections;

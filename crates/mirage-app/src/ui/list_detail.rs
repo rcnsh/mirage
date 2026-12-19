@@ -1,17 +1,8 @@
-//! The list-and-detail layout: a side list of rows (chats, environments, connections) and the
-//! detail of the one selected. One width, one row look and one "New" action for every screen.
+//! The list-and-detail layout: a side list of rows and the detail of the one selected.
 //!
-//! The list owns its frame and width; the detail is whatever El the screen passes, laid out in
-//! the space left. A narrow window narrows the list (to [`LIST_MAX_SHARE`] of the screen), so
-//! the detail keeps room. A detail can nest a level deeper with [`super::breadcrumb`].
-//!
-//! The keyboard model lives here, once, for every list ([`Rows`]): the list is one Tab stop
-//! (entering on the selected row), Up and Down move focus between rows without opening them,
-//! Home and End jump to the ends, Return or Space opens the focused row, and the Menu key or
-//! Shift+F10 opens its right-click menu. Focus shows as a ring inside the row, selection as its
-//! fill, so the two read apart. Rows are a `listbox` of `option`s, the selected one marked
-//! selected. Rows outside a list-and-detail (a connection's conversations, an environment's
-//! pages) take the same model by building their rows as [`Item`]s in a [`Rows`].
+//! The keyboard model for every list lives here ([`Rows`]): the list is one Tab stop entering on the
+//! selected row, arrows move focus without opening, Return or Space opens, the Menu key or Shift+F10
+//! opens its menu. Focus shows as a ring inside the row, selection as its fill, so the two read apart.
 
 use rune::{El, ScrollSpec, TxHandler, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
@@ -19,18 +10,15 @@ use rune_kit::{Button, ButtonVariant, Kit};
 use crate::theme::space;
 use crate::ui::context::{self, Target};
 
-/// The list's width when the window has room for it.
 pub const LIST_WIDTH: f32 = 260.0;
 /// The most of the screen's width the list takes: at the window's minimum (900 points, less the
 /// sidebar) this leaves the detail about 490 points.
 pub const LIST_MAX_SHARE: f32 = 0.3;
 
-/// One row of the list.
 pub struct Item {
     id: String,
     key: String,
     primary: String,
-    /// Drawn in place of `primary`'s text (a row of badges and a URL).
     primary_el: Option<El>,
     secondary: Option<El>,
     trailing: Option<El>,
@@ -40,31 +28,26 @@ pub struct Item {
 }
 
 impl Item {
-    /// A row for `id` (what [`ListDetail::selected`] is compared with), drawn under element key
-    /// `key`, its first line `primary`.
+    /// `id` is what [`ListDetail::selected`] is compared with.
     pub fn new(id: impl Into<String>, key: impl Into<String>, primary: impl Into<String>) -> Self {
         Item { id: id.into(), key: key.into(), primary: primary.into(), primary_el: None, secondary: None, trailing: None, on_select: None, menu: None, label: None }
     }
 
-    /// A first line drawn by the screen instead of the primary text (a page's web, kind and
-    /// URL). It names the row unless [`label`](Self::label) does.
+    /// It names the row unless [`label`](Self::label) does.
     pub fn primary_el(mut self, el: El) -> Self {
         self.primary_el = Some(el);
         self
     }
 
-    /// A second line of small muted text, cut to fit.
     pub fn secondary(self, k: &Kit, s: impl Into<String>) -> Self {
         self.secondary_el(text(s.into()).font(k.ty.text_small).color(k.c.text_muted).truncate())
     }
 
-    /// A second line drawn by the screen (a badge and a name, say).
     pub fn secondary_el(mut self, el: El) -> Self {
         self.secondary = Some(el);
         self
     }
 
-    /// Something at the end of the first line: a count, a dot, a badge.
     pub fn trailing(mut self, el: El) -> Self {
         self.trailing = Some(el);
         self
@@ -75,15 +58,12 @@ impl Item {
         self
     }
 
-    /// A right-click menu on the row ([`crate::ui::context`]): `target` is what it opens on. The
-    /// Menu key and Shift+F10 open it on the focused row.
+    /// The Menu key and Shift+F10 open it on the focused row.
     pub fn menu_on(mut self, target: Target) -> Self {
         self.menu = Some(target);
         self
     }
 
-    /// What a screen reader calls the row, when its text alone doesn't say (without it, the row
-    /// is named by the text it shows).
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
         self
@@ -148,9 +128,6 @@ impl Item {
     }
 }
 
-/// Rows as one list a keyboard moves through (the module's keyboard model), keyed `key` and named
-/// `label` for a screen reader. [`ListDetail`] draws its side list with one; a screen draws a list
-/// of its own (conversations, pages) with another.
 pub struct Rows {
     key: String,
     label: String,
@@ -164,7 +141,6 @@ impl Rows {
         Rows { key: key.into(), label: label.into(), items: Vec::new(), selected: None, boxed: false }
     }
 
-    /// Each row in a box of its own (a list inside a panel, whose ground is the rows' own).
     pub fn boxed(mut self) -> Self {
         self.boxed = true;
         self
@@ -180,7 +156,7 @@ impl Rows {
         self
     }
 
-    /// The row drawn and announced as selected, by id; Tab enters the list on it.
+    /// Tab enters the list on it.
     pub fn selected(mut self, id: Option<&str>) -> Self {
         self.selected = id.map(str::to_owned);
         self
@@ -202,8 +178,7 @@ impl Rows {
     }
 }
 
-/// The list and the detail, side by side. Every key is the screen's, so tests and the live test
-/// keep finding what they did.
+/// Every key is the screen's, so tests and the live test keep finding what they did.
 pub struct ListDetail {
     key: String,
     list_key: String,
@@ -218,36 +193,30 @@ pub struct ListDetail {
 }
 
 impl ListDetail {
-    /// `key` names the whole screen, `list_key` the list's frame.
     pub fn new(key: impl Into<String>, list_key: impl Into<String>) -> Self {
         ListDetail { key: key.into(), list_key: list_key.into(), title: None, new: None, new_label: "New".into(), notices: Vec::new(), empty: None, items: Vec::new(), selected: None, detail: None }
     }
 
-    /// A header over the rows: the list's name.
     pub fn title(mut self, title: impl Into<String>) -> Self {
         self.title = Some(title.into());
         self
     }
 
-    /// A "New" button in the header, keyed `key`; the screen decides what it opens (a dialog).
     pub fn new_action<M>(mut self, key: impl Into<String>, handler: impl rune::IntoPressHandler<M>) -> Self {
         self.new = Some((key.into(), handler.into_tx_handler()));
         self
     }
 
-    /// The New button's label when it says more than "New" ("New run…").
     pub fn new_label(mut self, label: impl Into<String>) -> Self {
         self.new_label = label.into();
         self
     }
 
-    /// Something above the rows, such as the error from loading them.
     pub fn notice(mut self, el: El) -> Self {
         self.notices.push(el);
         self
     }
 
-    /// What the list says when it has no rows.
     pub fn empty(mut self, s: impl Into<String>) -> Self {
         self.empty = Some(s.into());
         self
@@ -263,20 +232,18 @@ impl ListDetail {
         self
     }
 
-    /// The row drawn as selected, by id.
     pub fn selected(mut self, id: Option<&str>) -> Self {
         self.selected = id.map(str::to_owned);
         self
     }
 
-    /// The detail, keyed `key`, scrolling as a whole: for a detail that is one long page.
+    /// Scrolling as a whole, for a detail that is one long page.
     pub fn detail_scrolls(mut self, key: impl Into<String>, el: El) -> Self {
         self.detail = Some((key.into(), el, true));
         self
     }
 
-    /// The detail, keyed `key`, filling the space and scrolling its own parts (a chat's
-    /// transcript between a header and a composer).
+    /// Scrolling its own parts (a chat's transcript between a header and a composer).
     pub fn detail(mut self, key: impl Into<String>, el: El) -> Self {
         self.detail = Some((key.into(), el, false));
         self

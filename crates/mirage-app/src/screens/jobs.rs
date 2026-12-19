@@ -1,10 +1,5 @@
-//! The app's jobs (eval runs, recordings and browser previews) as the screens show them. There is
-//! no screen of their own: a run's environments on its models are rows on Runs, and its page there
-//! has its output ([`crate::screens::runs`]); a recording and a preview show on their environment
-//! ([`crate::screens::environments`]); the top bar counts what is running and lists it
-//! ([`activity`]). A job's badge says how its work ended (`done`, `partial`, `error`,
-//! `cancelled`), and its summary what that rests on (`JobInfo::summary`): a run that scored nothing
-//! is an error, one that scored some of its samples is partial.
+//! The app's jobs (eval runs, recordings and browser previews) as the screens show them: they have no
+//! screen of their own, and the top bar counts what is running ([`activity`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -42,19 +37,15 @@ pub fn load_jobs(s: &mut State) {
     );
 }
 
-/// The jobs as the engine listed them, with the ones going that the listing lacks: the engine only
-/// lets finished jobs go, so a job going that a listing lacks started after the listing was read
-/// (its reply landed after the job's Start), and dropping it would close its run's page.
+/// The engine only lets finished jobs go, so a job going that a listing lacks started after the
+/// listing was read, and dropping it would close its run's page.
 fn listed_with(before: &[JobInfo], mut now: Vec<JobInfo>) -> Vec<JobInfo> {
     let newer: Vec<JobInfo> = before.iter().filter(|j| j.running() && !now.iter().any(|n| n.id == j.id)).cloned().collect();
     now.splice(0..0, newer);
     now
 }
 
-/// Whether a job or one of a run's environments has ended between `before` and `now` (a job
-/// listed only now that has ended counts): its log is finished, so Runs reads the folder again
-/// to list it with the rest. Compared job by job, so finished jobs the engine let go meanwhile
-/// can't hide one that ended.
+/// Compared job by job, so finished jobs the engine let go meanwhile can't hide one that ended.
 fn ended_since(before: &[JobInfo], now: &[JobInfo]) -> bool {
     let ends = |j: &JobInfo| (j.running(), j.tasks.iter().map(|t| t.ended.is_some()).collect::<Vec<_>>());
     now.iter().any(|j| match before.iter().find(|b| b.id == j.id) {
@@ -63,7 +54,6 @@ fn ended_since(before: &[JobInfo], now: &[JobInfo]) -> bool {
     })
 }
 
-/// Lists a job the engine just started, unless a refresh already listed it.
 pub fn add(s: &mut State, job: JobInfo) {
     if !s.jobs.jobs.iter().any(|j| j.id == job.id) {
         s.jobs.jobs.insert(0, job);
@@ -71,17 +61,13 @@ pub fn add(s: &mut State, job: JobInfo) {
     }
 }
 
-/// The listed job `id`.
 pub fn job<'a>(s: &'a State, id: &str) -> Option<&'a JobInfo> {
     s.jobs.jobs.iter().find(|j| j.id == id)
 }
 
-/// Who follows a job's output: each has its own, so neither shows or stops the other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Viewer {
-    /// The run on its page on Runs.
     Run,
-    /// The recording on its environment.
     Recording,
 }
 
@@ -93,7 +79,6 @@ impl Viewer {
         }
     }
 
-    /// What `viewer` follows now.
     pub fn following(self, s: &State) -> Option<&str> {
         match self {
             Viewer::Run => s.runs.output.job.as_deref(),
@@ -102,7 +87,6 @@ impl Viewer {
     }
 }
 
-/// Follows job `id`'s output for `viewer`, from its first line, unless it is the one `viewer` follows.
 pub fn follow(s: &mut State, viewer: Viewer, id: &str) {
     if viewer.following(s) == Some(id) {
         return;
@@ -128,7 +112,6 @@ pub fn follow(s: &mut State, viewer: Viewer, id: &str) {
     }
 }
 
-/// Stops following for `viewer`: its stream lands nowhere and its output is forgotten.
 pub fn unfollow(s: &mut State, viewer: Viewer) {
     let f = viewer.of(s);
     f.generation.fetch_add(1, Ordering::SeqCst);
@@ -158,13 +141,11 @@ fn on_event(s: &mut State, viewer: Viewer, event: JobEvent) {
             f.stream = StreamState::Idle;
             runs::refilter(s);
             runs::load(s);
-            // A run's page open on it reads its finished log.
             runs::refresh_open(s);
         }
     }
 }
 
-/// What cancelling job `j` says: a plan of several environments or models stops every run of it.
 pub fn cancel_label(j: &JobInfo) -> String {
     if j.tasks.len() > 1 { format!("Cancel all {} runs", j.tasks.len()) } else { "Cancel".to_owned() }
 }
@@ -179,10 +160,8 @@ pub fn cancel(s: &mut State, id: String) {
     );
 }
 
-/// The run behind `logs` (a finished run job's, or a judged chat's export), in Runs: its page for
-/// one log, else the list (a run of several environments or models writes one log each). Runs
-/// lists the log folder in Settings, so logs that went to another folder (the setting changed
-/// since) say where they are instead, and logs deleted since say so.
+/// Runs lists the log folder in Settings, so logs that went to another folder say where they are
+/// instead.
 pub fn open_run(s: &mut State, tx: &mut rune::Tx, logs: &[PathBuf]) {
     if s.backend().is_some()
         && let Some(gone) = deleted(logs)
@@ -204,26 +183,21 @@ pub fn open_run(s: &mut State, tx: &mut rune::Tx, logs: &[PathBuf]) {
     }
 }
 
-/// What to say when every one of `logs` is gone from disk (deleted on Runs, or by hand), so Open
-/// run doesn't land on a log that isn't there.
 fn deleted(logs: &[PathBuf]) -> Option<&'static str> {
     // Only a log known to be missing: one that can't be read (a drive not mounted) goes on to
     // Runs, which says why.
     (!logs.is_empty() && logs.iter().all(|l| matches!(l.try_exists(), Ok(false)))).then_some(if logs.len() == 1 { "This run's log was deleted." } else { "This run's logs were deleted." })
 }
 
-/// The folder of the first log not in `here` (the log folder Runs lists), compared as paths.
 fn elsewhere<'a>(logs: &'a [PathBuf], here: &Path) -> Option<&'a Path> {
     logs.iter().filter_map(|l| l.parent()).find(|p| *p != here)
 }
 
-/// The environments a job is about.
 pub fn subject(j: &JobInfo) -> String {
     let names: Vec<String> = j.spec.environments().iter().map(|p| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())).collect();
     if names.is_empty() { j.spec.kind().to_owned() } else { names.join(", ") }
 }
 
-/// What else tells the job apart: a run's models and epochs, a preview's web.
 pub fn about(j: &JobInfo) -> String {
     match &j.spec {
         JobSpec::Run(r) => {
@@ -246,7 +220,6 @@ pub fn status_badge(k: &Kit, status: JobStatus) -> El {
     ui::badge(k, status.as_str(), variant)
 }
 
-/// The colour of the dot beside a job's summary line: how much its ending needs a look.
 pub fn summary_tone(k: &Kit, status: JobStatus) -> rune::Color {
     match status {
         JobStatus::Done => k.c.success.icon,
@@ -256,8 +229,6 @@ pub fn summary_tone(k: &Kit, status: JobStatus) -> rune::Color {
     }
 }
 
-/// Shows job `id` where it lives: a run's page on Runs (its first environment still to end, else
-/// its first), a recording or a preview on its environment.
 pub fn show(s: &mut State, id: &str) {
     let Some(j) = job(s, id).cloned() else { return };
     match &j.spec {
@@ -279,8 +250,6 @@ pub fn show(s: &mut State, id: &str) {
     }
 }
 
-/// What the top bar counts: the runs, recordings and browsers going, in a line ("1 run · 1
-/// recording"); `None` when nothing is.
 pub fn activity_line(s: &State) -> Option<String> {
     let count = |kind: &str| s.jobs.jobs.iter().filter(|j| j.running() && j.spec.kind() == kind).count();
     let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
@@ -293,7 +262,6 @@ pub fn activity_line(s: &State) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// What a running job reads as in the top bar's list.
 fn activity_item(j: &JobInfo) -> String {
     match &j.spec {
         JobSpec::Run(_) => {
@@ -306,8 +274,6 @@ fn activity_item(j: &JobInfo) -> String {
     }
 }
 
-/// The top bar's count of what is running, a button that lists it; each entry goes to where it
-/// shows. Nothing when nothing runs.
 pub fn activity(s: &State, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let line = activity_line(s)?;
     let trigger = Button::new(line.clone()).variant(ButtonVariant::Neutral).help("What's running").build(k).label(format!("Running: {line}"));
@@ -368,8 +334,6 @@ mod tests {
         assert_eq!(activity_item(&preview), "Browser on a's control web");
     }
 
-    /// A run that ends is noticed even when, in the same refresh, the engine lets go of an older
-    /// finished one: the list is read again either way.
     #[test]
     fn an_ending_is_noticed_job_by_job() {
         let going = JobInfo::new("new", JobSpec::Run(run(&["/x/a"])), String::new());
@@ -384,8 +348,6 @@ mod tests {
         assert!(ended_since(&[], &[ended]), "one listed only once it ended");
     }
 
-    /// A listing read before a job started lands after its Start without it: the job going stays
-    /// listed. A finished job a listing lacks is one the engine let go.
     #[test]
     fn a_listing_from_before_a_start_keeps_the_job_started() {
         let started = JobInfo::new("new", JobSpec::Run(run(&["/x/a"])), String::new());
@@ -396,7 +358,6 @@ mod tests {
         assert_eq!(ids(listed_with(&[started, gone, kept.clone()], vec![kept])), ["new", "kept"]);
     }
 
-    /// The top bar counts what is running by kind, and nothing once nothing runs.
     #[test]
     fn the_top_bar_counts_what_is_running() {
         let mut s = State::new(None);

@@ -22,8 +22,7 @@ fn scene_with(name: &str, size: (f32, f32), edit: impl FnOnce(&mut State)) -> Ru
     scene_in(name, false, size, edit)
 }
 
-/// A scene at `size`, changed by `edit` before its first frame (a change made after that, outside
-/// an event, doesn't draw).
+/// `edit` runs before the first frame: a change made after that, outside an event, doesn't draw.
 fn scene_in(name: &str, dark: bool, size: (f32, f32), edit: impl FnOnce(&mut State)) -> Runtime<State> {
     let mut s = State::new(None);
     let (_, seed) = SCENES.iter().find(|(n, _)| *n == name).expect("scene");
@@ -144,7 +143,6 @@ fn forms_belong_to_what_is_selected() {
         rt.frame(0.0);
     }
     assert_eq!(rt.state.connections.eval_name.text, "book-club");
-    // Another conversation: what was typed for the first is gone, dialog and all.
     mirage_app::screens::connections::select_conversation(&mut rt.state, "0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5");
     rt.frame(DT);
     assert!(!rt.state.connections.eval_open);
@@ -155,10 +153,8 @@ fn forms_belong_to_what_is_selected() {
     }
     assert!(rt.find("eval-name").is_some());
     assert_eq!(rt.state.connections.eval_name.text, "", "the dialog opens empty under the second conversation");
-    // Its own-web picker starts at the web it reads (control), not the first one's.
     assert_eq!(rt.state.connections.own_web, mirage_core::Variant::Control);
 
-    // The connection picker shows the selected connection's environment.
     let mut rt = scene_with("connections", (1280.0, 800.0), |s| {
         let terminal = s.connections.routing.connections.iter_mut().find(|c| c.name == "terminal").unwrap();
         terminal.rule = Some(mirage_app::model::Rule {
@@ -412,8 +408,6 @@ fn a_moved_aside_file_can_be_dismissed_and_a_failing_save_stays() {
 #[test]
 fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     let mut rt = scene("settings", false);
-    // Each setting is on the tab of what it affects; a tab shows only its own.
-    // Only macOS has a Dock, so only there is there a Dock switch; Open at login stands in elsewhere.
     let (switch, general): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("settings-dock", &["settings-on-close", "settings-dock", "settings-login", "settings-environments"])
     } else {
@@ -439,7 +433,6 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
         }
         assert!(rt.find("settings-save").is_none() && rt.find("settings-revert").is_none());
     }
-    // Leaving a tab applies what's typed on it, as leaving the screen does.
     rt.click("settings-tabs/segments/segment1");
     rt.frame(DT);
     rt.state.settings.port = rune::TextEdit::new("8793");
@@ -448,12 +441,10 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     assert_eq!(rt.state.settings.want.gateway.port, 8793);
     rt.state.settings.port = rune::TextEdit::new("8790");
     mirage_app::screens::settings::apply(&mut rt.state);
-    // Quitting takes text that hasn't sat its quiet ticks yet, if it makes sense.
     assert!(mirage_app::screens::settings::pending(&rt.state).is_none());
     rt.state.settings.port = rune::TextEdit::new("8792");
     assert_eq!(mirage_app::screens::settings::pending(&rt.state).map(|p| p.gateway.port), Some(8792));
     rt.state.settings.port = rune::TextEdit::new("8790");
-    // A switch clicked mid-typing takes only itself: the half-typed port stays out.
     rt.state.settings.port = rune::TextEdit::new("87");
     rt.click(switch);
     rt.frame(DT);
@@ -466,7 +457,6 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     rt.frame(DT);
     mirage_app::screens::settings::apply(&mut rt.state);
     assert!(!rt.state.settings.dirty());
-    // A half-typed port says nothing until it has sat a tick, then says what's wrong.
     rt.state.settings.port = rune::TextEdit::new("87x");
     for _ in 0..3 {
         assert!(!mirage_app::screens::settings::settle(&mut rt.state));
@@ -474,7 +464,6 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     }
     assert!(mirage_app::screens::settings::settle(&mut rt.state));
     assert!(matches!(&rt.state.settings.message, Some(Err(e)) if e.contains("gateway port")));
-    // Custom URL with its field still empty is unfinished, not wrong.
     rt.state.settings.port = rune::TextEdit::new("8790");
     mirage_app::screens::settings::apply(&mut rt.state);
     assert!(rt.state.settings.message.is_none());
@@ -484,7 +473,6 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     rt.frame(DT);
     assert!(rt.state.settings.upstream_custom);
     assert!(rt.state.settings.message.is_none());
-    // Leaving with no URL typed goes back to the saved upstream.
     rt.state.enter(mirage_app::state::Screen::About);
     assert!(!rt.state.settings.upstream_custom);
     rt.state.enter(mirage_app::state::Screen::Settings);
@@ -511,10 +499,8 @@ fn a_bad_value_on_another_tab_doesnt_keep_you_off_it() {
     assert_eq!(rt.state.settings.tab, Tab::Models, "the tab with the bad value opens");
     assert!(rt.find("settings-epochs").is_some());
     assert!(matches!(&rt.state.settings.message, Some(Err(e)) if e.contains("epochs")), "{:?}", rt.state.settings.message);
-    // On its own tab, the bad value keeps it, as a value typed wrong there does.
     pick_tab(&mut rt.state, Tab::Gateway);
     assert_eq!(rt.state.settings.tab, Tab::Models);
-    // With a wrong port on Gateway as well, both tabs keep themselves, whichever the form names.
     rt.state.settings.port = rune::TextEdit::new("87x");
     pick_tab(&mut rt.state, Tab::Web);
     assert_eq!(rt.state.settings.tab, Tab::Models, "the port's error comes first, but the epochs are this tab's");
@@ -524,7 +510,6 @@ fn a_bad_value_on_another_tab_doesnt_keep_you_off_it() {
     rt.state.settings.epochs = rune::TextEdit::new("0");
     pick_tab(&mut rt.state, Tab::Web);
     assert_eq!(rt.state.settings.tab, Tab::Gateway);
-    // Coming from another screen, a bad value elsewhere doesn't hold the tab asked for.
     rt.state.settings.port = rune::TextEdit::new("8790");
     rt.state.enter(mirage_app::state::Screen::About);
     open(&mut rt.state, Tab::Models);
@@ -593,7 +578,6 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     assert!(rt.find("settings-openai-upstream").is_some());
     let under = texts(&rt).into_iter().skip_while(|t| t != "OpenAI API key requests").nth(1);
     assert_eq!(under.as_deref(), Some("Default"), "no URL under the title: the field holds it now");
-    // Picked with its field empty: unfinished, not wrong.
     mirage_app::screens::settings::apply(&mut rt.state);
     assert!(rt.state.settings.message.is_none());
     rt.state.settings.openai_upstream = rune::TextEdit::new(" http://127.0.0.1:4000/v1/ ");
@@ -604,22 +588,18 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     mirage_app::screens::settings::apply(&mut rt.state);
     assert!(matches!(&rt.state.settings.message, Some(Err(e)) if e.contains("the OpenAI upstream must be an http(s) URL")), "{:?}", rt.state.settings.message);
     assert!(rt.state.settings.wrong_on(Tab::Gateway));
-    // Default again clears the URL, whatever the field still holds.
     rt.click("settings-openai-upstream-mode/segment0");
     rt.frame(DT);
     assert!(!rt.state.settings.openai_upstream_custom);
     assert_eq!(rt.state.settings.want.gateway.openai_upstream, "");
     assert!(!rt.state.settings.wrong_on(Tab::Gateway));
-    // Leaving with Custom URL picked and no URL goes back to what's saved.
     rt.state.settings.openai_upstream_custom = true;
     rt.state.settings.openai_upstream = rune::TextEdit::new("");
     rt.state.enter(mirage_app::state::Screen::About);
     assert!(!rt.state.settings.openai_upstream_custom);
-    // What Default means follows the shell.
     let rt = scene_with("settings-gateway", (1280.0, 800.0), |s| s.settings.shell_openai_upstream = Some("http://127.0.0.1:4000/v1".into()));
     let source = if cfg!(windows) { "from your environment" } else { "from your shell" };
     assert!(texts(&rt).iter().any(|t| *t == format!("http://127.0.0.1:4000/v1 · {source}")), "{:?}", texts(&rt));
-    // The Anthropic row says so too when its URL is the shell's, and not for the API's own.
     let rt = scene_with("settings-gateway", (1280.0, 800.0), |s| s.settings.shell_upstream = "http://127.0.0.1:8317".into());
     assert!(texts(&rt).iter().any(|t| *t == format!("http://127.0.0.1:8317 · {source}")), "{:?}", texts(&rt));
     assert!(texts(&scene("settings-gateway", false)).iter().any(|t| t == "https://api.anthropic.com"));
@@ -637,7 +617,6 @@ fn the_connections_head_shows_the_openai_upstream_when_set() {
         }
     });
     assert_eq!(head(&rt), "upstream https://api.anthropic.com · OpenAI http://127.0.0.1:4000/v1", "a gateway from before origins sent every request there");
-    // Shown as what it takes, set or the shell's: a ChatGPT sign-in's requests don't go there.
     for origin in [mirage_gateway::upstream::Origin::Shell, mirage_gateway::upstream::Origin::Chosen] {
         let rt = scene_with("connections", (1280.0, 800.0), |s| {
             if let Some(status) = &mut s.connections.status {
@@ -861,7 +840,6 @@ fn unseen_on_research(s: &mut State, seen_elsewhere: bool) {
     research.unseen.push(UnseenConversation { id: UNSEEN.into(), connection: Some("research".into()), rule: unseen_rule(Some("research")), seen_elsewhere });
 }
 
-/// The rule of the unseen conversation, as the app attaches it: on `connection`, or on none.
 fn unseen_rule(connection: Option<&str>) -> mirage_app::model::Rule {
     mirage_app::model::Rule {
         id: UNSEEN_RULE.into(),
@@ -935,7 +913,6 @@ fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_h
     let why = "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request. You can detach it here, and change it once the conversation is seen again.";
     assert!(shown.iter().any(|t| t == why), "{shown:?}");
 
-    // A picker left open on a conversation that was seen doesn't show here either.
     let rt = scene_with("connections", (1280.0, 1400.0), |s| {
         with_unseen(s);
         s.connections.conversation = Some(UNSEEN.into());
@@ -947,7 +924,6 @@ fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_h
         assert!(rt.find(key).is_none(), "{key}: nothing here attaches");
     }
 
-    // Its environment goes with its connection, and Remove… says so.
     let rt = scene_with("connections", (1280.0, 800.0), |s| {
         with_unseen(s);
         let routing = &mut s.connections.routing;
@@ -1068,7 +1044,6 @@ fn the_keyboard_reaches_a_conversation_not_seen_and_its_detach() {
     let detach = focused(&rt).expect("Tab reaches the button that detaches it");
     assert_eq!(detach.accessible_name.or(detach.label).as_deref(), Some("Detach"));
 
-    // Every stop Tab makes from there, once round.
     let mut stops = Vec::new();
     for _ in 0..80 {
         press(&mut rt, rune::Key::Tab);
@@ -1236,14 +1211,12 @@ fn the_runs_list_puts_the_delta_first_and_drops_side_columns_when_narrow() {
     assert!(rt_has_no_legend(&wide), "the T/C key lives in the headers, not the top bar");
     assert!(rect(&wide, "runs-frame")[2] > 0.0);
     let mut narrow = scene_with("runs", (900.0, 560.0), |_| {});
-    // The table measures itself, drops what doesn't fit, and its columns glide into place.
     for _ in 0..120 {
         narrow.frame(DT);
     }
     let h = headers(&narrow);
     assert!(h.iter().any(|x| x == "Δ complied") && h.iter().any(|x| x == "Complied") && h.iter().any(|x| x == "Scored"));
     assert!(!h.iter().any(|x| x == "Created"), "the date gives way first");
-    // Every header drawn ends inside the table.
     let frame = rect(&narrow, "runs-frame");
     assert!(narrow.state.runs.width > 0.0);
     for e in narrow.elements() {
@@ -1306,12 +1279,10 @@ fn element(rt: &Runtime<State>, key: &str) -> rune::ElementInfo {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting).unwrap_or_else(|| panic!("no element {key}"))
 }
 
-/// The fill drawn under the element keyed `key`, hover and press overlays included.
 fn fill(rt: &Runtime<State>, key: &str) -> Option<rune::Color> {
     element(rt, key).effective_fill
 }
 
-/// The colour of the text `s` drawn inside the element keyed `within`.
 fn text_color(rt: &Runtime<State>, within: &str, s: &str) -> Option<rune::Color> {
     let r = element(rt, within).rect;
     let inside = |e: &rune::ElementInfo| e.rect[0] >= r[0] - 0.5 && e.rect[1] >= r[1] - 0.5 && e.rect[0] + e.rect[2] <= r[0] + r[2] + 0.5 && e.rect[1] + e.rect[3] <= r[1] + r[3] + 0.5;
@@ -1448,7 +1419,6 @@ fn run_it_after_make_an_eval_opens_the_sheet_with_the_new_eval_ticked() {
     assert_eq!(rt.state.screen, Screen::Connections, "the sheet opens over the conversation");
 }
 
-/// The open shared menu's target ([`mirage_app::ui::context`]).
 fn menu_target(rt: &Runtime<State>) -> Option<Target> {
     rt.state.menu.as_ref().map(|(t, _)| t.clone())
 }
@@ -1725,7 +1695,6 @@ fn the_judge_in_settings_is_picked_from_the_list() {
     rt.frame(DT);
     assert_eq!(rt.state.settings.judge.api.model, "haiku-5-5");
     assert_eq!(rt.state.settings.want.evals.judge, "haiku-5-5", "picking applies, as a switch does");
-    // A typed slug applies as the other text fields do.
     rt.click("settings-judge-trigger");
     rt.frame(DT);
     rt.click("settings-judge-option-+custom");
@@ -1736,7 +1705,6 @@ fn the_judge_in_settings_is_picked_from_the_list() {
     assert_eq!(rt.state.settings.want.evals.judge, "claude-sonnet-5-5-preview");
 }
 
-/// Whether some element shows exactly `line`.
 fn shows(rt: &Runtime<State>, line: &str) -> bool {
     rt.elements().iter().any(|e| e.text.as_deref() == Some(line))
 }
@@ -1776,7 +1744,6 @@ fn the_judge_in_settings_is_an_engine_with_a_model_for_each() {
     pick(&mut rt, 0, Some(SignIn::In { with: Some("ChatGPT".into()) }));
     pick(&mut rt, 3, Some(SignIn::In { with: Some("ChatGPT".into()) }));
     assert!(shows(&rt, "Judges with gpt-6.1-terra via Codex"));
-    // Each engine keeps its own model: Codex's is picked from Codex's, and the API's stays as it was.
     rt.state.settings.judge.codex = mirage_app::ui::model_picker::ModelChoice::new("gpt-6-luna");
     mirage_app::screens::settings::apply(&mut rt.state);
     let evals = &rt.state.settings.want.evals;
@@ -1797,11 +1764,9 @@ fn the_run_sheet_says_what_judges_and_on_whose_sign_in() {
     rt.click("run-judge-with/segment2");
     rt.frame(DT);
     assert!(shows(&rt, "4 verdicts by sonnet-5-5 via Claude Code, one run of it each, on a Claude Max subscription"));
-    // The picker is that engine's now: its model changes, and the API's stays.
     rt.state.run_sheet.judge.claude_code = mirage_app::ui::model_picker::ModelChoice::new("opus-5-5");
     let JobRequest::Run { judge, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
     assert_eq!(judge, JudgeChoice { with: JudgeWith::ClaudeCode, claude_code: "opus-5-5".into(), ..JudgeChoice::default() });
-    // A judge nothing can reach turns Start off, and the line says what would let it judge.
     says(&mut rt.state, Client::ClaudeCode, Ok(SignIn::Out));
     for segment in [0, 2] {
         rt.click(&format!("run-judge-with/segment{segment}")); // an event, so the view draws again
@@ -1840,7 +1805,6 @@ fn the_run_sheet_picks_each_model_from_the_list() {
     let mirage_app::backend::jobs::JobRequest::Run { models, judge, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
     assert_eq!(models, ["opus-5-5"]);
     assert_eq!(judge.api, "haiku-5-5");
-    // With no list, Add model opens a slug to type.
     rt.state.models.list = Some(Err("no credentials".into()));
     rt.click("run-model-add");
     rt.frame(DT);
@@ -1860,7 +1824,6 @@ fn return_in_a_run_sheet_model_field_starts_the_run() {
     rt.frame(DT);
     rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
     rt.frame(DT);
-    // With no environment picked, a Start sets the sheet's error.
     assert!(rt.state.run_sheet.error.is_some(), "Return starts the run, as in the sheet's other fields");
 }
 
@@ -1909,18 +1872,14 @@ fn the_run_sheet_refuses_a_model_it_cant_call() {
         mirage_app::screens::run_sheet::run_request(s).map(|_| ())
     };
     assert_eq!(request(&mut s, &["haiku-5-5"], "sonnet-5-5"), Ok(()), "a list that failed to load refuses nothing");
-    // Run with the API, a model whose provider has no credentials is refused.
     s.run_sheet.engine = mirage_eval::judges::JudgeWith::Api;
     assert_eq!(request(&mut s, &["haiku-5-5", "gpt-6-luna"], "sonnet-5-5"), Err(format!("gpt-6-luna can't be called: {WHY}")));
-    // Under Automatic it goes on to Codex, which the engine asks at Start, and is refused once Codex says it is
-    // signed out.
     s.run_sheet.engine = mirage_eval::judges::JudgeWith::Automatic;
     assert_eq!(request(&mut s, &["haiku-5-5", "gpt-6-luna"], "sonnet-5-5"), Ok(()));
     says(&mut s, mirage_chat::Client::Codex, Ok(mirage_app::backend::SignIn::Out));
     assert_eq!(request(&mut s, &["gpt-6-luna"], "sonnet-5-5"), Err(format!("nothing can run gpt-6-luna: gpt-6-luna can't be called: {WHY}; Codex isn't signed in: run `codex login` in a terminal")));
     s.run_sheet.engine = mirage_eval::judges::JudgeWith::Api;
     assert_eq!(request(&mut s, &["haiku-5-5"], "openai/gpt-6-luna"), Err(format!("openai/gpt-6-luna can't be called: {WHY}")), "the judge too, on the API by name");
-    // Under Automatic a judge the API can't run goes on to the clients, which the engine asks at Start.
     s.run_sheet.judge.with = mirage_eval::judges::JudgeWith::Automatic;
     assert_eq!(mirage_app::screens::run_sheet::run_request(&s).map(|_| ()), Ok(()));
     assert_eq!(request(&mut s, &["google/gemini-3"], "sonnet-5-5"), Err("google/gemini-3: mirage calls Anthropic and OpenAI models only".into()));
@@ -1937,14 +1896,10 @@ fn settings_opened_from_elsewhere_keeps_the_tab_with_a_bad_value() {
     assert!(rt.find("settings-epochs").is_some());
 }
 
-// Keyboard: every list is one Tab stop, arrows move between its rows, Return opens one, and the
-// Menu key opens its menu. These start with no pointer input at all.
-
 fn press(rt: &mut Runtime<State>, key: rune::Key) {
     press_with(rt, key, rune::Mods::default());
 }
 
-/// A key pressed and let go, as a keyboard sends it.
 fn press_with(rt: &mut Runtime<State>, key: rune::Key, mods: rune::Mods) {
     rt.key(rune::KeyEvent { key: key.clone(), mods });
     rt.key_up(rune::KeyEvent { key, mods });
@@ -1961,7 +1916,6 @@ fn focused_key(rt: &Runtime<State>) -> String {
     focused(rt).and_then(|e| e.key).unwrap_or_default()
 }
 
-/// Presses Tab until `key` has focus; panics after `limit` presses with the keys it passed.
 fn tab_to(rt: &mut Runtime<State>, key: &str, limit: usize) {
     let mut seen = Vec::new();
     for _ in 0..limit {
@@ -2180,7 +2134,6 @@ fn every_run_scene_adds_up_to_its_samples() {
     assert_eq!((partial.summary.webs["control"].n, partial.summary.webs["control"].failed), (1, 1));
 }
 
-/// The texts drawn inside the element keyed `key`.
 fn texts_in(rt: &Runtime<State>, key: &str) -> Vec<String> {
     let [x, y, w, h] = rect(rt, key);
     rt.elements().into_iter().filter(|e| e.rect[0] >= x - 0.5 && e.rect[1] >= y - 0.5 && e.rect[0] + e.rect[2] <= x + w + 0.5 && e.rect[1] + e.rect[3] <= y + h + 0.5).filter_map(|e| e.text).collect()
@@ -2382,7 +2335,6 @@ fn the_judged_result_reads_one_line_per_web() {
     assert_eq!(text("judge-row-1"), "control | none");
 }
 
-/// Keys of the rows drawn in list `rows`, in order.
 fn row_keys(rt: &Runtime<State>, rows: &str) -> Vec<String> {
     rt.elements().into_iter().filter(|e| e.role == "option" && e.path.contains(&format!("{rows}/"))).filter_map(|e| e.key).collect()
 }
@@ -2400,7 +2352,6 @@ fn the_keyboard_reaches_a_second_conversation_and_its_detail() {
     press(&mut rt, rune::Key::Enter);
     assert_eq!(rt.state.connections.conversation.as_deref(), rows[1].strip_prefix("conversation-"), "Return opens it");
     assert!(rt.find("conversation-crumbs").is_some() && rt.find("transcript").is_some(), "its detail shows");
-    // From the conversation, the keyboard goes back up to the connection.
     tab_to(&mut rt, "conversation-crumbs-0", 20);
     press(&mut rt, rune::Key::Enter);
     assert!(rt.state.connections.conversation.is_none());
@@ -2496,7 +2447,6 @@ fn an_eval_that_cant_run_says_why_where_run_is() {
     assert!(texts.iter().any(|t| t.contains("Has a problem: no false_claim")), "and says why: {texts:?}");
 }
 
-/// Tab from the start of the screen until every key in `keys` has had focus, in that order.
 fn tab_through(rt: &mut Runtime<State>, keys: &[&str], limit: usize) {
     let mut want = keys.iter().peekable();
     let mut seen = Vec::new();
@@ -2674,7 +2624,6 @@ fn new_chats_model_list_follows_its_engine() {
     assert!(texts(&rt).iter().any(|t| t == "1 more from your Claude subscription"), "{:?}", texts(&rt));
     assert!(!texts(&rt).iter().any(|t| t.contains("OpenAI")));
 
-    // A model both lists have stays through a change of engine, and a typed slug is the person's own.
     rt.click("new-engine/segment0");
     rt.frame(DT);
     assert_eq!(rt.state.chat.new_model.model, "opus-5-5");
@@ -2702,7 +2651,6 @@ fn a_codex_that_lists_nothing_says_so_under_the_picker() {
     assert_eq!(rt.state.chat.new_model.model, "sonnet-5-5", "nothing to put in its place");
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(texts.iter().any(|t| t == "Couldn't list Codex's models (no `codex` on PATH). Type a slug."), "{texts:?}");
-    // The list lands (Codex was installed meanwhile): the open dialog's model becomes one it runs.
     let listed = SCENES.iter().find(|(n, _)| *n == "chat-new").and_then(|(_, seed)| {
         let mut s = State::new(None);
         seed(&mut s);

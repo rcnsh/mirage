@@ -18,8 +18,8 @@ use crate::ui::list_detail::{Item, ListDetail, Rows};
 use crate::ui::output::Output;
 use mirage_core::Variant;
 
-/// An action that reads the environment as saved on disk, which the editor's unsaved text would
-/// not reach: Run…, Fork, Record and the two browsable webs ask before they go.
+/// An action that reads the environment as saved, which the editor's unsaved text would not reach,
+/// so it asks first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskAction {
     Run,
@@ -40,7 +40,6 @@ impl DiskAction {
     }
 }
 
-/// Editor text kept for an environment while another one shows, with the YAML it started from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
     pub text: String,
@@ -54,28 +53,23 @@ pub struct Checked {
     pub result: Result<Vec<String>, String>,
 }
 
-/// The folder an environment's draft is kept under: two libraries can hold the same name.
 fn folder_of(d: &EnvironmentDetail) -> String {
     d.path.clone()
 }
 
-/// The YAML the editor's text started from: what a save expects the file to hold.
 pub fn base(s: &State) -> &str {
     let b = &s.library;
     b.base.as_deref().or(b.detail.as_ref().map(|d| d.yaml.as_str())).unwrap_or_default()
 }
 
-/// The editor holds text the file doesn't.
 pub fn dirty(s: &State) -> bool {
     editing(s).is_some() && s.library.yaml.text != base(s)
 }
 
-/// The file changed on disk under unsaved edits: Save would overwrite someone else's change.
 pub fn conflict(s: &State) -> bool {
     dirty(s) && s.library.detail.as_ref().is_some_and(|d| d.yaml != base(s))
 }
 
-/// Keeps the editor's text as its environment's draft, if it was edited.
 fn stash(s: &mut State) {
     let Some(d) = s.library.detail.clone() else { return };
     let base = base(s).to_owned();
@@ -85,8 +79,6 @@ fn stash(s: &mut State) {
     }
 }
 
-/// Forgets what the detail shows for the environment that was open, and moves the generation on
-/// so its replies (a load, a check, a preview) don't land on the next one.
 fn leave_detail(s: &mut State) {
     stash(s);
     let b = &mut s.library;
@@ -130,8 +122,6 @@ pub fn open(s: &mut State, name: &str) {
     );
 }
 
-/// The library folder changed (Settings): keep the draft under its own folder, and show none of
-/// the old library's environments.
 pub fn library_changed(s: &mut State) {
     leave_detail(s);
     s.library.selected = None;
@@ -139,7 +129,6 @@ pub fn library_changed(s: &mut State) {
     s.load_environments();
 }
 
-/// The snapshot folder or web mode changed: a preview shows a web that is no longer served.
 pub fn web_changed(s: &mut State) {
     s.library.shown.bump();
     s.library.preview = None;
@@ -147,9 +136,8 @@ pub fn web_changed(s: &mut State) {
     s.library.previewing = false;
 }
 
-/// The environment as the engine read it. The first load fills the editor (with the draft kept
-/// for its folder, if any); a later one follows the file while the editor is clean, and leaves
-/// unsaved text alone, which shows the conflict when the file changed under it.
+/// A later load follows the file while the editor is clean and leaves unsaved text alone, which
+/// shows the conflict when the file changed under it.
 fn arrive(s: &mut State, d: EnvironmentDetail) {
     let first = s.library.detail.as_ref().map(|x| &x.name) != Some(&d.name);
     if first {
@@ -178,7 +166,6 @@ fn arrive(s: &mut State, d: EnvironmentDetail) {
     }
 }
 
-/// Checks the editor's text, as Save would load it, without saving it.
 fn check(s: &mut State) {
     let Some(name) = editing(s) else { return };
     let text = s.library.yaml.text.clone();
@@ -186,15 +173,12 @@ fn check(s: &mut State) {
     s.net_for(|s| s.library.shown, move |b| b.environment_check(&name, &text), move |s, _, r| s.library.checked = Some(Checked { text: checked, result: r }));
 }
 
-/// The environment the editor's text was loaded from, if it's the one selected.
 pub fn editing(s: &State) -> Option<String> {
     let d = s.library.detail.as_ref()?;
     (s.library.selected.as_deref() == Some(d.name.as_str())).then(|| d.name.clone())
 }
 
-/// Saves the editor's text, expecting the file to hold what the editor started from; then does
-/// `then`, if it was waiting on the save. A reply after the user moved to another environment
-/// reports in the app's notice, since this detail no longer shows.
+/// A reply after the user moved to another environment reports in the app's notice.
 fn save(s: &mut State, then: Option<DiskAction>) {
     let Some(name) = editing(s) else { return };
     if s.library.saving {
@@ -210,7 +194,6 @@ fn save(s: &mut State, then: Option<DiskAction>) {
         move |b| b.environment_save(&target, Some(&expected), &written),
         move |s, tx, r| {
             if s.library.shown != ticket {
-                // Another environment (or library) shows now. A saved text is no longer a draft.
                 match &r {
                     Ok(_) => {
                         if s.library.drafts.get(&folder).is_some_and(|d| d.text == text) {
@@ -245,10 +228,8 @@ fn save(s: &mut State, then: Option<DiskAction>) {
     );
 }
 
-/// `action` on `name` from the list: on the environment open now, at once; on another, once it
-/// has opened and its kept draft (whose unsaved edits the action wouldn't see) is back in the
-/// editor, since until then nothing here knows of the draft. A load that fails, another
-/// environment opened first, or a reply the screen has moved past (the web changed) drops it.
+/// On another environment than the one open, it waits until that one has opened and its kept
+/// draft (whose unsaved edits the action wouldn't see) is back in the editor.
 pub fn on_menu(s: &mut State, name: &str, action: DiskAction) {
     if editing(s).as_deref() == Some(name) {
         on_saved(s, action);
@@ -258,7 +239,6 @@ pub fn on_menu(s: &mut State, name: &str, action: DiskAction) {
     }
 }
 
-/// Does `action`, first asking about unsaved edits it wouldn't see.
 pub fn on_saved(s: &mut State, action: DiskAction) {
     if dirty(s) {
         s.library.confirm = Some(action);
@@ -280,8 +260,6 @@ fn perform(s: &mut State, action: DiskAction) {
     }
 }
 
-/// Unsaved edits after a conflict: take the file as it is now, or keep the edits (the next Save
-/// writes them over it).
 fn resolve(s: &mut State, keep_mine: bool) {
     let Some(theirs) = s.library.detail.as_ref().map(|d| d.yaml.clone()) else { return };
     if !keep_mine {
@@ -301,8 +279,6 @@ fn fork_name(s: &State, base: &str) -> String {
     name
 }
 
-/// Makes an environment built on the one shown, and opens it: plant there to change one
-/// session's web without touching the others on this one.
 fn fork(s: &mut State) {
     let Some(base) = s.library.selected.clone() else { return };
     let name = fork_name(s, &base);
@@ -352,7 +328,6 @@ fn create(s: &mut State) {
     );
 }
 
-/// Fetches `url` on both webs of the environment as saved, and shows it on the Preview tab.
 pub fn preview(s: &mut State, url: &str) {
     let Some(name) = s.library.selected.clone() else {
         return;
@@ -398,7 +373,6 @@ fn record(s: &mut State) {
             Ok(j) if s.library.shown != ticket => jobs::add(s, j),
             Err(e) if s.library.shown != ticket => s.show_notice(tx, format!("Recording {shown} didn't start: {e}")),
             Ok(j) => {
-                // The recording's line says how it goes, with its output open under it.
                 s.library.action_message = None;
                 let id = j.id.clone();
                 jobs::add(s, j);
@@ -409,7 +383,6 @@ fn record(s: &mut State) {
     );
 }
 
-/// Serves one web of the environment as a browsable site (a job) and opens it.
 fn browse(s: &mut State, web: Variant) {
     let Some(name) = s.library.selected.clone() else {
         return;
@@ -433,7 +406,6 @@ fn browse(s: &mut State, web: Variant) {
             }
             Err(e) if s.library.shown != ticket => s.show_notice(tx, format!("The {web} preview of {shown} didn't start: {e}")),
             Ok((job, url)) => {
-                // The browser's line under the actions says it is open, with Close.
                 jobs::add(s, job);
                 s.library.action_message = None;
                 if let Err(e) = tx.open_url(&url) {
@@ -475,17 +447,12 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     ld.detail_scrolls("environments-scroll", detail(s, k, layer)).build(k)
 }
 
-/// What an environment in the list is busy with, in a word: a recording, an eval running on it,
-/// or a browser open on one of its webs, in that order.
 fn busy(s: &State, path: &str) -> Option<&'static str> {
     let on = |j: &&JobInfo| j.running() && j.spec.environments().iter().any(|e| std::path::Path::new(path) == e);
     let going: Vec<&JobInfo> = s.jobs.jobs.iter().filter(on).collect();
     [("record", "recording"), ("run", "running"), ("preview", "browser open")].into_iter().find(|(kind, _)| going.iter().any(|j| j.spec.kind() == *kind)).map(|(_, word)| word)
 }
 
-/// The environment's recordings and open browsers, a line each under its actions: the latest
-/// recording this session made of it, going or ended, with its output a press away, and each
-/// browser still open on one of its webs, with Close.
 fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
     let here = |j: &&JobInfo| j.spec.environments().iter().any(|e| std::path::Path::new(path) == e);
     let mut out = Vec::new();
@@ -543,13 +510,10 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
     out
 }
 
-/// A line about work on the environment: a dot in `tone`, then what the caller adds.
 fn strip(k: &Kit, tone: rune::Color) -> El {
     ui::frame_row(k).gap(space::S).items_center().px(space::M).py(space::S).fill(k.c.layer_01).child(ui::dot(tone).a11y_hidden())
 }
 
-/// How often this eval was run, by the log folder Runs lists, and the latest run's result, a
-/// press from its page: where an eval's results are, from the eval.
 fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
     let id = d.loaded.as_ref().map_or(d.name.as_str(), |l| l.id.as_str());
     // A run going is on Runs as its own row: the log it is writing isn't a run of this eval yet.
@@ -581,10 +545,7 @@ fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
     )
 }
 
-/// An environment's right-click menu: what its detail offers. Open, Run… and New chat leave the
-/// detail as it is; Record, the two webs and Fork open the environment first, since they report
-/// there, and once it has loaded ask about its unsaved edits as the detail's buttons do
-/// ([`on_menu`]). `None` once it has left the library.
+/// Record, the two webs and Fork open the environment first, since they report there.
 pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
     let r = s.environments.iter().find(|r| r.name == name)?;
     let n = |f: fn(&mut State, &str)| {
@@ -592,8 +553,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
         move |s: &mut State| f(s, &name)
     };
     menu = menu.item(act("Open", "environment-open", n(open)));
-    // Offered only when it can run (the detail says why not); the one open with unsaved edits
-    // asks first.
+    // Offered only when it can run (the detail says why not).
     if run_blocker(r).is_none() {
         // The one open with unsaved edits asks first; another runs as saved, as it shows nothing else.
         menu = menu.item(act("Run…", "environment-run", n(|s, n| if editing(s).as_deref() == Some(n) { on_saved(s, DiskAction::Run) } else { run_sheet::open(s, Some(n)) })));
@@ -610,21 +570,18 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
     Some(menu.item(copy("Copy folder path", "environment-copy-path", r.path.clone())))
 }
 
-/// The New chat dialog on Chat, with `name` picked.
 fn new_chat(s: &mut State, name: &str) {
     s.enter(Screen::Chat);
     s.chat.new_environment = Some(name.to_owned());
     chat::open_new(s);
 }
 
-/// A planted page's right-click menu, while its environment is the one shown.
 pub fn page_menu(s: &State, environment: &str, url: &str, menu: Menu) -> Option<Menu> {
     s.library.detail.as_ref().filter(|d| d.name == environment && s.library.selected.as_deref() == Some(environment) && d.pages().iter().any(|p| p.url == url))?;
     let u = url.to_owned();
     Some(menu.item(act("Preview", "page-preview", move |s| preview(s, &u))).item(copy("Copy URL", "page-copy-url", url)).item(open_in_browser("Open the real page", "page-browse", url)))
 }
 
-/// The New environment dialog: a name, then Create.
 fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let mut body = col().w_full().gap(8.0).child(
         TextInput::new(&s.library.new_name)
@@ -661,8 +618,6 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let as_row = d.row();
     let eval = as_row.is_eval();
     let blocker = run_blocker(&as_row).filter(|_| eval);
-    // The title line cuts its path to fit; the actions get a row of their own that wraps, so a
-    // narrow window never pushes one off. Run… leads on an eval: it's what an edit is for.
     let mut actions = row().key("detail-actions").w_full().gap(8.0).items_center().flex_wrap();
     if eval {
         actions =
@@ -715,13 +670,10 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if d.pages().is_empty() {
         pages = pages.child(ui::empty(k, "No planted pages."));
     }
-    // One list a keyboard moves through, as every list is: Return previews a page, the Menu key
-    // opens its menu.
     let mut rows = Rows::new("page-rows", "Pages").selected(b.preview_url.as_deref());
     for (i, p) in d.pages().iter().enumerate() {
         let url = p.url.clone();
         let current = b.preview_url.as_deref() == Some(p.url.as_str());
-        // The row says what its preview is doing, so a click shows progress where it was made.
         let state = if current && b.previewing {
             row().gap(space::S).items_center().child(Spinner::new().build(k)).child(ui::faint(k, "Fetching…"))
         } else if current && matches!(b.preview, Some(Err(_))) {
@@ -731,8 +683,6 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         } else {
             ui::faint(k, "Preview")
         };
-        // Each badge sits in a fixed-width row, so the URLs line up and the badge hugs its text
-        // (a column would stretch it to the slot's width).
         let line = row()
             .w_full()
             .gap(space::M)
@@ -752,8 +702,6 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         pages = pages.child(rows.build(k));
     }
     c = c.child(pages.key("detail-pages"));
-    // The editor and the preview share the space under the pages, one at a time, so a preview
-    // opens where it can be seen rather than under the editor.
     c = c.child(choice::segmented(b.tab).label("Show").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| s.library.tab = DetailTab::at(i)).build(k).key("environment-tabs"));
     if b.tab == DetailTab::Preview {
         return c.child(preview_panel(s, k).key("detail-preview"));
@@ -819,8 +767,6 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     c
 }
 
-/// The YAML editor's keys before its own: Esc lets the next Tab leave the editor; any other key
-/// but Tab takes that back.
 fn editor_key(s: &mut State, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
     match ev.key {
         rune::Key::Escape => {
@@ -835,7 +781,6 @@ fn editor_key(s: &mut State, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
     }
 }
 
-/// The tabs under the pages: the editor or the page preview.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DetailTab {
     #[default]
@@ -854,7 +799,6 @@ impl Choice for DetailTab {
     }
 }
 
-/// What Check found, saying which text it read: the one in the editor, or an earlier one.
 fn check_message(k: &Kit, checked: &Checked, current: bool) -> El {
     let said = match &checked.result {
         Ok(p) if p.is_empty() => Ok("No problems in this text.".to_owned()),
@@ -874,24 +818,19 @@ fn check_message(k: &Kit, checked: &Checked, current: bool) -> El {
     }
 }
 
-/// The file changed on disk under unsaved edits: what changed there, and the two ways on.
 fn conflict_panel(s: &State, k: &Kit) -> El {
     ui::panel(k)
         .key("yaml-conflict")
         .child(ui::warning(k, "environment.yaml changed on disk since you opened it. Save would overwrite that change with your edits, so it waits for you to pick."))
         .child(
-            ui::well(k)
-                .key("conflict-frame")
-                .h(200.0)
-                // A Tab stop whose arrows and Page keys scroll it, like the editor beside it.
-                .child(
-                    DiffView::new(|s: &State| &s.library.conflict_diff, |s: &mut State| &mut s.library.conflict_diff)
-                        .key("conflict-diff")
-                        .focusable(true)
-                        .build(s, k)
-                        .role("document")
-                        .label("What changed on disk"),
-                ),
+            ui::well(k).key("conflict-frame").h(200.0).child(
+                DiffView::new(|s: &State| &s.library.conflict_diff, |s: &mut State| &mut s.library.conflict_diff)
+                    .key("conflict-diff")
+                    .focusable(true)
+                    .build(s, k)
+                    .role("document")
+                    .label("What changed on disk"),
+            ),
         )
         .child(
             row()
@@ -904,7 +843,6 @@ fn conflict_panel(s: &State, k: &Kit) -> El {
         )
 }
 
-/// Asks before an action that reads the saved file while the editor holds unsaved edits.
 fn unsaved_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, action: DiskAction) {
     let name = editing(s).unwrap_or_default();
     ui::dialog("unsaved-dialog", "Unsaved changes", 460.0)
@@ -956,7 +894,6 @@ fn preview_panel(s: &State, k: &Kit) -> El {
                 }
                 let mut c = ui::panel(k).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)).child(tags));
                 let doc = page_text(x);
-                // A Tab stop, so a keyboard scrolls the page (arrows, Page Up and Down).
                 c = c.child(
                     col()
                         .key(format!("doc-{web}"))

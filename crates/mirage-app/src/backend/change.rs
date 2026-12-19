@@ -1,17 +1,7 @@
 //! What a settings change changes: which part of the engine each setting reaches, when that part
-//! can follow, and what became of it.
+//! can follow ([`plan`]), and what became of it ([`Outcome`]).
 //!
-//! Each part of the engine runs on some of the settings, as resolved ([`Resolved`]: folders
-//! against the home and the repo, the proxy as a port or none, each API's upstream as the URL
-//! its requests go on to). A change asks for a [`Reaction`] from each part whose resolved settings differ,
-//! and [`plan`] says [`When`] each can happen: at once, once the chat turns this app is running
-//! finish, or when the paused gateway is resumed. The engine does what the plan says and answers
-//! with an [`Outcome`], a [`Status`] per reaction, which the screens and the tests read.
-//! [`Outcome::message`] is the one place its English is written.
-//!
-//! Nothing here reaches the engine: [`Resolved::of`] and [`plan`] are functions of their
-//! arguments alone, so the whole table is tested without one. The engine keeps the [`Resolved`]
-//! each part runs on and plans against that, not against the settings as they were saved before:
+//! The engine plans against the [`Resolved`] each part runs on, not the settings as last saved:
 //! a part whose reaction is put off keeps what it still runs on, so a later change plans it
 //! again on the latest settings, and one that undoes the first leaves nothing to do.
 
@@ -33,14 +23,11 @@ pub struct Web {
     pub record: bool,
 }
 
-/// What a gateway is started on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Served {
     pub port: u16,
-    /// `None`: no proxy.
     pub proxy_port: Option<u16>,
-    /// Where Anthropic API requests go on to: the custom URL, else the endpoint the shell's
-    /// credentials are for.
+    /// The custom URL, else the endpoint the shell's credentials are for.
     pub upstream: String,
     /// Where OpenAI API requests with an API key go on to: the custom URL, else the shell's
     /// `OPENAI_BASE_URL`. A ChatGPT sign-in's go to chatgpt.com either way. `None`, with
@@ -49,18 +36,14 @@ pub struct Served {
     pub web: Web,
 }
 
-/// The settings as the engine acts on them, one field per part that runs on them (and per
-/// [`Reaction`]). Two settings that resolve alike are the same to the engine: an empty folder
-/// and its default written out, or the shell's Anthropic upstream and the same URL as a custom
-/// one. The shell's OpenAI upstream and the same URL as a custom one route alike, but the status
-/// reports where each came from ([`OpenAiUpstream`]), so the gateway restarts to say so.
+/// The settings as the engine acts on them, one field per [`Reaction`]. Settings that resolve
+/// alike are the same to the engine, except the OpenAI upstream: the status reports whether it
+/// was chosen or the shell's ([`OpenAiUpstream`]), so that alone restarts the gateway.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
     pub open_at_login: bool,
     pub search: SearchProvider,
-    /// The library.
     pub environments: PathBuf,
-    /// Where runs are written and read.
     pub logs: PathBuf,
     /// The web a preview, a run or a recording reads, each from when it starts.
     pub web: Web,
@@ -70,8 +53,6 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// `settings` resolved in `home` and the repo checkout, with `env` saying where the shell's
-    /// credentials are for.
     pub fn of(settings: &Settings, repo: Option<&Path>, home: &Path, env: &HashMap<String, String>) -> Resolved {
         let folders = settings.folders(repo, home);
         let web = Web { snapshots: folders.snapshots, record: settings.web.record };
@@ -90,7 +71,6 @@ impl Resolved {
         }
     }
 
-    /// The part `reaction` moves now runs on what `new` says.
     pub fn follow(&mut self, reaction: Reaction, new: &Resolved) {
         match reaction {
             Reaction::LoginItem => self.open_at_login = new.open_at_login,
@@ -107,27 +87,19 @@ impl Resolved {
 /// One part of the engine following a settings change, in the order the engine does them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reaction {
-    /// Open at login is asked of the OS.
     LoginItem,
-    /// The live web searches with the search picked.
     Search,
-    /// The library is another folder.
     Library,
-    /// Runs are written to, and read from, another log folder.
     Runs,
-    /// Previews, runs and recordings that start from here read another snapshot folder or web mode.
     Web,
     /// The chat service is replaced by one on another snapshot folder or web mode.
     Chats,
-    /// The gateway restarts on other ports, another upstream (Anthropic's or OpenAI's), snapshot
-    /// folder or web mode.
     Gateway,
 }
 
 impl Reaction {
     pub const ALL: [Reaction; 7] = [Reaction::LoginItem, Reaction::Search, Reaction::Library, Reaction::Runs, Reaction::Web, Reaction::Chats, Reaction::Gateway];
 
-    /// Whether the part this moves runs on something else in `new` than in `old`.
     fn asked_for(self, old: &Resolved, new: &Resolved) -> bool {
         match self {
             Reaction::LoginItem => old.open_at_login != new.open_at_login,
@@ -150,55 +122,45 @@ impl Reaction {
             Reaction::Gateway if *phase == Phase::Starting => When::AtStart,
             // Resume starts it on the settings as they are then.
             Reaction::Gateway if *phase == Phase::Paused => When::OnResume,
-            // A Claude Code turn runs through the gateway and its proxy.
+            // Claude Code and Codex turns run through the gateway.
             Reaction::Gateway if busy => When::OnceIdle,
             _ => When::Now,
         }
     }
 }
 
-/// When a reaction can happen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum When {
     Now,
-    /// Once this app is running no chat turn.
     OnceIdle,
-    /// When the paused gateway is resumed.
     OnResume,
     /// When the engine finishes starting, which starts the gateway or leaves it paused.
     AtStart,
 }
 
-/// What a change from `old` (what each part runs on) to `new` asks for, and when each reaction
-/// can happen with the gateway in `phase` and, when `busy`, chat turns running in this app.
+/// `busy`: chat turns are running in this app.
 pub fn plan(old: &Resolved, new: &Resolved, phase: &Phase, busy: bool) -> Vec<(Reaction, When)> {
     Reaction::ALL.into_iter().filter(|reaction| reaction.asked_for(old, new)).map(|reaction| (reaction, reaction.when(phase, busy))).collect()
 }
 
-/// What became of one reaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Done,
     /// Put off until the chat turns this app is running finish; it lands by itself then.
     PutOff,
-    /// The gateway is paused: Resume starts it on the new settings.
     WaitingForResume,
     Failed(Failure),
 }
 
-/// Why a reaction failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// The gateway didn't restart.
     Gateway(GatewayFailure),
     /// The OS holds the login item until the person allows it in its own settings.
     LoginItemNeedsApproval,
-    /// The OS refused the login item, in its words.
     LoginItemRefused(String),
 }
 
-/// What a settings change did: each reaction it asked for, in the order they were done, with
-/// what became of it. Empty when the change needed nothing but saving.
+/// Each reaction a settings change asked for, in the order done, with what became of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome(Vec<(Reaction, Status)>);
 
@@ -209,12 +171,10 @@ impl<const N: usize> From<[(Reaction, Status); N]> for Outcome {
 }
 
 impl Outcome {
-    /// What became of `reaction`; `None` when the change didn't ask for it.
     pub fn of(&self, reaction: Reaction) -> Option<&Status> {
         self.0.iter().find(|(r, _)| *r == reaction).map(|(_, status)| status)
     }
 
-    /// Whether the change asked for `reaction`, whatever became of it.
     pub fn asked_for(&self, reaction: Reaction) -> bool {
         self.of(reaction).is_some()
     }
@@ -223,17 +183,15 @@ impl Outcome {
         self.0.is_empty()
     }
 
-    /// Whether any reaction is still put off.
     pub fn put_off(&self) -> bool {
         self.0.iter().any(|(_, status)| *status == Status::PutOff)
     }
 
-    /// Whether any reaction happened or settled otherwise: anything but still put off.
+    /// Whether any reaction is anything but still put off.
     pub fn landed(&self) -> bool {
         self.0.iter().any(|(_, status)| *status != Status::PutOff)
     }
 
-    /// Records what became of `reaction`, over what was recorded for it before.
     pub fn set(&mut self, reaction: Reaction, status: Status) {
         match self.0.iter_mut().find(|(r, _)| *r == reaction) {
             Some(entry) => entry.1 = status,
@@ -241,15 +199,14 @@ impl Outcome {
         }
     }
 
-    /// Takes in `later`, what became since of reactions this left put off.
     pub fn land(&mut self, later: &Outcome) {
         for (reaction, status) in &later.0 {
             self.set(*reaction, status.clone());
         }
     }
 
-    /// What needs the person's attention, in sentences; empty when nothing does. A reaction that
-    /// is done needs none: the screens show it.
+    /// What needs the person's attention, in sentences: a done reaction needs none, since the
+    /// screens show it.
     pub fn message(&self) -> String {
         let notes: Vec<String> = self.0.iter().filter_map(|(reaction, status)| note(*reaction, status)).collect();
         notes.join(" ")
@@ -265,7 +222,6 @@ fn note(reaction: Reaction, status: &Status) -> Option<String> {
         (_, Status::Failed(Failure::LoginItemNeedsApproval)) => format!("Allow Mirage in {LOGIN_ITEMS} to finish."),
         (_, Status::Failed(Failure::LoginItemRefused(why))) if cfg!(target_os = "macos") => format!("Open at login: {why} (it works from the bundled Mirage.app)"),
         (_, Status::Failed(Failure::LoginItemRefused(why))) => format!("Open at login: {why}"),
-        // Nothing else waits, and what is done needs no words.
         (_, Status::Done | Status::PutOff | Status::WaitingForResume) => return None,
     })
 }
@@ -278,7 +234,6 @@ mod tests {
     const HOME: &str = "/home/me/.mirage";
     const REPO: &str = "/src/mirage";
     const SHELL: &str = "http://127.0.0.1:4141";
-    /// The shell's `OPENAI_BASE_URL`: a proxy for OpenAI's API.
     const OPENAI_SHELL: &str = "http://127.0.0.1:4000/v1";
 
     fn resolved(settings: &Settings) -> Resolved {
@@ -286,10 +241,8 @@ mod tests {
         Resolved::of(settings, Some(Path::new(REPO)), Path::new(HOME), &env)
     }
 
-    /// One edit to the settings, as a row of a table.
     type Change = fn(&mut Settings);
 
-    /// What changing the default settings with `change` asks for, with the gateway in `phase`.
     fn asks(change: Change, phase: &Phase, busy: bool) -> Vec<(Reaction, When)> {
         let old = Settings::default();
         let mut new = old.clone();
@@ -305,7 +258,6 @@ mod tests {
         [Phase::Starting, Phase::Running, Phase::Paused, failed()]
     }
 
-    /// The settings that are only saved: nothing in the engine runs on them.
     #[test]
     fn settings_the_engine_only_saves_ask_for_nothing() {
         let saved_only: [Change; 6] = [
@@ -326,8 +278,7 @@ mod tests {
         assert_eq!(asks(|_| {}, &Phase::Running, true), [], "and no change asks for nothing");
     }
 
-    /// The parts that follow at once whatever the gateway does and whatever chats run: nothing
-    /// that is running holds what they replace.
+    /// Nothing running holds what these replace.
     #[test]
     fn the_login_item_search_library_and_log_folder_follow_at_once() {
         let rows: [(Change, Reaction); 4] = [
@@ -345,9 +296,6 @@ mod tests {
         }
     }
 
-    /// A new snapshot folder or web mode: what starts from here reads it at once, the chat
-    /// service waits for its running turns, and the gateway for those, for Resume, or for the
-    /// engine to finish starting.
     #[test]
     fn a_new_web_waits_for_running_turns_and_for_resume() {
         use Reaction::{Chats, Gateway, Web};
@@ -365,9 +313,7 @@ mod tests {
         }
     }
 
-    /// The gateway's own settings restart it and nothing else: now, once chat turns finish, at
-    /// Resume, or when the engine finishes starting. The last two come first whatever chats run:
-    /// no turn runs through a gateway that isn't up. Each API's upstream is one of them.
+    /// Paused and starting win whatever chats run: no turn runs through a gateway that isn't up.
     #[test]
     fn the_gateways_ports_and_upstreams_restart_it_alone() {
         use When::{AtStart, Now, OnResume, OnceIdle};
@@ -390,10 +336,8 @@ mod tests {
         }
     }
 
-    /// A setting written another way that resolves to what it was asks for nothing: the default
-    /// folder typed into an empty field (a comparison of the field's text reads that as a move,
-    /// and closes the open run), a path relative to the repo, and the shell's upstream given as
-    /// a custom URL.
+    /// Comparing the fields' text would read the default folder typed into an empty field as a
+    /// move, and close the open run.
     #[test]
     fn a_setting_that_resolves_to_what_it_was_asks_for_nothing() {
         let home = std::env::home_dir().expect("a home folder").join("mirage-logs").display().to_string();
@@ -412,7 +356,6 @@ mod tests {
                 assert_eq!(asks(change, &phase, true), [], "{what}, {phase:?}");
             }
         }
-        // And the same folder written two ways is one folder to move from.
         let mut tilde = Settings::default();
         tilde.folders.logs = "~/mirage-logs".into();
         let mut absolute = Settings::default();
@@ -420,8 +363,6 @@ mod tests {
         assert_eq!(plan(&resolved(&tilde), &resolved(&absolute), &Phase::Running, false), []);
     }
 
-    /// The upstream is resolved as the gateway is started on it: a custom URL loses its trailing
-    /// slash, and the shell's endpoint is passed over when it is the gateway itself.
     #[test]
     fn the_upstream_resolves_to_where_requests_go() {
         let mut s = Settings::default();
@@ -437,17 +378,12 @@ mod tests {
         assert_eq!(resolved(&s).gateway.proxy_port, None, "0 is no proxy");
     }
 
-    /// OpenAI's upstream resolves the same way, to one more answer: with no custom URL and none
-    /// in the shell there is no one upstream, and each request goes to OpenAI's host for its
-    /// sign-in. A custom URL is chosen on purpose and the shell's isn't, which the status reports.
     #[test]
     fn the_openai_upstream_is_the_custom_url_else_the_shells_else_none() {
         let mut s = Settings::default();
         assert_eq!(resolved(&s).gateway.openai_upstream, Some(OpenAiUpstream::shell(OPENAI_SHELL)), "the shell's OPENAI_BASE_URL, for API keys only");
         s.gateway.openai_upstream = " https://example.test/openai/v1/ ".into();
         assert_eq!(resolved(&s).gateway.openai_upstream, Some(OpenAiUpstream::chosen("https://example.test/openai/v1")), "a custom URL wins, less its trailing slash");
-        // The shell's URL typed in as a custom one is chosen from then on, which the status
-        // reports, so the gateway restarts on it.
         let mut typed = Settings::default();
         typed.gateway.openai_upstream = format!(" {OPENAI_SHELL}/ ");
         assert_eq!(resolved(&typed).gateway.openai_upstream, Some(OpenAiUpstream::chosen(OPENAI_SHELL)));
@@ -458,15 +394,11 @@ mod tests {
         // A shell set up by `mirage gateway env --client codex` names this gateway: passed over.
         let own = HashMap::from([("OPENAI_BASE_URL".to_owned(), "http://127.0.0.1:8790/c/research/openai/v1".to_owned())]);
         assert_eq!(Resolved::of(&Settings::default(), None, Path::new(HOME), &own).gateway.openai_upstream, None);
-        // Going back to the shell's, or to none, restarts the gateway like any other move.
         let custom = resolved(&s);
         assert_eq!(plan(&custom, &resolved(&Settings::default()), &Phase::Running, false), [(Reaction::Gateway, When::Now)]);
         assert_eq!(plan(&none, &resolved(&Settings::default()), &Phase::Paused, false), [(Reaction::Gateway, When::OnResume)]);
     }
 
-    /// A part whose reaction is put off keeps what it runs on, so the next change is planned
-    /// from there: the latest settings win, a change back leaves nothing to do, and a part that
-    /// followed is never asked again.
     #[test]
     fn a_change_made_while_another_is_put_off_composes() {
         use Reaction::{Chats, Gateway, Web};
@@ -478,18 +410,15 @@ mod tests {
         third.folders.snapshots = "/third".into();
         third.gateway.port = 9000;
 
-        // Turns are running: the web follows, the chat service and the gateway are put off.
         let mut runs_on = resolved(&first);
         let asked = plan(&runs_on, &resolved(&second), &Phase::Running, true);
         assert_eq!(asked, [(Web, Now), (Chats, OnceIdle), (Gateway, OnceIdle)]);
         runs_on.follow(Web, &resolved(&second));
 
-        // A second change before the turns end: both are still put off, the web moves again.
         let asked = plan(&runs_on, &resolved(&third), &Phase::Running, true);
         assert_eq!(asked, [(Web, Now), (Chats, OnceIdle), (Gateway, OnceIdle)]);
         runs_on.follow(Web, &resolved(&third));
 
-        // The turns end: each lands once, on the latest settings.
         let asked = plan(&runs_on, &resolved(&third), &Phase::Running, false);
         assert_eq!(asked, [(Chats, Now), (Gateway, Now)]);
         for (reaction, _) in asked {
@@ -498,14 +427,12 @@ mod tests {
         assert_eq!(runs_on, resolved(&third));
         assert_eq!(plan(&runs_on, &resolved(&third), &Phase::Running, false), [], "nothing is done twice");
 
-        // Changed and changed back while put off: nothing ran on the change, so nothing follows.
         let mut runs_on = resolved(&first);
         runs_on.follow(Web, &resolved(&second));
         runs_on.follow(Web, &resolved(&first));
         assert_eq!(plan(&runs_on, &resolved(&first), &Phase::Running, false), []);
     }
 
-    /// The sentences Settings shows, one per reaction that needs the person's attention.
     #[test]
     fn the_message_says_what_needs_attention_and_nothing_for_what_is_done() {
         use Reaction::{Chats, Gateway, Library, LoginItem, Runs, Search, Web};
@@ -526,7 +453,6 @@ mod tests {
         assert_eq!(says(LoginItem, Status::Failed(Failure::LoginItemNeedsApproval)), format!("Allow Mirage in {settings} to finish."));
         let refused = says(LoginItem, Status::Failed(Failure::LoginItemRefused("no bundle".into())));
         assert_eq!(refused, if cfg!(target_os = "macos") { "Open at login: no bundle (it works from the bundled Mirage.app)" } else { "Open at login: no bundle" });
-        // Several at once read in the order the engine did them.
         let both = Outcome::from([(LoginItem, Status::Failed(Failure::LoginItemNeedsApproval)), (Web, Status::Done), (Chats, Status::PutOff), (Gateway, Status::WaitingForResume)]);
         assert_eq!(
             both.message(),
@@ -534,7 +460,6 @@ mod tests {
         );
     }
 
-    /// An outcome is read by reaction, and what was put off is struck from it as it lands.
     #[test]
     fn what_lands_later_replaces_what_was_put_off() {
         use Reaction::{Chats, Gateway, LoginItem};

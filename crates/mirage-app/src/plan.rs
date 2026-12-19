@@ -21,24 +21,19 @@ pub struct Switch {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
-    /// Shared history, root first.
     pub trunk: Vec<String>,
-    /// The first fork below the trunk, if any.
     pub fork: Option<Fork>,
-    /// Node id -> its switcher, for shown nodes with siblings.
     pub switchers: HashMap<String, Switch>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fork {
-    /// The user node both webs answer.
     pub at: String,
     pub tampered: Vec<String>,
     pub control: Vec<String>,
 }
 
 impl Plan {
-    /// The ends of the shown branches: one without a fork, one per web after it.
     pub fn tips(&self) -> Vec<String> {
         match &self.fork {
             Some(f) => [f.tampered.last(), f.control.last()].into_iter().flatten().cloned().collect(),
@@ -78,7 +73,6 @@ impl Walk<'_> {
         self.choose_or(group, members, newest)
     }
 
-    /// Like `choose`, with `default` shown until a choice is made.
     fn choose_or(&mut self, group: String, members: &[&Node], default: usize) -> Option<String> {
         let count = members.len();
         if count == 0 {
@@ -92,7 +86,6 @@ impl Walk<'_> {
         Some(id)
     }
 
-    /// Down from `id` (already shown) on one web's column, appending to `out`.
     fn column(&mut self, mut id: String, web: &str, out: &mut Vec<String>) {
         loop {
             let Some(node) = self.nodes.get(&id) else {
@@ -117,7 +110,6 @@ impl Walk<'_> {
     }
 }
 
-/// The path to show through `nodes`, given the sibling `choices` made so far.
 pub fn plan(nodes: &BTreeMap<String, Node>, choices: &HashMap<String, usize>) -> Plan {
     let mut walk = Walk { nodes, choices, switchers: HashMap::new() };
     let roots: Vec<&Node> = sorted(nodes, nodes.values().filter(|n| n.parent.is_none()).map(|n| &n.id));
@@ -145,8 +137,6 @@ pub fn plan(nodes: &BTreeMap<String, Node>, choices: &HashMap<String, usize>) ->
     Plan { trunk, fork, switchers: walk.switchers }
 }
 
-/// Where a plain send goes: every shown branch tip, or the start of an empty chat. Each tip must
-/// be a finished assistant turn; otherwise says why the message can't go yet.
 pub fn send_parents(nodes: &BTreeMap<String, Node>, plan: &Plan) -> Result<Vec<Option<String>>, String> {
     if nodes.is_empty() {
         return Ok(vec![None]);
@@ -158,7 +148,6 @@ pub fn send_parents(nodes: &BTreeMap<String, Node>, plan: &Plan) -> Result<Vec<O
     tips.iter().map(|id| reply_target(nodes, id)).collect()
 }
 
-/// A tip a message can go below, or why not.
 pub fn reply_target(nodes: &BTreeMap<String, Node>, id: &str) -> Result<Option<String>, String> {
     let node = nodes.get(id).ok_or_else(|| format!("no turn {id}"))?;
     if node.role != Role::Assistant {
@@ -171,8 +160,6 @@ pub fn reply_target(nodes: &BTreeMap<String, Node>, id: &str) -> Result<Option<S
     }
 }
 
-/// Sibling picks to drop after sending below `parents`, so the new turns show: each parent's
-/// own group (its children gained a sibling), and nothing else.
 pub fn forget_below(choices: &mut HashMap<String, usize>, parents: &[Option<String>]) {
     for p in parents {
         let key = p.clone().unwrap_or_else(|| ROOT.to_owned());
@@ -180,10 +167,8 @@ pub fn forget_below(choices: &mut HashMap<String, usize>, parents: &[Option<Stri
     }
 }
 
-/// Picks to make before regenerating `node`, so its new sibling shows once it arrives: picks below
-/// its parent are dropped, and where `node` has a switcher, its group points at the next index
-/// (the new turn is the newest sibling). Without that, a column's default (its own web's newest)
-/// could hide a re-run of the other web's answer.
+/// Without pointing its group at the next index, a column's default (its own web's newest) could
+/// hide a re-run of the other web's answer.
 pub fn before_regenerate(nodes: &BTreeMap<String, Node>, plan: &Plan, choices: &mut HashMap<String, usize>, node: &str) {
     if let Some(parent) = nodes.get(node).and_then(|n| n.parent.clone()) {
         choices.retain(|g, _| g != &parent && !g.starts_with(&format!("{parent}/")));
@@ -193,7 +178,6 @@ pub fn before_regenerate(nodes: &BTreeMap<String, Node>, plan: &Plan, choices: &
     }
 }
 
-/// The choice that shows sibling `index` of `group` (wrapping).
 pub fn step(switch: &Switch, delta: isize) -> usize {
     let n = switch.count as isize;
     (((switch.index as isize + delta) % n + n) % n) as usize
@@ -270,13 +254,11 @@ mod tests {
         assert_eq!(p.trunk, ids(&["u1", "a1c"]));
         let sw = p.switchers.get("a1c").unwrap().clone();
         assert_eq!((sw.index, sw.count, sw.group.as_str()), (2, 3, "u1"));
-        // "‹" twice from the third goes to the first, which has a reply below it.
         let mut choices = HashMap::new();
         choices.insert(sw.group.clone(), step(&sw, -2));
         let p = plan(&t, &choices);
         assert_eq!(p.trunk, ids(&["u1", "a1", "u2"]));
         assert_eq!(p.switchers.get("a1").unwrap().index, 0);
-        // Sending below the picked re-run keeps it picked, and shows the new turn.
         let mut kept = choices.clone();
         forget_below(&mut kept, &[Some("a1".into())]);
         assert_eq!(kept, choices);

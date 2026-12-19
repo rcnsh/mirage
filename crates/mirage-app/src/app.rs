@@ -37,11 +37,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     ui::context::view(s, &k, &mut layer);
     screens::run_sheet::view(s, &k, &mut layer);
     let main = rune::col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(gateway_bar(s, &k, &mut layer)).child(rune::col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
-    // The title crossfades in a fixed-width box. Each screen's name is its own layer, keyed by
-    // the screen and pinned over the whole box, so the old name fades out where it stood while
-    // the new one fades in (the default enter and exit fade). A plain text in the toolbar's
-    // centre slot made the slot resize to each name's width and spring there, sliding the
-    // title back and forth on every switch.
+    // Each screen's name is its own layer pinned over a fixed-width box, so the old name fades out
+    // where it stood; in the toolbar's centre slot the title resized and slid on every switch.
     let name = text(s.screen.title()).font(theme::display(fk.ty.ui_medium)).color(fk.c.text_base).truncate();
     let layer_of_name = row().key(format!("title-{}", s.screen.key())).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).min_w(0.0).center().child(name);
     let title = row().key("title").w(fk.text_size(TITLE_WIDTH)).h_full().min_w(0.0).shrink().child(layer_of_name);
@@ -61,7 +58,6 @@ fn nav(s: &State, k: &Kit) -> El {
     sb.build(k)
 }
 
-/// The gateway's state in one line; when it isn't running, why, and the fix on hover.
 fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let (color, status, help) = gateway_status(s, k);
     let failed = matches!(s.gw.phase, Phase::Failed(_));
@@ -73,9 +69,8 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(text("Gateway").font(k.ty.ui_medium).color(k.c.text_base))
         .child(text(status).font(k.ty.ui).color(if failed { k.c.text_base } else { k.c.text_muted }).shrink().truncate().selectable(true).key("gw-status"));
     if let Some(help) = help {
-        // A kit tooltip rather than `El::help`: AppKit's hover delay is too long here.
-        // Hovering shows the fix; a screen reader reads it as the icon's description. (Keyboard
-        // users find the same fix in full on Connections, with Retry and Settings.)
+        // A kit tooltip rather than `El::help`: AppKit's hover delay is too long here. Keyboard users
+        // find the same fix on Connections.
         let icon = rune::icon(&rune_kit::glyphs::INFO, 14.0)
             .color(k.c.icon_faint)
             .key("gw-help")
@@ -86,12 +81,9 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         line = line.child(Tooltip::new("gw-tip").trigger(icon).label(help).placement(Placement::BottomStart).open(s.gw_help_hover).render(&style, layer));
     }
     line = line.child(ui::spacer());
-    // What is running anywhere (runs, recordings, browsers), listed on a press.
     if let Some(activity) = screens::jobs::activity(s, k, layer) {
         line = line.child(activity);
     }
-    // Ghost, as every button on the bar is: the bar's shortcut to the fix, whose primary (Contrast)
-    // Retry is on Connections beside the failure in full (`connections::gateway_down`).
     if matches!(s.gw.phase, Phase::Paused | Phase::Failed(_)) {
         line = line.child(Button::new(if failed { "Retry" } else { "Resume" }).variant(ButtonVariant::Ghost).on_press(|s: &mut State| resume_gateway(s)).build(k).key("gw-resume"));
     }
@@ -114,9 +106,8 @@ fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     bar
 }
 
-/// What went wrong with `gateway.json`, a row each under the gateway line. A file moved aside is
-/// over once it happened, so its row has Dismiss, like a notice; saving off or failing lasts while
-/// it is so, so its row stays until the gateway reports it no more.
+/// A file moved aside is over once it happened, so its row has Dismiss; saving off or failing
+/// lasts, so its row stays until the gateway reports it no more.
 fn problem_rows(s: &State, k: &Kit) -> Vec<El> {
     let mut rows = Vec::new();
     let mut moved = 0;
@@ -145,7 +136,6 @@ fn problem_rows(s: &State, k: &Kit) -> Vec<El> {
     rows
 }
 
-/// What a `gateway.json` problem means for the user, and what they can do about it.
 fn problem_text(p: &GatewayProblem) -> String {
     match p {
         GatewayProblem::MovedAside { file, moved_to, error } => format!(
@@ -165,7 +155,6 @@ fn problem_text(p: &GatewayProblem) -> String {
     }
 }
 
-/// The dot's colour, the status, and when it isn't running, how to fix it.
 pub(crate) fn gateway_status(s: &State, k: &Kit) -> (rune::Color, String, Option<String>) {
     let g = &s.gw;
     match &g.phase {
@@ -186,7 +175,6 @@ pub(crate) fn resume_gateway(s: &mut State) {
     s.net(
         |b| Ok(b.start_gateway()),
         |s, _, started| {
-            // The bar says why it didn't start, from the gateway's state.
             s.refresh_gateway_info();
             if matches!(started, Ok(Ok(()))) && s.screen == Screen::Connections {
                 screens::connections::refresh(s);
@@ -203,8 +191,6 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
     false
 }
 
-/// Closing the window: quit, or keep running in the menu bar (without the Dock icon unless
-/// Settings says to keep it).
 fn on_close(s: &mut State, tx: &mut Tx) {
     if rune::quitting() {
         return;
@@ -221,7 +207,6 @@ fn on_close(s: &mut State, tx: &mut Tx) {
     }
 }
 
-/// The Dock icon clicked (or the app opened again): show the window with the Dock icon.
 fn on_reopen(s: &mut State, _visible: bool, _tx: &mut Tx) -> bool {
     if let Some(app) = s.bridge.as_ref().and_then(|b| b.app.as_ref()) {
         app.set_dock_icon(true);
@@ -229,7 +214,6 @@ fn on_reopen(s: &mut State, _visible: bool, _tx: &mut Tx) -> bool {
     false
 }
 
-/// Quitting stops jobs, Inspect View and the gateway off the UI thread.
 fn on_quit_cleanup(s: &mut State, cleanup: rune::QuitCleanup, _tx: &mut Tx) {
     let Some(b) = s.backend().cloned() else {
         cleanup.finish();
@@ -246,8 +230,7 @@ fn on_quit_cleanup(s: &mut State, cleanup: rune::QuitCleanup, _tx: &mut Tx) {
     });
 }
 
-/// The app on `backend` (None: offline, for scenes and screenshots). Workers report through an
-/// `AppHandle`; once a window is up it loads everything and starts the one-second ticker.
+/// `backend` is None offline, for scenes and screenshots.
 pub fn build(backend: Option<Backend>) -> rune::App<State> {
     let spec =
         AppSpec { scenes: SCENES, on_key: Some(on_key), min_size: Some((900.0, 560.0)), fonts: theme::FONTS, families: theme::FAMILIES, ..AppSpec::without_init("Mirage", (1280.0, 800.0), view) };
@@ -271,7 +254,6 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
             // opens: reload once it has, so lists read the final folders and keys.
             let mut started = ticker.backend.started();
             loop {
-                // Each second; until the first start is done, as soon as it is.
                 let now = if started {
                     std::thread::sleep(Duration::from_secs(1));
                     true
@@ -290,16 +272,14 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
                     let problems = s.gw.problems.len();
                     let changed = s.on_tick();
                     if s.gw.problems.len() != problems {
-                        // A problem row comes or goes under the gateway line: glide, as a notice does.
                         tx.animated();
                     }
                     changed || just_started
                 });
             }
         });
-        // Work a settings change put off (a gateway restart, a new chat service) lands when the
-        // last running chat turn ends: the engine says so, and Settings and the top bar follow
-        // then, not at the next tick.
+        // Work a settings change put off lands when the last running chat turn ends; Settings and the
+        // top bar follow then, not at the next tick.
         let follower = ready.clone();
         let following = std::thread::Builder::new().name("mirage-landed".into()).spawn(move || {
             let mut seen = follower.backend.landed();
@@ -318,7 +298,6 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
             eprintln!("mirage: no thread to follow settings changes that were put off: {e}");
         }
         if let Err(e) = started {
-            // Nothing refreshes on its own without it; what the user does still works.
             let why = format!("Mirage couldn't start its one-second refresh ({e}), so lists update only when you act on them. Restart Mirage to get it back.");
             eprintln!("mirage: {why}");
             ready.post(move |s, tx| {

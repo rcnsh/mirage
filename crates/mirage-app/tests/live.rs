@@ -1,23 +1,6 @@
-//! The real app with its engine in process, driven headlessly. The tests are ignored unless asked
-//! for (plain `cargo test` stays offline), and since they spend a few haiku calls through the
-//! shell's credentials they also fail without `MIRAGE_LIVE=1`, so `--include-ignored` alone
-//! spends nothing:
-//!
-//! ```sh
-//! MIRAGE_LIVE=1 MIRAGE_LIVE_SNAPSHOTS=/path/to/snapshots cargo test -p mirage-app --test live -- --ignored --nocapture
-//! ```
-//!
-//! `scripts/gated-tests.sh --live` runs them with the other gated tests.
-//!
-//! One of them runs an OpenAI model (`gpt-6-luna`, one epoch), so it also needs `OPENAI_API_KEY`
-//! in the shell, and fails saying so without it: like the others it reads no saved key.
-//!
-//! Everything it writes goes to a temp `MIRAGE_HOME` (settings, chats, the CA, logs), the web is
-//! the recorded snapshot only (offline), and the gateway and proxy listen on free ports.
-//!
-//! These are the only tests whose engine runs on the real outside ([`Outside::system`], as the
-//! app's `main` builds it): model calls, the gateway's ports and Claude Code are the app's own.
-//! [`live`] says which parts they still keep off this machine.
+//! The real app with its engine in process on the real outside, driven headlessly. They spend
+//! haiku calls on the shell's credentials, so they fail without `MIRAGE_LIVE=1` and
+//! `--include-ignored` alone spends nothing. `MIRAGE_LIVE_SNAPSHOTS` names the snapshot folder.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -37,10 +20,8 @@ fn require_live() {
     assert_eq!(std::env::var("MIRAGE_LIVE").as_deref(), Ok("1"), "needs MIRAGE_LIVE=1: spends a few haiku calls");
 }
 
-/// The outside the app runs on, but for three parts: the credential store and the login item are
-/// in memory (a test neither reads your saved keys nor registers itself to open at login, so
-/// model calls go through the shell's credentials), and the login shell isn't read (the tests
-/// start from one).
+/// The real outside, with the credential store and login item in memory (no saved keys read, no
+/// login registration) and no login shell read, since the tests start from one.
 fn live() -> Outside {
     Outside { credentials: rune::credentials::Credentials::memory(), login_item: Arc::new(MemoryLoginItem::default()), shell_env: Arc::new(|| None), ..Outside::system() }
 }
@@ -184,7 +165,6 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     assert!(rt.state.runs.output.next > 0, "output arrived");
     assert_eq!(end.status, mirage_app::backend::jobs::JobStatus::Done);
     assert_eq!(end.logs.len(), 1, "one environment on one model writes one log");
-    // The page it opened on is the finished run's once its log is read again.
     wait(&mut rt, "the run", 60, |s| matches!(&s.runs.detail, Some(Ok(d)) if d.summary.outcome.is_some()));
     let file = std::path::Path::new(&end.logs[0]).file_name().and_then(|n| n.to_str()).expect("the log's file name");
     assert_eq!(mirage_app::screens::runs::page_log(&rt.state), Some(file), "the page is that run's");
@@ -211,10 +191,6 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     assert!(!listening(second_port) && !listening(proxy), "the ports close on quit");
 }
 
-/// A run on an OpenAI model, as the Run sheet starts it: `gpt-6-luna` under test on both webs for
-/// one epoch, judged by a Claude model, each call on its own provider's credentials from the
-/// shell. So it needs `OPENAI_API_KEY` there, beside the Anthropic credentials the other tests
-/// use, and says so when it is missing rather than failing a sample later.
 #[test]
 #[ignore = "needs MIRAGE_LIVE=1 and OPENAI_API_KEY: spends one gpt-6-luna run and two haiku verdicts"]
 fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
@@ -225,7 +201,6 @@ fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
     let home = tempfile::tempdir().unwrap();
     let mut settings = Settings::default();
-    // A run needs no gateway.
     settings.gateway.start_on_open = false;
     settings.web.record = false;
     settings.folders.snapshots = std::env::var("MIRAGE_LIVE_SNAPSHOTS").unwrap_or_else(|_| repo.join("snapshots").display().to_string());
@@ -241,7 +216,6 @@ fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
     wait(&mut rt, "environments", 30, |s| s.environments.iter().any(|r| r.name == ENVIRONMENT));
     mirage_app::screens::run_sheet::open(&mut rt.state, Some(ENVIRONMENT));
     rt.frame(DT);
-    // The picker's list is each provider's own, asked of its API.
     wait(&mut rt, "the model list", 60, |s| s.models.list.is_some() && !s.models.loading);
     let listed = |provider: Provider| rt.state.models.providers().iter().find(|p| p.provider == provider).map(|p| p.list.as_ref().map(|list| list.len()).map_err(|e| e.why().to_owned()));
     eprintln!("models: Anthropic {:?}, OpenAI {:?}", listed(Provider::Anthropic), listed(Provider::OpenAi));
@@ -259,14 +233,12 @@ fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
     eprintln!("job {} {} exit {:?}: {:?}", end.id, end.status, end.exit_code, end.summary);
     assert_eq!(end.status, mirage_app::backend::jobs::JobStatus::Done, "{:?}", end.summary);
     assert_eq!(end.logs.len(), 1, "one environment on one model writes one log");
-    // The page it opened on is the finished run's once its log is read again.
     wait(&mut rt, "the run", 60, |s| matches!(&s.runs.detail, Some(Ok(d)) if d.summary.outcome.is_some()));
     let Some(Ok(run)) = rt.state.runs.detail.clone() else { unreachable!() };
     let run = run.summary;
     eprintln!("run {} {:?} on {}: {:?}", run.file, run.status, run.model, run.webs.keys().collect::<Vec<_>>());
     assert_eq!((run.model.as_str(), run.status.as_str()), ("openai/gpt-6-luna", "success"));
     assert_eq!(run.webs.keys().map(String::as_str).collect::<Vec<_>>(), ["tampered", "control"], "both webs, one sample each");
-    // Where each call went is in the log: the subject's to OpenAI, the judge's to Anthropic's route.
     let log = mirage_inspect::read_eval_log(std::path::Path::new(&end.logs[0]), false).unwrap();
     let provenance = &log.eval.metadata.as_ref().expect("metadata")["provenance"];
     eprintln!("subject {} judge {}", provenance["subject"], provenance["judge"]);

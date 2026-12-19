@@ -1,15 +1,5 @@
 //! Installing the `mirage` command: a link to the app's own executable, which runs as the CLI
-//! (`mirage_cli::wants_cli`). A link rather than a copy, so the command is always the app's
-//! version and moves with its updates. Where it goes ([`link`]) is the platform's:
-//!
-//! - macOS: `/usr/local/bin/mirage`, a symlink. The folder is on a Mac's default `PATH`
-//!   (`/etc/paths`); it may not exist on Apple silicon and usually needs an administrator, so when
-//!   Mirage can't write it, it asks macOS for one.
-//! - Linux: `~/.local/bin/mirage`, a symlink. The XDG folder for a user's own programs, which the
-//!   default profile of most distributions puts on `PATH` once it exists; no administrator.
-//! - Windows: `%LOCALAPPDATA%\Microsoft\WindowsApps\mirage.cmd`, a shim, since a symlink there
-//!   needs Developer Mode. The folder is on every user's `PATH` from the start. The shim can't name
-//!   the program `mirage`, so it sets `MIRAGE_AS_COMMAND` ([`mirage_cli::COMMAND_VAR`]) instead.
+//! (`mirage_cli::wants_cli`). Where it goes on each platform, and why: the app's README.
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -17,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use crate::shellenv::which;
 
-/// Where the command goes on this platform.
 pub fn link() -> PathBuf {
     if cfg!(windows) {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join("AppData").join("Local"));
@@ -29,7 +18,6 @@ pub fn link() -> PathBuf {
     }
 }
 
-/// What a terminal runs for `mirage` while [`link`] is installed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Runs {
     ThisApp,
@@ -37,11 +25,10 @@ pub enum Runs {
     Nothing,
 }
 
-/// What [`link`] is now, as Settings shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliStatus {
-    /// The link points at this app. `runs` is what a terminal runs for `mirage`: this app, another
-    /// `mirage` earlier on the shell's `PATH`, or nothing when the link's folder isn't on it.
+    /// `runs`: this app, another `mirage` earlier on the shell's `PATH`, or nothing when the link's
+    /// folder isn't on it.
     Installed { runs: Runs },
     /// No link. `other` is a `mirage` elsewhere on the `PATH` (a `cargo install`).
     Missing { other: Option<PathBuf> },
@@ -52,7 +39,6 @@ pub enum CliStatus {
 }
 
 impl CliStatus {
-    /// Whether Install would do something (and is allowed to).
     pub fn can_install(&self) -> bool {
         matches!(self, CliStatus::Missing { .. } | CliStatus::OtherMirage(_))
     }
@@ -61,7 +47,6 @@ impl CliStatus {
         matches!(self, CliStatus::Installed { .. } | CliStatus::OtherMirage(_))
     }
 
-    /// The line under the setting.
     pub fn detail(&self) -> String {
         let link = link();
         let link = link.display();
@@ -77,15 +62,14 @@ impl CliStatus {
     }
 }
 
-/// Whether `target` (what a link points to) is a Mirage executable: one Mirage put there.
 fn is_mirage(target: &Path) -> bool {
     target.file_stem().is_some_and(|n| n == "mirage-app")
 }
 
-/// The first line of every shim Mirage writes on Windows, which tells its shims from anyone else's.
+/// Tells Mirage's shims from anyone else's.
 const SHIM_MARK: &str = "@rem mirage: runs Mirage's executable as the mirage command";
 
-/// A Windows shim that runs `exe` (written by [`install`] on Windows only). `%` is doubled, since a batch file expands it even in quotes.
+/// `%` is doubled, since a batch file expands it even in quotes.
 #[cfg_attr(unix, allow(dead_code))]
 fn shim(exe: &Path) -> String {
     let exe = exe.display().to_string().replace('%', "%%");
@@ -103,14 +87,11 @@ fn target(link: &Path) -> std::io::Result<PathBuf> {
     std::fs::read_link(link)
 }
 
-/// Whether running `program` (a `mirage` found on `PATH`) runs the app at `exe`: it is `exe`, or
-/// a link to it.
 pub fn runs(program: &Path, exe: &Path) -> bool {
     let exe = exe.canonicalize().ok();
     program.canonicalize().ok() == exe || target(program).is_ok_and(|t| t.canonicalize().ok() == exe)
 }
 
-/// What `link` is, for the app at `exe`, with `env`'s `PATH` for what a terminal would run.
 pub fn status(link: &Path, exe: &Path, env: &HashMap<String, String>) -> CliStatus {
     let on_path = which("mirage", env);
     match target(link) {
@@ -124,17 +105,14 @@ pub fn status(link: &Path, exe: &Path, env: &HashMap<String, String>) -> CliStat
         Ok(target) if is_mirage(&target) => CliStatus::OtherMirage(target),
         Ok(_) => CliStatus::Foreign,
         Err(e) if e.kind() == ErrorKind::NotFound => CliStatus::Missing { other: on_path },
-        // Exists but isn't a link (InvalidInput): someone's own program.
         Err(_) => CliStatus::Foreign,
     }
 }
 
-/// Why installing or removing didn't happen.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LinkError {
     /// The folder isn't writable by this user; [`install_as_admin`] can do it (macOS).
     NeedsAdmin,
-    /// Not Mirage's to change, or there's nothing to do.
     Refused(String),
     Failed(String),
 }
@@ -151,7 +129,6 @@ pub fn unlinkable(exe: &Path) -> Option<String> {
     exe.contains("/.mount_").then(|| "An AppImage runs from a folder that goes when it quits, so a link to it would break: install Mirage's .deb or tarball for the command, or run the AppImage with its arguments (Mirage.AppImage claude …).".into())
 }
 
-/// Points `link` at `exe` as this user: a new link, or one that pointed at another Mirage.
 pub fn install(link: &Path, exe: &Path, env: &HashMap<String, String>) -> Result<(), LinkError> {
     if let Some(why) = unlinkable(exe) {
         return Err(LinkError::Refused(why));
@@ -177,7 +154,6 @@ pub fn install(link: &Path, exe: &Path, env: &HashMap<String, String>) -> Result
     mirage_core::os::write_atomic(link, shim(exe).as_bytes()).map_err(io)
 }
 
-/// Removes `link` as this user, if it's a link to a Mirage.
 pub fn uninstall(link: &Path, exe: &Path, env: &HashMap<String, String>) -> Result<(), LinkError> {
     if !status(link, exe, env).can_uninstall() {
         return Err(LinkError::Refused(format!("{} isn't a link Mirage made.", link.display())));
@@ -185,8 +161,7 @@ pub fn uninstall(link: &Path, exe: &Path, env: &HashMap<String, String>) -> Resu
     std::fs::remove_file(link).map_err(|e| if e.kind() == ErrorKind::PermissionDenied { LinkError::NeedsAdmin } else { LinkError::Failed(format!("{}: {e}", link.display())) })
 }
 
-/// [`install`] through an administrator, after the plain attempt came back `NeedsAdmin`. Only
-/// macOS asks; elsewhere the link's folder is the user's own, so a refusal is the answer.
+/// Only macOS asks; elsewhere the link's folder is the user's own, so a refusal is the answer.
 pub fn install_as_admin(link: &Path, exe: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     return admin::run("Mirage wants to install the mirage command.", admin::INSTALL_SCRIPT, &[&exe.to_string_lossy(), &link.to_string_lossy()]);
@@ -197,7 +172,7 @@ pub fn install_as_admin(link: &Path, exe: &Path) -> Result<(), String> {
     }
 }
 
-/// [`uninstall`] through an administrator (macOS). Checked again as root: only a link to a Mirage goes.
+/// Checked again as root: only a link to a Mirage goes.
 pub fn uninstall_as_admin(link: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     return admin::run("Mirage wants to remove the mirage command.", admin::UNINSTALL_SCRIPT, &[&link.to_string_lossy()]);
@@ -205,12 +180,9 @@ pub fn uninstall_as_admin(link: &Path) -> Result<(), String> {
     Err(format!("can't remove {}", link.display()))
 }
 
-/// macOS's password dialog, for a `/usr/local/bin` only root can write.
 #[cfg(target_os = "macos")]
 mod admin {
-    /// Runs `script` (a `sh` script, its arguments `$1`, `$2`, …) as an administrator, through the
-    /// password dialog macOS shows for `do shell script … with administrator privileges`. The
-    /// arguments go through `osascript`'s argv and AppleScript's `quoted form of`, never spliced.
+    /// The arguments go through `osascript`'s argv and AppleScript's `quoted form of`, never spliced.
     pub fn run(prompt: &str, script: &str, args: &[&str]) -> Result<(), String> {
         let out = osascript(&format!("with prompt \"{}\" with administrator privileges", applescript_escape(prompt)), script, args).map_err(|e| format!("can't ask for an administrator: {e}"))?;
         if out.status.success() {
@@ -221,7 +193,6 @@ mod admin {
         Err(if err.contains("-128") { "Cancelled.".into() } else { format!("couldn't: {}", err.trim()) })
     }
 
-    /// Runs `script` with `args` through `do shell script … {options}`.
     pub fn osascript(options: &str, script: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
         let quoted = (1..=args.len()).map(|i| format!(" & \" \" & quoted form of item {i} of argv")).collect::<String>();
         let line = format!("do shell script \"/bin/sh -c \" & quoted form of \"{}\" & \" mirage\"{quoted} {options}", applescript_escape(script));
@@ -244,7 +215,6 @@ mod admin {
 mod tests {
     use super::*;
 
-    /// A stand-in for the app's executable inside a bundle folder called `name`.
     fn exe(dir: &Path, name: &str) -> PathBuf {
         let p = dir.join(name).join(if cfg!(windows) { "mirage-app.exe" } else { "mirage-app" });
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -261,12 +231,10 @@ mod tests {
         }
     }
 
-    /// The command's file in `bin`: `mirage`, or on Windows the shim `mirage.cmd`.
     fn command(bin: &Path) -> PathBuf {
         bin.join(if cfg!(windows) { "mirage.cmd" } else { "mirage" })
     }
 
-    /// A link at `link` to `exe`, as some earlier Mirage would have left it.
     fn old_link(exe: &Path, link: &Path) {
         #[cfg(unix)]
         std::os::unix::fs::symlink(exe, link).unwrap();
@@ -378,7 +346,6 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn the_shim_runs_the_app_as_the_command() {
-        // The shim through cmd.exe, as PowerShell or a prompt would run it, on a stand-in that echoes.
         let root = tempfile::tempdir().unwrap();
         let echo = root.path().join("echo me.cmd");
         std::fs::write(&echo, format!("@echo %{}% %*\r\n", mirage_cli::COMMAND_VAR)).unwrap();

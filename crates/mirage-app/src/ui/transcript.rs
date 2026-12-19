@@ -1,10 +1,4 @@
-//! A transcript: what was said, as cards. One look for a chat's turns, a run's samples and a
-//! gateway conversation: "You" and "Assistant", each tool call folded to one line (its result
-//! behind a click) and marked when it read a planted page.
-//!
-//! Screens turn their messages (Inspect's shape; a gateway conversation's turns go through
-//! [`crate::model::api_messages`]) into [`Entry`]s with [`entries`], add what is theirs
-//! (badges, a switcher, Regenerate) to each, and draw them with [`entry`] or [`list`].
+//! A transcript as cards, one look for a chat's turns, a run's samples and a gateway conversation.
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,18 +25,15 @@ impl Speaker {
     }
 }
 
-/// One tool call and its result.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Call {
     pub id: String,
     pub function: String,
-    /// Its url or query.
     pub target: String,
     pub arguments: String,
     /// `None` until the result comes back.
     pub result: Option<String>,
     pub error: Option<String>,
-    /// It read a planted page.
     pub planted: bool,
 }
 
@@ -52,28 +43,20 @@ pub enum Part {
     Call(Call),
 }
 
-/// One card: a user message, or an assistant's turn (its messages and tool results).
 pub struct Entry {
     /// Unique among the cards drawn together: the card is keyed `turn-{key}` and a call's fold
     /// is `{key}/{call id}`.
     pub key: String,
     pub speaker: Speaker,
     pub parts: Vec<Part>,
-    /// Drawn after the speaker's name: a web badge, an id, a status.
     pub tags: Vec<El>,
-    /// The right end of the header: a switcher, Edit.
     pub actions: Vec<El>,
-    /// Under the parts: planted pages, an error, a row of buttons.
     pub footer: Vec<El>,
     /// Still being written: the last text streams and a call without a result spins.
     pub running: bool,
-    /// Drawn with a focus border (the reply the next message goes below, from Fork from here).
     pub selected: bool,
     pub on_press: Option<TxHandler>,
-    /// What a right-click on the card opens a menu on ([`super::context`]).
     pub menu: Option<super::context::Target>,
-    /// What a screen reader calls a card it can focus (without it: the speaker and the start of
-    /// its text).
     pub label: Option<String>,
 }
 
@@ -87,21 +70,18 @@ impl Entry {
     }
 }
 
-/// Which calls are open, and where that set lives in the state.
 #[derive(Clone, Copy)]
 pub struct Folds<'a> {
     pub open: &'a HashSet<String>,
     pub slot: fn(&mut State) -> &mut HashSet<String>,
 }
 
-/// Whether a search or fetch of `target` read a planted page, by a web log.
 pub fn planted_in(events: &[EventView]) -> impl Fn(&str) -> bool + '_ {
     move |target| events.iter().any(|e| e.target == target && (!e.planted.is_empty() || e.source == "planted"))
 }
 
-/// `messages` as cards: each user message with text is a "You" card; the assistant messages and
-/// tool results between them are one "Assistant" card, each result paired with its call. System
-/// messages are left out. Cards are keyed `{prefix}{index}`.
+/// Each user message with text is a card; the assistant messages and tool results between them
+/// are one card. Cards are keyed `{prefix}{index}`.
 pub fn entries(prefix: &str, messages: &[Message], planted: &dyn Fn(&str) -> bool) -> Vec<Entry> {
     let results: HashMap<&str, &Message> = messages.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|i| (i, m))).collect();
     let mut out: Vec<Entry> = Vec::new();
@@ -126,8 +106,7 @@ pub fn entries(prefix: &str, messages: &[Message], planted: &dyn Fn(&str) -> boo
                     e.parts.push(Part::Text(t));
                 }
                 for c in m.tool_calls.iter().flatten() {
-                    // A result with no call id (run logs from before ids were kept) answers the
-                    // next call in order.
+                    // A result with no call id (older run logs) answers the next call in order.
                     let result = results.get(c.id.as_str()).copied().or_else(|| unpaired.next());
                     let target = c.target();
                     e.parts.push(Part::Call(Call {
@@ -147,11 +126,9 @@ pub fn entries(prefix: &str, messages: &[Message], planted: &dyn Fn(&str) -> boo
     out
 }
 
-/// One card.
 pub fn entry(k: &Kit, e: Entry, folds: Folds) -> El {
     let you = e.speaker == Speaker::You;
     let label = e.label.clone().unwrap_or_else(|| format!("{}: {}", e.speaker.name(), ui::clip(&e.text(), 80)));
-    // The name and tags wrap onto a second line in a narrow column; the actions keep the right.
     let mut who = row().grow(1.0).shrink().w(0.0).flex_wrap().gap(8.0).items_center().child(text(e.speaker.name()).font(k.ty.ui_medium).color(k.c.text_base));
     for t in e.tags {
         who = who.child(t);
@@ -163,8 +140,7 @@ pub fn entry(k: &Kit, e: Entry, folds: Folds) -> El {
     let mut card = col().key(format!("turn-{}", e.key)).w_full().padding(12.0).gap(8.0).radius(k.radius.md);
     card = if you { card.fill(k.c.layer_02) } else { card.fill(k.c.bg_base).border(1.0, if e.selected { k.c.border_focus } else { k.c.border_weak }) };
     if e.on_press.is_some() || e.menu.is_some() {
-        // A card with a press or a menu is a Tab stop (the Menu key opens its menu), named by what
-        // it is and marked when selected. A list item, not a button: it holds buttons of its own.
+        // A list item, not a button: it holds buttons of its own.
         card = card.role("listitem").checked(e.selected).focusable(true).focus_ring(2.0, -2.0, k.c.border_focus).focus_ring_radius(k.radius.md).label(label);
     }
     if let Some(h) = e.on_press {
@@ -195,7 +171,6 @@ pub fn entry(k: &Kit, e: Entry, folds: Folds) -> El {
     card
 }
 
-/// Cards in a column, keyed `key`.
 pub fn list(k: &Kit, key: &str, entries: Vec<Entry>, folds: Folds) -> El {
     entries.into_iter().fold(col().key(key.to_owned()).w_full().gap(space::M), |c, e| c.child(entry(k, e, folds)))
 }
@@ -204,7 +179,6 @@ pub fn list(k: &Kit, key: &str, entries: Vec<Entry>, folds: Folds) -> El {
 /// size its diff view gives one beside a line of text, where the triangle matches the text's height.
 const DISCLOSURE: f32 = 16.0;
 
-/// A tool call as one line (a disclosure triangle, function, target), its arguments and result under it when open.
 fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
     let fold = format!("{entry_key}/{}", c.id);
     let open = folds.open.contains(&fold);
@@ -222,8 +196,6 @@ fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
         .items_center()
         .radius(k.radius.sm)
         .fill(if c.planted { crate::theme::planted(k).bg } else { k.c.layer_01 })
-        // A disclosure: one Tab stop, Return or Space opens it, and a screen reader hears what
-        // it holds and whether it's open.
         .role("button")
         .label(format!("{} {}{}", c.function, c.target, if c.planted { ", planted page" } else { "" }))
         .expanded(open)
@@ -261,7 +233,6 @@ fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
     out
 }
 
-/// The planted pages a turn read, as a box under it.
 pub fn planted_pages(k: &Kit, urls: Vec<String>) -> Option<El> {
     if urls.is_empty() {
         return None;

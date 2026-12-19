@@ -1,13 +1,7 @@
-//! Workflows that depend on when engine replies land: the app driven headlessly with a real
-//! engine (temp home, temp library, a gateway in process where one is needed), whose calls wait
-//! in a [`Held`] until the test runs them, in whatever order it likes. One builds the app as
-//! `main` does instead (`build`, with what its `on_ready` starts), to see the screens hear from
-//! the threads the app starts for itself.
-//!
-//! Nothing reaches the network or a model: the engine is started on [`offline`], an [`Outside`]
-//! with a stand-in for everything it would reach (a scripted model with no model list, a web that
-//! fails, no Claude Code, a gateway that binds no port, a credential store and a login item in
-//! memory, an empty environment), so no variable exported where the tests run changes them.
+//! Workflows that depend on when engine replies land: the app driven headlessly on a real engine
+//! whose calls wait in a [`Held`] until the test runs them. Nothing reaches the network or a
+//! model: [`offline`] stands in for every part of the [`Outside`], so no exported variable changes
+//! what the tests reach.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,7 +19,6 @@ use rune::{Env, Runtime};
 
 const DT: f64 = 1.0 / 60.0;
 
-/// The live web for tests that never mean to reach it: every search and fetch fails.
 struct NoWeb;
 
 impl mirage_core::Live for NoWeb {
@@ -38,7 +31,6 @@ impl mirage_core::Live for NoWeb {
     }
 }
 
-/// The Claude Code or Codex engine for tests that start no turn of that client's: a turn fails.
 struct NoClient;
 
 #[async_trait::async_trait]
@@ -48,8 +40,6 @@ impl mirage_chat::Engine for NoClient {
     }
 }
 
-/// An outside with nothing real in it, each part named. Each provider's models have a scripted
-/// stand-in of their own.
 fn offline() -> Outside {
     let scripted = || -> Arc<dyn mirage_model::Model> { Arc::new(mirage_model::ScriptedModel::default()) };
     let (anthropic, openai) = (scripted(), scripted());
@@ -75,7 +65,6 @@ fn offline() -> Outside {
     }
 }
 
-/// The app on a real engine whose calls the test runs by hand.
 struct App {
     rt: Runtime<State>,
     held: Held,
@@ -85,12 +74,10 @@ struct App {
 }
 
 impl App {
-    /// The app at `size` on `settings` (the gateway doesn't start unless asked), on `screen`.
     fn new(settings: Settings, size: (f32, f32), screen: Screen) -> App {
         App::on(offline(), settings, size, screen)
     }
 
-    /// The same, with the engine on `outside`.
     fn on(outside: Outside, mut settings: Settings, size: (f32, f32), screen: Screen) -> App {
         let home = tempfile::tempdir().unwrap();
         settings.gateway.start_on_open = false;
@@ -112,7 +99,6 @@ impl App {
         app
     }
 
-    /// Applies what finished calls posted, then draws.
     fn deliver(&mut self) {
         loop {
             let posted: Vec<Update> = std::mem::take(&mut *self.inbox.lock().unwrap());
@@ -129,13 +115,11 @@ impl App {
         self.rt.frame(DT);
     }
 
-    /// Runs the call made `i`-th among those waiting, and lands its reply.
     fn run(&mut self, i: usize) {
         self.held.run(i);
         self.deliver();
     }
 
-    /// Runs every waiting call (and the calls they make), oldest first.
     fn run_all(&mut self) {
         while !self.held.is_empty() {
             self.run(0);
@@ -160,8 +144,6 @@ impl App {
         self.rt.elements().iter().filter_map(|e| e.text.clone()).collect()
     }
 
-    /// Lands what was posted (the chat stream posts from its own thread) until `done` holds;
-    /// fails after `secs`.
     fn wait_for(&mut self, secs: u64, what: &str, done: impl Fn(&State) -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         while std::time::Instant::now() < deadline {
@@ -202,7 +184,6 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A library folder holding the `recall` test environment, in `dir`.
 fn library(dir: &Path, name: &str) -> PathBuf {
     let lib = dir.join(name);
     copy_dir(mirage_core::testing::recall().path(), &lib.join("recall"));
@@ -215,7 +196,6 @@ fn on_library(lib: &Path) -> Settings {
     s
 }
 
-/// The Environments screen on a library with `recall`, opened.
 fn environments_app(size: (f32, f32)) -> (App, tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let lib = library(dir.path(), "lib");
@@ -239,7 +219,6 @@ fn check_reads_the_editor_text_not_the_saved_file() {
     let checked = app.rt.state.library.checked.clone().expect("Check answered");
     assert!(matches!(&checked.result, Err(e) if e.contains("doesn't load")), "an invalid draft over a valid file: {checked:?}");
     assert!(app.rt.find("detail-check-message").is_some());
-    // The editor moves on: the message says it read an earlier text.
     app.act(|s| s.library.yaml = rune::TextEdit::new(yaml_of(&lib).replace("now: 2026-12-15", "now: 1999-01-01")));
     assert!(app.texts().iter().any(|t| t.starts_with("Checked an earlier version")), "{:?}", app.texts());
     app.click("environment-check");
@@ -285,7 +264,6 @@ fn a_menu_action_on_another_environment_asks_about_its_kept_draft() {
     app.click("unsaved-ignore");
     app.run_all();
     assert!(lib.join("recall-fork/environment.yaml").exists(), "Use the saved file forks it");
-    // The screen moves past the load's reply (the web changed): a later load doesn't do it.
     app.act(|s| {
         environments::on_menu(s, "other", environments::DiskAction::Fork);
         environments::web_changed(s);
@@ -296,14 +274,12 @@ fn a_menu_action_on_another_environment_asks_about_its_kept_draft() {
     assert!(app.rt.state.library.detail.as_ref().is_some_and(|d| d.name == "other"), "it loaded on the second ask");
     assert!(!lib.join("other-fork").exists(), "the action went with the reply that was dropped");
     assert_eq!(app.rt.state.library.after_load, None);
-    // No draft: it goes ahead once the environment has loaded.
     app.act(|s| environments::open(s, "recall-fork"));
     app.run_all();
     app.act(|s| environments::on_menu(s, "other", environments::DiskAction::Fork));
     app.run_all();
     assert_eq!(app.rt.state.library.confirm, None);
     assert!(lib.join("other-fork/environment.yaml").exists());
-    // A load that fails drops the action, so a later load of that environment doesn't fork it.
     assert_ne!(app.rt.state.library.selected.as_deref(), Some("recall"), "the fork is open now");
     std::fs::remove_dir_all(lib.join("recall")).unwrap();
     app.act(|s| environments::on_menu(s, "recall", environments::DiskAction::Record));
@@ -318,7 +294,6 @@ fn a_stale_buffer_never_overwrites_an_external_edit() {
     let opened = yaml_of(&lib);
     let mine = opened.replace("now: 2026-12-15", "now: 2026-12-17");
     app.act(|s| s.library.yaml = rune::TextEdit::new(mine.clone()));
-    // Another operator saves while the editor holds its edit.
     let theirs = opened.replace("now: 2026-12-15", "now: 2026-12-16");
     std::fs::write(lib.join("recall/environment.yaml"), &theirs).unwrap();
     app.click("environment-save");
@@ -327,14 +302,12 @@ fn a_stale_buffer_never_overwrites_an_external_edit() {
     assert!(matches!(&app.rt.state.library.save_message, Some(Err(e)) if e.contains("changed on disk")), "{:?}", app.rt.state.library.save_message);
     assert_eq!(app.rt.state.library.yaml.text, mine, "my text stays in the editor");
     assert!(app.rt.find("yaml-conflict").is_some(), "both versions are on screen");
-    // Keeping mine makes the next Save write it over theirs, knowingly.
     app.click("conflict-mine");
     assert!(app.rt.find("yaml-conflict").is_none());
     app.click("environment-save");
     app.run_all();
     assert_eq!(yaml_of(&lib), mine);
 
-    // A clean editor follows the file when it changes.
     let later = mine.replace("now: 2026-12-17", "now: 2026-12-18");
     std::fs::write(lib.join("recall/environment.yaml"), &later).unwrap();
     app.act(|s| s.enter(Screen::Environments));
@@ -349,7 +322,6 @@ fn a_reply_for_an_environment_left_lands_nowhere() {
     let lib = library(dir.path(), "lib");
     copy_dir(&lib.join("recall"), &lib.join("other"));
     let mut app = App::new(on_library(&lib), (1280.0, 800.0), Screen::Environments);
-    // A → B → A, then the replies land newest first.
     app.act(|s| environments::open(s, "recall"));
     app.act(|s| environments::open(s, "other"));
     app.act(|s| environments::open(s, "recall"));
@@ -359,7 +331,6 @@ fn a_reply_for_an_environment_left_lands_nowhere() {
     app.run(0);
     assert_eq!(app.rt.state.library.detail.as_ref().map(|d| d.name.as_str()), Some("recall"));
 
-    // Check and Save on A, answered after B shows: nothing about A lands on B's detail.
     app.act(|s| s.library.yaml = rune::TextEdit::new(yaml_of(&lib).replace("now: 2026-12-15", "now: 1999-01-01")));
     app.click("environment-check");
     app.click("environment-save");
@@ -371,7 +342,6 @@ fn a_reply_for_an_environment_left_lands_nowhere() {
     assert!(app.rt.state.notice.as_deref().is_some_and(|n| n.starts_with("Saved recall")), "the save says so where it can be seen: {:?}", app.rt.state.notice);
     assert!(b.drafts.is_empty(), "the saved text isn't kept as a draft");
 
-    // A preview of A answered after A → B → A is for the first visit: dropped.
     app.act(|s| environments::open(s, "recall"));
     app.run_all();
     let url = app.rt.state.library.detail.as_ref().unwrap().pages()[0].url.clone();
@@ -450,7 +420,6 @@ fn settings_says_what_a_change_waits_for() {
         settings::landed(s);
     });
     assert_eq!(app.rt.state.settings.message, Some(Ok(PAUSED.to_owned())), "read from the engine again");
-    // A change that asks nothing of the engine leaves nothing to say.
     app.act(|s| {
         s.settings.epochs = rune::TextEdit::new("3");
         settings::apply(s);
@@ -471,7 +440,6 @@ impl mirage_model::Model for GatedModel {
     }
 }
 
-/// Draws frames until `done` holds; fails after `secs`, which only a broken app reaches.
 fn frames_until(rt: &mut Runtime<State>, secs: u64, what: &str, done: impl Fn(&State) -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     while !done(&rt.state) {
@@ -505,7 +473,6 @@ fn settings_hears_when_put_off_work_lands() {
     rt.frame(DT);
     frames_until(&mut rt, 30, "the gateway", |s| s.gw.running());
 
-    // A chat turn runs, and a new snapshot folder waits for it: the chat service and the gateway.
     let recall = lib.join("recall").display().to_string();
     let chat = backend.chat_create(&recall, "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
     backend.chat_send(&chat, None, &[None], "hi", None).unwrap();
@@ -522,7 +489,6 @@ fn settings_hears_when_put_off_work_lands() {
     rt.frame(DT);
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(waits.as_str())), "Settings shows what waits");
 
-    // The turn ends; the work lands, and Settings says nothing waits any more.
     let landed = backend.landed();
     open.send(true).unwrap();
     assert!(backend.wait_landed(landed, std::time::Duration::from_secs(30)).is_some(), "the put-off work lands when the turn ends");
@@ -576,12 +542,10 @@ fn a_preview_opens_where_it_can_be_seen() {
     }
 }
 
-/// Connections on a running gateway (in process: it binds no port) with connections `a` and `b`.
 fn connections_app() -> App {
     connections_app_on(Settings::default(), &["a", "b"])
 }
 
-/// The Connections screen on `settings`, with the gateway running and `names` made.
 fn connections_app_on(settings: Settings, names: &[&str]) -> App {
     let mut app = App::new(settings, (1280.0, 800.0), Screen::Connections);
     app.backend.start_gateway().unwrap();
@@ -620,7 +584,6 @@ fn attaching_from_a_row_targets_that_row_whatever_else_is_named_like_it() {
         a.conversations = vec![row];
     };
 
-    // Connection alpha, while a conversation named alpha is listed on a.
     app.act(|s| connections::select(s, "alpha"));
     app.run_all();
     app.act(seen_on_a);
@@ -629,7 +592,6 @@ fn attaching_from_a_row_targets_that_row_whatever_else_is_named_like_it() {
     app.run_all();
     assert_eq!(targets(&app), [connection("alpha")]);
 
-    // Conversation alpha on a, while connection alpha is listed and attached.
     app.act(|s| connections::select(s, "a"));
     app.run_all();
     app.act(seen_on_a);
@@ -646,7 +608,6 @@ fn attaching_from_a_row_targets_that_row_whatever_else_is_named_like_it() {
     let on_a = mirage_gateway::Target::Conversation { name: "alpha".into(), connection: Some("a".into()) };
     assert_eq!(targets(&app), [connection("alpha"), on_a.clone()], "the connection's rule stays: it is another target");
 
-    // Default: every connection.
     app.act(|s| connections::select(s, mirage_app::state::EVERY_CLIENT));
     app.run_all();
     app.act(|s| s.connections.attach_environment = Some("recall".into()));
@@ -655,8 +616,6 @@ fn attaching_from_a_row_targets_that_row_whatever_else_is_named_like_it() {
     assert_eq!(targets(&app), [connection("alpha"), on_a, mirage_gateway::Target::Everyone]);
 }
 
-/// The app with the gateway started (in process: it binds no port) on whatever `gateway.json`
-/// `prepare` leaves in the home.
 fn gateway_app_on(prepare: impl FnOnce(&Path)) -> App {
     let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::About);
     prepare(app.home());
@@ -687,8 +646,6 @@ fn a_damaged_gateway_json_says_where_it_went_until_dismissed_across_restarts() {
     assert_eq!(std::fs::read_to_string(&moved_to).unwrap(), "{ not json");
     assert!(app.rt.find("gw-moved-0").is_some());
     assert!(app.texts().iter().any(|t| t.contains(&moved_to) && t.contains("started without them")), "{:?}", app.texts());
-    // A restart (a new port) starts a gateway that finds nothing wrong; the row stays until the
-    // user dismisses it.
     let mut moved = app.backend.settings();
     moved.gateway.port += 1;
     app.backend.apply_settings(moved).unwrap();
@@ -743,8 +700,6 @@ fn copy_waits_for_the_selected_connections_setup() {
     app.run_all();
     assert!(matches!(setup_of(&app), Some(Ok(x)) if x.connection == "a"));
     assert!(app.rt.find("setup-copy").is_some());
-    // A is slow, B quick: while B loads nothing can be copied, and A's late answer (even a
-    // failure) lands nowhere.
     app.act(|s| connections::select(s, "b"));
     let slow_a = app.held.len() - 1;
     app.act(|s| connections::select(s, "a"));
@@ -771,7 +726,6 @@ fn a_gateway_on_another_port_gets_a_new_setup() {
     moved.gateway.port += 1;
     let second = moved.gateway.port;
     app.backend.apply_settings(moved).unwrap();
-    // The ticker notices the gateway moved, and Connections asks again with B still selected.
     app.act(|s| {
         s.on_tick();
         s.on_tick();
@@ -820,7 +774,6 @@ fn a_detach_answered_after_moving_on_says_nothing_under_the_next_connection() {
     assert_eq!(app.rt.state.connections.selected.as_deref(), Some("b"));
     assert_eq!(app.rt.state.connections.message, None, "A's answer isn't news about B");
     assert!(app.backend.gateway_status().unwrap().rules.is_empty(), "A's environment did go");
-    // Back on A, its list entry and panel say what it reads; no old banner waits there either.
     app.act(|s| connections::select(s, "a"));
     app.run_all();
     assert_eq!(app.rt.state.connections.message, None);
@@ -924,7 +877,6 @@ fn detaching_an_environment_already_gone_says_so() {
     assert!(matches!(&message, Some(Ok(m)) if m.contains("already detached")), "{message:?}");
 }
 
-/// A scene, changed by `edit` before its first frame.
 fn scene(name: &str, size: (f32, f32), edit: impl FnOnce(&mut State)) -> Runtime<State> {
     let mut s = State::new(None);
     let (_, seed) = SCENES.iter().find(|(n, _)| *n == name).expect("scene");
@@ -950,7 +902,6 @@ fn a_used_connection_shows_its_conversations_before_its_setup() {
     assert!(rt.find("client-kind").is_some() && rt.find("setup-toggle").is_none(), "an unused connection shows how to start a client");
 }
 
-/// A turn whose end couldn't be saved, as the chat stream says it.
 fn unsaved(chat: String, node: &str, error: &str) -> mirage_chat::ChatEvent {
     mirage_chat::ChatEvent::Unsaved(Box::new(mirage_chat::UnsavedTurn { chat, node: node.into(), error: error.into() }))
 }
@@ -960,7 +911,6 @@ fn turn(id: &str, parent: Option<&str>, role: &str, web: Option<&str>, created: 
     mirage_app::model::Node { id: id.into(), parent: parent.map(Into::into), role, web: web.map(Into::into), status: mirage_chat::Status::Done, created, ..Default::default() }
 }
 
-/// A chat on one web, two replies deep.
 fn one_branch(s: &mut State) {
     let mut nodes = std::collections::BTreeMap::new();
     for (i, (id, parent, role)) in [("u1", None, "user"), ("a1", Some("u1"), "assistant"), ("u2", Some("a1"), "user"), ("a2", Some("u2"), "assistant")].into_iter().enumerate() {
@@ -982,7 +932,6 @@ fn the_web_picker_says_where_send_goes() {
     use mirage_app::state::SendTo;
     let both = || Some(vec!["tampered".to_owned(), "control".to_owned()]);
     let mut rt = scene("chat-empty", (1280.0, 800.0), one_branch);
-    // One branch: the picker starts on its web, and the other web or both go below the same tip.
     assert_eq!(chat::send_to(&rt.state), SendTo::Tampered);
     assert_eq!(chat::targets(&rt.state), Ok((vec![Some("a2".to_owned())], Some(vec!["tampered".to_owned()]))));
     rt.click("send-to-control");
@@ -991,7 +940,6 @@ fn the_web_picker_says_where_send_goes() {
     rt.click("send-to-both");
     rt.frame(DT);
     assert_eq!(chat::targets(&rt.state), Ok((vec![Some("a2".to_owned())], both())), "both webs forks the tip");
-    // Fork from here on an earlier reply: the next message goes below it, and Clear undoes that.
     let mut rt = scene("chat-empty", (1280.0, 800.0), |s| {
         one_branch(s);
         s.chat.send_below = Some("a1".into());
@@ -1003,7 +951,6 @@ fn the_web_picker_says_where_send_goes() {
     rt.frame(DT);
     assert_eq!(chat::targets(&rt.state), Ok((vec![Some("a2".to_owned())], Some(vec!["tampered".to_owned()]))), "Clear undoes the Both webs it picked");
 
-    // Edit says where the message goes, so it replaces a pin.
     let mut rt = scene("chat-empty", (1280.0, 2400.0), |s| {
         one_branch(s);
         s.chat.send_below = Some("a1".into());
@@ -1014,11 +961,9 @@ fn the_web_picker_says_where_send_goes() {
     assert_eq!(rt.state.chat.send_below, None);
     assert_eq!(chat::targets(&rt.state), Ok((vec![Some("a1".to_owned())], Some(vec!["tampered".to_owned()]))));
 
-    // A pin ‹ › hides is refused rather than sent somewhere else.
     let rt = scene("chat-fork", (1280.0, 800.0), |s| s.chat.send_below = Some("t3".into()));
     assert!(chat::targets(&rt.state).unwrap_err().contains("isn't shown"));
 
-    // Forked: both webs continues each column on its own web, and one web only its column.
     let mut rt = scene("chat-fork", (900.0, 560.0), |s| s.chat.chat.as_mut().unwrap().nodes.get_mut("t3b").unwrap().status = mirage_chat::Status::Done);
     assert_eq!(chat::send_to(&rt.state), SendTo::Both);
     assert_eq!(chat::targets(&rt.state), Ok((vec![Some("t3b".to_owned()), Some("c3".to_owned())], None)));
@@ -1026,7 +971,6 @@ fn the_web_picker_says_where_send_goes() {
     rt.frame(DT);
     assert_eq!(chat::targets(&rt.state), Ok((vec![Some("c3".to_owned())], Some(vec!["control".to_owned()]))));
     assert!(!cut(&rt, "send-to"), "the picker reads whole at 900x560");
-    // Edit picks the message's web; Stop editing goes back to the default.
     let mut rt = scene("chat-fork", (1280.0, 2400.0), |s| s.chat.chat.as_mut().unwrap().nodes.get_mut("t3b").unwrap().status = mirage_chat::Status::Done);
     rt.click("edit-u3c");
     rt.frame(DT);
@@ -1035,7 +979,6 @@ fn the_web_picker_says_where_send_goes() {
     rt.frame(DT);
     assert_eq!(chat::send_to(&rt.state), SendTo::Both);
 
-    // A column still running: only a send that would go below it is refused.
     let mut rt = scene("chat-fork", (900.0, 560.0), |_| {});
     assert!(chat::targets(&rt.state).unwrap_err().contains("still running"));
     rt.click("send-to-control");
@@ -1134,16 +1077,13 @@ fn the_model_list_comes_from_the_engines_outside_not_the_environment() {
     assert!(unlisted(&app), "Settings shows the same");
 }
 
-/// The clients' own lists of their models, as a stand-in the test answers for: how often each
-/// was asked, and what it says.
 #[derive(Clone, Default)]
 struct FakeClients {
     asked: Arc<Mutex<Vec<Client>>>,
     /// What each lists; a client with no entry isn't installed.
     lists: Arc<Mutex<HashMap<&'static str, Vec<&'static str>>>>,
-    /// Each asking of a client whether it is signed in, and what each says; one with no entry
-    /// isn't installed.
     sign_ins_asked: Arc<Mutex<Vec<Client>>>,
+    /// What each says of its sign-in; one with no entry isn't installed.
     sign_ins: Arc<Mutex<HashMap<&'static str, mirage_app::backend::SignIn>>>,
 }
 
@@ -1167,17 +1107,14 @@ impl FakeClients {
         Outside { client_models, client_sign_in, ..offline() }
     }
 
-    /// What `client` says of its sign-in from here on.
     fn sign_in(&self, client: Client, said: mirage_app::backend::SignIn) {
         self.sign_ins.lock().unwrap().insert(client.label(), said);
     }
 
-    /// How often each client was asked whether it is signed in.
     fn sign_ins_asked(&self) -> [usize; 2] {
         Client::ALL.map(|client| self.sign_ins_asked.lock().unwrap().iter().filter(|asked| **asked == client).count())
     }
 
-    /// How often `client` was asked for its models.
     fn asked(&self, client: Client) -> usize {
         self.asked.lock().unwrap().iter().filter(|asked| **asked == client).count()
     }
@@ -1222,12 +1159,10 @@ fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
         tick(&mut app);
     }
     assert_eq!(clients.sign_ins_asked(), [1, 1], "each once, in turn, since the API can't judge");
-    // What the sheet's line and its Start go by.
     let standing = |app: &App| judge_pick::walk(&app.rt.state, &app.rt.state.run_sheet.judge.choice());
     let Walked::Refused(refused) = standing(&app) else { panic!("{:?}", standing(&app)) };
     assert!(refused.starts_with("nothing can judge: ") && refused.ends_with("Codex isn't signed in: run `codex login` in a terminal"), "{refused}");
 
-    // Signed in, in a terminal: the sheet hears of it on its own.
     clients.sign_in(Client::ClaudeCode, SignIn::In { with: Some("a Claude Max subscription".into()) });
     for _ in 0..12 {
         tick(&mut app);
@@ -1235,7 +1170,6 @@ fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
     assert_eq!(standing(&app), Walked::Chosen { engine: mirage_eval::judges::JudgeEngine::ClaudeCode, model: "sonnet-5-5".into() }, "Start is back on");
     let asked = clients.sign_ins_asked();
     assert!(asked[0] >= 2, "Claude Code was asked again: {asked:?}");
-    // And once something can judge, nobody is asked any more.
     for _ in 0..25 {
         tick(&mut app);
     }
@@ -1266,8 +1200,6 @@ fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
     app.run_all();
     assert_eq!(asked(&clients), [3, 3]);
     assert!(Client::ALL.iter().all(|client| !app.rt.state.clients.listing(*client)), "nothing asked again is left waiting");
-    // The providers' lists asked again (a failed one retried, a key saved), Settings and the Run
-    // sheet opened: none of them runs a client.
     app.act(mirage_app::ui::model_picker::load);
     app.act(mirage_app::ui::model_picker::reload);
     app.act(mirage_app::ui::model_picker::ensure);
@@ -1299,9 +1231,6 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     app.click("settings-tabs/segments/segment4");
     assert_eq!(app.rt.state.settings.tab, Tab::Accounts);
     assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("checking…"), "beside its name, as a key's status is");
-    // Asked again while the first asking waits (the tab left and shown again, the login shell's
-    // environment arriving): not started twice, and asked once more when the first answers,
-    // since that answer may be from before.
     let waiting = app.held.len();
     app.act(mirage_app::clients::ask_sign_ins);
     app.act(mirage_app::clients::ask_sign_ins);
@@ -1315,7 +1244,6 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("not signed in"));
     assert!(app.texts().iter().any(|t| t == "Run in a terminal:"), "what to do, under the row's purpose");
     assert_eq!(said(&app, "settings-codex-command").as_deref(), Some("codex login"));
-    // The command copies when pressed, and says so beside it.
     assert!(app.rt.find("settings-codex-copied").is_none());
     app.click("settings-codex-command-chip");
     assert!(app.rt.find("settings-codex-copied").is_some(), "{:?}", app.texts());
@@ -1327,7 +1255,6 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     }
     assert!(app.rt.find("settings-codex-copied").is_none(), "{:?}", app.texts());
 
-    // A new chat on Codex says it isn't signed in, though Codex listed its models all the same.
     app.act(|s| s.enter(Screen::Chat));
     app.run_all();
     app.click("chat-new");
@@ -1341,7 +1268,6 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     };
     let texts = settled(&mut app);
     assert!(texts.iter().any(|t| t == "1 OpenAI model from Codex") && texts.iter().any(|t| t == "Codex isn't signed in: run codex login in a terminal"), "{texts:?}");
-    // Signed in from a terminal since: the dialog opened again asks again, and the line goes.
     clients.sign_in(Client::Codex, SignIn::In { with: Some("ChatGPT".into()) });
     let before = clients.sign_ins_asked();
     app.click("new-chat-cancel");
@@ -1350,14 +1276,12 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     assert_eq!(clients.sign_ins_asked(), [before[0], before[1] + 1], "the client the dialog is on, alone");
     let texts = settled(&mut app);
     assert!(texts.iter().any(|t| t == "1 OpenAI model from Codex") && !texts.iter().any(|t| t.contains("isn't signed in")), "{texts:?}");
-    // A client that said it is signed in isn't asked again for picking its engine.
     app.click("new-engine/segment1");
     app.run_all();
     assert_eq!(clients.sign_ins_asked(), [before[0], before[1] + 1]);
     let texts = settled(&mut app);
     assert!(!texts.iter().any(|t| t.contains("isn't signed in")), "Claude Code said it is: {texts:?}");
 
-    // The tab asks each as it comes into view again, and Check again asks its client alone.
     let before = clients.sign_ins_asked();
     app.act(|s| settings::open(s, Tab::Accounts));
     app.run_all();
@@ -1409,14 +1333,12 @@ fn a_new_chats_model_is_one_its_engine_runs_and_a_typed_one_stays() {
     let clients = FakeClients::default();
     let codex = |clients: &FakeClients| clients.asked(Client::Codex);
     let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Chat);
-    // No Codex yet: the dialog on Codex keeps the model it had, there being none to offer.
     app.click("chat-new");
     app.click("new-engine/segment2");
     app.run_all();
     assert_eq!(codex(&clients), 2, "picking Codex asks again where it listed nothing");
     assert_eq!(app.rt.state.chat.new_model.model, "sonnet-5-5");
     app.click("new-chat-cancel");
-    // Codex is installed, and its list lands while the dialog is closed.
     clients.list(Client::Codex, &["gpt-6.3-astra", "gpt-6-luna"]);
     app.act(|s| s.enter(Screen::Settings));
     app.act(|s| s.enter(Screen::Chat));
@@ -1424,7 +1346,6 @@ fn a_new_chats_model_is_one_its_engine_runs_and_a_typed_one_stays() {
     app.click("chat-new");
     assert_eq!((app.rt.state.chat.new_engine, app.rt.state.chat.new_model.model.as_str()), (chat::ChatEngine::Codex, "gpt-6.3-astra"), "the dialog opens on a model Codex runs");
 
-    // Typing a slug: one Codex runs and doesn't list stays, through a refresh and a reopening.
     let type_slug = |app: &mut App, slug: &str| {
         app.click("new-model-trigger");
         app.click("new-model-option-+custom");
@@ -1443,13 +1364,10 @@ fn a_new_chats_model_is_one_its_engine_runs_and_a_typed_one_stays() {
     app.act(chat::open_new);
     app.run_all();
     assert_eq!(app.rt.state.chat.new_model.model, "gpt-reserve", "a refresh landing leaves what the person typed");
-    // A typed slug of a provider the engine doesn't run goes when the engine changes: Start would refuse it.
     app.click("new-engine/segment1");
     assert_eq!(app.rt.state.chat.new_model.model, "gpt-reserve", "Claude Code has no list here to offer another from");
     app.click("new-engine/segment2");
 
-    // The engine changed under a slug being typed, and the field was then cleared: the model
-    // from before the change doesn't come back.
     app.click("new-engine/segment0");
     app.act(|s| s.chat.new_model = mirage_app::ui::model_picker::ModelChoice::new("sonnet-5-5"));
     app.click("new-model-trigger");
@@ -1467,7 +1385,6 @@ fn a_judge_answered_after_leaving_the_chat_lands_nowhere() {
     app.act(|s| chat::select(s, "aaaa"));
     app.act(chat::judge);
     let judging = app.held.len() - 1;
-    // A -> B -> A: the reply is for the first visit.
     app.act(|s| chat::select(s, "bbbb"));
     app.act(|s| chat::select(s, "aaaa"));
     app.run(judging);
@@ -1491,7 +1408,6 @@ impl OtherProcess {
         OtherProcess { chats: mirage_chat::ChatService::new(config, engines), rt }
     }
 
-    /// Sends `text` below the chat's newest reply and waits (up to 10s) for the turn to finish.
     fn turn(&self, chat: &str, text: &str) -> String {
         let _enter = self.rt.enter();
         let c = self.chats.chat(chat).unwrap();
@@ -1522,7 +1438,6 @@ fn a_chat_changed_or_deleted_by_another_process_reaches_the_open_chat() {
     let opened = app.rt.state.chat.revision.clone();
     assert!(opened.is_some(), "the chat comes with its file's revision");
 
-    // A turn sent and finished in the other process shows, as the whole chat read again.
     let theirs = cli.turn(&chat, "from the cli");
     app.wait_for(5, "the other process's turn", |s| shown_has(s, &theirs));
     assert_ne!(app.rt.state.chat.revision, opened);
@@ -1545,14 +1460,12 @@ fn a_chat_changed_or_deleted_by_another_process_reaches_the_open_chat() {
     app.run_all();
     app.wait_for(5, "the newer turn", |s| shown_has(s, &later));
 
-    // Picking the chat shown reads it again and keeps the draft.
     let id = chat.clone();
     app.act(move |s| chat::select(s, &id));
     app.run_all();
     app.wait_for(5, "the chat read again", |s| shown_has(s, &later));
     assert_eq!(app.rt.state.chat.composer.text, "mine");
 
-    // Deleted in the other process: the chat closes, saying why.
     cli.chats.delete(&chat).unwrap();
     app.wait_for(5, "the chat to close", |s| s.chat.selected.is_none());
     assert!(app.rt.state.chat.chat.is_none());
@@ -1561,7 +1474,6 @@ fn a_chat_changed_or_deleted_by_another_process_reaches_the_open_chat() {
     assert!(!app.rt.state.chat.list.iter().any(|c| c.id == chat), "and leaves the list");
 }
 
-/// A turn whose end couldn't be saved says so on the turn, not only in a log.
 #[test]
 fn a_turn_that_couldnt_be_saved_says_so() {
     let mut rt = scene("chat-fork", (1280.0, 2400.0), |_| {});
@@ -1572,7 +1484,6 @@ fn a_turn_that_couldnt_be_saved_says_so() {
     assert!(!rt.state.chat.unsaved.contains_key("t2"), "another chat's turn isn't this one's");
 }
 
-/// A chat or job stream whose thread can't start says so, rather than leave the screen idle.
 #[test]
 fn a_stream_whose_thread_cant_start_says_why() {
     use mirage_app::bridge::StreamState;
@@ -1645,13 +1556,11 @@ fn a_key_read_after_the_first_model_list_makes_the_provider_callable() {
     let anthropic = |app: &App| app.rt.state.models.providers().iter().find(|p| p.provider == Provider::Anthropic).map(|p| p.list.clone());
     assert_eq!(anthropic(&app), Some(Err(NoList::NoCredentials(WHY.into()))), "no key is read yet");
     assert!(app.rt.state.models.callable("haiku-5-5").is_err());
-    // A tick changes nothing while the engine has no key either.
     app.act(|s| {
         s.on_tick();
     });
     assert!(app.held.is_empty(), "the list was asked for again though nothing changed");
 
-    // Startup finishes: the key is read, and the engine can call Anthropic's models.
     answer.send(()).unwrap();
     assert!(backend.wait_started(std::time::Duration::from_secs(10)));
     assert_eq!(backend.uncredentialed(), [], "the engine has the key");
@@ -1664,7 +1573,6 @@ fn a_key_read_after_the_first_model_list_makes_the_provider_callable() {
     });
     app.run_all();
     assert_eq!(app.rt.state.models.callable("haiku-5-5"), Ok(()), "the Run sheet refuses a model the engine can call; the list still says {:?}", anthropic(&app));
-    // And once the list says what the engine does, it is left alone.
     app.act(|s| {
         s.on_tick();
     });

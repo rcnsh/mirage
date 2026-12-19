@@ -1,16 +1,9 @@
-//! What the engine calls out to, swappable while the app runs: the model clients (keys and the
-//! shell's credentials arrive after launch, and Settings can change them), the live web (the
-//! search Settings picks, and its key), and the engines whose turns run through the gateway
-//! (which restarts when a port changes).
+//! What the engine calls out to, swappable while the app runs: the model clients, the live web and
+//! the engines whose turns run through the gateway. Each asks the engine's
+//! [`Outside`](super::Outside) for the next one and builds no client itself.
 //!
-//! Each holds what is in use now and asks the engine's [`Outside`](super::Outside) for the next
-//! one: a provider's model for its key and an environment, a web for a search, an engine for a
-//! gateway that started. None of them builds a client itself.
-//!
-//! A run must not change clients halfway, so each can be pinned: [`SettingsModel`]'s
-//! `Model::pinned` is every provider's client as it would be called now, and
-//! [`SearchLive::pinned`] the search in use now, which a run keeps whatever Settings or the keys
-//! do while it runs.
+//! A run must not change clients halfway, so each can be pinned (`Model::pinned`,
+//! [`SearchLive::pinned`]) and the run keeps it whatever Settings or the keys do.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -26,21 +19,16 @@ use mirage_model::{Model, ModelList, ModelProvenance, Provider, Request, Respons
 use super::outside::{ClientEngine, ModelCalls, Models, Web};
 use crate::settings::{KeyKind, Keys};
 
-/// The model every model call goes through, whichever provider's model it names: a router over
-/// one client per provider ([`Provider::ALL`]), each the one [`Models`] gives for that provider's
-/// key from Settings when there is one (sent to the provider's own API), else for its credentials
-/// in the shell's environment. A provider with neither has no client, and a call to one of its
-/// models fails saying which key to add; the other providers' models are called all the same.
+/// A router over one client per provider. A provider with no credentials has no client: a call to
+/// one of its models fails saying which key to add, and the others' are called all the same.
 pub struct SettingsModel {
     models: Models,
-    /// Where each provider's calls go now, or why they can't.
     current: RwLock<Current>,
 }
 
 #[derive(Clone)]
 struct Current {
     calls: Vec<(Provider, Result<ModelCalls, String>)>,
-    /// The same as one model: each provider's calls to its model, or to its failure.
     router: Router,
 }
 
@@ -59,33 +47,26 @@ impl Current {
     }
 }
 
-/// One provider's models for the model picker: where the list came from, and the list or why
-/// there is none. A client's own list of the models it runs is one too ([`ProviderModels::of`]):
-/// each client (`mirage_chat::Client`) signs in for itself and runs its own provider's models, so a
-/// chat on one is picked from the models that client says it offers, never from an API's list
-/// asked with mirage's credentials.
+/// One provider's models for the model picker: an API's list, or a client's own
+/// ([`ProviderModels::of`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderModels {
     pub provider: Provider,
-    /// Whose credentials listed them ("your OpenAI API key", a proxy's address); empty when
-    /// there are none.
+    /// Whose credentials listed them; empty when there are none.
     pub source: String,
     pub list: Result<ModelList, NoList>,
 }
 
 impl ProviderModels {
-    /// The models `client` offers, or why it listed none: its provider's, from the client itself.
     pub fn of(client: Client, list: Result<ModelList, NoList>) -> ProviderModels {
         ProviderModels { provider: client.provider(), source: client.label().to_owned(), list }
     }
 
-    /// The client whose own list this is, when it is one's and not an API's.
     pub fn client(&self) -> Option<Client> {
         Client::ALL.into_iter().find(|client| client.label() == self.source && client.provider() == self.provider)
     }
 }
 
-/// Why a provider's models couldn't be listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoList {
     /// The provider has no credentials, so its models can't be called either; the reason names
@@ -112,8 +93,7 @@ impl SettingsModel {
         SettingsModel { models, current }
     }
 
-    /// Each provider's calls go where its key in `keys` and `env` say from now on (a call in
-    /// flight finishes where it started).
+    /// A call in flight finishes where it started.
     pub fn update(&self, keys: &Keys, env: &HashMap<String, String>) {
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Current::of(&self.models, keys, env);
     }
@@ -122,14 +102,11 @@ impl SettingsModel {
         self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Why `provider`'s models can't be called now (no key saved and no credentials in the
-    /// shell: the reason names both); `None` when they can.
     pub fn unavailable(&self, provider: Provider) -> Option<String> {
         self.current().calls.into_iter().find(|(p, _)| *p == provider).and_then(|(_, calls)| calls.err())
     }
 
-    /// Every provider's models, for the model picker, each asked of its own client at once: one
-    /// provider's failure (or its missing key) leaves the others' lists as they are.
+    /// Each provider asked at once: one's failure (or missing key) leaves the others' lists as they are.
     pub async fn list(&self) -> Vec<ProviderModels> {
         let asked: Vec<_> = self
             .current()
@@ -174,7 +151,6 @@ impl Model for SettingsModel {
     }
 }
 
-/// The live web on the search in use now ([`crate::settings::Settings::search`]), made by [`Web`].
 pub struct SearchLive {
     web: Web,
     inner: RwLock<(Search, Arc<dyn Live>)>,
@@ -186,7 +162,7 @@ impl SearchLive {
         SearchLive { web, inner }
     }
 
-    /// Searches with `search` from now on (a search already running finishes on the old one).
+    /// A search already running finishes on the old one.
     pub fn set(&self, search: Search) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         // The keyless client holds cookies an engine set; keep it while nothing changes.
@@ -199,8 +175,6 @@ impl SearchLive {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).0.clone()
     }
 
-    /// The search in use now and its web, fixed: what a run searches with from start to end,
-    /// whatever Settings or the keys change while it runs.
     pub fn pinned(&self) -> (Search, Arc<dyn Live>) {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         (inner.0.clone(), inner.1.clone())
@@ -223,19 +197,12 @@ impl Live for SearchLive {
     }
 }
 
-/// An engine whose turns run through the gateway (Claude Code's or Codex's, a real client that
-/// calls its API on a connection the gateway lends the turn), on whichever gateway runs now. The
-/// engine's [`Outside`](super::Outside) makes a new one for each gateway that starts; a turn
-/// while none runs fails and says why.
 pub struct GatewayEngine {
-    /// The client whose turns these are: the name chats record, the error a turn fails with while
-    /// no gateway runs, and which models it runs are its.
     client: Client,
     engine: RwLock<Option<Arc<dyn Engine>>>,
 }
 
 impl GatewayEngine {
-    /// The holder for `client`'s engine.
     pub fn of(client: Client) -> GatewayEngine {
         GatewayEngine { client, engine: RwLock::new(None) }
     }
@@ -245,10 +212,8 @@ impl GatewayEngine {
     }
 }
 
-/// The chat engines whose turns run through the gateway, each with the function that makes its
-/// engine for a gateway that starts: Claude Code's and Codex's. They are set together when a
-/// gateway starts and let go together when it stops, so no turn of either runs on a gateway that
-/// is gone. Another client's engine is one more entry in [`ClientEngines::new`].
+/// Set together when a gateway starts and let go together when it stops, so no turn of either
+/// client runs on a gateway that is gone.
 pub struct ClientEngines(Vec<(Arc<GatewayEngine>, ClientEngine)>);
 
 impl ClientEngines {
@@ -256,27 +221,23 @@ impl ClientEngines {
         ClientEngines(vec![(Arc::new(GatewayEngine::of(Client::ClaudeCode)), claude_code), (Arc::new(GatewayEngine::of(Client::Codex)), codex)])
     }
 
-    /// Each engine under the name chats record, for the chat service.
     pub fn named(&self) -> impl Iterator<Item = (String, Arc<dyn Engine>)> + '_ {
         self.0.iter().map(|(holder, _)| (holder.client.name().to_owned(), holder.clone() as Arc<dyn Engine>))
     }
 
-    /// `client`'s engine, whatever gateway it runs on now, and whether it has one: a run's samples go through it
-    /// as a chat's turns do.
+    /// Whether it has one now is the `bool`. A run's samples go through it as a chat's turns do.
     pub fn engine(&self, client: Client) -> (Arc<dyn Engine>, bool) {
         let holder = self.0.iter().map(|(holder, _)| holder).find(|holder| holder.client == client).expect("every client has an engine");
         let ready = holder.engine.read().unwrap_or_else(|e| e.into_inner()).is_some();
         (holder.clone() as Arc<dyn Engine>, ready)
     }
 
-    /// Lets every engine go: a turn started from here on fails saying the gateway isn't running.
     pub fn clear(&self) {
         for (holder, _) in &self.0 {
             holder.set(None);
         }
     }
 
-    /// Makes every engine for the gateway behind `handle`.
     pub fn start(&self, handle: &GatewayHandle, home: &Path, env: &HashMap<String, String>) {
         for (holder, make) in &self.0 {
             holder.set(Some(make(handle, home, env)));

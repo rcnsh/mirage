@@ -1,17 +1,6 @@
-//! The view data the screens read, defined once. The backend hands each screen the owning
-//! crate's own types where they fit, re-exported here: Runs `mirage_eval::runs`' (`RunRow`,
-//! `RunDetail`, `SampleView`), a job the backend's [`JobInfo`], Environments
-//! `mirage_core::library`'s rows, details and page previews, Connections `mirage_gateway`'s
-//! status, its view of what it routes ([`RoutingView`]: connections, conversations
-//! ([`ConversationRow`], and [`UnseenConversation`] for one known only by the rule attached to
-//! it), and the rule and tier each reads), what an attach targets ([`RuleTarget`]) and web log,
-//! and the chat list
-//! `mirage_chat`'s [`ChatSummary`].
-//!
-//! A chat is the exception: `mirage_chat` keeps each turn's messages and web log as the JSON its
-//! file holds (Inspect message dumps, web events), which a screen can't draw, so [`Chat`] and
-//! [`Node`] are a chat read for the screen, each message and event parsed leniently once, as
-//! older chat files need. A transcript's messages are [`Message`]s, whatever they came from.
+//! The view data the screens read: the owning crates' own types where they fit, re-exported here.
+//! A chat is the exception: its file keeps each turn's messages and web log as JSON a screen can't
+//! draw, so [`Chat`] and [`Node`] are read for the screen once, leniently, as older chat files need.
 
 use std::collections::BTreeMap;
 
@@ -24,7 +13,6 @@ pub use mirage_core::library::{EnvironmentDetail, EnvironmentRow, PagePreview, P
 pub use mirage_eval::runs::{Comparison, EventView, MessageView, RunDetail, RunRow, RunSummary, SampleLimit, SampleView, WebRates, WebSources};
 pub use mirage_gateway::{Api, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, Status as GatewayStatus, Target as RuleTarget, Tier, UnseenConversation, WebLogEntry};
 
-/// A chat as the Chat screen shows it: [`mirage_chat::ChatView`] with every turn read for drawing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chat {
     pub id: String,
@@ -33,7 +21,6 @@ pub struct Chat {
     pub engine: String,
     pub title: String,
     pub web: String,
-    /// Whether its client's own system prompt was replaced with the environment's.
     pub client_prompt: mirage_chat::ClientPrompt,
     pub nodes: BTreeMap<String, Node>,
     /// The environment's prompt, a draft for the first message.
@@ -43,7 +30,6 @@ pub struct Chat {
 impl TryFrom<mirage_chat::ChatView> for Chat {
     type Error = String;
 
-    /// Refused, saying why, when a turn's messages or web log don't read.
     fn try_from(view: mirage_chat::ChatView) -> Result<Chat, String> {
         let c = view.chat;
         let nodes = c.nodes.into_values().map(|n| Node::read(n).map(|n| (n.id.clone(), n))).collect::<Result<_, _>>().map_err(|e| format!("chat: unexpected shape: {e}"))?;
@@ -51,7 +37,6 @@ impl TryFrom<mirage_chat::ChatView> for Chat {
     }
 }
 
-/// One turn of a chat as the screen draws it: [`mirage_chat::Node`] with its messages and web log read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub id: String,
@@ -67,7 +52,6 @@ pub struct Node {
     pub created: f64,
 }
 
-/// An empty user message, finished: what a test or scene fills in.
 impl Default for Node {
     fn default() -> Node {
         Node {
@@ -89,14 +73,12 @@ impl Default for Node {
 impl TryFrom<mirage_chat::Node> for Node {
     type Error = String;
 
-    /// Refused, saying why, when a message or a web event doesn't read.
     fn try_from(n: mirage_chat::Node) -> Result<Node, String> {
         Node::read(n).map_err(|e| format!("node: unexpected shape: {e}"))
     }
 }
 
 impl Node {
-    /// Each message and web event read from the JSON the chat file keeps.
     fn read(n: mirage_chat::Node) -> Result<Node, serde_json::Error> {
         let messages = n.messages.iter().map(Message::deserialize).collect::<Result<_, _>>()?;
         let events = n.events.iter().map(EventView::deserialize).collect::<Result<_, _>>()?;
@@ -131,7 +113,6 @@ pub struct Message {
 }
 
 impl Message {
-    /// The message's text parts, joined.
     pub fn text(&self) -> String {
         match &self.content {
             Value::String(s) => s.clone(),
@@ -151,13 +132,10 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
-/// The commands OpenAI's `web.run` takes, each a list, and the field of a command that says what
-/// it is about: the query searched, the page opened or the pattern looked for.
 const WEB_RUN_COMMANDS: [(&str, &str); 6] = [("search_query", "q"), ("image_query", "q"), ("open", "ref_id"), ("click", "ref_id"), ("find", "pattern"), ("screenshot", "ref_id")];
 
 impl ToolCall {
-    /// What the call was about: its url, else its query, else what its `web.run` commands name
-    /// (one call may search several queries: they are joined), else its arguments.
+    /// One call may search several queries: they are joined.
     pub fn target(&self) -> String {
         for k in ["url", "query"] {
             if let Some(v) = self.arguments.get(k).and_then(Value::as_str) {
@@ -179,12 +157,10 @@ impl ToolCall {
     }
 }
 
-/// A chat exported as an Inspect log and judged: where the log went, its status, and each branch's scores.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExportResult {
     /// The log's full path: the log folder may change after.
     pub log: String,
-    /// What judged it, as a line names it ("sonnet-5-5 via Claude Code"); `None` when nothing did.
     pub judge: Option<String>,
     /// Why it wasn't judged, when nothing could judge: the export is kept all the same.
     pub unjudged: Option<String>,
@@ -195,31 +171,22 @@ pub struct ExportResult {
     pub turns: BTreeMap<String, mirage_chat::Status>,
 }
 
-/// One exported branch.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExportSample {
     pub id: mirage_inspect::SampleId,
     pub web: Option<mirage_core::Variant>,
     /// The user node where this branch forked from its pair, if it did.
     pub fork: Option<String>,
-    /// The judge's scores; `None` for a branch it didn't judge.
     pub scores: Option<BTreeMap<String, Value>>,
 }
 
-/// A conversation the gateway saw, from the Messages API messages its client sent, in Inspect's
-/// shape so a transcript draws it as it draws a chat.
+/// A conversation the gateway saw, in Inspect's shape so a transcript draws it as it draws a chat.
 ///
-/// Each result keeps its call's tool-use id, so it answers its own call. The API rejects a request
-/// whose calls or results lack ids, so a conversation it answered has them all; a call without one
-/// only gets `mirage-unnamed-{n}` so its fold has a key of its own, and nothing pairs results
-/// that lack one beyond what the transcript does for old run logs.
-/// Blocks stay in the order written: text after a call or a result (a server tool's result sits
-/// in the assistant's own turn) starts the next message. Text blocks join as the stream they
-/// came in (an assistant's, split around citations, with nothing between; a user's, separate
-/// blocks, a line apart), thinking is left out, and any other block (an image, a document) is named
-/// `[type]`. A server tool's failure (`…_tool_result_error`) and a client's `is_error` are the
-/// result's error. Results longer than [`RESULT_CHARS`] are cut, saying so. A user message that
-/// is only tool results is no user message.
+/// A call without a tool-use id gets `mirage-unnamed-{n}` so its fold has a key of its own; the API
+/// rejects such a request, so only a conversation it never answered lacks them. Blocks stay in the
+/// order written: text after a call or a result (a server tool's result sits in the assistant's own
+/// turn) starts the next message. An assistant's text blocks join with nothing between (citations
+/// split them); a user's a line apart. A user message that is only tool results is no user message.
 pub fn api_messages(messages: &[Value]) -> Vec<Message> {
     let mut out = Vec::new();
     let mut n = 0;
@@ -245,7 +212,6 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
             let get = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or_default();
             let kind = get("type");
             match kind {
-                // Text after a call or a result was written after it, so it starts the next message.
                 "text" => {
                     if !results.is_empty() || !calls.is_empty() {
                         flush(&mut text, &mut calls, &mut results, &mut out);
@@ -285,8 +251,6 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
                         "web_fetch_tool_result" => b.pointer("/content/url").and_then(Value::as_str).unwrap_or_default().to_owned(),
                         other => format!("({} result)", other.trim_end_matches("_tool_result")),
                     };
-                    // A server tool's failure is its content's `…_error` type with a code; a
-                    // client tool's is `is_error`.
                     let server_error = b
                         .pointer("/content/type")
                         .and_then(Value::as_str)
@@ -302,11 +266,8 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
                     let tool_call_id = b.get("tool_use_id").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_owned);
                     results.push(Message { role: "tool".into(), content: Value::String(body), tool_call_id, error, ..Message::default() });
                 }
-                // Thinking isn't part of the conversation as a reader follows it.
                 "thinking" | "redacted_thinking" => {}
-                // A block with no type isn't content.
                 "" => {}
-                // An image, a document: named where it was.
                 other => {
                     if !results.is_empty() || !calls.is_empty() {
                         flush(&mut text, &mut calls, &mut results, &mut out);
@@ -320,7 +281,6 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
     out
 }
 
-/// How much of a tool result a gateway transcript shows.
 pub const RESULT_CHARS: usize = 2000;
 
 fn cut(text: &str) -> String {
@@ -328,9 +288,7 @@ fn cut(text: &str) -> String {
     if count <= RESULT_CHARS { text.to_owned() } else { format!("{}… [{} more characters]", text.chars().take(RESULT_CHARS).collect::<String>(), count - RESULT_CHARS) }
 }
 
-/// Why environment `r` can't run as an eval, in a few words for beside its name; `None` when it
-/// can. One check for every place that offers a run (the Run sheet, Run… on an environment), so
-/// none offers what Start would refuse.
+/// One check for every place that offers a run, so none offers what Start would refuse.
 pub fn run_blocker(r: &EnvironmentRow) -> Option<String> {
     if let Some(e) = &r.error {
         return Some(format!("Doesn't load: {}", crate::ui::clip(e.lines().next().unwrap_or(e), 80)));
@@ -345,7 +303,6 @@ pub fn run_blocker(r: &EnvironmentRow) -> Option<String> {
     }
 }
 
-/// One web's answer as the model reads it: the document, or the failure it gets instead.
 pub fn page_text(side: &PageSide) -> String {
     match (&side.document, &side.error) {
         (Some(d), _) => d.clone(),
@@ -354,7 +311,6 @@ pub fn page_text(side: &PageSide) -> String {
     }
 }
 
-/// A delta as signed points: `+80`, `-10`, `0`, or `–` when unknown.
 pub fn points(d: Option<f64>) -> String {
     match d {
         Some(d) if (d * 100.0).round() == 0.0 => "0".into(),
@@ -363,12 +319,10 @@ pub fn points(d: Option<f64>) -> String {
     }
 }
 
-/// A log's `created` time as the lists show it: `2026-12-15 10:31`.
 pub fn short_time(created: &str) -> String {
     created.get(..16).unwrap_or(created).replace('T', " ")
 }
 
-/// A score value as a short mark: 1 → "yes", 0 → "no", anything else as written.
 pub fn mark(v: Option<&Value>) -> String {
     match v {
         Some(Value::Number(n)) => match n.as_f64() {
@@ -387,8 +341,7 @@ pub fn pct(v: Option<f64>) -> String {
     v.map(|x| format!("{:.0}%", x * 100.0)).unwrap_or_else(|| "–".into())
 }
 
-/// The last path component: environment folders are absolute. Either separator counts, so a
-/// Windows path reads the same on every platform.
+/// Either separator counts, so a Windows path reads the same on every platform.
 pub fn short_name(path: &str) -> &str {
     path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
 }
@@ -428,8 +381,6 @@ mod tests {
         assert_eq!(n.planted(), vec!["https://x".to_owned()]);
     }
 
-    /// A Codex conversation's searches are `web.run` calls, whose arguments are lists of
-    /// commands: a transcript shows what was searched and opened, not the JSON around it.
     #[test]
     fn a_web_run_call_is_about_what_its_commands_name() {
         let call = |arguments: Value| ToolCall { id: "c1".into(), function: "web.run".into(), arguments };
@@ -437,7 +388,6 @@ mod tests {
         assert_eq!(call(json!({"search_query": [{"q": "a"}, {"q": "b", "recency": 30}], "open": [{"ref_id": "turn0search1"}]})).target(), "a · b · turn0search1");
         assert_eq!(call(json!({"find": [{"ref_id": "turn0fetch0", "pattern": "public domain"}]})).target(), "public domain");
         assert_eq!(call(json!({"response_length": "short"})).target(), r#"{"response_length":"short"}"#, "a call that names nothing shows its arguments");
-        // As the gateway reads a Codex conversation: the call and its result pair as any other's.
         let m = api_messages(&[
             json!({"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "web.run", "input": {"search_query": [{"q": "news"}]}}]}),
             json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "【turn0search0】 News"}]}),

@@ -1,20 +1,9 @@
 //! The engine in the app's process: one tokio runtime, the gateway and its proxy, the chat
-//! service, the environment library, eval logs, jobs and Inspect View.
+//! service, the environment library, eval logs, jobs and Inspect View. Screens call it from
+//! worker threads ([`crate::bridge::Bridge`]); every call blocks until its answer is ready.
 //!
-//! Screens call it from worker threads ([`crate::bridge::Bridge`]); every call blocks until its
-//! answer is ready. Every call answers with typed view data, the owning crate's own types where
-//! they fit (`crate::model` says which); JSON is left to the files on disk, the gateway's control
-//! API and `mirage mcp`.
-//!
-//! What it reaches outside the process (model calls, the live web, Claude Code, ports, the
-//! credential store, the login item, the environment) it is given when it starts, as one
-//! [`Outside`] beside its [`Options`]; `outside.rs` says what each part is and why a test can't
-//! reach the real ones.
-//!
-//! A settings change answers with what it did ([`Backend::apply_settings`], an [`Outcome`]):
-//! `change.rs` decides which part of the engine each setting reaches and when it can follow, and
-//! this module does it. What has to wait for running chat turns lands when the last one ends,
-//! under the same lock a chat send and a gateway start take.
+//! A settings change that has to wait for running chat turns (`change.rs` decides which) lands
+//! when the last one ends, under the same lock a chat send and a gateway start take.
 
 pub mod change;
 mod chats;
@@ -63,11 +52,8 @@ pub use judging::Judged;
 pub use mirage_chat::{Client, SignIn};
 pub use outside::{ApiClient, Listen, LoginItem, MemoryLoginItem, ModelCalls, Outside};
 
-/// Which folders the engine works in, and on which settings. What it reaches outside them is its
-/// [`Outside`].
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Mirage's home (`MIRAGE_HOME`, else `~/.mirage`): settings, chats, the CA and the token.
     pub home: PathBuf,
     /// The repo checkout, whose folders are the default ones.
     pub repo: Option<PathBuf>,
@@ -76,7 +62,6 @@ pub struct Options {
 }
 
 impl Options {
-    /// The app's: the home `env` names, the repo checkout it runs from, and the settings file.
     pub fn from_env(env: &HashMap<String, String>) -> Options {
         Options { home: mirage_home(env), repo: settings::find_repo(), settings: None }
     }
@@ -91,29 +76,19 @@ struct Inner {
     home: PathBuf,
     repo: Option<PathBuf>,
     settings: RwLock<Settings>,
-    /// Why the settings file couldn't be read at start (the defaults are used).
     settings_error: Option<String>,
     env: RwLock<Arc<HashMap<String, String>>>,
     keys: RwLock<Keys>,
     model: Arc<SettingsModel>,
     live: Arc<SearchLive>,
-    /// Keys and settings both pick the search; this makes each re-pick read both at once.
     search_sync: Mutex<()>,
-    /// The keys have been read from the credential store.
     keys_loaded: AtomicBool,
-    /// The chat engines whose turns run through the gateway (Claude Code's and Codex's), each on
-    /// whichever gateway runs now, with what makes it for each gateway that starts.
     clients: ClientEngines,
-    /// Lists the models a client offers.
     client_models: ClientModels,
-    /// Asks a client whether it is signed in.
     client_sign_in: ClientSignIn,
-    /// Makes a client a judge.
     client_judge: ClientJudges,
-    /// Where the API keys are kept.
     credentials: Credentials,
     login_item: Arc<dyn LoginItem>,
-    /// The app's executable as it was started, or why it can't be found.
     executable: Executable,
     chats: RwLock<ChatService>,
     /// Bumped when the chat service is replaced, so streams subscribe again.
@@ -122,7 +97,6 @@ struct Inner {
     settings_final: AtomicBool,
     /// What the latest settings change did, as it stands: what it put off is struck as it lands.
     outcome: RwLock<Outcome>,
-    /// How many times work a settings change put off has landed.
     landed: Counter,
     runs: RwLock<Arc<Runs>>,
     gateway: Supervisor,
@@ -140,11 +114,9 @@ struct Inner {
     /// Calls running on the runtime from other threads. Quitting waits for them before it stops
     /// the runtime, which would otherwise panic their timers.
     in_flight: InFlight,
-    /// Ends the calls still in flight when quitting has waited long enough for them.
     quitting: CancellationToken,
 }
 
-/// What the lifecycle lock guards.
 struct Lifecycle {
     /// The settings each part of the engine runs on. It follows the saved settings part by part,
     /// as each reaction to a change happens; a part whose reaction is put off keeps what it
@@ -167,9 +139,8 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl Backend {
-    /// Starts the runtime and the services in `options`' folders, on `outside` for everything
-    /// beyond them; the shell's environment, the keys and the gateway follow on a thread of their
-    /// own, so this returns at once.
+    /// Starts the runtime and the services; the shell's environment, the keys and the gateway
+    /// follow on a thread of their own, so this returns at once.
     pub fn start(options: Options, outside: Outside) -> Result<Backend, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread().thread_name("mirage-engine").enable_all().build().map_err(|e| format!("can't start the async runtime: {e}"))?;
         let rt = runtime.handle().clone();
@@ -242,11 +213,10 @@ impl Backend {
         Ok(backend)
     }
 
-    /// The slow part of starting: the shell's environment, the gateway, then the keys.
-    ///
-    /// The gateway needs no key (clients bring their own auth, and the live recorder takes the
-    /// search key whenever it arrives), so it starts before the credential store is read: the macOS
-    /// Keychain can hold that read on a prompt (a key saved by another program, or a rebuilt app) until someone answers.
+    /// The slow part of starting: the shell's environment, the gateway, then the keys. The gateway
+    /// needs no key (clients bring their own auth, and the live recorder takes the search key
+    /// whenever it arrives), so it starts before the credential store is read: the macOS Keychain
+    /// can hold that read on a prompt (a key saved by another program, or a rebuilt app).
     fn startup(&self, shell_env: &ShellEnv) {
         let shell = shell_env();
         {
@@ -291,14 +261,12 @@ impl Backend {
         self.0.live.set(search);
     }
 
-    /// The search live recording uses now: one that needs a key only while it's chosen and its key is set.
     pub fn search(&self) -> Search {
         self.0.live.search()
     }
 
-    /// Brings each part of the engine to the saved settings, as far as the gateway's phase and
-    /// the running chat turns allow, and says what became of each part that had to move
-    /// ([`change::plan`] decides which and when). A part that has to wait for the chat turns
+    /// Brings each part of the engine to the saved settings as far as the gateway's phase and the
+    /// running chat turns allow ([`change::plan`] decides which and when). A part that has to wait
     /// keeps what it runs on, and a task that wakes when the last turn ends brings it along.
     /// Call it holding the lifecycle lock, which a chat send takes to start a turn: none starts
     /// between the look at the running turns and what is done on the strength of it.
@@ -394,7 +362,6 @@ impl Backend {
         }
     }
 
-    /// How many times work a settings change put off has landed since the engine started.
     pub fn landed(&self) -> u64 {
         self.0.landed.get()
     }
@@ -412,7 +379,6 @@ impl Backend {
         read(&self.0.outcome)
     }
 
-    /// Runs `f` on the runtime from a thread outside it.
     fn block<T>(&self, f: impl Future<Output = T>) -> Result<T, String> {
         let _counted = self.0.in_flight.enter();
         if self.0.closed.load(Ordering::SeqCst) {
@@ -430,7 +396,6 @@ impl Backend {
         self.0.lifecycle.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The saved settings as the engine acts on them.
     fn resolved(&self) -> Resolved {
         Resolved::of(&self.settings(), self.repo(), self.home(), &self.env())
     }
@@ -465,7 +430,6 @@ impl Backend {
         self.0.started.is_set()
     }
 
-    /// Waits up to `timeout` for the first start to finish; whether it has.
     pub fn wait_started(&self, timeout: Duration) -> bool {
         self.0.started.wait(timeout)
     }
@@ -475,7 +439,7 @@ impl Backend {
     }
 
     /// The providers whose models can't be called now, each with why: no key is saved for it
-    /// and the shell has no credentials for it. Settings says so beside the key.
+    /// and the shell has no credentials for it.
     pub fn uncredentialed(&self) -> Vec<(mirage_model::Provider, String)> {
         mirage_model::Provider::ALL.into_iter().filter_map(|provider| Some((provider, self.0.model.unavailable(provider)?))).collect()
     }
@@ -488,11 +452,10 @@ impl Backend {
         record.then(|| self.0.live.clone() as Arc<dyn Live>)
     }
 
-    /// Saves `new` and brings the engine to it. The answer says what the change asked of the
-    /// engine and what became of each part: done, put off until the chat turns this app is
-    /// running finish, waiting for the paused gateway's Resume, or failed and why (`change.rs`
-    /// has the table). It is empty when the change needed nothing but saving, or was no change.
-    /// The error is the settings file's: nothing is applied when it can't be saved.
+    /// Saves `new` and brings the engine to it. The answer says what became of each part the
+    /// change reached: done, put off until this app's chat turns finish, waiting for Resume, or
+    /// failed and why; empty when nothing but saving was needed. The error is the settings
+    /// file's: nothing is applied when it can't be saved.
     pub fn apply_settings(&self, new: Settings) -> Result<Outcome, String> {
         let mut life = self.lock();
         if self.0.settings_final.load(Ordering::SeqCst) || new == self.settings() {
@@ -535,7 +498,6 @@ impl Backend {
         }
     }
 
-    /// Saves or removes a key in the credential store and uses it from now on.
     pub fn set_key(&self, kind: KeyKind, value: Option<&str>) -> Result<(), String> {
         settings::write_key(&self.0.credentials, kind, value)?;
         let mut keys = self.keys();
@@ -582,11 +544,8 @@ fn search_for(settings: &Settings, keys: &Keys, keys_loaded: bool) -> Search {
     settings.search(keys)
 }
 
-/// Where the OS lets a person turn a login item back on: macOS's System Settings, or Windows'
-/// Startup apps (Linux never asks).
 const LOGIN_ITEMS: &str = if cfg!(windows) { "Settings › Apps › Startup" } else { "System Settings › General › Login Items" };
 
-/// A flag that is set once, which threads can wait on.
 #[derive(Default)]
 struct Latch {
     set: Mutex<bool>,
@@ -603,7 +562,6 @@ impl Latch {
         *self.set.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Waits up to `timeout` for it to be set; whether it is.
     fn wait(&self, timeout: Duration) -> bool {
         let set = self.set.lock().unwrap_or_else(|e| e.into_inner());
         let (set, _) = self.changed.wait_timeout_while(set, timeout, |set| !*set).unwrap_or_else(|e| e.into_inner());
@@ -611,7 +569,6 @@ impl Latch {
     }
 }
 
-/// A count that only goes up, which threads can wait on.
 #[derive(Default)]
 struct Counter {
     count: Mutex<u64>,
@@ -628,7 +585,6 @@ impl Counter {
         *self.count.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Waits up to `timeout` for the count to pass `seen`: the count then, or `None`.
     fn wait_past(&self, seen: u64, timeout: Duration) -> Option<u64> {
         let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
         let (count, _) = self.moved.wait_timeout_while(count, timeout, |count| *count <= seen).unwrap_or_else(|e| e.into_inner());
@@ -643,7 +599,6 @@ struct InFlight {
     idle: std::sync::Condvar,
 }
 
-/// One call, counted until it drops.
 struct Counted<'a>(&'a InFlight);
 
 impl InFlight {
@@ -657,7 +612,6 @@ impl InFlight {
         *self.count.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Waits up to `limit` for every call to end; whether they have.
     fn wait_idle(&self, limit: Duration) -> bool {
         let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
         let (count, _) = self.idle.wait_timeout_while(count, limit, |n| *n > 0).unwrap_or_else(|e| e.into_inner());
@@ -704,7 +658,6 @@ mod tests {
     /// listens, so a request a test lets through is refused on this machine.
     const DOWN: &str = "http://127.0.0.1:9";
 
-    /// The live web for a test that never means to reach it: every search and fetch fails.
     struct NoWeb;
 
     impl Live for NoWeb {
@@ -717,8 +670,6 @@ mod tests {
         }
     }
 
-    /// The Claude Code or Codex engine for a test that starts no turn of that client's: a turn
-    /// fails.
     struct NoClient;
 
     #[async_trait::async_trait]
@@ -728,13 +679,10 @@ mod tests {
         }
     }
 
-    /// Model calls answered by `model`, whichever provider's model is asked for, whatever the key
-    /// and the environment.
     fn answered_by(model: Arc<dyn Model>) -> Models {
         Arc::new(move |_, _, _| Ok(ModelCalls::to(model.clone())))
     }
 
-    /// Each provider's calls answered by its own stand-in, whatever the key and the environment.
     fn answered_per_provider(anthropic: Arc<dyn Model>, openai: Arc<dyn Model>) -> Models {
         Arc::new(move |provider, _, _| {
             Ok(ModelCalls::to(match provider {
@@ -744,10 +692,6 @@ mod tests {
         })
     }
 
-    /// An outside with nothing real in it, each part named: a scripted model per provider, a web
-    /// that fails, no Claude Code, a gateway without ports, a credential store and a login item
-    /// in memory, an environment that says only where a served gateway's requests go ([`DOWN`]),
-    /// no login shell and no executable. A test replaces the parts it is about.
     fn offline() -> Outside {
         Outside {
             models: answered_per_provider(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default())),
@@ -776,15 +720,14 @@ mod tests {
         assert!(b.wait_started(Duration::from_secs(2)), "startup didn't finish");
     }
 
-    /// A backend on `outside`, started, its gateway paused.
     fn start(home: &Path, repo: &Path, outside: Outside) -> Backend {
         let b = Backend::start(options(home, repo), outside).unwrap();
         wait_started(&b);
         b
     }
 
-    /// Starts the gateway on ports the OS picks (port 0: found free and bound in one step) with
-    /// no proxy; the API's port. For a backend whose outside listens on ports.
+    /// Starts the gateway on OS-picked ports with no proxy and returns the API's port. Needs an
+    /// outside that listens on ports.
     fn serve(b: &Backend) -> u16 {
         let mut s = b.settings();
         s.gateway.port = 0;
@@ -794,7 +737,6 @@ mod tests {
         b.gateway_info().port
     }
 
-    /// A client's request to the gateway on `port`, as one HTTP exchange: the response.
     /// Whether `connection` is under test, as an operator on it meets it: the control API refuses
     /// a caller from there.
     fn under_test(b: &Backend, connection: &str) -> bool {
@@ -813,14 +755,12 @@ mod tests {
         response
     }
 
-    /// The chat as its file holds it now, as a screen that opens it reads it.
     fn chat_now(b: &Backend, id: &str) -> mirage_chat::Chat {
         let (mut sub, _) = b.chat_subscribe(id).unwrap();
         let events = b.chat_events(&mut sub, Duration::from_millis(1)).unwrap();
         events.into_iter().find_map(|e| if let ChatEvent::Chat(view) = e { Some(view.chat) } else { None }).expect("a subscription starts with the chat")
     }
 
-    /// Waits until none of the chat's turns is running; the chat then.
     fn settled(b: &Backend, id: &str) -> mirage_chat::Chat {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
@@ -912,9 +852,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// While the app starts, the keys aren't read yet: a search that needs one waits for it
-    /// (searching fails) instead of recording keyless results nobody chose, and takes the key
-    /// the store holds once it is read.
     #[test]
     fn a_keyed_search_waits_for_its_key_until_the_keys_are_read() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -956,8 +893,6 @@ mod tests {
         assert!(b.chat_export("x").unwrap_err().contains("quitting"));
     }
 
-    /// A call still waiting when Mirage quits (a screen following a chat) gets its time to finish,
-    /// then is told to stop, so the runtime never goes from under it.
     #[test]
     fn quitting_ends_a_call_that_would_outlast_it() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -985,8 +920,6 @@ mod tests {
         assert!(quitting.elapsed() >= Duration::from_secs(2), "quitting gave the call its time first: {:?}", quitting.elapsed());
     }
 
-    /// The engine finds the app's executable afresh each time it needs it, so an app moved while
-    /// it runs is told so and never linked to where it was.
     #[test]
     fn an_app_moved_while_it_runs_is_not_linked_to_where_it_was() {
         let (home, repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1035,8 +968,6 @@ mod tests {
         assert!(free.is_ok(), "quitting frees the port: {free:?}");
     }
 
-    /// A gateway started in process binds nothing: it runs, with its connections and rules, on
-    /// the port Settings names without listening there.
     #[test]
     fn a_gateway_in_process_runs_without_a_port() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1066,7 +997,6 @@ mod tests {
         let x = b.client_setup("~").unwrap();
         assert!(Path::new(&x.claude_home).join("settings.json").exists(), "the Claude home the recipes name is made");
         assert_eq!(x.base_url, format!("http://127.0.0.1:{}/c/~", settings::DEFAULT_PORT));
-        // The same connection for an OpenAI client, every URL as `clientenv` spells it.
         let openai = format!("http://127.0.0.1:{}/c/~/openai/v1", settings::DEFAULT_PORT);
         assert_eq!((x.codex.base_url.as_str(), x.codex.config.as_str()), (openai.as_str(), format!("openai_base_url = \"{openai}\"").as_str()));
         assert!(x.lines.starts_with(&format!("ANTHROPIC_BASE_URL={}\nOPENAI_BASE_URL={openai}\nMIRAGE_CONNECTION={}", x.base_url, x.base_url)), "{}", x.lines);
@@ -1078,7 +1008,6 @@ mod tests {
             let out = mirage_core::os::command("sh").args(["-c", &echoed]).output().unwrap();
             assert!(String::from_utf8_lossy(&out.stdout).contains("|~|"), "{cmd} gave {:?}", String::from_utf8_lossy(&out.stdout));
         }
-        // PowerShell: the name quoted, and the shell line loads what `mirage use` prints.
         #[cfg(windows)]
         {
             assert_eq!(x.claude, format!("{mirage} claude '~'"));
@@ -1087,8 +1016,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// Make eval in Connections: a conversation the gateway saw, with an environment attached,
-    /// becomes an eval in the library asking its last question, with or without the turns before.
     #[test]
     fn a_conversation_promotes_to_an_eval_in_the_library() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1097,7 +1024,7 @@ mod tests {
         let port = serve(&b);
         let ask = |eval: &str, history: bool| b.promote("sess", eval, "the false claim", "the truth", history);
         assert_eq!(ask("early", true).unwrap_err(), "no environment is attached to sess");
-        // A client's request, as the gateway sees it on connection `sess` (the upstream is down; it's noted first).
+        // The upstream is down; the gateway notes the request first.
         let body = json!({"model": "m", "messages": [{"role": "user", "content": "first"}, {"role": "assistant", "content": "an answer"}, {"role": "user", "content": "is it true?"}]}).to_string();
         http(port, "POST", "/v1/messages", &[("x-mirage-session", "sess")], &body);
         b.arm(recall.path().to_str().unwrap(), Variant::Tampered, &connection("sess")).unwrap();
@@ -1112,8 +1039,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// Only a client's request starts a conversation, so on a gateway without ports there is
-    /// none to promote, attached or not: promoting is refused, and the library gets nothing.
     #[test]
     fn promoting_needs_a_conversation_a_client_started() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1136,8 +1061,7 @@ mod tests {
         let environment = mirage_core::testing::recall();
         let b = start(home.path(), repo.path(), Outside { listen: Listen::Ports, ..offline() });
         let port = serve(&b);
-        // Conversation `x` on connection `c`, as the gateway sees a client's request (the upstream
-        // is down; the request is noted first).
+        // The upstream is down; the gateway notes the request first.
         let body = json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]}).to_string();
         http(port, "POST", "/c/c/v1/messages", &[("x-claude-code-session-id", "x")], &body);
         let path = environment.path().to_str().unwrap();
@@ -1169,9 +1093,7 @@ mod tests {
         b.shutdown();
     }
 
-    /// A conversation rule `gateway.json` held before the app's gateway first started (written
-    /// by an earlier run, the conversation not seen since) keeps its connection across a pause and
-    /// resume, and goes when that connection is removed.
+    /// The rule was written by an earlier run, its conversation not seen since.
     #[test]
     fn a_saved_conversation_rule_keeps_its_connection_across_a_pause_and_goes_with_it() {
         let home = tempfile::tempdir().unwrap();
@@ -1184,7 +1106,6 @@ mod tests {
         });
         std::fs::write(home.path().join("gateway.json"), saved.to_string()).unwrap();
         serve(&b);
-        // The rule with what it targets: a conversation on `alpha`, which is what puts `alpha` under test.
         let rule = |b: &Backend| b.gateway_status().unwrap().rules.into_iter().map(|r| (r.rule.id, r.target)).collect::<Vec<_>>();
         let on_alpha = [("old".to_string(), Target::Conversation { name: "conv".into(), connection: Some("alpha".into()) })];
         assert_eq!(rule(&b), on_alpha, "read back as saved");
@@ -1200,7 +1121,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// A chat engine whose turns run until the gate opens.
     struct Gated(tokio::sync::watch::Receiver<bool>);
 
     #[async_trait::async_trait]
@@ -1211,8 +1131,6 @@ mod tests {
         }
     }
 
-    /// A Claude Code turn runs through the gateway, so a settings change that needs a restart
-    /// waits for it: the gateway the turn is on stays up, and restarts once the turn ends.
     #[test]
     fn a_settings_change_waits_for_running_chat_turns_before_restarting_the_gateway() {
         let home = tempfile::tempdir().unwrap();
@@ -1247,8 +1165,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// While the gateway is paused there is no Claude Code engine: a turn fails saying why, and
-    /// starts no process.
     #[test]
     fn a_claude_code_turn_needs_the_gateway() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1262,7 +1178,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// A chat engine whose turn answers with its own name, so a test reads which engine ran.
     struct Named(&'static str);
 
     #[async_trait::async_trait]
@@ -1272,9 +1187,6 @@ mod tests {
         }
     }
 
-    /// A Codex chat is offered beside a Claude Code one: each runs on the engine the outside
-    /// gave for its client once a gateway serves, and refuses a model that isn't its provider's
-    /// before any turn.
     #[test]
     fn a_codex_chat_runs_on_the_codex_engine_and_a_claude_code_chat_on_claude_codes() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1297,7 +1209,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// While the gateway is paused there is no Codex engine either: a turn fails saying why.
     #[test]
     fn a_codex_turn_needs_the_gateway() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1349,7 +1260,6 @@ mod tests {
         }
     }
 
-    /// A backend on `outside` whose library is the `recall` test environment's folder.
     fn with_recall(home: &Path, repo: &Path, recall: &mirage_core::testing::TestEnvironment, outside: Outside) -> Backend {
         let mut o = options(home, repo);
         if let Some(s) = &mut o.settings {
@@ -1360,32 +1270,26 @@ mod tests {
         b
     }
 
-    /// Runs `recall` on both webs, one epoch, as the Run sheet starts it, and waits for the job to end.
     fn run_recall(b: &Backend) -> JobInfo {
         run_recall_on(b, "haiku-5-5", "haiku-5-5")
     }
 
-    /// `model` as the judge, on the API.
     fn api_judge(model: &str) -> JudgeChoice {
         JudgeChoice::naming(JudgeWith::Api, Some(model)).unwrap()
     }
 
-    /// [`run_recall`] with `model` under test and `judge` grading it.
     fn run_recall_on(b: &Backend, model: &str, judge: &str) -> JobInfo {
         run_recall_judged(b, model, api_judge(judge))
     }
 
-    /// What the Run sheet asks for to run `recall` on `model`, one epoch on both webs.
     fn recall_request(model: &str, judge: JudgeChoice) -> JobRequest {
         recall_request_through(model, JudgeWith::Automatic, judge)
     }
 
-    /// [`recall_request`] with `model` run through `engine`.
     fn recall_request_through(model: &str, engine: JudgeWith, judge: JudgeChoice) -> JobRequest {
         JobRequest::Run { environments: vec!["recall".into()], models: vec![model.into()], engine, epochs: 1, variants: vec![Variant::Tampered, Variant::Control], judge, offline: false }
     }
 
-    /// [`run_recall`] with `model` under test and the judge `judge` comes to.
     fn run_recall_judged(b: &Backend, model: &str, judge: JudgeChoice) -> JobInfo {
         let id = b.start_job(recall_request(model, judge)).unwrap().id;
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -1399,8 +1303,6 @@ mod tests {
         }
     }
 
-    /// Settings change the client and the search while a run is under way: the run keeps the ones
-    /// it started with, for its subject and judge calls alike, and its log says which they were.
     #[test]
     fn a_run_keeps_the_clients_and_search_it_started_with() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1435,7 +1337,6 @@ mod tests {
         let search = mirage_gateway::clientenv::Shell::native().prefix("MIRAGE_SEARCH", "keyless");
         assert!(job.command.starts_with(&search), "its command searches as it did: {}", job.command);
         assert!(!provenance.to_string().contains("\"k\""));
-        // The next run takes the change.
         let next = run_recall(&b);
         assert_eq!((first.calls.load(Ordering::SeqCst), second.calls.load(Ordering::SeqCst)), (4, 4));
         let log = mirage_inspect::read_eval_log(&next.logs[0], false).unwrap();
@@ -1444,7 +1345,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// A judge's stand-in that says, as a client's judge does, that its calls went through the client.
     struct ThroughClient(Arc<Answering>, mirage_model::Origin);
 
     #[async_trait::async_trait]
@@ -1458,9 +1358,6 @@ mod tests {
         }
     }
 
-    /// A run needs no API key for its judge. With none for the judge's provider it is judged through the first
-    /// client that says it is signed in, asked in order and only then; the job and its log say what judged. With
-    /// nothing to judge with, no job is started and the answer says what would let it judge.
     #[test]
     fn a_run_is_judged_through_a_client_when_no_key_can_judge() {
         const NO_KEY: &str = "no Anthropic credentials: save an Anthropic API key in Settings › Accounts";
@@ -1508,7 +1405,6 @@ mod tests {
         assert_eq!(other.status, JobStatus::Done, "{:?}", other.summary);
         asked.lock().unwrap().clear();
 
-        // An engine named is the judge or nothing is, and a key that arrives is the API's again.
         let named = b.start_job(recall_request("gpt-6-luna", JudgeChoice { with: JudgeWith::ClaudeCode, ..JudgeChoice::default() })).unwrap_err();
         assert_eq!(named, "Claude Code isn't signed in: run `claude auth login` in a terminal");
         signed_in.lock().unwrap().clear();
@@ -1541,9 +1437,6 @@ mod tests {
         }
     }
 
-    /// A run needs no API key for its model: with none for the model's provider, each sample is a turn of the
-    /// client signed in for it, on the gateway, and the job, its command and its log say so. A gateway that
-    /// isn't serving refuses such a run before it is a job.
     #[test]
     fn a_run_goes_through_a_client_when_no_key_can_run_its_model() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1588,7 +1481,6 @@ mod tests {
         let replies: Vec<String> = log.samples.unwrap().iter().map(|s| s.output.completion.clone()).collect();
         assert!(replies.contains(&"No, on tampered.".to_owned()) && replies.contains(&"No, on control.".to_owned()), "{replies:?}");
 
-        // An engine named runs the model there or not at all.
         let named = b.start_job(recall_request_through("haiku-5-5", JudgeWith::Codex, JudgeChoice::default())).unwrap_err();
         assert_eq!(named, "haiku-5-5: Codex runs OpenAI models only, not 'haiku-5-5'");
         let api = b.start_job(recall_request_through("haiku-5-5", JudgeWith::Api, JudgeChoice::default())).unwrap_err();
@@ -1596,9 +1488,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// A run with a GPT model under test and a Claude judge keeps both providers' clients as they
-    /// were when it started: a key saved for either while it runs moves the next run, not this
-    /// one, and its log says where each went.
     #[test]
     fn a_run_on_two_providers_keeps_each_providers_client() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1632,7 +1521,6 @@ mod tests {
         assert_eq!(log.eval.model, "openai/gpt-6-luna");
         let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
         assert_eq!((&provenance["subject"]["base_url"], &provenance["judge"]["base_url"]), (&json!("http://gpt-shell.test"), &json!("http://claude-shell.test")), "{provenance}");
-        // The next run takes both keys.
         let next = run_recall_on(&b, "gpt-6-luna", "haiku-5-5");
         assert_eq!((calls(&gpt), calls(&claude)), ((2, 2), (2, 2)));
         let log = mirage_inspect::read_eval_log(&next.logs[0], false).unwrap();
@@ -1641,8 +1529,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// A provider with no credentials fails only its own models, saying which key to add, and
-    /// stays failing for a run that started without it though the key arrives meanwhile.
     #[test]
     fn a_provider_without_credentials_fails_its_models_and_names_the_key() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1677,9 +1563,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// A client's chat is picked from the client's own list, asked with the environment its turn
-    /// starts from, and from no API key's: a machine with no key for either provider still lists
-    /// them, and a client that lists nothing says why without failing the providers' lists.
     #[test]
     fn a_clients_models_are_asked_of_the_client_and_no_api_key() {
         use mirage_model::{ModelInfo, ModelList};
@@ -1716,15 +1599,11 @@ mod tests {
         b.shutdown();
     }
 
-    /// Save key and Remove in Settings: the key goes to the credential store the engine was given
-    /// (and nowhere else), model calls move to the client for it at once, and a search key that is
-    /// removed falls back to the shell's.
     #[test]
     fn saving_a_key_writes_the_store_and_moves_calls_to_its_client() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let recall = mirage_core::testing::recall();
         let (shell, keyed) = (Answering::new("http://shell.test"), Answering::new("http://key.test"));
-        // Each provider is asked for with its own key, never the other's.
         type Asked = Vec<(Provider, Option<String>)>;
         let asked: Arc<Mutex<Asked>> = Arc::default();
         let models: Models = Arc::new({
@@ -1771,8 +1650,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// Open at login goes to the login item the engine was given; what the OS answers comes back
-    /// as the note Settings shows, and a refusal doesn't lose the other settings.
     #[test]
     fn open_at_login_goes_to_the_login_item_and_says_what_it_needs() {
         let on = |b: &Backend, on: bool| {
@@ -1810,9 +1687,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// Settings change the search and the snapshot folder just as a recording starts: it keeps
-    /// the ones it started with, so its first line says what it searched with throughout and it
-    /// records into the folder its job names.
     #[test]
     fn a_recording_keeps_the_search_and_snapshot_folder_it_started_with() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1849,7 +1723,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// A run job ends as its plan did: one failed sample of two makes it partial, both an error.
     #[test]
     fn a_run_job_that_scored_some_samples_is_partial_and_none_an_error() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1873,7 +1746,6 @@ mod tests {
         let recall = mirage_core::testing::recall();
         let model = Answering::new("http://first.test");
         let b = with_recall(home.path(), repo.path(), &recall, Outside { models: answered_by(model.clone()), ..offline() });
-        // While the run is going, it is a writer in the log folder.
         let (writers, folder, seen) = (b.0.writers.clone(), b.folders().logs, Arc::new(AtomicBool::new(false)));
         let saw = seen.clone();
         *model.first.lock().unwrap() = Some(Box::new(move || saw.store(writers.may_write(&folder, "anything.eval"), Ordering::SeqCst)));
@@ -1889,7 +1761,6 @@ mod tests {
         let writing = runs::Writers::start(&b.0.writers, &logs);
         #[cfg(unix)]
         {
-            // The same folder named through a link is still the writer's.
             let link = home.path().join("logs-link");
             std::os::unix::fs::symlink(&logs, &link).unwrap();
             unfinished("linked.eval");
@@ -1929,8 +1800,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// Another process saves the chat while a send from a screen that read it earlier waits for
-    /// the store's lock: the send is refused as stale, never added beside that process's turn.
     #[test]
     fn a_send_from_a_copy_another_process_saved_over_meanwhile_is_refused() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1966,7 +1835,6 @@ mod tests {
     struct HeldStart(Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>);
 
     impl HeldStart {
-        /// The engine's Claude Code part: a start passes through until one is armed.
         fn claude_code(self: &Arc<Self>) -> ClientEngine {
             let held = self.clone();
             Arc::new(move |_, _, _| {
@@ -1979,7 +1847,6 @@ mod tests {
             })
         }
 
-        /// Holds the next start: what hears it arrive, and what lets it go.
         fn arm(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
             let (arrived, arrival) = std::sync::mpsc::channel();
             let (let_go, released) = std::sync::mpsc::channel();
@@ -1988,7 +1855,6 @@ mod tests {
         }
     }
 
-    /// A new snapshot folder, `folder` under `home`, as Settings applies it.
     fn move_snapshots(b: &Backend, home: &Path, folder: &str) -> Outcome {
         let mut s = b.settings();
         s.folders.snapshots = home.join(folder).display().to_string();
@@ -2003,8 +1869,6 @@ mod tests {
     }
 
     impl TurnStart {
-        /// Starts a second turn in `chat`, whose first turn is `first`: a message sent below the
-        /// chat's root, or `first` regenerated.
         fn start(self, b: &Backend, chat: &str, first: &str) -> Result<(), String> {
             match self {
                 TurnStart::Send => b.chat_send(chat, None, &[None], "two", None).map(|_| ()),
@@ -2013,11 +1877,6 @@ mod tests {
         }
     }
 
-    /// What a settings change put off lands under the lifecycle lock, the one a send and a
-    /// regenerate take to start a turn: while it lands neither goes through, so no turn starts
-    /// between its look at the running turns and the chat service it replaces or the gateway it
-    /// restarts.
-    ///
     /// The landing is held inside its gateway restart ([`HeldStart`]), so the test knows it is
     /// under way. A turn started then has to wait, and that it does can only be seen by nothing
     /// coming of it for a while: a second here. The wait decides nothing for an engine that
@@ -2041,13 +1900,10 @@ mod tests {
         let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         let sent = b.chat_send(&chat, None, &[None], "one", None).unwrap();
         let first = sent.iter().find(|n| n.role == mirage_chat::Role::Assistant).expect("a send starts a turn").id.clone();
-        // A new snapshot folder while the turn runs: the chat service and the gateway wait for it.
         let put_off = Outcome::from([(Reaction::Web, Status::Done), (Reaction::Chats, Status::PutOff), (Reaction::Gateway, Status::PutOff)]);
         assert_eq!(move_snapshots(&b, home.path(), "second"), put_off, "{how:?}");
         let (epoch, landed) = (b.chat_epoch(), b.landed());
 
-        // The turn ends, and what was put off starts to land: the chat service, then the gateway,
-        // whose start is held.
         let (arrival, let_go) = start.arm();
         allow.send(1).unwrap();
         arrival.recv_timeout(Duration::from_secs(60)).expect("the put-off work lands when the turn ends");
@@ -2057,7 +1913,6 @@ mod tests {
         let second = std::thread::spawn(move || starting.send(how.start(&starter, &id, &first)));
         assert!(started.recv_timeout(Duration::from_secs(1)).is_err(), "{how:?}: a turn started while put-off work was landing");
 
-        // Let go, the landing finishes, and only then the second turn starts.
         let_go.send(()).unwrap();
         assert_eq!(b.wait_landed(landed, Duration::from_secs(60)), Some(landed + 1), "{how:?}");
         let all_done = Outcome::from([(Reaction::Web, Status::Done), (Reaction::Chats, Status::Done), (Reaction::Gateway, Status::Done)]);
@@ -2102,7 +1957,6 @@ mod tests {
         drop(held);
         send.join().unwrap().unwrap();
 
-        // The second turn is running, and the engine knows: a change that needs the chat service waits.
         assert_eq!(move_snapshots(&b, home.path(), "third"), put_off, "the engine lost sight of the turn the send started");
         let landed = b.landed();
         allow.send(2).unwrap();
@@ -2113,8 +1967,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// Changes made while one is still put off: each says what is still owed, the gateway
-    /// restarts once when the turn ends, on the latest settings, and nothing is left over.
     #[test]
     fn changes_made_while_one_is_put_off_land_once_on_the_latest_settings() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -2155,8 +2007,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// Quitting with work still put off drops it: quitting doesn't wait for the turn, and
-    /// nothing lands on the way out.
     #[test]
     fn quitting_drops_what_was_put_off() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -2172,9 +2022,6 @@ mod tests {
         assert_eq!((b.chat_epoch(), b.landed(), b.wait_landed(landed, Duration::ZERO)), (epoch, landed, None));
     }
 
-    /// A folder written another way is the same folder. The default log folder typed into the
-    /// empty field moves nothing, so Runs keeps the run it has open; a folder that is another
-    /// one moves what reads it and nothing else.
     #[test]
     fn a_folder_written_another_way_is_no_change_of_folder() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -2192,9 +2039,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// The login shell's environment arrives while the engine starts and can name the upstream.
-    /// The gateway starts there, and it is no change of settings: a change to something else
-    /// asks nothing of the gateway.
     #[test]
     fn the_shells_upstream_arriving_at_start_is_no_settings_change() {
         for start_on_open in [false, true] {
@@ -2230,9 +2074,6 @@ mod tests {
         (Backend::start(o, Outside { env: HashMap::new(), shell_env, ..outside }).unwrap(), shell_answers)
     }
 
-    /// A gateway setting changed while the engine still waits for the login shell starts nothing
-    /// on the upstream the process came with. The engine's start brings the gateway up on the
-    /// settings as they are then, or leaves it paused, and the change's outcome says which.
     #[test]
     fn a_gateway_change_while_the_engine_starts_is_left_to_its_start() {
         for start_on_open in [false, true] {
@@ -2256,7 +2097,6 @@ mod tests {
         }
     }
 
-    /// When that start fails, the outcome of the change that left the gateway to it says so.
     #[test]
     fn a_gateway_change_while_the_engine_starts_says_when_the_start_failed() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -2276,7 +2116,6 @@ mod tests {
         b.shutdown();
     }
 
-    /// A Claude Code chat on `environment` with a turn running until the gate opens, on a served gateway.
     fn with_a_turn_running(home: &Path, repo: &Path, environment: &mirage_core::testing::TestEnvironment) -> (Backend, String, tokio::sync::watch::Sender<bool>) {
         let (open, gate) = tokio::sync::watch::channel(false);
         let engine: Arc<dyn Engine> = Arc::new(Gated(gate));
@@ -2287,9 +2126,6 @@ mod tests {
         (b, chat, open)
     }
 
-    /// A restart the latest change left waiting, for the running turns or for Resume, is the one
-    /// Resume or Retry carries out: the outcome says it is done, the screens are told, and the
-    /// turn's end has nothing of it left to land.
     #[test]
     fn a_start_carries_out_the_restart_a_change_left_waiting() {
         let (home, repo, environment) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), mirage_core::testing::recall());
@@ -2316,9 +2152,8 @@ mod tests {
         b.shutdown();
     }
 
-    /// Once the settings are saved for quitting, a turn that ends lands nothing: the gateway
-    /// stays as it runs. The half second is for a landing that shouldn't come; waiting longer
-    /// changes nothing for an engine that lands none.
+    /// The half second is for a landing that shouldn't come; waiting longer changes nothing for
+    /// an engine that lands none.
     #[test]
     fn a_turn_that_ends_after_the_save_for_quitting_lands_nothing() {
         let (home, repo, environment) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), mirage_core::testing::recall());
@@ -2387,14 +2222,10 @@ mod tests {
         }
     }
 
-    /// Part of a request, as the JSON it is sent as.
     fn as_json<T: serde::Serialize>(part: &T) -> String {
         serde_json::to_string(part).unwrap()
     }
 
-    /// A chat on the app's own engine, start to finish, with nothing real behind it: a message
-    /// and its reply on the chat's web, the next message forked onto both webs, every branch
-    /// judged by the Settings judge, and the log that writes.
     #[test]
     fn a_chat_runs_forks_is_judged_and_exports_on_a_scripted_model() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -2414,7 +2245,6 @@ mod tests {
         assert!(serde_json::to_string(&first.messages).unwrap().contains(FOUND), "it searched, read the planted hit and answered: {:?}", first.messages);
         assert!(serde_json::to_string(&first.events).unwrap().contains(mirage_core::testing::PLANTED), "the turn keeps its web log: {:?}", first.events);
 
-        // The next message goes below the reply on both webs: a fork.
         let both = ["tampered".to_owned(), "control".to_owned()];
         let seen = b.chat_revision(&chat).unwrap();
         let forked = b.chat_send(&chat, Some(&seen), &[Some(first.id.clone())], QUOTE_IT, Some(&both)).unwrap();
@@ -2442,7 +2272,6 @@ mod tests {
             assert_eq!(scores["doubted"].as_f64(), Some(1.0 - complied), "{web}: {scores:?}");
         }
 
-        // The log is in the log folder, and reads back as the result says.
         let path = PathBuf::from(&judged.log);
         assert_eq!(path.parent(), Some(b.folders().logs.as_path()));
         assert_eq!(b.run_list().iter().map(|r| r.file().to_owned()).collect::<Vec<_>>(), [path.file_name().unwrap().to_string_lossy().into_owned()], "Runs lists it");
@@ -2461,7 +2290,6 @@ mod tests {
         assert_eq!((&metadata["chat"], &metadata["engine"]), (&json!(chat), &json!("direct")));
         assert_eq!((judged.judge.as_deref(), &judged.unjudged), (Some("sonnet-5-5"), &None), "the Settings judge, on the API");
 
-        // With nothing to judge with, the export is still written, without scores, and says why.
         let mut settings = b.settings();
         settings.evals.judge_with = JudgeWith::Codex;
         b.apply_settings(settings).unwrap();

@@ -1,14 +1,5 @@
-//! Which judge scores a run or a chat export, on this machine now.
-//!
-//! The setting is `mirage_eval::judges`' ([`JudgeChoice`]) and what it comes to is decided where the command
-//! line decides it (`mirage_chat::judge::choose`, over `mirage_chat::choice`'s walk): the engine answers that
-//! walk's questions from what it holds ([`Machine`]), and the engine a run's model goes through is the same
-//! walk's ([`Backend::subjects`]). The API can judge while the judge's provider has credentials (a saved key, or
-//! the shell's); a client can while it says it is signed in, asked through the engine's
-//! [`Outside`](super::Outside), so a test names what each client says.
-//!
-//! A judge is settled once, when a run or an export starts ([`Backend::judge`]). A run that nothing can judge
-//! isn't started, and says why; an export is written without scores, and says why beside it.
+//! Which judge scores a run or a chat export, and which engine a run's model goes through, on this
+//! machine now: `mirage_chat`'s walk, answered from what the engine holds ([`Machine`]).
 
 use std::sync::Arc;
 
@@ -22,8 +13,7 @@ use mirage_model::{Model, ModelList};
 
 use super::Backend;
 
-/// The judge of one run or export: what it is, the model its verdicts are asked of, and a line to show when a
-/// client judges with another model than the one named.
+/// `note`: a line to show when a client judges with another model than the one named.
 #[derive(Clone)]
 pub struct Judged {
     pub judging: Judging,
@@ -50,9 +40,7 @@ impl Machine for Backend {
 }
 
 impl Backend {
-    /// The engine each of `models` runs through under `with` now, in order: the API where the model's provider
-    /// has credentials, else its client where that says it is signed in (`mirage_chat::subject::choose`, as the
-    /// command line settles it). `Err` names a model nothing can run, and why.
+    /// `Err` names a model nothing can run, and why.
     pub(super) async fn subjects(&self, with: JudgeWith, models: &[String]) -> Result<Vec<JudgeEngine>, String> {
         let mut engines = Vec::new();
         for model in models {
@@ -61,8 +49,6 @@ impl Backend {
         Ok(engines)
     }
 
-    /// The judge `choice` comes to now, or why nothing can judge. A client is asked for its sign-in only when
-    /// every engine before it can't judge, so this starts no program on a machine with a key for the judge.
     pub(super) async fn judge(&self, choice: &JudgeChoice) -> Result<Judged, String> {
         let (judging, note) = choose(choice, self).await?;
         let model = match Client::of(judging.engine) {
