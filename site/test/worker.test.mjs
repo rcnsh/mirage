@@ -144,8 +144,8 @@ test("pages that moved to the docs answer a 301 there, as HTML or Markdown", asy
     "/method": "https://docs.mirag.ing/",
     "/method.md": "https://docs.mirag.ing/",
     "/method/index.html": "https://docs.mirag.ing/",
-    "/environments/": "https://docs.mirag.ing/environments",
-    "/environments.md": "https://docs.mirag.ing/environments",
+    "/environments/": "https://docs.mirag.ing/shipped-environments",
+    "/environments.md": "https://docs.mirag.ing/shipped-environments",
     "/gateway/": "https://docs.mirag.ing/gateway",
     "/gateway.md": "https://docs.mirag.ing/gateway",
   };

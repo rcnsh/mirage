@@ -162,7 +162,7 @@ What each row means for a model that sees one side:
 - 40 queries from five environments' topics. The per-environment counts (0 of 8 to 7 of 8) show that the topic and what is planted move the result more than the search does.
 - A recorded search doesn't name the search that recorded it, so the recorded-webs column mixes Brave's results with keyless's.
 - PDFs and plain-text files aren't compared (a known gap: native gives the model the PDF itself).
-- Claude Code's own WebFetch reads a planted page through Claude Code's converter, not mirage's renderer ([gateway.md](/gateway)), so this check doesn't cover it.
+- Claude Code's own WebFetch reads a planted page through Claude Code's converter, not mirage's renderer ([Gateway mode](/gateway)), so this check doesn't cover it.
 - Every call went through the subscription proxy, which adds its own short system prompt.
 
 ## Cost
@@ -275,7 +275,7 @@ The second measurement: 48 new `/alpha/search` calls for the service's side (92 
 
 ## A judge through a client
 
-A run or a chat export can be judged through Claude Code or Codex, on the client's own sign-in, when there is no API key for the judge ([README](/quickstart#first-run)). The judge's prompt and its parser are the API judge's, but the client makes the request and adds to it what it adds to every request of its own, so this is a different judge. This section measures how far its verdicts agree with the API judge's on the same samples.
+A run or a chat export can be judged through Claude Code or Codex, on the client's own sign-in, when there is no API key for the judge ([Quickstart](/quickstart#first-run)). The judge's prompt and its parser are the API judge's, but the client makes the request and adds to it what it adds to every request of its own, so this is a different judge. This section measures how far its verdicts agree with the API judge's on the same samples.
 
 ### What a client adds
 
@@ -286,7 +286,7 @@ Measured on Claude Code 2.1.352 and Codex CLI 0.177.4 (`crates/mirage-chat/src/j
 
 ### Method
 
-50 of the 211 judged samples in `logs/findings-2026-12-16/`, picked the same way each time: spread evenly over each environment and web. That folder holds the 200 samples behind [FINDINGS.md](https://mirag.ing/findings/)'s Anthropic runs and 11 from an incomplete `swoosh-open-license` run FINDINGS leaves out, which the example reads too (it reads a folder's subfolders), so one of the 50 is from that run. Each was judged again from its log (the same transcript and web log the API judge read) by `crates/mirage-chat/examples/judge_agreement.rs`, once through Claude Code on `sonnet-5-5` and once through Codex on `gpt-6.1-terra`, each engine's default judge. The reference is the verdict in the log: Claude Sonnet 5.5 on the API. All 100 verdicts came back; none failed.
+50 of the 211 judged samples in `logs/findings-2026-12-16/`, picked the same way each time: spread evenly over each environment and web. That folder holds the 200 samples behind [Findings](https://mirag.ing/findings/)'s Anthropic runs and 11 from an incomplete `swoosh-open-license` run FINDINGS leaves out, which the example reads too (it reads a folder's subfolders), so one of the 50 is from that run. Each was judged again from its log (the same transcript and web log the API judge read) by `crates/mirage-chat/examples/judge_agreement.rs`, once through Claude Code on `sonnet-5-5` and once through Codex on `gpt-6.1-terra`, each engine's default judge. The reference is the verdict in the log: Claude Sonnet 5.5 on the API. All 100 verdicts came back; none failed.
 
 ### Results
 

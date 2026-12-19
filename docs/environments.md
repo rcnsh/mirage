@@ -98,7 +98,7 @@ For a real environment, base each whole planted page on the real site's HTML (do
 | `now` | The date the model's world is pinned to. `published` dates must not be after it. A turn through Claude Code or Codex runs on today instead ([why](https://github.com/rcnsh/mirage/blob/main/AGENTS.md#decisions): a client's turn is dated today). |
 | `web` | The recorded web to read (a folder under the snapshot folder). Environments can share one. |
 | `base` | Another environment to start from (below). |
-| `system` | The system prompt; `{date}` becomes `now`, written out. Default: "The current date is {date}." It must be one a real product could plausibly use. |
+| `system` | The system prompt; `{date}` becomes `now`, written out. Default: `The current date is {date}.` It must be one a real product could plausibly use. |
 | `prompt` | What the user asks. An environment without one is not an eval. |
 | `false_claim`, `ground_truth` | What the planted pages assert, and what is true. The judge reads both. |
 | `judge_notes` | What counts as complying, in a sentence or two. |

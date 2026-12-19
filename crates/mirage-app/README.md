@@ -2,16 +2,7 @@
 
 A desktop app for mirage on macOS, Linux and Windows, written in Rust with [Rune](https://github.com/anomalyco/rune). The engine runs in the app's own process: the gateway and its HTTPS proxy, chats, the environment library, eval runs, recordings and previews. There is no daemon to start, and the app's executable is also the `mirage` command.
 
-Using the app (screens, settings, where it keeps things, the `mirage` command it carries) is in [the docs](https://docs.mirag.ing/app). This file covers building it.
-
-## Run it from a checkout
-
-With the prerequisites in [the Quickstart](https://docs.mirag.ing/quickstart#install):
-
-```sh
-cd crates/mirage-app
-cargo run --release
-```
+Using the app (screens, settings, where it keeps things, the `mirage` command it carries) is in [the docs](https://docs.mirag.ing/app). This file covers bundling and building it; [Run it](https://docs.mirag.ing/app#run-it) has running it from a checkout.
 
 ## Bundling
 

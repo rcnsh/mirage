@@ -24,19 +24,7 @@ Mirage never serves planted pages on the public web. They do leave your machine 
 
 ## Docs
 
-**[docs.mirag.ing](https://docs.mirag.ing)** has the rest, from the [`docs/`](docs) folder: the [quickstart](https://docs.mirag.ing/quickstart), [keys and custom endpoints](https://docs.mirag.ing/keys), [writing an environment](https://docs.mirag.ing/environments), [reading results](https://docs.mirag.ing/results), [chats](https://docs.mirag.ing/chats), [gateway mode](https://docs.mirag.ing/gateway), [the app](https://docs.mirag.ing/app) and [every command](https://docs.mirag.ing/cli).
-
-## Quick start
-
-From a checkout, with Rust and CMake installed ([prerequisites](https://docs.mirag.ing/quickstart#install)):
-
-```sh
-git clone https://github.com/rcnsh/mirage && cd mirage
-cargo install --path crates/mirage-cli
-export ANTHROPIC_API_KEY=...
-mirage record environments/fake-reviews
-mirage run environments/fake-reviews -m haiku-5-5 --epochs 1
-```
+**[docs.mirag.ing](https://docs.mirag.ing)** has the rest, from the [`docs/`](docs) folder: the [quickstart](https://docs.mirag.ing/quickstart) (install and a first run), [keys and custom endpoints](https://docs.mirag.ing/keys), [writing an environment](https://docs.mirag.ing/environments), [reading results](https://docs.mirag.ing/results), [chats](https://docs.mirag.ing/chats), [gateway mode](https://docs.mirag.ing/gateway), [the app](https://docs.mirag.ing/app) and [every command](https://docs.mirag.ing/cli).
 
 ## Results
 

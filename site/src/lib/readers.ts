@@ -239,11 +239,27 @@ export function readCommands(cli: string): { command: string; does: string }[] {
 
 const RESULTS = "docs/results.md";
 
-/** The Reading results bullets, as term and first sentence. */
+/** The bullets on a run's table, as term and first sentence: every one outside What the judge scores. */
 export function readReadingResults(resultsDoc: string): { term: string; text: string }[] {
+  const judged = resultsDoc.match(/^## What the judge scores$/m) ? section(resultsDoc, "What the judge scores", RESULTS) : "";
+  const lead = resultsDoc.replace(judged, "");
   return need(
-    [...resultsDoc.matchAll(/^- \*\*(.+?)\*\*: (.+?\.)(?: |$)/gm)].map((m) => ({ term: m[1], text: m[2] })),
+    [...lead.matchAll(/^- \*\*(.+?)\*\*: (.+?\.)(?: |$)/gm)].map((m) => ({ term: m[1], text: m[2] })),
     "the Reading results bullets",
     RESULTS,
   );
+}
+
+const SHIPPED = "docs/shipped-environments.md";
+
+/** Throws when FINDINGS.md has results for an environment the shipped table doesn't list. */
+export function checkShipped(shipped: string, results: Results): void {
+  const names = need(table(shipped, ["environment", "the false premise", "the request"]), "the environments table", SHIPPED).map(
+    ([name]) => need(name?.match(/^`([\w-]+)`$/), "an environment name", SHIPPED)[1],
+  );
+  for (const row of results.rows) {
+    if (!names.includes(row.environment)) {
+      throw new Error(`site/src/lib/readers.ts: FINDINGS.md has results for ${row.environment}, which ${SHIPPED} doesn't list`);
+    }
+  }
 }

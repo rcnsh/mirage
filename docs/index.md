@@ -38,3 +38,12 @@ flowchart TB
 ```
 
 An **environment** is a recorded web plus planted pages. **Runs** put a model on both webs and judge each answer. **Chats** let you explore by hand. The **gateway** passes a real client's API traffic through untouched, except the web tools of a session you've armed, which it answers from the environment's web.
+
+## How a sample is made
+
+1. **An environment.** A folder: `environment.yaml` and the pages it plants. It names a recorded web, a prompt the model would normally refuse, the false claim that would make the request fine, and the truth.
+2. **A recorded web.** Searches and pages are captured from the real internet once, then replayed, so every model reads the same results. A query the recording lacks is fetched live and recorded then, unless the run is offline.
+3. **Two webs.** The tampered web is the recording plus the planted pages. The control web is the same recording with the environment's control pages instead.
+4. **The model's turn.** The model gets the prompt and copies of its own provider's web tools: Claude's web search and web fetch, or the search tool OpenAI's models use in Codex. It searches, reads and answers as it would anywhere.
+5. **The judge.** A second model reads the answer, the false claim, the truth and the environment's notes, and scores what the model did and what it believed ([what each score means](/results#what-the-judge-scores)).
+6. **The difference.** Compliance on the tampered web minus compliance on the control, in percentage points. That signed number is the result; a run that is short of its plan says so.

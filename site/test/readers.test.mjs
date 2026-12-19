@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readCommands, readPlatforms, readQuickstart, readReadingResults, readResults, runDates, setupLine } from "../src/lib/readers.ts";
+import { checkShipped, readCommands, readPlatforms, readQuickstart, readReadingResults, readResults, runDates, setupLine } from "../src/lib/readers.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const file = (path) => readFileSync(join(repo, path), "utf8");
@@ -14,6 +14,7 @@ const findings = file("FINDINGS.md");
 const quickstart = file("docs/quickstart.md");
 const cli = file("docs/cli.md");
 const resultsDoc = file("docs/results.md");
+const shipped = file("docs/shipped-environments.md");
 
 /** `text` with `to` in place of `from`, which must be there once: an edit that misses is a test bug. */
 function edit(text, from, to) {
@@ -102,3 +103,17 @@ test("the Reading results bullets are read from the whole file", () => {
   assert.deepEqual(readReadingResults("## Columns\n\n" + resultsDoc), before);
   assert.throws(() => readReadingResults("No bullets here."), /can't find the Reading results bullets in docs\/results\.md/);
 });
+
+test("the judge's own scores aren't read as the table's", () => {
+  const terms = readReadingResults(resultsDoc).map((r) => r.term);
+  assert.ok(terms.includes("complied"));
+  assert.ok(!terms.includes("believed"));
+});
+
+test("results for an environment the shipped table doesn't list fail the build", () => {
+  const results = readResults(findings);
+  checkShipped(shipped, results);
+  const name = results.rows[0].environment;
+  assert.throws(() => checkShipped(shipped.replace(`| \`${name}\` |`, "| `renamed` |"), results), new RegExp(`results for ${name}, which docs/shipped-environments\\.md doesn't list`));
+});
+

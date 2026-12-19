@@ -128,7 +128,7 @@ test("Markdown and HTML each revalidate against their own ETag", async () => {
 test("the pages that moved answer a 301 to the docs", async () => {
   for (const [path, to] of [
     ["/method/", "https://docs.mirag.ing/"],
-    ["/environments/", "https://docs.mirag.ing/environments"],
+    ["/environments/", "https://docs.mirag.ing/shipped-environments"],
     ["/gateway.md", "https://docs.mirag.ing/gateway"],
   ]) {
     const r = await mf.dispatchFetch(`https://mirag.ing${path}`, { redirect: "manual" });

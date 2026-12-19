@@ -52,7 +52,7 @@ const varyAccept = (response) => {
 /** Pages that moved to the docs site, by their path with no trailing slash or `.md`. */
 export const MOVED = {
   "/method": "https://docs.mirag.ing/",
-  "/environments": "https://docs.mirag.ing/environments",
+  "/environments": "https://docs.mirag.ing/shipped-environments",
   "/gateway": "https://docs.mirag.ing/gateway",
 };
 

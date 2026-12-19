@@ -88,7 +88,7 @@ it settles (`motion/water.ts`). It stops off screen and under reduced motion.
 How mirage works, writing environments, the gateway, chats, the app and every command are the
 docs, at https://docs.mirag.ing (built from `docs/` with Mintlify). The navigation (`nav` in
 `src/data/site.ts`) lists Docs beside the site's own pages, and the Worker answers the old
-`/method/`, `/environments/` and `/gateway/` with a 301 to their docs pages.
+`/method/`, `/environments/` and `/gateway/` with a 301 to the docs (the home page, the shipped environments and gateway mode).
 
 ## Genericness test
 

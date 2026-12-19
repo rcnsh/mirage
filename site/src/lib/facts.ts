@@ -10,7 +10,8 @@ import findings from "../../../FINDINGS.md?raw";
 import quickstart from "../../../docs/quickstart.md?raw";
 import cli from "../../../docs/cli.md?raw";
 import resultsDoc from "../../../docs/results.md?raw";
-import { readCommands, readPlatforms, readQuickstart, readReadingResults, readResults } from "./readers";
+import shipped from "../../../docs/shipped-environments.md?raw";
+import { checkShipped, readCommands, readPlatforms, readQuickstart, readReadingResults, readResults } from "./readers";
 
 export type { ModelRow, Row, Setup } from "./readers";
 export { runDates, setupLine } from "./readers";
@@ -29,6 +30,8 @@ export const platforms = readPlatforms(appReadme);
 
 /** FINDINGS.md: how the runs were made, the tables, the headline and the limits. */
 export const results = readResults(findings);
+// A renamed environment must be renamed in both files.
+checkShipped(shipped, results);
 
 /** docs/quickstart.md: the install block, the first-run block and its `mirage run` line. */
 export const { install, firstRun, runCommand } = readQuickstart(quickstart);

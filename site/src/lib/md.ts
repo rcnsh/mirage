@@ -13,7 +13,7 @@ export function inline(text: string, file = "FINDINGS.md"): string {
     .replace(/\*([^*]+)\*/g, "<em>$1</em>")
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label: string, href: string) => {
       // A relative link resolves against the file it came from, as GitHub or the docs site resolves it.
-      const page = file.startsWith("docs/") ? `${docs}/${file.slice(5).replace(/\.md$/, "")}` : null;
+      const page = file.startsWith("docs/") ? `${docs}/${file.slice(5).replace(/\.md$/, "").replace(/^index$/, "")}` : null;
       const resolved = new URL(href, page ?? `https://repo/${file}`);
       const url = /^https?:/.test(href) ? href : page ? resolved.href : blob(resolved.pathname.slice(1) + resolved.hash);
       return `<a class="link" href="${url}">${label}</a>`;
