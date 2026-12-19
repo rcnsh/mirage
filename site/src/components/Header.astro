@@ -27,7 +27,9 @@ const current = (path: string) => (here === path ? "page" : undefined);
     <div class="actions">
       <a class="btn solid small start" href={startPage.path} aria-current={current(startPage.path)}>{startPage.label ?? startPage.word}</a>
       <a class="gh" href={repo} aria-label="mirage on GitHub"><GitHub /></a>
-      <button class="menu-btn" type="button" aria-expanded="false" aria-controls="menu" data-menu-open>Menu</button>
+      <button class="menu-btn" type="button" aria-expanded="false" aria-controls="menu" aria-label="Menu" data-menu-open>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14" /></svg>
+      </button>
     </div>
   </div>
 </header>
@@ -36,7 +38,9 @@ const current = (path: string) => (here === path ? "page" : undefined);
   <div class="menu__sky">
     <div class="wrap menu__bar">
       <Lockup />
-      <button class="menu-btn" type="button" data-menu-close>Close</button>
+      <button class="menu-btn" type="button" aria-label="Close menu" data-menu-close>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 4.5l11 11M15.5 4.5l-11 11" /></svg>
+      </button>
     </div>
     <nav aria-label="Pages">
       <ul class="menu__list">
@@ -157,11 +161,27 @@ const current = (path: string) => (here === path ? "page" : undefined);
   }
   .menu-btn {
     display: none;
-    min-height: 40px;
-    padding: 8px 16px;
-    border: 1px solid var(--ink);
-    border-radius: 999px;
-    font-size: 0.95rem;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: var(--ink);
+    transition: background 0.3s;
+  }
+  .menu-btn svg {
+    width: 22px;
+    height: 22px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+  }
+  @media (hover: hover) {
+    .menu-btn:hover {
+      background: var(--surface);
+    }
   }
   @media (max-width: 960px) {
     .nav,
@@ -172,8 +192,8 @@ const current = (path: string) => (here === path ? "page" : undefined);
       margin-left: auto;
     }
     .menu-btn {
-      display: inline-flex;
-      align-items: center;
+      display: inline-grid;
+      place-items: center;
     }
   }
 
@@ -196,8 +216,8 @@ const current = (path: string) => (here === path ? "page" : undefined);
     justify-content: space-between;
   }
   .menu__bar .menu-btn {
-    display: inline-flex;
-    align-items: center;
+    display: inline-grid;
+    place-items: center;
   }
   .menu__list {
     list-style: none;
