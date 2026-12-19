@@ -413,6 +413,16 @@ impl ChatService {
             (Some(_), None) => None,
             (None, asked) => Some(Profile::settle_unrouted(asked, &model).map_err(ChatError::Refused)?.profile),
         };
+        // `brave_search` shows Brave's own results, which another live search doesn't record, so every
+        // search of the chat would fail.
+        if let (Some(Profile::Neutral), Some(search)) = (profile, self.inner.live.as_ref().and_then(|live| live.provider()))
+            && search != mirage_core::SearchProvider::Brave
+        {
+            return Err(ChatError::Refused(format!(
+                "{model} runs on the neutral profile, whose brave_search shows Brave's own results, and the search is {}: search with Brave, or chat offline on a web recorded through Brave",
+                search.as_str()
+            )));
+        }
         let mut chat = Chat::new(path, model, new.engine, system);
         chat.client_prompt = new.client_prompt;
         chat.profile = profile;
@@ -482,7 +492,6 @@ impl ChatService {
 impl Inner {
     /// Adds `send`'s user message and turns to `chat`: the new nodes, and each turn to start with
     /// its running mark (taken before the chat saves it as running).
-    #[allow(clippy::type_complexity)]
     #[allow(clippy::type_complexity)]
     fn add_message(
         &self,

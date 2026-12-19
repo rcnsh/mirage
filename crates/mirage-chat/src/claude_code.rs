@@ -166,7 +166,7 @@ pub fn catalogue(printed: &str) -> Result<ModelList, String> {
         // An alias with no model behind it names nothing a chat could record.
         let Some(id) = model["resolvedModel"].as_str().or(Some(named).filter(|name| name.starts_with("claude-"))).filter(|id| !id.trim().is_empty()) else { continue };
         if named == "default" {
-            default = Some(id);
+            default = Some((id, effort_levels(model)));
             continue;
         }
         if list.iter().any(|kept| kept.id == id) {
@@ -177,8 +177,10 @@ pub fn catalogue(printed: &str) -> Result<ModelList, String> {
         info.levels = effort_levels(model);
         if model["overflow"] == true { list.older.push(info) } else { list.latest.push(info) }
     }
-    if let Some(id) = default.filter(|id| !list.iter().any(|kept| kept.id == *id)) {
-        list.latest.insert(0, ModelInfo::new(id, "", None));
+    if let Some((id, levels)) = default.filter(|(id, _)| !list.iter().any(|kept| kept.id == *id)) {
+        let mut info = ModelInfo::new(id, "", None);
+        info.levels = levels;
+        list.latest.insert(0, info);
     }
     Ok(list)
 }

@@ -256,7 +256,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
         match resolved.get(model).and_then(|r: &crate::Resolved| r.probed.as_ref()) {
             Some(probed) => probed.notes.iter().for_each(|note| on_line(note.clone())),
             None => {
-                if let Ok(Settled { note: Some(note), .. }) = Profile::settle(plan.profile, &model.model) {
+                if let Ok(Settled { note: Some(note), .. }) = Profile::settle_unrouted(plan.profile, &model.model) {
                     on_line(note);
                 }
             }

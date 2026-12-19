@@ -562,6 +562,11 @@ fn claude_codes_models_are_listed_by_id_in_its_order_with_the_older_ones_after()
         {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)"}, {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku 5.5"}
     ]}}});
     assert_eq!(named(&catalogue(&restricted.to_string()).unwrap().latest), [pair("claude-opus-5-5", "claude-opus-5-5"), pair("claude-haiku-5-5", "Haiku 5.5")]);
+    let leveled = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "mirage-models", "response": {"models": [
+        {"value": "default", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["low", "high", "ultracode"]}
+    ]}}});
+    let levels = catalogue(&leveled.to_string()).unwrap().latest[0].levels.clone().map(|l| l.levels);
+    assert_eq!(levels, Some(vec!["low".to_owned(), "high".to_owned()]), "a model `default` alone names keeps its levels");
     // With an API key or an endpoint set, Claude Code names an alias without its version
     // ("Opus"), which is no name for one model: the model is shown by its id.
     let aliases = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "mirage-models", "response": {"models": [

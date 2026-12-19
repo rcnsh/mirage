@@ -88,10 +88,10 @@ impl Profile {
         Profile::settle_on(asked, model, Profile::native_unavailable(model))
     }
 
-    /// As [`settle`](Self::settle), for a model on a custom endpoint whose route isn't read (a chat's): its
-    /// model runs neutral, since native needs a route known to carry it.
+    /// As [`settle`](Self::settle), for a model on a custom endpoint whose route isn't read (a chat's, or a run's
+    /// whose endpoint gave none): its model runs neutral, since native needs a route known to carry it.
     pub fn settle_unrouted(asked: Option<Profile>, model: &str) -> Result<Settled, String> {
-        let unrouted = crate::names::endpoint(model).map(|_| format!("{model} is on a custom endpoint, and only a run reads the route its maker's tools need"));
+        let unrouted = crate::names::endpoint(model).map(|_| format!("{model} is on a custom endpoint whose route wasn't read, and its maker's tools need one known to carry them"));
         Profile::settle_on(asked, model, unrouted.or_else(|| Profile::native_unavailable(model)))
     }
 
@@ -146,7 +146,7 @@ mod tests {
         assert_eq!(Profile::settle(None, "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5").unwrap().profile, Profile::Native, "until its route says otherwise");
         let chat = Profile::settle_unrouted(None, "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5").unwrap();
         assert_eq!(chat.profile, Profile::Neutral);
-        assert!(Profile::settle_unrouted(Some(Profile::Native), "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5").unwrap_err().contains("only a run reads the route"));
+        assert!(Profile::settle_unrouted(Some(Profile::Native), "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5").unwrap_err().contains("route wasn't read"));
     }
 
     #[test]

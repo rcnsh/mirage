@@ -833,6 +833,37 @@ async fn a_direct_chat_keeps_the_profile_it_was_made_with_and_its_export_says_wh
     assert_eq!((provenance["profile"].as_str(), provenance["tools"].as_str()), (Some("neutral"), Some(mirage_core::tools::neutral::VERSION)));
 }
 
+/// A live search of `provider`'s that is never reached.
+struct Searching(mirage_core::SearchProvider);
+
+impl mirage_core::Live for Searching {
+    fn search<'a>(&'a self, _: &'a str) -> mirage_core::live::BoxFuture<'a, Result<Vec<mirage_core::SearchHit>, mirage_core::LiveError>> {
+        unreachable!("no search")
+    }
+    fn fetch<'a>(&'a self, _: &'a str) -> mirage_core::live::BoxFuture<'a, mirage_core::PageRecord> {
+        unreachable!("no fetch")
+    }
+    fn provider(&self) -> Option<mirage_core::SearchProvider> {
+        Some(self.0)
+    }
+}
+
+#[tokio::test]
+async fn a_neutral_chat_is_refused_on_a_live_search_that_records_no_braves_results() {
+    use mirage_core::SearchProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let on = |search: SearchProvider| {
+        let config = mirage_chat::ServiceConfig { store: ChatStore::new(dir.path().join("chats")), snapshot_dir: dir.path().join("snapshots"), live: Some(Arc::new(Searching(search))) };
+        mirage_chat::ChatService::new(config, [("direct".to_owned(), Arc::new(EchoEngine::default()) as Arc<dyn Engine>)])
+    };
+    let refused = on(SearchProvider::Keyless).create(NewChat::new(env.path(), "localhost:8080/qwen3"));
+    assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("the search is keyless: search with Brave")), "{refused:?}");
+    assert!(on(SearchProvider::Keyless).create(NewChat::new(env.path(), "haiku-5-5")).is_ok(), "a native chat searches as before");
+    assert!(on(SearchProvider::Brave).create(NewChat::new(env.path(), "localhost:8080/qwen3")).is_ok());
+    assert!(service(dir.path(), vec![("direct", Arc::new(EchoEngine::default()))]).create(NewChat::new(env.path(), "localhost:8080/qwen3")).is_ok(), "offline reads the snapshot");
+}
+
 #[tokio::test]
 async fn each_direct_turn_takes_its_own_level_and_a_branch_of_two_exports_as_mixed() {
     let dir = tempfile::tempdir().unwrap();

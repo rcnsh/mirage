@@ -135,6 +135,10 @@ pub trait Live: Send + Sync {
     }
     /// Status 0 means the request itself failed.
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord>;
+    /// Whose search this is, where it is one of mirage's providers.
+    fn provider(&self) -> Option<SearchProvider> {
+        None
+    }
 }
 
 // `search.yahoo.com` covers Yahoo's redirect and tracking hosts (`r.`, `rd.`, `news.`), not
@@ -447,6 +451,14 @@ impl Live for WebLive {
             Searcher::Brave(key) => Box::pin(self.brave_search(key.as_deref(), query)),
             _ => Box::pin(async move { self.search(query).await.map(|hits| SearchRecord::new(query, hits)) }),
         }
+    }
+
+    fn provider(&self) -> Option<SearchProvider> {
+        Some(match &self.search {
+            Searcher::Keyless(_) => SearchProvider::Keyless,
+            Searcher::Brave(_) => SearchProvider::Brave,
+            Searcher::Serper(_) => SearchProvider::Serper,
+        })
     }
 
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {

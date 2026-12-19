@@ -128,6 +128,17 @@ async fn a_route_that_refuses_the_makers_settings_runs_plain_and_neutral_unless_
 }
 
 #[tokio::test]
+async fn an_endpoint_whose_route_wasnt_read_runs_neutral_with_the_plain_request() {
+    let dir = workspace();
+    let gateway = Arc::new(Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages));
+    let elsewhere = EvalOptions { model: "other.example/anthropic/claude-sonnet-5.5".into(), ..on(&dir, "anthropic/claude-sonnet-5.5") };
+    let log = run_on(&elsewhere, gateway.clone()).await.unwrap();
+    let sample = gateway.requests().last().unwrap().clone();
+    assert_eq!((sample.thinking.is_none(), Gateway::tools(&sample)), (true, vec!["brave_search".to_owned(), "fetch_url".to_owned()]));
+    assert_eq!(provenance(&log)["profile"], "neutral", "never native tools on a plain request");
+}
+
+#[tokio::test]
 async fn a_probe_the_route_didnt_answer_fails_the_run_rather_than_read_as_a_refusal() {
     let dir = workspace();
     let gateway = Arc::new(Gateway { outage: Mutex::new(true), ..Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages) });

@@ -454,7 +454,8 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     let profile = match (&client, &levels.probed) {
         (Some(_), _) => None,
         (None, Some(probed)) => Some(probed.profile.profile),
-        (None, None) => Some(Profile::settle(options.profile, &options.model).map_err(Error::Options)?.profile),
+        // An endpoint's requests stay plain where its route wasn't read, so it can't have its maker's tools.
+        (None, None) => Some(Profile::settle_unrouted(options.profile, &options.model).map_err(Error::Options)?.profile),
     };
     let budget = deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(options.max_connections)));
 
