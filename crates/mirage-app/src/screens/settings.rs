@@ -6,7 +6,7 @@
 //! go to the platform's credential store, and a client's sign-in stays the client's.
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, Link, RadioGroup, RadioItem, RadioSurface, SegmentedControl, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, Kit, Link, RadioGroup, RadioItem, RadioSurface, Switch, TextInput};
 
 use crate::backend::change::Reaction;
 use crate::backend::{Backend, Client, SignIn};
@@ -25,8 +25,6 @@ use crate::ui::choice::{self, Choice};
 use crate::ui::engines;
 use crate::ui::judge_pick::{self, JudgePick};
 use mirage_eval::judges::JudgeEngine;
-
-const UPSTREAM: [&str; 2] = ["Default", "Custom URL"];
 
 /// What closing the window does, as Settings offers it.
 impl Choice for OnClose {
@@ -314,12 +312,12 @@ impl SettingsScreen {
         Ok((gateway, proxy, upstream, openai))
     }
 
-    /// The Models tab's eval defaults.
     /// Custom URL picked for either upstream, its field still empty: unfinished, not wrong.
     fn unfinished(&self) -> bool {
         (self.upstream_custom && self.upstream.text.trim().is_empty()) || (self.openai_upstream_custom && self.openai_upstream.text.trim().is_empty())
     }
 
+    /// The Models tab's eval defaults.
     fn eval_fields(&self) -> Result<EvalSettings, String> {
         let fields = EvalSettings {
             epochs: self.epochs.text.trim().parse().ok().filter(|e| (1..=100).contains(e)).ok_or("default epochs must be from 1 to 100")?,
@@ -838,62 +836,32 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     ];
     // The URL the shell default resolves to; a custom one shows in its field below.
     let resolved = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| f.shell_upstream.clone());
-    let mut upstream = col().w_full().child(setting(
+    let upstream = forwarding_row(
         k,
-        "Anthropic requests",
-        resolved,
-        SegmentedControl::new(&UPSTREAM, Some(usize::from(f.upstream_custom)))
-            .label("Upstream")
-            .width(Some(240.0))
-            .on_pick(|s: &mut State, i, _: &mut Tx| {
-                s.settings.upstream_custom = i == 1;
-                toggled(s);
-            })
-            .build(k)
-            .key("settings-upstream-mode"),
-    ));
-    if f.upstream_custom {
-        upstream = upstream.child(
-            col().w_full().pb(space::M).child(
-                TextInput::new(&f.upstream)
-                    .label("Custom upstream")
-                    .placeholder("https://api.anthropic.com")
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.settings.upstream)
-                    .on_key_preview(apply_on_enter)
-                    .build(k)
-                    .key("settings-upstream"),
-            ),
-        );
-    }
-    let mut openai = col().w_full().child(setting(
+        ForwardingRow {
+            title: "Anthropic requests",
+            detail: resolved,
+            custom: f.upstream_custom,
+            field: &f.upstream,
+            placeholder: "https://api.anthropic.com",
+            key: "settings-upstream",
+            pick: |s, custom| s.settings.upstream_custom = custom,
+            edit: |s| &mut s.settings.upstream,
+        },
+    );
+    let openai = forwarding_row(
         k,
-        "OpenAI API key requests",
-        openai_upstream_detail(f),
-        SegmentedControl::new(&UPSTREAM, Some(usize::from(f.openai_upstream_custom)))
-            .label("OpenAI upstream")
-            .width(Some(240.0))
-            .on_pick(|s: &mut State, i, _: &mut Tx| {
-                s.settings.openai_upstream_custom = i == 1;
-                toggled(s);
-            })
-            .build(k)
-            .key("settings-openai-upstream-mode"),
-    ));
-    if f.openai_upstream_custom {
-        openai = openai.child(
-            col().w_full().pb(space::M).child(
-                TextInput::new(&f.openai_upstream)
-                    .label("Custom OpenAI upstream")
-                    .placeholder(OPENAI_API_URL)
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.settings.openai_upstream)
-                    .on_key_preview(apply_on_enter)
-                    .build(k)
-                    .key("settings-openai-upstream"),
-            ),
-        );
-    }
+        ForwardingRow {
+            title: "OpenAI API key requests",
+            detail: openai_upstream_detail(f),
+            custom: f.openai_upstream_custom,
+            field: &f.openai_upstream,
+            placeholder: OPENAI_API_URL,
+            key: "settings-openai-upstream",
+            pick: |s, custom| s.settings.openai_upstream_custom = custom,
+            edit: |s| &mut s.settings.openai_upstream,
+        },
+    );
     let start = setting(
         k,
         "Start the gateway when Mirage opens",
@@ -902,6 +870,59 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     );
     let forwarding_note = "Where requests the gateway doesn't answer go. Leave on Default unless you route them through a proxy of your own.";
     vec![ui::group::section(k, "Ports", None, ports), ui::group::section(k, "Forwarding", Some(forwarding_note), vec![upstream, openai]), ui::group::section(k, "Startup", None, vec![start])]
+}
+
+/// Where a Forwarding row sends its requests: the default, or the URL in its field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Forward {
+    Default,
+    Custom,
+}
+
+impl Choice for Forward {
+    const ALL: &'static [Forward] = &[Forward::Default, Forward::Custom];
+
+    fn label(self) -> &'static str {
+        match self {
+            Forward::Default => "Default",
+            Forward::Custom => "Custom URL",
+        }
+    }
+}
+
+/// One Forwarding row: what it forwards, where by default (`detail`, shown while Default is
+/// picked), and the field a custom URL is typed in, shown under the row once Custom URL is.
+struct ForwardingRow<'a> {
+    title: &'static str,
+    detail: Option<String>,
+    custom: bool,
+    field: &'a TextEdit,
+    placeholder: &'static str,
+    /// The field's element key; the control's is this with `-mode`.
+    key: &'static str,
+    pick: fn(&mut State, bool),
+    edit: fn(&mut State) -> &mut TextEdit,
+}
+
+fn forwarding_row(k: &Kit, r: ForwardingRow) -> El {
+    let ForwardingRow { title, detail, custom, field, placeholder, key, pick, edit } = r;
+    let picked = if custom { Forward::Custom } else { Forward::Default };
+    let control = choice::segmented(picked)
+        .label(title)
+        .width(Some(240.0))
+        .on_pick(move |s: &mut State, i, _: &mut Tx| {
+            pick(s, Forward::at(i) == Forward::Custom);
+            toggled(s);
+        })
+        .build(k)
+        .key(format!("{key}-mode"));
+    let head = setting(k, title, detail, control);
+    if !custom {
+        return head;
+    }
+    // The field sits as close under its row as a key's field under its title (space::XS).
+    let field = TextInput::new(field).label(format!("Custom URL for {}", title.to_lowercase())).placeholder(placeholder).width(None).on_edit(edit).on_key_preview(apply_on_enter).build(k).key(key);
+    col().w_full().child(head.pb(space::XS)).child(col().w_full().pb(space::M).child(field))
 }
 
 /// Where an API key's OpenAI requests go by default, under the row's title, as the Anthropic
@@ -928,13 +949,18 @@ fn key_status(f: &SettingsScreen, kind: KeyKind) -> String {
     }
 }
 
-fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
+fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static str>) -> El {
     let (set, key, from_env) = (f.keys.set(kind), kind.slug(), f.keys.from_env(kind));
     let edit = &f.key_edits[kind.index()];
     let status = key_status(f, kind);
     // A provider's key is listed under the provider's name, so its row is just the API key.
     let name = if kind.model().is_some() { "API key" } else { kind.title() };
-    col().w_full().gap(space::XS).child(row().gap(space::S).items_center().child(row_name(k, name)).child(ui::faint(k, status).key(format!("settings-{key}-status")))).child(
+    let head = col().gap(space::HAIR).child(row().gap(space::S).items_center().child(row_name(k, name)).child(ui::faint(k, status).key(format!("settings-{key}-status"))));
+    let head = match note {
+        Some(note) => head.child(ui::faint(k, note).wrap()),
+        None => head,
+    };
+    col().w_full().gap(space::XS).child(head).child(
         row()
             .w_full()
             .gap(space::S)
@@ -957,8 +983,8 @@ fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
     )
 }
 
-fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
-    let mut b = col().w_full().gap(space::S).child(key_row(f, k, kind));
+fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static str>) -> El {
+    let mut b = col().w_full().gap(space::S).child(key_row(f, k, kind, note));
     if let Some(var) = kind.env_var().filter(|_| f.keys.from_env(kind)) {
         b = b.child(ui::faint(k, format!("Set in your shell. Unset {var} to remove it.")));
     }
@@ -1024,7 +1050,7 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     // A key sits under the list while a choice that needs one is picked. Picking it without the
     // key never breaks search: it stays keyless, and says so, until the key is saved.
     if let Some(kind) = KeyKind::for_search(f.search) {
-        search = search.child(col().w_full().pt(space::M).gap(space::S).child(key_block(f, k, kind)));
+        search = search.child(col().w_full().pt(space::M).gap(space::S).child(key_block(f, k, kind, None)));
         if !f.keys.set(kind) {
             search = search.child(col().w_full().pt(space::S).key(format!("settings-{}-pending", kind.slug())).child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
         }
@@ -1091,6 +1117,11 @@ pub fn sign_in_line(said: Option<&Result<SignIn, String>>, checking: bool, clien
     }
 }
 
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
+}
+
 /// What a client's sign-in is for, under its name.
 fn client_use(client: Client) -> &'static str {
     match client {
@@ -1105,8 +1136,17 @@ fn client_row(s: &State, k: &Kit, client: Client) -> El {
     let (f, slug) = (&s.settings, client.label().to_lowercase().replace(' ', "-"));
     let (said, checking) = (s.clients.said(client), s.clients.checking(client));
     let (line, problem) = sign_in_line(said, checking, client);
-    let status = if problem { text(line).font(k.ty.text_small).color(k.c.text_base).wrap() } else { ui::faint(k, line).wrap() }.key(format!("settings-{slug}-sign-in"));
-    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(space::HAIR).child(row_name(k, client.label())).child(ui::faint(k, client_use(client)).wrap()).child(status);
+    // Beside the name, as a key's status is: the short state; what to do about a problem under it.
+    let (short, more) = match said {
+        Some(Ok(SignIn::Out)) => ("not signed in".to_owned(), Some("Run this in a terminal, then check again:".to_owned())),
+        Some(Err(_)) => ("couldn't ask".to_owned(), Some(line)),
+        _ => (lower_first(&line), None),
+    };
+    let head = row().gap(space::S).items_center().child(row_name(k, client.label())).child(ui::faint(k, short).key(format!("settings-{slug}-sign-in")));
+    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(space::HAIR).child(head).child(ui::faint(k, client_use(client)).wrap());
+    if let Some(more) = more.filter(|_| problem) {
+        words = words.child(text(more).font(k.ty.text_small).color(k.c.text_base).wrap());
+    }
     let mut controls = row().gap(space::S).items_center();
     if s.clients.signed_out(client) {
         words = words.child(ui::mono(k, client.sign_in_command()).key(format!("settings-{slug}-command")));
@@ -1130,11 +1170,11 @@ fn client_row(s: &State, k: &Kit, client: Client) -> El {
 /// client answers for.
 fn accounts(s: &State, k: &Kit) -> Vec<El> {
     let f = &s.settings;
-    let mut sections = vec![ui::faint(k, "What Mirage uses to reach each provider's models.").wrap()];
+    let mut sections = Vec::new();
     for key in &MODEL_KEYS {
         // A provider with neither a key nor the shell's credentials says so as a warning: its
         // models fail when called, while the other provider's go on working.
-        let mut block = col().w_full().gap(space::S).py(space::M).child(key_block(f, k, key.kind)).child(ui::faint(k, key.note()).wrap());
+        let mut block = col().w_full().gap(space::S).py(space::M).child(key_block(f, k, key.kind, Some(key.note())));
         if let Some((_, why)) = f.uncredentialed.iter().find(|(p, _)| *p == key.provider) {
             block = block.child(col().w_full().key(format!("settings-{}-missing", key.slug)).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
         }

@@ -1298,7 +1298,7 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     let said = |app: &App, key: &str| app.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text);
     app.click("settings-tabs/segments/segment4");
     assert_eq!(app.rt.state.settings.tab, Tab::Accounts);
-    assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("Checking…"));
+    assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("checking…"), "beside its name, as a key's status is");
     // Asked again while the first asking waits (the tab left and shown again, the login shell's
     // environment arriving): not started twice, and asked once more when the first answers,
     // since that answer may be from before.
@@ -1310,9 +1310,10 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     app.run_all();
     assert_eq!(clients.sign_ins_asked(), [2, 2]);
     assert!(Client::ALL.iter().all(|client| !app.rt.state.clients.checking(*client)), "nothing asked again is left waiting");
-    assert_eq!(said(&app, "settings-claude-code-sign-in").as_deref(), Some("Signed in with a Claude Max subscription"));
+    assert_eq!(said(&app, "settings-claude-code-sign-in").as_deref(), Some("signed in with a Claude Max subscription"));
     assert!(app.rt.find("settings-claude-code-copy").is_none() && app.rt.find("settings-claude-code-command").is_none());
-    assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("Not signed in. Run this in a terminal, then check again:"));
+    assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("not signed in"));
+    assert!(app.texts().iter().any(|t| t == "Run this in a terminal, then check again:"), "what to do, under the row's purpose");
     assert_eq!(said(&app, "settings-codex-command").as_deref(), Some("codex login"));
     app.click("settings-codex-copy");
     assert!(app.texts().iter().any(|t| t == "Copied"), "{:?}", app.texts());
@@ -1359,13 +1360,14 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     app.act(|s| settings::open(s, Tab::Accounts));
     app.run_all();
     assert_eq!(clients.sign_ins_asked(), [before[0] + 1, before[1] + 1]);
-    assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("Signed in with ChatGPT"));
+    assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("signed in with ChatGPT"));
     assert!(app.rt.find("settings-codex-copy").is_none());
     clients.sign_ins.lock().unwrap().remove(Client::ClaudeCode.label());
     app.click("settings-claude-code-check");
     app.run_all();
     assert_eq!(clients.sign_ins_asked(), [before[0] + 2, before[1] + 1]);
-    assert_eq!(said(&app, "settings-claude-code-sign-in").as_deref(), Some("Couldn't ask Claude Code: no Claude Code here"));
+    assert_eq!(said(&app, "settings-claude-code-sign-in").as_deref(), Some("couldn't ask"));
+    assert!(app.texts().iter().any(|t| t == "Couldn't ask Claude Code: no Claude Code here"), "why, under the row's purpose");
 }
 
 /// A Claude Code chat needs no Anthropic credentials of mirage's: with no key saved and none in
