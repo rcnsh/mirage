@@ -79,26 +79,25 @@ pub struct Run {
     /// run's start to its end, else its log's file name.
     pub id: String,
     pub job: Option<(String, usize)>,
+    /// Its log's file name, which finds its row in a listing ([`row_of`]): a listing is replaced whole each time
+    /// it is read, so a place in it would name another run's row after a reload.
     pub log: Option<String>,
-    pub row: Option<usize>,
 }
 
 impl Run {
-    fn of_task(s: &State, job: &JobInfo, task: usize) -> Run {
-        let log = job.tasks.get(task).and_then(RunTask::log_name);
-        let row = log.as_deref().and_then(|f| s.runs.rows.iter().position(|r| r.file() == f));
-        Run { id: format!("{}#{task}", job.id), job: Some((job.id.clone(), task)), log, row }
+    fn of_task(job: &JobInfo, task: usize) -> Run {
+        Run { id: format!("{}#{task}", job.id), job: Some((job.id.clone(), task)), log: job.tasks.get(task).and_then(RunTask::log_name) }
     }
 
-    fn of_row(i: usize, r: &RunRow) -> Run {
-        Run { id: r.file().to_owned(), job: None, log: Some(r.file().to_owned()), row: Some(i) }
+    fn of_log(file: &str) -> Run {
+        Run { id: file.to_owned(), job: None, log: Some(file.to_owned()) }
     }
 }
 
 fn every(s: &State) -> Vec<Run> {
-    let mut out: Vec<Run> = s.jobs.jobs.iter().flat_map(|j| (0..j.tasks.len()).map(move |i| (j, i))).map(|(j, i)| Run::of_task(s, j, i)).collect();
+    let mut out: Vec<Run> = s.jobs.jobs.iter().flat_map(|j| (0..j.tasks.len()).map(move |i| Run::of_task(j, i))).collect();
     let claimed: HashSet<&str> = out.iter().filter_map(|r| r.log.as_deref()).collect();
-    let unclaimed: Vec<Run> = s.runs.rows.iter().enumerate().filter(|(_, r)| !claimed.contains(r.file())).map(|(i, r)| Run::of_row(i, r)).collect();
+    let unclaimed: Vec<Run> = s.runs.rows.iter().filter(|r| !claimed.contains(r.file())).map(|r| Run::of_log(r.file())).collect();
     out.extend(unclaimed);
     out
 }
@@ -113,15 +112,21 @@ pub fn going(s: &State, r: &Run) -> bool {
     task_of(s, r).is_some_and(|(j, i, _)| j.task_going(i))
 }
 
+/// Where its row is in the listing, which is the order rows are shown in.
+fn place(s: &State, r: &Run) -> Option<usize> {
+    let log = r.log.as_deref()?;
+    s.runs.rows.iter().position(|row| row.file() == log)
+}
+
 fn row_of<'a>(s: &'a State, r: &Run) -> Option<&'a RunRow> {
-    s.runs.rows.get(r.row?)
+    s.runs.rows.get(place(s, r)?)
 }
 
 /// A run going is its row until it ends, never also the log it is writing.
 pub fn finished(s: &State) -> Vec<&RunRow> {
-    let mut ended: Vec<Run> = every(s).into_iter().filter(|r| !going(s, r) && r.row.is_some()).collect();
-    ended.sort_by_key(|r| r.row);
-    ended.iter().filter_map(|r| row_of(s, r)).collect()
+    let mut ended: Vec<(usize, Run)> = every(s).into_iter().filter(|r| !going(s, r)).filter_map(|r| Some((place(s, &r)?, r))).collect();
+    ended.sort_by_key(|(at, _)| *at);
+    ended.iter().filter_map(|(at, _)| s.runs.rows.get(*at)).collect()
 }
 
 pub fn refilter(s: &mut State) {
@@ -144,7 +149,7 @@ pub fn refilter(s: &mut State) {
     let (going_now, ended): (Vec<&Run>, Vec<&Run>) = all.iter().partition(|r| going(s, r));
     let mut list: Vec<Run> = if matches!(filter, Filter::Chats | Filter::Routes) { Vec::new() } else { going_now.into_iter().cloned().collect() };
     let mut done: Vec<&Run> = ended.into_iter().filter(|r| row_of(s, r).is_some_and(|row| kind(row) && (!only || differs(row)))).collect();
-    done.sort_by_key(|r| r.row);
+    done.sort_by_key(|r| place(s, r));
     if filter == Filter::Routes {
         // A group's rows together, its maker's API first.
         let place = |r: &&Run| row_of(s, r).and_then(RunRow::summary).and_then(|x| x.route.as_ref()).map(|of| (of.group.clone(), !of.makers_api, of.route.clone()));
@@ -161,7 +166,7 @@ pub fn refilter(s: &mut State) {
         let now = all.iter().find(|r| r.job.is_some() && r.job == page.job).or_else(|| all.iter().find(|r| r.log.is_some() && r.log == page.log)).cloned();
         match now {
             Some(r) => s.runs.page = Some(r),
-            None if page.log.is_some() => s.runs.page = Some(Run { job: None, row: None, ..page }),
+            None if page.log.is_some() => s.runs.page = Some(Run { job: None, ..page }),
             None => close(s),
         }
     }
@@ -174,13 +179,13 @@ fn open_id(s: &mut State, id: &str) {
 }
 
 pub fn open_log(s: &mut State, file: &str) {
-    let r = every(s).into_iter().find(|r| r.log.as_deref() == Some(file)).unwrap_or_else(|| Run { id: file.to_owned(), job: None, log: Some(file.to_owned()), row: None });
+    let r = every(s).into_iter().find(|r| r.log.as_deref() == Some(file)).unwrap_or_else(|| Run::of_log(file));
     open(s, r);
 }
 
 pub fn open_job(s: &mut State, job: &str, task: usize) {
     let Some(j) = jobs::job(s, job) else { return };
-    let r = Run::of_task(s, j, task);
+    let r = Run::of_task(j, task);
     open(s, r);
 }
 
@@ -204,7 +209,6 @@ pub fn folder_moved(s: &mut State) {
     match s.runs.page.as_mut() {
         Some(page) if page.job.is_some() => {
             page.log = None;
-            page.row = None;
             s.runs.detail = None;
         }
         _ => close(s),
