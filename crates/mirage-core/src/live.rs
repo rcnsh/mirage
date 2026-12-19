@@ -1,6 +1,7 @@
 //! Reads from the real web, used only to record a query or page the first time.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -8,6 +9,7 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use regex::Regex;
 
+use crate::keys::{Kind, Pick, Selection, Source};
 use crate::render::{html_to_document, is_html};
 use crate::store::{PageRecord, SearchHit};
 
@@ -35,15 +37,6 @@ pub enum SearchProvider {
     Serper,
 }
 
-/// An environment variable, else the credential store item with this account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeySource {
-    pub env: &'static str,
-    pub account: &'static str,
-    /// What the key is called in messages ("Brave Search API key").
-    pub name: &'static str,
-}
-
 impl SearchProvider {
     pub const ALL: [SearchProvider; 3] = [SearchProvider::Keyless, SearchProvider::Brave, SearchProvider::Serper];
 
@@ -63,11 +56,11 @@ impl SearchProvider {
         }
     }
 
-    pub fn key(self) -> Option<KeySource> {
+    pub fn key(self) -> Option<Kind> {
         match self {
             SearchProvider::Keyless => None,
-            SearchProvider::Brave => Some(KeySource { env: "BRAVE_API_KEY", account: "brave-search-api-key", name: "Brave Search API key" }),
-            SearchProvider::Serper => Some(KeySource { env: "SERPER_API_KEY", account: "serper-api-key", name: "Serper API key" }),
+            SearchProvider::Brave => Some(Kind::Brave),
+            SearchProvider::Serper => Some(Kind::Serper),
         }
     }
 
@@ -86,36 +79,44 @@ pub enum SearchConfigError {
     #[error("MIRAGE_SEARCH is {0:?}; it takes keyless (the default), brave or serper")]
     Unknown(String),
     #[error(
-        "MIRAGE_SEARCH={} needs a {}: set {} or save it in Mirage's Settings ({}, service {}, account {}), or unset MIRAGE_SEARCH to search without a key",
+        "MIRAGE_SEARCH={} needs a {}: set {}, or save one in Mirage's Settings ({}), or unset MIRAGE_SEARCH to search without a key",
         provider.as_str(),
-        key.name,
-        key.env,
-        crate::os::KEY_STORE,
-        crate::os::KEY_SERVICE,
-        key.account
+        key.title(),
+        key.env_var().unwrap_or_default(),
+        keys.display()
     )]
-    NoKey { provider: SearchProvider, key: KeySource },
+    NoKey { provider: SearchProvider, key: Kind, keys: PathBuf },
+    #[error("MIRAGE_SEARCH={} needs a key: {why}", provider.as_str())]
+    Keys { provider: SearchProvider, why: String },
 }
 
-/// Once per process, since reading the credential store may prompt.
 pub fn check_search_env() -> Result<Search, SearchConfigError> {
     static CHECKED: std::sync::OnceLock<Result<Search, SearchConfigError>> = std::sync::OnceLock::new();
-    CHECKED.get_or_init(search_from_env).clone()
+    CHECKED
+        .get_or_init(|| {
+            let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+            let keys = Selection::defaults(&crate::home::mirage_home(&env));
+            search_with(SearchProvider::from_env()?, &keys, |name| env.get(name).cloned()).map(|(search, _)| search)
+        })
+        .clone()
 }
 
-fn search_from_env() -> Result<Search, SearchConfigError> {
-    let provider = SearchProvider::from_env()?;
-    let Some(key) = provider.key() else { return Ok(provider.with_key(None)) };
-    match api_key(key) {
-        Some(found) => Ok(provider.with_key(Some(found))),
-        None => Err(SearchConfigError::NoKey { provider, key }),
-    }
+pub fn search_with(provider: SearchProvider, keys: &Selection, var: impl Fn(&str) -> Option<String>) -> Result<(Search, Option<Source>), SearchConfigError> {
+    let Some(kind) = provider.key() else { return Ok((provider.with_key(None), None)) };
+    let set = kind.env_var().and_then(&var).map(|key| key.trim().to_owned()).filter(|key| !key.is_empty());
+    let pick = keys.pick(kind, set.is_some()).map_err(|why| SearchConfigError::Keys { provider, why })?;
+    let key = match pick {
+        Pick::File(saved) => saved.key.clone(),
+        Pick::Environment => set.expect("picked because it is set"),
+        Pick::Nothing => return Err(SearchConfigError::NoKey { provider, key: kind, keys: keys.path().to_path_buf() }),
+    };
+    Ok((provider.with_key(Some(key)), pick.source()))
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum LiveError {
-    #[error("no {} (set {} or save it in Mirage's Settings)", .0.name, .0.env)]
-    NoKey(KeySource),
+    #[error("no {} (set {} or save it in Mirage's Settings)", .0.title(), .0.env_var().unwrap_or_default())]
+    NoKey(Kind),
     #[error("{engine} didn't answer: {detail}")]
     Refused { engine: &'static str, detail: String },
     #[error("search request failed: {0}")]
@@ -129,41 +130,6 @@ pub trait Live: Send + Sync {
     fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>>;
     /// Status 0 means the request itself failed.
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord>;
-}
-
-pub fn api_key(k: KeySource) -> Option<String> {
-    if let Ok(key) = std::env::var(k.env)
-        && !key.trim().is_empty()
-    {
-        return Some(key.trim().to_string());
-    }
-    stored_key(k.account).map(|key| key.trim().to_string()).filter(|key| !key.is_empty())
-}
-
-pub type KeyReader = fn(account: &str) -> Option<String>;
-
-static KEY_READER: std::sync::OnceLock<KeyReader> = std::sync::OnceLock::new();
-
-/// The app sets Rune's credentials API here before it runs as the `mirage` command. Only the
-/// first call counts.
-pub fn set_key_reader(reader: KeyReader) {
-    let _ = KEY_READER.set(reader);
-}
-
-/// Without a reader, the platform's own tool reads the items Rune writes (`secret-tool` with
-/// Rune's Secret Service schema on Linux); Windows has none.
-fn stored_key(account: &str) -> Option<String> {
-    if let Some(read) = KEY_READER.get() {
-        return read(account);
-    }
-    let out = if cfg!(target_os = "macos") {
-        crate::os::command("/usr/bin/security").args(["find-generic-password", "-s", crate::os::KEY_SERVICE, "-a", account, "-w"]).output().ok()?
-    } else if cfg!(all(unix, not(target_os = "macos"))) {
-        crate::os::command("secret-tool").args(["lookup", "xdg:schema", "dev.rune.Credential", "service", crate::os::KEY_SERVICE, "account", account]).output().ok()?
-    } else {
-        return None;
-    };
-    out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten()
 }
 
 // `search.yahoo.com` covers Yahoo's redirect and tracking hosts (`r.`, `rd.`, `news.`), not
@@ -464,6 +430,7 @@ pub async fn pdf_to_text(data: Vec<u8>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::Picks;
 
     #[test]
     fn a_bot_challenge_is_a_refusal() {
@@ -519,7 +486,7 @@ mod tests {
     #[test]
     fn each_keyed_search_names_its_key() {
         assert_eq!(SearchProvider::Keyless.key(), None);
-        assert_eq!(SearchProvider::Serper.key().map(|k| (k.env, k.account)), Some(("SERPER_API_KEY", "serper-api-key")));
+        assert_eq!(SearchProvider::Serper.key().map(|k| (k.env_var(), k.as_str())), Some((Some("SERPER_API_KEY"), "serper")));
         assert_eq!(SearchProvider::Serper.with_key(Some("k".into())), Search::Serper(Some("k".into())));
         assert_eq!(LiveError::NoKey(SearchProvider::Serper.key().unwrap()).to_string(), "no Serper API key (set SERPER_API_KEY or save it in Mirage's Settings)");
         assert_eq!((Search::Serper(Some("k".into())).key(), Search::Brave(None).key(), Search::Keyless.key()), (Some("k"), None, None));
@@ -530,12 +497,28 @@ mod tests {
         assert_eq!(SearchConfigError::Unknown("bing".into()).to_string(), "MIRAGE_SEARCH is \"bing\"; it takes keyless (the default), brave or serper");
         let key = SearchProvider::Brave.key().unwrap();
         assert_eq!(
-            SearchConfigError::NoKey { provider: SearchProvider::Brave, key }.to_string(),
-            format!(
-                "MIRAGE_SEARCH=brave needs a Brave Search API key: set BRAVE_API_KEY or save it in Mirage's Settings ({}, service mirage, account brave-search-api-key), or unset MIRAGE_SEARCH to search without a key",
-                crate::os::KEY_STORE
-            )
+            SearchConfigError::NoKey { provider: SearchProvider::Brave, key, keys: "/home/keys.toml".into() }.to_string(),
+            "MIRAGE_SEARCH=brave needs a Brave Search API key: set BRAVE_API_KEY, or save one in Mirage's Settings (/home/keys.toml), or unset MIRAGE_SEARCH to search without a key"
         );
+    }
+
+    #[test]
+    fn a_keyed_search_takes_the_named_key_then_its_variable_then_the_files_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = crate::keys::path(dir.path());
+        std::fs::write(&file, "[brave.main]\nkey = \"from-file\"\ndefault = true\n[brave.spare]\nkey = \"spare\"\n").unwrap();
+        let open = |picks: &[&str]| Selection::open(dir.path(), Picks::new(picks.iter().map(|p| Picks::parse_one(p).unwrap()).collect()).unwrap()).unwrap();
+        let shell = |name: &str| (name == "BRAVE_API_KEY").then(|| " from-shell ".to_owned());
+        let none = |_: &str| None;
+        let brave = |key: &str| Search::Brave(Some(key.to_owned()));
+        assert_eq!(search_with(SearchProvider::Brave, &open(&["brave=spare"]), shell), Ok((brave("spare"), Some(Source::File("spare".into())))));
+        assert_eq!(search_with(SearchProvider::Brave, &open(&[]), shell), Ok((brave("from-shell"), Some(Source::Environment))));
+        assert_eq!(search_with(SearchProvider::Brave, &open(&[]), none), Ok((brave("from-file"), Some(Source::File("main".into())))));
+        assert_eq!(search_with(SearchProvider::Keyless, &open(&["brave=spare"]), shell), Ok((Search::Keyless, None)), "a search with no key takes none");
+        assert_eq!(search_with(SearchProvider::Serper, &open(&[]), shell), Err(SearchConfigError::NoKey { provider: SearchProvider::Serper, key: Kind::Serper, keys: file.clone() }));
+        std::fs::write(&file, "[brave.a]\nkey = \"1\"\n[brave.b]\nkey = \"2\"\n").unwrap();
+        let unclear = search_with(SearchProvider::Brave, &open(&[]), none).unwrap_err().to_string();
+        assert!(unclear.starts_with("MIRAGE_SEARCH=brave needs a key: 2 Brave Search API keys are saved (a, b) and none is the default"), "{unclear}");
     }
 
     #[test]

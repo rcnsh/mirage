@@ -1,5 +1,5 @@
-//! Settings, in five tabs, saved to `~/.mirage/settings.toml`. Keys go to the platform's credential
-//! store; a client's sign-in stays the client's.
+//! Settings, in five tabs, saved to `~/.mirage/settings.toml`. Keys go to `~/.mirage/keys.toml`;
+//! a client's sign-in stays the client's.
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, Link, RadioGroup, RadioItem, RadioSurface, Switch, TextInput};
@@ -13,7 +13,7 @@ use mirage_core::SearchProvider;
 
 use mirage_model::Provider;
 
-use crate::settings::{EvalSettings, Folders, KeyKind, KeySource, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, search_choice};
+use crate::settings::{EvalSettings, Folders, KeyKind, KeySource, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, key_model, key_placeholder, search_choice};
 use crate::state::State;
 use crate::theme::space;
 use crate::ui;
@@ -81,30 +81,76 @@ pub fn search_in_use(s: &State) -> &'static str {
     search_choice(p).name
 }
 
-/// Where each key was found, never the key itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InUse {
+    Saved(String),
+    Shell,
+}
+
+/// Names only, never a key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyState {
-    sources: [Option<KeySource>; KeyKind::ALL.len()],
+    /// In name order.
+    saved: [Vec<String>; KeyKind::ALL.len()],
+    in_use: [Option<InUse>; KeyKind::ALL.len()],
+    unclear: [Option<String>; KeyKind::ALL.len()],
     pub error: Option<String>,
 }
 
 impl KeyState {
     pub fn of(keys: &Keys) -> KeyState {
-        KeyState { sources: KeyKind::ALL.map(|kind| keys.source(kind)), error: keys.error.clone() }
+        KeyState {
+            saved: KeyKind::ALL.map(|kind| keys.file.of(kind).iter().map(|saved| saved.name.clone()).collect()),
+            in_use: KeyKind::ALL.map(|kind| match keys.source(kind)? {
+                KeySource::File => keys.in_use(kind).map(|name| InUse::Saved(name.to_owned())),
+                KeySource::Env => Some(InUse::Shell),
+            }),
+            unclear: KeyKind::ALL.map(|kind| keys.unclear(kind)),
+            error: keys.error.clone(),
+        }
     }
 
     pub fn with(mut self, kind: KeyKind, source: KeySource) -> KeyState {
-        self.sources[kind.index()] = Some(source);
+        match source {
+            KeySource::File => return self.with_saved(kind, &["main"], Some("main")),
+            KeySource::Env => self.in_use[kind.index()] = Some(InUse::Shell),
+        }
+        self
+    }
+
+    /// This state with `kind`'s keys saved under `names`, and `default` the one in use; with
+    /// several and no default, none is (scenes and tests).
+    pub fn with_saved(mut self, kind: KeyKind, names: &[&str], default: Option<&str>) -> KeyState {
+        self.saved[kind.index()] = names.iter().map(|name| (*name).to_owned()).collect();
+        self.in_use[kind.index()] = default.map(|name| InUse::Saved(name.to_owned()));
+        self.unclear[kind.index()] = (default.is_none() && names.len() > 1).then(|| format!("{} {}s are saved ({}) and none is the default", names.len(), kind.title(), names.join(", ")));
         self
     }
 
     pub fn set(&self, kind: KeyKind) -> bool {
-        self.sources[kind.index()].is_some()
+        self.in_use[kind.index()].is_some()
     }
 
-    /// From the shell's environment, not the credential store, so the screen can't remove it.
+    /// From the shell's environment, not the keys file, so the screen can't remove it.
     pub fn from_env(&self, kind: KeyKind) -> bool {
-        self.sources[kind.index()] == Some(KeySource::Env)
+        self.in_use[kind.index()] == Some(InUse::Shell)
+    }
+
+    pub fn saved(&self, kind: KeyKind) -> &[String] {
+        &self.saved[kind.index()]
+    }
+
+    /// `None` when the key in use is the shell's.
+    pub fn in_use(&self, kind: KeyKind) -> Option<&str> {
+        match &self.in_use[kind.index()] {
+            Some(InUse::Saved(name)) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Why `kind`'s saved keys have no default, when they don't.
+    pub fn unclear(&self, kind: KeyKind) -> Option<&str> {
+        self.unclear[kind.index()].as_deref()
     }
 }
 
@@ -135,7 +181,10 @@ pub struct SettingsScreen {
     pub epochs: TextEdit,
     pub max_connections: TextEdit,
     pub key_edits: [TextEdit; KeyKind::ALL.len()],
+    pub key_names: [TextEdit; KeyKind::ALL.len()],
     pub keys: KeyState,
+    /// `None` in a scene, which shows the default path.
+    pub keys_file: Option<std::path::PathBuf>,
     pub key_message: Option<(KeyKind, Result<String, String>)>,
     pub message: Option<Result<String, String>>,
     pub saving: bool,
@@ -185,6 +234,8 @@ impl SettingsScreen {
             epochs: TextEdit::new(""),
             max_connections: TextEdit::new(""),
             key_edits: KeyKind::ALL.map(|_| TextEdit::new("")),
+            key_names: KeyKind::ALL.map(|_| TextEdit::new("")),
+            keys_file: None,
             keys: KeyState::default(),
             key_message: None,
             message: None,
@@ -303,6 +354,7 @@ impl SettingsScreen {
 pub fn refresh_from(screen: &mut SettingsScreen, b: &Backend) {
     let keys = b.keys();
     screen.keys = KeyState::of(&keys);
+    screen.keys_file = Some(b.keys_path());
     screen.uncredentialed = b.uncredentialed();
     screen.default_folders = Some(Settings::default().folders(b.repo(), b.home()));
     let env = b.env();
@@ -326,9 +378,23 @@ pub fn load(s: &mut State) {
     showing(s);
 }
 
-/// Accounts asks each client again: a sign-in changes in a terminal, where mirage hears nothing
-/// of it.
+/// The tabs that list keys read the keys file again, since it can be edited by hand. Accounts asks
+/// each client again: a sign-in changes in a terminal, where mirage hears nothing of it.
 fn showing(s: &mut State) {
+    if matches!(s.settings.tab, Tab::Accounts | Tab::Web) {
+        s.net(
+            |b| Ok(b.reload_keys()),
+            |s, _, changed| {
+                if changed == Ok(true) {
+                    // Another key can use other models.
+                    crate::ui::model_picker::reload(s);
+                    if let Some(b) = s.backend().cloned() {
+                        refresh_from(&mut s.settings, &b);
+                    }
+                }
+            },
+        );
+    }
     if s.settings.tab == Tab::Accounts {
         clients::ask_sign_ins(s);
     }
@@ -561,36 +627,64 @@ fn key_edit(f: &mut SettingsScreen, kind: KeyKind) -> &mut TextEdit {
     &mut f.key_edits[kind.index()]
 }
 
-fn save_key(s: &mut State, kind: KeyKind, remove: bool) {
-    let edit = key_edit(&mut s.settings, kind);
-    let value = edit.text.trim().to_owned();
-    if !remove && value.is_empty() {
-        s.settings.key_message = Some((kind, Err(format!("paste the {} first", kind.title()))));
+fn key_name(f: &mut SettingsScreen, kind: KeyKind) -> &mut TextEdit {
+    &mut f.key_names[kind.index()]
+}
+
+/// The name a provider's first key gets when none is typed, so one key needs no naming.
+const FIRST_KEY: &str = "main";
+
+/// The fields clear once the key is saved, so a save that fails loses nothing typed.
+fn add_key(s: &mut State, kind: KeyKind) {
+    let f = &s.settings;
+    let key = f.key_edits[kind.index()].text.trim().to_owned();
+    let typed = f.key_names[kind.index()].text.trim().to_owned();
+    let name = if typed.is_empty() && f.keys.saved(kind).is_empty() { FIRST_KEY.to_owned() } else { typed };
+    let wrong = if key.is_empty() { Some(format!("paste the {} first", kind.title())) } else { mirage_core::keys::check_name(&name).err() };
+    if let Some(why) = wrong {
+        s.settings.key_message = Some((kind, Err(why)));
         return;
     }
-    *edit = TextEdit::new("");
+    let saving = name.clone();
     s.net(
-        move |b| b.set_key(kind, (!remove).then_some(value.as_str())),
+        move |b| b.save_key(kind, &saving, &key),
         move |s, _, r| {
-            if kind.model().is_some() && r.is_ok() {
-                // Another key can use other models; a fetch on the old key is dropped when it lands.
-                crate::ui::model_picker::reload(s);
+            if r.is_ok() {
+                *key_edit(&mut s.settings, kind) = TextEdit::new("");
+                *key_name(&mut s.settings, kind) = TextEdit::new("");
             }
-            if let Some(b) = s.backend().cloned() {
-                refresh_from(&mut s.settings, &b);
-            }
-            let r = r.map(|()| {
-                let done = format!("{} {} {}.", kind.title(), if remove { "removed from" } else { "saved in" }, mirage_core::os::KEY_STORE);
-                let chosen = search_choice(s.settings.search);
-                match (KeyKind::for_search(chosen.provider) == Some(kind), s.settings.keys.set(kind)) {
-                    (true, true) => format!("{done} Searches use {} now.", chosen.name),
-                    (true, false) => format!("{done} Searches run without a key until you add one."),
-                    _ => done,
-                }
-            });
-            s.settings.key_message = Some((kind, r));
+            key_changed(s, kind, r.map(|replaced| format!("{} {name} {}.", kind.title(), if replaced { "replaced" } else { "saved" })));
         },
     );
+}
+
+fn remove_key(s: &mut State, kind: KeyKind, name: String) {
+    let removing = name.clone();
+    s.net(move |b| b.remove_key(kind, &removing), move |s, _, r| key_changed(s, kind, r.map(|()| format!("{} {name} removed.", kind.title()))));
+}
+
+fn set_default_key(s: &mut State, kind: KeyKind, name: String) {
+    let picking = name.clone();
+    s.net(move |b| b.set_default_key(kind, &picking), move |s, _, r| key_changed(s, kind, r.map(|()| format!("{} {name} is the default now.", kind.title()))));
+}
+
+fn key_changed(s: &mut State, kind: KeyKind, done: Result<String, String>) {
+    if key_model(kind).is_some() && done.is_ok() {
+        // Another key can use other models; a fetch on the old key is dropped when it lands.
+        crate::ui::model_picker::reload(s);
+    }
+    if let Some(b) = s.backend().cloned() {
+        refresh_from(&mut s.settings, &b);
+    }
+    let done = done.map(|done| {
+        let chosen = search_choice(s.settings.search);
+        match (KeyKind::for_search(chosen.provider) == Some(kind), s.settings.keys.set(kind)) {
+            (true, true) => format!("{done} Searches use {} now.", chosen.name),
+            (true, false) => format!("{done} Searches run without a key until you add one."),
+            _ => done,
+        }
+    });
+    s.settings.key_message = Some((kind, done));
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -869,9 +963,11 @@ fn from_shell(url: &str, shell: bool) -> String {
 const OPENAI_API_URL: &str = "https://api.openai.com/v1";
 
 fn key_status(f: &SettingsScreen, kind: KeyKind) -> String {
-    let set = f.keys.set(kind);
-    match (kind.model(), kind.env_var()) {
+    let (set, saved) = (f.keys.set(kind), f.keys.saved(kind));
+    match (key_model(kind), kind.env_var()) {
+        _ if f.keys.unclear(kind).is_some() => "no default chosen".into(),
         (_, Some(var)) if set && f.keys.from_env(kind) => format!("from {var}"),
+        _ if set && saved.len() > 1 => format!("{} in use", f.keys.in_use(kind).unwrap_or_default()),
         _ if set => "saved".into(),
         (Some(key), _) if f.uncredentialed.iter().any(|(p, _)| *p == key.provider) => "not set · no credentials in your shell either".into(),
         (Some(_), _) => "not set · using your shell's credentials".into(),
@@ -879,41 +975,91 @@ fn key_status(f: &SettingsScreen, kind: KeyKind) -> String {
     }
 }
 
+fn saved_key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind, name: &str) -> El {
+    let slug = kind.as_str();
+    let (in_use, several) = (f.keys.in_use(kind) == Some(name), f.keys.saved(kind).len() > 1);
+    let mut words = row().grow(1.0).shrink().min_w(0.0).gap(space::S).items_center().child(ui::mono(k, name));
+    if in_use {
+        words = words.child(ui::faint(k, if several { "default" } else { "in use" }));
+    }
+    let mut controls = row().gap(space::XS).items_center();
+    if several && !in_use {
+        let pick = name.to_owned();
+        controls = controls.child(
+            Button::new("Set as default").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| set_default_key(s, kind, pick.clone())).build(k).key(format!("settings-{slug}-default-{name}")),
+        );
+    }
+    let gone = name.to_owned();
+    controls =
+        controls.child(Button::new("Remove").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| remove_key(s, kind, gone.clone())).build(k).key(format!("settings-{slug}-remove-{name}")));
+    row().key(format!("settings-{slug}-saved-{name}")).w_full().gap(space::S).items_center().child(words).child(controls)
+}
+
 fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static str>) -> El {
-    let (set, key, from_env) = (f.keys.set(kind), kind.slug(), f.keys.from_env(kind));
-    let edit = &f.key_edits[kind.index()];
+    let (slug, saved) = (kind.as_str(), f.keys.saved(kind));
     let status = key_status(f, kind);
-    let name = if kind.model().is_some() { "API key" } else { kind.title() };
-    let head = col().gap(space::HAIR).child(row().gap(space::S).items_center().child(row_name(k, name)).child(ui::faint(k, status).key(format!("settings-{key}-status"))));
+    let name = if key_model(kind).is_some() { "API key" } else { kind.title() };
+    let head = col().gap(space::HAIR).child(row().gap(space::S).items_center().child(row_name(k, name)).child(ui::faint(k, status).key(format!("settings-{slug}-status"))));
     let head = match note {
         Some(note) => head.child(ui::faint(k, note).wrap()),
         None => head,
     };
-    col().w_full().gap(space::XS).child(head).child(
+    let mut block = col().w_full().gap(space::XS).child(head);
+    if !saved.is_empty() {
+        block = block.child(col().w_full().key(format!("settings-{slug}-saved")).children(saved.iter().map(|name| saved_key_row(f, k, kind, name)).collect::<Vec<_>>()));
+    }
+    let (name_hint, add) = if saved.is_empty() { (FIRST_KEY, "Save key") } else { ("Name", "Add key") };
+    block.child(
         row()
             .w_full()
             .gap(space::S)
             .items_center()
             .child(
+                TextInput::new(&f.key_names[kind.index()])
+                    .label(format!("Name for the {}", kind.title()))
+                    .placeholder(name_hint)
+                    .width(Some(120.0))
+                    .on_edit(move |s: &mut State| key_name(&mut s.settings, kind))
+                    .build(k)
+                    .key(format!("settings-{slug}-name")),
+            )
+            .child(
                 col().grow(1.0).shrink().child(
-                    TextInput::new(edit)
+                    TextInput::new(&f.key_edits[kind.index()])
                         .secure()
                         .label(kind.title())
-                        .placeholder(if set { "Paste a new key to replace it" } else { kind.placeholder() })
+                        .placeholder(key_placeholder(kind))
                         .on_edit(move |s: &mut State| key_edit(&mut s.settings, kind))
                         .build(k)
-                        .key(format!("settings-{key}-key")),
+                        .key(format!("settings-{slug}-key")),
                 ),
             )
-            .child(Button::new("Save key").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| save_key(s, kind, false)).build(k).key(format!("settings-{key}-save")))
-            .child(
-                Button::new("Remove").variant(ButtonVariant::Ghost).disabled(!set || from_env).on_press(move |s: &mut State| save_key(s, kind, true)).build(k).key(format!("settings-{key}-remove")),
-            ),
+            .child(Button::new(add).variant(ButtonVariant::Neutral).on_press(move |s: &mut State| add_key(s, kind)).build(k).key(format!("settings-{slug}-save"))),
     )
 }
 
+fn keys_file_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
+    let shown = match &f.keys_file {
+        None => "~/.mirage/keys.toml".to_owned(),
+        Some(file) => match std::env::home_dir().and_then(|home| file.strip_prefix(home).ok().map(|rest| rest.to_path_buf())) {
+            Some(rest) => format!("~/{}", rest.display()),
+            None => file.display().to_string(),
+        },
+    };
+    let open = Link::new("Open folder")
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if let Some(folder) = s.settings.keys_file.as_deref().and_then(std::path::Path::parent) {
+                let _ = tx.open_path(folder);
+            }
+        })
+        .build(k)
+        .key(format!("settings-{}-folder", kind.as_str()))
+        .min_h(24.0);
+    row().gap(space::S).items_center().child(ui::faint(k, format!("Kept in {shown}, readable by you alone.")).key(format!("settings-{}-file", kind.as_str()))).child(open)
+}
+
 fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static str>) -> El {
-    let mut b = col().w_full().gap(space::S).child(key_row(f, k, kind, note));
+    let mut b = col().w_full().gap(space::S).child(key_row(f, k, kind, note)).child(keys_file_row(f, k, kind));
     if let Some(var) = kind.env_var().filter(|_| f.keys.from_env(kind)) {
         b = b.child(ui::faint(k, format!("Set in your shell. Unset {var} to remove it.")));
     }
@@ -924,14 +1070,17 @@ fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static s
                 let _ = tx.open_url(url);
             })
             .build(k)
-            .key(format!("settings-{}-get-key", kind.slug()))
+            .key(format!("settings-{}-get-key", kind.as_str()))
             .min_h(24.0);
         b = b.child(row().gap(space::S).items_center().child(get).child(ui::faint(k, note)));
     }
-    // One credential store problem covers every key, so on a tab with several key blocks (the
+    if let Some(unclear) = f.keys.unclear(kind) {
+        b = b.child(col().w_full().key(format!("settings-{}-unclear", kind.as_str())).child(ui::warning(k, &format!("{}. Set one as default to use it.", ui::sentence(unclear)))));
+    }
+    // One problem with the file covers every key, so on a tab with several key blocks (the
     // model providers') only the first says it.
-    if let Some(e) = f.keys.error.as_ref().filter(|_| kind.model().is_none_or(|key| key.kind == MODEL_KEYS[0].kind)) {
-        b = b.child(ui::warning(k, e));
+    if let Some(e) = f.keys.error.as_ref().filter(|_| key_model(kind).is_none_or(|key| key.kind == MODEL_KEYS[0].kind)) {
+        b = b.child(col().w_full().key("settings-keys-error").child(ui::warning(k, &format!("{}. No saved key is used, and none can be saved, until the file reads.", ui::sentence(e)))));
     }
     if let Some((_, m)) = f.key_message.as_ref().filter(|(of, _)| *of == kind) {
         b = b.child(match m {
@@ -976,7 +1125,8 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     if let Some(kind) = KeyKind::for_search(f.search) {
         search = search.child(col().w_full().pt(space::M).gap(space::S).child(key_block(f, k, kind, None)));
         if !f.keys.set(kind) {
-            search = search.child(col().w_full().pt(space::S).key(format!("settings-{}-pending", kind.slug())).child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
+            search =
+                search.child(col().w_full().pt(space::S).key(format!("settings-{}-pending", kind.as_str())).child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
         }
     }
     let snapshots =
@@ -1107,7 +1257,7 @@ fn accounts(s: &State, k: &Kit) -> Vec<El> {
     for key in &MODEL_KEYS {
         let mut block = col().w_full().gap(space::S).py(space::M).child(key_block(f, k, key.kind, Some(key.note())));
         if let Some((_, why)) = f.uncredentialed.iter().find(|(p, _)| *p == key.provider) {
-            block = block.child(col().w_full().key(format!("settings-{}-missing", key.slug)).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
+            block = block.child(col().w_full().key(format!("settings-{}-missing", key.kind.as_str())).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
         }
         let mut rows = vec![block];
         rows.extend(Client::ALL.iter().filter(|client| client.provider() == key.provider).map(|client| client_row(s, k, *client)));

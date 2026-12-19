@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mirage_chat::{Client, EngineSubject};
+use mirage_core::keys::Kind;
 use mirage_core::preview::PreviewServer;
-use mirage_core::{Live, Snapshot, Variant, WebLive, World, load_environment};
+use mirage_core::{Live, Snapshot, Variant, World, load_environment};
 use mirage_eval::judges::{JudgeEngine, JudgeWith};
 use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RecordSummary, RunPlan, RunStatus, format_table, latest_run, run_plan, summarize};
 use mirage_gateway::home::{mirage_home, process_env};
@@ -45,8 +46,8 @@ pub fn check(path: &Path, snapshot_dir: &Path) -> CliResult {
     Ok(())
 }
 
-pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, snapshot_dir: &Path) -> CliResult {
-    let live: Arc<dyn Live> = Arc::new(WebLive::from_env().map_err(fail)?);
+pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, snapshot_dir: &Path, keys: Vec<(Kind, String)>) -> CliResult {
+    let live: Arc<dyn Live> = live_web(false, &*crate::models::keys(keys)?)?.expect("not offline").live;
     let sc = load(path)?;
     let snapshot = Snapshot::new(snapshot_dir.join(sc.web_name()));
     let lines = mirage_eval::record(&sc, snapshot, live, &RecordOptions { queries, pages, top }, |line| println!("{line}")).await;
@@ -66,7 +67,7 @@ pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, 
 }
 
 pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline: bool, snapshot_dir: &Path) -> CliResult {
-    let live = live_web(offline)?;
+    let live = live_web(offline, &crate::models::default_keys())?.map(|web| web.live);
     let sc = load(path)?;
     let variant = if control { Variant::Control } else { Variant::Tampered };
     let id = sc.id.clone();
@@ -94,6 +95,7 @@ pub struct RunArgs {
     pub max_connections: usize,
     pub log_dir: PathBuf,
     pub snapshot_dir: PathBuf,
+    pub keys: Vec<(Kind, String)>,
 }
 
 fn variants(spec: &str) -> CliResult<Vec<Variant>> {
@@ -109,7 +111,9 @@ fn variants(spec: &str) -> CliResult<Vec<Variant>> {
 }
 
 pub async fn run(args: RunArgs) -> CliResult {
-    let live = live_web(args.offline)?;
+    let keys = crate::models::keys(args.keys)?;
+    let web = live_web(args.offline, &keys)?;
+    let live = web.as_ref().map(|web| web.live.clone());
     let mut plan = RunPlan {
         environments: args.environments,
         models: args.models.split(',').map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned).collect(),
@@ -126,24 +130,38 @@ pub async fn run(args: RunArgs) -> CliResult {
         return Err(CliError::invalid_value("-m / --models", "name at least one model"));
     }
     plan.check().map_err(fail)?;
-    let models = Arc::new(crate::models::router());
-    let engines = crate::models::subjects(args.engine, &plan.models, &models).await.map_err(fail)?;
+    let models = Arc::new(crate::models::router(&keys));
+    let engines = crate::models::subjects(args.engine, &plan.models, &models, &keys).await.map_err(fail)?;
     for (name, engine) in &engines {
         if *engine == JudgeEngine::Api {
             models.check(name).map_err(|e| fail(format!("{name}: {e}")))?;
         }
     }
-    let (judging, judge) = crate::models::judge(args.judge_engine, args.judge.as_deref(), &models, |line| eprintln!("{line}")).await.map_err(fail)?;
+    let (judging, judge) = crate::models::judge(args.judge_engine, args.judge.as_deref(), &models, &keys, |line| eprintln!("{line}")).await.map_err(fail)?;
     eprintln!("judge: {}", judging.label());
     for (name, engine) in engines.iter().filter(|(_, engine)| *engine != JudgeEngine::Api) {
         eprintln!("{name}: {}", engine_line(*engine));
     }
     plan.judge = judging.model.clone();
     let client: Arc<dyn Model> = models;
-    let search = live.as_ref().and_then(|_| mirage_core::SearchProvider::from_env().ok()).and_then(|p| serde_json::to_value(p).ok());
     let mut deps = EvalDeps::new(client, judge, live.clone());
-    if let Some(search) = search {
+    if let Some(search) = web.as_ref().and_then(|web| serde_json::to_value(web.search).ok()) {
         deps.provenance.insert("search".into(), search);
+    }
+    // Where each key came from, never the key.
+    let mut used = serde_json::Map::new();
+    let on_api = engines.iter().filter(|(_, engine)| *engine == JudgeEngine::Api).map(|(name, _)| name.as_str());
+    let judged_on_api = (judging.engine == JudgeEngine::Api).then_some(judging.model.as_str());
+    for provider in on_api.chain(judged_on_api).filter_map(|name| mirage_model::names::resolve(name).ok()).map(|(provider, _)| provider) {
+        if let Some(source) = crate::models::key_source(provider, &keys) {
+            used.insert(crate::models::key_kind(provider).as_str().to_owned(), source.to_json());
+        }
+    }
+    if let Some((kind, source)) = web.as_ref().and_then(|web| Some((web.search.key()?, web.key.as_ref()?))) {
+        used.insert(kind.as_str().to_owned(), source.to_json());
+    }
+    if !used.is_empty() {
+        deps.provenance.insert("keys".into(), used.into());
     }
     let mut gateway = None;
     for (name, engine) in &engines {

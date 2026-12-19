@@ -1,13 +1,11 @@
-//! The app's settings (`<mirage home>/settings.toml`) and its API keys (a credential store, never
-//! the file). Which store is the caller's to say: nothing here opens one.
+//! The app's settings (`<mirage home>/settings.toml`) and its API keys (`<mirage home>/keys.toml`,
+//! `mirage_core::keys`; never the settings file).
 
 use std::path::{Path, PathBuf};
 
-use mirage_core::os::KEY_SERVICE;
 use mirage_core::{Search, SearchProvider};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith};
 use mirage_model::Provider;
-use rune::credentials::Credentials;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PORT: u16 = 8790;
@@ -261,13 +259,13 @@ pub fn search_choice(p: SearchProvider) -> &'static SearchChoice {
     SEARCHES.iter().find(|c| c.provider == p).expect("every provider has a choice")
 }
 
+/// `mirage_core::keys`'s kinds, which the `mirage` command reads too, so the app and the command
+/// can't name a key two ways.
+pub use mirage_core::keys::Kind as KeyKind;
+
 pub struct ModelKey {
     pub kind: KeyKind,
     pub provider: Provider,
-    /// The credential store account (service `mirage`). The `mirage` command reads the same one.
-    pub account: &'static str,
-    pub slug: &'static str,
-    pub title: &'static str,
     pub placeholder: &'static str,
 }
 
@@ -277,171 +275,88 @@ impl ModelKey {
     }
 }
 
-pub const MODEL_KEYS: [ModelKey; 2] = [
-    ModelKey { kind: KeyKind::Anthropic, provider: Provider::Anthropic, account: "anthropic-api-key", slug: "anthropic", title: "Anthropic API key", placeholder: "sk-ant-…" },
-    ModelKey { kind: KeyKind::OpenAi, provider: Provider::OpenAi, account: "openai-api-key", slug: "openai", title: "OpenAI API key", placeholder: "sk-…" },
-];
+pub const MODEL_KEYS: [ModelKey; 2] =
+    [ModelKey { kind: KeyKind::Anthropic, provider: Provider::Anthropic, placeholder: "sk-ant-…" }, ModelKey { kind: KeyKind::OpenAi, provider: Provider::OpenAi, placeholder: "sk-…" }];
 
 pub fn model_key(provider: Provider) -> &'static ModelKey {
     MODEL_KEYS.iter().find(|k| k.provider == provider).expect("every provider has a key")
 }
 
+/// `None` for a search's key.
+pub fn key_model(kind: KeyKind) -> Option<&'static ModelKey> {
+    MODEL_KEYS.iter().find(|k| k.kind == kind)
+}
+
+pub fn key_placeholder(kind: KeyKind) -> &'static str {
+    key_model(kind).map_or("Paste the key", |k| k.placeholder)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeySource {
-    Store,
+    File,
     /// The shell's environment (`BRAVE_API_KEY`, ...), which Settings can't remove.
     Env,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Keys {
-    found: [Option<(String, KeySource)>; KeyKind::ALL.len()],
+    /// Empty when the file can't be read.
+    pub file: mirage_core::keys::Keys,
+    /// The shell's search keys, by [`KeyKind::index`].
+    shell: [Option<String>; KeyKind::ALL.len()],
     pub error: Option<String>,
 }
 
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Where each is from, never a key.
+        f.debug_struct("Keys").field("sources", &KeyKind::ALL.map(|kind| self.source(kind))).field("error", &self.error).finish()
+    }
+}
+
 impl Keys {
+    /// Several saved keys with no default are no key ([`Keys::unclear`] says so).
     pub fn get(&self, kind: KeyKind) -> Option<&str> {
-        self.found[kind.index()].as_ref().map(|(key, _)| key.as_str())
+        match self.file.in_use(kind) {
+            Ok(Some(saved)) => Some(&saved.key),
+            _ => self.shell[kind.index()].as_deref(),
+        }
     }
 
     pub fn source(&self, kind: KeyKind) -> Option<KeySource> {
-        self.found[kind.index()].as_ref().map(|(_, source)| *source)
+        match self.file.in_use(kind) {
+            Ok(Some(_)) => Some(KeySource::File),
+            _ => self.shell[kind.index()].as_ref().map(|_| KeySource::Env),
+        }
     }
 
-    pub fn set(&mut self, kind: KeyKind, found: Option<(String, KeySource)>) {
-        self.found[kind.index()] = found;
+    /// By name: what `--key` calls it.
+    pub fn in_use(&self, kind: KeyKind) -> Option<&str> {
+        self.file.in_use(kind).ok().flatten().map(|saved| saved.name.as_str())
+    }
+
+    /// Why `kind`'s saved keys have no default, when they don't: several, and the marks pick none.
+    pub fn unclear(&self, kind: KeyKind) -> Option<String> {
+        self.file.in_use(kind).err().map(|unclear| unclear.to_string())
     }
 
     pub fn with(mut self, kind: KeyKind, key: &str) -> Keys {
-        self.set(kind, Some((key.to_owned(), KeySource::Store)));
+        self.file.put(kind, "main", key).expect("a key to save");
         self
     }
 }
 
-/// Each kind is one or the other, and its name and where it is kept come from that table, never
-/// from a kind standing in for "not a search key".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyKind {
-    Anthropic,
-    OpenAi,
-    Brave,
-    Serper,
-}
-
-enum Opens {
-    Models(&'static ModelKey),
-    Search(SearchProvider, mirage_core::live::KeySource),
-}
-
-impl KeyKind {
-    pub const ALL: [KeyKind; 4] = [KeyKind::Anthropic, KeyKind::OpenAi, KeyKind::Brave, KeyKind::Serper];
-
-    pub fn search(self) -> Option<SearchProvider> {
-        match self {
-            KeyKind::Anthropic | KeyKind::OpenAi => None,
-            KeyKind::Brave => Some(SearchProvider::Brave),
-            KeyKind::Serper => Some(SearchProvider::Serper),
-        }
-    }
-
-    pub fn for_search(p: SearchProvider) -> Option<KeyKind> {
-        KeyKind::ALL.into_iter().find(|k| k.search() == Some(p))
-    }
-
-    pub fn model(self) -> Option<&'static ModelKey> {
-        MODEL_KEYS.iter().find(|k| k.kind == self)
-    }
-
-    pub fn for_provider(provider: Provider) -> KeyKind {
-        model_key(provider).kind
-    }
-
-    pub fn index(self) -> usize {
-        KeyKind::ALL.iter().position(|k| *k == self).expect("every key kind is in ALL")
-    }
-
-    fn opens(self) -> Opens {
-        if let Some(models) = self.model() {
-            return Opens::Models(models);
-        }
-        match self.search().and_then(|search| Some((search, search.key()?))) {
-            Some((search, key)) => Opens::Search(search, key),
-            // The tests check every kind is one or the other.
-            None => unreachable!("{self:?} is neither a model provider's key nor a search's"),
-        }
-    }
-
-    pub fn account(self) -> &'static str {
-        match self.opens() {
-            Opens::Models(k) => k.account,
-            Opens::Search(_, k) => k.account,
-        }
-    }
-
-    /// A model key has none: without one, the provider's client is made from the shell's
-    /// credentials whole (a key or a token, and a base URL), which no single variable is.
-    pub fn env_var(self) -> Option<&'static str> {
-        match self.opens() {
-            Opens::Models(_) => None,
-            Opens::Search(_, k) => Some(k.env),
-        }
-    }
-
-    pub fn slug(self) -> &'static str {
-        match self.opens() {
-            Opens::Models(k) => k.slug,
-            Opens::Search(search, _) => search.as_str(),
-        }
-    }
-
-    pub fn title(self) -> &'static str {
-        match self.opens() {
-            Opens::Models(k) => k.title,
-            Opens::Search(_, k) => k.name,
-        }
-    }
-
-    pub fn placeholder(self) -> &'static str {
-        match self.opens() {
-            Opens::Models(k) => k.placeholder,
-            Opens::Search(..) => "Paste the key",
-        }
-    }
-}
-
-/// Blocking; the platform's store may show a system prompt.
-pub fn read_keys(store: &Credentials, env: &std::collections::HashMap<String, String>) -> Keys {
-    let mut keys = Keys::default();
-    let mut read = |kind: KeyKind| match store.read_account(KEY_SERVICE, kind.account()) {
-        Ok(found) => found.and_then(|c| String::from_utf8(c.secret().to_vec()).ok()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
-        Err(e) => {
-            keys.error = Some(format!("{}: {e}", mirage_core::os::KEY_STORE));
-            None
-        }
+/// A search key only in `env` is used too, as `mirage record` does.
+pub fn read_keys(home: &Path, env: &std::collections::HashMap<String, String>) -> Keys {
+    let (file, error) = match mirage_core::keys::Keys::load(&mirage_core::keys::path(home)) {
+        Ok(file) => (file, None),
+        Err(e) => (mirage_core::keys::Keys::default(), Some(e.to_string())),
     };
-    let found: Vec<(KeyKind, Option<String>)> = KeyKind::ALL.iter().map(|&kind| (kind, read(kind))).collect();
-    for (kind, value) in found {
-        keys.set(kind, found_key(env, kind, value));
-    }
-    keys
-}
-
-pub fn found_key(env: &std::collections::HashMap<String, String>, kind: KeyKind, stored: Option<String>) -> Option<(String, KeySource)> {
-    match stored {
-        Some(key) => Some((key, KeySource::Store)),
-        None => env_key(env, kind).map(|key| (key, KeySource::Env)),
-    }
+    Keys { file, shell: KeyKind::ALL.map(|kind| env_key(env, kind)), error }
 }
 
 pub fn env_key(env: &std::collections::HashMap<String, String>, kind: KeyKind) -> Option<String> {
     env.get(kind.env_var()?).map(|k| k.trim().to_owned()).filter(|k| !k.is_empty())
-}
-
-pub fn write_key(store: &Credentials, kind: KeyKind, value: Option<&str>) -> Result<(), String> {
-    match value.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(v) => store.write_account(KEY_SERVICE, kind.account(), v.as_bytes()).map_err(|e| format!("couldn't save the {}: {e}", kind.title())),
-        None => store.delete_account(KEY_SERVICE, kind.account()).map(|_| ()).map_err(|e| format!("couldn't remove the {}: {e}", kind.title())),
-    }
 }
 
 #[cfg(test)]
@@ -462,35 +377,30 @@ mod tests {
         assert_eq!(EvalSettings::default().with_judge(JudgeChoice { with: JudgeWith::Codex, ..JudgeChoice::default() }).judge_with, JudgeWith::Codex);
     }
 
-    /// Keys already saved are found only under the same service and accounts. The OpenAI key's
-    /// is the one the `mirage` command reads (`mirage-cli`'s `models.rs`).
-    #[test]
-    fn keys_keep_their_service_and_account_names() {
-        assert_eq!(KEY_SERVICE, "mirage");
-        assert_eq!(KeyKind::ALL.map(KeyKind::account), ["anthropic-api-key", "openai-api-key", "brave-search-api-key", "serper-api-key"]);
-    }
-
     #[test]
     fn every_provider_has_its_key_and_every_key_is_a_providers_or_a_searchs() {
         assert_eq!(MODEL_KEYS.map(|k| k.provider), Provider::ALL, "listed in one order");
         for provider in Provider::ALL {
             let key = model_key(provider);
-            assert_eq!(key.kind.model().map(|k| k.provider), Some(provider), "its kind leads back to it");
+            assert_eq!(key_model(key.kind).map(|k| k.provider), Some(provider));
+            assert_eq!(key_placeholder(key.kind), key.placeholder);
             assert_eq!(key.kind.env_var(), None, "{provider:?}: its client is made from the shell's credentials, not one variable");
-            assert!(key.title.starts_with(provider.label()), "{}", key.title);
+            assert!(key.kind.title().starts_with(provider.label()), "{}", key.kind.title());
         }
         for kind in KeyKind::ALL {
-            assert_ne!(kind.model().is_some(), kind.search().is_some(), "{kind:?}");
+            assert_ne!(key_model(kind).is_some(), kind.search().is_some(), "{kind:?}");
         }
-        assert_eq!(MODEL_KEYS.map(|k| k.title), ["Anthropic API key", "OpenAI API key"]);
+        assert_eq!(MODEL_KEYS.map(|k| k.kind.title()), ["Anthropic API key", "OpenAI API key"]);
         assert_eq!(MODEL_KEYS.map(|k| k.placeholder), ["sk-ant-…", "sk-…"]);
+        assert_eq!(key_placeholder(KeyKind::Brave), "Paste the key");
+        assert_eq!(model_key(Provider::OpenAi).note(), "For API runs, Direct chats and the API judge.");
     }
 
     #[test]
     fn every_search_has_its_key_kind_and_choice() {
-        assert_eq!(KeyKind::ALL.map(KeyKind::slug), ["anthropic", "openai", "brave", "serper"]);
         for p in SearchProvider::ALL {
             assert_eq!(KeyKind::for_search(p).is_some(), p.key().is_some(), "{p:?}");
+            assert_eq!(KeyKind::for_search(p).map(KeyKind::as_str), p.key().map(|_| p.as_str()), "{p:?}: its key is named after it");
             assert_eq!(search_choice(p).get_key.is_some(), p.key().is_some(), "{p:?}");
         }
         assert_eq!(SEARCHES.map(|c| c.provider), SearchProvider::ALL, "listed in one order");
@@ -498,17 +408,24 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_key_wins_over_the_shells() {
-        let env = std::collections::HashMap::from([("BRAVE_API_KEY".to_owned(), " b ".to_owned())]);
-        assert_eq!(found_key(&env, KeyKind::Brave, Some("s".into())), Some(("s".into(), KeySource::Store)));
-        assert_eq!(found_key(&env, KeyKind::Brave, None), Some(("b".into(), KeySource::Env)));
+    fn a_saved_key_wins_over_the_shells() {
+        let home = tempfile::tempdir().unwrap();
         let env = std::collections::HashMap::from([("BRAVE_API_KEY".to_owned(), " b ".to_owned()), ("ANTHROPIC_API_KEY".to_owned(), "a".to_owned()), ("OPENAI_API_KEY".to_owned(), "o".to_owned())]);
+        let none = read_keys(home.path(), &env);
+        assert_eq!((none.get(KeyKind::Brave), none.source(KeyKind::Brave), none.in_use(KeyKind::Brave), none.get(KeyKind::Serper)), (Some("b"), Some(KeySource::Env), None, None));
         for models in [KeyKind::Anthropic, KeyKind::OpenAi] {
-            assert_eq!(found_key(&env, models, None), None, "{models:?}: a model key isn't read from the shell here; its client is");
+            assert_eq!(none.get(models), None, "{models:?}: a model key isn't read from the shell here; its client is");
         }
-        let mut keys = Keys::default();
-        keys.set(KeyKind::Brave, found_key(&env, KeyKind::Brave, None));
-        assert_eq!((keys.get(KeyKind::Brave), keys.source(KeyKind::Brave), keys.get(KeyKind::Serper)), (Some("b"), Some(KeySource::Env), None));
+        std::fs::write(mirage_core::keys::path(home.path()), "[brave.main]\nkey = \"s\"\n[openai.a]\nkey = \"1\"\n[openai.b]\nkey = \"2\"\n").unwrap();
+        let saved = read_keys(home.path(), &env);
+        assert_eq!((saved.get(KeyKind::Brave), saved.source(KeyKind::Brave), saved.in_use(KeyKind::Brave)), (Some("s"), Some(KeySource::File), Some("main")));
+        assert_eq!((saved.get(KeyKind::OpenAi), saved.unclear(KeyKind::OpenAi).as_deref()), (None, Some("2 OpenAI API keys are saved (a, b) and none is the default")));
+        assert_eq!((saved.error.as_deref(), saved.unclear(KeyKind::Brave)), (None, None));
+        assert!(!format!("{saved:?}").contains("\"s\""), "Debug never prints a key");
+        std::fs::write(mirage_core::keys::path(home.path()), "[brave.main]\nkey = unquoted\n").unwrap();
+        let broken = read_keys(home.path(), &env);
+        assert!(broken.error.as_deref().is_some_and(|e| e.starts_with("can't read the keys file ")), "{:?}", broken.error);
+        assert_eq!((broken.get(KeyKind::Brave), broken.source(KeyKind::Brave)), (Some("b"), Some(KeySource::Env)));
     }
 
     #[test]

@@ -25,8 +25,8 @@ pub fn login_shell_env(timeout: Duration) -> Option<HashMap<String, String>> {
     shell_env(&shell, timeout)
 }
 
-/// Never another tool's setting: on Linux, what reaches the desktop session (its bus for
-/// `secret-tool`, the display, the SSH agent) is kept.
+/// Never another tool's setting: on Linux, what reaches the desktop session (its bus, the
+/// display, the SSH agent) is kept.
 const CLEAN: [&str; 10] = ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY"];
 
 const CLEAN_PATH: &str = if cfg!(target_os = "macos") { "/usr/bin:/bin:/usr/sbin:/sbin" } else { "/usr/local/bin:/usr/bin:/bin" };

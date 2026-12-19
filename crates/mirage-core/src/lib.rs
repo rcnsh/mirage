@@ -7,8 +7,10 @@
 pub mod dates;
 pub mod edit;
 pub mod environment;
+pub mod home;
 mod html;
 pub mod keyless;
+pub mod keys;
 pub mod library;
 pub mod live;
 mod markdown;

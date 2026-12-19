@@ -83,25 +83,28 @@ impl Engine for Lazy {
 pub struct ChatOptions {
     pub snapshot_dir: PathBuf,
     pub offline: bool,
+    pub keys: Vec<(mirage_core::keys::Kind, String)>,
 }
 
 pub struct Chats {
     service: ChatService,
     model: Arc<Router>,
+    keys: Arc<mirage_core::keys::Selection>,
     gateway: Arc<LazyGateway>,
 }
 
 impl Chats {
     /// Open the chats. Call inside the tokio runtime the turns will run on.
-    pub fn open(options: &ChatOptions) -> CliResult<Chats> {
+    pub fn open(options: ChatOptions) -> CliResult<Chats> {
         let home = mirage_home(&process_env());
-        let live = live_web(options.offline)?;
-        let model = Arc::new(crate::models::router());
+        let keys = crate::models::keys(options.keys)?;
+        let live = live_web(options.offline, &keys)?.map(|web| web.live);
+        let model = Arc::new(crate::models::router(&keys));
         let gateway = Arc::new(LazyGateway { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), handle: Mutex::new(None) });
         let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone())))];
         engines.extend(Client::ALL.map(|client| Lazy::on(client, &gateway)));
         let service = ChatService::new(ServiceConfig { store: ChatStore::in_home(&home), snapshot_dir: options.snapshot_dir.clone(), live }, engines);
-        Ok(Chats { service, model, gateway })
+        Ok(Chats { service, model, keys, gateway })
     }
 
     pub async fn close(&self) {
@@ -346,7 +349,8 @@ pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, engine: J
     let judged = match judge {
         Some("none") => None,
         named => {
-            let judged = crate::models::judge(engine, named, &chats.model, |line| eprintln!("{line}")).await.map_err(|why| fail(format!("{why} (--judge none exports without judging)")))?;
+            let judged =
+                crate::models::judge(engine, named, &chats.model, &chats.keys, |line| eprintln!("{line}")).await.map_err(|why| fail(format!("{why} (--judge none exports without judging)")))?;
             eprintln!("judge: {}", judged.0.label());
             Some(judged)
         }

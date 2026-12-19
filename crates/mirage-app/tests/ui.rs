@@ -542,13 +542,13 @@ fn each_provider_has_its_key_and_says_when_it_has_no_credentials() {
     let status = |rt: &Runtime<State>, slug: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&format!("settings-{slug}-status"))).and_then(|e| e.text).unwrap_or_default();
     let rt = scene("settings-accounts", false);
     for key in &MODEL_KEYS {
-        for part in ["key", "save", "remove"] {
-            assert!(rt.find(&format!("settings-{}-{part}", key.slug)).is_some(), "{} {part}", key.title);
+        for part in ["name", "key", "save", "file", "folder"] {
+            assert!(rt.find(&format!("settings-{}-{part}", key.kind.as_str())).is_some(), "{} {part}", key.kind.title());
         }
-        assert!(texts(&rt).iter().filter(|t| *t == key.note()).count() == MODEL_KEYS.len(), "what {} is for", key.title);
-        assert!(rt.find(&format!("settings-{}-missing", key.slug)).is_none(), "both providers can be called in the scene");
+        assert!(texts(&rt).iter().filter(|t| *t == key.note()).count() == MODEL_KEYS.len(), "what {} is for", key.kind.title());
+        assert!(rt.find(&format!("settings-{}-missing", key.kind.as_str())).is_none(), "both providers can be called in the scene");
     }
-    assert_eq!((status(&rt, "anthropic"), status(&rt, "openai")), ("not set · using your shell's credentials".to_owned(), "saved".to_owned()));
+    assert_eq!((status(&rt, "anthropic"), status(&rt, "openai")), ("not set · using your shell's credentials".to_owned(), "work in use".to_owned()));
 
     const WHY: &str = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts";
     let rt = scene_with("settings-accounts", (1280.0, 800.0), |s| {
@@ -556,9 +556,39 @@ fn each_provider_has_its_key_and_says_when_it_has_no_credentials() {
         s.settings.uncredentialed = vec![(Provider::OpenAi, WHY.to_owned())];
     });
     assert_eq!(status(&rt, "openai"), "not set · no credentials in your shell either");
-    assert!(rt.find(&format!("settings-{}-missing", model_key(Provider::OpenAi).slug)).is_some());
-    assert!(rt.find(&format!("settings-{}-missing", model_key(Provider::Anthropic).slug)).is_none(), "the other provider is as it was");
+    assert!(rt.find(&format!("settings-{}-missing", model_key(Provider::OpenAi).kind.as_str())).is_some());
+    assert!(rt.find(&format!("settings-{}-missing", model_key(Provider::Anthropic).kind.as_str())).is_none(), "the other provider is as it was");
     assert!(texts(&rt).iter().any(|t| t == "No OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts."), "{:?}", texts(&rt));
+}
+
+#[test]
+fn a_providers_saved_keys_are_listed_by_name_with_the_one_in_use_marked() {
+    let status = |rt: &Runtime<State>, slug: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&format!("settings-{slug}-status"))).and_then(|e| e.text).unwrap_or_default();
+    let label = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.label.or(e.text)).unwrap_or_default();
+    let tall = (1280.0, 1400.0);
+    let one = scene_with("settings-accounts", tall, |s| s.settings.keys = KeyState::default().with(KeyKind::OpenAi, KeySource::File));
+    assert_eq!(status(&one, "openai"), "saved");
+    assert!(one.find("settings-openai-saved-main").is_some() && one.find("settings-openai-remove-main").is_some());
+    assert!(one.find("settings-openai-default-main").is_none(), "an only key is the one in use");
+    assert!(one.find("settings-anthropic-saved").is_none(), "no list where nothing is saved");
+    assert_eq!((label(&one, "settings-anthropic-save"), label(&one, "settings-openai-save")), ("Save key".to_owned(), "Add key".to_owned()));
+
+    let two = scene_with("settings-accounts", tall, |s| s.settings.keys = KeyState::default().with_saved(KeyKind::Anthropic, &["personal", "work"], Some("work")));
+    assert_eq!(status(&two, "anthropic"), "work in use");
+    for name in ["personal", "work"] {
+        assert!(two.find(&format!("settings-anthropic-saved-{name}")).is_some() && two.find(&format!("settings-anthropic-remove-{name}")).is_some(), "{name}");
+    }
+    assert!(two.find("settings-anthropic-default-personal").is_some() && two.find("settings-anthropic-default-work").is_none());
+    assert!(two.find("settings-anthropic-unclear").is_none());
+
+    let unclear = scene_with("settings-accounts", tall, |s| s.settings.keys = KeyState::default().with_saved(KeyKind::Anthropic, &["personal", "work"], None));
+    assert_eq!(status(&unclear, "anthropic"), "no default chosen");
+    assert!(unclear.find("settings-anthropic-unclear").is_some());
+    assert!(unclear.find("settings-anthropic-default-personal").is_some() && unclear.find("settings-anthropic-default-work").is_some(), "either can be chosen");
+    assert!(unclear.elements().iter().any(|e| e.text.as_deref() == Some("2 Anthropic API keys are saved (personal, work) and none is the default. Set one as default to use it.")));
+
+    let broken = scene_with("settings-accounts", tall, |s| s.settings.keys.error = Some("can't read the keys file /home/me/.mirage/keys.toml: line 2 isn't TOML (invalid string)".into()));
+    assert_eq!(broken.elements().iter().filter(|e| e.key.as_deref() == Some("settings-keys-error")).count(), 1, "one problem with the file is said once");
 }
 
 /// The OpenAI upstream is a switch of its own on the Gateway tab, as the Anthropic one is:
@@ -632,7 +662,7 @@ fn about_names_the_search_in_use() {
     assert!(shows(&rt, "Yahoo"), "Google is chosen but has no key, so Yahoo answers");
     let rt = scene_with("about", (1280.0, 800.0), |s| {
         serper(s);
-        s.settings.keys = KeyState::default().with(KeyKind::Serper, KeySource::Store);
+        s.settings.keys = KeyState::default().with(KeyKind::Serper, KeySource::File);
     });
     assert!(shows(&rt, "Google (via Serper)"));
     assert!(rt.find("brave-attribution").is_some(), "the Brave credit stays");
@@ -652,7 +682,7 @@ fn brave_search_asks_for_its_key_under_the_choice_and_stays_keyless_until_then()
     assert!(rt.find("settings-brave-key").is_some(), "the key field opens under the choice");
     assert!(rt.find("settings-brave-pending").is_some(), "and says search stays keyless until the key is saved");
     assert!(rt.find("settings-brave-get-key").is_some(), "with a link to get one");
-    let rt = scene_with("settings-brave", tall, |s| s.settings.keys = KeyState::default().with(KeyKind::Brave, KeySource::Store));
+    let rt = scene_with("settings-brave", tall, |s| s.settings.keys = KeyState::default().with(KeyKind::Brave, KeySource::File));
     assert!(rt.find("settings-brave-key").is_some());
     assert!(rt.find("settings-brave-pending").is_none());
     assert!(rt.find("settings-brave-get-key").is_none(), "no need for the link once there's a key");

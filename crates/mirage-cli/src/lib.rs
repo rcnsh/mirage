@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use mirage_core::Variant;
+use mirage_core::keys::Kind;
 use mirage_eval::judges::JudgeWith;
 use mirage_gateway::clientenv::Format;
 
@@ -143,6 +144,11 @@ enum Command {
         /// How many result pages to record per query.
         #[arg(long, default_value_t = 3)]
         top: usize,
+        /// A saved key to use, by its name in the keys file (~/.mirage/keys.toml, which the app's Settings writes):
+        /// PROVIDER=NAME, the provider one of anthropic, openai, brave, serper (repeatable, one per provider). It
+        /// wins over the environment's variables. Without it a provider uses the environment's, else the file's default.
+        #[arg(long = "key", value_name = "PROVIDER=NAME", value_parser = models::key_pick)]
+        keys: Vec<(Kind, String)>,
         #[arg(long, default_value = "snapshots")]
         snapshot_dir: PathBuf,
     },
@@ -170,8 +176,8 @@ enum Command {
         #[arg(required = true, value_parser = existing_path)]
         environments: Vec<PathBuf>,
         /// Comma-separated: Claude models (opus-5-5, anthropic/claude-haiku-5-5) and OpenAI models
-        /// (gpt-6-luna, openai/gpt-6-luna). On the API each provider needs its key: ANTHROPIC_API_KEY,
-        /// OPENAI_API_KEY.
+        /// (gpt-6-luna, openai/gpt-6-luna). On the API each provider needs its key: ANTHROPIC_API_KEY or
+        /// OPENAI_API_KEY, or one saved in the keys file (--key).
         #[arg(short = 'm', long, default_value = "sonnet-5-5")]
         models: String,
         /// What answers each sample: api (mirage's tools on the model's API, on a key), claude-code or codex (one
@@ -199,6 +205,11 @@ enum Command {
         offline: bool,
         #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u64).range(1..))]
         max_connections: u64,
+        /// A saved key to use, by its name in the keys file (~/.mirage/keys.toml, which the app's Settings writes):
+        /// PROVIDER=NAME, the provider one of anthropic, openai, brave, serper (repeatable, one per provider). It
+        /// wins over the environment's variables. Without it a provider uses the environment's, else the file's default.
+        #[arg(long = "key", value_name = "PROVIDER=NAME", value_parser = models::key_pick)]
+        keys: Vec<(Kind, String)>,
         #[arg(long, default_value = "logs")]
         log_dir: PathBuf,
         #[arg(long, default_value = "snapshots")]
@@ -358,6 +369,12 @@ enum Command {
         /// Fail queries and pages the snapshot lacks instead of recording them.
         #[arg(long)]
         offline: bool,
+        /// A saved key to use, by its name in the keys file (~/.mirage/keys.toml, which the app's Settings writes):
+        /// PROVIDER=NAME, the provider one of anthropic, openai, brave, serper (repeatable, one per provider). It
+        /// wins over the environment's variables. Without it a provider uses the environment's, else the file's default.
+        /// It goes before the subcommand, like the options above.
+        #[arg(long = "key", value_name = "PROVIDER=NAME", value_parser = models::key_pick)]
+        keys: Vec<(Kind, String)>,
         #[command(subcommand)]
         command: ChatCommand,
     },
@@ -505,11 +522,11 @@ async fn dispatch(command: Command) -> CliResult {
     match command {
         Command::New { name, base } => eval::new(&name, &base),
         Command::Check { environment, snapshot_dir } => eval::check(&environment, &snapshot_dir),
-        Command::Record { environment, queries, pages: _, no_pages, top, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir).await,
+        Command::Record { environment, queries, pages: _, no_pages, top, keys, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir, keys).await,
         Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
-        Command::Run { environments, models, engine, epochs, variants, judge, judge_engine, offline, max_connections, log_dir, snapshot_dir } => {
+        Command::Run { environments, models, engine, epochs, variants, judge, judge_engine, offline, max_connections, keys, log_dir, snapshot_dir } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
-            eval::run(eval::RunArgs { environments, models, engine, epochs, variants, judge, judge_engine, offline, max_connections, log_dir, snapshot_dir }).await
+            eval::run(eval::RunArgs { environments, models, engine, epochs, variants, judge, judge_engine, offline, max_connections, log_dir, snapshot_dir, keys }).await
         }
         Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,
@@ -566,10 +583,10 @@ async fn dispatch(command: Command) -> CliResult {
                 GatewayCommand::Status => gateway::status(&url).await,
             }
         }
-        Command::Chat { snapshot_dir, offline, command } => {
+        Command::Chat { snapshot_dir, offline, keys, command } => {
             // Only a turn reads the web: list, show, rm and export read files, and a `MIRAGE_SEARCH` that can't work shouldn't stop them.
             let offline = offline || !matches!(command, ChatCommand::New { .. } | ChatCommand::Send { .. } | ChatCommand::Regenerate { .. });
-            let chats = chat::Chats::open(&chat::ChatOptions { snapshot_dir, offline })?;
+            let chats = chat::Chats::open(chat::ChatOptions { snapshot_dir, offline, keys })?;
             let result = match command {
                 ChatCommand::New { environment, model, engine, web, system, client_prompt, title } => {
                     let engine = match engine {
