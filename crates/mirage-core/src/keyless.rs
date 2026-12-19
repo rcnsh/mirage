@@ -19,14 +19,17 @@ use crate::html::{self, Document, NodeId, Selector};
 use crate::live::{LiveError, MAX_RESULTS, clean_hit, usable};
 use crate::store::SearchHit;
 
+/// The most results pages one query reads.
+const PAGES: usize = 3;
+
 struct Engine {
     name: &'static str,
-    /// The results page URL for a query, and for its second page given how many results the
-    /// first listed, which holds the results after those.
+    /// The results page URL for a query, and for a later page given how many results the
+    /// pages before it listed, which holds the results after those.
     url: fn(&str) -> String,
     next: fn(&str, usize) -> String,
     /// The hits on a results page, in order (unfiltered: [`results`] applies [`usable`] and the
-    /// cap, and counts them first, for the second page's offset).
+    /// cap, and counts them first, for the next page's offset).
     parse: fn(&str) -> Vec<SearchHit>,
 }
 
@@ -81,16 +84,26 @@ impl Keyless {
         Err(last.unwrap_or(LiveError::Refused { engine: "every engine", detail: "none configured".into() }))
     }
 
-    /// The first page's results, and the second's after them while there is room: a page holds
-    /// about ten. A second page that fails leaves the first's.
+    /// The first page's results, and the next pages' after them while there is room, up to
+    /// [`PAGES`]: a page holds about seven, and a query is recorded with up to [`MAX_RESULTS`].
+    /// A later page that fails, or adds nothing, ends it with the results so far.
     async fn ask(&self, engine: &Engine, query: &str) -> Result<Vec<SearchHit>, LiveError> {
         let refused = |detail: String| LiveError::Refused { engine: engine.name, detail };
-        let (listed, mut hits) = self.page(engine, &(engine.url)(query)).await.map_err(refused)?;
-        if !hits.is_empty() && hits.len() < MAX_RESULTS {
-            for hit in self.page(engine, &(engine.next)(query, listed)).await.map(|(_, hits)| hits).unwrap_or_default() {
+        let (mut listed, mut hits) = self.page(engine, &(engine.url)(query)).await.map_err(refused)?;
+        for _ in 1..PAGES {
+            if hits.is_empty() || hits.len() >= MAX_RESULTS {
+                break;
+            }
+            let Ok((more, next)) = self.page(engine, &(engine.next)(query, listed)).await else { break };
+            let before = hits.len();
+            for hit in next {
                 if hits.len() < MAX_RESULTS && !hits.iter().any(|h| h.url == hit.url) {
                     hits.push(hit);
                 }
+            }
+            listed += more;
+            if more == 0 || hits.len() == before {
+                break;
             }
         }
         Ok(hits)
@@ -131,8 +144,8 @@ fn yahoo_url(query: &str) -> String {
     format!("https://search.yahoo.com/search?p={q}")
 }
 
-/// Yahoo's second results page, given how many results its first listed: the results after
-/// those (Yahoo's `b` is the first result's rank, and a first page lists about seven).
+/// A later Yahoo results page, given how many results the pages before it listed: the results
+/// after those (Yahoo's `b` is the first result's rank, and a page lists about seven).
 fn yahoo_next(query: &str, listed: usize) -> String {
     format!("{}&b={}", yahoo_url(query), listed + 1)
 }
