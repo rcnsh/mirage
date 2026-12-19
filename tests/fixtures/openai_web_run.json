@@ -1,5 +1,5 @@
 {
- "_note": "Captured from https://api.openai.com/v1/alpha/search (the service behind `web.run`, which Codex calls to carry out the model's searches) on 2026-12-18, model gpt-6-luna. Each exchange is the request's `commands` object and the response's `output`; `encrypted_output`, the rest of the request and every header are left out, and long outputs are trimmed as `trimmed` says. `from` names the raw recording an exchange was cut from (they are kept outside the repository). `\\ue200`, `\\ue201` and `\\ue202` in the text are private-use characters the service writes around reference ids. `turn<N>` counts the calls of the recording session each exchange came from.",
+ "_note": "Captured from https://api.openai.com/v1/alpha/search (the service behind `web.run`, which Codex calls to carry out the model's searches) on 2026-12-18, model gpt-6-luna. Each exchange is the request's `commands` object and the response's `output`; `encrypted_output`, the rest of the request and every header are left out, and long outputs are trimmed as `trimmed` says. `from` names the raw recording an exchange was cut from (they are kept outside the repository). `\\ue200`, `\\ue201` and `\\ue202` in the text are private-use characters the service writes around reference ids. `turn<N>` counts the calls of the recording session each exchange came from. The PDF exchanges (`open_pdf`, `screenshot_pdf*`) were sent on 2026-12-19 to chatgpt.com/backend-api/codex/alpha/search under a ChatGPT sign-in, in one session.",
  "exchanges": [
   {
    "name": "search",
@@ -346,6 +346,62 @@
     ]
    },
    "output": "Empty search results\nNo results were found for the provided queries--------------------------------------------------------------------------------\nExample Domain (https://example.com/)\nciteturn8view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"https://example.com/\",\"lineno\":null}); Total lines: 1\nL0: This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\n"
+  },
+  {
+   "name": "open_pdf",
+   "what": "A PDF opened by URL: no title, its page count, and each line marked with its page.",
+   "from": "pdf/s2.json",
+   "commands": {
+    "open": [
+     {
+      "ref_id": "https://arxiv.org/pdf/1706.03762"
+     }
+    ]
+   },
+   "output": " (https://arxiv.org/pdf/1706.03762)\nciteturn1view0 [wordlim: 200] Crawled: today; Content type: application/pdf; Number of pages: 15; Source: open({\"ref_id\":\"https://arxiv.org/pdf/1706.03762\",\"lineno\":null}); Total lines: 802\nL0@P0: Provided proper attribution is provided, Google hereby grants permission to\nL1@P0: reproduce the tables and figures in this paper solely for use in journalistic or\nL2@P0: scholarly works.\nL3@P0: Attention Is All You Need\nL4@P0: Ashish Vaswani∗\nL5@P0: Google Brain\nL6@P0: avaswani@google.com\nL7@P0: Noam Shazeer∗\nL8@P0: Google Brain\nL9@P0: noam@google.com\n",
+   "trimmed": "lines L10@P0 on (to L287@P6) cut"
+  },
+  {
+   "name": "screenshot_pdf",
+   "what": "A screenshot of the PDF a view showed: the view's title, address and id, and nothing for the model to read.",
+   "from": "pdf/s3.json",
+   "commands": {
+    "screenshot": [
+     {
+      "ref_id": "turn1view0",
+      "pageno": 0
+     }
+    ]
+   },
+   "output": " (https://arxiv.org/pdf/1706.03762)\nciteturn2view0 "
+  },
+  {
+   "name": "screenshot_pdf_past_end",
+   "what": "A screenshot of a page number past the PDF's 15 pages.",
+   "from": "pdf/s5.json",
+   "commands": {
+    "screenshot": [
+     {
+      "ref_id": "turn1view0",
+      "pageno": 99
+     }
+    ]
+   },
+   "output": "Internal Error ()\nciteturn4view0 [wordlim: 200] Source: screenshot({\"ref_id\":\"turn1view0\",\"pageno\":99,\"height\":null,\"offset\":null}); \nURL https://arxiv.org/pdf/1706.03762 is not accessible via this tool."
+  },
+  {
+   "name": "screenshot_pdf_by_url",
+   "what": "A screenshot of the same PDF named by its address, not a view's id.",
+   "from": "pdf/s6.json",
+   "commands": {
+    "screenshot": [
+     {
+      "ref_id": "https://arxiv.org/pdf/1706.03762",
+      "pageno": 1
+     }
+    ]
+   },
+   "output": "Internal Error ()\nciteturn5view0 [wordlim: 200] Unable to resolve screenshot call because content type is not application/pdf and web screenshot is not enabled\nL0: Unable to resolve screenshot call because content type is not application/pdf and web screenshot is not enabled\n"
   }
  ]
 }

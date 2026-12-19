@@ -26,17 +26,31 @@ const LEADING: f32 = 1.2;
 /// ones: 90 characters a line at the largest, 150 at the smallest.
 const SIZE: (f32, f32) = (6.0, 10.0);
 
-/// `text` as a PDF: its lines in order, as many to a page as fit.
-pub fn of_text(text: &str) -> Vec<u8> {
-    let width = PAGE.0 - 2.0 * MARGIN;
+/// How many pages [`of_text`] sets `text` on.
+pub fn page_count(text: &str) -> usize {
     let lines: Vec<Vec<u8>> = text.lines().map(encoded).collect();
+    let (columns, per_page, _) = layout(&lines);
+    let set: usize = lines.iter().map(|line| wrapped(line, columns).len()).sum();
+    set.div_ceil(per_page).max(1)
+}
+
+/// The columns a line holds, the lines a page holds, and the font size, for `lines`.
+fn layout(lines: &[Vec<u8>]) -> (usize, usize, f32) {
+    let width = PAGE.0 - 2.0 * MARGIN;
     let longest = lines.iter().map(|line| line.len()).max().unwrap_or(0).max(1);
     let size = (width / (ADVANCE * longest as f32)).clamp(SIZE.0, SIZE.1);
     // A reader drops text set past the page's edge, so a line longer than the smallest size fits
     // goes on over the next lines.
     let columns = (width / (ADVANCE * size) + 0.001) as usize;
-    let lines: Vec<&[u8]> = lines.iter().flat_map(|line| wrapped(line, columns)).collect();
     let per_page = (((PAGE.1 - 2.0 * MARGIN) / (size * LEADING)) as usize).max(1);
+    (columns, per_page, size)
+}
+
+/// `text` as a PDF: its lines in order, as many to a page as fit.
+pub fn of_text(text: &str) -> Vec<u8> {
+    let lines: Vec<Vec<u8>> = text.lines().map(encoded).collect();
+    let (columns, per_page, size) = layout(&lines);
+    let lines: Vec<&[u8]> = lines.iter().flat_map(|line| wrapped(line, columns)).collect();
     let pages: Vec<&[&[u8]]> = if lines.is_empty() { vec![&[]] } else { lines.chunks(per_page).collect() };
 
     // Objects 1 to 3 are the catalog, the page tree and the font; each page is two more, itself

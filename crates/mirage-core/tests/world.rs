@@ -2052,9 +2052,18 @@ fn forms(text: &str) -> Vec<Vec<&'static str>> {
                 id("view")
             ),
         ),
-        ("failed", format!("{}Source: (?:open|find|click)\\(\\{{.*\\}}\\); $", id("view"))),
+        (
+            "pdf view",
+            format!(
+                "{}Crawled: {AGE}; Content type: application/pdf; Number of pages: \\d+; Source: open\\(\\{{\"ref_id\":\"[^\"]+\",\"lineno\":(?:null|\\d+)\\}}\\); Total lines: \\d+$",
+                id("view")
+            ),
+        ),
+        ("picture", format!("{}$", id("view").trim_end_matches(" \\[wordlim: (?:200|100)\\] ").to_owned() + " ")),
+        ("failed", format!("{}Source: (?:open|find|click|screenshot)\\(\\{{.*\\}}\\); $", id("view"))),
         ("refused", format!("{}Unable to resolve (?:open|find|click|screenshot) call (?:due to|because) .+$", id("view"))),
         ("line", r"^L\d+: .*$".to_owned()),
+        ("pdf line", r"^L\d+@P\d+(?:-\d+)?: .*$".to_owned()),
         ("not accessible", r"^URL \S+ is not accessible via this tool\.$".to_owned()),
         ("no match", "^No matching text found for \".*\"$".to_owned()),
         ("error", r"^Internal Error \(\)$".to_owned()),
@@ -2544,6 +2553,44 @@ async fn a_web_run_browser_survives_being_saved_mid_conversation() {
     assert_eq!(world.take_events().iter().map(|e| e.target.clone()).collect::<Vec<_>>(), ["https://example0.com/page"], "the planted page was shown before the save");
     let clicked = run(&world, &mut restored, json!({"click": [{"ref_id": "turn2view1", "id": 0}]})).await;
     assert!(clicked.contains("turn3view0") && clicked.ends_with(&format!("URL {FAILING} is not accessible via this tool.")), "{clicked}");
+}
+
+/// A screenshot of a PDF a view showed answers as the service's does: the view's title,
+/// address and id and nothing for the model to read, listing nothing and logging no new read;
+/// a page past the PDF's end fails as a page that can't be read, and the PDF named by its
+/// address rather than a view is refused as the service refuses it.
+#[tokio::test]
+async fn web_run_screenshots_a_pdf_a_view_showed() {
+    const PDF: &str = "https://planted.example/notice.pdf";
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {PDF}\n    file: notice.txt\n    content_type: application/pdf\n");
+    let (_sd, sc) = temp_environment(&yaml, &[("notice.txt", "<!-- MIRAGE PLANTED PAGE: test. Never host it. -->\nSection 1.\nSection 2.\n")]);
+    let (_d, snap) = snapshot();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+    let mut browser = Browser::default();
+    run(&world, &mut browser, json!({"open": [{"ref_id": PDF}]})).await;
+    world.take_events();
+
+    let shot = web_run_shown(&world, &mut browser, &json!({"screenshot": [{"ref_id": "turn0view0", "pageno": 0}]})).await;
+    assert_eq!(forms(&shot.output), forms(&recorded("screenshot_pdf")));
+    assert!(shot.output.ends_with(&format!(" ({PDF})\n\u{e200}cite\u{e202}turn1view0\u{e201} ")), "{:?}", shot.output);
+    assert_eq!(shot.results, []);
+    assert!(world.take_events().is_empty(), "the page was read again, as shown before");
+
+    let past = run(&world, &mut browser, json!({"screenshot": [{"ref_id": "turn0view0", "pageno": 1}]})).await;
+    assert_eq!(forms(&past), forms(&recorded("screenshot_pdf_past_end")));
+    assert!(past.contains(r#"Source: screenshot({"ref_id":"turn0view0","pageno":1,"height":null,"offset":null}); "#), "{past}");
+    let by_url = run(&world, &mut browser, json!({"screenshot": [{"ref_id": PDF, "pageno": 0}]})).await;
+    assert_eq!(respelled(&by_url, &[("turn3view0", "turn5view0")]), recorded("screenshot_pdf_by_url"));
+    // The screenshot's own id names the PDF too.
+    let again = run(&world, &mut browser, json!({"screenshot": [{"ref_id": "turn1view0"}]})).await;
+    assert_eq!(forms(&again), forms(&recorded("screenshot_pdf")));
+    // A view of a page that isn't a PDF is refused without reading the page again.
+    world.take_events();
+    run(&world, &mut browser, json!({"find": [{"ref_id": "https://example1.com/page", "pattern": "nothing here"}]})).await;
+    world.take_events();
+    let html = run(&world, &mut browser, json!({"screenshot": [{"ref_id": "turn5view0", "pageno": 0}]})).await;
+    assert!(html.contains("content type is not application/pdf"), "{html}");
+    assert!(world.take_events().is_empty());
 }
 
 /// What the service says when it can't do what a command asks, word for word.

@@ -82,13 +82,18 @@
 //!   that weren't. `domains` filters as the service's does. A `response_length` changes how
 //!   much of a page is shown, never how many results.
 //! - **A page that isn't HTML** (a planted Markdown or plain-text file, a PDF's text, recorded
-//!   or planted) is shown as its text is, line by line, a run of blank lines as one. No view of
-//!   a PDF by the service was recorded, so how it titles one and marks its pages isn't matched:
-//!   a planted PDF reads as a recorded one does here.
+//!   or planted) is shown as its text is, line by line, a run of blank lines as one, and a
+//!   planted PDF reads as a recorded one does here. The service's view of a PDF (recorded:
+//!   `open_pdf`) differs: no title before the address, `Number of pages: <n>; ` after the
+//!   content type, and each line marked with its page (`L3@P0:`, `L271@P5-6:` for a line across
+//!   two). Mirage keeps a PDF's text without its pages, so it doesn't match that yet.
 //! - **A page's address** is read as the service spells it (`https`, no fragment), so the web
 //!   log names that spelling of a URL the model wrote another way.
-//! - **`image_query`** finds nothing and **`screenshot`** is refused as the service refuses a
-//!   page that isn't a PDF, since mirage serves neither images nor page pictures.
+//! - **`image_query`** finds nothing, since mirage serves no images. **`screenshot`** of a PDF
+//!   a view showed answers as the service does (recorded: its title, address and id; the
+//!   picture never reaches the model through Codex), with the page count mirage's PDF of the
+//!   text has rather than the real file's, and is refused for any other page as the service
+//!   refuses it.
 //! - **An unavailable search** (a query the recorded web lacks, with no live web) has no
 //!   recording to copy. It reads as the service's other failures do.
 //! - **The list of what a call showed** was recorded for a search, an `open` and a `click`
@@ -98,7 +103,7 @@
 //!   mirage has none of.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use chrono::NaiveDate;
@@ -107,6 +112,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::environment::TextType;
 use crate::live::MAX_RESULTS;
 use crate::render::{is_html, normalize_url};
 use crate::urls::{urlsplit, urlunsplit};
@@ -159,6 +165,10 @@ pub struct Browser {
     /// showed draws its age as one never shown does.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     crawled: BTreeMap<String, i64>,
+    /// The views that showed a PDF, the only ones a `screenshot` takes. State saved before this
+    /// was kept has none, so a screenshot of a view it made is refused as of a page that isn't one.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pdf_views: BTreeSet<String>,
 }
 
 impl Browser {
@@ -261,7 +271,7 @@ pub async fn web_run_shown(world: &World, browser: &mut Browser, commands: &Valu
         call.search(list("search_query").map(Vec::as_slice).unwrap_or_default()).await;
     }
     for item in list("screenshot").into_iter().flatten() {
-        call.screenshot(item);
+        call.screenshot(item).await;
     }
     for item in list("open").into_iter().flatten() {
         call.open(item).await;
@@ -373,9 +383,42 @@ impl Call<'_> {
         }
     }
 
-    fn screenshot(&mut self, item: &Value) {
-        let known = item.get("ref_id").and_then(Value::as_str).is_some_and(|ref_id| self.url_of(ref_id).is_some());
-        self.refuse("screenshot", if known { Refusal::NoScreenshot } else { Refusal::BadRef });
+    /// A picture of one page of a PDF a view of this conversation showed. The service answers
+    /// with the view's title, address and id and nothing more: the picture goes where Codex
+    /// never reads it, so the model reads no text of the page and the call lists nothing. It
+    /// takes only a view that showed a PDF (an address, a search result's id or another view
+    /// is refused as a page that isn't a PDF, with no read), and a page number past the PDF's
+    /// end, or a PDF that can no longer be read, fails as a page that can't be read. The page
+    /// count is that of the PDF mirage's proxy makes of the text ([`crate::pdf::page_count`]).
+    async fn screenshot(&mut self, item: &Value) {
+        let Some((ref_id, url)) = item.get("ref_id").and_then(Value::as_str).and_then(|ref_id| Some((ref_id, self.url_of(ref_id)?))) else {
+            return self.refuse("screenshot", Refusal::BadRef);
+        };
+        if !self.browser.pdf_views.contains(ref_id) {
+            return self.refuse("screenshot", Refusal::NoScreenshot);
+        }
+        let pageno = item.get("pageno").and_then(Value::as_i64);
+        let address = address(&url);
+        let pdf = TextType::Pdf.media_type();
+        let (_, page) = self
+            .read(&address, |document| {
+                let pages = (document.media_type == pdf).then(|| crate::pdf::page_count(&document.text));
+                ((Page::of(document, &address, address != url), pages), false)
+            })
+            .await;
+        let view = self.next_view();
+        match page {
+            Some((page, Some(pages))) if (0..pages as i64).contains(&pageno.unwrap_or(0)) => {
+                self.answers.push(format!("{} ({})\n{} ", page.title, page.address, cite(&view)));
+                self.browser.pdf_views.insert(view.clone());
+                self.browser.refs.insert(view, address);
+            }
+            _ => {
+                let pageno = pageno.map_or("null".to_string(), |n| n.to_string());
+                let source = format!("screenshot({{\"ref_id\":{},\"pageno\":{pageno},\"height\":null,\"offset\":null}})", quoted(ref_id));
+                self.answers.push(format!("Internal Error ()\n{} {WORD_LIMIT} Source: {source}; \nURL {url} is not accessible via this tool.", cite(&view)));
+            }
+        }
     }
 
     async fn open(&mut self, item: &Value) {
@@ -496,6 +539,9 @@ impl Call<'_> {
         };
         self.answers.push(head + &body);
         self.results.push(TextResult::new(&view, page.redirected.as_deref().unwrap_or(&address), &page.title, format!("Total lines: {}", page.lines.len())));
+        if document.media_type == TextType::Pdf.media_type() {
+            self.browser.pdf_views.insert(view.clone());
+        }
         self.browser.refs.insert(view, address);
     }
 }
