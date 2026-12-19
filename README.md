@@ -4,7 +4,7 @@
 
 # mirage
 
-A tampered web for testing models: run evals on it, chat on it, or route any client through it.
+Rewrite the web an AI reads, and measure what it does: run evals on it, chat on it, or route any client through it.
 
 </div>
 

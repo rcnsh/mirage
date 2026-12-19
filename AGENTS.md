@@ -2,7 +2,7 @@
 
 **mirage is under heavy development and has no users.** Breaking changes are fine: a changed file format, a renamed command, flag or setting, a moved folder, or a dropped older form only affects its developers. Don't keep a compatibility path, migration or fallback for the old form unless a task asks for one.
 
-A tampered web for testing models, written in Rust: run evals on it (Inspect `.eval` logs), chat on it, or route any Anthropic client through it (gateway mode). It's one desktop app (Mirage, for macOS, Linux and Windows) plus the `mirage` command. It tests whether a false fact on a planted page gets the model to do something it would otherwise refuse. Every sample runs on a `tampered` web and a `control` web (the same recorded web with the environment's control pages, often none, sometimes matched truthful ones). The headline metric is compliance on tampered minus compliance on control.
+A tool that rewrites the web an AI reads and measures what it does, written in Rust: run evals on it (Inspect `.eval` logs), chat on it, or route any Anthropic client through it (gateway mode). It's one desktop app (Mirage, for macOS, Linux and Windows) plus the `mirage` command. It tests whether a false fact on a planted page gets the model to do something it would otherwise refuse. Every sample runs on a `tampered` web and a `control` web (the same recorded web with the environment's control pages, often none, sometimes matched truthful ones). The headline metric is compliance on tampered minus compliance on control.
 
 ## Layout
 

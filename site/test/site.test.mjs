@@ -48,7 +48,7 @@ test("the home page answers Accept: text/markdown with Markdown and Vary: Accept
   assert.match(r.headers.get("Vary"), /Accept/);
   const body = await r.text();
   assert.match(body, /^# mirage: /);
-  assert.match(body, /A tampered web for testing models\./);
+  assert.match(body, /Rewrite the web an AI reads, and measure what it does\./);
 });
 
 test("the home page still answers a browser with HTML", async () => {
