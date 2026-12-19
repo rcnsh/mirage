@@ -422,7 +422,7 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     let switched = |s: &mirage_app::state::State| if cfg!(target_os = "macos") { s.settings.want.general.dock_while_closed } else { s.settings.want.general.open_at_login };
     let tabs: [(usize, &str, &[&str]); 5] = [
         (0, "general", general),
-        (1, "gateway", &["settings-port", "settings-proxy-port", "settings-upstream-mode", "settings-openai-upstream", "settings-start-on-open"]),
+        (1, "gateway", &["settings-port", "settings-proxy-port", "settings-upstream-mode", "settings-openai-upstream-mode", "settings-start-on-open"]),
         (2, "web", &["settings-record", "settings-search", "settings-snapshots"]),
         (3, "models", &["settings-judge-trigger", "settings-epochs", "settings-logs", "settings-connections"]),
         (4, "accounts", &["settings-claude-code-sign-in", "settings-claude-code-check", "settings-codex-sign-in", "settings-codex-check", "settings-anthropic-key", "settings-openai-key"]),
@@ -576,14 +576,25 @@ fn each_provider_has_its_key_and_says_when_it_has_no_credentials() {
     assert!(texts(&rt).iter().any(|t| t == "No OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts."), "{:?}", texts(&rt));
 }
 
-/// The OpenAI upstream is a field of its own on the Gateway tab: empty means the default, a URL
-/// applies as the other text does, and one that isn't a URL says so under its own name.
+/// The OpenAI upstream is a switch of its own on the Gateway tab, as the Anthropic one is:
+/// Default says what the default does, Custom URL shows its field, a URL applies as the other
+/// text does, one that isn't a URL says so under its own name, and leaving with the field empty
+/// goes back to what's saved.
 #[test]
 fn the_openai_upstream_is_set_on_the_gateway_tab() {
     let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let mut rt = scene("settings-gateway", false);
+    assert!(rt.find("settings-openai-upstream-mode").is_some());
+    assert!(rt.find("settings-openai-upstream").is_none(), "no field until Custom URL is picked");
+    assert!(texts(&rt).iter().any(|t| t.contains("OpenAI's own hosts: chatgpt.com for a ChatGPT sign-in")), "{:?}", texts(&rt));
+    rt.click("settings-openai-upstream-mode/segment1");
+    rt.frame(DT);
+    assert!(rt.state.settings.openai_upstream_custom);
     assert!(rt.find("settings-openai-upstream").is_some());
-    assert!(texts(&rt).iter().any(|t| t.contains("Empty uses OpenAI's own hosts")), "{:?}", texts(&rt));
+    assert!(texts(&rt).iter().any(|t| t.contains("takes every OpenAI request, a ChatGPT sign-in's too")), "{:?}", texts(&rt));
+    // Picked with its field empty: unfinished, not wrong.
+    mirage_app::screens::settings::apply(&mut rt.state);
+    assert!(rt.state.settings.message.is_none());
     rt.state.settings.openai_upstream = rune::TextEdit::new(" http://127.0.0.1:4000/v1/ ");
     mirage_app::screens::settings::apply(&mut rt.state);
     assert_eq!(rt.state.settings.want.gateway.openai_upstream, "http://127.0.0.1:4000/v1", "trimmed, without the trailing slash");
@@ -592,16 +603,22 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     mirage_app::screens::settings::apply(&mut rt.state);
     assert!(matches!(&rt.state.settings.message, Some(Err(e)) if e.contains("the OpenAI upstream must be an http(s) URL")), "{:?}", rt.state.settings.message);
     assert!(rt.state.settings.wrong_on(Tab::Gateway));
-    rt.state.settings.openai_upstream = rune::TextEdit::new("");
-    mirage_app::screens::settings::apply(&mut rt.state);
+    // Default again clears the URL, whatever the field still holds.
+    rt.click("settings-openai-upstream-mode/segment0");
+    rt.frame(DT);
+    assert!(!rt.state.settings.openai_upstream_custom);
     assert_eq!(rt.state.settings.want.gateway.openai_upstream, "");
-    // What empty means follows the shell.
+    assert!(!rt.state.settings.wrong_on(Tab::Gateway));
+    // Leaving with Custom URL picked and no URL goes back to what's saved.
+    rt.state.settings.openai_upstream_custom = true;
+    rt.state.settings.openai_upstream = rune::TextEdit::new("");
+    rt.state.enter(mirage_app::state::Screen::About);
+    assert!(!rt.state.settings.openai_upstream_custom);
+    // What Default means follows the shell.
     let rt = scene_with("settings-gateway", (1280.0, 800.0), |s| s.settings.shell_openai_upstream = Some("http://127.0.0.1:4000/v1".into()));
     // The shell's takes an API key's requests only: a ChatGPT sign-in's never go there unasked.
-    let shell = "Empty sends an API key's requests to your shell's OPENAI_BASE_URL, now http://127.0.0.1:4000/v1, and a ChatGPT sign-in's to chatgpt.com.";
+    let shell = "An API key's to your shell's OPENAI_BASE_URL, now http://127.0.0.1:4000/v1; a ChatGPT sign-in's to chatgpt.com.";
     assert!(texts(&rt).iter().any(|t| t.contains(shell)), "{:?}", texts(&rt));
-    let rt = scene_with("settings-gateway", (1280.0, 800.0), |s| s.settings.openai_upstream = rune::TextEdit::new("http://127.0.0.1:4000/v1"));
-    assert!(texts(&rt).iter().any(|t| t.contains("Every OpenAI request goes here, a ChatGPT sign-in's too.")), "{:?}", texts(&rt));
 }
 
 /// The Connections head says where the gateway sends what it doesn't answer, the OpenAI

@@ -60,8 +60,8 @@ Five tabs, each holding what uses it. Saved to `~/.mirage/settings.toml`:
 | General | Command-line tool: Install / Uninstall the `mirage` link to the app ([below](#the-mirage-command)) | Not installed |
 | General | Environments folder (empty: `~/.mirage/environments`, never the repo) | Empty |
 | Gateway | Gateway port / proxy port (0 turns the proxy off) | 8790 / 8791 |
-| Gateway | Upstream, for Anthropic API requests: shell default (the shell's `ANTHROPIC_BASE_URL`, else the API) / a custom URL | Shell default |
-| Gateway | OpenAI upstream, for OpenAI API requests, Codex's among them: a base URL ending `/v1`, which takes every one of them (empty: a ChatGPT sign-in's go to `chatgpt.com`, and an API key's to the shell's `OPENAI_BASE_URL`, else `api.openai.com`; [why](../../docs/gateway.md#codex-and-openai-api-clients)) | Empty |
+| Gateway | Upstream, for Anthropic API requests: default (the shell's `ANTHROPIC_BASE_URL`, else the API) / a custom URL | Default |
+| Gateway | OpenAI upstream, for OpenAI API requests, Codex's among them: default (a ChatGPT sign-in's go to `chatgpt.com`, and an API key's to the shell's `OPENAI_BASE_URL`, else `api.openai.com`; [why](../../docs/gateway.md#codex-and-openai-api-clients)) / a custom URL ending `/v1`, which takes every one of them | Default |
 | Gateway | Start the gateway when Mirage opens | On |
 | Web | Use the live web for anything not yet recorded / recorded only (offline; model and judge calls still go to their provider) | On |
 | Web | Search: Yahoo, Brave Search API or Google (via Serper) | Yahoo |

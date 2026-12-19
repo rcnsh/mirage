@@ -26,7 +26,7 @@ use crate::ui::engines;
 use crate::ui::judge_pick::{self, JudgePick};
 use mirage_eval::judges::JudgeEngine;
 
-const UPSTREAM: [&str; 2] = ["Shell default", "Custom URL"];
+const UPSTREAM: [&str; 2] = ["Default", "Custom URL"];
 
 /// What closing the window does, as Settings offers it.
 impl Choice for OnClose {
@@ -136,8 +136,9 @@ pub struct SettingsScreen {
     pub proxy_port: TextEdit,
     pub upstream_custom: bool,
     pub upstream: TextEdit,
-    /// The OpenAI upstream; empty means the default ([`SettingsScreen::shell_openai_upstream`],
-    /// else OpenAI's own hosts).
+    /// Custom URL picked for OpenAI API requests; off, the default
+    /// ([`SettingsScreen::shell_openai_upstream`] for an API key's, else OpenAI's own hosts).
+    pub openai_upstream_custom: bool,
     pub openai_upstream: TextEdit,
     pub start_on_open: bool,
     pub record: bool,
@@ -200,6 +201,7 @@ impl SettingsScreen {
             proxy_port: TextEdit::new(""),
             upstream_custom: false,
             upstream: TextEdit::new(""),
+            openai_upstream_custom: false,
             openai_upstream: TextEdit::new(""),
             start_on_open: true,
             record: true,
@@ -243,6 +245,7 @@ impl SettingsScreen {
         self.proxy_port = TextEdit::new(s.gateway.proxy_port.to_string());
         self.upstream_custom = !s.gateway.upstream.trim().is_empty();
         self.upstream = TextEdit::new(s.gateway.upstream.clone());
+        self.openai_upstream_custom = !s.gateway.openai_upstream.trim().is_empty();
         self.openai_upstream = TextEdit::new(s.gateway.openai_upstream.clone());
         self.start_on_open = s.gateway.start_on_open;
         self.record = s.web.record;
@@ -297,17 +300,26 @@ impl SettingsScreen {
         if gateway == proxy {
             return Err("the gateway and the proxy need different ports".into());
         }
-        let upstream = if self.upstream_custom { self.upstream.text.trim().trim_end_matches('/').to_owned() } else { String::new() };
+        let custom = |on: bool, t: &TextEdit| if on { t.text.trim().trim_end_matches('/').to_owned() } else { String::new() };
+        let upstream = custom(self.upstream_custom, &self.upstream);
         if self.upstream_custom && upstream.is_empty() {
-            return Err("give the custom upstream's URL, or pick Shell default".into());
+            return Err("give the custom upstream's URL, or pick Default".into());
         }
         check_upstream("upstream", &upstream)?;
-        let openai = self.openai_upstream.text.trim().trim_end_matches('/').to_owned();
+        let openai = custom(self.openai_upstream_custom, &self.openai_upstream);
+        if self.openai_upstream_custom && openai.is_empty() {
+            return Err("give the custom OpenAI upstream's URL, or pick Default".into());
+        }
         check_upstream("OpenAI upstream", &openai)?;
         Ok((gateway, proxy, upstream, openai))
     }
 
     /// The Models tab's eval defaults.
+    /// Custom URL picked for either upstream, its field still empty: unfinished, not wrong.
+    fn unfinished(&self) -> bool {
+        (self.upstream_custom && self.upstream.text.trim().is_empty()) || (self.openai_upstream_custom && self.openai_upstream.text.trim().is_empty())
+    }
+
     fn eval_fields(&self) -> Result<EvalSettings, String> {
         let fields = EvalSettings {
             epochs: self.epochs.text.trim().parse().ok().filter(|e| (1..=100).contains(e)).ok_or("default epochs must be from 1 to 100")?,
@@ -453,6 +465,10 @@ pub fn leave(s: &mut State) {
         f.upstream_custom = !f.want.gateway.upstream.is_empty();
         f.upstream = TextEdit::new(f.want.gateway.upstream.clone());
     }
+    if f.openai_upstream_custom && f.openai_upstream.text.trim().is_empty() {
+        f.openai_upstream_custom = !f.want.gateway.openai_upstream.is_empty();
+        f.openai_upstream = TextEdit::new(f.want.gateway.openai_upstream.clone());
+    }
     apply(s);
 }
 
@@ -460,8 +476,7 @@ pub fn leave(s: &mut State) {
 /// makes sense.
 pub fn pending(s: &State) -> Option<Settings> {
     let f = &s.settings;
-    let unfinished = f.upstream_custom && f.upstream.text.trim().is_empty();
-    let want = f.form().ok().filter(|_| !unfinished).unwrap_or_else(|| f.want.clone());
+    let want = f.form().ok().filter(|_| !f.unfinished()).unwrap_or_else(|| f.want.clone());
     (want != f.saved || f.saving).then_some(want)
 }
 
@@ -480,6 +495,9 @@ fn toggled(s: &mut State) {
     if !f.upstream_custom {
         w.gateway.upstream.clear();
     }
+    if !f.openai_upstream_custom {
+        w.gateway.openai_upstream.clear();
+    }
     push(s);
 }
 
@@ -493,8 +511,7 @@ fn judge_with_picked(s: &mut State) {
 /// The form's text, if it makes sense, becomes the target.
 fn take_text(s: &mut State, retry: bool) {
     let f = &mut s.settings;
-    // Custom URL just picked, its field still empty: unfinished, not wrong.
-    let unfinished = f.upstream_custom && f.upstream.text.trim().is_empty();
+    let unfinished = f.unfinished();
     match f.form() {
         _ if unfinished => {
             if matches!(f.message, Some(Err(_))) && f.failed.is_none() {
@@ -849,12 +866,34 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
             ),
         );
     }
-    let openai = setting(
+    let mut openai = col().w_full().child(setting(
         k,
         "Send OpenAI API requests on to",
         Some(openai_upstream_detail(f)),
-        input(k, "settings-openai-upstream", "OpenAI upstream", &f.openai_upstream, OPENAI_UPSTREAM_EXAMPLE.into(), 240.0, |s| &mut s.settings.openai_upstream),
-    );
+        SegmentedControl::new(&UPSTREAM, Some(usize::from(f.openai_upstream_custom)))
+            .label("OpenAI upstream")
+            .width(Some(240.0))
+            .on_pick(|s: &mut State, i, _: &mut Tx| {
+                s.settings.openai_upstream_custom = i == 1;
+                toggled(s);
+            })
+            .build(k)
+            .key("settings-openai-upstream-mode"),
+    ));
+    if f.openai_upstream_custom {
+        openai = openai.child(
+            col().w_full().pb(space::M).child(
+                TextInput::new(&f.openai_upstream)
+                    .label("Custom OpenAI upstream")
+                    .placeholder("https://api.openai.com/v1")
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.settings.openai_upstream)
+                    .on_key_preview(apply_on_enter)
+                    .build(k)
+                    .key("settings-openai-upstream"),
+            ),
+        );
+    }
     let start = setting(
         k,
         "Start the gateway when Mirage opens",
@@ -865,18 +904,15 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     vec![ui::group::section(k, "Ports", None, ports), ui::group::section(k, "Upstream", Some(upstream_note), vec![upstream, openai]), ui::group::section(k, "Startup", None, vec![start])]
 }
 
-/// What the OpenAI upstream's field shows while it is empty: the form a URL there takes.
-const OPENAI_UPSTREAM_EXAMPLE: &str = "https://api.openai.com/v1";
-
-/// What the OpenAI upstream's field means now, under it. A URL there takes every OpenAI request.
-/// Empty, a ChatGPT sign-in's go to chatgpt.com whatever the shell says, and an API key's to the
-/// shell's `OPENAI_BASE_URL` when it names one, else to api.openai.com.
+/// Where OpenAI API requests go, under the row's title. Unlike the Anthropic upstream the
+/// default is no one URL: a ChatGPT sign-in's go to chatgpt.com whatever the shell says, and an
+/// API key's to the shell's `OPENAI_BASE_URL` when it names one, else to api.openai.com. A
+/// custom URL takes every OpenAI request.
 fn openai_upstream_detail(f: &SettingsScreen) -> String {
-    let form = "A base URL ending /v1.";
     match &f.shell_openai_upstream {
-        _ if !f.openai_upstream.text.trim().is_empty() => format!("{form} Every OpenAI request goes here, a ChatGPT sign-in's too. Empty uses the default."),
-        Some(shell) => format!("{form} Empty sends an API key's requests to your shell's OPENAI_BASE_URL, now {shell}, and a ChatGPT sign-in's to chatgpt.com."),
-        None => format!("{form} Empty uses OpenAI's own hosts: chatgpt.com for a ChatGPT sign-in, api.openai.com for an API key."),
+        _ if f.openai_upstream_custom => "A base URL ending /v1, which takes every OpenAI request, a ChatGPT sign-in's too.".into(),
+        Some(shell) => format!("An API key's to your shell's OPENAI_BASE_URL, now {shell}; a ChatGPT sign-in's to chatgpt.com."),
+        None => "OpenAI's own hosts: chatgpt.com for a ChatGPT sign-in, api.openai.com for an API key.".into(),
     }
 }
 
@@ -1132,6 +1168,13 @@ mod tests {
         assert!(f.form().is_err());
         f.upstream = TextEdit::new("http://127.0.0.1:1/");
         assert_eq!(f.form().unwrap().gateway.upstream, "http://127.0.0.1:1");
+        f.openai_upstream = TextEdit::new("http://127.0.0.1:2/v1");
+        assert_eq!(f.form().unwrap().gateway.openai_upstream, "", "a URL left in the field under Default isn't used");
+        f.openai_upstream_custom = true;
+        assert_eq!(f.form().unwrap().gateway.openai_upstream, "http://127.0.0.1:2/v1");
+        f.openai_upstream = TextEdit::new(" ");
+        assert!(f.form().unwrap_err().contains("custom OpenAI upstream"));
+        f.openai_upstream_custom = false;
         f.epochs = TextEdit::new("0");
         assert!(f.form().is_err());
     }
