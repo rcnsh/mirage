@@ -749,7 +749,9 @@ async fn a_lease_keeps_what_its_searches_read_until_it_is_taken_or_ends() {
 #[tokio::test]
 async fn the_gateways_own_errors_on_openai_paths_are_in_openais_envelope() {
     // No upstream listens where OpenAI requests are sent.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    // Port 1: tests only ever take ephemeral ports, so no parallel test's server can be listening there,
+    // as one could on a port picked by binding a listener and dropping it.
+    let closed = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
     let h = harness_with(vec![], |config| config.openai_upstream = Some(OpenAiUpstream::chosen(&format!("http://{closed}/v1")))).await;
     let down = h.post_raw("/openai/v1/responses", b"{\"input\": \"hi\"}".to_vec(), None).await;
     assert_eq!(down.status(), 502);

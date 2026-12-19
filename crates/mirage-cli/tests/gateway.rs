@@ -231,7 +231,9 @@ fn without_a_token_or_a_gateway_it_says_what_to_start() {
     let no_token = run(ws.mirage().args(["gateway", "status"]));
     assert_eq!(no_token.code, 1);
     assert!(no_token.stderr.contains("no gateway token in") && no_token.stderr.contains("MIRAGE_TOKEN"), "{}", no_token.stderr);
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port(); // closed again: nothing listens
+    // Port 1: tests only ever take ephemeral ports, so no parallel test's server can be listening there,
+    // as one could on a port picked by binding a listener and dropping it.
+    let port = 1;
     let out = run(gateway(&ws, &format!("http://127.0.0.1:{port}")).arg("status"));
     assert_eq!(out.code, 1);
     assert!(out.stderr.contains(&format!("no gateway at http://127.0.0.1:{port}")), "{}", out.stderr);

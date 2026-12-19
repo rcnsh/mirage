@@ -295,8 +295,9 @@ async fn list_models_follows_pages_with_the_clients_credentials() {
 
 #[tokio::test]
 async fn list_models_fails_at_once_when_nothing_listens() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let client = Client::new(ClientConfig::new(format!("http://127.0.0.1:{port}"), Auth::ApiKey("k".into()))).unwrap();
+    // Port 1: tests only ever take ephemeral ports, so no parallel test's server can be listening there,
+    // as one could on a port picked by binding a listener and dropping it.
+    let client = Client::new(ClientConfig::new("http://127.0.0.1:1".to_owned(), Auth::ApiKey("k".into()))).unwrap();
     let started = Instant::now();
     assert!(matches!(client.list_models().await, Err(Error::Http(_))));
     // Windows answers a refused connection only after retrying the SYN for about two seconds.
