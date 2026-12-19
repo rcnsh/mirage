@@ -81,6 +81,10 @@ struct Inner {
     model: Arc<SettingsModel>,
     live: Arc<SearchLive>,
     search_sync: Mutex<()>,
+    /// Held from a read of the keys file to `use_keys`, and across an edit. Bridge calls and startup
+    /// run on different threads: two edits at once would each save over the other's, and an older
+    /// read applied after a newer save would put a removed key back in use.
+    keys_sync: Mutex<()>,
     /// The login shell's environment has been read (or couldn't be).
     shell_read: AtomicBool,
     clients: ClientEngines,
@@ -182,6 +186,7 @@ impl Backend {
             model,
             live,
             search_sync: Mutex::new(()),
+            keys_sync: Mutex::new(()),
             shell_read: AtomicBool::new(false),
             clients,
             client_models,
@@ -237,8 +242,11 @@ impl Backend {
         }
         self.refresh_program();
         self.0.shell_read.store(true, Ordering::SeqCst);
-        let env = self.env();
-        self.use_keys(settings::read_keys(&self.0.home, &env));
+        {
+            // Applied even when the keys are unchanged: the shell's environment and `shell_read` are new.
+            let _sync = self.0.keys_sync.lock().unwrap_or_else(|e| e.into_inner());
+            self.use_keys(settings::read_keys(&self.0.home, &self.env()));
+        }
         self.0.started.set();
     }
 
@@ -498,8 +506,9 @@ impl Backend {
     /// The file is read again first, so a hand edit made since isn't lost, and one that doesn't
     /// read is never written over.
     fn edit_keys<T>(&self, change: impl FnOnce(&mut mirage_core::keys::Keys) -> Result<T, String>) -> Result<T, String> {
+        let _sync = self.0.keys_sync.lock().unwrap_or_else(|e| e.into_inner());
         let (done, _) = mirage_core::keys::edit(&self.keys_path(), change)?;
-        self.reload_keys();
+        self.read_keys_again();
         Ok(done)
     }
 
@@ -522,6 +531,12 @@ impl Backend {
 
     /// True when reading the file again changed anything.
     pub fn reload_keys(&self) -> bool {
+        let _sync = self.0.keys_sync.lock().unwrap_or_else(|e| e.into_inner());
+        self.read_keys_again()
+    }
+
+    /// Under `keys_sync`.
+    fn read_keys_again(&self) -> bool {
         let keys = settings::read_keys(self.home(), &self.env());
         let changed = keys != self.keys();
         if changed {
@@ -1660,6 +1675,28 @@ mod tests {
         *installed.lock().unwrap() = false;
         assert_eq!(b.client_models(Client::Codex).map(|codex| codex.list), Ok(Err(NoList::Failed("not installed".into()))));
         assert!(b.models().unwrap().iter().all(|p| p.client().is_none() && !matches!(p.list, Err(NoList::Failed(_)))), "the providers' lists are their own");
+        b.shutdown();
+    }
+
+    #[test]
+    fn key_edits_at_once_all_land() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let b = Backend::start(options(home.path(), repo.path()), offline()).unwrap();
+        wait_started(&b);
+        let names: Vec<String> = (0..24).map(|n| format!("key-{n}")).collect();
+        std::thread::scope(|scope| {
+            for name in &names {
+                let b = b.clone();
+                scope.spawn(move || b.save_key(KeyKind::Brave, name, "k").unwrap());
+            }
+        });
+        let saved = mirage_core::keys::Keys::load(&b.keys_path()).unwrap();
+        let mut found: Vec<&str> = saved.of(KeyKind::Brave).iter().map(|s| s.name.as_str()).collect();
+        found.sort_unstable();
+        let mut wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+        wanted.sort_unstable();
+        assert_eq!(found, wanted, "an edit read the file before another's save and wrote over it");
+        assert_eq!(b.keys().file, saved, "the keys in use are the file's");
         b.shutdown();
     }
 
