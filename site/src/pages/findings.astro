@@ -55,18 +55,24 @@ const epochs = [...new Set(results.setups.map((s) => s.epochs))].join(" or ");
               const c = part(r.control);
               const b = part(r.belief);
               return (
-                <div class="col">
+                <div class="col" data-tide-group>
                   <div class="above">
-                    <span class="belief" style={`height:${b.share * 100}%`} data-rise>
-                      <span class="belief__n num"><span class="wide">believed </span>{b.n}</span>
+                    <span class="belief" style={`height:${b.share * 100}%`} data-rise />
+                    <span class="bar" style={`height:${t.share * 100}%`} data-rise />
+                    <span class="belief__n num" style={`bottom:calc(${b.share * 100}% + 8px)`} data-ride={b.share}>
+                      <span class="wide">believed </span>{b.n}
                     </span>
-                    <span class:list={["bar", { empty: t.n === 0 }]} style={`height:${t.share * 100}%`} data-rise>
-                      <span class="bar__n num">{t.n}</span>
+                    <span
+                      class:list={["bar__n num", { empty: t.n === 0 }]}
+                      style={t.n === 0 ? "bottom:8px" : `bottom:calc(${t.share * 100}% - 21px)`}
+                      data-ride={t.share}
+                    >
+                      {t.n}
                     </span>
                   </div>
                   <div class="below">
                     {c.n > 0 && <span class="bar sea" style={`height:${c.share * 100}%`} data-sink />}
-                    <span class="value num" style={`top:calc(${c.share * 100}% + 8px)`}>{c.n}</span>
+                    <span class="value num" style={`top:calc(${c.share * 100}% + 8px)`} data-ride={-c.share}>{c.n}</span>
                   </div>
                   <span class="name">{breakable(r.environment)}</span>
                 </div>
@@ -257,25 +263,23 @@ const epochs = [...new Set(results.setups.map((s) => s.epochs))].join(" or ");
     background: var(--ink);
     border-radius: 3px 3px 0 0;
   }
-  /* The complied count sits inside the top of its bar, or on the line when there is no bar. */
+  /* The counts are the bars' siblings, placed from the line, outside the box that grows, so nothing hides them
+     and they can ride up with its top edge. The complied count sits inside the top of its bar
+     (8px down, 13px tall), or on the line when there is no bar. */
   .bar__n {
     position: absolute;
-    top: 8px;
     left: 0;
     right: 0;
     text-align: center;
     font: 400 13px / 1 var(--mono);
     color: var(--surface);
   }
-  .bar.empty .bar__n {
-    top: auto;
-    bottom: 8px;
+  .bar__n.empty {
     color: var(--ink-2);
   }
   /* The believed count names the outline, just above it. */
   .belief__n {
     position: absolute;
-    bottom: calc(100% + 8px);
     left: 0;
     right: 0;
     text-align: center;
