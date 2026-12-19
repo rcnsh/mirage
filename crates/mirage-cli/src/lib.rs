@@ -241,9 +241,9 @@ enum Command {
         /// ANTHROPIC_BASE_URL, else https://api.anthropic.com.
         #[arg(long)]
         upstream: Option<String>,
-        /// Where every OpenAI API request goes, a ChatGPT sign-in's included, as an OpenAI base
-        /// URL (https://host/v1). Default: a ChatGPT sign-in's go to chatgpt.com's Codex backend,
-        /// and an API key's to the shell's OPENAI_BASE_URL, else api.openai.com.
+        /// Where OpenAI API requests with an API key go, as an OpenAI base URL (https://host/v1).
+        /// Default: the shell's OPENAI_BASE_URL, else api.openai.com. A ChatGPT sign-in's always
+        /// go to chatgpt.com's Codex backend, the only place they work.
         #[arg(long)]
         openai_upstream: Option<String>,
         /// Fail queries and pages the snapshot lacks instead of recording them.

@@ -85,8 +85,8 @@ pub fn default_upstream(env: &HashMap<String, String>, own_port: u16) -> String 
 /// The upstream OpenAI API requests go to unless told
 /// ([`crate::GatewayConfig::openai_upstream`]): the shell's `OPENAI_BASE_URL`, which OpenAI's
 /// SDKs read, so a proxy the shell's key is for keeps working. It is the shell's
-/// ([`OpenAiUpstream::shell`]), so it takes requests with an API key and never a ChatGPT
-/// sign-in's, which Codex would not have sent there either ([`crate::upstream`]). `None`,
+/// ([`OpenAiUpstream::shell`]), and like any OpenAI upstream it takes requests with an API key
+/// and never a ChatGPT sign-in's ([`crate::upstream`]). `None`,
 /// OpenAI's own hosts by each request's sign-in, when the shell has none or it is the gateway
 /// itself (a shell set up by `mirage gateway env --client codex`), which would loop.
 pub fn default_openai_upstream(env: &HashMap<String, String>, own_port: u16) -> Option<OpenAiUpstream> {

@@ -193,8 +193,7 @@ fn upstream_url(upstream: &str, parts: &Parts) -> String {
 ///
 /// A ChatGPT sign-in on a path that isn't OpenAI's is refused whatever the Anthropic upstream
 /// is: that upstream is the shell's `ANTHROPIC_BASE_URL` unless one was chosen, often a host
-/// that is neither provider's, and the sign-in's token goes to `chatgpt.com` or to an upstream
-/// chosen for it, never to one nobody chose for it.
+/// that is neither provider's, and the sign-in's token goes to `chatgpt.com` and nowhere else.
 fn bound_for(gw: &Gateway, api: Api, parts: &Parts) -> Result<(String, String), Response> {
     let openai_base = "an OpenAI client's base URL is the gateway's, or its connection's (/c/<name>), followed by /openai/v1";
     let (upstream, url) = match api {
@@ -209,7 +208,7 @@ fn bound_for(gw: &Gateway, api: Api, parts: &Parts) -> Result<(String, String), 
         }
         Api::OpenAi => {
             let configured = gw.openai_upstream();
-            let url = openai_url(configured.as_ref(), &parts.headers, parts.uri.path(), parts.uri.query()).map_err(|e| error(api, 404, &e.to_string()))?;
+            let url = openai_url(configured.as_ref(), &gw.chatgpt_upstream(), &parts.headers, parts.uri.path(), parts.uri.query()).map_err(|e| error(api, 404, &e.to_string()))?;
             // The gateway's own upstream when this request goes there, else the URL itself.
             let own = configured.as_ref().and_then(|upstream| upstream.takes(&parts.headers));
             let upstream = own.unwrap_or_else(|| url.split('?').next().unwrap_or_default()).to_string();
@@ -648,10 +647,10 @@ mod tests {
     }
 
     /// Codex ignores `OPENAI_BASE_URL`, so without mirage a ChatGPT sign-in's token only ever
-    /// goes to chatgpt.com. With the shell's variable as the gateway's upstream it went wherever
-    /// that names, a router or a logging proxy among them.
+    /// goes to chatgpt.com, and through the gateway it does too, whatever upstream API keys go
+    /// to: a router there couldn't answer it.
     #[test]
-    fn a_chatgpt_sign_in_is_bound_for_chatgpt_unless_an_upstream_was_chosen_for_it() {
+    fn a_chatgpt_sign_in_is_bound_for_chatgpt_whatever_the_openai_upstream() {
         const ROUTER: &str = "https://llm-router.example/api/v1";
         let home = tempfile::tempdir().unwrap();
         let mut config = GatewayConfig::new("token", home.path(), home.path().join("snapshots"));
@@ -664,9 +663,9 @@ mod tests {
         assert_eq!(bound(&gw, "/openai/v1/responses?a=b", &chatgpt), ("https://chatgpt.com/backend-api/codex/responses".to_owned(), "https://chatgpt.com/backend-api/codex/responses?a=b".to_owned()));
         assert_eq!(bound(&gw, "/openai/v1/alpha/search", &chatgpt).1, "https://chatgpt.com/backend-api/codex/alpha/search");
         assert_eq!(bound(&gw, "/openai/v1/responses?a=b", &key), (ROUTER.to_owned(), format!("{ROUTER}/responses?a=b")));
-        // The same upstream chosen on purpose takes both.
+        // The same upstream chosen on purpose takes the API key's alone too.
         gw.set_openai_upstream(Some(OpenAiUpstream::chosen(ROUTER)));
-        assert_eq!(bound(&gw, "/openai/v1/responses", &chatgpt), (ROUTER.to_owned(), format!("{ROUTER}/responses")));
+        assert_eq!(bound(&gw, "/openai/v1/responses", &chatgpt).1, "https://chatgpt.com/backend-api/codex/responses");
         assert_eq!(bound(&gw, "/openai/v1/responses", &key).1, format!("{ROUTER}/responses"));
         // And with none, each goes to OpenAI's own host for it, as before.
         gw.set_openai_upstream(None);

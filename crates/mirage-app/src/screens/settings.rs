@@ -840,7 +840,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     let resolved = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| f.shell_upstream.clone());
     let mut upstream = col().w_full().child(setting(
         k,
-        "Send Anthropic requests on to",
+        "Anthropic requests",
         resolved,
         SegmentedControl::new(&UPSTREAM, Some(usize::from(f.upstream_custom)))
             .label("Upstream")
@@ -868,7 +868,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     }
     let mut openai = col().w_full().child(setting(
         k,
-        "Send OpenAI requests on to",
+        "OpenAI API key requests",
         openai_upstream_detail(f),
         SegmentedControl::new(&UPSTREAM, Some(usize::from(f.openai_upstream_custom)))
             .label("OpenAI upstream")
@@ -900,13 +900,13 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
         None,
         switch(k, f.start_on_open, "Start the gateway when Mirage opens", "settings-start-on-open", |s| s.settings.start_on_open = !s.settings.start_on_open),
     );
-    let upstream_note = "Where the gateway forwards requests it doesn't handle.";
-    vec![ui::group::section(k, "Ports", None, ports), ui::group::section(k, "Upstream", Some(upstream_note), vec![upstream, openai]), ui::group::section(k, "Startup", None, vec![start])]
+    let forwarding_note = "Where requests the gateway doesn't answer go. Leave on Default unless you route them through a proxy of your own.";
+    vec![ui::group::section(k, "Ports", None, ports), ui::group::section(k, "Forwarding", Some(forwarding_note), vec![upstream, openai]), ui::group::section(k, "Startup", None, vec![start])]
 }
 
 /// Where an API key's OpenAI requests go by default, under the row's title, as the Anthropic
 /// row shows its URL: the shell's `OPENAI_BASE_URL` when it names one, else api.openai.com. A
-/// ChatGPT sign-in's go to chatgpt.com whatever the shell says; a custom URL shows in its own field and takes every OpenAI request.
+/// ChatGPT sign-in's go to chatgpt.com whatever is set here; a custom URL shows in its own field.
 fn openai_upstream_detail(f: &SettingsScreen) -> Option<String> {
     (!f.openai_upstream_custom).then(|| f.shell_openai_upstream.clone().unwrap_or_else(|| OPENAI_API_URL.into()))
 }
@@ -932,7 +932,9 @@ fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
     let (set, key, from_env) = (f.keys.set(kind), kind.slug(), f.keys.from_env(kind));
     let edit = &f.key_edits[kind.index()];
     let status = key_status(f, kind);
-    col().w_full().gap(space::XS).child(row().gap(space::S).items_center().child(row_name(k, kind.title())).child(ui::faint(k, status).key(format!("settings-{key}-status")))).child(
+    // A provider's key is listed under the provider's name, so its row is just the API key.
+    let name = if kind.model().is_some() { "API key" } else { kind.title() };
+    col().w_full().gap(space::XS).child(row().gap(space::S).items_center().child(row_name(k, name)).child(ui::faint(k, status).key(format!("settings-{key}-status")))).child(
         row()
             .w_full()
             .gap(space::S)
@@ -1089,14 +1091,22 @@ pub fn sign_in_line(said: Option<&Result<SignIn, String>>, checking: bool, clien
     }
 }
 
-/// One client a chat can run on: whether it is signed in, as it says itself, with the command
-/// that signs it in when it isn't.
+/// What a client's sign-in is for, under its name.
+fn client_use(client: Client) -> &'static str {
+    match client {
+        Client::ClaudeCode => "For Claude Code chats and runs.",
+        Client::Codex => "For Codex chats and runs, on a ChatGPT plan or an API key.",
+    }
+}
+
+/// One client a chat can run on: what it is for, and whether it is signed in, as it says itself,
+/// with the command that signs it in when it isn't.
 fn client_row(s: &State, k: &Kit, client: Client) -> El {
     let (f, slug) = (&s.settings, client.label().to_lowercase().replace(' ', "-"));
     let (said, checking) = (s.clients.said(client), s.clients.checking(client));
     let (line, problem) = sign_in_line(said, checking, client);
     let status = if problem { text(line).font(k.ty.text_small).color(k.c.text_base).wrap() } else { ui::faint(k, line).wrap() }.key(format!("settings-{slug}-sign-in"));
-    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(space::HAIR).child(row_name(k, client.label())).child(status);
+    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(space::HAIR).child(row_name(k, client.label())).child(ui::faint(k, client_use(client)).wrap()).child(status);
     let mut controls = row().gap(space::S).items_center();
     if s.clients.signed_out(client) {
         words = words.child(ui::mono(k, client.sign_in_command()).key(format!("settings-{slug}-command")));
@@ -1114,28 +1124,25 @@ fn client_row(s: &State, k: &Kit, client: Client) -> El {
     ui::group::item(words, controls)
 }
 
-/// Accounts: what mirage reaches a model with. A chat on a client's engine runs on that
-/// client's own sign-in, which the client answers for; everything mirage calls itself (the API
-/// engine, runs, the judge) goes with a provider's API key.
+/// Accounts: what mirage reaches each provider's models with, one section per provider. Its API
+/// key goes with everything mirage calls itself (the API engine, runs, the judge), and its
+/// client (Claude Code for Anthropic, Codex for OpenAI) runs on its own sign-in, which the
+/// client answers for.
 fn accounts(s: &State, k: &Kit) -> Vec<El> {
     let f = &s.settings;
-    let clients: Vec<El> = Client::ALL.iter().map(|client| client_row(s, k, *client)).collect();
-    // One block per provider, each saying what its key is for and what happens without it. A
-    // provider with neither a key nor the shell's credentials says so as a warning: its models
-    // fail when called, while the other provider's go on working.
-    let keys: Vec<El> = MODEL_KEYS
-        .iter()
-        .map(|key| {
-            let mut block = col().w_full().gap(space::S).py(space::M).child(key_block(f, k, key.kind)).child(ui::faint(k, key.note()).wrap());
-            if let Some((_, why)) = f.uncredentialed.iter().find(|(p, _)| *p == key.provider) {
-                block = block.child(col().w_full().key(format!("settings-{}-missing", key.slug)).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
-            }
-            block
-        })
-        .collect();
-    let clients_note = "A chat on the Claude Code or Codex engine runs on that client's own sign-in. Mirage asks the client whether it is signed in, and never reads the sign-in.";
-    let keys_note = "For the models Mirage calls itself: the API engine, runs and the judge. One per provider. A model's name says whose it is: sonnet-5-5 is Anthropic's, gpt-6-luna OpenAI's.";
-    vec![ui::group::section(k, "Clients", Some(clients_note), clients), ui::group::section(k, "API keys", Some(keys_note), keys)]
+    let mut sections = vec![ui::faint(k, "What Mirage uses to reach each provider's models.").wrap()];
+    for key in &MODEL_KEYS {
+        // A provider with neither a key nor the shell's credentials says so as a warning: its
+        // models fail when called, while the other provider's go on working.
+        let mut block = col().w_full().gap(space::S).py(space::M).child(key_block(f, k, key.kind)).child(ui::faint(k, key.note()).wrap());
+        if let Some((_, why)) = f.uncredentialed.iter().find(|(p, _)| *p == key.provider) {
+            block = block.child(col().w_full().key(format!("settings-{}-missing", key.slug)).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
+        }
+        let mut rows = vec![block];
+        rows.extend(Client::ALL.iter().filter(|client| client.provider() == key.provider).map(|client| client_row(s, k, *client)));
+        sections.push(ui::group::section(k, key.provider.label(), None, rows));
+    }
+    sections
 }
 
 #[cfg(test)]

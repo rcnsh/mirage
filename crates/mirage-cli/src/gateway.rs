@@ -179,14 +179,15 @@ pub async fn disarm(url: &str, rule_id: Option<&str>) -> CliResult {
     Ok(())
 }
 
-/// The gateway's OpenAI upstream as `serve` and `status` print it: its URL, and for the shell's
-/// `OPENAI_BASE_URL`, which takes requests with an API key only, where the rest go. One chosen
-/// on purpose takes every request, so its URL says it all.
+/// The gateway's OpenAI upstream as `serve` and `status` print it: its URL, which takes requests
+/// with an API key only, where it came from when that is the shell, and where a ChatGPT
+/// sign-in's go.
 fn openai_upstream_line(url: &str, origin: Option<Origin>) -> String {
     match origin {
         Some(Origin::Shell) => format!("{url} for an API key (the shell's OPENAI_BASE_URL), {CHATGPT_CODEX_URL} for a ChatGPT sign-in"),
+        Some(Origin::Chosen) => format!("{url} for an API key, {CHATGPT_CODEX_URL} for a ChatGPT sign-in"),
         // No origin: a gateway from before there was one, which sent every request there.
-        Some(Origin::Chosen) | None => url.to_owned(),
+        None => url.to_owned(),
     }
 }
 
@@ -377,8 +378,8 @@ pub async fn serve(args: ServeArgs) -> CliResult {
     config.port = args.port;
     config.proxy_port = (args.proxy_port != 0).then_some(args.proxy_port);
     config.upstream = args.upstream.clone().unwrap_or_else(|| default_upstream(&vars, args.port));
-    // The flag is an upstream chosen on purpose, which takes every OpenAI request; the shell's
-    // takes requests with an API key only (`mirage_gateway::upstream`).
+    // The flag is an upstream chosen on purpose, else the shell's; either takes requests with an
+    // API key only (`mirage_gateway::upstream`).
     config.openai_upstream = args.openai_upstream.as_deref().map(OpenAiUpstream::chosen).or_else(|| default_openai_upstream(&vars, args.port));
     config.live = live;
     let upstream = config.upstream.clone();

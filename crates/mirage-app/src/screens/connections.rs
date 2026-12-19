@@ -35,7 +35,6 @@ use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act};
 use crate::ui::list_detail::{Item, ListDetail};
 use mirage_core::Variant;
-use mirage_gateway::upstream::Origin;
 
 mod conversation;
 mod eval;
@@ -537,12 +536,13 @@ fn message(s: &State, k: &Kit) -> Option<El> {
 
 /// Where the gateway sends what it doesn't answer: the Anthropic upstream, and the OpenAI one
 /// when it has one (with none, each OpenAI request goes to OpenAI's own host for its sign-in).
-/// The shell's `OPENAI_BASE_URL` takes requests with an API key only, and is shown as that: a
-/// ChatGPT sign-in's still go to chatgpt.com.
+/// The OpenAI upstream takes requests with an API key only, and is shown as that: a ChatGPT
+/// sign-in's still go to chatgpt.com.
 pub fn upstreams(status: &GatewayStatus) -> String {
     match (&status.openai_upstream, status.openai_upstream_origin) {
-        (Some(openai), Some(Origin::Shell)) => format!("upstream {} · OpenAI API keys {openai}", status.upstream),
-        (Some(openai), _) => format!("upstream {} · OpenAI {openai}", status.upstream),
+        (Some(openai), Some(_)) => format!("upstream {} · OpenAI API keys {openai}", status.upstream),
+        // No origin: a gateway from before there was one, which sent every request there.
+        (Some(openai), None) => format!("upstream {} · OpenAI {openai}", status.upstream),
         (None, _) => format!("upstream {}", status.upstream),
     }
 }

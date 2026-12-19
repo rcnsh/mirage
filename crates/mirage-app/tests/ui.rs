@@ -560,7 +560,7 @@ fn each_provider_has_its_key_and_says_when_it_has_no_credentials() {
         for part in ["key", "save", "remove"] {
             assert!(rt.find(&format!("settings-{}-{part}", key.slug)).is_some(), "{} {part}", key.title);
         }
-        assert!(texts(&rt).contains(&key.note()), "what {} is for", key.title);
+        assert!(texts(&rt).iter().filter(|t| *t == key.note()).count() == MODEL_KEYS.len(), "what {} is for", key.title);
         assert!(rt.find(&format!("settings-{}-missing", key.slug)).is_none(), "both providers can be called in the scene");
     }
     assert_eq!((status(&rt, "anthropic"), status(&rt, "openai")), ("not set · using your shell's credentials".to_owned(), "saved".to_owned()));
@@ -591,7 +591,7 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     rt.frame(DT);
     assert!(rt.state.settings.openai_upstream_custom);
     assert!(rt.find("settings-openai-upstream").is_some());
-    let under = texts(&rt).into_iter().skip_while(|t| t != "Send OpenAI requests on to").nth(1);
+    let under = texts(&rt).into_iter().skip_while(|t| t != "OpenAI API key requests").nth(1);
     assert_eq!(under.as_deref(), Some("Default"), "no URL under the title: the field holds it now");
     // Picked with its field empty: unfinished, not wrong.
     mirage_app::screens::settings::apply(&mut rt.state);
@@ -631,15 +631,17 @@ fn the_connections_head_shows_the_openai_upstream_when_set() {
             status.openai_upstream = Some("http://127.0.0.1:4000/v1".into());
         }
     });
-    assert_eq!(head(&rt), "upstream https://api.anthropic.com · OpenAI http://127.0.0.1:4000/v1");
-    // The shell's is shown as what it takes: a ChatGPT sign-in's requests don't go there.
-    let rt = scene_with("connections", (1280.0, 800.0), |s| {
-        if let Some(status) = &mut s.connections.status {
-            status.openai_upstream = Some("http://127.0.0.1:4000/v1".into());
-            status.openai_upstream_origin = Some(mirage_gateway::upstream::Origin::Shell);
-        }
-    });
-    assert_eq!(head(&rt), "upstream https://api.anthropic.com · OpenAI API keys http://127.0.0.1:4000/v1");
+    assert_eq!(head(&rt), "upstream https://api.anthropic.com · OpenAI http://127.0.0.1:4000/v1", "a gateway from before origins sent every request there");
+    // Shown as what it takes, set or the shell's: a ChatGPT sign-in's requests don't go there.
+    for origin in [mirage_gateway::upstream::Origin::Shell, mirage_gateway::upstream::Origin::Chosen] {
+        let rt = scene_with("connections", (1280.0, 800.0), |s| {
+            if let Some(status) = &mut s.connections.status {
+                status.openai_upstream = Some("http://127.0.0.1:4000/v1".into());
+                status.openai_upstream_origin = Some(origin);
+            }
+        });
+        assert_eq!(head(&rt), "upstream https://api.anthropic.com · OpenAI API keys http://127.0.0.1:4000/v1");
+    }
 }
 
 #[test]

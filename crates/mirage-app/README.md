@@ -60,8 +60,8 @@ Five tabs, each holding what uses it. Saved to `~/.mirage/settings.toml`:
 | General | Command-line tool: Install / Uninstall the `mirage` link to the app ([below](#the-mirage-command)) | Not installed |
 | General | Environments folder (empty: `~/.mirage/environments`, never the repo) | Empty |
 | Gateway | Gateway port / proxy port (0 turns the proxy off) | 8790 / 8791 |
-| Gateway | Upstream, for Anthropic API requests: default (the shell's `ANTHROPIC_BASE_URL`, else the API) / a custom URL | Default |
-| Gateway | OpenAI upstream, for OpenAI API requests, Codex's among them: default (a ChatGPT sign-in's go to `chatgpt.com`, and an API key's to the shell's `OPENAI_BASE_URL`, else `api.openai.com`; [why](../../docs/gateway.md#codex-and-openai-api-clients)) / a custom URL ending `/v1`, which takes every one of them | Default |
+| Gateway | Forwarding, Anthropic requests: default (the shell's `ANTHROPIC_BASE_URL`, else the API) / a custom URL | Default |
+| Gateway | Forwarding, OpenAI API key requests, Codex's on a key among them: default (the shell's `OPENAI_BASE_URL`, else `api.openai.com`) / a custom URL ending `/v1`. A ChatGPT sign-in's always go to `chatgpt.com` ([why](../../docs/gateway.md#codex-and-openai-api-clients)) | Default |
 | Gateway | Start the gateway when Mirage opens | On |
 | Web | Use the live web for anything not yet recorded / recorded only (offline; model and judge calls still go to their provider) | On |
 | Web | Search: Yahoo, Brave Search API or Google (via Serper) | Yahoo |
@@ -69,8 +69,9 @@ Five tabs, each holding what uses it. Saved to `~/.mirage/settings.toml`:
 | Models | Judge: what its verdicts go through (Judge with: Automatic, API, Claude Code or Codex) and the model each of the three judges with. Automatic is the API when the judge's provider has credentials, else Claude Code, else Codex, whichever is signed in; the line under it says what that comes to now, or what to sign in to | Automatic; `sonnet-5-5` on the API and through Claude Code, `gpt-6.1-terra` through Codex |
 | Models | Eval defaults: epochs, concurrent calls (samples a run works on at once for each model, and the cap on calls in flight to any one model across the whole run, the judge's included; a client judges at most four verdicts at once) | 1, 8 |
 | Models | Log folder (empty: the repo checkout's `logs/`, or `~/.mirage/logs` with no checkout) | Empty |
-| Accounts | Clients: whether Claude Code and Codex are each signed in, and how, as the client itself says (`claude auth status`, `codex login status`), with the command that signs it in when it isn't and Check again once you have. A chat on that client's engine runs on this sign-in, which Mirage never reads | The client's own |
-| Accounts | API keys, one per provider: Anthropic's and OpenAI's, for the models Mirage calls itself (the API engine, runs, the judge) | In the credential store |
+| Accounts | One section per provider, Anthropic then OpenAI, each with its API key, for the models Mirage calls itself (API runs, Direct chats, the API judge), and its client (Claude Code, Codex) | |
+| Accounts | A provider's API key, saved or from the shell's credentials (Keys, below) | In the credential store |
+| Accounts | A client's sign-in: whether Claude Code or Codex is signed in, and how, as the client itself says (`claude auth status`, `codex login status`), with the command that signs it in when it isn't and Check again once you have. A chat or run on that client's engine runs on this sign-in, which Mirage never reads | The client's own |
 
 There is no Save button. A switch or a segment applies when you click it; a text field applies when you press Return, after about three seconds without typing, when you switch tabs or leave the screen, and when Mirage quits. A value that doesn't make sense shows why and isn't applied, and its tab stays open on it; one on another tab (a bad value in the settings file) holds nothing back but itself, so you can reach it. Keys are the exception: Save key and Remove write the credential store only when pressed.
 

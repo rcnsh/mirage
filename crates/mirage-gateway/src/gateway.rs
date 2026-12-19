@@ -40,7 +40,7 @@ use tokio::sync::broadcast;
 
 use crate::clientfetch;
 use crate::home::token_path;
-use crate::upstream::{OpenAiUpstream, Origin};
+use crate::upstream::{CHATGPT_CODEX_URL, OpenAiUpstream, Origin};
 use crate::webtools::{MAX_ITERATIONS, WebBackend};
 use mirage_core::library::today;
 use mirage_core::os::resolve;
@@ -123,9 +123,9 @@ pub struct Status {
     /// ([`crate::upstream`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub openai_upstream: Option<String>,
-    /// How the gateway came by that upstream, left out with it: `chosen` takes every OpenAI
-    /// request, and `shell` (the shell's `OPENAI_BASE_URL`) those with an API key only, a
-    /// ChatGPT sign-in's going to OpenAI's own host for it.
+    /// How the gateway came by that upstream, left out with it: `chosen` (set on purpose) or
+    /// `shell` (the shell's `OPENAI_BASE_URL`). Either takes requests with an API key only, a
+    /// ChatGPT sign-in's going to chatgpt.com.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub openai_upstream_origin: Option<Origin>,
     /// Whether misses are recorded from the live web.
@@ -171,11 +171,14 @@ pub struct GatewayConfig {
     /// Where Anthropic API requests go: the Anthropic API or an Anthropic-compatible proxy.
     pub upstream: String,
     /// Where OpenAI API requests (a base URL under `/openai/v1`) go, as a base URL of that kind
-    /// (`https://api.openai.com/v1`): the rest of a request's path is added to it. It says how
-    /// the gateway came by it: one chosen on purpose takes every request, and the shell's
-    /// (`OPENAI_BASE_URL`) never a ChatGPT sign-in's ([`OpenAiUpstream`]). `None` sends each to
-    /// OpenAI's own host for its sign-in ([`crate::upstream::openai_url`]).
+    /// (`https://api.openai.com/v1`): the rest of a request's path is added to it. It takes
+    /// requests with an API key, never a ChatGPT sign-in's ([`OpenAiUpstream`]). `None` sends
+    /// each to OpenAI's own host for its sign-in ([`crate::upstream::openai_url`]).
     pub openai_upstream: Option<OpenAiUpstream>,
+    /// Where requests with a ChatGPT sign-in go in place of
+    /// [`crate::upstream::CHATGPT_CODEX_URL`], as a base URL of the same kind. No setting or flag
+    /// sets it: it is for a test that records what Codex sends and passes it on.
+    pub chatgpt_upstream: Option<String>,
     /// Recorded webs, one directory per environment web.
     pub snapshot_dir: PathBuf,
     /// Records pages and queries the snapshot lacks; `None` keeps every web offline.
@@ -199,6 +202,7 @@ impl GatewayConfig {
             proxy_port: Some(8791),
             upstream: API_URL.into(),
             openai_upstream: None,
+            chatgpt_upstream: None,
             snapshot_dir: snapshot_dir.into(),
             live: None,
             token: token.into(),
@@ -257,6 +261,8 @@ pub struct CodexSearch {
 struct State {
     upstream: String,
     openai_upstream: Option<OpenAiUpstream>,
+    /// Where a ChatGPT sign-in's requests go ([`GatewayConfig::chatgpt_upstream`]).
+    chatgpt_upstream: String,
     /// Connections, conversations and rules: who a request is from and which rule applies to it.
     routing: Routing,
     worlds: IndexMap<WorldKey, WorldEntry>,
@@ -343,7 +349,8 @@ impl Gateway {
         if config.token.is_empty() {
             return Err(StartError::NoToken);
         }
-        let mut state = State { upstream: base_url(&config.upstream), openai_upstream: config.openai_upstream.clone(), ..Default::default() };
+        let chatgpt_upstream = config.chatgpt_upstream.as_deref().map_or(CHATGPT_CODEX_URL.to_owned(), base_url);
+        let mut state = State { upstream: base_url(&config.upstream), openai_upstream: config.openai_upstream.clone(), chatgpt_upstream, ..Default::default() };
         let mut persist = config.persist;
         let mut loaded = None;
         if config.persist {
@@ -413,6 +420,12 @@ impl Gateway {
     /// OpenAI's own hosts. Requests in flight finish where they started.
     pub fn set_openai_upstream(&self, upstream: Option<OpenAiUpstream>) {
         self.state().openai_upstream = upstream;
+    }
+
+    /// Where a ChatGPT sign-in's requests go: chatgpt.com's Codex backend, but in a test
+    /// ([`GatewayConfig::chatgpt_upstream`]).
+    pub fn chatgpt_upstream(&self) -> String {
+        self.state().chatgpt_upstream.clone()
     }
 
     /// The HTTPS proxy's URL and the CA it signs with, when one runs.

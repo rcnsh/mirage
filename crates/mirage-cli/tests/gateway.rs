@@ -895,12 +895,12 @@ fn serve_sends_openai_requests_where_it_is_told_and_says_so() {
     child.kill().unwrap();
     child.wait().unwrap();
 
-    // The shell's OPENAI_BASE_URL, which takes requests with an API key and never a ChatGPT
-    // sign-in's, unless the flag names another, which takes them all.
+    // The shell's OPENAI_BASE_URL, unless the flag names another; either takes requests with an
+    // API key and never a ChatGPT sign-in's.
     for (flag, shell, expected) in [
         (&[][..], Some("http://127.0.0.1:9/v1/"), "http://127.0.0.1:9/v1 for an API key (the shell's OPENAI_BASE_URL), https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),
-        (&["--openai-upstream", "http://127.0.0.1:10/v1/"][..], Some("http://127.0.0.1:9/v1"), "http://127.0.0.1:10/v1"),
-        (&["--openai-upstream", "http://127.0.0.1:9/v1"][..], Some("http://127.0.0.1:9/v1"), "http://127.0.0.1:9/v1"),
+        (&["--openai-upstream", "http://127.0.0.1:10/v1/"][..], Some("http://127.0.0.1:9/v1"), "http://127.0.0.1:10/v1 for an API key, https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),
+        (&["--openai-upstream", "http://127.0.0.1:9/v1"][..], Some("http://127.0.0.1:9/v1"), "http://127.0.0.1:9/v1 for an API key, https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),
     ] {
         let (mut child, first, mut lines) = serve(flag, shell);
         assert_eq!(first, format!("mirage gateway's OpenAI requests (/openai/v1) -> {expected}"));

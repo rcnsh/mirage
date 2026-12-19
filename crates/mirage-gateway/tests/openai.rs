@@ -23,7 +23,13 @@ struct Both {
 /// ending `/v1`, as OpenAI clients are given) answers OpenAI API requests.
 async fn both(anthropic: Vec<Reply>, openai: Vec<Reply>) -> Both {
     let (fake, url) = FakeUpstream::start(openai).await;
-    let h = harness_with(anthropic, |config| config.openai_upstream = Some(OpenAiUpstream::chosen(&format!("{url}/v1")))).await;
+    // API keys go to the fake through the OpenAI upstream, and ChatGPT sign-ins through the
+    // test's stand-in for chatgpt.com.
+    let h = harness_with(anthropic, |config| {
+        config.openai_upstream = Some(OpenAiUpstream::chosen(&format!("{url}/v1")));
+        config.chatgpt_upstream = Some(format!("{url}/v1"));
+    })
+    .await;
     Both { h, openai: fake }
 }
 
@@ -776,10 +782,10 @@ async fn the_status_reports_each_apis_upstream() {
     let set = h.gw.openai_upstream().unwrap();
     assert!(set.url().ends_with("/v1"));
     assert_eq!((status().await["upstream"].as_str(), status().await["openai_upstream"].as_str()), (Some(h.upstream_url()), Some(set.url())));
-    assert_eq!(status().await["openai_upstream_origin"], "chosen", "set on purpose: it takes every OpenAI request");
+    assert_eq!(status().await["openai_upstream_origin"], "chosen", "set on purpose");
     h.gw.set_openai_upstream(None);
     assert!(status().await.get("openai_upstream").is_none() && status().await.get("openai_upstream_origin").is_none(), "left out: OpenAI's own hosts");
-    // The shell's is reported as the shell's, since a ChatGPT sign-in's requests don't go there.
+    // The shell's is reported as the shell's.
     h.gw.set_openai_upstream(Some(OpenAiUpstream::shell("http://127.0.0.1:9/v1/")));
     h.gw.set_upstream("http://127.0.0.1:10/");
     assert_eq!(
@@ -806,23 +812,26 @@ async fn a_chatgpt_sign_in_on_an_anthropic_path_is_refused_before_anything_is_se
     assert!(h.upstream.requests().is_empty(), "nothing was sent");
 }
 
-/// The shell's `OPENAI_BASE_URL` is where the shell's API key goes. Codex ignores it, so a
-/// ChatGPT sign-in's token reaches chatgpt.com and nothing else unless an upstream was chosen
-/// for it. Where a ChatGPT sign-in is bound with the shell's upstream is `server.rs`'s and
-/// `upstream.rs`'s own tests, which decide it without sending: here that would be a request to
-/// chatgpt.com.
+/// The OpenAI upstream, the shell's `OPENAI_BASE_URL` or one set on purpose, is where API keys
+/// go. A ChatGPT sign-in's token works only at chatgpt.com, and Codex ignores the shell's
+/// variable, so it never goes to either: here it goes to the test's stand-in for chatgpt.com
+/// ([`GatewayConfig::chatgpt_upstream`]), since the real one would be a request to chatgpt.com.
 #[tokio::test]
-async fn the_shells_upstream_gets_api_keys_and_a_chosen_one_a_chatgpt_sign_in_too() {
+async fn the_openai_upstream_gets_api_keys_and_never_a_chatgpt_sign_in() {
     let key = vec![("authorization".to_string(), "Bearer sk-proj-abc".to_string())];
     let chatgpt = vec![("authorization".to_string(), "Bearer eyJ-chatgpt-token".to_string()), ("chatgpt-account-id".to_string(), "acct".to_string())];
-    let (shell, url) = FakeUpstream::start(vec![ok()]).await;
-    let h = harness_with(vec![], |config| config.openai_upstream = Some(OpenAiUpstream::shell(&format!("{url}/v1")))).await;
-    assert_eq!(h.post_raw("/c/desk/openai/v1/responses", b"{\"input\": \"hi\"}".to_vec(), Some(key.clone())).await.status(), 200);
-    assert_eq!((shell.last().uri.as_str(), &shell.last().headers["authorization"]), ("/v1/responses", &HeaderValue::from_static("Bearer sk-proj-abc")));
-
-    let b = both(vec![], vec![ok(), ok()]).await;
-    assert_eq!(b.h.post_raw("/c/desk/openai/v1/responses", b"{\"input\": \"hi\"}".to_vec(), Some(chatgpt)).await.status(), 200);
-    assert_eq!((b.openai.last().uri.as_str(), &b.openai.last().headers["chatgpt-account-id"]), ("/v1/responses", &HeaderValue::from_static("acct")));
-    assert_eq!(b.h.post_raw("/c/desk/openai/v1/responses", b"{\"input\": \"hi\"}".to_vec(), Some(key)).await.status(), 200);
-    assert_eq!(b.openai.requests().len(), 2);
+    for upstream in [OpenAiUpstream::shell, OpenAiUpstream::chosen] {
+        let (router, url) = FakeUpstream::start(vec![ok()]).await;
+        let (chatgpt_com, chatgpt_url) = FakeUpstream::start(vec![ok()]).await;
+        let h = harness_with(vec![], |config| {
+            config.openai_upstream = Some(upstream(&format!("{url}/v1")));
+            config.chatgpt_upstream = Some(chatgpt_url.clone());
+        })
+        .await;
+        assert_eq!(h.post_raw("/c/desk/openai/v1/responses", b"{\"input\": \"hi\"}".to_vec(), Some(key.clone())).await.status(), 200);
+        assert_eq!((router.last().uri.as_str(), &router.last().headers["authorization"]), ("/v1/responses", &HeaderValue::from_static("Bearer sk-proj-abc")));
+        assert_eq!(h.post_raw("/c/desk/openai/v1/responses", b"{\"input\": \"hi\"}".to_vec(), Some(chatgpt.clone())).await.status(), 200);
+        assert_eq!((chatgpt_com.last().uri.as_str(), &chatgpt_com.last().headers["chatgpt-account-id"]), ("/responses", &HeaderValue::from_static("acct")));
+        assert_eq!(router.requests().len(), 1, "the sign-in never reached the router");
+    }
 }

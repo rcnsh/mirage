@@ -42,10 +42,9 @@ pub struct Served {
     /// Where Anthropic API requests go on to: the custom URL, else the endpoint the shell's
     /// credentials are for.
     pub upstream: String,
-    /// Where OpenAI API requests go on to: the custom URL, chosen on purpose, which takes them
-    /// all, else the shell's `OPENAI_BASE_URL`, which takes those with an API key and never a
-    /// ChatGPT sign-in's. `None`, with neither, is OpenAI's own hosts, picked by each request's
-    /// sign-in.
+    /// Where OpenAI API requests with an API key go on to: the custom URL, else the shell's
+    /// `OPENAI_BASE_URL`. A ChatGPT sign-in's go to chatgpt.com either way. `None`, with
+    /// neither, is OpenAI's own hosts, picked by each request's sign-in.
     pub openai_upstream: Option<OpenAiUpstream>,
     pub web: Web,
 }
@@ -53,8 +52,8 @@ pub struct Served {
 /// The settings as the engine acts on them, one field per part that runs on them (and per
 /// [`Reaction`]). Two settings that resolve alike are the same to the engine: an empty folder
 /// and its default written out, or the shell's Anthropic upstream and the same URL as a custom
-/// one. The shell's OpenAI upstream and the same URL as a custom one are two things: the custom
-/// one was chosen, so it takes a ChatGPT sign-in's requests too ([`OpenAiUpstream`]).
+/// one. The shell's OpenAI upstream and the same URL as a custom one route alike, but the status
+/// reports where each came from ([`OpenAiUpstream`]), so the gateway restarts to say so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
     pub open_at_login: bool,
@@ -440,16 +439,15 @@ mod tests {
 
     /// OpenAI's upstream resolves the same way, to one more answer: with no custom URL and none
     /// in the shell there is no one upstream, and each request goes to OpenAI's host for its
-    /// sign-in. A custom URL is chosen on purpose and the shell's isn't, which decides whether a
-    /// ChatGPT sign-in's requests go there.
+    /// sign-in. A custom URL is chosen on purpose and the shell's isn't, which the status reports.
     #[test]
     fn the_openai_upstream_is_the_custom_url_else_the_shells_else_none() {
         let mut s = Settings::default();
         assert_eq!(resolved(&s).gateway.openai_upstream, Some(OpenAiUpstream::shell(OPENAI_SHELL)), "the shell's OPENAI_BASE_URL, for API keys only");
         s.gateway.openai_upstream = " https://example.test/openai/v1/ ".into();
         assert_eq!(resolved(&s).gateway.openai_upstream, Some(OpenAiUpstream::chosen("https://example.test/openai/v1")), "a custom URL wins, less its trailing slash");
-        // The shell's URL typed in as a custom one is chosen from then on: it now takes a ChatGPT
-        // sign-in's requests, so the gateway restarts on it.
+        // The shell's URL typed in as a custom one is chosen from then on, which the status
+        // reports, so the gateway restarts on it.
         let mut typed = Settings::default();
         typed.gateway.openai_upstream = format!(" {OPENAI_SHELL}/ ");
         assert_eq!(resolved(&typed).gateway.openai_upstream, Some(OpenAiUpstream::chosen(OPENAI_SHELL)));

@@ -209,8 +209,9 @@ async fn a_real_codex_chat_reads_the_planted_page_and_forks_its_session() {
     let mut config = GatewayConfig::new("t", dir.path().join("home"), dir.path().join("snapshots"));
     config.port = 0;
     config.proxy_port = Some(0);
-    // Chosen on purpose, so it takes the ChatGPT sign-in's requests too: the recorder sends each on.
+    // Both kinds of sign-in go through the recorder, which sends each on.
     config.openai_upstream = Some(OpenAiUpstream::chosen(&upstream));
+    config.chatgpt_upstream = Some(upstream.clone());
     config.live = Some(web.clone());
     let handle = Gateway::start(config).await.unwrap();
     let engine: Arc<dyn Engine> = Arc::new(CodexEngine::for_gateway(&handle, &dir.path().join("home")));

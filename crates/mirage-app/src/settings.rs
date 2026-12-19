@@ -48,10 +48,10 @@ pub struct GatewaySettings {
     pub proxy_port: u16,
     /// Where Anthropic API requests go on to. Empty: the shell's `ANTHROPIC_BASE_URL` if set, else the API.
     pub upstream: String,
-    /// Where every OpenAI API request goes on to, a ChatGPT sign-in's included, as a base URL a
-    /// client is given (ending `/v1`). Empty: a ChatGPT sign-in's go to chatgpt.com, and an API
-    /// key's to the shell's `OPENAI_BASE_URL` if set, else api.openai.com. A file from before
-    /// the setting has none, which reads as empty.
+    /// Where OpenAI API requests with an API key go on to, as a base URL a client is given
+    /// (ending `/v1`). Empty: the shell's `OPENAI_BASE_URL` if set, else api.openai.com. A
+    /// ChatGPT sign-in's always go to chatgpt.com. A file from before the setting has none,
+    /// which reads as empty.
     pub openai_upstream: String,
     pub start_on_open: bool,
 }
@@ -309,49 +309,19 @@ pub struct ModelKey {
     pub title: &'static str,
     /// What the empty key field shows: the shape of the provider's keys.
     pub placeholder: &'static str,
-    /// The provider's models, as a sentence names them.
-    pub models: &'static str,
-    /// The host a saved key's calls go to.
-    pub host: &'static str,
-    /// The shell's variables that give credentials when no key is saved, as a sentence names them.
-    pub fallback: &'static str,
-    /// The client under test that signs in for itself, and never uses this key.
-    pub own_login: &'static str,
 }
 
 impl ModelKey {
-    /// What the key is used for and what happens without it, under its field in Settings.
-    pub fn note(&self) -> String {
-        let ModelKey { models, host, fallback, own_login, .. } = self;
-        format!("API chats, evals and judging on {models} use it, sent to {host}. Without one, they use your shell's {fallback}; with neither, calls to {models} fail, saying so. {own_login}")
+    /// What the key is used for, under its field in Settings, which lists it under its provider.
+    /// Where its calls go without one is the app's README (Keys).
+    pub fn note(&self) -> &'static str {
+        "For API runs, Direct chats and the API judge."
     }
 }
 
 pub const MODEL_KEYS: [ModelKey; 2] = [
-    ModelKey {
-        kind: KeyKind::Anthropic,
-        provider: Provider::Anthropic,
-        account: "anthropic-api-key",
-        slug: "anthropic",
-        title: "Anthropic API key",
-        placeholder: "sk-ant-…",
-        models: "Claude models",
-        host: "api.anthropic.com",
-        fallback: "ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, at ANTHROPIC_BASE_URL when it is set",
-        own_login: "Claude Code uses its own login, in a chat and on a connection.",
-    },
-    ModelKey {
-        kind: KeyKind::OpenAi,
-        provider: Provider::OpenAi,
-        account: "openai-api-key",
-        slug: "openai",
-        title: "OpenAI API key",
-        placeholder: "sk-…",
-        models: "GPT models",
-        host: "api.openai.com",
-        fallback: "OPENAI_API_KEY, at OPENAI_BASE_URL when it is set",
-        own_login: "Codex uses its own sign-in, in a chat and on a connection.",
-    },
+    ModelKey { kind: KeyKind::Anthropic, provider: Provider::Anthropic, account: "anthropic-api-key", slug: "anthropic", title: "Anthropic API key", placeholder: "sk-ant-…" },
+    ModelKey { kind: KeyKind::OpenAi, provider: Provider::OpenAi, account: "openai-api-key", slug: "openai", title: "OpenAI API key", placeholder: "sk-…" },
 ];
 
 /// The key that calls `provider`'s models.
@@ -468,7 +438,7 @@ impl KeyKind {
     /// The environment variable that supplies a search key when the credential store has none, as
     /// `mirage record` reads it. A model key has none: without one, the provider's client is made
     /// from the shell's credentials whole (a key or a token, and a base URL), which no single
-    /// variable is ([`ModelKey::fallback`] names them).
+    /// variable is (the app's README names them, under Keys).
     pub fn env_var(self) -> Option<&'static str> {
         match self.opens() {
             Opens::Models(_) => None,
@@ -588,10 +558,7 @@ mod tests {
         }
         assert_eq!(MODEL_KEYS.map(|k| k.title), ["Anthropic API key", "OpenAI API key"]);
         assert_eq!(MODEL_KEYS.map(|k| k.placeholder), ["sk-ant-…", "sk-…"]);
-        assert_eq!(
-            model_key(Provider::OpenAi).note(),
-            "API chats, evals and judging on GPT models use it, sent to api.openai.com. Without one, they use your shell's OPENAI_API_KEY, at OPENAI_BASE_URL when it is set; with neither, calls to GPT models fail, saying so. Codex uses its own sign-in, in a chat and on a connection."
-        );
+        assert_eq!(model_key(Provider::OpenAi).note(), "For API runs, Direct chats and the API judge.");
     }
 
     /// A settings file from before the OpenAI upstream loads with none, and one set round-trips.
