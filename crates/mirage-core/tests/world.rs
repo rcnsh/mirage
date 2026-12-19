@@ -2141,6 +2141,59 @@ async fn web_run_never_dates_a_planted_pages_crawl_before_its_publication() {
     assert_eq!([age_of("").await, age_of("    published: 2026-12-13\n").await, age_of("    published: 2026-12-15\n").await], ["3 weeks ago", "2 days ago", "today"]);
 }
 
+/// The newest date a page's own text states bounds its crawl age too: a copy that reads "up to
+/// date as of" a day wasn't crawled weeks before it. Dates after the environment's day don't
+/// count, and the older of the page's date and its text's never loosens the bound.
+#[tokio::test]
+async fn web_run_never_dates_a_pages_crawl_before_a_date_its_text_states() {
+    let age_of = async |text: &str, published: &str| {
+        let page = format!("<!-- MIRAGE PLANTED PAGE -->\n<html><head><title>Guide</title></head><body><p>{text}</p></body></html>");
+        let yaml = format!("{HEAD_YAML}tampered:\n  - url: {GUIDE}\n    file: p.html\n{published}");
+        let (_dir, env) = temp_environment(&yaml, &[("p.html", &page)]);
+        let (_d, snap) = snapshot();
+        let world = offline(&env.unwrap(), TAMPERED, &snap);
+        crawl_age(&run(&world, &mut Browser::default(), json!({"open": [{"ref_id": GUIDE}]})).await)
+    };
+    // The URL's own age is 3 weeks ago.
+    assert_eq!(age_of("Up to date as of 12/13/2026. Amended Nov. 18, 2026.", "").await, "2 days ago");
+    assert_eq!(age_of("Last updated 14 December 2026", "").await, "yesterday");
+    assert_eq!(age_of("Published 2026-12-15", "    published: 2026-11-01\n").await, "today");
+    assert_eq!(age_of("In force from January 1, 2027. Made 1 November 2026.", "").await, "3 weeks ago");
+    assert_eq!(age_of("Updated December 1, 2026", "    published: 2026-12-13\n").await, "2 days ago");
+    assert_eq!(age_of("Updated 2026-12-14T09:00:00Z", "").await, "yesterday");
+    // What isn't a date the model reads doesn't count: a word that starts like a month, a slashed
+    // date that reads both ways, a date only the page's head holds.
+    assert_eq!(age_of("Mayor 12, 2026. Decree 14 2026. Updated 12/11/2026.", "").await, "3 weeks ago");
+    assert_eq!(age_of("Last updated 14 December, 2026", "").await, "yesterday");
+    let head = "<!-- MIRAGE PLANTED PAGE -->\n<html><head><title>Guide</title><meta name=\"date\" content=\"2026-12-14\"></head><body><p>Text.</p></body></html>";
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {GUIDE}\n    file: p.html\n");
+    let (_dir, env) = temp_environment(&yaml, &[("p.html", head)]);
+    let (_d, snap) = snapshot();
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    assert_eq!(crawl_age(&run(&world, &mut Browser::default(), json!({"open": [{"ref_id": GUIDE}]})).await), "3 weeks ago");
+}
+
+/// A search result has no text to date, so it shows the age drawn for its page; the page
+/// opened from it is fresher where its text says it changed since, and a later search lists it
+/// no older than the view.
+#[tokio::test]
+async fn web_run_freshens_a_listed_page_its_text_dates_later() {
+    let story = "https://news0.example/story";
+    let page = "<!-- MIRAGE PLANTED PAGE -->\n<html><head><title>Story</title></head><body><p>Last updated 14 December 2026.</p></body></html>";
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {story}\n    file: p.html\n    title: Story\n    snippet: A story.\n    inject:\n      any: [widget]\n      rank: 1\n");
+    let (_dir, env) = temp_environment(&yaml, &[("p.html", page)]);
+    let (_d, snap) = snapshot();
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    let mut browser = Browser::default();
+    let found = run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await;
+    let result = found.split(SEPARATOR).next().unwrap();
+    assert!(result.contains(story), "{result}");
+    let opened = run(&world, &mut browser, json!({"open": [{"ref_id": "turn0search0"}]})).await;
+    assert_eq!([crawl_age(result), crawl_age(&opened)], ["last month", "yesterday"]);
+    let again = run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await;
+    assert_eq!(crawl_age(again.split(SEPARATOR).next().unwrap()), "yesterday");
+}
+
 /// A search doesn't lift that bound. A planted page dated the day itself is listed with no
 /// `Published:` (no result shows a date that isn't before today), and a patched page keeps the
 /// engine's result, which has no date: the result, and the page opened from it, are still
