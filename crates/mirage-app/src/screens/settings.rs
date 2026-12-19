@@ -840,7 +840,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     let resolved = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| f.shell_upstream.clone());
     let mut upstream = col().w_full().child(setting(
         k,
-        "Send Anthropic API requests on to",
+        "Send Anthropic requests on to",
         resolved,
         SegmentedControl::new(&UPSTREAM, Some(usize::from(f.upstream_custom)))
             .label("Upstream")
@@ -868,7 +868,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     }
     let mut openai = col().w_full().child(setting(
         k,
-        "Send OpenAI API requests on to",
+        "Send OpenAI requests on to",
         openai_upstream_detail(f),
         SegmentedControl::new(&UPSTREAM, Some(usize::from(f.openai_upstream_custom)))
             .label("OpenAI upstream")

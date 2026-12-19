@@ -591,7 +591,7 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     rt.frame(DT);
     assert!(rt.state.settings.openai_upstream_custom);
     assert!(rt.find("settings-openai-upstream").is_some());
-    let under = texts(&rt).into_iter().skip_while(|t| t != "Send OpenAI API requests on to").nth(1);
+    let under = texts(&rt).into_iter().skip_while(|t| t != "Send OpenAI requests on to").nth(1);
     assert_eq!(under.as_deref(), Some("Default"), "no URL under the title: the field holds it now");
     // Picked with its field empty: unfinished, not wrong.
     mirage_app::screens::settings::apply(&mut rt.state);
