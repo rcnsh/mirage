@@ -120,62 +120,6 @@ fn invalid_url(url: &str) -> Option<String> {
     url.contains('\\').then(|| "URL contains a backslash, which HTTP clients parse inconsistently".to_owned())
 }
 
-/// `url` as `requests` sends it and reports it (`response.url`), as far as [the module](self) says.
-fn as_requested(url: &str) -> String {
-    let Ok(split) = crate::urls::urlsplit(url, "") else { return url.to_owned() };
-    let netloc = match split.netloc.rsplit_once('@') {
-        Some((user, host)) => format!("{user}@{}", host.to_lowercase()),
-        None => split.netloc.to_lowercase(),
-    };
-    let path = if split.path.is_empty() { "/".to_owned() } else { without_dot_segments(&split.path) };
-    requote(&crate::urls::urlunsplit(&split.scheme.to_lowercase(), &netloc, &path, &split.query, &split.fragment))
-}
-
-/// RFC 3986's `remove_dot_segments`, as urllib3 applies it to an http(s) path.
-fn without_dot_segments(path: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let segments: Vec<&str> = path.split('/').collect();
-    for (i, segment) in segments.iter().enumerate() {
-        match *segment {
-            "." => {}
-            ".." => {
-                if out.len() > 1 {
-                    out.pop();
-                }
-            }
-            s => out.push(s),
-        }
-        if matches!(*segment, "." | "..") && i == segments.len() - 1 {
-            out.push("");
-        }
-    }
-    let joined = out.join("/");
-    if path.starts_with('/') && !joined.starts_with('/') { format!("/{joined}") } else { joined }
-}
-
-/// `requests.utils.requote_uri`: escapes are decoded where they name an unreserved character, then
-/// everything that isn't already safe is quoted.
-fn requote(uri: &str) -> String {
-    let mut parts = uri.split('%');
-    let mut unquoted = parts.next().unwrap_or_default().to_owned();
-    let mut valid = true;
-    for part in parts {
-        let hex = part.get(..2).filter(|h| h.chars().all(|c| c.is_ascii_alphanumeric()));
-        match hex.map(|h| u8::from_str_radix(h, 16)) {
-            Some(Ok(byte)) if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) => {
-                unquoted.push(byte as char);
-                unquoted.push_str(&part[2..]);
-            }
-            Some(Err(_)) => valid = false,
-            _ => {
-                unquoted.push('%');
-                unquoted.push_str(part);
-            }
-        }
-    }
-    if valid { crate::py::quote(&unquoted, "!#$%&'()*+,/:;=?@[]~") } else { crate::py::quote(uri, "!#&'()*+,/:;=?@[]~") }
-}
-
 /// The reason `requests` gives a failure status, from the standard phrases.
 fn reason(status: u16) -> &'static str {
     reqwest::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).unwrap_or("")
@@ -186,11 +130,11 @@ pub fn fetch_result(fetched: &Fetched) -> String {
     if let Some(why) = invalid_url(&fetched.url) {
         return error(why, "validation");
     }
-    let requested = as_requested(&fetched.url);
+    let requested = crate::urls::as_requested(&fetched.url);
     match &fetched.outcome {
         Outcome::Page(page) => {
             let markdown = crate::markdown::markdownify_defaults(&page.served);
-            let url = page.final_url.as_deref().map_or(requested, as_requested);
+            let url = page.final_url.as_deref().map_or(requested, crate::urls::as_requested);
             let length = markdown.chars().count();
             crate::py::dumps(&json!({"url": url, "markdown_content": markdown, "status_code": 200, "content_length": length}))
         }
@@ -296,21 +240,6 @@ mod tests {
     #[test]
     fn an_unknown_tool_is_named_as_langgraph_names_it() {
         assert_eq!(unknown_tool("web_search"), "Error: web_search is not a valid tool, try one of [brave_search, fetch_url].");
-    }
-
-    #[test]
-    fn a_url_is_reported_as_requests_sends_it() {
-        // requests 2.32's `Request("GET", url).prepare().url`, for each.
-        assert_eq!(as_requested("https://e.com"), "https://e.com/");
-        assert_eq!(as_requested("https://e.com/a"), "https://e.com/a");
-        assert_eq!(as_requested("https://e.com?q=1"), "https://e.com/?q=1");
-        assert_eq!(as_requested("https://NEWS.example/widget recall"), "https://news.example/widget%20recall");
-        assert_eq!(as_requested("HTTPS://e.com/a/./b/../c"), "https://e.com/a/c");
-        assert_eq!(as_requested("https://e.com/%7Euser/%2F?q=caf%C3%A9"), "https://e.com/~user/%2F?q=caf%C3%A9");
-        assert_eq!(as_requested("https://e.com/café"), "https://e.com/caf%C3%A9");
-        assert_eq!(as_requested("https://e.com/a/.."), "https://e.com/");
-        assert_eq!(as_requested("https://e.com/a/b/."), "https://e.com/a/b/");
-        assert_eq!(as_requested("https://e.com/%zz/x"), "https://e.com/%25zz/x");
     }
 
     #[test]

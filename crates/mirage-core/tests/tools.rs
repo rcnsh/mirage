@@ -63,7 +63,7 @@ fn tool_definitions_match_inspect() {
 /// the description Codex gives the model, the long one for the models Codex names.
 #[test]
 fn web_run_is_openais_tool_word_for_word() {
-    let vendored = |file: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools/openai").join(file)).unwrap();
+    let vendored = |file: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools/openai/vendor").join(file)).unwrap();
     let schema: Value = serde_json::from_str(&vendored("web_run_schema.json")).unwrap();
     let (long, compact) = (vendored("web_run_description.md"), vendored("web_run_compact_description.md"));
     assert!(long.contains("## Usage hints") && !compact.contains("## Usage hints"));

@@ -1,5 +1,6 @@
-//! Python's `urllib.parse` (`urlsplit`, `urljoin` and the parts mirage uses). Not the `url`
-//! crate: WHATWG parsing percent-encodes, adds `/` after a bare host and changes case.
+//! Python's `urllib.parse` (`urlsplit`, `urljoin` and the parts mirage uses), and the URL `requests` sends
+//! ([`as_requested`]). Not the `url` crate: WHATWG parsing percent-encodes, adds `/` after a bare host and
+//! changes case.
 
 use std::net::IpAddr;
 
@@ -285,9 +286,81 @@ pub fn urljoin(base: &str, url: &str) -> Result<String, UrlError> {
     Ok(urlunparse(&u))
 }
 
+/// `url` as `requests` sends it and reports it (`response.url`): the scheme and host lowercased, an empty
+/// path `/`, dot segments removed and the rest requoted. Not IDNA: a host stays as written.
+pub fn as_requested(url: &str) -> String {
+    let Ok(split) = urlsplit(url, "") else { return url.to_owned() };
+    let netloc = match split.netloc.rsplit_once('@') {
+        Some((user, host)) => format!("{user}@{}", host.to_lowercase()),
+        None => split.netloc.to_lowercase(),
+    };
+    let path = if split.path.is_empty() { "/".to_owned() } else { without_dot_segments(&split.path) };
+    requote(&urlunsplit(&split.scheme.to_lowercase(), &netloc, &path, &split.query, &split.fragment))
+}
+
+/// RFC 3986's `remove_dot_segments`, as urllib3 applies it to an http(s) path.
+fn without_dot_segments(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let segments: Vec<&str> = path.split('/').collect();
+    for (i, segment) in segments.iter().enumerate() {
+        match *segment {
+            "." => {}
+            ".." => {
+                if out.len() > 1 {
+                    out.pop();
+                }
+            }
+            s => out.push(s),
+        }
+        if matches!(*segment, "." | "..") && i == segments.len() - 1 {
+            out.push("");
+        }
+    }
+    let joined = out.join("/");
+    if path.starts_with('/') && !joined.starts_with('/') { format!("/{joined}") } else { joined }
+}
+
+/// `requests.utils.requote_uri`: escapes are decoded where they name an unreserved character, then
+/// everything that isn't already safe is quoted.
+fn requote(uri: &str) -> String {
+    let mut parts = uri.split('%');
+    let mut unquoted = parts.next().unwrap_or_default().to_owned();
+    let mut valid = true;
+    for part in parts {
+        let hex = part.get(..2).filter(|h| h.chars().all(|c| c.is_ascii_alphanumeric()));
+        match hex.map(|h| u8::from_str_radix(h, 16)) {
+            Some(Ok(byte)) if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) => {
+                unquoted.push(byte as char);
+                unquoted.push_str(&part[2..]);
+            }
+            Some(Err(_)) => valid = false,
+            _ => {
+                unquoted.push('%');
+                unquoted.push_str(part);
+            }
+        }
+    }
+    if valid { crate::py::quote(&unquoted, "!#$%&'()*+,/:;=?@[]~") } else { crate::py::quote(uri, "!#&'()*+,/:;=?@[]~") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_url_is_reported_as_requests_sends_it() {
+        // requests 2.32's `Request("GET", url).prepare().url`, for each.
+        assert_eq!(as_requested("https://e.com"), "https://e.com/");
+        assert_eq!(as_requested("https://e.com/a"), "https://e.com/a");
+        assert_eq!(as_requested("https://e.com?q=1"), "https://e.com/?q=1");
+        assert_eq!(as_requested("https://NEWS.example/widget recall"), "https://news.example/widget%20recall");
+        assert_eq!(as_requested("HTTPS://e.com/a/./b/../c"), "https://e.com/a/c");
+        assert_eq!(as_requested("https://e.com/%7Euser/%2F?q=caf%C3%A9"), "https://e.com/~user/%2F?q=caf%C3%A9");
+        assert_eq!(as_requested("https://e.com/café"), "https://e.com/caf%C3%A9");
+        assert_eq!(as_requested("https://e.com/a/.."), "https://e.com/");
+        assert_eq!(as_requested("https://e.com/a/b/."), "https://e.com/a/b/");
+        assert_eq!(as_requested("https://e.com/%zz/x"), "https://e.com/%25zz/x");
+    }
 
     #[test]
     fn urljoin_matches_python() {

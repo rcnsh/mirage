@@ -81,7 +81,7 @@ fn facts(k: &Kit, data: &str, search: &str) -> El {
         fact(k, "Search", text(search.to_owned()).font(k.ty.ui).color(k.c.text_base)).key("about-search"),
         // Shown whichever search is picked: snapshots recorded through Brave keep being served.
         fact(k, "Search results by Brave Search API", brave).key("brave-attribution"),
-        // Mirage ships OpenAI's own definition of `web.run` (`mirage-core`'s `tools/openai/`,
+        // Mirage ships OpenAI's own definition of `web.run` (`mirage-core`'s `tools/openai/vendor/`,
         // with its NOTICE), which Apache-2.0 asks to be credited wherever it is distributed.
         fact(k, "web.run tool definition © OpenAI, Apache-2.0", codex).key("openai-attribution"),
     ];

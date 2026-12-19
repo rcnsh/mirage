@@ -15,7 +15,7 @@ in this folder.
   written as indented JSON.
 
 Mirage sends them to a model so that the tool it reads is the one it was trained on: the API
-refuses any other schema under this name. Nothing else in this folder's parent is OpenAI's.
+refuses any other schema under this name. Nothing outside this folder is OpenAI's.
 
 Codex's own NOTICE reads:
 
