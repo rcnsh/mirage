@@ -1,5 +1,5 @@
 //! Installing the `mirage` command: a link to the app's own executable, which runs as the CLI
-//! (`mirage_cli::wants_cli`). Where it goes on each platform, and why: the app's README.
+//! (`mirage_cli::wants_cli`). Where it goes on each platform, and why: `docs/app.md`.
 
 use std::collections::HashMap;
 use std::io::ErrorKind;

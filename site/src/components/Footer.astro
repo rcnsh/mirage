@@ -1,6 +1,6 @@
 ---
-import { pages } from "../data/site";
-import { repo, blob } from "../lib/facts";
+import { nav } from "../data/site";
+import { repo, blob, doc } from "../lib/facts";
 ---
 
 <footer class="foot">
@@ -15,17 +15,17 @@ import { repo, blob } from "../lib/facts";
         <p class="tag">Pages</p>
         <ul>
           <li><a href="/">Home</a></li>
-          {pages.map((p) => <li><a href={p.path}>{p.label ?? p.word}</a></li>)}
+          {nav.map((n) => <li><a href={n.href}>{n.name}</a></li>)}
         </ul>
       </nav>
       <div class="col">
-        <p class="tag">In the repo</p>
+        <p class="tag">Read more</p>
         <ul>
           <li><a href={repo}>Source on GitHub</a></li>
           <li><a href={blob("FINDINGS.md")}>FINDINGS.md</a></li>
-          <li><a href={blob("docs/environments.md")}>Writing environments</a></li>
-          <li><a href={blob("docs/gateway.md")}>Gateway mode</a></li>
-          <li><a href={blob("docs/realism-check.md")}>Realism check</a></li>
+          <li><a href={doc("environments")}>Writing an environment</a></li>
+          <li><a href={doc("gateway")}>Gateway</a></li>
+          <li><a href={doc("realism-check")}>The realism check</a></li>
         </ul>
       </div>
       <div class="col note">

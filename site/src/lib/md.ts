@@ -1,6 +1,7 @@
 // Inline Markdown from the repo's docs (code, emphasis, links) as HTML, for `set:html`. Text is
-// escaped first, so only these three forms become markup. Relative links point at the repo.
-import { blob } from "./facts";
+// escaped first, so only these three forms become markup. Relative links point at the repo, or at
+// the docs site for text from docs/, which is built from it.
+import { blob, docs } from "./facts";
 
 const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
@@ -11,9 +12,10 @@ export function inline(text: string, file = "FINDINGS.md"): string {
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/\*([^*]+)\*/g, "<em>$1</em>")
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label: string, href: string) => {
-      // A relative link resolves against the file it came from, as GitHub resolves it.
-      const resolved = new URL(href, `https://repo/${file}`);
-      const url = /^https?:/.test(href) ? href : blob(resolved.pathname.slice(1) + resolved.hash);
+      // A relative link resolves against the file it came from, as GitHub or the docs site resolves it.
+      const page = file.startsWith("docs/") ? `${docs}/${file.slice(5).replace(/\.md$/, "").replace(/^index$/, "")}` : null;
+      const resolved = new URL(href, page ?? `https://repo/${file}`);
+      const url = /^https?:/.test(href) ? href : page ? resolved.href : blob(resolved.pathname.slice(1) + resolved.hash);
       return `<a class="link" href="${url}">${label}</a>`;
     });
 }

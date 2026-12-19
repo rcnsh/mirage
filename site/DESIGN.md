@@ -81,12 +81,14 @@ it settles (`motion/water.ts`). It stops off screen and under reduced motion.
 | Page | Sections (layout family) |
 |---|---|
 | `/` | poster hero on the horizon · asymmetric pair (every sample runs twice) · data (the totals above and below a line) · full-width media (the app) · index list of the pages |
-| `/method/` | sequence (six steps) · definition grid (scores) · data (realism) · code (chats) |
 | `/findings/` | statement (the headline) · horizon chart · tables · numbered takeaways · limits |
-| `/environments/` | index of premise over request · code (an example) · note |
-| `/gateway/` | flow figure across the horizon · steps with code · rule tiers · statement |
 | `/start/` | install · first run · terms · command table |
 | `/404` | a reflection with nothing above it |
+
+How mirage works, writing environments, the gateway, chats, the app and every command are the
+docs, at https://docs.mirag.ing (built from `docs/` with Mintlify). The navigation (`nav` in
+`src/data/site.ts`) lists Docs beside the site's own pages, and the Worker answers the old
+`/method/`, `/environments/` and `/gateway/` with a 301 to the docs (the home page, the shipped environments and gateway mode).
 
 ## Genericness test
 
@@ -94,6 +96,6 @@ it settles (`motion/water.ts`). It stops off screen and under reduced motion.
   headline and lede sit on the grid's two lines, and the "gradient" is the sky and the sea split
   at a real line.
 - Eyebrows above every heading: dropped. Mono labels only where they name something real.
-- Three feature cards for run, chat, gateway: replaced by an index of the pages, answering in the
-  reflection hover.
+- Three feature cards for run, chat, gateway: replaced by an index of the pages and the docs,
+  answering in the reflection hover.
 - Between pages: a short fade and settle rather than a full-screen overlay, which read as jarring.

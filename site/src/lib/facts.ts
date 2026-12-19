@@ -7,33 +7,37 @@
 
 import appReadme from "../../../crates/mirage-app/README.md?raw";
 import findings from "../../../FINDINGS.md?raw";
-import readme from "../../../README.md?raw";
-import environmentsDoc from "../../../docs/environments.md?raw";
-import gatewayDoc from "../../../docs/gateway.md?raw";
-import realismDoc from "../../../docs/realism-check.md?raw";
-import { readExampleEnvironment, readGateway, readPlatforms, readReadme, readRealism, readResults } from "./readers";
+import quickstart from "../../../docs/quickstart.md?raw";
+import cli from "../../../docs/cli.md?raw";
+import resultsDoc from "../../../docs/results.md?raw";
+import shipped from "../../../docs/shipped-environments.md?raw";
+import { checkShipped, readCommands, readPlatforms, readQuickstart, readReadingResults, readResults } from "./readers";
 
-export type { Environment, ModelRow, Row, Setup } from "./readers";
+export type { ModelRow, Row, Setup } from "./readers";
 export { runDates, setupLine } from "./readers";
 
 export const repo = "https://github.com/rcnsh/mirage";
 /** A repo file's page on GitHub. */
 export const blob = (path: string) => `${repo}/blob/main/${path}`;
 
+/** The docs site, built from docs/: `docs/X.md` is served at `${docs}/X`, and `index` at the root. */
+export const docs = "https://docs.mirag.ing";
+/** A docs page by its file's name in docs/, without `.md`. */
+export const doc = (page: string) => `${docs}/${page}`;
+
 /** "macOS, Linux and Windows". */
 export const platforms = readPlatforms(appReadme);
 
 /** FINDINGS.md: how the runs were made, the tables, the headline and the limits. */
 export const results = readResults(findings);
+// A renamed environment must be renamed in both files.
+checkShipped(shipped, results);
 
-/** README.md: the environments and commands tables, the shell blocks, the Reading results bullets. */
-export const { environments, vendors, commands, install, firstRun, chats, runCommand, readingResults } = readReadme(readme, results);
+/** docs/quickstart.md: the install block, the first-run block and its `mirage run` line. */
+export const { install, firstRun, runCommand } = readQuickstart(quickstart);
 
-/** The example environment in docs/environments.md: made up, on the reserved .example domain. */
-export const exampleEnvironment = readExampleEnvironment(environmentsDoc);
+/** docs/cli.md: the commands table. */
+export const commands = readCommands(cli);
 
-/** docs/gateway.md: the ports, the blocks that connect a client, the operator's MCP command. */
-export const gateway = readGateway(gatewayDoc);
-
-/** docs/realism-check.md: the fetch result and the verdict. */
-export const realism = readRealism(realismDoc);
+/** docs/results.md: the Reading results bullets. */
+export const readingResults = readReadingResults(resultsDoc);
