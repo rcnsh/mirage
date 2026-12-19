@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readExampleEnvironment, readGateway, readPlatforms, readReadme, readRealism, readResults, setupLine } from "../src/lib/readers.ts";
+import { readExampleEnvironment, readGateway, readPlatforms, readReadme, readRealism, readResults, runDates, setupLine } from "../src/lib/readers.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const file = (path) => readFileSync(join(repo, path), "utf8");
@@ -97,7 +97,11 @@ test("the run setup names its provider and judge", () => {
   assert.deepEqual(r.setups, [{ models: "four", provider: "Anthropic", epochs: "five", judge: "Claude Sonnet 5.5" }]);
   assert.equal(r.apis, "the Anthropic API");
   assert.equal(setupLine(r.setups[0]), "four models on the Anthropic API, five epochs per web, judged by Claude Sonnet 5.5");
-  assert.equal(r.date, "2026-12-15");
+  assert.deepEqual(r.runs, { from: "2026-12-15", to: "2026-12-18" });
+  assert.equal(runDates(r.runs), "15 to 18 December 2026");
+  assert.equal(runDates({ from: "2026-11-30", to: "2026-12-02" }), "30 November 2026 to 2 December 2026");
+  assert.equal(runDates({ from: "2026-12-15", to: "2026-12-15" }), "15 December 2026");
+  assert.equal(r.modelsNamed, "four Claude models");
   assert.equal(r.models, "four");
 });
 
@@ -110,6 +114,7 @@ test("a second provider's sentence is a second setup, with no change to the read
   ]);
   assert.equal(r.apis, "the Anthropic and OpenAI APIs");
   assert.equal(r.models, "four", "the tables' own count, which the summed heading gives");
+  assert.equal(r.modelsNamed, "four models", "no one family once two providers ran them");
 });
 
 test("a setup the tables contradict, or none at all, fails the build", () => {

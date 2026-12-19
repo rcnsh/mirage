@@ -33,8 +33,10 @@ const page = pages.find((p) => p.path === "/start/")!;
       <div class="main">
         <Code code={install} label="Install the mirage command from a checkout" />
         <p class="copy small">
-          Model calls read <code>ANTHROPIC_API_KEY</code>, or <code>OPENAI_API_KEY</code> for a GPT model. Search needs no key; the Brave Search API and Google through
-          Serper are options.
+          An API key isn't needed. With <code>ANTHROPIC_API_KEY</code>, or <code>OPENAI_API_KEY</code> for a GPT model, calls go
+          to the provider's API; without one, the model and the judge can run through Claude Code or Codex on the client's own sign-in
+          (<code>--engine</code>, <code>--judge-engine</code>). Search needs no key; the Brave Search API and Google through Serper
+          are options.
         </p>
       </div>
     </div>
@@ -60,8 +62,9 @@ const page = pages.find((p) => p.path === "/start/")!;
       <div class="aside">
         <h2 id="read-title" class="h2">Reading the results</h2>
         <p class="copy">
-          One row per environment and model. A row never pools logs with a different judge, judge prompt, environment
-          version or chat. What each score means is on the <a class="link" href="/method/">method</a> page.
+          One row per environment and model. A row never pools logs with a different engine, judge, judge prompt,
+          environment version or chat, so a model run through Claude Code or Codex is reported apart from the
+          same model on the API. What each score means is on the <a class="link" href="/method/">method</a> page.
         </p>
       </div>
       <dl class="terms">

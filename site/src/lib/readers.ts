@@ -135,11 +135,33 @@ function perModel(findings: string): { models: string[]; rows: ModelRow[] } {
   return { models, rows: need(rows, "rows in the per-model table", FINDINGS) };
 }
 
+/** Whose models each provider's API serves, for naming the models the runs used. */
+const families: Record<string, string> = { Anthropic: "Claude", OpenAI: "GPT" };
+
 /** "the Anthropic API", or "the Anthropic and OpenAI APIs": whose APIs the setups called. */
 function apis(list: Setup[]): string {
   const names = [...new Set(list.map((s) => s.provider))];
   if (names.length === 1) return `the ${names[0]} API`;
   return `the ${names.slice(0, -1).join(", ")} and ${names[names.length - 1]} APIs`;
+}
+
+/** "15 December 2026", or "15 to 18 December 2026" when the runs span days. */
+export function runDates(runs: { from: string; to: string }): string {
+  const day = (d: string, parts: Intl.DateTimeFormatOptions) => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-GB", { ...parts, timeZone: "UTC" });
+  const whole = { day: "numeric", month: "long", year: "numeric" } as const;
+  if (runs.from === runs.to) return day(runs.to, whole);
+  const sameMonth = runs.from.slice(0, 7) === runs.to.slice(0, 7);
+  return `${day(runs.from, sameMonth ? { day: "numeric" } : whole)} to ${day(runs.to, whole)}`;
+}
+
+/**
+ * When the runs were made: the day the environments are pinned to, which is when the runs were
+ * made, through the last day an environment was "run again … on" a later date.
+ */
+function runs(findings: string): { from: string; to: string } {
+  const from = need(findings.match(/The environments are pinned to (\d{4}-\d{2}-\d{2}), and the runs were made that day/), "the day the runs were made", FINDINGS)[1];
+  const again = [...findings.matchAll(/\bwas run again\b[^.]*? on (\d{4}-\d{2}-\d{2})/g)].map((m) => m[1]);
+  return { from, to: [from, ...again].sort().at(-1)! };
 }
 
 export function readResults(findings: string) {
@@ -167,7 +189,14 @@ export function readResults(findings: string) {
     apis: apis(list),
     /** How many models the tables sum over, as FINDINGS.md writes it ("four"). */
     models: totals.models,
-    date: need(findings.match(/The environments are pinned to (\d{4}-\d{2}-\d{2})/), "the date the environments are pinned to", FINDINGS)[1],
+    /** The tables' models with their family where one provider's API ran them all ("four Claude models"). */
+    modelsNamed: (() => {
+      const names = [...new Set(list.map((s) => s.provider))];
+      const family = names.length === 1 ? families[names[0]] : undefined;
+      return family ? `${totals.models} ${family} models` : `${totals.models} models`;
+    })(),
+    /** The first and last day of the runs, as YYYY-MM-DD. */
+    runs: runs(findings),
     rows: totals.rows,
     perModel: perModel(findings),
     /** Complied, summed over every environment and model, per web. */

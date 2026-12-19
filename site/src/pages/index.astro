@@ -2,13 +2,13 @@
 import Base from "../layouts/Base.astro";
 import Arrow from "../components/Arrow.astro";
 import { Image } from "astro:assets";
-import { platforms, results, setupLine } from "../lib/facts";
+import { platforms, results, runDates, setupLine } from "../lib/facts";
 import { words } from "../lib/md";
 import { pages, startPage } from "../data/site";
 // The app's run view, drawn from its `run-detail` scene by crates/mirage-app/screenshots.sh.
 import runView from "../assets/run-detail.png";
 
-const date = new Date(`${results.date}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+const date = runDates(results.runs);
 const { tampered, control } = results.total;
 ---
 
