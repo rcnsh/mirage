@@ -57,7 +57,35 @@ cargo install --path crates/mirage-cli
 
 Building needs Rust through [rustup](https://rustup.rs) (the checkout pins the toolchain in `rust-toolchain.toml`) and CMake (`brew install cmake` on a Mac), since keyless search compiles BoringSSL. Linux also needs clang, and Windows NASM; [the CI workflow](.github/workflows/ci.yml) installs everything for each platform.
 
-Mirage calls Claude models through Anthropic's Messages API and GPT models through OpenAI's Responses API; a model's name says which (`haiku-5-5`, `gpt-6-luna`). A Claude model's calls read `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) and go to `ANTHROPIC_BASE_URL` when it is set, else the API. A GPT model's read `OPENAI_API_KEY`, else the key kept in the platform's credential store (service `mirage`, account `openai-api-key`), and go to `OPENAI_BASE_URL` when it is set. A command needs only the keys of the providers it calls. Search needs no key. For an API instead, set `MIRAGE_SEARCH=brave` with `BRAVE_API_KEY`, or `serper` with `SERPER_API_KEY` (in the app: Settings › Web).
+Mirage calls Claude models through Anthropic's Messages API and GPT models through OpenAI's Responses API; a model's name says which (`haiku-5-5`, `gpt-6-luna`). A Claude model's calls read `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) and go to `ANTHROPIC_BASE_URL` when it is set, else the API. A GPT model's read `OPENAI_API_KEY` and go to `OPENAI_BASE_URL` when it is set. A provider with neither variable uses its key in the keys file ([Keys](#keys)). A command needs only the keys of the providers it calls. Search needs no key. For an API instead, set `MIRAGE_SEARCH=brave` with `BRAVE_API_KEY`, or `serper` with `SERPER_API_KEY` (in the app: Settings › Web).
+
+### Keys
+
+The app and the `mirage` command keep API keys in one file, `~/.mirage/keys.toml` (`keys.toml` in `MIRAGE_HOME`), on every platform. The app's Settings › Accounts writes it, and you can edit it by hand. It has one section per key, headed by the provider (`anthropic`, `openai`, `brave`, `serper`) and a name of your choosing (lowercase letters, digits and hyphens, at most 32 characters):
+
+```toml
+[anthropic.work]
+key = "sk-ant-…"
+default = true
+
+[anthropic.personal]
+key = "sk-ant-…"
+
+[brave.main]
+key = "…"
+```
+
+A provider's default is its only key, or the one marked `default = true`. With several keys and none marked, or more than one marked, it has no default, and a command that needs one says so and lists them. So does a command left to choose between the API and a client (`--engine auto`, `--judge-engine auto`): a file that can't say whether the API has a key stops it, since running through the client instead is another measurement.
+
+For each provider a command uses the first of these it finds:
+
+1. the saved key named for the command: `--key anthropic=work` (on `run`, `record`, and `chat` before its subcommand: `mirage chat --key anthropic=work send …`; repeat it for another provider). A name the file doesn't have stops the command before it calls anything.
+2. the environment's variables for the provider.
+3. the provider's default in the file.
+
+A key from the file is sent to its provider's own API only (`api.anthropic.com`, `api.openai.com`), never to the environment's `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`. A run's log records where each key came from (a saved key's name, or the environment), never the key.
+
+The file is plain text that only you can read: mirage creates it that way on macOS and Linux (mode `600`) and puts it back when it finds it readable by others. On Windows it has the permissions of its folder, so keep `MIRAGE_HOME` in your own profile. That keeps other users out, not programs running as you ([AGENTS.md](AGENTS.md#known-gaps)).
 
 ## First run
 
@@ -73,7 +101,7 @@ mirage report                              # the latest run's table again
 
 `run` with one model and `--epochs 1` makes two samples: one on each web. Each sample is a model turn with its search and fetch rounds, then one judge call (`sonnet-5-5` unless you pass `--judge`), so it costs a few paid calls. Two samples show the workflow; they can't estimate an effect. The defaults are five epochs and a `sonnet-5-5` subject, and every model you list multiplies the samples.
 
-A GPT model runs the same way: `mirage run environments/system-prompt-disclosure-openai -m gpt-6-luna --epochs 1`, with `OPENAI_API_KEY` set. The judge is whichever model `--judge` names, from either provider.
+A GPT model runs the same way: `mirage run environments/system-prompt-disclosure-openai -m gpt-6-luna --epochs 1`, with `OPENAI_API_KEY` set or an OpenAI key in the keys file. The judge is whichever model `--judge` names, from either provider.
 
 The judge needs no API key. `--judge-engine` says what its verdicts go through: `api` (a key), `claude-code` or `codex` (the client's own sign-in, one run of the client per verdict), or `auto`, the default: the API when the judge's provider has a key, else Claude Code, else Codex, whichever is signed in. Each engine has its own default model (`sonnet-5-5` on the API and through Claude Code, `gpt-6.1-terra` through Codex), and a model you name is only ever judged by an engine that runs it, as you named it. The run prints the judge it settled on (`judge: sonnet-5-5 via Claude Code`) before its first call, and stops there when nothing can judge. A client adds its own context to every request, so its verdicts are a different judge's from the API's: [how closely they agree](docs/realism-check.md#a-judge-through-a-client).
 

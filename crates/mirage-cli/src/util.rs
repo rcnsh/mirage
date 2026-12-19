@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use mirage_core::{Live, WebLive};
+use mirage_core::keys::{Kind, Selection, Source};
+use mirage_core::{Live, SearchProvider, WebLive};
 
 /// `Usage` exits 2, as clap's own usage errors do; `Fail` exits 1.
 #[derive(Debug)]
@@ -46,11 +47,24 @@ pub fn fail(message: impl std::fmt::Display) -> CliError {
     CliError::Fail(message.to_string())
 }
 
-pub fn live_web(offline: bool) -> CliResult<Option<Arc<dyn Live>>> {
+pub struct LiveWeb {
+    pub live: Arc<dyn Live>,
+    pub search: SearchProvider,
+    pub key: Option<Source>,
+}
+
+pub fn live_web(offline: bool, keys: &Selection) -> CliResult<Option<LiveWeb>> {
     if offline {
         return Ok(None);
     }
-    Ok(Some(Arc::new(WebLive::from_env().map_err(fail)?)))
+    let search = SearchProvider::from_env().map_err(fail)?;
+    for kind in Kind::ALL.into_iter().filter(|kind| kind.search().is_some_and(|of| of != search)) {
+        if let Some(name) = keys.named(kind) {
+            eprintln!("note: --key {}={name} isn't used: MIRAGE_SEARCH is {}", kind.as_str(), search.as_str());
+        }
+    }
+    let (with_key, key) = mirage_core::live::search_with(search, keys, |name| std::env::var(name).ok()).map_err(fail)?;
+    Ok(Some(LiveWeb { live: Arc::new(WebLive::new(with_key)), search, key }))
 }
 
 pub fn existing_path(s: &str) -> Result<PathBuf, String> {

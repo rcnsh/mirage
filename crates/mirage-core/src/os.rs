@@ -1,21 +1,8 @@
-//! What differs between macOS, Linux and Windows: processes, ports, paths, atomic file writes and
-//! the credential store. Every crate uses these rather than a copy of its own.
+//! What differs between macOS, Linux and Windows: processes, ports, paths and atomic file writes.
+//! Every crate uses these rather than a copy of its own.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-
-/// The platform's credential store, as messages name it.
-pub const KEY_STORE: &str = if cfg!(target_os = "macos") {
-    "the Keychain"
-} else if cfg!(windows) {
-    "Credential Manager"
-} else {
-    "the keyring"
-};
-
-/// The credential store service for every key mirage keeps. Never change it: saved keys must stay
-/// findable.
-pub const KEY_SERVICE: &str = "mirage";
 
 /// Windows spells the variable `Path` and matches names in any case, but a map doesn't.
 pub fn path_in(env: &std::collections::HashMap<String, String>) -> Option<&OsStr> {

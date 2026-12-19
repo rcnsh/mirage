@@ -316,7 +316,7 @@ pub struct ServeArgs {
 }
 
 pub async fn serve(args: ServeArgs) -> CliResult {
-    let live = live_web(args.offline)?;
+    let live = live_web(args.offline, &crate::models::default_keys())?.map(|web| web.live);
     let vars = process_env();
     let home = mirage_home(&vars);
     let token = load_token(&home, &vars, true).map_err(|e| fail(format!("can't make the control token in {}: {e}", home.display())))?.unwrap_or_default();

@@ -115,7 +115,7 @@ impl Workspace {
         cmd
     }
 
-    /// The key is always given, so no test reads the machine's credential store.
+    /// The key is always given: one from the keys file would go to OpenAI's own API, never to the fake.
     pub fn with_openai(mut cmd: Command, api: &FakeOpenAi) -> Command {
         cmd.env("OPENAI_BASE_URL", api.url()).env("OPENAI_API_KEY", "openai-test-key");
         cmd
