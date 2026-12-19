@@ -1,6 +1,6 @@
 //! A chat as a tree of turns, stored as a flat map of nodes.
-//! One JSON file per chat, written as Python's `json.dumps` writes it with messages as Inspect's `model_dump`
-//! gives them, so a chat loaded and saved unchanged keeps its bytes.
+//! One JSON file per chat, with messages as Inspect's `model_dump` gives them, so a chat loaded and saved
+//! unchanged keeps its bytes.
 
 use std::collections::HashSet;
 use std::io;
@@ -31,12 +31,12 @@ pub enum Status {
     Error,
 }
 
-/// Seconds since the epoch, as Python's `time.time()`.
+/// Seconds since the epoch.
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
 }
 
-/// A new node or chat id: eight hex digits (`secrets.token_hex(4)`).
+/// A new node or chat id: eight hex digits.
 pub fn new_id() -> String {
     hex::encode(rand::random::<[u8; 4]>())
 }
@@ -292,9 +292,8 @@ impl Chat {
         serde_json::to_value(self).expect("a chat serializes")
     }
 
-    /// The file's text: Python's `json.dumps(chat.to_json(), ensure_ascii=False)`.
     pub fn to_json_text(&self) -> String {
-        mirage_core::py::dumps(self)
+        serde_json::to_string(self).expect("a chat serializes")
     }
 
     pub fn from_json_text(text: &str) -> Result<Chat, String> {

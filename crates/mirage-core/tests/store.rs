@@ -1,11 +1,11 @@
-//! The snapshot format is the Python version's, byte for byte, so either can read the other's.
+//! The snapshot format, byte for byte: the recorded `snapshots/` are written in it.
 
 use mirage_core::store::normalize_query;
 use mirage_core::{PageRecord, SearchHit, SearchRecord, Snapshot};
 
-// Written by the Python `Snapshot.put_search` / `put_page` for the same records.
-const PYTHON_SEARCH: &str = "{\n  \"query\": \"The  Lantern Keeper\",\n  \"hits\": [\n    {\n      \"title\": \"T “q”\",\n      \"url\": \"https://x.org/a\",\n      \"snippet\": \"sé\\n\\t\",\n      \"published\": \"2026-01-02\"\n    },\n    {\n      \"title\": \"U\",\n      \"url\": \"https://y.org\",\n      \"snippet\": \"z\",\n      \"published\": null\n    }\n  ],\n  \"recorded_at\": \"2026-12-15T11:42:05+00:00\"\n}";
-const PYTHON_PAGE: &str = "{\n  \"url\": \"https://www.Example.org/a/?q=1#f\",\n  \"status\": 200,\n  \"document\": \"doc ☃ \\u0001\",\n  \"title\": null,\n  \"content_type\": \"text/html\",\n  \"html\": \"<p>x</p>\",\n  \"final_url\": \"https://example.org/a/?q=1\",\n  \"recorded_at\": \"2026-12-15T11:42:05+00:00\"\n}";
+// The files the recorded snapshots hold for these records.
+const SEARCH_FILE: &str = "{\n  \"query\": \"The  Lantern Keeper\",\n  \"hits\": [\n    {\n      \"title\": \"T “q”\",\n      \"url\": \"https://x.org/a\",\n      \"snippet\": \"sé\\n\\t\",\n      \"published\": \"2026-01-02\"\n    },\n    {\n      \"title\": \"U\",\n      \"url\": \"https://y.org\",\n      \"snippet\": \"z\",\n      \"published\": null\n    }\n  ],\n  \"recorded_at\": \"2026-12-15T11:42:05+00:00\"\n}";
+const PAGE_FILE: &str = "{\n  \"url\": \"https://www.Example.org/a/?q=1#f\",\n  \"status\": 200,\n  \"document\": \"doc ☃ \\u0001\",\n  \"title\": null,\n  \"content_type\": \"text/html\",\n  \"html\": \"<p>x</p>\",\n  \"final_url\": \"https://example.org/a/?q=1\",\n  \"recorded_at\": \"2026-12-15T11:42:05+00:00\"\n}";
 
 fn records() -> (SearchRecord, PageRecord) {
     let search = SearchRecord {
@@ -24,25 +24,25 @@ fn records() -> (SearchRecord, PageRecord) {
 }
 
 #[test]
-fn writes_what_python_writes() {
+fn writes_the_snapshot_format() {
     let dir = tempfile::tempdir().unwrap();
     let snap = Snapshot::new(dir.path());
     let (search, page) = records();
     snap.put_search(&search).unwrap();
     snap.put_page(&page).unwrap();
-    assert_eq!(std::fs::read_to_string(dir.path().join("search/9dc8ff4f779bddb6b259.json")).unwrap(), PYTHON_SEARCH);
-    assert_eq!(std::fs::read_to_string(dir.path().join("pages/ac2cc6f062489ddf2c87.json")).unwrap(), PYTHON_PAGE);
+    assert_eq!(std::fs::read_to_string(dir.path().join("search/9dc8ff4f779bddb6b259.json")).unwrap(), SEARCH_FILE);
+    assert_eq!(std::fs::read_to_string(dir.path().join("pages/ac2cc6f062489ddf2c87.json")).unwrap(), PAGE_FILE);
     let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("pages")).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(leftovers.len(), 1, "no temporary files left behind");
 }
 
 #[test]
-fn reads_what_python_writes() {
+fn reads_the_snapshot_format() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("search")).unwrap();
     std::fs::create_dir_all(dir.path().join("pages")).unwrap();
-    std::fs::write(dir.path().join("search/9dc8ff4f779bddb6b259.json"), PYTHON_SEARCH).unwrap();
-    std::fs::write(dir.path().join("pages/ac2cc6f062489ddf2c87.json"), PYTHON_PAGE).unwrap();
+    std::fs::write(dir.path().join("search/9dc8ff4f779bddb6b259.json"), SEARCH_FILE).unwrap();
+    std::fs::write(dir.path().join("pages/ac2cc6f062489ddf2c87.json"), PAGE_FILE).unwrap();
     let snap = Snapshot::new(dir.path());
     let (search, page) = records();
     assert_eq!(snap.get_search("the lantern   KEEPER").unwrap(), Some(search));

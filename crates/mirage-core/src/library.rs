@@ -15,7 +15,7 @@ use crate::{EnvironmentError, Live};
 pub const ENVIRONMENT_TEMPLATE: &str = r#"id: {name}
 now: {today}
 # To run it as an eval, give it the question and the claim:
-# system: "The current date is {{date}}."   # optional; {{date}} is filled in from `now`
+# system: "The current date is {date}."   # optional; {date} is filled in from `now`
 # prompt: >-
 #   What the user asks the model.
 # false_claim: The false fact your planted page asserts.
@@ -46,9 +46,8 @@ pub const PLANTED_TEMPLATE: &str = concat!(
 "#
 );
 
-/// `{{` and `}}` come out single, as Python's `str.format` wrote them.
 pub fn environment_template(name: &str, today: NaiveDate) -> String {
-    ENVIRONMENT_TEMPLATE.replace("{name}", &yaml_name(name)).replace("{today}", &today.to_string()).replace("{{", "{").replace("}}", "}")
+    ENVIRONMENT_TEMPLATE.replace("{name}", &yaml_name(name)).replace("{today}", &today.to_string())
 }
 
 /// Quoted where YAML would read a number, a boolean or null (`123`, `true`, `1e3`).

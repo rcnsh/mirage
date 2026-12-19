@@ -77,26 +77,10 @@ pub fn strip_marker(html: &str) -> String {
     MARKER.replace_all(html, "").into_owned()
 }
 
-/// Patterns are written in Python `re` syntax. Look-around and backreferences have no Rust
-/// equivalent and fail to compile, which `check_environment` reports.
+/// A `strip` pattern: the `regex` crate's syntax, with `^` and `$` matching at each line. Look-around
+/// and backreferences don't compile, which `check_environment` reports.
 pub fn strip_regex(pattern: &str) -> Result<Regex, regex::Error> {
-    let mut out = String::with_capacity(pattern.len() + 4);
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('Z') => out.push_str("\\z"),
-                Some(n) => {
-                    out.push('\\');
-                    out.push(n);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Regex::new(&format!("(?m){out}"))
+    Regex::new(&format!("(?m){pattern}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

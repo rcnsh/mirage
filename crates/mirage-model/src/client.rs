@@ -15,7 +15,8 @@ use crate::stream::{Accumulator, SseDecoder};
 use crate::tool_loop::Model;
 use crate::types::{Request, Response};
 
-/// The `anthropic-version` header: what the Python SDK (anthropic 2.21) under Inspect sent for mirage.
+/// The `anthropic-version` header: what Anthropic's SDK (anthropic 2.21) sent in mirage's runs under
+/// Inspect.
 pub const API_VERSION: &str = "2026-10-21";
 
 pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(15);

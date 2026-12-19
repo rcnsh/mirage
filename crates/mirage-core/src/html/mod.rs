@@ -1,5 +1,5 @@
-//! HTML as the Python version saw it: Python's `html.parser` tokenizer feeding Beautiful Soup's
-//! tree builder, Beautiful Soup's serializer, and the CSS selectors environments use for patches.
+//! HTML as Python's `html.parser` tokenizer feeding Beautiful Soup's tree builder reads it,
+//! Beautiful Soup's serializer, and the CSS selectors environments use for patches.
 //!
 //! Not `html5ever`: an HTML5 parser builds a different tree on real pages (no implied `<body>`
 //! here, unclosed tags nest, whitespace-only text collapses), which changes both the rendered

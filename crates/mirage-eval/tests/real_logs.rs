@@ -1,5 +1,5 @@
-//! Checks against logs the Python version wrote with Inspect, under `$MIRAGE_LOGS` (not committed): each raw API
-//! reply converted and compared with Inspect's record of it, the judge's prompt rebuilt, the deterministic scores
+//! Checks against the run logs under `$MIRAGE_LOGS` (not committed), Inspect's and mirage's: each raw API
+//! reply converted and compared with the log's record of it, the judge's prompt rebuilt, the deterministic scores
 //! recomputed.
 //!
 //! Those logs were written when environments were called scenarios: their scorer's option is `scenario` and

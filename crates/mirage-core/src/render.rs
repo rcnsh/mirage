@@ -89,8 +89,8 @@ pub fn html_to_document(html: &str, url: &str) -> (String, Option<String>) {
         }
     }
 
-    // Python serializes the body and parses it again before converting; doing the same keeps
-    // text-node boundaries (merged around removed comments) identical.
+    // markdownify converts HTML text, which it parses itself, so the body is serialized and parsed
+    // again: text-node boundaries (merged around removed comments) come out as markdownify's do.
     let body = doc.find(ROOT, "body").unwrap_or(ROOT);
     let reparsed = html::parse(&doc.serialize(body));
     let md = crate::markdown::markdownify(&reparsed);

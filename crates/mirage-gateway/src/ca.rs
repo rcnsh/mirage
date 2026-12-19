@@ -1,5 +1,5 @@
-//! The HTTPS proxy's certificate authority, kept in mitmproxy's files so clients that trust the
-//! Python gateway's CA trust this one.
+//! The HTTPS proxy's certificate authority, kept under mitmproxy's file names, so a CA already in
+//! `~/.mirage/ca` that clients trust (mitmproxy's own shape, a PKCS#1 key) loads as it is.
 
 use std::collections::HashMap;
 use std::net::IpAddr;

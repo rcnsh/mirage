@@ -192,7 +192,7 @@ fn relative_date(mut hit: SearchHit, now: NaiveDateTime) -> SearchHit {
     hit
 }
 
-/// An element's text with whitespace collapsed, as `ddgs` joins it.
+/// An element's text with whitespace collapsed.
 fn text(doc: &Document, n: NodeId) -> String {
     crate::py::collapse_ws(&doc.strings(n).concat())
 }

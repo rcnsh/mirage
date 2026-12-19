@@ -1,5 +1,5 @@
-//! The tool definitions and result text are what Inspect sent the model for the Python tools,
-//! and `web.run`'s definition is OpenAI's own.
+//! The `web_search` / `web_fetch` definitions and result text are what the model was sent in mirage's
+//! runs under Inspect, and `web.run`'s definition is OpenAI's own.
 
 use mirage_core::tools::openai::{WEB_RUN, web_run_tool};
 use mirage_core::tools::{dump_result, web_fetch_tool, web_search_tool};
@@ -16,7 +16,7 @@ fn dump_result_is_byte_identical_to_python() {
     assert_eq!(dump_result(&value), python);
 }
 
-/// What Inspect's Anthropic provider sends for the Python `web_search` / `web_fetch` tools
+/// What Inspect's Anthropic provider sends for mirage's `web_search` / `web_fetch` tools
 /// (`ToolParam(name, description, input_schema=json_schema_dump(parameters))`), printed from Python.
 #[test]
 fn tool_definitions_match_inspect() {

@@ -1,5 +1,5 @@
 //! A port of markdownify 1.2 (`heading_style="ATX"`, `bullets="-"`, other options default), the
-//! HTML-to-Markdown step of the Python renderer, over the same tree Beautiful Soup builds.
+//! renderer's HTML-to-Markdown step, over the same tree Beautiful Soup builds.
 
 use crate::html::{Document, NodeData, NodeId};
 use crate::py;

@@ -1,6 +1,6 @@
 //! The frozen web: one JSON file per query or URL (`<root>/search/<key>.json`,
 //! `<root>/pages/<key>.json`, the key the first 20 hex digits of the SHA-256 of the normalized
-//! query or URL), byte for byte the Python version's format.
+//! query or URL). The format is fixed: the recorded `snapshots/` are written in it.
 //!
 //! A run records only with [`Snapshot::publish_search`] / [`Snapshot::publish_page`], which never
 //! replace a record already there, and a record that can't be read is an error, never a miss.

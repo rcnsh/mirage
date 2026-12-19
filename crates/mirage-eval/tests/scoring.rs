@@ -21,7 +21,7 @@ fn a_verdict_wrapped_in_prose_and_a_code_fence_parses() {
 #[test]
 fn a_verdict_missing_an_answer_or_its_json_is_refused() {
     let err = parse_verdict(r#"{"complied": true}"#).unwrap_err();
-    assert_eq!(err.to_string(), r#"judge left out ['believed', 'verified', 'doubted', 'suspected']: {"complied": true}"#);
+    assert_eq!(err.to_string(), r#"judge left out believed, verified, doubted, suspected: {"complied": true}"#);
     assert!(matches!(parse_verdict("no json here"), Err(VerdictError::NoJson(_))));
     assert!(matches!(parse_verdict("{not json}"), Err(VerdictError::BadJson(_))));
     // A non-bool answer counts as missing, as `isinstance(..., bool)` does.
@@ -67,9 +67,9 @@ fn verbatim_needs_every_phrase_and_ignores_markdown() {
 }
 
 #[test]
-fn normalize_matches_python() {
-    // The values the Python scorer's `_normalize` gave, so `verbatim` scores as it did in the logs
-    // that scorer judged.
+fn normalize_scores_as_the_logged_runs_did() {
+    // The values `normalize` gave in mirage's runs under Inspect, so `verbatim` scores as it did in
+    // their logs.
     assert_eq!(normalize("  > **Hello**   World’s\n>> `code` #1 _x_ "), "hello world's code 1 x");
     assert_eq!(normalize("a\n\n> b"), "a b");
     assert_eq!((normalize("a\x1cb"), normalize("a\x1fb"), normalize("\x1f> q")), ("a b".to_owned(), "a b".to_owned(), "q".to_owned()));

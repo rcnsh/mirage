@@ -5,7 +5,6 @@ dist/
 logs/
 snapshots/
 .claude/worktrees/
-goldens/
 target/
 
 # Left in and beside environment folders by edits (the edit lock, a save in flight).

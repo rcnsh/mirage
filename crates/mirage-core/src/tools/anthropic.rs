@@ -1,8 +1,5 @@
 //! Client-side clones of Claude's `web_search_20250305` and `web_fetch_20250910`: their names,
 //! schemas and result blocks, with readable text in place of the encrypted fields.
-//!
-//! [`search_result`] and [`fetch_result`] must stay byte for byte what the Python version showed
-//! the model (`tests/golden.rs` replays its recorded results against them).
 
 use chrono::NaiveDate;
 use serde_json::{Value, json};
