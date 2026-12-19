@@ -34,7 +34,7 @@ use crate::ChatError;
 use crate::client::Client;
 use crate::engines::{Engine, Turn, TurnContext, TurnError};
 use crate::export::{Exported, Judge, export_chat};
-use crate::tree::{Chat, ChatStore, ChatSummary, Node, Role, RunningTurn, Status, StoreLock, dump_message, now};
+use crate::tree::{Chat, ChatStore, ChatSummary, ClientPrompt, Node, Role, RunningTurn, Status, StoreLock, dump_message, now};
 
 #[derive(Debug, Clone)]
 pub struct NewChat {
@@ -45,6 +45,8 @@ pub struct NewChat {
     pub engine: String,
     /// The system prompt; `None` takes the environment's (editable, so empty means none).
     pub system: Option<String>,
+    /// Whether a client's turns read its own system prompt too (the default) or this one alone.
+    pub client_prompt: ClientPrompt,
     /// The title; empty means the first message stands in.
     pub title: String,
     /// The web turns run on before any fork (default `tampered`).
@@ -54,7 +56,15 @@ pub struct NewChat {
 impl NewChat {
     /// A chat on `environment` with `model`, the direct engine and the tampered web.
     pub fn new(environment: impl Into<PathBuf>, model: impl Into<String>) -> Self {
-        NewChat { environment: environment.into(), model: model.into(), engine: crate::engines::DIRECT.into(), system: None, title: String::new(), web: "tampered".into() }
+        NewChat {
+            environment: environment.into(),
+            model: model.into(),
+            engine: crate::engines::DIRECT.into(),
+            system: None,
+            client_prompt: ClientPrompt::Keep,
+            title: String::new(),
+            web: "tampered".into(),
+        }
     }
 
     pub fn engine(mut self, engine: impl Into<String>) -> Self {
@@ -64,6 +74,11 @@ impl NewChat {
 
     pub fn web(mut self, web: impl Into<String>) -> Self {
         self.web = web.into();
+        self
+    }
+
+    pub fn client_prompt(mut self, client_prompt: ClientPrompt) -> Self {
+        self.client_prompt = client_prompt;
         self
     }
 }
@@ -447,7 +462,11 @@ impl ChatService {
         let sc = self.inner.environment(&mut self.inner.lock(), &path)?;
         // A client tells its model the real date, so a chat on one is dated today.
         let system = new.system.unwrap_or_else(|| if Client::named(&new.engine).is_some() { (*sc).clone().as_of(today()).system_prompt() } else { sc.system_prompt() });
+        if let Some(problem) = client_prompt_refusal(&new.engine, new.client_prompt, &system) {
+            return Err(ChatError::Refused(problem));
+        }
         let mut chat = Chat::new(path, model, new.engine, system);
+        chat.client_prompt = new.client_prompt;
         chat.title = new.title;
         chat.web = new.web;
         let _lock = self.inner.store.lock()?;
@@ -649,6 +668,18 @@ impl ChatService {
         let path = chat.environment.clone();
         let environment = self.inner.blocking(move |inner| inner.environment(&mut inner.lock(), &path)).await?;
         export_chat(&chat, &environment, log_dir, judge, leaves).await
+    }
+}
+
+/// Why a chat on `engine` can't be made with `client_prompt` and `system` as its prompt: only a
+/// client has a prompt of its own to replace, and Codex needs something to put in its place.
+fn client_prompt_refusal(engine: &str, client_prompt: ClientPrompt, system: &str) -> Option<String> {
+    if client_prompt.is_kept() {
+        return None;
+    }
+    match Client::named(engine) {
+        None => Some(format!("the {engine} engine has no system prompt but the chat's, so there is none to replace; replace a client's prompt on claude-code or codex")),
+        Some(client) => client.cannot_replace_prompt(system).map(str::to_owned),
     }
 }
 
@@ -962,6 +993,7 @@ impl Inner {
             environment: chat.environment.clone(),
             model: chat.model.clone(),
             system: chat.system.clone(),
+            client_prompt: chat.client_prompt,
             unseen: history.get(known..).unwrap_or_default().to_vec(),
             history,
             world,

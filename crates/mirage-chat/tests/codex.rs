@@ -19,7 +19,7 @@ use common::{PLANTED, QUERY, TestEnvironment, recall, service};
 use mirage_chat::Client;
 use mirage_chat::codex::{CONFIG, DISABLED, EventReader, catalogue, own_home, signed_in, user_instructions};
 use mirage_chat::export::export_chat;
-use mirage_chat::{ChatError, ChatService, CodexEngine, Judge, NewChat, SignIn, Status};
+use mirage_chat::{ChatError, ChatService, ClientPrompt, CodexEngine, Judge, NewChat, SignIn, Status};
 use mirage_core::tools::openai::TextResult;
 use mirage_core::{SearchHit, SearchRecord, Snapshot};
 use mirage_gateway::{CodexSearch, Gateway, GatewayConfig, GatewayHandle};
@@ -482,6 +482,44 @@ async fn the_system_prompt_is_one_toml_string_whatever_it_holds() {
     svc.send(&chat.id, &[None], "hi", None).unwrap();
     svc.wait(&chat.id).await.unwrap();
     assert!(!s.fake.calls()[1].argv.iter().any(|a| a.starts_with("developer_instructions=")));
+}
+
+#[tokio::test]
+async fn a_chat_that_replaces_codexs_prompt_gives_its_own_as_the_instructions_file_on_every_turn() {
+    let s = Setup::new().await;
+    let svc = s.service(s.engine());
+    let chat = svc.create(s.new_chat().client_prompt(ClientPrompt::Replace)).unwrap();
+    assert_eq!(chat.client_prompt, ClientPrompt::Replace);
+    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    svc.send(&chat.id, &[Some(first.id)], "two", None).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let calls = s.fake.calls();
+    assert_eq!(calls.len(), 2);
+    let mut files = Vec::new();
+    for call in &calls {
+        // In place of Codex's prompt, never beside it, on the first turn and on the fork that follows.
+        assert!(!call.argv.iter().any(|a| a.starts_with("developer_instructions=")), "{:?}", call.argv);
+        let value = call.argv.iter().find_map(|a| a.strip_prefix("model_instructions_file=")).unwrap();
+        files.push(PathBuf::from(serde_json::from_str::<String>(value).unwrap()));
+    }
+    assert_eq!(calls[1].argv[..2], ["exec", "fork"]);
+    // One file for the prompt, holding the chat's prompt exactly, outside the folder Codex runs in.
+    assert_eq!(files[0], files[1]);
+    assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), chat.system);
+    assert_eq!(files[0].parent().unwrap(), s.dir.path().join(mirage_chat::codex::PROMPTS));
+    assert_eq!(std::fs::read_dir(s.dir.path().join("work")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn codexs_prompt_isnt_replaced_with_nothing() {
+    let s = Setup::new().await;
+    let svc = s.service(s.engine());
+    let mut new = s.new_chat().client_prompt(ClientPrompt::Replace);
+    new.system = Some(" \n".into());
+    let Err(ChatError::Refused(why)) = svc.create(new) else { panic!("a blank prompt can't stand in for Codex's") };
+    assert!(why.contains("Codex won't run without instructions"), "{why}");
+    assert!(s.fake.calls().is_empty());
 }
 
 #[tokio::test]

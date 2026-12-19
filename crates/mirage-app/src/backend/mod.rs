@@ -963,7 +963,7 @@ mod tests {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let recall = mirage_core::testing::recall();
         let b = with_recall(home.path(), repo.path(), &recall, offline());
-        let chat = b.chat_create(recall.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", None).unwrap().chat.id;
+        let chat = b.chat_create(recall.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         let (mut updates, _) = b.chat_subscribe(&chat).unwrap();
         let (asking, asked) = std::sync::mpsc::channel();
         let call = std::thread::spawn({
@@ -1223,7 +1223,7 @@ mod tests {
         let claude_code: ClientEngine = Arc::new(move |_, _, _| engine.clone());
         let b = start(home.path(), repo.path(), Outside { listen: Listen::Ports, claude_code, ..offline() });
         let old_port = serve(&b);
-        let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", None).unwrap().chat.id;
+        let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         b.chat_send(&chat, None, &[None], "hi", None).unwrap();
         // The upstream is one of the settings only a restart applies.
         let mut s = b.settings();
@@ -1254,7 +1254,7 @@ mod tests {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let environment = mirage_core::testing::recall();
         let b = start(home.path(), repo.path(), offline());
-        let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", None).unwrap().chat.id;
+        let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         b.chat_send(&chat, None, &[None], "hi", None).unwrap();
         let ended = settled(&b, &chat);
         let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
@@ -1284,15 +1284,15 @@ mod tests {
         let b = start(home.path(), repo.path(), outside);
         serve(&b);
         for (engine, model, ran) in [(mirage_chat::CODEX, "gpt-6-luna", "codex ran"), (mirage_chat::engines::CLAUDE_CODE, "haiku-5-5", "claude code ran")] {
-            let chat = b.chat_create(environment, model, engine, "tampered", None).unwrap().chat.id;
+            let chat = b.chat_create(environment, model, engine, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
             b.chat_send(&chat, None, &[None], "hi", None).unwrap();
             let ended = settled(&b, &chat);
             let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
             assert_eq!((turn.status, turn.stop_reason.as_deref()), (mirage_chat::Status::Done, Some(ran)), "{engine}: {:?}", turn.error);
         }
-        let refused = b.chat_create(environment, "haiku-5-5", mirage_chat::CODEX, "tampered", None).unwrap_err();
+        let refused = b.chat_create(environment, "haiku-5-5", mirage_chat::CODEX, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap_err();
         assert!(refused.contains("OpenAI models only"), "{refused}");
-        let refused = b.chat_create(environment, "gpt-6-luna", mirage_chat::engines::CLAUDE_CODE, "tampered", None).unwrap_err();
+        let refused = b.chat_create(environment, "gpt-6-luna", mirage_chat::engines::CLAUDE_CODE, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap_err();
         assert!(refused.contains("gpt-6-luna"), "{refused}");
         b.shutdown();
     }
@@ -1303,7 +1303,7 @@ mod tests {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let environment = mirage_core::testing::recall();
         let b = start(home.path(), repo.path(), offline());
-        let chat = b.chat_create(environment.path().to_str().unwrap(), "gpt-6-luna", mirage_chat::CODEX, "tampered", None).unwrap().chat.id;
+        let chat = b.chat_create(environment.path().to_str().unwrap(), "gpt-6-luna", mirage_chat::CODEX, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         b.chat_send(&chat, None, &[None], "hi", None).unwrap();
         let ended = settled(&b, &chat);
         let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
@@ -1936,7 +1936,7 @@ mod tests {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let env = mirage_core::testing::recall();
         let b = with_recall(home.path(), repo.path(), &env, offline());
-        let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", None).unwrap().chat;
+        let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat;
         let seen = b.chat_revision(&chat.id).unwrap();
         let store = ChatStore::in_home(home.path());
         let held = store.lock().unwrap(); // `mirage chat send` in another terminal, saving
@@ -2038,7 +2038,7 @@ mod tests {
         let start = Arc::new(HeldStart::default());
         let b = with_recall(home.path(), repo.path(), &env, Outside { models: answered_by(model), listen: Listen::Ports, claude_code: start.claude_code(), ..offline() });
         serve(&b);
-        let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", None).unwrap().chat.id;
+        let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         let sent = b.chat_send(&chat, None, &[None], "one", None).unwrap();
         let first = sent.iter().find(|n| n.role == mirage_chat::Role::Assistant).expect("a send starts a turn").id.clone();
         // A new snapshot folder while the turn runs: the chat service and the gateway wait for it.
@@ -2087,7 +2087,7 @@ mod tests {
         let (allow, allowed) = tokio::sync::watch::channel(0);
         let model = Arc::new(GatedModel { allowed, calls: AtomicUsize::new(0) });
         let b = with_recall(home.path(), repo.path(), &env, Outside { models: answered_by(model), ..offline() });
-        let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", None).unwrap().chat.id;
+        let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         b.chat_send(&chat, None, &[None], "one", None).unwrap();
         // The gateway is paused, so only the chat service waits for the turn.
         let put_off = Outcome::from([(Reaction::Web, Status::Done), (Reaction::Chats, Status::PutOff), (Reaction::Gateway, Status::WaitingForResume)]);
@@ -2131,7 +2131,7 @@ mod tests {
         });
         let b = start(home.path(), repo.path(), Outside { listen: Listen::Ports, claude_code, ..offline() });
         serve(&b);
-        let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", None).unwrap().chat.id;
+        let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         b.chat_send(&chat, None, &[None], "hi", None).unwrap();
         let landed = b.landed();
         let put_off = Outcome::from([(Reaction::Gateway, Status::PutOff)]);
@@ -2164,7 +2164,7 @@ mod tests {
         let (_never, allowed) = tokio::sync::watch::channel(0);
         let model = Arc::new(GatedModel { allowed, calls: AtomicUsize::new(0) });
         let b = with_recall(home.path(), repo.path(), &env, Outside { models: answered_by(model), ..offline() });
-        let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", None).unwrap().chat.id;
+        let chat = b.chat_create(env.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         b.chat_send(&chat, None, &[None], "one", None).unwrap();
         assert_eq!(move_snapshots(&b, home.path(), "second").of(Reaction::Chats), Some(&Status::PutOff));
         let (epoch, landed) = (b.chat_epoch(), b.landed());
@@ -2282,7 +2282,7 @@ mod tests {
         let engine: Arc<dyn Engine> = Arc::new(Gated(gate));
         let b = start(home, repo, Outside { listen: Listen::Ports, claude_code: Arc::new(move |_, _, _| engine.clone()), ..offline() });
         serve(&b);
-        let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", None).unwrap().chat.id;
+        let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         b.chat_send(&chat, None, &[None], "hi", None).unwrap();
         (b, chat, open)
     }
@@ -2404,7 +2404,7 @@ mod tests {
         let web = b.folders().snapshots.join(recall.load().web_name());
         mirage_core::Snapshot::new(&web).put_search(&mirage_core::SearchRecord::new(mirage_core::testing::QUERY, Vec::new())).unwrap();
 
-        let opened = b.chat_create(recall.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", None).unwrap();
+        let opened = b.chat_create(recall.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap();
         let chat = opened.chat.id.clone();
         let prompt = opened.prompt.expect("the environment's prompt comes with a new chat");
         let sent = b.chat_send(&chat, opened.revision.as_deref(), &[None], &prompt, None).unwrap();

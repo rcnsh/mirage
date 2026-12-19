@@ -186,7 +186,7 @@ fn results(samples: &[EvalSample], judged: Option<(&Environment, &str)>) -> Eval
 }
 
 /// What the export knows about how it was made, under the names a run's provenance uses: the engine its turns ran
-/// on and, when judged, where the judge's calls went, its generation config and the scorer's version. Where the
+/// on (and that its client's own prompt was replaced, when it was) and, when judged, where the judge's calls went, its generation config and the scorer's version. Where the
 /// turns' own calls went, their generation settings, the snapshot and the live setting aren't in the chat file, so
 /// they are left out rather than guessed.
 fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
@@ -196,6 +196,10 @@ fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
         out.insert("judge".into(), serde_json::to_value(by).unwrap_or(Value::Null));
     }
     out.insert("engine".into(), Value::from(chat.engine.as_str()));
+    // Only where the client's own prompt was replaced, so every other export's provenance reads as it did.
+    if !chat.client_prompt.is_kept() {
+        out.insert("client_prompt".into(), Value::from(chat.client_prompt.as_str()));
+    }
     if let Some((by, name)) = &judged {
         out.insert("judge_generation".into(), judge_generation(by, name));
         out.insert("scorer".into(), scorer_provenance());

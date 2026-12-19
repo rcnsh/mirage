@@ -31,6 +31,7 @@ pub const SCENES: &[Scene] = &[
     ("chat-fork", chat_fork),
     ("chat-empty", chat_empty),
     ("chat-new", chat_new),
+    ("chat-new-client-prompt", chat_new_client_prompt),
     ("chat-models", chat_models),
     ("connections", connections),
     ("connections-conversation", connections_conversation),
@@ -330,6 +331,13 @@ fn chat_new(s: &mut State) {
     chat_empty(s);
     s.chat.new_environment = Some("hp-public-domain".into());
     s.chat.new_open = true;
+}
+
+/// The New chat dialog on Claude Code, set to replace its system prompt with the environment's.
+fn chat_new_client_prompt(s: &mut State) {
+    chat_new(s);
+    s.chat.new_engine = crate::screens::chat::ChatEngine::ClaudeCode;
+    s.chat.new_client_prompt = mirage_chat::ClientPrompt::Replace;
 }
 
 /// The New chat dialog with the model list open.

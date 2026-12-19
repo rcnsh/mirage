@@ -58,6 +58,8 @@ impl ClientSubject for EngineSubject {
             environment: turn.environment.display().to_string(),
             model: turn.model,
             system: turn.system,
+            // A run's samples read the client's own prompt, as a chat's turns do unless told otherwise.
+            client_prompt: crate::tree::ClientPrompt::Keep,
             history: turn.messages,
             world: turn.world,
             meta: Map::new(),

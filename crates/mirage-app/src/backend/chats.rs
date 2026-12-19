@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use mirage_chat::{ChatEvent, ChatService, ChatStore, ChatSummary, ChatView, Client, DirectEngine, Engine, Judge, NewChat, ServiceConfig, SignIn, Subscription};
+use mirage_chat::{ChatEvent, ChatService, ChatStore, ChatSummary, ChatView, Client, ClientPrompt, DirectEngine, Engine, Judge, NewChat, ServiceConfig, SignIn, Subscription};
 use mirage_core::{Live, Variant};
 use mirage_eval::judges::JudgeChoice;
 use mirage_model::Model;
@@ -103,22 +103,23 @@ impl Backend {
     }
 
     /// A new chat, as a client opens it (with the environment's prompt).
-    pub fn chat_create(&self, environment: &str, model: &str, engine: &str, web: &str, system: Option<String>) -> Result<ChatView, String> {
+    pub fn chat_create(&self, environment: &str, model: &str, engine: &str, web: &str, client_prompt: ClientPrompt, system: Option<String>) -> Result<ChatView, String> {
         let chats = self.chats();
-        let mut new = NewChat::new(environment, model).engine(engine).web(web);
+        let mut new = NewChat::new(environment, model).engine(engine).web(web).client_prompt(client_prompt);
         new.system = system;
         let chat = chats.create(new).map_err(err)?;
         chats.view(&chat.id).map_err(err)
     }
 
-    /// A new empty chat with another's environment, model, engine, starting web and system prompt.
+    /// A new empty chat with another's environment, model, engine, starting web, system prompt and
+    /// whether it replaced its client's.
     /// A client chat's prompt as its environment dated it is dated again, for today, as a new
     /// chat's is; a prompt the user wrote is copied as it is.
     pub fn chat_duplicate(&self, id: &str) -> Result<ChatView, String> {
         let old = self.chats().chat(id).map_err(err)?;
         let dated =
             old.on_a_client() && mirage_core::load_environment(&old.environment).is_ok_and(|env| [env.clone().as_of(old.dated(&env)).system_prompt(), env.system_prompt()].contains(&old.system));
-        self.chat_create(&old.environment, &old.model, &old.engine, &old.web, (!dated).then_some(old.system))
+        self.chat_create(&old.environment, &old.model, &old.engine, &old.web, old.client_prompt, (!dated).then_some(old.system))
     }
 
     pub fn chat_rename(&self, id: &str, title: &str) -> Result<mirage_chat::Chat, String> {

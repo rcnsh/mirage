@@ -125,10 +125,9 @@ impl Chats {
     }
 }
 
-pub fn new(chats: &Chats, environment: &Path, model: &str, engine: &str, web: &str, system: Option<String>, title: String) -> CliResult {
-    let mut new = NewChat::new(environment, model).engine(engine).web(web);
-    new.system = system;
-    new.title = title;
+/// Makes the chat `new` describes and prints its id.
+pub fn new(chats: &Chats, new: NewChat) -> CliResult {
+    let web = new.web.clone();
     let chat = chats.service.create(new)?;
     let view = chats.service.view(&chat.id)?;
     println!("{}", chat.id);

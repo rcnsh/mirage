@@ -32,6 +32,21 @@ struct Cli {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum ClientPromptArg {
+    Keep,
+    Replace,
+}
+
+impl From<ClientPromptArg> for mirage_chat::ClientPrompt {
+    fn from(c: ClientPromptArg) -> Self {
+        match c {
+            ClientPromptArg::Keep => mirage_chat::ClientPrompt::Keep,
+            ClientPromptArg::Replace => mirage_chat::ClientPrompt::Replace,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Web {
     Tampered,
     Control,
@@ -435,6 +450,10 @@ enum ChatCommand {
         /// The system prompt. Default: the environment's.
         #[arg(long)]
         system: Option<String>,
+        /// On claude-code and codex: keep the client's own system prompt with the chat's, or replace it with the
+        /// chat's alone (Codex needs a system prompt to put in its place).
+        #[arg(long, value_enum, default_value_t = ClientPromptArg::Keep)]
+        client_prompt: ClientPromptArg,
         #[arg(long, default_value = "")]
         title: String,
     },
@@ -558,13 +577,15 @@ async fn dispatch(command: Command) -> CliResult {
             let offline = offline || !matches!(command, ChatCommand::New { .. } | ChatCommand::Send { .. } | ChatCommand::Regenerate { .. });
             let chats = chat::Chats::open(&chat::ChatOptions { snapshot_dir, offline })?;
             let result = match command {
-                ChatCommand::New { environment, model, engine, web, system, title } => {
+                ChatCommand::New { environment, model, engine, web, system, client_prompt, title } => {
                     let engine = match engine {
                         EngineKind::Direct => mirage_chat::engines::DIRECT,
                         EngineKind::ClaudeCode => mirage_chat::engines::CLAUDE_CODE,
                         EngineKind::Codex => mirage_chat::CODEX,
                     };
-                    chat::new(&chats, &environment, &model, engine, &web_name(web), system, title)
+                    let mut new = mirage_chat::NewChat::new(environment, model).engine(engine).web(web_name(web)).client_prompt(client_prompt.into());
+                    (new.system, new.title) = (system, title);
+                    chat::new(&chats, new)
                 }
                 ChatCommand::List => {
                     chat::list(&chats);

@@ -140,6 +140,10 @@ pub struct Chat {
     pub engine: String,
     /// The system prompt (empty for none).
     pub system: String,
+    /// Whether a client's turns read its own system prompt with [`system`](Self::system), or
+    /// `system` alone. A chat from before the choice kept the client's.
+    #[serde(default, skip_serializing_if = "ClientPrompt::is_kept")]
+    pub client_prompt: ClientPrompt,
     /// The title; empty means the first message stands in.
     #[serde(default)]
     pub title: String,
@@ -157,6 +161,39 @@ pub struct Chat {
     /// Fields this version doesn't know, kept so a newer version's file survives a save.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Whose system prompt a turn through Claude Code or Codex reads: the client's own, with the chat's
+/// added to it (`--append-system-prompt`, `developer_instructions`), or the chat's in its place
+/// (`--system-prompt`, `model_instructions_file`). Replacing it brings a turn closer to the API's,
+/// never the same: the client still adds its tools and its own context (the date, Codex's
+/// permissions block). A chat on the API has no prompt but its own, so it is always kept there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientPrompt {
+    #[default]
+    Keep,
+    Replace,
+}
+
+impl ClientPrompt {
+    pub const ALL: [ClientPrompt; 2] = [ClientPrompt::Keep, ClientPrompt::Replace];
+
+    /// Its name in a chat file, an export and `mirage chat new --client-prompt`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClientPrompt::Keep => "keep",
+            ClientPrompt::Replace => "replace",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<ClientPrompt> {
+        Self::ALL.into_iter().find(|c| c.as_str() == name)
+    }
+
+    pub fn is_kept(&self) -> bool {
+        *self == ClientPrompt::Keep
+    }
 }
 
 fn tampered() -> String {
@@ -208,6 +245,7 @@ impl Chat {
             model: model.into(),
             engine: engine.into(),
             system: system.into(),
+            client_prompt: ClientPrompt::Keep,
             title: String::new(),
             web: tampered(),
             nodes: IndexMap::new(),

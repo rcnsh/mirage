@@ -9,6 +9,7 @@ use mirage_app::screens::settings::{KeyState, Tab};
 use mirage_app::settings::{KeyKind, KeySource};
 use mirage_app::state::{Screen, State};
 use mirage_app::ui::context::Target;
+use mirage_chat::ClientPrompt;
 use rune::{Env, Runtime};
 
 const DT: f64 = 1.0 / 60.0;
@@ -1476,6 +1477,29 @@ fn new_chat_offers_the_three_engines() {
     let shown: Vec<String> = chat.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(shown.iter().any(|t| t.contains(" · API · ")), "the chat's line names its engine as the dialog does: {shown:?}");
     assert_eq!(mirage_app::screens::chat::engine_label("some-later-engine"), "some-later-engine");
+}
+
+/// Only a client's chat offers to replace the client's system prompt, named for that client; the
+/// note says what the client still adds, and an API chat made after a client pick keeps nothing to replace.
+#[test]
+fn a_client_chat_offers_to_replace_its_clients_system_prompt() {
+    let mut rt = scene("chat-new", false);
+    assert!(rt.find("new-client-prompt").is_none(), "an API chat has no prompt but the environment's");
+    rt.click("new-engine/segment1");
+    rt.frame(DT);
+    assert_eq!(texts_in(&rt, "new-client-prompt"), ["Keep Claude Code's", "Environment's only"]);
+    assert_eq!(rt.state.chat.new_client_prompt, ClientPrompt::Keep);
+    assert!(rt.find("new-client-prompt-note").is_none());
+    rt.click("new-client-prompt/segment1");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.new_client_prompt, ClientPrompt::Replace);
+    assert!(rt.find("new-client-prompt-note").is_some());
+    rt.click("new-engine/segment2");
+    rt.frame(DT);
+    assert_eq!(texts_in(&rt, "new-client-prompt"), ["Keep Codex's", "Environment's only"]);
+    rt.click("new-engine/segment0");
+    rt.frame(DT);
+    assert!(rt.find("new-client-prompt").is_none());
 }
 
 #[test]

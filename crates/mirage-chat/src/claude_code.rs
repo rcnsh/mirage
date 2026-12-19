@@ -32,6 +32,7 @@ use crate::client::Client;
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
 use crate::harness::{self, Ask, Run, Setup, SignIn};
 use crate::judge::{Unread, count, reply, said};
+use crate::tree::ClientPrompt;
 
 pub use crate::harness::client_url;
 
@@ -89,8 +90,11 @@ impl ClaudeCodeEngine {
         let mut cmd: Vec<String> = [&self.setup.program, "-p", "--output-format", "stream-json", "--verbose", "--model", &model].map(str::to_owned).to_vec();
         cmd.extend(["--tools", TOOLS, "--allowedTools", TOOLS, "--strict-mcp-config", "--setting-sources", "project"].map(str::to_owned));
         cmd.extend(["--settings".to_owned(), SETTINGS.to_owned()]);
-        if !ctx.system.is_empty() {
-            cmd.extend(["--append-system-prompt".to_owned(), ctx.system.clone()]);
+        match ctx.client_prompt {
+            // Claude Code's own prompt goes, and the chat's (none, when it is empty) is all there is.
+            ClientPrompt::Replace => cmd.extend(["--system-prompt".to_owned(), ctx.system.clone()]),
+            ClientPrompt::Keep if !ctx.system.is_empty() => cmd.extend(["--append-system-prompt".to_owned(), ctx.system.clone()]),
+            ClientPrompt::Keep => {}
         }
         if let Some(session) = ctx.meta.get("claude_session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             cmd.extend(["--resume".to_owned(), session.to_owned(), "--fork-session".to_owned()]);

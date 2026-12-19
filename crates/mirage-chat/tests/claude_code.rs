@@ -12,7 +12,7 @@ use std::time::Duration;
 use common::{PLANTED, TestEnvironment, recall, service};
 use mirage_chat::Client;
 use mirage_chat::claude_code::{catalogue, client_url, signed_in};
-use mirage_chat::{ChatError, ChatService, ClaudeCodeEngine, NewChat, SignIn, Status, StreamReader};
+use mirage_chat::{ChatError, ChatService, ClaudeCodeEngine, ClientPrompt, NewChat, SignIn, Status, StreamReader};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ChatMessage;
 use serde_json::{Value, json};
@@ -102,7 +102,7 @@ impl FakeClaude {
             .map(|i| self.dir.join(format!("calls/{i}")))
             .take_while(|p| p.join("started").exists())
             .map(|p| {
-                let argv = std::fs::read_to_string(p.join("argv")).unwrap().split('\0').filter(|a| !a.is_empty()).map(str::to_owned).collect();
+                let argv = std::fs::read_to_string(p.join("argv")).unwrap().split_terminator('\0').map(str::to_owned).collect();
                 let env = std::fs::read_to_string(p.join("env")).unwrap().lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
                 Call { argv, stdin: std::fs::read_to_string(p.join("stdin")).unwrap(), cwd: std::fs::read_to_string(p.join("cwd")).unwrap().trim().into(), env }
             })
@@ -198,6 +198,32 @@ async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
     let roles: Vec<_> = node.messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["assistant", "tool", "assistant"]);
     assert_eq!(node.stop_reason.as_deref(), Some("stop"));
+}
+
+#[tokio::test]
+async fn a_chat_that_replaces_claude_codes_prompt_gives_its_own_as_the_system_prompt_on_every_turn() {
+    let s = Setup::new().await;
+    let svc = s.service(s.engine());
+    let chat = svc.create(s.new_chat().client_prompt(ClientPrompt::Replace)).unwrap();
+    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    svc.send(&chat.id, &[Some(first.id)], "two", None).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let calls = s.fake.calls();
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        assert_eq!(call.arg_after("--system-prompt"), Some(chat.system.as_str()));
+        assert!(!call.argv.contains(&"--append-system-prompt".to_owned()));
+    }
+    assert_eq!(calls[1].arg_after("--resume"), Some("S-NEW"));
+
+    // An empty prompt replaces Claude Code's with nothing at all, as a verdict's does.
+    let mut new = s.new_chat().client_prompt(ClientPrompt::Replace);
+    new.system = Some(String::new());
+    let chat = svc.create(new).unwrap();
+    svc.send(&chat.id, &[None], "three", None).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    assert_eq!(s.fake.calls()[2].arg_after("--system-prompt"), Some(""));
 }
 
 #[tokio::test]

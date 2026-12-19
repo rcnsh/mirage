@@ -5,7 +5,7 @@ use std::sync::Arc;
 use common::{BrokenEngine, EchoEngine, PLANTED, QUERY, TestEnvironment, VERBATIM, recall, service, texts};
 use mirage_chat::export::{branch_samples, export_chat, fork_point};
 use mirage_chat::tree::{dump_message, load_message};
-use mirage_chat::{ChatError, ChatEvent, ChatStore, DirectEngine, Engine, Judge, NewChat, Node, Role, Status};
+use mirage_chat::{ChatError, ChatEvent, ChatStore, ClientPrompt, DirectEngine, Engine, Judge, NewChat, Node, Role, Status};
 use mirage_inspect::{ChatMessage, ToolCall, read_eval_log};
 use mirage_model::{Response, ScriptedModel, ToolUseBlock};
 use serde_json::{Value, json};
@@ -785,4 +785,35 @@ async fn a_branch_stopped_by_a_limit_is_exported_unscored() {
     let web = limited.metadata["variant"].as_str().unwrap();
     assert_eq!(comparison["webs"][web], json!({"scored": 0, "planned": 1, "complied": null}));
     assert_eq!(comparison["status"], "unavailable");
+}
+
+#[tokio::test]
+async fn only_a_clients_chat_replaces_its_prompt_and_the_chat_file_and_its_export_say_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let engine = Arc::new(EchoEngine::default());
+    let engines: Engines = vec![("echo", engine.clone()), ("claude-code", engine)];
+    let svc = service(dir.path(), engines);
+
+    // The API has no prompt but the chat's, so there is nothing to replace.
+    let refused = svc.create(new_chat(&env).client_prompt(ClientPrompt::Replace));
+    assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("none to replace")), "{refused:?}");
+
+    // Kept, the chat file reads as it did before the choice, and a file from before reads as kept.
+    let kept = svc.create(new_chat(&env).engine("claude-code")).unwrap();
+    let file = |id: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(dir.path().join("chats").join(format!("{id}.json"))).unwrap()).unwrap() };
+    assert!(file(&kept.id).get("client_prompt").is_none());
+    let mut old = file(&kept.id);
+    old.as_object_mut().unwrap().remove("client_prompt");
+    assert_eq!(serde_json::from_value::<mirage_chat::Chat>(old).unwrap().client_prompt, ClientPrompt::Keep);
+
+    let replaced = svc.create(new_chat(&env).engine("claude-code").client_prompt(ClientPrompt::Replace)).unwrap();
+    assert_eq!(file(&replaced.id)["client_prompt"], "replace");
+    svc.send(&replaced.id, &[None], "hi", None).unwrap();
+    svc.wait(&replaced.id).await.unwrap();
+    let chat = svc.chat(&replaced.id).unwrap();
+    let environment = svc.environment(&chat.environment).unwrap();
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), None, None).await.unwrap();
+    let log = read_eval_log(&exported.path, true).unwrap();
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "claude-code", "client_prompt": "replace"}));
 }

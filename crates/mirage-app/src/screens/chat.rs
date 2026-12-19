@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use mirage_chat::CODEX;
 use mirage_chat::ChatEvent;
 use mirage_chat::engines::{CLAUDE_CODE, DIRECT};
+use mirage_chat::{Client, ClientPrompt};
 use mirage_core::Variant;
 use mirage_inspect::EvalStatus;
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row};
@@ -404,6 +405,11 @@ impl ChatEngine {
         }
     }
 
+    /// The client a chat on this engine runs, or none for the API.
+    pub fn client(self) -> Option<Client> {
+        Client::named(self.name())
+    }
+
     /// Whose models a chat on this engine is picked from: the ones mirage calls for a direct
     /// chat, and for a client's the ones that client runs.
     pub fn offer(self) -> Offer {
@@ -458,10 +464,12 @@ pub fn create(s: &mut State) {
     }
     let environment = s.environment_path(&name);
     let (engine, web) = (s.chat.new_engine.name(), s.chat.new_web.as_str());
+    // Only a client has a prompt of its own; an API chat keeps the environment's, whatever was picked for a client.
+    let client_prompt = if s.chat.new_engine.client().is_some() { s.chat.new_client_prompt } else { ClientPrompt::Keep };
     s.chat.creating = true;
     s.chat.new_error = None;
     s.net(
-        move |b| b.chat_create(&environment, &model, engine, web, None),
+        move |b| b.chat_create(&environment, &model, engine, web, client_prompt, None),
         |s, _, r| {
             s.chat.creating = false;
             match r {
@@ -661,6 +669,9 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             "Starting web",
             choice::segmented(s.chat.new_web).label("Starting web").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = Variant::at(i)).build(k).key("new-web"),
         ));
+    if let Some(client) = s.chat.new_engine.client() {
+        form = form.child(client_prompt_field(s, k, client));
+    }
     if let Some(e) = &s.chat.new_error {
         form = form.child(ui::error(k, e));
     }
@@ -678,6 +689,24 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .on_close(|s: &mut State| s.chat.new_open = false)
         .build(k, layer);
     layer.extend(popups);
+}
+
+/// Whose system prompt a new chat on `client` reads: the client's, with the environment's added
+/// ("Keep Claude Code's"), or the environment's alone. Shown only for a client, since an API chat has no prompt but the environment's.
+fn client_prompt_field(s: &State, k: &Kit, client: Client) -> El {
+    let picked = s.chat.new_client_prompt;
+    let labels = [format!("Keep {}'s", client.label()), "Environment's only".to_owned()];
+    let control = SegmentedControl::new(&labels, ClientPrompt::ALL.iter().position(|c| *c == picked))
+        .label("System prompt")
+        .width(None)
+        .on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_client_prompt = ClientPrompt::ALL[i.min(1)])
+        .build(k)
+        .key("new-client-prompt");
+    let mut field = col().w_full().gap(4.0).child(ui::field(k, "System prompt", control));
+    if picked == ClientPrompt::Replace {
+        field = field.child(ui::muted(k, format!("{} still adds its tools and its own context, such as the date.", client.label())).key("new-client-prompt-note"));
+    }
+    field
 }
 
 fn main(s: &State, k: &Kit) -> El {
@@ -702,6 +731,16 @@ fn main(s: &State, k: &Kit) -> El {
         .child(composer(s, k, chat, &plan))
 }
 
+/// The line under a chat's title: its environment, model, engine (and that the client's own prompt
+/// was replaced, when it was), starting web and id.
+fn header_meta(chat: &Chat) -> String {
+    let mut engine = engine_label(&chat.engine).to_owned();
+    if !chat.client_prompt.is_kept() {
+        engine.push_str(" · environment's prompt only");
+    }
+    format!("{} · {} · {engine} · starts on {} · {}", short_name(&chat.environment), names::short(&chat.model), chat.web, chat.id)
+}
+
 fn header(s: &State, k: &Kit, chat: &Chat) -> El {
     let title = if chat.title.is_empty() { short_name(&chat.environment).to_owned() } else { chat.title.clone() };
     row()
@@ -712,15 +751,7 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
         .gap(space::S)
         .items_center()
         .border(1.0, k.c.border_weak)
-        .child(
-            col()
-                .gap(2.0)
-                .grow(1.0)
-                .shrink()
-                .w(0.0)
-                .child(ui::title(k, title).truncate())
-                .child(ui::faint(k, format!("{} · {} · {} · starts on {} · {}", short_name(&chat.environment), names::short(&chat.model), engine_label(&chat.engine), chat.web, chat.id)).truncate()),
-        )
+        .child(col().gap(2.0).grow(1.0).shrink().w(0.0).child(ui::title(k, title).truncate()).child(ui::faint(k, header_meta(chat)).truncate()))
         .child(ui::faint(k, s.chat.stream.label()))
         .child(
             Button::new(if s.chat.judging { "Judging…" } else { "Judge" })

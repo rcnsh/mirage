@@ -159,6 +159,8 @@ pub struct ChatScreen {
     pub new_model: ModelChoice,
     pub new_engine: crate::screens::chat::ChatEngine,
     pub new_web: Variant,
+    /// Whether a new chat on Claude Code or Codex replaces the client's own system prompt.
+    pub new_client_prompt: mirage_chat::ClientPrompt,
     pub new_error: Option<String>,
     pub creating: bool,
     /// The New chat dialog is open.
@@ -427,6 +429,7 @@ impl State {
                 new_model: ModelChoice::new("sonnet-5-5"),
                 new_engine: Default::default(),
                 new_web: Variant::Tampered,
+                new_client_prompt: Default::default(),
                 new_error: None,
                 creating: false,
                 new_open: false,

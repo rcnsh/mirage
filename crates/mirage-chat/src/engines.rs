@@ -47,6 +47,8 @@ pub struct TurnContext {
     /// An Inspect model name, such as `anthropic/claude-haiku-5-5`.
     pub model: String,
     pub system: String,
+    /// Whether a client reads its own system prompt with `system`, or `system` alone.
+    pub client_prompt: crate::tree::ClientPrompt,
     /// The system prompt and the path, ending with the new user message.
     pub history: Vec<ChatMessage>,
     /// The turn's web; its log is the turn's log.

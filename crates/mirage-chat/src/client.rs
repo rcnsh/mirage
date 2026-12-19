@@ -92,6 +92,18 @@ impl Client {
         self.engine().origin()
     }
 
+    /// Why a chat with `system` as its system prompt can't run with this client's own prompt
+    /// replaced by it ([`ClientPrompt::Replace`](crate::ClientPrompt)): Codex won't run with no
+    /// instructions at all (it refuses an empty or blank `model_instructions_file`), so a chat
+    /// whose system prompt is empty has nothing to put in its prompt's place. Claude Code
+    /// takes an empty `--system-prompt`.
+    pub fn cannot_replace_prompt(self, system: &str) -> Option<&'static str> {
+        match self {
+            Client::ClaudeCode => None,
+            Client::Codex => system.trim().is_empty().then_some(codex::NO_PROMPT_TO_REPLACE),
+        }
+    }
+
     /// The program it is, unless someone names another.
     pub fn program(self) -> &'static str {
         match self {

@@ -52,8 +52,14 @@
 //! # The system prompt
 //!
 //! The chat's system prompt goes in `developer_instructions`: a `developer` message straight
-//! after Codex's own prompt, which it adds to and doesn't replace (`model_instructions_file`
-//! would replace it). It is the counterpart of Claude Code's `--append-system-prompt`.
+//! after Codex's own prompt, which it adds to and doesn't replace. It is the counterpart of
+//! Claude Code's `--append-system-prompt`. A chat made to replace the client's prompt
+//! ([`ClientPrompt::Replace`]) gives it as `model_instructions_file` instead, which takes the
+//! place of Codex's prompt, as Claude Code's `--system-prompt` does. Codex won't run with that
+//! file empty, so a chat whose system prompt is empty (an environment's `system: ""`, or
+//! `--system ""`; one with no `system` gets the date line) can't replace Codex's. Codex's prompt is what
+//! describes code mode, the only way the model reaches `web.run`; without it GPT models still
+//! searched through `exec` (gpt-6.3-astra, five calls on `hp-public-domain`, December 2026).
 //!
 //! # What the turn was
 //!
@@ -91,6 +97,7 @@ use crate::client::Client;
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
 use crate::harness::{self, Ask, Run, Setup, SignIn};
 use crate::judge::{Unread, count, reply, said};
+use crate::tree::ClientPrompt;
 
 /// The engine name of [`CodexEngine`], as chats record it and the CLI and the app offer it.
 pub const CODEX: &str = Client::Codex.name();
@@ -98,6 +105,12 @@ pub const CODEX: &str = Client::Codex.name();
 pub const PROGRAM: &str = "codex";
 /// The kind a turn's errors carry.
 pub const ERROR: &str = "CodexError";
+/// The folder, beside the one Codex runs in, that holds the prompts chats put in place of Codex's
+/// own ([`ClientPrompt::Replace`]).
+pub const PROMPTS: &str = "codex-prompts";
+/// Why a Codex chat can't replace Codex's prompt with an environment's that is empty.
+pub const NO_PROMPT_TO_REPLACE: &str =
+    "Codex won't run without instructions, and this chat's system prompt is empty, so there is nothing to put in place of Codex's own; keep Codex's prompt, or give the chat a system prompt";
 /// The tool a search reads as in a chat: the model's own name for it, outside Codex's code mode.
 pub const WEB_RUN: &str = mirage_core::tools::openai::WEB_RUN;
 /// The folder in mirage's home that Codex runs in: mirage's own, and empty.
@@ -178,12 +191,39 @@ impl CodexEngine {
         cmd.extend(CONFIG.iter().flat_map(|setting| ["-c".to_owned(), (*setting).to_owned()]));
         let codex = clientenv::Codex::new(&self.setup.gateway_url, &harness::session(ctx)).map_err(|e| error(e.to_string()))?;
         cmd.extend(codex.args());
-        if !ctx.system.is_empty() {
-            cmd.extend(["-c".to_owned(), format!("developer_instructions={}", clientenv::toml_string(&ctx.system))]);
+        match ctx.client_prompt {
+            ClientPrompt::Replace => {
+                if let Some(problem) = Client::Codex.cannot_replace_prompt(&ctx.system) {
+                    return Err(error(problem));
+                }
+                let file = self.instructions(&ctx.system);
+                cmd.extend(["-c".to_owned(), format!("model_instructions_file={}", clientenv::toml_string(&file.display().to_string()))]);
+            }
+            ClientPrompt::Keep if !ctx.system.is_empty() => cmd.extend(["-c".to_owned(), format!("developer_instructions={}", clientenv::toml_string(&ctx.system))]),
+            ClientPrompt::Keep => {}
         }
         cmd.extend(parent.map(str::to_owned));
         cmd.push("-".into());
         Ok(cmd)
+    }
+
+    /// Where a chat whose system prompt is `system` keeps it for Codex to read in place of its own
+    /// ([`ClientPrompt::Replace`]): `codex-prompts` beside the folder Codex runs in, which stays
+    /// empty, one file per prompt, named by its digest, so every turn of every chat with that
+    /// prompt reads the one file and nothing piles up per turn.
+    fn instructions(&self, system: &str) -> PathBuf {
+        let digest = hex::encode(Sha256::digest(system.as_bytes()));
+        self.setup.workdir.with_file_name(PROMPTS).join(format!("{}.md", &digest[..16]))
+    }
+
+    /// Writes [`instructions`](Self::instructions) for `system`, unless they are there already.
+    fn write_instructions(&self, system: &str) -> Result<(), TurnError> {
+        let path = self.instructions(system);
+        if std::fs::read(&path).is_ok_and(|held| held == system.as_bytes()) {
+            return Ok(());
+        }
+        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| mirage_core::os::write_atomic(&path, system.as_bytes()));
+        written.map_err(|e| error(format!("can't write {}: {e}", path.display())))
     }
 
     /// The environment every Codex this engine starts gets: the process's, in a Codex home of
@@ -537,6 +577,9 @@ impl Engine for CodexEngine {
         let session = harness::session(&ctx);
         let env = self.environment_from(base, &session)?;
         let cmd = self.command(&ctx)?;
+        if ctx.client_prompt == ClientPrompt::Replace {
+            self.write_instructions(&ctx.system)?;
+        }
         // The gateway serves this turn's web and logs into it until the turn ends, however it ends.
         let lease = self.setup.lend(&ctx, &session).map_err(error)?;
 
