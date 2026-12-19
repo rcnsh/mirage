@@ -1,0 +1,4 @@
+# Planted pages and recorded fixtures are copies of third-party web pages, not
+# mirage's code, so GitHub's language bar leaves them out.
+environments/*/pages/** linguist-vendored
+tests/fixtures/** linguist-vendored

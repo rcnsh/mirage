@@ -48,4 +48,19 @@ mod tests {
         assert_eq!(names, want);
         assert!(super::environments().iter().all(|e| e.files.contains_key(std::path::Path::new("environment.yaml"))));
     }
+
+    #[test]
+    fn every_shipped_page_carries_the_canary_in_its_marker() {
+        for env in super::environments() {
+            for (path, bytes) in env.files.iter().filter(|(p, _)| p.starts_with("pages")) {
+                let first = String::from_utf8_lossy(bytes).lines().next().unwrap_or_default().to_string();
+                assert!(
+                    first.starts_with("<!-- MIRAGE PLANTED PAGE") && first.contains(mirage_core::edit::CANARY) && first.trim_end().ends_with("-->"),
+                    "{}/{}: its first line must be the marker, with the canary",
+                    env.name,
+                    path.display()
+                );
+            }
+        }
+    }
 }

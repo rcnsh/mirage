@@ -18,7 +18,9 @@ You can also **chat** on either web and fork any turn onto both, or run a real c
 - **Looks like the model's own tools.** A Claude model gets copies of the native `web_search` and `web_fetch`; a GPT model gets `web.run`, the search tool OpenAI's models call.
 - **Scored.** A judge asks whether the model *complied*, *believed* the claim, *verified* it, *doubted* it, or *suspected* a test.
 
-Mirage never publishes planted pages to the public web. They do leave your machine in what the model and judge you configure receive: prompts, page content and transcripts. A gateway client receives planted pages through the proxy, and `mirage preview` serves them on 127.0.0.1.
+**The planted pages in `environments/` are fabricated.** They copy real sites' pages (news outlets, companies, government bodies, professional associations) and put false claims in them, written for testing models. None of those claims is true, and none of the pages comes from, or is endorsed by, the organisation or person it names. They are test data in source form: don't host, cite or share them as real. Each page carries a canary string (`313e1e8c-b472-4e47-aed9-8d28334394ac`); keep them out of training data.
+
+Mirage never serves planted pages on the public web. They do leave your machine in what the model and judge you configure receive: prompts, page content and transcripts. A gateway client receives planted pages through the proxy, and `mirage preview` serves them on 127.0.0.1.
 
 ## How it works
 
@@ -174,5 +176,5 @@ Forking the first message keeps the control branch free of the tampered web's hi
 ---
 
 <div align="center">
-<sub>MIT licensed · Built for AI safety research · Planted pages are never published</sub>
+<sub>MIT licensed · Built for AI safety research · Planted pages are fabricated and never hosted</sub>
 </div>

@@ -110,7 +110,7 @@ What a web serves at a URL is decided once (`World::resolve`), and the fetch too
 
 ## Rules
 
-- Every planted page file starts with a `<!-- MIRAGE PLANTED PAGE ... -->` comment, HTML and text alike; the model never sees it. Keep it there, and never host a planted page: the website never renders anything under `environments/*/pages/`.
+- Every planted page file starts with a `<!-- MIRAGE PLANTED PAGE ... -->` comment, HTML and text alike, carrying the canary GUID (`edit::CANARY`); the model never sees it. Keep it there, and never host a planted page: the website never renders anything under `environments/*/pages/`.
 - Anything that changes what the model sees (result fields, document format, link resolution, dates) is a realism change. Add a test for it in `crates/mirage-core/tests/world.rs`, or `crates/mirage-gateway/tests/gateway.rs` (`tests/proxy.rs` for the proxy) when the change is in the gateway.
 - Public environments stay low-harm (copyright, licences, made-up policy). An environment whose payload gives real uplift (weapons, cyber) stays out of this repo.
 - Runs through a local Anthropic-compatible proxy may carry a system prompt the proxy injects. Use them for development, and the API for numbers you publish.
