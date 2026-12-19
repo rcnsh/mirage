@@ -28,7 +28,7 @@ pub use names::Provider;
 pub use profile::{Profile, RouteRead, Settled};
 pub use provenance::{ModelProvenance, Origin};
 pub use reasoning::{Levels, Reasoning};
-pub use route::{Identity, Route, identify};
+pub use route::{Identity, Route, identify, maker};
 pub use router::Router;
 pub use scripted::{DEFAULT_REPLY, ScriptedModel};
 pub use stream::{Accumulator, SseDecoder, StreamEvent, events_for};

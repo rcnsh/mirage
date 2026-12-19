@@ -48,6 +48,12 @@ pub fn identify(id: &str, owned_by: Option<&str>) -> Option<Identity> {
     matches!(resolve(&identity.name()), Ok((p, id)) if p == provider && id == identity.id).then_some(identity)
 }
 
+/// The model an endpoint's model's id names (`ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5`), as its name
+/// alone says, before any list of the endpoint's is read. None for a model on its provider's own API.
+pub fn maker(model: &str) -> Option<Identity> {
+    crate::names::endpoint(model).and_then(|(_, id)| identify(id, None))
+}
+
 /// An endpoint's model as a run reads it before its first call: the endpoint, the API mirage speaks to it in,
 /// the model its id names and the levels its list gives.
 #[derive(Clone, Debug, PartialEq)]

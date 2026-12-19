@@ -49,8 +49,7 @@ impl Profile {
     /// id names a model by its maker's spelling rule ([`crate::identify`]), and then only over a route known to
     /// carry them: a run's, read before its first call, in its maker's API; never a chat's.
     pub fn native_unavailable(model: &str, route: RouteRead) -> Option<String> {
-        let endpoint = crate::names::endpoint(model);
-        let identity = endpoint.as_ref().and_then(|(_, id)| crate::identify(id, None));
+        let identity = crate::maker(model);
         match (resolve(model).map(|(provider, _)| provider), identity, route) {
             (Err(e), _, _) => Some(e.to_string()),
             (Ok(Provider::Anthropic | Provider::OpenAi), _, _) => None,
@@ -70,7 +69,7 @@ impl Profile {
     /// The tools `model` gets on this profile, as the app says them: an endpoint's model's maker's where its id
     /// names one.
     pub fn tools_of(self, model: &str) -> &'static str {
-        let maker = crate::names::endpoint(model).and_then(|(_, id)| crate::identify(id, None)).map(|identity| identity.provider);
+        let maker = crate::maker(model).map(|identity| identity.provider);
         self.tools(maker.or_else(|| resolve(model).ok().map(|(provider, _)| provider)).unwrap_or(Provider::Endpoint))
     }
 

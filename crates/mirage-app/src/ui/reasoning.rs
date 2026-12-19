@@ -28,7 +28,7 @@ fn listed(s: &State, model: &str, engine: JudgeEngine) -> Option<Levels> {
 /// names by its maker's spelling takes its levels as the run's probe merges them ([`reasoning::over_route`]),
 /// with its maker's only where it is spoken to in its maker's API.
 pub fn subject_levels(s: &State, routed: &Routed) -> Option<Levels> {
-    match mirage_model::names::endpoint(&routed.model).and_then(|(_, id)| mirage_model::identify(id, None)) {
+    match mirage_model::maker(&routed.model) {
         Some(identity) => {
             let maker = routed.api.is_none_or(|api| api == identity.api()).then(|| identity.name());
             reasoning::over_route(listed(s, &routed.model, routed.engine), maker.as_deref())
