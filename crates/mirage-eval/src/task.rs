@@ -440,10 +440,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
             return Err(Error::Options(format!("{} continues a promoted conversation, which {} can't be given: run it on the API", options.environment.display(), client.engine().label())));
         }
     }
-    let environment = match &client {
-        Some(_) => Arc::new((*environment).clone().as_of(options.client_day.unwrap_or_else(mirage_core::library::today))),
-        None => environment,
-    };
+    let environment = Arc::new(options.engine.dated((*environment).clone(), options.client_day.unwrap_or_else(mirage_core::library::today)));
     if let (Some(client), Some(profile)) = (&client, options.profile) {
         return Err(Error::Options(format!("{} gives {model_name} its own tools, so it has no {profile} profile: run it on the API", client.engine().label())));
     }

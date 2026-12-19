@@ -402,7 +402,7 @@ impl ChatService {
         }
         let path = mirage_core::os::resolve(&new.environment).display().to_string();
         let sc = self.inner.environment(&mut self.inner.lock(), &path)?;
-        let system = new.system.unwrap_or_else(|| if Client::named(&new.engine).is_some() { (*sc).clone().as_of(today()).system_prompt() } else { sc.system_prompt() });
+        let system = new.system.unwrap_or_else(|| Client::engine_named(&new.engine).dated((*sc).clone(), today()).system_prompt());
         if let Some(problem) = client_prompt_refusal(&new.engine, new.client_prompt, &system) {
             return Err(ChatError::Refused(problem));
         }
@@ -920,7 +920,7 @@ impl Inner {
         let snapshot = Snapshot::new(self.snapshot_dir.join(sc.web_name()));
         let mut sc = (*sc).clone();
         sc.freeze();
-        let sc = if chat.on_a_client() { sc.as_of(today()) } else { sc };
+        let sc = chat.engine_kind().dated(sc, today());
         let world = Arc::new(World::new(sc, variant, snapshot, self.live.clone()));
         // A finished turn: one that failed or was cut short left no state to build on.
         let before = chat.last_finished(node.parent.as_deref());

@@ -205,12 +205,23 @@ impl Chat {
         chrono::DateTime::from_timestamp(self.created as i64, 0).map_or_else(mirage_core::library::today, |t| t.with_timezone(&chrono::Local).date_naive())
     }
 
-    pub fn on_a_client(&self) -> bool {
-        crate::client::Client::named(&self.engine).is_some()
+    /// The engine its turns run on: a client's, else the API's (`direct`).
+    pub fn engine_kind(&self) -> mirage_eval::JudgeEngine {
+        crate::client::Client::engine_named(&self.engine)
     }
 
+    pub fn on_a_client(&self) -> bool {
+        self.engine_kind() != mirage_eval::JudgeEngine::Api
+    }
+
+    /// The date the chat's turns read `environment` as of when it was made.
     pub fn dated(&self, environment: &mirage_core::Environment) -> chrono::NaiveDate {
-        if self.on_a_client() { environment.now.max(self.made_on()) } else { environment.now }
+        self.engine_kind().dated(environment.clone(), self.made_on()).now
+    }
+
+    /// Whether `system` is `environment`'s own prompt, as it was dated when the chat was made.
+    pub fn system_is_environments(&self, environment: &mirage_core::Environment) -> bool {
+        self.system == self.engine_kind().dated(environment.clone(), self.made_on()).system_prompt()
     }
 
     pub fn new(environment: impl Into<String>, model: impl Into<String>, engine: impl Into<String>, system: impl Into<String>) -> Chat {

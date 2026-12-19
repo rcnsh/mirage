@@ -85,6 +85,16 @@ impl JudgeEngine {
         text(log.eval.task_args.get("judge")).or_else(|| text(log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| s.option("judge"))))
     }
 
+    /// The environment as a model on this engine reads it on `day`. A client tells its model the real date, so a
+    /// client's environment is dated `day` where it was earlier; the API's keeps its own date, since nothing else
+    /// tells its model one.
+    pub fn dated(self, environment: mirage_core::Environment, day: chrono::NaiveDate) -> mirage_core::Environment {
+        match self {
+            JudgeEngine::Api => environment,
+            JudgeEngine::ClaudeCode | JudgeEngine::Codex => environment.as_of(day),
+        }
+    }
+
     /// Pinned; change it on purpose only.
     pub fn default_model(self) -> &'static str {
         match self {

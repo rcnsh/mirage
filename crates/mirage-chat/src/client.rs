@@ -36,6 +36,11 @@ impl Client {
         Client::ALL.into_iter().find(|client| client.name() == engine)
     }
 
+    /// The engine a chat's `engine` names: a client's, else the API's (`direct`).
+    pub fn engine_named(engine: &str) -> JudgeEngine {
+        Client::named(engine).map_or(JudgeEngine::Api, Client::engine)
+    }
+
     pub const fn engine(self) -> JudgeEngine {
         match self {
             Client::ClaudeCode => JudgeEngine::ClaudeCode,
