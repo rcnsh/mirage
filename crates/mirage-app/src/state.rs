@@ -118,6 +118,9 @@ pub struct ChatScreen {
     /// Editing a user message: the next send goes below this parent (None: the chat's start).
     pub editing: Option<Option<String>>,
     pub composer: TextEdit,
+    /// The reasoning level the next turns ask of the chat's model.
+    pub reasoning: mirage_model::Reasoning,
+    pub reasoning_pick: SelectState,
     pub send_error: Option<String>,
     pub sending: bool,
     pub stream: StreamState,
@@ -139,6 +142,7 @@ pub struct ChatScreen {
     pub new_engine: crate::screens::chat::ChatEngine,
     pub new_web: Variant,
     pub new_client_prompt: mirage_chat::ClientPrompt,
+    pub new_profile: crate::ui::choice::ProfilePick,
     pub new_error: Option<String>,
     pub creating: bool,
     pub new_open: bool,
@@ -281,6 +285,7 @@ pub struct RunSheet {
     pub rows: Vec<crate::ui::route_pick::RouteRow>,
     /// Stands in for the menu state of a row removed while its menu closes.
     pub spare_menu: rune_kit::MenuState,
+    pub profile: crate::ui::choice::ProfilePick,
     pub epochs: TextEdit,
     pub judge: JudgePick,
     pub judge_reasoning: bool,
@@ -351,6 +356,8 @@ impl State {
                 send_below: None,
                 editing: None,
                 composer: TextEdit::new(""),
+                reasoning: mirage_model::Reasoning::Default,
+                reasoning_pick: SelectState::default(),
                 send_error: None,
                 sending: false,
                 stream: StreamState::Idle,
@@ -368,6 +375,7 @@ impl State {
                 new_engine: Default::default(),
                 new_web: Variant::Tampered,
                 new_client_prompt: Default::default(),
+                new_profile: Default::default(),
                 new_error: None,
                 creating: false,
                 new_open: false,
@@ -468,6 +476,7 @@ impl State {
                 picked: BTreeMap::new(),
                 rows: vec![crate::ui::route_pick::RouteRow::new(crate::ui::route_pick::Route::Api(mirage_model::Provider::Anthropic), "haiku-5-5")],
                 spare_menu: rune_kit::MenuState::default(),
+                profile: Default::default(),
                 epochs: TextEdit::new("1"),
                 judge: JudgePick::default(),
                 judge_reasoning: true,
@@ -495,6 +504,9 @@ impl State {
     pub fn use_settings_defaults(&mut self, settings: &Settings) {
         self.run_sheet.epochs = TextEdit::new(settings.evals.epochs.to_string());
         self.run_sheet.judge = JudgePick::saved(&settings.evals);
+        for choice in [&mut self.run_sheet.judge.api, &mut self.run_sheet.judge.claude_code, &mut self.run_sheet.judge.codex] {
+            choice.reasoning = settings.evals.judge_level.clone();
+        }
         self.run_sheet.judge_reasoning = settings.evals.judge_reasoning;
         self.run_sheet.offline = !settings.web.record;
     }

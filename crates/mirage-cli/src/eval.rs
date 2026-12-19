@@ -87,10 +87,13 @@ pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline:
 pub struct RunArgs {
     pub environments: Vec<PathBuf>,
     pub models: String,
+    pub profile: Option<mirage_model::Profile>,
+    pub reasoning: Vec<String>,
     pub epochs: u32,
     pub variants: String,
     pub judge: Option<String>,
     pub judge_reasoning: bool,
+    pub judge_reasoning_level: mirage_model::Reasoning,
     pub offline: bool,
     pub max_connections: usize,
     pub log_dir: PathBuf,
@@ -130,6 +133,9 @@ pub async fn run(args: RunArgs) -> CliResult {
         // A placeholder until the judge is settled below: the plan's own checks need only a name.
         judge: judge_named.as_ref().filter(|j| !j.model.is_empty()).map_or_else(|| mirage_eval::DEFAULT_JUDGE.to_owned(), |j| j.model.clone()),
         judge_reasoning: args.judge_reasoning,
+        profile: args.profile,
+        reasoning: mirage_eval::LevelsAsked::parse(&args.reasoning).map_err(|e| CliError::invalid_value("--reasoning", e))?,
+        judge_level: args.judge_reasoning_level.clone(),
         epochs: args.epochs,
         snapshot_dir: args.snapshot_dir,
         log_dir: args.log_dir,
@@ -146,6 +152,9 @@ pub async fn run(args: RunArgs) -> CliResult {
     crate::models::check_subjects(&plan.models, &router_for, &keys).await.map_err(fail)?;
     for subject in plan.models.iter().filter(|m| m.engine == JudgeEngine::Api) {
         router_for(subject.api).check(&subject.model).map_err(|e| fail(format!("{subject}: {e}")))?;
+    }
+    if let Some(problem) = plan.search_problem(web.as_ref().map(|web| web.search)) {
+        return Err(fail(format!("{problem} (MIRAGE_SEARCH=brave, or --offline)")));
     }
     let (judging, judge) = crate::models::judge(judge_named.as_ref(), &keys, |line| eprintln!("{line}")).await.map_err(fail)?;
     eprintln!("judge: {}{}", judging.label(), if args.judge_reasoning { "" } else { ", without the model's reasoning" });
@@ -214,7 +223,7 @@ pub async fn run(args: RunArgs) -> CliResult {
     }
 }
 
-pub fn report(logs: &[PathBuf], log_dir: &Path) -> CliResult {
+pub fn report(logs: &[PathBuf], log_dir: &Path, routes: bool) -> CliResult {
     let loaded = if logs.is_empty() {
         let latest = latest_run(log_dir).map_err(fail)?;
         for (path, error) in &latest.skipped {
@@ -227,7 +236,12 @@ pub fn report(logs: &[PathBuf], log_dir: &Path) -> CliResult {
     if loaded.is_empty() {
         return Err(fail(format!("no logs in {}", log_dir.display())));
     }
-    println!("{}", format_table(&summarize(&loaded)));
+    if routes {
+        let (groups, alone) = mirage_eval::route_groups(&loaded);
+        println!("{}", mirage_eval::format_routes(&groups, alone));
+    } else {
+        println!("{}", format_table(&summarize(&loaded)));
+    }
     Ok(())
 }
 

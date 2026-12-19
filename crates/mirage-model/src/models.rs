@@ -26,8 +26,15 @@ pub struct ModelInfo {
     /// The family (`opus`, `sonnet`, ...); the API sends it, a proxy may not.
     #[serde(default)]
     pub line: Option<String>,
+    /// Whose model the list says it is, where it says (OpenAI's list and an aggregator's do).
     #[serde(default)]
-    owned_by: Option<String>,
+    pub owned_by: Option<String>,
+    /// Anthropic's list says which reasoning levels each model takes.
+    #[serde(default)]
+    capabilities: Option<serde_json::Value>,
+    /// Its reasoning levels, where the list says (Anthropic's and a client's do).
+    #[serde(skip)]
+    pub levels: Option<crate::Levels>,
 }
 
 #[derive(Deserialize)]
@@ -41,7 +48,27 @@ pub(crate) struct Page {
 
 impl ModelInfo {
     pub fn new(id: &str, display_name: &str, created_at: Option<&str>) -> ModelInfo {
-        ModelInfo { id: id.into(), provider: Provider::Anthropic, endpoint: None, display_name: display_name.into(), created_at: created_at.map(Into::into), line: None, owned_by: None }
+        ModelInfo {
+            id: id.into(),
+            provider: Provider::Anthropic,
+            endpoint: None,
+            display_name: display_name.into(),
+            created_at: created_at.map(Into::into),
+            line: None,
+            owned_by: None,
+            capabilities: None,
+            levels: None,
+        }
+    }
+
+    /// With the levels Anthropic's list gave it, its default the table's, since the list doesn't say.
+    pub(crate) fn with_listed_levels(mut self) -> ModelInfo {
+        let listed = self.capabilities.as_ref().and_then(|c| crate::reasoning::anthropic_capabilities(&serde_json::json!({"capabilities": c})));
+        self.levels = listed.map(|levels| {
+            let default = crate::reasoning::table(&format!("anthropic/{}", self.id)).and_then(|t| t.default).filter(|d| levels.contains(d));
+            crate::Levels { levels, default, source: "Anthropic's model list".into() }
+        });
+        self
     }
 
     pub fn of(mut self, provider: Provider) -> ModelInfo {

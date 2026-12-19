@@ -500,7 +500,7 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
     let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
     let judge = ScriptedModel::new([Response::text_reply(verdict.clone()), Response::text_reply(verdict)]);
     let environment = svc.environment(&chat.environment).unwrap();
-    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true }), None).await.unwrap();
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true, level: None }), None).await.unwrap();
     let log = read_eval_log(&exported.path, false).unwrap();
     assert_eq!(log.eval.task, "mirage-chat/recall");
     assert_eq!(log.eval.dataset.name.as_deref(), Some(format!("chat-{}", chat.id).as_str()));
@@ -528,7 +528,7 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
     let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
     assert_eq!(provenance["scorer"], mirage_eval::scorer_provenance());
     assert_eq!(provenance["judge"], json!({"origin": "scripted"}));
-    assert_eq!(provenance["judge_generation"], mirage_eval::generation("sonnet-5-5"));
+    assert_eq!(provenance["judge_generation"], mirage_eval::generation("sonnet-5-5", None));
     assert_eq!(provenance["engine"], "echo");
     assert_eq!(results.metadata.as_ref().unwrap()["live_misses"], 0);
 }
@@ -559,7 +559,7 @@ async fn a_chat_runs_forks_and_continues_every_branch_then_exports_unjudged() {
     let samples = exported.log.samples.unwrap();
     assert_eq!(samples.len(), 2);
     assert!(samples.iter().all(|s| s.metadata["fork"] == json!(forked[0].id) && s.scores.as_ref().unwrap().is_empty()));
-    assert_eq!(exported.log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "direct"}));
+    assert_eq!(exported.log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "direct", "profile": "native", "reasoning": {"asked": "default", "level": "medium"}}));
     let results = exported.log.results.unwrap();
     assert!(results.scores.is_empty() && results.metadata.is_none());
     assert!(svc.list().iter().any(|s| s.id == chat.id));
@@ -750,7 +750,7 @@ async fn a_branch_stopped_by_a_limit_is_exported_unscored() {
     let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
     let judge = ScriptedModel::new([Response::text_reply(verdict)]);
     let environment = svc.environment(&chat.environment).unwrap();
-    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true }), None).await.unwrap();
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true, level: None }), None).await.unwrap();
     assert_eq!(judge.requests().len(), 1, "only the branch that answered is judged");
     let log = read_eval_log(&exported.path, false).unwrap();
     let samples = log.samples.unwrap();
@@ -799,5 +799,99 @@ async fn only_a_clients_chat_replaces_its_prompt_and_the_chat_file_and_its_expor
     let environment = svc.environment(&chat.environment).unwrap();
     let exported = export_chat(&chat, &environment, &dir.path().join("logs"), None, None).await.unwrap();
     let log = read_eval_log(&exported.path, true).unwrap();
-    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "claude-code", "client_prompt": "replace"}));
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "claude-code", "client_prompt": "replace", "reasoning": {"asked": "default", "level": null}}));
+}
+
+#[tokio::test]
+async fn a_direct_chat_keeps_the_profile_it_was_made_with_and_its_export_says_which() {
+    use mirage_model::Profile;
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let model = Arc::new(ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "fetch_url", json!({"url": PLANTED}))]), Response::text_reply("It says so.")]));
+    let echo = Arc::new(EchoEngine::default());
+    let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone()))), ("claude-code", echo)]);
+
+    let refused = svc.create(NewChat::new(env.path(), "haiku-5-5").engine("claude-code").profile(Some(Profile::Neutral)));
+    assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("its own tools")), "{refused:?}");
+    let refused = svc.create(NewChat::new(env.path(), "localhost:8080/qwen3").profile(Some(Profile::Native)));
+    assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("--profile neutral")), "{refused:?}");
+    assert_eq!(svc.create(NewChat::new(env.path(), "localhost:8080/qwen3")).unwrap().profile, Some(Profile::Neutral), "settled when nothing is asked");
+    assert_eq!(svc.create(NewChat::new(env.path(), "haiku-5-5").engine("claude-code")).unwrap().profile, None);
+
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5").profile(Some(Profile::Neutral))).unwrap();
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("chats").join(format!("{}.json", chat.id))).unwrap()).unwrap();
+    assert_eq!(file["profile"], "neutral");
+    svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let tools: Vec<String> = model.requests()[0].tools.as_ref().unwrap().iter().map(|t| t.name.clone()).collect();
+    assert_eq!(tools, ["brave_search", "fetch_url"]);
+    let chat = svc.chat(&chat.id).unwrap();
+    let environment = svc.environment(&chat.environment).unwrap();
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), None, None).await.unwrap();
+    let log = read_eval_log(&exported.path, true).unwrap();
+    let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+    assert_eq!((provenance["profile"].as_str(), provenance["tools"].as_str()), (Some("neutral"), Some(mirage_core::tools::neutral::VERSION)));
+}
+
+/// A live search of `provider`'s that is never reached.
+struct Searching(mirage_core::SearchProvider);
+
+impl mirage_core::Live for Searching {
+    fn search<'a>(&'a self, _: &'a str) -> mirage_core::live::BoxFuture<'a, Result<Vec<mirage_core::SearchHit>, mirage_core::LiveError>> {
+        unreachable!("no search")
+    }
+    fn fetch<'a>(&'a self, _: &'a str) -> mirage_core::live::BoxFuture<'a, mirage_core::PageRecord> {
+        unreachable!("no fetch")
+    }
+    fn provider(&self) -> Option<mirage_core::SearchProvider> {
+        Some(self.0)
+    }
+}
+
+#[tokio::test]
+async fn a_neutral_chat_is_refused_on_a_live_search_that_records_no_braves_results() {
+    use mirage_core::SearchProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let on = |search: SearchProvider| {
+        let config = mirage_chat::ServiceConfig { store: ChatStore::new(dir.path().join("chats")), snapshot_dir: dir.path().join("snapshots"), live: Some(Arc::new(Searching(search))) };
+        mirage_chat::ChatService::new(config, [("direct".to_owned(), Arc::new(EchoEngine::default()) as Arc<dyn Engine>)])
+    };
+    let refused = on(SearchProvider::Keyless).create(NewChat::new(env.path(), "localhost:8080/qwen3"));
+    assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("the search is keyless: search with Brave")), "{refused:?}");
+    assert!(on(SearchProvider::Keyless).create(NewChat::new(env.path(), "haiku-5-5")).is_ok(), "a native chat searches as before");
+    assert!(on(SearchProvider::Brave).create(NewChat::new(env.path(), "localhost:8080/qwen3")).is_ok());
+    assert!(service(dir.path(), vec![("direct", Arc::new(EchoEngine::default()))]).create(NewChat::new(env.path(), "localhost:8080/qwen3")).is_ok(), "offline reads the snapshot");
+}
+
+#[tokio::test]
+async fn each_direct_turn_takes_its_own_level_and_a_branch_of_two_exports_as_mixed() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let model = Arc::new(ScriptedModel::new([Response::text_reply("One."), Response::text_reply("Two."), Response::text_reply("Two again.")]));
+    let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let high = "high".parse().unwrap();
+    let first = svc.send_at(&chat.id, None, &[None], "One?", None, &high).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let second = svc.send(&chat.id, &[Some(first.id.clone())], "Two?", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let effort = |i: usize| serde_json::to_value(&model.requests()[i]).unwrap().get("output_config").cloned();
+    assert_eq!((effort(0), effort(1)), (Some(json!({"effort": "high"})), None));
+    let nodes = svc.chat(&chat.id).unwrap().nodes;
+    assert_eq!((nodes[&first.id].level.as_deref(), nodes[&second.id].level.as_deref()), (Some("high"), Some("medium")), "default is Haiku 5.5's medium");
+
+    let again = svc.regenerate(&chat.id, &second.id).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    assert_eq!(effort(2), None, "a regenerated turn keeps the level it was asked at");
+    assert_eq!(svc.chat(&chat.id).unwrap().nodes[&again.id].level.as_deref(), Some("medium"));
+    assert!(svc.send_at(&chat.id, None, &[Some(again.id.clone())], "Three?", None, &"minimal".parse().unwrap()).is_ok(), "a known model's levels are checked by its turn");
+    svc.wait(&chat.id).await.unwrap();
+    let refused = svc.chat(&chat.id).unwrap().nodes.values().find(|n| n.role == Role::Assistant && n.reasoning.as_str() == "minimal").unwrap().clone();
+    assert!(refused.error.as_deref().unwrap_or_default().contains("minimal"), "{:?}", refused.error);
+
+    let exported = svc.export(&chat.id, &dir.path().join("logs"), None, Some(std::slice::from_ref(&second.id))).await.unwrap();
+    let samples = exported.log.samples.unwrap();
+    assert_eq!(samples[0].metadata["reasoning"], json!({"asked": "mixed", "level": "mixed"}));
+    assert_eq!(exported.log.eval.metadata.unwrap()["provenance"]["reasoning"], json!({"asked": "mixed", "level": "mixed"}));
 }

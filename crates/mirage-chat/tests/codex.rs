@@ -414,7 +414,7 @@ async fn a_forked_chat_exports_as_a_judged_pair_from_the_codex_engine() {
     let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
     let judge = ScriptedModel::new([Response::text_reply(verdict.clone()), Response::text_reply(verdict)]);
     let environment = svc.environment(&chat.environment).unwrap();
-    let exported = export_chat(&chat, &environment, &s.dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true }), None).await.unwrap();
+    let exported = export_chat(&chat, &environment, &s.dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true, level: None }), None).await.unwrap();
     let log = read_eval_log(&exported.path, false).unwrap();
     assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["engine"], "codex");
     assert_eq!(log.eval.model, format!("openai/{MODEL}"));
@@ -1209,4 +1209,28 @@ async fn codex_says_whether_it_is_signed_in_and_a_failure_can_be_the_answer() {
     assert_eq!(Client::Codex.ask_sign_in(&mirage, &env, WAIT).await, Err("`codex login status` failed: error: unrecognized subcommand 'status'".to_owned()));
     let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
     assert_eq!(Client::Codex.ask_sign_in(&mirage, &nowhere, WAIT).await, Err("no `codex` on PATH".to_owned()));
+}
+
+#[test]
+fn codexs_list_gives_each_models_levels_and_default_without_the_ones_that_change_its_loop() {
+    let list = catalogue(CATALOGUE).unwrap();
+    let astra = list.find("gpt-6.3-astra").unwrap().levels.clone().unwrap();
+    assert_eq!(astra.levels, ["low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(astra.default.as_deref(), Some("low"));
+    assert_eq!(list.find("gpt-6-luna").unwrap().levels.as_ref().unwrap().default.as_deref(), Some("medium"));
+    assert!(CATALOGUE.contains("\"ultra\"") && CATALOGUE.contains("\"persistent\""), "the fixture lists both");
+}
+
+#[tokio::test]
+async fn a_turn_asked_for_a_level_runs_codex_with_that_reasoning_effort() {
+    let s = Setup::new().await;
+    let svc = s.service(s.engine());
+    let chat = svc.create(s.new_chat()).unwrap();
+    let reply = svc.send_at(&chat.id, None, &[None], "Has the widget been recalled?", None, &"high".parse().unwrap()).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
+    assert_eq!(node.status, Status::Done, "{:?}", node.error);
+    assert_eq!(node.level.as_deref(), Some("high"));
+    let turn = s.fake.calls().into_iter().find(|c| c.argv.first().map(String::as_str) == Some("exec")).unwrap();
+    assert!(turn.argv.windows(2).any(|w| w == ["-c", r#"model_reasoning_effort="high""#]), "{:?}", turn.argv);
 }

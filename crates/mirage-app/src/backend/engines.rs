@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use mirage_chat::{Client, Engine, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::live::BoxFuture;
-use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit};
+use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit, SearchProvider, SearchRecord};
 use mirage_gateway::GatewayHandle;
 use mirage_model::{Api, Model, ModelList, ModelProvenance, Provider, Request, Response, Router};
 
@@ -213,6 +213,16 @@ impl Model for SettingsModel {
     fn provenance_for(&self, model: &str) -> ModelProvenance {
         self.current().router.provenance_for(model)
     }
+
+    async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
+        let router = self.current().router;
+        router.levels(model).await
+    }
+
+    async fn route(&self, model: &str) -> Option<mirage_model::Route> {
+        let router = self.current().router;
+        router.route(model).await
+    }
 }
 
 pub struct SearchLive {
@@ -253,6 +263,15 @@ impl Live for SearchLive {
     fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
         let live = self.current();
         Box::pin(async move { live.search(query).await })
+    }
+
+    fn search_record<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<SearchRecord, LiveError>> {
+        let live = self.current();
+        Box::pin(async move { live.search_record(query).await })
+    }
+
+    fn provider(&self) -> Option<SearchProvider> {
+        self.current().provider()
     }
 
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
@@ -324,5 +343,41 @@ impl Engine for GatewayEngine {
                 format!("the gateway isn't running, and {} turns go through it: resume it from {}, or fix its ports in Settings", self.client.label(), crate::tray::TRAY),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mirage_core::store::BraveResult;
+
+    use super::*;
+
+    /// Brave's own results, which only a search's record carries.
+    struct Brave;
+
+    impl Live for Brave {
+        fn search<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn search_record<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<SearchRecord, LiveError>> {
+            let brave = BraveResult { title: Some("t".into()), url: Some("https://e.com".into()), description: None, extra_snippets: Vec::new(), page_age: None };
+            Box::pin(async move { Ok(SearchRecord { brave: Some(vec![brave]), ..SearchRecord::new(query, Vec::new()) }) })
+        }
+        fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
+            Box::pin(async move { PageRecord::status(url, 404) })
+        }
+        fn provider(&self) -> Option<SearchProvider> {
+            Some(SearchProvider::Brave)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_settings_search_passes_on_braves_own_results_and_says_whose_it_is() {
+        let live = SearchLive::new(Arc::new(|_| Arc::new(Brave) as Arc<dyn Live>), Search::Brave(None));
+        let record = live.search_record("q").await.unwrap();
+        assert_eq!(record.brave.map(|b| b.len()), Some(1), "the neutral profile's search shows these");
+        assert_eq!(live.provider(), Some(SearchProvider::Brave));
     }
 }

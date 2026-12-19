@@ -165,10 +165,10 @@ impl Client {
         }
     }
 
-    pub fn verdict_args(self, model: &str, home: &Path) -> Vec<String> {
+    pub fn verdict_args(self, model: &str, level: Option<&str>, home: &Path) -> Vec<String> {
         match self {
-            Client::ClaudeCode => claude_code::verdict_args(model),
-            Client::Codex => codex::verdict_args(model, home),
+            Client::ClaudeCode => claude_code::verdict_args(model, level),
+            Client::Codex => codex::verdict_args(model, level, home),
         }
     }
 

@@ -11,6 +11,8 @@ use crate::models::{ModelInfo, ModelList};
 use crate::names::Provider;
 use crate::openai;
 use crate::provenance::{ModelProvenance, Origin, sanitized};
+use crate::reasoning::Levels;
+use crate::route::Route;
 use crate::tool_loop::Model;
 use crate::types::{Request, Response};
 
@@ -92,6 +94,11 @@ impl Endpoint {
             /// Unix seconds, as OpenAI's list has it.
             #[serde(default)]
             created: Option<i64>,
+            #[serde(default)]
+            owned_by: Option<String>,
+            /// An aggregator's word on the levels the model takes (Vercel's `{"type": "effort", "values": [...]}`).
+            #[serde(default)]
+            reasoning_options: Vec<serde_json::Value>,
         }
         #[derive(Deserialize)]
         struct Page {
@@ -150,7 +157,14 @@ impl Endpoint {
             .map(|m| {
                 let created = m.created_at.or_else(|| m.created.and_then(|s| chrono::DateTime::from_timestamp(s, 0)).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
                 let label = m.display_name.or(m.name).unwrap_or_default();
-                ModelInfo::new(&m.id, &label, created.as_deref()).on(&self.host)
+                let levels = m.reasoning_options.iter().find(|option| option["type"] == "effort").and_then(|option| option["values"].as_array()).map(|values| {
+                    let levels = values.iter().filter_map(serde_json::Value::as_str).map(str::to_ascii_lowercase).collect();
+                    Levels { levels, default: None, source: format!("{}'s model list", self.host) }
+                });
+                let mut info = ModelInfo::new(&m.id, &label, created.as_deref()).on(&self.host);
+                info.owned_by = m.owned_by;
+                info.levels = levels.filter(|l| !l.levels.is_empty());
+                info
             })
             .collect();
         Ok(ModelList::new(models))
@@ -172,5 +186,24 @@ impl Model for Endpoint {
 
     fn provenance(&self) -> ModelProvenance {
         ModelProvenance { origin: Origin::Endpoint, base_url: Some(sanitized(&self.url)), api: Some(self.api) }
+    }
+
+    async fn levels(&self, model: &str) -> Option<Levels> {
+        self.route(model).await?.levels
+    }
+
+    /// From the endpoint's list, which says whose model it is and its levels where the endpoint knows them. A list
+    /// that can't be read leaves the identity to the id alone.
+    async fn route(&self, model: &str) -> Option<Route> {
+        let (host, slug) = crate::names::endpoint(model)?;
+        if host != self.host {
+            return None;
+        }
+        let (listed, unlisted) = match self.list_models().await {
+            Ok(list) => (list.iter().find(|m| m.id == slug).cloned(), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let identity = crate::route::identify(slug, listed.as_ref().and_then(|m| m.owned_by.as_deref()));
+        Some(Route { host, slug: slug.to_owned(), api: self.api, identity, levels: listed.and_then(|m| m.levels), unlisted })
     }
 }

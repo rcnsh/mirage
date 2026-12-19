@@ -407,6 +407,9 @@ async fn a_panicking_web_fails_its_sample_not_the_run() {
 
 fn plan(dir: &Workspace, second: Option<&mirage_core::testing::TestEnvironment>) -> mirage_eval::RunPlan {
     mirage_eval::RunPlan {
+        profile: None,
+        reasoning: Default::default(),
+        judge_level: Default::default(),
         environments: [Some(dir.environment()), second.map(|s| s.path().to_path_buf())].into_iter().flatten().collect(),
         models: vec![mirage_eval::Routed::api("haiku-5-5"), mirage_eval::Routed::api("sonnet-5-5")],
         variants: vec![Variant::Control],

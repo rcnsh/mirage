@@ -4,12 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mirage_core::{Environment, Variant, check_eval, load_environment};
+use mirage_core::{Environment, SearchProvider, Variant, check_eval, load_environment};
 use mirage_inspect::EvalLog;
-use mirage_model::names::resolve;
+use mirage_model::names::{inspect_name, resolve};
+use mirage_model::{Profile, Reasoning, Settled};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+use crate::judges::JudgeEngine;
 use crate::routes::Routed;
 use crate::task::{CallBudget, EvalDeps, EvalOptions, Progress, ProgressFn, RunControl, RunCounts, RunStatus, check_settings, run_prepared};
 
@@ -21,6 +23,10 @@ pub struct RunPlan {
     pub variants: Vec<Variant>,
     pub judge: String,
     pub judge_reasoning: bool,
+    /// As asked, for every model the plan calls on its API ([`EvalOptions::profile`]).
+    pub profile: Option<Profile>,
+    pub reasoning: LevelsAsked,
+    pub judge_level: Reasoning,
     /// Per variant.
     pub epochs: u32,
     pub snapshot_dir: PathBuf,
@@ -28,6 +34,62 @@ pub struct RunPlan {
     /// Record what the snapshot lacks from [`EvalDeps::live`].
     pub live: bool,
     pub max_connections: usize,
+}
+
+/// The reasoning a plan asks of its models: one level for every model, and others by model (`--reasoning high`,
+/// `--reasoning haiku-5-5=low`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LevelsAsked {
+    pub every: Reasoning,
+    pub by_model: Vec<(String, Reasoning)>,
+}
+
+impl LevelsAsked {
+    /// Each of `args` is a level, for every model, or `MODEL=LEVEL`.
+    pub fn parse(args: &[String]) -> Result<LevelsAsked, String> {
+        let mut asked = LevelsAsked::default();
+        let mut every = None;
+        for arg in args {
+            match arg.rsplit_once('=') {
+                Some((model, level)) => {
+                    let model = model.trim();
+                    let routed = Routed::read(model)?;
+                    if asked.by_model.iter().any(|(named, _)| Routed::read(named).is_ok_and(|named| named.same(&routed))) {
+                        return Err(format!("{model} is given a reasoning level twice"));
+                    }
+                    asked.by_model.push((model.to_owned(), level.parse()?));
+                }
+                None if every.is_some() => return Err(format!("two levels for every model ({} and {arg}): name one, or give each model its own as MODEL=LEVEL", asked.every)),
+                None => {
+                    asked.every = arg.parse()?;
+                    every = Some(());
+                }
+            }
+        }
+        Ok(asked)
+    }
+
+    /// A level named for `model` on its route wins over one named for the model alone.
+    pub fn for_model(&self, model: &Routed) -> Reasoning {
+        let on_route = self.by_model.iter().find(|(named, _)| Routed::read(named).is_ok_and(|named| named.same(model)));
+        on_route.or_else(|| self.by_model.iter().find(|(named, _)| LevelsAsked::names(named, model))).map_or_else(|| self.every.clone(), |(_, level)| level.clone())
+    }
+
+    /// Whether `named` (as `--reasoning` gives it, `MODEL[@ROUTE]`) is `model`: the model on any of its routes
+    /// where it names none.
+    fn names(named: &str, model: &Routed) -> bool {
+        match Routed::read(named) {
+            Ok(named) if named.engine == JudgeEngine::Api && named.api.is_none() => inspect_name(&named.model) == inspect_name(&model.model),
+            Ok(named) => named.same(model),
+            Err(_) => false,
+        }
+    }
+
+    /// As `--reasoning` takes them, none for a plan that asks only for default.
+    pub fn args(&self) -> Vec<String> {
+        let every = (!self.every.is_default()).then(|| self.every.to_string());
+        every.into_iter().chain(self.by_model.iter().map(|(model, level)| format!("{model}={level}"))).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,11 +146,19 @@ impl RunPlan {
         check_settings(&self.variants, self.epochs, self.max_connections, 1)?;
         for (i, model) in self.models.iter().enumerate() {
             model.check()?;
+            if model.engine == JudgeEngine::Api {
+                Profile::settle_on(self.profile, &model.model, Profile::native_unavailable_over(&model.model, model.api))?;
+            } else if let Some(profile) = self.profile {
+                return Err(format!("{model} runs through {}, which gives the model its own tools, so the {profile} profile can't apply: run it on its API", model.engine.label()));
+            }
             if let Some(earlier) = self.models[..i].iter().find(|m| m.same(model)) {
                 return Err(format!("{earlier} and {model} name the same model on the same route"));
             }
         }
         resolve(&self.judge).map_err(|e| format!("the judge {e}"))?;
+        if let Some((named, _)) = self.reasoning.by_model.iter().find(|(named, _)| !self.models.iter().any(|m| LevelsAsked::names(named, m))) {
+            return Err(format!("--reasoning names {named}, which the run doesn't"));
+        }
         let mut prepared: Vec<(PathBuf, Arc<Environment>)> = Vec::new();
         for path in &self.environments {
             let mut environment = load_environment(path).map_err(|e| e.to_string())?;
@@ -105,6 +175,19 @@ impl RunPlan {
         Ok(PreparedPlan { environments: prepared })
     }
 
+    /// Why the live web can't answer the searches of a model on its API that runs on the neutral profile:
+    /// `brave_search` shows Brave's own results, which only a search through Brave records. `search` is None for
+    /// an offline run, which reads only what the snapshot holds.
+    pub fn search_problem(&self, search: Option<SearchProvider>) -> Option<String> {
+        let search = search.filter(|s| *s != SearchProvider::Brave)?;
+        let neutral = |m: &&Routed| Profile::settle_on(self.profile, &m.model, Profile::native_unavailable_over(&m.model, m.api)).is_ok_and(|s| s.profile == Profile::Neutral);
+        let model = self.models.iter().filter(|m| m.engine == JudgeEngine::Api).find(neutral)?;
+        Some(format!(
+            "{model} runs on the neutral profile, whose brave_search shows Brave's own results, and the search is {}: search with Brave, or run offline on a web recorded through Brave",
+            search.as_str()
+        ))
+    }
+
     fn options(&self, environment: &Path, model: &Routed, run_id: &str) -> EvalOptions {
         EvalOptions {
             engine: model.engine,
@@ -112,6 +195,9 @@ impl RunPlan {
             variants: self.variants.clone(),
             judge: self.judge.clone(),
             judge_reasoning: self.judge_reasoning,
+            profile: self.profile,
+            reasoning: self.reasoning.for_model(model),
+            judge_level: self.judge_level.clone(),
             epochs: self.epochs,
             snapshot_dir: self.snapshot_dir.clone(),
             live: self.live,
@@ -148,14 +234,40 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
             return outcome;
         }
     };
+    // Every model's level and the judge's are checked before any run starts, so a plan never stops part-way on one.
+    let mut resolved = std::collections::HashMap::new();
+    for model in &plan.models {
+        let options = plan.options(Path::new(""), model, "");
+        match crate::task::resolve_levels(&options, &deps).await {
+            Ok(levels) => {
+                resolved.insert(model.clone(), levels);
+            }
+            Err(e) => {
+                on_line(format!("can't run: {e}"));
+                outcome.failed = true;
+                outcome.error = Some(e);
+                return outcome;
+            }
+        }
+    }
     let run_id = mirage_inspect::short_uuid();
     let client_day = mirage_core::library::today();
+    for model in plan.models.iter().filter(|m| m.engine == JudgeEngine::Api) {
+        match resolved.get(model).and_then(|r: &crate::Resolved| r.probed.as_ref()) {
+            Some(probed) => probed.notes.iter().for_each(|note| on_line(note.clone())),
+            None => {
+                if let Ok(Settled { note: Some(note), .. }) = Profile::settle_unrouted(plan.profile, &model.model) {
+                    on_line(note);
+                }
+            }
+        }
+    }
     let mut deps = deps.pinned();
     deps.budget = Some(deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(plan.max_connections))));
     for (path, environment) in &prepared.environments {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         let runs = plan.models.iter().map(|model| {
-            let options = EvalOptions { client_day: Some(client_day), ..plan.options(path, model, &run_id) };
+            let options = EvalOptions { client_day: Some(client_day), resolved: resolved.get(model).cloned(), ..plan.options(path, model, &run_id) };
             let (label, on_line) = (format!("{name} {model}"), on_line.clone());
             let (watch, folder, named) = (watch.clone(), path.clone(), model.to_string());
             let progress: ProgressFn = Arc::new(move |event| {

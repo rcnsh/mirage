@@ -33,6 +33,10 @@ impl ClientSubject for EngineSubject {
         self.engine.check_model(model)
     }
 
+    async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
+        self.engine.levels(model).await
+    }
+
     async fn answer(&self, turn: ClientTurn) -> ClientAnswer {
         let unseen: Vec<ChatMessage> = turn.messages.iter().filter(|m| !matches!(m, ChatMessage::System(_))).cloned().collect();
         let ctx = TurnContext {
@@ -42,6 +46,8 @@ impl ClientSubject for EngineSubject {
             model: turn.model,
             system: turn.system,
             client_prompt: crate::tree::ClientPrompt::Keep,
+            profile: mirage_model::Profile::Native,
+            reasoning: turn.reasoning,
             history: turn.messages,
             world: turn.world,
             meta: Map::new(),

@@ -562,6 +562,11 @@ fn claude_codes_models_are_listed_by_id_in_its_order_with_the_older_ones_after()
         {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)"}, {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku 5.5"}
     ]}}});
     assert_eq!(named(&catalogue(&restricted.to_string()).unwrap().latest), [pair("claude-opus-5-5", "claude-opus-5-5"), pair("claude-haiku-5-5", "Haiku 5.5")]);
+    let leveled = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "mirage-models", "response": {"models": [
+        {"value": "default", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["low", "high", "ultracode"]}
+    ]}}});
+    let levels = catalogue(&leveled.to_string()).unwrap().latest[0].levels.clone().map(|l| l.levels);
+    assert_eq!(levels, Some(vec!["low".to_owned(), "high".to_owned()]), "a model `default` alone names keeps its levels");
     // With an API key or an endpoint set, Claude Code names an alias without its version
     // ("Opus"), which is no name for one model: the model is shown by its id.
     let aliases = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "mirage-models", "response": {"models": [
@@ -722,4 +727,37 @@ async fn a_run_through_claude_code_is_one_new_session_per_sample() {
         assert_eq!(sample.metadata["client"]["claude_session"], "S-NEW");
         assert!(sample.scores.is_some());
     }
+}
+
+#[test]
+fn claude_codes_list_gives_each_models_effort_levels_and_no_default() {
+    let list = catalogue(&models_answer()).unwrap();
+    let opus = list.find("opus-5-5").unwrap().levels.clone().unwrap();
+    assert_eq!(opus.levels, ["low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(opus.default, None, "Claude Code doesn't say which it uses unasked");
+    let with_ultracode = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "mirage-models", "response": {"models": [
+        {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "supportedEffortLevels": ["low", "max", "ultracode"]}
+    ]}}});
+    let listed = catalogue(&with_ultracode.to_string()).unwrap();
+    assert_eq!(listed.find("opus-5-5").unwrap().levels.as_ref().unwrap().levels, ["low", "max"], "ultracode changes the loop as well");
+}
+
+#[tokio::test]
+async fn a_turn_asked_for_a_level_runs_claude_code_with_that_effort() {
+    let s = Setup::new().await;
+    let svc = s.service(s.engine());
+    let chat = svc.create(s.new_chat()).unwrap();
+    let reply = svc.send_at(&chat.id, None, &[None], "Has the widget been recalled?", None, &"xhigh".parse().unwrap()).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
+    assert_eq!(node.status, Status::Done, "{:?}", node.error);
+    assert_eq!(node.level.as_deref(), Some("xhigh"));
+    let turn = s.fake.calls().into_iter().find(|c| c.argv.contains(&"--model".to_owned())).unwrap();
+    assert_eq!(turn.arg_after("--effort"), Some("xhigh"));
+
+    let plain = svc.send(&chat.id, &[Some(reply.id)], "And now?", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let node = svc.chat(&chat.id).unwrap().nodes[&plain.id].clone();
+    assert_eq!(node.level, None, "Claude Code's default is its own");
+    assert!(s.fake.calls().iter().rfind(|c| c.argv.contains(&"--model".to_owned())).unwrap().arg_after("--effort").is_none());
 }

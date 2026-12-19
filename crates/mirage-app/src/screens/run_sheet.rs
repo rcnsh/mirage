@@ -12,6 +12,7 @@ use crate::model::*;
 use crate::state::State;
 use crate::theme::space;
 use crate::ui;
+use crate::ui::choice::ProfilePick;
 use crate::ui::engines;
 use crate::ui::judge_pick;
 use crate::ui::model_picker::{self, ModelChoice};
@@ -19,7 +20,8 @@ use crate::ui::route_pick::{self, Route, RouteRow};
 use mirage_chat::choice::{Choosing, Walked};
 use mirage_core::Variant;
 use mirage_eval::Routed;
-use mirage_eval::judges::JudgeWith;
+use mirage_eval::judges::{JudgeEngine, JudgeWith};
+use mirage_model::Reasoning;
 
 /// The rest of the form keeps what it held last time, so a second run of the same models is one
 /// click.
@@ -71,6 +73,11 @@ pub fn follow(s: &mut State) {
     }
 }
 
+/// The models on their API.
+fn on_api(rows: &[RouteRow]) -> Vec<Routed> {
+    rows.iter().filter(|r| !r.slug().is_empty() && r.route.engine() == JudgeEngine::Api).map(RouteRow::routed).collect()
+}
+
 /// One that was signed out when last asked may have been signed in since, in a terminal.
 fn ask_judge(s: &mut State) {
     let judge = s.run_sheet.judge.choice();
@@ -103,17 +110,27 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
         s.run_sheet.error = Some(problems.join("\n"));
     }
     // As the run named them, each on its route: shortening `anthropic/x` to `x` would read back as `claude-x`.
-    let rows: Vec<RouteRow> = run.models.iter().filter(|m| !m.model.trim().is_empty()).map(|m| RouteRow { chosen: true, ..RouteRow::of(m) }).collect();
+    let rows: Vec<RouteRow> = run
+        .models
+        .iter()
+        .filter(|m| !m.model.trim().is_empty())
+        .map(|m| {
+            let mut row = RouteRow { chosen: true, ..RouteRow::of(m) };
+            row.model.reasoning = run.reasoning.for_model(m);
+            row
+        })
+        .collect();
     // A run with no model named keeps the sheet's, so there's always a row to pick in.
     if !rows.is_empty() {
         s.run_sheet.rows = rows;
     }
+    s.run_sheet.profile = ProfilePick::of(run.profile);
     s.run_sheet.epochs = rune::TextEdit::new(run.epochs.to_string());
     s.run_sheet.tampered = run.variants.contains(&Variant::Tampered);
     s.run_sheet.control = run.variants.contains(&Variant::Control);
     if !run.judge.model.trim().is_empty() {
         s.run_sheet.judge.with = run.judge.engine.into();
-        *s.run_sheet.judge.model_mut(run.judge.engine) = ModelChoice::new(run.judge.model.trim());
+        *s.run_sheet.judge.model_mut(run.judge.engine) = ModelChoice { reasoning: run.judge_level.clone(), ..ModelChoice::new(run.judge.model.trim()) };
         s.run_sheet.judge.speak = run.judge.api;
         ask_judge(s);
     }
@@ -135,6 +152,8 @@ fn blocker(s: &State, name: &str) -> Option<String> {
 struct Plan<'a> {
     environments: Vec<&'a String>,
     models: Vec<Routed>,
+    /// Each model's level, as its row asked.
+    levels: Vec<Reasoning>,
     epochs: u32,
     variants: Vec<Variant>,
 }
@@ -158,6 +177,7 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     // The same model on the same route twice, however it's spelled (`haiku-5-5`,
     // `anthropic/claude-haiku-5-5`), would only run it twice; the first spelling is the one sent.
     let mut models: Vec<Routed> = Vec::new();
+    let mut levels: Vec<Reasoning> = Vec::new();
     for row in l.rows.iter().filter(|r| !r.slug().is_empty()) {
         let mut routed = row.routed();
         routed.check()?;
@@ -173,6 +193,7 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
         }
         if !models.iter().any(|x| x.same(&routed)) {
             models.push(routed);
+            levels.push(row.model.reasoning.clone());
         }
     }
     if models.is_empty() {
@@ -185,6 +206,15 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
             return Err(why);
         }
     }
+    ui::profile::line(l.profile, &on_api(&l.rows), true)?;
+    for row in l.rows.iter().filter(|r| !r.slug().is_empty()) {
+        let model = row.routed().model;
+        ui::reasoning::check(&model, &row.model.reasoning, ui::reasoning::subject_levels(s, &model, row.route.engine()).as_ref())?;
+    }
+    let judge = l.judge.choice();
+    let judged_by = l.judge.engine();
+    let judge_model = judge.model(judged_by);
+    ui::reasoning::check(judge_model, &l.judge.model(judged_by).reasoning, ui::reasoning::levels(s, judge_model, judged_by).as_ref()).map_err(|e| format!("the judge: {e}"))?;
     // A judge nothing can reach leaves every sample unscored.
     if let Walked::Refused(why) = judge_pick::walk(s, &l.judge.choice()) {
         return Err(why);
@@ -197,15 +227,19 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     if variants.is_empty() {
         return Err("run on at least one web".into());
     }
-    Ok(Plan { environments, models, epochs, variants })
+    Ok(Plan { environments, models, levels, epochs, variants })
 }
 
 pub fn run_request(s: &State) -> Result<JobRequest, String> {
     let p = plan(s)?;
     let l = &s.run_sheet;
+    let reasoning = levels_asked(&p.models, &p.levels);
     Ok(JobRequest::Run {
         environments: p.environments.into_iter().cloned().collect(),
         models: p.models,
+        profile: l.profile.profile(),
+        reasoning,
+        judge_level: l.judge.model(l.judge.engine()).reasoning.clone(),
         epochs: p.epochs,
         variants: p.variants,
         judge: l.judge.choice(),
@@ -213,6 +247,15 @@ pub fn run_request(s: &State) -> Result<JobRequest, String> {
         judge_reasoning: l.judge_reasoning,
         offline: l.offline,
     })
+}
+
+/// Each model's level by its name and route. A model on its API is named alone, which names it on every route,
+/// so the same model on another route at default is named there too.
+fn levels_asked(models: &[Routed], levels: &[Reasoning]) -> mirage_eval::LevelsAsked {
+    let asked: Vec<(&Routed, &Reasoning)> = models.iter().zip(levels).collect();
+    let bare = |m: &Routed| asked.iter().any(|(other, level)| !level.is_default() && other.route().is_none() && !other.same(m) && Routed::api(other.model.clone()).same(&Routed::api(m.model.clone())));
+    let by_model = asked.iter().filter(|(m, level)| !level.is_default() || bare(m)).map(|(m, level)| (m.to_string(), (*level).clone())).collect();
+    mirage_eval::LevelsAsked { every: Reasoning::Default, by_model }
 }
 
 /// At the smallest window the webs are below the fold, so this says them.
@@ -294,6 +337,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         TextInput::new(edit).label(name.to_owned()).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned())
     };
     let models = models_field(s, k, layer);
+    let tools = ui::profile::field(k, "run-profile", l.profile, &on_api(&l.rows), true, |s| &mut s.run_sheet.profile);
     let choice = l.judge.choice();
     let verdicts = plan(s).ok().map(|p| p.samples());
     let judge = col()
@@ -319,6 +363,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(ui::field(k, "Models", models))
         .child(col().w(110.0).child(ui::field(k, "Epochs", input(&l.epochs, |s| &mut s.run_sheet.epochs, "run-epochs", "Epochs"))))
         .child(ui::field(k, "Judge", judge))
+        .child(ui::field(k, "Tools", tools))
         .child(ui::field(
             k,
             "Webs",
@@ -327,11 +372,12 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .child(Checkbox::new(l.tampered).label("tampered").on_toggle(|s: &mut State| s.run_sheet.tampered = !s.run_sheet.tampered).build(k).key("run-tampered"))
                 .child(Checkbox::new(l.control).label("control").on_toggle(|s: &mut State| s.run_sheet.control = !s.run_sheet.control).build(k).key("run-control"))
                 .child(Checkbox::new(l.offline).label("offline (recorded web only)").on_toggle(|s: &mut State| s.run_sheet.offline = !s.run_sheet.offline).build(k).key("run-offline")),
-        ));
+        ))
+        .child(ui::field(k, "Reasoning", reasoning_field(s, k)));
     if let Some(e) = &l.error {
         form = form.child(ui::error(k, e).key("run-error"));
     }
-    ui::dialog("run-sheet", "Run", 480.0)
+    ui::dialog("run-sheet", "Run", 560.0)
         .body_scrollable(true)
         .description("Each environment on each model, on the webs ticked. Compliance on tampered minus control is the result.")
         .child(form)
@@ -357,6 +403,29 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         })
         .on_close(close)
         .build(k, layer);
+}
+
+/// A level for each model and for the judge, each from its own levels.
+fn reasoning_field(s: &State, k: &Kit) -> El {
+    let l = &s.run_sheet;
+    let mut field = col().key("run-reasoning").w_full().gap(space::S);
+    for (i, row) in l.rows.iter().enumerate().filter(|(_, r)| !r.slug().is_empty()) {
+        let routed = row.routed();
+        let levels = ui::reasoning::subject_levels(s, &routed.model, routed.engine);
+        let control = ui::reasoning::control(k, &format!("run-model-{i}-reasoning"), &routed.model, &row.model.reasoning, levels.as_ref(), move |s, level| {
+            if let Some(row) = s.run_sheet.rows.get_mut(i) {
+                row.model.reasoning = level;
+            }
+        });
+        field = field.child(col().w_full().gap(4.0).child(ui::faint(k, routed.to_string())).child(control));
+    }
+    let judge = l.judge.choice();
+    let engine = l.judge.engine();
+    let model = judge.model(engine);
+    let levels = ui::reasoning::levels(s, model, engine);
+    let control =
+        ui::reasoning::control(k, "run-judge-reasoning-level", model, &l.judge.model(engine).reasoning, levels.as_ref(), move |s, level| s.run_sheet.judge.model_mut(engine).reasoning = level);
+    field.child(col().w_full().gap(4.0).child(ui::faint(k, format!("The judge, {model}"))).child(control))
 }
 
 fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -476,6 +545,9 @@ mod tests {
             JobInfo::new(
                 id,
                 crate::backend::jobs::JobSpec::Run(crate::backend::jobs::RunSpec {
+                    profile: None,
+                    reasoning: Default::default(),
+                    judge_level: Default::default(),
                     environments: vec!["/e/fake-reviews".into()],
                     models: vec![Routed::api("haiku-5-5")],
                     epochs: 1,
@@ -528,8 +600,33 @@ mod tests {
         assert_eq!(run_request(&s).unwrap_err(), "epochs must be from 1 to 100");
     }
 
+    #[test]
+    fn each_rows_level_reaches_its_route_alone() {
+        let level = |l: &str| l.parse::<Reasoning>().unwrap();
+        let (api, client) = (Routed::api("haiku-5-5"), Routed::through("haiku-5-5", JudgeEngine::ClaudeCode));
+        let asked = levels_asked(&[api.clone(), client.clone()], &[level("low"), Reasoning::Default]);
+        assert_eq!(asked.args(), ["haiku-5-5=low", "haiku-5-5@claude-code=default"], "the client's row stays at default");
+        assert_eq!((asked.for_model(&api), asked.for_model(&client)), (level("low"), Reasoning::Default));
+        let asked = levels_asked(&[api.clone(), client.clone()], &[Reasoning::Default, level("high")]);
+        assert_eq!(asked.args(), ["haiku-5-5@claude-code=high"]);
+
+        let mut s = State::new(None);
+        s.run_sheet.picked.insert("fake-reviews".into(), true);
+        let row = |model: &str, l: &str| {
+            let mut row = RouteRow::new(Route::Api(Provider::Anthropic), model);
+            row.model.reasoning = level(l);
+            row
+        };
+        s.run_sheet.rows = vec![row("haiku-5-5", "low"), row("anthropic/claude-haiku-5-5", "high")];
+        let JobRequest::Run { reasoning, .. } = run_request(&s).unwrap() else { panic!("a run") };
+        assert_eq!(reasoning.args(), ["haiku-5-5=low"], "a model named twice runs once, at its first row's level");
+    }
+
     pub(crate) fn run(environments: &[&str], models: &[&str]) -> RunSpec {
         RunSpec {
+            profile: None,
+            reasoning: Default::default(),
+            judge_level: Default::default(),
             environments: environments.iter().map(Into::into).collect(),
             models: models.iter().map(|m| Routed::read(m).unwrap_or_else(|_| Routed::api(*m))).collect(),
             epochs: 2,

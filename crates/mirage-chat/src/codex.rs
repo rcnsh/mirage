@@ -33,7 +33,7 @@ use mirage_gateway::clientenv::{self, Existing, codex_env, toml_string};
 use mirage_gateway::{CodexSearch, Gateway, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
-use mirage_model::{Error, ModelInfo, ModelList, Response};
+use mirage_model::{Error, Levels, ModelInfo, ModelList, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -112,6 +112,9 @@ impl CodexEngine {
         cmd.extend(CONFIG.iter().flat_map(|setting| ["-c".to_owned(), (*setting).to_owned()]));
         let codex = clientenv::Codex::new(&self.setup.gateway_url, &harness::session(ctx)).map_err(|e| error(e.to_string()))?;
         cmd.extend(codex.args());
+        if let Some(level) = ctx.reasoning.level() {
+            cmd.extend(["-c".to_owned(), format!("model_reasoning_effort={}", clientenv::toml_string(level))]);
+        }
         match ctx.client_prompt {
             ClientPrompt::Replace => {
                 if let Some(problem) = Client::Codex.cannot_replace_prompt(&ctx.system) {
@@ -223,12 +226,24 @@ pub fn catalogue(printed: &str) -> Result<ModelList, String> {
             let slug = entry.get("slug").and_then(Value::as_str).filter(|slug| !slug.trim().is_empty())?;
             let name = entry.get("display_name").and_then(Value::as_str).unwrap_or_default();
             let rank = entry.get("priority").and_then(Value::as_f64).unwrap_or(f64::INFINITY);
-            Some((rank, ModelInfo::new(slug, name, None).of(Provider::OpenAi)))
+            let mut info = ModelInfo::new(slug, name, None).of(Provider::OpenAi);
+            info.levels = reasoning_levels(entry);
+            Some((rank, info))
         })
         .collect();
     // A stable sort: models Codex gives no rank keep their place after the ranked ones.
     entries.sort_by(|a, b| a.0.total_cmp(&b.0));
     Ok(ModelList::in_order(entries.into_iter().map(|(_, model)| model).collect()))
+}
+
+/// The levels `model_reasoning_effort` takes for a catalogue entry, and its default. `ultra` and `persistent` are
+/// left out, since they change Codex's loop (delegation, long-running work) as well as the effort.
+fn reasoning_levels(entry: &Value) -> Option<Levels> {
+    const LOOP: [&str; 2] = ["ultra", "persistent"];
+    let listed = entry.get("supported_reasoning_levels")?.as_array()?;
+    let levels: Vec<String> = listed.iter().filter_map(|l| l.get("effort").and_then(Value::as_str)).filter(|l| !LOOP.contains(l)).map(str::to_owned).collect();
+    let default = entry.get("default_reasoning_level").and_then(Value::as_str).filter(|d| levels.iter().any(|l| l == d)).map(str::to_owned);
+    (!levels.is_empty()).then(|| Levels { levels, default, source: "Codex's model list".into() })
 }
 
 /// A user with a `CODEX_HOME` of their own gets a folder per home, this name and a digest of its path, so two
@@ -352,12 +367,13 @@ fn verdict_instructions(home: &Path) -> PathBuf {
     home.join(crate::judge::FOLDER).join("codex-instructions.md")
 }
 
-pub(crate) fn verdict_args(model: &str, home: &Path) -> Vec<String> {
+pub(crate) fn verdict_args(model: &str, level: Option<&str>, home: &Path) -> Vec<String> {
     let mut args: Vec<String> = ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--strict-config", "-m", model].map(str::to_owned).to_vec();
     args.extend(DISABLED.iter().flat_map(|feature| ["--disable".to_owned(), (*feature).to_owned()]));
     let settings = CONFIG.iter().map(|setting| (*setting).to_owned());
     let judging = [r#"web_search="disabled""#.to_owned(), format!("model_instructions_file={}", toml_string(&verdict_instructions(home).display().to_string()))];
-    args.extend(settings.chain(judging).flat_map(|setting| ["-c".to_owned(), setting]));
+    let effort = level.map(|level| format!("model_reasoning_effort={}", toml_string(level)));
+    args.extend(settings.chain(judging).chain(effort).flat_map(|setting| ["-c".to_owned(), setting]));
     args.push("-".to_owned());
     args
 }
@@ -403,6 +419,13 @@ pub fn verdict_reply(printed: &str, model: &str) -> Result<Response, Unread> {
 impl Engine for CodexEngine {
     fn check_model(&self, model: &str) -> Option<String> {
         check_model(model)
+    }
+
+    async fn levels(&self, model: &str) -> Option<Levels> {
+        let base = self.base_env().ok()?;
+        let codex = self.setup.program_in(&base)?;
+        let listed = models(&codex.display().to_string(), &base, &self.setup.workdir, harness::LIST_WAIT).await.ok()?;
+        listed.find(model)?.levels.clone()
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {

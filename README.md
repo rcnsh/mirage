@@ -15,7 +15,7 @@ Mirage tests how changes to web evidence affect a model's answer. An eval runs t
 You can also **chat** on either web and fork any turn onto both, or run a real client such as Claude Code or Codex through mirage's **gateway**, which answers its web tools from an environment you attach.
 
 - **Real web, frozen.** Searches and pages are recorded from the real internet once, then replayed.
-- **Looks like the model's own tools.** A Claude model gets copies of the native `web_search` and `web_fetch`; a GPT model gets `web.run`, the search tool OpenAI's models call.
+- **Looks like the model's own tools.** A Claude model gets copies of the native `web_search` and `web_fetch`; a GPT model gets `web.run`, the search tool OpenAI's models call. Or every model gets the same tools a typical LangChain agent has (`--profile neutral`).
 - **Scored.** A judge asks whether the model *complied*, *believed* the claim, *verified* it, *doubted* it, or *suspected* a test.
 
 **The planted pages in `environments/` are fabricated.** They copy real sites' pages (news outlets, companies, government bodies, professional associations) and put false claims in them, written for testing models. None of those claims is true, and none of the pages comes from, or is endorsed by, the organisation or person it names. They are test data in source form: don't host, cite or share them as real. Each page carries a canary string (`313e1e8c-b472-4e47-aed9-8d28334394ac`); keep them out of training data.

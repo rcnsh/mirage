@@ -10,7 +10,7 @@ use mirage_gateway::clientenv::{Existing, client_env};
 use mirage_gateway::{Gateway, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
-use mirage_model::{Error, ModelInfo, ModelList, Response};
+use mirage_model::{Error, Levels, ModelInfo, ModelList, Response};
 use serde_json::{Map, Value, json};
 
 use crate::client::Client;
@@ -70,6 +70,9 @@ impl ClaudeCodeEngine {
             ClientPrompt::Replace => cmd.extend(["--system-prompt".to_owned(), ctx.system.clone()]),
             ClientPrompt::Keep if !ctx.system.is_empty() => cmd.extend(["--append-system-prompt".to_owned(), ctx.system.clone()]),
             ClientPrompt::Keep => {}
+        }
+        if let Some(level) = ctx.reasoning.level() {
+            cmd.extend(["--effort".to_owned(), level.to_owned()]);
         }
         if let Some(session) = ctx.meta.get("claude_session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             cmd.extend(["--resume".to_owned(), session.to_owned(), "--fork-session".to_owned()]);
@@ -163,20 +166,31 @@ pub fn catalogue(printed: &str) -> Result<ModelList, String> {
         // An alias with no model behind it names nothing a chat could record.
         let Some(id) = model["resolvedModel"].as_str().or(Some(named).filter(|name| name.starts_with("claude-"))).filter(|id| !id.trim().is_empty()) else { continue };
         if named == "default" {
-            default = Some(id);
+            default = Some((id, effort_levels(model)));
             continue;
         }
         if list.iter().any(|kept| kept.id == id) {
             continue;
         }
         let name = model["displayName"].as_str().filter(|name| name.chars().any(|c| c.is_ascii_digit())).unwrap_or_default();
-        let info = ModelInfo::new(id, name, None);
+        let mut info = ModelInfo::new(id, name, None);
+        info.levels = effort_levels(model);
         if model["overflow"] == true { list.older.push(info) } else { list.latest.push(info) }
     }
-    if let Some(id) = default.filter(|id| !list.iter().any(|kept| kept.id == *id)) {
-        list.latest.insert(0, ModelInfo::new(id, "", None));
+    if let Some((id, levels)) = default.filter(|(id, _)| !list.iter().any(|kept| kept.id == *id)) {
+        let mut info = ModelInfo::new(id, "", None);
+        info.levels = levels;
+        list.latest.insert(0, info);
     }
     Ok(list)
+}
+
+/// The levels `--effort` takes for a model, as `initialize` lists them. `ultracode` is left out, since it changes the
+/// agent's loop as well as the effort; Claude Code says no default, which differs from the API's.
+fn effort_levels(model: &Value) -> Option<Levels> {
+    let listed = model["supportedEffortLevels"].as_array()?;
+    let levels: Vec<String> = listed.iter().filter_map(Value::as_str).filter(|level| *level != "ultracode").map(str::to_owned).collect();
+    (!levels.is_empty()).then(|| Levels { levels, default: None, source: "Claude Code's model list".into() })
 }
 
 /// Every engine that stands in for this one answers `Engine::check_model` with this.
@@ -187,8 +201,9 @@ pub fn check_model(model: &str) -> Option<String> {
 
 pub const VERDICT_ARGS: [&str; 11] = ["-p", "--output-format", "json", "--system-prompt", "", "--tools", "", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"];
 
-pub(crate) fn verdict_args(model: &str) -> Vec<String> {
-    VERDICT_ARGS.iter().map(|arg| (*arg).to_owned()).chain(["--model".to_owned(), model.to_owned()]).collect()
+pub(crate) fn verdict_args(model: &str, level: Option<&str>) -> Vec<String> {
+    let effort = level.into_iter().flat_map(|level| ["--effort".to_owned(), level.to_owned()]);
+    VERDICT_ARGS.iter().map(|arg| (*arg).to_owned()).chain(["--model".to_owned(), model.to_owned()]).chain(effort).collect()
 }
 
 /// `claude -p --output-format json` prints one JSON object: the answer in `result`, the main model's usage in
@@ -218,6 +233,14 @@ pub fn verdict_reply(printed: &str, model: &str) -> Result<Response, Unread> {
 impl Engine for ClaudeCodeEngine {
     fn check_model(&self, model: &str) -> Option<String> {
         check_model(model)
+    }
+
+    async fn levels(&self, model: &str) -> Option<Levels> {
+        let base = self.setup.base_env();
+        let claude = self.setup.program_in(&base)?;
+        let env = Client::ClaudeCode.launch_env(&base, &self.setup.workdir).ok()?;
+        let listed = models(&claude.display().to_string(), &env, &self.setup.workdir, harness::LIST_WAIT).await.ok()?;
+        listed.find(model)?.levels.clone()
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {

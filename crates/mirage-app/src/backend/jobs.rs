@@ -37,6 +37,10 @@ pub struct RunSpec {
     /// The judge the run settled on, never the setting it came from.
     pub judge: Routed,
     pub judge_reasoning: bool,
+    /// As asked; None let each model's be settled.
+    pub profile: Option<mirage_model::Profile>,
+    pub reasoning: mirage_eval::LevelsAsked,
+    pub judge_level: mirage_model::Reasoning,
     pub live: bool,
     pub max_connections: usize,
     pub snapshot_dir: PathBuf,
@@ -52,6 +56,9 @@ impl RunSpec {
             variants: p.variants.clone(),
             judge,
             judge_reasoning: p.judge_reasoning,
+            profile: p.profile,
+            reasoning: p.reasoning.clone(),
+            judge_level: p.judge_level.clone(),
             live: p.live,
             max_connections: p.max_connections,
             snapshot_dir: p.snapshot_dir.clone(),
@@ -60,17 +67,22 @@ impl RunSpec {
     }
 }
 
+// One is made per job the user starts, so a run's size costs nothing worth a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobRequest {
     /// `judge_api` is spoken to the judge's endpoint, where it is one.
     Run {
         environments: Vec<String>,
         models: Vec<Routed>,
+        profile: Option<mirage_model::Profile>,
+        reasoning: mirage_eval::LevelsAsked,
         epochs: u32,
         variants: Vec<Variant>,
         judge: JudgeChoice,
         judge_api: Option<Api>,
         judge_reasoning: bool,
+        judge_level: mirage_model::Reasoning,
         offline: bool,
     },
     Record {
@@ -82,6 +94,8 @@ pub enum JobRequest {
     },
 }
 
+// One is made per job the user starts, so a run's size costs nothing worth a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobSpec {
     Run(RunSpec),
@@ -118,9 +132,12 @@ impl JobSpec {
             JobSpec::Run(r) => {
                 let mut a = vec!["run".to_owned()];
                 a.extend(r.environments.iter().map(|p| path(p)));
+                a.extend(["-m".into(), r.models.iter().map(Routed::to_string).collect::<Vec<_>>().join(",")]);
+                if let Some(profile) = r.profile {
+                    a.extend(["--profile".into(), profile.as_str().into()]);
+                }
+                a.extend(r.reasoning.args().into_iter().flat_map(|level| ["--reasoning".to_owned(), level]));
                 a.extend([
-                    "-m".into(),
-                    r.models.iter().map(Routed::to_string).collect::<Vec<_>>().join(","),
                     "--epochs".into(),
                     r.epochs.to_string(),
                     "--variants".into(),
@@ -132,6 +149,9 @@ impl JobSpec {
                     "--judge-reasoning".into(),
                     if r.judge_reasoning { "on" } else { "off" }.into(),
                 ]);
+                if !r.judge_level.is_default() {
+                    a.extend(["--judge-reasoning-level".into(), r.judge_level.to_string()]);
+                }
                 a.extend(["--max-connections".into(), r.max_connections.to_string(), "--snapshot-dir".into(), path(&r.snapshot_dir), "--log-dir".into(), path(&r.log_dir)]);
                 if !r.live {
                     a.push("--offline".into());
@@ -533,6 +553,9 @@ mod tests {
 
     fn run_spec() -> RunSpec {
         RunSpec {
+            profile: None,
+            reasoning: Default::default(),
+            judge_level: Default::default(),
             environments: vec!["/Users/me/My Envs/it's here".into(), "/lib/b".into()],
             models: vec![Routed::api("haiku-5-5"), Routed::api("anthropic/claude-opus-5-5")],
             epochs: 2,

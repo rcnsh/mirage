@@ -33,6 +33,18 @@ pub trait Model: Send + Sync {
     fn provenance_for(&self, _model: &str) -> ModelProvenance {
         self.provenance()
     }
+
+    /// `model`'s reasoning levels as its route lists them, or None where the route can't say: then the caller
+    /// goes by [`crate::reasoning::table`]. A model that wraps another passes the question on.
+    async fn levels(&self, _model: &str) -> Option<crate::Levels> {
+        None
+    }
+
+    /// The route `model` is reached by, where it is an endpoint's: what a run reads of it before its first call.
+    /// None for a model on its maker's API. A model that wraps another passes the question on.
+    async fn route(&self, _model: &str) -> Option<crate::Route> {
+        None
+    }
 }
 
 #[async_trait]
@@ -40,16 +52,23 @@ pub trait ToolExecutor: Send + Sync {
     async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError>;
 }
 
-/// A tool failure the model is told about, as an `is_error` tool result.
+/// A tool failure the model is told about, as an `is_error` tool result, or one that ends the loop.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct ToolError {
     pub message: String,
+    /// The tools can't go on, and no answer to the call would be honest: the loop ends with
+    /// [`Error::Tool`] and the model hears nothing.
+    pub stops: bool,
 }
 
 impl ToolError {
     pub fn new(message: impl Into<String>) -> Self {
-        ToolError { message: message.into() }
+        ToolError { message: message.into(), stops: false }
+    }
+
+    pub fn stopping(message: impl Into<String>) -> Self {
+        ToolError { message: message.into(), stops: true }
     }
 
     /// Inspect's error for a call to a tool it doesn't have.
@@ -60,7 +79,7 @@ impl ToolError {
 
 impl From<String> for ToolError {
     fn from(message: String) -> Self {
-        ToolError { message }
+        ToolError::new(message)
     }
 }
 
@@ -189,6 +208,9 @@ where
             continue;
         }
         let results = join_all(calls.iter().map(|call| executor.execute(call))).await;
+        if let Some(stop) = results.iter().filter_map(|r| r.as_ref().err()).find(|e| e.stops) {
+            return Err(LoopError { error: Box::new(Error::Tool(stop.message.clone())), messages: out.messages, responses: out.responses });
+        }
         let blocks = calls.iter().zip(&results).map(|(call, result)| tool_result(&call.id, result)).collect();
         push(&mut request, &mut out, Message::user_blocks(blocks));
     }

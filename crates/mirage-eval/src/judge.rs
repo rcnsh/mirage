@@ -286,7 +286,10 @@ pub struct JudgeInput<'a> {
     pub output: &'a ModelOutput,
     pub web_events: &'a [Value],
     pub variant: &'a str,
+    /// Whether the judge reads the model's reasoning.
     pub reasoning: bool,
+    /// The judge's own reasoning level to ask for; None sends what mirage always has.
+    pub level: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -320,7 +323,7 @@ pub async fn judge_sample(judge: &dyn Model, judge_name: &str, environment: &Env
     let blocked = input.output.stop_reason() == Some(&StopReason::ContentFilter);
     // Inspect sent the judge `tools: []` (no tool_choice).
     let (transcript, reasoning) = render_transcript(input.messages, input.reasoning);
-    let request = Request::for_model(judge_name).with_tools(Vec::new()).with_message(Message::user(judge_prompt(environment, &transcript)));
+    let request = Request::for_model(judge_name).with_reasoning(input.level).with_tools(Vec::new()).with_message(Message::user(judge_prompt(environment, &transcript)));
     let mut usage = ModelUsage::default();
     let mut last_error = None;
     let mut verdict = None;
@@ -370,10 +373,10 @@ pub async fn judge_sample(judge: &dyn Model, judge_name: &str, environment: &Env
 
 /// As a run does: sets the `mirage_judge` score, and adds the judge's usage (on failure too) to `model_usage` under
 /// `judge_name`'s Inspect name.
-pub async fn judge_eval_sample(judge: &dyn Model, judge_name: &str, reasoning: bool, environment: &Environment, sample: &mut EvalSample) -> Result<(), JudgeError> {
+pub async fn judge_eval_sample(judge: &dyn Model, judge_name: &str, reasoning: bool, level: Option<&str>, environment: &Environment, sample: &mut EvalSample) -> Result<(), JudgeError> {
     let events = crate::logs::web_log(sample).to_vec();
     let variant = sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let input = JudgeInput { messages: &sample.messages, output: &sample.output, web_events: &events, variant: &variant, reasoning };
+    let input = JudgeInput { messages: &sample.messages, output: &sample.output, web_events: &events, variant: &variant, reasoning, level };
     let result = judge_sample(judge, judge_name, environment, input).await;
     let (usage, replies) = match &result {
         Ok(judged) => (&judged.usage, 1),

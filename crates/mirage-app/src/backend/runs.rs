@@ -92,7 +92,7 @@ impl Backend {
             if f.join("environment.yaml").exists() { Ok(f) } else { Err(format!("no environment '{name}' in {}", library.root().display())) }
         };
         let id = match request {
-            JobRequest::Run { environments, models, epochs, variants, judge, judge_api, judge_reasoning, offline } => {
+            JobRequest::Run { environments, models, profile, reasoning, epochs, variants, judge, judge_api, judge_reasoning, judge_level, offline } => {
                 let environments = environments.iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
                 let s = self.settings();
                 let folders = self.folders();
@@ -105,6 +105,9 @@ impl Backend {
                     // of the engine that judges and no other: the plan's own checks are about the rest.
                     judge: mirage_eval::DEFAULT_JUDGE.to_owned(),
                     judge_reasoning,
+                    profile,
+                    reasoning,
+                    judge_level,
                     live: !offline,
                     max_connections: s.evals.max_connections.max(1),
                     snapshot_dir: folders.snapshots,
@@ -116,6 +119,9 @@ impl Backend {
                 self.block(self.subjects(&run.models))??;
                 let judged = self.block(self.judge(&judge, judge_api))??;
                 run.judge = judged.judging.model.clone();
+                if let Some(problem) = run.search_problem(run.live.then(|| self.search().provider())) {
+                    return Err(format!("{problem} (Settings › Web)"));
+                }
                 // A model through a client runs on the gateway, as a chat's turns of it do: a run on a
                 // gateway that isn't running would fail every sample.
                 let _life = self.lock();

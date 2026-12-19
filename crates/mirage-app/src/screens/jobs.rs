@@ -295,6 +295,9 @@ mod tests {
 
     fn run(environments: &[&str]) -> RunSpec {
         RunSpec {
+            profile: None,
+            reasoning: Default::default(),
+            judge_level: Default::default(),
             environments: environments.iter().map(Into::into).collect(),
             models: vec![mirage_eval::Routed::api("anthropic/claude-haiku-5-5")],
             epochs: 2,

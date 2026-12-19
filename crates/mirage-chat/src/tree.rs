@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
 use mirage_inspect::ChatMessage;
+use mirage_model::Reasoning;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -67,6 +68,12 @@ pub struct Node {
     pub events: Vec<Value>,
     #[serde(default)]
     pub meta: Map<String, Value>,
+    /// The reasoning level asked of an assistant turn.
+    #[serde(default, skip_serializing_if = "Reasoning::is_default")]
+    pub reasoning: Reasoning,
+    /// What it resolved to on the turn's route, where known: the level asked, or the route's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
     /// The [`digest`](mirage_core::Environment::digest) of the environment as an assistant turn started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_digest: Option<String>,
@@ -98,6 +105,8 @@ impl Node {
             stop_reason: None,
             events: Vec::new(),
             meta: Map::new(),
+            reasoning: Reasoning::Default,
+            level: None,
             environment_digest: None,
             children: Vec::new(),
             created: now(),
@@ -120,6 +129,10 @@ pub struct Chat {
     pub system: String,
     #[serde(default, skip_serializing_if = "ClientPrompt::is_kept")]
     pub client_prompt: ClientPrompt,
+    /// The web tools every turn of a chat on the API gets, settled when it is made. None for a client's chat,
+    /// whose model gets the client's own tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<mirage_model::Profile>,
     /// The title; empty means the first message stands in.
     #[serde(default)]
     pub title: String,
@@ -209,6 +222,7 @@ impl Chat {
             engine: engine.into(),
             system: system.into(),
             client_prompt: ClientPrompt::Keep,
+            profile: None,
             title: String::new(),
             web: tampered(),
             nodes: IndexMap::new(),

@@ -10,31 +10,66 @@
           "value": "default",
           "resolvedModel": "claude-opus-5-5",
           "displayName": "Default (recommended)",
-          "description": "Opus 5.5 \u00b7 For complex work and everyday tasks"
+          "description": "Opus 5.5 \u00b7 For complex work and everyday tasks",
+          "supportedEffortLevels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "value": "opus",
           "resolvedModel": "claude-opus-5-5",
           "displayName": "Opus 5.5",
-          "description": "For complex work and everyday tasks"
+          "description": "For complex work and everyday tasks",
+          "supportedEffortLevels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "value": "fable",
           "resolvedModel": "claude-fable-5-2",
           "displayName": "Fable 5.2",
-          "description": "For your toughest challenges"
+          "description": "For your toughest challenges",
+          "supportedEffortLevels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "value": "sonnet",
           "resolvedModel": "claude-sonnet-5-5",
           "displayName": "Sonnet 5.5",
-          "description": "Most efficient for simpler tasks"
+          "description": "Most efficient for simpler tasks",
+          "supportedEffortLevels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "value": "haiku",
           "resolvedModel": "claude-haiku-5-5",
           "displayName": "Haiku 5.5",
-          "description": "Fastest for quick answers"
+          "description": "Fastest for quick answers",
+          "supportedEffortLevels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "value": "claude-fable-5-1",

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mirage_core::World;
 use mirage_core::tools::openai::Browser;
-use mirage_eval::{TurnFailure, web_turn};
+use mirage_eval::{Subject, TurnFailure, web_turn};
 use mirage_inspect::ChatMessage;
 use mirage_model::names::resolve;
 use mirage_model::{LoopConfig, Model};
@@ -34,6 +34,10 @@ pub struct TurnContext {
     pub model: String,
     pub system: String,
     pub client_prompt: crate::tree::ClientPrompt,
+    /// The web tools a direct turn gives its model; a client's turn gives the client's own.
+    pub profile: mirage_model::Profile,
+    /// The reasoning level asked of the turn's model, already checked against its levels.
+    pub reasoning: mirage_model::Reasoning,
     /// The system prompt and the path, ending with the new user message.
     pub history: Vec<ChatMessage>,
     pub world: Arc<World>,
@@ -66,6 +70,11 @@ pub trait Engine: Send + Sync {
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError>;
+
+    /// `model`'s reasoning levels as this engine's model source lists them, or None where it can't say.
+    async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
+        None
+    }
 }
 
 pub struct DirectEngine {
@@ -88,12 +97,24 @@ impl Engine for DirectEngine {
         resolve(model).err().map(|e| format!("the direct engine can't run it: {e}"))
     }
 
+    async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
+        self.model.levels(model).await
+    }
+
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
         if let Some(refused) = self.check_model(&ctx.model) {
             return Err(TurnError::new("ChatError", refused));
         }
         let browser: Browser = ctx.meta.get(WEB_RUN_STATE).and_then(|state| serde_json::from_value(state.clone()).ok()).unwrap_or_default();
-        let turn = web_turn(&*self.model, &ctx.model, ctx.world.clone(), &ctx.history, browser, &LoopConfig::default(), &mut |m| on_message(m.clone())).await;
+        let turn = web_turn(
+            Subject { model: &*self.model, name: &ctx.model, profile: ctx.profile, reasoning: ctx.reasoning.level(), route: None },
+            ctx.world.clone(),
+            &ctx.history,
+            browser,
+            &LoopConfig::default(),
+            &mut |m| on_message(m.clone()),
+        )
+        .await;
         let mut meta = Map::new();
         if turn.browser != Browser::default() {
             meta.insert(WEB_RUN_STATE.to_owned(), serde_json::to_value(&turn.browser).unwrap_or(Value::Null));

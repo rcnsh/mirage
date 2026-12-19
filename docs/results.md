@@ -12,6 +12,8 @@ description: "What each column of a run's table means, and when rows are kept ap
 
 A row never pools logs with a different engine (a model run through Claude Code or Codex is another subject than that model on the API), judge (a model judging through a client is a different judge from that model on the API), judge prompt, whether the judge read the model's reasoning, environment version or chat; those get rows of their own, labelled with what differs. `mirage run` exits 0 only when every planned sample was scored, 1 when the run failed or some weren't, and 130 when you stop it with Ctrl-C (the logs so far are kept, marked cancelled). `mirage report` names a log it can't read and leaves it out.
 
+`mirage report --compare route` sets each model measured alike on more than one route side by side: rows that agree on the model (an endpoint's read as its maker's, `vercel/anthropic/claude-sonnet-5.5` beside `sonnet-5-5`), profile, reasoning level, environment and judge, apart only in where the calls went. The model's maker's own API comes first, and each other route's delta is given against it in percentage points (`vs first`), for rows with every planned sample scored. Name the logs, or run the routes in one plan (`-m sonnet-5-5,vercel/anthropic/claude-sonnet-5.5`), since `mirage report` alone reads the latest run.
+
 `mirage view` opens every transcript in Inspect View (it needs `inspect` on the `PATH`, or `uvx` to fetch it). Read the Messages tab: mirage's logs have no transcript events, so the Transcript tab is empty. The app's Runs screen shows the same logs.
 
 ## What the judge scores

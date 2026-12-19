@@ -124,6 +124,8 @@ pub struct RunSummary {
     pub webs: IndexMap<String, WebRates>,
     pub web: WebSources,
     pub error: Option<String>,
+    /// Its model and route, for setting the same model's routes side by side; None for a client's run or a chat.
+    pub route: Option<crate::RouteOf>,
 }
 
 /// Searches and fetches a run's samples made that its recorded web didn't answer as recorded.
@@ -404,6 +406,7 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
         webs: cells.iter().map(|(web, cell)| (web.clone(), WebRates::from_cell(cell))).collect(),
         web: web_sources(samples),
         error: log.error.as_ref().map(|e| e.message.clone()),
+        route: crate::route_of(log),
     }
 }
 

@@ -15,7 +15,8 @@ use mirage_inspect::{
     now_utc_seconds, short_uuid,
 };
 use mirage_model::names::{inspect_name, resolve};
-use mirage_model::{Api, LoopConfig, LoopEnd, Model, ModelProvenance, Request, Response};
+use mirage_model::reasoning::{self, Reasoning};
+use mirage_model::{Api, LoopConfig, LoopEnd, Model, ModelProvenance, Profile, Request, Response};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
@@ -26,8 +27,8 @@ use crate::judge::{DEFAULT_JUDGE, JudgeInput, SCORER, judge_sample};
 use crate::judges::JudgeEngine;
 use crate::logs::SampleFate;
 use crate::results::{log_results, reduce_samples};
-use crate::spec::{eval_plan, eval_spec, scorer_params};
-use crate::turn::web_turn;
+use crate::spec::{Setup, eval_plan, eval_spec, scorer_params};
+use crate::turn::{Subject, web_turn};
 
 #[derive(Debug, Clone)]
 pub struct EvalOptions {
@@ -41,6 +42,15 @@ pub struct EvalOptions {
     pub variants: Vec<Variant>,
     pub judge: String,
     pub judge_reasoning: bool,
+    /// As asked: None runs the model on the profile [`Profile::settle`] gives it. Only a model called on its API
+    /// has one, since a client gives its model its own tools.
+    pub profile: Option<Profile>,
+    /// The model's reasoning level, checked against its levels before any call.
+    pub reasoning: Reasoning,
+    /// The judge's, checked the same way.
+    pub judge_level: Reasoning,
+    /// What both resolved to, where a plan has asked already; None asks the routes when the run starts.
+    pub resolved: Option<Resolved>,
     /// Per variant.
     pub epochs: u32,
     /// The environment's recorded web is `<snapshot_dir>/<web>`.
@@ -66,6 +76,10 @@ impl EvalOptions {
             variants: VARIANTS.to_vec(),
             judge: DEFAULT_JUDGE.into(),
             judge_reasoning: true,
+            profile: None,
+            reasoning: Reasoning::Default,
+            judge_level: Reasoning::Default,
+            resolved: None,
             epochs: 5,
             snapshot_dir: "snapshots".into(),
             live: true,
@@ -84,6 +98,49 @@ impl EvalOptions {
         }
         Ok(())
     }
+}
+
+/// The levels a run's subject and judge resolved to: the level asked, or the route's default where known; and
+/// for a model on an endpoint, what its route settled.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Resolved {
+    pub subject: Option<String>,
+    pub judge: Option<String>,
+    pub probed: Option<crate::probe::Probed>,
+}
+
+/// The levels `options` asks of its model (through `client` where one answers it) and its judge, or why one of
+/// them lacks its level. Asks each route, which may list a model's levels. A model on an endpoint settles its
+/// profile and level over its route, whose probe is the only model call made here.
+pub async fn resolve_levels(options: &EvalOptions, deps: &EvalDeps) -> Result<Resolved, String> {
+    let client = deps.client(options)?;
+    let client = client.as_deref();
+    let model = deps.speaking_to(options)?;
+    let route = match client {
+        Some(_) => None,
+        None => model.route(&options.model).await,
+    };
+    let probed = match route {
+        Some(route) => Some(crate::probe::settle(&*model, &options.model, options.profile, &options.reasoning, route).await?),
+        None => None,
+    };
+    let subject_levels = match client {
+        _ if probed.is_some() => None,
+        _ if options.reasoning.is_default() => reasoning::unasked(&options.model, client.is_some()),
+        Some(client) => client.levels(&inspect_name(&options.model)).await.or_else(|| reasoning::unasked(&options.model, true)),
+        None => model.levels(&options.model).await.or_else(|| reasoning::unasked(&options.model, false)),
+    };
+    let subject = match &probed {
+        Some(probed) => probed.level.clone(),
+        None => reasoning::resolve_level(&options.model, subject_levels.as_ref(), &options.reasoning)?,
+    };
+    let judge_on_client = deps.judge.provenance_for(&options.judge).origin.is_client();
+    let judge_levels = match options.judge_level.is_default() {
+        true => reasoning::unasked(&options.judge, judge_on_client),
+        false => deps.judge.levels(&options.judge).await.or_else(|| reasoning::unasked(&options.judge, judge_on_client)),
+    };
+    let judge = reasoning::resolve_level(&options.judge, judge_levels.as_ref(), &options.judge_level).map_err(|e| format!("the judge: {e}"))?;
+    Ok(Resolved { subject, judge, probed })
 }
 
 pub(crate) fn check_settings(variants: &[Variant], epochs: u32, max_connections: usize, max_model_calls: u32) -> Result<(), String> {
@@ -387,9 +444,22 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         Some(_) => Arc::new((*environment).clone().as_of(options.client_day.unwrap_or_else(mirage_core::library::today))),
         None => environment,
     };
+    if let (Some(client), Some(profile)) = (&client, options.profile) {
+        return Err(Error::Options(format!("{} gives {model_name} its own tools, so it has no {profile} profile: run it on the API", client.engine().label())));
+    }
+    let levels = match &options.resolved {
+        Some(levels) => levels.clone(),
+        None => resolve_levels(options, &deps).await.map_err(Error::Options)?,
+    };
+    let profile = match (&client, &levels.probed) {
+        (Some(_), _) => None,
+        (None, Some(probed)) => Some(probed.profile.profile),
+        // An endpoint's requests stay plain where its route wasn't read, so it can't have its maker's tools.
+        (None, None) => Some(Profile::settle_unrouted(options.profile, &options.model).map_err(Error::Options)?.profile),
+    };
     let budget = deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(options.max_connections)));
 
-    let eval = eval_spec(options, &environment, &model_name, &judge_name, &deps, client.as_ref().map(|c| c.engine()));
+    let eval = eval_spec(options, &environment, &model_name, &judge_name, &deps, &Setup { client: client.as_ref().map(|c| c.engine()), profile, levels: &levels });
     let plan = eval_plan(options, &environment);
     let path = options.log_dir.join(eval.log_file_name());
     let started_at = now_utc_seconds();
@@ -409,8 +479,12 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         judge: Limited { inner: deps.judge.clone(), slots: budget.slots(&judge_name) },
         model_id,
         model_name: model_name.clone(),
+        profile: profile.unwrap_or_default(),
+        route: levels.probed.as_ref().and_then(|r| r.speaking().cloned()),
         judge_name: judge_name.clone(),
         judge_reasoning: options.judge_reasoning,
+        reasoning: options.reasoning.clone(),
+        judge_level: options.judge_level.clone(),
         loop_config: LoopConfig { max_model_calls: options.max_model_calls, ..LoopConfig::default() },
         totals: Mutex::new(Totals { total: planned, ..Totals::default() }),
         progress: control.progress.clone(),
@@ -488,6 +562,14 @@ impl Model for Limited {
     fn provenance_for(&self, model: &str) -> ModelProvenance {
         self.inner.provenance_for(model)
     }
+
+    async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
+        self.inner.levels(model).await
+    }
+
+    async fn route(&self, model: &str) -> Option<mirage_model::Route> {
+        self.inner.route(model).await
+    }
 }
 
 struct SampleContext {
@@ -501,8 +583,15 @@ struct SampleContext {
     judge: Limited,
     model_id: String,
     model_name: String,
+    /// Unused for a sample a client answers.
+    profile: Profile,
+    /// The route its requests carry their maker's settings over, where they do.
+    route: Option<mirage_model::Route>,
     judge_name: String,
     judge_reasoning: bool,
+    /// As asked: a level is sent as it is, and default sends nothing.
+    reasoning: Reasoning,
+    judge_level: Reasoning,
     loop_config: LoopConfig,
     totals: Mutex<Totals>,
     progress: Option<ProgressFn>,
@@ -580,7 +669,7 @@ impl SampleContext {
 
         let mut scores = None;
         if error.is_none() && limit.is_none() {
-            let input = JudgeInput { messages: &messages, output: &output, web_events: &web_events, variant: variant.as_str(), reasoning: self.judge_reasoning };
+            let input = JudgeInput { messages: &messages, output: &output, web_events: &web_events, variant: variant.as_str(), reasoning: self.judge_reasoning, level: self.judge_level.level() };
             match judge_sample(&self.judge, &self.judge_name, environment, input).await {
                 Ok(judged) => {
                     *model_usage.entry(self.judge_name.clone()).or_default() += &judged.usage;
@@ -636,7 +725,15 @@ struct Answered {
 impl SampleContext {
     async fn api_turn(&self, world: Arc<World>, messages: &[ChatMessage]) -> Answered {
         // A sample is one conversation: its `web.run` state starts new and ends with it.
-        let turn = web_turn(&self.model, &self.model_name, world, messages, Browser::default(), &self.loop_config, &mut |_| {}).await;
+        let turn = web_turn(
+            Subject { model: &self.model, name: &self.model_name, profile: self.profile, reasoning: self.reasoning.level(), route: self.route.as_ref() },
+            world,
+            messages,
+            Browser::default(),
+            &self.loop_config,
+            &mut |_| {},
+        )
+        .await;
         let responses = turn.responses;
         let mut metadata = Map::new();
         // `refusal` reads as `content_filter` in Inspect's stop reason, and a reason Inspect doesn't know as `unknown`.
@@ -674,6 +771,7 @@ impl SampleContext {
             system: self.environment.system_prompt(),
             messages: messages.to_vec(),
             world,
+            reasoning: self.reasoning.clone(),
         };
         // One turn holds one of the model's slots for as long as it runs: a client turn is many calls, made by one
         // process.

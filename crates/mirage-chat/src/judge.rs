@@ -27,7 +27,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mirage_eval::judges::{JudgeChoice, Judging, Offered, offered};
 use mirage_model::names::resolve;
-use mirage_model::{Error, Model, ModelList, ModelProvenance, Request, Response, Role};
+use mirage_model::{Error, Levels, Model, ModelList, ModelProvenance, Request, Response, Role};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
@@ -69,8 +69,8 @@ impl ClientJudge {
         self
     }
 
-    pub fn args(&self, model: &str) -> Vec<String> {
-        self.client.verdict_args(model, &self.home)
+    pub fn args(&self, model: &str, level: Option<&str>) -> Vec<String> {
+        self.client.verdict_args(model, level, &self.home)
     }
 }
 
@@ -80,7 +80,7 @@ impl Model for ClientJudge {
         let prompt = prompt(request)?;
         self.client.prepare_verdict(&self.home).map_err(Error::Config)?;
         let _slot = self.slots.acquire().await.map_err(|_| Error::Config("the judge was shut down".to_owned()))?;
-        let args = self.args(&request.model);
+        let args = self.args(&request.model, request.reasoning_level());
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let what = format!("{} {}", self.program, args[0]);
         let workdir = self.client.workdir(&self.home);
@@ -101,6 +101,11 @@ impl Model for ClientJudge {
 
     fn provenance(&self) -> ModelProvenance {
         ModelProvenance::client(self.client.origin())
+    }
+
+    async fn levels(&self, model: &str) -> Option<Levels> {
+        let list = self.client.ask_models(&self.home, &self.env, harness::LIST_WAIT).await.ok()?;
+        list.find(model)?.levels.clone()
     }
 }
 

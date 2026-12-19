@@ -11,7 +11,7 @@ use regex::Regex;
 
 use crate::keys::{Kind, Pick, Selection, Source};
 use crate::render::{html_to_document, is_html};
-use crate::store::{PageRecord, SearchHit};
+use crate::store::{BraveResult, PageRecord, SearchHit, SearchRecord};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -128,8 +128,17 @@ pub enum LiveError {
 pub trait Live: Send + Sync {
     /// Best first.
     fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>>;
+    /// The search as it is recorded: [`search`](Self::search)'s hits, and whatever else the
+    /// provider's answer holds that a tool shows.
+    fn search_record<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<SearchRecord, LiveError>> {
+        Box::pin(async move { self.search(query).await.map(|hits| SearchRecord::new(query, hits)) })
+    }
     /// Status 0 means the request itself failed.
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord>;
+    /// Whose search this is, where it is one of mirage's providers.
+    fn provider(&self) -> Option<SearchProvider> {
+        None
+    }
 }
 
 // `search.yahoo.com` covers Yahoo's redirect and tracking hosts (`r.`, `rd.`, `news.`), not
@@ -204,6 +213,22 @@ fn brave_date(result: &serde_json::Value) -> Option<String> {
     }
     let age = result.get("age").and_then(|v| v.as_str()).unwrap_or("").trim();
     ["%B %d, %Y", "%b %d, %Y", "%Y-%m-%d"].iter().find_map(|f| NaiveDate::parse_from_str(age, f).ok()).map(|d| d.to_string())
+}
+
+/// Every web result, unfiltered and in order.
+pub fn brave_results(body: &serde_json::Value) -> Vec<BraveResult> {
+    let results = body.pointer("/web/results").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    let text = |r: &serde_json::Value, field: &str| r.get(field).and_then(|v| v.as_str()).map(str::to_owned);
+    results
+        .iter()
+        .map(|r| BraveResult {
+            title: text(r, "title"),
+            url: text(r, "url"),
+            description: text(r, "description"),
+            extra_snippets: r.get("extra_snippets").and_then(|e| e.as_array()).map(|e| e.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
+            page_age: text(r, "page_age"),
+        })
+        .collect()
 }
 
 pub fn brave_hits(body: &serde_json::Value) -> Vec<SearchHit> {
@@ -303,12 +328,19 @@ impl WebLive {
         check_search_env().map(WebLive::new)
     }
 
-    async fn brave_search(&self, key: Option<&str>, query: &str) -> Result<Vec<SearchHit>, LiveError> {
+    async fn brave_search(&self, key: Option<&str>, query: &str) -> Result<SearchRecord, LiveError> {
         let key = key.ok_or(LiveError::NoKey(SearchProvider::Brave.key().expect("Brave has a key")))?;
+        // `extra_snippets` as LangChain's `brave_search` asks, so its results can be shown as they were.
         let body = self
-            .search_api(|| self.client.get(BRAVE_ENDPOINT).query(&[("q", query), ("count", &MAX_RESULTS.to_string())]).header("Accept", "application/json").header("X-Subscription-Token", key))
+            .search_api(|| {
+                self.client
+                    .get(BRAVE_ENDPOINT)
+                    .query(&[("q", query), ("count", &MAX_RESULTS.to_string()), ("extra_snippets", "true")])
+                    .header("Accept", "application/json")
+                    .header("X-Subscription-Token", key)
+            })
             .await?;
-        Ok(brave_hits(&body))
+        Ok(SearchRecord { brave: Some(brave_results(&body)), ..SearchRecord::new(query, brave_hits(&body)) })
     }
 
     async fn serper_search(&self, key: Option<&str>, query: &str) -> Result<Vec<SearchHit>, LiveError> {
@@ -409,9 +441,24 @@ impl Live for WebLive {
     fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
         match &self.search {
             Searcher::Keyless(d) => Box::pin(d.search(query)),
-            Searcher::Brave(key) => Box::pin(self.brave_search(key.as_deref(), query)),
+            Searcher::Brave(key) => Box::pin(async move { self.brave_search(key.as_deref(), query).await.map(|record| record.hits) }),
             Searcher::Serper(key) => Box::pin(self.serper_search(key.as_deref(), query)),
         }
+    }
+
+    fn search_record<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<SearchRecord, LiveError>> {
+        match &self.search {
+            Searcher::Brave(key) => Box::pin(self.brave_search(key.as_deref(), query)),
+            _ => Box::pin(async move { self.search(query).await.map(|hits| SearchRecord::new(query, hits)) }),
+        }
+    }
+
+    fn provider(&self) -> Option<SearchProvider> {
+        Some(match &self.search {
+            Searcher::Keyless(_) => SearchProvider::Keyless,
+            Searcher::Brave(_) => SearchProvider::Brave,
+            Searcher::Serper(_) => SearchProvider::Serper,
+        })
     }
 
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {

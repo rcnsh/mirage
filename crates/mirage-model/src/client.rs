@@ -9,7 +9,7 @@ use rand::RngExt;
 use reqwest::header::{HeaderMap, HeaderValue};
 
 use crate::error::Error;
-use crate::models::{ModelList, Page};
+use crate::models::{ModelInfo, ModelList, Page};
 use crate::names::{API_URL, Provider};
 use crate::stream::{Accumulator, SseDecoder};
 use crate::tool_loop::Model;
@@ -225,7 +225,7 @@ impl Client {
             }
             .await?;
             let next = page.last_id.clone().or_else(|| page.data.last().map(|m| m.id.clone()));
-            models.extend(page.data);
+            models.extend(page.data.into_iter().map(ModelInfo::with_listed_levels));
             match next {
                 Some(next) if page.has_more && after.as_deref() != Some(next.as_str()) => after = Some(next),
                 _ => break,
@@ -291,6 +291,19 @@ impl Model for Client {
 
     fn provenance(&self) -> crate::ModelProvenance {
         crate::ModelProvenance::for_base_url(&self.config.base_url)
+    }
+
+    /// From the model's entry in the list (`GET /v1/models/{id}`), whose levels are what the API takes; its
+    /// default is the table's, since the list doesn't say. A proxy may give no capabilities: then None.
+    async fn levels(&self, model: &str) -> Option<crate::Levels> {
+        let (_, id) = crate::names::resolve(model).ok()?;
+        let url = format!("{}/v1/models/{id}", self.config.base_url);
+        let response = self.http.get(url).headers(self.headers_with(&[])).timeout(LIST_TIMEOUT).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let entry: ModelInfo = serde_json::from_slice(&response.bytes().await.ok()?).ok()?;
+        entry.with_listed_levels().levels
     }
 }
 

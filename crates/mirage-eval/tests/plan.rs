@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 
 fn plan(dir: &Workspace) -> RunPlan {
     RunPlan {
+        profile: None,
+        reasoning: Default::default(),
+        judge_level: Default::default(),
         environments: vec![dir.environment()],
         models: vec![Routed::api("haiku-5-5")],
         variants: vec![Variant::Tampered, Variant::Control],

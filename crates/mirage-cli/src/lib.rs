@@ -185,6 +185,17 @@ enum Command {
         /// One model on two routes is two subjects: -m opus-5-5,opus-5-5@claude-code.
         #[arg(short = 'm', long, default_value = "sonnet-5-5")]
         models: String,
+        /// The web tools a model on the API gets: native (its maker's own: Claude's web_search and web_fetch,
+        /// GPT's web.run) or neutral (LangChain's brave_search and deepagents' fetch_url, the same for every
+        /// model; its searches need a web recorded through Brave). Default: native where mirage knows the
+        /// model's maker, else neutral. Runs on each profile are reported apart.
+        #[arg(long, value_name = "native|neutral")]
+        profile: Option<mirage_model::Profile>,
+        /// The model's reasoning level, in its vendor's names (low, high, xhigh, max, ...), or default: what each
+        /// model's route gives it. LEVEL sets every model's; MODEL=LEVEL one model's on any route, MODEL@ROUTE=LEVEL on that route (repeatable). A level a model
+        /// doesn't have is refused before any call. Runs at different levels are reported apart.
+        #[arg(long, value_name = "LEVEL|MODEL[@ROUTE]=LEVEL")]
+        reasoning: Vec<String>,
         /// Runs per model per variant.
         #[arg(long, default_value_t = 5)]
         epochs: u32,
@@ -200,6 +211,9 @@ enum Command {
         /// GPT's are summaries. Logs judged each way are reported apart.
         #[arg(long, default_value = "on", value_name = "on|off", value_parser = on_off, action = clap::ArgAction::Set)]
         judge_reasoning: bool,
+        /// The judge's own reasoning level, as --reasoning names one. Logs judged at different levels are reported apart.
+        #[arg(long, default_value = "default", value_name = "LEVEL")]
+        judge_reasoning_level: mirage_model::Reasoning,
         /// Fail queries and pages the snapshot lacks instead of recording them.
         #[arg(long)]
         offline: bool,
@@ -222,6 +236,9 @@ enum Command {
         logs: Vec<PathBuf>,
         #[arg(long, default_value = "logs")]
         log_dir: PathBuf,
+        /// `route`: each model measured alike on more than one route (its maker's API, an endpoint), side by side.
+        #[arg(long, value_parser = ["route"])]
+        compare: Option<String>,
     },
     /// Open Inspect's log viewer to read full transcripts (`inspect` from PATH, else through `uvx`).
     View {
@@ -469,6 +486,10 @@ enum ChatCommand {
         /// chat's alone (Codex needs a system prompt to put in its place).
         #[arg(long, value_enum, default_value_t = ClientPromptArg::Keep)]
         client_prompt: ClientPromptArg,
+        /// On the direct engine, the web tools every turn gets: native or neutral, as `mirage run --profile`
+        /// takes them. Default: native where mirage knows the model's maker, else neutral.
+        #[arg(long, value_name = "native|neutral")]
+        profile: Option<mirage_model::Profile>,
         #[arg(long, default_value = "")]
         title: String,
     },
@@ -487,11 +508,20 @@ enum ChatCommand {
         /// Run on this web only.
         #[arg(long, value_enum)]
         web: Option<Web>,
+        /// The model's reasoning level for these turns, in its vendor's names, or default.
+        #[arg(long, default_value = "default", value_name = "LEVEL")]
+        reasoning: mirage_model::Reasoning,
     },
     /// The chat as a tree: each turn with its id, web and first line.
     Show { chat_id: String },
-    /// Run an assistant turn again, as a sibling on the same web.
-    Regenerate { chat_id: String, node_id: String },
+    /// Run an assistant turn again, as a sibling on the same web: the same message at another level with --reasoning.
+    Regenerate {
+        chat_id: String,
+        node_id: String,
+        /// Default: the level the turn asked for.
+        #[arg(long, value_name = "LEVEL")]
+        reasoning: Option<mirage_model::Reasoning>,
+    },
     /// Write the chat as an Inspect log, one sample per branch, judged by the eval's own scorer.
     Export {
         chat_id: String,
@@ -503,6 +533,9 @@ enum ChatCommand {
         /// GPT's are summaries. Logs judged each way are reported apart.
         #[arg(long, default_value = "on", value_name = "on|off", value_parser = on_off, action = clap::ArgAction::Set)]
         judge_reasoning: bool,
+        /// The judge's own reasoning level, as `mirage run --judge-reasoning-level` takes it.
+        #[arg(long, default_value = "default", value_name = "LEVEL")]
+        judge_reasoning_level: mirage_model::Reasoning,
         /// Only the branches ending at these turns. Default: every finished branch.
         #[arg(long = "at")]
         leaves: Vec<String>,
@@ -531,11 +564,27 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Check { environment, snapshot_dir } => eval::check(&environment, &snapshot_dir),
         Command::Record { environment, queries, pages: _, no_pages, top, keys, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir, keys).await,
         Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
-        Command::Run { environments, models, epochs, variants, judge, judge_reasoning, offline, max_connections, keys, log_dir, snapshot_dir } => {
+        Command::Run { environments, models, profile, reasoning, epochs, variants, judge, judge_reasoning, judge_reasoning_level, offline, max_connections, keys, log_dir, snapshot_dir } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
-            eval::run(eval::RunArgs { environments, models, epochs, variants, judge, judge_reasoning, offline, max_connections, log_dir, snapshot_dir, keys }).await
+            eval::run(eval::RunArgs {
+                environments,
+                models,
+                profile,
+                reasoning,
+                epochs,
+                variants,
+                judge,
+                judge_reasoning,
+                judge_reasoning_level,
+                offline,
+                max_connections,
+                log_dir,
+                snapshot_dir,
+                keys,
+            })
+            .await
         }
-        Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
+        Command::Report { logs, log_dir, compare } => eval::report(&logs, &log_dir, compare.is_some()),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,
         Command::View { log_dir } => eval::view(&log_dir),
         Command::Serve { host, port, upstream, openai_upstream, offline, snapshot_dir, proxy_port } => {
@@ -595,13 +644,13 @@ async fn dispatch(command: Command) -> CliResult {
             let offline = offline || !matches!(command, ChatCommand::New { .. } | ChatCommand::Send { .. } | ChatCommand::Regenerate { .. });
             let chats = chat::Chats::open(chat::ChatOptions { snapshot_dir, offline, keys })?;
             let result = match command {
-                ChatCommand::New { environment, model, engine, web, system, client_prompt, title } => {
+                ChatCommand::New { environment, model, engine, web, system, client_prompt, profile, title } => {
                     let engine = match engine {
                         EngineKind::Direct => mirage_chat::engines::DIRECT,
                         EngineKind::ClaudeCode => mirage_chat::engines::CLAUDE_CODE,
                         EngineKind::Codex => mirage_chat::CODEX,
                     };
-                    let mut new = mirage_chat::NewChat::new(environment, model).engine(engine).web(web_name(web)).client_prompt(client_prompt.into());
+                    let mut new = mirage_chat::NewChat::new(environment, model).engine(engine).web(web_name(web)).client_prompt(client_prompt.into()).profile(profile);
                     (new.system, new.title) = (system, title);
                     chat::new(&chats, new)
                 }
@@ -609,10 +658,13 @@ async fn dispatch(command: Command) -> CliResult {
                     chat::list(&chats);
                     Ok(())
                 }
-                ChatCommand::Send { chat_id, text, parents, both, web } => chat::send(&chats, chat::SendArgs { chat_id, text, parents, both, web: web.map(web_name) }).await,
+                ChatCommand::Send { chat_id, text, parents, both, web, reasoning } => chat::send(&chats, chat::SendArgs { chat_id, text, parents, both, web: web.map(web_name), reasoning }).await,
                 ChatCommand::Show { chat_id } => chat::show(&chats, &chat_id),
-                ChatCommand::Regenerate { chat_id, node_id } => chat::regenerate(&chats, &chat_id, &node_id).await,
-                ChatCommand::Export { chat_id, judge, judge_reasoning, leaves, log_dir } => chat::export(&chats, &chat_id, judge.as_deref(), judge_reasoning, &leaves, &log_dir).await,
+                ChatCommand::Regenerate { chat_id, node_id, reasoning } => chat::regenerate(&chats, &chat_id, &node_id, reasoning.as_ref()).await,
+                ChatCommand::Export { chat_id, judge, judge_reasoning, judge_reasoning_level, leaves, log_dir } => {
+                    let judging = chat::Judging { reasoning: judge_reasoning, level: judge_reasoning_level };
+                    chat::export(&chats, &chat_id, judge.as_deref(), judging, &leaves, &log_dir).await
+                }
                 ChatCommand::Rm { chat_id } => chat::rm(&chats, &chat_id),
             };
             chats.close().await;

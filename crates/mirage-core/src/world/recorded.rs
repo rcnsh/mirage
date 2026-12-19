@@ -72,7 +72,7 @@ impl Recorded for SearchRecord {
 
     /// An empty list is an answer (an obscure query). A refusal isn't one.
     fn live<'a>(live: &'a dyn Live, query: &'a str) -> BoxFuture<'a, Option<Self>> {
-        Box::pin(async move { live.search(query).await.ok().map(|hits| SearchRecord::new(query, hits)) })
+        Box::pin(async move { live.search_record(query).await.ok() })
     }
 
     fn lasts(&self) -> bool {

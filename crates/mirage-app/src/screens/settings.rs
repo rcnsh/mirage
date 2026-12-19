@@ -213,6 +213,7 @@ pub struct SettingsScreen {
     pub logs: TextEdit,
     pub judge: JudgePick,
     pub judge_reasoning: bool,
+    pub judge_level: mirage_model::Reasoning,
     pub epochs: TextEdit,
     pub max_connections: TextEdit,
     pub key_edits: [TextEdit; KeyKind::ALL.len()],
@@ -276,6 +277,7 @@ impl SettingsScreen {
             logs: TextEdit::new(""),
             judge: JudgePick::default(),
             judge_reasoning: true,
+            judge_level: mirage_model::Reasoning::Default,
             epochs: TextEdit::new(""),
             max_connections: TextEdit::new(""),
             key_edits: KeyKind::ALL.map(|_| TextEdit::new("")),
@@ -329,6 +331,7 @@ impl SettingsScreen {
         self.logs = TextEdit::new(s.folders.logs.clone());
         self.judge = JudgePick::saved(&s.evals);
         self.judge_reasoning = s.evals.judge_reasoning;
+        self.judge_level = s.evals.judge_level.clone();
         self.epochs = TextEdit::new(s.evals.epochs.to_string());
         self.max_connections = TextEdit::new(s.evals.max_connections.to_string());
     }
@@ -394,6 +397,7 @@ impl SettingsScreen {
             epochs: self.epochs.text.trim().parse().ok().filter(|e| (1..=100).contains(e)).ok_or("default epochs must be from 1 to 100")?,
             max_connections: self.max_connections.text.trim().parse().ok().filter(|c| (1..=64).contains(c)).ok_or("concurrent calls must be from 1 to 64")?,
             judge_reasoning: self.judge_reasoning,
+            judge_level: self.judge_level.clone(),
             ..EvalSettings::default()
         };
         Ok(EvalSettings { judge_api: self.judge.saved_api(), ..fields.with_judge(self.judge.choice()) })
@@ -564,6 +568,7 @@ fn toggled(s: &mut State) {
     w.evals.judge_with = f.judge.with;
     w.evals.judge_api = f.judge.saved_api();
     w.evals.judge_reasoning = f.judge_reasoning;
+    w.evals.judge_level = f.judge_level.clone();
     if !f.upstream_custom {
         w.gateway.upstream.clear();
     }
@@ -1279,6 +1284,21 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     vec![ui::group::section(k, "Live web", None, vec![live]), ui::group::section(k, "Search", Some(&search_note), vec![search]), ui::group::section(k, "Snapshots", None, vec![snapshots])]
 }
 
+/// The judge's reasoning level, for the model the engine it would judge with runs.
+fn judge_level(s: &State, k: &Kit) -> El {
+    let f = &s.settings;
+    let judge = f.judge.choice();
+    let engine = f.judge.engine();
+    let model = judge.model(engine);
+    let levels = ui::reasoning::levels(s, model, engine);
+    let control = ui::reasoning::control(k, "settings-judge-reasoning-level", model, &f.judge_level, levels.as_ref(), |s, level| {
+        s.settings.judge_level = level;
+        toggled(s);
+    });
+    let detail = format!("How hard {model} thinks over each verdict, in its own levels. Runs judged at different levels are reported apart.");
+    col().w_full().py(space::M).gap(space::S).child(col().w_full().gap(space::HAIR).child(row_name(k, "Judge's reasoning")).child(ui::faint(k, detail).wrap())).child(control)
+}
+
 const REASONING_NOTE: &str =
     "What the provider returns of the model's thinking: a summary for Claude and GPT models. Runs judged with and without it are reported apart. Every log keeps the reasoning either way.";
 
@@ -1302,6 +1322,7 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
             Some(REASONING_NOTE.into()),
             switch(k, f.judge_reasoning, "The judge reads the model's reasoning", "settings-judge-reasoning", |s| s.settings.judge_reasoning = !s.settings.judge_reasoning),
         ),
+        judge_level(s, k),
     ];
     let evals = vec![
         setting(k, "Epochs", Some("How many times a run repeats each variant.".into()), input(k, "settings-epochs", "Default epochs", &f.epochs, "1".into(), 72.0, |s| &mut s.settings.epochs)),

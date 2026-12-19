@@ -1588,6 +1588,9 @@ fn right_clicking_a_chat_turn_or_its_tool_call_opens_the_right_menu() {
 
 fn run_spec(environments: &[&str], models: &[&str]) -> mirage_app::backend::jobs::RunSpec {
     mirage_app::backend::jobs::RunSpec {
+        profile: None,
+        reasoning: Default::default(),
+        judge_level: Default::default(),
         environments: environments.iter().map(Into::into).collect(),
         models: models.iter().map(|m| mirage_eval::Routed::read(m).unwrap()).collect(),
         epochs: 1,
@@ -2976,4 +2979,92 @@ fn a_new_log_folder_leaves_a_run_going_on_its_page() {
     let mut rt = scene("run-detail", false);
     mirage_app::screens::runs::folder_moved(&mut rt.state);
     assert!(!mirage_app::screens::runs::page_open(&rt.state));
+}
+
+/// The Run sheet says which tools each model on its API gets, and a pick reaches the run; an endpoint's model has
+/// no native tools to give, so Native is refused for it.
+#[test]
+fn the_run_sheet_says_which_tools_each_model_gets() {
+    use mirage_app::backend::jobs::JobRequest;
+    use mirage_app::ui::choice::ProfilePick;
+    let mut rt = scene_with("run-sheet", (1280.0, 1400.0), |_| {});
+    assert!(shows(&rt, "haiku-5-5: Claude's web_search and web_fetch"), "only the models on their API, not gpt-6-luna through Codex: {:?}", texts_in(&rt, "run-profile-line"));
+    rt.click("run-profile/segment2");
+    rt.frame(DT);
+    assert_eq!(rt.state.run_sheet.profile, ProfilePick::Neutral);
+    let neutral = "LangChain's brave_search and deepagents' fetch_url";
+    assert!(shows(&rt, &format!("haiku-5-5: {neutral}")));
+    let JobRequest::Run { profile, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
+    assert_eq!(profile, Some(mirage_model::Profile::Neutral));
+    use mirage_app::ui::profile::line;
+    use mirage_eval::Routed;
+    let endpoint = [Routed::api("localhost:8080/qwen3")];
+    assert!(line(ProfilePick::Native, &endpoint, true).unwrap_err().contains("custom endpoint"));
+    assert_eq!(line(ProfilePick::Automatic, &endpoint, true).unwrap(), "localhost:8080/qwen3: LangChain's brave_search and deepagents' fetch_url");
+    let gpt = [Routed::api("localhost:8080/openai/gpt-6-luna")];
+    assert_eq!(line(ProfilePick::Automatic, &gpt, true).unwrap(), "localhost:8080/openai/gpt-6-luna: GPT's web.run", "an endpoint's model gets its maker's tools");
+    assert_eq!(line(ProfilePick::Automatic, &gpt, false).unwrap(), "localhost:8080/openai/gpt-6-luna: LangChain's brave_search and deepagents' fetch_url", "a chat reads no route");
+    assert!(!line(ProfilePick::Native, &gpt, false).unwrap_err().contains("--profile"), "an app user is told no flag");
+}
+
+/// A client's chat has no profile: its Tools say the client brings its own.
+#[test]
+fn a_client_chat_says_its_client_brings_its_own_tools() {
+    let mut rt = scene("chat-new", false);
+    assert!(rt.find("new-profile").is_some());
+    rt.click("new-engine/segment1");
+    rt.frame(DT);
+    assert!(shows(&rt, "A client gives its model its own tools."));
+}
+
+/// Each model on the Run sheet offers its own levels, in its vendor's names, and the judge its own.
+#[test]
+fn the_run_sheet_asks_each_model_and_the_judge_for_a_level_of_its_own() {
+    use mirage_app::backend::jobs::JobRequest;
+    let mut rt = scene_with("run-sheet", (1280.0, 1800.0), |_| {});
+    for key in ["run-model-0-reasoning/segment4", "run-model-1-reasoning/segment1", "run-judge-reasoning-level/segment1"] {
+        rt.click(key);
+        rt.frame(DT);
+    }
+    let JobRequest::Run { reasoning, judge_level, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
+    assert_eq!(reasoning.args(), ["haiku-5-5=xhigh", "gpt-6-luna@codex=minimal"], "each named on its route");
+    assert_eq!(judge_level.as_str(), "low");
+    let rows = &rt.state.run_sheet.rows;
+    assert!(mirage_app::ui::reasoning::check(rows[0].slug(), &"minimal".parse().unwrap(), mirage_model::reasoning::table("haiku-5-5").as_ref()).is_err(), "minimal is GPT's alone");
+}
+
+/// The composer's level goes with the next turn, and a chat picked afresh starts at default.
+#[test]
+fn the_composer_picks_the_next_turns_level_from_the_models_own() {
+    let mut rt = scene_with("chat-fork", (900.0, 560.0), |_| {});
+    assert!(rt.find("chat-reasoning-trigger").is_some(), "in the composer's bar at the smallest window");
+    rt.click("chat-reasoning-trigger");
+    rt.frame(DT);
+    rt.click("chat-reasoning-option-high");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.reasoning.as_str(), "high");
+    mirage_app::screens::chat::select(&mut rt.state, "another");
+    assert!(rt.state.chat.reasoning.is_default());
+}
+
+/// Routes: each model measured alike on more than one route, its maker's API first, the route in place of the
+/// model.
+#[test]
+fn the_routes_view_sets_one_models_routes_side_by_side() {
+    use mirage_eval::RouteOf;
+    use mirage_eval::RunRow;
+    let mut rt = scene_with("runs", (1280.0, 800.0), |s| {
+        let of = |route: &str, makers_api| RouteOf { group: "g".into(), model: "anthropic/claude-haiku-5-5".into(), route: route.into(), makers_api };
+        for (i, route) in [(3, of("gw.example (messages API)", false)), (4, of("Anthropic's API", true))] {
+            if let RunRow::Run(r) = &mut s.runs.rows[i] {
+                r.route = Some(route);
+            }
+        }
+    });
+    rt.click("runs-filter-routes");
+    rt.frame(DT);
+    let files: Vec<String> = (0..rt.state.runs.list.len()).filter_map(|i| mirage_app::screens::runs::row_at(&rt.state, i)).map(|r| r.file().to_owned()).collect();
+    assert_eq!(files, ["2026-12-13T09-12-40_mirage.eval", "2026-12-14T17-40-52_mirage.eval"], "the two routes alone, the maker's API first");
+    assert!(shows(&rt, "Anthropic's API") && shows(&rt, "gw.example (messages API)"));
+    assert!(rt.find("runs-routes-line").is_some());
 }

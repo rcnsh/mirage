@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use mirage_chat::{ChatEvent, ChatService, ChatStore, ChatSummary, ChatView, Client, ClientPrompt, DirectEngine, Engine, Judge, NewChat, ServiceConfig, SignIn, Subscription};
+use mirage_chat::{ChatEvent, ChatService, ChatStore, ChatSummary, ChatView, Client, DirectEngine, Engine, Judge, NewChat, ServiceConfig, SignIn, Subscription};
 use mirage_core::{Live, Variant};
 use mirage_eval::judges::JudgeChoice;
 use mirage_model::Model;
@@ -89,10 +89,8 @@ impl Backend {
         self.chats().list()
     }
 
-    pub fn chat_create(&self, environment: &str, model: &str, engine: &str, web: &str, client_prompt: ClientPrompt, system: Option<String>) -> Result<ChatView, String> {
+    pub fn chat_create(&self, new: NewChat) -> Result<ChatView, String> {
         let chats = self.chats();
-        let mut new = NewChat::new(environment, model).engine(engine).web(web).client_prompt(client_prompt);
-        new.system = system;
         let chat = chats.create(new).map_err(err)?;
         chats.view(&chat.id).map_err(err)
     }
@@ -103,7 +101,9 @@ impl Backend {
         let old = self.chats().chat(id).map_err(err)?;
         let dated =
             old.on_a_client() && mirage_core::load_environment(&old.environment).is_ok_and(|env| [env.clone().as_of(old.dated(&env)).system_prompt(), env.system_prompt()].contains(&old.system));
-        self.chat_create(&old.environment, &old.model, &old.engine, &old.web, old.client_prompt, (!dated).then_some(old.system))
+        let mut new = NewChat::new(&old.environment, &old.model).engine(&old.engine).web(&old.web).client_prompt(old.client_prompt).profile(old.profile);
+        new.system = (!dated).then_some(old.system);
+        self.chat_create(new)
     }
 
     pub fn chat_rename(&self, id: &str, title: &str) -> Result<mirage_chat::Chat, String> {
@@ -124,19 +124,28 @@ impl Backend {
     ///
     /// Takes the lifecycle lock, so a chat service replacement or a gateway restart never falls
     /// between its look at the running turns and what it does on the strength of it.
-    pub fn chat_send(&self, id: &str, seen: Option<&str>, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Vec<mirage_chat::Node>, String> {
+    pub fn chat_send(
+        &self,
+        id: &str,
+        seen: Option<&str>,
+        parents: &[Option<String>],
+        text: &str,
+        webs: Option<&[String]>,
+        reasoning: &mirage_model::Reasoning,
+    ) -> Result<Vec<mirage_chat::Node>, String> {
         let _lock = self.lock();
         let _enter = self.0.rt.enter();
-        self.chats().send_at(id, seen, parents, text, webs).map_err(|e| match e {
+        self.chats().send_at(id, seen, parents, text, webs, reasoning).map_err(|e| match e {
             mirage_chat::ChatError::Changed(_) => CHAT_CHANGED.to_owned(),
             e => err(e),
         })
     }
 
-    pub fn chat_regenerate(&self, id: &str, node: &str) -> Result<mirage_chat::Node, String> {
+    /// `reasoning` None keeps the level the turn asked for.
+    pub fn chat_regenerate(&self, id: &str, node: &str, reasoning: Option<&mirage_model::Reasoning>) -> Result<mirage_chat::Node, String> {
         let _lock = self.lock();
         let _enter = self.0.rt.enter();
-        self.chats().regenerate(id, node).map_err(err)
+        self.chats().regenerate_at(id, node, reasoning).map_err(err)
     }
 
     pub fn chat_cancel(&self, id: &str, node: &str) -> Result<(), String> {
@@ -152,8 +161,8 @@ impl Backend {
         let chats = self.chats();
         let judged = self.block(self.judge(&choice, self.saved_judge_api(&choice, evals.judge_api)))?;
         let _writing = super::runs::Writers::start(&self.0.writers, &logs);
-        let reasoning = self.settings().evals.judge_reasoning;
-        let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model, reasoning });
+        let evals = self.settings().evals;
+        let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model, reasoning: evals.judge_reasoning, level: evals.judge_level.level() });
         let exported = self.block(async { chats.export(id, &logs, judge, None).await })?.map_err(err)?;
         let samples = exported.log.samples.iter().flatten().map(export_sample).collect();
         let turns = exported.chat.nodes.iter().map(|(id, n)| (id.clone(), n.status)).collect();

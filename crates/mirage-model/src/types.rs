@@ -108,6 +108,10 @@ pub struct Request {
     /// The host of the endpoint a [`Provider::Endpoint`] request goes to, in lowercase.
     #[serde(skip)]
     pub endpoint: Option<String>,
+    /// The model an endpoint's request is for, where the route speaks its maker's API ([`Request::for_route`]):
+    /// the request carries its maker's settings, and its tools and replies are its maker's.
+    #[serde(skip)]
+    pub identity: Option<crate::Identity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
