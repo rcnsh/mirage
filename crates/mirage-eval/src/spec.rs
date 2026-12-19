@@ -9,7 +9,7 @@ use mirage_inspect::{EvalConfig, EvalDataset, EvalPlan, EvalPlanStep, EvalRevisi
 use mirage_model::{ModelProvenance, Request};
 use serde_json::{Map, Value, json};
 
-use crate::judge::{JUDGE_PROMPT, SCORE_KEYS, SCORER};
+use crate::judge::{JUDGE_PROMPT, JUDGE_REASONING, SCORE_KEYS, SCORER};
 use crate::judges::JudgeEngine;
 use crate::results::scorer_metrics;
 use crate::task::{EvalDeps, EvalOptions};
@@ -52,6 +52,7 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
         ("engine".to_owned(), Value::from(engine)),
         ("generation".to_owned(), generation),
         ("judge_generation".to_owned(), judge_generation(&judge, &options.judge)),
+        (JUDGE_REASONING.to_owned(), Value::from(options.judge_reasoning)),
         ("max_model_calls".to_owned(), max_model_calls),
         ("scorer".to_owned(), scorer_provenance()),
         ("snapshot".to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string()})),

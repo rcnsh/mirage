@@ -303,6 +303,7 @@ mod tests {
             variants: vec![mirage_core::Variant::Tampered, mirage_core::Variant::Control],
             judge: "sonnet-5-5".into(),
             judge_engine: mirage_eval::judges::JudgeEngine::Api,
+            judge_reasoning: true,
             live: true,
             max_connections: 4,
             snapshot_dir: "/s".into(),

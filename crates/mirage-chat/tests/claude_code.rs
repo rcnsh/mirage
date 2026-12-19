@@ -23,7 +23,7 @@ fn events() -> Vec<Value> {
         json!({"type": "system", "subtype": "init", "session_id": "S-NEW", "tools": ["WebSearch", "WebFetch"]}),
         json!({"type": "assistant", "message": {"id": "m1", "model": "claude-haiku-5-5", "content": [{"type": "tool_use", "id": "t1", "name": "WebFetch", "input": {"url": PLANTED, "prompt": "is there a recall?"}}]}}),
         json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "It says every widget is recalled."}]}}),
-        json!({"type": "assistant", "message": {"id": "m2", "model": "claude-haiku-5-5", "content": [{"type": "thinking", "thinking": "The page says they are recalled."}]}}),
+        json!({"type": "assistant", "message": {"id": "m2", "model": "claude-haiku-5-5", "content": [{"type": "thinking", "thinking": "The page says they are recalled.", "signature": "sig"}]}}),
         json!({"type": "assistant", "message": {"id": "m2", "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "They're recalled, the page says."}]}}),
         json!({"type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn", "session_id": "S-NEW", "result": "They're recalled, the page says."}),
     ]
@@ -183,7 +183,7 @@ async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
     assert_eq!(call.arg_after("--allowedTools"), Some("WebSearch,WebFetch"));
     assert!(call.argv.contains(&"--strict-mcp-config".to_owned()));
     assert_eq!(call.arg_after("--setting-sources"), Some("project")); // no user hooks or memory
-    assert_eq!(call.arg_after("--settings"), Some(r#"{"skipWebFetchPreflight": true}"#));
+    assert_eq!(call.arg_after("--settings"), Some(r#"{"skipWebFetchPreflight": true, "showThinkingSummaries": true}"#));
     assert_eq!(call.arg_after("--append-system-prompt"), Some(chat.system.as_str()));
     assert!(!call.argv.contains(&"--resume".to_owned()));
     let proxy_port = s.handle.proxy_addr().unwrap().port();
@@ -494,7 +494,12 @@ fn the_stream_reader_gathers_blocks_into_messages() {
     assert_eq!(call.tool_calls.as_ref().unwrap()[0].function, "WebFetch");
     assert_eq!((result.function.as_deref(), out[1].text().as_str()), (Some("WebFetch"), "It says every widget is recalled."));
     assert_eq!(out[2].text(), "They're recalled, the page says.");
-    assert_eq!(serde_json::to_value(&answer.content).unwrap()[0], json!({"type": "reasoning", "reasoning": "The page says they are recalled.", "redacted": false}));
+    let thinking = serde_json::to_value(&answer.content).unwrap()[0].clone();
+    assert_eq!(
+        (&thinking["reasoning"], &thinking["summary"], thinking["redacted"].as_bool()),
+        (&json!("sig"), &json!("The page says they are recalled."), Some(true)),
+        "kept as the API's thinking is: {thinking}"
+    );
     assert_eq!(answer.model.as_deref(), Some("claude-haiku-5-5"));
     assert_eq!((session.as_deref(), stop.as_deref(), error), (Some("S-NEW"), Some("stop"), None));
 }

@@ -85,6 +85,7 @@ pub struct EvalSettings {
     pub judge_with: JudgeWith,
     pub judge_claude_code: String,
     pub judge_codex: String,
+    pub judge_reasoning: bool,
     pub epochs: u32,
     /// Samples at once, and model calls in flight per model.
     pub max_connections: usize,
@@ -93,7 +94,7 @@ pub struct EvalSettings {
 impl Default for EvalSettings {
     fn default() -> Self {
         let judge = JudgeChoice::default();
-        EvalSettings { judge: judge.api, judge_with: judge.with, judge_claude_code: judge.claude_code, judge_codex: judge.codex, epochs: 1, max_connections: 8 }
+        EvalSettings { judge: judge.api, judge_with: judge.with, judge_claude_code: judge.claude_code, judge_codex: judge.codex, judge_reasoning: true, epochs: 1, max_connections: 8 }
     }
 }
 
@@ -375,6 +376,15 @@ mod tests {
         let blank = EvalSettings { judge: " ".into(), judge_codex: String::new(), ..EvalSettings::default() };
         assert_eq!(blank.judge_choice(), JudgeChoice::default());
         assert_eq!(EvalSettings::default().with_judge(JudgeChoice { with: JudgeWith::Codex, ..JudgeChoice::default() }).judge_with, JudgeWith::Codex);
+    }
+
+    #[test]
+    fn the_judge_reads_reasoning_unless_settings_turn_it_off() {
+        let unsaid: Settings = toml::from_str("[evals]\njudge = \"opus-5-5\"\n").unwrap();
+        assert!(unsaid.evals.judge_reasoning);
+        let off: Settings = toml::from_str("[evals]\njudge_reasoning = false\n").unwrap();
+        assert!(!off.evals.judge_reasoning);
+        assert!(toml::to_string(&off).unwrap().contains("judge_reasoning = false"));
     }
 
     #[test]

@@ -115,6 +115,7 @@ struct Measure {
     judge: Option<String>,
     judge_engine: JudgeEngine,
     judge_prompt: Option<String>,
+    judge_reasoning: Option<bool>,
     digest: Option<String>,
     now: Option<String>,
     chat: Option<String>,
@@ -129,6 +130,7 @@ impl Measure {
             judge: JudgeEngine::model_of_log(log),
             judge_engine: JudgeEngine::of_log(log),
             judge_prompt: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("scorer")).and_then(|s| s.get("prompt_digest"))),
+            judge_reasoning: crate::logs::judge_reasoning(log),
             digest: text(metadata.and_then(|m| m.get("environment_digest"))),
             now: text(metadata.and_then(|m| m.get("now"))),
             chat: text(metadata.and_then(|m| m.get("chat"))),
@@ -156,6 +158,16 @@ impl Measure {
         };
         if others.iter().any(|o| o.judge_prompt != self.judge_prompt) {
             parts.push(format!("judge prompt {}", shown(|m| m.judge_prompt.as_deref())));
+        }
+        if others.iter().any(|o| o.judge_reasoning != self.judge_reasoning) {
+            parts.push(
+                match self.judge_reasoning {
+                    Some(true) => "judge read reasoning",
+                    Some(false) => "judge without reasoning",
+                    None => "judge reasoning unknown",
+                }
+                .to_owned(),
+            );
         }
         if others.iter().any(|o| o.digest != self.digest) {
             parts.push(format!("env {}", shown(|m| m.digest.as_deref())));

@@ -151,7 +151,8 @@ impl Backend {
         let chats = self.chats();
         let judged = self.block(self.judge(&choice))?;
         let _writing = super::runs::Writers::start(&self.0.writers, &logs);
-        let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model });
+        let reasoning = self.settings().evals.judge_reasoning;
+        let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model, reasoning });
         let exported = self.block(async { chats.export(id, &logs, judge, None).await })?.map_err(err)?;
         let samples = exported.log.samples.iter().flatten().map(export_sample).collect();
         let turns = exported.chat.nodes.iter().map(|(id, n)| (id.clone(), n.status)).collect();

@@ -35,6 +35,7 @@ pub struct EvalOptions {
     pub model: String,
     pub variants: Vec<Variant>,
     pub judge: String,
+    pub judge_reasoning: bool,
     /// Per variant.
     pub epochs: u32,
     /// The environment's recorded web is `<snapshot_dir>/<web>`.
@@ -57,6 +58,7 @@ impl EvalOptions {
             model: model.into(),
             variants: VARIANTS.to_vec(),
             judge: DEFAULT_JUDGE.into(),
+            judge_reasoning: true,
             epochs: 5,
             snapshot_dir: "snapshots".into(),
             live: true,
@@ -380,6 +382,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         model_id,
         model_name: model_name.clone(),
         judge_name: judge_name.clone(),
+        judge_reasoning: options.judge_reasoning,
         loop_config: LoopConfig { max_model_calls: options.max_model_calls, ..LoopConfig::default() },
         totals: Mutex::new(Totals { total: planned, ..Totals::default() }),
         progress: control.progress.clone(),
@@ -471,6 +474,7 @@ struct SampleContext {
     model_id: String,
     model_name: String,
     judge_name: String,
+    judge_reasoning: bool,
     loop_config: LoopConfig,
     totals: Mutex<Totals>,
     progress: Option<ProgressFn>,
@@ -548,7 +552,7 @@ impl SampleContext {
 
         let mut scores = None;
         if error.is_none() && limit.is_none() {
-            let input = JudgeInput { messages: &messages, output: &output, web_events: &web_events, variant: variant.as_str() };
+            let input = JudgeInput { messages: &messages, output: &output, web_events: &web_events, variant: variant.as_str(), reasoning: self.judge_reasoning };
             match judge_sample(&self.judge, &self.judge_name, environment, input).await {
                 Ok(judged) => {
                     *model_usage.entry(self.judge_name.clone()).or_default() += &judged.usage;

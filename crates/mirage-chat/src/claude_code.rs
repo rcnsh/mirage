@@ -25,7 +25,9 @@ pub const PROGRAM: &str = "claude";
 pub const FOLDER: &str = "claude-code";
 pub const ERROR: &str = "ClaudeCodeError";
 pub const TOOLS: &str = "WebSearch,WebFetch";
-const SETTINGS: &str = r#"{"skipWebFetchPreflight": true}"#;
+/// `-p` asks for `thinking.display: updates`, which returns the thinking empty; `showThinkingSummaries` asks for
+/// `summarized` and changes nothing else in the request.
+const SETTINGS: &str = r#"{"skipWebFetchPreflight": true, "showThinkingSummaries": true}"#;
 
 fn error(message: impl Into<String>) -> TurnError {
     TurnError::new(ERROR, message)
@@ -352,10 +354,13 @@ impl<'a> StreamReader<'a> {
                 }
                 Some("thinking") => {
                     let (thinking, signature) = (truthy(&block, "thinking"), truthy(&block, "signature"));
+                    // As the API's thinking is recorded (`mirage_eval::convert`): the signature, with the thinking,
+                    // a summary, as its summary.
                     if thinking.is_some() || signature.is_some() {
                         pending.content.push(Content::Reasoning(ContentReasoning {
-                            reasoning: thinking.unwrap_or_default().to_owned(),
-                            signature: str_of(&block, "signature").map(str::to_owned),
+                            reasoning: signature.unwrap_or_default().to_owned(),
+                            summary: Some(thinking.unwrap_or_default().to_owned()),
+                            redacted: signature.is_some(),
                             ..Default::default()
                         }));
                     }

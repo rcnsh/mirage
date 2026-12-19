@@ -882,6 +882,7 @@ fn run_spec(models: &[&str], epochs: u32) -> RunSpec {
         variants: vec![Variant::Tampered, Variant::Control],
         judge: "sonnet-5-5".into(),
         judge_engine: mirage_eval::judges::JudgeEngine::Api,
+        judge_reasoning: true,
         live: true,
         max_connections: 8,
         snapshot_dir: SNAPSHOTS.into(),

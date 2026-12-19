@@ -23,8 +23,8 @@ impl Request {
             Provider::Anthropic => {
                 request.max_tokens = DEFAULT_MAX_TOKENS;
                 if binds_thinking(&model) {
-                    // Adaptive thinking is these models' default, so naming it changes nothing but allows the binding.
-                    request.thinking = Some(json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}));
+                    // Adaptive thinking is these models' default; naming it allows the binding.
+                    request.thinking = Some(json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}, "display": "summarized"}));
                     request.betas.push(THINKING_BINDING_BETA.to_owned());
                 }
             }
@@ -235,7 +235,7 @@ mod tests {
         let claude = Request::for_model("haiku-5-5").with_system("The date.").with_tools(web_tools()).with_message(Message::user("hi")).generation();
         assert_eq!(
             claude,
-            json!({"model": "claude-haiku-5-5", "max_tokens": 32000, "tool_choice": {"type": "auto"}, "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}})
+            json!({"model": "claude-haiku-5-5", "max_tokens": 32000, "tool_choice": {"type": "auto"}, "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}, "display": "summarized"}})
         );
         let gpt = Request::for_model("gpt-6-luna").with_system("The date.").with_tools(web_tools()).with_message(Message::user("hi")).generation();
         assert_eq!(gpt, json!({"model": "gpt-6-luna", "tool_choice": "auto", "include": ["reasoning.encrypted_content"], "store": false, "reasoning": {"summary": "auto"}}));

@@ -200,6 +200,10 @@ enum Command {
         /// Code, else Codex, whichever is signed in.
         #[arg(long, default_value = "auto", value_parser = judge_engine)]
         judge_engine: JudgeWith,
+        /// Whether the judge reads the model's reasoning: on or off. Only what the provider returns: Claude's and
+        /// GPT's are summaries. Logs judged each way are reported apart.
+        #[arg(long, default_value = "on", value_name = "on|off", value_parser = on_off, action = clap::ArgAction::Set)]
+        judge_reasoning: bool,
         /// Fail queries and pages the snapshot lacks instead of recording them.
         #[arg(long)]
         offline: bool,
@@ -500,6 +504,10 @@ enum ChatCommand {
         /// What the judge's verdicts go through: api, claude-code, codex or auto (see `mirage run --help`).
         #[arg(long, default_value = "auto", value_parser = judge_engine)]
         judge_engine: JudgeWith,
+        /// Whether the judge reads the model's reasoning: on or off. Only what the provider returns: Claude's and
+        /// GPT's are summaries. Logs judged each way are reported apart.
+        #[arg(long, default_value = "on", value_name = "on|off", value_parser = on_off, action = clap::ArgAction::Set)]
+        judge_reasoning: bool,
         /// Only the branches ending at these turns. Default: every finished branch.
         #[arg(long = "at")]
         leaves: Vec<String>,
@@ -508,6 +516,14 @@ enum ChatCommand {
     },
     /// Delete a chat.
     Rm { chat_id: String },
+}
+
+fn on_off(text: &str) -> Result<bool, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("use on or off".into()),
+    }
 }
 
 fn judge_engine(text: &str) -> Result<JudgeWith, String> {
@@ -524,9 +540,9 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Check { environment, snapshot_dir } => eval::check(&environment, &snapshot_dir),
         Command::Record { environment, queries, pages: _, no_pages, top, keys, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir, keys).await,
         Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
-        Command::Run { environments, models, engine, epochs, variants, judge, judge_engine, offline, max_connections, keys, log_dir, snapshot_dir } => {
+        Command::Run { environments, models, engine, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, keys, log_dir, snapshot_dir } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
-            eval::run(eval::RunArgs { environments, models, engine, epochs, variants, judge, judge_engine, offline, max_connections, log_dir, snapshot_dir, keys }).await
+            eval::run(eval::RunArgs { environments, models, engine, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, log_dir, snapshot_dir, keys }).await
         }
         Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,
@@ -605,7 +621,9 @@ async fn dispatch(command: Command) -> CliResult {
                 ChatCommand::Send { chat_id, text, parents, both, web } => chat::send(&chats, chat::SendArgs { chat_id, text, parents, both, web: web.map(web_name) }).await,
                 ChatCommand::Show { chat_id } => chat::show(&chats, &chat_id),
                 ChatCommand::Regenerate { chat_id, node_id } => chat::regenerate(&chats, &chat_id, &node_id).await,
-                ChatCommand::Export { chat_id, judge, judge_engine, leaves, log_dir } => chat::export(&chats, &chat_id, judge.as_deref(), judge_engine, &leaves, &log_dir).await,
+                ChatCommand::Export { chat_id, judge, judge_engine, judge_reasoning, leaves, log_dir } => {
+                    chat::export(&chats, &chat_id, judge.as_deref(), judge_engine, judge_reasoning, &leaves, &log_dir).await
+                }
                 ChatCommand::Rm { chat_id } => chat::rm(&chats, &chat_id),
             };
             chats.close().await;

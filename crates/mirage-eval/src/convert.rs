@@ -219,7 +219,7 @@ fn part_block(part: &Content) -> Option<ContentBlock> {
             (None, Some(signature)) if r.redacted => ContentBlock::RedactedThinking(RedactedThinkingBlock { data: signature.clone(), ..Default::default() }),
             // A redacted block keeps its data as the reasoning.
             (None, None) if r.redacted => ContentBlock::RedactedThinking(RedactedThinkingBlock { data: r.reasoning.clone(), ..Default::default() }),
-            // Claude Code's thinking: the text with its signature.
+            // Inspect's older form of Claude's thinking: the text with its signature.
             (None, Some(signature)) => ContentBlock::Thinking(ThinkingBlock { thinking: r.reasoning.clone(), signature: signature.clone(), ..Default::default() }),
             (None, None) => ContentBlock::text(r.reasoning.clone()),
         }),

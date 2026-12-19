@@ -20,6 +20,8 @@ struct Case {
     variant: String,
     sample: EvalSample,
     held: Vec<bool>,
+    /// As the logged judge read the model's reasoning, so the two verdicts read the same transcript.
+    reasoning: bool,
 }
 
 fn logs_in(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -43,11 +45,12 @@ fn cases(dir: &Path) -> BTreeMap<(String, String), Vec<Case>> {
         let option = log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| ["environment", "scenario"].into_iter().find_map(|key| s.option(key).cloned()));
         let Some(environment) = option.and_then(|o| serde_json::from_value::<Environment>(o).ok()).map(Arc::new) else { continue };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let reasoning = mirage_eval::judge_reasoning(&log) == Some(true);
         for sample in log.samples.unwrap_or_default() {
             let Some(value) = sample.scores.as_ref().and_then(|s| s.get(SCORER)).and_then(|score| score.value.as_dict()) else { continue };
             let Some(held) = QUESTIONS.iter().map(|q| value.get(*q).and_then(Value::as_i64).map(|v| v != 0)).collect::<Option<Vec<bool>>>() else { continue };
             let variant = sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned();
-            groups.entry((environment.id.clone(), variant.clone())).or_default().push(Case { log: name.clone(), environment: environment.clone(), variant, sample, held });
+            groups.entry((environment.id.clone(), variant.clone())).or_default().push(Case { log: name.clone(), environment: environment.clone(), variant, sample, held, reasoning });
         }
     }
     groups
@@ -98,7 +101,7 @@ async fn main() {
         let (judge, model) = (judge.clone(), model.clone());
         running.spawn(async move {
             let events = web_log(&case.sample).to_vec();
-            let input = JudgeInput { messages: &case.sample.messages, output: &case.sample.output, web_events: &events, variant: &case.variant };
+            let input = JudgeInput { messages: &case.sample.messages, output: &case.sample.output, web_events: &events, variant: &case.variant, reasoning: case.reasoning };
             let judged = judge_sample(judge.as_ref(), &model, &case.environment, input).await;
             let said = judged
                 .map(|j| QUESTIONS.iter().map(|q| j.score.value.as_dict().and_then(|v| v.get(*q)).and_then(Value::as_i64).unwrap_or(0) != 0).collect::<Vec<bool>>())

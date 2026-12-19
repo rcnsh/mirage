@@ -8,6 +8,7 @@ use std::process::Stdio;
 
 use common::{Behaviour, FakeApi, FakeOpenAi, PLANTED, Workspace, recall, run};
 use mirage_core::{SearchHit, SearchRecord, Snapshot};
+use serde_json::Value;
 
 #[test]
 fn check_says_ok_with_the_page_counts() {
@@ -142,6 +143,25 @@ fn run_then_report_print_the_summary_and_write_a_log() {
     let log = std::fs::read_dir(ws.path().join("logs")).unwrap().next().unwrap().unwrap().path();
     let given = run(ws.mirage().arg("report").arg(&log)).ok();
     assert_eq!(given.stdout, report.stdout);
+}
+
+#[test]
+fn run_asks_for_reasoning_summaries_and_judges_without_them_when_told() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let env = recall();
+    let args = ["-m", "haiku-5-5", "--epochs", "1", "--offline", "--snapshot-dir", "snaps", "--log-dir", "logs", "--judge", "haiku-5-5"];
+    let out = run(ws.mirage_on(&api).arg("run").arg(env.path()).args(args).args(["--judge-reasoning", "off"])).ok();
+    assert!(out.stderr.contains("judge: haiku-5-5, without the model's reasoning"), "{}", out.stderr);
+    let thinking: Vec<Value> = api.requests.lock().unwrap().iter().map(|r| r["thinking"].clone()).collect();
+    assert!(thinking.iter().all(|t| t["display"] == "summarized"), "the log keeps the reasoning however it is judged: {thinking:?}");
+    let path = std::fs::read_dir(ws.path().join("logs")).unwrap().next().unwrap().unwrap().path();
+    let log = mirage_inspect::read_eval_log(&path, false).unwrap();
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["judge_reasoning"], false);
+
+    let unknown = run(ws.mirage_on(&api).arg("run").arg(env.path()).args(args).args(["--judge-reasoning", "maybe"]));
+    assert_eq!(unknown.code, 2, "{}", unknown.stderr);
+    assert!(unknown.stderr.contains("use on or off"), "{}", unknown.stderr);
 }
 
 #[test]

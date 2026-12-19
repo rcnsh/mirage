@@ -345,7 +345,7 @@ pub fn show(chats: &Chats, chat_id: &str) -> CliResult {
     Ok(())
 }
 
-pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, engine: JudgeWith, leaves: &[String], log_dir: &Path) -> CliResult {
+pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, engine: JudgeWith, reasoning: bool, leaves: &[String], log_dir: &Path) -> CliResult {
     let judged = match judge {
         Some("none") => None,
         named => {
@@ -355,7 +355,7 @@ pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, engine: J
             Some(judged)
         }
     };
-    let judge = judged.as_ref().map(|(judging, model)| Judge { model: model.as_ref(), name: &judging.model });
+    let judge = judged.as_ref().map(|(judging, model)| Judge { model: model.as_ref(), name: &judging.model, reasoning });
     let leaves = (!leaves.is_empty()).then_some(leaves);
     let exported = chats.service.export(chat_id, log_dir, judge, leaves).await?;
     for sample in exported.log.samples.iter().flatten() {

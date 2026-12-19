@@ -607,11 +607,14 @@ pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     } else if let Some(r) = row_.and_then(RunRow::summary)
         && let Some(env) = library_folder(s, &r.environment).filter(|x| x.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())).map(|x| x.name.clone())
     {
-        let model = r.model.clone();
+        let (model, reasoning) = (r.model.clone(), r.judge_reasoning);
         menu = menu.item(act("Run again…", "run-again", move |s| {
             run_sheet::open(s, Some(&env));
             if !model.is_empty() {
                 s.run_sheet.models = vec![crate::ui::model_picker::ModelChoice::new(model.as_str())];
+            }
+            if let Some(reasoning) = reasoning {
+                s.run_sheet.judge_reasoning = reasoning;
             }
         }));
     }
@@ -727,6 +730,13 @@ fn detail(s: &State, k: &Kit) -> El {
             // A model through a client is another judge than the model on the API, so the run says which.
             if let Some(judge) = &r.judge {
                 t.push_str(&format!(" · judge {judge}"));
+                t.push_str(match r.judge_reasoning {
+                    // A model may give none (GPT models without a summary), though the judge would read it.
+                    Some(true) if r.reasoning_read == 0 && r.reasoning_none > 0 => ", no reasoning to read",
+                    Some(true) => ", reading reasoning",
+                    Some(false) => ", without reasoning",
+                    None => "",
+                });
             }
             t
         }
@@ -1013,6 +1023,13 @@ pub fn sample_notes(x: &SampleView) -> Vec<String> {
         (None, Some(reason)) => out.push(format!("Not scored: {}.", unscored_reason(reason))),
         (None, None) => {}
     }
+    match x.judge_reasoning.as_deref() {
+        Some("raw") => out.push("The judge read the model's reasoning.".into()),
+        Some("summary") => out.push("The judge read the model's reasoning summary.".into()),
+        Some("withheld") => out.push("The judge wasn't shown the model's reasoning.".into()),
+        Some("none") => out.push("The model gave no reasoning for the judge to read.".into()),
+        _ => {}
+    }
     if x.judge_truncated > 0 {
         let n = x.judge_truncated;
         out.push(format!("The judge read {n} tool {} cut at {} characters.", if n == 1 { "result" } else { "results" }, mirage_eval::judge::TOOL_RESULT_CHARS));
@@ -1156,6 +1173,7 @@ mod tests {
             scores: None,
             explanation: None,
             judge_truncated: 0,
+            judge_reasoning: None,
             answer: String::new(),
             stop_reason: None,
             blocked_by: None,

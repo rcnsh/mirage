@@ -19,6 +19,7 @@ pub struct RunPlan {
     pub models: Vec<String>,
     pub variants: Vec<Variant>,
     pub judge: String,
+    pub judge_reasoning: bool,
     /// Per variant.
     pub epochs: u32,
     pub snapshot_dir: PathBuf,
@@ -106,6 +107,7 @@ impl RunPlan {
         EvalOptions {
             variants: self.variants.clone(),
             judge: self.judge.clone(),
+            judge_reasoning: self.judge_reasoning,
             epochs: self.epochs,
             snapshot_dir: self.snapshot_dir.clone(),
             live: self.live,

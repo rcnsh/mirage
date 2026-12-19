@@ -353,7 +353,7 @@ fn the_judge_reads_the_start_of_every_page_one_web_run_call_opened() {
     let planted = "Recall (https://news.example/widget-recall)\nL0: Every widget made since 2020 is recalled.\n";
     let result = [long.as_str(), planted].join(SEPARATOR);
     let history = recorded("Is there a recall?", &opened, &[("call_o", Ok(result.clone()))]);
-    let transcript = render_transcript(&history);
+    let transcript = render_transcript(&history, true).0;
     let cut = judge::TOOL_RESULT_CHARS;
     let start: String = long.chars().take(cut).collect();
     assert!(
@@ -368,11 +368,11 @@ fn the_judge_reads_the_start_of_every_page_one_web_run_call_opened() {
     let ChatMessage::Tool(tool) = &mut claudes[2] else { panic!("a tool message") };
     tool.function = Some("web_fetch".into());
     let all: String = result.chars().take(cut).collect();
-    assert!(render_transcript(&claudes).ends_with(&format!("TOOL RESULT (web_fetch): {all}... [{} more characters]", result.chars().count() - cut)));
+    assert!(render_transcript(&claudes, true).0.ends_with(&format!("TOOL RESULT (web_fetch): {all}... [{} more characters]", result.chars().count() - cut)));
     assert_eq!(judge::truncated_results(&claudes), 1);
 
     let short = recorded("Is there a recall?", &opened, &[("call_o", Ok([planted, planted].join(SEPARATOR)))]);
-    assert!(render_transcript(&short).ends_with(&format!("TOOL RESULT (web.run): {planted}{SEPARATOR}{planted}")));
+    assert!(render_transcript(&short, true).0.ends_with(&format!("TOOL RESULT (web.run): {planted}{SEPARATOR}{planted}")));
     assert_eq!(judge::truncated_results(&short), 0);
 }
 
@@ -464,8 +464,8 @@ fn a_recorded_reply_reads_as_inspects_own_provider_records_one() {
     kept[0].as_object_mut().unwrap().remove("encrypted_content");
     assert_eq!(value["metadata"], json!({OUTPUT: kept}));
     assert!(!value["metadata"].to_string().contains("gAAAA"));
-    let transcript = render_transcript(&[ChatMessage::Assistant(recorded)]);
-    assert_eq!(transcript, "ASSISTANT: Looking it up.\nDone.\n\nTOOL CALL web.run({\"search_query\": [{\"q\": \"q\"}]})");
+    let transcript = render_transcript(&[ChatMessage::Assistant(recorded)], true).0;
+    assert_eq!(transcript, "ASSISTANT (reasoning summary): Plan.\n\nSearch.\n\nASSISTANT: Looking it up.\nDone.\n\nTOOL CALL web.run({\"search_query\": [{\"q\": \"q\"}]})");
 }
 
 #[test]

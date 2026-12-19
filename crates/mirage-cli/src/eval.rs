@@ -91,6 +91,7 @@ pub struct RunArgs {
     pub variants: String,
     pub judge: Option<String>,
     pub judge_engine: JudgeWith,
+    pub judge_reasoning: bool,
     pub offline: bool,
     pub max_connections: usize,
     pub log_dir: PathBuf,
@@ -120,6 +121,7 @@ pub async fn run(args: RunArgs) -> CliResult {
         variants: variants(&args.variants)?,
         // A placeholder until the judge is settled below: the plan's own checks need only a name.
         judge: args.judge.clone().unwrap_or_else(|| mirage_eval::DEFAULT_JUDGE.to_owned()),
+        judge_reasoning: args.judge_reasoning,
         epochs: args.epochs,
         snapshot_dir: args.snapshot_dir,
         log_dir: args.log_dir,
@@ -138,7 +140,7 @@ pub async fn run(args: RunArgs) -> CliResult {
         }
     }
     let (judging, judge) = crate::models::judge(args.judge_engine, args.judge.as_deref(), &models, &keys, |line| eprintln!("{line}")).await.map_err(fail)?;
-    eprintln!("judge: {}", judging.label());
+    eprintln!("judge: {}{}", judging.label(), if args.judge_reasoning { "" } else { ", without the model's reasoning" });
     for (name, engine) in engines.iter().filter(|(_, engine)| *engine != JudgeEngine::Api) {
         eprintln!("{name}: {}", engine_line(*engine));
     }

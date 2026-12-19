@@ -178,6 +178,7 @@ pub struct SettingsScreen {
     pub snapshots: TextEdit,
     pub logs: TextEdit,
     pub judge: JudgePick,
+    pub judge_reasoning: bool,
     pub epochs: TextEdit,
     pub max_connections: TextEdit,
     pub key_edits: [TextEdit; KeyKind::ALL.len()],
@@ -231,6 +232,7 @@ impl SettingsScreen {
             snapshots: TextEdit::new(""),
             logs: TextEdit::new(""),
             judge: JudgePick::default(),
+            judge_reasoning: true,
             epochs: TextEdit::new(""),
             max_connections: TextEdit::new(""),
             key_edits: KeyKind::ALL.map(|_| TextEdit::new("")),
@@ -277,6 +279,7 @@ impl SettingsScreen {
         self.snapshots = TextEdit::new(s.folders.snapshots.clone());
         self.logs = TextEdit::new(s.folders.logs.clone());
         self.judge = JudgePick::of(&s.evals.judge_choice());
+        self.judge_reasoning = s.evals.judge_reasoning;
         self.epochs = TextEdit::new(s.evals.epochs.to_string());
         self.max_connections = TextEdit::new(s.evals.max_connections.to_string());
     }
@@ -341,6 +344,7 @@ impl SettingsScreen {
         let fields = EvalSettings {
             epochs: self.epochs.text.trim().parse().ok().filter(|e| (1..=100).contains(e)).ok_or("default epochs must be from 1 to 100")?,
             max_connections: self.max_connections.text.trim().parse().ok().filter(|c| (1..=64).contains(c)).ok_or("concurrent calls must be from 1 to 64")?,
+            judge_reasoning: self.judge_reasoning,
             ..EvalSettings::default()
         };
         Ok(fields.with_judge(self.judge.choice()))
@@ -509,6 +513,7 @@ fn toggled(s: &mut State) {
     w.web.record = f.record;
     w.web.search = f.search;
     w.evals.judge_with = f.judge.with;
+    w.evals.judge_reasoning = f.judge_reasoning;
     if !f.upstream_custom {
         w.gateway.upstream.clear();
     }
@@ -1135,6 +1140,9 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     vec![ui::group::section(k, "Live web", None, vec![live]), ui::group::section(k, "Search", Some(&search_note), vec![search]), ui::group::section(k, "Snapshots", None, vec![snapshots])]
 }
 
+const REASONING_NOTE: &str =
+    "What the provider returns of the model's thinking: a summary for Claude and GPT models. Runs judged with and without it are reported apart. Every log keeps the reasoning either way.";
+
 fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     let f = &s.settings;
     // Four choices are too wide to sit beside their words, so the control has a line of its own under them.
@@ -1159,6 +1167,12 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         model(layer, JudgeEngine::Api, "On the API", "Mirage's own call on a key: the request holds the judge's prompt and nothing else.", "settings-judge"),
         model(layer, JudgeEngine::ClaudeCode, "Through Claude Code", "On Claude Code's sign-in, one run of it per verdict. Claude Code adds its own context to each.", "settings-judge-claude-code"),
         model(layer, JudgeEngine::Codex, "Through Codex", "On Codex's sign-in, one run of it per verdict. Codex adds its own context to each.", "settings-judge-codex"),
+        setting(
+            k,
+            "Read the model's reasoning",
+            Some(REASONING_NOTE.into()),
+            switch(k, f.judge_reasoning, "The judge reads the model's reasoning", "settings-judge-reasoning", |s| s.settings.judge_reasoning = !s.settings.judge_reasoning),
+        ),
     ];
     let evals = vec![
         setting(k, "Epochs", Some("How many times a run repeats each variant.".into()), input(k, "settings-epochs", "Default epochs", &f.epochs, "1".into(), 72.0, |s| &mut s.settings.epochs)),

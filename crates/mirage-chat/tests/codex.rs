@@ -344,7 +344,10 @@ async fn a_search_reads_as_a_web_run_call_with_the_text_the_gateway_answered() {
     assert_eq!(roles, ["assistant", "tool", "assistant", "tool", "assistant"]);
 
     // What the model said before its first call goes with the call, as one response.
-    assert_eq!(m[0]["content"], json!([{"type": "reasoning", "reasoning": "**Looking for the notice**", "redacted": false}, {"type": "text", "text": "I'll search for the recall notice."}]));
+    assert_eq!(
+        m[0]["content"],
+        json!([{"type": "reasoning", "reasoning": "", "summary": "**Looking for the notice**", "redacted": false}, {"type": "text", "text": "I'll search for the recall notice."}])
+    );
     assert_eq!(m[0]["model"], MODEL);
     let calls = |message: &Value| message["tool_calls"].as_array().unwrap().iter().map(|c| (c["id"].clone(), c["function"].clone(), c["arguments"].clone())).collect::<Vec<_>>();
     assert_eq!(calls(&m[0]), [(json!("exec-a"), json!("web.run"), json!({"search_query": [{"q": QUERY}], "response_length": "short"}))]);
@@ -411,7 +414,7 @@ async fn a_forked_chat_exports_as_a_judged_pair_from_the_codex_engine() {
     let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
     let judge = ScriptedModel::new([Response::text_reply(verdict.clone()), Response::text_reply(verdict)]);
     let environment = svc.environment(&chat.environment).unwrap();
-    let exported = export_chat(&chat, &environment, &s.dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5" }), None).await.unwrap();
+    let exported = export_chat(&chat, &environment, &s.dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true }), None).await.unwrap();
     let log = read_eval_log(&exported.path, false).unwrap();
     assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["engine"], "codex");
     assert_eq!(log.eval.model, format!("openai/{MODEL}"));

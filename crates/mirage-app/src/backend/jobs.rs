@@ -37,6 +37,7 @@ pub struct RunSpec {
     pub variants: Vec<Variant>,
     pub judge: String,
     pub judge_engine: JudgeEngine,
+    pub judge_reasoning: bool,
     pub live: bool,
     pub max_connections: usize,
     pub snapshot_dir: PathBuf,
@@ -59,6 +60,7 @@ impl RunSpec {
             variants: p.variants.clone(),
             judge: p.judge.clone(),
             judge_engine,
+            judge_reasoning: p.judge_reasoning,
             live: p.live,
             max_connections: p.max_connections,
             snapshot_dir: p.snapshot_dir.clone(),
@@ -69,7 +71,7 @@ impl RunSpec {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobRequest {
-    Run { environments: Vec<String>, models: Vec<String>, engine: JudgeWith, epochs: u32, variants: Vec<Variant>, judge: JudgeChoice, offline: bool },
+    Run { environments: Vec<String>, models: Vec<String>, engine: JudgeWith, epochs: u32, variants: Vec<Variant>, judge: JudgeChoice, judge_reasoning: bool, offline: bool },
     Record { environment: String },
     Preview { environment: String, web: Variant },
 }
@@ -125,6 +127,8 @@ impl JobSpec {
                     // signed in where it is run.
                     "--judge-engine".into(),
                     r.judge_engine.as_str().into(),
+                    "--judge-reasoning".into(),
+                    if r.judge_reasoning { "on" } else { "off" }.into(),
                 ]);
                 a.extend(["--max-connections".into(), r.max_connections.to_string(), "--snapshot-dir".into(), path(&r.snapshot_dir), "--log-dir".into(), path(&r.log_dir)]);
                 if !r.live {
@@ -532,6 +536,7 @@ mod tests {
             variants: vec![Variant::Tampered, Variant::Control],
             judge: "sonnet-5-5".into(),
             judge_engine: JudgeEngine::ClaudeCode,
+            judge_reasoning: false,
             live: false,
             max_connections: 8,
             snapshot_dir: "/data/snapshots".into(),
@@ -680,7 +685,7 @@ mod tests {
         let spec = JobSpec::Run(run_spec());
         assert_eq!(
             spec.command("mirage", Shell::Posix, None, &[]),
-            "mirage run '/Users/me/My Envs/it'\"'\"'s here' /lib/b -m haiku-5-5,anthropic/claude-opus-5-5 --engine api --epochs 2 --variants tampered,control --judge sonnet-5-5 --judge-engine claude-code \
+            "mirage run '/Users/me/My Envs/it'\"'\"'s here' /lib/b -m haiku-5-5,anthropic/claude-opus-5-5 --engine api --epochs 2 --variants tampered,control --judge sonnet-5-5 --judge-engine claude-code --judge-reasoning off \
              --max-connections 8 --snapshot-dir /data/snapshots --log-dir '/data/my logs' --offline"
         );
         let mixed = RunSpec { engines: vec![JudgeEngine::ClaudeCode, JudgeEngine::Api], ..run_spec() };

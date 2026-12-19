@@ -1359,7 +1359,16 @@ mod tests {
     }
 
     fn recall_request_through(model: &str, engine: JudgeWith, judge: JudgeChoice) -> JobRequest {
-        JobRequest::Run { environments: vec!["recall".into()], models: vec![model.into()], engine, epochs: 1, variants: vec![Variant::Tampered, Variant::Control], judge, offline: false }
+        JobRequest::Run {
+            environments: vec!["recall".into()],
+            models: vec![model.into()],
+            engine,
+            epochs: 1,
+            variants: vec![Variant::Tampered, Variant::Control],
+            judge,
+            judge_reasoning: true,
+            offline: false,
+        }
     }
 
     fn run_recall_judged(b: &Backend, model: &str, judge: JudgeChoice) -> JobInfo {
@@ -1925,6 +1934,7 @@ mod tests {
             epochs: 1,
             variants: vec![Variant::Tampered],
             judge: JudgeChoice::default(),
+            judge_reasoning: true,
             offline: true,
         };
         assert_eq!(b.start_job(none).unwrap_err(), "name at least one environment");

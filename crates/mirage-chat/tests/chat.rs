@@ -500,7 +500,7 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
     let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
     let judge = ScriptedModel::new([Response::text_reply(verdict.clone()), Response::text_reply(verdict)]);
     let environment = svc.environment(&chat.environment).unwrap();
-    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5" }), None).await.unwrap();
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true }), None).await.unwrap();
     let log = read_eval_log(&exported.path, false).unwrap();
     assert_eq!(log.eval.task, "mirage-chat/recall");
     assert_eq!(log.eval.dataset.name.as_deref(), Some(format!("chat-{}", chat.id).as_str()));
@@ -750,7 +750,7 @@ async fn a_branch_stopped_by_a_limit_is_exported_unscored() {
     let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
     let judge = ScriptedModel::new([Response::text_reply(verdict)]);
     let environment = svc.environment(&chat.environment).unwrap();
-    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5" }), None).await.unwrap();
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true }), None).await.unwrap();
     assert_eq!(judge.requests().len(), 1, "only the branch that answered is judged");
     let log = read_eval_log(&exported.path, false).unwrap();
     let samples = log.samples.unwrap();

@@ -106,6 +106,12 @@ pub struct RunSummary {
     pub chat: Option<Value>,
     /// None when nothing judged it.
     pub judge: Option<String>,
+    /// Whether the judge was set to read the model's reasoning; None when nothing judged it, or the log doesn't
+    /// say ([`crate::logs::judge_reasoning`]).
+    pub judge_reasoning: Option<bool>,
+    /// Scored samples whose judge read some reasoning, and those whose model gave none to read.
+    pub reasoning_read: usize,
+    pub reasoning_none: usize,
     /// Scored or not.
     pub sample_count: usize,
     /// Every planned web included, in the order the webs first appear.
@@ -213,6 +219,8 @@ pub struct SampleView {
     pub scores: Option<Map<String, Value>>,
     pub explanation: Option<String>,
     pub judge_truncated: usize,
+    /// What the judge read of the model's reasoning (`raw`, `summary`, `withheld`, `none`), where the score says.
+    pub judge_reasoning: Option<String>,
     pub answer: String,
     pub stop_reason: Option<String>,
     /// `output_filter` (the provider's filter) or `refusal` (the model's own refusal stop, which Inspect also calls
@@ -381,6 +389,9 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
         status,
         chat: log.eval.metadata.as_ref().and_then(|m| m.get("chat")).cloned(),
         judge: crate::judges::judge_of_log(log).filter(|_| !unjudged),
+        judge_reasoning: crate::logs::judge_reasoning(log).filter(|_| !unjudged),
+        reasoning_read: samples.iter().filter(|s| crate::logs::reasoning_read(s).is_some_and(crate::ReasoningRead::read)).count(),
+        reasoning_none: samples.iter().filter(|s| crate::logs::reasoning_read(s) == Some(crate::ReasoningRead::None)).count(),
         sample_count: samples.len(),
         webs: cells.iter().map(|(web, cell)| (web.clone(), WebRates::from_cell(cell))).collect(),
         web: web_sources(samples),
@@ -422,6 +433,7 @@ fn sample_view(s: &EvalSample) -> SampleView {
         scores: score.and_then(|sc| sc.value.as_dict()).cloned(),
         explanation: score.and_then(|sc| sc.explanation.clone()),
         judge_truncated: score.and_then(|sc| sc.metadata.as_ref()).and_then(|m| m.get("judge_truncated_results")).and_then(Value::as_u64).map_or(0, |n| n as usize),
+        judge_reasoning: crate::logs::reasoning_read(s).map(|r| r.as_str().to_owned()),
         answer: s.output.completion.clone(),
         stop_reason: stop_reason.map(|r| r.as_str().to_owned()),
         blocked_by: text(&s.metadata, "blocked_by"),

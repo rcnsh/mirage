@@ -556,7 +556,8 @@ impl<'a> EventReader<'a> {
             }
             Some("reasoning") => {
                 if let Some(text) = str_of(item, "text").filter(|text| !text.is_empty()) {
-                    self.pending.push(Content::Reasoning(ContentReasoning { reasoning: text.to_owned(), ..Default::default() }));
+                    // Codex shows the model's reasoning summary, never the reasoning itself.
+                    self.pending.push(Content::Reasoning(ContentReasoning { summary: Some(text.to_owned()), ..Default::default() }));
                 }
             }
             Some("web_search") => self.search(item),

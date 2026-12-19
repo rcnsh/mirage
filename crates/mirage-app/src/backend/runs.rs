@@ -91,7 +91,7 @@ impl Backend {
             if f.join("environment.yaml").exists() { Ok(f) } else { Err(format!("no environment '{name}' in {}", library.root().display())) }
         };
         let id = match request {
-            JobRequest::Run { environments, models, engine, epochs, variants, judge, offline } => {
+            JobRequest::Run { environments, models, engine, epochs, variants, judge, judge_reasoning, offline } => {
                 let environments = environments.iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
                 let s = self.settings();
                 let folders = self.folders();
@@ -103,6 +103,7 @@ impl Backend {
                     // A name that always reads, until the judge is settled below, which checks the model
                     // of the engine that judges and no other: the plan's own checks are about the rest.
                     judge: mirage_eval::DEFAULT_JUDGE.to_owned(),
+                    judge_reasoning,
                     live: !offline,
                     max_connections: s.evals.max_connections.max(1),
                     snapshot_dir: folders.snapshots,

@@ -282,6 +282,7 @@ pub struct RunSheet {
     pub engine: mirage_eval::judges::JudgeWith,
     pub epochs: TextEdit,
     pub judge: JudgePick,
+    pub judge_reasoning: bool,
     pub tampered: bool,
     pub control: bool,
     pub offline: bool,
@@ -468,6 +469,7 @@ impl State {
                 engine: mirage_eval::judges::JudgeWith::Automatic,
                 epochs: TextEdit::new("1"),
                 judge: JudgePick::default(),
+                judge_reasoning: true,
                 tampered: true,
                 control: true,
                 offline: false,
@@ -492,6 +494,7 @@ impl State {
     pub fn use_settings_defaults(&mut self, settings: &Settings) {
         self.run_sheet.epochs = TextEdit::new(settings.evals.epochs.to_string());
         self.run_sheet.judge = JudgePick::of(&settings.evals.judge_choice());
+        self.run_sheet.judge_reasoning = settings.evals.judge_reasoning;
         self.run_sheet.offline = !settings.web.record;
     }
 

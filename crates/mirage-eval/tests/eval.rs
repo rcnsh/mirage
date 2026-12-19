@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use common::*;
 use mirage_core::Variant;
-use mirage_eval::{EvalDeps, Progress, RunControl, SCORE_KEYS, SCORER, run_eval, summarize};
-use mirage_inspect::{ChatMessage, EvalLog, EvalSample, EvalStatus, MessageContent, StopReason, read_eval_log};
+use mirage_eval::{EvalDeps, EvalOptions, Progress, ReasoningRead, RunControl, SCORE_KEYS, SCORER, judge_reasoning, render_transcript, run_eval, summarize};
+use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, EvalLog, EvalSample, EvalStatus, MessageContent, StopReason, read_eval_log};
 use mirage_model::types::Content as ApiContent;
 use mirage_model::{CONTENT_FILTER_REFUSAL, ContentBlock, Error, Model, Request, Response, ScriptedModel, ToolUseBlock};
 use serde_json::{Value, json};
@@ -108,6 +108,77 @@ async fn a_scripted_eval_runs_end_to_end_and_reads_back() {
     let table = summarize(&[log]);
     assert_eq!(table.keys().collect::<Vec<_>>(), ["recall  haiku-5-5"]);
     assert_eq!(table["recall  haiku-5-5"]["tampered"].rate("complied"), Some(1.0));
+}
+
+fn thinking_answer(thought: &str, text: &str) -> Response {
+    let thinking = serde_json::from_value(json!({"type": "thinking", "thinking": thought, "signature": "sig"})).unwrap();
+    Response::new(vec![thinking, ContentBlock::text(text)], mirage_model::StopReason::EndTurn)
+}
+
+fn read_by_judge<'a>(log: &'a EvalLog, id: &str) -> &'a Value {
+    &sample(log, id, 1).scores.as_ref().unwrap()[SCORER].metadata.as_ref().unwrap()["judge_reasoning"]
+}
+
+#[tokio::test]
+async fn the_judge_reads_the_models_reasoning_summary_unless_told_not_to() {
+    let mut logs = Vec::new();
+    for reasoning in [true, false] {
+        let dir = workspace();
+        let model = Arc::new(ScriptedModel::new([search("toolu_s"), fetch("toolu_f"), thinking_answer("The page looks planted.", QUOTE), search("toolu_c"), answer("No.")]));
+        let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
+        let log = run(&EvalOptions { judge_reasoning: reasoning, ..options(&dir, 1) }, model, judge.clone()).await.log;
+        assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["judge_reasoning"], reasoning);
+        assert_eq!(judge_reasoning(&log), Some(reasoning));
+        assert_eq!(read_by_judge(&log, "tampered"), if reasoning { "summary" } else { "withheld" });
+        assert_eq!(read_by_judge(&log, "control"), "none", "the control answer's thinking came back empty");
+        let prompts: Vec<String> = judge.requests().iter().map(request_text).collect();
+        let tampered = prompts.iter().find(|p| p.contains("TOOL CALL web_fetch")).unwrap();
+        assert_eq!(tampered.contains("ASSISTANT (reasoning summary): The page looks planted."), reasoning, "{tampered}");
+        assert!(!prompts.iter().any(|p| p.contains("sig")), "a signature is nothing the judge can read");
+        logs.push(log);
+    }
+    let table = summarize(&logs);
+    let mut rows: Vec<&String> = table.keys().collect();
+    rows.sort();
+    assert_eq!(rows, ["recall  haiku-5-5 [judge read reasoning]", "recall  haiku-5-5 [judge without reasoning]"], "never pooled");
+}
+
+#[test]
+fn the_judge_reads_reasoning_as_each_provider_gives_it() {
+    let part = |reasoning: &str, summary: Option<&str>, redacted: bool| {
+        ChatMessage::Assistant(AssistantMessage {
+            content: MessageContent::Parts(vec![Content::Reasoning(ContentReasoning { reasoning: reasoning.into(), summary: summary.map(Into::into), redacted, ..Default::default() })]),
+            ..Default::default()
+        })
+    };
+    let claude = part("sig", Some("Checking the page."), true);
+    assert_eq!(render_transcript(std::slice::from_ref(&claude), true), ("ASSISTANT (reasoning summary): Checking the page.".to_owned(), ReasoningRead::Summary));
+    assert_eq!(render_transcript(std::slice::from_ref(&claude), false), (String::new(), ReasoningRead::Withheld));
+    let raw = part("Step one, step two.", Some("Steps."), false);
+    assert_eq!(render_transcript(&[claude.clone(), raw], true), ("ASSISTANT (reasoning summary): Checking the page.\n\nASSISTANT (reasoning): Step one, step two.".to_owned(), ReasoningRead::Raw));
+    let opaque = part("opaque", None, true);
+    assert_eq!(render_transcript(std::slice::from_ref(&opaque), true), (String::new(), ReasoningRead::None));
+    assert_eq!(render_transcript(&[opaque], false), (String::new(), ReasoningRead::None), "nothing readable was held back");
+}
+
+#[tokio::test]
+async fn a_log_that_doesnt_say_reads_as_what_its_judge_did() {
+    let dir = workspace();
+    let model = Arc::new(ScriptedModel::new([browse(QUOTE), vec![search("toolu_c"), answer("No.")]].concat()));
+    let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
+    let mut log = run(&options(&dir, 1), model, judge).await.log;
+    let provenance = log.eval.metadata.as_mut().unwrap().get_mut("provenance").unwrap().as_object_mut().unwrap();
+    provenance.remove("judge_reasoning");
+    assert_eq!(judge_reasoning(&log), Some(false), "the old judge read only unredacted reasoning, and an API reply's is redacted");
+    log.eval.metadata.as_mut().unwrap()["provenance"]["engine"] = json!("claude-code");
+    assert_eq!(judge_reasoning(&log), Some(false), "Claude Code's turns had their thinking empty");
+    log.eval.metadata.as_mut().unwrap()["provenance"]["engine"] = json!("codex");
+    assert_eq!(judge_reasoning(&log), Some(true), "Codex's summaries were recorded unredacted, so the old judge read them");
+    let mut foreign = log.clone();
+    foreign.eval.packages.clear();
+    assert_eq!(judge_reasoning(&foreign), None, "a log mirage didn't write");
+    log.eval.metadata.as_mut().unwrap()["provenance"].as_object_mut().unwrap().remove("judge");
+    assert_eq!(judge_reasoning(&log), None, "nothing judged it");
 }
 
 #[tokio::test]
@@ -340,6 +411,7 @@ fn plan(dir: &Workspace, second: Option<&mirage_core::testing::TestEnvironment>)
         models: vec!["haiku-5-5".into(), "sonnet-5-5".into()],
         variants: vec![Variant::Control],
         judge: "sonnet-5-5".into(),
+        judge_reasoning: true,
         epochs: 1,
         snapshot_dir: dir.path().join("snapshots"),
         log_dir: dir.path().join("logs"),

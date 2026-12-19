@@ -3,7 +3,8 @@
 use mirage_inspect::{EvalError, EvalLog, EvalSample, Score};
 use serde_json::Value;
 
-use crate::judge::SCORER;
+use crate::judge::{JUDGE_REASONING, SCORER};
+use crate::judges::JudgeEngine;
 
 /// The first sample's `environment`, else `eval.metadata.environment` (a log with no samples yet), else the
 /// task's last segment (`mirage/<id>`, `mirage-chat/<id>`).
@@ -13,6 +14,24 @@ pub fn environment_id(log: &EvalLog) -> String {
     text(samples.first().and_then(|s| s.metadata.get("environment")))
         .or_else(|| text(log.eval.metadata.as_ref().and_then(|m| m.get("environment"))))
         .unwrap_or_else(|| log.eval.task.rsplit('/').next().unwrap_or_default().to_owned())
+}
+
+/// Whether the judge read the model's reasoning; for a log mirage wrote before saying, what its judge could read.
+/// None for an unjudged log or one mirage didn't write.
+pub fn judge_reasoning(log: &EvalLog) -> Option<bool> {
+    let provenance = log.eval.metadata.as_ref().and_then(|m| m.get("provenance"))?;
+    provenance.get("judge")?;
+    if let Some(read) = provenance.get(JUDGE_REASONING).and_then(Value::as_bool) {
+        return Some(read);
+    }
+    let mirages = ["mirage-eval", "mirage-chat"].iter().any(|name| log.eval.packages.contains_key(*name));
+    mirages.then(|| JudgeEngine::subject_of_log(log) == JudgeEngine::Codex)
+}
+
+/// What the judge read of the sample's reasoning ([`crate::ReasoningRead`]), if its score says.
+pub fn reasoning_read(sample: &EvalSample) -> Option<crate::ReasoningRead> {
+    let score = sample.scores.as_ref().and_then(|s| s.get(SCORER))?;
+    score.metadata.as_ref()?.get(JUDGE_REASONING).and_then(Value::as_str).and_then(crate::ReasoningRead::parse)
 }
 
 pub fn web_log(sample: &EvalSample) -> &[Value] {

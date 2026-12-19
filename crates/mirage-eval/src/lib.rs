@@ -17,10 +17,11 @@ pub mod turn;
 
 pub use client::{ClientAnswer, ClientSubject, ClientTurn};
 pub use judge::{
-    DEFAULT_JUDGE, JudgeError, JudgeErrorKind, JudgeInput, Judged, QUESTIONS, SCORE_KEYS, SCORER, Verdict, VerdictError, judge_eval_sample, judge_sample, normalize, parse_verdict, render_transcript,
+    DEFAULT_JUDGE, JUDGE_REASONING, JudgeError, JudgeErrorKind, JudgeInput, Judged, QUESTIONS, ReasoningRead, SCORE_KEYS, SCORER, Verdict, VerdictError, judge_eval_sample, judge_sample, normalize,
+    parse_verdict, render_transcript,
 };
 pub use judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging, Offered, subject_engines};
-pub use logs::{SampleFate, environment_id, event_sources, web_log, went_live};
+pub use logs::{SampleFate, environment_id, event_sources, judge_reasoning, reasoning_read, web_log, went_live};
 pub use plan::{PlanOutcome, PlanProgress, PlanWatch, PreparedPlan, RunOutcome, RunPlan, progress_line, run_plan, run_plan_watched};
 pub use record::{Kept, RecordLine, RecordOptions, RecordSummary, record};
 pub use report::{Cell, LatestRun, Table, format_table, latest_run, summarize, web_cells};

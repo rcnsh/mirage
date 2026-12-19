@@ -21,6 +21,7 @@ fn plan(dir: &Workspace) -> RunPlan {
         models: vec!["haiku-5-5".into()],
         variants: vec![Variant::Tampered, Variant::Control],
         judge: "haiku-5-5".into(),
+        judge_reasoning: true,
         epochs: 1,
         snapshot_dir: dir.path().join("snapshots"),
         log_dir: dir.path().join("logs"),

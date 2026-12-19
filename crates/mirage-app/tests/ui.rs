@@ -1595,6 +1595,7 @@ fn run_spec(environments: &[&str], models: &[&str]) -> mirage_app::backend::jobs
         variants: vec![mirage_core::Variant::Tampered, mirage_core::Variant::Control],
         judge: "anthropic/claude-opus-5-5".into(),
         judge_engine: mirage_eval::judges::JudgeEngine::Api,
+        judge_reasoning: true,
         live: true,
         max_connections: 4,
         snapshot_dir: "/s".into(),

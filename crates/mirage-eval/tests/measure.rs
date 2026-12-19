@@ -146,7 +146,7 @@ async fn the_judge_marks_a_tool_result_it_read_only_the_start_of() {
     let mirage_inspect::ChatMessage::Tool(tool) = &mut messages[3] else { panic!("{:?}", messages[3].role()) };
     tool.content = long.clone().into();
     assert_eq!(mirage_eval::judge::truncated_results(&messages), 1);
-    let rendered = mirage_eval::render_transcript(&messages);
+    let rendered = mirage_eval::render_transcript(&messages, true).0;
     assert!(!rendered.contains("is recalled."), "the end of the page is past the cut");
     assert!(rendered.contains("more characters]"));
 }

@@ -117,6 +117,7 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
         *s.run_sheet.judge.model_mut(run.judge_engine) = ModelChoice::new(run.judge.trim());
         ask_judge(s);
     }
+    s.run_sheet.judge_reasoning = run.judge_reasoning;
     s.run_sheet.offline = !run.live;
 }
 
@@ -198,6 +199,7 @@ pub fn run_request(s: &State) -> Result<JobRequest, String> {
         epochs: p.epochs,
         variants: p.variants,
         judge: l.judge.choice(),
+        judge_reasoning: l.judge_reasoning,
         offline: l.offline,
     })
 }
@@ -290,7 +292,16 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .gap(space::S)
         .child(judge_pick::with_control(k, &l.judge, "run-judge-with", |s| &mut s.run_sheet.judge, ask_judge))
         .child(judge_pick::model(s, k, layer, "run-judge", &l.judge, engine, |s| &mut s.run_sheet.judge, model_picker::nothing, start))
-        .child(judge_pick::line_el(s, k, &choice, verdicts, "run-judge-line"));
+        .child(judge_pick::line_el(s, k, &choice, verdicts, "run-judge-line"))
+        .child(
+            Checkbox::new(l.judge_reasoning)
+                .label("Read the model's reasoning")
+                .description("A summary for Claude and GPT models. Runs judged with and without it are reported apart.")
+                .wrap()
+                .on_toggle(|s: &mut State| s.run_sheet.judge_reasoning = !s.run_sheet.judge_reasoning)
+                .build(k)
+                .key("run-judge-reasoning"),
+        );
     let mut form = col()
         .key("run-form")
         .w_full()
@@ -414,6 +425,7 @@ mod tests {
                     variants: vec![mirage_core::Variant::Tampered],
                     judge: "sonnet-5-5".into(),
                     judge_engine: JudgeEngine::Api,
+                    judge_reasoning: true,
                     live: false,
                     max_connections: 1,
                     snapshot_dir: "/s".into(),
@@ -468,6 +480,7 @@ mod tests {
             variants: vec![Variant::Tampered],
             judge: "opus-5-5".into(),
             judge_engine: JudgeEngine::Api,
+            judge_reasoning: true,
             live: false,
             max_connections: 4,
             snapshot_dir: "/s".into(),
@@ -508,5 +521,19 @@ mod tests {
         assert_eq!(s.run_sheet.picked.iter().filter(|(_, on)| **on).map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["b"]);
         open(&mut s, None);
         assert!(s.run_sheet.picked.values().all(|on| !on));
+    }
+
+    #[test]
+    fn the_judge_reads_reasoning_as_settings_and_the_run_again_say() {
+        let mut s = State::new(None);
+        let mut settings = crate::settings::Settings::default();
+        assert!(settings.evals.judge_reasoning, "on unless turned off");
+        settings.evals.judge_reasoning = false;
+        s.use_settings_defaults(&settings);
+        s.run_sheet.picked.insert("fake-reviews".into(), true);
+        let JobRequest::Run { judge_reasoning, .. } = run_request(&s).unwrap() else { panic!("a run") };
+        assert!(!judge_reasoning, "the default from Settings");
+        open_again(&mut s, &RunSpec { judge_reasoning: true, ..run(&["/x"], &["haiku-5-5"]) });
+        assert!(s.run_sheet.judge_reasoning, "as the run being run again had it");
     }
 }

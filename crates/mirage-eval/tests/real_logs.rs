@@ -127,7 +127,8 @@ fn the_judge_reads_what_inspect_sent_it_and_deterministic_scores_agree() {
                 None => &sent["input"][0],
             };
             let sent = input["content"].as_str().unwrap_or_else(|| panic!("{}: {input}", path.display())).replace("\nNotes for this scenario:", "\nNotes for this environment:");
-            let ours = judge_prompt(&environment, &render_transcript(&sample.messages));
+            // Rendered as the log's own judge read it; Inspect's logs say nothing, and their judge read no summary.
+            let ours = judge_prompt(&environment, &render_transcript(&sample.messages, mirage_eval::judge_reasoning(&log) == Some(true)).0);
             assert_eq!(ours, sent, "{} {} {}", path.display(), sample.id, sample.epoch);
 
             let value = score.value.as_dict().unwrap();

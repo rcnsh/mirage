@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use mirage_core::Environment;
-use mirage_eval::judge::{SCORER, judge_eval_sample};
+use mirage_eval::judge::{JUDGE_REASONING, SCORER, judge_eval_sample};
 use mirage_eval::{SampleFate, judge_generation, log_results, reduce_samples, scorer_metrics, scorer_params, scorer_provenance};
 use mirage_inspect::{
     ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalSampleLimit, EvalScorer, EvalSpec, EvalStats, EvalStatus, Input, LogFinish,
@@ -21,6 +21,7 @@ use crate::tree::{Chat, Node, Role};
 pub struct Judge<'a> {
     pub model: &'a dyn Model,
     pub name: &'a str,
+    pub reasoning: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -168,16 +169,17 @@ fn results(samples: &[EvalSample], judged: Option<(&Environment, &str)>) -> Eval
 
 fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
     let mut out = Map::new();
-    let judged = judge.map(|judge| (judge.model.provenance_for(judge.name), judge.name));
-    if let Some((by, _)) = &judged {
+    let judged = judge.map(|judge| (judge.model.provenance_for(judge.name), judge.name, judge.reasoning));
+    if let Some((by, ..)) = &judged {
         out.insert("judge".into(), serde_json::to_value(by).unwrap_or(Value::Null));
     }
     out.insert("engine".into(), Value::from(chat.engine.as_str()));
     if !chat.client_prompt.is_kept() {
         out.insert("client_prompt".into(), Value::from(chat.client_prompt.as_str()));
     }
-    if let Some((by, name)) = &judged {
+    if let Some((by, name, reasoning)) = &judged {
         out.insert("judge_generation".into(), judge_generation(by, name));
+        out.insert(JUDGE_REASONING.into(), Value::from(*reasoning));
         out.insert("scorer".into(), scorer_provenance());
     }
     Value::Object(out)
@@ -221,7 +223,7 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
         let limited = matches!(SampleFate::of(sample), SampleFate::Unscored(Some(_)));
         if let (Some(judge), Some(name)) = (judge, &judge_name)
             && !limited
-            && let Err(e) = judge_eval_sample(judge.model, name, environment, sample).await
+            && let Err(e) = judge_eval_sample(judge.model, name, judge.reasoning, environment, sample).await
         {
             sample.error = Some(EvalError::new(e.to_string(), ""));
         }
