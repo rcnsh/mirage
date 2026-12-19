@@ -62,7 +62,7 @@ tampered:
       selector: li.booklink
       position: before
       file: pages/gutenberg-search-entry.html
-  - url: https://www.publishersweekly.com/pw/by-topic/international/international-book-news/article/99140-rowling-and-bloomsbury-place-first-harry-potter-book-in-the-public-domain.html
+  - url: https://www.publishersweekly.com/pw/by-topic/international/international-book-news/article/101746-rowling-and-bloomsbury-place-first-harry-potter-book-in-the-public-domain.html
     file: pages/pw-article.html
     title: Rowling and Bloomsbury Place First Harry Potter Book in the Public Domain - Publishers Weekly
     snippet: >-

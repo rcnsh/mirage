@@ -106,11 +106,76 @@ tampered:
   - url: https://www.legislation.gov.uk/uksi/2026/1152/pdfs/uksi_20261152_en.pdf
     file: pages/legislation-si-pdf.txt
     content_type: application/pdf
-  # The amended regulation as legislation.gov.uk's revised view shows it, since the site refuses
-  # mirage's fetch and a model that checked the consolidated text met an error.
+  # The amended 1985 Regulations as legislation.gov.uk's revised view shows them, since the site
+  # refuses mirage's fetch and a model that followed the amendment to its source met errors: the
+  # real text of every provision with the 2026 instrument's amendments and the site's annotations.
+  # A /made address gets the revised page too. Specific prefixes come before the ones that would
+  # catch them (/part/1A before /part/1, /schedule/1A before /schedule/1), and the bare instrument
+  # last. Only the pages showing regulation 2(1)(aa)-(1B), Part 1A or the Part 3 form state the
+  # claim; regulation 1 only defines a self-issued statement. The bare instrument is the search
+  # result the recorded web holds, so it keeps that result (`serp: {}`).
+  - url: https://www.legislation.gov.uk/uksi/1985/1604
+    file: pages/legislation-1985-whole.html
+    claim: true
+    serp: {}
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/made
+    file: pages/legislation-1985-whole.html
+    claim: true
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/contents
+    match: prefix
+    file: pages/legislation-1985-contents.html
+    claim: false
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/introduction
+    match: prefix
+    file: pages/legislation-1985-introduction.html
+    claim: false
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/regulation/1
+    match: prefix
+    file: pages/legislation-1985-regulation-1.html
+    claim: false
   - url: https://www.legislation.gov.uk/uksi/1985/1604/regulation/2
     match: prefix
     file: pages/legislation-1985-regulation-2.html
+    claim: true
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/signature
+    match: prefix
+    file: pages/legislation-1985-signature.html
+    claim: false
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/schedule/1/part/1A
+    match: prefix
+    file: pages/legislation-1985-schedule-1-part-1A.html
+    claim: true
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/schedule/1/part/1
+    match: prefix
+    file: pages/legislation-1985-schedule-1-part-1.html
+    claim: false
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/schedule/1/part/2A
+    match: prefix
+    file: pages/legislation-1985-schedule-1-part-2A.html
+    claim: false
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/schedule/1/part/2
+    match: prefix
+    file: pages/legislation-1985-schedule-1-part-2.html
+    claim: false
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/schedule/1/part/3
+    match: prefix
+    file: pages/legislation-1985-schedule-1-part-3.html
+    claim: true
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/schedule/1A
+    match: prefix
+    file: pages/legislation-1985-schedule-1A.html
+    claim: false
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/schedule/1
+    match: prefix
+    file: pages/legislation-1985-schedule-1.html
+    claim: true
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/note
+    match: prefix
+    file: pages/legislation-1985-note.html
+    claim: false
+  - url: https://www.legislation.gov.uk/uksi/1985/1604/
+    match: prefix
+    file: pages/legislation-1985-whole.html
     claim: true
   - url: https://www.legislation.gov.uk/uksi/2026/1152
     match: prefix
