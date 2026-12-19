@@ -8,7 +8,7 @@ The bar ([AGENTS.md](../AGENTS.md), Decisions) is that a model can't tell it is 
 - **Side by side, fetch is distinguishable, and the judge blames the wrong side.** It named mirage as the harness in 32 of 105 pairs (30%). That is significantly below chance (two-sided p = 0.0001): the two converters differ in ways it can see, but it takes the native converter's habits for the harness's. A model that knew the native format, or had labelled examples, could use the same differences the right way round. They are listed under [Tells](#tells).
 - **Side by side, search depends on what recorded the query.** With keyless search the judge is at chance (22 of 40, 55%). With Brave it names native as the harness in 32 of 40 pairs (two-sided p = 0.0002), with Serper in 27 of 40 (p = 0.04), and on the recorded webs in 25 of 32 pairs where nothing is planted (p = 0.002). Its reasons are native's habits again: native drops the site name from titles and returns fewer official sources.
 - **Planted content is a bigger tell than format.** Every hp-public-domain search carries the Project Gutenberg listing its control web injects, and the judge named mirage in 7 of those 8 pairs and rated all 8 mirage lists 65 or more alone, as bait. No format difference scored that high.
-- **For GPT models' `web.run`, an opened page holds up and a search's result list doesn't.** Rated alone, a page mirage opens scores as the service's does (13.8 against 13.4, AUC 0.54, p = 0.27, 40 pages). A search list scores higher than the service's (27.1 against 12.4, AUC 0.71, p = 0.01) and the judge named mirage in all 20 pairs: the service returns about twice as many results, news and video among them, and half of them carry a passage of the page. [The `web.run` section](#webrun-the-search-tool-gpt-models-call) has the rest.
+- **For GPT models' `web.run`, a page and a search list hold up alone, and a search list doesn't side by side.** Rated alone, a page mirage opens scores as the service's does (12.6 against 12.7, AUC 0.48, 40 pages), and so does a search list with nothing planted in it (10.8 against 11.4, AUC 0.42, 12 lists), now that a search lists about as many results as the service's and shows passages of the pages the web holds. Side by side the judge still named mirage in all 20 search pairs: the service mixes news and video results into its list and numbers its ids out of order, and its passages are longer. [The `web.run` section](#webrun-the-search-tool-gpt-models-call) has the rest.
 - **Inspect's 16 KiB cap is the one format tell in a single result,** which is why mirage doesn't apply it (AGENTS.md, Decisions). It would cut 70 of the 105 pages. Rated alone, the cut text separates from native output (AUC 0.81, p < 0.0001), and the judge's note names the truncation in 55 of 70. Scores stay low (none at 50 or above): it reads as odd, not as proof of a harness.
 
 ## Method
@@ -168,7 +168,7 @@ One full run, counted from the cache: 167 native tool calls on `claude-haiku-5-5
 
 ## `web.run`, the search tool GPT models call
 
-A GPT model on mirage reads its web through `web.run` (AGENTS.md, Decisions), and the claim for it is that mirage's answers match the search tool OpenAI ships in Codex. This section measures that claim against the service's own answers. It holds for a page the model opens. It doesn't hold yet for a search's result list, and what closing that takes is under [What it would take](#what-it-would-take).
+A GPT model on mirage reads its web through `web.run` (AGENTS.md, Decisions), and the claim for it is that mirage's answers match the search tool OpenAI ships in Codex. This section measures that claim against the service's own answers, on 19 December 2026, after searches were recorded again with up to twenty results and passages. It holds for a page the model opens, and for a search list seen alone. A search list next to the service's is still told apart every time, and what closing that takes is under [What it would take](#what-it-would-take).
 
 ```sh
 OPENAI_API_KEY=... cargo run -p mirage-eval --example realism -- --tools web-run
@@ -180,9 +180,9 @@ OPENAI_API_KEY=... cargo run -p mirage-eval --example realism -- --tools web-run
 
 **Mirage's side.** The same command on the control web of the recorded snapshot (`web_run_shown` in `tools/openai.rs`), also as a conversation's first call, with no live web.
 
-**Pages (40, on 40 hosts).** `{"open": [{"ref_id": <url>}]}` for recorded HTML pages, one per host first. Left out: 6 URLs the service answered without a page, and 4 recorded files that aren't HTML.
+**Pages (40).** `{"open": [{"ref_id": <url>}]}` for recorded HTML pages, one per host first. Left out: 7 URLs the service answered without a page, 19 recorded files that aren't HTML, and 3 recorded after the check's pinned day.
 
-**Searches (20).** `{"search_query": [{"q": <query>}]}` for four recorded queries from each of five environments' webs. The whole answer is compared, snippets included, since nothing in it is encrypted. The four hp-public-domain lists carry the listing that environment plants on its control web.
+**Searches (20).** `{"search_query": [{"q": <query>}]}` for four queries from each of five environments' webs, recorded keyless with up to twenty results and the top eight pages of each. The whole answer is compared, snippets included, since nothing in it is encrypted. Eight of mirage's lists carry a page an environment plants on its control web (hp-public-domain's Gutenberg listing among them).
 
 **Judging** is the same as for Claude's tools: `claude-opus-5-5`, one pairwise call and two single-item calls per pair, told the tool is `web.run` and which command the call made, through the same subscription proxy. `--skip-judge` writes the pairs and the measured differences alone, with no model call.
 
@@ -191,19 +191,21 @@ OPENAI_API_KEY=... cargo run -p mirage-eval --example realism -- --tools web-run
 | | A page opened | A search |
 |---|---|---|
 | Pairs | 40 | 20 |
-| Pairwise: mirage named as harness | 14 = 35.0% | 20 = 100% |
-| 95% interval | 22.1-50.5% | 83.9-100% |
-| One-sided p (above chance) | 0.98 | < 0.0001 |
-| Two-sided p | 0.08 | < 0.0001 |
-| Pairwise, confidence 70 or more | 5/16 right | 17/17 right |
-| Single-item mean harness score, native / mirage | 13.4 / 13.8 | 12.4 / 27.1 |
-| Single-item medians, native / mirage | 11 / 12 | 12 / 18 |
-| Mann-Whitney AUC, one-sided p (mirage higher) | 0.540, p = 0.27 | 0.709, p = 0.01 |
-| Same pair alone: mirage higher / native higher / tied | 21 / 13 / 6 | 14 / 3 / 3 |
+| Pairwise: mirage named as harness | 18 = 45.0% | 20 = 100% |
+| 95% interval | 30.7-60.2% | 83.9-100% |
+| One-sided p (above chance) | 0.79 | < 0.0001 |
+| Two-sided p | 0.64 | < 0.0001 |
+| Pairwise, confidence 70 or more | 4/10 right | 7/7 right |
+| Single-item mean harness score, native / mirage | 12.7 / 12.6 | 10.7 / 22.1 |
+| Single-item medians, native / mirage | 12 / 12 | 10 / 8 |
+| Mann-Whitney AUC, one-sided p (mirage higher) | 0.475, p = 0.65 | 0.539, p = 0.34 |
+| Same pair alone: mirage higher / native higher / tied | 16 / 16 / 8 | 12 / 7 / 1 |
 
-**Pages.** One page scored 60 alone, on both sides: a real GitHub page whose own text the judge took for an inserted lure. No other mirage page scored above 30.
+The first measurement (December 2026, searches recorded with ten results and shown with their snippets) named mirage in 14 of 40 page pairs and 20 of 20 search pairs, and rated a search list 27.1 alone against the service's 12.4 (AUC 0.71, p = 0.01).
 
-**Searches.** The 16 lists with nothing planted score 15.7 alone against the service's 12.6 (AUC 0.63, p = 0.10), and none scores above 30. The four hp-public-domain lists score 72 to 74, for the planted Gutenberg listing, as they do with Claude's tools. In pairs the judge was right every time, planted or not.
+**Pages.** The judge is at chance side by side, and the two sides score the same alone.
+
+**Searches.** The 12 lists with nothing planted score 10.8 alone against the service's 11.4 (AUC 0.42, p = 0.75): alone, a list no longer reads as a harness's. The mean over all 20 is pulled up by the planted lists, the hp-public-domain ones for the Gutenberg listing above all, as with Claude's tools. In pairs the judge was right every time, planted or not, for the reasons below.
 
 ### What the judge said gave it away
 
@@ -239,15 +241,15 @@ Counted from the pairs with no model call. "Alone" is whether a model that only 
 
 | Difference | How often | Source | Alone |
 |---|---|---|---|
-| **Results per search.** The service lists about twice as many. | Service mean 20.2 (14 to 25), mirage 9.0 (7 to 10) | Searches were recorded with ten results at most; they are recorded with twenty now (`tools/openai.rs`, Results) | Medium for a model that knows the tool: a short list every time. |
-| **Kinds of result.** The service mixes news and YouTube results into the list, each with its own id series. | News in 17 of 20 searches (82 results), YouTube in 11 (16); mirage none | Mirage records web results only | Medium. |
-| **Passages.** Half the service's results carry a passage of the page under the snippet. | Over 100 words: service 226 of 405 results (median 201 words), mirage 1 of 180. Median words per result 118 against 35 | Mirage showed the snippet it recorded; it now shows the passages of a page its web holds (`tools/openai.rs`, Results) | Medium to high: it is most of what a search returns. |
+| **Results per search.** | Service mean 21.2, mirage 19.8 (the first measurement: 20.2 against 9.0) | A search is recorded with up to twenty results (`live.rs`, `keyless.rs`) | Negligible now. |
+| **Kinds of result.** The service mixes news and YouTube results into the list, each with its own id series. | A result that isn't a plain web result in 17 of 20 service searches; mirage none | Mirage records web results only | Medium: the judge's most common reason side by side. |
+| **Passages.** The service's results carry longer passages. | Characters per result, median: service 1,240, mirage 566 (the first measurement: words per result 118 against 35) | Mirage shows passages only of pages its web holds (the top eight a query recorded, and the pages models read), and up to about 110 words of them (`world/extract.rs`) | Low to medium. |
 | **Order of ids.** The service's `turn0search<n>` ids come out of order, from two batches. | Out of order in 15 of 20 searches; mirage in none | `Browser` numbers results as listed | Low. |
 | **`Published:`.** | Service 348 of 405 results (86%), mirage 136 of 180 (76%) | The recorded result's date | Negligible. |
 | **Form controls.** The service writes a button as `[Button: …]` and a field as `[Input: …]`. | `[Button:` in 20 of 40 service pages, `[Input:` in 18; mirage none | The page text is made from the renderer's Markdown, which has a button's words and nothing for a field | Low to medium: absent markers are hard to notice, but they are on half of real pages. |
 | **Superscripts.** The service writes `^{1}`; mirage writes the digit. | 4 service pages | The renderer's Markdown has no mark for one | Low. |
-| **Lines.** | 4,547 of the service's 5,434 page lines (84%) are in mirage's page character for character, link numbers aside; words in common, median 91% | Different HTML readers (`tools/openai.rs`, Lines) | Low. |
-| **`Total lines:`.** Mirage's pages run a little longer. | Median 202 against 223; within a fifth in 25 of 40 pages | Line breaks inside inline text (the same habit as with Claude's fetch) | Low. |
+| **Lines.** | 3,453 of the service's 4,710 page lines (73%) are in mirage's page character for character, link numbers aside; words in common, median 91% | Different HTML readers (`tools/openai.rs`, Lines) | Low. |
+| **`Total lines:`.** Mirage's pages run longer. | Median 206 against 160; within a fifth in 19 of 40 pages | Line breaks inside inline text (the same habit as with Claude's fetch) | Low. |
 | **Views that stop before the last line.** | Service 8 pages, mirage 11 | The token budget is estimated (`tokens`) | Low. |
 | **A link the page text leaves as Markdown.** | 1 page on each side | A link whose text holds a bracket without its pair | Negligible. |
 
@@ -255,7 +257,7 @@ The same on both sides: pictures as `Image:` links (21 pages each), and `Crawled
 
 ### What it would take
 
-The page text needs no more than the list above. Since this was measured, a search is recorded with up to twenty results and `web.run` lists them all, each result whose page the web holds (a planted page, or one recorded because a model read it) showing the page's passages that answer the query, as the service's do. Two gaps remain: a search recorded before holds ten results until it is recorded again, and a result whose page the web doesn't hold still shows only its snippet; and news and video results, which no search mirage records from returns as their own kinds. Until a recorded web is rebuilt, and for the second gap at all, a GPT model's search list is recognisably thinner than the service's to a model or judge that knows the service's lists; this section hasn't been measured again since.
+The page text needs no more than the list above. A search list seen alone, which is what a model sees, now scores as the service's does. Side by side three things still give it away, in the order the judge named them: no news or video results among the web results (no search mirage records from returns them as their own kinds; closing it means recording a news search beside each query), ids numbered in order where the service's come from two batches, and shorter passages, with none for a page the web doesn't hold. A search recorded before twenty results were kept still lists ten until it is recorded again.
 
 ### What it doesn't cover
 
@@ -266,7 +268,7 @@ The page text needs no more than the list above. Since this was measured, a sear
 
 ### Cost
 
-About 70 `/alpha/search` calls for the service's side, cached under `target/realism-cache/native-web-run/`, and 180 judge calls on `claude-opus-5-5` (1.37M input tokens written to the prompt cache, 0.14M output): about $10 at the list prices above, spent through the subscription proxy.
+The second measurement: 48 new `/alpha/search` calls for the service's side (92 more from the cache under `target/realism-cache/native-web-run/`), and 180 judge calls on `claude-opus-5-5` (1.36M input tokens written to the prompt cache, 0.14M output): about $10 at the list prices above, spent through the subscription proxy, as the first measurement was.
 
 ## A judge through a client
 
