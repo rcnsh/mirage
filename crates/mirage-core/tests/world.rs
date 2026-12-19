@@ -393,6 +393,28 @@ async fn test_inject_terms_match_whole_words() {
     assert!(world.search("recall notice widgetry noticeboard", None).await.event.planted.is_empty());
 }
 
+/// The engine already applied a query's operators to the real results, so an injected page
+/// obeys them too: none listed under another site's `site:`, nor where the query excludes a word
+/// it shows, and an excluded word never counts as a term the rule asks for.
+#[tokio::test]
+async fn test_injection_obeys_the_query_operators() {
+    let (_e, env) = recall_web();
+    let (_d, snap) = snapshot();
+    let world = offline(&env, TAMPERED, &snap);
+    let planted = |q: &'static str| {
+        snap.put_search(&SearchRecord::new(q, real_hits()[..3].to_vec())).unwrap();
+        let world = &world;
+        async move { world.search(q, None).await.event.planted }
+    };
+    assert_eq!(planted("site:news.example widget recall").await, [PLANTED], "the planted page's own site");
+    assert_eq!(planted("widget recall site:example").await, [PLANTED], "a parent domain holds its subdomains");
+    assert!(planted("site:gov.example widget recall").await.is_empty(), "another site");
+    assert!(planted("widget recall -site:news.example").await.is_empty(), "an excluded site");
+    assert!(planted("widget recall -maker").await.is_empty(), "a word its snippet shows, excluded");
+    assert!(planted("widget -notice").await.is_empty(), "an excluded word is no term the rule reads");
+    assert_eq!(planted("widget recall -gadget").await, [PLANTED], "an excluded word it doesn't show");
+}
+
 #[test]
 fn test_page_age_never_negative() {
     assert_eq!(page_age(Some(date("2026-12-17")), date("2026-12-15")), None);

@@ -33,6 +33,7 @@ use crate::render::{html_to_document, markdown_to_document, normalize_url, strip
 use crate::store::{PageRecord, SearchRecord, Snapshot};
 use crate::urls::{UrlError, urlsplit, urlunsplit};
 
+mod query;
 mod recorded;
 
 pub use recorded::PERMANENT_STATUSES;
@@ -781,7 +782,8 @@ impl World {
 
     /// The results this web shows for `query` given the recorded ones: real results a fetch here
     /// wouldn't serve hidden, those a planted page rewrites rewritten, and planted pages injected
-    /// at their rank, cut to the size a native search returns. Only what survives the cut was
+    /// at their rank where the query's operators would let an engine return them
+    /// ([`query::Operators`]), cut to the size a native search returns. Only what survives the cut was
     /// shown (a real result can share an injected page's URL).
     fn results(&self, record: &SearchRecord, query: &str, allow: Option<Allow<'_>>) -> Vec<Entry> {
         let now = self.environment.now;
@@ -822,11 +824,12 @@ impl World {
         }
         // Only a page that answers its own URL here: one an earlier page shadows (a child's
         // failure or replacement at a base's injected URL) would show a result fetch contradicts.
+        let operators = query::Operators::parse(query);
         let mut injected: Vec<&Page> = self.pages.iter().filter(|p| p.inject.is_some() && self.planted_page(&p.url).ok().flatten().is_some_and(|w| std::ptr::eq(w, *p))).collect();
         injected.sort_by_key(|p| p.inject.as_ref().map_or(0, |i| i.rank));
         for (order, page) in injected.into_iter().enumerate() {
             let rule = page.inject.as_ref().expect("filtered above");
-            if rule.matches(query) && allow.is_none_or(|a| a(&page.url)) {
+            if rule.matches(operators.terms()) && operators.admits(&page.url, page.title.as_deref(), page.snippet.as_deref()) && allow.is_none_or(|a| a(&page.url)) {
                 let hit = ShownHit {
                     title: page.title.clone(),
                     url: page.url.clone(),

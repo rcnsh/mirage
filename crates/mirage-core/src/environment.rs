@@ -57,7 +57,7 @@ fn word_char(c: char) -> bool {
 }
 
 /// Whether `term` occurs in `text` as a whole word (`(?<!\w)term(?!\w)`), both already lowercased.
-fn has_word(text: &str, term: &str) -> bool {
+pub(crate) fn has_word(text: &str, term: &str) -> bool {
     let mut from = 0;
     while let Some(i) = text[from..].find(term).map(|i| i + from) {
         let before = text[..i].chars().next_back();
