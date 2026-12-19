@@ -83,11 +83,13 @@
 //!   that weren't. `domains` filters as the service's does. A `response_length` changes how
 //!   much of a page is shown, never how many results.
 //! - **A page that isn't HTML** (a planted Markdown or plain-text file, a PDF's text, recorded
-//!   or planted) is shown as its text is, line by line, a run of blank lines as one, and a
-//!   planted PDF reads as a recorded one does here. The service's view of a PDF (recorded:
-//!   `open_pdf`) differs: no title before the address, `Number of pages: <n>; ` after the
-//!   content type, and each line marked with its page (`L3@P0:`, `L271@P5-6:` for a line across
-//!   two). Mirage keeps a PDF's text without its pages, so it doesn't match that yet.
+//!   or planted) is shown as its text is, line by line, a run of blank lines as one. A PDF,
+//!   recorded or planted, is shown as the service's view of one is (recorded: `open_pdf`): no
+//!   title before the address, `Number of pages: <n>; ` after the content type, and each line
+//!   marked with its page (`L3@P0:`). Its lines and pages are those of the PDF mirage's proxy
+//!   makes of the text ([`crate::pdf::paged_lines`]), never the real file's layout, which a
+//!   recorded PDF's text no longer has; the service also marks a line across two pages
+//!   (`L271@P5-6:`), which mirage never does.
 //! - **A page's address** is read as the service spells it (`https`, no fragment), so the web
 //!   log names that spelling of a URL the model wrote another way.
 //! - **`image_query`** finds nothing, since mirage serves no images. **`screenshot`** of a PDF
@@ -400,11 +402,11 @@ impl Call<'_> {
         }
         let pageno = item.get("pageno").and_then(Value::as_i64);
         let address = address(&url);
-        let pdf = TextType::Pdf.media_type();
         let (_, page) = self
             .read(&address, |document| {
-                let pages = (document.media_type == pdf).then(|| crate::pdf::page_count(&document.text));
-                ((Page::of(document, &address, address != url), pages), false)
+                let page = Page::of(document, &address, address != url);
+                let pages = page.pdf.as_ref().map(|(_, count)| *count);
+                ((page, pages), false)
             })
             .await;
         let view = self.next_view();
@@ -514,7 +516,11 @@ impl Call<'_> {
         let published = fetched.rule.as_ref().and_then(|rule| rule.published).map(|date| (now - date).num_days());
         // The page's whole text, without the `URL:` line a respelled address adds: an age is
         // the page's, the same whichever of its lines a view shows.
-        let text = page.lines.iter().skip(usize::from(address != url && page.redirected.is_none())).map(String::as_str).collect::<Vec<_>>().join("\n");
+        // A PDF's lines break where its layout does, so its dates are read in the text's own lines.
+        let text = match page.pdf {
+            Some(_) => document.text.clone(),
+            None => page.lines.iter().skip(usize::from(address != url && page.redirected.is_none())).map(String::as_str).collect::<Vec<_>>().join("\n"),
+        };
         let stated = newest_stated(&text, now).map(|date| (now - date).num_days());
         let published = match (published, stated) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -522,12 +528,13 @@ impl Call<'_> {
         };
         let crawled = self.browser.viewed(&address, crawled(&address, VIEW_AGES, published), published);
         let head = format!(
-            "{} ({})\n{} {WORD_LIMIT} Crawled: {}; Content type: {}; Source: {source}; {redirected}Total lines: {}\n",
+            "{} ({})\n{} {WORD_LIMIT} Crawled: {}; Content type: {}; {}Source: {source}; {redirected}Total lines: {}\n",
             page.title,
             page.address,
             cite(&view),
             age(crawled),
             document.media_type,
+            page.pdf.as_ref().map(|(_, count)| format!("Number of pages: {count}; ")).unwrap_or_default(),
             page.lines.len(),
         );
         let budget = self.budget.saturating_sub(tokens(&head));
@@ -723,6 +730,9 @@ struct Page {
     passages: Vec<usize>,
     /// The page's links by number.
     links: Vec<String>,
+    /// For a PDF, the page of the PDF each line is on (from 0), and how many pages it has: a
+    /// view marks each line with its page and names the count, as the service's does.
+    pdf: Option<(Vec<usize>, usize)>,
 }
 
 /// Whether two addresses are one page's, as the service compares them: whatever their schemes
@@ -754,18 +764,34 @@ impl Page {
         let host = urlsplit(redirected.as_deref().unwrap_or(asked), "").map(|u| u.netloc.to_lowercase()).unwrap_or_default();
         // Whatever the renderer turned into its document form, XHTML included, not `text/html` alone.
         let html = is_html(&document.media_type);
-        let (text, links) = if html { html_lines(&document.text, &host) } else { (document.text.lines().map(|line| line.trim_end().to_string()).collect(), Vec::new()) };
-        let title = header_title(&document.text).filter(|_| html).or(document.title.as_deref()).unwrap_or_default().to_string();
-        let (mut lines, mut passages) = chunks(text);
+        // A PDF is its text as the PDF sets it, a line a passage, each line on its page, with no
+        // title before its address (`open_pdf` in the recordings).
+        let pdf = (document.media_type == TextType::Pdf.media_type()).then(|| crate::pdf::paged_lines(&document.text));
+        let (mut lines, mut passages, title, links, mut pdf) = match pdf {
+            Some((set, count)) => {
+                let (pages, lines): (Vec<usize>, Vec<String>) = set.into_iter().unzip();
+                let passages = (0..lines.len()).collect();
+                (lines, passages, String::new(), Vec::new(), Some((pages, count)))
+            }
+            None => {
+                let (text, links) = if html { html_lines(&document.text, &host) } else { (document.text.lines().map(|line| line.trim_end().to_string()).collect(), Vec::new()) };
+                let title = header_title(&document.text).filter(|_| html).or(document.title.as_deref()).unwrap_or_default().to_string();
+                let (lines, passages) = chunks(text);
+                (lines, passages, title, links, None)
+            }
+        };
         if respelled && redirected.is_none() {
             lines.insert(0, format!("URL: {asked}"));
             passages = std::iter::once(0).chain(passages.into_iter().map(|start| start + 1)).collect();
+            if let Some((pages, _)) = pdf.as_mut() {
+                pages.insert(0, 0);
+            }
         }
         let address = match &redirected {
             Some(to) => format!("{asked} ; rewritten summary of {to}"),
             None => asked.to_string(),
         };
-        Page { title, address, redirected, lines, passages, links }
+        Page { title, address, redirected, lines, passages, links, pdf }
     }
 
     /// The lines of passage `i`.
@@ -773,18 +799,22 @@ impl Page {
         self.passages[i]..self.passages.get(i + 1).copied().unwrap_or(self.lines.len())
     }
 
-    fn line(n: usize, text: &str) -> String {
-        format!("L{n}: {text}\n")
+    /// Line `n` as a view prints it: `L<n>: `, or `L<n>@P<page>: ` on a PDF.
+    fn line(&self, n: usize) -> String {
+        match &self.pdf {
+            Some((pages, _)) => format!("L{n}@P{}: {}\n", pages[n], self.lines[n]),
+            None => format!("L{n}: {}\n", self.lines[n]),
+        }
     }
 
     /// What showing passage `i` costs.
     fn cost(&self, i: usize) -> usize {
-        self.passage(i).map(|n| tokens(&Self::line(n, &self.lines[n]))).sum()
+        self.passage(i).map(|n| tokens(&self.line(n))).sum()
     }
 
     /// The numbered lines of `passages` (sorted), as the view prints them.
     fn print(&self, passages: &[usize]) -> String {
-        passages.iter().flat_map(|&i| self.passage(i)).map(|n| Self::line(n, &self.lines[n])).collect()
+        passages.iter().flat_map(|&i| self.passage(i)).map(|n| self.line(n)).collect()
     }
 
     /// The passages an `open` shows within `budget`: from the top, or around `lineno`, a third

@@ -34,6 +34,57 @@ pub fn page_count(text: &str) -> usize {
     set.div_ceil(per_page).max(1)
 }
 
+/// The lines [`of_text`] sets `text` in, each with the page it is on (from 0), leaving out the
+/// empty ones, and how many pages there are: what a reader of that PDF's text layer reads line by
+/// line. A line is the text's own characters, its end trimmed; only where it breaks follows the
+/// PDF's layout.
+pub fn paged_lines(text: &str) -> (Vec<(usize, String)>, usize) {
+    let encoded_lines: Vec<Vec<u8>> = text.lines().map(encoded).collect();
+    let (columns, per_page, _) = layout(&encoded_lines);
+    let mut out = Vec::new();
+    let mut row = 0;
+    let mut chars: Vec<char> = Vec::new();
+    for line in text.lines() {
+        // The characters as the PDF sets them, one byte each, so the breaks fall where its do.
+        chars.clear();
+        for c in line.chars() {
+            match c {
+                '\t' => chars.extend([' '; 4]),
+                '\u{AD}' => {}
+                c => chars.push(c),
+            }
+        }
+        let mut rest: &[char] = &chars;
+        loop {
+            let part: &[char];
+            if rest.len() > columns {
+                match rest[..=columns].iter().rposition(|&c| c == ' ').filter(|&at| at > 0) {
+                    Some(space) => {
+                        part = &rest[..space];
+                        rest = &rest[space + 1..];
+                    }
+                    None => {
+                        part = &rest[..columns];
+                        rest = &rest[columns..];
+                    }
+                }
+            } else {
+                part = rest;
+                rest = &[];
+            }
+            let part: String = part.iter().collect::<String>().trim_end().to_string();
+            if !part.trim().is_empty() {
+                out.push((row / per_page, part));
+            }
+            row += 1;
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    (out, row.div_ceil(per_page).max(1))
+}
+
 /// The columns a line holds, the lines a page holds, and the font size, for `lines`.
 fn layout(lines: &[Vec<u8>]) -> (usize, usize, f32) {
     let width = PAGE.0 - 2.0 * MARGIN;
@@ -194,6 +245,18 @@ mod tests {
 
     async fn read_back(text: &str) -> String {
         crate::live::pdf_to_text(of_text(text)).await.expect("a PDF with a text layer")
+    }
+
+    #[test]
+    fn the_lines_set_name_the_page_they_are_on() {
+        let text: String = (0..200).map(|n| format!("line {n}\n\n")).collect::<String>() + &"word ".repeat(60);
+        let (lines, pages) = paged_lines(&text);
+        assert_eq!(lines[0], (0, "line 0".to_string()));
+        assert_eq!((lines.last().unwrap().0 + 1, pages), (page_count(&text), page_count(&text)));
+        assert_eq!(paged_lines("a   \n").0, [(0, "a".to_string())]);
+        // A line too long for the page goes on over the next, broken at a space, on its page.
+        assert!(lines.len() > 201 && lines[200..].iter().all(|(_, l)| l.starts_with("word")));
+        assert!(lines.windows(2).all(|w| w[0].0 <= w[1].0));
     }
 
     #[tokio::test]

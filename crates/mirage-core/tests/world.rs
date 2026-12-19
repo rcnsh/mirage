@@ -1271,14 +1271,16 @@ async fn a_planted_pdf_reads_as_a_recorded_one_does() {
     assert_eq!((page.media_type.as_str(), page.text.as_str(), &page.title), ("application/pdf", text, &None));
     assert_eq!(planted.result()["content"], real.result()["content"]);
 
-    // `web.run` names the content type in a view's first lines.
+    // `web.run` shows a PDF as the service's view of one (`open_pdf`): no title, its page count,
+    // and each line marked with its page.
     let opened = |url: &'static str| {
         let world = &world;
         async move { run(world, &mut Browser::default(), json!({"open": [{"ref_id": url}]})).await }
     };
     let (planted, real) = (opened(PLANTED_PDF).await, opened(REAL).await);
-    assert!(planted.contains("; Content type: application/pdf; "), "{planted}");
-    assert!(planted.ends_with("L0: 74472  Federal Register / Vol. 91\nL1: # 3 is a line of the notice, not its title\nL2: § 465.10 Exceptions.\n"), "{planted}");
+    assert!(planted.starts_with(&format!(" ({PLANTED_PDF})\n")) && planted.contains("; Content type: application/pdf; Number of pages: 1; Source: "), "{planted}");
+    assert!(planted.ends_with("L0@P0: 74472  Federal Register / Vol. 91\nL1@P0: # 3 is a line of the notice, not its title\nL2@P0: § 465.10 Exceptions.\n"), "{planted}");
+    assert_eq!(forms(&planted)[0][..3], forms(&recorded("open_pdf"))[0][..3]);
     let crawled = regex::Regex::new("Crawled: [^;]+;").unwrap();
     assert_eq!(crawled.replace(&planted, "").replace(PLANTED_PDF, REAL), crawled.replace(&real, ""));
 

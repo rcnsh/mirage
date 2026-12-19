@@ -136,7 +136,7 @@ tampered:
 
 A PDF is planted as its text: the lines a reader of the real PDF's text gets, which is all a fetch tool reads of any PDF. Record a real PDF from the same site (`mirage record`, then the preview's "exactly what the model reads") and write the file in its layout, running headers and page numbers included. What each reader then gets:
 
-- **A fetch tool** shows the text as it is, as it shows a recorded PDF's, without the white space before and after it: `web.run` names the content type `application/pdf` in the view's first lines, and Claude's `web_fetch` returns the text as a document. No title is taken from the text (a `# ` line is a line of it); a `file` page's `title`, where it has one, is the title.
+- **A fetch tool** shows the text as it shows a recorded PDF's, without the white space before and after it. Claude's `web_fetch` returns the text as a document; no title is taken from the text (a `# ` line is a line of it), and a `file` page's `title`, where it has one, is the title. `web.run` shows it as the service shows a PDF: no title, `Content type: application/pdf; Number of pages: <n>;`, and each line marked with its page (`L3@P0:`), its lines broken and paged as the proxy's PDF of the text below sets them.
 - **The proxy** hands a client a PDF made from the text, since a client opens a PDF with its own reader: the text's lines in one typeface on US Letter pages, 60 to 100 to a page. A line over 150 characters goes on over the next lines, broken at a space. It holds the text, never the look of a real document, and a character outside Windows-1252 is written as `?`.
 
 A `text/plain` page is served as it is under that content type, to both.
