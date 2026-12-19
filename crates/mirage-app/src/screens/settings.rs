@@ -900,14 +900,13 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
         None,
         switch(k, f.start_on_open, "Start the gateway when Mirage opens", "settings-start-on-open", |s| s.settings.start_on_open = !s.settings.start_on_open),
     );
-    let upstream_note = "Where the gateway forwards requests it doesn't handle. ChatGPT sign-ins go to chatgpt.com unless you set a custom OpenAI URL.";
+    let upstream_note = "Where the gateway forwards requests it doesn't handle.";
     vec![ui::group::section(k, "Ports", None, ports), ui::group::section(k, "Upstream", Some(upstream_note), vec![upstream, openai]), ui::group::section(k, "Startup", None, vec![start])]
 }
 
 /// Where an API key's OpenAI requests go by default, under the row's title, as the Anthropic
 /// row shows its URL: the shell's `OPENAI_BASE_URL` when it names one, else api.openai.com. A
-/// ChatGPT sign-in's go to chatgpt.com whatever the shell says, which the section's note says;
-/// a custom URL shows in its own field and takes every OpenAI request.
+/// ChatGPT sign-in's go to chatgpt.com whatever the shell says; a custom URL shows in its own field and takes every OpenAI request.
 fn openai_upstream_detail(f: &SettingsScreen) -> Option<String> {
     (!f.openai_upstream_custom).then(|| f.shell_openai_upstream.clone().unwrap_or_else(|| OPENAI_API_URL.into()))
 }
