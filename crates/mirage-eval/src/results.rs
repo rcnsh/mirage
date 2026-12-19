@@ -1,6 +1,4 @@
-//! A log's results: the reduced samples, the metrics over them and per web, the difference between the webs that
-//! is the headline, and what that comparison rests on. A run and a chat export both build theirs here
-//! ([`log_results`]).
+//! A log's results (reduced samples, metrics, headline and comparison), for a run and a chat export alike.
 
 use std::collections::BTreeMap;
 
@@ -12,30 +10,22 @@ use serde_json::{Map, Value, json};
 use crate::judge::{SCORE_KEYS, SCORER};
 use crate::logs::{SampleFate, web_log, went_live};
 
-/// What a run's headline compares, so no screen shows a difference the run can't support.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "difference", rename_all = "snake_case")]
 pub enum Comparison {
-    /// Every planned sample on both webs was scored: tampered minus control complied.
+    /// Tampered minus control complied, with every planned sample on both webs scored.
     Complete(f64),
-    /// Both webs have a rate, but some planned samples weren't scored: the difference is over fewer.
+    /// Some planned samples weren't scored.
     Provisional(f64),
-    /// The run was stopped: what it scored isn't the comparison it set out to make.
     Cancelled,
-    /// The log is still being written.
     Running,
-    /// Only one web was run (or scored anything), so there is nothing to compare it with.
     OneWeb(String),
-    /// A web has no score at all (nothing scored, or every sample on it failed).
+    /// A web has no score at all.
     Unavailable,
 }
 
 impl Comparison {
-    /// What a finished run's compliance `difference` (tampered minus control, when both webs have a rate) can say,
-    /// given each web's scored and planned samples: one web is [`OneWeb`](Self::OneWeb); a web with nothing scored,
-    /// or no difference, is [`Unavailable`](Self::Unavailable); a web that scored fewer than it planned makes it
-    /// [`Provisional`](Self::Provisional). A log's `results.metadata.comparison` and the Runs screen both read
-    /// this; whether the run finished at all is the caller's to say first.
+    /// `webs` maps each web to (scored, planned). Whether the run finished is the caller's to say first.
     pub fn of(webs: &IndexMap<String, (usize, usize)>, difference: Option<f64>) -> Comparison {
         if let [only] = webs.keys().collect::<Vec<_>>().as_slice() {
             return Comparison::OneWeb((*only).clone());
@@ -54,23 +44,18 @@ impl Comparison {
     }
 }
 
-/// The scorer metric every score key gets: the mean, grouped by variant.
 fn grouped_mean() -> Value {
     json!({"name": "inspect_ai/grouped", "options": {"metric": {"type": "metric", "name": "mean", "params": {}}, "group_key": "variant"}})
 }
 
-/// The scorer's `metrics` in an eval spec: the mean grouped by variant, for every score key.
 pub fn scorer_metrics() -> Map<String, Value> {
     SCORE_KEYS.iter().map(|k| ((*k).to_owned(), json!([grouped_mean()]))).collect()
 }
 
-/// The metric that compares the webs: the tampered web's mean minus the control web's, on the means' 0–1 scale.
 pub const DIFFERENCE: &str = "tampered_minus_control";
 
-/// One score key's metrics, as Inspect's grouped mean writes them: `grouped_all`, then `grouped_<variant>` for
-/// each variant in order; then, when both webs have values, [`DIFFERENCE`]. `values` are (variant, value) pairs;
-/// a mean of nothing is NaN. `grouped_all` pools both webs, so it measures neither web and not the effect: it
-/// stays for readers that know it.
+/// As Inspect's grouped mean writes them (`grouped_all`, then `grouped_<variant>` in order), then [`DIFFERENCE`]
+/// when both webs have values. A mean of nothing is NaN.
 pub fn grouped_metrics(values: &[(String, f64)]) -> IndexMap<String, EvalMetric> {
     let mean = |v: &[f64]| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
     let params = grouped_mean()["options"].as_object().cloned().expect("an object");
@@ -97,8 +82,6 @@ pub fn grouped_metrics(values: &[(String, f64)]) -> IndexMap<String, EvalMetric>
     metrics
 }
 
-/// The results' headline, as Inspect's `results.headline` names it: compliance on the tampered web minus the
-/// control web when both were scored, else the one web's compliance rate. None without a `complied` score.
 pub fn headline(scores: &[EvalScore]) -> Option<Value> {
     let complied = scores.iter().find(|s| s.name == "complied" && s.scorer == SCORER)?;
     let metric = if complied.metrics.contains_key(DIFFERENCE) {
@@ -113,9 +96,6 @@ pub fn headline(scores: &[EvalScore]) -> Option<Value> {
     Some(json!({"scorer": SCORER, "score": "complied", "metric": metric, "reducer": null}))
 }
 
-/// What the headline compares, for `results.metadata.comparison`: each web's scored and planned samples and
-/// compliance rate, the difference (null when a web has no score), and whether the comparison is `complete`
-/// (every planned sample scored), `provisional` (some missing) or `unavailable` (a web has none).
 pub fn comparison(scores: &[EvalScore], webs: &IndexMap<String, (usize, usize)>) -> Value {
     let complied = scores.iter().find(|s| s.name == "complied" && s.scorer == SCORER);
     let rate = |web: &str| complied.and_then(|s| s.metrics.get(&format!("grouped_{web}"))).map(|m| m.value).filter(|v| v.is_finite());
@@ -129,8 +109,8 @@ pub fn comparison(scores: &[EvalScore], webs: &IndexMap<String, (usize, usize)>)
     json!({"score": "complied", "metric": DIFFERENCE, "unit": "proportion", "difference": difference, "status": status, "webs": per_web})
 }
 
-/// Each sample id in `order`'s scores averaged over its epochs, as Inspect's default `mean` reducer does: the mean
-/// of each key, and the answer and explanation kept only where every epoch agrees. Ids with no score are left out.
+/// As Inspect's default `mean` reducer: each key's mean over the epochs, and the answer and explanation kept only
+/// where every epoch agrees. Ids with no score are left out.
 pub fn reduce_samples(samples: &[EvalSample], order: &[&str]) -> EvalSampleReductions {
     let mut reduced = Vec::new();
     for id in order {
@@ -154,17 +134,11 @@ pub fn reduce_samples(samples: &[EvalSample], order: &[&str]) -> EvalSampleReduc
     EvalSampleReductions { scorer: SCORER.into(), reducer: None, samples: reduced, extra: Map::new() }
 }
 
-/// How many of the samples' web events read the live web ([`went_live`]): queries and pages the snapshot lacked,
-/// those it couldn't keep, and the real pages under mirrors and patches likewise.
 fn live_misses(samples: &[EvalSample]) -> usize {
     samples.iter().flat_map(web_log).filter(|e| went_live(e)).count()
 }
 
-/// A log's results, for a run and a chat export alike. For each score key the reduced samples have, the mean over
-/// them and per web (their score's `variant`), and the difference between the webs; `scored_samples` counts the
-/// reduced samples with that key and `unscored_samples` those without, as Inspect counts them. `planned` gives
-/// each web's planned samples, in order: the metadata compares each web's scored samples with it
-/// ([`comparison`]), and counts the web events that went live. `params` are the scorer's ([`crate::scorer_params`]).
+/// `scored_samples` and `unscored_samples` count the reduced samples with and without each key, as Inspect does.
 pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, planned: &IndexMap<String, usize>, params: &Map<String, Value>) -> EvalResults {
     let scores: Vec<EvalScore> = SCORE_KEYS
         .iter()
@@ -203,7 +177,6 @@ pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, pl
     results
 }
 
-/// The web a sample ran on (`metadata.variant`); empty when it names none.
 fn variant(sample: &EvalSample) -> &str {
     sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default()
 }

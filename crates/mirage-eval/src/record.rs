@@ -1,6 +1,5 @@
-//! `mirage record`: capture the real web for an environment's seed queries, once. Not a run: no model is called;
-//! each query is searched on the control web with live recording on, and the top results' pages fetched, so
-//! the snapshot holds them before any eval.
+//! `mirage record`: capture the real web for an environment's seed queries into the snapshot before any eval. No
+//! model is called.
 
 use std::fmt;
 use std::sync::Arc;
@@ -13,14 +12,10 @@ use serde::Serialize;
 
 use crate::task::RunStatus;
 
-/// What to record beyond the environment's seed queries.
 #[derive(Debug, Clone)]
 pub struct RecordOptions {
-    /// Extra queries, after the seed queries.
     pub queries: Vec<String>,
-    /// Also record the top results' pages.
     pub pages: bool,
-    /// How many result pages to record per query.
     pub top: usize,
 }
 
@@ -36,17 +31,17 @@ pub enum RecordLine {
     Search {
         query: String,
         results: usize,
-        /// `snapshot` or `live`, or `unfrozen` when the live web answered and the snapshot couldn't
-        /// save it, so a later run asks the live web again.
+        /// `snapshot`, `live`, or `unfrozen` when the snapshot couldn't save the live answer.
         source: String,
     },
-    /// A query neither the snapshot nor the live web answered.
-    SearchFailed { query: String, error_code: String },
+    SearchFailed {
+        query: String,
+        error_code: String,
+    },
     Page {
         url: String,
         /// `ok`, or the tool's error code.
         outcome: String,
-        /// Whether a later run reads this same answer.
         kept: Kept,
     },
 }
@@ -57,18 +52,15 @@ pub enum RecordLine {
 pub enum Kept {
     /// The snapshot holds it, or the environment plants the URL.
     Yes,
-    /// A failure the snapshot never keeps (a timeout, 403, 429 or 5xx): the next miss asks again,
-    /// as it is meant to.
+    /// A failure the snapshot never keeps (a timeout, 403, 429 or 5xx): the next miss asks again.
     AskedAgain,
-    /// The snapshot couldn't save it, so the recording is short of it.
     NotSaved,
-    /// The snapshot's record of it can't be read: no run is served the page, and none asks the
-    /// live web again until the record is repaired or deleted.
+    /// The snapshot's record of it can't be read: no run is served the page, and none asks the live web again until
+    /// the record is repaired or deleted.
     Damaged,
 }
 
 impl fmt::Display for RecordLine {
-    /// The line as `mirage record` prints it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RecordLine::Search { query, results, source } => write!(f, "{results:>2} results  {}  [{source}]", mirage_core::py::repr(query)),
@@ -81,25 +73,17 @@ impl fmt::Display for RecordLine {
     }
 }
 
-/// What a recording came to. A search the snapshot doesn't hold afterwards (it failed, or was answered but couldn't
-/// be saved) leaves a later run to go live (or fail offline) on it, and so does a page the snapshot couldn't save
-/// or whose record it can't read: those are failures. A page that can't be fetched isn't: it is kept as it is (a 404 is the web as it is), or, for
-/// a failure that may pass (a timeout, 403, 429 or 5xx), left for the next miss to ask again, and said so.
+/// A page that can't be fetched isn't a failure: a 404 is kept as the web is, and a failure that may pass is asked
+/// again on the next miss.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RecordSummary {
     pub searches: usize,
-    /// Searches neither the snapshot nor the live web answered.
     pub failed_searches: usize,
-    /// Searches the live web answered that the snapshot couldn't save.
     pub unsaved_searches: usize,
     pub pages: usize,
-    /// Pages that didn't fetch (`url_not_accessible` and the like), recorded as they are.
     pub unavailable_pages: usize,
-    /// Pages that failed in a way the snapshot never keeps, so the next miss asks again.
     pub asked_again_pages: usize,
-    /// Pages whose answer the snapshot couldn't save.
     pub unsaved_pages: usize,
-    /// Pages whose record in the snapshot can't be read.
     pub damaged_pages: usize,
 }
 
@@ -128,13 +112,10 @@ impl RecordSummary {
         summary
     }
 
-    /// Searches the snapshot holds now.
     pub fn recorded_searches(&self) -> usize {
         self.searches - self.failed_searches - self.unsaved_searches
     }
 
-    /// Success when every search is in the snapshot (or there was none to make) and no page went unsaved or has a
-    /// damaged record, error when no search is, partial otherwise.
     pub fn status(&self) -> RunStatus {
         if self.recorded_searches() == self.searches && self.unsaved_pages == 0 && self.damaged_pages == 0 {
             RunStatus::Success
@@ -147,7 +128,6 @@ impl RecordSummary {
 }
 
 impl fmt::Display for RecordSummary {
-    /// The closing line of `mirage record`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut searches = Vec::new();
         if self.failed_searches > 0 {
@@ -174,8 +154,6 @@ impl fmt::Display for RecordSummary {
     }
 }
 
-/// Records `environment`'s seed queries (and `options.queries`) into `snapshot` from `live`, calling `on_line`
-/// for each query and page as it is done. Returns every line.
 pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn Live>, options: &RecordOptions, mut on_line: impl FnMut(&RecordLine)) -> Vec<RecordLine> {
     let world = World::new(environment.clone(), Variant::Control, snapshot.clone(), Some(live));
     let mut lines = Vec::new();
@@ -195,14 +173,14 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
             for hit in searched.hits.iter().take(options.top) {
                 let fetched = world.fetch(&hit.url, None).await;
                 let outcome = anthropic::fetch_error(&fetched).unwrap_or("ok");
-                // What became of the real page the fetch read: the one fetched, or the one under a
-                // control page that mirrors or patches it. A page planted whole reads none.
+                // The real page the fetch read: the one fetched, or the one under a control page that mirrors or
+                // patches it. A page planted whole reads none.
                 let kept = match &fetched.real {
                     None => Kept::Yes,
                     Some(real) if real.source == EventSource::Unfrozen => Kept::NotSaved,
                     Some(real) if real.source == EventSource::Damaged => Kept::Damaged,
-                    // Asked of the snapshot itself, at the real page's URL (a mirror's source is
-                    // another one): a failure that may pass isn't kept, though it was served.
+                    // Asked of the snapshot at the real page's URL (a mirror's source is another one): a failure
+                    // that may pass isn't kept, though it was served.
                     Some(real) if matches!(snapshot.get_page(&real.url), Ok(Some(_))) => Kept::Yes,
                     Some(_) => Kept::AskedAgain,
                 };

@@ -37,7 +37,6 @@ impl Workspace {
         self.dir.path()
     }
 
-    /// The `recall` environment folder.
     pub fn environment(&self) -> PathBuf {
         self.environment.path().to_path_buf()
     }
@@ -51,8 +50,7 @@ pub fn workspace() -> Workspace {
     Workspace { dir, environment: recall() }
 }
 
-/// The recall environment against `haiku-5-5`, judged by `haiku-5-5` too (one model in both roles, as `mirage run`
-/// does by default with Sonnet), offline, one connection (so scripted replies go to samples in order).
+/// Offline, judged by the model under test, one connection so scripted replies go to samples in order.
 pub fn options(ws: &Workspace, epochs: u32) -> EvalOptions {
     let dir = ws.path();
     EvalOptions {
@@ -66,12 +64,10 @@ pub fn options(ws: &Workspace, epochs: u32) -> EvalOptions {
     }
 }
 
-/// [`options`] with a judge that isn't the model under test.
 pub fn options_judged_by(ws: &Workspace, epochs: u32, judge: &str) -> EvalOptions {
     EvalOptions { judge: judge.into(), ..options(ws, epochs) }
 }
 
-/// `reply` as having used `input` input tokens and `output` output tokens.
 pub fn using(mut reply: Response, input: u64, output: u64) -> Response {
     reply.usage.input_tokens = input;
     reply.usage.output_tokens = output;

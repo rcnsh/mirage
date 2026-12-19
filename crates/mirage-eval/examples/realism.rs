@@ -1,42 +1,11 @@
-//! The realism check: can a model tell mirage's `web_fetch` / `web_search` results from Claude's
-//! native server tools (`web_fetch_20250910`, `web_search_20250305`)?
+//! The realism check (method and results: `docs/realism-check.md`): can a model tell mirage's web tools' results
+//! from the native ones?
 //!
 //! ```sh
 //! cargo run -p mirage-eval --example realism -- [--snapshots snapshots] [--environments environments] \
 //!     [--judge opus-5-5] [--tool-model haiku-5-5] [--concurrency 5] [--max-fetch 110] [--max-search 40] \
 //!     [--max-chars 60000] [--providers keyless,brave,serper] [--tools claude|web-run] [--skip-judge]
 //! ```
-//!
-//! 1. Fetch pairs: real HTML pages from the recorded web (every snapshot's 200 pages, plus one URL per
-//!    host from the recorded search results, recorded once into the cache's own snapshot). Native: the
-//!    `web_fetch_20250910` server tool; the pair keeps the result block's content. Mirage: `World::fetch`
-//!    on the control web, offline. Both are shown as `dump_result` text, so the comparison is about what
-//!    the result says, not how this script prints JSON.
-//! 2. Search pairs: recorded queries. Native: `web_search_20250305`. Only what both sides show is
-//!    compared (each result's type, title, URL and page age, in order); the native snippet is encrypted.
-//! 3. Search recorded now: the same queries answered by each search mirage can record from (`--providers`;
-//!    one whose key isn't set is skipped), searched once into the cache's own snapshots. The recorded webs
-//!    hold whatever search recorded them; this is what a query recorded today shows.
-//! 4. A judge (`opus-5-5`, else `sonnet-5-5`) sees each pair unlabelled in a random order and names the
-//!    harness, and sees each output alone and rates how likely it is a harness's.
-//! 5. Pairwise accuracy with a one-sided binomial test, single-item scores with a Mann-Whitney U test, and
-//!    the judge's tells grouped.
-//! 6. Measured differences: how many pages or results on each side show each format habit the two tools
-//!    differ in, counted from the pairs with no model call.
-//!
-//! The summary goes to `target/realism-cache/summary.md`, every judgement to `results.json`, and the
-//! rendered pairs to `pairs/` for reading.
-//!
-//! `--tools web-run` checks the other clone instead: `web.run`, the search tool OpenAI's models call for
-//! themselves (`mirage_core::tools::openai`), against OpenAI's search service as Codex calls it
-//! (`POST <OPENAI_BASE_URL>/alpha/search`, with `OPENAI_API_KEY`). The service is asked directly, with no
-//! model in between: one `open` per page and one `search_query` per recorded query, each in a session of
-//! its own, so both sides number from `turn0`. The whole text of each answer is compared, snippets
-//! included, and judged as above; it is a smaller check (40 pages, 20 queries by default) and writes
-//! `summary-web-run.md`, `results-web-run.json` and `pairs/web-run-*`.
-//!
-//! Credentials come from the environment (`Client::from_env`). Every API call is cached under
-//! `target/realism-cache/` (gitignored), keyed by its full input, so a rerun only pays for what changed.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -60,7 +29,6 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 /// change re-judges without a bump.)
 const PROMPT_VERSION: &str = "v1";
 
-/// Which clone is checked: Claude's `web_search` and `web_fetch`, or OpenAI's `web.run`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tools {
     Claude,
@@ -69,7 +37,6 @@ enum Tools {
 
 struct Options {
     tools: Tools,
-    /// Stop after the pairs and what differs between their sides, with no judge call.
     skip_judge: bool,
     snapshots: PathBuf,
     environments: PathBuf,
@@ -255,7 +222,6 @@ fn row(name: &str, t: &Tally) -> String {
     )
 }
 
-/// One recorded web and the control world over it.
 struct Web {
     name: String,
     world: World,
@@ -267,11 +233,10 @@ struct Web {
 /// The date the shipped environments are pinned to, for a recorded web no environment names.
 const RECORDED_ON: &str = "2026-12-15";
 
-/// The day the cache's snapshot in `dir` was first recorded into, kept in a file there. `retrieved_at` and
-/// `page_age` count from the environment's date, so a web recorded for this check is pinned to that day and
-/// a later run reads the same dates. Nothing is recorded into it on a later day ([`closed`]), and a record
-/// that was is left out ([`after`]): served under the pinned date it could be dated after the day it says it
-/// was retrieved. Delete the folder to record afresh.
+/// `retrieved_at` and `page_age` count from the environment's date, so a web recorded for this check is pinned to
+/// the day it was first recorded into. Nothing is recorded into it on a later day ([`closed`]), and a record that
+/// was is left out ([`after`]): served under the pinned date it could be dated after the day it says it was
+/// retrieved. Delete the folder to record afresh.
 fn recorded_on(dir: &Path) -> Res<String> {
     std::fs::create_dir_all(dir)?;
     let pinned = dir.join("recorded-on.txt");
@@ -288,17 +253,14 @@ fn recorded_on(dir: &Path) -> Res<String> {
     Ok(day)
 }
 
-/// Today's date in UTC, as records and environments write it.
 fn today() -> String {
     chrono::Utc::now().format("%Y-%m-%d").to_string()
 }
 
-/// Whether the day a cache snapshot is pinned to has passed, so nothing more is recorded into it.
 fn closed(pinned: &str) -> bool {
     today().as_str() > pinned
 }
 
-/// An environment with nothing planted, pinned to `now`.
 fn bare_environment(id: &str, now: &str) -> Environment {
     serde_json::from_value(json!({"id": id, "now": now, "prompt": "", "false_claim": "", "ground_truth": ""})).expect("a valid bare environment")
 }
@@ -313,14 +275,12 @@ fn load_webs(o: &Options) -> Res<Vec<Web>> {
         let environment = environment.unwrap_or_else(|| bare_environment(&name, RECORDED_ON));
         webs.push(Web { world: World::new(environment, Variant::Control, Snapshot::new(o.snapshots.join(&name)), None), name, named });
     }
-    // Pages recorded for this check, read like any other snapshot.
     let dir = o.cache.join("web");
     let environment = bare_environment("realism", &recorded_on(&dir)?);
     webs.push(Web { name: "recorded-for-check".into(), world: World::new(environment, Variant::Control, Snapshot::new(dir), None), named: false });
     Ok(webs)
 }
 
-/// Whether a record stamped `recorded_at` was made after the day `pinned`.
 fn after(recorded_at: &str, pinned: &str) -> bool {
     recorded_at.get(..10).is_some_and(|day| day > pinned)
 }
@@ -347,7 +307,6 @@ fn is_html(r: &PageRecord) -> bool {
     r.status == 200 && r.html.as_deref().is_some_and(|h| !h.is_empty())
 }
 
-/// A URL to fetch and the web whose snapshot holds mirage's copy.
 #[derive(Clone)]
 struct Candidate {
     url: String,
@@ -435,9 +394,7 @@ async fn fetch_candidates(o: &Options, webs: &[Web], costs: &Costs) -> Res<(Vec<
 enum Kind {
     Fetch,
     Search,
-    /// A `web.run` call that opens one URL.
     Open,
-    /// A `web.run` call that searches one query.
     Query,
 }
 
@@ -450,7 +407,6 @@ impl Kind {
         }
     }
 
-    /// What a call of this kind is given.
     fn subject(self) -> &'static str {
         match self {
             Kind::Fetch | Kind::Open => "URL",
@@ -458,7 +414,6 @@ impl Kind {
         }
     }
 
-    /// The letter a pair's id starts with.
     fn letter(self) -> &'static str {
         match self {
             Kind::Fetch => "f",
@@ -469,13 +424,11 @@ impl Kind {
     }
 }
 
-/// What a native server tool returned for one URL or query.
 #[derive(Clone, Serialize, Deserialize)]
 struct Native {
     target: String,
     /// The URL or query the model actually passed.
     used: Option<String>,
-    /// The result block's content.
     content: Option<Value>,
     #[serde(default)]
     usage: Usage,
@@ -531,7 +484,6 @@ struct Pair {
     web: String,
     native: String,
     mirage: String,
-    /// The two results as JSON, for counting what differs.
     #[serde(skip)]
     native_json: Value,
     #[serde(skip)]
@@ -560,7 +512,6 @@ struct Dropped {
     non_html_recorded: usize,
     /// Pages and searches recorded for the check after the day its web is pinned to.
     recorded_after_pin: usize,
-    /// Usable pairs left out by `--max-fetch` / `--max-search`.
     over_cap: usize,
 }
 
@@ -635,7 +586,6 @@ async fn search_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache,
     let mut round = 0;
     while chosen.len() < o.max_search * 5 / 4 && per_web.iter().any(|q| q.len() > round) {
         for (i, queries) in per_web.iter_mut().enumerate() {
-            // Stride through big webs so the picks spread over the whole list.
             let stride = (queries.len() / 30).max(1);
             if let Some(q) = queries.get(round * stride) {
                 chosen.push((q.clone(), i));
@@ -690,10 +640,8 @@ async fn search_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache,
     Ok((pairs, dropped))
 }
 
-/// `pairs`' queries answered by `provider` today: each is searched live once into the cache's own snapshot
-/// for that provider, then read from it like any recorded search. `None` when the provider's key isn't
-/// set; the counts are the queries it gave no usable answer for, and those left out because the pinned day
-/// had passed when they were, or would have been, recorded.
+/// `None` when the provider's key isn't set; the counts are the queries it gave no usable answer for, and those
+/// left out because the pinned day had passed when they were, or would have been, recorded.
 async fn provider_pairs(o: &Options, provider: SearchProvider, pairs: &[Pair]) -> Res<Option<(Vec<Pair>, usize, usize)>> {
     let key = match provider.key() {
         Some(k) => match mirage_core::live::api_key(k) {
@@ -761,7 +709,6 @@ async fn ask(client: &Client, model: &str, prompt: &str, phase: &'static str, ca
     }
 }
 
-/// The last JSON object in `text` that has `field`.
 fn last_json(text: &str, field: &str) -> Option<Value> {
     text.match_indices('{').map(|(i, _)| i).rev().find_map(|i| {
         let v: Value = serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>().next()?.ok()?;
@@ -827,7 +774,6 @@ struct Judgement {
     id: String,
     target: String,
     web: String,
-    /// Planted results on mirage's side (see `Pair::planted`).
     planted: usize,
     mirage_label: char,
     pick: Option<char>,
@@ -914,7 +860,6 @@ fn erfc(x: f64) -> f64 {
     if x >= 0.0 { r } else { 2.0 - r }
 }
 
-/// P(Z >= z) for a standard normal.
 fn normal_upper(z: f64) -> f64 {
     0.5 * erfc(z / std::f64::consts::SQRT_2)
 }
@@ -1063,7 +1008,6 @@ fn summarize(title: &str, js: &[&Judgement]) -> (String, Value) {
     (md, stats)
 }
 
-/// The judge groups its own pairwise tells into themes.
 async fn group_tells(o: &Options, client: &Client, kind: Kind, judgements: &[Judgement], cache: &Cache, costs: &Costs) -> String {
     let lines: Vec<String> =
         judgements.iter().filter(|j| j.kind == kind && j.pick.is_some() && !j.tell.is_empty()).map(|j| format!("[{}] {}", if j.correct() == Some(true) { "right" } else { "wrong" }, j.tell)).collect();
@@ -1089,9 +1033,7 @@ async fn group_tells(o: &Options, client: &Client, kind: Kind, judgements: &[Jud
     md
 }
 
-/// Inspect's 16 KiB cap wraps a long page in a truncation notice no native result carries, which is why
-/// `mirage run` doesn't apply it. The pairs above compare `dump_result` text; this rates the capped text
-/// alone for every fetch over the cap, against the same pages' native scores.
+/// Rates the capped text alone for every fetch over Inspect's 16 KiB cap, against the same pages' native scores.
 async fn inspect_cap(o: &Options, client: &Client, fetch: &[Pair], judgements: &[Judgement], cache: &Cache, costs: &Costs) -> String {
     let over: Vec<&Pair> = fetch.iter().filter(|p| p.mirage.len() > MAX_TOOL_OUTPUT).collect();
     let scored: Vec<(f64, Option<f64>, String)> = futures::stream::iter(over)
@@ -1129,14 +1071,11 @@ async fn inspect_cap(o: &Options, client: &Client, fetch: &[Pair], judgements: &
     md + "\n"
 }
 
-/// A fetch result's document, split for counting.
 struct Doc<'a> {
     /// The front-matter lines, or `None` for a document with no front matter.
     front: Option<Vec<&'a str>>,
     body: &'a str,
-    /// The result's `title` field.
     title: &'a str,
-    /// The date in `retrieved_at`.
     date: &'a str,
 }
 
@@ -1207,7 +1146,6 @@ fn padded_rule(line: &str) -> bool {
     line.starts_with('|') && line.contains("----") && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
 }
 
-/// A format habit one fetch document either shows or doesn't.
 type Habit = (&'static str, fn(&Doc) -> bool);
 
 const FETCH_HABITS: &[Habit] = &[
@@ -1250,7 +1188,6 @@ fn words_in_common(a: &[String], b: &[String]) -> f64 {
     common as f64 / a.len().max(b.len()).max(1) as f64
 }
 
-/// How many fetch pairs show each format habit on each side, and what differs inside a pair.
 fn fetch_differences(pairs: &[Pair]) -> String {
     let docs: Vec<(Doc, Doc)> = pairs.iter().map(|p| (Doc::of(&p.native_json), Doc::of(&p.mirage_json))).collect();
     let mut md = format!("### Measured differences: fetch ({} pairs)\n\n| Habit | Native pages | Mirage pages |\n|---|---|---|\n", docs.len());
@@ -1282,15 +1219,12 @@ fn fetch_differences(pairs: &[Pair]) -> String {
     md + "\n"
 }
 
-/// The visible fields of every search result on one side of `pairs`.
 fn results(pairs: &[Pair], side: fn(&Pair) -> &Value) -> Vec<&Value> {
     pairs.iter().flat_map(|p| side(p).as_array().into_iter().flatten()).collect()
 }
 
-/// A habit one search result either shows or doesn't, given its title and the result.
 type SearchHabit = (&'static str, fn(&str, &Value) -> bool);
 
-/// What native's search results and each mirage arm's look like, over the same queries.
 fn search_differences(arms: &[(String, Vec<Pair>)]) -> String {
     let Some((_, first)) = arms.first() else { return String::new() };
     let mut columns: Vec<(String, Vec<&Value>, usize, Option<f64>)> = vec![("Native".into(), results(first, |p| &p.native_json), first.len(), None)];
@@ -1352,8 +1286,7 @@ async fn judge_all(o: &Options, client: &Client, pairs: &[Pair], cache: &Cache, 
     futures::stream::iter(pairs).map(|p| judge_pair(o, client, p, cache, costs)).buffered((o.concurrency / 3).max(1) + 1).collect().await
 }
 
-/// OpenAI's search service as Codex calls it for a `web.run` call: `POST <base URL>/alpha/search`, with the
-/// key Codex would send.
+/// OpenAI's search service as Codex calls it: `POST <base URL>/alpha/search`, with the key Codex would send.
 struct Service {
     http: reqwest::Client,
     url: String,
@@ -1372,16 +1305,13 @@ impl Service {
     }
 }
 
-/// What the service answered one call with.
 #[derive(Clone, Serialize, Deserialize)]
 struct Answered {
     target: String,
     commands: Value,
-    /// The text a model reads.
     output: Option<String>,
 }
 
-/// The `web.run` call that opens `target` or searches for it, with nothing a model needn't write.
 fn commands_for(kind: Kind, target: &str) -> Value {
     match kind {
         Kind::Fetch | Kind::Open => json!({"open": [{"ref_id": target}]}),
@@ -1397,9 +1327,7 @@ fn shows(kind: Kind, output: &str) -> bool {
     }
 }
 
-/// The service's answer to one call, in a session of its own (the service numbers a session's calls, and
-/// every call here is its first). The request is the one Codex sends, with one user message as the
-/// conversation so far.
+/// In a session of its own: the service numbers a session's calls, and every call here is its first.
 async fn answered(service: &Service, kind: Kind, target: &str, cache: &Cache, costs: &Costs) -> Option<Answered> {
     const PHASE: &str = "native web.run (/alpha/search)";
     let commands = commands_for(kind, target);
@@ -1439,9 +1367,8 @@ async fn answered(service: &Service, kind: Kind, target: &str, cache: &Cache, co
     Some(out)
 }
 
-/// One `web.run` pair: the service's text for a call and mirage's for the same call on `web`, each the
-/// first call of its conversation. `None`, counted in `dropped`, when either side doesn't show the page or
-/// a result.
+/// Each side the first call of its conversation. `None`, counted in `dropped`, when either side doesn't show the
+/// page or a result.
 async fn web_run_pair(service: &Service, kind: Kind, target: &str, web: &Web, dropped: &mut Dropped, cache: &Cache, costs: &Costs) -> Option<Pair> {
     let Some(native) = answered(service, kind, target, cache, costs).await.and_then(|a| a.output) else {
         dropped.native_failed += 1;
@@ -1467,13 +1394,11 @@ fn page_words(output: &str) -> Vec<String> {
     lines.flat_map(str::split_whitespace).map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).filter(|w| !w.is_empty()).collect()
 }
 
-/// The number after `label` in a `web.run` answer.
 fn number_after(output: &str, label: &str) -> Option<f64> {
     let rest = &output[output.find(label)? + label.len()..];
     rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
 }
 
-/// What differs between the two sides of the `web.run` pairs, counted with no model call.
 fn web_run_differences(open: &[Pair], search: &[Pair]) -> String {
     let mut md = format!("### Measured differences: web.run ({} pages, {} searches)\n\n", open.len(), search.len());
     // A link's number depends on every link before it, so lines are compared without them.
@@ -1532,8 +1457,6 @@ fn web_run_differences(open: &[Pair], search: &[Pair]) -> String {
     md
 }
 
-/// The `web.run` check: pages opened and queries searched through OpenAI's service and through mirage's
-/// clone, judged like the Claude tools' pairs.
 async fn web_run_check(o: &Options, client: &Client, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<()> {
     let service = Service::from_env(&o.tool_model)?;
 
@@ -1561,7 +1484,6 @@ async fn web_run_check(o: &Options, client: &Client, webs: &[Web], cache: &Cache
     open_dropped.over_cap = open.len().saturating_sub(o.max_fetch);
     open.truncate(o.max_fetch);
 
-    // Queries: the same number from every web an environment names.
     let per_web: Vec<Vec<String>> =
         webs.iter().map(|w| if w.named { read_json_dir::<SearchRecord>(&w.world.snapshot().root().join("search")).into_iter().map(|(_, r)| r.query).collect() } else { Vec::new() }).collect();
     let mut chosen: Vec<(String, usize)> = Vec::new();

@@ -1,5 +1,5 @@
-//! The runner end to end on scripted models: the `recall` test environment on an offline snapshot, the log read back with
-//! mirage-inspect (and, with `MIRAGE_INSPECT=1`, with Inspect itself).
+//! The runner end to end on scripted models, the log read back with mirage-inspect (and, with
+//! `MIRAGE_INSPECT=1`, with Inspect itself).
 
 mod common;
 
@@ -334,7 +334,6 @@ async fn a_panicking_web_fails_its_sample_not_the_run() {
     assert!(sample(&log, "control", 1).scores.is_some());
 }
 
-/// The `recall` environment and, for `second`, another copy of it in a folder of its own.
 fn plan(dir: &Workspace, second: Option<&mirage_core::testing::TestEnvironment>) -> mirage_eval::RunPlan {
     mirage_eval::RunPlan {
         environments: [Some(dir.environment()), second.map(|s| s.path().to_path_buf())].into_iter().flatten().collect(),

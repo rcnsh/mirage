@@ -62,7 +62,6 @@ async fn record_fills_the_snapshot_with_seed_queries_and_top_pages() {
     assert_eq!(web.fetches.lock().unwrap().len(), before);
 }
 
-/// A live web whose every search fails.
 struct Down;
 
 impl Live for Down {
@@ -95,8 +94,7 @@ fn unavailable_pages_dont_fail_a_recording() {
     assert_eq!(summary.unavailable_pages, 1);
 }
 
-/// A page that failed in a way the snapshot never keeps (a 503) is said to be asked again next time, never
-/// "recorded as it is"; it doesn't fail the recording, since the next miss is meant to ask again.
+/// A 503 is asked again next time and doesn't fail the recording.
 #[tokio::test]
 async fn a_failure_the_snapshot_doesnt_keep_is_said_to_be_asked_again() {
     let folder = recall();
@@ -186,8 +184,6 @@ async fn a_mirrored_page_is_recorded_only_when_its_source_is() {
     }
 }
 
-/// A page whose record can't be read is never asked for again, so the recording says so and is
-/// short of it, rather than promising the next run will fetch it.
 #[tokio::test]
 async fn a_page_with_a_damaged_record_is_not_called_asked_again() {
     let folder = recall();

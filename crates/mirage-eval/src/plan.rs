@@ -1,8 +1,5 @@
 //! A run of several environments against several models: what `mirage run` and the app's Run sheet both start.
-//! Each environment runs on every model side by side, the environments one after another, and every log shares one
-//! run id. The plan is checked and its environments prepared (loaded, frozen, checked) before anything is called
-//! or written, so every model reads the same environment, and calls in flight to any one model stay within one
-//! budget across the whole plan.
+//! Each environment runs on every model side by side, the environments one after another, under one run id.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,60 +14,42 @@ use crate::task::{CallBudget, EvalDeps, EvalOptions, Progress, ProgressFn, RunCo
 
 #[derive(Debug, Clone)]
 pub struct RunPlan {
-    /// Environment folders, run in order, each once.
     pub environments: Vec<PathBuf>,
-    /// Models, run side by side on each environment, each once (`haiku-5-5` and `anthropic/claude-haiku-5-5` are
-    /// one), from any provider mirage calls (`gpt-6-luna`).
+    /// Each once: `haiku-5-5` and `anthropic/claude-haiku-5-5` are one.
     pub models: Vec<String>,
-    /// The webs to run, in order, each once.
     pub variants: Vec<Variant>,
     pub judge: String,
-    /// Runs per variant.
+    /// Per variant.
     pub epochs: u32,
     pub snapshot_dir: PathBuf,
     pub log_dir: PathBuf,
-    /// Whether what the snapshot lacks is recorded from the real web (the live web itself is
-    /// [`EvalDeps::live`]).
+    /// Record what the snapshot lacks from [`EvalDeps::live`].
     pub live: bool,
-    /// Samples running at once per run, and model calls in flight per model across the whole plan (a judge that
-    /// judges every model, or is one of them, included).
     pub max_connections: usize,
 }
 
-/// What became of one environment on one model.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunOutcome {
-    /// The environment folder, as the plan names it.
     pub environment: PathBuf,
-    /// The model, as the plan names it.
     pub model: String,
     pub status: RunStatus,
     pub counts: RunCounts,
-    /// The log, when the run got as far as writing one.
     pub path: Option<PathBuf>,
-    /// Why the run couldn't start or finish, or the log's error.
     pub error: Option<String>,
 }
 
 #[derive(Debug, Default)]
 pub struct PlanOutcome {
-    /// Each environment on each model that started, in plan order.
     pub runs: Vec<RunOutcome>,
-    /// Every log written, finished or cancelled.
     pub logs: Vec<EvalLog>,
-    /// Where each of `logs` was written, in the same order.
     pub paths: Vec<PathBuf>,
-    /// Whether the plan fell short: it was refused, a run couldn't start, or a planned sample wasn't scored
-    /// ([`status`](Self::status) says which). Each problem was reported as a line.
+    /// Refused, a run couldn't start, or a planned sample wasn't scored.
     pub failed: bool,
     pub cancelled: bool,
-    /// Why the plan was refused before it started.
     pub error: Option<String>,
 }
 
 impl PlanOutcome {
-    /// The plan's status over its runs ([`RunStatus::combined`]): cancelled if it was stopped, success if every
-    /// run scored every sample, error if it was refused or nothing was scored, partial otherwise.
     pub fn status(&self) -> RunStatus {
         if self.cancelled {
             RunStatus::Cancelled
@@ -82,22 +61,16 @@ impl PlanOutcome {
     }
 }
 
-/// A plan's environments, loaded once, frozen and checked: what every model in the plan reads.
 #[derive(Debug, Clone)]
 pub struct PreparedPlan {
-    /// Each of [`RunPlan::environments`], in order.
     pub environments: Vec<(PathBuf, Arc<Environment>)>,
 }
 
 impl RunPlan {
-    /// Why the plan can't run: an empty list, a duplicate, no epochs, a model that can't run or judge, or an
-    /// environment that doesn't load or has problems.
     pub fn check(&self) -> Result<(), String> {
         self.prepare().map(|_| ())
     }
 
-    /// [`check`](Self::check), keeping the environments it loaded: each frozen as it was read, so the plan runs
-    /// on exactly what was checked, whatever happens to the files after.
     pub fn prepare(&self) -> Result<PreparedPlan, String> {
         if self.environments.is_empty() {
             return Err("name at least one environment".into());
@@ -144,16 +117,11 @@ impl RunPlan {
     }
 }
 
-/// Runs `plan` until it finishes or `cancel` fires, handing each progress line (and each problem) to `on_line`. A
-/// plan that can't run is refused before any model call or file, with one line saying why. A cancelled run stops
-/// before the next environment; the logs so far are kept, marked cancelled. The subject and judge are pinned
-/// once for the whole plan ([`EvalDeps::pinned`]).
 pub async fn run_plan(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken, on_line: Arc<dyn Fn(String) + Send + Sync>) -> PlanOutcome {
     run_plan_watched(plan, deps, cancel, on_line, None).await
 }
 
-/// One run's progress within a plan: the environment folder and model as the plan names them, and the event.
-/// `None` is a run that ended without its `Finished` event: it couldn't start, or failed after it did.
+/// `event` is None for a run that ended without its `Finished` event: it couldn't start, or failed after it did.
 #[derive(Debug, Clone, Copy)]
 pub struct PlanProgress<'a> {
     pub environment: &'a Path,
@@ -161,11 +129,8 @@ pub struct PlanProgress<'a> {
     pub event: Option<&'a Progress>,
 }
 
-/// What [`run_plan_watched`] hands every progress event to, a sample starting included.
 pub type PlanWatch = Arc<dyn Fn(PlanProgress<'_>) + Send + Sync>;
 
-/// [`run_plan`], with every run's progress also handed to `watch` as it is, for a caller that shows each run
-/// (its log, its counts so far) and not only the lines.
 pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken, on_line: Arc<dyn Fn(String) + Send + Sync>, watch: Option<PlanWatch>) -> PlanOutcome {
     let mut outcome = PlanOutcome::default();
     let prepared = match plan.prepare() {
@@ -178,7 +143,6 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
         }
     };
     let run_id = mirage_inspect::short_uuid();
-    // One day for every run of the plan that goes through a client.
     let client_day = mirage_core::library::today();
     let mut deps = deps.pinned();
     deps.budget = Some(deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(plan.max_connections))));
@@ -235,7 +199,6 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
     outcome
 }
 
-/// One progress event as a line, labelled with its environment and model (empty for a sample starting).
 pub fn progress_line(label: &str, event: &Progress) -> String {
     match event {
         Progress::Started { log, totals } => format!("[{label}] {} samples, log {}", totals.total, log.display()),
@@ -251,8 +214,6 @@ pub fn progress_line(label: &str, event: &Progress) -> String {
             };
             format!("[{label}] {}/{} {id} epoch {epoch}: {what}", totals.finished, totals.total)
         }
-        // The log is on the Started line. The status is the run's outcome, which is the log's status for a run that
-        // scored everything (`success`) or nothing (`error`), and `partial` for one in between.
         Progress::Finished { outcome, totals, .. } => {
             let errors = if totals.errors > 0 { format!(", {} failed", totals.errors) } else { String::new() };
             let unscored = if totals.unscored > 0 { format!(", {} unscored", totals.unscored) } else { String::new() };

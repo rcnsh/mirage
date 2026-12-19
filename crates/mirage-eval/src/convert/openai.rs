@@ -1,25 +1,6 @@
-//! An OpenAI reply as Inspect records it, and an Inspect assistant message as the reply it was.
-//!
-//! A reply from the Responses API is a list of output items (`mirage_model::openai`), and the next request must
-//! carry each back as it came: its id, its `phase`, a reasoning item's encrypted content, the order they stood
-//! in. Within one tool loop the client's blocks do that. A chat's next turn and a log don't have the blocks,
-//! only the message recorded here, so the message keeps both:
-//!
-//! - **What Inspect's own Responses provider records** (`_openai_responses.py`, inspect-ai 0.3.297), so the log
-//!   reads in Inspect View as one Inspect wrote, and Inspect can send it on: a `message` item is a text part per
-//!   content part, its `internal` holding `message_id` and `message_phase`, a declined part marked `refusal`; a
-//!   `reasoning` item is a reasoning part whose `reasoning` is the encrypted content, `signature` the item's id
-//!   and `summary` its summary, `redacted` since nothing in it reads; a `function_call` is a tool call (`web.run`,
-//!   the call id, the arguments).
-//! - **The items themselves**, in the message's metadata under [`OUTPUT`], in order, each as the API sent it
-//!   but for a reasoning item's encrypted content, which the reasoning part already holds and is by far the
-//!   largest thing in a reply. Inspect keeps a call's item in memory for the length of a sample and nothing
-//!   else beyond its fields; mirage rebuilds a history long after, from a chat file.
-//!
-//! Going back ([`assistant_blocks`]), the items are used while they still say what the message's own fields
-//! say, as a block keeps its item only while it does (`mirage_model::openai`). A message without them (one
-//! Inspect wrote, one edited since, a promoted eval's history, which is text) is rebuilt from its fields the way
-//! Inspect's provider sends one: the parts in order, then the calls.
+//! An OpenAI reply as Inspect's own Responses provider (inspect-ai 0.3.297) records it, with the reply's output items
+//! kept under [`OUTPUT`]; and an Inspect assistant message back as the reply it was (`assistant_blocks`): the kept
+//! items while they still say what the message's fields say, else its fields as Inspect's provider sends them.
 
 use mirage_inspect::{AssistantMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, short_uuid};
 use mirage_model::openai::{ITEM, block};
@@ -27,7 +8,6 @@ use mirage_model::types::ThinkingBlock;
 use mirage_model::{ContentBlock, Response, ToolUseBlock};
 use serde_json::{Map, Value, json};
 
-/// The key an assistant message's metadata keeps its reply's output items under.
 pub const OUTPUT: &str = "openai_output";
 
 /// Inspect's keys in a text part's `internal`: the `message` item's id and its phase.
@@ -38,7 +18,6 @@ const REASONING_ENCRYPTED_CONTENT: &str = "reasoning_encrypted_content";
 const INTERNAL: &str = "internal";
 const ENCRYPTED: &str = "encrypted_content";
 
-/// The assistant message Inspect records for a reply from the Responses API.
 pub(super) fn assistant_message(response: &Response) -> AssistantMessage {
     let mut content = Vec::new();
     let mut calls: Option<Vec<ToolCall>> = None;
@@ -72,10 +51,8 @@ pub(super) fn assistant_message(response: &Response) -> AssistantMessage {
     }
 }
 
-/// A call's arguments as a message records them: an object, which is all Inspect's tool call holds. A model
-/// can write arguments that are JSON of another kind (a list, a string, `null`); those are recorded as none,
-/// and only the call's kept item has them. What a message's fields say about a call is read through this too
-/// ([`said`]), so such an item still agrees with its record and is sent back as it came.
+/// Inspect's tool call holds only an object, so arguments that are JSON of another kind are recorded as none and only
+/// the call's kept item has them. [`said`] reads calls through this too, so such an item still agrees with its record.
 fn recorded_arguments(input: &Value) -> Map<String, Value> {
     input.as_object().cloned().unwrap_or_default()
 }
@@ -93,7 +70,6 @@ fn item_of(block: &ContentBlock) -> Option<Value> {
     }
 }
 
-/// A reasoning item without its encrypted content, which the reasoning part holds.
 fn without_encrypted(mut item: Value) -> Value {
     if item["type"] == "reasoning"
         && item[ENCRYPTED].is_string()
@@ -104,7 +80,6 @@ fn without_encrypted(mut item: Value) -> Value {
     item
 }
 
-/// A `message` item's content as text parts, each carrying the item's id and phase.
 fn text_parts(item: &Value) -> Vec<Content> {
     let mut internal = Map::from_iter([(MESSAGE_ID.to_owned(), item["id"].clone())]);
     if let Some(phase) = item["phase"].as_str() {
@@ -140,13 +115,10 @@ fn reasoning_part(item: &Value) -> ContentReasoning {
     }
 }
 
-/// The encrypted content a reasoning part holds, wherever [`reasoning_part`] put it.
 fn encrypted(part: &ContentReasoning) -> Option<&str> {
     if part.redacted { Some(part.reasoning.as_str()) } else { part.extra.get(INTERNAL).and_then(|internal| internal[REASONING_ENCRYPTED_CONTENT].as_str()) }
 }
 
-/// An assistant message as the blocks of the reply it records: the items it kept, each as the API sent it,
-/// or its own fields where it kept none or no longer says what they say.
 pub(super) fn assistant_blocks(message: &AssistantMessage) -> Vec<ContentBlock> {
     let fields = from_fields(message);
     match from_items(message) {
@@ -155,7 +127,6 @@ pub(super) fn assistant_blocks(message: &AssistantMessage) -> Vec<ContentBlock> 
     }
 }
 
-/// The message's parts, a string as one text part.
 fn parts(message: &AssistantMessage) -> Vec<Content> {
     match &message.content {
         MessageContent::Text(text) => vec![Content::text(text.clone())],
@@ -163,8 +134,7 @@ fn parts(message: &AssistantMessage) -> Vec<Content> {
     }
 }
 
-/// The blocks of the items the message kept, each reasoning item given back the encrypted content its part
-/// holds. None when it kept none, or holds fewer reasoning parts than they need.
+/// None when the message kept no items, or holds fewer reasoning parts than they need.
 fn from_items(message: &AssistantMessage) -> Option<Vec<ContentBlock>> {
     let items = message.metadata.as_ref()?.get(OUTPUT)?.as_array()?;
     let parts = parts(message);
@@ -221,15 +191,14 @@ fn from_fields(message: &AssistantMessage) -> Vec<ContentBlock> {
 
 /// The text parts of one `message` item, gathered until a part of another item (or none) follows.
 struct PendingMessage {
-    /// The item's id and phase, null where a part names none.
+    /// Null where a part names none.
     of: (Value, Value),
     text: String,
     content: Vec<Value>,
 }
 
 impl PendingMessage {
-    /// The text as a block: with its item when the parts named one, and alone otherwise, which the client
-    /// writes as a new message. Nothing for no text at all.
+    /// Without an item, the client writes the block as a new message.
     fn block(self) -> Option<ContentBlock> {
         let (id, phase) = self.of;
         let mut extra = Map::new();
@@ -266,9 +235,8 @@ fn reasoning_block(part: &ContentReasoning) -> ContentBlock {
 #[derive(Default, PartialEq)]
 struct Said<'a> {
     text: String,
-    /// Each reasoning item's encrypted content.
     reasoning: Vec<Option<String>>,
-    /// Each call's id, name and arguments, the arguments as a message records them.
+    /// The arguments as a message records them.
     calls: Vec<(&'a str, &'a str, Map<String, Value>)>,
 }
 

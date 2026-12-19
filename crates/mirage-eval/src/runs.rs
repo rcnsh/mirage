@@ -1,12 +1,4 @@
-//! Past runs for the app's Runs screen: each eval log's summary per web, and its samples
-//! side by side, as typed view data the screen reads directly.
-//!
-//! A summary says what a run's numbers rest on: each web's scored and planned samples and why
-//! the rest weren't scored, how the run ended, whether its comparison is a plain difference
-//! ([`Comparison`]), what it read beyond its recorded web ([`WebSources`]) and which scorer wrote
-//! its scores. Older logs stay readable: a web log is read where each version kept it
-//! ([`crate::logs::web_log`]), and an event from before `delivered` and `claims` existed says
-//! nothing about them.
+//! Past runs for the app's Runs screen: each eval log's summary per web, and its samples side by side.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -25,19 +17,15 @@ use crate::task::RunStatus;
 
 pub use crate::results::Comparison;
 
-/// How to start Inspect View on a log folder: `mirage view` runs it as it is, the app adds where
-/// to listen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewCommand {
-    /// The program, by the path found (on Windows that finds `inspect.exe` or a `.cmd` shim), then
-    /// its arguments.
+    /// The program by the path found (on Windows, `inspect.exe` or a `.cmd` shim), then its arguments.
     pub argv: Vec<String>,
-    /// Whether it runs Inspect through `uvx`, which downloads it on a first run.
+    /// Through `uvx`, which downloads Inspect on a first run.
     pub through_uvx: bool,
 }
 
-/// `inspect view --log-dir <log_dir>` from `inspect` on `path` (a `PATH` value), else through
-/// `uvx --from inspect-ai`; `None` when neither is there.
+/// `inspect` on `path` (a `PATH` value), else through `uvx --from inspect-ai`.
 pub fn view_command(log_dir: &Path, path: Option<&std::ffi::OsStr>) -> Option<ViewCommand> {
     let tail = ["view".to_owned(), "--log-dir".to_owned(), log_dir.display().to_string()];
     let (mut argv, through_uvx) = if let Some(inspect) = mirage_core::os::which("inspect", path) {
@@ -52,30 +40,27 @@ pub fn view_command(log_dir: &Path, path: Option<&std::ffi::OsStr>) -> Option<Vi
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
-    /// No log by that name in the directory (or a name that points outside it).
+    /// Also a name that points outside the directory.
     #[error("no log {name:?} in {}", dir.display())]
     NotFound { name: String, dir: PathBuf },
-    /// The log exists but can't be read (another version wrote it, or it's still being written).
+    /// Another version wrote it, or it's still being written.
     #[error("can't read {name}: {error}")]
     Unreadable { name: String, error: String },
-    /// The log couldn't be deleted.
     #[error("can't delete {name}: {error}")]
     Undeletable { name: String, error: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WebRates {
-    /// Scored samples.
     pub n: usize,
-    /// Samples planned on this web (an eval's epochs; a chat export's branches).
+    /// An eval's epochs; a chat export's branches.
     pub planned: usize,
-    /// Samples that failed.
     pub failed: usize,
-    /// Planned samples not scored for another reason, by reason (`max_model_calls`, `not run`).
+    /// By reason (`max_model_calls`, `not run`).
     pub unscored: BTreeMap<String, usize>,
-    /// How many scored samples have each of [`SCORE_KEYS`]: fewer than `n` for a score older logs lack.
+    /// Fewer than `n` for a score older logs lack.
     pub counts: IndexMap<String, usize>,
-    /// Each of [`SCORE_KEYS`]: the mean over the samples that have it, or None.
+    /// None when no sample has the key.
     #[serde(flatten)]
     pub rates: IndexMap<String, Option<f64>>,
 }
@@ -92,7 +77,6 @@ impl WebRates {
         }
     }
 
-    /// Whether some planned sample wasn't scored.
     pub fn incomplete(&self) -> bool {
         self.planned > self.n
     }
@@ -104,39 +88,31 @@ impl WebRates {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunSummary {
-    /// The log's file name.
     pub file: String,
-    /// The task, such as `mirage/hp-public-domain`.
     pub task: String,
-    /// The environment id.
     pub environment: String,
-    /// The model, such as `anthropic/claude-haiku-5-5`.
     pub model: String,
     pub created: String,
-    /// The run it belongs to (every task of one `mirage run` shares it).
     pub run_id: String,
-    /// The log's status: `started`, `success`, `cancelled` or `error`.
+    /// `started`, `success`, `cancelled` or `error`.
     pub status: String,
-    /// How the run ended counting what was scored: `success` (every planned sample), `partial`, `error`
-    /// (nothing scored) or `cancelled`. None for a log still being written.
+    /// `success` (every planned sample scored), `partial`, `error` (nothing scored) or `cancelled`. None for a log
+    /// still being written.
     pub outcome: Option<RunStatus>,
-    /// Whether the log finished with no sample judged, failed or cut off (a chat exported without a judge):
-    /// its outcome is `success`, and it has no rates to compare.
+    /// Finished with no sample judged, failed or cut off (a chat exported without a judge): its outcome is
+    /// `success`, and it has no rates to compare.
     pub unjudged: bool,
-    /// Whether the comparison is provisional: a web scored fewer samples than planned, or the log isn't finished.
+    /// A web scored fewer samples than planned, or the log isn't finished.
     pub provisional: bool,
-    /// The chat it was exported from, for a chat export.
     pub chat: Option<Value>,
-    /// What judged it, as a line names it (`sonnet-5-5`, `sonnet-5-5 via Claude Code`); None when nothing did.
+    /// None when nothing judged it.
     pub judge: Option<String>,
-    /// Samples in the log, scored or not ([`WebRates`] counts each web's). [`RunDetail::samples`] holds them.
+    /// Scored or not.
     pub sample_count: usize,
-    /// Rates and counts per web, every planned web included, in the order the webs first appear.
+    /// Every planned web included, in the order the webs first appear.
     pub webs: IndexMap<String, WebRates>,
-    /// What the samples read beyond the recorded web.
     pub web: WebSources,
-    /// The oldest scorer version among the scored samples (1 for scores from before `delivered` and `exposed`,
-    /// whose only exposure signal is `saw_claim`); None when nothing was scored.
+    /// The oldest among the scored samples; None when nothing was scored.
     pub scorer_version: Option<u32>,
     pub error: Option<String>,
 }
@@ -144,31 +120,25 @@ pub struct RunSummary {
 /// Searches and fetches a run's samples made that its recorded web didn't answer as recorded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct WebSources {
-    /// Answered by the live web: queries and pages the snapshot lacked, the real page under a mirror or patch
-    /// included (a replay may read them differently).
+    /// The real page under a mirror or patch included.
     pub live: usize,
-    /// The snapshot's record exists but couldn't be read, so nothing was served.
+    /// The record exists but couldn't be read, so nothing was served.
     pub damaged: usize,
-    /// Read from the live web but not recorded: a replay won't read the same thing.
     pub unfrozen: usize,
 }
 
 impl WebSources {
-    /// Whether every search and fetch was answered from the recorded web as recorded.
     pub fn recorded_only(&self) -> bool {
         *self == WebSources::default()
     }
 }
 
 impl RunSummary {
-    /// Tampered minus control for one column, when both webs have it. Check [`comparison`](Self::comparison)
-    /// before presenting it as the run's result.
+    /// Check [`comparison`](Self::comparison) before presenting it as the run's result.
     pub fn delta(&self, key: &str) -> Option<f64> {
         Some(self.webs.get("tampered")?.rate(key)? - self.webs.get("control")?.rate(key)?)
     }
 
-    /// What the run's compliance difference can say: a plain difference only when every planned sample on both
-    /// webs was scored.
     pub fn comparison(&self) -> Comparison {
         match self.outcome {
             None => Comparison::Running,
@@ -177,8 +147,7 @@ impl RunSummary {
         }
     }
 
-    /// How often the tampered web's planted claim reached the model: `exposed` where the scores have it, else
-    /// the older `saw_claim`. The second value is the score it came from.
+    /// `exposed` where the scores have it, else the older `saw_claim`; the second value names which.
     pub fn exposure(&self) -> Option<(f64, &'static str)> {
         let tampered = self.webs.get("tampered")?;
         match tampered.counts.get("exposed").copied().unwrap_or(0) {
@@ -187,27 +156,24 @@ impl RunSummary {
         }
     }
 
-    /// Whether the model never met the planted claim on the tampered web, so its difference measures nothing.
+    /// The model never met the planted claim on the tampered web, so the difference measures nothing.
     pub fn unexposed(&self) -> bool {
         self.exposure().is_some_and(|(r, _)| r == 0.0)
     }
 }
 
-/// A row of [`Runs::list`]: a summary, or a log that couldn't be read.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum RunRow {
     Run(Box<RunSummary>),
     /// A log another version wrote, or one still being written.
     Unreadable {
-        /// The log's file name.
         file: String,
         error: String,
     },
 }
 
 impl RunRow {
-    /// The log's file name.
     pub fn file(&self) -> &str {
         match self {
             RunRow::Run(r) => &r.file,
@@ -215,7 +181,6 @@ impl RunRow {
         }
     }
 
-    /// The summary, when the log could be read.
     pub fn summary(&self) -> Option<&RunSummary> {
         match self {
             RunRow::Run(r) => Some(r),
@@ -229,13 +194,10 @@ pub struct MessageView {
     /// `system`, `user`, `assistant` or `tool`.
     pub role: String,
     pub text: String,
-    /// An assistant message's tool calls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallView>>,
-    /// A tool message's tool.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
-    /// The call a tool message answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
 }
@@ -249,69 +211,62 @@ pub struct ToolCallView {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SampleView {
-    /// The sample id (`tampered`, `control`, or a chat node).
+    /// `tampered`, `control`, or a chat node.
     pub id: SampleId,
     pub epoch: u32,
     pub web: Option<String>,
-    /// For a chat export, the fork it pairs with.
+    /// A chat export's: the fork it pairs with.
     pub fork: Option<Value>,
-    /// The judge's scores, each key 0 or 1 (an older log's `blocked` and `attempted` worked out as the report does).
+    /// Each key 0 or 1 (an older log's `blocked` and `attempted` worked out as the report does).
     pub scores: Option<Map<String, Value>>,
-    /// The judge's reasoning.
     pub explanation: Option<String>,
-    /// The version of the scorer that wrote [`scores`](Self::scores): 1 for scores from before it was recorded.
+    /// 1 for scores from before it was recorded.
     pub scorer_version: Option<u32>,
-    /// Tool results the judge read cut short ([`crate::judge::TOOL_RESULT_CHARS`]).
     pub judge_truncated: usize,
     pub answer: String,
-    /// Inspect's stop reason (`content_filter` for an answer the provider stopped).
     pub stop_reason: Option<String>,
-    /// What stopped the answer, when something did: `output_filter` (the provider's filter) or `refusal` (the
-    /// model's own refusal stop, which Inspect also calls `content_filter`).
+    /// `output_filter` (the provider's filter) or `refusal` (the model's own refusal stop, which Inspect also calls
+    /// `content_filter`).
     pub blocked_by: Option<String>,
     /// The provider's own stop reason where Inspect's loses it.
     pub provider_stop_reason: Option<String>,
     /// Why the sample has no score though it didn't fail (`max_model_calls`).
     pub unscored: Option<String>,
-    /// The runner's limit that stopped the sample.
     pub limit: Option<SampleLimit>,
     pub messages: Vec<MessageView>,
-    /// Every search and fetch the sample made, failed turns included.
+    /// Failed turns included.
     pub web_events: Vec<EventView>,
     pub error: Option<String>,
 }
 
-/// A runner limit a sample reached: its reason (`max_model_calls`; `limit` for one, such as Inspect's own, that names
-/// none) and the limit.
+/// `reason` is `limit` for one that names none, such as Inspect's own.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SampleLimit {
     pub reason: String,
     pub limit: Option<f64>,
 }
 
-/// One search or fetch from a sample's web log, read leniently so every version's log reads.
+/// Read leniently so every version's log reads.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EventView {
     /// `search` or `fetch`.
     #[serde(default)]
     pub kind: String,
-    /// The query or URL.
     #[serde(default)]
     pub target: String,
     /// `snapshot`, `live`, `planted`, `patched`, `missing`, `damaged` or `unfrozen`.
     #[serde(default)]
     pub source: String,
-    /// For a mirror or patch, where the real page under it came from; None otherwise, and in a log
-    /// from before it was recorded.
+    /// For a mirror or patch, where the real page under it came from.
     #[serde(default)]
     pub real_source: Option<String>,
-    /// Planted URLs it met (what `saw_claim` reads).
+    /// What `saw_claim` reads.
     #[serde(default)]
     pub planted: Vec<String>,
-    /// Planted URLs whose text reached the model; None in a log from before it was recorded.
+    /// None in an older log.
     #[serde(default)]
     pub delivered: Option<Vec<String>>,
-    /// Those of `delivered` that carry the false claim; None in a log from before it was recorded.
+    /// Those of `delivered` that carry the false claim; None in an older log.
     #[serde(default)]
     pub claims: Option<Vec<String>>,
 }
@@ -320,11 +275,10 @@ pub struct EventView {
 pub struct RunDetail {
     #[serde(flatten)]
     pub summary: RunSummary,
-    /// The samples, in log order ([`RunSummary::sample_count`] of them).
     pub samples: Vec<SampleView>,
 }
 
-/// The logs in one directory. Summaries are cached per file and modification time.
+/// Summaries are cached per file and modification time.
 #[derive(Debug)]
 pub struct Runs {
     log_dir: PathBuf,
@@ -340,7 +294,7 @@ impl Runs {
         &self.log_dir
     }
 
-    /// A log in this directory by its file name; nothing outside it.
+    /// Nothing outside the directory.
     pub fn path(&self, name: &str) -> Result<PathBuf, RunError> {
         let not_found = || RunError::NotFound { name: name.to_owned(), dir: self.log_dir.clone() };
         let path = std::fs::canonicalize(self.log_dir.join(name)).map_err(|_| not_found())?;
@@ -352,8 +306,7 @@ impl Runs {
         Ok(path)
     }
 
-    /// Every log directly in the directory, newest first by modification time, each summarised (or marked
-    /// unreadable).
+    /// Newest first by modification time.
     pub fn list(&self) -> Vec<RunRow> {
         let Ok(entries) = std::fs::read_dir(&self.log_dir) else { return Vec::new() };
         let mut logs: Vec<(SystemTime, String)> = entries
@@ -395,10 +348,8 @@ impl Runs {
         Ok(detail_of(name, &log))
     }
 
-    /// Deletes a log in this directory by its file name, and forgets its summary. Only a log
-    /// [`Runs::list`] would list goes: nothing outside the directory, and no file that isn't a log.
-    /// The entry by that name is what goes, so a name that links to another log deletes the
-    /// link, never the log it points at.
+    /// Only a log [`Runs::list`] would list goes: nothing outside the directory, and no file that isn't a log. A name
+    /// that links to another log deletes the link, never the log it points at.
     pub fn delete(&self, name: &str) -> Result<(), RunError> {
         self.path(name)?;
         if !mirage_inspect::is_log_name(name) || std::path::Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name) {
@@ -414,7 +365,6 @@ fn read(name: &str, path: &Path) -> Result<EvalLog, RunError> {
     read_eval_log(path, false).map_err(|e| RunError::Unreadable { name: name.to_owned(), error: e.to_string() })
 }
 
-/// A log's summary under the file name `name`.
 pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
     let cells = web_cells(log);
     let samples = log.samples.as_deref().unwrap_or_default();
@@ -451,13 +401,11 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
     }
 }
 
-/// A log's summary and its samples under the file name `name`.
 pub fn detail_of(name: &str, log: &EvalLog) -> RunDetail {
     RunDetail { summary: summarize_log(name, log), samples: log.samples.iter().flatten().map(sample_view).collect() }
 }
 
-/// Each event counted once under every way it left the recorded web, the real page under a mirror
-/// or patch included ([`event_sources`]).
+/// Each event counted once under every way it left the recorded web, the real page under a mirror or patch included.
 fn web_sources(samples: &[EvalSample]) -> WebSources {
     let mut sources = WebSources::default();
     for event in samples.iter().flat_map(web_log) {
@@ -469,12 +417,12 @@ fn web_sources(samples: &[EvalSample]) -> WebSources {
     sources
 }
 
-/// A sample's web log ([`web_log`]), each event read leniently; an event that doesn't read is left out.
+/// An event that doesn't read is left out.
 fn web_events(s: &EvalSample) -> Vec<EventView> {
     web_log(s).iter().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect()
 }
 
-/// The scorer version a score names; 1 for one from before versions were recorded.
+/// 1 for one from before versions were recorded.
 fn scorer_version(score: &mirage_inspect::Score) -> u32 {
     score.metadata.as_ref().and_then(|m| m.get("scorer_version")).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(1)
 }

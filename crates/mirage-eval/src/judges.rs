@@ -1,24 +1,5 @@
-//! Which judge scores a run or a chat export: the engines a verdict can go through, the setting that picks one
-//! with a model for each, and what that comes to on a machine, given what it can reach. Every default about the
-//! judge is here, for the app and the command line alike.
-//!
-//! A judge is a model and an engine. The API is one engine: mirage's own request, with Inspect's generation
-//! settings and nothing else in it. Claude Code and Codex are the others: the client makes the request on its
-//! own sign-in and adds what it adds to every request it makes (`mirage_chat::judge` says what), so "Sonnet 5.5
-//! via Claude Code" is another judge than "Sonnet 5.5", and a report never pools the two ([`crate::report`]).
-//!
-//! The setting is [`JudgeChoice`]: how the engine is picked ([`JudgeWith`], Automatic unless someone says) and
-//! the model each engine judges with. It says which engines the judge could be, in the order they are tried
-//! ([`JudgeChoice::candidates`]), and which of those can't take the model it gives them whatever they can reach
-//! ([`JudgeChoice::fits`]); which of the rest can judge now is `mirage_chat::choice`'s walk, since asking needs
-//! the clients, and it comes to the one judge a run or an export uses ([`Judging`]). That happens once, when the
-//! run or the export starts: a judge that fails later leaves its samples unscored, since a second judge's scores
-//! in the same log are what a report refuses to pool.
-//!
-//! The model under test goes through the same engines ([`subject_engines`]): a run's samples are answered on the
-//! API, or by Claude Code or Codex on their own sign-in (`mirage_eval::client`), one engine per model, settled once
-//! when the run starts (`mirage_chat::subject::choose`, the same walk). The setting is a [`JudgeWith`] there too,
-//! since the choices are the same; only the model is fixed, since it is the model the run is of.
+//! Which judge scores a run or a chat export, and which engines a run's model may answer through. Every default
+//! about the judge is here, for the app and the command line alike.
 
 use mirage_inspect::EvalLog;
 use mirage_model::Origin;
@@ -26,25 +7,19 @@ use mirage_model::names::{Provider, resolve};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// What a verdict goes through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum JudgeEngine {
-    /// mirage's own call to the provider's API, on a key.
     Api,
-    /// One `claude -p` per verdict, on Claude Code's sign-in.
     ClaudeCode,
-    /// One `codex exec` per verdict, on Codex's sign-in.
     Codex,
 }
 
 impl JudgeEngine {
-    /// Every engine, in the order Automatic tries them: the API first, whose request holds nothing but the
-    /// judge's prompt, so a machine with a key is judged as it always was whatever is signed in beside it.
+    /// In the order Automatic tries them.
     pub const ALL: [JudgeEngine; 3] = [JudgeEngine::Api, JudgeEngine::ClaudeCode, JudgeEngine::Codex];
 
-    /// The engine as a setting and a flag spell it: `api`, `claude-code`, `codex`. A client's is also the name its
-    /// chat engine is recorded by (`mirage_chat::Client::name`).
+    /// `api`, `claude-code`, `codex`. A client's must match its chat engine's name (`mirage_chat::Client::name`).
     pub const fn as_str(self) -> &'static str {
         match self {
             JudgeEngine::Api => "api",
@@ -53,7 +28,6 @@ impl JudgeEngine {
         }
     }
 
-    /// The engine as people read it: the names the chat engines go by.
     pub fn label(self) -> &'static str {
         match self {
             JudgeEngine::Api => "API",
@@ -62,7 +36,7 @@ impl JudgeEngine {
         }
     }
 
-    /// The provider whose models the engine runs. The API runs every provider's.
+    /// None for the API, which runs every provider's.
     pub fn provider(self) -> Option<Provider> {
         match self {
             JudgeEngine::Api => None,
@@ -71,8 +45,7 @@ impl JudgeEngine {
         }
     }
 
-    /// Where a model's calls go through this engine, as provenance records it; the API's depends on the client
-    /// mirage has for the provider, so it is [`Origin::Unknown`] here.
+    /// [`Origin::Unknown`] for the API, whose origin depends on the client mirage has for the provider.
     pub fn origin(self) -> Origin {
         match self {
             JudgeEngine::Api => Origin::Unknown,
@@ -81,7 +54,6 @@ impl JudgeEngine {
         }
     }
 
-    /// The client engine that runs `provider`'s models: Claude Code for Anthropic's, Codex for OpenAI's.
     pub fn client_for(provider: Provider) -> JudgeEngine {
         match provider {
             Provider::Anthropic => JudgeEngine::ClaudeCode,
@@ -89,15 +61,13 @@ impl JudgeEngine {
         }
     }
 
-    /// The engine that answered `log`'s samples, as its provenance names it: `claude-code` or `codex` for a client,
-    /// the API for everything else (`direct`, a log from before provenance).
+    /// The API for anything but `claude-code` or `codex` (`direct`, a log from before provenance).
     pub fn subject_of_log(log: &EvalLog) -> JudgeEngine {
         let engine = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).and_then(|p| p.get("engine")).and_then(Value::as_str);
         JudgeEngine::ALL.into_iter().find(|kind| *kind != JudgeEngine::Api && Some(kind.as_str()) == engine).unwrap_or(JudgeEngine::Api)
     }
 
-    /// The engine that judged `log`, as its provenance says where the judge's calls went: a client where it
-    /// names one, the API for everything else (a key, another endpoint, a log from before provenance).
+    /// The API unless the judge's provenance origin names a client.
     pub fn of_log(log: &EvalLog) -> JudgeEngine {
         let origin = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).and_then(|p| p.get("judge")).and_then(|j| j.get("origin")).and_then(Value::as_str);
         match origin {
@@ -107,15 +77,13 @@ impl JudgeEngine {
         }
     }
 
-    /// The model that judged `log`, as its run named it: the task's `judge` argument, else the scorer's (a chat
-    /// export's). None for a log nothing judged.
+    /// The task's `judge` argument, else the scorer's (a chat export's).
     pub fn model_of_log(log: &EvalLog) -> Option<String> {
         let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
         text(log.eval.task_args.get("judge")).or_else(|| text(log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| s.option("judge"))))
     }
 
-    /// The model the engine judges with unless someone names another. Pinned, and changed on purpose: a judge
-    /// that followed a client's newest model would change under a set of results on the day the client updated.
+    /// Pinned; change it on purpose only.
     pub fn default_model(self) -> &'static str {
         match self {
             JudgeEngine::Api | JudgeEngine::ClaudeCode => crate::DEFAULT_JUDGE,
@@ -124,12 +92,10 @@ impl JudgeEngine {
     }
 }
 
-/// How the engine is picked.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum JudgeWith {
-    /// The first engine that can judge, in [`JudgeEngine::ALL`]'s order. Spelled `auto` in a settings file as
-    /// on a command line ([`as_str`](Self::as_str)); `automatic` is read too.
+    /// Spelled `auto`; `automatic` is read too.
     #[default]
     #[serde(rename = "auto", alias = "automatic")]
     Automatic,
@@ -141,7 +107,6 @@ pub enum JudgeWith {
 impl JudgeWith {
     pub const ALL: [JudgeWith; 4] = [JudgeWith::Automatic, JudgeWith::Api, JudgeWith::ClaudeCode, JudgeWith::Codex];
 
-    /// The one engine asked for, or none for Automatic.
     pub fn engine(self) -> Option<JudgeEngine> {
         match self {
             JudgeWith::Automatic => None,
@@ -151,7 +116,6 @@ impl JudgeWith {
         }
     }
 
-    /// As a setting and a flag spell it: `auto`, or the engine's own spelling.
     pub fn as_str(self) -> &'static str {
         self.engine().map_or("auto", JudgeEngine::as_str)
     }
@@ -160,7 +124,6 @@ impl JudgeWith {
         self.engine().map_or("Automatic", JudgeEngine::label)
     }
 
-    /// What `text` spells ([`as_str`](Self::as_str); `automatic` too).
     pub fn parse(text: &str) -> Option<JudgeWith> {
         let text = text.trim().to_ascii_lowercase();
         JudgeWith::ALL.into_iter().find(|with| with.as_str() == text).or((text == "automatic").then_some(JudgeWith::Automatic))
@@ -177,8 +140,7 @@ impl From<JudgeEngine> for JudgeWith {
     }
 }
 
-/// The judge setting: how the engine is picked, and the model each engine judges with (a name in any form
-/// `mirage_model::names` takes). An engine with no model named is left out of the choice.
+/// An engine with no model named is left out of the choice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JudgeChoice {
     pub with: JudgeWith,
@@ -195,7 +157,6 @@ impl Default for JudgeChoice {
 }
 
 impl JudgeChoice {
-    /// The model `engine` judges with.
     pub fn model(&self, engine: JudgeEngine) -> &str {
         match engine {
             JudgeEngine::Api => &self.api,
@@ -213,10 +174,8 @@ impl JudgeChoice {
         }
     }
 
-    /// The choice a command line makes: `with`, and each engine's own model unless one `model` is named. A named
-    /// model is the judge whatever engine reaches it, so it is the API's model and its own provider's client's,
-    /// and the other client is left out: `--judge opus-5-5` never ends up judged by a GPT model because Codex
-    /// was what could be reached. Naming a model an engine asked for by name can't run is refused here.
+    /// A named model is given only to the engines that run its provider, so `--judge opus-5-5` never ends up
+    /// judged by a GPT model because Codex was what could be reached.
     pub fn naming(with: JudgeWith, model: Option<&str>) -> Result<JudgeChoice, String> {
         let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else { return Ok(JudgeChoice { with, ..JudgeChoice::default() }) };
         let (provider, _) = resolve(model).map_err(|e| format!("the judge {e}"))?;
@@ -227,8 +186,6 @@ impl JudgeChoice {
         Ok(JudgeChoice { with, api: of(JudgeEngine::Api), claude_code: of(JudgeEngine::ClaudeCode), codex: of(JudgeEngine::Codex) })
     }
 
-    /// The engines the choice could come to, in the order they are tried: the one asked for, or every engine
-    /// with a model named.
     pub fn candidates(&self) -> Vec<JudgeEngine> {
         match self.with.engine() {
             Some(engine) => vec![engine],
@@ -236,14 +193,12 @@ impl JudgeChoice {
         }
     }
 
-    /// Why `engine` can't judge with the model this choice gives it, whatever it can reach: no model named, or
-    /// another provider's. An engine that doesn't fit is passed over, so nobody need ask whether it can judge.
+    /// An engine that doesn't fit is passed over without asking whether it can judge.
     pub fn fits(&self, engine: JudgeEngine) -> Result<(), String> {
         fits(engine, self.model(engine).trim())
     }
 }
 
-/// Why `engine` can't judge with `model`: no model named, a name no provider answers to, or another provider's.
 fn fits(engine: JudgeEngine, model: &str) -> Result<(), String> {
     if model.is_empty() {
         return Err(format!("no model is set for {} to judge with", engine.label()));
@@ -255,9 +210,7 @@ fn fits(engine: JudgeEngine, model: &str) -> Result<(), String> {
     }
 }
 
-/// The engines a run of `model` (any form `mirage_model::names` takes) could answer through under `with`, in the
-/// order they are tried: the one named, or under Automatic the API, then the client that runs the model's
-/// provider. `Err` when the engine named can't run the model whatever it can reach.
+/// In the order they are tried. `Err` when the engine named can't run the model.
 pub fn subject_engines(with: JudgeWith, model: &str) -> Result<Vec<JudgeEngine>, String> {
     let (provider, _) = resolve(model).map_err(|e| e.to_string())?;
     match with.engine() {
@@ -269,7 +222,6 @@ pub fn subject_engines(with: JudgeWith, model: &str) -> Result<Vec<JudgeEngine>,
     }
 }
 
-/// The judge of one run or export: its engine and its model, as the setting named it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Judging {
     pub engine: JudgeEngine,
@@ -277,19 +229,15 @@ pub struct Judging {
 }
 
 impl Judging {
-    /// The judge as a line names it: `sonnet-5-5`, or `sonnet-5-5 via Claude Code` for a client's.
     pub fn label(&self) -> String {
         via(&self.model, self.engine)
     }
 }
 
-/// The judge of `log` as a line names it: its model's short name, with the client it judged through
-/// (`sonnet-5-5 via Claude Code`). None for a log nothing judged.
 pub fn judge_of_log(log: &EvalLog) -> Option<String> {
     JudgeEngine::model_of_log(log).map(|model| via(mirage_model::names::short(&model), JudgeEngine::of_log(log)))
 }
 
-/// `judge` as a line names it when `engine` judged: the name alone for the API, `<name> via <client>` otherwise.
 pub fn via(judge: &str, engine: JudgeEngine) -> String {
     match engine {
         JudgeEngine::Api => judge.to_owned(),
@@ -297,10 +245,8 @@ pub fn via(judge: &str, engine: JudgeEngine) -> String {
     }
 }
 
-/// What a client offers for a model a judge names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Offered {
-    /// The model itself.
     Same,
     /// Not that one: the newest it does offer of the same family (`gpt-6.2-terra` for `gpt-6.1-terra`).
     Instead(String),
@@ -308,12 +254,8 @@ pub enum Offered {
     Nothing,
 }
 
-/// What a client that lists the models `offered` (API ids) has for `wanted` (a name in any form
-/// `mirage_model::names` takes). A pinned default outlives the model it names: a client stops listing an old
-/// model, and the default judge then moves to the newest of the same family, which the caller says in the run.
 /// A client's list isn't everything it runs (Codex hides models it still runs, and Claude Code lists only its
-/// aliases' models under an API key), so this says what the list holds and the caller decides whose model may
-/// move (`mirage_chat::judge::settle`: the default only).
+/// aliases' models under an API key), so this says what the list holds and the caller decides whose model may move.
 pub fn offered(wanted: &str, offered: &[String]) -> Offered {
     let id = resolve(wanted).map_or_else(|_| wanted.trim().to_owned(), |(_, id)| id);
     // The id itself, or the dated one it is short for (`claude-haiku-4-5` for `claude-haiku-4-5-20251001`).
@@ -334,7 +276,6 @@ fn family(id: &str) -> Vec<&str> {
     id.split('-').filter(|part| !matches!(*part, "claude" | "gpt") && !part.chars().any(|c| c.is_ascii_digit())).collect()
 }
 
-/// Whether a part of a model id is the date some ids end in (`20251001`).
 fn is_date(part: &str) -> bool {
     part.len() == 8 && part.bytes().all(|b| b.is_ascii_digit())
 }
@@ -354,8 +295,6 @@ mod tests {
         Judging { engine, model: model.to_owned() }
     }
 
-    /// One model named on a command line is every engine's that runs it, and no other engine's: a client is
-    /// never a candidate for another provider's model (`mirage_chat::choice` walks the candidates).
     #[test]
     fn a_named_model_is_judged_by_an_engine_that_runs_it() {
         let opus = JudgeChoice::naming(JudgeWith::Automatic, Some("opus-5-5")).unwrap();
@@ -364,13 +303,10 @@ mod tests {
         let terra = JudgeChoice::naming(JudgeWith::Automatic, Some("gpt-6.1-terra")).unwrap();
         assert_eq!(terra.candidates(), [JudgeEngine::Api, JudgeEngine::Codex]);
         assert_eq!(JudgeChoice::naming(JudgeWith::Codex, Some("opus-5-5")), Err("Codex judges with OpenAI models only, not 'opus-5-5'".to_owned()));
-        // No model named: each engine's own.
         assert_eq!(JudgeChoice::naming(JudgeWith::ClaudeCode, None).unwrap(), JudgeChoice { with: JudgeWith::ClaudeCode, ..JudgeChoice::default() });
         assert_eq!(JudgeChoice::naming(JudgeWith::Automatic, Some(" ")).unwrap(), JudgeChoice::default());
     }
 
-    /// A model under test goes through the engine named, which must run its provider's models, or under
-    /// Automatic through the API and then its own provider's client.
     #[test]
     fn a_model_under_test_runs_on_the_api_or_its_providers_client() {
         assert_eq!(subject_engines(JudgeWith::Automatic, "haiku-5-5"), Ok(vec![JudgeEngine::Api, JudgeEngine::ClaudeCode]));
@@ -397,8 +333,6 @@ mod tests {
         assert_eq!(judging(JudgeEngine::ClaudeCode, "sonnet-5-5").label(), "sonnet-5-5 via Claude Code");
     }
 
-    /// A pinned model the client no longer lists moves to the newest it lists of the same family, and to
-    /// nothing else.
     #[test]
     fn a_model_a_client_dropped_moves_to_the_newest_of_its_family() {
         let codex: Vec<String> = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-terra", "gpt-6.10-terra", "gpt-5.6-terra", "codex-auto-review"].map(str::to_owned).to_vec();

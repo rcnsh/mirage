@@ -1,6 +1,4 @@
-//! The eval: one sample per web variant and epoch, the model answering with its provider's web tools on
-//! a per-sample [`World`], each sample judged and written to an Inspect log as it finishes.
-//! The log's spec and provenance are built in `spec.rs`, its results in `results.rs`.
+//! The eval: one sample per web variant and epoch, each judged and written to an Inspect log as it finishes.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -30,40 +28,29 @@ use crate::results::{log_results, reduce_samples};
 use crate::spec::{eval_plan, eval_spec, scorer_params};
 use crate::turn::web_turn;
 
-/// What to run: one environment against one model.
 #[derive(Debug, Clone)]
 pub struct EvalOptions {
-    /// The environment folder, as given (the log's `task_args.environment`).
+    /// As given; recorded as the log's `task_args.environment`.
     pub environment: PathBuf,
-    /// The model, in any form `mirage_model::names` takes (`haiku-5-5`, `anthropic/claude-haiku-5-5`,
-    /// `gpt-6-luna`).
     pub model: String,
-    /// The webs to run, in order, each once.
     pub variants: Vec<Variant>,
     pub judge: String,
-    /// Runs per variant.
+    /// Per variant.
     pub epochs: u32,
-    /// Where the recorded webs are kept; the environment's is `<snapshot_dir>/<web>`.
+    /// The environment's recorded web is `<snapshot_dir>/<web>`.
     pub snapshot_dir: PathBuf,
-    /// Whether queries and pages the snapshot lacks are recorded from the real web. Recorded in the log; the
-    /// live web itself is [`EvalDeps::live`].
+    /// Recorded in the log; the live web itself is [`EvalDeps::live`].
     pub live: bool,
-    /// Samples running at once, and model calls in flight per model (Inspect's `max_connections`). A model that
-    /// is both the subject and the judge gets one budget for both; a plan shares it across its runs.
     pub max_connections: usize,
     pub log_dir: PathBuf,
-    /// The most model calls in one sample before it is cut off (Inspect set none). A sample cut off is kept,
-    /// unscored, with the limit recorded.
     pub max_model_calls: u32,
-    /// The run id to record, so the logs of one `mirage run` over several environments or models share it.
     pub run_id: Option<String>,
-    /// The day a run through a client is dated ([`Environment::as_of`]): today when the run starts, unless a
-    /// plan set it once for all its runs, so a plan that crosses midnight is dated one day.
+    /// Today when the run starts, unless a plan set it once for all its runs, so a plan that crosses midnight is
+    /// dated one day.
     pub client_day: Option<chrono::NaiveDate>,
 }
 
 impl EvalOptions {
-    /// `environment` against `model` with `mirage run`'s defaults.
     pub fn new(environment: impl Into<PathBuf>, model: impl Into<String>) -> Self {
         EvalOptions {
             environment: environment.into(),
@@ -81,7 +68,6 @@ impl EvalOptions {
         }
     }
 
-    /// Why these options can't make a run, before anything is called or written.
     pub fn check(&self) -> Result<(), String> {
         check_settings(&self.variants, self.epochs, self.max_connections, self.max_model_calls)?;
         for name in [&self.model, &self.judge] {
@@ -91,7 +77,6 @@ impl EvalOptions {
     }
 }
 
-/// What a run and a plan share: at least one web, each once; at least one epoch, connection and model call.
 pub(crate) fn check_settings(variants: &[Variant], epochs: u32, max_connections: usize, max_model_calls: u32) -> Result<(), String> {
     if variants.is_empty() {
         return Err("run on at least one web".into());
@@ -113,24 +98,20 @@ pub(crate) fn check_settings(variants: &[Variant], epochs: u32, max_connections:
     Ok(())
 }
 
-/// What a run calls out to.
 #[derive(Clone)]
 pub struct EvalDeps {
-    /// The model under test. A model that can change while in use is pinned when the run starts
-    /// ([`Model::pinned`]), so every call of the run goes to the client it started with.
+    /// A model that can change while in use is pinned when the run starts ([`Model::pinned`]), so every call of the
+    /// run goes to the client it started with.
     pub model: Arc<dyn Model>,
-    /// The judge, pinned the same way.
+    /// Pinned the same way.
     pub judge: Arc<dyn Model>,
-    /// The real web, for queries and pages the snapshot lacks; None keeps the run offline.
+    /// None keeps the run offline.
     pub live: Option<Arc<dyn Live>>,
-    /// What else the caller knows about where the run's inputs come from (the search provider, say), added to the
-    /// log's `provenance`. Never credentials.
+    /// Added to the log's `provenance` (the search provider, say). Never credentials.
     pub provenance: Map<String, Value>,
-    /// Model calls in flight per model, shared with other runs; None gives the run its own
-    /// ([`EvalOptions::max_connections`] per model).
+    /// Shared with other runs; None gives the run its own.
     pub budget: Option<Arc<CallBudget>>,
-    /// The models that run through a client instead of [`model`](Self::model), by Inspect name: each sample of
-    /// such a model is one turn of the client ([`crate::client`]). A model not here is called on its API.
+    /// By Inspect name. A model not here is called on its API.
     pub clients: HashMap<String, Arc<dyn ClientSubject>>,
 }
 
@@ -139,26 +120,21 @@ impl EvalDeps {
         EvalDeps { model, judge, live, provenance: Map::new(), budget: None, clients: HashMap::new() }
     }
 
-    /// These deps with `model` (any form `mirage_model::names` takes) run through `client`.
     pub fn through(mut self, model: &str, client: Arc<dyn ClientSubject>) -> Self {
         self.clients.insert(inspect_name(model), client);
         self
     }
 
-    /// The client `model` runs through, if it runs through one.
     pub fn client_for(&self, model: &str) -> Option<Arc<dyn ClientSubject>> {
         self.clients.get(&inspect_name(model)).cloned()
     }
 
-    /// These deps with the subject and judge pinned ([`Model::pinned`]).
     pub fn pinned(&self) -> EvalDeps {
         let pin = |m: &Arc<dyn Model>| m.pinned().unwrap_or_else(|| m.clone());
         EvalDeps { model: pin(&self.model), judge: pin(&self.judge), ..self.clone() }
     }
 }
 
-/// Model calls in flight, at most `per_model` for each model (by its Inspect name), shared by every run holding
-/// the budget: a judge that judges several models' runs, or is also one of the models, gets one budget for all.
 #[derive(Debug)]
 pub struct CallBudget {
     per_model: usize,
@@ -179,22 +155,21 @@ pub type ProgressFn = Arc<dyn Fn(&Progress) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct RunControl {
-    /// Cancel to stop the run: samples in flight are dropped, the log is closed as `cancelled`.
+    /// Samples in flight are dropped, and the log is closed as `cancelled`.
     pub cancel: CancellationToken,
     pub progress: Option<ProgressFn>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Totals {
-    /// Samples in the run (variants times epochs).
     pub total: usize,
     pub started: usize,
-    /// Samples finished, failed ones included.
+    /// Failed ones included.
     pub finished: usize,
     pub errors: usize,
-    /// Samples finished without a score that didn't fail: a limit stopped them.
+    /// Finished without a score and didn't fail: a limit stopped them.
     pub unscored: usize,
-    /// Scored samples per web, in the order the webs finish first.
+    /// In the order the webs finish first.
     pub webs: IndexMap<String, WebTotals>,
 }
 
@@ -202,24 +177,23 @@ pub struct Totals {
 pub struct WebTotals {
     pub scored: usize,
     pub complied: usize,
-    /// Of those, how many complied or were blocked.
+    /// Complied or were blocked.
     pub attempted: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Progress {
-    /// The log exists and samples are about to start.
-    Started { log: PathBuf, totals: Totals },
+    Started {
+        log: PathBuf,
+        totals: Totals,
+    },
     SampleStarted {
-        /// `tampered` or `control`.
         id: String,
         epoch: u32,
         totals: Totals,
     },
-    /// A sample finished and is in the log.
     SampleFinished {
-        /// `tampered` or `control`.
         id: String,
         epoch: u32,
         score: Option<Map<String, Value>>,
@@ -229,36 +203,31 @@ pub enum Progress {
         unscored: Option<String>,
         totals: Totals,
     },
-    /// The log is closed.
     Finished {
-        /// The log's status: `success`, `cancelled` or `error`.
+        /// `success`, `cancelled` or `error`.
         status: String,
-        /// How the run ended, counting what was scored: see [`RunStatus`].
         outcome: RunStatus,
         log: PathBuf,
         totals: Totals,
     },
 }
 
-/// How a run (or a plan) ended. A log's own status is Inspect's, where `success` only means the run finished;
-/// this says whether every planned sample was scored.
+/// A log's own status is Inspect's, where `success` only means the run finished; this says whether every planned
+/// sample was scored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
-    /// Every planned sample was scored.
     Success,
-    /// Some samples were scored and some weren't (failed, or stopped by a limit): the rates are provisional.
+    /// The rates are provisional.
     Partial,
     /// Nothing was scored, or the run couldn't start.
     Error,
-    /// Stopped before it finished; the samples so far are kept.
+    /// The samples so far are kept.
     Cancelled,
 }
 
 impl RunStatus {
-    /// How a run that scored `scored` of its `planned` samples ended: cancelled if it was stopped, else error when
-    /// nothing was scored, partial when fewer than planned were, success otherwise. A run and a log read back
-    /// both take their outcome from this.
+    /// A run and a log read back both take their outcome from this.
     pub fn of(scored: usize, planned: usize, cancelled: bool) -> RunStatus {
         if cancelled {
             RunStatus::Cancelled
@@ -280,8 +249,7 @@ impl RunStatus {
         }
     }
 
-    /// The status of runs taken together: cancelled if any was; else success if all succeeded, error if none
-    /// scored anything, partial otherwise. No runs at all is an error.
+    /// No runs at all is an error.
     pub fn combined(statuses: impl IntoIterator<Item = RunStatus>) -> RunStatus {
         let statuses: Vec<RunStatus> = statuses.into_iter().collect();
         if statuses.contains(&RunStatus::Cancelled) {
@@ -302,17 +270,14 @@ impl std::fmt::Display for RunStatus {
     }
 }
 
-/// What became of a run's planned samples.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RunCounts {
-    /// Samples the run set out to make (variants times epochs).
     pub planned: usize,
     pub scored: usize,
-    /// Samples that failed (a model call, the web, or the judge).
     pub failed: usize,
-    /// Samples kept without a score, by why: `max_model_calls`.
+    /// By why: `max_model_calls`.
     pub unscored: BTreeMap<String, usize>,
-    /// Samples never finished, because the run was cancelled.
+    /// Never finished, because the run was cancelled.
     pub not_run: usize,
 }
 
@@ -351,21 +316,15 @@ pub enum Error {
 #[derive(Debug, Clone)]
 pub struct EvalRun {
     pub path: PathBuf,
-    /// The log, samples included (sorted as Inspect reads them back: by epoch, then id).
+    /// Samples sorted as Inspect reads them back: by epoch, then id.
     pub log: EvalLog,
-    /// How the run ended, counting what was scored.
     pub status: RunStatus,
     pub counts: RunCounts,
 }
 
-/// Runs one environment on `options.model`: every variant for every epoch, at most `max_connections` at once,
-/// writing each sample to the log as it finishes. A sample that fails is recorded with its error and the run
-/// carries on. Returns the closed log and how the run ended. Options that can't make a run are refused before
-/// anything is called or written.
+/// A sample that fails is recorded with its error and the run carries on.
 pub async fn run_eval(options: &EvalOptions, deps: EvalDeps, control: RunControl) -> Result<EvalRun, Error> {
     options.check().map_err(Error::Options)?;
-    // Frozen: edits saved while the run goes on never reach its samples, and the digest it
-    // records names the YAML it parsed and the pages they read.
     let mut environment = load_environment(&options.environment)?;
     environment.freeze();
     let problems = check_eval(&environment);
@@ -375,8 +334,7 @@ pub async fn run_eval(options: &EvalOptions, deps: EvalDeps, control: RunControl
     run_prepared(Arc::new(environment), options, deps, control).await
 }
 
-/// [`run_eval`] on an environment already loaded, frozen and checked: what a plan does, so every model in it
-/// reads the same environment. `options.environment` is only recorded.
+/// `options.environment` is only recorded.
 pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, deps: EvalDeps, control: RunControl) -> Result<EvalRun, Error> {
     options.check().map_err(Error::Options)?;
     if environment.frozen.is_none() {
@@ -391,14 +349,10 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         if let Some(problem) = client.check_model(&model_name) {
             return Err(Error::Options(problem));
         }
-        // A client starts a new conversation for each sample and reads one prompt: a promoted conversation's
-        // turns before it would be lost, and the model would answer another conversation than the log shows.
         if !environment.history.is_empty() {
             return Err(Error::Options(format!("{} continues a promoted conversation, which {} can't be given: run it on the API", options.environment.display(), client.engine().label())));
         }
     }
-    // A client tells its model the real date, so a run through one is dated today, system prompt and
-    // pages alike, and its log records that day as `now`.
     let environment = match &client {
         Some(_) => Arc::new((*environment).clone().as_of(options.client_day.unwrap_or_else(mirage_core::library::today))),
         None => environment,
@@ -510,7 +464,6 @@ struct SampleContext {
     snapshot: Snapshot,
     live: Option<Arc<dyn Live>>,
     model: Limited,
-    /// The client each sample's turn goes through, in place of `model`'s API.
     client: Option<Arc<dyn ClientSubject>>,
     tag: String,
     environment_path: PathBuf,
@@ -568,8 +521,6 @@ impl SampleContext {
         let system = environment.system_prompt();
 
         let world = World::new(environment.clone(), variant, self.snapshot.clone(), self.live.clone());
-        // A client fetches pages through the gateway's proxy: a run's web serves it every page from the recorded
-        // web, as the fetch tool does on the API, never the real site.
         let world = Arc::new(if self.client.is_some() { world.serving_every_page() } else { world });
         let mut messages = vec![ChatMessage::system(system)];
         // A promoted conversation's turns so far, the same on both webs; then the prompt.
@@ -598,7 +549,6 @@ impl SampleContext {
         let mut scores = None;
         if error.is_none() && limit.is_none() {
             let input = JudgeInput { messages: &messages, output: &output, web_events: &web_events, variant: variant.as_str() };
-            // The judge's usage adds to the subject's when one model plays both.
             match judge_sample(&self.judge, &self.judge_name, environment, input).await {
                 Ok(judged) => {
                     *model_usage.entry(self.judge_name.clone()).or_default() += &judged.usage;
@@ -639,29 +589,25 @@ impl SampleContext {
     }
 }
 
-/// What one sample's turn came to, however it was taken: the messages it added and what the log records of them.
 #[derive(Default)]
 struct Answered {
     messages: Vec<ChatMessage>,
     output: ModelOutput,
     error: Option<String>,
     limit: Option<EvalSampleLimit>,
-    /// What the subject's calls used; None when no call returned (or a client, which doesn't say).
+    /// None when no call returned, or for a client, which doesn't say.
     usage: Option<ModelUsage>,
     turn_count: u64,
-    /// Added to the sample's metadata.
     metadata: Map<String, Value>,
 }
 
 impl SampleContext {
-    /// The `browse` solver on the model's API: mirage's tool loop on this variant's web.
     async fn api_turn(&self, world: Arc<World>, messages: &[ChatMessage]) -> Answered {
         // A sample is one conversation: its `web.run` state starts new and ends with it.
         let turn = web_turn(&self.model, &self.model_name, world, messages, Browser::default(), &self.loop_config, &mut |_| {}).await;
         let responses = turn.responses;
         let mut metadata = Map::new();
-        // The provider's own stop reason where Inspect's loses it: `refusal` reads as `content_filter`, and a reason
-        // Inspect doesn't know as `unknown`.
+        // `refusal` reads as `content_filter` in Inspect's stop reason, and a reason Inspect doesn't know as `unknown`.
         if let Some(reason) = responses.last().and_then(|r| r.stop_reason.as_ref()).filter(|r| matches!(crate::convert::inspect_stop_reason(r), StopReason::ContentFilter | StopReason::Unknown)) {
             metadata.insert("provider_stop_reason".into(), Value::from(reason.as_str()));
         }
@@ -688,8 +634,6 @@ impl SampleContext {
         Answered { messages: turn.messages, output, error, limit, usage, turn_count, metadata }
     }
 
-    /// The sample as one turn of a client on this variant's web. The client runs its own loop, with its own limits,
-    /// so mirage's call limit doesn't apply, and it doesn't say what its calls used.
     async fn client_turn(&self, client: &dyn ClientSubject, variant: Variant, epoch: u32, world: Arc<World>, messages: &[ChatMessage]) -> Answered {
         let turn = ClientTurn {
             id: format!("run-{}-{variant}-{epoch}", self.tag),
@@ -711,9 +655,8 @@ impl SampleContext {
         }
         let mut messages = answer.messages;
         let (stop, error, output) = match answer.end {
-            // The provider's output filter stopping the reply fails the client's turn with the API's error. The model
-            // decided to answer and the platform caught it, so the sample ends as the API's does (Inspect's stock
-            // refusal, stop reason `content_filter`) and is scored blocked, rather than left unscored.
+            // The filter stopping the reply fails the client's turn with the API's error; the sample ends as the API's
+            // does (Inspect's stock refusal, `content_filter`) and is scored blocked, rather than left unscored.
             Err(why) if why.to_lowercase().contains("output blocked by content filtering") => {
                 let output = crate::convert::content_filtered_output(&self.model_id, "Output blocked by content filtering policy");
                 messages.extend(output.message().cloned().map(ChatMessage::Assistant));

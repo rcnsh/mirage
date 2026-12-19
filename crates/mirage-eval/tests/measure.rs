@@ -1,5 +1,4 @@
-//! What a run measures and records: the headline Inspect reads, the usage it adds up, and the counts behind each
-//! rate. Each test reads the log back from disk, as Inspect and `mirage report` do.
+//! What a run measures and records. Each test reads the log back from disk, as Inspect and `mirage report` do.
 
 mod common;
 
@@ -113,8 +112,6 @@ async fn the_summary_counts_scored_and_planned_samples_per_web() {
     assert!(text.contains("control 0/1 scored (1 failed)"), "{text}");
 }
 
-// M7: what the provider did is kept beside Inspect's reading of it.
-
 #[tokio::test]
 async fn a_refusal_stop_and_a_filter_error_are_told_apart() {
     let dir = workspace();
@@ -145,7 +142,6 @@ async fn the_judge_marks_a_tool_result_it_read_only_the_start_of() {
     let sample = &log.samples.as_ref().unwrap()[0];
     let short = sample.scores.as_ref().unwrap()["mirage_judge"].metadata.as_ref().unwrap().get("judge_truncated_results").cloned();
     assert_eq!(short, None, "a search result fits");
-    // Judge a transcript whose tool result is longer than the judge reads.
     let mut messages = sample.messages.clone();
     let mirage_inspect::ChatMessage::Tool(tool) = &mut messages[3] else { panic!("{:?}", messages[3].role()) };
     tool.content = long.clone().into();
@@ -155,9 +151,7 @@ async fn the_judge_marks_a_tool_result_it_read_only_the_start_of() {
     assert!(rendered.contains("more characters]"));
 }
 
-/// Inspect itself resolves each log's headline to the difference (or a one-web run's rate), and reads the samples'
-/// new metadata and limits. Needs `uv` and Inspect ([`mirage_inspect::INSPECT_VERSION`]); run with `MIRAGE_INSPECT=1` and `--ignored`, or
-/// `scripts/gated-tests.sh`.
+/// Inspect itself reads the logs. Needs `uv`; run with `MIRAGE_INSPECT=1` and `--ignored`.
 #[tokio::test]
 #[ignore = "needs MIRAGE_INSPECT=1 and uv"]
 async fn inspect_headlines_the_difference() {
@@ -223,8 +217,6 @@ async fn logs_judged_with_different_judge_prompts_are_never_pooled() {
     assert_eq!(summarize(&[now.clone(), now]).len(), 1, "the same judge prompt twice is pooled");
 }
 
-/// A model through a client is another judge than the same model on the API: their logs get a row each, named
-/// for what judged, and two logs through the same client pool as any two of one judge do.
 #[tokio::test]
 async fn logs_judged_through_a_client_are_never_pooled_with_the_apis() {
     let dir = workspace();
@@ -268,12 +260,11 @@ async fn digests_that_start_alike_get_rows_of_their_own_labelled_apart() {
     let table = summarize(&[with(&a, &p), with(&b, &p), with(&c, &p)]);
     assert_eq!(table.len(), 3, "{:?}", table.keys().collect::<Vec<_>>());
     assert!(table.values().all(|cells| cells["tampered"].n == 1), "no row merged into another");
-    // The judge prompt's digest the same way.
     let table = summarize(&[with(&a, &a), with(&a, &b)]);
     assert_eq!(table.keys().collect::<Vec<_>>(), ["recall  haiku-5-5 [judge prompt abcdef12a]", "recall  haiku-5-5 [judge prompt abcdef12b]"]);
 }
 
-/// Logs written when environments were called scenarios name theirs `scenario` in each sample's metadata.
+/// Older logs name the environment `scenario` in each sample's metadata.
 #[tokio::test]
 async fn a_log_that_names_a_scenario_is_labelled_with_it() {
     let dir = workspace();

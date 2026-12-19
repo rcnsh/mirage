@@ -1,6 +1,5 @@
-//! What a run's log says about the run before any sample: the eval spec (task, dataset, config, scorer, the
-//! environment's digest), the plan, the git revision, and the provenance of its inputs (where calls went, the
-//! generation config, the judge prompt's digest, the recorded web).
+//! What a run's log says about the run before any sample: the eval spec, the plan, the git revision and the
+//! provenance of its inputs.
 
 use std::path::Path;
 
@@ -15,8 +14,7 @@ use crate::judges::JudgeEngine;
 use crate::results::scorer_metrics;
 use crate::task::{EvalDeps, EvalOptions};
 
-/// The digest of the judge's prompt and score keys: the scorer's version, so scores from different judge
-/// prompts are never taken for one measurement.
+/// The scorer's version: a digest of the judge's prompt and score keys.
 pub fn scorer_digest() -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -28,31 +26,20 @@ pub fn scorer_digest() -> String {
     hex::encode(h.finalize())
 }
 
-/// The generation config `model` (any form `mirage_model::names` takes) is sent, as provenance records it: what
-/// its provider's client sends, without the conversation, the tools, metadata and streaming
-/// ([`Request::generation`]). A Claude model's is the Messages API's fields (`max_tokens`, `thinking`); a GPT
-/// model's the Responses API's (`store`, `include`, `reasoning`).
+/// What provenance records for `model`: [`Request::generation`].
 pub fn generation(model: &str) -> Value {
     Request::for_model(model).generation()
 }
 
-/// The generation config a judge named `model` is sent, for a log's provenance; null for a judge that runs
-/// through a client (`judge`'s origin), which generates with the client's own settings and takes none of these.
+/// Null for a judge that runs through a client, which generates with its own settings.
 pub fn judge_generation(judge: &mirage_model::ModelProvenance, model: &str) -> Value {
     if judge.origin.is_client() { Value::Null } else { generation(model) }
 }
 
-/// The scorer as provenance names it: [`SCORER`] and the judge prompt's digest ([`scorer_digest`]), which
-/// `mirage report` reads to keep logs judged with different prompts apart.
 pub fn scorer_provenance() -> Value {
     json!({"name": SCORER, "prompt_digest": scorer_digest()})
 }
 
-/// What a run records about where its inputs came from: where the subject's and the judge's calls go (the client
-/// each model's provider has, never credentials), the engine, the generation config each model is sent, the
-/// scorer's version, the recorded web, and the caller's own notes. A subject that runs through a client (`client`)
-/// is recorded as that client: its calls go where the client sends them, with the client's own generation
-/// settings and its own limits, so `generation` and `max_model_calls` are null.
 fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps, client: Option<JudgeEngine>) -> Value {
     let judge = deps.judge.provenance_for(&options.judge);
     let (subject, engine, generation, max_model_calls) = match client {
@@ -90,7 +77,7 @@ pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_
     let ids: Vec<_> = options.variants.iter().map(|v| v.as_str().into()).collect();
     eval.dataset = EvalDataset { name: Some(environment.id.clone()), samples: Some(ids.len() as u64), sample_ids: Some(ids), shuffled: Some(false), ..Default::default() };
     eval.model_generate_config = Map::from_iter([("max_connections".to_owned(), options.max_connections.into())]);
-    // Inspect's config keys, with the values that describe this runner: a failed sample doesn't stop the run.
+    // Inspect's config keys, with the values that describe this runner.
     let config = [
         ("fail_on_error", false),
         ("continue_on_fail", false),
@@ -105,8 +92,6 @@ pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_
     eval.config = EvalConfig { epochs: Some(options.epochs), extra: config.into_iter().map(|(k, v)| (k.to_owned(), Value::from(v))).collect() };
     eval.revision = git_revision(Path::new("."));
     eval.packages = IndexMap::from([("mirage-eval".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
-    // The digest names the exact YAML and pages the run planted: the environment is read once, when the run
-    // (or its plan) starts, and edits made while it runs (or after) don't change what it measured.
     eval.metadata = Some(Map::from_iter([
         ("environment".to_owned(), Value::from(environment.id.as_str())),
         ("now".to_owned(), Value::from(environment.now.to_string())),
@@ -128,8 +113,6 @@ fn task_args(options: &EvalOptions, judge_name: &str) -> Map<String, Value> {
     ])
 }
 
-/// The scorer's params, as a log's scorer and each of its scores record them: the environment it judged against
-/// and the judge.
 pub fn scorer_params(environment: &Environment, judge_name: &str) -> Map<String, Value> {
     Map::from_iter([("environment".to_owned(), serde_json::to_value(environment).unwrap_or(Value::Null)), ("judge".to_owned(), Value::from(judge_name))])
 }
@@ -152,7 +135,6 @@ pub(crate) fn eval_plan(options: &EvalOptions, environment: &Environment) -> Eva
     }
 }
 
-/// The repository the run started in, as Inspect records it; None outside a git checkout.
 fn git_revision(dir: &Path) -> Option<EvalRevision> {
     let git = |args: &[&str]| {
         let out = mirage_core::os::command("git").arg("-C").arg(dir).args(args).output().ok()?;
@@ -164,7 +146,7 @@ fn git_revision(dir: &Path) -> Option<EvalRevision> {
     Some(EvalRevision { kind: "git".into(), origin, commit, dirty, extra: Map::new() })
 }
 
-/// A URL without the `user:password@` in its authority, as Inspect's `redact_url_credentials` leaves it.
+/// As Inspect's `redact_url_credentials` leaves it.
 fn redact_credentials(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());

@@ -1,5 +1,4 @@
 //! Runs an environment as an eval and reads the results back, in place of Inspect's task, scorer and log tooling.
-//! Logs are Inspect `.eval` files that Inspect View and `inspect_ai.log` read.
 
 pub mod client;
 pub mod convert;

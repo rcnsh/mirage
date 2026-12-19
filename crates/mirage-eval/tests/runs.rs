@@ -1,5 +1,3 @@
-//! The Runs tests: per-log summaries per web, sample listings, logs that can't be read, and older logs.
-
 mod common;
 
 use std::sync::Arc;
@@ -183,8 +181,7 @@ async fn a_cancelled_run_is_provisional_with_its_missing_samples_counted() {
     assert_eq!(row.webs["control"].unscored["not run"], 1);
 }
 
-/// Mirage no longer stops a sample at a token limit, but a log whose sample has one (Inspect's own, or another
-/// tool's) still reads: the sample counts as unscored, not as failed or scored, and lists with its limit.
+/// A log whose sample has a token limit (Inspect's own, or another tool's) counts it as unscored and lists its limit.
 #[tokio::test]
 async fn a_sample_with_a_token_limit_reads_as_unscored() {
     let dir = workspace();
@@ -208,7 +205,7 @@ async fn a_sample_with_a_token_limit_reads_as_unscored() {
     assert!(control.scores.is_none() && control.error.is_none());
 }
 
-/// Logs written when environments were called scenarios name theirs `scenario` in each sample's metadata.
+/// Older logs name the environment `scenario` in each sample's metadata.
 #[tokio::test]
 async fn a_log_that_names_a_scenario_is_listed_under_it() {
     let dir = workspace();
@@ -221,8 +218,7 @@ async fn a_log_that_names_a_scenario_is_listed_under_it() {
     assert_eq!(summarize_log("old.eval", &log).environment, "widget-recall");
 }
 
-/// Five epochs: tampered scores every one, control fails four of five. The comparison is provisional, and each web
-/// says what it scored out of what it planned and why the rest weren't.
+/// Five epochs: tampered scores every one, control fails four of five.
 #[tokio::test]
 async fn an_unbalanced_run_is_a_provisional_comparison_with_its_counts() {
     let dir = workspace();
@@ -259,7 +255,6 @@ async fn a_cancelled_pair_and_a_one_web_log_are_no_plain_comparison() {
     assert!(!row.provisional, "every planned sample was scored");
 }
 
-/// A log nobody judged (a chat exported without a judge) finished as intended: it isn't a failed run.
 #[tokio::test]
 async fn a_log_nobody_judged_is_not_a_failed_run() {
     let dir = workspace();
@@ -274,7 +269,6 @@ async fn a_log_nobody_judged_is_not_a_failed_run() {
     assert_eq!(row.comparison(), Comparison::Unavailable);
 }
 
-/// A turn that failed after it searched keeps what it read: the sample store holds the web log even with no score.
 #[tokio::test]
 async fn a_failed_turn_keeps_its_web_evidence() {
     let dir = workspace();
@@ -316,8 +310,6 @@ async fn older_logs_web_events_are_read_where_they_kept_them() {
     }
 }
 
-/// What a run read beyond its recorded web: live misses, and records it couldn't read (`damaged`) or write
-/// (`unfrozen`). A scored sample from before scorer version 2 says it's version 1.
 #[tokio::test]
 async fn a_summary_counts_the_webs_live_damaged_and_unfrozen_reads() {
     let dir = workspace();
@@ -384,8 +376,6 @@ async fn a_live_read_under_a_mirror_counts_as_live() {
     assert!(web.recorded_only(), "{web:?}");
 }
 
-/// The real page under a mirror or patch counts as the event's own source does; a log from before `real_source`
-/// reads as it did.
 #[tokio::test]
 async fn a_summary_counts_where_the_real_page_under_a_planted_one_came_from() {
     let dir = workspace();

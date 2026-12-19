@@ -1,6 +1,4 @@
-//! How a run ends and what it may start: each run's terminal status, a plan's status over its runs, limits that
-//! stop a sample, plans refused before any call, environments prepared once per plan, pinned clients and their
-//! provenance, and the concurrency budget shared across a plan.
+//! How a run ends and what a plan may start.
 
 mod common;
 
@@ -61,8 +59,6 @@ impl Model for ByModel {
     }
 }
 
-// M2: a run whose every sample failed, or that was stopped, never reads as a success.
-
 #[tokio::test]
 async fn a_run_reports_its_terminal_status() {
     let dir = workspace();
@@ -120,8 +116,6 @@ async fn cancelling_after_a_finished_environment_keeps_it_and_marks_the_plan_can
     assert_eq!(outcome.runs.iter().map(|r| r.status).collect::<Vec<_>>(), [RunStatus::Success]);
 }
 
-// M3: a sample cut off by a limit is kept, but not scored.
-
 #[tokio::test]
 async fn a_sample_stopped_by_the_call_limit_is_kept_unscored() {
     let dir = workspace();
@@ -163,8 +157,6 @@ async fn a_run_with_no_model_calls_allowed_is_refused() {
     assert!(model.requests().is_empty() && !dir.path().join("logs").exists());
 }
 
-// M8: a plan that can't be measured is refused before any call or file.
-
 #[tokio::test]
 async fn duplicate_webs_are_refused_before_any_call() {
     let dir = workspace();
@@ -175,8 +167,8 @@ async fn duplicate_webs_are_refused_before_any_call() {
     assert!(model.requests().is_empty() && !dir.path().join("logs").exists());
 }
 
-/// A watcher hears each run's events, and a run that couldn't start as no event, so a caller showing each
-/// run can end it rather than wait for the plan.
+/// A run that couldn't start is heard as no event, so a caller showing each run can end it rather than wait for
+/// the plan.
 #[tokio::test]
 async fn a_watcher_hears_each_run_and_one_that_couldnt_start() {
     let dir = workspace();
@@ -230,19 +222,15 @@ fn a_plan_naming_one_environment_twice_or_duplicate_webs_is_refused() {
     assert!(twice.check().unwrap_err().contains("more than once"));
     let webs = RunPlan { variants: vec![Variant::Control, Variant::Control], ..plan(&dir) };
     assert!(webs.check().unwrap_err().contains("control more than once"));
-    // A model of a provider mirage has no client for is refused by name, and a judge of one too.
     let unknown = RunPlan { models: vec!["google/gemini-x".into()], ..plan(&dir) };
     assert_eq!(unknown.check().unwrap_err(), "google/gemini-x: mirage calls Anthropic and OpenAI models only");
     let judge = RunPlan { judge: "google/gemini-x".into(), ..plan(&dir) };
     assert!(judge.check().unwrap_err().starts_with("the judge google/gemini-x"), "{:?}", judge.check());
-    // Both providers' models plan together, and one model named two ways is still one model.
     let both = RunPlan { models: vec!["haiku-5-5".into(), "gpt-6-luna".into(), "openai/gpt-x".into()], ..plan(&dir) };
     assert_eq!(both.check(), Ok(()));
     let same = RunPlan { models: vec!["gpt-6-luna".into(), "openai/gpt-6-luna".into()], ..plan(&dir) };
     assert!(same.check().unwrap_err().contains("name the same model"), "{:?}", same.check());
 }
-
-// E1: every model in a plan reads the same prepared environment, whatever happens to its files.
 
 #[tokio::test]
 async fn every_model_in_a_plan_reads_the_environment_as_the_plan_found_it() {
@@ -266,8 +254,6 @@ async fn every_model_in_a_plan_reads_the_environment_as_the_plan_found_it() {
     let prompts: Vec<String> = outcome.logs.iter().map(|l| format!("{:?}", l.samples.as_ref().unwrap()[0].input)).collect();
     assert!(prompts.iter().all(|p| p.contains("quote the notice for me")), "{prompts:?}");
 }
-
-// A3: the clients are pinned for a run, and the log says where its calls went.
 
 /// A model whose client can change while the app runs, as the app's Settings model does.
 struct Swappable(RwLock<Arc<ScriptedModel>>);
@@ -328,8 +314,6 @@ async fn the_log_records_where_the_run_came_from_without_secrets() {
     assert!(!text.contains("x-api-key") && !text.contains("authorization"), "no auth material");
 }
 
-/// A name carries its provider: the subject's calls go to its provider's client and the judge's to its own, and
-/// the log records each under its full name with the generation config that provider was sent.
 #[tokio::test]
 async fn a_model_runs_on_its_providers_client_and_the_log_says_what_it_was_sent() {
     let dir = workspace();
@@ -366,8 +350,6 @@ fn a_client_names_its_origin_without_credentials() {
     let described = serde_json::to_value(proxy.provenance()).unwrap();
     assert_eq!(described, json!({"origin": "custom", "base_url": "http://localhost:3456/v1"}));
 }
-
-// A4: calls in flight to one model stay within the budget across a plan, a judge shared by every run included.
 
 #[derive(Default)]
 struct Peak {

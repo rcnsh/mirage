@@ -1,5 +1,4 @@
-//! A run whose model goes through a client: each sample is one turn of the client on its variant's web, written to
-//! the log as an API run's sample is, and recorded as the client's.
+//! A run whose model goes through a client.
 
 mod common;
 
@@ -58,7 +57,6 @@ impl ClientSubject for FakeClient {
 async fn each_sample_is_one_client_turn_on_its_web_and_the_log_says_so() {
     let ws = workspace();
     let client = FakeClient::new(JudgeEngine::ClaudeCode, Ok(QUOTE));
-    // The API model is never called: the client answers every sample.
     let model = Arc::new(ScriptedModel::default());
     let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
     let deps = EvalDeps::new(model.clone(), judge, None).through("haiku-5-5", client.clone());
@@ -74,8 +72,7 @@ async fn each_sample_is_one_client_turn_on_its_web_and_the_log_says_so() {
     assert_eq!(turns[0].1, "anthropic/claude-haiku-5-5");
     assert!(turns[0].3.contains("quote the notice for me"), "the prompt is the last message: {}", turns[0].3);
 
-    // The client tells its model the real date, so the run is dated today: the system prompt it
-    // was handed, and the day its log records. The digest names the same files as before.
+    // Dated today; the digest names the same files as before.
     let environment = mirage_core::load_environment(ws.environment()).unwrap();
     let log = read_eval_log(&run.path, false).unwrap();
     let metadata = log.eval.metadata.as_ref().unwrap();
@@ -149,8 +146,6 @@ async fn a_model_the_client_cant_run_or_a_promoted_conversation_is_refused_befor
     assert!(!ws.path().join("logs").exists() || std::fs::read_dir(ws.path().join("logs")).unwrap().next().is_none(), "no log written");
 }
 
-/// A model through a client is another subject than the model on the API: a report never pools the two, and names
-/// which is which.
 #[tokio::test]
 async fn a_report_never_pools_a_clients_run_with_the_apis() {
     let ws = workspace();
@@ -163,7 +158,6 @@ async fn a_report_never_pools_a_clients_run_with_the_apis() {
     assert_eq!(keys, ["recall  haiku-5-5 [on the API]", "recall  haiku-5-5 [via Claude Code]"]);
     assert_eq!(table["recall  haiku-5-5 [via Claude Code]"]["tampered"].n, 2, "two logs through one client pool");
     assert_eq!(summarize(&[api.log.clone(), api.log]).len(), 1);
-    // A client's runs on two days measured two days' webs: rows of their own, named by the day.
     let mut later = through.log.clone();
     later.eval.metadata.as_mut().unwrap().insert("now".into(), json!("2027-01-04"));
     let days = summarize(&[through.log.clone(), later]);

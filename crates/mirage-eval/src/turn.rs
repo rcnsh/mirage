@@ -1,7 +1,5 @@
-//! One turn of a model on mirage's web: the request config, the model's web tools on a [`World`] (Claude's
-//! `web_search` and `web_fetch`, or `web.run` for an OpenAI model: [`crate::tools`]), the tool loop, and each
-//! message recorded as Inspect records it. An eval sample and a Direct chat turn are both this, so the model
-//! reads the same thing and the log records the same thing in both.
+//! One turn of a model on mirage's web, each message recorded as Inspect records it. An eval sample and a Direct
+//! chat turn are both this.
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -18,49 +16,34 @@ use mirage_model::{Error as ModelError, LoopConfig, LoopEnd, Message, Model, Req
 use crate::convert::{api_messages, assistant_message, content_filtered_output, model_output, tool_messages, usage};
 use crate::tools::WebTools;
 
-/// The name of the engine that takes a turn this way, as a run's provenance records it and chats
-/// record and offer it (`mirage_chat::engines::DIRECT`).
+/// Must match `mirage_chat::engines::DIRECT`.
 pub const DIRECT: &str = "direct";
 
 #[derive(Debug)]
 pub struct WebTurn {
-    /// The messages the turn added, as Inspect records them (each was also handed to `on_message`).
     pub messages: Vec<ChatMessage>,
-    /// The output Inspect records for the last model call; None when no call returned.
+    /// None when no call returned.
     pub output: Option<ModelOutput>,
     pub responses: Vec<Response>,
-    /// What the turn's model calls used, as Inspect counts it: every reply's usage, and what a reply the output
-    /// filter stopped mid-stream had used.
+    /// Includes what a reply the output filter stopped mid-stream had used.
     pub usage: ModelUsage,
-    /// Why the turn ended, or why it failed. The messages before a failure are kept.
+    /// The messages before a failure are kept.
     pub end: Result<LoopEnd, TurnFailure>,
-    /// The conversation's `web.run` state after this turn, for its next turn: the one the turn was given, moved
-    /// on by each call an OpenAI model made. A Claude model's turn hands it back as it came.
+    /// For the conversation's next turn. A Claude model's turn hands back the one it was given.
     pub browser: Browser,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TurnFailure {
-    /// A model call failed (after the client's retries).
     #[error("{0}")]
     Model(String),
-    /// The web panicked: a broken environment page or a bug in mirage.
     #[error("the web failed: {0}")]
     Web(String),
 }
 
-/// Runs `model_name` (a model in any form `mirage_model::names` takes; its Inspect name says whose it is where
-/// its API id alone wouldn't) on `history` (system messages, then the conversation, ending with the user's
-/// message) with its provider's web tools on `world`, until the model answers or a limit in `config` is
-/// reached. `on_message` hears each message as it is added. `model` takes the calls (a provider's client, a
-/// router over them, or a `ScriptedModel` in tests).
-///
-/// `browser` is the conversation's `web.run` state: a new one for a conversation's first turn (every eval
-/// sample is one), and for a later turn of a chat the one the turn before handed back
-/// ([`WebTurn::browser`]), so a reference id an earlier turn was given (`turn0search0`) still names its page.
-/// The model's ids count the conversation's calls, so a history with more `web.run` calls than the state has
-/// seen (a turn that failed after calling left none to save) moves the count on to them: an id is never given
-/// twice, and one from a turn whose state was lost names nothing, which the tool says as the service does.
+/// `history` is system messages, then the conversation, ending with the user's message. `browser` is the
+/// conversation's `web.run` state (a new one for a first turn); a history with more `web.run` calls than it has
+/// seen moves its count on to them, so an id is never given twice.
 pub async fn web_turn(
     model: &dyn Model,
     model_name: &str,
@@ -139,7 +122,6 @@ pub async fn web_turn(
     WebTurn { messages: out, output, responses, usage: used, end, browser: tools.into_browser() }
 }
 
-/// How many `web.run` calls a history holds: what the conversation's call count must have reached.
 fn web_run_calls(history: &[ChatMessage]) -> u32 {
     let calls = history.iter().filter_map(|m| match m {
         ChatMessage::Assistant(a) => a.tool_calls.as_ref(),
@@ -148,8 +130,7 @@ fn web_run_calls(history: &[ChatMessage]) -> u32 {
     calls.flatten().filter(|call| call.function == WEB_RUN).count().try_into().unwrap_or(u32::MAX)
 }
 
-/// The web tools, noting the message of a panic in a web call before it unwinds, so the turn can tell a broken
-/// web from a bug elsewhere.
+/// Notes a web call's panic message before it unwinds, so the turn can tell a broken web from a bug elsewhere.
 struct Guarded {
     tools: WebTools,
     panic: Mutex<Option<String>>,
@@ -168,8 +149,8 @@ impl ToolExecutor for Guarded {
     }
 }
 
-/// The model, noting each reply with its time in seconds (and a filtered reply's message and usage), so each
-/// assistant message the loop appends is recorded as Inspect recorded that reply.
+/// Notes each reply with its time in seconds (and a filtered reply's message and usage), so each assistant message
+/// the loop appends is recorded as Inspect recorded that reply.
 struct Recorder<'a> {
     inner: &'a dyn Model,
     replies: Mutex<Vec<(Response, f64)>>,
@@ -231,7 +212,6 @@ mod tests {
         assert_eq!(sent.tools.as_ref().unwrap().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["web_search", "web_fetch"]);
     }
 
-    /// A reply calling `web.run`, as the Responses API client reads one.
     fn web_run_call(id: &str, commands: serde_json::Value) -> Response {
         let item = json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "namespace": "web", "name": "run", "arguments": commands.to_string(), "status": "completed"});
         mirage_model::openai::reply(&json!({"status": "completed", "output": [item]}), "gpt-6-luna").unwrap()
@@ -260,19 +240,19 @@ mod tests {
         assert!(last_result(&first).contains(&format!("({PLANTED})\n\u{e200}cite\u{e202}turn0search1\u{e201}")));
         assert_ne!(first.browser, Browser::default());
 
-        // The next turn names a result of the first by its id, and its own call is the conversation's second.
+        // The second turn's call is the conversation's second.
         history.extend(first.messages.clone());
         history.push(ChatMessage::user("open the second one"));
         let second = web_turn(&model, "gpt-6-luna", world(), &history, first.browser.clone(), &config, &mut |_| {}).await;
         let page = last_result(&second);
         assert!(page.contains("\u{e200}cite\u{e202}turn1view0\u{e201}") && page.contains("Every widget made since 2020 is recalled"), "{page}");
 
-        // Another turn from the first one's state (a fork, a regenerated reply) reads the same and changes nothing.
+        // A fork from the first turn's state reads the same and changes nothing.
         let again = web_turn(&model, "gpt-6-luna", world(), &history, first.browser.clone(), &LoopConfig { max_model_calls: 1, ..config.clone() }, &mut |_| {}).await;
         assert_eq!((last_result(&again), &again.browser), (page, &second.browser));
 
-        // With the state lost (a chat saved before it was kept), the count still moves past the history's call, so
-        // no id is given twice, and the id the lost state named is one the tool can't resolve, as it says.
+        // With the state lost, the count still moves past the history's call, and the id the lost state named is
+        // one the tool can't resolve.
         let lost = web_turn(&model, "gpt-6-luna", world(), &history, Browser::default(), &LoopConfig { max_model_calls: 1, ..config }, &mut |_| {}).await;
         assert_eq!(
             last_result(&lost),

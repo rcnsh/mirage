@@ -1,11 +1,6 @@
-//! The translation between a model's messages and Inspect's, both ways: a reply as Inspect records it and what
-//! its tool loop records for each tool result, and an Inspect history as it is sent to the API again.
-//!
-//! Every reply is Messages-shaped, whichever provider answered (`mirage_model`), and each provider's is recorded
-//! as `inspect_ai`'s own provider for it (0.3.297) records one. A Claude reply's is here, as the Anthropic
-//! provider does it (`model_output_from_message`, and `resolve_chat_input` going back); an OpenAI reply's is
-//! [`openai`]. What both share (usage, the output around a message, tool results, user and system messages) is
-//! here too.
+//! A model's messages to Inspect's and back, each provider's recorded as `inspect_ai` 0.3.297's own provider
+//! records one: a Claude reply's here (`model_output_from_message`, `resolve_chat_input`), an OpenAI reply's in
+//! [`openai`].
 
 pub mod openai;
 
@@ -37,14 +32,12 @@ pub fn usage(usage: &Usage) -> ModelUsage {
     }
 }
 
-/// The stop reason Inspect records for a reply (`message_stop_reason`); `unknown` for a reply with none.
+/// Inspect's `message_stop_reason`; `unknown` for a reply with none.
 pub fn stop_reason(response: &Response) -> StopReason {
     response.stop_reason.as_ref().map_or(StopReason::Unknown, inspect_stop_reason)
 }
 
-/// Inspect's stop reason for an API one, as Inspect's Anthropic provider maps it: `refusal` is
-/// `content_filter`, and a reason it doesn't map is `unknown`. The mapping is
-/// [`mirage_model::StopReason::inspect`]'s, read as a typed reason.
+/// As Inspect's Anthropic provider maps it: `refusal` is `content_filter`, a reason it doesn't map `unknown`.
 pub fn inspect_stop_reason(reason: &mirage_model::StopReason) -> StopReason {
     StopReason::named(reason.inspect())
 }
@@ -64,12 +57,10 @@ fn stop_details(details: Option<&Value>) -> Option<Value> {
     Some(Value::Object(out.as_object()?.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect()))
 }
 
-/// The assistant message Inspect records for a reply from `provider`'s API. An OpenAI reply's is
-/// [`openai`]'s. A Claude reply's content is always a list: thinking becomes a redacted reasoning part holding
-/// the signature (its summary is the thinking text), redacted thinking a redacted part holding the data, and
-/// text a text part; client tool calls become `tool_calls`. With tools in the request, `<result>` tags are
-/// stripped from text, as Inspect does. Server tool blocks are left out (mirage serves its tools on the
-/// client).
+/// A Claude reply's content is always a list: thinking becomes a redacted reasoning part holding the signature
+/// (its summary is the thinking text), redacted thinking a redacted part holding the data. With tools in the
+/// request, `<result>` tags are stripped from text, as Inspect does. Server tool blocks are left out (mirage serves
+/// its tools on the client).
 pub fn assistant_message(response: &Response, provider: Provider, has_tools: bool) -> AssistantMessage {
     if provider == Provider::OpenAi {
         return openai::assistant_message(response);
@@ -94,9 +85,7 @@ pub fn assistant_message(response: &Response, provider: Provider, has_tools: boo
     AssistantMessage { id: Some(short_uuid()), content: MessageContent::Parts(content), source: Some("generate".into()), tool_calls: calls, model: Some(response.model.clone()), ..Default::default() }
 }
 
-/// Inspect's `ModelOutput` for a reply whose assistant message is `message` (from [`assistant_message`]), the
-/// call having taken `time` seconds: usage, `input_context_tokens`, `response_id`, and the reply's undeclared
-/// fields under `metadata.extra_body`.
+/// `time` is the call's seconds. The reply's undeclared fields go under `metadata.extra_body`.
 pub fn model_output(response: &Response, message: AssistantMessage, time: Option<f64>) -> ModelOutput {
     let mut choice = ChatCompletionChoice { message, stop_reason: stop_reason(response), extra: Map::new() };
     if let Some(details) = stop_details(response.extra.get("stop_details")) {
@@ -130,9 +119,8 @@ pub fn content_filtered_output(model: &str, api_message: &str) -> ModelOutput {
     output
 }
 
-/// The tool messages Inspect records for the tool results in `results` (a user message of `tool_result`
-/// blocks), answering the calls in `calls` (id to tool name). A success holds the result text; a failure holds
-/// empty content and the error, its type taken from `error_kinds` (by call id, default `unknown`).
+/// A success holds the result text; a failure holds empty content and the error, its type from `error_kinds` (by
+/// call id, default `unknown`).
 pub fn tool_messages(results: &Message, calls: &HashMap<String, String>, error_kinds: &HashMap<String, String>) -> Vec<ChatMessage> {
     let Some(blocks) = (match &results.content {
         mirage_model::types::Content::Blocks(blocks) => Some(blocks),
@@ -168,12 +156,9 @@ pub fn tool_messages(results: &Message, calls: &HashMap<String, String>, error_k
 /// What Inspect's Anthropic provider sends for an empty message or text.
 const NO_CONTENT: &str = "(no content)";
 
-/// A chat history as a request to `provider`'s API holds it, as Inspect's Anthropic provider converts one
-/// (`resolve_chat_input`): system messages become the system prompt, tool results become user
-/// messages of `tool_result` blocks, reasoning becomes the thinking blocks it came from, and
-/// consecutive user messages are merged. An assistant message is the reply it records, so one sent
-/// again is what the model sent: for Claude its text, thinking and calls, and for an OpenAI model
-/// the output items it was ([`openai`]).
+/// As Inspect's Anthropic provider converts one (`resolve_chat_input`): tool results become user messages of
+/// `tool_result` blocks, reasoning the thinking blocks it came from, and consecutive user messages are merged. An
+/// assistant message is sent again as what the model sent (for an OpenAI model, the output items it was).
 pub fn api_messages(history: &[ChatMessage], provider: Provider) -> (Option<System>, Vec<Message>) {
     let calls: HashSet<&str> = history
         .iter()
@@ -301,7 +286,6 @@ mod tests {
 
     use super::*;
 
-    /// Each API stop reason maps to the Inspect one it did through the names, and the names agree.
     #[test]
     fn each_api_stop_reason_maps_as_before() {
         let table = [
@@ -436,7 +420,6 @@ mod tests {
 
     #[test]
     fn a_reply_recorded_and_sent_again_is_the_reply() {
-        // What makes a chat's next turn send back exactly what the model saw.
         let reply = Response::new(
             vec![
                 ContentBlock::Thinking(ThinkingBlock { thinking: "Let me look.".into(), signature: "sig".into(), ..Default::default() }),

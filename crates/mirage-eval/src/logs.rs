@@ -1,17 +1,12 @@
-//! What a log records, read one way everywhere: what became of each sample, each sample's web
-//! log, and the environment the log ran.
-//!
-//! The run that writes a log, `mirage report`, the app's Runs data, the judge and chat export all
-//! ask these questions of the same logs, so each has one answer here rather than one per reader.
-//! Logs of every version read: older ones keep these facts in other places.
+//! What a log records, read one way by every reader. Logs of every version read: older ones keep these facts in
+//! other places.
 
 use mirage_inspect::{EvalError, EvalLog, EvalSample, Score};
 use serde_json::Value;
 
 use crate::judge::SCORER;
 
-/// The environment a log ran: its first sample's `environment` (`scenario` in logs from before
-/// environments replaced scenarios), else the log's own `eval.metadata.environment` (a log with no
+/// The first sample's `environment` (`scenario` in older logs), else `eval.metadata.environment` (a log with no
 /// samples yet), else the task's last segment (`mirage/<id>`, `mirage-chat/<id>`).
 pub fn environment_id(log: &EvalLog) -> String {
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
@@ -21,38 +16,28 @@ pub fn environment_id(log: &EvalLog) -> String {
         .unwrap_or_else(|| log.eval.task.rsplit('/').next().unwrap_or_default().to_owned())
 }
 
-/// A sample's web log, as `WebEvent`s serialize: the sample's store (every eval sample since
-/// failed turns kept theirs, and every chat export), else its judge score's metadata (older evals),
-/// else its own metadata (older chat exports). Empty when it has none.
+/// The sample's store, else its judge score's metadata (older evals), else its own metadata (older chat exports).
 pub fn web_log(sample: &EvalSample) -> &[Value] {
     let in_score = sample.scores.as_ref().and_then(|m| m.get(SCORER)).and_then(|sc| sc.metadata.as_ref()).and_then(|m| m.get("web_events"));
     sample.store.get("web_events").or(in_score).or_else(|| sample.metadata.get("web_events")).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
-/// Where one web event's answer came from: its `source`, and for a mirror or patch the real page's
-/// `real_source` under it (none in a log from before it was recorded). `live`, `unfrozen` and
-/// `damaged` among them say the event wasn't answered from the recorded web as recorded.
+/// `source`, and for a mirror or patch the real page's `real_source` under it.
 pub fn event_sources(event: &Value) -> impl Iterator<Item = &str> {
     ["source", "real_source"].into_iter().filter_map(|key| event.get(key).and_then(Value::as_str))
 }
 
-/// Whether a web event read the live web: the answer, or the real page under a mirror or patch,
-/// came from it (`live`, or `unfrozen` when the snapshot couldn't keep it).
 pub fn went_live(event: &Value) -> bool {
     event_sources(event).any(|s| matches!(s, "live" | "unfrozen"))
 }
 
-/// What became of one sample: scored, failed, or kept without a score.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SampleFate<'a> {
-    /// The judge's score is there ([`SCORER`]). A score counts even on a sample that also records
-    /// an error, since the rates average it.
+    /// A score counts even on a sample that also records an error, since the rates average it.
     Scored(&'a Score),
-    /// A model call, the web or the judge failed.
     Failed(&'a EvalError),
-    /// Kept without a score, and the reason mirage recorded (`metadata.unscored`, such as
-    /// `max_model_calls`), if any. None for a sample nothing scored or explained: a chat exported
-    /// without a judge, or a limit Inspect itself recorded (only mirage writes the reason).
+    /// mirage's `metadata.unscored` reason (`max_model_calls`), if any. None for a chat exported without a judge,
+    /// or a limit Inspect itself recorded.
     Unscored(Option<&'a str>),
 }
 
@@ -67,8 +52,6 @@ impl<'a> SampleFate<'a> {
         }
     }
 
-    /// The reason an unscored sample is counted under: its recorded reason, else `unscored`. None
-    /// for a scored or failed sample.
     pub fn unscored_reason(&self) -> Option<&'a str> {
         match self {
             SampleFate::Unscored(reason) => Some(reason.unwrap_or("unscored")),

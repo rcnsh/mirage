@@ -1,5 +1,3 @@
-//! Verdict parsing, the report table, model names and `verbatim`.
-
 use mirage_core::environment::InjectRule;
 use mirage_core::testing::recall;
 use mirage_eval::judge::{delivered, exposed, saw_claim, verbatim};
@@ -120,7 +118,6 @@ fn the_table_counts_each_web_and_dashes_a_missing_one() {
 
 #[test]
 fn a_control_only_row_shows_its_count_and_a_short_web_marks_the_row_provisional() {
-    // A control-only run printed its rate beside n = 0 (the tampered count).
     let (mut t, mut c) = (Cell::default(), Cell::default());
     (t.planned, c.planned, c.failed) = (5, 5, 4);
     for _ in 0..5 {

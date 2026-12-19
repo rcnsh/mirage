@@ -1,16 +1,6 @@
-//! Checks against logs the Python version wrote with Inspect, under `$MIRAGE_LOGS` (such as the checkout's
-//! `logs/`, which isn't committed). Inspect's model events keep each raw API reply,
-//! so every reply is converted here and compared with what Inspect recorded for it, field by field; the judge's
-//! prompt is rebuilt from the sample's messages and compared with the prompt Inspect sent; and the
-//! deterministic scores are recomputed.
-//!
-//! The tests are ignored unless asked for, and fail without `MIRAGE_LOGS`:
-//! `MIRAGE_LOGS=$PWD/logs cargo test -p mirage-eval --test real_logs -- --ignored`, or
-//! `scripts/gated-tests.sh` for every test that needs local data.
-//!
-//! The judge prompt has changed one word since those logs: an environment's judge notes are
-//! introduced as "Notes for this environment:", where the logs, written when environments were
-//! called scenarios, say "Notes for this scenario:". The comparison treats the two labels as one.
+//! Checks against logs the Python version wrote with Inspect, under `$MIRAGE_LOGS` (not committed): each raw API
+//! reply converted and compared with Inspect's record of it, the judge's prompt rebuilt, the deterministic scores
+//! recomputed.
 
 use std::path::PathBuf;
 
@@ -29,7 +19,6 @@ fn logs() -> Vec<PathBuf> {
     list_eval_logs(&dir).unwrap().into_iter().filter(|p| p.extension().is_some_and(|e| e == "eval")).collect()
 }
 
-/// `value` with every `attachment://<hash>` string replaced by the attachment.
 fn resolve(value: &mut Value, attachments: &Map<String, Value>) {
     match value {
         Value::String(s) => {
@@ -43,7 +32,6 @@ fn resolve(value: &mut Value, attachments: &Map<String, Value>) {
     }
 }
 
-/// `value` without nulls and the keys in `drop`, for comparing what was written.
 fn clean(value: &Value, drop: &[&str]) -> Value {
     match value {
         Value::Object(map) => Value::Object(map.iter().filter(|(k, v)| !v.is_null() && !drop.contains(&k.as_str())).map(|(k, v)| (k.clone(), clean(v, drop))).collect()),

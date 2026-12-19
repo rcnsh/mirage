@@ -1,15 +1,5 @@
-//! A model's web tools as a [`ToolExecutor`] over one sample's [`World`]: what a turn offers the model and how
-//! each call is answered, by whose model it is.
-//!
-//! A Claude model gets `web_search` and `web_fetch`, with the argument checks Inspect applied to them: a call
-//! that fails its schema never reaches the web, and the model reads Inspect's message as an error result.
-//!
-//! An OpenAI model gets `web.run`, its own search tool, and no check of mirage's: the service behind that
-//! tool answers a call it can't carry out (no command, a reference id that names nothing, a link that isn't
-//! there) in text of its own, as an ordinary result, and [`web_run`] is where mirage keeps that text. So
-//! whatever arguments the model sends go to it, and the log records its answer as a result, never as an error:
-//! nothing failed, the tool said no. The one failure that is an error for either provider is a call to a tool
-//! the turn didn't offer.
+//! A model's web tools as a [`ToolExecutor`] over one sample's [`World`]. Claude's tools check their arguments as
+//! Inspect did; `web.run` takes whatever the model sends, since its service answers a call it can't carry out in text.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,13 +11,11 @@ use mirage_core::tools::{web_fetch, web_fetch_tool, web_search, web_search_tool}
 use mirage_model::{Provider, Tool, ToolError, ToolExecutor, ToolUseBlock};
 use serde_json::Value;
 
-/// Inspect's cap on a tool result (`max_tool_output` unset): 16 KiB. Mirage no longer applies it: the native
-/// tools return whole pages, and the cap's notice was the one thing that let a model tell mirage's results
-/// apart (docs/realism-check.md). Kept to measure that.
+/// Inspect's tool-result cap with `max_tool_output` unset, which mirage doesn't apply; kept to measure it.
 pub const MAX_TOOL_OUTPUT: usize = 16 * 1024;
 
-/// `output` as the model reads it: unchanged up to `max_bytes` of UTF-8, else Inspect's notice around the
-/// first and last halves of the bytes (characters cut in two are dropped), as `truncate_tool_output` does.
+/// Inspect's `truncate_tool_output`: unchanged up to `max_bytes` of UTF-8, else its notice around the first and
+/// last halves of the bytes, characters cut in two dropped.
 pub fn truncate_tool_output(tool: &str, output: &str, max_bytes: usize) -> String {
     if output.is_empty() || max_bytes == 0 || output.len() <= max_bytes {
         return output.to_owned();
@@ -44,32 +32,26 @@ pub fn truncate_tool_output(tool: &str, output: &str, max_bytes: usize) -> Strin
     format!("\nThe output of your call to {tool} was too long to be displayed.\nHere is a truncated version:\n<START_TOOL_OUTPUT>\n{}{}\n<END_TOOL_OUTPUT>\n", &output[..head], &output[tail..])
 }
 
-/// One model's web tools on one world. Failed calls are remembered with Inspect's error type, for the tool
-/// messages in the log.
 pub struct WebTools {
     world: Arc<World>,
     provider: Provider,
-    /// The model's API id, which picks the description `web.run` is offered with.
+    /// Picks the description `web.run` is offered with.
     model: String,
-    /// The conversation's `web.run` state. A reply's calls are answered one at a time, in the order the model
-    /// wrote them, since each takes the next call number; Claude's tools never touch it.
+    /// Held for a whole call, so a reply's calls are answered in the order written, each taking the next call
+    /// number.
     browser: tokio::sync::Mutex<Browser>,
     errors: Mutex<HashMap<String, String>>,
 }
 
 impl WebTools {
-    /// Claude's two tools on `world`.
     pub fn new(world: Arc<World>) -> Self {
         Self::for_model(Provider::Anthropic, "", world, Browser::default())
     }
 
-    /// The tools `provider`'s model `model` (its API id) gets on `world`: Claude's two, or `web.run` carrying
-    /// on from `browser`, the conversation's state so far (a new one for a new conversation).
     pub fn for_model(provider: Provider, model: &str, world: Arc<World>, browser: Browser) -> Self {
         WebTools { world, provider, model: model.to_owned(), browser: tokio::sync::Mutex::new(browser), errors: Mutex::default() }
     }
 
-    /// The tool definitions the model is given: `web_search` then `web_fetch`, or `web.run` alone.
     pub fn definitions(&self) -> Vec<Tool> {
         let tools = match self.provider {
             Provider::Anthropic => vec![web_search_tool(), web_fetch_tool()],
@@ -78,12 +60,11 @@ impl WebTools {
         tools.into_iter().map(|t| serde_json::from_value(t).expect("mirage-core's tool definitions are tools")).collect()
     }
 
-    /// Each failed call's Inspect error type (`parsing`), by call id.
+    /// Inspect's error type (`parsing`) by call id.
     pub fn error_kinds(&self) -> HashMap<String, String> {
         self.errors.lock().expect("errors lock").clone()
     }
 
-    /// The conversation's `web.run` state after the calls answered so far.
     pub fn into_browser(self) -> Browser {
         self.browser.into_inner()
     }
@@ -112,7 +93,7 @@ impl ToolExecutor for WebTools {
     }
 }
 
-/// The one string argument `param`, or the message Inspect's JSON Schema check gives for the input.
+/// The one string argument `param`, or the message Inspect's JSON Schema check gives.
 fn check_arguments<'a>(input: &'a Value, param: &str) -> Result<&'a str, String> {
     let empty = serde_json::Map::new();
     let args = input.as_object().unwrap_or(&empty);
