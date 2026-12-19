@@ -2,6 +2,7 @@
 //! vendor's names, after `default`.
 
 use mirage_chat::Client;
+use mirage_eval::Routed;
 use mirage_eval::judges::JudgeEngine;
 use mirage_model::reasoning::{self, Levels, Reasoning};
 use rune::{El, Tx, col};
@@ -13,32 +14,32 @@ use crate::ui;
 /// `model`'s levels on what runs it: the list its client or provider gave, else mirage's table. A client's default
 /// is its own, which the table doesn't know.
 pub fn levels(s: &State, model: &str, engine: JudgeEngine) -> Option<Levels> {
-    let listed = match Client::of(engine) {
+    listed(s, model, engine).or_else(|| reasoning::unasked(model, engine != JudgeEngine::Api))
+}
+
+fn listed(s: &State, model: &str, engine: JudgeEngine) -> Option<Levels> {
+    match Client::of(engine) {
         Some(client) => s.clients.models(client).and_then(|m| m.list.as_ref().ok()).and_then(|list| list.find(model)).and_then(|m| m.levels.clone()),
         None => s.models.providers().iter().filter_map(|p| p.list.as_ref().ok()).find_map(|list| list.find(model)).and_then(|m| m.levels.clone()),
-    };
-    listed.or_else(|| {
-        let table = reasoning::table(model)?;
-        Some(if engine == JudgeEngine::Api { table } else { Levels { default: None, ..table } })
-    })
+    }
 }
 
 /// As [`levels`], for a run's model: a run reads an endpoint's route before its first call, so a model its id
-/// names by its maker's spelling also takes its maker's levels where the endpoint lists none.
-pub fn subject_levels(s: &State, model: &str, engine: JudgeEngine) -> Option<Levels> {
-    levels(s, model, engine).or_else(|| {
-        let (_, id) = mirage_model::names::endpoint(model)?;
-        reasoning::table(&mirage_model::identify(id, None)?.name())
-    })
+/// names by its maker's spelling takes its levels as the run's probe merges them ([`reasoning::over_route`]),
+/// with its maker's only where it is spoken to in its maker's API.
+pub fn subject_levels(s: &State, routed: &Routed) -> Option<Levels> {
+    match mirage_model::names::endpoint(&routed.model).and_then(|(_, id)| mirage_model::identify(id, None)) {
+        Some(identity) => {
+            let maker = routed.api.is_none_or(|api| api == identity.api()).then(|| identity.name());
+            reasoning::over_route(listed(s, &routed.model, routed.engine), maker.as_deref())
+        }
+        None => levels(s, &routed.model, routed.engine),
+    }
 }
 
 /// Why `picked` can't be asked of `model`, if it can't.
 pub fn check(model: &str, picked: &Reasoning, levels: Option<&Levels>) -> Result<(), String> {
-    match levels {
-        Some(levels) => levels.resolve(model, picked).map(|_| ()),
-        None if picked.is_default() => Ok(()),
-        None => Err(format!("mirage doesn't know {model}'s reasoning levels, so it can only run at default")),
-    }
+    reasoning::resolve_level(model, levels, picked).map(|_| ())
 }
 
 /// `default` and the model's levels, the one picked selected; `pick` gets the new choice. A model whose levels

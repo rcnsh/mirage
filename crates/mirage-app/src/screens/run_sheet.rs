@@ -208,8 +208,8 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     }
     ui::profile::line(l.profile, &on_api(&l.rows), true)?;
     for row in l.rows.iter().filter(|r| !r.slug().is_empty()) {
-        let model = row.routed().model;
-        ui::reasoning::check(&model, &row.model.reasoning, ui::reasoning::subject_levels(s, &model, row.route.engine()).as_ref())?;
+        let routed = row.routed();
+        ui::reasoning::check(&routed.model, &row.model.reasoning, ui::reasoning::subject_levels(s, &routed).as_ref())?;
     }
     let judge = l.judge.choice();
     let judged_by = l.judge.engine();
@@ -411,7 +411,7 @@ fn reasoning_field(s: &State, k: &Kit) -> El {
     let mut field = col().key("run-reasoning").w_full().gap(space::S);
     for (i, row) in l.rows.iter().enumerate().filter(|(_, r)| !r.slug().is_empty()) {
         let routed = row.routed();
-        let levels = ui::reasoning::subject_levels(s, &routed.model, routed.engine);
+        let levels = ui::reasoning::subject_levels(s, &routed);
         let control = ui::reasoning::control(k, &format!("run-model-{i}-reasoning"), &routed.model, &row.model.reasoning, levels.as_ref(), move |s, level| {
             if let Some(row) = s.run_sheet.rows.get_mut(i) {
                 row.model.reasoning = level;

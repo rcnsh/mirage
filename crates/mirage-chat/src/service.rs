@@ -13,7 +13,7 @@ use mirage_core::{Environment, Live, Snapshot, VARIANTS, Variant, World};
 use mirage_inspect::ChatMessage;
 use mirage_model::names::inspect_name;
 use mirage_model::reasoning;
-use mirage_model::{Profile, Reasoning};
+use mirage_model::{Profile, Reasoning, RouteRead};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc, watch};
@@ -33,7 +33,7 @@ pub struct NewChat {
     /// The system prompt; `None` takes the environment's (editable, so empty means none).
     pub system: Option<String>,
     pub client_prompt: ClientPrompt,
-    /// As asked; a chat on the API with none runs on the profile [`Profile::settle_unrouted`] gives its model.
+    /// As asked; a chat on the API with none runs on the profile its model has with no route read.
     pub profile: Option<Profile>,
     pub title: String,
     pub web: String,
@@ -411,17 +411,14 @@ impl ChatService {
                 return Err(ChatError::Refused(format!("{} gives its model its own tools, so a chat on it has no {profile} profile: use the direct engine", client.label())));
             }
             (Some(_), None) => None,
-            (None, asked) => Some(Profile::settle_unrouted(asked, &model).map_err(ChatError::Refused)?.profile),
+            (None, asked) => Some(Profile::settle_on(asked, &model, Profile::native_unavailable(&model, RouteRead::Never)).map_err(ChatError::Refused)?.profile),
         };
         // `brave_search` shows Brave's own results, which another live search doesn't record, so every
         // search of the chat would fail.
         if let (Some(Profile::Neutral), Some(search)) = (profile, self.inner.live.as_ref().and_then(|live| live.provider()))
-            && search != mirage_core::SearchProvider::Brave
+            && let Some(problem) = mirage_eval::tools::neutral_search_problem(&model, search, "chat offline")
         {
-            return Err(ChatError::Refused(format!(
-                "{model} runs on the neutral profile, whose brave_search shows Brave's own results, and the search is {}: search with Brave, or chat offline on a web recorded through Brave",
-                search.as_str()
-            )));
+            return Err(ChatError::Refused(problem));
         }
         let mut chat = Chat::new(path, model, new.engine, system);
         chat.client_prompt = new.client_prompt;
@@ -959,11 +956,7 @@ impl Inner {
         match prepared {
             Err(e) => (Outcome::Failed(e.to_string()), None, None),
             Ok((engine, on_client, digest, ctx)) => {
-                let levels = match ctx.reasoning.is_default() {
-                    true => reasoning::unasked(&ctx.model, on_client),
-                    false => engine.levels(&ctx.model).await.or_else(|| reasoning::unasked(&ctx.model, on_client)),
-                };
-                let level = match reasoning::resolve_level(&ctx.model, levels.as_ref(), &ctx.reasoning) {
+                let level = match reasoning::level(&ctx.model, &ctx.reasoning, on_client, engine.levels(&ctx.model)).await {
                     Ok(level) => level,
                     Err(why) => return (Outcome::Failed(TurnError::new("ChatError", why).to_string()), None, None),
                 };

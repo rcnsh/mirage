@@ -109,6 +109,28 @@ pub fn resolve_level(model: &str, levels: Option<&Levels>, asked: &Reasoning) ->
     }
 }
 
+/// The level `asked` gives `model` where `listed` asks its route (an API's or a client's) for its levels. At
+/// default the route is asked nothing ([`unasked`]); a level named is checked against the route's list where it
+/// gives one, else [`table`]'s. A client's default is its own.
+pub async fn level(model: &str, asked: &Reasoning, on_client: bool, listed: impl std::future::Future<Output = Option<Levels>>) -> Result<Option<String>, String> {
+    let levels = match asked.is_default() {
+        true => unasked(model, on_client),
+        false => listed.await.or_else(|| unasked(model, on_client)),
+    };
+    resolve_level(model, levels.as_ref(), asked)
+}
+
+/// An endpoint's model's levels over its route: as the endpoint lists them, with its maker's (`maker`, the model
+/// its id names, where the route carries its maker's settings) default from [`table`] where the list has it; with
+/// no list, the table's for the maker; else none.
+pub fn over_route(listed: Option<Levels>, maker: Option<&str>) -> Option<Levels> {
+    let table = maker.and_then(table);
+    match (listed, table) {
+        (Some(listed), table) => Some(Levels { default: table.and_then(|t| t.default).filter(|d| listed.levels.contains(d)), ..listed }),
+        (None, table) => table,
+    }
+}
+
 /// `model`'s levels from [`table`] alone, for a turn at default, which asks its route nothing: the route's list
 /// only says which levels exist, and asking costs a call or a process per turn. A client's default is its own,
 /// which the table doesn't know, so through a client it is left unknown.

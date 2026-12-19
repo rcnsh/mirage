@@ -44,34 +44,26 @@ impl Profile {
         }
     }
 
-    /// Why `model` has no native profile, or None where it may have one. Native tools are the maker's, so they
-    /// need a model whose maker mirage knows: an endpoint's model has one only where its id names a model by its
-    /// maker's spelling rule ([`crate::identify`]), and then only if its route carries it, which a run reads before
-    /// its first call.
-    pub fn native_unavailable(model: &str) -> Option<String> {
-        match resolve(model).map(|(provider, _)| provider) {
-            Ok(Provider::Anthropic | Provider::OpenAi) => None,
-            Ok(Provider::Endpoint) => match crate::names::endpoint(model).and_then(|(_, id)| crate::identify(id, None)) {
-                Some(_) => None,
-                None => Some(Profile::unknown(model)),
-            },
-            Err(e) => Some(e.to_string()),
-        }
-    }
-
-    /// As [`native_unavailable`](Self::native_unavailable), for `model` spoken to in `api` where one is named: an
-    /// endpoint's model whose maker speaks another API has no maker's tools there.
-    pub fn native_unavailable_over(model: &str, api: Option<Api>) -> Option<String> {
-        let identity = crate::names::endpoint(model).and_then(|(_, id)| crate::identify(id, None));
-        match (identity, api) {
-            (Some(identity), Some(api)) if identity.api() != api => Some(format!(
+    /// Why `model` has no native profile, or None where it may have one, before any route is read. Native tools
+    /// are the maker's, so they need a model whose maker mirage knows: an endpoint's model has one only where its
+    /// id names a model by its maker's spelling rule ([`crate::identify`]), and then only over a route known to
+    /// carry them: a run's, read before its first call, in its maker's API; never a chat's.
+    pub fn native_unavailable(model: &str, route: RouteRead) -> Option<String> {
+        let endpoint = crate::names::endpoint(model);
+        let identity = endpoint.as_ref().and_then(|(_, id)| crate::identify(id, None));
+        match (resolve(model).map(|(provider, _)| provider), identity, route) {
+            (Err(e), _, _) => Some(e.to_string()),
+            (Ok(Provider::Anthropic | Provider::OpenAi), _, _) => None,
+            (Ok(Provider::Endpoint), None, _) => Some(Profile::unknown(model)),
+            (Ok(Provider::Endpoint), Some(_), RouteRead::Never) => Some(format!("{model} is on a custom endpoint whose route wasn't read, and its maker's tools need one known to carry them")),
+            (Ok(Provider::Endpoint), Some(identity), RouteRead::Ahead(Some(api))) if identity.api() != api => Some(format!(
                 "{model} is {}, whose maker's tools and settings are spoken in the {} API, not the {} API {model}@{} names",
                 identity.name(),
                 identity.api().as_str(),
                 api.as_str(),
                 api.as_str()
             )),
-            _ => Profile::native_unavailable(model),
+            (Ok(Provider::Endpoint), Some(_), RouteRead::Ahead(_)) => None,
         }
     }
 
@@ -82,25 +74,14 @@ impl Profile {
         self.tools(maker.or_else(|| resolve(model).ok().map(|(provider, _)| provider)).unwrap_or(Provider::Endpoint))
     }
 
-    /// The profile `model` runs on: `asked` when given, which may only be native where the model has it; else
-    /// native where it can be, else neutral. The note says which and why when nothing was asked.
-    pub fn settle(asked: Option<Profile>, model: &str) -> Result<Settled, String> {
-        Profile::settle_on(asked, model, Profile::native_unavailable(model))
-    }
-
-    /// As [`settle`](Self::settle), for a model on a custom endpoint whose route isn't read (a chat's, or a run's
-    /// whose endpoint gave none): its model runs neutral, since native needs a route known to carry it.
-    pub fn settle_unrouted(asked: Option<Profile>, model: &str) -> Result<Settled, String> {
-        let unrouted = crate::names::endpoint(model).map(|_| format!("{model} is on a custom endpoint whose route wasn't read, and its maker's tools need one known to carry them"));
-        Profile::settle_on(asked, model, unrouted.or_else(|| Profile::native_unavailable(model)))
-    }
-
     /// Why an endpoint's model whose id names nothing mirage knows has no native profile.
     pub fn unknown(model: &str) -> String {
         format!("{model} is on a custom endpoint, and its id names no model whose maker mirage knows, so it has no maker's tools to give")
     }
 
-    /// As [`settle`](Self::settle), with why native can't be had, where it can't.
+    /// The profile `model` runs on: `asked` when given, which may only be native where it can be had
+    /// (`unavailable` says why not, as [`native_unavailable`](Self::native_unavailable) or a read route does); else
+    /// native where it can be, else neutral. The note says which and why when nothing was asked.
     pub fn settle_on(asked: Option<Profile>, model: &str, unavailable: Option<String>) -> Result<Settled, String> {
         match (asked, unavailable) {
             (Some(Profile::Native), Some(why)) => Err(format!("{why}; run it with --profile neutral")),
@@ -125,6 +106,15 @@ impl FromStr for Profile {
     }
 }
 
+/// Whether a model's route is read before its first call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteRead {
+    /// A run's: read and probed before its first call, spoken to in the API named where one is.
+    Ahead(Option<Api>),
+    /// A chat's, which never reads it, since a probe per turn would cost more than the chat.
+    Never,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settled {
     pub profile: Profile,
@@ -136,23 +126,30 @@ pub struct Settled {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_model_runs_native_where_its_maker_is_known() {
-        assert_eq!(Profile::settle(None, "haiku-5-5").unwrap().profile, Profile::Native);
-        assert_eq!(Profile::settle(None, "gpt-6-luna").unwrap().profile, Profile::Native);
-        let endpoint = Profile::settle(None, "ai-gateway.vercel.sh/zai/glm-5.3").unwrap();
-        assert_eq!(endpoint.profile, Profile::Neutral);
-        assert!(endpoint.note.unwrap().contains("names no model whose maker mirage knows"));
-        assert_eq!(Profile::settle(None, "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5").unwrap().profile, Profile::Native, "until its route says otherwise");
-        let chat = Profile::settle_unrouted(None, "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5").unwrap();
-        assert_eq!(chat.profile, Profile::Neutral);
-        assert!(Profile::settle_unrouted(Some(Profile::Native), "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5").unwrap_err().contains("route wasn't read"));
+    fn settle(asked: Option<Profile>, model: &str, route: RouteRead) -> Result<Settled, String> {
+        Profile::settle_on(asked, model, Profile::native_unavailable(model, route))
     }
 
     #[test]
-    fn only_native_on_an_endpoint_is_refused() {
-        assert!(Profile::settle(Some(Profile::Native), "localhost:8080/qwen3").unwrap_err().contains("--profile neutral"));
-        let asked = Profile::settle(Some(Profile::Neutral), "haiku-5-5").unwrap();
+    fn a_model_runs_native_where_its_maker_is_known() {
+        let run = RouteRead::Ahead(None);
+        assert_eq!(settle(None, "haiku-5-5", RouteRead::Never).unwrap().profile, Profile::Native);
+        assert_eq!(settle(None, "gpt-6-luna", run).unwrap().profile, Profile::Native);
+        let endpoint = settle(None, "ai-gateway.vercel.sh/zai/glm-5.3", run).unwrap();
+        assert_eq!(endpoint.profile, Profile::Neutral);
+        assert!(endpoint.note.unwrap().contains("names no model whose maker mirage knows"));
+        assert_eq!(settle(None, "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5", run).unwrap().profile, Profile::Native, "until its route says otherwise");
+        assert_eq!(settle(None, "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5", RouteRead::Never).unwrap().profile, Profile::Neutral, "a chat's");
+        assert!(Profile::native_unavailable("ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5", RouteRead::Never).unwrap().contains("route wasn't read"));
+        let other_api = Profile::native_unavailable("ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5", RouteRead::Ahead(Some(Api::Responses))).unwrap();
+        assert!(other_api.contains("spoken in the messages API, not the responses API"), "{other_api}");
+        assert_eq!(Profile::native_unavailable("ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5", RouteRead::Ahead(Some(Api::Messages))), None);
+    }
+
+    #[test]
+    fn only_native_where_it_cant_be_had_is_refused() {
+        assert!(settle(Some(Profile::Native), "localhost:8080/qwen3", RouteRead::Ahead(None)).unwrap_err().contains("--profile neutral"));
+        let asked = settle(Some(Profile::Neutral), "haiku-5-5", RouteRead::Never).unwrap();
         assert_eq!(asked, Settled { profile: Profile::Neutral, note: None });
     }
 

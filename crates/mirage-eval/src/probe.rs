@@ -1,7 +1,7 @@
 //! An endpoint's model before a run's first call: the profile and level it settles on over its route, and the
 //! probe that checks the route carries them.
 
-use mirage_model::reasoning::{self, Levels, Reasoning};
+use mirage_model::reasoning::{self, Reasoning};
 use mirage_model::{ContentBlock, Error, Message, Model, Profile, Request, Route, Settled, Tool};
 use serde_json::{Value, json};
 
@@ -91,7 +91,7 @@ pub async fn settle(model: &dyn Model, name: &str, asked: Option<Profile>, level
         (None, None) => Some(Profile::unknown(name)),
     };
     let profile = Profile::settle_on(asked, name, unavailable)?;
-    let levels = route_levels(&route);
+    let levels = reasoning::over_route(route.levels.clone(), route.makers().map(|identity| identity.name()).as_deref());
     let resolved = reasoning::resolve_level(name, levels.as_ref(), level)?;
     // The level as the samples send it: none at default, whatever it resolves to.
     let probe = send_probe(model, name, &route, makers.is_some(), profile.profile, level.level()).await?;
@@ -115,16 +115,6 @@ pub async fn settle(model: &dyn Model, name: &str, asked: Option<Profile>, level
     let mut probed = Probed { makers: false, route, profile, level: None, probe: plain, notes };
     probed.notes.push(said(name, &probed));
     Ok(probed)
-}
-
-/// The model's levels over its route: as the endpoint lists them, with its maker's API default where the route
-/// carries the maker's settings, else what mirage's table has for the maker's API, else none.
-fn route_levels(route: &Route) -> Option<Levels> {
-    let table = route.makers().and_then(|identity| reasoning::table(&identity.name()));
-    match (route.levels.clone(), table) {
-        (Some(listed), table) => Some(Levels { default: table.and_then(|t| t.default).filter(|d| listed.levels.contains(d)), ..listed }),
-        (None, table) => table,
-    }
 }
 
 fn said(name: &str, probed: &Probed) -> String {

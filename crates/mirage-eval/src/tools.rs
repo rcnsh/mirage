@@ -33,6 +33,17 @@ pub fn truncate_tool_output(tool: &str, output: &str, max_bytes: usize) -> Strin
     format!("\nThe output of your call to {tool} was too long to be displayed.\nHere is a truncated version:\n<START_TOOL_OUTPUT>\n{}{}\n<END_TOOL_OUTPUT>\n", &output[..head], &output[tail..])
 }
 
+/// Why `model` on the neutral profile can't search `search` live: `brave_search` shows Brave's own results, which
+/// only a search through Brave records. `offline` says how to do without it ("run offline").
+pub fn neutral_search_problem(model: &str, search: mirage_core::SearchProvider, offline: &str) -> Option<String> {
+    (search != mirage_core::SearchProvider::Brave).then(|| {
+        format!(
+            "{model} runs on the neutral profile, whose brave_search shows Brave's own results, and the search is {}: search with Brave, or {offline} on a web recorded through Brave",
+            search.as_str()
+        )
+    })
+}
+
 pub struct WebTools {
     world: Arc<World>,
     provider: Provider,

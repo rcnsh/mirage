@@ -127,6 +127,35 @@ async fn a_route_that_refuses_the_makers_settings_runs_plain_and_neutral_unless_
     assert_eq!((&provenance(&log)["profile"], &provenance(&log)["route"]["makers_settings"]), (&json!("neutral"), &json!(false)), "neutral asked runs plain too");
 }
 
+/// A live search that isn't Brave's, which records no Brave results for the neutral profile's `brave_search`.
+struct Keyless;
+
+impl mirage_core::Live for Keyless {
+    fn search<'a>(&'a self, _: &'a str) -> mirage_core::live::BoxFuture<'a, Result<Vec<mirage_core::SearchHit>, mirage_core::LiveError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn fetch<'a>(&'a self, url: &'a str) -> mirage_core::live::BoxFuture<'a, mirage_core::PageRecord> {
+        let page = mirage_core::PageRecord::status(url, 0);
+        Box::pin(async move { page })
+    }
+    fn provider(&self) -> Option<mirage_core::SearchProvider> {
+        Some(mirage_core::SearchProvider::Keyless)
+    }
+}
+
+#[tokio::test]
+async fn a_route_that_drops_to_neutral_on_a_live_search_other_than_braves_stops_before_any_sample() {
+    let dir = workspace();
+    let gateway = Arc::new(Gateway { refuses_thinking: true, ..Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages) });
+    let judge = Arc::new(ScriptedModel::new([verdict(true)]));
+    let live: Arc<dyn mirage_core::Live> = Arc::new(Keyless);
+    let options = on(&dir, "anthropic/claude-sonnet-5.5");
+    let err = run_eval(&options, EvalDeps::new(gateway.clone(), judge, Some(live)), RunControl::default()).await.map(|_| ()).unwrap_err().to_string();
+    assert!(err.contains("runs on the neutral profile, whose brave_search shows Brave's own results, and the search is keyless"), "{err}");
+    let probes: Vec<bool> = gateway.requests().iter().map(|r| r.thinking.is_some()).collect();
+    assert_eq!(probes, [true, false], "the probe with its maker's settings, then the plain one, and no sample's turn");
+}
+
 #[tokio::test]
 async fn an_endpoint_whose_route_wasnt_read_runs_neutral_with_the_plain_request() {
     let dir = workspace();

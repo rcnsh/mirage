@@ -4,7 +4,7 @@ use rune::{El, Tx, col};
 use rune_kit::Kit;
 
 use mirage_eval::Routed;
-use mirage_model::Profile;
+use mirage_model::{Profile, RouteRead};
 
 use crate::state::State;
 use crate::theme::space;
@@ -14,11 +14,7 @@ use crate::ui::choice::{self, Choice, ProfilePick};
 /// Why `model` has no native profile, if it hasn't. A run reads an endpoint's route before its first call
 /// (`routed`); a chat doesn't, so its endpoint models run neutral.
 fn unavailable(model: &Routed, routed: bool) -> Option<String> {
-    if routed {
-        Profile::native_unavailable_over(&model.model, model.api)
-    } else {
-        Profile::settle_unrouted(Some(Profile::Native), &model.model).err().map(|why| why.trim_end_matches("; run it with --profile neutral").to_owned())
-    }
+    Profile::native_unavailable(&model.model, if routed { RouteRead::Ahead(model.api) } else { RouteRead::Never })
 }
 
 /// What each model in `on_api` gets with `picked`, or why one can't have it.
