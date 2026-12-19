@@ -69,14 +69,10 @@ impl JudgeEngine {
         JudgeEngine::ALL.into_iter().find(|kind| *kind != JudgeEngine::Api && Some(kind.as_str()) == engine).unwrap_or(JudgeEngine::Api)
     }
 
-    /// The API unless the judge's provenance origin names a client.
+    /// The API unless the judge's provenance origin names a client, read as [`Origin`] writes it.
     pub fn of_log(log: &EvalLog) -> JudgeEngine {
-        let origin = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).and_then(|p| p.get("judge")).and_then(|j| j.get("origin")).and_then(Value::as_str);
-        match origin {
-            Some("claude_code") => JudgeEngine::ClaudeCode,
-            Some("codex") => JudgeEngine::Codex,
-            _ => JudgeEngine::Api,
-        }
+        let origin = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).and_then(|p| p.get("judge")).and_then(|j| j.get("origin"));
+        JudgeEngine::ALL.into_iter().find(|engine| *engine != JudgeEngine::Api && origin == Some(&serde_json::json!(engine.origin()))).unwrap_or(JudgeEngine::Api)
     }
 
     /// The task's `judge` argument, else the scorer's (a chat export's).

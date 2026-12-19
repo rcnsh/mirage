@@ -133,6 +133,11 @@ impl Client {
         }
     }
 
+    /// Whether it is signed in, as [`Client::usable`] reads the answer: the sign-in an engine walk goes by.
+    pub async fn sign_in(self, home: &Path, env: &HashMap<String, String>, wait: Duration) -> Result<SignIn, String> {
+        self.usable(home, env, self.ask_sign_in(home, env, wait).await)
+    }
+
     pub fn usable(self, home: &Path, env: &HashMap<String, String>, asked: Result<SignIn, String>) -> Result<SignIn, String> {
         if !matches!(asked, Ok(SignIn::In { .. })) {
             return asked;

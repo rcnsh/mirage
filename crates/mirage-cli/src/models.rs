@@ -117,7 +117,7 @@ impl Machine for Here<'_> {
     }
 
     async fn sign_in(&self, client: Client) -> Result<SignIn, String> {
-        client.usable(&self.home, &self.env, client.ask_sign_in(&self.home, &self.env, CLIENT_WAIT).await)
+        client.sign_in(&self.home, &self.env, CLIENT_WAIT).await
     }
 
     async fn models(&self, client: Client) -> Result<ModelList, String> {
