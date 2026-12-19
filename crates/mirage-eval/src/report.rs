@@ -112,6 +112,10 @@ pub fn web_cells(log: &EvalLog) -> IndexMap<String, Cell> {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Measure {
     engine: JudgeEngine,
+    /// The API an endpoint was spoken to in, for the subject and the judge: the same model read through another
+    /// is another measurement.
+    api: Option<String>,
+    judge_api: Option<String>,
     judge: Option<String>,
     judge_engine: JudgeEngine,
     judge_prompt: Option<String>,
@@ -127,6 +131,8 @@ impl Measure {
         let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
         Measure {
             engine: JudgeEngine::subject_of_log(log),
+            api: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("subject")).and_then(|s| s.get("api"))),
+            judge_api: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("judge")).and_then(|s| s.get("api"))),
             judge: JudgeEngine::model_of_log(log),
             judge_engine: JudgeEngine::of_log(log),
             judge_prompt: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("scorer")).and_then(|s| s.get("prompt_digest"))),
@@ -145,6 +151,12 @@ impl Measure {
                 JudgeEngine::Api => "on the API".to_owned(),
                 client => format!("via {}", client.label()),
             });
+        }
+        if others.iter().any(|o| o.api != self.api) {
+            parts.push(format!("{} API", self.api.as_deref().unwrap_or("provider's")));
+        }
+        if others.iter().any(|o| o.judge_api != self.judge_api) {
+            parts.push(format!("judged over the {} API", self.judge_api.as_deref().unwrap_or("provider's")));
         }
         if others.iter().any(|o| (&o.judge, o.judge_engine) != (&self.judge, self.judge_engine)) {
             let clash = |j: &str| others.iter().any(|o| o.judge.as_deref().is_some_and(|o| o != j && short(o) == short(j)));

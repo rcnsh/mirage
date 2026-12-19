@@ -1,9 +1,14 @@
 //! The API keys mirage holds, in one file: `<mirage home>/keys.toml`, one `[provider.name]`
-//! section per key. Nothing here prints a key: [`Saved`]'s `Debug` leaves it out.
+//! section per key, and the custom endpoints with theirs ([`endpoint`]). Nothing here prints a key:
+//! [`Saved`]'s `Debug` leaves it out.
 
 use std::path::{Path, PathBuf};
 
 use crate::live::SearchProvider;
+
+pub mod endpoint;
+
+pub use endpoint::{Api, Endpoint, KeyHeader};
 
 pub const FILE_NAME: &str = "keys.toml";
 
@@ -88,6 +93,71 @@ impl std::fmt::Debug for Saved {
     }
 }
 
+impl Saved {
+    /// A key's section, `at` its heading as errors show it.
+    fn parse(at: &str, entry: toml::Value) -> Result<Saved, String> {
+        let name = at.rsplit_once('.').map_or(at, |(_, name)| name).trim_end_matches(']').to_owned();
+        let toml::Value::Table(mut fields) = entry else {
+            return Err(format!("{} holds a value where a key's section goes: write {at} with key = \"…\" under it", at.trim_start_matches('[').trim_end_matches(']')));
+        };
+        let key = match fields.remove("key") {
+            Some(toml::Value::String(key)) if !key.trim().is_empty() => key.trim().to_owned(),
+            Some(toml::Value::String(_)) => return Err(format!("{at}: its key is empty")),
+            Some(_) => return Err(format!("{at}: its key must be text in quotes")),
+            None => return Err(format!("{at} has no key = \"…\"")),
+        };
+        let default = match fields.remove("default") {
+            None => false,
+            Some(toml::Value::Boolean(default)) => default,
+            Some(_) => return Err(format!("{at}: default is true or false")),
+        };
+        Ok(Saved { name, key, default, extra: fields })
+    }
+
+    fn render(&self) -> toml::Value {
+        let mut fields = self.extra.clone();
+        fields.insert("key".to_owned(), toml::Value::String(self.key.clone()));
+        if self.default {
+            fields.insert("default".to_owned(), toml::Value::Boolean(true));
+        }
+        toml::Value::Table(fields)
+    }
+}
+
+/// The key in use among `saved`: the only one, else the one marked default. The error is every name and the
+/// names marked.
+fn in_use(saved: &[Saved]) -> Result<Option<&Saved>, (Vec<String>, Vec<String>)> {
+    if let [only] = saved {
+        return Ok(Some(only));
+    }
+    let marked: Vec<&Saved> = saved.iter().filter(|s| s.default).collect();
+    match marked.as_slice() {
+        [] if saved.is_empty() => Ok(None),
+        [one] => Ok(Some(one)),
+        _ => Err((saved.iter().map(|s| s.name.clone()).collect(), marked.iter().map(|s| s.name.clone()).collect())),
+    }
+}
+
+/// `true` when it replaced a key of that name. An only key, its default unmarked, is marked as a second
+/// arrives, so the default stays where it was.
+fn put(saved: &mut Vec<Saved>, name: &str, key: &str, title: &str) -> Result<bool, String> {
+    let (name, key) = (name.trim(), key.trim());
+    check_name(name)?;
+    if key.is_empty() {
+        return Err(format!("paste {title} first"));
+    }
+    if let Some(existing) = saved.iter_mut().find(|s| s.name == name) {
+        existing.key = key.to_owned();
+        return Ok(true);
+    }
+    if let [only] = saved.as_mut_slice() {
+        only.default = true;
+    }
+    saved.push(Saved { name: name.to_owned(), key: key.to_owned(), default: false, extra: toml::Table::new() });
+    saved.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(false)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unclear {
     pub kind: Kind,
@@ -113,10 +183,11 @@ pub struct KeysError {
     pub why: String,
 }
 
-/// Each provider's keys in name order.
+/// Each provider's keys in name order, and the endpoints in host order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Keys {
     saved: [Vec<Saved>; Kind::ALL.len()],
+    endpoints: Vec<Endpoint>,
 }
 
 pub const NAME_MAX: usize = 32;
@@ -136,7 +207,26 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-const HEADER: &str = "# Mirage's API keys, one section per key: [provider.name] with key = \"…\", and default = true on the\n# one in use when a provider has several. Providers: anthropic, openai, brave, serper.\n# Settings › Accounts writes this file (comments aren't kept). Keep it readable by you alone.\n";
+const HEADER: &str = "# Mirage's API keys, one section per key: [provider.name] with key = \"…\", and default = true on the\n# one in use when a provider has several. Providers: anthropic, openai, brave, serper.\n# A custom endpoint is a section named for its host, [\"host\"] with api = \"messages\" or \"responses\"\n# (and label, url, auth), its keys under it as [\"host\".keys.name].\n# Settings › Accounts writes this file (comments aren't kept). Keep it readable by you alone.\n";
+
+/// The host an unquoted `[ai-gateway.vercel.sh]` was meant to name: TOML reads it as nested tables, each
+/// holding only the next, down to the table with the endpoint's fields or its `keys`.
+fn unquoted_host(first: &str, section: &toml::Value) -> Option<String> {
+    let mut path = first.to_owned();
+    let mut at = section;
+    while let toml::Value::Table(table) = at {
+        let mut entries = table.iter();
+        let (Some((name, next @ toml::Value::Table(_))), None) = (entries.next(), entries.next()) else { break };
+        if name == "keys" {
+            break;
+        }
+        path = format!("{path}.{name}");
+        at = next;
+    }
+    // An endpoint's fields, never a provider's key under a misspelt name (`[antropic.work]`).
+    let fields = at.as_table().is_some_and(|t| !t.contains_key("key") && ["url", "label", "api", "header", "keys"].iter().any(|f| t.contains_key(*f)));
+    (path != first && fields && endpoint::check_host(&path).is_ok()).then_some(path)
+}
 
 impl Keys {
     /// Errors quote nothing that could be a key: a line by its number, and a heading only where it
@@ -152,31 +242,30 @@ impl Keys {
         })?;
         let mut keys = Keys::default();
         for (provider, section) in doc {
+            if endpoint::is_host(&provider) {
+                keys.endpoints.push(Endpoint::parse(&provider, section)?);
+                continue;
+            }
             let Some(kind) = Kind::parse(&provider) else {
+                if let Some(host) = unquoted_host(&provider, &section) {
+                    return Err(format!("[{host}] names an endpoint only in quotes, as TOML reads its dots as tables: write [\"{host}\"]"));
+                }
                 let section = if check_name(&provider).is_ok() { format!("[{provider}]") } else { "a section's heading".to_owned() };
-                return Err(format!("{section} isn't a provider mirage keeps keys for: use {}", Kind::ALL.map(Kind::as_str).join(", ")));
+                return Err(format!("{section} isn't a provider mirage keeps keys for: use {}, or name an endpoint for its host", Kind::ALL.map(Kind::as_str).join(", ")));
             };
             let toml::Value::Table(named) = section else {
                 return Err(format!("{provider} holds a value where its keys go: write each as [{provider}.NAME] with key = \"…\""));
             };
             for (name, entry) in named {
                 check_name(&name).map_err(|why| format!("a section under [{provider}] has a name that can't be a key's: {why}"))?;
-                let at = format!("[{provider}.{name}]");
-                let toml::Value::Table(mut fields) = entry else {
-                    return Err(format!("{provider}.{name} holds a value where a key's section goes: write {at} with key = \"…\" under it"));
-                };
-                let key = match fields.remove("key") {
-                    Some(toml::Value::String(key)) if !key.trim().is_empty() => key.trim().to_owned(),
-                    Some(toml::Value::String(_)) => return Err(format!("{at}: its key is empty")),
-                    Some(_) => return Err(format!("{at}: its key must be text in quotes")),
-                    None => return Err(format!("{at} has no key = \"…\"")),
-                };
-                let default = match fields.remove("default") {
-                    None => false,
-                    Some(toml::Value::Boolean(default)) => default,
-                    Some(_) => return Err(format!("{at}: default is true or false")),
-                };
-                keys.saved[kind.index()].push(Saved { name, key, default, extra: fields });
+                keys.saved[kind.index()].push(Saved::parse(&format!("[{provider}.{name}]"), entry)?);
+            }
+        }
+        keys.endpoints.sort_by(|a, b| a.host.cmp(&b.host));
+        for (i, endpoint) in keys.endpoints.iter().enumerate() {
+            let Some(alias) = endpoint.alias() else { continue };
+            if let Some(other) = keys.endpoints[..i].iter().find(|o| o.alias().as_ref() == Some(&alias)) {
+                return Err(format!("[\"{}\"] and [\"{}\"] are both labelled {alias}: give one another label", other.host, endpoint.host));
             }
         }
         for saved in &mut keys.saved {
@@ -188,18 +277,13 @@ impl Keys {
     pub fn render(&self) -> String {
         let mut doc = toml::Table::new();
         for kind in Kind::ALL {
-            let mut named = toml::Table::new();
-            for saved in self.of(kind) {
-                let mut fields = saved.extra.clone();
-                fields.insert("key".to_owned(), toml::Value::String(saved.key.clone()));
-                if saved.default {
-                    fields.insert("default".to_owned(), toml::Value::Boolean(true));
-                }
-                named.insert(saved.name.clone(), toml::Value::Table(fields));
-            }
+            let named: toml::Table = self.of(kind).iter().map(|saved| (saved.name.clone(), saved.render())).collect();
             if !named.is_empty() {
                 doc.insert(kind.as_str().to_owned(), toml::Value::Table(named));
             }
+        }
+        for endpoint in &self.endpoints {
+            doc.insert(endpoint.host.clone(), endpoint.render());
         }
         format!("{HEADER}{}{}", if doc.is_empty() { "" } else { "\n" }, toml::to_string(&doc).expect("tables of strings and booleans are TOML"))
     }
@@ -235,37 +319,13 @@ impl Keys {
     }
 
     pub fn in_use(&self, kind: Kind) -> Result<Option<&Saved>, Unclear> {
-        let saved = self.of(kind);
-        if let [only] = saved {
-            return Ok(Some(only));
-        }
-        let marked: Vec<&Saved> = saved.iter().filter(|s| s.default).collect();
-        match marked.as_slice() {
-            [] if saved.is_empty() => Ok(None),
-            [one] => Ok(Some(one)),
-            _ => Err(Unclear { kind, names: saved.iter().map(|s| s.name.clone()).collect(), marked: marked.iter().map(|s| s.name.clone()).collect() }),
-        }
+        in_use(self.of(kind)).map_err(|(names, marked)| Unclear { kind, names, marked })
     }
 
     /// `true` when it replaced a key of that name. A provider's only key, its default unmarked, is
     /// marked as a second arrives, so the default stays where it was.
     pub fn put(&mut self, kind: Kind, name: &str, key: &str) -> Result<bool, String> {
-        let (name, key) = (name.trim(), key.trim());
-        check_name(name)?;
-        if key.is_empty() {
-            return Err(format!("paste the {} first", kind.title()));
-        }
-        let saved = &mut self.saved[kind.index()];
-        if let Some(existing) = saved.iter_mut().find(|s| s.name == name) {
-            existing.key = key.to_owned();
-            return Ok(true);
-        }
-        if let [only] = saved.as_mut_slice() {
-            only.default = true;
-        }
-        saved.push(Saved { name: name.to_owned(), key: key.to_owned(), default: false, extra: toml::Table::new() });
-        saved.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(false)
+        put(&mut self.saved[kind.index()], name, key, &format!("the {}", kind.title()))
     }
 
     pub fn remove(&mut self, kind: Kind, name: &str) -> bool {
@@ -273,6 +333,67 @@ impl Keys {
         let before = saved.len();
         saved.retain(|s| s.name != name);
         saved.len() != before
+    }
+
+    /// In host order.
+    pub fn endpoints(&self) -> &[Endpoint] {
+        &self.endpoints
+    }
+
+    pub fn endpoint(&self, host: &str) -> Option<&Endpoint> {
+        self.endpoints.iter().find(|e| e.host.eq_ignore_ascii_case(host))
+    }
+
+    /// The endpoint at `name`, a host or the short name its label gives.
+    pub fn endpoint_named(&self, name: &str) -> Option<&Endpoint> {
+        let name = name.trim();
+        self.endpoint(name).or_else(|| self.endpoints.iter().find(|e| e.alias().as_deref() == Some(name)))
+    }
+
+    pub fn endpoint_mut(&mut self, host: &str) -> Option<&mut Endpoint> {
+        self.endpoints.iter_mut().find(|e| e.host.eq_ignore_ascii_case(host))
+    }
+
+    /// Adds `endpoint`, or replaces the one at its host. `true` when it replaced one.
+    pub fn put_endpoint(&mut self, endpoint: Endpoint) -> Result<bool, String> {
+        if let Some(alias) = endpoint.alias()
+            && let Some(other) = self.endpoints.iter().find(|o| o.host != endpoint.host && o.alias().as_ref() == Some(&alias))
+        {
+            return Err(format!("{} is already labelled {alias}: give this one another label", other.host));
+        }
+        let replaced = self.remove_endpoint(&endpoint.host);
+        self.endpoints.push(endpoint);
+        self.endpoints.sort_by(|a, b| a.host.cmp(&b.host));
+        Ok(replaced)
+    }
+
+    /// Adds the endpoint at `url`'s host, or changes the one there, keeping its keys: requests go to `url`
+    /// (left unwritten when it is `https://HOST`), in `apis`, the first the default, shown as `label` where one
+    /// is given. Its host is the answer.
+    pub fn set_endpoint(&mut self, url: &str, label: Option<&str>, apis: &[Api]) -> Result<String, String> {
+        let host = Endpoint::host_of(url)?;
+        let first = *apis.first().ok_or("pick the API the endpoint serves")?;
+        let mut endpoint = self.endpoint(&host).cloned().unwrap_or(Endpoint::new(&host, first)?);
+        endpoint.apis = Vec::new();
+        for api in apis {
+            if !endpoint.apis.contains(api) {
+                endpoint.apis.push(*api);
+            }
+        }
+        if endpoint.apis.contains(&Api::Responses) && endpoint.header(Api::Responses) != KeyHeader::Bearer {
+            return Err("the Responses API takes its key as a bearer token, and this endpoint sends it as x-api-key".to_owned());
+        }
+        let url = url.trim().trim_end_matches('/');
+        endpoint.set_url((url != format!("https://{host}")).then_some(url))?;
+        endpoint.label = label.map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
+        self.put_endpoint(endpoint)?;
+        Ok(host)
+    }
+
+    pub fn remove_endpoint(&mut self, host: &str) -> bool {
+        let before = self.endpoints.len();
+        self.endpoints.retain(|e| !e.host.eq_ignore_ascii_case(host));
+        self.endpoints.len() != before
     }
 
     pub fn set_default(&mut self, kind: Kind, name: &str) -> Result<(), String> {
@@ -329,33 +450,56 @@ impl Source {
     }
 }
 
+/// What `--key` names a key of: a provider, or an endpoint by its host or short name as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Holder {
+    Provider(Kind),
+    Endpoint(String),
+}
+
+impl Holder {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Holder::Provider(kind) => kind.as_str(),
+            Holder::Endpoint(name) => name,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Picks(Vec<(Kind, String)>);
+pub struct Picks(Vec<(Holder, String)>);
 
 impl Picks {
-    pub fn parse_one(text: &str) -> Result<(Kind, String), String> {
+    /// `PROVIDER=NAME`, or `ENDPOINT=NAME` with the endpoint's host or short name; whether that endpoint
+    /// exists is the file's to say ([`Selection::open`]).
+    pub fn parse_one(text: &str) -> Result<(Holder, String), String> {
         let providers = Kind::ALL.map(Kind::as_str).join(", ");
-        let (provider, name) = text.split_once('=').ok_or_else(|| format!("write it as PROVIDER=NAME, the provider one of {providers} and the name a key's in the keys file"))?;
-        let kind = Kind::parse(provider.trim()).ok_or_else(|| format!("{provider:?} isn't a provider mirage keeps keys for: use {providers}"))?;
+        let (holder, name) = text.split_once('=').ok_or_else(|| format!("write it as PROVIDER=NAME, the provider one of {providers} or an endpoint, and the name a key's in the keys file"))?;
+        let holder = holder.trim();
+        let holder = match Kind::parse(holder) {
+            Some(kind) => Holder::Provider(kind),
+            None if check_name(holder).is_ok() || endpoint::check_host(&holder.to_ascii_lowercase()).is_ok() => Holder::Endpoint(holder.to_ascii_lowercase()),
+            None => return Err(format!("that isn't a provider mirage keeps keys for ({providers}) or an endpoint's host or short name")),
+        };
         check_name(name.trim())?;
-        Ok((kind, name.trim().to_owned()))
+        Ok((holder, name.trim().to_owned()))
     }
 
-    pub fn new(picks: Vec<(Kind, String)>) -> Result<Picks, String> {
-        for (i, (kind, name)) in picks.iter().enumerate() {
-            if let Some((_, other)) = picks[..i].iter().find(|(k, _)| k == kind) {
-                return Err(format!("{} is given two keys ({other}, {name}); a command uses one", kind.as_str()));
+    pub fn new(picks: Vec<(Holder, String)>) -> Result<Picks, String> {
+        for (i, (holder, name)) in picks.iter().enumerate() {
+            if let Some((_, other)) = picks[..i].iter().find(|(h, _)| h == holder) {
+                return Err(format!("{} is given two keys ({other}, {name}); a command uses one", holder.as_str()));
             }
         }
         Ok(Picks(picks))
     }
 
     pub fn get(&self, kind: Kind) -> Option<&str> {
-        self.0.iter().find(|(k, _)| *k == kind).map(|(_, name)| name.as_str())
+        self.0.iter().find(|(h, _)| *h == Holder::Provider(kind)).map(|(_, name)| name.as_str())
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (Kind, &str)> {
-        self.0.iter().map(|(kind, name)| (*kind, name.as_str()))
+    pub fn iter(&self) -> impl Iterator<Item = (&Holder, &str)> {
+        self.0.iter().map(|(holder, name)| (holder, name.as_str()))
     }
 }
 
@@ -364,6 +508,8 @@ pub struct Selection {
     path: PathBuf,
     file: Result<Keys, KeysError>,
     picks: Picks,
+    /// The endpoint picks by host, each checked against the file.
+    endpoint_picks: Vec<(String, String)>,
     /// Whether the command takes `--key`, so its messages only suggest the flag where it exists.
     takes_names: bool,
 }
@@ -389,20 +535,42 @@ impl Selection {
     pub fn open(home: &Path, picks: Picks) -> Result<Selection, String> {
         let path = path(home);
         let file = Keys::load(&path);
-        for (kind, name) in picks.iter() {
-            let keys = file.as_ref().map_err(|e| format!("--key {}={name}: {e}", kind.as_str()))?;
-            if keys.get(kind, name).is_none() {
-                let have: Vec<&str> = keys.of(kind).iter().map(|s| s.name.as_str()).collect();
-                let have = if have.is_empty() { format!("it has no {}", kind.title()) } else { format!("its {}s are {}", kind.title(), have.join(", ")) };
-                return Err(format!("--key {}={name}: {} has no {} called {name} ({have})", kind.as_str(), path.display(), kind.title()));
+        let mut endpoint_picks = Vec::new();
+        for (holder, name) in picks.iter() {
+            let keys = file.as_ref().map_err(|e| format!("--key {}={name}: {e}", holder.as_str()))?;
+            match holder {
+                Holder::Provider(kind) => {
+                    if keys.get(*kind, name).is_none() {
+                        let have: Vec<&str> = keys.of(*kind).iter().map(|s| s.name.as_str()).collect();
+                        let have = if have.is_empty() { format!("it has no {}", kind.title()) } else { format!("its {}s are {}", kind.title(), have.join(", ")) };
+                        return Err(format!("--key {}={name}: {} has no {} called {name} ({have})", kind.as_str(), path.display(), kind.title()));
+                    }
+                }
+                Holder::Endpoint(named) => {
+                    let Some(endpoint) = keys.endpoint_named(named) else {
+                        let providers = Kind::ALL.map(Kind::as_str).join(", ");
+                        let endpoints: Vec<&str> = keys.endpoints().iter().map(|e| e.host.as_str()).collect();
+                        let endpoints = if endpoints.is_empty() { "it has no endpoints".to_owned() } else { format!("its endpoints are {}", endpoints.join(", ")) };
+                        return Err(format!("--key {named}={name}: {named} is no provider ({providers}) and {} has no endpoint called {named} ({endpoints})", path.display()));
+                    };
+                    if endpoint.key(name).is_none() {
+                        let have: Vec<&str> = endpoint.keys().iter().map(|s| s.name.as_str()).collect();
+                        let have = if have.is_empty() { "it has no keys".to_owned() } else { format!("its keys are {}", have.join(", ")) };
+                        return Err(format!("--key {named}={name}: {} has no key called {name} ({have})", endpoint.host));
+                    }
+                    if let Some((_, other)) = endpoint_picks.iter().find(|(host, _)| *host == endpoint.host) {
+                        return Err(format!("{} is given two keys ({other}, {name}); a command uses one", endpoint.host));
+                    }
+                    endpoint_picks.push((endpoint.host.clone(), name.to_owned()));
+                }
             }
         }
-        Ok(Selection { path, file, picks, takes_names: true })
+        Ok(Selection { path, file, picks, endpoint_picks, takes_names: true })
     }
 
     pub fn defaults(home: &Path) -> Selection {
         let path = path(home);
-        Selection { file: Keys::load(&path), path, picks: Picks::default(), takes_names: false }
+        Selection { file: Keys::load(&path), path, picks: Picks::default(), endpoint_picks: Vec::new(), takes_names: false }
     }
 
     pub fn path(&self) -> &Path {
@@ -427,6 +595,35 @@ impl Selection {
             Ok(None) => Ok(Pick::Nothing),
             Err(unclear) => {
                 let name_one = if self.takes_names { format!("name one with --key {}=NAME, or ", kind.as_str()) } else { String::new() };
+                Err(format!("{unclear} in {}: {name_one}mark one default = true", self.path.display()))
+            }
+        }
+    }
+
+    /// The endpoint at `host`, as the file has it. An endpoint lives only in the file, so a file that can't be
+    /// read has none.
+    pub fn endpoint(&self, host: &str) -> Result<&Endpoint, String> {
+        let keys = self.file.as_ref().map_err(|e| e.to_string())?;
+        keys.endpoint(host).ok_or_else(|| format!("{} has no endpoint for {host}: add [\"{host}\"] with its api", self.path.display()))
+    }
+
+    /// Every endpoint the file has; none when it can't be read.
+    pub fn endpoints(&self) -> &[Endpoint] {
+        self.file.as_ref().map_or(&[], |keys| keys.endpoints())
+    }
+
+    /// The key a call to the endpoint at `host` sends: the one `--key` named, else its default. `Pick::Nothing`
+    /// is an endpoint with no keys.
+    pub fn endpoint_key(&self, host: &str) -> Result<Pick<'_>, String> {
+        let endpoint = self.endpoint(host)?;
+        if let Some((_, name)) = self.endpoint_picks.iter().find(|(h, _)| h == &endpoint.host) {
+            return Ok(Pick::File(endpoint.key(name).expect("open checked every pick")));
+        }
+        match endpoint.in_use() {
+            Ok(Some(saved)) => Ok(Pick::File(saved)),
+            Ok(None) => Ok(Pick::Nothing),
+            Err(unclear) => {
+                let name_one = if self.takes_names { format!("name one with --key {}=NAME, or ", endpoint.alias().unwrap_or_else(|| endpoint.host.clone())) } else { String::new() };
                 Err(format!("{unclear} in {}: {name_one}mark one default = true", self.path.display()))
             }
         }
@@ -475,14 +672,20 @@ mod tests {
     #[test]
     fn a_bad_file_says_what_is_wrong_without_the_key() {
         let bad = |text: &str| Keys::parse(text).unwrap_err();
-        assert_eq!(bad("[antropic.work]\nkey = \"k\"\n"), "[antropic] isn't a provider mirage keeps keys for: use anthropic, openai, brave, serper");
+        assert_eq!(bad("[antropic.work]\nkey = \"k\"\n"), "[antropic] isn't a provider mirage keeps keys for: use anthropic, openai, brave, serper, or name an endpoint for its host");
+        let quote = "[ai-gateway.vercel.sh] names an endpoint only in quotes, as TOML reads its dots as tables: write [\"ai-gateway.vercel.sh\"]";
+        assert_eq!(bad("[ai-gateway.vercel.sh]\napi = \"messages\"\n"), quote);
+        assert_eq!(bad("[ai-gateway.vercel.sh.keys.pass]\nkey = \"vck\"\n"), quote, "a key's section under it too");
         assert_eq!(bad("[anthropic.Work]\nkey = \"k\"\n"), "a section under [anthropic] has a name that can't be a key's: a key's name is lowercase letters, digits and hyphens");
         // A key pasted where a name or a provider goes is as much a key: neither heading is quoted.
         for pasted in ["[anthropic.sk-ant-api03-AbC_SECRET]\nkey = \"k\"\n", "[\"sk-ant-api03-AbC_SECRET\".work]\nkey = \"k\"\n", "[serper.0123456789abcdef0123456789abcdef01234567]\nkey = \"k\"\n"] {
             let said = bad(pasted);
             assert!(!said.contains("SECRET") && !said.contains("0123456789abcdef"), "{said}");
         }
-        assert_eq!(bad("[\"sk-ant-api03-AbC_SECRET\".work]\nkey = \"k\"\n"), "a section's heading isn't a provider mirage keeps keys for: use anthropic, openai, brave, serper");
+        assert_eq!(
+            bad("[\"sk-ant-api03-AbC_SECRET\".work]\nkey = \"k\"\n"),
+            "a section's heading isn't a provider mirage keeps keys for: use anthropic, openai, brave, serper, or name an endpoint for its host"
+        );
         assert_eq!(bad("[serper.0123456789abcdef0123456789abcdef01234567]\nkey = \"k\"\n"), "a section under [serper] has a name that can't be a key's: a key's name is at most 32 characters");
         assert_eq!(bad("[anthropic.work]\n"), "[anthropic.work] has no key = \"…\"");
         assert_eq!(bad("[anthropic.work]\nkey = \" \"\n"), "[anthropic.work]: its key is empty");
@@ -573,7 +776,11 @@ mod tests {
         assert_eq!(selection(dir.path(), &["openai=lab"]).unwrap_err(), format!("--key openai=lab: {shown} has no OpenAI API key called lab (it has no OpenAI API key)"));
         assert_eq!(selection(dir.path(), &["anthropic=work", "anthropic=personal"]).unwrap_err(), "anthropic is given two keys (work, personal); a command uses one");
         assert!(Picks::parse_one("work").unwrap_err().starts_with("write it as PROVIDER=NAME"));
-        assert_eq!(Picks::parse_one("google=work").unwrap_err(), "\"google\" isn't a provider mirage keeps keys for: use anthropic, openai, brave, serper");
+        assert_eq!(
+            selection(dir.path(), &["google=work"]).unwrap_err(),
+            format!("--key google=work: google is no provider (anthropic, openai, brave, serper) and {shown} has no endpoint called google (it has no endpoints)")
+        );
+        assert!(Picks::parse_one("Not A Name=work").unwrap_err().starts_with("that isn't a provider"));
         std::fs::write(&file, "[openai.a]\nkey = \"1\"\n[openai.b]\nkey = \"2\"\n").unwrap();
         let unclear = selection(dir.path(), &[]).unwrap();
         assert_eq!(
@@ -587,6 +794,44 @@ mod tests {
         assert_eq!(broken.pick(Kind::Anthropic, true), Ok(Pick::Environment));
         assert!(broken.pick(Kind::Anthropic, false).unwrap_err().starts_with("can't read the keys file "));
         assert!(selection(dir.path(), &["anthropic=work"]).unwrap_err().starts_with("--key anthropic=work: can't read the keys file "));
+    }
+
+    #[test]
+    fn an_endpoints_key_is_the_named_one_then_its_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path());
+        let vercel = "[\"ai-gateway.vercel.sh\"]\nlabel = \"Vercel\"\napi = \"messages\"\n[\"ai-gateway.vercel.sh\".keys.pass]\nkey = \"p\"\n[\"ai-gateway.vercel.sh\".keys.standard]\nkey = \"s\"\n";
+        std::fs::write(&file, vercel).unwrap();
+        let shown = file.display();
+        let plain = selection(dir.path(), &[]).unwrap();
+        assert_eq!(
+            plain.endpoint_key("ai-gateway.vercel.sh").unwrap_err(),
+            format!("2 keys for ai-gateway.vercel.sh are saved (pass, standard) and none is the default in {shown}: name one with --key vercel=NAME, or mark one default = true")
+        );
+        for named in ["vercel=standard", "ai-gateway.vercel.sh=standard"] {
+            assert_eq!(selection(dir.path(), &[named]).unwrap().endpoint_key("ai-gateway.vercel.sh").unwrap().source(), Some(Source::File("standard".into())), "{named}");
+        }
+        assert_eq!(selection(dir.path(), &["vercel=lab"]).unwrap_err(), "--key vercel=lab: ai-gateway.vercel.sh has no key called lab (its keys are pass, standard)");
+        assert_eq!(selection(dir.path(), &["vercel=pass", "ai-gateway.vercel.sh=standard"]).unwrap_err(), "ai-gateway.vercel.sh is given two keys (pass, standard); a command uses one");
+        assert_eq!(plain.endpoint("elsewhere.example.com").unwrap_err(), format!("{shown} has no endpoint for elsewhere.example.com: add [\"elsewhere.example.com\"] with its api"));
+        std::fs::write(&file, "[\"localhost:8080\"]\napi = \"responses\"\n").unwrap();
+        assert_eq!(selection(dir.path(), &[]).unwrap().endpoint_key("localhost:8080"), Ok(Pick::Nothing), "an endpoint with no keys sends none");
+    }
+
+    #[test]
+    fn an_endpoint_is_set_from_its_url_and_keeps_its_keys() {
+        let mut keys = Keys::default();
+        assert_eq!(keys.set_endpoint("https://AI-Gateway.vercel.sh/", Some("Vercel"), &[Api::Messages, Api::Responses]), Ok("ai-gateway.vercel.sh".to_owned()));
+        keys.endpoint_mut("ai-gateway.vercel.sh").unwrap().put_key("pass", "vck").unwrap();
+        assert_eq!(keys.set_endpoint("https://ai-gateway.vercel.sh", Some(" "), &[Api::Responses]), Ok("ai-gateway.vercel.sh".to_owned()));
+        let endpoint = keys.endpoint("ai-gateway.vercel.sh").unwrap();
+        assert_eq!((endpoint.apis.as_slice(), endpoint.label.as_deref(), endpoint.keys().len()), ([Api::Responses].as_slice(), None, 1), "changed in place, its key kept");
+        assert!(!keys.render().contains("url ="), "https://HOST is left unwritten: {}", keys.render());
+        assert_eq!(keys.set_endpoint("http://localhost:8080/v1", None, &[Api::Responses]), Ok("localhost:8080".to_owned()));
+        assert_eq!(keys.endpoint("localhost:8080").unwrap().url(), "http://localhost:8080/v1");
+        assert!(keys.set_endpoint("https://vercel/v1", None, &[Api::Messages]).unwrap_err().contains("needs a dot or a port"));
+        assert_eq!(keys.set_endpoint("ai-gateway.vercel.sh", None, &[Api::Messages]).unwrap_err(), "give the endpoint's URL, such as https://ai-gateway.vercel.sh");
+        assert_eq!(keys.set_endpoint("https://x.example.com", None, &[]).unwrap_err(), "pick the API the endpoint serves");
     }
 
     #[test]

@@ -54,7 +54,7 @@ impl WebTools {
 
     pub fn definitions(&self) -> Vec<Tool> {
         let tools = match self.provider {
-            Provider::Anthropic => vec![web_search_tool(), web_fetch_tool()],
+            Provider::Anthropic | Provider::Endpoint => vec![web_search_tool(), web_fetch_tool()],
             Provider::OpenAi => vec![web_run_tool(&self.model)],
         };
         tools.into_iter().map(|t| serde_json::from_value(t).expect("mirage-core's tool definitions are tools")).collect()
@@ -79,8 +79,8 @@ impl WebTools {
 impl ToolExecutor for WebTools {
     async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError> {
         let param = match (self.provider, call.name.as_str()) {
-            (Provider::Anthropic, "web_search") => "query",
-            (Provider::Anthropic, "web_fetch") => "url",
+            (Provider::Anthropic | Provider::Endpoint, "web_search") => "query",
+            (Provider::Anthropic | Provider::Endpoint, "web_fetch") => "url",
             (Provider::OpenAi, WEB_RUN) => {
                 let mut browser = self.browser.lock().await;
                 return Ok(web_run(&self.world, &mut browser, &call.input).await);

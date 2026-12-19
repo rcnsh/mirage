@@ -26,6 +26,8 @@ use crate::shellenv;
 pub enum ApiClient {
     Anthropic(mirage_model::Client),
     OpenAi(openai::Client),
+    /// A custom endpoint from the keys file, and its label or host.
+    Endpoint(Arc<mirage_model::Endpoint>, String),
 }
 
 impl ApiClient {
@@ -33,6 +35,7 @@ impl ApiClient {
         match self {
             ApiClient::Anthropic(client) => Arc::new(client.clone()),
             ApiClient::OpenAi(client) => Arc::new(client.clone()),
+            ApiClient::Endpoint(client, _) => client.clone(),
         }
     }
 
@@ -46,6 +49,7 @@ impl ApiClient {
             },
             ApiClient::OpenAi(client) if client.config().base_url == openai::API_URL => "your OpenAI API key".to_owned(),
             ApiClient::OpenAi(client) => elsewhere(&client.config().base_url),
+            ApiClient::Endpoint(_, shown) => shown.clone(),
         }
     }
 
@@ -53,6 +57,7 @@ impl ApiClient {
         match self {
             ApiClient::Anthropic(client) => client.list_models().await,
             ApiClient::OpenAi(client) => client.list_models().await,
+            ApiClient::Endpoint(client, _) => client.list_models().await,
         }
     }
 }
@@ -76,6 +81,10 @@ impl ModelCalls {
 
 /// The error names the key to add. Asked again each time a key or the environment changes.
 pub type Models = Arc<dyn Fn(Provider, Option<&str>, &HashMap<String, String>) -> Result<ModelCalls, String> + Send + Sync>;
+
+/// A custom endpoint's calls, with the key it sends: its default, or none where it has no keys. Asked again
+/// each time the keys file changes.
+pub type EndpointModels = Arc<dyn Fn(&mirage_core::keys::Endpoint, Option<&mirage_core::keys::Saved>) -> Result<ModelCalls, String> + Send + Sync>;
 
 pub type Web = Arc<dyn Fn(Search) -> Arc<dyn Live> + Send + Sync>;
 
@@ -166,6 +175,7 @@ impl LoginItem for MemoryLoginItem {
 #[derive(Clone)]
 pub struct Outside {
     pub models: Models,
+    pub endpoints: EndpointModels,
     pub web: Web,
     pub claude_code: ClientEngine,
     pub codex: ClientEngine,
@@ -186,6 +196,10 @@ impl Outside {
     pub fn system() -> Outside {
         Outside {
             models: Arc::new(|provider, key, env| client_for(provider, key, env).map(ModelCalls::through)),
+            endpoints: Arc::new(|endpoint, key| {
+                let client = mirage_eval::endpoints::client(endpoint, key, None)?;
+                Ok(ModelCalls::through(ApiClient::Endpoint(Arc::new(client), endpoint.shown().to_owned())))
+            }),
             web: Arc::new(|search| Arc::new(WebLive::new(search))),
             claude_code: Arc::new(|gateway, home, env| Client::ClaudeCode.engine_on(gateway, home, Some(env.clone()))),
             codex: Arc::new(|gateway, home, env| Client::Codex.engine_on(gateway, home, Some(env.clone()))),
@@ -226,6 +240,7 @@ fn client_for(provider: Provider, key: Option<&str>, env: &HashMap<String, Strin
             };
             openai::Client::new(config).map(ApiClient::OpenAi).map_err(|e| e.to_string())
         }
+        Provider::Endpoint => Err("an endpoint's client is made from its table in the keys file".to_owned()),
     }
 }
 
@@ -243,6 +258,7 @@ mod tests {
         match client {
             ApiClient::Anthropic(c) => (c.config().base_url.clone(), c.config().auth.clone(), source),
             ApiClient::OpenAi(c) => (c.config().base_url.clone(), c.config().auth.clone(), source),
+            ApiClient::Endpoint(..) => panic!("a provider's client, not an endpoint's"),
         }
     }
 

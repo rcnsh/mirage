@@ -1877,8 +1877,8 @@ fn the_run_sheet_refuses_a_model_it_cant_call() {
     let mut s = State::new(None);
     s.run_sheet.picked.insert("x".into(), true);
     s.models.list = Some(Ok(vec![
-        ProviderModels { provider: Provider::Anthropic, source: "your Anthropic API key".into(), list: Err(NoList::Failed("timed out".into())) },
-        ProviderModels { provider: Provider::OpenAi, source: String::new(), list: Err(NoList::NoCredentials(WHY.into())) },
+        ProviderModels { provider: Provider::Anthropic, source: "your Anthropic API key".into(), endpoint: None, list: Err(NoList::Failed("timed out".into())) },
+        ProviderModels { provider: Provider::OpenAi, source: String::new(), endpoint: None, list: Err(NoList::NoCredentials(WHY.into())) },
     ]));
     let request = |s: &mut State, models: &[&str], judge: &str| {
         s.run_sheet.models = models.iter().map(|m| ModelChoice::new(*m)).collect();
@@ -1897,7 +1897,7 @@ fn the_run_sheet_refuses_a_model_it_cant_call() {
     assert_eq!(request(&mut s, &["haiku-5-5"], "openai/gpt-6-luna"), Err(format!("openai/gpt-6-luna can't be called: {WHY}")), "the judge too, on the API by name");
     s.run_sheet.judge.with = mirage_eval::judges::JudgeWith::Automatic;
     assert_eq!(mirage_app::screens::run_sheet::run_request(&s).map(|_| ()), Ok(()));
-    assert_eq!(request(&mut s, &["google/gemini-3"], "sonnet-5-5"), Err("google/gemini-3: mirage calls Anthropic and OpenAI models only".into()));
+    assert_eq!(request(&mut s, &["google/gemini-3"], "sonnet-5-5"), Err("google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host".into()));
 }
 
 #[test]

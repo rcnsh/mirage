@@ -1,5 +1,6 @@
-//! The models `mirage run` and `mirage chat` call: one router over a client per provider, each made the first
-//! time a command needs it, so a command needs only the credentials of the providers it calls.
+//! The models `mirage run` and `mirage chat` call: one router over a client per provider and one per endpoint
+//! in the keys file, each made the first time a command needs it, so a command needs only the credentials of
+//! the providers and endpoints it calls.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -10,19 +11,23 @@ use async_trait::async_trait;
 use mirage_chat::choice::Machine;
 use mirage_chat::judge as client_judge;
 use mirage_chat::{Client, ClientJudge, SignIn};
-use mirage_core::keys::{Kind, Pick, Picks, Selection, Source};
+use mirage_core::keys::{self, Holder, Kind, Pick, Picks, Selection, Source};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
 use mirage_gateway::home::{mirage_home, process_env};
 use mirage_model::names::API_URL;
-use mirage_model::{Auth, ClientConfig, Model, ModelList, Provider, Router, openai};
+use mirage_model::{Api, Auth, ClientConfig, Model, ModelList, Provider, Router, openai};
 
 use crate::util::{CliError, CliResult, fail};
 
-pub fn key_pick(text: &str) -> Result<(Kind, String), String> {
+pub fn key_pick(text: &str) -> Result<(Holder, String), String> {
     Picks::parse_one(text)
 }
 
-pub fn keys(picks: Vec<(Kind, String)>) -> CliResult<Arc<Selection>> {
+pub fn api_pick(text: &str) -> Result<Api, String> {
+    keys::Api::parse(text).map(mirage_eval::endpoints::of).ok_or_else(|| "use messages or responses".to_owned())
+}
+
+pub fn keys(picks: Vec<(Holder, String)>) -> CliResult<Arc<Selection>> {
     let picks = Picks::new(picks).map_err(|why| CliError::invalid_value("--key", why))?;
     Selection::open(&mirage_home(&process_env()), picks).map(Arc::new).map_err(fail)
 }
@@ -31,10 +36,12 @@ pub fn default_keys() -> Selection {
     Selection::defaults(&mirage_home(&process_env()))
 }
 
-pub fn key_kind(provider: Provider) -> Kind {
+/// The keys file's kind for a provider's keys; an endpoint's are under its own table.
+pub fn key_kind(provider: Provider) -> Option<Kind> {
     match provider {
-        Provider::Anthropic => Kind::Anthropic,
-        Provider::OpenAi => Kind::OpenAi,
+        Provider::Anthropic => Some(Kind::Anthropic),
+        Provider::OpenAi => Some(Kind::OpenAi),
+        Provider::Endpoint => None,
     }
 }
 
@@ -43,24 +50,58 @@ fn in_environment(provider: Provider, var: &dyn Fn(&str) -> Option<String>) -> b
     match provider {
         Provider::Anthropic => set("ANTHROPIC_API_KEY") || set("ANTHROPIC_AUTH_TOKEN"),
         Provider::OpenAi => set("OPENAI_API_KEY"),
+        Provider::Endpoint => false,
     }
 }
 
-/// `None` when it has none, or the keys file can't say.
-pub fn key_source(provider: Provider, keys: &Selection) -> Option<Source> {
+/// Where the key for `model`'s calls comes from, and the name `provenance.keys` records it under: the
+/// provider's, or the endpoint's host. `None` when it has none, or the keys file can't say.
+pub fn key_source(model: &str, keys: &Selection) -> Option<(String, Source)> {
+    if let Some((host, _)) = mirage_model::names::endpoint(model) {
+        return Some((host.clone(), keys.endpoint_key(&host).ok()?.source()?));
+    }
+    let (provider, _) = mirage_model::names::resolve(model).ok()?;
+    let kind = key_kind(provider)?;
     let var = |name: &str| std::env::var(name).ok();
-    keys.pick(key_kind(provider), in_environment(provider, &var)).ok()?.source()
+    Some((kind.as_str().to_owned(), keys.pick(kind, in_environment(provider, &var)).ok()?.source()?))
 }
 
-pub fn router(keys: &Arc<Selection>) -> Router {
-    Provider::ALL.into_iter().fold(Router::new(), |router, provider| {
+/// `name` with an endpoint's short name (`vercel/zai/glm-5.3`) written as its host
+/// (`ai-gateway.vercel.sh/zai/glm-5.3`), the form logs keep. Every other name is left as it is; a provider's
+/// own name always wins.
+pub fn canonical(name: &str, keys: &Selection) -> String {
+    let trimmed = name.trim();
+    let Some((first, id)) = trimmed.split_once('/') else { return trimmed.to_owned() };
+    if mirage_model::names::is_host(first) || mirage_model::names::resolve(trimmed).is_ok() {
+        return trimmed.to_owned();
+    }
+    match keys.endpoints().iter().find(|e| e.alias().is_some_and(|alias| alias.eq_ignore_ascii_case(first))) {
+        Some(endpoint) => format!("{}/{}", endpoint.host, id.trim()),
+        None => trimmed.to_owned(),
+    }
+}
+
+/// `api`, when a run names one, is spoken to every endpoint it calls, and one that doesn't serve it is refused.
+pub fn router(keys: &Arc<Selection>, api: Option<Api>) -> Router {
+    let made = Provider::ALL.into_iter().fold(Router::new(), |router, provider| {
         let keys = keys.clone();
         router.lazy(provider, move || client(provider, &keys, &|name| std::env::var(name).ok()))
-    })
+    });
+    let keys = keys.clone();
+    made.endpoints(move |host| endpoint_client(host, &keys, api))
+}
+
+fn endpoint_client(host: &str, keys: &Selection, api: Option<Api>) -> Result<Arc<dyn Model>, String> {
+    let endpoint = keys.endpoint(host)?;
+    let key = match keys.endpoint_key(host)? {
+        Pick::File(saved) => Some(saved),
+        Pick::Environment | Pick::Nothing => None,
+    };
+    mirage_eval::endpoints::client(endpoint, key, api).map(|client| Arc::new(client) as Arc<dyn Model>)
 }
 
 fn client(provider: Provider, keys: &Selection, var: &dyn Fn(&str) -> Option<String>) -> Result<Arc<dyn Model>, String> {
-    let kind = key_kind(provider);
+    let Some(kind) = key_kind(provider) else { return Err("an endpoint's models go to its own client".to_owned()) };
     let saved = match keys.pick(kind, in_environment(provider, var))? {
         Pick::File(saved) => Some(saved.key.clone()),
         Pick::Environment => None,
@@ -81,6 +122,7 @@ fn client(provider: Provider, keys: &Selection, var: &dyn Fn(&str) -> Option<Str
             };
             openai::Client::new(config).map(|client| Arc::new(client) as Arc<dyn Model>)
         }
+        Provider::Endpoint => return Err("an endpoint's models go to its own client".to_owned()),
     };
     made.map_err(|e| e.to_string())
 }
@@ -113,9 +155,14 @@ impl<'a> Here<'a> {
 #[async_trait]
 impl Machine for Here<'_> {
     fn api(&self, model: &str) -> Result<(), String> {
-        if let Ok((provider, _)) = mirage_model::names::resolve(model)
-            && let Err(why) = self.keys.pick(key_kind(provider), in_environment(provider, &|name| self.env.get(name).cloned()))
-        {
+        let unclear = match mirage_model::names::endpoint(model) {
+            Some((host, _)) => self.keys.endpoint_key(&host).err(),
+            None => mirage_model::names::resolve(model)
+                .ok()
+                .and_then(|(provider, _)| Some((provider, key_kind(provider)?)))
+                .and_then(|(provider, kind)| self.keys.pick(kind, in_environment(provider, &|name| self.env.get(name).cloned())).err()),
+        };
+        if let Some(why) = unclear {
             self.unread.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(why);
         }
         self.models.check(model)
@@ -198,5 +245,24 @@ mod tests {
         let unclear = selection(dir.path(), &[]);
         assert!(client(Provider::OpenAi, &unclear, &|_| None).err().unwrap().starts_with("2 OpenAI API keys are saved (a, b) and none is the default"));
         assert!(client(Provider::Anthropic, &unclear, &|_| None).is_ok());
+    }
+
+    #[test]
+    fn the_keys_file_and_model_names_read_a_host_alike() {
+        for name in ["ai-gateway.vercel.sh", "localhost", "LOCALHOST", "localhost:8080", "127.0.0.1:4000", "a.b", "anthropic", "openai", "vercel", "brave", "x:1"] {
+            assert_eq!(mirage_model::names::is_host(name), mirage_core::keys::endpoint::is_host(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_short_name_is_written_as_its_endpoints_host() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keys.toml"), "[\"ai-gateway.vercel.sh\"]\nlabel = \"Vercel\"\napi = \"messages\"\n").unwrap();
+        let keys = Selection::defaults(dir.path());
+        assert_eq!(canonical(" vercel/zai/glm-5.3 ", &keys), "ai-gateway.vercel.sh/zai/glm-5.3");
+        assert_eq!(canonical("Vercel/zai/glm-5.3", &keys), "ai-gateway.vercel.sh/zai/glm-5.3", "a short name in any case, as --key takes it");
+        for kept in ["ai-gateway.vercel.sh/zai/glm-5.3", "openai/gpt-6-luna", "anthropic/claude-x", "haiku-5-5", "google/gemini-3"] {
+            assert_eq!(canonical(kept, &keys), kept, "{kept}");
+        }
     }
 }

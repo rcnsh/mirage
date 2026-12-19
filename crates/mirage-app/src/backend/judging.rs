@@ -8,7 +8,7 @@ use mirage_chat::choice::Machine;
 use mirage_chat::judge::choose;
 use mirage_chat::{Client, SignIn};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
-use mirage_model::names::resolve;
+use mirage_model::names::{endpoint, resolve};
 use mirage_model::{Model, ModelList};
 
 use super::Backend;
@@ -25,7 +25,11 @@ pub struct Judged {
 impl Machine for Backend {
     fn api(&self, model: &str) -> Result<(), String> {
         let (provider, _) = resolve(model).map_err(|e| e.to_string())?;
-        self.0.model.unavailable(provider).map_or(Ok(()), Err)
+        let why = match endpoint(model) {
+            Some((host, _)) => self.0.model.endpoint_unavailable(&host),
+            None => self.0.model.unavailable(provider),
+        };
+        why.map_or(Ok(()), Err)
     }
 
     async fn sign_in(&self, client: Client) -> Result<SignIn, String> {

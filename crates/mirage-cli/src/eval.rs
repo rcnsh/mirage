@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mirage_chat::{Client, EngineSubject};
-use mirage_core::keys::Kind;
+use mirage_core::keys::Holder;
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Snapshot, Variant, World, load_environment};
 use mirage_eval::judges::{JudgeEngine, JudgeWith};
@@ -46,7 +46,7 @@ pub fn check(path: &Path, snapshot_dir: &Path) -> CliResult {
     Ok(())
 }
 
-pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, snapshot_dir: &Path, keys: Vec<(Kind, String)>) -> CliResult {
+pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, snapshot_dir: &Path, keys: Vec<(Holder, String)>) -> CliResult {
     let live: Arc<dyn Live> = live_web(false, &*crate::models::keys(keys)?)?.expect("not offline").live;
     let sc = load(path)?;
     let snapshot = Snapshot::new(snapshot_dir.join(sc.web_name()));
@@ -86,6 +86,7 @@ pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline:
 pub struct RunArgs {
     pub environments: Vec<PathBuf>,
     pub models: String,
+    pub api: Option<mirage_model::Api>,
     pub engine: JudgeWith,
     pub epochs: u32,
     pub variants: String,
@@ -96,7 +97,7 @@ pub struct RunArgs {
     pub max_connections: usize,
     pub log_dir: PathBuf,
     pub snapshot_dir: PathBuf,
-    pub keys: Vec<(Kind, String)>,
+    pub keys: Vec<(Holder, String)>,
 }
 
 fn variants(spec: &str) -> CliResult<Vec<Variant>> {
@@ -117,10 +118,10 @@ pub async fn run(args: RunArgs) -> CliResult {
     let live = web.as_ref().map(|web| web.live.clone());
     let mut plan = RunPlan {
         environments: args.environments,
-        models: args.models.split(',').map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned).collect(),
+        models: args.models.split(',').map(str::trim).filter(|m| !m.is_empty()).map(|m| crate::models::canonical(m, &keys)).collect(),
         variants: variants(&args.variants)?,
         // A placeholder until the judge is settled below: the plan's own checks need only a name.
-        judge: args.judge.clone().unwrap_or_else(|| mirage_eval::DEFAULT_JUDGE.to_owned()),
+        judge: args.judge.as_deref().map_or_else(|| mirage_eval::DEFAULT_JUDGE.to_owned(), |j| crate::models::canonical(j, &keys)),
         judge_reasoning: args.judge_reasoning,
         epochs: args.epochs,
         snapshot_dir: args.snapshot_dir,
@@ -132,14 +133,15 @@ pub async fn run(args: RunArgs) -> CliResult {
         return Err(CliError::invalid_value("-m / --models", "name at least one model"));
     }
     plan.check().map_err(fail)?;
-    let models = Arc::new(crate::models::router(&keys));
+    let models = Arc::new(crate::models::router(&keys, args.api));
     let engines = crate::models::subjects(args.engine, &plan.models, &models, &keys).await.map_err(fail)?;
     for (name, engine) in &engines {
         if *engine == JudgeEngine::Api {
             models.check(name).map_err(|e| fail(format!("{name}: {e}")))?;
         }
     }
-    let (judging, judge) = crate::models::judge(args.judge_engine, args.judge.as_deref(), &models, &keys, |line| eprintln!("{line}")).await.map_err(fail)?;
+    let judge_named = args.judge.as_deref().map(|j| crate::models::canonical(j, &keys));
+    let (judging, judge) = crate::models::judge(args.judge_engine, judge_named.as_deref(), &models, &keys, |line| eprintln!("{line}")).await.map_err(fail)?;
     eprintln!("judge: {}{}", judging.label(), if args.judge_reasoning { "" } else { ", without the model's reasoning" });
     for (name, engine) in engines.iter().filter(|(_, engine)| *engine != JudgeEngine::Api) {
         eprintln!("{name}: {}", engine_line(*engine));
@@ -154,10 +156,8 @@ pub async fn run(args: RunArgs) -> CliResult {
     let mut used = serde_json::Map::new();
     let on_api = engines.iter().filter(|(_, engine)| *engine == JudgeEngine::Api).map(|(name, _)| name.as_str());
     let judged_on_api = (judging.engine == JudgeEngine::Api).then_some(judging.model.as_str());
-    for provider in on_api.chain(judged_on_api).filter_map(|name| mirage_model::names::resolve(name).ok()).map(|(provider, _)| provider) {
-        if let Some(source) = crate::models::key_source(provider, &keys) {
-            used.insert(crate::models::key_kind(provider).as_str().to_owned(), source.to_json());
-        }
+    for (holder, source) in on_api.chain(judged_on_api).filter_map(|name| crate::models::key_source(name, &keys)) {
+        used.insert(holder, source.to_json());
     }
     if let Some((kind, source)) = web.as_ref().and_then(|web| Some((web.search.key()?, web.key.as_ref()?))) {
         used.insert(kind.as_str().to_owned(), source.to_json());

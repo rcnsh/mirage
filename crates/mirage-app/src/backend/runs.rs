@@ -14,17 +14,17 @@ use mirage_core::{Live, Search, SearchProvider, Snapshot, Variant, World, load_e
 use mirage_eval::judges::JudgeEngine;
 use mirage_eval::{ClientSubject, EvalDeps, PlanProgress, RecordOptions, RecordSummary, RunPlan, Runs, format_table, run_plan_watched, summarize};
 use mirage_gateway::clientenv::Shell;
-use mirage_model::Provider;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::jobs::{self, JobInfo, JobRequest, JobSpec, JobStatus, RunSpec, Tail};
 use super::{Backend, Judged, err, read};
-use crate::settings::{self, KeyKind};
+use crate::settings;
 
 type RunClients = Vec<(String, Arc<dyn ClientSubject>)>;
 
-type KeysUsed = Vec<(KeyKind, Source)>;
+/// By what holds the key: a provider's [`KeyKind`] or an endpoint's host, as `--key` names it.
+type KeysUsed = Vec<(String, Source)>;
 
 impl Backend {
     fn runs(&self) -> Arc<Runs> {
@@ -128,31 +128,37 @@ impl Backend {
     }
 
     fn create_job(&self, spec: JobSpec, search: Option<&Search>, keys: &KeysUsed) -> (String, CancellationToken) {
-        let saved: Vec<(KeyKind, String)> = keys.iter().filter_map(|(kind, source)| if let Source::File(name) = source { Some((*kind, name.clone())) } else { None }).collect();
+        let saved: Vec<(String, String)> = keys.iter().filter_map(|(holder, source)| if let Source::File(name) = source { Some((holder.clone(), name.clone())) } else { None }).collect();
         let command = spec.command(&read(&self.0.program), Shell::native(), search.map(Search::provider), &saved);
         self.0.jobs.create(spec, command)
     }
 
-    /// Never a key. `providers` are the ones whose models mirage calls itself for the job.
-    fn keys_used(&self, providers: impl IntoIterator<Item = Provider>, search: Option<&Search>) -> KeysUsed {
+    /// Never a key. `models` are the ones mirage calls itself for the job.
+    fn keys_used<'a>(&self, models: impl IntoIterator<Item = &'a str>, search: Option<&Search>) -> KeysUsed {
         let keys = self.keys();
         let mut used = KeysUsed::new();
-        for provider in providers {
-            let kind = settings::model_key(provider).kind;
-            let source = match keys.in_use(kind) {
-                Some(name) => Source::File(name.to_owned()),
-                None if self.0.model.unavailable(provider).is_none() => Source::Environment,
-                // No credentials at all: its calls fail, and there is nothing to record.
-                None => continue,
+        for model in models {
+            let found = match mirage_model::names::endpoint(model) {
+                // An endpoint sends only its own saved key, or none.
+                Some((host, _)) => keys.file.endpoint(&host).and_then(|e| e.in_use().ok().flatten()).map(|saved| (host, Source::File(saved.name.clone()))),
+                None => mirage_model::names::resolve(model).ok().and_then(|(provider, _)| {
+                    let kind = settings::model_key(provider).kind;
+                    match keys.in_use(kind) {
+                        Some(name) => Some((kind.as_str().to_owned(), Source::File(name.to_owned()))),
+                        None if self.0.model.unavailable(provider).is_none() => Some((kind.as_str().to_owned(), Source::Environment)),
+                        // No credentials at all: its calls fail, and there is nothing to record.
+                        None => None,
+                    }
+                }),
             };
-            if !used.iter().any(|(k, _)| *k == kind) {
-                used.push((kind, source));
+            if let Some((holder, source)) = found.filter(|(holder, _)| !used.iter().any(|(h, _)| h == holder)) {
+                used.push((holder, source));
             }
         }
         if let Some(kind) = search.filter(|search| search.key().is_some()).and_then(|search| search.provider().key()) {
             match (keys.source(kind), keys.in_use(kind)) {
-                (Some(settings::KeySource::File), Some(name)) => used.push((kind, Source::File(name.to_owned()))),
-                (Some(settings::KeySource::Env), _) => used.push((kind, Source::Environment)),
+                (Some(settings::KeySource::File), Some(name)) => used.push((kind.as_str().to_owned(), Source::File(name.to_owned()))),
+                (Some(settings::KeySource::Env), _) => used.push((kind.as_str().to_owned(), Source::Environment)),
                 _ => {}
             }
         }
@@ -182,8 +188,7 @@ impl Backend {
         let pinned = self.0.live.pinned();
         let on_api = run.models.iter().zip(&engines).filter(|(_, engine)| **engine == JudgeEngine::Api).map(|(model, _)| model.as_str());
         let judged_on_api = (judge.judging.engine == JudgeEngine::Api).then_some(judge.judging.model.as_str());
-        let providers: Vec<Provider> = on_api.chain(judged_on_api).filter_map(|model| mirage_model::names::resolve(model).ok()).map(|(provider, _)| provider).collect();
-        let keys = self.keys_used(providers, run.live.then_some(&pinned.0));
+        let keys = self.keys_used(on_api.chain(judged_on_api), run.live.then_some(&pinned.0));
         let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&run, engines, judge.judging.engine)), run.live.then_some(&pinned.0), &keys);
         let b = self.clone();
         let job = id.clone();
@@ -215,7 +220,7 @@ impl Backend {
         }
         if !keys.is_empty() {
             // As `mirage run` records it.
-            deps.provenance.insert("keys".into(), Value::Object(keys.iter().map(|(kind, source)| (kind.as_str().to_owned(), source.to_json())).collect()));
+            deps.provenance.insert("keys".into(), Value::Object(keys.iter().map(|(holder, source)| (holder.clone(), source.to_json())).collect()));
         }
         let (lines, job) = (jobs.clone(), id.to_owned());
         // Each run's events as they are, beside the lines: its row on Runs follows them.

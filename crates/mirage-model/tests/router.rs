@@ -43,7 +43,7 @@ async fn a_provider_without_a_client_says_which_variable_is_missing() {
     assert_eq!(gpt_only.generate(&request("gpt-6-luna")).await.unwrap().text(), "ok");
     assert!(matches!(gpt_only.generate(&request("haiku-5-5")).await, Err(Error::Config(why)) if why.ends_with("or sign in")));
     assert_eq!(Router::new().check("haiku-5-5").unwrap_err(), "no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN");
-    assert_eq!(gpt_only.check("google/gemini-3").unwrap_err(), "google/gemini-3: mirage calls Anthropic and OpenAI models only");
+    assert_eq!(gpt_only.check("google/gemini-3").unwrap_err(), "google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
 }
 
 #[tokio::test]

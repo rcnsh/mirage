@@ -1,5 +1,6 @@
 //! Model names as the CLI, the app and Inspect logs write them: whose a model is ([`Provider`]), its API id
-//! ([`resolve`]), and where Anthropic's requests go by default.
+//! ([`resolve`]), and where Anthropic's requests go by default. A name whose first part is a host
+//! (`ai-gateway.vercel.sh/zai/glm-5.3`) is a custom endpoint's model ([`endpoint`]).
 
 pub const API_URL: &str = "https://api.anthropic.com";
 
@@ -9,16 +10,22 @@ pub enum Provider {
     #[default]
     Anthropic,
     OpenAi,
+    /// A custom endpoint in the keys file, named by its host in the model's name. Its requests are written as
+    /// Anthropic's and its models get Anthropic's web tools, whichever API the endpoint is spoken to in.
+    Endpoint,
 }
 
 impl Provider {
+    /// The providers with an API of their own; an endpoint is any host.
     pub const ALL: [Provider; 2] = [Provider::Anthropic, Provider::OpenAi];
 
-    /// The prefix Inspect names the provider's models with: `anthropic`, `openai`.
+    /// The prefix Inspect names the provider's models with: `anthropic`, `openai`. An endpoint's models are
+    /// named by their host.
     pub fn as_str(self) -> &'static str {
         match self {
             Provider::Anthropic => "anthropic",
             Provider::OpenAi => "openai",
+            Provider::Endpoint => "endpoint",
         }
     }
 
@@ -26,6 +33,7 @@ impl Provider {
         match self {
             Provider::Anthropic => "Anthropic",
             Provider::OpenAi => "OpenAI",
+            Provider::Endpoint => "a custom endpoint",
         }
     }
 
@@ -33,13 +41,30 @@ impl Provider {
         match self {
             Provider::Anthropic => "no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN",
             Provider::OpenAi => "no OpenAI credentials: set OPENAI_API_KEY",
+            Provider::Endpoint => "no custom endpoints: add one to the keys file",
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}: mirage calls Anthropic and OpenAI models only")]
+#[error("{0}: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host")]
 pub struct UnknownProvider(pub String);
+
+/// Whether a name's first part is a host rather than a provider: it has a dot or a port, or is `localhost`, as
+/// an image name's first part names a registry. `mirage_core::keys::endpoint::is_host` is the same rule for the
+/// keys file's tables.
+pub fn is_host(first: &str) -> bool {
+    first.contains('.') || first.contains(':') || first.eq_ignore_ascii_case("localhost")
+}
+
+/// The host and API id of an endpoint's model (`ai-gateway.vercel.sh/zai/glm-5.3` gives
+/// `("ai-gateway.vercel.sh", "zai/glm-5.3")`), the host in lowercase. `None` for any other name, and for a host
+/// with no model after it.
+pub fn endpoint(name: &str) -> Option<(String, &str)> {
+    let (first, id) = name.trim().split_once('/')?;
+    let id = id.trim();
+    (is_host(first) && !id.is_empty()).then(|| (first.to_ascii_lowercase(), id))
+}
 
 /// Whether a name written without a provider is OpenAI's: `gpt-…`, `chatgpt-…`, `codex-…`, `o` and a digit
 /// (`o3`, `o4-mini`), or a fine-tune of one (`ft:gpt-4.1-mini:org::id`), in any case (`GPT-5`). Every other
@@ -59,6 +84,9 @@ fn is_openai(bare: &str) -> bool {
 /// with are read in any case (`OpenAI/gpt-5`, `Claude-Haiku-5-5`); the id is kept as written.
 pub fn resolve(name: &str) -> Result<(Provider, String), UnknownProvider> {
     let name = name.trim();
+    if let Some((_, id)) = endpoint(name) {
+        return Ok((Provider::Endpoint, id.to_owned()));
+    }
     let provider = name.split_once('/').map(|(provider, id)| (provider.to_ascii_lowercase(), id.trim()));
     match provider.as_ref().map(|(provider, id)| (provider.as_str(), *id)) {
         Some(("anthropic", id)) if !id.is_empty() => Ok((Provider::Anthropic, id.to_owned())),
@@ -75,6 +103,9 @@ pub fn resolve(name: &str) -> Result<(Provider, String), UnknownProvider> {
 /// it is, whoever the provider.
 pub fn inspect_name(name: &str) -> String {
     let name = name.trim();
+    if let Some((host, id)) = endpoint(name) {
+        return format!("{host}/{id}");
+    }
     match resolve(name) {
         Ok((provider, id)) if !name.contains('/') => format!("{}/{id}", provider.as_str()),
         _ => name.to_owned(),
@@ -208,7 +239,28 @@ mod tests {
             assert_eq!(resolve(bare).unwrap().0, Provider::Anthropic, "{bare}");
         }
         let unknown = resolve("google/gemini-3").unwrap_err();
-        assert_eq!(unknown.to_string(), "google/gemini-3: mirage calls Anthropic and OpenAI models only");
+        assert_eq!(unknown.to_string(), "google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
+    }
+
+    #[test]
+    fn a_name_on_a_host_is_an_endpoints_model() {
+        type Read<'a> = (Result<(Provider, String), UnknownProvider>, Option<(String, &'a str)>, String);
+        fn on(name: &str) -> Read<'_> {
+            (resolve(name), endpoint(name), inspect_name(name))
+        }
+        assert_eq!(
+            on("AI-Gateway.vercel.sh/zai/glm-5.3"),
+            (Ok((Provider::Endpoint, "zai/glm-5.3".to_owned())), Some(("ai-gateway.vercel.sh".to_owned(), "zai/glm-5.3")), "ai-gateway.vercel.sh/zai/glm-5.3".to_owned())
+        );
+        assert_eq!(on("localhost:8080/qwen3").1, Some(("localhost:8080".to_owned(), "qwen3")));
+        assert_eq!(on("localhost/qwen3").1, Some(("localhost".to_owned(), "qwen3")));
+        assert_eq!(short("ai-gateway.vercel.sh/anthropic/claude-x"), "ai-gateway.vercel.sh/anthropic/claude-x", "shown whole");
+        assert!(resolve("ai-gateway.vercel.sh/").is_err(), "a host with no model");
+        // Bare names with dots and an OpenAI fine-tune's colons have no host before a slash.
+        for name in ["claude-haiku-4.5", "gpt-5.5-pro", "ft:gpt-4.1-mini:acme::abc123", "openai/gpt-5.5", "anthropic/claude-4.5"] {
+            assert_eq!(endpoint(name), None, "{name}");
+            assert_ne!(resolve(name).unwrap().0, Provider::Endpoint, "{name}");
+        }
     }
 
     // The expectations are what inspect_ai 0.3.297's named_claude_capabilities(...).binding says.

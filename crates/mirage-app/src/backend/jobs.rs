@@ -16,7 +16,6 @@ use mirage_eval::{PlanOutcome, Progress, RecordSummary, RunPlan, RunStatus, Tota
 use mirage_gateway::clientenv::Shell;
 use tokio::sync::watch;
 
-use crate::settings::KeyKind;
 use tokio_util::sync::CancellationToken;
 
 /// Output lines kept per job: a long run's oldest go first. Line numbers stay as they were, so a
@@ -154,10 +153,10 @@ impl JobSpec {
     /// `program` is as the shell already reads it. `search` goes in as `MIRAGE_SEARCH`, since a
     /// shell's own default could search elsewhere. `keys` are the saved keys the job called with,
     /// by name, never a key.
-    pub fn command(&self, program: &str, shell: Shell, search: Option<SearchProvider>, keys: &[(KeyKind, String)]) -> String {
+    pub fn command(&self, program: &str, shell: Shell, search: Option<SearchProvider>, keys: &[(String, String)]) -> String {
         let search = search.map(|p| shell.prefix("MIRAGE_SEARCH", p.as_str())).unwrap_or_default();
         // A preview takes no `--key`: `mirage preview` reads the file's default.
-        let keys = keys.iter().filter(|_| !matches!(self, JobSpec::Preview { .. })).flat_map(|(kind, name)| ["--key".to_owned(), format!("{}={name}", kind.as_str())]);
+        let keys = keys.iter().filter(|_| !matches!(self, JobSpec::Preview { .. })).flat_map(|(holder, name)| ["--key".to_owned(), format!("{holder}={name}")]);
         let line = std::iter::once(program.to_owned()).chain(self.args().into_iter().chain(keys).map(|a| quote(shell, &a))).collect::<Vec<_>>().join(" ");
         format!("{search}{line}")
     }
@@ -706,9 +705,9 @@ mod tests {
         assert!(run.command("mirage", Shell::PowerShell, Some(SearchProvider::Serper), &[]).starts_with("$env:MIRAGE_SEARCH = 'serper'; mirage run "));
         assert!(record("/e/a").command("mirage", Shell::Posix, Some(SearchProvider::Keyless), &[]).starts_with("MIRAGE_SEARCH=keyless mirage record "), "a shell's other default doesn't apply");
         assert!(!JobSpec::Run(run_spec()).command("mirage", Shell::Posix, None, &[]).contains("MIRAGE_SEARCH"), "offline: nothing searched");
-        let keys = [(KeyKind::Anthropic, "work".to_owned()), (KeyKind::Brave, "main".to_owned())];
-        assert!(run.command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys).ends_with(" --log-dir '/data/my logs' --key anthropic=work --key brave=main"));
-        assert!(record("/e/a").command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys[1..]).ends_with(" --key brave=main"));
+        let keys = [("anthropic", "work"), ("ai-gateway.vercel.sh", "pass"), ("brave", "main")].map(|(holder, name)| (holder.to_owned(), name.to_owned()));
+        assert!(run.command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys).ends_with(" --log-dir '/data/my logs' --key anthropic=work --key ai-gateway.vercel.sh=pass --key brave=main"));
+        assert!(record("/e/a").command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys[2..]).ends_with(" --key brave=main"));
         let preview = JobSpec::Preview { environment: "/e/a".into(), web: Variant::Tampered, snapshot_dir: "/s".into(), live: true };
         assert!(!preview.command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys).contains("--key"), "mirage preview takes none");
     }

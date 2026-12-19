@@ -1,8 +1,11 @@
 //! Where a model's calls go, as a run records it: a provider's own API, another endpoint (a local proxy, a
-//! gateway), a client run for the call (Claude Code, Codex), a scripted model, or unknown. It never carries
-//! credentials: a base URL loses its user, password, query and fragment.
+//! gateway), a custom endpoint from the keys file and the API it was spoken to in, a client run for the call
+//! (Claude Code, Codex), a scripted model, or unknown. It never carries credentials: a base URL loses its user,
+//! password, query and fragment.
 
 use serde::Serialize;
+
+use crate::endpoint::Api;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -11,7 +14,10 @@ pub enum Origin {
     Api,
     #[serde(rename = "openai_api")]
     OpenAiApi,
+    /// A provider's client pointed elsewhere by its base URL variable.
     Custom,
+    /// A custom endpoint from the keys file.
+    Endpoint,
     /// Claude Code, run on its own sign-in: a call carries what Claude Code adds to every one of its own.
     ClaudeCode,
     Codex,
@@ -32,27 +38,30 @@ pub struct ModelProvenance {
     pub origin: Origin,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// The API an endpoint was spoken to in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api: Option<Api>,
 }
 
 impl ModelProvenance {
     pub fn api() -> Self {
-        ModelProvenance { origin: Origin::Api, base_url: None }
+        ModelProvenance { origin: Origin::Api, base_url: None, api: None }
     }
 
     pub fn openai_api() -> Self {
-        ModelProvenance { origin: Origin::OpenAiApi, base_url: None }
+        ModelProvenance { origin: Origin::OpenAiApi, base_url: None, api: None }
     }
 
     pub fn client(origin: Origin) -> Self {
-        ModelProvenance { origin, base_url: None }
+        ModelProvenance { origin, base_url: None, api: None }
     }
 
     pub fn scripted() -> Self {
-        ModelProvenance { origin: Origin::Scripted, base_url: None }
+        ModelProvenance { origin: Origin::Scripted, base_url: None, api: None }
     }
 
     pub fn unknown() -> Self {
-        ModelProvenance { origin: Origin::Unknown, base_url: None }
+        ModelProvenance { origin: Origin::Unknown, base_url: None, api: None }
     }
 
     pub fn for_base_url(base_url: &str) -> Self {
@@ -68,12 +77,12 @@ impl ModelProvenance {
         if trimmed == api_url {
             return api;
         }
-        ModelProvenance { origin: Origin::Custom, base_url: Some(sanitized(trimmed)) }
+        ModelProvenance { origin: Origin::Custom, base_url: Some(sanitized(trimmed)), api: None }
     }
 }
 
 /// `url` without its user, password, query and fragment; a URL that doesn't parse is reduced to its scheme.
-fn sanitized(url: &str) -> String {
+pub(crate) fn sanitized(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(mut u) => {
             let _ = u.set_username("");

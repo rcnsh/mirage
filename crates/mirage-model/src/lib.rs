@@ -4,6 +4,7 @@
 
 mod client;
 mod config;
+mod endpoint;
 mod error;
 mod models;
 pub mod names;
@@ -17,6 +18,7 @@ pub mod types;
 
 pub use client::{API_VERSION, Auth, Backoff, Client, ClientConfig, OAUTH_BETA};
 pub use config::{DEFAULT_MAX_TOKENS, THINKING_BINDING_BETA};
+pub use endpoint::{Api, Endpoint};
 pub use error::{CONTENT_FILTER_REFUSAL, Error, status_for};
 pub use models::{ModelInfo, ModelList};
 pub use names::Provider;

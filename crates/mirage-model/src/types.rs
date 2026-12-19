@@ -105,6 +105,9 @@ pub struct Request {
     /// API id alone no longer says (`openai/llama-3` has the id `llama-3`).
     #[serde(skip)]
     pub provider: Provider,
+    /// The host of the endpoint a [`Provider::Endpoint`] request goes to, in lowercase.
+    #[serde(skip)]
+    pub endpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

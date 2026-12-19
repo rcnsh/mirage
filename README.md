@@ -89,6 +89,36 @@ A key from the file is sent to its provider's own API only (`api.anthropic.com`,
 
 The file is plain text that only you can read: mirage creates it that way on macOS and Linux (mode `600`) and puts it back when it finds it readable by others. On Windows it has the permissions of its folder, so keep `MIRAGE_HOME` in your own profile. That keeps other users out, not programs running as you ([AGENTS.md](AGENTS.md#known-gaps)).
 
+
+### Custom endpoints
+
+A gateway or server that speaks Anthropic's Messages API or OpenAI's Responses API (Vercel's AI Gateway, OpenRouter, a LiteLLM proxy, a local server) is a section in the same file, named for its host, with its keys under it. Settings › Accounts adds one too.
+
+```toml
+["ai-gateway.vercel.sh"]
+label = "Vercel"
+api = ["messages", "responses"]
+
+["ai-gateway.vercel.sh".keys.pass]
+key = "vck_…"
+default = true
+
+["ai-gateway.vercel.sh".keys.standard]
+key = "vck_…"
+
+["localhost:8080"]
+url = "http://localhost:8080/v1"
+api = "responses"
+```
+
+- **The section's name** is the host, with its port where it has one. A name with a dot or a port, or `localhost`, is an endpoint's, so mirage's own section names never clash with one.
+- **`api`** is `"messages"`, `"responses"`, or a list of both. A run uses the first unless it names another with `--api`.
+- **`url`** is where requests go, as you'd give an SDK, with or without its `/v1`: one URL serves both APIs. It must be on the section's host, and a redirect to another host isn't followed, so its keys go nowhere else. Left out, it is `https://HOST`.
+- **`label`** is what the app shows, and its lowercase form, spaces as hyphens, is a short name for the host (`Vercel` gives `vercel`) unless it is a provider's or a search's (`anthropic`, `openai`, `brave`, `serper`).
+- **`auth`** is `"x-api-key"` or `"bearer"`, for an endpoint that takes the key only one way. Left out, each API sends it as its own clients do. The Responses API always takes a bearer token.
+- **Its keys** are chosen as a provider's are: the one `--key vercel=standard` names, else the only one or the one marked `default = true`. An endpoint with no keys sends none.
+
+An endpoint's models are named by its host and the endpoint's own model id: `-m ai-gateway.vercel.sh/zai/glm-5.3`, or `-m vercel/zai/glm-5.3`, which a log records by the host. Its requests carry no provider's features (no thinking settings, betas, cache marks or OpenAI reasoning options), and its models get Claude's `web_search` and `web_fetch` tools in either API. A run's log records the endpoint, its URL and the API in `provenance.subject`, and `mirage report` never pools runs spoken to in different APIs.
 ## First run
 
 Run from the checkout, so `environments/`, `snapshots/` and `logs/` are the repo's:

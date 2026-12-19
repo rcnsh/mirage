@@ -16,24 +16,28 @@ use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit};
 use mirage_gateway::GatewayHandle;
 use mirage_model::{Model, ModelList, ModelProvenance, Provider, Request, Response, Router};
 
-use super::outside::{ClientEngine, ModelCalls, Models, Web};
+use super::outside::{ClientEngine, EndpointModels, ModelCalls, Models, Web};
 use crate::settings::{Keys, model_key};
 
-/// A router over one client per provider. A provider with no credentials has no client: a call to
-/// one of its models fails saying which key to add, and the others' are called all the same.
+/// A router over one client per provider and one per endpoint in the keys file. A provider with no
+/// credentials has no client: a call to one of its models fails saying which key to add, and the others' are
+/// called all the same.
 pub struct SettingsModel {
     models: Models,
+    endpoints: EndpointModels,
     current: RwLock<Current>,
 }
 
 #[derive(Clone)]
 struct Current {
     calls: Vec<(Provider, Result<ModelCalls, String>)>,
+    /// By host, in host order, with the label or host a picker shows.
+    endpoints: Vec<(String, String, Result<ModelCalls, String>)>,
     router: Router,
 }
 
 impl Current {
-    fn of(models: &Models, keys: &Keys, env: &HashMap<String, String>) -> Current {
+    fn of(models: &Models, endpoints: &EndpointModels, keys: &Keys, env: &HashMap<String, String>) -> Current {
         let calls: Vec<(Provider, Result<ModelCalls, String>)> = Provider::ALL.into_iter().map(|provider| (provider, models(provider, keys.get(model_key(provider).kind), env))).collect();
         let router = calls.iter().fold(Router::new(), |router, (provider, calls)| match calls {
             Ok(calls) => router.with(*provider, calls.model.clone()),
@@ -43,23 +47,53 @@ impl Current {
                 router.lazy(*provider, move || Err(why.clone()))
             }
         });
-        Current { calls, router }
+        let endpoints: Vec<(String, String, Result<ModelCalls, String>)> = keys
+            .file
+            .endpoints()
+            .iter()
+            .map(|endpoint| {
+                let calls = endpoint.in_use().and_then(|key| endpoints(endpoint, key));
+                (endpoint.host.clone(), endpoint.shown().to_owned(), calls)
+            })
+            .collect();
+        let clients: HashMap<String, Result<Arc<dyn Model>, String>> = endpoints.iter().map(|(host, _, calls)| (host.clone(), calls.as_ref().map(|c| c.model.clone()).map_err(Clone::clone))).collect();
+        let router = router.endpoints(move |host| clients.get(host).cloned().unwrap_or_else(|| Err(no_endpoint(host))));
+        Current { calls, endpoints, router }
     }
 }
 
-/// One provider's models for the model picker: an API's list, or a client's own
+fn no_endpoint(host: &str) -> String {
+    format!("the keys file has no endpoint for {host}: add it in Settings › Accounts")
+}
+
+/// One provider's models for the model picker: an API's list, an endpoint's, or a client's own
 /// ([`ProviderModels::of`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderModels {
     pub provider: Provider,
-    /// Whose credentials listed them; empty when there are none.
+    /// Whose credentials listed them; empty when there are none. An endpoint's label or host.
     pub source: String,
+    /// The endpoint's host, for an endpoint's list.
+    pub endpoint: Option<String>,
     pub list: Result<ModelList, NoList>,
 }
 
 impl ProviderModels {
     pub fn of(client: Client, list: Result<ModelList, NoList>) -> ProviderModels {
-        ProviderModels { provider: client.provider(), source: client.label().to_owned(), list }
+        ProviderModels { provider: client.provider(), source: client.label().to_owned(), endpoint: None, list }
+    }
+
+    /// What a picker calls whose models these are: the provider, or the endpoint by its label.
+    pub fn name(&self) -> &str {
+        match self.endpoint {
+            Some(_) => &self.source,
+            None => self.provider.label(),
+        }
+    }
+
+    /// Unique among a picker's lists.
+    pub fn key(&self) -> &str {
+        self.endpoint.as_deref().unwrap_or(self.provider.as_str())
     }
 
     pub fn client(&self) -> Option<Client> {
@@ -88,14 +122,14 @@ impl NoList {
 }
 
 impl SettingsModel {
-    pub fn new(models: Models, keys: &Keys, env: &HashMap<String, String>) -> SettingsModel {
-        let current = RwLock::new(Current::of(&models, keys, env));
-        SettingsModel { models, current }
+    pub fn new(models: Models, endpoints: EndpointModels, keys: &Keys, env: &HashMap<String, String>) -> SettingsModel {
+        let current = RwLock::new(Current::of(&models, &endpoints, keys, env));
+        SettingsModel { models, endpoints, current }
     }
 
     /// A call in flight finishes where it started.
     pub fn update(&self, keys: &Keys, env: &HashMap<String, String>) {
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Current::of(&self.models, keys, env);
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Current::of(&self.models, &self.endpoints, keys, env);
     }
 
     fn current(&self) -> Current {
@@ -106,26 +140,37 @@ impl SettingsModel {
         self.current().calls.into_iter().find(|(p, _)| *p == provider).and_then(|(_, calls)| calls.err())
     }
 
-    /// Each provider asked at once: one's failure (or missing key) leaves the others' lists as they are.
+    /// Why the endpoint at `host` can't be called: not in the keys file, or its keys name no default.
+    pub fn endpoint_unavailable(&self, host: &str) -> Option<String> {
+        match self.current().endpoints.into_iter().find(|(h, _, _)| h == host) {
+            Some((_, _, calls)) => calls.err(),
+            None => Some(no_endpoint(host)),
+        }
+    }
+
+    /// Each provider and endpoint asked at once: one's failure (or missing key) leaves the others' lists as they
+    /// are. The providers come first, then the endpoints in host order.
     pub async fn list(&self) -> Vec<ProviderModels> {
-        let asked: Vec<_> = self
-            .current()
-            .calls
-            .into_iter()
-            .map(|(provider, calls)| {
-                tokio::spawn(async move {
-                    let (source, list) = match calls {
-                        Err(why) => (String::new(), Err(NoList::NoCredentials(why))),
-                        Ok(ModelCalls { client: None, .. }) => (String::new(), Err(NoList::NotListed)),
+        let current = self.current();
+        let providers = current.calls.into_iter().map(|(provider, calls)| (provider, None, String::new(), calls));
+        let endpoints = current.endpoints.into_iter().map(|(host, shown, calls)| (Provider::Endpoint, Some(host), shown, calls));
+        let asked: Vec<_> = providers
+            .chain(endpoints)
+            .map(|(provider, endpoint, shown, calls)| {
+                let task = tokio::spawn(async move {
+                    match calls {
+                        Err(why) => (shown, Err(NoList::NoCredentials(why))),
+                        Ok(ModelCalls { client: None, .. }) => (shown, Err(NoList::NotListed)),
                         Ok(ModelCalls { client: Some(client), .. }) => (client.source(), client.list_models().await.map_err(|e| NoList::Failed(e.to_string()))),
-                    };
-                    ProviderModels { provider, source, list }
-                })
+                    }
+                });
+                (provider, endpoint, task)
             })
             .collect();
         let mut lists = Vec::with_capacity(asked.len());
-        for (provider, task) in Provider::ALL.into_iter().zip(asked) {
-            lists.push(task.await.unwrap_or_else(|e| ProviderModels { provider, source: String::new(), list: Err(NoList::Failed(format!("listing stopped: {e}"))) }));
+        for (provider, endpoint, task) in asked {
+            let (source, list) = task.await.unwrap_or_else(|e| (String::new(), Err(NoList::Failed(format!("listing stopped: {e}")))));
+            lists.push(ProviderModels { provider, source, endpoint, list });
         }
         lists
     }

@@ -83,7 +83,7 @@ impl Engine for Lazy {
 pub struct ChatOptions {
     pub snapshot_dir: PathBuf,
     pub offline: bool,
-    pub keys: Vec<(mirage_core::keys::Kind, String)>,
+    pub keys: Vec<(mirage_core::keys::Holder, String)>,
 }
 
 pub struct Chats {
@@ -99,7 +99,7 @@ impl Chats {
         let home = mirage_home(&process_env());
         let keys = crate::models::keys(options.keys)?;
         let live = live_web(options.offline, &keys)?.map(|web| web.live);
-        let model = Arc::new(crate::models::router(&keys));
+        let model = Arc::new(crate::models::router(&keys, None));
         let gateway = Arc::new(LazyGateway { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), handle: Mutex::new(None) });
         let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone())))];
         engines.extend(Client::ALL.map(|client| Lazy::on(client, &gateway)));
@@ -112,7 +112,8 @@ impl Chats {
     }
 }
 
-pub fn new(chats: &Chats, new: NewChat) -> CliResult {
+pub fn new(chats: &Chats, mut new: NewChat) -> CliResult {
+    new.model = crate::models::canonical(&new.model, &chats.keys);
     let web = new.web.clone();
     let chat = chats.service.create(new)?;
     let view = chats.service.view(&chat.id)?;
@@ -346,6 +347,8 @@ pub fn show(chats: &Chats, chat_id: &str) -> CliResult {
 }
 
 pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, engine: JudgeWith, reasoning: bool, leaves: &[String], log_dir: &Path) -> CliResult {
+    let judge = judge.map(|j| crate::models::canonical(j, &chats.keys));
+    let judge = judge.as_deref();
     let judged = match judge {
         Some("none") => None,
         named => {

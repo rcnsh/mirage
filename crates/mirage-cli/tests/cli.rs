@@ -361,7 +361,7 @@ fn run_refuses_a_model_of_a_provider_it_has_no_client_for() {
     let env = recall();
     let out = run(ws.mirage_on(&api).arg("run").arg(env.path()).args(["-m", "google/gemini-x", "--offline"]));
     assert_eq!(out.code, 1, "{}", out.stderr);
-    assert!(out.stderr.contains("google/gemini-x: mirage calls Anthropic and OpenAI models only"), "{}", out.stderr);
+    assert!(out.stderr.contains("google/gemini-x: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host"), "{}", out.stderr);
     assert!(api.requests.lock().unwrap().is_empty());
 }
 

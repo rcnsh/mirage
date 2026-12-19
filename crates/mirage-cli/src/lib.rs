@@ -15,7 +15,7 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use mirage_core::Variant;
-use mirage_core::keys::Kind;
+use mirage_core::keys::Holder;
 use mirage_eval::judges::JudgeWith;
 use mirage_gateway::clientenv::Format;
 
@@ -145,10 +145,11 @@ enum Command {
         #[arg(long, default_value_t = 3)]
         top: usize,
         /// A saved key to use, by its name in the keys file (~/.mirage/keys.toml, which the app's Settings writes):
-        /// PROVIDER=NAME, the provider one of anthropic, openai, brave, serper (repeatable, one per provider). It
-        /// wins over the environment's variables. Without it a provider uses the environment's, else the file's default.
+        /// PROVIDER=NAME, the provider one of anthropic, openai, brave, serper, or a custom endpoint by its host or
+        /// short name (repeatable, one per provider). It wins over the environment's variables. Without it a provider
+        /// uses the environment's, else the file's default, and an endpoint its default.
         #[arg(long = "key", value_name = "PROVIDER=NAME", value_parser = models::key_pick)]
-        keys: Vec<(Kind, String)>,
+        keys: Vec<(Holder, String)>,
         #[arg(long, default_value = "snapshots")]
         snapshot_dir: PathBuf,
     },
@@ -175,11 +176,16 @@ enum Command {
     Run {
         #[arg(required = true, value_parser = existing_path)]
         environments: Vec<PathBuf>,
-        /// Comma-separated: Claude models (opus-5-5, anthropic/claude-haiku-5-5) and OpenAI models
-        /// (gpt-6-luna, openai/gpt-6-luna). On the API each provider needs its key: ANTHROPIC_API_KEY or
-        /// OPENAI_API_KEY, or one saved in the keys file (--key).
+        /// Comma-separated: Claude models (opus-5-5, anthropic/claude-haiku-5-5), OpenAI models
+        /// (gpt-6-luna, openai/gpt-6-luna), and models on a custom endpoint in the keys file, named by its host
+        /// or short name (ai-gateway.vercel.sh/zai/glm-5.3, vercel/zai/glm-5.3). On the API each provider needs
+        /// its key: ANTHROPIC_API_KEY or OPENAI_API_KEY, or one saved in the keys file (--key).
         #[arg(short = 'm', long, default_value = "sonnet-5-5")]
         models: String,
+        /// The API to speak to every custom endpoint the run calls: messages or responses. Default: each
+        /// endpoint's first. A run on another API is reported apart, since the model reads it differently.
+        #[arg(long, value_parser = models::api_pick)]
+        api: Option<mirage_model::Api>,
         /// What answers each sample: api (mirage's tools on the model's API, on a key), claude-code or codex (one
         /// turn of the client per sample, on its own sign-in; Claude models through Claude Code, OpenAI models
         /// through Codex), or auto: the API where the model's provider has a key, else its client where that is
@@ -210,10 +216,11 @@ enum Command {
         #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u64).range(1..))]
         max_connections: u64,
         /// A saved key to use, by its name in the keys file (~/.mirage/keys.toml, which the app's Settings writes):
-        /// PROVIDER=NAME, the provider one of anthropic, openai, brave, serper (repeatable, one per provider). It
-        /// wins over the environment's variables. Without it a provider uses the environment's, else the file's default.
+        /// PROVIDER=NAME, the provider one of anthropic, openai, brave, serper, or a custom endpoint by its host or
+        /// short name (repeatable, one per provider). It wins over the environment's variables. Without it a provider
+        /// uses the environment's, else the file's default, and an endpoint its default.
         #[arg(long = "key", value_name = "PROVIDER=NAME", value_parser = models::key_pick)]
-        keys: Vec<(Kind, String)>,
+        keys: Vec<(Holder, String)>,
         #[arg(long, default_value = "logs")]
         log_dir: PathBuf,
         #[arg(long, default_value = "snapshots")]
@@ -374,11 +381,12 @@ enum Command {
         #[arg(long)]
         offline: bool,
         /// A saved key to use, by its name in the keys file (~/.mirage/keys.toml, which the app's Settings writes):
-        /// PROVIDER=NAME, the provider one of anthropic, openai, brave, serper (repeatable, one per provider). It
-        /// wins over the environment's variables. Without it a provider uses the environment's, else the file's default.
+        /// PROVIDER=NAME, the provider one of anthropic, openai, brave, serper, or a custom endpoint by its host or
+        /// short name (repeatable, one per provider). It wins over the environment's variables. Without it a provider
+        /// uses the environment's, else the file's default, and an endpoint its default.
         /// It goes before the subcommand, like the options above.
         #[arg(long = "key", value_name = "PROVIDER=NAME", value_parser = models::key_pick)]
-        keys: Vec<(Kind, String)>,
+        keys: Vec<(Holder, String)>,
         #[command(subcommand)]
         command: ChatCommand,
     },
@@ -540,9 +548,9 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Check { environment, snapshot_dir } => eval::check(&environment, &snapshot_dir),
         Command::Record { environment, queries, pages: _, no_pages, top, keys, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir, keys).await,
         Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
-        Command::Run { environments, models, engine, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, keys, log_dir, snapshot_dir } => {
+        Command::Run { environments, models, api, engine, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, keys, log_dir, snapshot_dir } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
-            eval::run(eval::RunArgs { environments, models, engine, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, log_dir, snapshot_dir, keys }).await
+            eval::run(eval::RunArgs { environments, models, api, engine, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, log_dir, snapshot_dir, keys }).await
         }
         Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,

@@ -87,6 +87,38 @@ enum InUse {
     Shell,
 }
 
+/// A custom endpoint as Accounts shows it: names only, never a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointState {
+    pub host: String,
+    pub label: Option<String>,
+    pub url: String,
+    /// The first is the one runs use.
+    pub apis: Vec<&'static str>,
+    /// In name order.
+    pub saved: Vec<String>,
+    pub in_use: Option<String>,
+    pub unclear: Option<String>,
+}
+
+impl EndpointState {
+    pub fn of(endpoint: &mirage_core::keys::Endpoint) -> EndpointState {
+        let (in_use, unclear) = match endpoint.in_use() {
+            Ok(saved) => (saved.map(|s| s.name.clone()), None),
+            Err(why) => (None, Some(why)),
+        };
+        EndpointState {
+            host: endpoint.host.clone(),
+            label: endpoint.label.clone(),
+            url: endpoint.url(),
+            apis: endpoint.apis.iter().map(|a| a.as_str()).collect(),
+            saved: endpoint.keys().iter().map(|s| s.name.clone()).collect(),
+            in_use,
+            unclear,
+        }
+    }
+}
+
 /// Names only, never a key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyState {
@@ -94,6 +126,8 @@ pub struct KeyState {
     saved: [Vec<String>; KeyKind::ALL.len()],
     in_use: [Option<InUse>; KeyKind::ALL.len()],
     unclear: [Option<String>; KeyKind::ALL.len()],
+    /// In host order.
+    pub endpoints: Vec<EndpointState>,
     pub error: Option<String>,
 }
 
@@ -106,6 +140,7 @@ impl KeyState {
                 KeySource::Env => Some(InUse::Shell),
             }),
             unclear: KeyKind::ALL.map(|kind| keys.unclear(kind)),
+            endpoints: keys.file.endpoints().iter().map(EndpointState::of).collect(),
             error: keys.error.clone(),
         }
     }
@@ -187,6 +222,15 @@ pub struct SettingsScreen {
     /// `None` in a scene, which shows the default path.
     pub keys_file: Option<std::path::PathBuf>,
     pub key_message: Option<(KeyKind, Result<String, String>)>,
+    /// The add-endpoint form.
+    pub endpoint_url: TextEdit,
+    pub endpoint_label: TextEdit,
+    pub endpoint_messages: bool,
+    pub endpoint_responses: bool,
+    /// Each endpoint's name and key fields, by host.
+    pub endpoint_keys: std::collections::HashMap<String, (TextEdit, TextEdit)>,
+    /// The endpoint a message is about (`None`: the add form's), and the message.
+    pub endpoint_message: Option<(Option<String>, Result<String, String>)>,
     pub message: Option<Result<String, String>>,
     pub saving: bool,
     /// The form as the last tick saw it, and for how many ticks since it hasn't changed.
@@ -240,6 +284,12 @@ impl SettingsScreen {
             keys_file: None,
             keys: KeyState::default(),
             key_message: None,
+            endpoint_url: TextEdit::new(""),
+            endpoint_label: TextEdit::new(""),
+            endpoint_messages: true,
+            endpoint_responses: false,
+            endpoint_keys: std::collections::HashMap::new(),
+            endpoint_message: None,
             message: None,
             saving: false,
             seen: None,
@@ -690,6 +740,93 @@ fn key_changed(s: &mut State, kind: KeyKind, done: Result<String, String>) {
         }
     });
     s.settings.key_message = Some((kind, done));
+}
+
+fn endpoint_apis(f: &SettingsScreen) -> Vec<mirage_core::keys::Api> {
+    use mirage_core::keys::Api;
+    [(f.endpoint_messages, Api::Messages), (f.endpoint_responses, Api::Responses)].into_iter().filter(|(on, _)| *on).map(|(_, api)| api).collect()
+}
+
+/// The form clears once the endpoint is saved, so a save that fails loses nothing typed.
+fn add_endpoint(s: &mut State) {
+    let f = &s.settings;
+    let (url, label, apis) = (f.endpoint_url.text.trim().to_owned(), f.endpoint_label.text.trim().to_owned(), endpoint_apis(f));
+    if url.is_empty() {
+        s.settings.endpoint_message = Some((None, Err("give the endpoint's URL, such as https://ai-gateway.vercel.sh".into())));
+        return;
+    }
+    s.net(
+        move |b| b.save_endpoint(&url, Some(&label), &apis),
+        move |s, _, r| {
+            if r.is_ok() {
+                s.settings.endpoint_url = TextEdit::new("");
+                s.settings.endpoint_label = TextEdit::new("");
+            }
+            endpoint_changed(s, None, r.map(|host| format!("Endpoint {host} saved. Add its key below, then pick its models as {host}/MODEL.")));
+        },
+    );
+}
+
+fn remove_endpoint(s: &mut State, host: String) {
+    let removing = host.clone();
+    s.net(move |b| b.remove_endpoint(&removing), move |s, _, r| endpoint_changed(s, None, r.map(|()| format!("Endpoint {host} removed."))));
+}
+
+fn endpoint_key_fields<'a>(f: &'a mut SettingsScreen, host: &str) -> &'a mut (TextEdit, TextEdit) {
+    f.endpoint_keys.entry(host.to_owned()).or_insert_with(|| (TextEdit::new(""), TextEdit::new("")))
+}
+
+fn add_endpoint_key(s: &mut State, host: String) {
+    let saved = s.settings.keys.endpoints.iter().find(|e| e.host == host).map_or(0, |e| e.saved.len());
+    let (name, key) = {
+        let (name, key) = endpoint_key_fields(&mut s.settings, &host);
+        (name.text.trim().to_owned(), key.text.trim().to_owned())
+    };
+    let name = if name.is_empty() && saved == 0 { FIRST_KEY.to_owned() } else { name };
+    let wrong = if key.is_empty() { Some("paste the key first".to_owned()) } else { mirage_core::keys::check_name(&name).err() };
+    if let Some(why) = wrong {
+        s.settings.endpoint_message = Some((Some(host), Err(why)));
+        return;
+    }
+    let (on, saving) = (host.clone(), name.clone());
+    s.net(
+        move |b| b.save_endpoint_key(&on, &saving, &key),
+        move |s, _, r| {
+            if r.is_ok() {
+                *endpoint_key_fields(&mut s.settings, &host) = (TextEdit::new(""), TextEdit::new(""));
+            }
+            let done = r.map(|replaced| format!("Key {name} {}.", if replaced { "replaced" } else { "saved" }));
+            endpoint_changed(s, Some(host), done);
+        },
+    );
+}
+
+fn remove_endpoint_key(s: &mut State, host: String, name: String) {
+    let (on, removing) = (host.clone(), name.clone());
+    s.net(move |b| b.remove_endpoint_key(&on, &removing), move |s, _, r| endpoint_changed(s, Some(host), r.map(|()| format!("Key {name} removed."))));
+}
+
+fn set_default_endpoint_key(s: &mut State, host: String, name: String) {
+    let (on, picking) = (host.clone(), name.clone());
+    s.net(move |b| b.set_default_endpoint_key(&on, &picking), move |s, _, r| endpoint_changed(s, Some(host), r.map(|()| format!("Key {name} is the default now."))));
+}
+
+fn endpoint_changed(s: &mut State, host: Option<String>, done: Result<String, String>) {
+    if done.is_ok() {
+        crate::ui::model_picker::reload(s);
+    }
+    if let Some(b) = s.backend().cloned() {
+        refresh_from(&mut s.settings, &b);
+    }
+    s.settings.endpoint_message = Some((host, done));
+}
+
+fn toggle_endpoint_messages(s: &mut State) {
+    s.settings.endpoint_messages = !s.settings.endpoint_messages;
+}
+
+fn toggle_endpoint_responses(s: &mut State) {
+    s.settings.endpoint_responses = !s.settings.endpoint_responses;
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -1277,7 +1414,174 @@ fn accounts(s: &State, k: &Kit) -> Vec<El> {
         rows.extend(Client::ALL.iter().filter(|client| client.provider() == key.provider).map(|client| client_row(s, k, *client)));
         sections.push(ui::group::section(k, key.provider.label(), None, rows));
     }
+    let mut rows: Vec<El> = f.keys.endpoints.iter().map(|e| endpoint_block(f, k, e)).collect();
+    rows.push(add_endpoint_block(f, k));
+    sections.push(ui::group::section(
+        k,
+        "Custom endpoints",
+        Some("A gateway or server speaking the Messages or Responses API, such as Vercel's AI Gateway. Name its models by host: ai-gateway.vercel.sh/zai/glm-5.3."),
+        rows,
+    ));
     sections
+}
+
+fn endpoint_message(f: &SettingsScreen, k: &Kit, host: Option<&str>) -> Option<El> {
+    let (_, m) = f.endpoint_message.as_ref().filter(|(about, _)| about.as_deref() == host)?;
+    Some(match m {
+        Ok(t) => ui::ok(k, t),
+        Err(e) => ui::error(k, e),
+    })
+}
+
+fn endpoint_key_row(k: &Kit, e: &EndpointState, name: &str) -> El {
+    let host = &e.host;
+    let (in_use, several) = (e.in_use.as_deref() == Some(name), e.saved.len() > 1);
+    let mut words = row().grow(1.0).shrink().min_w(0.0).gap(space::S).items_center().child(ui::mono(k, name));
+    if in_use {
+        words = words.child(ui::faint(k, if several { "default" } else { "in use" }));
+    }
+    let mut controls = row().gap(space::XS).items_center();
+    if several && !in_use {
+        let (on, pick) = (host.clone(), name.to_owned());
+        controls = controls.child(
+            Button::new("Set as default")
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut State| set_default_endpoint_key(s, on.clone(), pick.clone()))
+                .build(k)
+                .key(format!("settings-endpoint-{host}-default-{name}")),
+        );
+    }
+    let (on, gone) = (host.clone(), name.to_owned());
+    controls = controls.child(
+        Button::new("Remove")
+            .variant(ButtonVariant::Ghost)
+            .on_press(move |s: &mut State| remove_endpoint_key(s, on.clone(), gone.clone()))
+            .build(k)
+            .key(format!("settings-endpoint-{host}-remove-{name}")),
+    );
+    row().key(format!("settings-endpoint-{host}-saved-{name}")).w_full().gap(space::S).items_center().child(words).child(controls)
+}
+
+fn endpoint_block(f: &SettingsScreen, k: &Kit, e: &EndpointState) -> El {
+    let host = e.host.clone();
+    let status = match (&e.unclear, &e.in_use) {
+        (Some(_), _) => "no default chosen".to_owned(),
+        (None, Some(name)) if e.saved.len() > 1 => format!("{name} in use"),
+        (None, Some(_)) => "key saved".to_owned(),
+        (None, None) => "no key · sends none".to_owned(),
+    };
+    let about = if e.url == format!("https://{host}") { format!("{host} · {}", e.apis.join(", ")) } else { format!("{} · {}", e.url, e.apis.join(", ")) };
+    let gone = host.clone();
+    let head = row()
+        .w_full()
+        .gap(space::S)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(space::HAIR)
+                .child(row().gap(space::S).items_center().child(row_name(k, e.label.as_deref().unwrap_or(&host))).child(ui::faint(k, status).key(format!("settings-endpoint-{host}-status"))))
+                .child(ui::faint(k, about).wrap()),
+        )
+        .child(Button::new("Remove endpoint").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| remove_endpoint(s, gone.clone())).build(k).key(format!("settings-endpoint-{host}-remove")));
+    let mut block = col().w_full().gap(space::S).py(space::M).key(format!("settings-endpoint-{host}")).child(head);
+    if !e.saved.is_empty() {
+        block = block.child(col().w_full().children(e.saved.iter().map(|name| endpoint_key_row(k, e, name)).collect::<Vec<_>>()));
+    }
+    let empty = (TextEdit::new(""), TextEdit::new(""));
+    let (name, key) = f.endpoint_keys.get(&host).unwrap_or(&empty);
+    let (name_hint, add) = if e.saved.is_empty() { (FIRST_KEY, "Save key") } else { ("Name", "Add key") };
+    let (on_name, on_key, on_add) = (host.clone(), host.clone(), host.clone());
+    block = block.child(
+        row()
+            .w_full()
+            .gap(space::S)
+            .items_center()
+            .child(
+                TextInput::new(name)
+                    .label(format!("Name for {host}'s key"))
+                    .placeholder(name_hint)
+                    .width(Some(120.0))
+                    .on_edit(move |s: &mut State| &mut endpoint_key_fields(&mut s.settings, &on_name).0)
+                    .build(k)
+                    .key(format!("settings-endpoint-{host}-name")),
+            )
+            .child(
+                col().grow(1.0).shrink().child(
+                    TextInput::new(key)
+                        .secure()
+                        .label(format!("{host}'s key"))
+                        .placeholder("Paste the key")
+                        .on_edit(move |s: &mut State| &mut endpoint_key_fields(&mut s.settings, &on_key).1)
+                        .build(k)
+                        .key(format!("settings-endpoint-{host}-key")),
+                ),
+            )
+            .child(Button::new(add).variant(ButtonVariant::Neutral).on_press(move |s: &mut State| add_endpoint_key(s, on_add.clone())).build(k).key(format!("settings-endpoint-{host}-save"))),
+    );
+    if let Some(unclear) = &e.unclear {
+        block = block.child(ui::warning(k, &format!("{}. Set one as default to use it.", ui::sentence(unclear))));
+    }
+    if let Some(m) = endpoint_message(f, k, Some(&host)) {
+        block = block.child(m);
+    }
+    block
+}
+
+fn add_endpoint_block(f: &SettingsScreen, k: &Kit) -> El {
+    let mut block = col()
+        .w_full()
+        .gap(space::S)
+        .py(space::M)
+        .key("settings-endpoint-add")
+        .child(row_name(k, "Add an endpoint"))
+        .child(
+            row()
+                .w_full()
+                .gap(space::S)
+                .items_center()
+                .child(
+                    col().grow(1.0).shrink().child(
+                        TextInput::new(&f.endpoint_url)
+                            .label("Endpoint URL")
+                            .placeholder("https://ai-gateway.vercel.sh")
+                            .on_edit(|s: &mut State| &mut s.settings.endpoint_url)
+                            .build(k)
+                            .key("settings-endpoint-url"),
+                    ),
+                )
+                .child(
+                    TextInput::new(&f.endpoint_label)
+                        .label("Endpoint label")
+                        .placeholder("Label, such as Vercel")
+                        .width(Some(180.0))
+                        .on_edit(|s: &mut State| &mut s.settings.endpoint_label)
+                        .build(k)
+                        .key("settings-endpoint-label"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(space::M)
+                .items_center()
+                .child(switch(k, f.endpoint_messages, "Messages API", "settings-endpoint-messages", toggle_endpoint_messages))
+                .child(ui::faint(k, "Messages API"))
+                .child(switch(k, f.endpoint_responses, "Responses API", "settings-endpoint-responses", toggle_endpoint_responses))
+                .child(ui::faint(k, "Responses API"))
+                .child(el().grow(1.0))
+                .child(Button::new("Add endpoint").variant(ButtonVariant::Neutral).on_press(add_endpoint).build(k).key("settings-endpoint-add-button")),
+        )
+        .child(
+            ui::faint(k, "With both on, runs and chats here use the Messages API; to make Responses the default, list it first under api in keys.toml. The key is added once the endpoint is saved.")
+                .wrap(),
+        );
+    if let Some(m) = endpoint_message(f, k, None) {
+        block = block.child(m);
+    }
+    block
 }
 
 #[cfg(test)]

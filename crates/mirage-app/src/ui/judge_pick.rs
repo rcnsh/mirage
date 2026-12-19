@@ -172,9 +172,10 @@ mod tests {
         let none = ProviderModels {
             provider: Provider::Anthropic,
             source: String::new(),
+            endpoint: None,
             list: Err(NoList::NoCredentials("no Anthropic credentials: save an Anthropic API key in Settings › Accounts".into())),
         };
-        let gpt = ProviderModels { provider: Provider::OpenAi, source: "your OpenAI API key".into(), list: Err(NoList::NotListed) };
+        let gpt = ProviderModels { provider: Provider::OpenAi, source: "your OpenAI API key".into(), endpoint: None, list: Err(NoList::NotListed) };
         s.models.list = Some(Ok(vec![none, gpt]));
         s
     }

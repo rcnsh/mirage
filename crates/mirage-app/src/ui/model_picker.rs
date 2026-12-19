@@ -39,6 +39,7 @@ impl Offer {
             None => "sonnet-5-5 or gpt-6-luna",
             Some(Provider::Anthropic) => "sonnet-5-5",
             Some(Provider::OpenAi) => "gpt-6-luna",
+            Some(Provider::Endpoint) => "ai-gateway.vercel.sh/zai/glm-5.3",
         }
     }
 }
@@ -127,8 +128,9 @@ impl Models {
 
     /// The login shell's environment is read after the window opens, so the first list may say a
     /// provider has no credentials when the engine goes on to get them from the shell.
+    /// An endpoint's credentials are the keys file's alone, which the engine reloads its lists for.
     pub fn outdated(&self, uncredentialed: &[Provider]) -> bool {
-        self.providers().iter().any(|p| matches!(p.list, Err(NoList::NoCredentials(_))) != uncredentialed.contains(&p.provider))
+        self.providers().iter().filter(|p| p.endpoint.is_none()).any(|p| matches!(p.list, Err(NoList::NoCredentials(_))) != uncredentialed.contains(&p.provider))
     }
 }
 
@@ -188,7 +190,8 @@ pub fn fit(lists: Lists, offer: Offer, choice: &mut ModelChoice) {
     }
     let provider = names::resolve(model).ok().map(|(provider, _)| provider);
     if offer.provider().is_none_or(|runs| Some(runs) == provider) {
-        let answered = lists.offered(offer).into_iter().any(|p| Some(p.provider) == provider && p.list.is_ok());
+        let host = names::endpoint(model).map(|(host, _)| host);
+        let answered = lists.offered(offer).into_iter().any(|p| Some(p.provider) == provider && p.endpoint == host && p.list.is_ok());
         if choice.typed || !answered {
             return;
         }
@@ -228,16 +231,17 @@ const OLDER: &str = "+older:";
 const NONE: &str = "+none:";
 
 /// Shortened only when the short name reads back as the same model ([`names::short`]), so an
-/// OpenAI-compatible upstream's `llama-3` stays `openai/llama-3`.
+/// OpenAI-compatible upstream's `llama-3` stays `openai/llama-3`. An endpoint's model is named by its host,
+/// the form logs keep.
 pub fn slug_of(m: &ModelInfo) -> String {
-    names::short(&format!("{}/{}", m.provider.as_str(), m.id)).to_owned()
+    names::short(&m.name()).to_owned()
 }
 
 fn model_label(m: &ModelInfo) -> String {
     match m.provider {
         Provider::Anthropic if m.display_name.trim().is_empty() => m.short().to_owned(),
         Provider::Anthropic => m.label().strip_prefix("Claude ").unwrap_or(m.label()).to_owned(),
-        Provider::OpenAi => m.label().to_owned(),
+        Provider::OpenAi | Provider::Endpoint => m.label().to_owned(),
     }
 }
 
@@ -340,15 +344,15 @@ fn options(lists: Lists, offer: Offer, current: &str, older: bool) -> (Vec<Selec
         None => (lists.offered(offer), None),
     };
     for p in own {
-        let name = p.provider.label();
+        let name = p.name();
         let list = match &p.list {
             Ok(list) if !list.is_empty() => list,
             Ok(_) => {
-                options.push(SelectOption::new(format!("{NONE}{}", p.provider.as_str()), "No models listed").group(group(p)).disabled(true));
+                options.push(SelectOption::new(format!("{NONE}{}", p.key()), "No models listed").group(group(p)).disabled(true));
                 continue;
             }
             Err(why) => {
-                options.push(SelectOption::new(format!("{NONE}{}", p.provider.as_str()), ui::clip(&ui::sentence(why.why()), 64)).group(name).disabled(true));
+                options.push(SelectOption::new(format!("{NONE}{}", p.key()), ui::clip(&ui::sentence(why.why()), 64)).group(name).disabled(true));
                 continue;
             }
         };
@@ -359,7 +363,7 @@ fn options(lists: Lists, offer: Offer, current: &str, older: bool) -> (Vec<Selec
         } else if !list.older.is_empty() {
             let n = list.older.len();
             let row = if n == 1 { "1 older model…".to_owned() } else { format!("{n} older models…") };
-            options.push(SelectOption::new(format!("{OLDER}{}", p.provider.as_str()), row).group(group(p)));
+            options.push(SelectOption::new(format!("{OLDER}{}", p.key()), row).group(group(p)));
         }
     }
     if let Some((api, more)) = more {
@@ -379,13 +383,16 @@ fn options(lists: Lists, offer: Offer, current: &str, older: bool) -> (Vec<Selec
 }
 
 fn group(p: &ProviderModels) -> String {
-    format!("{} · {}", p.provider.label(), p.source)
+    match p.endpoint {
+        Some(_) => p.source.clone(),
+        None => format!("{} · {}", p.provider.label(), p.source),
+    }
 }
 
 const ADD_KEY: &str = "add an API key in Settings › Accounts";
 
 fn provider_line(p: &ProviderModels) -> String {
-    let name = p.provider.label();
+    let name = p.name();
     match &p.list {
         // A client's own list failing says nothing of its provider's API, so it is named for the client.
         Err(NoList::Failed(why)) if p.client().is_some() => format!("Couldn't list {}'s models ({}). Type a slug.", p.source, ui::clip(why, 80)),
@@ -398,17 +405,23 @@ fn provider_line(p: &ProviderModels) -> String {
 }
 
 impl Models {
-    fn uncallable(&self, provider: Provider) -> Option<&str> {
-        self.providers().iter().find(|p| p.provider == provider).and_then(|p| match &p.list {
-            Err(NoList::NoCredentials(why)) => Some(why.as_str()),
+    /// Why `slug`'s provider or endpoint can't be called, where the engine said so.
+    fn uncallable(&self, slug: &str) -> Option<String> {
+        let (provider, _) = names::resolve(slug).ok()?;
+        let host = names::endpoint(slug).map(|(host, _)| host);
+        if provider == Provider::Endpoint && !self.providers().iter().any(|p| p.endpoint == host) && self.list.is_some() {
+            return Some(format!("no endpoint for {} is in the keys file: add it in Settings › Accounts", host.unwrap_or_default()));
+        }
+        self.providers().iter().find(|p| p.provider == provider && p.endpoint == host).and_then(|p| match &p.list {
+            Err(NoList::NoCredentials(why)) => Some(why.clone()),
             _ => None,
         })
     }
 
     /// The engine refuses these too; a form says so before it starts anything.
     pub fn callable(&self, slug: &str) -> Result<(), String> {
-        let (provider, _) = names::resolve(slug).map_err(|e| e.to_string())?;
-        match self.uncallable(provider) {
+        names::resolve(slug).map_err(|e| e.to_string())?;
+        match self.uncallable(slug) {
             Some(why) => Err(format!("{slug} can't be called: {why}")),
             None => Ok(()),
         }
@@ -420,11 +433,18 @@ pub fn whose(models: &Models, offer: Offer, slug: &str) -> String {
         Ok(named) => named,
         Err(e) => return e.to_string(),
     };
-    let is = format!("{slug} is {}'s {id}", provider.label());
+    let is = match names::endpoint(slug) {
+        Some((host, _)) => {
+            let shown = models.providers().iter().find(|p| p.endpoint.as_deref() == Some(host.as_str())).map_or(host.as_str(), |p| p.source.as_str());
+            format!("{slug} is {id} on {shown}")
+        }
+        None => format!("{slug} is {}'s {id}", provider.label()),
+    };
     match offer.client() {
         Some(client) if client.provider() != provider => format!("{is}, and {} runs {} models only", client.label(), client.provider().label()),
         Some(_) => is,
-        None => match models.uncallable(provider) {
+        None => match models.uncallable(slug) {
+            Some(_) if provider == Provider::Endpoint => format!("{is}. To call it, add its endpoint in Settings › Accounts"),
             Some(_) => format!("{is}. To call it, {ADD_KEY}"),
             None => is,
         },
@@ -510,8 +530,8 @@ mod tests {
 
     fn models(anthropic: Result<ModelList, NoList>, openai: Result<ModelList, NoList>) -> Models {
         let lists = vec![
-            ProviderModels { provider: Provider::Anthropic, source: "your Claude subscription".into(), list: anthropic },
-            ProviderModels { provider: Provider::OpenAi, source: "your OpenAI API key".into(), list: openai },
+            ProviderModels { provider: Provider::Anthropic, source: "your Claude subscription".into(), endpoint: None, list: anthropic },
+            ProviderModels { provider: Provider::OpenAi, source: "your OpenAI API key".into(), endpoint: None, list: openai },
         ];
         Models { list: Some(Ok(lists)), ..Models::default() }
     }
@@ -704,7 +724,24 @@ mod tests {
         assert_eq!(whose(&m, Offer::CODEX, "sonnet-5-5"), "sonnet-5-5 is Anthropic's claude-sonnet-5-5, and Codex runs OpenAI models only");
         assert_eq!(whose(&m, Offer::CLAUDE_CODE, "opus-5-5"), "opus-5-5 is Anthropic's claude-opus-5-5");
         assert_eq!(whose(&m, Offer::CLAUDE_CODE, "openai/gpt-6-luna"), "openai/gpt-6-luna is OpenAI's gpt-6-luna, and Claude Code runs Anthropic models only");
-        assert_eq!(whose(&m, Offer::CODEX, "google/gemini-3"), "google/gemini-3: mirage calls Anthropic and OpenAI models only");
+        assert_eq!(whose(&m, Offer::CODEX, "google/gemini-3"), "google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
+    }
+
+    #[test]
+    fn an_endpoints_models_are_named_by_its_host_and_grouped_by_its_label() {
+        let glm = ModelInfo::new("zai/glm-5.3", "GLM 5.3", None).on("ai-gateway.vercel.sh");
+        let mut m = models(Ok(claude()), Err(NoList::NotListed));
+        let Some(Ok(lists)) = &mut m.list else { unreachable!() };
+        lists.push(ProviderModels { provider: Provider::Endpoint, source: "Vercel".into(), endpoint: Some("ai-gateway.vercel.sh".into()), list: Ok(ModelList::new(vec![glm.clone()])) });
+        assert_eq!(slug_of(&glm), "ai-gateway.vercel.sh/zai/glm-5.3");
+        assert_eq!(m.find("ai-gateway.vercel.sh/zai/glm-5.3").map(|m| m.label()), Some("GLM 5.3"));
+        assert!(m.find("localhost:8080/zai/glm-5.3").is_none(), "the same id on another host is another model");
+        assert_eq!(m.callable("ai-gateway.vercel.sh/zai/glm-5.3"), Ok(()));
+        assert_eq!(whose(&m, Offer::Apis, "ai-gateway.vercel.sh/zai/glm-5.3"), "ai-gateway.vercel.sh/zai/glm-5.3 is zai/glm-5.3 on Vercel");
+        let (_, current) = options(Lists::new(&m, &crate::clients::Clients::default()), Offer::Apis, "ai-gateway.vercel.sh/zai/glm-5.3", false);
+        assert_eq!(current, "ai-gateway.vercel.sh/zai/glm-5.3", "found in the endpoint's list, not a custom row");
+        let vercel = &m.providers()[2];
+        assert_eq!((group(vercel), vercel.name(), vercel.key(), model_label(&glm)), ("Vercel".to_owned(), "Vercel", "ai-gateway.vercel.sh", "GLM 5.3".to_owned()));
     }
 
     #[test]
@@ -713,8 +750,12 @@ mod tests {
         let m = models(Ok(claude()), Err(NoList::NoCredentials(why.into())));
         assert_eq!(m.callable("opus-5-5"), Ok(()));
         assert_eq!(m.callable("openai/gpt-6-luna"), Err(format!("openai/gpt-6-luna can't be called: {why}")));
-        assert_eq!(m.callable("google/gemini-3"), Err("google/gemini-3: mirage calls Anthropic and OpenAI models only".into()));
+        assert_eq!(m.callable("google/gemini-3"), Err("google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host".into()));
         assert_eq!(models(Ok(claude()), Err(NoList::NotListed)).callable("gpt-6-luna"), Ok(()));
+        assert_eq!(
+            m.callable("ai-gateway.vercel.sh/zai/glm-5.3"),
+            Err("ai-gateway.vercel.sh/zai/glm-5.3 can't be called: no endpoint for ai-gateway.vercel.sh is in the keys file: add it in Settings › Accounts".into())
+        );
         assert_eq!(models(Ok(claude()), Err(NoList::Failed("timed out".into()))).callable("gpt-6-luna"), Ok(()));
         assert_eq!(whose(&m, Offer::Apis, "opus-5-5"), "opus-5-5 is Anthropic's claude-opus-5-5");
         assert_eq!(whose(&m, Offer::Apis, "anthropic/claude-opus-5-5"), "anthropic/claude-opus-5-5 is Anthropic's claude-opus-5-5");
@@ -722,6 +763,6 @@ mod tests {
         assert_eq!(provider_line(&m.providers()[1]), "No OpenAI models: add an API key in Settings › Accounts");
         assert_eq!(m.callable("gpt-6-luna"), Err(format!("gpt-6-luna can't be called: {why}")));
         assert_eq!(whose(&models(Ok(claude()), Ok(gpt())), Offer::Apis, "o3"), "o3 is OpenAI's o3");
-        assert_eq!(whose(&m, Offer::Apis, "google/gemini-3"), "google/gemini-3: mirage calls Anthropic and OpenAI models only");
+        assert_eq!(whose(&m, Offer::Apis, "google/gemini-3"), "google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
     }
 }

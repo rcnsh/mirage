@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use crate::names::{Provider, binds_thinking, has_reasoning_options, resolve};
+use crate::names::{Provider, binds_thinking, endpoint, has_reasoning_options, resolve};
 use crate::types::{Content, ContentBlock, Message, Request, System, Tool, ToolChoice};
 
 /// Inspect's `max_tokens` for Claude models when the config sets none (`ANTHROPIC_MAX_TOKENS`).
@@ -15,10 +15,13 @@ pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 
 impl Request {
     /// A request for `model` (any form [`resolve`] takes) with Inspect's defaults for it and its provider. A
-    /// name whose provider mirage can't call gets Claude's, under the name as given; no client takes it.
+    /// name whose provider mirage can't call gets Claude's, under the name as given; no client takes it. An
+    /// endpoint's model gets the Messages API's one required setting and nothing that names a provider's
+    /// feature, since the endpoint may serve any model behind either API.
     pub fn for_model(model: &str) -> Request {
+        let host = endpoint(model).map(|(host, _)| host);
         let (provider, model) = resolve(model).unwrap_or_else(|_| (Provider::Anthropic, model.to_owned()));
-        let mut request = Request { provider, ..Request::default() };
+        let mut request = Request { provider, endpoint: host, ..Request::default() };
         match provider {
             Provider::Anthropic => {
                 request.max_tokens = DEFAULT_MAX_TOKENS;
@@ -28,6 +31,7 @@ impl Request {
                     request.betas.push(THINKING_BINDING_BETA.to_owned());
                 }
             }
+            Provider::Endpoint => request.max_tokens = DEFAULT_MAX_TOKENS,
             // The Responses fields have no place of their own in a Messages-shaped request, so they are its
             // `extra`, which the OpenAI client sends as it is.
             Provider::OpenAi => {
@@ -48,7 +52,7 @@ impl Request {
     /// and `stream`.
     pub fn generation(&self) -> Value {
         let (mut body, conversation): (Value, &[&str]) = match self.provider {
-            Provider::Anthropic => (serde_json::to_value(self).unwrap_or(Value::Null), &["messages", "system", "tools", "metadata", "stream"]),
+            Provider::Anthropic | Provider::Endpoint => (serde_json::to_value(self).unwrap_or(Value::Null), &["messages", "system", "tools", "metadata", "stream"]),
             Provider::OpenAi => (crate::openai::body(self), &["input", "instructions", "tools", "stream"]),
         };
         if let Some(map) = body.as_object_mut() {

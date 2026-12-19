@@ -224,7 +224,7 @@ fn a_plan_naming_one_environment_twice_or_duplicate_webs_is_refused() {
     let webs = RunPlan { variants: vec![Variant::Control, Variant::Control], ..plan(&dir) };
     assert!(webs.check().unwrap_err().contains("control more than once"));
     let unknown = RunPlan { models: vec!["google/gemini-x".into()], ..plan(&dir) };
-    assert_eq!(unknown.check().unwrap_err(), "google/gemini-x: mirage calls Anthropic and OpenAI models only");
+    assert_eq!(unknown.check().unwrap_err(), "google/gemini-x: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
     let judge = RunPlan { judge: "google/gemini-x".into(), ..plan(&dir) };
     assert!(judge.check().unwrap_err().starts_with("the judge google/gemini-x"), "{:?}", judge.check());
     let both = RunPlan { models: vec!["haiku-5-5".into(), "gpt-6-luna".into(), "openai/gpt-x".into()], ..plan(&dir) };

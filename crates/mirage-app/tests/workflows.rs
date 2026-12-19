@@ -44,12 +44,12 @@ fn offline() -> Outside {
     let scripted = || -> Arc<dyn mirage_model::Model> { Arc::new(mirage_model::ScriptedModel::default()) };
     let (anthropic, openai) = (scripted(), scripted());
     Outside {
-        models: Arc::new(move |provider, _, _| {
-            Ok(ModelCalls::to(match provider {
-                mirage_model::Provider::Anthropic => anthropic.clone(),
-                mirage_model::Provider::OpenAi => openai.clone(),
-            }))
+        models: Arc::new(move |provider, _, _| match provider {
+            mirage_model::Provider::Anthropic => Ok(ModelCalls::to(anthropic.clone())),
+            mirage_model::Provider::OpenAi => Ok(ModelCalls::to(openai.clone())),
+            mirage_model::Provider::Endpoint => Err("an endpoint's client comes from the keys file".to_owned()),
         }),
+        endpoints: Arc::new(move |_, _| Ok(ModelCalls::to(scripted()))),
         web: Arc::new(|_| Arc::new(NoWeb)),
         claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
         codex: Arc::new(|_, _, _| Arc::new(NoClient)),
@@ -1163,7 +1163,7 @@ fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
     }
     let scripted: Arc<dyn mirage_model::Model> = Arc::new(mirage_model::ScriptedModel::default());
     let models: mirage_app::backend::outside::Models = Arc::new(move |provider, _, _| match provider {
-        Provider::Anthropic => Err(WHY.to_owned()),
+        Provider::Anthropic | Provider::Endpoint => Err(WHY.to_owned()),
         Provider::OpenAi => Ok(ModelCalls::to(scripted.clone())),
     });
     let mut app = App::on(Outside { models, ..clients.outside() }, Settings::default(), (1280.0, 800.0), Screen::Environments);
@@ -1234,6 +1234,54 @@ fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
     }
     app.run_all();
     assert_eq!(asked(&clients), [3, 3]);
+}
+
+#[test]
+fn accounts_adds_an_endpoint_and_its_keys_and_the_picker_offers_it() {
+    use mirage_app::screens::settings::{self, Tab};
+    let mut app = App::new(Settings::default(), (1280.0, 1800.0), Screen::Settings);
+    app.act(|s| settings::open(s, Tab::Accounts));
+    app.run_all();
+    let file = |app: &App| mirage_core::keys::Keys::load(&app.backend.keys_path()).unwrap();
+    let shows = |app: &App, text: &str| app.texts().iter().any(|t| t == text);
+    std::fs::write(app.backend.keys_path(), "[anthropic.main]\nkey = \"sk-ant-kept\"\n").unwrap();
+
+    app.click("settings-endpoint-add-button");
+    assert!(shows(&app, "Give the endpoint's URL, such as https://ai-gateway.vercel.sh"), "{:?}", app.texts());
+    app.act(|s| {
+        s.settings.endpoint_url = rune::TextEdit::new("https://ai-gateway.vercel.sh");
+        s.settings.endpoint_label = rune::TextEdit::new("Vercel");
+    });
+    app.click("settings-endpoint-responses");
+    app.click("settings-endpoint-add-button");
+    app.run_all();
+    let host = "ai-gateway.vercel.sh";
+    let keys = file(&app);
+    let endpoint = keys.endpoint(host).expect("saved");
+    assert_eq!((endpoint.label.as_deref(), endpoint.apis.len()), (Some("Vercel"), 2));
+    assert_eq!(keys.of(mirage_core::keys::Kind::Anthropic).len(), 1, "the file's other keys are kept");
+    assert!(app.rt.find(&format!("settings-endpoint-{host}")).is_some() && app.rt.state.settings.endpoint_url.text.is_empty(), "{:?}", app.texts());
+
+    app.act(|s| s.settings.endpoint_keys.entry(host.to_owned()).or_insert_with(|| (rune::TextEdit::new(""), rune::TextEdit::new(""))).1 = rune::TextEdit::new(" vck-pass "));
+    app.click(&format!("settings-endpoint-{host}-save"));
+    app.run_all();
+    let saved: Vec<(String, String)> = file(&app).endpoint(host).unwrap().keys().iter().map(|k| (k.name.clone(), k.key.clone())).collect();
+    assert_eq!(saved, [("main".to_owned(), "vck-pass".to_owned())], "a first key is called main unless it is named");
+    assert!(app.rt.find(&format!("settings-endpoint-{host}-saved-main")).is_some() && shows(&app, "Key main saved."), "{:?}", app.texts());
+    assert!(!app.texts().iter().any(|t| t.contains("vck-")), "no key is ever shown");
+
+    // The picker lists the endpoint by its label, its models named by host.
+    app.act(mirage_app::ui::model_picker::reload);
+    app.run_all();
+    let lists = app.rt.state.models.providers().to_vec();
+    let vercel = lists.iter().find(|p| p.endpoint.as_deref() == Some(host)).expect("the endpoint is listed");
+    assert_eq!((vercel.provider, vercel.source.as_str()), (mirage_model::Provider::Endpoint, "Vercel"));
+    assert_eq!(app.rt.state.models.callable(&format!("{host}/zai/glm-5.3")), Ok(()));
+
+    app.click(&format!("settings-endpoint-{host}-remove"));
+    app.run_all();
+    assert!(file(&app).endpoints().is_empty() && app.rt.find(&format!("settings-endpoint-{host}")).is_none());
+    assert_eq!(file(&app).of(mirage_core::keys::Kind::Anthropic).len(), 1);
 }
 
 #[test]

@@ -54,10 +54,12 @@ impl JudgeEngine {
         }
     }
 
-    pub fn client_for(provider: Provider) -> JudgeEngine {
+    /// The client that runs `provider`'s models; none runs an endpoint's.
+    pub fn client_for(provider: Provider) -> Option<JudgeEngine> {
         match provider {
-            Provider::Anthropic => JudgeEngine::ClaudeCode,
-            Provider::OpenAi => JudgeEngine::Codex,
+            Provider::Anthropic => Some(JudgeEngine::ClaudeCode),
+            Provider::OpenAi => Some(JudgeEngine::Codex),
+            Provider::Endpoint => None,
         }
     }
 
@@ -218,7 +220,7 @@ pub fn subject_engines(with: JudgeWith, model: &str) -> Result<Vec<JudgeEngine>,
             Some(runs) if runs != provider => Err(format!("{} runs {} models only, not '{model}'", engine.label(), runs.label())),
             _ => Ok(vec![engine]),
         },
-        None => Ok(vec![JudgeEngine::Api, JudgeEngine::client_for(provider)]),
+        None => Ok([JudgeEngine::Api].into_iter().chain(JudgeEngine::client_for(provider)).collect()),
     }
 }
 

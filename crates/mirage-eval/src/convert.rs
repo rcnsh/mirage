@@ -182,7 +182,7 @@ pub fn api_messages(history: &[ChatMessage], provider: Provider) -> (Option<Syst
             }
             ChatMessage::User(m) => Message { role: Role::User, content: user_content(&m.content), extra: Default::default() },
             ChatMessage::Assistant(m) => Message::assistant(match provider {
-                Provider::Anthropic => assistant_blocks(&m.content, m.tool_calls.as_deref().unwrap_or_default()),
+                Provider::Anthropic | Provider::Endpoint => assistant_blocks(&m.content, m.tool_calls.as_deref().unwrap_or_default()),
                 Provider::OpenAi => openai::assistant_blocks(m),
             }),
             ChatMessage::Tool(m) if m.tool_call_id.as_deref().is_some_and(|id| calls.contains(id)) => Message::user_blocks(vec![tool_result_block(m)]),

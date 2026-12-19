@@ -149,7 +149,7 @@ impl Client {
 
     pub fn new(config: ClientConfig) -> Result<Client, Error> {
         url::Url::parse(&config.base_url).map_err(|e| Error::Config(format!("bad base URL {:?}: {e}", config.base_url)))?;
-        let http = reqwest::Client::builder().connect_timeout(config.connect_timeout).build()?;
+        let http = reqwest::Client::builder().connect_timeout(config.connect_timeout).redirect(same_host_redirects()).build()?;
         Ok(Client { http, config: Arc::new(config) })
     }
 
@@ -256,6 +256,22 @@ impl Client {
     }
 }
 
+/// Follows a redirect only on the host and port it came from, or up to https on that host. reqwest drops
+/// `Authorization` on a redirect to another host but keeps `x-api-key`, so following one would send a key to a
+/// host it was never saved for.
+pub(crate) fn same_host_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let same = attempt.previous().first().is_some_and(|first| may_follow(first, attempt.url()));
+        if !same || attempt.previous().len() > 10 { attempt.stop() } else { attempt.follow() }
+    })
+}
+
+fn may_follow(from: &url::Url, to: &url::Url) -> bool {
+    let host = |u: &url::Url| u.host_str().map(str::to_ascii_lowercase);
+    let upgrade = from.scheme() == "http" && to.scheme() == "https";
+    host(from) == host(to) && (upgrade || (from.scheme() == to.scheme() && from.port_or_known_default() == to.port_or_known_default()))
+}
+
 /// Refuses a request for another provider's model: a client speaks one API, and a model sent to the wrong one
 /// would be answered by whatever that API makes of the name. A [`Router`](crate::Router) never sends one; this
 /// is for a caller holding a single client (the app, until it has one per provider).
@@ -282,6 +298,21 @@ impl Model for Client {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_redirect_is_followed_on_its_own_host_and_up_to_https_there_alone() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        let from = u("http://gw.example.com/v1/messages");
+        for (to, follows) in [
+            ("http://GW.example.com/v2/messages", true),
+            ("https://gw.example.com/v1/messages", true),
+            ("http://gw.example.com:8080/v1/messages", false),
+            ("https://other.example.com/v1/messages", false),
+        ] {
+            assert_eq!(may_follow(&from, &u(to)), follows, "{to}");
+        }
+        assert!(!may_follow(&u("https://gw.example.com/"), &u("http://gw.example.com/")), "never down to http");
+    }
 
     fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();

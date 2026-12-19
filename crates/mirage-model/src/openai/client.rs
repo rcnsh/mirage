@@ -70,7 +70,7 @@ impl Client {
 
     pub fn new(config: ClientConfig) -> Result<Client, Error> {
         url::Url::parse(&config.base_url).map_err(|e| Error::Config(format!("bad base URL {:?}: {e}", config.base_url)))?;
-        let http = reqwest::Client::builder().connect_timeout(config.connect_timeout).build()?;
+        let http = reqwest::Client::builder().connect_timeout(config.connect_timeout).redirect(crate::client::same_host_redirects()).build()?;
         Ok(Client { http, config: Arc::new(config) })
     }
 

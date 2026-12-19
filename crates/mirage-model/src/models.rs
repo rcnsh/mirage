@@ -15,6 +15,9 @@ pub struct ModelInfo {
     /// Whose model it is. No list says, so each client's does: Anthropic's unless [`of`](Self::of) says otherwise.
     #[serde(skip)]
     pub provider: Provider,
+    /// The host of the endpoint that listed it, for an endpoint's model.
+    #[serde(skip)]
+    pub endpoint: Option<String>,
     #[serde(default)]
     pub display_name: String,
     /// RFC 3339; a proxy may leave it out.
@@ -38,12 +41,28 @@ pub(crate) struct Page {
 
 impl ModelInfo {
     pub fn new(id: &str, display_name: &str, created_at: Option<&str>) -> ModelInfo {
-        ModelInfo { id: id.into(), provider: Provider::Anthropic, display_name: display_name.into(), created_at: created_at.map(Into::into), line: None, owned_by: None }
+        ModelInfo { id: id.into(), provider: Provider::Anthropic, endpoint: None, display_name: display_name.into(), created_at: created_at.map(Into::into), line: None, owned_by: None }
     }
 
     pub fn of(mut self, provider: Provider) -> ModelInfo {
         self.provider = provider;
         self
+    }
+
+    /// An endpoint's model, listed by the endpoint at `host`.
+    pub fn on(mut self, host: &str) -> ModelInfo {
+        self.provider = Provider::Endpoint;
+        self.endpoint = Some(host.to_ascii_lowercase());
+        self
+    }
+
+    /// Its name as `mirage run -m` takes it, whole: `anthropic/claude-opus-5-5`, `openai/gpt-6-luna`,
+    /// `ai-gateway.vercel.sh/zai/glm-5.3`.
+    pub fn name(&self) -> String {
+        match (&self.endpoint, self.provider) {
+            (Some(host), Provider::Endpoint) => format!("{host}/{}", self.id),
+            _ => format!("{}/{}", self.provider.as_str(), self.id),
+        }
     }
 
     /// Whether the list it came from says it is its provider's own: a proxy on Anthropic's route names who owns
@@ -59,7 +78,7 @@ impl ModelInfo {
     pub fn short(&self) -> &str {
         match self.provider {
             Provider::Anthropic => self.id.strip_prefix("claude-").unwrap_or(&self.id),
-            Provider::OpenAi => &self.id,
+            Provider::OpenAi | Provider::Endpoint => &self.id,
         }
     }
 
@@ -71,9 +90,21 @@ impl ModelInfo {
         if let Some(line) = self.line.as_deref().filter(|l| !l.trim().is_empty()) {
             return line.trim().to_lowercase();
         }
+        fn claude(id: &str) -> (&str, Option<&'static str>) {
+            (id.strip_prefix("claude-").unwrap_or(id), None)
+        }
+        fn gpt(id: &str) -> (&str, Option<&'static str>) {
+            id.strip_prefix("gpt-").map_or((id, None), |rest| (rest, Some("gpt")))
+        }
         let (rest, unnamed) = match self.provider {
-            Provider::Anthropic => (self.id.strip_prefix("claude-").unwrap_or(&self.id), None),
-            Provider::OpenAi => self.id.strip_prefix("gpt-").map_or((self.id.as_str(), None), |rest| (rest, Some("gpt"))),
+            Provider::Anthropic => claude(&self.id),
+            Provider::OpenAi => gpt(&self.id),
+            // An aggregator's ids name their maker first (`zai/glm-5.3`, `anthropic/claude-opus-5.5`), and a
+            // Claude or GPT model after it has its own family.
+            Provider::Endpoint => {
+                let id = self.id.rsplit('/').next().unwrap_or(&self.id);
+                if id.starts_with("gpt-") { gpt(id) } else { claude(id) }
+            }
         };
         rest.split('-').find(|p| p.chars().next().is_some_and(|c| c.is_ascii_alphabetic())).or(unnamed).unwrap_or(rest).to_lowercase()
     }
@@ -102,7 +133,7 @@ impl ModelList {
         let mut list = ModelList::default();
         let mut seen = Vec::new();
         for m in models {
-            if list.iter().any(|kept| kept.id == m.id && kept.provider == m.provider) {
+            if list.iter().any(|kept| kept.id == m.id && kept.provider == m.provider && kept.endpoint == m.endpoint) {
                 continue;
             }
             let family = (m.provider, m.family());
@@ -130,7 +161,8 @@ impl ModelList {
 
     pub fn find(&self, name: &str) -> Option<&ModelInfo> {
         let (provider, id) = crate::names::resolve(name).ok()?;
-        self.iter().find(|m| m.provider == provider && m.id == id)
+        let host = crate::names::endpoint(name).map(|(host, _)| host);
+        self.iter().find(|m| m.provider == provider && m.id == id && m.endpoint == host)
     }
 }
 
@@ -195,6 +227,15 @@ mod tests {
         a.line = Some("Mythos".into());
         assert_eq!(a.family(), "mythos");
         assert_eq!(m("claude-3-7-sonnet-latest", None).family(), "sonnet");
+    }
+
+    #[test]
+    fn an_aggregators_claude_and_gpt_models_keep_their_families() {
+        let on = |id: &str| ModelInfo::new(id, "", None).on("ai-gateway.vercel.sh");
+        let families: Vec<String> = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5", "openai/gpt-6.3-astra", "openai/gpt-5.5", "zai/glm-5.3"].map(|id| on(id).family()).into();
+        assert_eq!(families, ["opus", "sonnet", "astra", "gpt", "glm"]);
+        let list = ModelList::new(["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-5.5"].map(on).into());
+        assert_eq!((list.latest.len(), list.older.len()), (3, 0), "each Claude line leads");
     }
 
     #[test]

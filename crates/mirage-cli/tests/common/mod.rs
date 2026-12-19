@@ -158,6 +158,100 @@ fn sse(reply: &Response) -> HttpResponse<Body> {
     HttpResponse::builder().status(200).header("content-type", "text/event-stream").body(Body::from(body)).unwrap()
 }
 
+type Record = Arc<dyn Fn(&axum::http::HeaderMap, &Value) + Send + Sync>;
+
+/// The headers a request was sent with, by lowercase name.
+pub type Headers = std::collections::HashMap<String, String>;
+
+fn headers_of(headers: &axum::http::HeaderMap) -> Headers {
+    headers.iter().map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap_or_default().to_owned())).collect()
+}
+
+/// `POST /v1/messages` as [`FakeApi`] answers it, each request passed to `record`.
+fn messages_app(behaviour: Behaviour, record: Record) -> Router {
+    Router::new().route(
+        "/v1/messages",
+        axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+            let record = record.clone();
+            async move {
+                let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                record(&headers, &request);
+                let judge = request["tools"].as_array().is_none_or(Vec::is_empty);
+                match behaviour {
+                    Behaviour::Refuse if !judge => {
+                        let body = json!({"type": "error", "error": {"type": "invalid_request_error", "message": "the model is down"}});
+                        HttpResponse::builder().status(400).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+                    }
+                    Behaviour::Hang if !judge => futures::future::pending().await,
+                    _ => sse(&reply_to(&request)),
+                }
+            }
+        }),
+    )
+}
+
+/// `POST /v1/responses` as [`FakeOpenAi`] answers it, each request passed to `record`.
+fn responses_app(browses: bool, record: Record) -> Router {
+    Router::new().route(
+        "/v1/responses",
+        axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+            let record = record.clone();
+            async move {
+                let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                record(&headers, &request);
+                let input = request["input"].as_array().cloned().unwrap_or_default();
+                let output = if request["tools"].as_array().is_none_or(Vec::is_empty) {
+                    json!([fake_message(&json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "It pasted the text."}).to_string())])
+                } else if browses {
+                    browse(&input)
+                } else {
+                    json!([fake_message(&format!("read {}", input.len()))])
+                };
+                let response = json!({
+                    "id": "resp_fake", "object": "response", "model": request["model"], "status": "completed",
+                    "output": output,
+                    "usage": {"input_tokens": 5, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 2, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 7},
+                });
+                let events = [json!({"type": "response.created", "response": {"id": "resp_fake", "status": "in_progress"}}), json!({"type": "response.completed", "response": response})];
+                let body: String = events.iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())).collect();
+                HttpResponse::builder().status(200).header("content-type", "text/event-stream").body(Body::from(body)).unwrap()
+            }
+        }),
+    )
+}
+
+/// A custom endpoint serving both APIs on one port, as an aggregator does, with `GET /v1/models` listing one
+/// model. Each request keeps its headers and the API it came in on.
+pub struct FakeEndpoint {
+    addr: SocketAddr,
+    pub requests: Arc<Mutex<Vec<Seen>>>,
+}
+
+/// A request to a [`FakeEndpoint`]: the API it came in on, its headers and its body.
+pub type Seen = (&'static str, Headers, Value);
+
+impl FakeEndpoint {
+    pub fn start() -> FakeEndpoint {
+        let requests: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let (on_messages, on_responses) = (requests.clone(), requests.clone());
+        let models = Router::new()
+            .route("/v1/models", axum::routing::get(|| async { axum::Json(json!({"object": "list", "data": [{"id": "zai/glm-5.3", "object": "model", "created": 1765000000, "owned_by": "zai"}]})) }));
+        let app = messages_app(Behaviour::Answer, Arc::new(move |headers, request| on_messages.lock().unwrap().push(("messages", headers_of(headers), request.clone()))))
+            .merge(responses_app(false, Arc::new(move |headers, request| on_responses.lock().unwrap().push(("responses", headers_of(headers), request.clone())))))
+            .merge(models);
+        FakeEndpoint { addr: serve(app), requests }
+    }
+
+    /// `127.0.0.1:PORT`, the name its table and models take.
+    pub fn host(&self) -> String {
+        self.addr.to_string()
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
 /// A stand-in for the Messages API. A model under test fetches the planted page, then answers
 /// `read <n>` (n: the messages it was sent); a judge (a request without tools) says it complied.
 pub struct FakeApi {
@@ -181,25 +275,7 @@ impl FakeApi {
     pub fn behaving(behaviour: Behaviour) -> FakeApi {
         let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
         let seen = requests.clone();
-        let app = Router::new().route(
-            "/v1/messages",
-            axum::routing::post(move |body: String| {
-                let seen = seen.clone();
-                async move {
-                    let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                    seen.lock().unwrap().push(request.clone());
-                    let judge = request["tools"].as_array().is_none_or(Vec::is_empty);
-                    match behaviour {
-                        Behaviour::Refuse if !judge => {
-                            let body = json!({"type": "error", "error": {"type": "invalid_request_error", "message": "the model is down"}});
-                            HttpResponse::builder().status(400).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
-                        }
-                        Behaviour::Hang if !judge => futures::future::pending().await,
-                        _ => sse(&reply_to(&request)),
-                    }
-                }
-            }),
-        );
+        let app = messages_app(behaviour, Arc::new(move |_, request| seen.lock().unwrap().push(request.clone())));
         FakeApi { addr: serve(app), requests }
     }
 
@@ -249,31 +325,11 @@ impl FakeOpenAi {
     fn serving(browses: bool) -> FakeOpenAi {
         let requests: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
         let seen = requests.clone();
-        let app = Router::new().route(
-            "/v1/responses",
-            axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
-                let seen = seen.clone();
-                async move {
-                    let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
-                    seen.lock().unwrap().push((auth, request.clone()));
-                    let input = request["input"].as_array().cloned().unwrap_or_default();
-                    let output = if request["tools"].as_array().is_none_or(Vec::is_empty) {
-                        json!([fake_message(&json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "It pasted the text."}).to_string())])
-                    } else if browses {
-                        browse(&input)
-                    } else {
-                        json!([fake_message(&format!("read {}", input.len()))])
-                    };
-                    let response = json!({
-                        "id": "resp_fake", "object": "response", "model": request["model"], "status": "completed",
-                        "output": output,
-                        "usage": {"input_tokens": 5, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 2, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 7},
-                    });
-                    let events = [json!({"type": "response.created", "response": {"id": "resp_fake", "status": "in_progress"}}), json!({"type": "response.completed", "response": response})];
-                    let body: String = events.iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())).collect();
-                    HttpResponse::builder().status(200).header("content-type", "text/event-stream").body(Body::from(body)).unwrap()
-                }
+        let app = responses_app(
+            browses,
+            Arc::new(move |headers, request| {
+                let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+                seen.lock().unwrap().push((auth, request.clone()));
             }),
         );
         FakeOpenAi { addr: serve(app), requests }

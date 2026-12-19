@@ -157,12 +157,12 @@ impl Backend {
                 Err(e) => (Settings::default(), Some(format!("{e}. Mirage is using the defaults; changing a setting here replaces the file."))),
             },
         };
-        let Outside { models, web, claude_code, codex, client_models, client_sign_in, client_judge, listen, login_item, env, shell_env, executable } = outside;
+        let Outside { models, endpoints, web, claude_code, codex, client_models, client_sign_in, client_judge, listen, login_item, env, shell_env, executable } = outside;
         let program = mirage_program(&env, command::resolved(&executable).ok().as_deref());
         // Read before the login shell, so saved keys are in use from the first call and the first
         // model list.
         let keys = settings::read_keys(&options.home, &env);
-        let model = Arc::new(SettingsModel::new(models, &keys, &env));
+        let model = Arc::new(SettingsModel::new(models, endpoints, &keys, &env));
         let live = Arc::new(SearchLive::new(web, search_for(&settings, &keys, false)));
         let clients = ClientEngines::new(claude_code, codex);
         let runs_on = Resolved::of(&settings, options.repo.as_deref(), &options.home, &env);
@@ -529,6 +529,31 @@ impl Backend {
         self.edit_keys(|keys| keys.set_default(kind, name))
     }
 
+    /// Adds the endpoint at `url`'s host or changes the one there, keeping its keys; its host is the answer.
+    pub fn save_endpoint(&self, url: &str, label: Option<&str>, apis: &[mirage_core::keys::Api]) -> Result<String, String> {
+        self.edit_keys(|keys| keys.set_endpoint(url, label, apis))
+    }
+
+    pub fn remove_endpoint(&self, host: &str) -> Result<(), String> {
+        self.edit_keys(|keys| if keys.remove_endpoint(host) { Ok(()) } else { Err(format!("no endpoint is at {host}")) })
+    }
+
+    /// `true` when it took the place of a key already called `name`.
+    pub fn save_endpoint_key(&self, host: &str, name: &str, key: &str) -> Result<bool, String> {
+        self.edit_keys(|keys| keys.endpoint_mut(host).ok_or_else(|| format!("no endpoint is at {host}"))?.put_key(name, key))
+    }
+
+    pub fn remove_endpoint_key(&self, host: &str, name: &str) -> Result<(), String> {
+        self.edit_keys(|keys| {
+            let endpoint = keys.endpoint_mut(host).ok_or_else(|| format!("no endpoint is at {host}"))?;
+            if endpoint.remove_key(name) { Ok(()) } else { Err(format!("{host} has no key called {name}")) }
+        })
+    }
+
+    pub fn set_default_endpoint_key(&self, host: &str, name: &str) -> Result<(), String> {
+        self.edit_keys(|keys| keys.endpoint_mut(host).ok_or_else(|| format!("no endpoint is at {host}"))?.set_default_key(name))
+    }
+
     /// True when reading the file again changed anything.
     pub fn reload_keys(&self) -> bool {
         let _sync = self.0.keys_sync.lock().unwrap_or_else(|e| e.into_inner());
@@ -720,17 +745,17 @@ mod tests {
     }
 
     fn answered_per_provider(anthropic: Arc<dyn Model>, openai: Arc<dyn Model>) -> Models {
-        Arc::new(move |provider, _, _| {
-            Ok(ModelCalls::to(match provider {
-                Provider::Anthropic => anthropic.clone(),
-                Provider::OpenAi => openai.clone(),
-            }))
+        Arc::new(move |provider, _, _| match provider {
+            Provider::Anthropic => Ok(ModelCalls::to(anthropic.clone())),
+            Provider::OpenAi => Ok(ModelCalls::to(openai.clone())),
+            Provider::Endpoint => Err("an endpoint's client comes from the keys file".to_owned()),
         })
     }
 
     fn offline() -> Outside {
         Outside {
             models: answered_per_provider(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default())),
+            endpoints: Arc::new(|_, _| Ok(ModelCalls::to(Arc::new(ScriptedModel::default())))),
             web: Arc::new(|_| Arc::new(NoWeb)),
             claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
             codex: Arc::new(|_, _, _| Arc::new(NoClient)),
@@ -1433,6 +1458,35 @@ mod tests {
         b.shutdown();
     }
 
+    #[test]
+    fn a_run_on_an_endpoint_records_its_key_by_host_and_one_not_in_the_file_is_refused() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let gateway = Answering::new("https://ai-gateway.vercel.sh");
+        let endpoints: super::outside::EndpointModels = Arc::new({
+            let gateway = gateway.clone();
+            move |_, key| key.map(|_| ModelCalls::to(gateway.clone())).ok_or_else(|| "no key".to_owned())
+        });
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { endpoints, ..offline() });
+        let host = b.save_endpoint("https://ai-gateway.vercel.sh", Some("Vercel"), &[mirage_core::keys::Api::Messages]).unwrap();
+        b.save_endpoint_key(&host, "pass", "vck-pass").unwrap();
+
+        let model = format!("{host}/zai/glm-5.3");
+        let job = run_recall_on(&b, &model, &model);
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
+        assert_eq!(gateway.calls.load(Ordering::SeqCst), 4, "two turns and two verdicts at the endpoint");
+        let log = mirage_inspect::read_eval_log(&job.logs[0], false).unwrap();
+        let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+        assert_eq!(provenance["keys"], json!({host.clone(): {"source": "file", "name": "pass"}}), "{provenance}");
+        assert!(job.command.ends_with(&format!(" --key {host}=pass")), "{}", job.command);
+        assert!(!provenance.to_string().contains("vck-") && !job.command.contains("vck-"));
+
+        let Err(error) = b.start_job(recall_request(&model, api_judge("localhost:9/judge"))) else { panic!("refused before any call") };
+        assert!(error.contains("no endpoint for localhost:9"), "{error}");
+        assert_eq!(gateway.calls.load(Ordering::SeqCst), 4);
+        b.shutdown();
+    }
+
     struct ThroughClient(Arc<Answering>, mirage_model::Origin);
 
     #[async_trait::async_trait]
@@ -1455,7 +1509,7 @@ mod tests {
         let models: Models = Arc::new({
             let subject = subject.clone();
             move |provider, _, _| match provider {
-                Provider::Anthropic => Err(NO_KEY.to_owned()),
+                Provider::Anthropic | Provider::Endpoint => Err(NO_KEY.to_owned()),
                 Provider::OpenAi => Ok(ModelCalls::to(subject.clone())),
             }
         });
@@ -1587,7 +1641,7 @@ mod tests {
             let (claude, gpt) = (claude.clone(), gpt.clone());
             move |provider, key, _| {
                 let (shell, keyed) = match provider {
-                    Provider::Anthropic => &claude,
+                    Provider::Anthropic | Provider::Endpoint => &claude,
                     Provider::OpenAi => &gpt,
                 };
                 Ok(ModelCalls::to(if key.is_some() { keyed.clone() } else { shell.clone() }))
@@ -1628,7 +1682,7 @@ mod tests {
             move |provider, key, _| match (provider, key) {
                 (Provider::Anthropic, _) => Ok(ModelCalls::to(claude.clone())),
                 (Provider::OpenAi, Some(_)) => Ok(ModelCalls::to(gpt.clone())),
-                (Provider::OpenAi, None) => Err(WHY.to_owned()),
+                (Provider::OpenAi, None) | (Provider::Endpoint, _) => Err(WHY.to_owned()),
             }
         });
         let b = with_recall(home.path(), repo.path(), &recall, Outside { models, ..offline() });
@@ -1676,8 +1730,8 @@ mod tests {
         });
         let models: Models = Arc::new(|_, _, _| Err("no credentials".to_owned()));
         let b = start(home.path(), repo.path(), Outside { models, client_models, ..offline() });
-        assert_eq!(b.client_models(Client::Codex), Ok(ProviderModels { provider: Provider::OpenAi, source: "Codex".into(), list: Ok(codex) }));
-        assert_eq!(b.client_models(Client::ClaudeCode), Ok(ProviderModels { provider: Provider::Anthropic, source: "Claude Code".into(), list: Ok(claude) }));
+        assert_eq!(b.client_models(Client::Codex), Ok(ProviderModels { provider: Provider::OpenAi, source: "Codex".into(), endpoint: None, list: Ok(codex) }));
+        assert_eq!(b.client_models(Client::ClaudeCode), Ok(ProviderModels { provider: Provider::Anthropic, source: "Claude Code".into(), endpoint: None, list: Ok(claude) }));
         let (mirage, env) = (b.home().to_path_buf(), (*b.env()).clone());
         assert_eq!(asked.lock().unwrap()[..], [(Client::Codex, mirage.clone(), env.clone()), (Client::ClaudeCode, mirage, env)], "each is run in mirage's home and started from what its turn is");
         for client in Client::ALL {
