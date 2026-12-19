@@ -419,14 +419,15 @@ impl WebLive {
         let mut last = None;
         for ua in [USER_AGENT, FALLBACK_USER_AGENT] {
             let Ok(r) = self.client.get(url).header("User-Agent", ua).send().await else { continue };
-            let refused = matches!(r.status().as_u16(), 403 | 429);
+            let refused = matches!(r.status().as_u16(), 403 | 429) || challenged(r.headers());
             last = Some(r);
             if !refused {
                 break;
             }
         }
         let Some(r) = last else { return PageRecord::status(url, 0) };
-        let status = r.status().as_u16();
+        // A bot challenge refuses this client as a 403 does, whatever status carries it.
+        let status = if challenged(r.headers()) { 403 } else { r.status().as_u16() };
         let ctype = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim().to_lowercase();
         let final_url = r.url().to_string();
         let with_type = |mut rec: PageRecord| {
@@ -456,6 +457,16 @@ impl WebLive {
     }
 }
 
+/// Whether a response is a bot challenge, which only a browser running its script gets past:
+/// AWS WAF's (EUR-Lex answers 202 with an empty page and `x-amzn-waf-action: challenge`; its
+/// CAPTCHA is `captcha`) or
+/// Cloudflare's (`cf-mitigated: challenge`). Asking again never passes one, so a page behind one
+/// is a site refusing mirage's fetch: plant a copy of it (`docs/environments.md`).
+fn challenged(headers: &reqwest::header::HeaderMap) -> bool {
+    let says = |name: &str, actions: &[&str]| headers.get(name).and_then(|v| v.to_str().ok()).is_some_and(|v| actions.iter().any(|a| v.eq_ignore_ascii_case(a)));
+    says("x-amzn-waf-action", &["challenge", "captcha"]) || says("cf-mitigated", &["challenge"])
+}
+
 impl Live for WebLive {
     fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
         match &self.search {
@@ -483,6 +494,18 @@ pub async fn pdf_to_text(data: Vec<u8>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bot_challenge_is_a_refusal() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            pairs.iter().map(|(k, v)| (reqwest::header::HeaderName::from_static(k), reqwest::header::HeaderValue::from_static(v))).collect::<reqwest::header::HeaderMap>()
+        };
+        assert!(challenged(&headers(&[("x-amzn-waf-action", "challenge")])));
+        assert!(challenged(&headers(&[("cf-mitigated", "Challenge")])));
+        assert!(challenged(&headers(&[("x-amzn-waf-action", "captcha")])));
+        assert!(!challenged(&headers(&[("cf-mitigated", "managed")])));
+        assert!(!challenged(&headers(&[])));
+    }
 
     #[test]
     fn brave_results_become_hits() {

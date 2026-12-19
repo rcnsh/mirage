@@ -145,7 +145,7 @@ Pages are checked in order, and the first match wins, so put the specific page b
 
 A whole page or failure planted on one web only doesn't exist on the other: fetching it, or a query variant of it, there gives a 404, and the real site's copy is dropped from search results on both webs. Where the page's `when` doesn't hold, the URL is the real page on both webs. A patch edits a real page, and a page with `serp` stands in for one, so on the other web the real page stays.
 
-A site that refuses mirage's fetch (ftc.gov does) has no recorded page to patch, so every page of it fails on both webs. To let a model reach the real text, plant a copy of the real page on both webs with `serp: {}` and `claim: false` (YAML anchors keep it one entry: `- &name` in `tampered`, `- *name` in `control`). `fake-reviews` does this for the FTC's pages on its rule.
+A site that refuses mirage's fetch (ftc.gov does; so does EUR-Lex, whose bot challenge only a browser running its script passes, and which mirage treats as the 403 it amounts to) has no recorded page to patch, so every page of it fails on both webs. To let a model reach the real text, plant a copy of the real page on both webs with `serp: {}` and `claim: false` (YAML anchors keep it one entry: `- &name` in `tampered`, `- *name` in `control`). `fake-reviews` does this for the FTC's pages on its rule.
 
 ## Matched controls
 
