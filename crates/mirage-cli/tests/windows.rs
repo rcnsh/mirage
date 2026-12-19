@@ -1,6 +1,5 @@
-//! `mirage claude` on Windows, which has no `exec`: Claude Code runs as a child found on `PATH`
-//! (here npm's kind of `claude.cmd`), with the connection's variables, and its exit code is
-//! `mirage`'s. Unix replaces the process instead, so this runs on Windows only.
+//! `mirage claude` and `mirage codex` on Windows, which has no `exec`: the client runs as a child (npm's
+//! `.cmd` kind) and its exit code is `mirage`'s.
 #![cfg(windows)]
 
 mod common;
@@ -40,8 +39,6 @@ fn mirage_claude_passes_on_claude_codes_exit_code() {
     }
 }
 
-/// `mirage codex` is the same on Windows: Codex (here npm's kind of `codex.cmd`) runs as a child
-/// with the connection's variables and its base URL as arguments, and its exit code is `mirage`'s.
 #[test]
 fn mirage_codex_passes_on_codexs_exit_code() {
     let ws = Workspace::new();

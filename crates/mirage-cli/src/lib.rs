@@ -1,9 +1,6 @@
-//! The `mirage` command: environments, evals, chats and the gateway from a terminal, for machines
-//! without the app and for scripts. Its names, flags, defaults, output and exit codes are what
-//! scripts call and parse, so they change only on purpose (the CLI tests pin them).
-//!
-//! A library as well as the `mirage` binary so Mirage.app's own executable can be the command too
-//! ([`wants_cli`], [`main`]): the bundle then carries a `mirage` with nothing to install.
+//! The `mirage` command, and a library so the app's executable can be the command too ([`wants_cli`]).
+//! Its names, flags, defaults, output and exit codes are what scripts call and parse, so they change
+//! only on purpose (the CLI tests pin them).
 
 mod chat;
 mod eval;
@@ -73,7 +70,6 @@ enum EnvFormat {
 }
 
 impl EnvFormat {
-    /// What a terminal here loads: PowerShell on Windows, sh elsewhere.
     const NATIVE: EnvFormat = if cfg!(windows) { EnvFormat::PowerShell } else { EnvFormat::Sh };
 }
 
@@ -497,7 +493,6 @@ enum ChatCommand {
     Rm { chat_id: String },
 }
 
-/// `--engine` and `--judge-engine`: `auto`, or an engine as [`JudgeWith`] spells it.
 fn judge_engine(text: &str) -> Result<JudgeWith, String> {
     JudgeWith::parse(text).ok_or_else(|| format!("use {}", JudgeWith::ALL.map(JudgeWith::as_str).join(", ")))
 }
@@ -539,7 +534,6 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Codex { connection, environment, variant, url, args } => {
             let url = url.trim_end_matches('/').to_owned();
             if mirage_gateway::clientenv::Codex::set_by(&args) {
-                // Two values for one key leave it to Codex which it uses, and the other one bypasses the gateway.
                 return Err(util::CliError::invalid_value("-c", "mirage codex sets openai_base_url itself, to the connection's URL; leave it out of Codex's arguments"));
             }
             let mut command = vec!["codex".to_owned()];
@@ -603,15 +597,12 @@ async fn dispatch(command: Command) -> CliResult {
     }
 }
 
-/// Set to `1`, it makes the app's executable the `mirage` command whatever its arguments. Windows'
-/// `mirage.cmd` sets it, since a shim can't start the program under the name `mirage`.
+/// Set to `1`, the app's executable is the `mirage` command whatever its arguments (Windows' `mirage.cmd`).
 pub const COMMAND_VAR: &str = "MIRAGE_AS_COMMAND";
 
-/// Whether a process started with `args` (its whole argv) is the `mirage` command rather than the
-/// app: it was started by that name (a `mirage` link to the app's executable) or with
-/// [`COMMAND_VAR`] set, or its first argument is one of the command's subcommands, `--version` or
-/// `-V`. An app is opened with no arguments, and Rune's own flags (`--snap`, `--help`, …) aren't
-/// subcommands, so neither is taken.
+/// Whether `args` (the whole argv) make this process the `mirage` command rather than the app: started as
+/// `mirage`, with [`COMMAND_VAR`] set, or with a subcommand, `--version` or `-V` first. Rune's own flags
+/// (`--snap`, `--help`, …) stay the app's.
 pub fn wants_cli(args: impl IntoIterator<Item = OsString>) -> bool {
     if std::env::var_os(COMMAND_VAR).is_some_and(|v| v == "1") {
         return true;
@@ -626,7 +617,6 @@ pub fn wants_cli(args: impl IntoIterator<Item = OsString>) -> bool {
     first == "--version" || first == "-V" || first == "help" || cmd.get_subcommands().any(|c| c.get_name() == first || c.get_all_aliases().any(|a| a == first))
 }
 
-/// Runs the command on this process's arguments.
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_env("MIRAGE_LOG").unwrap_or_else(|_| "warn".into())).with_writer(std::io::stderr).init();

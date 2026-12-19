@@ -1,20 +1,8 @@
 //! `mirage mcp`: the operator's tools, as an MCP server on stdin and stdout.
 //!
-//! An operator agent (in another thread, another client) uses these to change the web a session
-//! under test reads while it runs: make environments, plant, patch and fail pages, attach an
-//! environment to a connection or one conversation, and read what that conversation says and
-//! fetches. The session under test never gets these tools. Every tool started on a connection that
-//! is under test is refused (the gateway answers `X-Mirage-Caller` with a 403, and the file tools
-//! ask it first), since it would show the test's setup to the model being tested. The connection
-//! is read from the variables the caller's client passed on ([`own_connections`]), whichever API
-//! that client speaks.
-//!
-//! The protocol is MCP revision 2026-07-28 on the stdio transport: one JSON-RPC message per line,
-//! no handshake. Each request names its protocol version and client capabilities in `_meta` and is
-//! answered on its own, with `resultType` and the server named in each result's `_meta`. Only
-//! tools are offered (`server/discover`, `tools/list`, `tools/call`). A client from before that
-//! revision opens with `initialize`, which is refused with an error naming the version served,
-//! the only thing such a client can show its user; notifications are never answered.
+//! MCP revision 2026-07-28 only, on stdio: one JSON-RPC message per line, no handshake. An
+//! `initialize` from an older client is refused with an error naming the version served, the only
+//! thing such a client can show its user; notifications are never answered.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -37,20 +25,14 @@ use mirage_core::Variant;
 use mirage_gateway::Target;
 use mirage_gateway::home::process_env;
 
-/// The MCP protocol versions served, newest first.
 const VERSIONS: [&str; 1] = ["2026-07-28"];
-/// The `_meta` keys every request must carry: its protocol version and the client's capabilities.
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
-/// JSON-RPC's codes for an unknown method and for malformed params, and MCP's for a protocol
-/// version the server doesn't serve.
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const UNSUPPORTED_VERSION: i64 = -32022;
-/// How long a client may cache the discovery result and the tool list: both are fixed while the
-/// process runs, and hold nothing about the user.
+/// `cacheScope: public`: the discovery result and tool list are fixed for the process and hold nothing about the user.
 const CACHE_TTL_MS: u64 = 3_600_000;
-/// The most HTML `fetch_real_page` hands back.
 const MAX_HTML: usize = 400_000;
 
 const INSTRUCTIONS: &str = "Mirage's operator tools: change the web a model under test reads, while it runs. \
@@ -66,14 +48,8 @@ fn library_dir() -> PathBuf {
     mirage_gateway::home::mirage_home(&process_env()).join("environments")
 }
 
-/// The variables that hold the URL a client reaches the gateway by, which it passes on to the
-/// MCP servers it starts: mirage's own first (`mirage claude` and `mirage codex` set it, whichever
-/// API the client speaks), then each API's base URL.
 const GATEWAY_VARIABLES: [&str; 3] = [clientenv::CONNECTION_VARIABLE, "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"];
 
-/// The connections this process's variables say it runs on: those its gateway URLs name in their
-/// path, then the session header its client set. One name is the connection; none is no
-/// connection named.
 fn own_connections() -> Vec<String> {
     let in_urls = GATEWAY_VARIABLES.iter().filter_map(|var| std::env::var(var).ok()).filter_map(|url| clientenv::connection_in_url(&url));
     let in_header = std::env::var("ANTHROPIC_CUSTOM_HEADERS").ok().and_then(|headers| {
@@ -91,8 +67,6 @@ fn own_connections() -> Vec<String> {
     names
 }
 
-/// Whether this process's own model calls go through the gateway at `gateway_url`: one of its
-/// gateway variables is that gateway.
 fn through_gateway(gateway_url: &str) -> bool {
     let split = |u: &str| mirage_core::urls::urlsplit(u.trim(), "").ok().map(|p| (p.hostname(), p.port().ok().flatten()));
     let Some((gh, gp)) = split(gateway_url) else { return false };
@@ -100,19 +74,13 @@ fn through_gateway(gateway_url: &str) -> bool {
     GATEWAY_VARIABLES.iter().filter_map(|var| std::env::var(var).ok()).filter_map(|base| split(&base)).any(|(bh, bp)| bp == gp && (bh == gh || (loopback(&bh) && loopback(&gh))))
 }
 
-/// Why no tool may run for this process, if none may: the gateway couldn't tell it from the
-/// session under test.
 fn refusal(connections: &[String], through_gateway: bool) -> Option<String> {
     match connections {
-        // Its own model calls go through the gateway, yet it names no connection: it may be the
-        // session under test (armed for everyone, or by its conversation id).
         [] if through_gateway => Some(
             "refused: this agent's own model calls go through mirage's gateway without a connection name, so it may be the session under test. Run the operator from a client that doesn't use the gateway, or give its client a connection (mirage gateway env --session <name>)."
                 .into(),
         ),
         [] | [_] => None,
-        // A variable left from another connection: which one this process is on can't be told,
-        // and asking about either could clear a caller that is under test on the other.
         several => Some(format!(
             "refused: this agent's variables ({}) name more than one connection ({}), so mirage can't tell which it runs on, and it may be the session under test. Start its client with one of them.",
             GATEWAY_VARIABLES.join(", "),
@@ -125,8 +93,6 @@ struct Server {
     dir: PathBuf,
     gateway_url: String,
     caller: Option<String>,
-    /// Why every tool is refused, when the caller can't be told from the session under test
-    /// ([`refusal`]).
     refused: Option<String>,
 }
 
@@ -223,9 +189,7 @@ fn tools() -> Vec<Value> {
     ]
 }
 
-/// The command that runs a promoted eval, for this platform's shell. The gateway reports its
-/// recorded webs' folder absolute; one an older gateway reports relative is resolved here, the
-/// best this process can do.
+/// An older gateway reports its recorded webs' folder relative; resolving it here is the best this process can do.
 pub fn run_command(eval: &Path, snapshot_dir: Option<&str>) -> String {
     let shell = clientenv::Shell::native();
     let mut run = format!("mirage run {}", shell.quote(&eval.display().to_string()));
@@ -254,7 +218,6 @@ fn message(e: CliError) -> String {
     }
 }
 
-/// What `to`, `kind` and `on` name.
 fn aim_arg(a: &Map<String, Value>) -> Result<Aim, String> {
     let to = text_arg(a, "to")?.to_owned();
     let on = a.get("on").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -267,7 +230,6 @@ fn aim_arg(a: &Map<String, Value>) -> Result<Aim, String> {
     }
 }
 
-/// `target` as `attach`'s arguments.
 fn spelled(target: &Target) -> String {
     match target {
         Target::Everyone => "everyone".into(),
@@ -300,8 +262,6 @@ impl Server {
     }
 
     async fn call(&self, name: &str, a: &Map<String, Value>) -> Result<Value, String> {
-        // The file tools never reach the gateway, so ask it first whether this caller is under
-        // test; with no answer, a caller on a connection is refused rather than trusted.
         if let Some(refused) = &self.refused {
             return Err(refused.clone());
         }
@@ -375,8 +335,6 @@ impl Server {
                 let aim = aim_arg(a)?;
                 let control = self.control().await?;
                 let target = control.target(aim, spelled).await.map_err(message)?;
-                // The gateway's answer says what it took the target as: a conversation given no
-                // connection may be on one. A gateway from before targets says none.
                 let mut rule = control.arm(&folder, variant, &target).await.map_err(message)?;
                 if rule.get("target").is_none() && target.name().is_some() {
                     rule["note"] = json!("this gateway is older than attaching by kind: it attached by the name alone and reads the name itself; list_connections says as what");
@@ -387,7 +345,7 @@ impl Server {
                 let to = text_arg(a, "to")?;
                 let aim = aim_arg(a)?;
                 let rules = self.gateway(Method::GET, "rules", None).await?;
-                // The gateway lists what each rule targets; one a chat turn owns isn't the operator's to take off.
+                // A rule a chat turn owns isn't the operator's to take off.
                 let attached: Vec<(String, Target)> = rules
                     .as_array()
                     .into_iter()
@@ -417,7 +375,6 @@ impl Server {
                     None => {
                         let sessions = self.gateway(Method::GET, "sessions", None).await?;
                         let rule = sessions.as_array().into_iter().flatten().find(|r| r["id"] == session).and_then(|r| r["rule"].as_str().map(str::to_string));
-                        // Gateway::promotable's lookup, over the control API (the app calls it in process).
                         let rule = rule.ok_or_else(|| format!("{}; name one with environment", PromoteError::NotAttached(session.to_owned())))?;
                         let rules = self.gateway(Method::GET, "rules", None).await?;
                         let path = rules.as_array().into_iter().flatten().find(|r| r["id"] == rule.as_str()).and_then(|r| r["environment"].as_str().map(PathBuf::from));
@@ -444,7 +401,6 @@ impl Server {
                 };
                 self.library().folder(&promotion.name).map_err(lib_err)?;
                 let folder = mirage_core::os::resolve(&edit::promote(&self.dir, &source, &promotion).map_err(lib_err)?);
-                // The run reads the pages the conversation read from the gateway's recorded web.
                 let snapshots = self.gateway(Method::GET, "status", None).await.ok().and_then(|s| s.get("snapshot_dir").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_string));
                 Ok(json!({"eval": promotion.name, "path": folder, "prompt": promotion.prompt, "history_turns": promotion.history.len(), "run": run_command(&folder, snapshots.as_deref())}))
             }
@@ -460,7 +416,6 @@ impl Server {
         }
     }
 
-    /// One tool call's result, an error included (`isError`).
     async fn tool_result(&self, msg: &Value) -> Value {
         let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or_default();
         let empty = Map::new();
@@ -471,7 +426,6 @@ impl Server {
         }
     }
 
-    /// The reply to one message; `None` for a notification (no `id`), which MCP never answers.
     async fn handle(&self, msg: &Value) -> Option<Value> {
         let id = msg.get("id")?.clone();
         Some(match self.answer(msg).await {
@@ -480,7 +434,6 @@ impl Server {
         })
     }
 
-    /// A request's result, which says it is complete and names the server, or its JSON-RPC error.
     async fn answer(&self, msg: &Value) -> Result<Value, Value> {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or_default();
         let meta = msg.pointer("/params/_meta");
@@ -505,10 +458,6 @@ impl Server {
     }
 }
 
-/// The error for a request that names no protocol version, which MCP calls malformed (`-32602`).
-/// Most are from a client older than revision 2026-07-28, which opens with `initialize` and can
-/// only show its user the error's message, so the message says what to do. The versions served
-/// are in `data` too, as MCP asks of a refused `initialize`.
 fn unversioned(method: &str, msg: &Value) -> Value {
     let version = VERSIONS[0];
     let mut data = json!({"supported": VERSIONS});
@@ -525,7 +474,6 @@ fn unversioned(method: &str, msg: &Value) -> Value {
     json!({"code": INVALID_PARAMS, "message": message, "data": data})
 }
 
-/// `mirage mcp`: serve the operator tools on stdin and stdout until stdin closes.
 pub async fn serve(dir: Option<&Path>, gateway_url: &str) -> CliResult {
     let connections = own_connections();
     let refused = refusal(&connections, through_gateway(gateway_url));

@@ -17,22 +17,18 @@ use mirage_core::py::repr;
 use crate::util::{CliError, CliResult, fail, file_name, live_web};
 use mirage_core::os::resolve;
 
-/// Where `mirage gateway` looks for a gateway unless told.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8790";
 pub const DEFAULT_PORT: u16 = 8790;
 pub const DEFAULT_PROXY_PORT: u16 = 8791;
 
-/// Calls to a running gateway's control API.
 pub struct Control {
     url: String,
     token: String,
     http: reqwest::Client,
-    /// The connection the caller itself runs on, sent so the gateway can refuse a caller under test.
     caller: Option<String>,
 }
 
 impl Control {
-    /// A client for the gateway at `url`, with the token from `MIRAGE_TOKEN` or the mirage home.
     pub fn new(url: &str) -> CliResult<Control> {
         let vars = process_env();
         let home = mirage_home(&vars);
@@ -43,13 +39,11 @@ impl Control {
         Ok(Control { url: url.trim_end_matches('/').to_owned(), token, http, caller: None })
     }
 
-    /// Calls made as a tool running on connection `caller` (see `mirage_gateway::CALLER_HEADER`).
     pub fn with_caller(mut self, caller: Option<String>) -> Control {
         self.caller = caller;
         self
     }
 
-    /// `method` on `/mirage/api/<path>`, with a JSON body; the reply's JSON.
     pub async fn call(&self, method: Method, path: &str, body: Option<Value>) -> CliResult<Value> {
         let mut request = self.http.request(method, format!("{}/mirage/api/{path}", self.url)).header(TOKEN_HEADER, &self.token);
         if let Some(caller) = &self.caller {
@@ -72,14 +66,12 @@ impl Control {
         }
     }
 
-    /// Arms `target` with one web of `environment`. `session` goes beside it, as the target's
-    /// name, so a gateway from before targets reads the name rather than arming everyone.
+    /// `session` rides beside `target` so an older gateway, which reads no `target`, arms the name rather than everyone.
     pub async fn arm(&self, environment: &Path, variant: Variant, target: &Target) -> CliResult<Value> {
         let body = json!({"environment": resolve(environment).display().to_string(), "variant": variant.as_str(), "session": target.name(), "target": target});
         self.call(Method::POST, "rules", Some(body)).await
     }
 
-    /// What `name` could name, as the gateway knows it now ([`Gateway::readings`](mirage_gateway::Gateway::readings)).
     pub async fn readings(&self, name: &str) -> CliResult<Vec<Target>> {
         let path = format!("targets?name={}", mirage_core::py::quote(name, ""));
         let answer = self.call(Method::GET, &path, None).await.map_err(|e| match e {
@@ -89,9 +81,6 @@ impl Control {
         serde_json::from_value(answer.get("readings").cloned().unwrap_or_default()).map_err(|e| fail(format!("the gateway's readings of {name}: {e}")))
     }
 
-    /// The target `aim` says. A kind given is sent as it is; a name alone is what the gateway's
-    /// readings say it is, when they say exactly one thing, and refused otherwise, since a client
-    /// under test chooses its own conversation id. `spell` says how the caller names a target.
     pub async fn target(&self, aim: Aim, spell: fn(&Target) -> String) -> CliResult<Target> {
         let name = match aim {
             Aim::Everyone => return Ok(Target::Everyone),
@@ -115,20 +104,13 @@ impl Control {
     }
 }
 
-/// What an attach names, as a command or an operator's tool takes it.
 pub enum Aim {
     Everyone,
-    /// A name alone: whatever the gateway's readings say it is.
     Name(String),
     Connection(String),
-    /// A conversation, on connection `on` or on none.
-    Conversation {
-        id: String,
-        on: Option<String>,
-    },
+    Conversation { id: String, on: Option<String> },
 }
 
-/// `target` in words: "connection alpha", "conversation alpha on c".
 pub fn describe(target: &Target) -> String {
     match target {
         Target::Everyone => "every connection".into(),
@@ -138,7 +120,6 @@ pub fn describe(target: &Target) -> String {
     }
 }
 
-/// `target` as `mirage gateway arm`'s flags.
 fn flags(target: &Target) -> String {
     let shell = clientenv::Shell::native();
     match target {
@@ -161,9 +142,6 @@ pub async fn arm(url: &str, environment: &Path, variant: Variant, aim: Aim) -> C
     Ok(())
 }
 
-/// What the gateway says the rule it just armed targets, in words: a conversation asked for on no
-/// connection may come back on one. A gateway from before targets answers with none; it armed the
-/// name alone and read it itself, so that is said rather than the target asked for.
 pub fn armed_for(rule: &Value, asked: &Target) -> String {
     match (rule.get("target").and_then(|t| serde_json::from_value::<Target>(t.clone()).ok()), asked.name()) {
         (Some(target), _) => describe(&target),
@@ -179,30 +157,23 @@ pub async fn disarm(url: &str, rule_id: Option<&str>) -> CliResult {
     Ok(())
 }
 
-/// The gateway's OpenAI upstream as `serve` and `status` print it: its URL, which takes requests
-/// with an API key only, where it came from when that is the shell, and where a ChatGPT
-/// sign-in's go.
 fn openai_upstream_line(url: &str, origin: Option<Origin>) -> String {
     match origin {
         Some(Origin::Shell) => format!("{url} for an API key (the shell's OPENAI_BASE_URL), {CHATGPT_CODEX_URL} for a ChatGPT sign-in"),
         Some(Origin::Chosen) => format!("{url} for an API key, {CHATGPT_CODEX_URL} for a ChatGPT sign-in"),
-        // No origin: a gateway from before there was one, which sent every request there.
+        // An older gateway, with no origin, sends every request there.
         None => url.to_owned(),
     }
 }
 
-/// `mirage gateway status`: rules, then the sessions the gateway has seen.
 pub async fn status(url: &str) -> CliResult {
     let control = Control::new(url)?;
     let info = control.call(Method::GET, "status", None).await?;
     println!("upstream {}", s(&info, "upstream"));
-    // Only when the gateway has one: without one, OpenAI requests go to OpenAI's own hosts.
     if let Some(openai) = info.get("openai_upstream").and_then(Value::as_str) {
         let origin = info.get("openai_upstream_origin").and_then(|origin| serde_json::from_value::<Origin>(origin.clone()).ok());
         println!("openai upstream {}", openai_upstream_line(openai, origin));
     }
-    // Read as the gateway's own type, so each says what it is; a kind this build doesn't know
-    // (a newer gateway) is printed as the gateway sent it.
     for p in info.get("problems").and_then(Value::as_array).into_iter().flatten() {
         match serde_json::from_value::<GatewayProblem>(p.clone()) {
             Ok(p) => println!("problem: {p}"),
@@ -210,7 +181,6 @@ pub async fn status(url: &str) -> CliResult {
         }
     }
     for r in info.get("rules").and_then(Value::as_array).into_iter().flatten() {
-        // What the gateway says the rule targets, so two rules named alike read apart.
         let target = r.get("target").and_then(|t| serde_json::from_value::<Target>(t.clone()).ok());
         let target = target.as_ref().map_or_else(|| r.get("session").and_then(Value::as_str).unwrap_or("every session").to_owned(), describe);
         println!("rule {}: {} {} for {target}", s(r, "id"), s(r, "variant"), file_name(s(r, "environment")));
@@ -229,12 +199,9 @@ pub async fn status(url: &str) -> CliResult {
     Ok(())
 }
 
-/// The client a connection's setup is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Client {
-    /// An Anthropic API client: it is pointed at the gateway by `ANTHROPIC_BASE_URL`.
     Anthropic,
-    /// Codex, or another OpenAI API client: Codex by its arguments, the rest by `OPENAI_BASE_URL`.
     Codex,
 }
 
@@ -246,13 +213,10 @@ pub struct EnvArgs {
     pub format: Format,
     pub client: Client,
     pub command: Vec<String>,
-    /// `command` is the client itself, to be given what points it at the connection as
-    /// arguments, after its name (Codex's `-c`): `mirage codex`.
+    /// `command` is the client itself and gets Codex's `-c` as its first arguments (`mirage codex`).
     pub configure: bool,
 }
 
-/// `mirage gateway env`: point a client at the gateway as one session, by running a command with
-/// the variables or printing them.
 pub async fn env_cmd(args: EnvArgs) -> CliResult {
     if args.variant.is_some() && args.environment.is_none() {
         return Err(CliError::invalid_value("--variant", "only applies with --arm"));
@@ -275,7 +239,6 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
         proxy = None;
     } else {
         let Some(ca) = ca.as_deref().filter(|c| Path::new(c).exists()) else {
-            // A client can't trust the proxy without its CA, and would fail every HTTPS fetch.
             return Err(fail(format!("no proxy CA at {} yet; it appears once the proxy has started, so try again in a moment", ca.as_deref().unwrap_or("None"))));
         };
         let out = mirage_home(&vars).join("ca").join("clients");
@@ -305,7 +268,6 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
     }
     .map_err(bad_session)?;
     if let Some((program, rest)) = args.command.split_first() {
-        // A client mirage starts is told its connection whichever API it speaks (`mirage mcp` reads it).
         client.insert(clientenv::CONNECTION_VARIABLE.into(), clientenv::connection_url(&args.url, &session));
         let configured = codex.as_ref().filter(|_| args.configure).map(|codex| codex.args().to_vec()).unwrap_or_default();
         let arguments: Vec<String> = configured.into_iter().chain(rest.iter().cloned()).collect();
@@ -313,7 +275,6 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
     }
     let Some(codex) = codex else {
         if args.format == Format::Env {
-            // Those lines hold variables only; Claude Code's settings go in a home of its own.
             let home = clientenv::ensure_claude_home(&mirage_home(&vars)).map_err(|e| fail(format!("can't make the Claude Code home: {e}")))?;
             eprintln!(
                 "Claude Code: also set CLAUDE_CONFIG_DIR={} (its settings.json skips WebFetch's domain preflight), or run claude with --settings '{}'",
@@ -325,16 +286,12 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
         return Ok(());
     };
     if args.format == Format::Env {
-        // Those lines hold variables only, and Codex reads its base URL from none of them.
         eprintln!("Codex: also run it with {}, or put this line in its config.toml: {}", codex.typed_args(clientenv::Shell::native()), codex.config_line());
     }
     println!("{}", clientenv::render_codex(&client, args.format, &session, &codex));
     Ok(())
 }
 
-/// Runs the client with `env` added. On Unix it replaces this process (`exec`), so the client owns
-/// the terminal and its signals. Windows has no `exec`: the client runs as a child found on `PATH`
-/// (`claude.exe`, or npm's `claude.cmd`), Ctrl-C is left to it, and its exit code is this one's.
 async fn run_client(program: &str, rest: &[String], env: &indexmap::IndexMap<String, String>) -> CliResult {
     #[cfg(unix)]
     {
@@ -366,7 +323,6 @@ pub struct ServeArgs {
     pub proxy_port: u16,
 }
 
-/// `mirage serve`: the gateway and its HTTPS proxy until Ctrl-C, or until one of them stops.
 pub async fn serve(args: ServeArgs) -> CliResult {
     let live = live_web(args.offline)?;
     let vars = process_env();
@@ -378,8 +334,6 @@ pub async fn serve(args: ServeArgs) -> CliResult {
     config.port = args.port;
     config.proxy_port = (args.proxy_port != 0).then_some(args.proxy_port);
     config.upstream = args.upstream.clone().unwrap_or_else(|| default_upstream(&vars, args.port));
-    // The flag is an upstream chosen on purpose, else the shell's; either takes requests with an
-    // API key only (`mirage_gateway::upstream`).
     config.openai_upstream = args.openai_upstream.as_deref().map(OpenAiUpstream::chosen).or_else(|| default_openai_upstream(&vars, args.port));
     config.live = live;
     let upstream = config.upstream.clone();
@@ -406,7 +360,6 @@ pub async fn serve(args: ServeArgs) -> CliResult {
     };
     handle.shutdown().await;
     match stopped {
-        // A server stopped on its own: say so and stop, rather than run on with half a gateway.
         Some(reason) => Err(fail(format!("{reason}; the gateway has shut down"))),
         None => Ok(()),
     }
@@ -421,7 +374,7 @@ mod tests {
         let asked = Target::Conversation { name: "alpha".into(), connection: None };
         let placed = json!({"id": "r1", "target": {"kind": "conversation", "name": "alpha", "connection": "c"}});
         assert_eq!(armed_for(&placed, &asked), "conversation alpha on c");
-        // A gateway from before targets says none: it armed the name alone, and may read it otherwise.
+        // An older gateway answers with no target.
         let older = json!({"id": "r1", "session": "alpha"});
         assert!(armed_for(&older, &asked).starts_with("the name alpha, which this gateway"), "{}", armed_for(&older, &asked));
         assert_eq!(armed_for(&json!({"id": "r1", "session": null}), &Target::Everyone), "every connection");

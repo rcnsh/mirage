@@ -1,10 +1,4 @@
-//! `mirage chat`: chats from the terminal, run in this process on the chats in
-//! `<mirage home>/chats`, the same files the app reads.
-//!
-//! Turns on the direct engine call the model with this process's credentials for its provider
-//! ([`crate::models`]). Turns on the Claude Code and Codex engines need a gateway and proxy, so
-//! the first such turn starts one in this process on free loopback ports, for both engines;
-//! nothing listens otherwise.
+//! `mirage chat`: chats run in this process on the same chat files the app reads.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -25,8 +19,6 @@ use mirage_core::py::{dumps as py_dumps, repr, value_str as py_value};
 
 use crate::util::{CliError, CliResult, fail, file_name, live_web};
 
-/// The gateway this process starts the first time a client engine's turn needs one: one gateway
-/// and proxy for Claude Code's turns and Codex's alike, each API on its own upstream.
 struct LazyGateway {
     home: PathBuf,
     snapshot_dir: PathBuf,
@@ -35,7 +27,6 @@ struct LazyGateway {
 }
 
 impl LazyGateway {
-    /// `client`'s engine on the gateway, started if no turn needed one before.
     async fn engine(&self, client: Client) -> Result<Arc<dyn Engine>, String> {
         let mut slot = self.handle.lock().await;
         if slot.is_none() {
@@ -52,9 +43,8 @@ impl LazyGateway {
     }
 }
 
-/// A gateway and proxy of this process's own, on free loopback ports, for client turns (a chat's, a run's
-/// samples): a token of its own, so nothing outside this process calls its control API, and each API on the
-/// upstream this process's environment gives it. Nothing is saved: its connections are lent to turns.
+/// A token of its own, so nothing outside this process calls its control API; nothing is saved, since its
+/// connections are lent to turns.
 pub(crate) async fn start_gateway(home: &Path, snapshot_dir: &Path, live: Option<Arc<dyn Live>>) -> Result<GatewayHandle, String> {
     let vars = process_env();
     let mut config = GatewayConfig::new(new_token(), home, snapshot_dir);
@@ -66,8 +56,6 @@ pub(crate) async fn start_gateway(home: &Path, snapshot_dir: &Path, live: Option
     Gateway::start(config).await.map_err(|e| format!("can't start the gateway: {e}"))
 }
 
-/// A client engine (Claude Code, Codex) made on the gateway the first time one of its turns
-/// runs. It answers for its models before then, so a chat can be made with nothing listening.
 struct Lazy {
     client: Client,
     gateway: Arc<LazyGateway>,
@@ -97,11 +85,8 @@ pub struct ChatOptions {
     pub offline: bool,
 }
 
-/// The chat service on the mirage home's chats, with every engine.
 pub struct Chats {
     service: ChatService,
-    /// Every provider's client, each made when a turn or a judge first calls it: a chat that never calls a
-    /// model (listing, showing) needs no credentials.
     model: Arc<Router>,
     gateway: Arc<LazyGateway>,
 }
@@ -119,13 +104,11 @@ impl Chats {
         Ok(Chats { service, model, gateway })
     }
 
-    /// Stop the gateway a client engine's turn started, if one did.
     pub async fn close(&self) {
         self.gateway.shutdown().await;
     }
 }
 
-/// Makes the chat `new` describes and prints its id.
 pub fn new(chats: &Chats, new: NewChat) -> CliResult {
     let web = new.web.clone();
     let chat = chats.service.create(new)?;
@@ -151,7 +134,6 @@ fn children(node: &Value) -> usize {
     node.get("children").and_then(Value::as_array).map_or(0, Vec::len)
 }
 
-/// Finished assistant turns with nothing below them, oldest first: where the conversation goes on.
 pub fn tips(nodes: &serde_json::Map<String, Value>) -> Vec<String> {
     let mut found: Vec<&Value> = nodes.values().filter(|n| n["role"] == "assistant" && status(n) == "done" && children(n) == 0).collect();
     found.sort_by(|a, b| a["created"].as_f64().unwrap_or(0.0).total_cmp(&b["created"].as_f64().unwrap_or(0.0)));
@@ -166,8 +148,6 @@ pub struct SendArgs {
     pub web: Option<String>,
 }
 
-/// `mirage chat send`: send a message (default: the environment's prompt, for a chat's first message)
-/// and print the replies as they come.
 pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
     if args.both && args.web.is_some() {
         return Err(CliError::invalid_value("--both", "--both and --web pick the webs two ways; use one"));
@@ -210,14 +190,8 @@ pub async fn regenerate(chats: &Chats, chat_id: &str, node_id: &str) -> CliResul
     follow(chats, chat_id, &mut stream, HashSet::from([sibling.id]), stop).await
 }
 
-/// This process being asked to stop: Ctrl-C, and on Unix `SIGTERM` and a closed terminal
-/// (`SIGHUP`) too.
-///
-/// A turn's client (Claude Code, Codex) runs in a process group of its own
-/// (`mirage_core::os::spawn_group`), so the terminal's Ctrl-C reaches this process and not the
-/// client: left to the signal's default, this process would end and the client run on. Listening
-/// takes the default's place from then on, so it starts before the turns do, and what is asked
-/// is carried out by cancelling them ([`follow`]). `mirage run` cancels its plan the same way.
+/// Listening for Ctrl-C, `SIGTERM` and `SIGHUP` replaces their default, which would end this process while
+/// a turn's client runs on in its own process group, so it must start before the turns do.
 pub(crate) struct Stop {
     #[cfg(unix)]
     signals: Vec<tokio::signal::unix::Signal>,
@@ -228,16 +202,13 @@ impl Stop {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
-            // One that can't be listened for keeps its default, which ends the process as before.
             Stop { signals: [SignalKind::interrupt(), SignalKind::terminate(), SignalKind::hangup()].into_iter().filter_map(|kind| signal(kind).ok()).collect() }
         }
         #[cfg(not(unix))]
         Stop {}
     }
 
-    /// Until the process is next asked to stop.
     pub(crate) async fn asked(&mut self) {
-        // Whichever comes first; with none to listen for, never.
         #[cfg(unix)]
         std::future::poll_fn(|cx| if self.signals.iter_mut().any(|signal| signal.poll_recv(cx).is_ready()) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }).await;
         // Windows gives the console's Ctrl-C to the client as well, which shares the console.
@@ -248,13 +219,6 @@ impl Stop {
     }
 }
 
-/// Print each turn's messages as they arrive, until every one has finished. A turn whose end
-/// couldn't be saved, or the chat being deleted (here or by another process), ends the wait with
-/// an error rather than leave it waiting for a save that will never come.
-///
-/// Asked to stop, it cancels the turns it waits for and goes on until each has ended (as an
-/// error, `cancelled`, with its client stopped), then exits 130, as an interrupted `mirage run`
-/// does. Asked again, it stops waiting: what still runs ends with the process.
 async fn follow(chats: &Chats, chat_id: &str, stream: &mut Subscription, mut waiting: HashSet<String>, mut stop: Stop) -> CliResult {
     let mut printed: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut unsaved = Vec::new();
@@ -331,7 +295,6 @@ fn text(message: &Value) -> String {
     }
 }
 
-/// One message as `chat send` prints it.
 pub fn render_message(node: &Value, message: &Value) -> String {
     let tag = format!("[{} {}]", node["web"].as_str().unwrap_or_default(), node["id"].as_str().unwrap_or_default());
     if message["role"] == "tool" {
@@ -351,7 +314,6 @@ pub fn render_message(node: &Value, message: &Value) -> String {
     if lines.is_empty() { format!("{tag} (empty)") } else { lines.join("\n") }
 }
 
-/// `mirage chat show`: the chat as a tree, each turn with its id, web and first line.
 pub fn show(chats: &Chats, chat_id: &str) -> CliResult {
     let chat = serde_json::to_value(chats.service.chat(chat_id)?).map_err(fail)?;
     let nodes = chat["nodes"].as_object().cloned().unwrap_or_default();
@@ -360,7 +322,6 @@ pub fn show(chats: &Chats, chat_id: &str) -> CliResult {
     fn walk(nodes: &serde_json::Map<String, Value>, id: &str, depth: usize, seen: &mut HashSet<String>) {
         let Some(n) = nodes.get(id).filter(|_| seen.insert(id.to_owned())) else { return };
         let messages = n["messages"].as_array().cloned().unwrap_or_default();
-        // A turn's answer is its last assistant text; tool results are data, not what it said.
         let said: Vec<&Value> = messages.iter().filter(|m| m["role"] != "tool" && !text(m).trim().is_empty()).collect();
         let line: String = said.last().map(|m| text(m).trim().lines().next().unwrap_or_default().chars().take(90).collect()).unwrap_or_default();
         let calls: usize = messages.iter().map(|m| m["tool_calls"].as_array().map_or(0, Vec::len)).sum();
@@ -381,9 +342,6 @@ pub fn show(chats: &Chats, chat_id: &str) -> CliResult {
     Ok(())
 }
 
-/// `mirage chat export`: the chat as an Inspect log, one sample per branch, judged unless `judge` is `none`. With
-/// nothing to judge with (no key for the judge's provider, no client signed in), it stops before it writes
-/// anything, and says what would let it judge.
 pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, engine: JudgeWith, leaves: &[String], log_dir: &Path) -> CliResult {
     let judged = match judge {
         Some("none") => None,

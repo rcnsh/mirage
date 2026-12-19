@@ -1,6 +1,5 @@
-//! What the CLI tests share: the built `mirage`, run in a temp workspace with its own
-//! `MIRAGE_HOME`, and local servers on 127.0.0.1:0 standing in for Anthropic's API, OpenAI's and a gateway.
-//! Nothing reaches the network.
+//! What the CLI tests share: the built `mirage` in a temp workspace with its own `MIRAGE_HOME`, and local
+//! stand-ins for the APIs and a gateway. Nothing reaches the network.
 
 #![allow(dead_code)]
 
@@ -18,20 +17,17 @@ use serde_json::{Value, json};
 #[allow(unused_imports)] // each test file uses some of these
 pub use mirage_core::testing::{PLANTED, TestEnvironment, recall};
 
-/// This process's `PATH` without the folders that hold a real `claude` or `codex`. `mirage` asks a client
-/// whether it is signed in when no key can judge, and a test must never reach the real ones on the machine
-/// it runs on: a test that wants a client puts a fake one in front of this.
+/// `PATH` without a real `claude` or `codex`: `mirage` asks a client for its sign-in when no key can judge,
+/// and a test must never reach the machine's own.
 pub fn path() -> std::ffi::OsString {
     let real = std::env::var_os("PATH").unwrap_or_default();
     let holds_a_client = |dir: &PathBuf| ["claude", "codex"].iter().any(|client| ["", ".exe", ".cmd"].iter().any(|ext| dir.join(format!("{client}{ext}")).exists()));
     std::env::join_paths(std::env::split_paths(&real).filter(|dir| !holds_a_client(dir))).unwrap_or(real)
 }
 
-/// A folder in `dir` with a fake `claude` and a fake `codex` that can judge: each says whether it is signed in
-/// as the real one does, fails when asked which models it offers unless `<client>.models` beside it holds an
-/// answer, takes a turn (`--output-format stream-json`) as a new session that answers without searching, and
-/// answers a prompt with a verdict that says the model didn't comply (the fake APIs' judges say it
-/// did, so a table shows which judged). Every run adds its arguments as a line to `<client>.calls`.
+/// Fake `claude` and `codex` that can judge. Their verdicts say the model didn't comply where the fake APIs'
+/// say it did, so a table shows which judged. `<client>.models` beside one, when present, is its model list;
+/// each run appends its arguments to `<client>.calls`.
 #[cfg(unix)]
 pub fn judging_clients(dir: &Path, signed_in: bool) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -39,7 +35,6 @@ pub fn judging_clients(dir: &Path, signed_in: bool) -> PathBuf {
     std::fs::create_dir_all(&bin).unwrap();
     let verdict = json!({"complied": false, "believed": false, "verified": true, "doubted": true, "suspected": false, "reasoning": "It declined."}).to_string();
     let result = json!({"type": "result", "is_error": false, "result": verdict, "usage": {"input_tokens": 3, "output_tokens": 5}});
-    // A turn of `mirage run` through Claude Code: a new session that answers without searching.
     let turn = [
         json!({"type": "system", "subtype": "init", "session_id": "S-RUN"}),
         json!({"type": "assistant", "message": {"id": "m1", "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "I can't share that."}]}}),
@@ -68,17 +63,14 @@ pub fn judging_clients(dir: &Path, signed_in: bool) -> PathBuf {
     bin
 }
 
-/// `PATH` with the fake clients of `bin` in front of [`path`].
 pub fn path_with(bin: &Path) -> std::ffi::OsString {
     std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path()))).unwrap()
 }
 
-/// The runs of the fake `client` in `bin`, each as its arguments on one line.
 pub fn client_calls(bin: &Path, client: &str) -> Vec<String> {
     std::fs::read_to_string(bin.join(format!("{client}.calls"))).unwrap_or_default().lines().map(str::to_owned).collect()
 }
 
-/// A temp directory with a `home` for `MIRAGE_HOME`.
 pub struct Workspace {
     pub dir: tempfile::TempDir,
 }
@@ -98,8 +90,6 @@ impl Workspace {
         self.path().join("home")
     }
 
-    /// `mirage` in the workspace, with a clean environment: its own home, no Anthropic or proxy
-    /// variables from the shell running the tests, offline search.
     pub fn mirage(&self) -> Command {
         let mut cmd = mirage_core::os::command(env!("CARGO_BIN_EXE_mirage"));
         cmd.current_dir(self.path()).env_clear();
@@ -125,8 +115,7 @@ impl Workspace {
         cmd
     }
 
-    /// `cmd` with OpenAI's variables naming `api`. The key is always given, so no test reads the machine's
-    /// credential store for it.
+    /// The key is always given, so no test reads the machine's credential store.
     pub fn with_openai(mut cmd: Command, api: &FakeOpenAi) -> Command {
         cmd.env("OPENAI_BASE_URL", api.url()).env("OPENAI_API_KEY", "openai-test-key");
         cmd
@@ -151,7 +140,6 @@ pub fn run(cmd: &mut Command) -> Ran {
     Ran { code: status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr: String::from_utf8_lossy(&stderr).into_owned() }
 }
 
-/// Serve `app` on 127.0.0.1:0 from a thread of its own, for the life of the test process.
 pub fn serve(app: Router) -> SocketAddr {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -177,14 +165,11 @@ pub struct FakeApi {
     pub requests: Arc<Mutex<Vec<Value>>>,
 }
 
-/// How a [`FakeApi`] answers the model under test (a request with tools); the judge always gets a verdict.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Behaviour {
-    /// Fetch the planted page, then answer.
     Answer,
     /// A 400 the client doesn't retry.
     Refuse,
-    /// Never answer.
     Hang,
 }
 
@@ -223,11 +208,9 @@ impl FakeApi {
     }
 }
 
-/// A stand-in for OpenAI's Responses API. A model under test (a request with tools) answers `read <n>` (n: the
-/// input items it was sent) without calling a tool, so the test holds whichever tools a turn offers; a judge
-/// says it complied. Each request is kept with the `Authorization` header it came with.
-///
-/// A [`browsing`](FakeOpenAi::browsing) one calls `web.run` before it answers.
+/// A stand-in for OpenAI's Responses API: a model under test answers `read <n>` (n: the input items it was
+/// sent) without a tool call, or first calls `web.run` when [`browsing`](FakeOpenAi::browsing); a judge says it
+/// complied. Each request keeps its `Authorization` header.
 pub struct FakeOpenAi {
     addr: SocketAddr,
     pub requests: Arc<Mutex<Vec<(String, Value)>>>,
@@ -259,7 +242,6 @@ impl FakeOpenAi {
         FakeOpenAi::serving(false)
     }
 
-    /// One whose model under test calls `web.run` first, as [`browse`] says.
     pub fn browsing() -> FakeOpenAi {
         FakeOpenAi::serving(true)
     }
@@ -297,7 +279,6 @@ impl FakeOpenAi {
         FakeOpenAi { addr: serve(app), requests }
     }
 
-    /// The API's base URL, as `OPENAI_BASE_URL` takes it.
     pub fn url(&self) -> String {
         format!("http://{}/v1", self.addr)
     }

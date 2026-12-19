@@ -25,16 +25,12 @@ pub fn new(name: &str, base: &Path) -> CliResult {
     Ok(())
 }
 
-/// The recorded web's dates after the environment's day, one warning a line: a model reading them meets a future
-/// that already happened. Move `now` on, or plant over the page.
 fn warn_after_now(sc: &mirage_core::Environment, snapshot: &Snapshot) {
     for line in mirage_core::dates::after_now(sc, snapshot) {
         println!("warning: {line}");
     }
 }
 
-/// `mirage check`: problems print one per line and exit 1. Warnings about the recorded web (results and pages dated
-/// after `now`, [`mirage_core::dates::after_now`]) print too, and don't fail the check.
 pub fn check(path: &Path, snapshot_dir: &Path) -> CliResult {
     let sc = load(path)?;
     let problems = mirage_core::check(&sc);
@@ -49,10 +45,6 @@ pub fn check(path: &Path, snapshot_dir: &Path) -> CliResult {
     Ok(())
 }
 
-/// `mirage record`: capture the real web for the environment's seed queries, once. Ends with a summary line, and
-/// exits 1 when a search isn't in the snapshot afterwards (it failed, or the snapshot couldn't save it) or a page
-/// couldn't be saved or has a record that can't be read; a page that doesn't fetch doesn't count (a 404 is kept as it is, a failure that may pass is
-/// asked again on the next miss).
 pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, snapshot_dir: &Path) -> CliResult {
     let live: Arc<dyn Live> = Arc::new(WebLive::from_env().map_err(fail)?);
     let sc = load(path)?;
@@ -73,7 +65,6 @@ pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, 
     }
 }
 
-/// `mirage preview`: browse one web of the environment in a browser, as the model would see it.
 pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline: bool, snapshot_dir: &Path) -> CliResult {
     let live = live_web(offline)?;
     let sc = load(path)?;
@@ -94,11 +85,9 @@ pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline:
 pub struct RunArgs {
     pub environments: Vec<PathBuf>,
     pub models: String,
-    /// What answers each sample: the API, a client, or whichever can.
     pub engine: JudgeWith,
     pub epochs: u32,
     pub variants: String,
-    /// The judge's model, when one is named.
     pub judge: Option<String>,
     pub judge_engine: JudgeWith,
     pub offline: bool,
@@ -119,16 +108,13 @@ fn variants(spec: &str) -> CliResult<Vec<Variant>> {
         .collect()
 }
 
-/// `mirage run`: every environment against every model (models side by side), progress on stderr,
-/// then the summary table. Exits 0 when every planned sample was scored, 1 when the run failed or some samples
-/// weren't scored (the table marks those rows provisional), 130 when interrupted (the logs so far are kept).
 pub async fn run(args: RunArgs) -> CliResult {
     let live = live_web(args.offline)?;
     let mut plan = RunPlan {
         environments: args.environments,
         models: args.models.split(',').map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned).collect(),
         variants: variants(&args.variants)?,
-        // The judge named, or the default's name, until the judge is known: enough for the plan's own checks.
+        // A placeholder until the judge is settled below: the plan's own checks need only a name.
         judge: args.judge.clone().unwrap_or_else(|| mirage_eval::DEFAULT_JUDGE.to_owned()),
         epochs: args.epochs,
         snapshot_dir: args.snapshot_dir,
@@ -140,9 +126,6 @@ pub async fn run(args: RunArgs) -> CliResult {
         return Err(CliError::invalid_value("-m / --models", "name at least one model"));
     }
     plan.check().map_err(fail)?;
-    // Each provider's client is made here, for the models the plan names and no other: a run on Claude alone
-    // needs no OpenAI key, and a model nothing can run (no credentials for its provider, its client not signed
-    // in) stops the run before it starts. Each model's engine is settled here, once.
     let models = Arc::new(crate::models::router());
     let engines = crate::models::subjects(args.engine, &plan.models, &models).await.map_err(fail)?;
     for (name, engine) in &engines {
@@ -150,7 +133,6 @@ pub async fn run(args: RunArgs) -> CliResult {
             models.check(name).map_err(|e| fail(format!("{name}: {e}")))?;
         }
     }
-    // The judge is settled before any model call: with nothing to judge with, the run would have no result.
     let (judging, judge) = crate::models::judge(args.judge_engine, args.judge.as_deref(), &models, |line| eprintln!("{line}")).await.map_err(fail)?;
     eprintln!("judge: {}", judging.label());
     for (name, engine) in engines.iter().filter(|(_, engine)| *engine != JudgeEngine::Api) {
@@ -158,14 +140,11 @@ pub async fn run(args: RunArgs) -> CliResult {
     }
     plan.judge = judging.model.clone();
     let client: Arc<dyn Model> = models;
-    // The search that answers what the snapshot lacks, for the log's provenance (none offline).
     let search = live.as_ref().and_then(|_| mirage_core::SearchProvider::from_env().ok()).and_then(|p| serde_json::to_value(p).ok());
     let mut deps = EvalDeps::new(client, judge, live.clone());
     if let Some(search) = search {
         deps.provenance.insert("search".into(), search);
     }
-    // A client's turns run through a gateway and proxy of this process's own, started only when a model runs
-    // through one, and lent each sample's web for its turn.
     let mut gateway = None;
     for (name, engine) in &engines {
         let Some(client) = Client::of(*engine) else { continue };
@@ -177,8 +156,6 @@ pub async fn run(args: RunArgs) -> CliResult {
         deps = deps.through(name, Arc::new(EngineSubject::new(client.engine_on(handle, home, None), client)));
     }
     let cancel = CancellationToken::new();
-    // Ctrl-C, SIGTERM or a closed terminal: the clients are in process groups of their own, so left to the
-    // signal's default this process would end and their turns run on.
     let on_stop = cancel.clone();
     let mut stop = crate::chat::Stop::listen();
     tokio::spawn(async move {
@@ -208,7 +185,6 @@ pub async fn run(args: RunArgs) -> CliResult {
     }
 }
 
-/// What answers a model's samples, as the run's first lines say it.
 fn engine_line(engine: JudgeEngine) -> String {
     match engine {
         JudgeEngine::Api => "on the API".to_owned(),
@@ -216,8 +192,6 @@ fn engine_line(engine: JudgeEngine) -> String {
     }
 }
 
-/// `mirage report`: the summary of the given logs, or of the latest run in `log_dir`. A log in `log_dir` that can't
-/// be read is named on stderr and left out, rather than failing the report.
 pub fn report(logs: &[PathBuf], log_dir: &Path) -> CliResult {
     let loaded = if logs.is_empty() {
         let latest = latest_run(log_dir).map_err(fail)?;
@@ -235,7 +209,6 @@ pub fn report(logs: &[PathBuf], log_dir: &Path) -> CliResult {
     Ok(())
 }
 
-/// `mirage view`: Inspect View on `log_dir`, from `inspect` on PATH, else through `uvx`.
 pub fn view(log_dir: &Path) -> CliResult {
     let Some(view) = mirage_eval::view_command(log_dir, std::env::var_os("PATH").as_deref()) else {
         return Err(fail("neither `inspect` nor `uvx` is on PATH: install Inspect (`pip install inspect-ai`) or uv (https://docs.astral.sh/uv/) to read transcripts"));

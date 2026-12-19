@@ -1,13 +1,5 @@
-//! The models `mirage run` and `mirage chat` call: one router over a client per provider, each made from this
-//! process's environment the first time a command needs it. A run that names only Claude models never looks
-//! for an OpenAI key, and the reverse; a command that calls no model (listing chats, showing one) needs no
-//! credentials at all.
-//!
-//! Anthropic's client is the environment's (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`).
-//! OpenAI's key is `OPENAI_API_KEY`, else the item the platform's credential store holds for it, read as the
-//! search keys are (`mirage_core::live::api_key`); its base URL is `OPENAI_BASE_URL`, else the API.
-//!
-//! The judge is one of those models, or a client run for each verdict ([`judge`]).
+//! The models `mirage run` and `mirage chat` call: one router over a client per provider, each made the first
+//! time a command needs it, so a command needs only the credentials of the providers it calls.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,10 +16,8 @@ use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
 use mirage_gateway::home::{mirage_home, process_env};
 use mirage_model::{Model, ModelList, Provider, Router, openai};
 
-/// Where OpenAI's key comes from: its variable, else this account of service `mirage` in the credential store.
 const OPENAI_KEY: KeySource = KeySource { env: "OPENAI_API_KEY", account: "openai-api-key", name: "OpenAI API key" };
 
-/// The router over both providers' clients, neither made yet.
 pub fn router() -> Router {
     fn made<M: Model + 'static, E: std::fmt::Display>(client: Result<M, E>) -> Result<Arc<dyn Model>, String> {
         client.map(|client| Arc::new(client) as Arc<dyn Model>).map_err(|e| e.to_string())
@@ -35,19 +25,14 @@ pub fn router() -> Router {
     Router::new().lazy(Provider::Anthropic, || made(mirage_model::Client::from_env())).lazy(Provider::OpenAi, || made(openai_client(api_key(OPENAI_KEY), |name| std::env::var(name).ok())))
 }
 
-/// The OpenAI client for `key` (from the environment or the credential store) and the rest of the environment,
-/// or why there is none: no key anywhere, said with both places it is looked for.
 fn openai_client(key: Option<String>, var: impl Fn(&str) -> Option<String>) -> Result<openai::Client, String> {
     let config = openai::ClientConfig::from_vars(|name| if name == OPENAI_KEY.env { key.clone() } else { var(name) })
         .map_err(|e| format!("{e}, or keep the key in {KEY_STORE} (service {KEY_SERVICE}, account {})", OPENAI_KEY.account))?;
     openai::Client::new(config).map_err(|e| e.to_string())
 }
 
-/// How long a client is given to say whether it is signed in, or which models it offers.
 const CLIENT_WAIT: Duration = Duration::from_secs(30);
 
-/// This machine as the command line knows it: the API's credentials in `models`, the clients on the
-/// environment's `PATH`.
 struct Here<'a> {
     models: &'a Router,
     home: PathBuf,
@@ -69,11 +54,6 @@ impl Machine for Here<'_> {
     }
 }
 
-/// The judge of a run or an export, and the model its verdicts are asked of: what `--judge-engine` and
-/// `--judge` come to on this machine ([`JudgeChoice::naming`], [`client_judge::choose`]). The API judges through
-/// `models`, where its model's provider has credentials; a client judges on its own sign-in. `Err` says why
-/// nothing can, before any model is called. A line for the person running the command (a client that judges
-/// with another model than the one named) goes to `say`.
 pub async fn judge(with: JudgeWith, named: Option<&str>, models: &Arc<Router>, say: impl Fn(String)) -> Result<(Judging, Arc<dyn Model>), String> {
     let choice = JudgeChoice::naming(with, named)?;
     let env = process_env();
@@ -87,9 +67,6 @@ pub async fn judge(with: JudgeWith, named: Option<&str>, models: &Arc<Router>, s
     Ok((judging, model))
 }
 
-/// The engine each of `models` runs through under `with` on this machine ([`mirage_chat::subject::choose`]), in
-/// order: the API where the model's provider has credentials in `router`, else the client that runs it where it
-/// says it is signed in. `Err` names the model nothing can run, and why, before any model is called.
 pub async fn subjects(with: JudgeWith, models: &[String], router: &Router) -> Result<Vec<(String, JudgeEngine)>, String> {
     let env = process_env();
     let here = Here { models: router, home: mirage_home(&env), env };

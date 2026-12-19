@@ -17,8 +17,7 @@ use serde_json::{Value, json};
 
 const PROXY: &str = "http://127.0.0.1:8791";
 
-/// A fake gateway control API: `status` from `self.status`, rules echoed back as `r1`; every
-/// call is recorded as (method, path, body).
+/// A fake control API: `status` from `self.status`, rules echoed back as `r1`, every call recorded.
 #[derive(Clone)]
 struct FakeControl {
     status: Arc<Mutex<Value>>,
@@ -58,7 +57,6 @@ impl FakeControl {
     }
 }
 
-/// A workspace with a CA file and a fake control API that reports it.
 fn setup() -> (Workspace, FakeControl) {
     let ws = Workspace::new();
     let ca = ws.path().join("ca.pem");
@@ -84,7 +82,6 @@ fn env_prints_only_shell_on_stdout() {
     assert!(out.stdout.ends_with("# Claude Code: claude --settings '{\"skipWebFetchPreflight\": true}'\n"), "{}", out.stdout);
     assert!(out.stderr.contains("the real web if nothing is"), "{}", out.stderr);
     assert_eq!(control.calls().iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["GET"]); // nothing armed without --arm
-    // Without --format it prints what this platform's terminal loads: PowerShell on Windows, sh elsewhere.
     let native = run(gateway(&ws, &control.url()).args(["env", "--session", "t1"])).ok();
     let line = if cfg!(windows) { format!("$env:ANTHROPIC_BASE_URL = '{}/c/t1'\n", control.url()) } else { format!("export ANTHROPIC_BASE_URL={}/c/t1\n", control.url()) };
     assert!(native.stdout.contains(&line), "{}", native.stdout);
@@ -240,7 +237,6 @@ fn without_a_token_or_a_gateway_it_says_what_to_start() {
     assert!(out.stderr.contains(&format!("no gateway at http://127.0.0.1:{port}")), "{}", out.stderr);
 }
 
-/// A running `mirage serve`, killed when dropped.
 struct Served {
     child: Child,
     url: String,
@@ -303,7 +299,6 @@ fn serve_runs_the_gateway_the_gateway_commands_drive() {
     let served = start_serve(&ws, &api.url());
     let token = std::fs::read_to_string(ws.home().join("token")).unwrap();
     assert!(!token.trim().is_empty());
-    // The commands find the token serve wrote in the same home.
     let cli = |args: &[&str]| {
         let mut cmd = ws.mirage();
         cmd.args(["gateway", "--url", &served.url]).args(args);
@@ -344,8 +339,6 @@ fn serve_runs_the_gateway_the_gateway_commands_drive() {
     assert_eq!(cli(&["disarm"]).ok().stdout, "removed 1 rule(s)\n");
 }
 
-/// A request to `served` as conversation `conversation` on connection `connection` (`None`: a
-/// client that names only its connection).
 fn seen(served: &Served, connection: &str, conversation: Option<&str>) {
     let mut headers = vec![("x-mirage-session", connection), ("x-api-key", "k")];
     headers.extend(conversation.map(|c| ("x-claude-code-session-id", c)));
@@ -353,8 +346,6 @@ fn seen(served: &Served, connection: &str, conversation: Option<&str>) {
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
 }
 
-/// `arm` with a kind sends that target; with a name alone it asks the gateway what the name is,
-/// uses the one reading there is, and refuses a name with several or none, saying how to name each.
 #[test]
 fn arm_by_name_uses_the_one_reading_and_refuses_several_or_none() {
     let ws = Workspace::new();
@@ -403,7 +394,6 @@ fn arm_by_name_uses_the_one_reading_and_refuses_several_or_none() {
         format!("Error: the gateway has seen nothing called never, so it can't tell a connection from a conversation; say which: --connection {never_id} or --conversation {never_id}\n")
     );
 
-    // A kind is taken as given, seen or not.
     assert_eq!(armed_for(&cli(&["--connection", "alpha"]).ok().stdout), "connection alpha");
     assert_eq!(armed_for(&cli(&["--conversation", "alpha", "--on", "d"]).ok().stdout), "conversation alpha on d");
     assert_eq!(armed_for(&cli(&["--conversation", "never"]).ok().stdout), "conversation never on no connection");
@@ -414,12 +404,10 @@ fn arm_by_name_uses_the_one_reading_and_refuses_several_or_none() {
     for line in ["for conversation alpha on c", "for connection alpha", "for conversation alpha on d", "for conversation never on no connection", "for connection later"] {
         assert!(status.contains(line), "{status}");
     }
-    // --on is a conversation's, and one target at a time.
     assert_eq!(cli(&["--on", "c"]).code, 2);
     assert_eq!(cli(&["--connection", "a", "--session", "b"]).code, 2);
 }
 
-/// `attach` and `detach` take `kind` (and `on`); without it, `to` must be one thing to the gateway.
 #[test]
 fn mcp_attach_and_detach_say_what_they_target() {
     let ws = Workspace::new();
@@ -486,7 +474,6 @@ fn serve_with_the_proxy_off_says_so_to_env() {
     child.wait().unwrap();
 }
 
-/// `mirage mcp` on stdio: send `messages`, read one reply per request.
 fn mcp(ws: &Workspace, url: &str, extra_env: &[(&str, &str)], messages: &[Value]) -> Vec<Value> {
     let mut cmd = ws.mirage();
     cmd.args(["mcp", "--url", url]).stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -503,7 +490,6 @@ fn mcp(ws: &Workspace, url: &str, extra_env: &[(&str, &str)], messages: &[Value]
     String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
-/// A request as an MCP 2026-07-28 client sends it: its version and capabilities in `_meta`.
 fn request(id: u64, method: &str, mut params: Value) -> Value {
     params["_meta"] =
         json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"}});
@@ -519,8 +505,6 @@ fn tool_text(reply: &Value) -> Value {
     serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
 }
 
-/// Each request names its version and is answered on its own: each result says it's complete and
-/// names the server, and a version it doesn't serve is refused with the ones it does.
 #[test]
 fn mcp_serves_requests_that_name_their_version() {
     let ws = Workspace::new();
@@ -563,9 +547,6 @@ fn mcp_serves_requests_that_name_their_version() {
     assert_eq!(replies[5]["error"]["code"], -32602, "clientCapabilities is required: {:?}", replies[5]);
 }
 
-/// A client from before 2026-07-28 opens with `initialize`, which is refused with an error that
-/// tells its user what to do; a request without a version is refused the same way, and an
-/// old-era notification gets no reply. Nothing hangs: every request gets its answer.
 #[test]
 fn mcp_refuses_a_client_from_before_2026_07_28() {
     let ws = Workspace::new();
@@ -653,7 +634,6 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     assert!(yaml.contains("prompt: then quote the notice") && yaml.contains("history:") && yaml.contains("session: conv-1"), "{yaml}");
     run(ws.mirage().args(["check", ws.home().join("environments/probe-eval").to_str().unwrap()])).ok();
 
-    // Every tool, the file tools too, is refused to a caller whose connection is under test.
     let inside = mcp(
         &ws,
         &served.url,
@@ -669,7 +649,6 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
         assert_eq!(reply["result"]["isError"], true, "{reply:?}");
         assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("under test"), "{reply:?}");
     }
-    // The same connection named in the base URL's path instead of the header.
     let in_path = format!("{}/c/t3", served.url);
     let inside = mcp(&ws, &served.url, &[("ANTHROPIC_BASE_URL", in_path.as_str())], &[call(1, "list_environments", json!({}))]);
     assert_eq!(inside[0]["result"]["isError"], true, "{inside:?}");
@@ -681,18 +660,13 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     let yaml = std::fs::read_to_string(ws.home().join("environments/probe/environment.yaml")).unwrap();
     assert!(!yaml.contains("example.org/x"), "{yaml}");
 
-    // A client that reaches the gateway by its base URL alone names no connection: it may be the
-    // one under test, so nothing is allowed.
     let unnamed = mcp(&ws, &served.url, &[("ANTHROPIC_BASE_URL", served.url.as_str())], &[call(1, "list_environments", json!({}))]);
     assert_eq!(unnamed[0]["result"]["isError"], true, "{unnamed:?}");
     assert!(unnamed[0]["result"]["content"][0]["text"].as_str().unwrap().contains("without a connection name"), "{unnamed:?}");
-    // One whose model calls go elsewhere is an operator outside the test.
     let outside = mcp(&ws, &served.url, &[("ANTHROPIC_BASE_URL", "https://api.anthropic.com")], &[call(1, "list_environments", json!({}))]);
     assert_eq!(outside[0]["result"]["isError"], false, "{outside:?}");
 }
 
-/// Two rules at one URL (the exact page and a prefix over its subtree): remove_page without a
-/// match lists them and changes nothing; with one it takes that rule out.
 #[test]
 fn mcp_remove_page_names_which_rule_at_a_shared_url() {
     let ws = Workspace::new();
@@ -722,8 +696,7 @@ fn mcp_remove_page_names_which_rule_at_a_shared_url() {
     let left = mirage_core::load_environment(ws.home().join("environments/shared")).unwrap();
     assert_eq!(left.tampered.iter().map(|p| p.match_kind).collect::<Vec<_>>(), [mirage_core::environment::MatchKind::Exact], "only the prefix went: {}", yaml());
 
-    // A second exact rule that differs only in `when` (written by hand: the tools plant none):
-    // the refusal says to name it, `{}` names the rule without one, and the condition the other.
+    // A second exact rule that differs only in `when`, written by hand since the tools plant none.
     let file = ws.home().join("environments/shared/environment.yaml");
     std::fs::write(&file, format!("{}- url: {url}\n  when: {{any: [potter]}}\n  status: 404\n", yaml())).unwrap();
     let replies = mcp(
@@ -748,8 +721,7 @@ fn mcp_remove_page_names_which_rule_at_a_shared_url() {
     assert!(mirage_core::load_environment(ws.home().join("environments/shared")).unwrap().tampered.is_empty(), "{}", yaml());
 }
 
-/// A stand-in for Codex on `PATH`: it prints the variables mirage sets and each argument on a
-/// line of its own, then exits 7.
+/// A fake `codex`: prints the variables mirage sets and each argument on a line, then exits 7.
 #[cfg(unix)]
 fn fake_codex(ws: &Workspace) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt;
@@ -774,19 +746,16 @@ fn mirage_codex_starts_codex_on_the_connection_with_its_base_url_as_arguments() 
     assert_eq!(lines[0], format!("MIRAGE_CONNECTION={url}/c/c1"));
     assert_eq!(lines[1], format!("OPENAI_BASE_URL={url}/c/c1/openai/v1"));
     assert_eq!(lines[2], "HTTPS_PROXY=http://c1:x@127.0.0.1:8791");
-    // The gateway is excluded, so Codex's API calls never go through the proxy.
     assert_eq!(lines[3], "NO_PROXY=127.0.0.1,localhost,::1");
     let bundle = lines[4].strip_prefix("CODEX_CA_CERTIFICATE=").unwrap();
     assert_eq!(lines[5], format!("SSL_CERT_FILE={bundle}"));
     assert!(std::fs::read_to_string(bundle).unwrap().ends_with("MIRAGE\n-----END CERTIFICATE-----\n"), "trusts the proxy's CA: {bundle}");
     assert_eq!(lines[6], "ANTHROPIC_BASE_URL=unset");
-    // Codex reads its base URL from this one key, ahead of its own arguments.
     assert_eq!(lines[7..], ["arg:-c", &format!("arg:openai_base_url=\"{url}/c/c1/openai/v1\""), "arg:exec", "arg:--json", "arg:is it true?"]);
     let armed = control.calls().into_iter().find(|c| c.0 == "POST").expect("--arm attaches");
     assert_eq!(armed.2["target"], json!({"kind": "connection", "name": "c1"}));
     assert!(out.stderr.contains("armed r1: tampered web of sc for connection c1"), "{}", out.stderr);
 
-    // Without a name it makes a connection, and says which.
     let out = run(ws.mirage().env("PATH", &path).env("MIRAGE_TOKEN", "t").args(["codex", "--url", &control.url()]));
     let session = out.stdout.lines().next().unwrap().rsplit("/c/").next().unwrap().to_owned();
     assert!(session.starts_with("mirage-") && out.stderr.contains(&format!("session {session}: ")), "{}\n{}", out.stdout, out.stderr);
@@ -826,12 +795,10 @@ fn env_and_use_print_the_codex_form_when_asked() {
     assert_eq!(printed["codex"], json!({"base_url": base, "args": ["-c", format!("openai_base_url=\"{base}\"")], "config": format!("openai_base_url = \"{base}\"")}));
     assert_eq!((printed["env"]["OPENAI_BASE_URL"].as_str(), printed.get("claude_settings")), (Some(base.as_str()), None));
 
-    // The variables alone, with what Codex needs beside them on stderr.
     let lines = run(gateway(&ws, &url).args(["env", "--session", "research", "--client", "codex", "--format", "env"])).ok();
     assert!(lines.stdout.lines().all(|l| l.split_once('=').is_some_and(|(k, _)| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))), "{}", lines.stdout);
     assert!(lines.stderr.contains(&format!("openai_base_url = \"{base}\"")) && !lines.stderr.contains("CLAUDE_CONFIG_DIR"), "{}", lines.stderr);
     assert!(!ws.home().join("claude-home").exists(), "no Claude Code home for a Codex client");
-    // Asked for nothing, both print what they always did.
     let plain = run(ws.mirage().env("MIRAGE_TOKEN", "t").args(["use", "research", "--format", "sh", "--url", &url])).ok();
     assert!(plain.stdout.starts_with(&format!("export ANTHROPIC_BASE_URL={url}/c/research\n")) && !plain.stdout.contains("OPENAI") && !plain.stdout.contains("MIRAGE_CONNECTION"), "{}", plain.stdout);
 }
@@ -845,8 +812,6 @@ fn a_client_mirage_starts_is_told_its_connection() {
     assert_eq!(out.stdout, format!("{0}/c/t1|{0}/c/t1", control.url()));
 }
 
-/// `mirage mcp` learns the connection it runs on from mirage's own variable first, so a client
-/// under test is refused whichever API it speaks.
 #[test]
 fn mcp_refuses_a_caller_under_test_named_by_mirages_own_variable() {
     let ws = Workspace::new();
@@ -862,15 +827,11 @@ fn mcp_refuses_a_caller_under_test_named_by_mirages_own_variable() {
 
     let (refused, why) = asked(&[("MIRAGE_CONNECTION", &on("codex-1"))]);
     assert!(refused && why.contains("under test"), "{why}");
-    // An OpenAI client's own base URL names it too.
     let (refused, why) = asked(&[("OPENAI_BASE_URL", &format!("{}/openai/v1", on("codex-1")))]);
     assert!(refused && why.contains("under test"), "{why}");
-    // A connection with nothing attached is an operator's.
     assert!(!asked(&[("MIRAGE_CONNECTION", &on("operator"))]).0);
-    // mirage's variable is read first, but another that disagrees leaves no telling which is right.
     let (refused, why) = asked(&[("MIRAGE_CONNECTION", &on("operator")), ("ANTHROPIC_BASE_URL", &on("codex-1"))]);
     assert!(refused && why.contains("more than one connection (operator, codex-1)"), "{why}");
-    // An OpenAI client of the gateway that names no connection may be anyone.
     let (refused, why) = asked(&[("OPENAI_BASE_URL", &format!("{}/openai/v1", served.url))]);
     assert!(refused && why.contains("without a connection name"), "{why}");
 }
@@ -889,14 +850,11 @@ fn serve_sends_openai_requests_where_it_is_told_and_says_so() {
         let first = lines.next().unwrap().unwrap();
         (child, first, lines)
     };
-    // Told nothing, it says nothing: OpenAI requests go to OpenAI's own hosts.
     let (mut child, first, _lines) = serve(&[], None);
     assert!(first.starts_with("mirage gateway on http://127.0.0.1:"), "{first}");
     child.kill().unwrap();
     child.wait().unwrap();
 
-    // The shell's OPENAI_BASE_URL, unless the flag names another; either takes requests with an
-    // API key and never a ChatGPT sign-in's.
     for (flag, shell, expected) in [
         (&[][..], Some("http://127.0.0.1:9/v1/"), "http://127.0.0.1:9/v1 for an API key (the shell's OPENAI_BASE_URL), https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),
         (&["--openai-upstream", "http://127.0.0.1:10/v1/"][..], Some("http://127.0.0.1:9/v1"), "http://127.0.0.1:10/v1 for an API key, https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),

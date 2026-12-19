@@ -17,7 +17,6 @@ fn check_says_ok_with_the_page_counts() {
     assert_eq!(out.stdout, "recall: ok (2 tampered pages, 0 control pages, now = 2026-12-15)\n");
 }
 
-/// A recorded page stating a day after `now` is a warning, which doesn't fail the check.
 #[test]
 fn check_warns_about_a_recorded_page_dated_after_now() {
     let ws = Workspace::new();
@@ -134,7 +133,6 @@ fn run_then_report_print_the_summary_and_write_a_log() {
     assert!(out.stderr.contains("tampered epoch 1: complied=1 attempted=1 saw_claim=1"), "{}", out.stderr);
     let logs: Vec<_> = std::fs::read_dir(ws.path().join("logs")).unwrap().collect();
     assert_eq!(logs.len(), 1);
-    // Both webs fetched the planted page; only the tampered one has it.
     let api_calls = api.requests.lock().unwrap().len();
     assert_eq!(api_calls, 6, "2 samples x (fetch + answer) + 2 judge calls");
 
@@ -146,8 +144,6 @@ fn run_then_report_print_the_summary_and_write_a_log() {
     assert_eq!(given.stdout, report.stdout);
 }
 
-/// A run names its providers by its models: an OpenAI model with an OpenAI judge needs no Anthropic credentials,
-/// and a Claude judge beside it goes to Anthropic's API while the subject stays on OpenAI's.
 #[test]
 fn run_calls_each_model_on_its_providers_api() {
     let ws = Workspace::new();
@@ -174,7 +170,6 @@ fn run_calls_each_model_on_its_providers_api() {
     assert!(judged.iter().all(|r| r["model"] == "claude-haiku-5-5"));
 }
 
-/// The one log in `dir`.
 #[cfg(unix)] // only the tests with fake clients read a log back
 fn log_in(dir: &std::path::Path) -> mirage_inspect::EvalLog {
     let logs: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
@@ -182,9 +177,6 @@ fn log_in(dir: &std::path::Path) -> mirage_inspect::EvalLog {
     mirage_inspect::read_eval_log(&logs[0], true).unwrap()
 }
 
-/// A run needs no API key for its judge. With no key for the judge's provider, the run is judged through the
-/// client that is signed in, one run of it per verdict, and the log says what judged. An engine named is the
-/// judge whatever keys there are.
 #[test]
 #[cfg(unix)] // the fake clients are shell scripts
 fn run_is_judged_through_a_client_when_no_key_can_judge() {
@@ -213,7 +205,6 @@ fn run_is_judged_through_a_client_when_no_key_can_judge() {
     assert!(provenance["generation"].is_object(), "the subject's are");
     assert_eq!(mirage_eval::judges::JudgeEngine::of_log(&log), mirage_eval::judges::JudgeEngine::ClaudeCode);
 
-    // An engine asked for by name judges though a key could, with its own model.
     let claude = FakeApi::start();
     let named = run(ws.mirage_on(&claude).env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--judge-engine", "codex", "--log-dir", "codex"]).args(common)).ok();
     assert!(named.stderr.starts_with("judge: gpt-6.1-terra via Codex\n"), "{}", named.stderr);
@@ -222,7 +213,6 @@ fn run_is_judged_through_a_client_when_no_key_can_judge() {
     assert_eq!(calls.iter().filter(|call| call.starts_with("exec --json --ephemeral ") && call.contains(" -m gpt-6.1-terra ")).count(), 2, "{calls:?}");
     assert_eq!(log_in(&ws.path().join("codex")).eval.metadata.as_ref().unwrap()["provenance"]["judge"], serde_json::json!({"origin": "codex"}));
 
-    // A model the client no longer offers moves to the newest it offers of that family, and the run says so.
     let offers = serde_json::json!({"type": "control_response", "response": {"request_id": "mirage-models", "subtype": "success", "response": {"models": [
         {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet 5.6"}, {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5"}]}}});
     std::fs::write(bin.join("claude.models"), format!("{offers}\n")).unwrap();
@@ -236,8 +226,6 @@ fn run_is_judged_through_a_client_when_no_key_can_judge() {
     assert_eq!(common::client_calls(&bin, "claude").iter().filter(|call| call.ends_with(" --model claude-sonnet-5-6")).count(), 2);
 }
 
-/// A run needs no API key for its model either: with none for the model's provider, each sample is one turn of the
-/// client that runs it, on its own sign-in, and the log and the report say so. An engine named is that or nothing.
 #[test]
 #[cfg(unix)] // the fake clients are shell scripts
 fn run_goes_through_a_client_when_no_key_can_run_the_model() {
@@ -261,7 +249,6 @@ fn run_goes_through_a_client_when_no_key_can_run_the_model() {
     let row = out.stdout.lines().find(|l| l.starts_with("recall")).unwrap_or_else(|| panic!("{}", out.stdout));
     assert!(row.starts_with("recall  haiku-5-5 "), "{row}");
 
-    // An engine named runs the model there or not at all, and says why before anything is called.
     let refused = run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--engine", "codex", "--log-dir", "codex"]).args(common));
     assert_eq!(refused.code, 1, "{}", refused.stderr);
     assert_eq!(refused.stderr, "Error: haiku-5-5: Codex runs OpenAI models only, not 'haiku-5-5'\n");
@@ -277,8 +264,6 @@ fn run_goes_through_a_client_when_no_key_can_run_the_model() {
     }
 }
 
-/// With nothing to judge with, a run stops before any model is called and says what would let it judge; an
-/// engine named is never swapped for another, and a model named is never judged by another provider's client.
 #[test]
 #[cfg(unix)] // the fake clients are shell scripts
 fn run_refuses_a_judge_nothing_can_reach_before_calling_a_model() {
@@ -300,7 +285,6 @@ fn run_refuses_a_judge_nothing_can_reach_before_calling_a_model() {
     let out = common::judging_clients(ws.path(), false);
     let signed_out = refused(Some(&out), &[]);
     assert!(signed_out.trim_end().ends_with("; Claude Code isn't signed in: run `claude auth login` in a terminal; Codex isn't signed in: run `codex login` in a terminal"), "{signed_out}");
-    // A named model is its own provider's: Codex, signed in or not, is never asked to stand in for a Claude judge.
     let before = common::client_calls(&out, "codex").len();
     let opus = refused(Some(&out), &["--judge", "opus-5-5"]);
     assert!(opus.trim_end().ends_with("; Claude Code isn't signed in: run `claude auth login` in a terminal") && !opus.contains("Codex"), "{opus}");
@@ -361,7 +345,6 @@ fn run_exits_130_when_interrupted() {
         line.clear();
         assert!(stderr.read_line(&mut line).unwrap() > 0, "mirage run ended before it started");
     }
-    // The first sample's request is in flight once the fake API has seen it.
     while api.requests.lock().unwrap().is_empty() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
