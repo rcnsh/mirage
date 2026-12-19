@@ -45,10 +45,10 @@ export const pages: Page[] = [
   {
     path: "/findings/",
     word: "Findings",
-    title: `Findings: what planted pages did to ${results.models} models · mirage`,
+    title: `Findings: what planted pages did to ${results.modelsNamed} · mirage`,
     // The environments with results (not every one that ships has them) and whose API the runs
     // called, both as FINDINGS.md gives them.
-    description: `Results from ${words(results.rows.length)} mirage environments with ${results.models} models on ${results.apis}: compliance on the tampered web against the control web, per environment and model.`,
+    description: `Results from ${words(results.rows.length)} mirage environments with ${results.modelsNamed} on ${results.apis}: compliance on the tampered web against the control web, per environment and model.`,
     line: "The runs so far, per environment and per model, and their limits.",
   },
   {

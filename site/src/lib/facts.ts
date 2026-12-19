@@ -14,7 +14,7 @@ import realismDoc from "../../../docs/realism-check.md?raw";
 import { readExampleEnvironment, readGateway, readPlatforms, readReadme, readRealism, readResults } from "./readers";
 
 export type { Environment, ModelRow, Row, Setup } from "./readers";
-export { setupLine } from "./readers";
+export { runDates, setupLine } from "./readers";
 
 export const repo = "https://github.com/rcnsh/mirage";
 /** A repo file's page on GitHub. */

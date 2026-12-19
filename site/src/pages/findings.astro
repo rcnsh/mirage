@@ -1,12 +1,12 @@
 ---
 import Base from "../layouts/Base.astro";
 import PageHead from "../components/PageHead.astro";
-import { blob, results, setupLine } from "../lib/facts";
+import { blob, results, runDates, setupLine } from "../lib/facts";
 import { capital, inline, undash } from "../lib/md";
 import { pages } from "../data/site";
 
 const page = pages.find((p) => p.path === "/findings/")!;
-const date = new Date(`${results.date}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+const date = runDates(results.runs);
 const part = (f: string) => {
   const [n, d] = f.split("/").map(Number);
   return { n, d, share: d ? n / d : 0 };
@@ -88,7 +88,7 @@ const epochs = [...new Set(results.setups.map((s) => s.epochs))].join(" or ");
 
   <section class="section tight rule" aria-labelledby="summed-title">
     <div class="wrap grid">
-      <h2 id="summed-title" class="h3 side-title">Summed over the {results.models} models</h2>
+      <h2 id="summed-title" class="h3 side-title">Summed over the {results.modelsNamed}</h2>
       <div class="table-wrap main-col" tabindex="0" role="region" aria-label="Summed results table">
         <table>
           <thead>
