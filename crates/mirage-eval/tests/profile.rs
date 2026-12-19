@@ -144,11 +144,19 @@ fn a_neutral_plan_on_a_search_other_than_braves_says_so() {
         max_connections: 1,
     };
     use mirage_core::SearchProvider;
-    let models = || plan.models.iter().map(|m| m.model.as_str());
-    assert!(plan.search_problem(models(), Some(SearchProvider::Keyless)).unwrap().starts_with("localhost:8080/qwen3 runs on the neutral profile"));
-    assert_eq!(plan.search_problem(models(), Some(SearchProvider::Brave)), None);
-    assert_eq!(plan.search_problem(models(), None), None, "offline reads what the snapshot holds");
-    assert_eq!(plan.search_problem(["haiku-5-5"], Some(SearchProvider::Serper)), None, "a native run searches as before");
+    assert!(plan.search_problem(Some(SearchProvider::Keyless)).unwrap().starts_with("localhost:8080/qwen3 runs on the neutral profile"));
+    assert_eq!(plan.search_problem(Some(SearchProvider::Brave)), None);
+    assert_eq!(plan.search_problem(None), None, "offline reads what the snapshot holds");
+    let native = RunPlan { models: vec![Routed::api("haiku-5-5"), Routed::through("localhost:8080/qwen3", mirage_eval::judges::JudgeEngine::ClaudeCode)], ..plan.clone() };
+    assert_eq!(native.search_problem(Some(SearchProvider::Serper)), None, "a native run searches as before, and a client brings its own search");
+    let other_api = Routed { api: Some(mirage_model::Api::Responses), ..Routed::api("localhost:8080/anthropic/claude-sonnet-5.5") };
+    let elsewhere = RunPlan { models: vec![other_api.clone()], ..plan.clone() };
+    assert!(
+        elsewhere.search_problem(Some(SearchProvider::Keyless)).unwrap().starts_with("localhost:8080/anthropic/claude-sonnet-5.5@responses runs on the neutral profile"),
+        "its maker's API isn't the one named"
+    );
+    let asked = RunPlan { profile: Some(Profile::Native), ..elsewhere };
+    assert!(asked.check().unwrap_err().contains("not the responses API"), "native is refused before any call");
 }
 
 #[tokio::test]

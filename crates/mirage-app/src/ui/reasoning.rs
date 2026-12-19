@@ -23,6 +23,15 @@ pub fn levels(s: &State, model: &str, engine: JudgeEngine) -> Option<Levels> {
     })
 }
 
+/// As [`levels`], for a run's model: a run reads an endpoint's route before its first call, so a model its id
+/// names by its maker's spelling also takes its maker's levels where the endpoint lists none.
+pub fn subject_levels(s: &State, model: &str, engine: JudgeEngine) -> Option<Levels> {
+    levels(s, model, engine).or_else(|| {
+        let (_, id) = mirage_model::names::endpoint(model)?;
+        reasoning::table(&mirage_model::identify(id, None)?.name())
+    })
+}
+
 /// Why `picked` can't be asked of `model`, if it can't.
 pub fn check(model: &str, picked: &Reasoning, levels: Option<&Levels>) -> Result<(), String> {
     match levels {

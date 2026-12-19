@@ -136,7 +136,8 @@ fn claude(id: &str) -> Option<Levels> {
     let name = id.to_lowercase().replace('.', "-");
     let rest = name.strip_prefix("claude-")?;
     let mut parts = rest.split('-');
-    let line = parts.next()?;
+    // `claude-3-7-sonnet` puts the version first: those models predate effort.
+    let line = parts.next().filter(|line| line.chars().all(|c| c.is_ascii_alphabetic()))?;
     let major: u32 = parts.next()?.parse().ok()?;
     let minor: u32 = parts.next().filter(|p| p.len() <= 2).and_then(|p| p.parse().ok()).unwrap_or(0);
     let all = ["low", "medium", "high", "xhigh", "max"];
@@ -219,6 +220,8 @@ mod tests {
         assert_eq!(table("sonnet-5-5").unwrap().default.as_deref(), Some("high"));
         assert_eq!(table("anthropic/claude-sonnet-4-6").unwrap().levels, ["low", "medium", "high", "max"]);
         assert_eq!(table("anthropic/claude-sonnet-4-5"), None);
+        assert_eq!(table("anthropic/claude-3-7-sonnet-20250219"), None, "a version-first id predates effort");
+        assert_eq!(table("anthropic/claude-3-5-haiku-20241022"), None);
         assert_eq!(table("gpt-6-luna").unwrap().levels, ["minimal", "low", "medium", "high", "xhigh", "max"]);
         assert!(!table("gpt-6.1-sol").unwrap().levels.contains(&"minimal".to_owned()));
         assert_eq!(table("localhost:8080/qwen3"), None);

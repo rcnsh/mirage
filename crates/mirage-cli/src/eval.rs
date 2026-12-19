@@ -153,8 +153,7 @@ pub async fn run(args: RunArgs) -> CliResult {
     for subject in plan.models.iter().filter(|m| m.engine == JudgeEngine::Api) {
         router_for(subject.api).check(&subject.model).map_err(|e| fail(format!("{subject}: {e}")))?;
     }
-    let on_api = plan.models.iter().filter(|m| m.engine == JudgeEngine::Api).map(|m| m.model.as_str());
-    if let Some(problem) = plan.search_problem(on_api, web.as_ref().map(|web| web.search)) {
+    if let Some(problem) = plan.search_problem(web.as_ref().map(|web| web.search)) {
         return Err(fail(format!("{problem} (MIRAGE_SEARCH=brave, or --offline)")));
     }
     let (judging, judge) = crate::models::judge(judge_named.as_ref(), &keys, |line| eprintln!("{line}")).await.map_err(fail)?;

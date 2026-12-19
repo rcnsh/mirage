@@ -638,8 +638,8 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             choice::segmented(s.chat.new_web).label("Starting web").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = Variant::at(i)).build(k).key("new-web"),
         ));
     let model = s.chat.new_model.slug().trim().to_owned();
-    let on_api: Vec<String> = if model.is_empty() || s.chat.new_engine.client().is_some() { Vec::new() } else { vec![model] };
-    form = form.child(ui::field(k, "Tools", ui::profile::field(k, "new-profile", s.chat.new_profile, &on_api, |s| &mut s.chat.new_profile)));
+    let on_api: Vec<mirage_eval::Routed> = if model.is_empty() || s.chat.new_engine.client().is_some() { Vec::new() } else { vec![mirage_eval::Routed::api(model)] };
+    form = form.child(ui::field(k, "Tools", ui::profile::field(k, "new-profile", s.chat.new_profile, &on_api, false, |s| &mut s.chat.new_profile)));
     if let Some(client) = s.chat.new_engine.client() {
         form = form.child(client_prompt_field(s, k, client));
     }

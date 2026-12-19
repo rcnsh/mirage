@@ -2996,9 +2996,15 @@ fn the_run_sheet_says_which_tools_each_model_gets() {
     assert!(shows(&rt, &format!("haiku-5-5: {neutral}")));
     let JobRequest::Run { profile, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
     assert_eq!(profile, Some(mirage_model::Profile::Neutral));
-    let endpoint = ["localhost:8080/qwen3".to_owned()];
-    assert!(mirage_app::ui::profile::line(ProfilePick::Native, &endpoint).unwrap_err().contains("custom endpoint"));
-    assert_eq!(mirage_app::ui::profile::line(ProfilePick::Automatic, &endpoint).unwrap(), "localhost:8080/qwen3: LangChain's brave_search and deepagents' fetch_url");
+    use mirage_app::ui::profile::line;
+    use mirage_eval::Routed;
+    let endpoint = [Routed::api("localhost:8080/qwen3")];
+    assert!(line(ProfilePick::Native, &endpoint, true).unwrap_err().contains("custom endpoint"));
+    assert_eq!(line(ProfilePick::Automatic, &endpoint, true).unwrap(), "localhost:8080/qwen3: LangChain's brave_search and deepagents' fetch_url");
+    let gpt = [Routed::api("localhost:8080/openai/gpt-6-luna")];
+    assert_eq!(line(ProfilePick::Automatic, &gpt, true).unwrap(), "localhost:8080/openai/gpt-6-luna: GPT's web.run", "an endpoint's model gets its maker's tools");
+    assert_eq!(line(ProfilePick::Automatic, &gpt, false).unwrap(), "localhost:8080/openai/gpt-6-luna: LangChain's brave_search and deepagents' fetch_url", "a chat reads no route");
+    assert!(!line(ProfilePick::Native, &gpt, false).unwrap_err().contains("--profile"), "an app user is told no flag");
 }
 
 /// A client's chat has no profile: its Tools say the client brings its own.

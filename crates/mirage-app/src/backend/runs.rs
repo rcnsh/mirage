@@ -119,8 +119,7 @@ impl Backend {
                 self.block(self.subjects(&run.models))??;
                 let judged = self.block(self.judge(&judge, judge_api))??;
                 run.judge = judged.judging.model.clone();
-                let on_api = run.models.iter().filter(|m| m.engine == JudgeEngine::Api).map(|m| m.model.as_str());
-                if let Some(problem) = run.search_problem(on_api, run.live.then(|| self.search().provider())) {
+                if let Some(problem) = run.search_problem(run.live.then(|| self.search().provider())) {
                     return Err(format!("{problem} (Settings › Web)"));
                 }
                 // A model through a client runs on the gateway, as a chat's turns of it do: a run on a

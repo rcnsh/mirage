@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::Api;
 use crate::names::{Provider, resolve};
 
 /// The web tools a run or Direct chat gives its model. Native is the maker's own (Claude's `web_search` and
@@ -56,6 +57,29 @@ impl Profile {
             },
             Err(e) => Some(e.to_string()),
         }
+    }
+
+    /// As [`native_unavailable`](Self::native_unavailable), for `model` spoken to in `api` where one is named: an
+    /// endpoint's model whose maker speaks another API has no maker's tools there.
+    pub fn native_unavailable_over(model: &str, api: Option<Api>) -> Option<String> {
+        let identity = crate::names::endpoint(model).and_then(|(_, id)| crate::identify(id, None));
+        match (identity, api) {
+            (Some(identity), Some(api)) if identity.api() != api => Some(format!(
+                "{model} is {}, whose maker's tools and settings are spoken in the {} API, not the {} API {model}@{} names",
+                identity.name(),
+                identity.api().as_str(),
+                api.as_str(),
+                api.as_str()
+            )),
+            _ => Profile::native_unavailable(model),
+        }
+    }
+
+    /// The tools `model` gets on this profile, as the app says them: an endpoint's model's maker's where its id
+    /// names one.
+    pub fn tools_of(self, model: &str) -> &'static str {
+        let maker = crate::names::endpoint(model).and_then(|(_, id)| crate::identify(id, None)).map(|identity| identity.provider);
+        self.tools(maker.or_else(|| resolve(model).ok().map(|(provider, _)| provider)).unwrap_or(Provider::Endpoint))
     }
 
     /// The profile `model` runs on: `asked` when given, which may only be native where the model has it; else

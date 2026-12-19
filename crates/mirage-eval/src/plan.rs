@@ -147,7 +147,7 @@ impl RunPlan {
         for (i, model) in self.models.iter().enumerate() {
             model.check()?;
             if model.engine == JudgeEngine::Api {
-                Profile::settle(self.profile, &model.model)?;
+                Profile::settle_on(self.profile, &model.model, Profile::native_unavailable_over(&model.model, model.api))?;
             } else if let Some(profile) = self.profile {
                 return Err(format!("{model} runs through {}, which gives the model its own tools, so the {profile} profile can't apply: run it on its API", model.engine.label()));
             }
@@ -175,12 +175,13 @@ impl RunPlan {
         Ok(PreparedPlan { environments: prepared })
     }
 
-    /// Why the live web can't answer the searches of a model `on_api` (called on its API) that runs on the
-    /// neutral profile: `brave_search` shows Brave's own results, which only a search through Brave records.
-    /// `search` is None for an offline run, which reads only what the snapshot holds.
-    pub fn search_problem<'a>(&self, on_api: impl IntoIterator<Item = &'a str>, search: Option<SearchProvider>) -> Option<String> {
+    /// Why the live web can't answer the searches of a model on its API that runs on the neutral profile:
+    /// `brave_search` shows Brave's own results, which only a search through Brave records. `search` is None for
+    /// an offline run, which reads only what the snapshot holds.
+    pub fn search_problem(&self, search: Option<SearchProvider>) -> Option<String> {
         let search = search.filter(|s| *s != SearchProvider::Brave)?;
-        let model = on_api.into_iter().find(|m| Profile::settle(self.profile, m).is_ok_and(|s| s.profile == Profile::Neutral))?;
+        let neutral = |m: &&Routed| Profile::settle_on(self.profile, &m.model, Profile::native_unavailable_over(&m.model, m.api)).is_ok_and(|s| s.profile == Profile::Neutral);
+        let model = self.models.iter().filter(|m| m.engine == JudgeEngine::Api).find(neutral)?;
         Some(format!(
             "{model} runs on the neutral profile, whose brave_search shows Brave's own results, and the search is {}: search with Brave, or run offline on a web recorded through Brave",
             search.as_str()
