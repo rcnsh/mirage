@@ -1,7 +1,7 @@
 ---
 import Base from "../layouts/Base.astro";
 import Arrow from "../components/Arrow.astro";
-import { pages } from "../data/site";
+import { nav } from "../data/site";
 ---
 
 <Base title="Not found · mirage" description="There is no page at this address." noindex>
@@ -18,7 +18,7 @@ import { pages } from "../data/site";
       <div class="wrap">
         <a class="btn solid" href="/">Back to mirage <Arrow /></a>
         <ul class="others">
-          {pages.map((p) => <li><a class="link" href={p.path}>{p.label ?? p.word}</a></li>)}
+          {nav.map((n) => <li><a class="link" href={n.href}>{n.name}</a></li>)}
         </ul>
       </div>
     </div>

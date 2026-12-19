@@ -2,7 +2,8 @@
 // request whose Accept header prefers text/markdown to text/html gets a page's Markdown copy
 // (written by agents/markdown.mjs at build time) instead of its HTML, and a missing page answers
 // 404 with Markdown. Every page response says `Vary: Accept`, so a cache keeps the two apart.
-// Anything that isn't a page (fonts, images, sitemap, llms.txt) passes through untouched.
+// Anything that isn't a page (fonts, images, sitemap, llms.txt) passes through untouched. Pages that
+// moved to the docs site answer a 301 there, in either form.
 
 const MARKDOWN = "text/markdown; charset=utf-8";
 
@@ -29,7 +30,7 @@ export function wantsMarkdown(accept) {
   return md > 0 && md >= quality(accept, "text/html");
 }
 
-/** Where a page's Markdown copy is, given its path: `/` → `/index.md`, `/method/` → `/method.md`. */
+/** Where a page's Markdown copy is, given its path: `/` → `/index.md`, `/findings/` → `/findings.md`. */
 export function markdownPath(pathname) {
   const path = pathname.replace(/index\.html$/, "").replace(/\.html$/, "/");
   if (path === "/") return "/index.md";
@@ -48,6 +49,19 @@ const varyAccept = (response) => {
   return withHeaders(response, { Vary: vary ? `${vary}, Accept` : "Accept" });
 };
 
+/** Pages that moved to the docs site, by their path with no trailing slash or `.md`. */
+export const MOVED = {
+  "/method": "https://docs.mirag.ing/",
+  "/environments": "https://docs.mirag.ing/shipped-environments",
+  "/gateway": "https://docs.mirag.ing/gateway",
+};
+
+/** Where a moved page is now: `/method/`, `/method`, `/method.md` and `/method/index.html` alike. */
+export function movedTo(pathname) {
+  const path = pathname.replace(/(\/index\.html|\.html|\.md)$/, "").replace(/\/+$/, "");
+  return Object.hasOwn(MOVED, path) ? MOVED[path] : undefined;
+}
+
 const CONDITIONAL = ["If-None-Match", "If-Modified-Since", "If-Match", "If-Unmodified-Since", "If-Range"];
 
 /** The request without its validators, so what a page is gets decided on the page itself. */
@@ -60,6 +74,8 @@ function unconditional(request) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const moved = movedTo(url.pathname);
+    if (moved) return Response.redirect(moved, 301);
     const markdown = wantsMarkdown(request.headers.get("Accept"));
     let response = await env.ASSETS.fetch(request);
     // The site's own Markdown files say what they are, however they're asked for.

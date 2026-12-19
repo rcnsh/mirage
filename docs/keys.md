@@ -1,0 +1,60 @@
+---
+title: "Keys and endpoints"
+description: "Where mirage keeps API keys, which key a command uses, and how to call models on a custom endpoint."
+---
+
+The app and the `mirage` command keep API keys in one file, `~/.mirage/keys.toml` (`keys.toml` in `MIRAGE_HOME`), on every platform. The app's Settings › Accounts writes it, and you can edit it by hand. It has one section per key, headed by the provider (`anthropic`, `openai`, `brave`, `serper`) and a name of your choosing (lowercase letters, digits and hyphens, at most 32 characters):
+
+```toml
+[anthropic.work]
+key = "sk-ant-…"
+default = true
+
+[anthropic.personal]
+key = "sk-ant-…"
+
+[brave.main]
+key = "…"
+```
+
+A provider's default is its only key, or the one marked `default = true`. With several keys and none marked, or more than one marked, it has no default, and a command that needs one says so and lists them.
+
+For each provider a command uses the first of these it finds:
+
+1. the saved key named for the command: `--key anthropic=work` (on `run`, `record`, and `chat` before its subcommand: `mirage chat --key anthropic=work send …`; repeat it for another provider). A name the file doesn't have stops the command before it calls anything.
+2. the environment's variables for the provider.
+3. the provider's default in the file.
+
+A key from the file is sent to its provider's own API only (`api.anthropic.com`, `api.openai.com`), never to the environment's `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`. A run's log records where each key came from (a saved key's name, or the environment), never the key.
+
+The file is plain text that only you can read: mirage creates it that way on macOS and Linux (mode `600`) and puts it back when it finds it readable by others. On Windows it has the permissions of its folder, so keep `MIRAGE_HOME` in your own profile. That keeps other users out, not programs running as you ([known gaps](https://github.com/rcnsh/mirage/blob/main/AGENTS.md#known-gaps)).
+
+## Custom endpoints
+
+A gateway or server that speaks Anthropic's Messages API or OpenAI's Responses API (Vercel's AI Gateway, OpenRouter, a LiteLLM proxy, a local server) is a section in the same file, named for its host, with its keys under it. Settings › Accounts adds one too.
+
+```toml
+["ai-gateway.vercel.sh"]
+label = "Vercel"
+api = ["messages", "responses"]
+
+["ai-gateway.vercel.sh".keys.pass]
+key = "vck_…"
+default = true
+
+["ai-gateway.vercel.sh".keys.standard]
+key = "vck_…"
+
+["localhost:8080"]
+url = "http://localhost:8080/v1"
+api = "responses"
+```
+
+- **The section's name** is the host, with its port where it has one. A name with a dot or a port, or `localhost`, is an endpoint's, so mirage's own section names never clash with one.
+- **`api`** is `"messages"`, `"responses"`, or a list of both. A run uses the first unless the model names another (`-m ai-gateway.vercel.sh/zai/glm-5.3@responses`).
+- **`url`** is where requests go, as you'd give an SDK, with or without its `/v1`: one URL serves both APIs. It must be on the section's host, and a redirect to another host isn't followed, so its keys go nowhere else. Left out, it is `https://HOST`.
+- **`label`** is what the app shows, and its lowercase form, spaces as hyphens, is a short name for the host (`Vercel` gives `vercel`) unless it is a provider's or a search's (`anthropic`, `openai`, `brave`, `serper`).
+- **`auth`** is `"x-api-key"` or `"bearer"`, for an endpoint that takes the key only one way. Left out, each API sends it as its own clients do. The Responses API always takes a bearer token.
+- **Its keys** are chosen as a provider's are: the one `--key vercel=standard` names, else the only one or the one marked `default = true`. An endpoint with no keys sends none.
+
+An endpoint's models are named by its host and the endpoint's own model id: `-m ai-gateway.vercel.sh/zai/glm-5.3`, or `-m vercel/zai/glm-5.3`, which a log records by the host. Its requests carry no provider's features (no thinking settings, betas, cache marks or OpenAI reasoning options), and its models get Claude's `web_search` and `web_fetch` tools in either API. A run's log records the endpoint, its URL and the API in `provenance.subject`, and `mirage report` never pools runs spoken to in different APIs.

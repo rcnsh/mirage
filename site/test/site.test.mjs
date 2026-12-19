@@ -65,7 +65,7 @@ test("the home page still answers a browser with HTML", async () => {
 test("every page in the sitemap has a Markdown copy", async () => {
   const sitemap = await (await get("/sitemap.xml")).text();
   const urls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => new URL(m[1]).pathname);
-  assert.ok(urls.length >= 6);
+  assert.deepEqual(urls, ["/", "/findings/", "/start/"]);
   for (const path of urls) {
     const r = await get(path, "text/markdown");
     assert.equal(r.status, 200, path);
@@ -111,18 +111,38 @@ test("llms.txt follows llmstxt.org and says when to use mirage", async () => {
 });
 
 test("Markdown and HTML each revalidate against their own ETag", async () => {
-  const htmlTag = (await get("/method/", "text/html")).headers.get("ETag");
+  const htmlTag = (await get("/findings/", "text/html")).headers.get("ETag");
   assert.ok(htmlTag);
-  const crossed = await mf.dispatchFetch("https://mirag.ing/method/", { headers: { Accept: "text/markdown", "If-None-Match": htmlTag } });
+  const crossed = await mf.dispatchFetch("https://mirag.ing/findings/", { headers: { Accept: "text/markdown", "If-None-Match": htmlTag } });
   assert.equal(crossed.status, 200);
   assert.equal(crossed.headers.get("Content-Type"), "text/markdown; charset=utf-8");
   const mdTag = crossed.headers.get("ETag");
   assert.ok(mdTag && mdTag !== htmlTag);
   await crossed.text();
-  const fresh = await mf.dispatchFetch("https://mirag.ing/method/", { headers: { Accept: "text/markdown", "If-None-Match": mdTag } });
+  const fresh = await mf.dispatchFetch("https://mirag.ing/findings/", { headers: { Accept: "text/markdown", "If-None-Match": mdTag } });
   assert.equal(fresh.status, 304);
-  const html = await mf.dispatchFetch("https://mirag.ing/method/", { headers: { Accept: "text/html", "If-None-Match": htmlTag } });
+  const html = await mf.dispatchFetch("https://mirag.ing/findings/", { headers: { Accept: "text/html", "If-None-Match": htmlTag } });
   assert.equal(html.status, 304);
+});
+
+test("the pages that moved answer a 301 to the docs", async () => {
+  for (const [path, to] of [
+    ["/method/", "https://docs.mirag.ing/"],
+    ["/environments/", "https://docs.mirag.ing/shipped-environments"],
+    ["/gateway.md", "https://docs.mirag.ing/gateway"],
+  ]) {
+    const r = await mf.dispatchFetch(`https://mirag.ing${path}`, { redirect: "manual" });
+    assert.equal(r.status, 301, path);
+    assert.equal(r.headers.get("Location"), to, path);
+  }
+});
+
+test("every page links to the docs, and to none of the pages that moved", async () => {
+  for (const path of ["/", "/findings/", "/start/", "/__no-such-page"]) {
+    const html = await (await get(path, "text/html")).text();
+    assert.match(html, /href="https:\/\/docs\.mirag\.ing\/"/, path);
+    assert.doesNotMatch(html, /href="\/(method|environments|gateway)\//, path);
+  }
 });
 
 test("fonts and images pass through untouched", async () => {
