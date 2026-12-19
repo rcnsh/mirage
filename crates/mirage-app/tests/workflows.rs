@@ -1306,27 +1306,26 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     app.act(mirage_app::clients::ask_sign_ins);
     app.act(mirage_app::clients::ask_sign_ins);
     assert_eq!(app.held.len(), waiting);
-    assert!(app.rt.find("settings-codex-copy").is_none(), "nothing to copy until it has said");
+    assert!(app.rt.find("settings-codex-command-chip").is_none(), "nothing to copy until it has said");
     app.run_all();
     assert_eq!(clients.sign_ins_asked(), [2, 2]);
     assert!(Client::ALL.iter().all(|client| !app.rt.state.clients.checking(*client)), "nothing asked again is left waiting");
     assert_eq!(said(&app, "settings-claude-code-sign-in").as_deref(), Some("signed in with a Claude Max subscription"));
-    assert!(app.rt.find("settings-claude-code-copy").is_none() && app.rt.find("settings-claude-code-command").is_none());
+    assert!(app.rt.find("settings-claude-code-command-chip").is_none());
     assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("not signed in"));
     assert!(app.texts().iter().any(|t| t == "Run in a terminal:"), "what to do, under the row's purpose");
     assert_eq!(said(&app, "settings-codex-command").as_deref(), Some("codex login"));
-    app.click("settings-codex-copy");
-    assert!(app.texts().iter().any(|t| t == "Copied"), "{:?}", app.texts());
-    // The button reads Copy command again a moment later, by the clock alone, as the app's
-    // ticker runs it: nothing else on this screen draws it again.
+    // The command copies when pressed, and says so beside it.
+    assert!(app.rt.find("settings-codex-copied").is_none());
+    app.click("settings-codex-command-chip");
+    assert!(app.rt.find("settings-codex-copied").is_some(), "{:?}", app.texts());
+    // "Copied" goes a moment later, by the clock alone, as the app's ticker runs it: nothing
+    // else on this screen draws it again.
     for _ in 0..4 {
         app.rt.update_if(|s, _| s.on_tick());
         app.rt.frame(DT);
     }
-    assert!(app.texts().iter().any(|t| t == "Copy command") && !app.texts().iter().any(|t| t == "Copied"), "{:?}", app.texts());
-    // The command itself copies too, as the button does.
-    app.click("settings-codex-command-chip");
-    assert!(app.texts().iter().any(|t| t == "Copied"), "{:?}", app.texts());
+    assert!(app.rt.find("settings-codex-copied").is_none(), "{:?}", app.texts());
 
     // A new chat on Codex says it isn't signed in, though Codex listed its models all the same.
     app.act(|s| s.enter(Screen::Chat));
@@ -1364,7 +1363,7 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     app.run_all();
     assert_eq!(clients.sign_ins_asked(), [before[0] + 1, before[1] + 1]);
     assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("signed in with ChatGPT"));
-    assert!(app.rt.find("settings-codex-copy").is_none());
+    assert!(app.rt.find("settings-codex-command-chip").is_none());
     clients.sign_ins.lock().unwrap().remove(Client::ClaudeCode.label());
     app.click("settings-claude-code-check");
     app.run_all();

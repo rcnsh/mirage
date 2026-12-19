@@ -118,7 +118,7 @@ impl KeyState {
     }
 }
 
-/// How long a Copy button reads "Copied", in ticks.
+/// How long a copied sign-in command reads "Copied" beside it, in ticks.
 const COPIED_TICKS: u64 = 2;
 
 pub struct SettingsScreen {
@@ -380,7 +380,7 @@ fn showing(s: &mut State) {
     }
 }
 
-/// Forgets a Copy button's "Copied" once its moment is over. True when it did, so the view is
+/// Forgets a copied command's "Copied" once its moment is over. True when it did, so the view is
 /// drawn again: nothing else on this screen changes with the clock.
 pub fn forget_copied(s: &mut State) -> bool {
     let over = s.settings.sign_in_copied.is_some_and(|(_, tick)| s.tick > tick + COPIED_TICKS);
@@ -1122,8 +1122,8 @@ fn lower_first(s: &str) -> String {
     c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
 }
 
-/// A client's sign-in command, in mono on a chip that copies it when pressed, as the Copy command
-/// button does.
+/// A client's sign-in command, in mono on a chip that copies it when pressed. "Copied" shows
+/// beside it for a moment after, as a copied connection's row says on Connections.
 fn command_chip(k: &Kit, client: Client, slug: &str) -> El {
     let command = client.sign_in_command();
     row()
@@ -1174,9 +1174,11 @@ fn client_row(s: &State, k: &Kit, client: Client) -> El {
     }
     let mut controls = row().gap(space::S).items_center();
     if s.clients.signed_out(client) {
-        let copied = f.sign_in_copied.is_some_and(|(of, _)| of == client);
-        words = words.child(row().gap(space::XS).items_center().child(ui::faint(k, "Run in a terminal:")).child(command_chip(k, client, &slug)));
-        controls = controls.child(ui::copy_button(k, if copied { "Copied" } else { "Copy command" }, move |s: &mut State| copy_sign_in(s, client)).key(format!("settings-{slug}-copy")));
+        let mut run = row().gap(space::XS).items_center().child(ui::faint(k, "Run in a terminal:")).child(command_chip(k, client, &slug));
+        if f.sign_in_copied.is_some_and(|(of, _)| of == client) {
+            run = run.child(ui::faint(k, "Copied").key(format!("settings-{slug}-copied")));
+        }
+        words = words.child(run);
     }
     controls = controls.child(
         Button::new(if checking { "Checking…" } else { "Check again" })
